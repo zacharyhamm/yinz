@@ -34,6 +34,7 @@ fn remote_is_global_and_routes_each_live_command_family() {
                 (vec!["terminal"], Route::Terminal),
                 (vec!["plugins", "dir"], Route::Local),
                 (vec!["hooks", "status"], Route::Local),
+                (vec!["data", "index-archive"], Route::Local),
                 (vec!["skills", "list"], Route::Local),
                 (vec!["update"], Route::Local),
                 (vec!["web", "status"], Route::Local),

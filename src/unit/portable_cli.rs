@@ -61,6 +61,51 @@ fn success(out: Output) -> Value {
     );
     serde_json::from_slice(&out.stdout).expect("exactly one JSON value")
 }
+
+#[test]
+fn an_agent_archive_is_indexed_on_request_without_a_session() {
+    use yinz_storage::plugin_data_store::PluginDataStore;
+    let dir = tempfile::tempdir().unwrap();
+    let index = || {
+        let out = command(dir.path())
+            .args(["data", "index-archive"])
+            .output()
+            .unwrap();
+        let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+        (out.status.success(), text(&out.stdout), text(&out.stderr))
+    };
+    let (ok, _, stderr) = index();
+    assert!(
+        !ok && stderr.contains("there is no database at"),
+        "{stderr}"
+    );
+
+    // What an older server leaves: rows, without the index that this version adds.
+    let store = PluginDataStore::new(&dir.path().join("yinz"));
+    let mut def = project_data::store::agent_run_entry_def();
+    def.version = 7;
+    store
+        .define_entity("shared:yinz", "test", &def, false)
+        .unwrap();
+    let entry = Mutation::put(&def.name)
+        .set("run_id", "claude:old")
+        .set("revision", 1_i64)
+        .set("kind", "prompt")
+        .set("text", "hello")
+        .build();
+    store.apply("shared:yinz", &[entry]).unwrap();
+
+    let (ok, stdout, stderr) = index();
+    assert!(
+        ok && stdout.starts_with("Indexed the agent archive in "),
+        "{stdout}{stderr}"
+    );
+    assert!(stderr.contains("other sessions"), "{stderr}");
+    let (ok, stdout, stderr) = index();
+    assert!(ok, "{stderr}");
+    assert_eq!(stdout, "The agent archive needs no indexing.\n");
+}
+
 #[test]
 fn builtin_packaging_clean_install_and_live_reinstall() {
     use std::fs;

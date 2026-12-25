@@ -12,6 +12,7 @@ workspace = true
 yinz-types = { workspace = true }
 anyhow = { workspace = true }
 log = { workspace = true }
+nix = { workspace = true, features = ["time"] }
 rusqlite = { version = "0.30", default-features = false, features = ["bundled", "hooks"] }
 serde_json = { workspace = true }
 sha2 = { workspace = true }

@@ -1276,12 +1276,25 @@ which blocks nothing, and then replaces the old index. Agent and project feature
 this. Conversations open at the earlier speed until the index is ready.
 Writes from all servers wait for the replacement, and a write that waits longer than 5 seconds fails.
 The replacement took under 2 seconds for a 12 GB database whose file stayed in the system's file
-cache. To keep it short when there is too little free memory to cache the file, the server first
+cache, but its time depends mostly on the number of entries. To keep it short, the server first
 checks that it can read the old index within 1 second, because removing that index takes about as
 long and cannot be interrupted. If it cannot, it does not start the replacement. A replacement that
-takes longer than 3 seconds is undone. In both cases the server keeps the old index and logs
-`gave up indexing`. Each server tries once, so free some memory and start another session to finish
-the upgrade.
+takes longer than 3 seconds is undone. In both cases the server keeps the old index, conversations
+open at the earlier speed, and `${TMPDIR:-/tmp}/yinz-$(id -u)/yinz-log/yinz.log` says why:
+
+- `gave up indexing`: the server mostly waited, because the computer was busy or had too little free
+  memory to cache the file. The next server to start tries again, so free some memory and start
+  another session.
+- `not indexing`: the file was cached, but the archive has too many entries to index in 3 seconds.
+  On a fast workstation that was the case from about 3 million entries. More memory does not help,
+  so servers sharing this database do not try again. Index the archive yourself, as follows.
+
+`yinz data index-archive` builds the index without a time limit, in either case. It needs no session
+and works on the data directory of this computer, or the one given with `--data-dir`. Building took
+1 to 2 seconds per million entries on the same workstation. Until it ends, changes that other
+sessions make to shared data fail after 5 seconds, so close those sessions first. On a remote host,
+run it there. Interrupting it leaves the old index in place.
+
 Refresh installed adapters on each local or remote agent host:
 
 ```sh

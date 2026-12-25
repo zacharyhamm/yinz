@@ -6,13 +6,14 @@ use crate::plugin_data_store::{
     schema::EntitySchema,
     sqlite::{
         dialect::SQLITE,
-        indexing::{build_missing, read_rows, turn_path, Limits, Outcome},
+        indexing::{build_missing, read_rows, thread_work, turn_path, Limits, Outcome},
         SqliteExec,
     },
     value::SqlValue,
 };
 use rusqlite::Connection;
 use std::path::PathBuf;
+use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 use yinz_types::agent::history::{Cursor, Range};
 
@@ -20,6 +21,17 @@ const ARCHIVE: &str = "shared:yinz";
 
 /// A limit that no build here reaches.
 const AMPLE: Duration = Duration::from_secs(60);
+
+/// The clock of a thread that never waits, as when the whole archive is cached.
+fn always_working() -> Duration {
+    static START: LazyLock<Instant> = LazyLock::new(Instant::now);
+    START.elapsed()
+}
+
+/// The clock of a thread that only waits, as when the disk has to deliver every page.
+fn always_waiting() -> Duration {
+    Duration::ZERO
+}
 
 /// The archive's indexed columns, with the single-column indexes that compete for its reads.
 fn archive_def(version: u32) -> EntityDef {
@@ -457,8 +469,12 @@ fn an_index_that_takes_too_long_leaves_the_old_one_and_the_write_lock() {
     let old = archive_index_pages(&conn);
     let def = archive_def(8);
     let build = |lock| {
-        let limits = Limits { lock, drop: AMPLE };
-        build_missing(&db_path(&dir), ARCHIVE, &def, limits)
+        let limits = Limits {
+            lock,
+            drop: AMPLE,
+            work: always_waiting,
+        };
+        build_missing(&db_path(&dir), ARCHIVE, &def, Some(limits))
     };
     assert_eq!(build(Duration::ZERO), Ok(Outcome::OutOfTime));
     assert_eq!(archive_index_pages(&conn), old);
@@ -484,8 +500,9 @@ fn an_index_that_would_take_too_long_to_drop_is_kept_without_taking_the_write_lo
     let no_time_to_drop = Limits {
         lock: AMPLE,
         drop: Duration::ZERO,
+        work: always_waiting,
     };
-    let build = || build_missing(&db_path(&dir), ARCHIVE, &def, no_time_to_drop);
+    let build = || build_missing(&db_path(&dir), ARCHIVE, &def, Some(no_time_to_drop));
     // Taking the lock from this writer would fail.
     conn.execute_batch("BEGIN IMMEDIATE").unwrap();
     assert_eq!(build(), Ok(Outcome::OutOfTime));
@@ -512,4 +529,76 @@ fn the_time_to_drop_an_index_is_estimated_from_that_index_alone() {
         plan(&conn, (read, Vec::new())),
         format!("SCAN {table} USING COVERING INDEX {table}_archive_chronology")
     );
+}
+
+/// However much memory is free, a server cannot index such an archive in time. Trying again would
+/// hold up every other writer for nothing at each start.
+#[test]
+fn an_archive_too_large_to_index_in_time_is_not_tried_again_until_someone_asks() {
+    for (lock, drop) in [(Duration::ZERO, AMPLE), (AMPLE, Duration::ZERO)] {
+        let (store, dir) = version_7_archive(1000);
+        let conn = connect(&dir);
+        let old = archive_index_pages(&conn);
+        let def = archive_def(8);
+        let build = |lock, drop| {
+            let limits = Limits {
+                lock,
+                drop,
+                work: always_working,
+            };
+            build_missing(&db_path(&dir), ARCHIVE, &def, Some(limits))
+        };
+        assert_eq!(build(lock, drop), Ok(Outcome::TooLarge));
+        // The next server does not even need the write lock, which it could not take here.
+        conn.execute_batch("PRAGMA busy_timeout=0; BEGIN IMMEDIATE")
+            .unwrap();
+        assert_eq!(build(AMPLE, AMPLE), Ok(Outcome::TooLarge));
+        conn.execute_batch("ROLLBACK").unwrap();
+        assert_eq!(archive_index_pages(&conn), old);
+
+        let backend = SqlitePluginDataBackend::new(dir.path());
+        assert_eq!(backend.index_archive_without_limits(&def), Ok(1));
+        assert_ne!(archive_index_pages(&conn), old);
+        assert_eq!(backend.index_archive_without_limits(&def), Ok(0));
+        assert_eq!(build(lock, drop), Ok(Outcome::Complete(0)));
+        let request = FetchRequest::entity(&def.name);
+        assert_eq!(store.count(ARCHIVE, &request).unwrap(), 1000);
+    }
+}
+
+/// A later version can define an index that is quicker to build.
+#[test]
+fn a_record_of_another_index_does_not_keep_the_archive_from_being_indexed() {
+    let (_store, dir) = version_7_archive(10);
+    std::fs::write(turn_path(&db_path(&dir)), "CREATE INDEX \"other\"").unwrap();
+    let limits = Limits {
+        lock: AMPLE,
+        drop: AMPLE,
+        work: always_working,
+    };
+    assert_eq!(
+        build_missing(&db_path(&dir), ARCHIVE, &archive_def(8), Some(limits)),
+        Ok(Outcome::Complete(1))
+    );
+}
+
+#[test]
+fn a_thread_that_waits_is_not_working() {
+    let before = thread_work();
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(thread_work() - before < Duration::from_millis(100));
+    let deadline = Instant::now() + yinz_test_support::default_timeout();
+    while thread_work() == before {
+        assert!(Instant::now() < deadline, "the clock stands still");
+    }
+}
+
+#[test]
+fn indexing_on_request_needs_an_existing_database_and_creates_none() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = SqlitePluginDataBackend::new(dir.path());
+    assert!(backend
+        .index_archive_without_limits(&archive_def(8))
+        .is_err());
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
 }

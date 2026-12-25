@@ -2447,6 +2447,9 @@ pub(crate) fn data(
     use yinz_cli::args::Data;
     use yinz_types::cli::DataRequest;
     let request = match command {
+        Data::IndexArchive => {
+            return index_archive(opts.data_dir.as_deref().unwrap_or_else(|| paths.data_dir()))
+        },
         Data::Catalog { namespace } => DataRequest::Catalog { namespace },
         Data::Apply { namespace, file } => DataRequest::Apply {
             namespace,
@@ -2485,6 +2488,29 @@ pub(crate) fn data(
             request
         )?
     );
+    Ok(())
+}
+
+/// Index the agent archive in `data_dir` without the time limit that sessions keep.
+fn index_archive(data_dir: &std::path::Path) -> anyhow::Result<()> {
+    use anyhow::Context;
+    eprintln!(
+        "Indexing the agent archive in {}. Changes that other sessions make to shared data can fail \
+         until this ends.",
+        data_dir.display()
+    );
+    let started = std::time::Instant::now();
+    let built = yinz_storage::plugin_data_store::SqlitePluginDataBackend::new(data_dir)
+        .index_archive_without_limits(&project_data::store::agent_run_entry_def())
+        .context("failed to index the agent archive")?;
+    if built == 0 {
+        println!("The agent archive needs no indexing.");
+    } else {
+        println!(
+            "Indexed the agent archive in {:.1} seconds.",
+            started.elapsed().as_secs_f64()
+        );
+    }
     Ok(())
 }
 

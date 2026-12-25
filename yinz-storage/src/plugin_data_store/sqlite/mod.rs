@@ -138,6 +138,26 @@ impl SqlitePluginDataBackend {
             storage_err("failed to start a thread", e)
         })
     }
+
+    /// Build the archive indexes that `def` calls for and this store lacks, and return how many.
+    ///
+    /// Unlike a declaration, this waits for them, and lets them block every other writer for as
+    /// long as they take. It is for an archive too large to index within the limits that servers
+    /// keep, at a time when no other session has to write.
+    pub fn index_archive_without_limits(&self, def: &EntityDef) -> Result<usize, DataError> {
+        if !self.db_path.exists() {
+            return Err(DataError::Storage(format!(
+                "there is no database at {:?}",
+                self.db_path
+            )));
+        }
+        match indexing::build_missing(&self.db_path, ddl::ARCHIVE_NAMESPACE, def, None)? {
+            indexing::Outcome::Complete(built) => Ok(built),
+            given_up => Err(DataError::Storage(format!(
+                "indexing without limits ended as {given_up:?}"
+            ))),
+        }
+    }
 }
 
 impl PluginDataBackend for SqlitePluginDataBackend {

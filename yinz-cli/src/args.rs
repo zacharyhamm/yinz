@@ -384,6 +384,14 @@ pub enum Data {
         #[clap(long)]
         file: PathBuf,
     },
+    /// Index an agent archive that is too large for sessions to index. Close other sessions first.
+    ///
+    /// Works on this machine's data directory, without a session. Sessions index the archive in the
+    /// background, unless that would block shared data for too long. Then they log that they gave
+    /// up, and conversations stay slower to open. This command has no time limit. While it writes
+    /// the index, changes that other sessions make to shared data fail after 5 seconds.
+    /// Interrupting it leaves the archive as it was.
+    IndexArchive,
 }
 
 #[derive(Debug, Subcommand, Clone, Serialize, Deserialize)]

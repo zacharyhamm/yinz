@@ -7,7 +7,7 @@ use std::{
     sync::OnceLock,
     time::Duration,
 };
-use yinz_cli::args::{Agent, CliAction, CliArgs, Command, Plugins, Sessions};
+use yinz_cli::args::{Agent, CliAction, CliArgs, Command, Data, Plugins, Sessions};
 use yinz_client::{
     cli_client::StreamEnd,
     remote_sessions::{self, StartupCancellation},
@@ -50,9 +50,13 @@ fn route(command: Option<&Command>) -> Route {
             | Sessions::DeleteAllSessions { .. } => Route::Host,
             Sessions::ListAliases => Route::Local,
         },
-        Some(
-            Command::Action(_) | Command::Subscribe(_) | Command::Events(_) | Command::Data(_),
-        ) => Route::Session,
+        Some(Command::Data(command)) => match command {
+            Data::Catalog { .. } | Data::Fetch { .. } | Data::Count { .. } | Data::Apply { .. } => {
+                Route::Session
+            },
+            Data::IndexArchive => Route::Local,
+        },
+        Some(Command::Action(_) | Command::Subscribe(_) | Command::Events(_)) => Route::Session,
         Some(Command::Agent(command)) => match command {
             Agent::Claude { .. }
             | Agent::Codex { .. }

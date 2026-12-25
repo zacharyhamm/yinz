@@ -116,11 +116,13 @@ pub(super) fn rebuild_full_text(
     Ok(true)
 }
 
-/// The builtin archive's entity, whose two orderings have physical indexes of their own.
-const ARCHIVE: (&str, &str) = ("shared:yinz", "agent_run_entry");
+/// The builtin archive's namespace and entity, whose two orderings have physical indexes of their
+/// own.
+pub(super) const ARCHIVE_NAMESPACE: &str = "shared:yinz";
+const ARCHIVE_ENTITY: &str = "agent_run_entry";
 
 pub(super) fn is_archive(namespace: &str, entity: &str) -> bool {
-    (namespace, entity) == ARCHIVE
+    (namespace, entity) == (ARCHIVE_NAMESPACE, ARCHIVE_ENTITY)
 }
 
 /// A physical index over the archive. A definition without all of its columns goes without it.
@@ -278,6 +280,11 @@ pub(super) struct MissingIndex {
 }
 
 impl MissingIndex {
+    /// The statement that creates it.
+    pub(super) fn definition(&self) -> String {
+        self.index.definition(&self.table)
+    }
+
     pub(super) fn create(&self, exec: &mut dyn Executor) -> Result<(), DataError> {
         self.index.replace(exec, &self.table)
     }

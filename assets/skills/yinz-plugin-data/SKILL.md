@@ -8,6 +8,10 @@ PluginDataStore backed by local SQLite. It does not open an offline
 database. Prefer project, note, todo, and agent domain commands for their records.
 Use generic data operations when those commands do not cover the requested task.
 
+`yinz data index-archive` is the exception. It needs no session, and indexes an
+agent archive that is too large for sessions to index. Shared writes of every
+session fail while it runs, so run it only when the user asks for it.
+
 Start with `yinz --session main data catalog`. It returns explicit namespaces,
 entity definitions, and owning plugins. Schema creation and migration belong to
 those plugins. CLI catalog access includes private namespaces; this does not
