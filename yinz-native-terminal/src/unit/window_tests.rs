@@ -130,10 +130,11 @@ pub(super) fn switch_peer() -> (
 
 /// Paths under a directory of the test's own, removed when it drops. A window that presents a
 /// frame over a named forward saves that host, and a bare `cargo test` would otherwise save it in
-/// the developer's own list.
+/// the developer's own list. In memory where the host allows it: a closing window syncs the removal
+/// of its restart record within the signal grace, which a busy disk can use up.
 #[cfg(unix)]
 pub(super) fn own_paths() -> (tempfile::TempDir, Arc<yinz_runtime::RuntimePaths>) {
-    let root = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir_in(yinz_test_support::synced_fixture_parent()).unwrap();
     let inputs = yinz_runtime::PathInputs::for_root(root.path());
     let paths = yinz_runtime::RuntimePaths::resolve(&inputs).unwrap();
     (root, Arc::new(paths))

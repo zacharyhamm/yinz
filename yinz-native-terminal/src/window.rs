@@ -2875,11 +2875,15 @@ impl App {
     /// a failed update such an attempt can be staged beside an attached source, whose tunnel then
     /// closes after it. The two together can exceed the grace.
     ///
+    /// An unlaunched restart's record is removed after them. Its files are unlinked before its
+    /// directory is synced, which a busy disk can hold up past the grace.
+    ///
     /// The host save then gets up to [`REMEMBER_HOST_LIMIT`] (1 s). It began at the first frame, so
     /// only another process holding the list's lock or a slow disk uses that up. A run that overruns
     /// the grace with no attempt staged has released every forward, socket and worker by then and
-    /// loses only the save. With one staged, it may still hold some of them, and the `atexit` hook of
-    /// [`yinz_client::remote_sessions`] ends the forwards that are registered.
+    /// loses only the save, and perhaps the removal of that empty directory. With one staged, it may
+    /// still hold some of them, and the `atexit` hook of [`yinz_client::remote_sessions`] ends the
+    /// forwards that are registered.
     fn release_run(&mut self) {
         self.teardowns.end_run();
         self.release_attachment();

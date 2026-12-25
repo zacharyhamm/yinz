@@ -3100,15 +3100,35 @@ fn parked_update_poll_belongs_to_the_live_attachment() {
 use std::sync::atomic::{AtomicBool as Flag, Ordering as Order};
 static RELEASED: Flag = Flag::new(false);
 
+/// What load has cost a thread that only sleeps since [`signal`], in microseconds.
+static LAG: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The end of `SIGNAL_GRACE`, which has to find the cleanup complete. A stalled tunnel alone takes
+/// 1.5 s of those 2 s, so load can use up the rest. The cleanup therefore also gets the time that
+/// load took from [`LAG`]'s thread meanwhile, which is a few milliseconds on an idle machine.
 fn terminate(status: i32) -> ! {
-    std::process::exit(if status == 143 && RELEASED.load(Order::Acquire) {
-        0
-    } else {
-        1
-    })
+    let lag = Duration::from_micros(LAG.load(Order::Acquire));
+    let end = Instant::now() + lag;
+    while !RELEASED.load(Order::Acquire) && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let released = RELEASED.load(Order::Acquire);
+    if !released {
+        eprintln!("the signal fallback ran before the cleanup finished, {lag:?} late for load");
+    }
+    std::process::exit(if status == 143 && released { 0 } else { 1 })
 }
 
 fn signal() {
+    const TICK: Duration = Duration::from_millis(10);
+    let mut last = Instant::now();
+    std::thread::spawn(move || loop {
+        std::thread::sleep(TICK);
+        let now = Instant::now();
+        let late = now.duration_since(last).saturating_sub(TICK);
+        LAG.fetch_add(late.as_micros() as u64, Order::AcqRel);
+        last = now;
+    });
     nix::sys::signal::kill(nix::unistd::Pid::this(), nix::sys::signal::Signal::SIGTERM).unwrap();
 }
 
