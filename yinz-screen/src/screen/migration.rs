@@ -59,16 +59,52 @@ struct ReleaseCompletion {
     receipts_lost: bool,
 }
 
-/// How many plugins an update names while it waits for them, and how much of each location. The
-/// names go into a notice that the server refuses above 8 KiB, and a refusal ends the update.
+/// How many plugins an update names while it waits for them, and how many columns their locations
+/// share. The names go into a toast of six rows of 46 columns, which drops what does not fit, and
+/// into a notice that the server refuses above 8 KiB, which ends the update.
 const NAMED_PLUGINS: usize = 5;
-const NAMED_LOCATION_CHARS: usize = 150;
+const NAMED_LOCATION_COLS: usize = 60;
 
-fn cut_location(location: &str) -> std::borrow::Cow<'_, str> {
-    match location.char_indices().nth(NAMED_LOCATION_CHARS) {
-        Some((end, _)) => format!("{}…", &location[..end]).into(),
-        None => location.into(),
+/// `location` for people to read in at most `cols` columns. A Git plugin's descriptor is reduced
+/// to its repository. The end is kept: it tells plugins of one host or directory apart.
+fn short_location(location: &str, cols: usize) -> String {
+    use unicode_width::UnicodeWidthChar;
+    use yinz_types::input::plugins::MANIFEST_NAME;
+
+    let readable = match yinz_runtime::plugin_location::git_plugin_from_descriptor(location) {
+        Ok(plugin) => {
+            let repo = plugin.repo.trim_end_matches('/');
+            let repo = repo.strip_suffix(".git").unwrap_or(repo);
+            let repo = repo.split_once("://").map_or(repo, |(_, rest)| rest);
+            // `git@host:path` and `https://user:token@host/path`.
+            let repo = match repo.split_once('@') {
+                Some((user, rest)) if !user.contains('/') => rest,
+                _ => repo,
+            };
+            format!("{repo}/{}", plugin.entrypoint.display())
+        },
+        Err(_) => location.to_owned(),
+    };
+    let readable = readable
+        .strip_suffix(MANIFEST_NAME)
+        .and_then(|directory| directory.strip_suffix('/'))
+        .filter(|directory| !directory.is_empty())
+        .unwrap_or(&readable);
+    // A character without a width counts as well, or any number of them would fit.
+    let width = |character: char| character.width().unwrap_or(0).max(1);
+    if readable.chars().map(width).sum::<usize>() <= cols {
+        return readable.to_owned();
     }
+    let mut left = cols.saturating_sub(1);
+    let mut start = readable.len();
+    for (index, character) in readable.char_indices().rev() {
+        let Some(rest) = left.checked_sub(width(character)) else {
+            break;
+        };
+        left = rest;
+        start = index;
+    }
+    format!("…{}", &readable[start..])
 }
 
 type PreparedSessionMigration = (
@@ -271,7 +307,7 @@ impl Screen {
             let names = self.describe_loading_plugins().join(", ");
             // A source update asks for the inventory before it prepares the session.
             self.check_plugin_loads(loading)?;
-            anyhow::bail!("still loading {names}; retry after that finishes");
+            anyhow::bail!("{PLUGINS_STILL_LOADING}: {names}");
         }
         let mut ordered: Vec<_> = self
             .core
@@ -505,8 +541,8 @@ impl Screen {
             .context("check plugin loads for session update")
     }
 
-    /// `id` as the CLI takes it, with what it was loaded from.
-    fn describe_plugin(&self, id: PluginId) -> String {
+    /// `id` as the CLI takes it, with what it was loaded from in at most `cols` columns.
+    fn describe_plugin(&self, id: PluginId, cols: usize) -> String {
         let pane_id = PaneId::Plugin(id);
         let pane = || {
             let tab = self.tab_containing_pane(pane_id)?;
@@ -516,7 +552,10 @@ impl Screen {
             }
         };
         match self.core.resolving_plugins.get(&id).or_else(pane) {
-            Some(run) => format!("plugin_{id} ({})", cut_location(&run.location_string())),
+            Some(run) => format!(
+                "plugin_{id} ({})",
+                short_location(&run.location_string(), cols)
+            ),
             None => format!("plugin_{id}"),
         }
     }
@@ -525,17 +564,20 @@ impl Screen {
     /// by name, then how many more there are.
     fn describe_loading_plugins(&self) -> Vec<String> {
         let loading = self.loading_plugin_ids();
-        let unnamed = loading.len().saturating_sub(NAMED_PLUGINS);
+        let overlay = self.core.pending_overlay_tabs.as_ref();
+        let named = loading.len().min(NAMED_PLUGINS);
+        let unnamed = loading.len() - named;
+        let cols = NAMED_LOCATION_COLS / (named + usize::from(overlay.is_some())).max(1);
         loading
             .into_iter()
-            .take(NAMED_PLUGINS)
-            .map(|id| self.describe_plugin(id))
-            .chain(
-                self.core
-                    .pending_overlay_tabs
-                    .as_ref()
-                    .map(|pending| format!("overlay {}", cut_location(pending.loading_location()))),
-            )
+            .take(named)
+            .map(|id| self.describe_plugin(id, cols))
+            .chain(overlay.map(|pending| {
+                format!(
+                    "overlay {}",
+                    short_location(pending.loading_location(), cols)
+                )
+            }))
             .chain((unnamed > 0).then(|| format!("{unnamed} more")))
             .collect()
     }

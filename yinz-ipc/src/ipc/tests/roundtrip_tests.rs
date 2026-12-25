@@ -5199,8 +5199,35 @@ fn test_client_messages() {
     });
 }
 
+/// The part of `test_server_messages` that covers an update's reply. It is also a test of its own,
+/// so that a filter on that name selects it.
+#[test]
+fn test_server_messages_name_loading_plugins() {
+    use yinz_types::session_update;
+    for result in [
+        Ok(serde_json::json!({"state": "preparing", "clients": [7, 42]})),
+        Err("operation cancelled".into()),
+    ] {
+        for loading_plugins in [vec![], vec!["plugin_7 (yinz:link)".into()]] {
+            test_server_roundtrip!(ServerToClientMsg::SessionUpdateReply(
+                session_update::Reply {
+                    token: "reply-token".into(),
+                    operation: "operation".into(),
+                    result: result.clone(),
+                    loading_plugins,
+                }
+            ));
+        }
+    }
+    // A server from before it named the plugins an update waits for.
+    let older = serde_json::json!({"token": "t", "operation": "o", "result": {"Ok": null}});
+    let reply: session_update::Reply = serde_json::from_value(older.clone()).unwrap();
+    assert!(reply.loading_plugins.is_empty());
+    assert_eq!(serde_json::to_value(reply).unwrap(), older);
+}
+
 fn test_server_messages() {
-    use yinz_types::{session_update, update_client};
+    use yinz_types::update_client;
     test_server_roundtrip!(ServerToClientMsg::WarpAdoptionFailed(
         yinz_types::data::WarpAdoptionFailure {
             message: "adoption failed".into(),
@@ -5238,26 +5265,7 @@ fn test_server_messages() {
             request,
         }));
     }
-    for result in [
-        Ok(serde_json::json!({"state": "preparing", "clients": [7, 42]})),
-        Err("operation cancelled".into()),
-    ] {
-        for loading_plugins in [vec![], vec!["plugin_7 (yinz:link)".into()]] {
-            test_server_roundtrip!(ServerToClientMsg::SessionUpdateReply(
-                session_update::Reply {
-                    token: "reply-token".into(),
-                    operation: "operation".into(),
-                    result: result.clone(),
-                    loading_plugins,
-                }
-            ));
-        }
-    }
-    // A server from before it named the plugins an update waits for.
-    let older = serde_json::json!({"token": "t", "operation": "o", "result": {"Ok": null}});
-    let reply: session_update::Reply = serde_json::from_value(older.clone()).unwrap();
-    assert!(reply.loading_plugins.is_empty());
-    assert_eq!(serde_json::to_value(reply).unwrap(), older);
+    test_server_messages_name_loading_plugins();
 
     use yinz_types::session_destination::*;
     test_server_roundtrip!(ServerToClientMsg::NativeRenderResult(

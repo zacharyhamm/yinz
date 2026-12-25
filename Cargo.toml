@@ -106,6 +106,8 @@ base64 = { version = "0.22", default-features = false, features = ["std"] }
 insta = "1.48"
 yinz-test-support = { path = "yinz-test-support", features = ["remote-fixture"] }
 yinz-plugin-host = { path = "yinz-plugin-host", features = ["runner-tests"] }
+# The update coordinator's notices are checked against the toast that shows them.
+yinz-panes = { path = "yinz-panes" }
 rand = { workspace = true }
 regex = { workspace = true }
 vte = { workspace = true }

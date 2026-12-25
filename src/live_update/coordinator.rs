@@ -393,10 +393,7 @@ pub(super) fn run_store(paths: &yinz_runtime::RuntimePaths, mut store: Store) ->
             let told = source.request(
                 &store.journal.operation,
                 Command::Notify {
-                    text: format!(
-                        "Yinz update stopped: {error:#}. Recovery details: {}",
-                        store.directory.display()
-                    ),
+                    text: stopped_notice(error, &store.directory),
                 },
             );
             if told.is_err() && nothing_released(&store) {
@@ -413,6 +410,50 @@ pub(super) fn run_store(paths: &yinz_runtime::RuntimePaths, mut store: Store) ->
         }
     }
     result.map(|()| store.journal)
+}
+
+/// Introduces the names of the plugins that a preparation waits for.
+const NAMED_LOADS: &str = " of ";
+
+/// What the preparation of a session waits for. The names of loading plugins come last: a toast
+/// drops what does not fit, and they take the most room.
+fn describe_pending(
+    work: &[yinz_types::session_migration::PreparationWork],
+    plugins: &[String],
+) -> String {
+    use yinz_types::session_migration::PreparationWork;
+    let mut pending: Vec<_> = work
+        .iter()
+        .filter(|work| **work != PreparationWork::PluginLoad)
+        .map(|work| work.description().to_owned())
+        .collect();
+    if work.contains(&PreparationWork::PluginLoad) {
+        let loading = PreparationWork::PluginLoad.description();
+        pending.push(if plugins.is_empty() {
+            loading.to_owned()
+        } else {
+            format!("{loading}{NAMED_LOADS}{}", plugins.join(", "))
+        });
+    }
+    pending.join(", ")
+}
+
+fn waiting_notice(pending: &str) -> String {
+    format!("Preparing session update: waiting for {pending}…")
+}
+
+/// The toast for a failed update. The directory follows the error, unless the error names loading
+/// plugins: those can fill the toast, which would drop the directory.
+fn stopped_notice(error: &anyhow::Error, directory: &Path) -> String {
+    use yinz_types::session_migration::{PreparationWork, PLUGINS_STILL_LOADING};
+    let error = format!("{error:#}");
+    let directory = directory.display();
+    let named_loads = format!("{}{NAMED_LOADS}", PreparationWork::PluginLoad.description());
+    if error.contains(&named_loads) || error.contains(PLUGINS_STILL_LOADING) {
+        format!("Yinz update stopped. Recovery details: {directory}. Reason: {error}")
+    } else {
+        format!("Yinz update stopped: {error}. Recovery details: {directory}")
+    }
 }
 
 fn record_discovery_failure(store: &mut Store, error: &anyhow::Error) -> Result<()> {
@@ -727,7 +768,7 @@ fn wait_for_update_preparation_until(
     source: &mut Connection,
     deadline: Instant,
 ) -> Result<yinz_types::session_migration::SessionMigrationInventory> {
-    use yinz_types::session_migration::{MigrationPreparation, PreparationWork};
+    use yinz_types::session_migration::MigrationPreparation;
     let operation = &store.journal.operation;
     let mut reported = None;
     let mut last_report = Instant::now();
@@ -741,24 +782,14 @@ fn wait_for_update_preparation_until(
         match progress {
             MigrationPreparation::Ready(inventory) => return Ok(inventory),
             MigrationPreparation::Waiting(work) => {
-                let plugins = reply.loading_plugins;
-                pending = work
-                    .iter()
-                    .map(|work| match work {
-                        PreparationWork::PluginLoad if !plugins.is_empty() => {
-                            format!("{} of {}", work.description(), plugins.join(" and "))
-                        },
-                        work => work.description().to_owned(),
-                    })
-                    .collect::<Vec<_>>()
-                    .join(", ");
+                pending = describe_pending(&work, &reply.loading_plugins);
                 if reported.as_ref() != Some(&pending)
                     || last_report.elapsed() >= Duration::from_secs(5)
                 {
                     source.request_until(
                         operation,
                         Command::Notify {
-                            text: format!("Preparing session update: waiting for {pending}…"),
+                            text: waiting_notice(&pending),
                         },
                         deadline,
                     )?;

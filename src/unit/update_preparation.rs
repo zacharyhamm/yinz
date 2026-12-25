@@ -297,7 +297,7 @@ fn stalled_update_preparation_reports_pending_work_and_runs_failure_cleanup() {
         (loading, "layout application, plugin loading"),
         (
             named,
-            "layout application, plugin loading of plugin_7 (git://issues) and plugin_9 (yinz:link)",
+            "layout application, plugin loading of plugin_7 (git://issues), plugin_9 (yinz:link)",
         ),
     ] {
         let root = tempfile::tempdir().unwrap();
@@ -344,6 +344,78 @@ fn stalled_update_preparation_reports_pending_work_and_runs_failure_cleanup() {
         assert!(!commands
             .iter()
             .any(|command| matches!(command, Command::ReleaseMigration { .. })));
+    }
+}
+
+/// The rows of the toast that the session shows for `text`.
+fn toast(text: &str) -> String {
+    use yinz_panes::ui::notification::{notification_lines, notification_width};
+    let rows = notification_lines(text, notification_width(text, 200).unwrap());
+    // Drop where rows break: a directory is wider than a row and is cut anywhere.
+    rows.concat().replace(' ', "")
+}
+
+/// Names of loading plugins must not push out of the toast what else the update waits for, why it
+/// stopped or where to look next. The names are as the screen shortens them.
+#[test]
+fn named_plugins_leave_room_in_the_update_toasts() {
+    let one = &["plugin_7 (github.com/acme/issues)"][..];
+    let three = &[
+        "plugin_7 (…hub.com/acme/issues)",
+        "plugin_8 (…ub.com/acme/reviews)",
+        "plugin_9 (…ub.com/acme/deploys)",
+    ][..];
+    let many = &[
+        "plugin_17 (…acme/issues)",
+        "plugin_18 (…cme/reviews)",
+        "plugin_19 (…cme/deploys)",
+        "plugin_20 (…cme/metrics)",
+        "plugin_21 (….com/a/notes)",
+        "12 more",
+    ][..];
+    let directory =
+        Path::new("/home/somebody/.local/share/yinz/updates/0b7e5f0a-3a52-4a44-9d1e-5b1f0c9c2f11");
+    let shown = |toast: &str, text: &str| toast.contains(&text.replace(' ', ""));
+    for plugins in [one, three, many] {
+        let plugins: Vec<_> = plugins.iter().map(|plugin| plugin.to_string()).collect();
+        let pending = describe_pending(
+            &[
+                PreparationWork::PluginLoad,
+                PreparationWork::TerminalPlacement,
+            ],
+            &plugins,
+        );
+        let waiting = toast(&waiting_notice(&pending));
+        assert!(
+            shown(&waiting, "terminal startup and placement"),
+            "{waiting}"
+        );
+        for plugin in &plugins {
+            assert!(shown(&waiting, plugin), "{plugin}: {waiting}");
+        }
+
+        let timed_out = anyhow!("preparation deadline reached").context(format!(
+            "session update preparation timed out while waiting for {pending}"
+        ));
+        let refused = anyhow!(
+            "{}: {}",
+            yinz_types::session_migration::PLUGINS_STILL_LOADING,
+            plugins.join(", ")
+        );
+        for (error, reason) in [
+            (
+                timed_out,
+                "timed out while waiting for terminal startup and placement",
+            ),
+            (refused, "retry after that finishes"),
+        ] {
+            let stopped = toast(&stopped_notice(&error, directory));
+            assert!(shown(&stopped, "Yinz update stopped"), "{stopped}");
+            assert!(shown(&stopped, directory.to_str().unwrap()), "{stopped}");
+            assert!(shown(&stopped, reason), "{stopped}");
+            let first = plugins[0].split(' ').next().unwrap();
+            assert!(shown(&stopped, first), "{stopped}");
+        }
     }
 }
 

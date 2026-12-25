@@ -173,6 +173,7 @@ fn an_update_waits_for_a_build_in_progress_and_names_its_plugin() {
     plugin.wait_for_held_build();
     let operation = uuid::Uuid::new_v4().to_string();
     let mut source = Peer::connect(&session.socket());
+    let directory = plugin.0.path().file_name().unwrap().to_str().unwrap();
     for _ in 0..20 {
         let reply = source.reply(&operation, UpdateCommand::PrepareUpdate);
         let MigrationPreparation::Waiting(work) =
@@ -185,7 +186,7 @@ fn an_update_waits_for_a_build_in_progress_and_names_its_plugin() {
             panic!("expected one plugin: {:?}", reply.loading_plugins);
         };
         assert!(
-            name.starts_with("plugin_") && name.contains("git://"),
+            name.starts_with("plugin_") && name.ends_with(&format!("{directory})")),
             "{name}"
         );
     }

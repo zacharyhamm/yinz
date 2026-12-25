@@ -26,6 +26,9 @@ pub enum PreparationWork {
     WatcherDisconnect,
 }
 
+/// Why a session refuses its transfer while plugins load, before it names them.
+pub const PLUGINS_STILL_LOADING: &str = "plugins are still loading; retry after that finishes";
+
 impl PreparationWork {
     pub fn description(self) -> &'static str {
         match self {

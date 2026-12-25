@@ -7082,6 +7082,7 @@ dependencies = [
  "yinz-ipc",
  "yinz-muse",
  "yinz-native-terminal",
+ "yinz-panes",
  "yinz-plugin-host",
  "yinz-plugin-sdk",
  "yinz-process",

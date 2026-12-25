@@ -9,7 +9,7 @@ use crate::PluginId;
 use yinz_bus::migration::{self, PtyRequest, ScreenRequest};
 use yinz_types::session_migration::{
     MigrationPhase, MigrationPreparation, PreparationWork, SessionMigrationMap,
-    SessionMigrationSnapshot, SESSION_MIGRATION_FORMAT,
+    SessionMigrationSnapshot, PLUGINS_STILL_LOADING, SESSION_MIGRATION_FORMAT,
 };
 
 const OTHER: PluginId = PluginId::new(8);
@@ -373,10 +373,9 @@ fn an_update_names_the_plugins_it_waits_for() {
     screen.core.animating_plugin_loads.insert(OTHER);
     screen.core.animating_plugin_loads.insert(PluginId::new(9));
 
-    let location = headless_run().location_string();
     let expected = [
-        format!("plugin_7 ({location})"),
-        format!("plugin_8 ({location})"),
+        "plugin_7 (…/to/headless/plugin)".to_owned(),
+        "plugin_8 (…/to/headless/plugin)".to_owned(),
         "plugin_9".to_owned(),
     ];
     let (reply, named) = crossbeam::channel::bounded(1);
@@ -390,7 +389,11 @@ fn an_update_names_the_plugins_it_waits_for() {
         reply,
     });
     let error = refused.recv().unwrap().unwrap_err();
-    assert!(error.contains(&expected.join(", ")), "{error}");
+    // What to do comes before the names, which a toast may cut.
+    assert_eq!(
+        error,
+        format!("{PLUGINS_STILL_LOADING}: {}", expected.join(", "))
+    );
     // A source update asks for nothing but this check before it builds. If a record missed the end
     // of its load, the refusal has to clear it, or every retry would be refused as well.
     assert!(harness.plugin_instructions().iter().any(|instruction| {
@@ -402,26 +405,97 @@ fn an_update_names_the_plugins_it_waits_for() {
 /// The names go into a notice that the server refuses above 8 KiB, which would end the update.
 #[test]
 fn an_update_names_only_so_many_loading_plugins() {
-    let mut harness = Harness::new();
-    let run = RunPluginOrAlias::RunPlugin(yinz_types::input::layout::RunPlugin {
-        location: yinz_types::input::layout::RunPluginLocation::File(
-            format!("/{}", "\u{1f50c}".repeat(5000)).into(),
-        ),
-        ..Default::default()
-    });
-    for id in 1..=100 {
+    // The second one has no width of its own.
+    for character in ["\u{1f50c}", "\u{301}"] {
+        let mut harness = Harness::new();
+        let run = RunPluginOrAlias::RunPlugin(yinz_types::input::layout::RunPlugin {
+            location: yinz_types::input::layout::RunPluginLocation::File(
+                format!("/{}", character.repeat(5000)).into(),
+            ),
+            ..Default::default()
+        });
+        for id in 1..=100 {
+            harness
+                .screen
+                .core
+                .resolving_plugins
+                .insert(PluginId::new(id), run.clone());
+        }
+        let (reply, named) = crossbeam::channel::bounded(1);
         harness
             .screen
-            .core
-            .resolving_plugins
-            .insert(PluginId::new(id), run.clone());
+            .session_migration(ScreenRequest::LoadingPlugins { reply });
+        let names = named.recv().unwrap().unwrap();
+        assert_eq!(names.len(), 6);
+        assert!(
+            names[0].starts_with(&format!("plugin_1 (…{character}")),
+            "{}",
+            names[0]
+        );
+        assert_eq!(names.last().unwrap(), "95 more");
+        assert!(names.join(", ").len() < 8192 / 2);
+    }
+}
+
+fn loading_names(plugins: &[&str]) -> Vec<String> {
+    let mut harness = Harness::new();
+    for (id, location) in (1..).zip(plugins) {
+        let location =
+            yinz_runtime::plugin_location::parse_plugin_location(location, None).unwrap();
+        harness.screen.core.resolving_plugins.insert(
+            PluginId::new(id),
+            RunPluginOrAlias::RunPlugin(yinz_types::input::layout::RunPlugin {
+                location,
+                ..Default::default()
+            }),
+        );
     }
     let (reply, named) = crossbeam::channel::bounded(1);
     harness
         .screen
         .session_migration(ScreenRequest::LoadingPlugins { reply });
-    let names = named.recv().unwrap().unwrap();
-    assert!(names[0].starts_with("plugin_1 (file:/"), "{}", names[0]);
-    assert_eq!(names.last().unwrap(), "95 more");
-    assert!(names.join(" and ").len() < 8192 / 2);
+    named.recv().unwrap().unwrap()
+}
+
+/// A toast has little room, and a percent-encoded descriptor says little to its reader.
+#[test]
+fn an_update_names_a_git_plugin_by_its_repository() {
+    for (location, name) in [
+        (
+            "git://plugin?repo=https%3A%2F%2Fgithub.com%2Facme%2Fissues.git&entrypoint=plugin.kdl",
+            "github.com/acme/issues",
+        ),
+        (
+            "git://plugin?repo=git%40github.com%3Aacme%2Ftools.git&entrypoint=panes%2Fplugin.kdl&branch=main",
+            "github.com:acme/tools/panes",
+        ),
+        (
+            "git://plugin?repo=%2Fsrc%2Fme%40work%2Fissues&entrypoint=plugin.kdl",
+            "/src/me@work/issues",
+        ),
+    ] {
+        assert_eq!(loading_names(&[location]), [format!("plugin_1 ({name})")]);
+    }
+}
+
+/// Several plugins share the room, and what is left of each location tells them apart.
+#[test]
+fn an_update_shortens_the_locations_of_several_plugins() {
+    let locations = ["issues", "reviews", "deploys", "metrics", "notes", "more"].map(|name| {
+        format!(
+            "git://plugin?repo=https%3A%2F%2Fgithub.com%2Facme-tools%2F{name}&entrypoint=plugin.kdl"
+        )
+    });
+    let names = loading_names(&locations.each_ref().map(String::as_str));
+    assert_eq!(
+        names,
+        [
+            "plugin_1 (…ools/issues)",
+            "plugin_2 (…ols/reviews)",
+            "plugin_3 (…ols/deploys)",
+            "plugin_4 (…ols/metrics)",
+            "plugin_5 (…tools/notes)",
+            "1 more",
+        ]
+    );
 }
