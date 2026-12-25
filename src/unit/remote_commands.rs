@@ -182,7 +182,7 @@ fn remote_helper_keeps_this_hosts_configuration_location() {
 }
 
 #[test]
-fn only_running_sessions_can_be_selected_implicitly() {
+fn running_sessions_are_selected_implicitly_before_unreachable_ones() {
     use yinz_cli::{
         session_picker::{Destination, PickerRow},
         sessions::SessionListing,
@@ -198,12 +198,80 @@ fn only_running_sessions_can_be_selected_implicitly() {
         listing,
         current: false,
     };
-    let names = running_names(vec![
+    let names = selectable_names(vec![
         row("wedged", SessionListing::Unresponsive),
         row("work", SessionListing::Running),
         row("sandboxed", SessionListing::Denied),
     ]);
     assert_eq!(names, vec![SessionName::new("work")]);
+
+    let select = |rows| select_name(None, selectable_names(rows), "host");
+    // A session that missed its probe exists. Connecting waits for it or says what is wrong.
+    for listing in [SessionListing::Unresponsive, SessionListing::Denied] {
+        assert_eq!(
+            select(vec![row("busy", listing)]).unwrap(),
+            SessionName::new("busy")
+        );
+    }
+    let error = select(vec![
+        row("busy", SessionListing::Unresponsive),
+        row("stalled", SessionListing::Unresponsive),
+    ])
+    .unwrap_err()
+    .to_string();
+    assert!(error.ends_with("active sessions: busy, stalled"), "{error}");
+    assert_eq!(
+        select(Vec::new()).unwrap_err().to_string(),
+        "No active yinz sessions found on host"
+    );
+}
+
+#[test]
+fn connecting_retries_only_unresponsive_sessions_and_is_bounded() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use yinz_client::remote_failure::{BootstrapCategory, BootstrapError};
+    let refusal = |category| -> anyhow::Error {
+        BootstrapError {
+            category,
+            diagnostic: anyhow!("{category:?}"),
+        }
+        .into()
+    };
+    let within = Duration::from_secs(30);
+    let running = AtomicBool::new(false);
+
+    let mut attempts = 0;
+    let connected = connect_when_ready(within, &running, || {
+        attempts += 1;
+        if attempts < 3 {
+            return Err(refusal(BootstrapCategory::Unresponsive)).context("bootstrap");
+        }
+        Ok(attempts)
+    });
+    assert_eq!(connected.unwrap(), 3);
+
+    for category in [BootstrapCategory::SessionMissing, BootstrapCategory::Other] {
+        let mut attempts = 0;
+        let refused = connect_when_ready::<()>(within, &running, || {
+            attempts += 1;
+            Err(refusal(category))
+        });
+        assert_eq!(refused.unwrap_err().to_string(), format!("{category:?}"));
+        assert_eq!(attempts, 1);
+    }
+
+    // No time is left, or the user interrupted the command.
+    for (within, interrupt) in [(Duration::ZERO, false), (within, true)] {
+        let cancelled = AtomicBool::new(false);
+        let mut attempts = 0;
+        let refused = connect_when_ready::<()>(within, &cancelled, || {
+            attempts += 1;
+            cancelled.store(interrupt, Ordering::Release);
+            Err(refusal(BootstrapCategory::Unresponsive))
+        });
+        assert_eq!(refused.unwrap_err().to_string(), "Unresponsive");
+        assert_eq!(attempts, 1);
+    }
 }
 
 #[test]

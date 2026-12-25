@@ -555,19 +555,21 @@ fn resolve_command_session(
         wait_for_command_session(paths, &session_name);
         return (session_name, caller);
     }
-    let session = match get_active_session(paths) {
+    let session = match ready_active_session(paths, COMMAND_READY_TIMEOUT) {
         ActiveSession::None => {
             eprintln!("{}", no_active_session_message(paths));
             crate::remote_commands::exit(1);
         },
-        ActiveSession::One(session_name) => session_name,
+        ActiveSession::One(session_name) | ActiveSession::Busy(session_name) => session_name,
         ActiveSession::Many => {
             eprintln!(
                 "Please specify the session name to {purpose}. The following sessions are active:"
             );
             if names_only {
-                for (name, _) in get_sessions(paths).unwrap_or_default() {
-                    eprintln!("{name}");
+                for (name, _, status) in get_sessions_with_status(paths).unwrap_or_default() {
+                    if matches!(status, SessionProbe::Alive | SessionProbe::Unresponsive) {
+                        eprintln!("{name}");
+                    }
                 }
             } else {
                 match yinz_cli::sessions::collect_sessions(paths, false) {
@@ -581,8 +583,11 @@ fn resolve_command_session(
     (session, caller)
 }
 
+/// How long a command waits for a session that is too busy to answer.
+pub(crate) const COMMAND_READY_TIMEOUT: Duration = Duration::from_secs(30);
+
 fn wait_for_command_session(paths: &yinz_runtime::RuntimePaths, session_name: &SessionName) {
-    command_session_ready(paths, session_name, Duration::from_secs(30), |name| {
+    command_session_ready(paths, session_name, COMMAND_READY_TIMEOUT, |name| {
         session_status(paths, name)
     })
     .unwrap_or_else(|error| {
@@ -628,11 +633,30 @@ fn settled_status(
 /// How long attaching waits for a busy session, such as one still starting on a slow disk.
 const ATTACH_READY_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// The active session, after waiting for the only one if it is too busy to answer. Exits if it
+/// still does not answer `within` that time.
+fn ready_active_session(paths: &yinz_runtime::RuntimePaths, within: Duration) -> ActiveSession {
+    match get_active_session(paths) {
+        ActiveSession::Busy(name) if ready_session_exists(paths, &name, within) => {
+            ActiveSession::One(name)
+        },
+        // It exited while this waited.
+        ActiveSession::Busy(_) => ActiveSession::None,
+        active => active,
+    }
+}
+
 /// Whether a session to attach to or watch exists. Exits if it cannot be used.
 fn attachable_session_exists(paths: &yinz_runtime::RuntimePaths, name: &SessionName) -> bool {
-    let status = settled_status(name, ATTACH_READY_TIMEOUT, |name| {
-        session_status(paths, name)
-    });
+    ready_session_exists(paths, name, ATTACH_READY_TIMEOUT)
+}
+
+fn ready_session_exists(
+    paths: &yinz_runtime::RuntimePaths,
+    name: &SessionName,
+    within: Duration,
+) -> bool {
+    let status = settled_status(name, within, |name| session_status(paths, name));
     named_session_exists_or_error(paths, name, status).unwrap_or_else(|error| {
         eprintln!("{error}");
         crate::remote_commands::exit(1);
@@ -891,13 +915,15 @@ fn attach_with_session_name(
                 crate::remote_commands::exit(1);
             },
         },
-        None => match get_active_session(paths) {
+        None => match ready_active_session(paths, ATTACH_READY_TIMEOUT) {
             ActiveSession::None if create => create_new_client(paths),
             ActiveSession::None => {
                 eprintln!("No active yinz sessions found.");
                 crate::remote_commands::exit(1);
             },
-            ActiveSession::One(session_name) => ClientInfo::Attach(session_name, config_options),
+            ActiveSession::One(session_name) | ActiveSession::Busy(session_name) => {
+                ClientInfo::Attach(session_name, config_options)
+            },
             ActiveSession::Many => match picker {
                 Some(config) => attach_picked_local_session(
                     paths,
@@ -1362,12 +1388,14 @@ pub(crate) fn watch_session(
                 resolve_session_for_stream(paths, None, "watch"),
                 config_options.clone(),
             ),
-            None => match get_active_session(paths) {
+            None => match ready_active_session(paths, ATTACH_READY_TIMEOUT) {
                 ActiveSession::None => {
                     eprintln!("No active yinz sessions found.");
                     crate::remote_commands::exit(1);
                 },
-                ActiveSession::One(name) => ClientInfo::Watch(name, config_options.clone()),
+                ActiveSession::One(name) | ActiveSession::Busy(name) => {
+                    ClientInfo::Watch(name, config_options.clone())
+                },
                 ActiveSession::Many => {
                     eprintln!("Please specify the session name to watch.");
                     crate::remote_commands::exit(1);
@@ -2067,15 +2095,14 @@ impl PluginInspector {
         };
         let session = match requested {
             Some(session) => session,
-            None => match get_sessions(paths) {
-                Ok(sessions) => match sessions.as_slice() {
-                    [(session, _)] => session.clone(),
-                    [] => return Self::unavailable("no available session".into()),
-                    _ => {
-                        return Self::unavailable(
-                            "multiple sessions available; pass --session NAME".into(),
-                        )
-                    },
+            None => match yinz_cli::sessions::find_active_session(paths) {
+                // The requests to a busy session are bounded, and it can answer them late.
+                Ok(ActiveSession::One(session) | ActiveSession::Busy(session)) => session,
+                Ok(ActiveSession::None) => return Self::unavailable("no available session".into()),
+                Ok(ActiveSession::Many) => {
+                    return Self::unavailable(
+                        "multiple sessions available; pass --session NAME".into(),
+                    )
                 },
                 Err(error) => {
                     return Self::unavailable(format!(
@@ -2514,14 +2541,15 @@ fn index_archive(data_dir: &std::path::Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Select the only active session after explicit and caller session selection.
+/// Select the only active session after explicit and caller session selection. The caller's
+/// requests must be bounded, because a busy session can take long to answer them.
 pub(crate) fn resolve_session(
     active: ActiveSession,
 ) -> yinz_runtime::errors::prelude::Result<String> {
     use yinz_runtime::errors::prelude::*;
 
     match active {
-        ActiveSession::One(name) => Some(name.into_string()),
+        ActiveSession::One(name) | ActiveSession::Busy(name) => Some(name.into_string()),
         ActiveSession::None | ActiveSession::Many => None,
     }
     .context("no session selected; pass --session SESSION")

@@ -215,14 +215,32 @@ fn indexed_session_line(index: usize, name: &str, current: bool) -> String {
     }
 }
 pub fn get_active_session(paths: &RuntimePaths) -> ActiveSession {
-    match get_sessions(paths) {
-        Ok(sessions) if sessions.is_empty() => ActiveSession::None,
-        Ok(mut sessions) if sessions.len() == 1 => ActiveSession::One(sessions.pop().unwrap().0),
-        Ok(_) => ActiveSession::Many,
-        Err(e) => {
-            eprintln!("Error occurred: {:?}", e);
-            process::exit(1);
-        },
+    find_active_session(paths).unwrap_or_else(|e| {
+        eprintln!("Error occurred: {:?}", e);
+        process::exit(1);
+    })
+}
+/// The session a command without a session name can use, from one sweep of the sockets.
+pub fn find_active_session(paths: &RuntimePaths) -> Result<ActiveSession, io::ErrorKind> {
+    get_sessions_with_status(paths).map(select_active_session)
+}
+/// A session that did not answer never competes with one that did. When none answered, those
+/// that are too busy still exist, so they are not reported as missing.
+fn select_active_session(sessions: Vec<(SessionName, Duration, SessionProbe)>) -> ActiveSession {
+    let mut alive = Vec::new();
+    let mut busy = Vec::new();
+    for (name, _, status) in sessions {
+        match status {
+            SessionProbe::Alive => alive.push(name),
+            SessionProbe::Unresponsive => busy.push(name),
+            SessionProbe::Absent | SessionProbe::Denied => {},
+        }
+    }
+    match (alive.len(), busy.len()) {
+        (0, 0) => ActiveSession::None,
+        (1, _) => ActiveSession::One(alive.remove(0)),
+        (0, 1) => ActiveSession::Busy(busy.remove(0)),
+        _ => ActiveSession::Many,
     }
 }
 /// What to tell a person whose `kill-session` could not reach the server.
@@ -483,6 +501,8 @@ pub fn generate_unique_session_name(paths: &RuntimePaths) -> Option<SessionName>
 pub enum ActiveSession {
     None,
     One(SessionName),
+    /// The only session missed its probe. It is running, but may need time to answer.
+    Busy(SessionName),
     Many,
 }
 

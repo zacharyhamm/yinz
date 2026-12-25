@@ -1093,6 +1093,49 @@ while True:
                     (remote if source is client else client).sendall(data)
 "#;
 
+/// Commands of `local` that reach `remote` as the host `fixture`, over an SSH-shaped relay.
+fn remote_cli<'a>(remote: &Session, local: &'a Session) -> impl Fn(&[&str]) -> Command + 'a {
+    let stub = local.0.path().join("ssh.py");
+    fs::write(&stub, CLI_SSH_STUB).unwrap();
+    yinz_test_support::write_warm_script(
+        &local.0.path().join("ssh"),
+        "exec \"$YINZ_TEST_PYTHON\" \"$YINZ_TEST_RELAY\" \"$@\"",
+    );
+    let mut env: std::collections::BTreeMap<_, _> = remote
+        .command()
+        .get_envs()
+        .filter_map(|(k, v)| {
+            v.map(|v| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.to_string_lossy().into_owned(),
+                )
+            })
+        })
+        .collect();
+    // Exercise SSH configurations that forward the invoking shell's Yinz variables.
+    env.insert("YINZ_PANE_REF".into(), "invalid-forwarded-pane".into());
+    let mut path = vec![local.0.path().to_path_buf()];
+    path.extend(std::env::split_paths(
+        &std::env::var_os("PATH").unwrap_or_default(),
+    ));
+    let path = std::env::join_paths(path).unwrap();
+    move |args| {
+        let mut cmd = local.command();
+        cmd.env("PATH", &path)
+            .env("YINZ_TEST_PYTHON", yinz_test_support::python_executable())
+            .env("YINZ_TEST_RELAY", &stub)
+            .env("YINZ_TEST_REMOTE_ENV", serde_json::to_string(&env).unwrap())
+            .env("YINZ_TEST_BINARY", env!("CARGO_BIN_EXE_yinz"))
+            .env("YINZ_TEST_FORWARD_LOG", local.0.path().join("forwards"))
+            // Invalid inherited local context must have no bearing on remote selection.
+            .env("YINZ_PANE_REF", "invalid-local-pane")
+            .args(["--remote", "fixture"])
+            .args(args);
+        cmd
+    }
+}
+
 /// Two separate session namespaces connected through an SSH-shaped Unix-socket relay.
 /// The CLI still runs locally, so local-only input paths cannot be read by the peer.
 #[test]
@@ -1122,45 +1165,7 @@ fn remote_cli_uses_forwarded_sessions_and_local_inputs() {
         ),
     )
     .unwrap();
-    let stub = local.0.path().join("ssh.py");
-    fs::write(&stub, CLI_SSH_STUB).unwrap();
-    yinz_test_support::write_warm_script(
-        &local.0.path().join("ssh"),
-        "exec \"$YINZ_TEST_PYTHON\" \"$YINZ_TEST_RELAY\" \"$@\"",
-    );
-    let mut env: std::collections::BTreeMap<_, _> = remote
-        .command()
-        .get_envs()
-        .filter_map(|(k, v)| {
-            v.map(|v| {
-                (
-                    k.to_string_lossy().into_owned(),
-                    v.to_string_lossy().into_owned(),
-                )
-            })
-        })
-        .collect();
-    // Exercise SSH configurations that forward the invoking shell's Yinz variables.
-    env.insert("YINZ_PANE_REF".into(), "invalid-forwarded-pane".into());
-    let mut path = vec![local.0.path().to_path_buf()];
-    path.extend(std::env::split_paths(
-        &std::env::var_os("PATH").unwrap_or_default(),
-    ));
-    let path = std::env::join_paths(path).unwrap();
-    let command = |args: &[&str]| {
-        let mut cmd = local.command();
-        cmd.env("PATH", &path)
-            .env("YINZ_TEST_PYTHON", yinz_test_support::python_executable())
-            .env("YINZ_TEST_RELAY", &stub)
-            .env("YINZ_TEST_REMOTE_ENV", serde_json::to_string(&env).unwrap())
-            .env("YINZ_TEST_BINARY", env!("CARGO_BIN_EXE_yinz"))
-            .env("YINZ_TEST_FORWARD_LOG", local.0.path().join("forwards"))
-            // Invalid inherited local context must have no bearing on remote selection.
-            .env("YINZ_PANE_REF", "invalid-local-pane")
-            .args(["--remote", "fixture"])
-            .args(args);
-        cmd
-    };
+    let command = remote_cli(&remote, &local);
     let call = |args: &[&str]| {
         let output = command(args).output().unwrap();
         assert!(output.status.success(), "{args:?}: {output:?}");
@@ -1356,12 +1361,53 @@ fn remote_cli_uses_forwarded_sessions_and_local_inputs() {
     assert!(!local.socket().exists());
 }
 
+/// A stalled disk can hold every thread of a server for longer than a probe waits. Neither
+/// discovery nor bootstrap may take that for a missing or unusable session.
+#[cfg(target_os = "linux")]
+#[test]
+fn remote_commands_wait_for_a_session_that_misses_its_probes() {
+    let remote = Session::new();
+    remote.remote_layout();
+    remote.remote_endpoint(true);
+    remote.wait_for_panes(false);
+    let server = server_pid(&remote).unwrap().to_string();
+    let local = Session::new();
+    let command = remote_cli(&remote, &local);
+    let stalls = ["remote-sessions", "remote-session"]
+        .map(|command| local.0.path().join(format!("stall-{command}")));
+    for stall in &stalls {
+        fs::write(stall, &server).unwrap();
+    }
+    let output = command(&["action", "list-panes", "--json"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let panes: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(!panes.as_array().unwrap().is_empty(), "{panes}");
+    for stall in &stalls {
+        assert!(!stall.exists(), "not used: {stall:?}");
+    }
+}
+
 const CLI_SSH_STUB: &str = r#"
-import json, os, select, shlex, socket, sys, threading
+import json, os, select, shlex, signal, socket, subprocess, sys, threading
 if '-L' not in sys.argv:
     args = shlex.split(sys.argv[-1])
     binary = os.environ['YINZ_TEST_BINARY']
-    os.execve(binary, [binary] + args[1:], json.loads(os.environ['YINZ_TEST_REMOTE_ENV']))
+    env = json.loads(os.environ['YINZ_TEST_REMOTE_ENV'])
+    # A file named after the command holds the server that is stopped while the command runs once.
+    stall = os.path.join(os.path.dirname(os.environ['YINZ_TEST_RELAY']), 'stall-' + args[1])
+    if os.path.exists(stall):
+        with open(stall) as file:
+            server = int(file.read())
+        os.remove(stall)
+        os.kill(server, signal.SIGSTOP)
+        try:
+            status = subprocess.call([binary] + args[1:], env=env)
+        finally:
+            os.kill(server, signal.SIGCONT)
+        sys.exit(status)
+    os.execve(binary, [binary] + args[1:], env)
 path, peer = sys.argv[sys.argv.index('-L') + 1].split(':', 1)
 with open(os.environ['YINZ_TEST_FORWARD_LOG'], 'a') as log:
     log.write(path + '\n')

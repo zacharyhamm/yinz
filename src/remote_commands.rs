@@ -5,7 +5,7 @@ use std::{
     path::Path,
     process::{Command as ProcessCommand, Stdio},
     sync::OnceLock,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use yinz_cli::args::{Agent, CliAction, CliArgs, Command, Data, Plugins, Sessions};
 use yinz_client::{
@@ -380,15 +380,45 @@ fn host_options(command: Command, session: Option<String>, parsed: &CliArgs) -> 
     }
 }
 
-/// An unresponsive or denied session cannot serve a command, so it never counts as the only one.
-fn running_names(rows: Vec<yinz_cli::session_picker::PickerRow>) -> Vec<SessionName> {
+/// The sessions a command without a session name can mean. An unresponsive or denied one never
+/// competes with a running one. When none runs, those still exist: one stalled disk makes a server
+/// miss its probe. Connecting waits for the only one, or says why it cannot be used.
+fn selectable_names(rows: Vec<yinz_cli::session_picker::PickerRow>) -> Vec<SessionName> {
+    use yinz_cli::sessions::SessionListing::Running;
+    let any_running = rows.iter().any(|row| row.listing == Running);
     rows.into_iter()
-        .filter(|row| row.listing == yinz_cli::sessions::SessionListing::Running)
+        .filter(|row| !any_running || row.listing == Running)
         .filter_map(|row| match row.destination {
             Some(yinz_cli::session_picker::Destination::Remote { name, .. }) => Some(name),
             _ => None,
         })
         .collect()
+}
+
+/// Repeat `connect` while the remote reports its session as too busy to answer, as a local command
+/// waits for a named session. `connect` must not create a session.
+fn connect_when_ready<T>(
+    within: Duration,
+    cancelled: &std::sync::atomic::AtomicBool,
+    mut connect: impl FnMut() -> Result<T>,
+) -> Result<T> {
+    use yinz_client::remote_failure::{BootstrapCategory, BootstrapError};
+    const PAUSE: Duration = Duration::from_millis(100);
+    let deadline = Instant::now() + within;
+    loop {
+        match connect() {
+            Err(error)
+                if error
+                    .downcast_ref::<BootstrapError>()
+                    .is_some_and(|error| error.category == BootstrapCategory::Unresponsive)
+                    && !cancelled.load(std::sync::atomic::Ordering::Acquire)
+                    && Instant::now() + PAUSE < deadline =>
+            {
+                std::thread::sleep(PAUSE);
+            },
+            result => return result,
+        }
+    }
 }
 
 /// Layouts the remote configuration's actions name resolve against `layout_dir`, the local
@@ -561,7 +591,7 @@ pub(crate) fn dispatch(paths: &yinz_runtime::RuntimePaths, opts: &mut CliArgs) -
             _ => opts.session.as_deref(),
         };
         let names = if explicit.is_none() {
-            running_names(
+            selectable_names(
                 remote_sessions::discover(&host, &cancellation.cancelled, &local_config.env)
                     .context("find the running session")?,
             )
@@ -569,13 +599,19 @@ pub(crate) fn dispatch(paths: &yinz_runtime::RuntimePaths, opts: &mut CliArgs) -
             vec![]
         };
         let name = select_name(explicit, names, &host).context("select the remote session")?;
-        let forward = remote_sessions::connect(
-            paths.socket_dir(),
-            &host,
-            name.as_str(),
-            false,
+        let forward = connect_when_ready(
+            crate::commands::COMMAND_READY_TIMEOUT,
             &cancellation.cancelled,
-            &local_config.env,
+            || {
+                remote_sessions::connect(
+                    paths.socket_dir(),
+                    &host,
+                    name.as_str(),
+                    false,
+                    &cancellation.cancelled,
+                    &local_config.env,
+                )
+            },
         )
         .context("connect to the remote session")?;
         // Connecting first reports an SSH or compatibility failure without a second timeout. As

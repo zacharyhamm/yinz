@@ -1,6 +1,35 @@
 use super::*;
 
 #[test]
+fn a_session_that_missed_its_probe_is_active_only_when_none_answered() {
+    use SessionProbe::{Absent, Alive, Denied, Unresponsive};
+    let select = |sessions: &[(&str, SessionProbe)]| {
+        let sessions = sessions
+            .iter()
+            .map(|(name, status)| ((*name).into(), Duration::ZERO, *status))
+            .collect();
+        match select_active_session(sessions) {
+            ActiveSession::None => "none".to_owned(),
+            ActiveSession::One(name) => format!("one {name}"),
+            ActiveSession::Busy(name) => format!("busy {name}"),
+            ActiveSession::Many => "many".to_owned(),
+        }
+    };
+    assert_eq!(select(&[]), "none");
+    assert_eq!(select(&[("stale", Absent), ("denied", Denied)]), "none");
+    assert_eq!(
+        select(&[("stale", Absent), ("work", Unresponsive)]),
+        "busy work"
+    );
+    assert_eq!(select(&[("a", Unresponsive), ("b", Unresponsive)]), "many");
+    assert_eq!(
+        select(&[("wedged", Unresponsive), ("work", Alive)]),
+        "one work"
+    );
+    assert_eq!(select(&[("a", Alive), ("b", Alive)]), "many");
+}
+
+#[test]
 fn local_list_index_order_survives_merge_rendering_and_reverse() {
     use SessionProbe::{Absent, Alive, Denied, Unresponsive};
     let candidates = [

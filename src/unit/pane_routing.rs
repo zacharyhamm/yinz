@@ -760,6 +760,29 @@ fn attach_and_watch_wait_for_a_busy_named_session() {
     }
 }
 
+#[test]
+fn commands_without_a_name_wait_for_the_only_session_when_it_is_busy() {
+    for args in [
+        &["action", "write-chars", "hello"][..],
+        &["attach"],
+        &["attach", "--create"],
+        &["watch"],
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        // The sweep of all sessions, then the first probe of the one it found.
+        let owner = Session::with_unresponsive_probes(dir.path(), "owner", 2);
+        let output = outside_command(dir.path()).args(args).output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!stderr.contains("o active"), "{args:?}: {stderr}");
+        assert!(!stderr.contains("not responding"), "{args:?}: {stderr}");
+        assert!(owner.probes.load(Ordering::SeqCst) >= 3, "{output:?}");
+        if args[0] == "action" {
+            assert!(output.status.success(), "{output:?}");
+            assert!(matches!(owner.receive(), ClientToServerMsg::Action { .. }));
+        }
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[path = "bubblewrap_cli.rs"]
 mod bubblewrap_cli;

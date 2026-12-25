@@ -125,12 +125,15 @@ pub fn run(
         let session = match session {
             Some(session) => session,
             None => {
-                let sessions = yinz_session::sessions::get_sessions(paths)
-                    .map_err(|_| anyhow!("cannot discover sessions"))?;
-                if sessions.len() != 1 {
-                    return Err(anyhow!("specify a session for the report"));
+                use yinz_cli::sessions::ActiveSession;
+                match yinz_cli::sessions::find_active_session(paths)
+                    .map_err(|_| anyhow!("cannot discover sessions"))?
+                {
+                    ActiveSession::One(name) | ActiveSession::Busy(name) => name,
+                    ActiveSession::None | ActiveSession::Many => {
+                        return Err(anyhow!("specify a session for the report"))
+                    },
                 }
-                sessions[0].0.clone()
             },
         };
         yinz_session::sessions::validate_session_name(session.as_str()).map_err(|e| anyhow!(e))?;

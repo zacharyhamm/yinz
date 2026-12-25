@@ -837,8 +837,20 @@ impl Session {
         ]);
         command
     }
+    /// Runs a bootstrap that finds a running session until that session answers its probe.
+    fn answered_bootstrap(&self, bootstrap: impl Fn() -> Command) -> Output {
+        let deadline = std::time::Instant::now() + yinz_test_support::default_timeout();
+        missed_server::with_every_server_responding(deadline, || {
+            let out = bootstrap().output().unwrap();
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            if !out.status.success() && missed_server::missed_server(&stderr) {
+                return Err(stderr.into_owned());
+            }
+            Ok(out)
+        })
+    }
     fn remote_endpoint(&self, create: bool) -> serde_json::Value {
-        let out = self.remote_bootstrap(create).output().unwrap();
+        let out = self.answered_bootstrap(|| self.remote_bootstrap(create));
         assert!(
             out.status.success(),
             "{}",
@@ -946,12 +958,14 @@ fn remote_bootstrap_new_names_a_session_and_refuses_taken_names() {
     let session = Session::new();
     session.remote_layout();
     let new = |name: Option<&str>| {
-        let mut command = session.remote_bootstrap_without_name();
-        command.arg("--new");
-        if let Some(name) = name {
-            command.args(["--", name]);
-        }
-        command.output().unwrap()
+        session.answered_bootstrap(|| {
+            let mut command = session.remote_bootstrap_without_name();
+            command.arg("--new");
+            if let Some(name) = name {
+                command.args(["--", name]);
+            }
+            command
+        })
     };
     let refused = |out: Output| {
         assert!(!out.status.success(), "{out:?}");
@@ -1237,11 +1251,11 @@ fn simultaneous_new_bootstraps_create_one_session() {
     let outputs = std::thread::scope(|scope| {
         let bootstraps = [(); 2].map(|_| {
             scope.spawn(|| {
-                session
-                    .remote_bootstrap_without_name()
-                    .args(["--new", NAME])
-                    .output()
-                    .unwrap()
+                session.answered_bootstrap(|| {
+                    let mut command = session.remote_bootstrap_without_name();
+                    command.args(["--new", NAME]);
+                    command
+                })
             })
         });
         bootstraps.map(|bootstrap| bootstrap.join().unwrap())
