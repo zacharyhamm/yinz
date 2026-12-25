@@ -444,6 +444,62 @@ fn floating_the_focused_last_tiled_pane_is_refused_and_reported() {
     }
 }
 
+/// The tab shrinks while a pane floats over it, so that the pane has no room to return to. The
+/// refusal used to read as success, and the key seemed to do nothing.
+#[test]
+fn a_focused_floating_pane_without_room_to_embed_stays_and_the_refusal_is_reported() {
+    for requester in [SHORT_TAB_CLIENT, ClientId::new(10)] {
+        let mut screen = create_new_screen(Size { cols: 80, rows: 24 }, false, false);
+        let (to_jobs, jobs) = channels::unbounded();
+        screen.core.bus.senders.to_background_jobs = Some(SenderWithContext::new(to_jobs));
+        new_tab(&mut screen, 1, SHORT_TAB);
+        let tab = screen.core.tabs.get_mut(&SHORT_TAB).unwrap();
+        tab.vertical_split(FOCUSED_PANE, None, None, SHORT_TAB_CLIENT, None, None)
+            .unwrap();
+        tab.toggle_pane_embed_or_floating(SHORT_TAB_CLIENT).unwrap();
+        assert!(tab.pane_id_is_floating(&FOCUSED_PANE));
+        tab.resize_whole_tab(Size { cols: 5, rows: 3 }).unwrap();
+        drain_background_jobs(&jobs);
+
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        assert!(crate::screen::thread_main::process_instruction(
+            &mut screen,
+            &mut Default::default(),
+            ScreenInstruction::TogglePaneEmbedOrFloating {
+                target: PaneTarget::Focused(requester),
+                completion: Some(crate::route::NotificationEnd::new(tx)),
+            },
+        )
+        .unwrap()
+        .is_continue());
+
+        let answer = rx.try_recv().unwrap();
+        assert_eq!(answer.exit_status, Some(1), "{requester}");
+        assert!(
+            answer
+                .error_message
+                .is_some_and(|message| message.contains("not enough room to embed")),
+            "{requester}"
+        );
+        let tab = &screen.core.tabs[&SHORT_TAB];
+        assert!(tab.pane_id_is_floating(&FOCUSED_PANE), "{requester}");
+        assert!(tab.are_floating_panes_visible(), "{requester}");
+        assert_eq!(
+            tab.get_active_pane_id(SHORT_TAB_CLIENT),
+            Some(FOCUSED_PANE),
+            "{requester}"
+        );
+        assert!(
+            drain_background_jobs(&jobs).iter().any(|job| matches!(
+                job,
+                BackgroundJob::DisplayPaneError(None, panes, message)
+                    if panes == &[FOCUSED_PANE] && message.contains("not enough room to embed")
+            )),
+            "{requester}: the refusal is drawn on the pane"
+        );
+    }
+}
+
 /// Only an attached client has a focused pane.
 #[test]
 fn floating_the_focused_pane_of_a_detached_session_is_reported() {

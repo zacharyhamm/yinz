@@ -1728,9 +1728,10 @@ impl Tab {
             return Err(anyhow!("cannot embed a multipane child"));
         }
         if self.floating_panes.panes_are_visible() {
-            if let Some(id) = self.floating_panes.active_pane_id(client_id)
-                && self.embed_floating_pane(id, Some(client_id))?
-            {
+            if let Some(id) = self.floating_panes.active_pane_id(client_id) {
+                if !self.embed_floating_pane(id, Some(client_id))? {
+                    return Err(anyhow!("not enough room to embed pane {id:?}"));
+                }
                 self.hide_floating_panes();
             }
         } else if let Some(focused_pane_id) = self.tiled_panes.focused_pane_id(client_id) {

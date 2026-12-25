@@ -862,10 +862,15 @@ fn an_extracted_pane_is_returned_when_only_a_worker_title_row_would_fit() {
     tab.resize_whole_tab(Size { cols: 15, rows: 8 }).unwrap();
     assert!(tab.pane_id_is_floating(&agent(4)));
     assert_eq!(tab.get_active_pane_id(client), Some(agent(4)));
-    tab.toggle_pane_embed_or_floating(client).unwrap();
-    assert!(tab
-        .toggle_pane_embed_or_floating_for_pane_id(agent(4), Some(client))
-        .is_err());
+    for refusal in [
+        tab.toggle_pane_embed_or_floating(client),
+        tab.toggle_pane_embed_or_floating_for_pane_id(agent(4), Some(client)),
+    ] {
+        assert!(refusal
+            .unwrap_err()
+            .to_string()
+            .contains("not enough room to embed"));
+    }
     assert!(tab.pane_id_is_floating(&agent(4)));
     assert_eq!(tab.get_active_pane_id(client), Some(agent(4)));
     ordinary_pane(&mut tab, agent(5));

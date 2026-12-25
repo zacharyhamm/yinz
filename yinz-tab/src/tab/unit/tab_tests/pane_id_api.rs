@@ -1383,6 +1383,19 @@ fn float_embed_rejects_last_tiled_missing_and_no_room_targets() {
         .to_string()
         .contains("not enough room"));
     assert!(tab.pane_id_is_floating(&other));
+    // The focused pane is refused the same way, and the floating layer stays up.
+    tab.show_floating_panes();
+    tab.focus_pane_with_id(other, true, false, ClientId::new(1))
+        .unwrap();
+    assert_eq!(tab.get_active_pane_id(ClientId::new(1)), Some(other));
+    assert!(tab
+        .toggle_pane_embed_or_floating(ClientId::new(1))
+        .unwrap_err()
+        .to_string()
+        .contains("not enough room to embed"));
+    assert!(tab.pane_id_is_floating(&other));
+    assert!(tab.floating_panes.panes_are_shown());
+    assert_eq!(tab.get_active_pane_id(ClientId::new(1)), Some(other));
 }
 
 fn floating_coordinates() -> yinz_types::geometry::FloatingPaneCoordinates {
