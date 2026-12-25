@@ -1341,6 +1341,57 @@ fn panes_at_two_text_sizes_draw_from_their_own_glyphs() {
     assert_eq!((pass.layers.len(), pass.atlases.len()), (1, 1));
 }
 
+/// A floating pane's cells cover those of the tiled pane under it, and the keys are about it.
+#[test]
+fn a_floating_pane_at_its_own_text_size_covers_a_scaled_pane_under_it() {
+    let mut fixture = Fixture::scaled(200);
+    let under = &mut fixture.geometry.panes[0];
+    under.cols = 20;
+    under.flags = PANE_UNDER_FLOATING;
+    let small = TextScale::from_percent(50).unwrap();
+    let size = fixture.grids.metrics.capacity(under, small).unwrap();
+    fixture.grids.panes[0] = PaneGrid {
+        token: 6,
+        scale: small,
+        changeable: true,
+        size,
+        cells: vec![WireCell::BLANK; usize::from(size.0) * usize::from(size.1)],
+        ..Default::default()
+    };
+    fixture.geometry.panes[PANE].flags = PANE_FOCUSED | PANE_FLOATING;
+    fixture.frame();
+    let areas = fixture
+        .app
+        .refresh_pane_surfaces(None, (900, 600), (0, 0), None, Instant::now());
+    let pass = fixture
+        .app
+        .pane_pass(&areas, (900, 600), (0, 0), None)
+        .unwrap();
+    let (width, height) = fixture.grids.metrics.normal;
+    let (width, height) = (i32::from(width), i32::from(height));
+    let regions = |layer: usize| -> Vec<_> {
+        let regions = pass.layers[layer].regions.iter();
+        regions
+            .map(|r| (r.left, r.top, r.right, r.bottom))
+            .collect()
+    };
+    // The frame of the floating pane is above the tiled one too.
+    assert_eq!(regions(0), [(0, 0, 10 * width, 6 * height)]);
+    assert_eq!(regions(1), [(11 * width, height, 19 * width, 5 * height)]);
+
+    fixture.point_at_cell(0, 1);
+    let floating = fixture.app.state.pane_surfaces()[1].id();
+    assert_eq!(
+        fixture.app.pointer_target(),
+        PointerTarget::Pane(floating, 0, 1)
+    );
+    let keys = ModifiersState::CONTROL | ModifiersState::ALT | ModifiersState::SHIFT;
+    fixture.app.key_pressed(&press("+", keys), false).unwrap();
+    let larger = ClientToServerMsg::PaneTextSize(PaneTextSize::Larger);
+    assert!(sent(&mut fixture).contains(&larger));
+    assert_eq!(fixture.app.zoom, 1.0);
+}
+
 #[test]
 fn pane_text_step_keeps_the_selected_text_for_copy() {
     let mut fixture = Fixture::scaled(125);

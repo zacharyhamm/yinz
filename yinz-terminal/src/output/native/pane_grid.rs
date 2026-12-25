@@ -499,8 +499,7 @@ impl GridState {
                 let clusters = grid.clusters.entries_len();
                 if !fits || !grid.complete() {
                     missing.insert(pane);
-                } else if !r.floating()
-                    && !image_panes.contains(&pane)
+                } else if !image_panes.contains(&pane)
                     && grid.cells.len() <= cells_left
                     && clusters <= clusters_left
                 {

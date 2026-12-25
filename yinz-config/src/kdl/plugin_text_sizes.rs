@@ -1,4 +1,4 @@
-//! The default text size of tiled plugin panes, by plugin.
+//! The default text size of tiled and floating plugin panes, by plugin.
 //!
 //! Parsing checks each entry on its own. It never resolves a name or compares entries: a
 //! session merges aliases into a parsed configuration, and that configuration must still decode

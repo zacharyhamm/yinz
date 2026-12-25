@@ -550,6 +550,7 @@ impl Tab {
         if has_active_tiled_panes && self.stacked_pane_list_is_active() {
             self.groupify_all();
         }
+        self.reserve_floating_stack_headers();
         self.sync_pane_grids_for_pass(output, &connected_clients);
         self.update_active_panes_in_pty_thread()
             .with_context(err_context)?;
@@ -604,26 +605,8 @@ impl Tab {
                 .context("failed to repaint tab margins")?;
 
             // Fullscreen margins occlude tiled output, so clear them at their own layer.
-            let mut fullscreen_layers = Vec::new();
-            if let Some(id) = self.floating_panes.fullscreen_pane_id()
-                && let Some(index) = self.floating_panes.get_pane_z_index(id)
-                && let Some(pane) = self.floating_panes.get_pane(id)
-            {
-                fullscreen_layers.push((index, pane.render_geom()));
-            }
-            if self.overlays_are_rendered() {
-                for id in self.overlay_panes.fullscreen_pane_ids() {
-                    if let Some(index) = self.overlay_panes.get_pane_z_index(id)
-                        && let Some(geom) = self.overlay_panes.outer_geom(id)
-                    {
-                        fullscreen_layers.push((index + self.floating_layer_count(), geom));
-                    }
-                }
-            }
-            fullscreen_layers.sort_by_key(|(index, _)| *index);
-            fullscreen_layers.dedup_by_key(|(index, _)| *index);
             if let Some(stack) = self.occlusion_stack() {
-                for (index, rendered) in fullscreen_layers {
+                for (index, rendered) in self.fullscreen_layers() {
                     let bounds = rect(stack.layers[index]);
                     let damage: Vec<_> = self
                         .pending_render_damage
@@ -698,6 +681,46 @@ impl Tab {
         Ok(())
     }
 
+    /// Give the floating stack lists the rows of their headers back, which a pass over all floating
+    /// frames takes away. It changes the size of the content, so it comes before the pane grids.
+    fn reserve_floating_stack_headers(&mut self) {
+        if !self.has_floating_panes_to_render() {
+            return;
+        }
+        let lists: Vec<_> = self
+            .stack_lists
+            .iter()
+            .filter_map(|(id, list)| self.floating_panes.get_pane(list.visible).map(|_| *id))
+            .collect();
+        for id in lists {
+            self.resize_stack_list_hidden_members(id);
+        }
+    }
+
+    /// The expanded panes' places in the occlusion stack, each with the part of that layer it
+    /// draws in. A width limit leaves the rest of the layer blank.
+    fn fullscreen_layers(&self) -> Vec<(usize, PaneGeom)> {
+        let mut layers = Vec::new();
+        if let Some(id) = self.floating_panes.fullscreen_pane_id()
+            && let Some(index) = self.floating_panes.get_pane_z_index(id)
+            && let Some(pane) = self.floating_panes.get_pane(id)
+        {
+            layers.push((index, pane.render_geom()));
+        }
+        if self.overlays_are_rendered() {
+            for id in self.overlay_panes.fullscreen_pane_ids() {
+                if let Some(index) = self.overlay_panes.get_pane_z_index(id)
+                    && let Some(geom) = self.overlay_panes.outer_geom(id)
+                {
+                    layers.push((index + self.floating_layer_count(), geom));
+                }
+            }
+        }
+        layers.sort_by_key(|(index, _)| *index);
+        layers.dedup_by_key(|(index, _)| *index);
+        layers
+    }
+
     /// Draw this tab's floating panes and then its overlays.
     ///
     /// The overlays go last, and with a z-index offset of the floating layer count, because
@@ -710,14 +733,6 @@ impl Tab {
     ) -> Result<()> {
         let same_worktree_panes = self.same_worktree_panes(client_id_override);
         if self.has_floating_panes_to_render() {
-            let resize: Vec<_> = self
-                .stack_lists
-                .iter()
-                .filter_map(|(id, list)| self.floating_panes.get_pane(list.visible).map(|_| *id))
-                .collect();
-            for id in resize {
-                self.resize_stack_list_hidden_members(id);
-            }
             let stack_list_header_rows = self
                 .stack_lists
                 .values()
@@ -1048,7 +1063,8 @@ impl Tab {
     /// - `inputs` has an entry for it: a native window that agreed to pane grids, with usable
     ///   measurements and a known size;
     /// - the pane has other text than normal for the client, by its choice or the plugin's default;
-    /// - the pane is tiled and its contents are drawn;
+    /// - the pane is tiled or floating, not an overlay, and its contents are drawn, not behind an
+    ///   expanded pane;
     /// - the pane shows its own content to the client, not the guest session modal or the message
     ///   of a loading pane tab, which exist in the frame alone;
     /// - its content holds no images;
@@ -1065,8 +1081,10 @@ impl Tab {
     /// meanwhile, and whether its window shows all of a pane is decided when it is back. A shell's
     /// shared size is not kept with them: `Screen::reconcile_shell_density` gives it to viewers.
     ///
-    /// Tells the plugin host about every change, and returns the clients for which one can end
-    /// a mouse gesture. A pane that a client left behind holds none of its gestures.
+    /// Tells the plugin host about every change, and returns the clients for which one ends a
+    /// mouse gesture: those with a selection or a program's press in that pane. A press in one pane
+    /// can hide others, whose grids go without ending it. Moving or resizing a pane is measured in
+    /// the frame's cells, so the sizes it changes do not end it.
     pub fn sync_pane_grids(
         &mut self,
         clients: &[ClientId],
@@ -1091,16 +1109,13 @@ impl Tab {
                     if !pane.set_client_grid_size(client, size) {
                         continue;
                     }
-                    changed |= !self
-                        .away_scaled_panes
-                        .get(&client)
-                        .is_some_and(|left| left.contains(&id));
+                    changed |= self.holds_gesture_in(client, id);
                 }
                 if let PaneId::Plugin(plugin_id) = id {
                     self.send_client_size(plugin_id, client, size);
                 }
             }
-            if changed {
+            if changed && !self.owns_layout_drag(client) {
                 resized.push(client);
             }
             // A cutout is told in the cells the plugin draws in.
@@ -1148,13 +1163,33 @@ impl Tab {
             // The clip is for the tab the client is in now, which can be centred differently.
             inputs.clip = (u16::MAX, u16::MAX);
         }
-        let drawn = self.tiled_panes.rendered_pane_ids();
+        let mut drawn = self.tiled_panes.rendered_pane_ids();
+        drawn.extend(self.floating_panes.rendered_pane_ids());
+        // The window draws a grid wherever no pane of the geometry covers it, and so also beside an
+        // expanded pane that a width limit makes narrower than what it hides.
+        let stack = self.occlusion_stack().map_or(vec![], |stack| stack.layers);
+        let expanded: Vec<_> = self
+            .fullscreen_layers()
+            .into_iter()
+            .filter_map(|(index, _)| Some((index, stack.get(index)?)))
+            .collect();
+        let behind_expanded = |rect: &PaneRect, pane: PaneId| {
+            let below = self
+                .floating_panes
+                .get_pane_z_index(pane)
+                .map_or(0, |index| index + 1);
+            expanded
+                .iter()
+                .any(|(index, area)| *index >= below && pane_bounds(*rect).intersects_geom(area))
+        };
         let mut cells = yinz_types::structured_render::MAX_GRID_CELLS;
         self.native_panes(client, false)
-            .filter(|(_, entry)| drawn.contains(&entry.pane))
+            .filter(|(rect, entry)| {
+                drawn.contains(&entry.pane) && !behind_expanded(rect, entry.pane)
+            })
             .filter_map(|(rect, entry)| {
                 let scale = *inputs.scales.get(&entry.pane)?;
-                let pane = self.tiled_panes.get_pane(entry.pane)?;
+                let pane = self.get_pane_with_id(entry.pane)?;
                 if pane.client_sees_frame_only(client) || pane.client_grid_has_images(client) {
                     return None;
                 }

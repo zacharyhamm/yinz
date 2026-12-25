@@ -55,7 +55,7 @@ pub struct ReconfigurationFragment {
     pub has_load_plugins: bool,
 }
 
-/// The text size a tiled plugin pane starts with in a native window.
+/// The text size a tiled or floating plugin pane starts with in a native window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PluginTextSize(TextScale);
 

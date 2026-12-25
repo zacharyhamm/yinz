@@ -304,7 +304,7 @@ fn targeted_stack_headers_preserve_all_clients_focus_and_emphasis() {
     }
 }
 
-fn stack_tab(size: Size, floating: bool, frames: PaneFrameStyle) -> Tab {
+pub(super) fn stack_tab(size: Size, floating: bool, frames: PaneFrameStyle) -> Tab {
     let mut tab = create_new_tab_with_stacked_pane_list(size, ModeInfo::default(), true, None);
     // The default test palette includes unreadable ribbons. Use readable pairs so
     // repaint/geometry checks exercise declared colors rather than contrast fallback.

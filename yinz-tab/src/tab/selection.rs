@@ -263,6 +263,20 @@ impl Tab {
             || self.floating_panes.pane_is_being_moved_with_mouse()
     }
 
+    /// Whether `client` is moving or resizing a pane with the mouse.
+    pub(super) fn owns_layout_drag(&self, client: ClientId) -> bool {
+        self.layout_drag_owner() == Some(client)
+    }
+
+    /// Whether `client` is selecting in this pane, or its program has a press of the client's.
+    pub(super) fn holds_gesture_in(&self, client: ClientId, pane: PaneId) -> bool {
+        self.selecting_with_mouse_in_pane.get(&client) == Some(&pane)
+            || self
+                .terminal_mouse_presses
+                .iter()
+                .any(|((holder, _), (pressed, _))| *holder == client && *pressed == pane)
+    }
+
     pub fn layout_drag_owned_by_other(&self, client: ClientId) -> bool {
         self.layout_drag_owner()
             .is_some_and(|owner| owner != client)
@@ -316,7 +330,7 @@ impl Tab {
         // A drag belongs to the pane it started in, across a pane-tab bar as across a toast.
         // The bar would otherwise take its motion and release, and the release with it would
         // leave the drag open.
-        let dragging = self.layout_drag_owner() == Some(client_id)
+        let dragging = self.owns_layout_drag(client_id)
             || self.selecting_with_mouse_in_pane.contains_key(&client_id);
         if !dragging && self.pane_tabs_mouse(event, client_id)? {
             return Ok(MouseEffect::state_changed());
@@ -395,7 +409,7 @@ impl Tab {
     pub fn interrupt_left_gesture(&mut self, client_id: ClientId) {
         self.terminal_mouse_presses
             .remove(&(client_id, MouseButton::Left));
-        if self.layout_drag_owner() == Some(client_id) {
+        if self.owns_layout_drag(client_id) {
             self.pane_being_resized_with_mouse = None;
             self.move_or_seam_owner = None;
             self.overlay_panes.cancel_mouse_drag();

@@ -1025,6 +1025,7 @@ fn compact_pane_choice_is_refused_where_it_cannot_apply() {
     scene.choose(PaneTextSize::Reset);
     assert_eq!(chosen(&scene), 0);
 
+    // Nor is a floating pane.
     let floating = PaneId::Plugin(PluginId::new(8));
     add_pane_to_tab(&mut scene.screen, TAB, floating, true);
     scene
@@ -1033,7 +1034,182 @@ fn compact_pane_choice_is_refused_where_it_cannot_apply() {
         .unwrap();
     assert_eq!(scene.screen.get_active_pane_id(&NATIVE), Some(floating));
     scene.choose(PaneTextSize::Compact);
+    assert_eq!(chosen(&scene), 1);
+    scene.choose(PaneTextSize::Reset);
+
+    // An overlay is, and its window zooms instead.
+    let (_, overlay) = super::super::overlays::open_overlay_plugin(
+        &mut scene.screen,
+        PluginId::new(9),
+        TAB,
+        super::super::overlays::popup_coordinates(),
+    );
+    scene.settle();
+    assert_eq!(scene.screen.get_active_pane_id(&NATIVE), Some(overlay));
+    scene.choose(PaneTextSize::Compact);
     assert_eq!(chosen(&scene), 0);
+    let geometry = scene.windows[0].viewer.geometry().to_vec();
+    let entries = geometry.iter().zip(&scene.windows[0].grids.panes);
+    let fixed: Vec<_> = entries
+        .filter(|(_, grid)| !grid.changeable)
+        .map(|(rect, _)| rect.focused())
+        .collect();
+    assert_eq!(fixed, [true]);
+}
+
+/// Float the scene's plugin pane over the others and give it the focus.
+fn float(scene: &mut Scene) {
+    scene
+        .tab()
+        .toggle_pane_embed_or_floating_for_pane_id(PANE, Some(NATIVE))
+        .unwrap();
+    scene.tab().show_floating_panes();
+    assert!(scene.tab().pane_id_is_floating(&PANE));
+    assert_eq!(scene.screen.get_active_pane_id(&NATIVE), Some(PANE));
+    scene.settle();
+}
+
+#[test]
+fn floating_pane_has_its_own_text_size_over_a_tiled_one_with_another() {
+    let mut scene = Scene::new();
+    let shell = terminal(1);
+    scene
+        .tab()
+        .focus_pane_with_id(shell, false, false, NATIVE)
+        .unwrap();
+    scene.choose(PaneTextSize::Compact);
+    scene.screen.reconcile_shell_density().unwrap();
+    scene
+        .tab()
+        .focus_pane_with_id(PANE, false, false, NATIVE)
+        .unwrap();
+    float(&mut scene);
+    let under = |scene: &mut Scene| {
+        let pane = scene.tab().get_pane_with_id(shell).unwrap();
+        (pane.client_grid_size(NATIVE), pane.logical_size())
+    };
+    let tiled = under(&mut scene);
+    assert!(tiled.0.is_some());
+
+    scene.choose(PaneTextSize::Compact);
+    scene.settle();
+    scene.fill(NATIVE, 'a');
+    scene.settle();
+    scene.assert_compact('a');
+    assert!(scene.entry(0).0.floating());
+    let shown = scene.windows[0].grids.panes.iter();
+    assert_eq!(shown.filter(|grid| grid.has_grid()).count(), 2);
+    assert_eq!(under(&mut scene), tiled);
+
+    scene.choose(PaneTextSize::Reset);
+    scene.settle();
+    scene.assert_normal();
+    assert_eq!(under(&mut scene), tiled);
+}
+
+/// Each step gives the pane another grid. That ends a selection in it, but not the drag itself.
+#[test]
+fn scaled_pane_follows_a_mouse_resize_to_its_end() {
+    for floats in [true, false] {
+        let mut scene = Scene::compact();
+        // The edges are cells of the frame.
+        frames(&mut scene, yinz_types::input::options::PaneFrameStyle::Full);
+        if floats {
+            float(&mut scene);
+        }
+        let (x, y, cols, rows) = pane_bounds(&mut scene.screen, PANE);
+        // The tiled pane is at the window's right edge, so take the side that can move.
+        let (edge, step) = if floats { (x + cols - 1, 1) } else { (x, -1) };
+        let line = y + rows / 2;
+        let send = |scene: &mut Scene, column: i32, event: fn(Position) -> MouseEvent| {
+            let geometry = scene.windows[0].viewer.geometry.clone().unwrap();
+            let grids = &scene.windows[0].grids;
+            let column = column as u16;
+            // Without Ctrl a drag on its frame moves a floating pane.
+            let mut event = event(Position::new(line.into(), column));
+            event.ctrl = true;
+            let mouse = PaneMouse {
+                epoch: grids.metrics.epoch,
+                revision: grids.metrics.revision,
+                token: grids.target(&geometry, column, line),
+                dx: 0,
+                dy: 0,
+                event,
+            };
+            scene.screen.pane_mouse(NATIVE, mouse);
+            scene.settle();
+        };
+        let edge = i32::from(edge);
+        send(&mut scene, edge, MouseEvent::new_left_press_event);
+        for moved in 1..=3 {
+            let to = edge + step * moved;
+            send(&mut scene, to, MouseEvent::new_left_motion_event);
+            let now = pane_bounds(&mut scene.screen, PANE).2;
+            assert_eq!(i32::from(now), i32::from(cols) + moved);
+            let (cols, rows) = scene.content_size();
+            assert_eq!(scene.grid_size(NATIVE), Some((cols * 2, rows * 2)));
+        }
+        let dragged = pane_bounds(&mut scene.screen, PANE);
+        send(
+            &mut scene,
+            edge + step * 3,
+            MouseEvent::new_left_release_event,
+        );
+        send(
+            &mut scene,
+            edge + step * 5,
+            MouseEvent::new_buttonless_motion,
+        );
+        assert_eq!(pane_bounds(&mut scene.screen, PANE), dragged);
+        scene.fill(NATIVE, 'c');
+        scene.settle();
+        scene.assert_compact('c');
+    }
+}
+
+/// A press beside the floating panes hides them all, and with click-through it also starts a
+/// selection. That the hidden pane loses its grid is no reason to end it.
+#[test]
+fn a_press_that_hides_a_scaled_floating_pane_still_starts_a_selection() {
+    for choice in [PaneTextSize::Normal, PaneTextSize::Compact] {
+        let mut scene = Scene::new();
+        let shell = terminal(1);
+        let shows = TerminalId::new(1);
+        scene
+            .tab()
+            .handle_pty_bytes(shows, b"hello world".to_vec())
+            .unwrap();
+        float(&mut scene);
+        scene.choose(choice);
+        scene.settle();
+        scene.tab().update_mouse_click_through(true);
+        let (x, y) = {
+            let pane = scene.tab().get_pane_with_id(shell).unwrap();
+            (pane.get_content_x() as u16, pane.get_content_y() as u16)
+        };
+        let send = |scene: &mut Scene, column: u16, event: fn(Position) -> MouseEvent| {
+            let geometry = scene.windows[0].viewer.geometry.clone().unwrap();
+            let grids = &scene.windows[0].grids;
+            let mouse = PaneMouse {
+                epoch: grids.metrics.epoch,
+                revision: grids.metrics.revision,
+                token: grids.target(&geometry, column, y),
+                dx: 0,
+                dy: 0,
+                event: event(Position::new(y.into(), column)),
+            };
+            scene.screen.pane_mouse(NATIVE, mouse);
+            scene.settle();
+        };
+        send(&mut scene, x, MouseEvent::new_left_press_event);
+        assert!(!scene.tab().are_floating_panes_visible());
+        send(&mut scene, x + 5, MouseEvent::new_left_motion_event);
+        let pane = scene.tab().get_pane_with_id(shell).unwrap();
+        let selected = pane.get_selected_text(NATIVE);
+        assert_eq!(selected.as_deref(), Some("hello"), "{choice:?}");
+        send(&mut scene, x + 5, MouseEvent::new_left_release_event);
+        assert!(scene.tab().selecting_with_mouse_in_pane().is_empty());
+    }
 }
 
 #[test]
@@ -1189,6 +1365,10 @@ fn plugin_default_applies_to_the_matching_plugin_only() {
     scene.fill(NATIVE, 'a');
     scene.settle();
     scene.assert_compact('a');
+    float(&mut scene);
+    scene.fill(NATIVE, 'f');
+    scene.settle();
+    scene.assert_compact('f');
 
     scene.configure(&[(&url(&panel), PluginTextSize::NORMAL)], &[]);
     scene.assert_normal();

@@ -3132,11 +3132,6 @@ impl Tab {
         Ok(false)
     }
 
-    /// Whether a floating or overlay pane has this id. Those have no grid of their own.
-    pub fn pane_floats(&self, pane_id: PaneId) -> bool {
-        self.floating_panes.panes_contain(&pane_id) || self.overlay_panes.panes_contain(&pane_id)
-    }
-
     /// Size one terminal's grid and PTY by `density`, leaving its frame and neighbours alone.
     /// Returns whether the pane changed.
     pub fn set_pane_density(

@@ -62,8 +62,8 @@ it again, or restart the session, to apply a changed list.
 
 ## Default text size
 
-`plugin_text_sizes` in `config.kdl` picks the text size that a plugin's tiled panes
-start with in a native window:
+`plugin_text_sizes` in `config.kdl` picks the text size that a plugin's tiled and
+floating panes start with in a native window:
 
 ```kdl
 plugin_text_sizes {
@@ -81,12 +81,12 @@ covers every pane of that plugin, whatever name the pane was launched by. Plugin
 without an entry are normal, except the builtin bars. The tab bar is compact in current
 windows, and the status bar, the compact bar and pane titles take the size of the tab
 bar. `tab-bar "normal"` changes them all. An entry for `status-bar` or `compact-bar`
-sets that bar alone. Floating and overlay panes and ANSI terminals
+sets that bar alone. Overlay panes and ANSI terminals
 always use normal text, and native windows from before these percentages show only 80%. See
 [scaled panes](native-terminal.md#scaled-panes-928) for the other cases that stay
 normal.
 
-Each window can choose another size for its focused tiled pane with the
+Each window can choose another size for its focused tiled or floating pane with the
 [text size shortcut](native-terminal.md#text-size-of-one-pane). The choice wins over
 the default until the window resets it, the pane closes or the window detaches.
 

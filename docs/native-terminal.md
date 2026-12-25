@@ -1403,7 +1403,7 @@ clients never receive it.
 
 ### Text size of one pane
 
-A window can show a single tiled pane with smaller or larger text than the rest. The
+A window can show a single pane, tiled or floating, with smaller or larger text than the rest. The
 sizes are 50, 60, 70, 80, 90, 100, 110, 125, 150, 175, 200, 250 and 300% of the window's
 font size. The pane keeps its place, and its program gets more or fewer columns and rows.
 Borders, titles and the other panes do not change with it. Zooming the window scales every pane
@@ -1432,7 +1432,7 @@ A press skips sizes that look the same as the current one at the window's font s
 does nothing at the smallest and the largest. With a server from before these sizes, the
 keys choose 80% and 100%.
 
-When the focused pane has no choice of sizes, such as a floating pane, the same keys
+When the focused pane has no choice of sizes, such as an overlay, the same keys
 zoom the whole window.
 
 **Defaults.** `plugin_text_sizes` in `config.kdl` sets the size that a plugin's panes
@@ -1506,7 +1506,7 @@ window chose.
 - Ordinary terminals, and windows or servers from before this feature. They can still
   pan a shell that a newer window gave smaller text, if the server has this feature.
 - Every size but 80%, in windows or servers that know only compact text.
-- Floating and overlay panes.
+- Overlay panes.
 - A pane that shows an image. In a shell only images in view count.
 - A plugin pane under the display cutout of a window in notch mode, except the builtin tab
   bar at 80%.
@@ -2291,7 +2291,7 @@ row and column the pointer projects to, which can be outside the grid.
 #### Scaled panes (#928)
 
 A window can show one pane with smaller or larger text while its frame, the other panes and
-every other client stay as they are. Every tiled pane supports this. A plugin renders
+every other client stay as they are. Every tiled and floating pane supports this. A plugin renders
 each viewer at that viewer's own size (#925). A shell's grid is shared, so the choice
 also sizes the shell for every viewer, as described under
 [shared geometry and input](#shared-geometry-and-input).
@@ -2311,7 +2311,7 @@ then limits and rounds the result, so zooming keeps the proportion between panes
 **Choosing.** `PaneTextSize` (Smaller, Larger, Normal, Compact or Reset) applies to the pane the
 client has focused when the server reaches the message, in order with its keys and
 clicks. The server ignores it while the command palette or a permission modal has
-the keyboard, and for floating and overlay panes. The choice
+the keyboard, and for overlay panes. The choice
 is kept per attachment and pane until the pane closes, the client resets it, or
 the attachment ends. Reset returns to the plugin's default. The window keeps no copy.
 
@@ -2336,8 +2336,10 @@ its content rectangle otherwise:
 - the client chose another size than normal, or made no choice and the plugin's default
   is one;
 - at least one whole cell of that size fits in the pane;
-- the pane is tiled and its content is drawn (not suppressed, behind a fullscreen
-  neighbour, a collapsed stack member or an inactive pane tab);
+- the pane is tiled or floating, not an overlay, and its content is drawn (not suppressed,
+  behind an expanded pane, in a hidden floating layer, a collapsed stack member or an
+  inactive pane tab). An expanded pane hides what is beside its column too, when a width
+  limit makes it narrower than the screen;
 - the pane shows its own content to that client, not the guest session modal or the
   message of a pane tab that is loading;
 - its content has no Kitty, placeholder or Sixel images. In a shell only images in
@@ -2417,7 +2419,7 @@ viewer shares that grid, and each sees its own part of it.
     pane's tab, has negotiated `PANE_GRIDS`, and has measured a cell for the size
     it chose that differs from its normal one. The earliest such request owns the size
     and keeps it, also when its viewer steps to another size. A shell has ordinary sizing
-    while it floats. Focus, repeated requests and other viewers' pixel reports cannot
+    while it is an overlay. Focus, repeated requests and other viewers' pixel reports cannot
     take it.
   - With larger text the shell has fewer cells than the pane, for every viewer. The rest
     of the pane is blank, and a press there is not sent to the program.
@@ -2456,7 +2458,7 @@ viewer shares that grid, and each sees its own part of it.
     the right and bottom.
   - A wide character cut by the edge of the view shows as a blank. Images are cut
     at the same cell.
-  - A floating shell has ordinary sizing, so its whole grid is in view and the pan keys
+  - A shell in an overlay has ordinary sizing, so its whole grid is in view and the pan keys
     do nothing.
 - **Input (#923).** Overlays have first refusal. The pointer's cell in the view plus
   the view's offset is the cell in the shared grid, for mouse reports, selection,

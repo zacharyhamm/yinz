@@ -1531,7 +1531,7 @@ fn section_help(name: &str) -> &'static str {
         "load_plugins" => "Choose plugins to load in the background when a session starts.",
         "overlay_tab_plugins" => "Choose and order the plugin tabs in the shared overlay.",
         "plugin_text_sizes" => {
-            "Set the default text size of a plugin's tiled panes in native windows: compact, normal or 50% to 300%."
+            "Set the default text size of a plugin's tiled and floating panes in native windows: compact, normal or 50% to 300%."
         },
         "hooks" => "Run commands when session events occur, such as a pane opening or closing.",
         "context_menu" => "Choose and order the actions shown in the pane context menu.",

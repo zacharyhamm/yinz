@@ -105,18 +105,104 @@ fn fill(tab: &mut Tab, letter: char) {
 }
 
 #[test]
-fn compact_pane_returns_to_normal_while_floating() {
+fn compact_pane_stays_so_while_floating_but_not_while_that_layer_is_hidden() {
     let (mut tab, _receiver) = compact_tab();
+    let tiled = grid_size(&tab, CLIENT);
     tab.toggle_pane_embed_or_floating_for_pane_id(PANE, Some(CLIENT))
         .unwrap();
     assert!(tab.pane_id_is_floating(&PANE));
     tab.show_floating_panes();
     pass(&mut tab, SIZE, None);
-    assert_normal(&mut tab, true);
+    assert_compact(&tab);
+    assert_ne!(grid_size(&tab, CLIENT), tiled);
+    tab.hide_floating_panes();
+    pass(&mut tab, SIZE, None);
+    assert_normal(&mut tab, false);
+    // A pinned pane stays on screen without its layer.
+    tab.set_floating_pane_pinned(PANE, true);
+    pass(&mut tab, SIZE, None);
+    assert_compact(&tab);
+    tab.show_floating_panes();
     tab.toggle_pane_embed_or_floating_for_pane_id(PANE, Some(CLIENT))
         .unwrap();
     pass(&mut tab, SIZE, None);
     assert_compact(&tab);
+    assert_eq!(grid_size(&tab, CLIENT), tiled);
+}
+
+/// A new subtitle gives every floating pane the plain frame again, so the next pass has to put the
+/// headers of a stack list back before it sizes the pane under them.
+#[test]
+fn compact_floating_stack_is_sized_below_its_headers() {
+    let mut tab = super::stack_list_headers::stack_tab(SIZE, true, PaneFrameStyle::Full);
+    let list = tab.stack_lists.values().next().unwrap();
+    let (visible, headers) = (list.visible, list.members.len());
+    for subtitle in [None, Some("note")] {
+        tab.set_pane_subtitle(visible, subtitle.map(Into::into))
+            .unwrap();
+        let mut output = Output::default();
+        let mut inputs = inputs(SIZE);
+        inputs.scales = HashMap::from([(visible, TextScale::COMPACT)]);
+        output.set_pane_grid_inputs(HashMap::from([(CLIENT, inputs)]), true);
+        tab.render(&mut output, None).unwrap();
+        let pane = tab.get_pane_with_id(visible).unwrap();
+        assert_eq!(pane.get_content_offset().top, headers + 1);
+        assert_eq!(
+            pane.client_grid_size(CLIENT),
+            Some((pane.get_content_columns() * 2, pane.get_content_rows() * 2)),
+            "{subtitle:?}"
+        );
+    }
+}
+
+/// An expanded agent covers the screen beside its column too, though its pane ends there.
+#[test]
+fn compact_panes_return_to_normal_beside_an_expanded_agent() {
+    let size = Size {
+        cols: 200,
+        rows: 40,
+    };
+    for overlay in [true, false] {
+        let mut tab = create_new_tab(size, ModeInfo::default());
+        tab.max_agent_width = 80;
+        let floating = PaneId::Terminal(TerminalId::new(2));
+        let agent = PaneId::Terminal(TerminalId::new(3));
+        for (id, placement) in [
+            (floating, NewPanePlacement::Floating(None)),
+            (
+                agent,
+                if overlay {
+                    NewPanePlacement::Overlay(Default::default())
+                } else {
+                    NewPanePlacement::Floating(None)
+                },
+            ),
+        ] {
+            tab.new_pane(id, None, None, false, true, placement, Some(CLIENT), None)
+                .unwrap();
+        }
+        super::centered_agents::mark_agent(&mut tab, agent);
+        let sizes = |tab: &mut Tab| {
+            let mut output = Output::default();
+            let mut inputs = inputs(size);
+            inputs.scales = [NEIGHBOUR, floating]
+                .map(|id| (id, TextScale::COMPACT))
+                .into();
+            output.set_pane_grid_inputs(HashMap::from([(CLIENT, inputs)]), true);
+            tab.render(&mut output, None).unwrap();
+            [NEIGHBOUR, floating].map(|id| {
+                let pane = tab.get_pane_with_id(id).unwrap();
+                pane.client_grid_size(CLIENT).is_some()
+            })
+        };
+        assert_eq!(sizes(&mut tab), [true, true], "overlay={overlay}");
+        tab.toggle_pane_fullscreen(agent);
+        assert_eq!(sizes(&mut tab), [false, false], "overlay={overlay}");
+        let width = tab.get_pane_with_id(agent).unwrap().render_geom().cols;
+        assert_eq!(width.as_usize(), 82);
+        tab.toggle_pane_fullscreen(agent);
+        assert_eq!(sizes(&mut tab), [true, true], "overlay={overlay}");
+    }
 }
 
 #[test]

@@ -83,8 +83,8 @@ impl Screen {
                 .or_else(|| entry.requests.iter().find_map(usable));
             (entry.owner, entry.applied) = settled.unzip();
             if let Some(tab) = self.core.tabs.get_mut(&tab_id) {
-                // Only a tiled pane can have its own text size. The request waits for its return.
-                if tab.pane_floats(pane_id) {
+                // An overlay has no text size of its own. The request waits until it is none.
+                if tab.pane_is_overlay(pane_id) {
                     entry.applied = None;
                 }
                 match tab.set_pane_density(pane_id, entry.applied) {

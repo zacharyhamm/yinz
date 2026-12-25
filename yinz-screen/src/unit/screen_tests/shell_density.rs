@@ -408,18 +408,50 @@ fn a_request_waits_until_its_viewer_can_be_sized_for() {
 }
 
 #[test]
-fn a_floating_shell_keeps_the_request_but_not_the_size() {
+fn a_shell_keeps_its_size_as_it_floats_and_returns() {
     let mut rig = Rig::new();
     rig.viewer(FIRST, SIXTEEN);
     rig.compact(FIRST, true);
-    for (floats, cell) in [(true, NORMAL), (false, SIXTEEN)] {
+    let toggle = |rig: &mut Rig, floats| {
         rig.run(ScreenInstruction::TogglePaneEmbedOrFloating {
             target: PaneTarget::Focused(FIRST),
             completion: None,
         });
         let tab = rig.screen.tab_containing_pane(SHELL).unwrap();
-        assert_eq!(tab.pane_floats(SHELL), floats);
-        rig.assert_sized(SHELL, cell);
+        assert_eq!(tab.pane_id_is_floating(&SHELL), floats);
+    };
+    for floats in [true, false] {
+        toggle(&mut rig, floats);
+        rig.assert_sized(SHELL, SIXTEEN);
+    }
+}
+
+#[test]
+fn a_floating_shell_takes_every_size_and_leaves_its_neighbour_alone() {
+    let mut rig = Rig::new();
+    rig.scaled_viewer(FIRST);
+    rig.choose(FIRST, PaneTextSize::Reset);
+    rig.run(ScreenInstruction::TogglePaneEmbedOrFloating {
+        target: PaneTarget::Focused(FIRST),
+        completion: None,
+    });
+    let outer = rig.outer(SHELL);
+    let neighbour = rig.pane(NEIGHBOUR).logical_size();
+    for (choice, percent) in [
+        (PaneTextSize::Smaller, 90),
+        (PaneTextSize::Smaller, 80),
+        (PaneTextSize::Reset, 100),
+        (PaneTextSize::Larger, 110),
+        (PaneTextSize::Larger, 125),
+        (PaneTextSize::Reset, 100),
+    ] {
+        assert_eq!(rig.choose(FIRST, choice), [SHELL], "{percent}");
+        rig.assert_sized(
+            SHELL,
+            scaled_cell(TextScale::from_percent(percent).unwrap()),
+        );
+        assert_eq!(rig.outer(SHELL), outer);
+        assert_eq!(rig.pane(NEIGHBOUR).logical_size(), neighbour);
     }
 }
 

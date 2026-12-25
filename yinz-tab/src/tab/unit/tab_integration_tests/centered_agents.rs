@@ -64,7 +64,7 @@ fn assert_surround(tab: &Tab, id: PaneId, grid: &Grid) {
     }
 }
 
-fn mark_agent(tab: &mut Tab, id: PaneId) {
+pub(super) fn mark_agent(tab: &mut Tab, id: PaneId) {
     tab.set_pane_agent(
         id,
         Some(AgentInfo {

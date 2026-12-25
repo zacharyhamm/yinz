@@ -1208,12 +1208,10 @@ impl Screen {
         );
         output.set_changeable_panes(
             client,
-            geometry
-                .panes
+            scroll
                 .iter()
-                .zip(&scroll)
-                .filter(|(rect, _)| !rect.floating())
-                .map(|(_, entry)| entry.pane)
+                .map(|entry| entry.pane)
+                .filter(|pane| !tab.pane_is_overlay(*pane))
                 .collect(),
         );
         if render.agreement.features & yinz_types::render_negotiation::TALL_TABS != 0

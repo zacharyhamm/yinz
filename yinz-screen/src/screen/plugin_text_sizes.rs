@@ -1,4 +1,4 @@
-//! The default text size of tiled plugin panes, resolved with the host's plugin directories.
+//! The default text size of tiled and floating plugin panes, resolved with the host's plugin directories.
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
