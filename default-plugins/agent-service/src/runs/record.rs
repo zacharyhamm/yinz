@@ -17,7 +17,23 @@ pub(super) struct Queued {
     at_ms: i64,
 }
 
+/// An event of a replaced process, and the pane in the view that the event came after, if there
+/// was one.
+pub(super) type Past = (Queued, Option<AgentPane>);
+
 impl Queued {
+    /// `None` if the event is malformed.
+    fn new(state: &State, event: &AgentEvent, at_ms: i64) -> Option<Self> {
+        Some(Self {
+            owner: state.owner().is_known().then(|| state.owner().clone()),
+            process: state.process_identity(event.pane_id.get()),
+            pane: event.pane_id.get(),
+            kind: event.kind.clone(),
+            hook: AgentHook::from_json(&event.raw).ok()?,
+            at_ms,
+        })
+    }
+
     fn session(&self) -> &str {
         self.hook.session_id().trim()
     }
@@ -84,16 +100,8 @@ impl Runs {
         now_ms: i64,
         backend: &impl Backend,
     ) -> (Vec<PluginCommand>, Result<()>) {
-        let Ok(hook) = AgentHook::from_json(&event.raw) else {
+        let Some(event) = Queued::new(state, event, now_ms) else {
             return (Vec::new(), Ok(()));
-        };
-        let event = Queued {
-            owner: state.owner().is_known().then(|| state.owner().clone()),
-            process: state.process_identity(event.pane_id.get()),
-            pane: event.pane_id.get(),
-            kind: event.kind.clone(),
-            hook,
-            at_ms: now_ms,
         };
         let is_settled = settled_panes(state).is_some() && self.owner == *state.owner();
         if !is_settled || !self.queued.is_empty() {
@@ -105,6 +113,54 @@ impl Runs {
         self.record_event(&event, &mut update, backend, &mut errors);
         self.end_streams(&update);
         (update.commands, combined(errors))
+    }
+
+    /// Keep the events of one process that another has replaced in their pane, each with its time and
+    /// the pane in the view it came after. The next [`settle`](Self::settle) records them.
+    pub(crate) fn keep_replaced(
+        &mut self,
+        state: &State,
+        events: Vec<(AgentEvent, i64, Option<AgentPane>)>,
+    ) {
+        let past = events
+            .into_iter()
+            .filter_map(|(event, at_ms, view)| Some((Queued::new(state, &event, at_ms)?, view)));
+        self.replaced.push(past.collect());
+    }
+
+    /// Record the events of a replaced process and end the run that they leave its pane on.
+    pub(super) fn record_replaced(
+        &mut self,
+        events: &[Past],
+        update: &mut Update,
+        backend: &impl Backend,
+        errors: &mut Vec<String>,
+    ) {
+        let Some(pane) = events.first().map(|(event, _)| event.pane) else {
+            return;
+        };
+        let mut past = Update::new(update.state, update.now_ms);
+        for (event, view) in events {
+            if let Some(view) = view {
+                past.panes.insert(pane, view);
+            }
+            past.now_ms = event.at_ms;
+            self.record_event(event, &mut past, backend, errors);
+        }
+        past.now_ms = update.now_ms;
+        if let Some(last) = self.last_runs.get_mut(&pane) {
+            last.ended = true;
+        }
+        self.end_streams(&past);
+        // These run ids were for the replaced process.
+        self.unseen.remove(&pane);
+        past.commands.retain(|command| {
+            !matches!(command, PluginCommand::SetPaneAgentRun { pane_id, .. }
+                if *pane_id == PaneId::Terminal(TerminalId::new(pane)))
+        });
+        update.commands.append(&mut past.commands);
+        self.finish(pane, RunOutcome::Replaced, Pending::Edit, update);
+        self.predecessors.remove(&pane);
     }
 
     /// Record the events that waited, in order. None of them ends a stream: the rest of a message

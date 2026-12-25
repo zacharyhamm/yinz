@@ -2179,6 +2179,299 @@ fn a_hook_queued_during_a_load_reaches_only_the_process_that_sent_it() {
     }
 }
 
+/// What happens to the pane of an agent, in the order in which the host reports it.
+enum Step {
+    /// A whole report. The pane's process has this serial and this launch command.
+    Report(Option<u64>, &'static str),
+    /// The first half of such a report.
+    Panes(Option<u64>, &'static str),
+    /// The second half.
+    Tabs,
+    Hook(&'static str, &'static str, Value),
+    Command(&'static str),
+}
+
+/// The conversation, outcome and texts of each stored run.
+type History = Vec<(String, agents::RunOutcome, Vec<String>)>;
+
+/// Take a new service through the steps, which the host queues if the service `is_loading`. Returns
+/// its view and the stored history. `running` is what runs in the pane after the steps.
+fn replay(
+    data: &Arc<DataHost>,
+    steps: &[Step],
+    running: &'static str,
+    is_loading: bool,
+) -> (Value, History) {
+    let report = |serial: Option<u64>, launch: &str| {
+        let mut report = session(true);
+        let pane = &mut report.panes.panes.get_mut(&TabPosition::new(0)).unwrap()[0];
+        pane.process.process_serial = serial;
+        pane.process.terminal_command = Some(launch.into());
+        report
+    };
+    let mut reports = steps.iter().filter_map(|step| match step {
+        Step::Report(serial, launch) | Step::Panes(serial, launch) => Some(report(*serial, launch)),
+        _ => None,
+    });
+    // The answers to a service that is loading are newer than the queued events.
+    let (current, running) = if is_loading {
+        (reports.next_back(), running)
+    } else {
+        (reports.next(), "claude")
+    };
+    let base = service_host(data, current.unwrap(), false);
+    let responder: Responder = Arc::new(move |command| {
+        if matches!(command, PluginCommand::GetPaneRunningCommand { .. }) {
+            return Some(json_reply([running]));
+        }
+        base(command)
+    });
+    let mut service =
+        Live::load_with_queued_events(BTreeMap::new(), responder.clone(), None, parent());
+    if !is_loading {
+        service.end_queued_events(&responder);
+    }
+    for step in steps {
+        let event = match step {
+            Step::Report(serial, launch) => {
+                service.update(&Event::PaneUpdate(report(*serial, launch).panes));
+                continue;
+            },
+            // Unlike `Live::update`, send no tabs after the panes.
+            Step::Panes(serial, launch) => Event::PaneUpdate(report(*serial, launch).panes),
+            Step::Tabs => Event::TabUpdate(session(true).tabs),
+            Step::Hook(name, conversation, extra) => {
+                let mut extra = extra.clone();
+                extra["session_id"] = json!(conversation);
+                let Event::AgentEvent(mut event) = hook(name, extra) else {
+                    unreachable!()
+                };
+                event.session_id = Some((*conversation).into());
+                Event::AgentEvent(event)
+            },
+            Step::Command(argv) => Event::CommandChanged(
+                PaneId::Terminal(TerminalId::new(10)),
+                vec![(*argv).into()],
+                true,
+                vec![],
+            ),
+        };
+        service.plugin.update(actor(), event).unwrap();
+    }
+    if is_loading {
+        service.end_queued_events(&responder);
+    }
+    service.take_commands();
+    service.pipe(&message(
+        wire::AGENT_SUBSCRIBE,
+        PipeSource::Plugin(PluginId::new(9)),
+        None,
+    ));
+    let snapshots = pipe_sends(service.take_commands(), wire::AGENT_SNAPSHOT);
+    let view = serde_json::from_str(snapshots[0].message_payload.as_deref().unwrap()).unwrap();
+
+    let stored = |entity| data.fetch(&FetchRequest::entity(entity).in_namespace("shared:yinz"));
+    let entries = agents::rows::entries_from_rows(&stored(agents::rows::ENTRY_ENTITY));
+    let mut history: History = agents::rows::runs_from_rows(&stored(agents::rows::RUN_ENTITY))
+        .into_iter()
+        .map(|run| {
+            assert_eq!(
+                run.ended_at_ms.is_none(),
+                run.outcome == agents::RunOutcome::Active
+            );
+            let entries = entries.get(&run.id).into_iter().flatten();
+            let texts = entries.map(|entry| entry.text.clone()).collect();
+            (run.session_id, run.outcome, texts)
+        })
+        .collect();
+    history.sort_by(|a, b| a.0.cmp(&b.0));
+    (view, history)
+}
+
+/// The history and the view after a rerun must not depend on whether the service was loading.
+#[test]
+fn a_rerun_during_a_load_ends_like_one_after_it() {
+    use agents::RunOutcome::{Active, Completed, Replaced};
+    use Step::*;
+    const OLD: &str = "conversation-1";
+    const NEW: &str = "conversation-2";
+    let prompt = |session, text: &str| Hook("UserPromptSubmit", session, json!({"prompt":text}));
+    let stop = |session, text: &str| Hook("Stop", session, json!({"last_assistant_message":text}));
+    let end = |session| Hook("SessionEnd", session, json!({}));
+    let old_run = |outcome| (OLD, outcome, vec!["question", "answer"]);
+
+    // The steps, the command that runs at the end, the detected agent and the stored runs.
+    let cases = [
+        (
+            "rerun as a shell",
+            vec![
+                Report(None, "claude"),
+                prompt(OLD, "question"),
+                stop(OLD, "answer"),
+                Report(Some(1), "sh"),
+            ],
+            ("sh", None),
+            vec![old_run(Replaced)],
+        ),
+        (
+            "second rerun as the same agent",
+            vec![
+                Report(Some(1), "claude"),
+                prompt(OLD, "question"),
+                stop(OLD, "answer"),
+                Report(Some(2), "claude"),
+            ],
+            ("claude", Some("claude")),
+            vec![old_run(Replaced)],
+        ),
+        (
+            "the conversation ended before the rerun",
+            vec![
+                Report(None, "claude"),
+                prompt(OLD, "question"),
+                stop(OLD, "answer"),
+                end(OLD),
+                Report(Some(1), "sh"),
+            ],
+            ("sh", None),
+            vec![old_run(Completed)],
+        ),
+        (
+            "a new conversation after the rerun",
+            vec![
+                Report(None, "claude"),
+                prompt(OLD, "question"),
+                stop(OLD, "answer"),
+                Report(Some(1), "claude"),
+                prompt(NEW, "next"),
+            ],
+            ("claude", Some("claude")),
+            vec![old_run(Replaced), (NEW, Active, vec!["next"])],
+        ),
+        (
+            "the same conversation after the rerun",
+            vec![
+                Report(None, "claude"),
+                prompt(OLD, "question"),
+                stop(OLD, "answer"),
+                Report(Some(1), "claude"),
+                prompt(OLD, "next"),
+            ],
+            ("claude", Some("claude")),
+            vec![(OLD, Active, vec!["question", "answer", "next"])],
+        ),
+        (
+            "two reruns",
+            vec![
+                Report(None, "claude"),
+                prompt(OLD, "question"),
+                stop(OLD, "answer"),
+                Report(Some(1), "claude"),
+                prompt(NEW, "next"),
+                Report(Some(2), "sh"),
+            ],
+            ("sh", None),
+            vec![old_run(Replaced), (NEW, Replaced, vec!["next"])],
+        ),
+        (
+            "a command between the two reports of the rerun",
+            vec![
+                Report(None, "claude"),
+                prompt(OLD, "question"),
+                stop(OLD, "answer"),
+                Panes(Some(1), "sh"),
+                Command("claude"),
+                Tabs,
+            ],
+            ("claude", Some("claude")),
+            vec![old_run(Replaced)],
+        ),
+        (
+            "a command and a prompt between the two reports of the rerun",
+            vec![
+                Report(None, "claude"),
+                prompt(OLD, "question"),
+                stop(OLD, "answer"),
+                Panes(Some(1), "sh"),
+                Command("claude"),
+                prompt(NEW, "next"),
+                Tabs,
+            ],
+            ("claude", Some("claude")),
+            vec![old_run(Replaced), (NEW, Active, vec!["next"])],
+        ),
+    ];
+    for (case, steps, (command, detected), expected) in &cases {
+        for is_loading in [false, true] {
+            let case = format!("{case}, loading: {is_loading}");
+            let data = DataHost::new("agent-service-parity");
+            let (view, history) = replay(&data, steps, command, is_loading);
+            let pane = &view["panes"][0];
+            assert_eq!(pane["command"], *command, "{case} {view}");
+            assert_eq!(pane["detected"], json!(detected), "{case} {view}");
+            let active = expected.iter().find(|(_, outcome, _)| *outcome == Active);
+            assert_eq!(
+                view["hooks"]["10"]["session_id"].as_str(),
+                active.map(|(conversation, ..)| *conversation),
+                "{case} {view}"
+            );
+            let expected: History = expected
+                .iter()
+                .map(|(conversation, outcome, texts)| {
+                    let texts = texts.iter().map(|text| (*text).to_owned()).collect();
+                    ((*conversation).to_owned(), *outcome, texts)
+                })
+                .collect();
+            assert_eq!(history, expected, "{case}");
+        }
+    }
+}
+
+#[test]
+fn a_rerun_during_a_load_keeps_the_hooks_of_a_stored_run() {
+    let prompt = |text| Step::Hook("UserPromptSubmit", "conversation-1", json!({"prompt":text}));
+    let data = DataHost::new("agent-service-parity");
+    let earlier = [Step::Report(None, "claude"), prompt("earlier")];
+    let (_, history) = replay(&data, &earlier, "claude", false);
+    assert_eq!(history[0].1, agents::RunOutcome::Active);
+    let rerun = [
+        Step::Report(None, "claude"),
+        prompt("queued"),
+        Step::Report(Some(1), "sh"),
+    ];
+    let (_, history) = replay(&data, &rerun, "sh", true);
+    let expected = (
+        "conversation-1".to_owned(),
+        agents::RunOutcome::Replaced,
+        vec!["earlier".to_owned(), "queued".to_owned()],
+    );
+    assert_eq!(history, [expected]);
+}
+
+/// The host sent the panes of the old process, but no tabs with them.
+#[test]
+fn a_rerun_before_the_first_view_does_not_give_the_new_process_the_old_hooks() {
+    let steps = [
+        Step::Panes(None, "claude"),
+        Step::Hook(
+            "UserPromptSubmit",
+            "conversation-1",
+            json!({"prompt":"queued"}),
+        ),
+        Step::Report(Some(1), "sh"),
+    ];
+    let data = DataHost::new("agent-service-parity");
+    let (view, history) = replay(&data, &steps, "sh", true);
+    assert!(view["panes"][0]["detected"].is_null(), "{view}");
+    assert!(view["hooks"].get("10").is_none(), "{view}");
+    let expected = (
+        "conversation-1".to_owned(),
+        agents::RunOutcome::Replaced,
+        vec!["queued".to_owned()],
+    );
+    assert_eq!(history, [expected]);
+}
+
 /// The agent started and left its shell while the service loaded.
 #[test]
 fn an_agent_that_left_during_a_load_is_never_shown() {

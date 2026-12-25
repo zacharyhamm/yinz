@@ -1,5 +1,7 @@
+use crate::state::ProcessIdentity;
 use crate::*;
 use agent_proto::{
+    agents::AgentPane,
     service_api,
     store::{self, Backend},
     wire,
@@ -59,6 +61,22 @@ enum Received {
     Event(Event),
     Pipe(PipeMessage),
 }
+/// A hook that nothing can judge before the first view, or what its pane did after it.
+struct Waiting {
+    pane: TerminalId,
+    event: Event,
+    at_ms: i64,
+    /// The process that the pane had in the last report, if a report had shown the pane.
+    process: Option<ProcessIdentity>,
+    /// The pane in the settled view that the event belongs to. `None` until there is one.
+    view: Option<AgentPane>,
+}
+impl Waiting {
+    /// Whether the pane was rerun after this event. Every rerun gives the pane a new serial.
+    fn is_before(&self, (serial, _): &ProcessIdentity) -> bool {
+        serial.is_some() && self.process.as_ref().is_some_and(|(old, _)| old != serial)
+    }
+}
 /// What the host answered while the plugin loaded, and what arrived since.
 ///
 /// The host queues events while a plugin loads, so the answers are newer than the events that
@@ -69,9 +87,8 @@ struct Startup {
     session: SessionInfo,
     lookups: BTreeMap<TerminalId, BootstrapLookup>,
     effects: Effects,
-    /// Hooks, which nothing can judge before the first view, and what their panes did after them.
-    /// They keep their order: a hook applied after its agent has left would bring the agent back.
-    observations: Vec<(TerminalId, Event)>,
+    /// These keep their order: a hook applied after its agent has left would bring the agent back.
+    observations: Vec<Waiting>,
     held: Vec<Received>,
     /// The service's own hello came back, so every event that was queued before it has too.
     caught_up: bool,
@@ -294,14 +311,15 @@ impl Service {
     /// Complete the view with the observations that waited for it and show it for the first time.
     /// Then handle everything else that waited.
     fn finish_startup(&mut self, db: &Db) {
+        self.part_from_replaced(&Effects::default());
         let Some(startup) = self.startup.take() else {
             return;
         };
         let mut effects = startup.effects;
         effects.append(self.bootstrap(db, startup.session, startup.lookups));
         self.apply(db, effects);
-        for (_, event) in startup.observations {
-            if let Some(effects) = self.observe(event, db) {
+        for waiting in startup.observations {
+            if let Some(effects) = self.observe(waiting.event, db) {
                 self.apply(db, effects);
             }
         }
@@ -319,8 +337,38 @@ impl Service {
             }
         }
     }
+    /// Take the observations of replaced processes out of those that wait. What such a process did
+    /// is not the new one's, but its hooks still belong in the history.
+    fn part_from_replaced(&mut self, effects: &Effects) {
+        let Some(startup) = &mut self.startup else {
+            return;
+        };
+        let mut replaced = BTreeMap::<_, Vec<_>>::new();
+        for mut waiting in std::mem::take(&mut startup.observations) {
+            let pane = waiting.pane;
+            let is_replaced = waiting.view.is_some()
+                && effects.panes.contains(&(pane, PaneChange::Replaced))
+                || waiting.is_before(&self.state.process_identity(pane.get()));
+            if !is_replaced {
+                if waiting.view.is_none()
+                    && let Some(view) = self.state.settled_pane(pane)
+                {
+                    waiting.view = Some(view.clone());
+                    waiting.process = Some(self.state.process_identity(pane.get()));
+                }
+                startup.observations.push(waiting);
+            } else if let Event::AgentEvent(event) = waiting.event {
+                let hook = (event, waiting.at_ms, waiting.view);
+                replaced.entry(pane).or_default().push(hook);
+            }
+        }
+        for hooks in replaced.into_values() {
+            self.runs.keep_replaced(&self.state, hooks);
+        }
+    }
     /// Take in what arrives before the queued events have ended. Returns it once they have.
     fn receive(&mut self, received: Received, db: &Db) -> Option<Received> {
+        let at_ms = self.now();
         let Some(startup) = &mut self.startup else {
             return Some(received);
         };
@@ -338,22 +386,31 @@ impl Service {
                 return Some(received);
             },
             Received::Event(event) if is_observation(&event) => {
+                // After a rerun, only a hook of the new process holds the later events of the pane.
                 if let Some(pane) = observed_pane(&event)
+                    && let process = self.state.process_identity(pane.get())
                     && (matches!(event, Event::AgentEvent(_))
-                        || startup.observations.iter().any(|(held, _)| *held == pane))
+                        || startup
+                            .observations
+                            .iter()
+                            .any(|held| held.pane == pane && !held.is_before(&process)))
                 {
-                    startup.observations.push((pane, event));
+                    let is_reported = self.state.live_terminals().contains(&pane.get());
+                    startup.observations.push(Waiting {
+                        pane,
+                        event,
+                        at_ms,
+                        process: is_reported.then_some(process),
+                        view: self.state.settled_pane(pane).cloned(),
+                    });
                 } else if let Some(mut effects) = self.observe(event, db) {
                     logged(
                         db,
                         self.state
                             .apply_cleanup(std::mem::take(&mut effects.cleanup), db),
                     );
+                    self.part_from_replaced(&effects);
                     if let Some(startup) = &mut self.startup {
-                        // What a replaced process did is not the new one's.
-                        startup.observations.retain(|(pane, _)| {
-                            !effects.panes.contains(&(*pane, PaneChange::Replaced))
-                        });
                         startup.effects.append(effects);
                     }
                 }

@@ -24,7 +24,7 @@ impl DataHost {
         Self::with_clock(owner, Arc::new(AtomicU64::new(1_700_000_000_000)))
     }
     pub(crate) fn with_clock(owner: &str, clock: Arc<AtomicU64>) -> Arc<Self> {
-        let root = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir_in(yinz_test_support::synced_fixture_parent()).unwrap();
         let backend = SqlitePluginDataBackend::with_clock(root.path(), move || {
             clock.load(Ordering::SeqCst) as i64
         });

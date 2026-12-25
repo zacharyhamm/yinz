@@ -161,6 +161,8 @@ pub struct Runs {
     capture: Capture,
     /// Events that came before a view they can be judged by.
     queued: Vec<record::Queued>,
+    /// The events of each process that was replaced before a view could judge them.
+    replaced: Vec<Vec<record::Past>>,
     /// The last run that each pane's agent left while the pane stayed, for a context clear.
     predecessors: BTreeMap<u32, record::Predecessor>,
     /// Runs to summarize, in the order they ended.
@@ -320,6 +322,9 @@ impl Runs {
         let mut errors = Vec::new();
         let mut update = Update::new(state, now_ms);
         self.observe_published(&update);
+        for events in std::mem::take(&mut self.replaced) {
+            self.record_replaced(&events, &mut update, backend, &mut errors);
+        }
         let view = self.view(&update, visible, &ended, backend, &mut errors);
         let (mut settled, closing) = self.keep_held(&ended, &view, &mut update);
         // A waiting pane that takes one of these runs opens it again before this returns.

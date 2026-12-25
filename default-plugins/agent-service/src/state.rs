@@ -141,6 +141,9 @@ impl Checkout {
     }
 }
 
+/// The serial and the host of the process in a pane. A pane has no serial before its first rerun.
+pub(crate) type ProcessIdentity = (Option<u64>, Option<String>);
+
 pub struct State {
     owner: Owner,
     pub(crate) providers: Vec<AgentProvider>,
@@ -366,7 +369,7 @@ impl State {
         )
     }
 
-    pub(crate) fn process_identity(&self, id: u32) -> (Option<u64>, Option<String>) {
+    pub(crate) fn process_identity(&self, id: u32) -> ProcessIdentity {
         if let Some(manifest) = &self.pending_manifest {
             return manifest
                 .panes
@@ -706,6 +709,12 @@ impl State {
             .iter()
             .flatten()
             .chain(&self.view.suppressed_panes)
+    }
+
+    /// A pane of the current view, unless a newer report is about to replace the view.
+    pub(crate) fn settled_pane(&self, id: TerminalId) -> Option<&AgentPane> {
+        self.all_panes()
+            .find(|pane| pane.pane_id == id.get() && !self.is_settling())
     }
 
     pub(crate) fn pane_mut(&mut self, id: u32) -> Option<&mut AgentPane> {
