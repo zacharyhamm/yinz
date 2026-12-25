@@ -220,13 +220,9 @@ impl Session {
     /// What `send` delivered to the owner and to the observer.
     fn delivered(&self, send: impl FnOnce(&Self)) -> [Vec<String>; 2] {
         let read = |dir: &Path| -> Vec<String> {
-            std::fs::read_to_string(dir.join("calls"))
-                .unwrap()
-                .lines()
-                .filter_map(|line| line.strip_prefix("piped "))
-                .filter(|line| !line.starts_with("marker "))
-                .map(str::to_owned)
-                .collect()
+            let mut piped = logged(dir, "piped ");
+            piped.retain(|line| !line.starts_with("marker "));
+            piped
         };
         let before = [&self.owner, &self.observer].map(|dir| read(dir).len());
         send(self);
@@ -321,14 +317,28 @@ fn named_command_routing_leaves_other_messages_unchanged() {
     }
 }
 
-/// The lines a plugin's peer logged that start with `prefix`.
+/// The complete lines a plugin's peer logged that start with `prefix`, without it. The peer writes
+/// a line in several pieces, so the last one can still lack its text or its end.
 fn logged(dir: &Path, prefix: &str) -> Vec<String> {
     std::fs::read_to_string(dir.join("calls"))
         .unwrap()
-        .lines()
-        .filter_map(|line| line.strip_prefix(prefix))
+        .split_inclusive('\n')
+        .filter_map(|line| line.strip_suffix('\n')?.strip_prefix(prefix))
         .map(str::to_owned)
         .collect()
+}
+
+#[test]
+fn named_command_log_leaves_out_the_line_being_written() {
+    let directory = tempdir().unwrap();
+    let written = |text: &str| {
+        std::fs::write(directory.path().join("calls"), text).unwrap();
+        logged(directory.path(), "result ")
+    };
+    assert!(written("call 1\nresult ").is_empty());
+    assert!(written("call 1\nresult {}").is_empty());
+    assert_eq!(written("call 1\nresult {}\n"), ["{}"]);
+    assert_eq!(written("result {}\nresult "), ["{}"]);
 }
 
 #[test]

@@ -60,7 +60,9 @@ fn clipboard_history_preserves_content_and_duplicates_after_reopen() {
 
 #[test]
 fn clipboard_history_scopes_concurrent_writers_by_host_and_session() {
-    let dir = tempfile::tempdir().unwrap();
+    // In memory where the host allows it: a writer waits for the others at most five seconds, and
+    // on a busy disk the syncs of creating the database can outlast that.
+    let dir = tempfile::tempdir_in(yinz_test_support::synced_fixture_parent()).unwrap();
     std::thread::scope(|scope| {
         for (host, session) in [("a", "one"), ("a", "two"), ("b", "one")] {
             let path = dir.path();
@@ -91,7 +93,7 @@ fn clipboard_history_reports_storage_errors() {
 
 #[test]
 fn clipboard_worker_drains_in_order_and_continues_after_a_storage_error() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir_in(yinz_test_support::synced_fixture_parent()).unwrap();
     let data = PluginDataStore::new(dir.path());
     let (to_plugin, receiver) = channels::unbounded();
     let senders = ThreadSenders {
@@ -152,7 +154,7 @@ fn clipboard_worker_drains_in_order_and_continues_after_a_storage_error() {
 
 #[test]
 fn clipboard_update_pause_flushes_preceding_writes_and_holds_following_writes() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir_in(yinz_test_support::synced_fixture_parent()).unwrap();
     let data = PluginDataStore::new(dir.path());
     let (shutdown, mut finished) = tokio::sync::mpsc::channel(1);
     let writer = start_worker(
