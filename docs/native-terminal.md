@@ -1632,6 +1632,7 @@ turning the setting off takes effect at once, and turning it on at the window's 
 Typed text is drawn early only when all of these hold:
 
 - The link is slow: round trips above about 60 ms. Once shown, it continues until they fall to about 40 ms.
+  A letter that takes longer because the program or a computer is busy does not make the link count as slow.
   A new connection counts as slow until it is measured. If its round trips are between these two values, letters
   are drawn early from the start, and between about 100 and 160 ms they are underlined from the start.
 - The program has echoed a letter that you typed since the last Enter, click or other pointer input, or key that

@@ -85,14 +85,8 @@ const SHOW_ABOVE: Duration = Duration::from_millis(60);
 const HIDE_AT: Duration = Duration::from_millis(40);
 const UNDERLINE_ABOVE: Duration = Duration::from_millis(160);
 const PLAIN_AT: Duration = Duration::from_millis(100);
-/// The weight of a new latency measurement is one part in this many.
-const SMOOTHING: u32 = 8;
-/// The most that one measurement counts. A stall then cannot lift a latency at or below
-/// [`HIDE_AT`] above [`SHOW_ABOVE`], and a steadily slow link still reaches every threshold.
-const MAX_SAMPLE: Duration = Duration::from_millis(
-    SMOOTHING as u64 * SHOW_ABOVE.as_millis() as u64
-        - (SMOOTHING as u64 - 1) * HIDE_AT.as_millis() as u64,
-);
+/// How many of the newest latency measurements count.
+const RECENT: usize = 8;
 /// Input this old that the program has not shown marks its prediction as unconfirmed. The window's
 /// notice about a silent tunnel takes as long.
 const UNANSWERED: Duration = Duration::from_secs(3);
@@ -840,26 +834,29 @@ impl Predictor {
         self.restart_after_empty();
     }
 
-    /// The program shows `text`, which includes the first `edits` pending edits.
-    fn show(&mut self, text: Vec<char>, edits: usize) {
+    /// The program shows `text`, which includes the first `edits` pending edits. Returns the newest
+    /// edit that must have been echoed for that, unless `text` was shown before.
+    fn show(&mut self, text: Vec<char>, edits: usize) -> Option<Edit> {
         self.unsettled.extend(self.pending.drain(..edits));
-        // Only the edits up to the first that gives `text` must have been echoed.
-        if self.base != text {
-            let echoed = self.echoed;
-            let mut shown = std::mem::take(&mut self.base);
-            let first = self
-                .unsettled
-                .iter()
-                .filter(|edit| edit.number > echoed)
-                .find(|edit| {
-                    edit.change.apply(&mut shown);
-                    shown == text
-                });
-            if let Some(edit) = first {
-                self.echoed = edit.number;
-            }
+        if self.base == text {
+            return None;
         }
-        self.base = text;
+        // Only the edits up to the first that gives `text` must have been echoed.
+        let echoed = self.echoed;
+        let mut shown = std::mem::replace(&mut self.base, text);
+        let first = self
+            .unsettled
+            .iter()
+            .filter(|edit| edit.number > echoed)
+            .find(|edit| {
+                edit.change.apply(&mut shown);
+                shown == self.base
+            })
+            .copied();
+        if let Some(edit) = first {
+            self.echoed = edit.number;
+        }
+        first
     }
 
     /// Drop the edits that the server has handled and the program has echoed.
@@ -874,12 +871,6 @@ impl Predictor {
         });
     }
 
-    fn measure(&mut self, edits: usize, now: Instant) {
-        if let Some(newest) = edits.checked_sub(1).and_then(|at| self.pending.get(at)) {
-            self.speed.record(now.saturating_duration_since(newest.at));
-        }
-    }
-
     /// Find the text a frame shows after an echo was proven.
     fn follow(&mut self, before: Option<&View>, view: &View, now: Instant) {
         let handled = self.handled_edits();
@@ -887,8 +878,12 @@ impl Predictor {
             Found::State(state) => {
                 self.middle |= before.is_some_and(|before| view.pushed_text_since(before));
                 self.confirm_composer(&state.text, view);
-                self.measure(state.edits, now);
-                self.show(state.text, state.edits);
+                let drawn = state.edits < self.pending.len();
+                // The other edits can still be on their way, and would look too fast.
+                if let Some(echoed) = self.show(state.text, state.edits) {
+                    self.speed
+                        .record(now.saturating_duration_since(echoed.at), drawn);
+                }
                 self.anchor = Some(state.anchor);
                 self.matched = true;
             },
@@ -1018,13 +1013,15 @@ impl Predictor {
             self.arrived.clear();
             return;
         }
-        self.measure(edits, now);
         let standing = view.standing(&text);
         // `edits` are the fewest that explain the echo, and programs echo in order.
-        let newest = self.pending[edits - 1].number;
+        let newest = self.pending[edits - 1];
+        // No text of this run was drawn before its first echo.
+        self.speed
+            .record(now.saturating_duration_since(newest.at), false);
         self.settled.clone_from(&self.base);
         self.show(text[text.len() - standing..].to_vec(), edits);
-        self.echoed = newest;
+        self.echoed = newest.number;
         self.joined = !view.starts_word(view.column - standing);
         self.anchor = Some(Anchor {
             column: view.column - standing,
@@ -1560,7 +1557,9 @@ impl Fit {
 /// How slow the link is, and what that asks for.
 #[derive(Debug, Clone)]
 struct Speed {
-    latency: Option<Duration>,
+    /// The newest measurements, oldest first. Each is a round trip and whatever time the program
+    /// and both computers took.
+    recent: VecDeque<Duration>,
     show: bool,
     underline: bool,
 }
@@ -1569,7 +1568,7 @@ impl Default for Speed {
     /// The link counts as slow until it is measured.
     fn default() -> Self {
         Self {
-            latency: None,
+            recent: VecDeque::with_capacity(RECENT),
             show: true,
             underline: true,
         }
@@ -1577,15 +1576,33 @@ impl Default for Speed {
 }
 
 impl Speed {
-    fn record(&mut self, sample: Duration) {
-        let sample = sample.min(MAX_SAMPLE);
-        let latency = match self.latency {
-            Some(latency) => (latency * (SMOOTHING - 1) + sample) / SMOOTHING,
-            None => sample,
+    /// The shortest recent measurement after the `left_out` shortest ones, or the shortest of all
+    /// until there are [`RECENT`]. A busy program or computer only ever adds time, so the shortest
+    /// ones are closest to the link's own. An average would follow every stall, and text would be
+    /// drawn early for a few letters and then not, in the middle of a word.
+    fn latency(&self, left_out: usize) -> Option<Duration> {
+        let mut sorted: Vec<_> = self.recent.iter().copied().collect();
+        sorted.sort_unstable();
+        let left_out = if sorted.len() == RECENT { left_out } else { 0 };
+        sorted.get(left_out).copied()
+    }
+
+    /// Add a measurement. `drawn` tells that text is still drawn early after it. Such text would
+    /// vanish until its echo, so the link counts as fast only once there is none.
+    ///
+    /// The link becomes slow by the second shortest measurement, in case the shortest matched an
+    /// echo to the wrong key. It becomes fast once half of them are short, because a link with
+    /// jitter always has a few that are.
+    fn record(&mut self, sample: Duration, drawn: bool) {
+        if self.recent.len() == RECENT {
+            self.recent.pop_front();
+        }
+        self.recent.push_back(sample);
+        let (Some(low), Some(middle)) = (self.latency(1), self.latency(RECENT / 2 - 1)) else {
+            return;
         };
-        self.latency = Some(latency);
-        self.show = latency > SHOW_ABOVE || (self.show && latency > HIDE_AT);
-        self.underline = latency > UNDERLINE_ABOVE || (self.underline && latency > PLAIN_AT);
+        self.show = low > SHOW_ABOVE || (self.show && (drawn || middle > HIDE_AT));
+        self.underline = low > UNDERLINE_ABOVE || (self.underline && middle > PLAIN_AT);
     }
 }
 

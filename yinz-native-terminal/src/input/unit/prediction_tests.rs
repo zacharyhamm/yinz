@@ -757,8 +757,7 @@ fn text_without_an_answer_is_underlined_after_a_while() {
     let underline = |window: &Window| window.predictor.prediction().map(|it| it.underline);
     for after_enter in [false, true] {
         let mut window = Window::echoed(40, "a");
-        window.predictor.speed.latency = Some(Duration::from_millis(90));
-        window.predictor.speed.underline = false;
+        window.predictor.speed = measured(&[90, 90]);
         assert_eq!(window.predictor.overdue_at(), None);
         window.press('b');
         let overdue = window.now + UNANSWERED;
@@ -777,7 +776,7 @@ fn text_without_an_answer_is_underlined_after_a_while() {
         assert_eq!(underline(&window), Some(true));
         assert_eq!(window.predictor.overdue_at(), None);
 
-        // An answer to the oldest input ends it, although the stall counts as latency once.
+        // An answer to the oldest input ends it, and the stall does not count as latency.
         window.now = overdue - STEP;
         window.line("$ ab", Some(2));
         assert_eq!(underline(&window), Some(false));
@@ -1721,46 +1720,46 @@ fn a_hidden_cursor_before_the_last_character_keeps_the_prediction() {
 
 // Speed.
 
+/// The speed after these measurements, in milliseconds, with nothing drawn early after any.
+fn measured(latencies: &[u64]) -> Speed {
+    let mut speed = Speed::default();
+    for latency in latencies {
+        speed.record(Duration::from_millis(*latency), false);
+    }
+    speed
+}
+
+/// Type a letter, let it be echoed after `latency`, and return the prediction for the next one.
+fn echo_after(window: &mut Window, line: &mut String, latency: u64) -> Option<Prediction> {
+    window.press('a');
+    line.push('a');
+    window.now += Duration::from_millis(latency);
+    let handled = window.sent;
+    window.paint_now(Some(handled), |painter| {
+        painter.text(0, 0, line);
+        painter.cursor(0, line.len(), CursorShape::Block);
+    });
+    // A pending character makes the decision visible.
+    window.press('#');
+    let prediction = window.predictor.prediction();
+    window.erase(1);
+    prediction
+}
+
 #[test]
 fn predictions_follow_the_measured_latency() {
     let mut window = Window::at(200, "$ ");
     let mut line = "$ ".to_owned();
-    let letters = "abcdefghijklmnopqrstuvwxyz".chars().cycle();
+    let mut seen = Vec::new();
     // Slow, then fast enough to drop the underline and later the text, then slow again.
-    let latencies = [120, 100, 0, 0, 660]
-        .into_iter()
-        .chain([0; 16])
-        .chain([500; 3]);
-    let mut smoothed: Option<f64> = None;
-    let mut shows = true;
-    let mut underlines = true;
-    let mut seen = BTreeSet::new();
-    for (latency, typed) in latencies.zip(letters) {
-        window.press(typed);
-        line.push(typed);
-        window.now += Duration::from_millis(latency);
-        let handled = window.sent;
-        window.paint_now(Some(handled), |painter| {
-            painter.text(0, 0, &line);
-            painter.cursor(0, line.len(), CursorShape::Block);
-        });
-        // One measurement counts for at most 200 ms.
-        let sample = latency.min(200) as f64;
-        let value = smoothed.map_or(sample, |old| (old * 7.0 + sample) / 8.0);
-        smoothed = Some(value);
-        shows = value > 60.0 || (shows && value > 40.0);
-        underlines = value > 160.0 || (underlines && value > 100.0);
-        seen.insert((shows, underlines));
-        // A pending character makes the decision visible.
-        window.press('#');
-        assert_eq!(
-            window.predictor.prediction().map(|it| it.underline),
-            shows.then_some(underlines),
-            "at {value} ms"
-        );
-        window.erase(1);
+    for latency in [180, 90, 20, 500].into_iter().flat_map(|it| [it; RECENT]) {
+        let prediction = echo_after(&mut window, &mut line, latency);
+        let underline = prediction.map(|it| it.underline);
+        if seen.last() != Some(&underline) {
+            seen.push(underline);
+        }
     }
-    assert_eq!(seen.len(), 3, "each state is reached: {seen:?}");
+    assert_eq!(seen, [Some(true), Some(false), None, Some(true)]);
 }
 
 #[test]
@@ -1778,67 +1777,142 @@ fn a_link_counts_as_slow_until_the_first_measurement() {
         (101, true, true),
         (161, true, true),
     ] {
-        let mut speed = Speed::default();
-        speed.record(Duration::from_millis(milliseconds));
+        let speed = measured(&[milliseconds]);
         assert_eq!((speed.show, speed.underline), (show, underline));
     }
 
-    let mut speed = Speed::default();
-    speed.record(Duration::from_millis(20));
-    assert_eq!((speed.show, speed.underline), (false, false));
-    // 42.5 ms, then exactly 60 ms, which does not show yet.
-    speed.record(Duration::from_millis(200));
-    speed.record(Duration::from_micros(182_500));
-    assert_eq!(speed.latency, Some(Duration::from_millis(60)));
-    assert_eq!((speed.show, speed.underline), (false, false));
-    speed.record(Duration::from_millis(68));
-    assert_eq!((speed.show, speed.underline), (true, false));
-    // Exactly 160 ms is not underlined yet.
-    speed.latency = Some(Duration::from_millis(155));
-    speed.record(Duration::from_millis(195));
-    assert_eq!(speed.latency, Some(Duration::from_millis(160)));
-    assert_eq!((speed.show, speed.underline), (true, false));
-    speed.record(Duration::from_millis(168));
-    assert_eq!((speed.show, speed.underline), (true, true));
+    // Exactly 60 ms does not show yet, and exactly 160 ms is not underlined yet.
+    for (milliseconds, show, underline) in [
+        (60, false, false),
+        (61, true, false),
+        (160, true, false),
+        (161, true, true),
+    ] {
+        let mut speed = measured(&[20]);
+        for _ in 0..RECENT {
+            speed.record(Duration::from_millis(milliseconds), false);
+        }
+        assert_eq!((speed.show, speed.underline), (show, underline));
+    }
 }
 
+/// Busy programs and computers stall again and again. Letters drawn early for a few keys and then
+/// not would make typing stutter.
 #[test]
-fn one_stall_does_not_make_a_fast_link_slow() {
-    assert_eq!(MAX_SAMPLE, Duration::from_millis(200));
-    for latency in [20, 30, 40].map(Duration::from_millis) {
-        let mut speed = Speed::default();
-        speed.record(latency);
-        speed.record(Duration::from_secs(5));
-        assert!(!speed.show, "after a stall at {latency:?}");
-        for _ in 0..100 {
-            speed.record(latency);
-            assert!(!speed.show, "after a stall at {latency:?}");
+fn stalls_do_not_make_a_fast_link_slow() {
+    for latency in [5, 20, 40] {
+        let mut window = Window::at(400, "$ ");
+        let mut line = "$ ".to_owned();
+        for key in 0..100 {
+            // Up to three in a row, and never fewer than two answers without one in `RECENT`.
+            let stalls = key > 0 && matches!(key % 5, 1..=3);
+            let latency = if stalls { 700 } else { latency };
+            assert_eq!(
+                echo_after(&mut window, &mut line, latency),
+                None,
+                "after key {key} at {latency} ms"
+            );
         }
     }
 }
 
-/// The first measurement cannot tell a stall from a slow link, so predictions still show for a
-/// while.
+/// The first measurement cannot tell a stall from a slow link, but the next one does.
 #[test]
 fn a_stall_as_the_first_measurement_wears_off() {
-    for (latency, keys) in [(20, 17), (30, 22), (39, 39)] {
-        let mut speed = Speed::default();
-        speed.record(Duration::from_secs(5));
-        let mut measured = 0;
-        while speed.show {
-            speed.record(Duration::from_millis(latency));
-            measured += 1;
-        }
-        assert_eq!(measured, keys, "at {latency} ms");
+    assert!(measured(&[5000]).show);
+    assert!(!measured(&[5000, 20]).show);
+}
+
+/// An echo that is matched to the wrong key can look too fast.
+#[test]
+fn one_short_measurement_does_not_make_a_slow_link_fast() {
+    let mut speed = measured(&[150; RECENT]);
+    for latency in [0].into_iter().chain([150; RECENT]) {
+        speed.record(Duration::from_millis(latency), false);
+        assert!(speed.show && speed.underline == measured(&[150]).underline);
     }
+}
+
+/// On a link with jitter, a few answers are always quick. Drawing must not stop and start for them.
+#[test]
+fn a_few_quick_answers_do_not_make_a_slow_link_fast() {
+    let mut speed = measured(&[90; RECENT]);
+    for latency in [90, 35, 80, 100, 38, 75, 110, 95].repeat(10) {
+        speed.record(Duration::from_millis(latency), false);
+        assert!(speed.show, "after {latency} ms");
+    }
+    // Half of them do.
+    let mut speed = measured(&[90; RECENT]);
+    let shows = [35; RECENT / 2].map(|latency| {
+        speed.record(Duration::from_millis(latency), false);
+        speed.show
+    });
+    assert_eq!(shows, [true, true, true, false]);
+}
+
+/// The count of a letter comes before its echo if the program is busy. A Backspace typed since then
+/// leaves the text as the frame shows it, but the program cannot have answered it yet.
+#[test]
+fn a_letter_deleted_before_its_echo_is_not_a_short_measurement() {
+    let soon = Duration::from_millis(10);
+
+    let mut window = Window::in_composer();
+    window.press('h');
+    window.wait(400);
+    window.erase(1);
+    window.now -= STEP - soon;
+    window.composer("", Some(1));
+    window.press('x');
+    window.draws(0, "x");
+
+    // The late echo of the first `c` looks like that of the second one.
+    let mut window = Window::echoed(40, "ab");
+    window.press('c');
+    window.wait(400);
+    window.erase(1);
+    window.now -= STEP - soon;
+    window.line("$ ab", Some(3));
+    window.press('c');
+    window.now -= STEP - soon;
+    window.line("$ abc", Some(3));
+    window.press('d');
+    window.draws(0, "d");
+    let shortest = window.predictor.speed.recent.iter().min();
+    assert_eq!(shortest, Some(&STEP));
+}
+
+#[test]
+fn a_link_that_becomes_fast_hides_no_drawn_letter() {
+    let mut window = Window::at(40, "$ ");
+    let show = |window: &mut Window, line: &str| {
+        window.now += Duration::from_millis(10);
+        window.paint_now(None, |painter| {
+            painter.text(0, 0, line);
+            painter.cursor(0, line.len(), CursorShape::Block);
+        });
+    };
+    window.press('a');
+    window.line("$ a", None);
+    window.type_text("bcd");
+    window.draws(0, "bcd");
+    // These short measurements make the link fast, but the letters are on the screen already.
+    show(&mut window, "$ ab");
+    window.draws(0, "cd");
+    show(&mut window, "$ abc");
+    window.draws(0, "d");
+    // Letters typed on are drawn as well, until the program has caught up.
+    window.press('e');
+    window.draws(0, "de");
+    show(&mut window, "$ abcde");
+    window.press('f');
+    window.draws_nothing();
 }
 
 #[test]
 fn a_steadily_slow_link_gets_its_underline() {
-    let mut speed = Speed::default();
-    speed.record(Duration::from_millis(20));
-    for _ in 0..20 {
-        speed.record(Duration::from_secs(1));
+    let mut speed = measured(&[20]);
+    for _ in 0..RECENT {
+        speed.record(Duration::from_secs(1), false);
     }
     assert!(speed.show && speed.underline);
 }
