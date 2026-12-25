@@ -138,6 +138,14 @@ impl Session {
         what: &str,
         ready: impl Fn(&[serde_json::Value]) -> bool + Sync,
     ) -> serde_json::Value {
+        self.wait_for_pane_list_in(NAME, what, ready)
+    }
+    fn wait_for_pane_list_in(
+        &self,
+        name: &str,
+        what: &str,
+        ready: impl Fn(&[serde_json::Value]) -> bool + Sync,
+    ) -> serde_json::Value {
         let state = yinz_test_support::Watched::new((serde_json::Value::Null, false));
         let timeout = Duration::from_secs(30);
         std::thread::scope(|scope| {
@@ -146,7 +154,7 @@ impl Session {
             scope.spawn(move || {
                 let deadline = std::time::Instant::now() + timeout;
                 while std::time::Instant::now() < deadline {
-                    if let Some(panes) = self.list_panes() {
+                    if let Some(panes) = self.list_panes_in(name) {
                         let complete = panes.as_array().is_some_and(|panes| ready(panes));
                         *state.lock() = (panes, complete);
                         if complete {
@@ -181,9 +189,12 @@ impl Session {
     /// `list-panes --json` for NAME, or `None` while the session cannot answer. Quiet, so a
     /// poll does not log every attempt.
     fn list_panes(&self) -> Option<serde_json::Value> {
+        self.list_panes_in(NAME)
+    }
+    fn list_panes_in(&self, name: &str) -> Option<serde_json::Value> {
         let out = self
             .command()
-            .args(["--session", NAME, "action", "list-panes", "--json"])
+            .args(["--session", name, "action", "list-panes", "--json"])
             .output()
             .unwrap();
         serde_json::from_slice(&out.stdout).ok()
@@ -1283,7 +1294,7 @@ fn remote_bootstrap_refuses_unresponsive_session_without_replacing_socket() {
 }
 
 /// Runs `attach` with `create` beside sessions that never answer, and returns its output once the
-/// session it created shows its panes. `create` runs on a terminal when it attaches.
+/// session it created has a terminal. `create` runs on a terminal when it attaches.
 fn create_beside_wedged_sessions(wedged: &[&str], create: &str, attaches: bool) -> String {
     use std::{
         io::Read,
@@ -1306,15 +1317,8 @@ fn create_beside_wedged_sessions(wedged: &[&str], create: &str, attaches: bool) 
             .map(|entry| entry.file_name().into_string().unwrap())
             .find(|name| !wedged.contains(&name.as_str()))
     };
-    let has_panes = |name: &str| {
-        let output = session
-            .command()
-            .args(["--session", name, "action", "list-panes", "--json"])
-            .output()
-            .unwrap();
-        serde_json::from_slice::<serde_json::Value>(&output.stdout)
-            .is_ok_and(|panes| panes.as_array().is_some_and(|panes| !panes.is_empty()))
-    };
+    let has_terminal =
+        |panes: &[serde_json::Value]| panes.iter().any(|pane| pane["is_plugin"] == false);
 
     let mut command = session.command();
     command.args(["attach", create]);
@@ -1354,7 +1358,11 @@ fn create_beside_wedged_sessions(wedged: &[&str], create: &str, attaches: bool) 
         // The directory is the only record of the new session's name; poll it.
         let deadline = std::time::Instant::now() + yinz_test_support::default_timeout();
         let name = loop {
-            if let Some(name) = created().filter(|name| has_panes(name)) {
+            if let Some(name) = created().filter(|name| {
+                session
+                    .list_panes_in(name)
+                    .is_some_and(|panes| panes.as_array().is_some_and(|panes| has_terminal(panes)))
+            }) {
                 break name;
             }
             if std::time::Instant::now() >= deadline || client.try_wait().unwrap().is_some() {
@@ -1377,7 +1385,8 @@ fn create_beside_wedged_sessions(wedged: &[&str], create: &str, attaches: bool) 
         let output = command.output().unwrap();
         assert!(output.status.success(), "{output:?}");
         let name = created().expect("a new session");
-        assert!(has_panes(&name), "{name}");
+        // The command returns once the server has its first client, before the layout is applied.
+        session.wait_for_pane_list_in(&name, "the new session's terminal", has_terminal);
         session.success(&["kill-session", &name]);
         (name, String::from_utf8_lossy(&output.stderr).into_owned())
     };
