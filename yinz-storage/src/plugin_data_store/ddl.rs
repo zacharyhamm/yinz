@@ -166,16 +166,16 @@ const CHRONOLOGY_INDEX: ArchiveIndex = ArchiveIndex {
 const ARCHIVE_INDEXES: [&ArchiveIndex; 2] = [&REVISION_INDEX, &CHRONOLOGY_INDEX];
 
 impl ArchiveIndex {
-    /// Its quoted name on `table`.
+    /// Its name on `table`.
     fn name(&self, table: &str) -> String {
-        quote_ident(&format!("{table}_archive_{}", self.suffix))
+        format!("{table}_archive_{}", self.suffix)
     }
 
     /// The statement that creates it, which SQLite also keeps as its definition.
     fn definition(&self, table: &str) -> String {
         format!(
             "CREATE INDEX {} ON {} ({})",
-            self.name(table),
+            quote_ident(&self.name(table)),
             quote_ident(table),
             self.key
         )
@@ -198,8 +198,11 @@ impl ArchiveIndex {
     }
 
     fn drop(&self, exec: &mut dyn Executor, table: &str) -> Result<(), DataError> {
-        exec.execute_batch(&format!("DROP INDEX IF EXISTS {}", self.name(table)))
-            .context("failed to drop an archive ordering index")
+        exec.execute_batch(&format!(
+            "DROP INDEX IF EXISTS {}",
+            quote_ident(&self.name(table))
+        ))
+        .context("failed to drop an archive ordering index")
     }
 }
 
@@ -277,6 +280,27 @@ pub(super) struct MissingIndex {
 impl MissingIndex {
     pub(super) fn create(&self, exec: &mut dyn Executor) -> Result<(), DataError> {
         self.index.replace(exec, &self.table)
+    }
+
+    /// A query that reads every page of the index that [`Self::create`] drops, in the order that
+    /// SQLite visits them to drop it, or `None` when there is no such index.
+    pub(super) fn replaced_index_read(
+        &self,
+        exec: &mut dyn Executor,
+    ) -> Result<Option<String>, DataError> {
+        let name = self.index.name(&self.table);
+        let replaced = exec.query_i64(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ?1",
+            &[DataValue::Text(name.clone())],
+        )?;
+        // Every index has the row id. COUNT(*) could be answered from any other index.
+        Ok((replaced != 0).then(|| {
+            format!(
+                "SELECT COUNT(\"id\") FROM {} INDEXED BY {}",
+                quote_ident(&self.table),
+                quote_ident(&name)
+            )
+        }))
     }
 }
 

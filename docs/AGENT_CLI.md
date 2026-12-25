@@ -1274,9 +1274,12 @@ Version 8 adds a conversation page's filters to the index that orders it. On a d
 a server that declares it builds the new index in the background. It reads the whole table first,
 which blocks nothing, and then replaces the old index. Agent and project features do not wait for
 this. Conversations open at the earlier speed until the index is ready.
-Writes from all servers wait for the replacement. It took under 2 seconds for a 12 GB database whose
-file stayed in the system's file cache. If it takes longer than 3 seconds, usually because there is
-too little free memory to cache the file, the server undoes it, keeps the old index and logs
+Writes from all servers wait for the replacement, and a write that waits longer than 5 seconds fails.
+The replacement took under 2 seconds for a 12 GB database whose file stayed in the system's file
+cache. To keep it short when there is too little free memory to cache the file, the server first
+checks that it can read the old index within 1 second, because removing that index takes about as
+long and cannot be interrupted. If it cannot, it does not start the replacement. A replacement that
+takes longer than 3 seconds is undone. In both cases the server keeps the old index and logs
 `gave up indexing`. Each server tries once, so free some memory and start another session to finish
 the upgrade.
 Refresh installed adapters on each local or remote agent host:

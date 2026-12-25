@@ -1,11 +1,12 @@
 use super::*;
 use crate::plugin_data_store::{
-    ddl::{archive_read, missing_archive_indexes, ArchiveRead},
+    ddl::{archive_read, drop_archive_indexes, missing_archive_indexes, ArchiveRead},
+    executor::Executor,
     query::{build_count_sql, build_fetch_sql},
     schema::EntitySchema,
     sqlite::{
         dialect::SQLITE,
-        indexing::{build_missing, read_rows, turn_path, Outcome},
+        indexing::{build_missing, read_rows, turn_path, Limits, Outcome},
         SqliteExec,
     },
     value::SqlValue,
@@ -16,6 +17,9 @@ use std::time::{Duration, Instant};
 use yinz_types::agent::history::{Cursor, Range};
 
 const ARCHIVE: &str = "shared:yinz";
+
+/// A limit that no build here reaches.
+const AMPLE: Duration = Duration::from_secs(60);
 
 /// The archive's indexed columns, with the single-column indexes that compete for its reads.
 fn archive_def(version: u32) -> EntityDef {
@@ -452,17 +456,60 @@ fn an_index_that_takes_too_long_leaves_the_old_one_and_the_write_lock() {
     let conn = connect(&dir);
     let old = archive_index_pages(&conn);
     let def = archive_def(8);
-    let build = |limit| build_missing(&db_path(&dir), ARCHIVE, &def, limit);
+    let build = |lock| {
+        let limits = Limits { lock, drop: AMPLE };
+        build_missing(&db_path(&dir), ARCHIVE, &def, limits)
+    };
     assert_eq!(build(Duration::ZERO), Ok(Outcome::OutOfTime));
     assert_eq!(archive_index_pages(&conn), old);
     conn.execute_batch("PRAGMA busy_timeout=0; BEGIN IMMEDIATE; ROLLBACK")
         .unwrap();
 
     // The next server to start has the time.
-    let limit = Duration::from_secs(60);
-    assert_eq!(build(limit), Ok(Outcome::Complete(1)));
+    assert_eq!(build(AMPLE), Ok(Outcome::Complete(1)));
     assert_ne!(archive_index_pages(&conn), old);
-    assert_eq!(build(limit), Ok(Outcome::Complete(0)));
+    assert_eq!(build(AMPLE), Ok(Outcome::Complete(0)));
     let request = FetchRequest::entity(&def.name);
     assert_eq!(store.count(ARCHIVE, &request).unwrap(), 1000);
+}
+
+/// SQLite cannot be interrupted while it drops an index, so the time limit alone would let a large
+/// one block other writers for longer than they wait.
+#[test]
+fn an_index_that_would_take_too_long_to_drop_is_kept_without_taking_the_write_lock() {
+    let (_store, dir) = version_7_archive(1000);
+    let conn = connect(&dir);
+    let old = archive_index_pages(&conn);
+    let def = archive_def(8);
+    let no_time_to_drop = Limits {
+        lock: AMPLE,
+        drop: Duration::ZERO,
+    };
+    let build = || build_missing(&db_path(&dir), ARCHIVE, &def, no_time_to_drop);
+    // Taking the lock from this writer would fail.
+    conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+    assert_eq!(build(), Ok(Outcome::OutOfTime));
+    conn.execute_batch("ROLLBACK").unwrap();
+    assert_eq!(archive_index_pages(&conn), old);
+
+    // An index that replaces none has nothing to drop.
+    drop_archive_indexes(&mut SqliteExec(&conn), ARCHIVE, &schema(&conn, &def)).unwrap();
+    assert_eq!(build(), Ok(Outcome::Complete(2)));
+}
+
+/// The estimate stands for the drop only if it reads the same pages, and nothing else.
+#[test]
+fn the_time_to_drop_an_index_is_estimated_from_that_index_alone() {
+    let (_store, dir) = version_7_archive(10);
+    let conn = connect(&dir);
+    let def = archive_def(8);
+    let exec = &mut SqliteExec(&conn);
+    let missing = missing_archive_indexes(exec, ARCHIVE, &def).unwrap();
+    let read = missing[0].replaced_index_read(exec).unwrap().unwrap();
+    assert_eq!(exec.query_i64(&read, &[]).unwrap(), 10);
+    let table = schema(&conn, &def).table();
+    assert_eq!(
+        plan(&conn, (read, Vec::new())),
+        format!("SCAN {table} USING COVERING INDEX {table}_archive_chronology")
+    );
 }
