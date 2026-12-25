@@ -160,7 +160,7 @@ export function SectionPage({ env, route, section, tiers }) {
       ${error ? html`<${Banner} id="section-error" tone="error" actions=${html`
           <button type="button" class="button" id="section-error-agents" onClick=${() => env.pushHash('#/')}>Back to Agents</button>
           <button type="button" class="button" id="section-error-reload" onClick=${() => window.location.reload()}>Reload</button>`}>
-          ${section.label} could not be shown.
+          ${section.label} could not be shown.${hostState.unloaded ? ' Its plugin may be reloading or stopped.' : ''}
         <//>` : null}
       <div key=${section.id} class="section-mount" id="section-mount" hidden=${error} ref=${mountPoint}></div>
     </main>

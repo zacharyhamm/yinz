@@ -481,7 +481,8 @@ fn web_section_reload_reserves_ids_until_the_replacement_finishes() {
     }
     assert!(site.current().unwrap().section_assets.is_empty());
     assert!(host.status().unwrap().ready());
-    assert_eq!(listed(&host), [""; 0]);
+    // The app keeps listing them, so a page opened now can say that they are unavailable.
+    assert_eq!(listed(&host), ["lab", "old"]);
 
     instance(&host, LAB, 4);
     claim(&host, LAB, 4, "lab").unwrap();
@@ -514,18 +515,22 @@ fn web_section_overlapping_failed_and_unloaded_reloads_release_only_their_own_id
 }
 
 #[test]
-fn web_section_of_an_unavailable_instance_is_neither_listed_nor_routed() {
+fn web_section_of_an_unavailable_instance_is_listed_but_not_routed() {
     let (host, site) = section_host();
     let unavailable = instance(&host, LAB, 4);
     claim(&host, LAB, 4, "lab").unwrap();
+    let sections = host.sections(APP, 1).unwrap();
     unavailable.store(true, Ordering::Release);
     assert_eq!(route(&host, "lab"), None);
-    assert_eq!(listed(&host), [""; 0]);
     assert!(claim(&host, LAB, 4, "lab").is_err());
-    // A crash retires the instance and keeps the ID.
+    // A crash retires the instance and keeps the ID, its label and its module address.
     host.retire(4);
+    assert_eq!(route(&host, "lab"), None);
     assert!(site.current().unwrap().section_assets.is_empty());
     assert!(claim(&host, RIVAL, 3, "lab").is_err());
+    assert_eq!(host.sections(APP, 1).unwrap(), sections);
+    host.release_sections(LAB);
+    assert_eq!(listed(&host), [""; 0]);
 }
 
 #[test]
@@ -568,11 +573,14 @@ fn web_section_changes_are_announced_once_to_a_loaded_app() {
     assert_eq!(host.take_section_notice(), None, "once for each revision");
     assert_eq!(listed(&host), ["lab", "more"]);
     assert_eq!(host.take_section_notice(), None);
-    // A change between the query and the publication is another revision.
+    // A plugin that stops running leaves its sections listed.
     host.retire(2);
+    assert_eq!(host.take_section_notice(), None);
+    assert_eq!(listed(&host), ["lab", "more"]);
+    // Releasing them changes the list, although they were not live.
+    host.release_sections(LAB);
     assert_eq!(host.take_section_notice(), Some(APP));
     assert_eq!(listed(&host), [""; 0]);
-    // Releasing an ID that was not live changes nothing the app shows.
     host.release_sections(LAB);
     assert_eq!(host.take_section_notice(), None);
     // A replacement app reads the sections as it loads.

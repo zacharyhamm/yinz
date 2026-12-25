@@ -2050,8 +2050,9 @@ Six commands serve the mobile web interface. Each requires `RunCommands`.
 - `HttpSection {id, label, module, directory}` adds a section to the builtin web
   app, or replaces the sender's section with that ID. Any plugin with the web
   capability and `shared true` can send it. The reply is Unit.
-- `GetHttpSections` returns the live sections in registration order, each with
-  `id`, `label` and the module's URL.
+- `GetHttpSections` returns the registered sections in registration order, each
+  with `id`, `label` and the module's URL. It includes the reserved sections of a
+  plugin that is reloading or crashed.
 - `HttpRespond {request_id, response}` answers one web request delivered to
   this instance. `response` is JSON:
   `{"status":200,"headers":{"content-type":"…"},"body":"…"}`. An unknown or
@@ -2088,12 +2089,13 @@ request for that ID fails, and so does a ninth section. A refused command
 changes nothing. An instance that is unloading, reloading or crashed cannot
 register, including in `BeforeClose`.
 
-A reload or crash withdraws the plugin's sections and reserves their IDs. Their
-requests get `503` with `Retry-After: 5`. A reload that finishes frees the IDs
+A reload or crash withdraws the files of the plugin's sections and reserves their
+IDs. Their requests get `503` with `Retry-After: 5`, and the app keeps listing
+them with their last label and module. A reload that finishes frees the IDs
 that the new instance did not register in its load. A reload that fails keeps
 them all reserved.
 
-When the live sections change, the host sends the builtin app
+When that list changes, the host sends the builtin app
 `CustomMessage("web-sections-changed", "")` with the next listener pulse, at
 most 500 ms later. The app reads the sections again and publishes its pages.
 

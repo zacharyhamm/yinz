@@ -603,11 +603,13 @@ returns an error and changes nothing. The rules are:
 Pages list a change within about a second. A browser that is already open shows
 it after a page reload.
 
-A reload removes the section and answers its open requests with `503`. The ID
-stays yours: requests get `503` with `Retry-After: 5` until the new instance
-registers it in `load`. A crash or a failed reload also keeps the ID, until you
-reload or stop the plugin. IDs that the new instance does not register are
-free when its load finishes. Stopping the plugin frees all its IDs.
+A reload withdraws the section's files and answers its open requests with `503`.
+The ID stays yours: requests get `503` with `Retry-After: 5` until the new
+instance registers it in `load`. A crash or a failed reload also keeps the ID,
+until you reload or stop the plugin. Meanwhile the app still lists the section
+with its last label, and its page says that it cannot be shown. IDs that the
+new instance does not register are free when its load finishes. Stopping the
+plugin frees all its IDs.
 
 If the session has no web app, or uses a custom one, a valid registration
 succeeds and has no effect. An older Yinz refuses the command, so log the error

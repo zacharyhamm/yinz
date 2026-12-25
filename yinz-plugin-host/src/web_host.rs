@@ -56,6 +56,10 @@ const MAX_SECTIONS: usize = 8;
 struct Section {
     id: String,
     plugin: PluginId,
+    /// Kept while the section is not live, so the app still lists it. Its page then says that it
+    /// cannot be shown, and links to it work again once the plugin is back.
+    label: String,
+    module: String,
     /// `None` while the plugin has no running instance that registered it.
     live: Option<LiveSection>,
     /// The ticket of the reload that retired this section, until its replacement registers it.
@@ -64,8 +68,6 @@ struct Section {
 #[derive(Debug)]
 struct LiveSection {
     generation: u64,
-    label: String,
-    module: String,
     files: BTreeMap<String, StaticFile>,
 }
 
@@ -126,7 +128,7 @@ struct State {
     instances: BTreeMap<u64, Instance>,
     /// In registration order, which a reload keeps.
     sections: Vec<Section>,
-    /// Counts the changes to the live sections.
+    /// Counts the changes to the listed sections. A section that only stops running is still listed.
     section_revision: u64,
     /// The app generation that last read the sections, and the revision it was given.
     sections_read: Option<(u64, u64)>,
@@ -534,17 +536,15 @@ impl WebHost {
             Self::instance_available(&state, plugin, generation),
             "only a running plugin can register a section"
         );
-        let live = Some(LiveSection {
-            generation,
-            label,
-            module: format!("{}{module}", section_prefix(&id)),
-            files,
-        });
+        let module = format!("{}{module}", section_prefix(&id));
+        let live = Some(LiveSection { generation, files });
         if let Some(section) = state.sections.iter_mut().find(|section| section.id == id) {
             anyhow::ensure!(
                 section.plugin == plugin,
                 "section {id} belongs to another plugin"
             );
+            section.label = label;
+            section.module = module;
             section.live = live;
             section.reload = None;
         } else {
@@ -555,6 +555,8 @@ impl WebHost {
             state.sections.push(Section {
                 id,
                 plugin,
+                label,
+                module,
                 live,
                 reload: None,
             });
@@ -562,7 +564,8 @@ impl WebHost {
         Self::sections_changed(&mut state);
         Ok(())
     }
-    /// The live sections, for the selected app instance. Remembers what that instance was told.
+    /// The registered sections, for the selected app instance, including those reserved for a
+    /// plugin that is not running. Remembers what that instance was told.
     pub fn sections(&self, id: PluginId, generation: u64) -> Result<Vec<WebSection>> {
         let mut state = self.state();
         Self::require_selected(&mut state, id, generation)?;
@@ -570,13 +573,10 @@ impl WebHost {
         Ok(state
             .sections
             .iter()
-            .filter_map(|section| {
-                let live = Self::live_in(&state, section)?;
-                Some(WebSection {
-                    id: section.id.clone(),
-                    label: live.label.clone(),
-                    module: live.module.clone(),
-                })
+            .map(|section| WebSection {
+                id: section.id.clone(),
+                label: section.label.clone(),
+                module: section.module.clone(),
             })
             .collect())
     }
@@ -625,12 +625,9 @@ impl WebHost {
     }
     fn forget_sections(&self, forget: impl Fn(&Section) -> bool) {
         let mut state = self.state();
-        let was_live = state
-            .sections
-            .iter()
-            .any(|section| section.live.is_some() && forget(section));
+        let before = state.sections.len();
         state.sections.retain(|section| !forget(section));
-        if was_live {
+        if state.sections.len() != before {
             Self::sections_changed(&mut state);
         }
     }
@@ -644,9 +641,12 @@ impl WebHost {
             })
             .collect()
     }
-    /// Serve the live sections with the site the app already published, if there is one.
     fn sections_changed(state: &mut State) {
         state.section_revision += 1;
+        Self::serve_section_assets(state);
+    }
+    /// Serve the live sections with the site the app already published, if there is one.
+    fn serve_section_assets(state: &State) {
         if let Some(handle) = &state.site
             && let Some(site) = handle.current()
         {
@@ -704,7 +704,7 @@ impl WebHost {
                 .is_some();
         }
         if retired {
-            Self::sections_changed(state);
+            Self::serve_section_assets(state);
         }
     }
 }

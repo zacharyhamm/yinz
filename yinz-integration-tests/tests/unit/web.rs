@@ -3050,15 +3050,18 @@ fn web_registered_sections_survive_an_app_reload_and_their_own_plugins_crash() {
             })
     };
     let before = generation();
-    configured_operation(&session, Op::Reload, "yinz:web");
-    records
-        .values
-        .wait_until("the reloaded app", default_timeout(), |rows| {
-            rows.iter().find_map(|row| {
-                let status = row.application.as_ref()?;
-                (status.ready() && status.generation != before).then_some(())
+    let reloaded = |before| {
+        records
+            .values
+            .wait_until("the reloaded app", default_timeout(), |rows| {
+                rows.iter().find_map(|row| {
+                    let status = row.application.as_ref()?;
+                    (status.ready() && status.generation != before).then_some(())
+                })
             })
-        });
+    };
+    configured_operation(&session, Op::Reload, "yinz:web");
+    reloaded(before);
     wait_sections(addr, &["lab", "other"]);
     for id in ["lab", "other"] {
         assert_section_answers(addr, &token, id);
@@ -3066,7 +3069,14 @@ fn web_registered_sections_survive_an_app_reload_and_their_own_plugins_crash() {
 
     let crash = call(addr, "GET", "/api/plugins/lab/crash", Some(&token), "");
     assert!([502, 503].contains(&crash.status), "{crash}");
-    wait_sections(addr, &["other"]);
+    wait_http("the crashed plugin's module to go away", || {
+        fetch(addr, "GET", "/static/plugins/lab/main.js", "").status == 404
+    });
+    // An app that reads the sections now still lists it, so a browser reload keeps its link.
+    let before = generation();
+    configured_operation(&session, Op::Reload, "yinz:web");
+    reloaded(before);
+    wait_sections(addr, &["lab", "other"]);
     // Its ID stays reserved, so no other plugin or the app answers for it.
     let reserved = section_status(addr, &token, "lab");
     assert_eq!(reserved.status, 503, "{reserved}");
@@ -3074,6 +3084,16 @@ fn web_registered_sections_survive_an_app_reload_and_their_own_plugins_crash() {
     assert_section_answers(addr, &token, "other");
     assert_eq!(
         call(addr, "GET", "/api/agents", Some(&token), "").status,
+        200
+    );
+    // Reloading the crashed plugin restores the section at the same address.
+    configured_operation(&session, Op::Reload, &lab);
+    wait_http("the recovered section", || {
+        section_status(addr, &token, "lab").status == 200
+    });
+    wait_sections(addr, &["lab", "other"]);
+    assert_eq!(
+        fetch(addr, "GET", "/static/plugins/lab/main.js", "").status,
         200
     );
     session.quit();

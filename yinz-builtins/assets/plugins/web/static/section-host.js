@@ -148,7 +148,8 @@ function logSectionError(error, section) {
  * createSectionHost({ importModule, element, makeContext, onState, cache, logError })
  * - importModule(url) returns a promise of the module namespace.
  * - makeContext(controller) builds ctx (createSectionContext in the app).
- * - onState({ status: 'loading'|'ready'|'error', error? }) reports changes.
+ * - onState({ status: 'loading'|'ready'|'error', error?, unloaded? }) reports changes.
+ *   `unloaded` marks a module that could not be imported, as while its plugin is down.
  * - cache maps module URL to its import promise; share it to import once.
  * - logError(error, section) reports the original failure (logSectionError by default).
  */
@@ -167,13 +168,13 @@ export function createSectionHost({
     if (!closed) onState(next);
   }
 
-  function fail(error) {
+  function fail(error, { unloaded = false } = {}) {
     try {
       logError(error, current?.section);
     } catch {
       // Reporting must not turn a contained failure into an uncaught one.
     }
-    report({ status: 'error', error: describe(error) });
+    report({ status: 'error', error: describe(error), unloaded });
   }
 
   function load(url) {
@@ -219,7 +220,7 @@ export function createSectionHost({
     try {
       namespace = await load(url);
     } catch (error) {
-      if (ticket === generation && !closed) fail(error);
+      if (ticket === generation && !closed) fail(error, { unloaded: true });
       return;
     }
     if (ticket !== generation || closed) return;

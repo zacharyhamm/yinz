@@ -573,7 +573,10 @@ plugin configuration or secrets.
   and **Log out all**, and omits the Agents status, **Refresh**, **Next** and
   **+ Start agent** because Agents is not refreshed there.
   Section links survive reload, browser Back and Forward, and signing in again.
-  A link to an unknown section opens Agents. A Timeline opened from a section
+  While a section's plugin is reloading or after it crashed, the section stays
+  listed and its links stay valid: its page says that it cannot be shown, and
+  **Reload** opens it once the plugin is back. A link to an unknown section, or
+  to one whose plugin was stopped, opens Agents. A Timeline opened from a section
   shows **Back to** the section at every width. Entering a section focuses its
   main region; leaving it for Agents or a Timeline focuses the list or the
   Timeline pane. Returning to a section by Back keeps its scroll position, as

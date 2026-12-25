@@ -12,7 +12,8 @@
 // POST /api/login, GET /api/session, POST /api/logout and /api/logout-all.
 // The phone file preview scenario also uses live /api/history and /api/file.
 // The sections suite also uses the live /api/plugins/<id>/status routes and the
-// section plugin's frozen /static/plugins/<id>/ modules.
+// section plugin's frozen /static/plugins/<id>/ modules, except where a scenario withholds
+// them to act as a plugin that is down.
 // INTERCEPTED (page.route fixtures, labelled `intercepted` below): the agent-data routes
 // /api/agents, /api/history, /api/hit, /api/event, /api/tools, /api/usage, /api/prompts and
 // /api/agent/*. Each intercepted request first replays its Authorization header against the
@@ -673,6 +674,8 @@ class Guard {
     // Console errors a scenario provokes on purpose, and those it has seen.
     this.expected = [];
     this.seen = [];
+    // Assets that a scenario withholds on purpose.
+    this.withheld = new Set();
   }
   add(text) {
     this.problems.push(redact(text).slice(0, 400));
@@ -726,14 +729,14 @@ function attachPage(page, guard) {
   page.on('response', (r) => {
     const u = new URL(r.url());
     if (u.origin !== ORIGIN || intercepted(u.pathname)) return;
-    if (isPublicPageOrAsset(u.pathname) && r.status() >= 400) {
+    if (isPublicPageOrAsset(u.pathname) && r.status() >= 400 && !guard.withheld.has(u.pathname)) {
       guard.add(`live ${u.pathname} returned ${r.status()}`);
     }
   });
   page.on('requestfailed', (r) => {
     const u = new URL(r.url());
     const failure = (r.failure() && r.failure().errorText) || '';
-    if (u.origin === ORIGIN && u.pathname.startsWith('/static/') && !/NS_BINDING_ABORTED/.test(failure)) guard.add(`module/asset load failed: ${u.pathname} ${failure}`);
+    if (u.origin === ORIGIN && u.pathname.startsWith('/static/') && !guard.withheld.has(u.pathname) && !/NS_BINDING_ABORTED/.test(failure)) guard.add(`module/asset load failed: ${u.pathname} ${failure}`);
   });
 }
 
@@ -7134,6 +7137,52 @@ async function sectionsPhoneLinksAndSignOut(open) {
   check(guard.seen.some((text) => text.includes('fixture update failure')), `the console lacks the update failure's cause: ${JSON.stringify(guard.seen)}`);
   await noHorizontalOverflow(page, 'section error');
   await touchTargets(page, 'section error');
+}
+
+// What the listener answers while a section's plugin reloads or after it crashes: the page still
+// lists the section, its files are gone and its requests get 503. The integration tests check
+// those answers with a real crash; here they are intercepted.
+async function sectionsPluginDown(open) {
+  const { page, guard } = await open({ viewport: { width: 390, height: 844 } });
+  const link = '#/s/fixture/runs/42';
+  const module = '/static/plugins/fixture/main.js';
+  await openApp(page, link, { remember: true });
+  await fixtureReady(page, 'runs/42');
+
+  guard.expect(SECTION_FAILURE);
+  guard.expect(/plugins\/fixture\//);
+  guard.withheld.add(module);
+  const gone = (u) => u.origin === ORIGIN && u.pathname === module;
+  const refused = (u) => u.origin === ORIGIN && u.pathname.startsWith('/api/plugins/fixture/');
+  await page.route(gone, (route) => route.fulfill({ status: 404, contentType: 'text/plain', body: 'not found' }));
+  await page.route(refused, (route) => route.fulfill({
+    status: 503, headers: { 'retry-after': '5' }, contentType: 'application/json',
+    body: JSON.stringify({ error: { code: 'unavailable', message: 'web plugin unavailable' } }),
+  }));
+  await page.click('#fixture-refresh');
+  await textUntil(page, '#fixture-status', 'Status failed: 503', 'the open section reports the outage');
+  const explained = async (what) => {
+    await textUntil(page, '#section-error', 'Fixture could not be shown. Its plugin may be reloading or stopped.', what);
+    check(hashOf(page) === link, `${what}: the link became ${hashOf(page)}`);
+  };
+  await page.reload();
+  await explained('a browser reload during the outage explains it');
+  check(await page.title() === 'Fixture · yinz', `outage title ${await page.title()}`);
+  await noHorizontalOverflow(page, 'section outage');
+  await touchTargets(page, 'section outage');
+  await page.click('#menu-button');
+  await sheetReady(page, 'sheet-menu', 'menu during the outage');
+  check(JSON.stringify(await navLabels(page, '#sheet-menu')) === JSON.stringify(SECTION_LABELS), 'the menu dropped the unavailable section');
+  await page.click('#sheet-menu [data-section-home]');
+  await until('Agents during the outage', async () => hashOf(page).startsWith('#/g/') && await exists(page, 'li.agent-card'));
+  await page.goBack();
+  await explained('Back returns to the unavailable section');
+
+  await page.unroute(gone);
+  await page.unroute(refused);
+  await page.click('#section-error-reload');
+  await fixtureReady(page, 'runs/42');
+  check(hashOf(page) === link, `the recovered link became ${hashOf(page)}`);
 }
 
 async function sectionsSplit(open) {
@@ -15260,6 +15309,7 @@ async function main() {
   if (SUITE === 'sections') {
     await scenario('sections phone navigation, focus, reload and history', sectionsPhoneNavigation);
     await scenario('sections phone direct links, sign-out, 401 and failures', sectionsPhoneLinksAndSignOut);
+    await scenario('sections phone link and menu while the plugin is down', sectionsPluginDown);
     await scenario('sections split Timeline round trip', sectionsSplit);
     await scenario('sections desktop bar, focus, capacity and sign-out', sectionsDesktop);
     await scenario('sections phone scroll position after Back', (open) => sectionsScrollReturn(open, { width: 390, height: 844 }));

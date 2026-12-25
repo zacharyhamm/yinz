@@ -276,6 +276,8 @@ test('import rejection, a missing mount and throwing lifecycles become error sta
     }
     assert.equal(states.at(-1).status, 'error', `${phase}: ${JSON.stringify(states)}`);
     assert.equal(typeof states.at(-1).error, 'string');
+    // Only a module that did not load suggests that its plugin is down.
+    assert.equal(states.at(-1).unloaded, module instanceof Error);
     // The page shows a generic banner, so the original error is reported for the author.
     assert.equal(logged.length, 1, `${phase}: ${JSON.stringify(logged)}`);
     assert.equal(logged[0][0], SECTION.id);
