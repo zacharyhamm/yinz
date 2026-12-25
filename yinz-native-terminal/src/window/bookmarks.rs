@@ -293,6 +293,14 @@ impl App {
         Ok(protect)
     }
 
+    pub(super) fn show_bookmark_failure(&mut self, name: &str, error: &anyhow::Error) {
+        log::error!("could not switch native window to {name}: {error:#}");
+        self.switch_notice = Some(format!(
+            "Could not switch to {name}.\n{error:#}{DISMISS_HINT}"
+        ));
+        self.pacer.schedule();
+    }
+
     pub(super) fn refuse_bookmark(&mut self, name: &str) -> bool {
         let reason = if self.awaiting_transition() {
             RESTART_PENDING
@@ -301,7 +309,7 @@ impl App {
         } else {
             return false;
         };
-        self.show_switch_notice(name, &anyhow!(reason));
+        self.show_bookmark_failure(name, &anyhow!(reason));
         true
     }
 

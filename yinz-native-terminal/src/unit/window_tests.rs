@@ -13084,7 +13084,7 @@ mod deferred_paste {
     }
 
     /// A read that returns `text` once `release` fires.
-    fn gated(text: Option<&str>) -> (PasteJob, mpsc::Sender<()>) {
+    pub(super) fn gated(text: Option<&str>) -> (PasteJob, mpsc::Sender<()>) {
         let (release, gate) = mpsc::channel::<()>();
         let text = text.map(str::to_owned);
         let read: PasteJob = Box::new(move || {

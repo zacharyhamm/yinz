@@ -890,8 +890,8 @@ contents as it opens them, and reports any unusable input.
 
 Press **Ctrl+Shift+B** in `yinz terminal` to bookmark the current session.
 The window shows the first free number. Press Esc to dismiss the notice.
-During a QUIC outage, the result appears below the typing warning if there
-is room. Esc goes to the session until contact returns.
+During a QUIC outage, bookmark results and failed jumps appear below the
+typing warning if there is room. Esc goes to the session until contact returns.
 Bookmark a second session the same way, then press **Ctrl+Shift+1** or
 **Ctrl+Shift+2** to jump between them. **Switch session** puts available
 bookmarks first in number order. Type `bookmark` to filter the list.
@@ -922,11 +922,12 @@ the window drops parked SSH forwards and lets QUIC tunnels resume.
 Recording, timed runs or a held mouse button can also require a fresh
 attachment.
 
-`yinz --session SOURCE action switch-session DESTINATION` skips hidden
-bookmarks, headless captures and connections still preparing to show SOURCE.
-A window showing SOURCE can switch even when it lacks keyboard focus. If no
-window shows SOURCE, return to its bookmark or attach to SOURCE, then retry
-the command.
+`yinz --session SOURCE action switch-session DESTINATION` and
+`yinz --session SOURCE action open-sessions` skip hidden bookmarks, headless
+captures and connections still preparing to show SOURCE. A window returning
+to a bookmark can receive either command once it finishes the switch, even
+without keyboard focus. If no window shows SOURCE, return to its bookmark or
+attach to SOURCE, then retry the command.
 
 If a paste is pending, finish it before switching to a bookmark. Finish or
 cancel text composition before switching to a bookmark or leaving one, even

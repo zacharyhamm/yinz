@@ -1425,6 +1425,7 @@ impl App {
                 log::error!("could not prepare a switch to {label}: {error:#}");
                 self.requests.preparation_failed(preparation, error);
             },
+            None if pending.bookmark => self.show_bookmark_failure(&label, error),
             None => self.show_switch_notice(&label, error),
         }
     }

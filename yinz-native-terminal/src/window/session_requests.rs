@@ -706,7 +706,7 @@ impl App {
                 pending.bookmark = true;
                 self.pending_switch = Some(pending);
             },
-            Err(error) => self.show_switch_notice(&name, &error),
+            Err(error) => self.show_bookmark_failure(&name, &error),
         }
         Ok(())
     }

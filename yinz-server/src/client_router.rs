@@ -1233,7 +1233,7 @@ pub(crate) fn route_thread_main(
                                 // such as move focus, switch mode or quit act for one interactive client.
                                 let target = {
                                     let state = session_state.read().to_anyhow().context("access routed session state")?;
-                                    if maybe_client_id.is_none() && matches!(action, Action::SwitchSession { .. }) {
+                                    if maybe_client_id.is_none() && matches!(action, Action::SwitchSession { .. } | Action::OpenSessions) {
                                         state.cli_switch_target()
                                     } else {
                                         Some(state.cli_action_target(client_id, maybe_client_id))
@@ -1241,8 +1241,8 @@ pub(crate) fn route_thread_main(
                                 };
                                 let Some(target) = target else {
                                     os_input.send_to_client(cli_client_id, ServerToClientMsg::LogError {
-                                        lines: vec!["No window is showing this session. Return to its bookmark or attach to it, then retry switch-session.".into()],
-                                    }).context("report missing window for CLI switch")?;
+                                        lines: vec!["No window is showing this session. Return to its bookmark or attach to it, then retry the command.".into()],
+                                    }).context("report missing window for CLI session action")?;
                                     return Ok(false);
                                 };
                                 target
@@ -1733,14 +1733,17 @@ pub(crate) fn route_thread_main(
                         ClientToServerMsg::HostTerminalShown { .. } => {
                             // The focus report during confirmation precedes the final reader check.
                             let mut state = session_state.write().to_anyhow().context("record native window adoption")?;
+                            state.set_parked(client_id, false);
                             if let Some(assets) = state.update_client_assets.get_mut(&client_id) {
                                 assets.defer_cli_switch = false;
                             }
                         },
                         ClientToServerMsg::HostTerminalFocusChanged { .. } | ClientToServerMsg::HostTerminalParked => {
                             let focused = matches!(instruction, ClientToServerMsg::HostTerminalFocusChanged { focused: true });
-                            session_state.write().to_anyhow().context("track parked terminal")?
-                                .set_parked(client_id, matches!(instruction, ClientToServerMsg::HostTerminalParked));
+                            if matches!(instruction, ClientToServerMsg::HostTerminalParked) {
+                                session_state.write().to_anyhow().context("track parked terminal")?
+                                    .set_parked(client_id, true);
+                            }
                             send_to_screen_or_retry_queue!(
                                 senders,
                                 ScreenInstruction::HostTerminalFocusChanged(client_id, focused),

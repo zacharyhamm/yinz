@@ -1434,9 +1434,72 @@ fn a_fresh_bookmark_rejects_an_exit_queued_after_the_first_frame() {
     drain_wakes(&mut source);
     assert_eq!(peer.recv(), ClientToServerMsg::ClientExited);
     let notice = source.app.switch_notice.as_deref().unwrap();
-    assert!(notice.ends_with(CLOSED_BEFORE_USE), "{notice}");
+    assert!(
+        notice.ends_with(&format!("{CLOSED_BEFORE_USE} · Esc dismisses")),
+        "{notice}"
+    );
     assert_eq!(source.app.session_label(), "next");
     assert!(!source.app.exit_requested);
+    source.assert_unswitched();
+    source.finish();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn quic_contact_shows_bookmark_refusals_and_failed_retries() {
+    const TEST: &str =
+        "window::tests::session_commit::quic_contact_shows_bookmark_refusals_and_failed_retries";
+    if stub_ssh() {
+        return;
+    }
+    let mut source = Source::remote(TEST, Mode::Tunnel, &Replacements::default());
+    bookmark_key(&mut source, "b");
+    let mut local = Source::local();
+    local.app.paths = source.app.paths.clone();
+    bookmark_key(&mut local, "b");
+    local.finish();
+    let session = LocalSession::start(&source, "source");
+    source.report("contact-lost");
+    let assert_warning = |source: &mut Source, result: &str| {
+        let scene = source.overlay();
+        let warning = source.app.drawn_contact.as_ref().unwrap().text(100, 12);
+        assert!(warning.contains("Typing will be sent when the link returns."));
+        let expected = notice_scene(
+            Notice::Text(&format!("{warning}\n{result}")),
+            &mut source.app.cache,
+            (768, 384),
+            (0, 0),
+            Margins::default(),
+        );
+        assert!(scene == Some(expected), "missing bookmark result: {result}");
+    };
+
+    let (read, release) = super::deferred_paste::gated(Some("draft"));
+    source.app.start_paste(read);
+    bookmark_key(&mut source, "2");
+    assert!(source.app.pending_switch.is_none());
+    assert_warning(
+        &mut source,
+        "Could not switch to source. Try switching again after the paste finishes or you finish composing text.",
+    );
+    source.escape();
+    release.send(()).unwrap();
+    source.pump("the deferred paste", |app| !app.paste_worker.pending());
+    assert_eq!(source.peer.recv(), ClientToServerMsg::Paste("draft".into()));
+    source.assert_received(yinz_types::data::BareKey::Esc);
+    assert!(source.app.pending_switch.is_none());
+
+    bookmark_key(&mut source, "2");
+    let (mut peer, _) = session.open(&mut source);
+    negotiate_local(&mut source, &mut peer);
+    peer.send(ServerToClientMsg::Exit {
+        exit_reason: ExitReason::Normal,
+    });
+    source.pump("the failed retry", |app| app.pending_switch.is_none());
+    assert_warning(
+        &mut source,
+        &format!("Could not switch to source. {CLOSED_BEFORE_USE}"),
+    );
     source.assert_unswitched();
     source.finish();
 }
@@ -3659,7 +3722,10 @@ fn hidden_messages_during_focus_do_not_become_foreground_actions() {
             );
             expect_geometry(&mut blocked.peer, MEASURED);
             if !success {
-                assert_eq!(blocked.peer.recv(), ClientToServerMsg::ClientExited);
+                assert!(matches!(
+                    blocked.peer.receiver.recv_client_msg().msg(),
+                    Some((ClientToServerMsg::ClientExited, _))
+                ));
                 if prepared {
                     cancel(&mut source, "back");
                 }
@@ -3686,7 +3752,13 @@ fn hidden_messages_during_focus_do_not_become_foreground_actions() {
                     };
                     assert_eq!(reply.token, "hidden");
                     assert!(matches!(reply.result, Ok(ClientReply::Inventory(_))));
-                } else {
+                }
+                // Read the adoption report directly, after all hidden replies.
+                assert!(matches!(
+                    blocked.peer.receiver.recv_client_msg().msg(),
+                    Some((ClientToServerMsg::HostTerminalShown { focused: true }, _))
+                ));
+                if event == "actions" {
                     source.app.handle_message(clip(), || panic!()).unwrap();
                     assert_eq!(source.app.get_clipboard().as_deref(), Some("hidden"));
                     source.app.handle_message(frame(10), || panic!()).unwrap();

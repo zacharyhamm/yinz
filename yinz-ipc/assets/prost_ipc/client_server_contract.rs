@@ -4209,10 +4209,10 @@ pub struct RequestSessionListMsg {
 pub struct HostTerminalFocusChangedMsg {
     #[prost(bool, tag="1")]
     pub focused: bool,
-    /// A live bookmark is hidden until the next ordinary focus report, even an unfocused one.
+    /// A live bookmark stays hidden through focus reports until the window reports it shown.
     #[prost(bool, tag="2")]
     pub parked: bool,
-    /// The window has adopted a fresh destination after its readiness writes.
+    /// The window has adopted a fresh or parked destination after reader promotion.
     #[prost(bool, tag="3")]
     pub shown: bool,
 }

@@ -333,7 +333,7 @@ pub enum ClientToServerMsg {
     },
     /// Focus loss because the native window is now showing a different session.
     HostTerminalParked,
-    /// The window adopted a fresh attachment that deferred CLI switches at opening.
+    /// The window adopted a fresh attachment or resumed a parked one.
     /// Older servers see the same focus state as during confirmation.
     HostTerminalShown {
         focused: bool,

@@ -802,8 +802,7 @@ Kill, deletion, and disconnection commands require confirmation. Cancel has init
 Use Page Up and Page Down to read all confirmation details.
 
 The `OpenSessions` action opens the palette directly at the **Switch session** list. It has no
-default key. Bind one, or run `yinz action open-sessions`, which opens the list for the last active
-client:
+default key. Run `yinz action open-sessions` or bind a key to the action.
 
 ```kdl
 keybinds {
@@ -813,7 +812,9 @@ keybinds {
 }
 ```
 
-The command fails and says why if no client is attached.
+The command opens the list in the last active window if it still shows the session.
+Otherwise it uses the longest-attached window showing that session. If none is showing it,
+return to its bookmark or attach to the session and retry the command.
 A click on the host name in the tab bar or the compact bar runs the action too, for the client that
 clicked.
 

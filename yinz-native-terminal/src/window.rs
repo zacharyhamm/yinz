@@ -5150,16 +5150,16 @@ impl App {
         }
         if let Some(applied) = applied {
             self.present_frame(applied, Instant::now());
-            // The earlier focus report can still be followed by a failed confirmation.
-            let shown = ClientToServerMsg::HostTerminalShown {
-                focused: self.focused,
-            };
-            let sender = &self.sender.as_ref().context("missing active sender")?.0;
-            session::send_reply(sender, shown, self.write_timeout)
-                .or_else(|error| self.write_failed(error))?;
         } else {
             self.pacer.schedule();
         }
+        // Only after promotion can a live reader handle a CLI switch as foreground input.
+        let shown = ClientToServerMsg::HostTerminalShown {
+            focused: self.focused,
+        };
+        let sender = &self.sender.as_ref().context("missing active sender")?.0;
+        session::send_reply(sender, shown, self.write_timeout)
+            .or_else(|error| self.write_failed(error))?;
         self.sync_cutout()?;
         self.sync_pane_metrics()?;
         if pending.reload {

@@ -1924,24 +1924,23 @@ fn report_before_switch(stream: &mut UnixStream, message: Client) {
     }
 }
 
-fn expect_switch_retry(fixture: &NativeFixture) {
+fn expect_session_retry(fixture: &NativeFixture, action: &[&str]) {
     let output = fixture
         .command()
-        .args([
-            "--session",
-            SESSION,
-            "action",
-            "switch-session",
-            "destination",
-        ])
+        .args(["--session", SESSION, "action"])
+        .args(action)
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(2));
     let error = String::from_utf8_lossy(&output.stderr);
     assert!(
-        error.contains("bookmark") && error.contains("retry"),
+        error.contains("bookmark") && error.contains("attach") && error.contains("retry"),
         "{error}"
     );
+}
+
+fn expect_switch_retry(fixture: &NativeFixture) {
+    expect_session_retry(fixture, &["switch-session", "destination"]);
 }
 
 fn expect_switch(stream: &mut UnixStream) {
@@ -1973,12 +1972,19 @@ fn cli_switch_skips_parked_bookmarks_but_accepts_unfocused_windows() {
         &mut second,
         Client::HostTerminalFocusChanged { focused: false },
     );
-    fixture.action(SESSION, &["switch-session", "destination"]);
+    expect_switch_retry(&fixture);
+    // The last typist is still draining hidden messages after reporting focus.
     report_before_switch(
         &mut first,
         Client::HostTerminalFocusChanged { focused: true },
     );
+    expect_switch_retry(&fixture);
+    report_before_switch(&mut second, Client::HostTerminalShown { focused: false });
+    fixture.action(SESSION, &["switch-session", "destination"]);
     expect_switch(&mut second);
+    report_before_switch(&mut first, Client::HostTerminalShown { focused: true });
+    fixture.action(SESSION, &["switch-session", "destination"]);
+    expect_switch(&mut first);
     trigger(&fixture, "during");
     let mut recording = Recording::default();
     while_running(
@@ -1990,6 +1996,23 @@ fn cli_switch_skips_parked_bookmarks_but_accepts_unfocused_windows() {
             recording.grid_and_marker("DURING-DRAIN")
         },
     );
+}
+
+#[test]
+fn cli_open_sessions_skips_the_parked_last_typist() {
+    let fixture = start_server(0);
+    let mut first = text_viewer(&fixture);
+    send(&mut first, Client::Text("x".into()));
+    report_before_switch(&mut first, Client::HostTerminalParked);
+    expect_session_retry(&fixture, &["open-sessions"]);
+
+    let mut viewer = text_viewer(&fixture);
+    report_before_switch(
+        &mut viewer,
+        Client::HostTerminalFocusChanged { focused: false },
+    );
+    fixture.action(SESSION, &["open-sessions"]);
+    wait_text(&mut viewer, "Switch session");
 }
 
 #[test]
@@ -2026,6 +2049,7 @@ fn cli_switch_waits_for_fresh_window_adoption() {
     );
     report_before_switch(&mut staged, Client::RenderFrameAck { seq });
     expect_switch_retry(&fixture);
+    expect_session_retry(&fixture, &["open-sessions"]);
     report_before_switch(&mut staged, Client::HostTerminalShown { focused: false });
     fixture.action(SESSION, &["switch-session", "destination"]);
     expect_switch(&mut staged);
