@@ -985,6 +985,8 @@ fn event(data: &DataAccess, run: &str, rev: u64) -> Result<HistoryReply> {
     })
 }
 
+/// How many past prompts the web app's picker offers.
+const WEB_PROMPTS: usize = 500;
 const MAX_FILE_PREVIEW_BYTES: usize = 256 * 1024;
 
 fn preview_path_alias(path: &Path) -> Cow<'_, Path> {
@@ -1818,8 +1820,8 @@ fn execute(
             )
         },
         Operation::Prompts {} => Ok(
-            json!({"prompts":history::prompt_library(data).map_err(|e| error("failed",e))?
-            .into_iter().take(500).map(|p| json!({"text":p.text,"description":p.description})).collect::<Vec<_>>()}),
+            json!({"prompts":history::recent_prompts(data, WEB_PROMPTS).map_err(|e| error("failed",e))?
+            .into_iter().map(|p| json!({"text":p.text,"description":p.description})).collect::<Vec<_>>()}),
         ),
         Operation::Usage { agent } => {
             let live = detail_target(snapshot(senders)?, &agent)

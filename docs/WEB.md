@@ -820,7 +820,8 @@ plugin configuration or secrets.
     "stored run" banner and offer no actions.
 - The **Composer** has a prompt box and **Past prompts** (☰). Below 720px ☰
   opens the Past prompts sheet. At 720px and wider it shows or hides the
-  Inspector's **Prompts** tab. Both have a live filter. Choosing a prompt adds it
+  Inspector's **Prompts** tab. Both have a live filter over the 500 newest distinct
+  prompts, from all sessions and agents, and show the first 200 matches. Choosing a prompt adds it
   to the end of the draft on its own line and moves focus to the prompt box. A double
   press of Enter on a prompt adds it without sending it.
   The column stays open for further choices; the drawer closes. Press **Enter**

@@ -1063,6 +1063,59 @@ pub struct LibraryPrompt {
     pub uses: u32,
 }
 
+/// Distinct prompts, collected from rows given newest first.
+#[derive(Default)]
+struct PromptCollector {
+    prompts: Vec<LibraryPrompt>,
+    positions: HashMap<Arc<str>, usize>,
+}
+
+impl PromptCollector {
+    fn add(&mut self, rows: &DataRows, row: &[DataValue]) {
+        let Some(DataValue::Text(raw)) = rows.get(row, "text") else {
+            return;
+        };
+        // Stored prompts keep their envelopes verbatim, so machinery is excluded on the way out.
+        let parsed = crate::envelope::parse(raw);
+        let text = parsed.prose.trim();
+        if text.is_empty() {
+            return;
+        }
+        let at = match rows.get(row, "created_at_ms") {
+            Some(DataValue::Int(at)) => Some(*at),
+            _ => None,
+        };
+        let agent = match rows.get(row, "run_id") {
+            Some(DataValue::Text(id)) => agents::run_id_kind(id).map(str::to_owned),
+            _ => None,
+        };
+        if let Some(position) = self.positions.get(text) {
+            let prompt = &mut self.prompts[*position];
+            prompt.uses = prompt.uses.saturating_add(1);
+            if at > prompt.last_used_ms {
+                prompt.last_used_ms = at;
+                prompt.agent = agent;
+            }
+            return;
+        }
+        let text: Arc<str> = Arc::from(text);
+        self.positions.insert(text.clone(), self.prompts.len());
+        self.prompts.push(LibraryPrompt {
+            text,
+            last_used_ms: at,
+            agent,
+            uses: 1,
+        });
+    }
+
+    /// Stable, so rows without a time stay in the reverse id order they were read in.
+    fn newest_first(mut self) -> Vec<LibraryPrompt> {
+        self.prompts
+            .sort_by_key(|prompt| std::cmp::Reverse(prompt.last_used_ms));
+        self.prompts
+    }
+}
+
 /// Every prompt in the store, distinct and newest first, for a person looking for one to reuse.
 ///
 /// Reads through the `kind` index in id order, so no sort runs in SQL. Rows with no recorded
@@ -1075,46 +1128,42 @@ pub fn prompt_library(backend: &impl Backend) -> Result<Vec<LibraryPrompt>, Stri
             .filter(Pred::eq("kind", RunEntryKind::Prompt.label()))
             .select(["text", "created_at_ms", "run_id"]),
     )?;
-    let mut prompts: Vec<LibraryPrompt> = Vec::new();
-    let mut positions: HashMap<Arc<str>, usize> = HashMap::new();
+    let mut prompts = PromptCollector::default();
     for row in rows.rows.iter().rev() {
-        let Some(DataValue::Text(raw)) = rows.get(row, "text") else {
-            continue;
-        };
-        // Stored prompts keep their envelopes verbatim, so machinery is excluded on the way out.
-        let parsed = crate::envelope::parse(raw);
-        let text = parsed.prose.trim();
-        if text.is_empty() {
-            continue;
-        }
-        let at = match rows.get(row, "created_at_ms") {
-            Some(DataValue::Int(at)) => Some(*at),
-            _ => None,
-        };
-        let agent = match rows.get(row, "run_id") {
-            Some(DataValue::Text(id)) => agents::run_id_kind(id).map(str::to_owned),
-            _ => None,
-        };
-        if let Some(position) = positions.get(text) {
-            let prompt = &mut prompts[*position];
-            prompt.uses = prompt.uses.saturating_add(1);
-            if at > prompt.last_used_ms {
-                prompt.last_used_ms = at;
-                prompt.agent = agent;
-            }
-            continue;
-        }
-        let text: Arc<str> = Arc::from(text);
-        positions.insert(text.clone(), prompts.len());
-        prompts.push(LibraryPrompt {
-            text,
-            last_used_ms: at,
-            agent,
-            uses: 1,
-        });
+        prompts.add(&rows, row);
     }
-    // Stable, so rows without a time stay in the reverse id order they were read in.
-    prompts.sort_by_key(|prompt| std::cmp::Reverse(prompt.last_used_ms));
+    Ok(prompts.newest_first())
+}
+
+/// Rows per read of [`recent_prompts`]. Few enough that a short list costs one small read.
+const RECENT_PROMPT_ROWS: u32 = 200;
+
+/// The newest `limit` distinct prompts, without reading the archive's older ones.
+///
+/// Rows are read by descending id, the order they were recorded in, until enough distinct
+/// prompts turn up, and those prompts are then ordered by last use. So `uses` counts only the rows
+/// read, and a lot of old history recorded late can keep more recent prompts from being read.
+pub fn recent_prompts(backend: &impl Backend, limit: usize) -> Result<Vec<LibraryPrompt>, String> {
+    let newest = FetchRequest::entity(rows::ENTRY_ENTITY)
+        .filter(Pred::eq("kind", RunEntryKind::Prompt.label()))
+        .select(["id", "text", "created_at_ms", "run_id"])
+        .sort_by("id", SortDir::Desc)
+        .limit(RECENT_PROMPT_ROWS);
+    let mut request = newest.clone();
+    let mut prompts = PromptCollector::default();
+    while prompts.prompts.len() < limit {
+        let page = backend.fetch(&request)?;
+        for row in &page.rows {
+            prompts.add(&page, row);
+        }
+        let oldest = match page.rows.last().and_then(|row| page.get(row, "id")) {
+            Some(DataValue::Int(id)) if page.truncated => *id,
+            _ => break,
+        };
+        request = newest.clone().filter(Pred::lt("id", oldest));
+    }
+    let mut prompts = prompts.newest_first();
+    prompts.truncate(limit);
     Ok(prompts)
 }
 

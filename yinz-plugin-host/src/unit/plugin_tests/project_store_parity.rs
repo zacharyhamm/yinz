@@ -48,8 +48,8 @@ const DISCOVERY_GUARD: &str = "discovery guard";
 const IMPORT_GUARD: &str = "import guard";
 /// The original read the legacy file through WASI.
 const LEGACY_FILE: &str = "legacy file access";
-/// Entry rows gained worker and turn attribution, in version 7.
-const ENTRY_VERSION: &str = "agent_run_entry version 7";
+/// Entry rows gained worker and turn attribution, and then an index over it, in version 8.
+const ENTRY_VERSION: &str = "agent_run_entry version 8";
 /// Project context gained each project's remote or folder.
 const CONTEXT_SOURCES: &str = "project context sources";
 /// The original asked for the same identity twice while loading.

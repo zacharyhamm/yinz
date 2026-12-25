@@ -145,9 +145,9 @@ pub(super) fn migrate_entity(
 
     if removed
         .iter()
-        .any(|a| matches!(a.name.as_str(), "run_id" | "created_at_ms" | "revision"))
+        .any(|a| super::ddl::archive_indexes_use(&a.name))
     {
-        super::ddl::archive_order_indexes(exec, namespace, existing, false)?;
+        super::ddl::drop_archive_indexes(exec, namespace, existing)?;
     }
     for attr in removed {
         drop_attr_indexes(exec, existing, &attr.name)?;
@@ -168,7 +168,7 @@ pub(super) fn migrate_entity(
         info.full_text_rebuilt = rebuild_full_text(exec, &updated)?;
     }
 
-    super::ddl::archive_order_indexes(exec, namespace, &updated, true)?;
+    super::ddl::create_archive_indexes(exec, namespace, &updated)?;
     store_definition(exec, existing.row_id, def)?;
     Ok(info)
 }

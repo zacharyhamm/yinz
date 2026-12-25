@@ -19,6 +19,10 @@ pub trait PluginDataBackend: Send + Sync {
         Ok(None)
     }
 
+    /// Do whatever slow reading `define_entity` with the same definition would otherwise do under
+    /// its locks. The store calls it first, without holding any. It must change nothing.
+    fn prepare_entity(&self, _namespace: &str, _def: &EntityDef) {}
+
     fn define_entity(
         &self,
         namespace: &str,

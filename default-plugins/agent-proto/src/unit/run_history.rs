@@ -8,7 +8,7 @@ const HOST: &str = "host-a";
 use super::*;
 use crate::agents::{AgentRun, RunOutcome};
 use crate::store::{self, shared_defs};
-use yinz_tile::prelude::EntityDef;
+use yinz_tile::prelude::*;
 
 #[test]
 fn predecessors_follow_only_links_and_report_incomplete_prefixes() {
@@ -1760,4 +1760,125 @@ fn prompt_library_reads_past_one_fetch_page() {
     assert_eq!(prompts.len(), total as usize);
     assert_eq!(&*prompts[0].text, format!("prompt {total}"));
     assert_eq!(&*prompts[total as usize - 1].text, "prompt 1");
+}
+
+/// Counts the entry rows and requests that a read takes from the store.
+struct Counted {
+    inner: store::Local,
+    rows: std::cell::Cell<usize>,
+    fetches: std::cell::Cell<usize>,
+}
+
+impl Backend for Counted {
+    fn fetch(&self, request: &FetchRequest) -> Result<DataRows, String> {
+        let fetched = self.inner.fetch(request)?;
+        self.rows.set(self.rows.get() + fetched.rows.len());
+        self.fetches.set(self.fetches.get() + 1);
+        Ok(fetched)
+    }
+    fn count(&self, request: &FetchRequest) -> Result<u64, String> {
+        self.inner.count(request)
+    }
+    fn define(&self, _: &EntityDef) -> Result<DataSchemaInfo, String> {
+        unreachable!()
+    }
+    fn apply(&self, _: Vec<Mutation>) -> Result<ApplyReport, WriteError> {
+        unreachable!()
+    }
+    fn watch(&self, _: &FetchRequest, _: WatchMode) -> Result<DataWatchHandle, String> {
+        unreachable!()
+    }
+}
+
+fn with_prompts(entries: Vec<RunEntry>) -> Counted {
+    let inner = backend();
+    let mut recorded = run("claude:recent", "claude", "main", 1);
+    recorded.entries = entries;
+    write(&inner, &recorded);
+    Counted {
+        inner,
+        rows: Default::default(),
+        fetches: Default::default(),
+    }
+}
+
+#[test]
+fn recent_prompts_are_the_librarys_newest_without_reading_the_rest() {
+    let page = u64::from(RECENT_PROMPT_ROWS);
+    // Each prompt twice in a row, so distinct prompts need twice as many rows.
+    let backend = with_prompts(
+        (1..=page * 5)
+            .map(|revision| {
+                let text = format!("prompt {}", revision.div_ceil(2));
+                prompt(revision, &text, Some(revision as i64))
+            })
+            .collect(),
+    );
+    let limit = page as usize;
+
+    let recent = recent_prompts(&backend, limit).unwrap();
+
+    assert_eq!(backend.fetches.get(), 2);
+    assert_eq!(backend.rows.get(), 2 * limit);
+    let mut library = prompt_library(&backend).unwrap();
+    library.truncate(limit);
+    assert_eq!(recent, library);
+}
+
+#[test]
+fn recent_prompts_of_a_small_archive_are_the_whole_library() {
+    let envelope = "<task-notification>\n<status>completed</status>\n</task-notification>";
+    let backend = with_prompts(vec![
+        prompt(1, "untimed older", None),
+        prompt(2, "untimed newer", None),
+        prompt(3, "again", Some(30)),
+        prompt(4, envelope, Some(40)),
+        prompt(5, &format!("{envelope}\n\nrecorded late"), Some(10)),
+        prompt(6, "again", Some(20)),
+    ]);
+
+    let recent = recent_prompts(&backend, 500).unwrap();
+
+    assert_eq!(recent, prompt_library(&backend).unwrap());
+    assert_eq!(
+        recent
+            .iter()
+            .map(|p| (&*p.text, p.last_used_ms, p.uses))
+            .collect::<Vec<_>>(),
+        [
+            ("again", Some(30), 2),
+            ("recorded late", Some(10), 1),
+            ("untimed newer", None, 1),
+            ("untimed older", None, 1),
+        ]
+    );
+}
+
+#[test]
+fn recent_prompts_read_on_past_repeats_and_pages_cut_by_size() {
+    let page = u64::from(RECENT_PROMPT_ROWS);
+    let large = "x".repeat(MAX_FETCH_BYTES / 4);
+    let mut entries = vec![prompt(1, "the only other prompt", Some(1))];
+    // More than a page of one prompt, then a few that fill a page by size alone.
+    entries.extend((2..=page + 50).map(|r| prompt(r, "again", Some(r as i64))));
+    entries.extend((0..6).map(|n| {
+        let revision = page + 51 + n;
+        prompt(revision, &format!("{n} {large}"), Some(revision as i64))
+    }));
+    let backend = with_prompts(entries);
+
+    let recent = recent_prompts(&backend, 8).unwrap();
+
+    assert_eq!(recent.len(), 8);
+    assert_eq!(&*recent[6].text, "again");
+    assert_eq!(&*recent[7].text, "the only other prompt");
+    assert!(backend.fetches.get() > 2);
+}
+
+#[test]
+fn recent_prompts_are_empty_without_an_archive_or_a_limit() {
+    let backend = with_prompts(vec![prompt(1, "one", Some(1))]);
+    assert_eq!(recent_prompts(&backend, 0).unwrap(), []);
+    assert_eq!(backend.fetches.get(), 0);
+    assert_eq!(recent_prompts(&with_prompts(vec![]), 500).unwrap(), []);
 }

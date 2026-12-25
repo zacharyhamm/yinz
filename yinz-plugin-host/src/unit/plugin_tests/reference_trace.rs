@@ -787,7 +787,7 @@ pub(crate) fn legacy_project_fields(value: &mut Value) {
 pub(crate) fn legacy_entry_definition(value: &mut Value) {
     if let Some(def) = value.pointer_mut("/DataDefineEntity/def")
         && def["name"] == "agent_run_entry"
-        && def["version"] == 7
+        && def["version"] == 8
     {
         assert_eq!(
             *def,

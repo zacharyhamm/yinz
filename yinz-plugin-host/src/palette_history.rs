@@ -378,22 +378,35 @@ pub(crate) fn prompt_library(data: &DataAccess) -> Result<Vec<PromptRecord>, Str
     Ok(history::prompt_library(&Reader(data))?
         .into_iter()
         .map(|prompt| {
-            let mut parts = Vec::with_capacity(3);
-            parts.extend(prompt.agent);
-            parts.extend(
-                prompt
-                    .last_used_ms
-                    .map(|at| agent_proto::agents::short_age(now_ms, at)),
-            );
-            if prompt.uses > 1 {
-                parts.push(format!("{}×", prompt.uses));
-            }
-            PromptRecord {
-                text: prompt.text,
-                description: parts.join(" · "),
-            }
+            let uses = (prompt.uses > 1).then(|| format!("{}×", prompt.uses));
+            prompt_record(prompt, now_ms, uses)
         })
         .collect())
+}
+
+/// The newest distinct prompts, described for the web app's picker. How often each was used is
+/// left out, because only the archive's newest rows were read.
+pub(crate) fn recent_prompts(data: &DataAccess, limit: usize) -> Result<Vec<PromptRecord>, String> {
+    let now_ms = agent_proto::agents::now_ms();
+    Ok(history::recent_prompts(&Reader(data), limit)?
+        .into_iter()
+        .map(|prompt| prompt_record(prompt, now_ms, None))
+        .collect())
+}
+
+fn prompt_record(
+    prompt: history::LibraryPrompt,
+    now_ms: i64,
+    uses: Option<String>,
+) -> PromptRecord {
+    let age = prompt
+        .last_used_ms
+        .map(|at| agent_proto::agents::short_age(now_ms, at));
+    let parts: Vec<_> = [prompt.agent, age, uses].into_iter().flatten().collect();
+    PromptRecord {
+        text: prompt.text,
+        description: parts.join(" · "),
+    }
 }
 
 pub(super) fn execute(

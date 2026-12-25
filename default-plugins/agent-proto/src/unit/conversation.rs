@@ -756,7 +756,7 @@ impl Backend for Instrumented {
 }
 
 #[test]
-fn empty_tool_gaps_for_a_full_page_take_two_fetches() {
+fn empty_tool_gaps_for_a_full_page_take_one_fetch_and_one_count() {
     let inner = backend();
     let prose: Vec<_> = (1..=30)
         .map(|r| {
@@ -804,7 +804,7 @@ fn empty_tool_gaps_for_a_full_page_take_two_fetches() {
             b.legacy_cursors.borrow().len(),
             b.counts.get()
         ),
-        (1, 1, 0)
+        (1, 0, 1)
     );
 }
 
@@ -853,8 +853,9 @@ fn dense_tool_gap_after_a_prompt_aggregates_after_one_scalar_batch() {
         ]
     );
     assert_eq!(*b.scalar_limits.borrow(), [MAX_FETCH_ROWS, 1, 1]);
-    assert_eq!(b.counts.get(), 2);
-    assert_eq!(b.legacy_cursors.borrow().len(), 1);
+    // One per gap, and one that finds no unmarked rows to read.
+    assert_eq!(b.counts.get(), 3);
+    assert!(b.legacy_cursors.borrow().is_empty());
 }
 
 #[test]
@@ -917,9 +918,9 @@ fn collapsed_activity_never_reads_current_payloads_even_for_discarded_workers() 
             assert_eq!(summary.first.revision, if worker.is_some() { 9 } else { 3 });
         }
     }
-    assert_eq!(b.counts.get(), 3);
+    assert_eq!(b.counts.get(), 6);
     assert_eq!(b.scalar_limits.borrow().len(), 3);
-    assert_eq!(b.legacy_cursors.borrow().len(), 3);
+    assert!(b.legacy_cursors.borrow().is_empty());
 }
 
 #[test]

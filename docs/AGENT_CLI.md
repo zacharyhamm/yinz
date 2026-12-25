@@ -1270,6 +1270,10 @@ Other agents need an adapter that emits the shared hook contract. Executable det
 Upgrade all Agent plugins and servers that share the database together.
 The additive `agent_run_entry` v5 schema retains JSON `tool` metadata and adds indexed, nullable `worker_id` and `conversation_turn_id` fields.
 Existing entries remain unchanged. Older declarations reject the new column as a removal.
+Version 8 adds a conversation page's filters to the index that orders it. The first server to
+declare it reads the whole table and then rebuilds the index. Agent and project features start only
+after that, once per database. The time depends on the disk and on how much of the file is cached.
+Other servers wait only for the rebuild, which took under 2 seconds for a 12 GB database.
 Refresh installed adapters on each local or remote agent host:
 
 ```sh

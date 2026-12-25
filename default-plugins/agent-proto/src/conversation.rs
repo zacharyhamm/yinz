@@ -463,11 +463,14 @@ fn summarize_span(
         }
     }
 
+    let legacy = tool_activity_request(span, id).filter(Pred::is_null("attribution_resolved"));
+    // Without a start, paging by row ID looks up every row of the run, and most runs have no
+    // unmarked row to find. The archive's chronological index can count them alone.
+    if span.start.is_none() && backend.count(&legacy)? == 0 {
+        return Ok(summaries);
+    }
     // The summary tracks the earliest cursor itself, so SQLite can page by row ID.
-    let mut legacy = tool_activity_request(span, id)
-        .filter(Pred::is_null("attribution_resolved"))
-        .select(["worker_id", "tool", "text"])
-        .limit(100);
+    let mut legacy = legacy.select(["worker_id", "tool", "text"]).limit(100);
     loop {
         let fetched = backend.fetch(&legacy)?;
         if let Some(entries) = rows::entries_from_rows(&fetched).get(id) {

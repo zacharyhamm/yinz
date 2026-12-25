@@ -1,4 +1,5 @@
-//! The SQLite backend: one file in the data dir, one connection behind one mutex.
+//! The SQLite backend: one file in the data dir, one connection behind one mutex. Only the read that
+//! precedes an archive index build uses connections of its own, which cannot write.
 
 pub(super) mod dialect;
 mod value;
@@ -8,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use rusqlite::{Connection, TransactionBehavior};
+use rusqlite::{Connection, OpenFlags, TransactionBehavior};
 
 use crate::data_access::PluginDataBackend;
 use yinz_types::plugin_data::{
@@ -16,6 +17,7 @@ use yinz_types::plugin_data::{
     EntityDef, FetchRequest, Mutation,
 };
 
+use super::ddl;
 use super::dialect::Dialect;
 use super::engine;
 use super::executor::Executor;
@@ -110,6 +112,43 @@ impl SqlitePluginDataBackend {
     }
 }
 
+/// Connections that read an archive before it is indexed. A cold read of one is mostly random, which
+/// a solid-state disk answers several times faster in parallel.
+const WARM_UP_READERS: usize = 8;
+/// Rows differ in size, so readers take one of these at a time instead of an equal share each.
+const WARM_UP_SLICES: i64 = 256;
+
+impl SqlitePluginDataBackend {
+    /// Read what declaring `def` is about to index. Returns whether there was anything to read.
+    pub(super) fn warm_up(&self, namespace: &str, def: &EntityDef) -> Result<bool, DataError> {
+        let conn = open_reader(&self.db_path)?;
+        let Some(read) = ddl::archive_index_warm_up(&mut SqliteExec(&conn), namespace, def)? else {
+            return Ok(false);
+        };
+        let slices = Mutex::new(read.slices(WARM_UP_SLICES));
+        let next = || slices.lock().ok().and_then(|mut slices| slices.next());
+        let read_slices = || {
+            let conn = open_reader(&self.db_path)?;
+            while let Some((from, to)) = next() {
+                let ids = [DataValue::Int(from), DataValue::Int(to)];
+                SqliteExec(&conn).query_i64(&read.sql, &ids)?;
+            }
+            Ok(())
+        };
+        std::thread::scope(|scope| {
+            let readers: Vec<_> = (0..WARM_UP_READERS)
+                .map(|_| scope.spawn(read_slices))
+                .collect();
+            readers.into_iter().try_for_each(|reader| {
+                reader.join().unwrap_or_else(|_| {
+                    Err(DataError::Storage("an archive reader panicked".to_owned()))
+                })
+            })
+        })?;
+        Ok(true)
+    }
+}
+
 impl PluginDataBackend for SqlitePluginDataBackend {
     fn external_version(&self) -> Result<Option<u64>, DataError> {
         self.with_conn(|conn| {
@@ -117,6 +156,24 @@ impl PluginDataBackend for SqlitePluginDataBackend {
                 .map(Some)
                 .ctx("failed to read the plugin data version")
         })
+    }
+
+    fn prepare_entity(&self, namespace: &str, def: &EntityDef) {
+        // A new store has nothing to read, and this must not be what creates its file.
+        if !ddl::is_archive(namespace, &def.name) || !self.db_path.exists() {
+            return;
+        }
+        let started = Instant::now();
+        match self.warm_up(namespace, def) {
+            Ok(false) => {},
+            Ok(true) => log::info!(
+                "read `{}` to index it, elapsed={:?}",
+                def.name,
+                started.elapsed()
+            ),
+            // The declaration works without this, only with the locks held for longer.
+            Err(error) => log::warn!("cannot read `{}` before indexing it: {error}", def.name),
+        }
     }
 
     fn define_entity(
@@ -164,6 +221,16 @@ impl PluginDataBackend for SqlitePluginDataBackend {
             engine::apply(exec, namespace, mutations, (self.clock)())
         })
     }
+}
+
+/// A second connection to an existing store, which cannot write to it.
+fn open_reader(db_path: &Path) -> Result<Connection, DataError> {
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = Connection::open_with_flags(db_path, flags)
+        .with_ctx(|| format!("failed to open {:?} for reading", db_path))?;
+    conn.busy_timeout(Duration::from_secs(5))
+        .ctx("failed to set busy timeout")?;
+    Ok(conn)
 }
 
 /// Open the store's file, set its pragmas, and make sure the registry table exists.
@@ -278,7 +345,7 @@ fn initialize_before<'a, T>(
 mod initialization_tests;
 
 /// The engine's view of a `rusqlite` connection or transaction (which derefs to one).
-struct SqliteExec<'a>(&'a Connection);
+pub(super) struct SqliteExec<'a>(pub(super) &'a Connection);
 
 impl Executor for SqliteExec<'_> {
     fn dialect(&self) -> &'static dyn Dialect {
