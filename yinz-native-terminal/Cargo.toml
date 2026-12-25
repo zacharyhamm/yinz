@@ -70,7 +70,7 @@ nix = { workspace = true, features = ["resource"] }
 # Production round trips only: Grid -> serialize_native -> ScreenBuffer. Kept out of normal
 # dependencies by xtask's DEV_ONLY_DEPENDENCIES.
 vte = { workspace = true }
-yinz-terminal = { path = "../yinz-terminal", version = "0.1.2" }
+yinz-terminal = { path = "../yinz-terminal", version = "0.1.3" }
 # Update participant and prepared remote attachment fixtures use warm helpers and bounded waits.
 yinz-client = { path = "../yinz-client", features = ["attachment-test-support"] }
 yinz-test-support = { path = "../yinz-test-support" }
