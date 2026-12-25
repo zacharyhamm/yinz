@@ -728,6 +728,10 @@ fn native_hooks_let_a_signal_release_a_promoted_successor_and_its_switch() {
             assert!(app.reopen.is_none() && app.sender.is_some());
             route::stage_remote(app, route::forward_after(prepared, || {}));
             let peer = staged.accept_peer();
+            // A queued opening wake can run cancellation before the signal wake reaches the loop.
+            wake_until(app, wakes, "the staged switch to open", |app| {
+                app.pending_switch.as_ref()?.sender.as_ref().map(|_| ())
+            });
             route::signal(app, wakes);
             assert!(app.pending_switch.is_some() && staged.alive());
             keep.send((ordinary, peer, bound)).unwrap();

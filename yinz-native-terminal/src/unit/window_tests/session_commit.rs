@@ -21,6 +21,8 @@ use yinz_types::input::native_terminal::RemoteTransport;
 use yinz_types::session_destination::{ClientReply, ClientRequest, Destination, SwitchRequest};
 use yinz_types::update_client::{NativeClaim, NativeGrant, NATIVE_RESUME_REVISION};
 
+const CLOSED_BEFORE_USE: &str = "the session closed the connection before the window could use it";
+
 /// The grid and cell every window here last measured.
 const MEASURED: Geometry = Geometry {
     cell: SizeInPixels {
@@ -402,7 +404,7 @@ fn a_commit_to_a_session_that_ended_fails_and_the_current_one_stays() {
             let (said, logged) = match &exit_reason {
                 ExitReason::Error(message) => (message.clone(), None),
                 reason => (
-                    "the session closed the connection before the window could use it".into(),
+                    CLOSED_BEFORE_USE.into(),
                     (end != "closed").then(|| format!("{reason:?}")),
                 ),
             };
@@ -1431,12 +1433,8 @@ fn a_fresh_bookmark_rejects_an_exit_queued_after_the_first_frame() {
     source.pump("the shortcut to fail", |app| app.pending_switch.is_none());
     drain_wakes(&mut source);
     assert_eq!(peer.recv(), ClientToServerMsg::ClientExited);
-    assert!(source
-        .app
-        .switch_notice
-        .as_deref()
-        .unwrap()
-        .contains("destination closed"));
+    let notice = source.app.switch_notice.as_deref().unwrap();
+    assert!(notice.ends_with(CLOSED_BEFORE_USE), "{notice}");
     assert_eq!(source.app.session_label(), "next");
     assert!(!source.app.exit_requested);
     source.assert_unswitched();
@@ -1573,7 +1571,7 @@ fn a_live_bookmark_commit_checks_for_exit_behind_a_full_queue() {
         exit_reason: ExitReason::Normal,
     });
     let reason = commit_before_wakes(&mut source).unwrap_err();
-    assert!(reason.contains("destination closed"), "{reason}");
+    assert!(reason.ends_with(CLOSED_BEFORE_USE), "{reason}");
     assert_eq!(status(&mut source, "back"), Err(reason));
     assert_eq!(source.app.session_label(), "next");
     source.assert_unswitched();
@@ -2005,6 +2003,88 @@ fn server_switch_checks_a_composing_bookmark_even_with_a_button_down() {
         }
         source.finish();
     }
+}
+
+#[test]
+fn bookmark_shortcuts_consume_repeats_through_a_live_return() {
+    use winit::keyboard::KeyCode;
+    use yinz_types::data::BareKey;
+    let (mut source, mut old) = parked_local();
+    let id = source.app.parked[0].pending.id;
+    let chord = ModifiersState::CONTROL | ModifiersState::SHIFT;
+    let plain = ModifiersState::empty();
+    for (code, key, modifiers, count) in [
+        (KeyCode::KeyB, "b", chord, 2),
+        (KeyCode::Digit2, "2", chord | ModifiersState::ALT, 1),
+    ] {
+        dispatch(
+            &mut source,
+            code,
+            Key::Character(key.into()),
+            false,
+            modifiers,
+        );
+        dispatch(&mut source, code, Key::Character(key.into()), true, plain);
+        assert_eq!(source.app.load_bookmarks().unwrap().len(), count);
+        source.assert_live();
+    }
+
+    let digit = PhysicalKey::Code(KeyCode::Digit1);
+    let one = Key::Character("1".into());
+    let mut shortcut = keyboard::Press::new(Key::Character("!".into()), chord);
+    shortcut.unmodified = Some(one.clone());
+    source
+        .app
+        .event(WindowEvent::ModifiersChanged(chord.into()), || panic!())
+        .unwrap();
+    assert!(matches!(
+        source.peer.recv(),
+        ClientToServerMsg::ModifiersHeld { .. }
+    ));
+    source
+        .app
+        .dispatch_key(
+            digit,
+            ElementState::Pressed,
+            false,
+            false,
+            &shortcut,
+            Instant::now(),
+        )
+        .unwrap();
+    assert_eq!(source.app.connection_id, id);
+    assert_eq!(
+        old.recv(),
+        ClientToServerMsg::HostTerminalFocusChanged { focused: true }
+    );
+    source.follow(old);
+    source
+        .app
+        .event(WindowEvent::ModifiersChanged(plain.into()), || panic!())
+        .unwrap();
+    assert_eq!(
+        source.peer.recv(),
+        ClientToServerMsg::ModifiersHeld {
+            modifiers: Default::default()
+        }
+    );
+    dispatch(&mut source, KeyCode::Digit1, one.clone(), true, plain);
+    source.assert_live();
+    source
+        .app
+        .dispatch_key(
+            digit,
+            ElementState::Released,
+            false,
+            false,
+            &keyboard::Press::new(one.clone(), plain),
+            Instant::now(),
+        )
+        .unwrap();
+    dispatch(&mut source, KeyCode::Digit1, one, false, plain);
+    source.assert_received(BareKey::Char('1'));
+    source.assert_live();
+    source.finish();
 }
 
 #[test]
@@ -3634,11 +3714,11 @@ fn hidden_messages_during_focus_do_not_become_foreground_actions() {
 #[cfg(target_os = "linux")]
 #[test]
 fn paste_keeps_palette_and_server_switch_input_on_the_original_session() {
-    for case in ["plain", "live", "opening", "ready"] {
+    for case in ["plain", "live", "opening", "ready", "cleared"] {
         let (mut source, mut old) = parked_local();
         let original = source.app.connection_id;
         let live = source.app.parked[0].pending.id;
-        let fresh = matches!(case, "opening" | "ready");
+        let fresh = matches!(case, "opening" | "ready" | "cleared");
         let session = fresh.then(|| {
             old.send(ServerToClientMsg::Exit {
                 exit_reason: ExitReason::Normal,
@@ -3657,10 +3737,17 @@ fn paste_keeps_palette_and_server_switch_input_on_the_original_session() {
             );
             let (mut peer, _) = local.open(&mut source);
             negotiate_local(&mut source, &mut peer);
-            if case == "ready" {
+            if matches!(case, "ready" | "cleared") {
                 draw(&mut source, &mut peer);
             }
             peer
+        });
+        let writer = (case == "cleared").then(|| {
+            let mut writer = Source::local();
+            writer.app.paths = source.app.paths.clone();
+            bookmark_key(&mut writer, "b");
+            assert!(source.app.load_bookmarks().unwrap().is_empty());
+            writer
         });
         if case == "live" {
             prepare_return(&mut source);
@@ -3701,6 +3788,10 @@ fn paste_keeps_palette_and_server_switch_input_on_the_original_session() {
             ClientToServerMsg::Text(" suffix".into())
         );
         source.assert_received(yinz_types::data::BareKey::Enter);
+        if let Some(mut writer) = writer {
+            bookmark_key(&mut writer, "b");
+            writer.finish();
+        }
         if let Some(session) = session {
             bookmark_key(&mut source, "1");
             finish_opening(&mut source, &session);
