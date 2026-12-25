@@ -1645,6 +1645,9 @@ pub struct CliAssets {
     /// omit it, which means unknown.
     #[prost(bool, optional, tag="32")]
     pub over_ssh: ::core::option::Option<bool>,
+    /// Skip implicit CLI switches until this attachment is shown in a window.
+    #[prost(bool, tag="33")]
+    pub defer_cli_switch: bool,
 }
 #[allow(clippy::derive_partial_eq_without_eq)]
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -4209,6 +4212,9 @@ pub struct HostTerminalFocusChangedMsg {
     /// A live bookmark is hidden until the next ordinary focus report, even an unfocused one.
     #[prost(bool, tag="2")]
     pub parked: bool,
+    /// The window has adopted a fresh destination after its readiness writes.
+    #[prost(bool, tag="3")]
+    pub shown: bool,
 }
 /// A complete report. Acceptance transfers ownership to the in-memory screen queue.
 #[allow(clippy::derive_partial_eq_without_eq)]

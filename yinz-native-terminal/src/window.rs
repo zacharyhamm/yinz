@@ -2694,7 +2694,7 @@ impl App {
             write_timeout: reattach
                 .is_some()
                 .then_some(yinz_client::remote_recovery::WRITE_TIMEOUT),
-            open_by: None,
+            staged_until: None,
         };
         self.recovery = reattach.map(|reattach| Recovery::new(host.clone(), reattach));
         let participation = self.remote_participation();
@@ -5150,6 +5150,13 @@ impl App {
         }
         if let Some(applied) = applied {
             self.present_frame(applied, Instant::now());
+            // The earlier focus report can still be followed by a failed confirmation.
+            let shown = ClientToServerMsg::HostTerminalShown {
+                focused: self.focused,
+            };
+            let sender = &self.sender.as_ref().context("missing active sender")?.0;
+            session::send_reply(sender, shown, self.write_timeout)
+                .or_else(|error| self.write_failed(error))?;
         } else {
             self.pacer.schedule();
         }

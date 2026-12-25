@@ -390,12 +390,17 @@ impl TryFrom<ClientToServerMsg> for ProtoClientToServerMsg {
             },
             ClientToServerMsg::HostTerminalFocusChanged { focused } => {
                 client_to_server_msg::Message::HostTerminalFocusChanged(
-                    HostTerminalFocusChangedMsg { focused, parked: false },
+                    HostTerminalFocusChangedMsg { focused, ..Default::default() },
                 )
             },
             ClientToServerMsg::HostTerminalParked => {
                 client_to_server_msg::Message::HostTerminalFocusChanged(
-                    HostTerminalFocusChangedMsg { focused: false, parked: true },
+                    HostTerminalFocusChangedMsg { parked: true, ..Default::default() },
+                )
+            },
+            ClientToServerMsg::HostTerminalShown { focused } => {
+                client_to_server_msg::Message::HostTerminalFocusChanged(
+                    HostTerminalFocusChangedMsg { focused, shown: true, ..Default::default() },
                 )
             },
             ClientToServerMsg::ModifiersHeld { modifiers } => {
@@ -790,7 +795,13 @@ impl TryFrom<ProtoClientToServerMsg> for ClientToServerMsg {
             },
             Some(client_to_server_msg::Message::HostTerminalFocusChanged(msg)) if msg.parked => {
                 anyhow::ensure!(!msg.focused, "A parked terminal cannot have focus");
+                anyhow::ensure!(!msg.shown, "A parked terminal cannot be shown");
                 Ok(ClientToServerMsg::HostTerminalParked)
+            },
+            Some(client_to_server_msg::Message::HostTerminalFocusChanged(msg)) if msg.shown => {
+                Ok(ClientToServerMsg::HostTerminalShown {
+                    focused: msg.focused,
+                })
             },
             Some(client_to_server_msg::Message::HostTerminalFocusChanged(msg)) => {
                 Ok(ClientToServerMsg::HostTerminalFocusChanged {
@@ -1475,6 +1486,7 @@ impl From<yinz_types::input::cli_assets::CliAssets>
             supports_open_url: cli_assets.supports_open_url,
             checked_native_layout: cli_assets.checked_native_layout,
             retains_source_on_switch: cli_assets.retains_source_on_switch,
+            defer_cli_switch: cli_assets.defer_cli_switch,
             creates_detached: cli_assets.creates_detached,
             supports_in_place_update: cli_assets.supports_in_place_update,
             supports_source_update: cli_assets.supports_source_update,
@@ -1533,6 +1545,7 @@ impl TryFrom<crate::client_server_contract::client_server_contract::CliAssets>
             supports_open_url: cli_assets.supports_open_url,
             checked_native_layout: cli_assets.checked_native_layout,
             retains_source_on_switch: cli_assets.retains_source_on_switch,
+            defer_cli_switch: cli_assets.defer_cli_switch,
             creates_detached: cli_assets.creates_detached,
             supports_in_place_update: cli_assets.supports_in_place_update,
             supports_source_update: cli_assets.supports_source_update,

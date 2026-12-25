@@ -922,10 +922,11 @@ the window drops parked SSH forwards and lets QUIC tunnels resume.
 Recording, timed runs or a held mouse button can also require a fresh
 attachment.
 
-`yinz --session SOURCE action switch-session DESTINATION` skips windows that
-keep SOURCE as a hidden bookmark. A window showing SOURCE can still switch
-when it lacks keyboard focus. If no window shows SOURCE, return to its
-bookmark or attach to SOURCE, then retry the command.
+`yinz --session SOURCE action switch-session DESTINATION` skips hidden
+bookmarks, headless captures and connections still preparing to show SOURCE.
+A window showing SOURCE can switch even when it lacks keyboard focus. If no
+window shows SOURCE, return to its bookmark or attach to SOURCE, then retry
+the command.
 
 If a paste is pending, finish it before switching to a bookmark. Finish or
 cancel text composition before switching to a bookmark or leaving one, even

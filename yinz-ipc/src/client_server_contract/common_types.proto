@@ -1007,6 +1007,8 @@ message CliAssets {
   // The client reaches the session over SSH (true) or a local socket (false). Older clients
   // omit it, which means unknown.
   optional bool over_ssh = 32;
+  // Skip implicit CLI switches until this attachment is shown in a window.
+  bool defer_cli_switch = 33;
 }
 
 message LayoutInfo {

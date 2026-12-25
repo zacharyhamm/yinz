@@ -162,14 +162,24 @@ pub(super) fn advertised_attachment_in(
 }
 
 /// `advertised_attachment_in` on a connection to the server that is already open.
-fn advertised_attachment_over(mut stream: UnixStream, size: Size) -> (UnixStream, Vec<u8>) {
+fn advertised_attachment_over(stream: UnixStream, size: Size) -> (UnixStream, Vec<u8>) {
+    advertised_attachment_with_assets(
+        stream,
+        CliAssets {
+            terminal_window_size: size,
+            ..Default::default()
+        },
+    )
+}
+
+fn advertised_attachment_with_assets(
+    mut stream: UnixStream,
+    cli_assets: CliAssets,
+) -> (UnixStream, Vec<u8>) {
     send(
         &mut stream,
         Client::AttachClient {
-            cli_assets: CliAssets {
-                terminal_window_size: size,
-                ..Default::default()
-            },
+            cli_assets,
             tab_number_to_focus: None,
             pane_to_focus: None,
         },
@@ -277,6 +287,7 @@ fn exchange(
         );
         assert_eq!(pane_to_focus, None);
         let expected = CliAssets {
+            defer_cli_switch: true,
             supports_open_url: true,
             over_ssh: Some(true),
             terminal_window_size: Size {
@@ -1900,26 +1911,20 @@ fn attachment_generation_invalid_offer_and_withdraw_diverge() {
     wait_text(&mut second, "DURING-DRAIN");
 }
 
-#[test]
-fn cli_switch_skips_parked_bookmarks_but_accepts_unfocused_windows() {
-    // A reply on this connection fences the focus report before the separate CLI connects.
-    fn report(stream: &mut UnixStream, message: Client) {
-        send(stream, message);
-        send(stream, Client::QuerySessionRun);
-        loop {
-            match server_message(&read_packet(stream)) {
-                Server::SessionRun(_) => return,
-                Server::SwitchSession { .. } => panic!("a hidden attachment received the switch"),
-                _ => {},
-            }
+// A reply on this connection fences the report before the separate CLI connects.
+fn report_before_switch(stream: &mut UnixStream, message: Client) {
+    send(stream, message);
+    send(stream, Client::QuerySessionRun);
+    loop {
+        match server_message(&read_packet(stream)) {
+            Server::SessionRun(_) => return,
+            Server::SwitchSession { .. } => panic!("a hidden attachment received the switch"),
+            _ => {},
         }
     }
-    let fixture = start_server(1);
-    let mut first = text_viewer(&fixture);
-    let mut second = text_viewer(&fixture);
-    send(&mut first, Client::Text("x".into()));
-    report(&mut first, Client::HostTerminalParked);
-    report(&mut second, Client::HostTerminalParked);
+}
+
+fn expect_switch_retry(fixture: &NativeFixture) {
     let output = fixture
         .command()
         .args([
@@ -1937,24 +1942,93 @@ fn cli_switch_skips_parked_bookmarks_but_accepts_unfocused_windows() {
         error.contains("bookmark") && error.contains("retry"),
         "{error}"
     );
+}
 
-    report(
+fn expect_switch(stream: &mut UnixStream) {
+    loop {
+        if let Server::SwitchSession { connect_to_session } = server_message(&read_packet(stream)) {
+            assert_eq!(connect_to_session.name, Some("destination".into()));
+            return;
+        }
+    }
+}
+
+#[test]
+fn cli_switch_skips_parked_bookmarks_but_accepts_unfocused_windows() {
+    let fixture = start_server(0);
+    let mut first = text_viewer(&fixture);
+    let capture = fixture.fixture.path().join("headless.frames");
+    let mut recorder = attach_by(
+        wait_deadline(),
+        &mut fixture.headless_terminal(SESSION, false, &capture),
+        &capture,
+    );
+    let mut second = text_viewer(&fixture);
+    send(&mut first, Client::Text("x".into()));
+    report_before_switch(&mut first, Client::HostTerminalParked);
+    report_before_switch(&mut second, Client::HostTerminalParked);
+    expect_switch_retry(&fixture);
+
+    report_before_switch(
         &mut second,
         Client::HostTerminalFocusChanged { focused: false },
     );
     fixture.action(SESSION, &["switch-session", "destination"]);
-    report(
+    report_before_switch(
         &mut first,
         Client::HostTerminalFocusChanged { focused: true },
     );
-    loop {
-        if let Server::SwitchSession { connect_to_session } =
-            server_message(&read_packet(&mut second))
-        {
-            assert_eq!(connect_to_session.name, Some("destination".into()));
-            break;
+    expect_switch(&mut second);
+    trigger(&fixture, "during");
+    let mut recording = Recording::default();
+    while_running(
+        recorder.child(),
+        "output recorded after the switch",
+        BUDGET,
+        || {
+            recording.read(&capture);
+            recording.grid_and_marker("DURING-DRAIN")
+        },
+    );
+}
+
+#[test]
+fn cli_switch_waits_for_fresh_window_adoption() {
+    let fixture = start_server(1);
+    let mut first = text_viewer(&fixture);
+    send(&mut first, Client::Text("x".into()));
+    report_before_switch(&mut first, Client::HostTerminalParked);
+    let (mut staged, _) = advertised_attachment_with_assets(
+        server(&fixture),
+        CliAssets {
+            terminal_window_size: ATTACH_SIZE,
+            retains_source_on_switch: true,
+            supports_session_requests: true,
+            defer_cli_switch: true,
+            ..Default::default()
+        },
+    );
+    send(
+        &mut staged,
+        Client::NativeRenderRequest(caps::Request::Offer(caps::Offer::reader(None))),
+    );
+    let seq = loop {
+        if let Server::RenderFrame { frame } = server_message(&read_packet(&mut staged)) {
+            let header = *decode(&frame).unwrap().header();
+            assert!(header.full_repaint());
+            break header.seq;
         }
-    }
+    };
+    expect_switch_retry(&fixture);
+    send(
+        &mut staged,
+        Client::HostTerminalFocusChanged { focused: false },
+    );
+    report_before_switch(&mut staged, Client::RenderFrameAck { seq });
+    expect_switch_retry(&fixture);
+    report_before_switch(&mut staged, Client::HostTerminalShown { focused: false });
+    fixture.action(SESSION, &["switch-session", "destination"]);
+    expect_switch(&mut staged);
 }
 
 #[test]

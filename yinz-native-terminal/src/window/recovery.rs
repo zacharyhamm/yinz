@@ -464,7 +464,7 @@ impl RemoteOpening {
                             size,
                             session::Limits {
                                 write_timeout: Some(WRITE_TIMEOUT),
-                                open_by: Some(deadline),
+                                staged_until: Some(deadline),
                             },
                             participation,
                         )?;

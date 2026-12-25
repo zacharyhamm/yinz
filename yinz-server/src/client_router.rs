@@ -1730,6 +1730,13 @@ pub(crate) fn route_thread_main(
                                 )]))
                             }).transpose().with_context(err_context).non_fatal();
                         },
+                        ClientToServerMsg::HostTerminalShown { .. } => {
+                            // The focus report during confirmation precedes the final reader check.
+                            let mut state = session_state.write().to_anyhow().context("record native window adoption")?;
+                            if let Some(assets) = state.update_client_assets.get_mut(&client_id) {
+                                assets.defer_cli_switch = false;
+                            }
+                        },
                         ClientToServerMsg::HostTerminalFocusChanged { .. } | ClientToServerMsg::HostTerminalParked => {
                             let focused = matches!(instruction, ClientToServerMsg::HostTerminalFocusChanged { focused: true });
                             session_state.write().to_anyhow().context("track parked terminal")?

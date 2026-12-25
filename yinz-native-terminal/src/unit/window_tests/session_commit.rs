@@ -94,7 +94,7 @@ impl Next {
             let answer = prepare(source, "a", target(other(), "work"));
             assert_eq!(answer, Ok(ClientReply::Pending));
             let mut peer = RemotePeer::new(forward.accept_peer());
-            peer.opened(&source.app.paints);
+            assert!(peer.opened_assets(&source.app.paints).defer_cli_switch);
             source.pump("the switch to open", |app| {
                 app.pending_switch.as_ref().unwrap().opening.is_none()
             });
@@ -105,7 +105,8 @@ impl Next {
         } else {
             let answer = prepare(source, "a", target(Destination::Local, "work"));
             assert_eq!(answer, Ok(ClientReply::Pending));
-            let (mut peer, _) = local.open(source);
+            let (mut peer, assets) = local.open(source);
+            assert!(assets.defer_cli_switch);
             negotiate_local(source, &mut peer);
             draw(source, &mut peer);
             assert_eq!(status(source, "a"), Ok(ClientReply::Ready));
@@ -146,6 +147,10 @@ impl Next {
                 if new_size == geometry.grid),
             "{message:?}"
         );
+        assert!(matches!(
+            self.peer.receiver.recv_client_msg().msg(),
+            Some((ClientToServerMsg::HostTerminalShown { focused: true }, _))
+        ));
     }
 
     /// Wait until the stream of the held connection has said that it is over, as far as its queue
@@ -2463,7 +2468,10 @@ fn fresh_bookmark_checks_reader_at_handoff() {
                 );
                 assert_eq!(first_cell(&source.app), 'k');
             } else {
-                assert_eq!(blocked.peer.recv(), ClientToServerMsg::ClientExited);
+                assert!(matches!(
+                    blocked.peer.receiver.recv_client_msg().msg(),
+                    Some((ClientToServerMsg::ClientExited, _))
+                ));
                 assert_eq!(source.app.connection_id, current);
                 assert!(!source.app.exit_requested);
                 source.assert_unswitched();

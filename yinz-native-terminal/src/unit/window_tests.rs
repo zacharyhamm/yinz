@@ -527,6 +527,10 @@ fn native_switch_pending_escape_discards_late_open_and_allows_retry() {
         retry_peer.recv_client_msg().msg(),
         Some((ClientToServerMsg::RenderFrameAck { seq: 9 }, _))
     ));
+    assert!(matches!(
+        retry_peer.recv_client_msg().msg(),
+        Some((ClientToServerMsg::HostTerminalShown { focused: true }, _))
+    ));
     app.key_pressed(&escape, false).unwrap();
     assert!(matches!(
         retry_peer.recv_client_msg().msg(),
@@ -8800,12 +8804,15 @@ impl RemotePeer {
         }
     }
 
-    /// The window's next message, past the report that it has no display cutout: one follows the
-    /// first frame of every attachment.
+    /// Skip the window's adoption and empty cutout reports after the first frame.
     fn recv(&mut self) -> ClientToServerMsg {
         loop {
             match self.receiver.recv_client_msg().msg() {
-                Some((ClientToServerMsg::TopRowCutout { columns: None }, _)) => {},
+                Some((
+                    ClientToServerMsg::TopRowCutout { columns: None }
+                    | ClientToServerMsg::HostTerminalShown { .. },
+                    _,
+                )) => {},
                 Some((message, _)) => return message,
                 None => panic!("the window's attachment closed"),
             }
@@ -9718,6 +9725,7 @@ fn check_recovery_palette(reload_before_frame: bool) {
         for message in [
             ClientToServerMsg::HostTerminalFocusChanged { focused: true },
             ClientToServerMsg::RenderFrameAck { seq: 9 },
+            ClientToServerMsg::HostTerminalShown { focused: true },
         ]
         .into_iter()
         .chain(crate::emulation::palette::seed_messages(&expected))

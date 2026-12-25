@@ -68,6 +68,9 @@ pub struct CliAssets {
     /// This graphical client detaches itself after its destination has rendered.
     #[serde(default)]
     pub retains_source_on_switch: bool,
+    /// Headless captures and staged destinations cannot receive implicit CLI switches.
+    #[serde(default)]
+    pub defer_cli_switch: bool,
     /// The client only creates the session and exits without attaching to it, so its plugins
     /// must outlive its connection. Older clients leave it false.
     #[serde(default)]

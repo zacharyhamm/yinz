@@ -308,7 +308,7 @@ impl NativeParticipant {
                     fixture_geometry().grid,
                     session::Limits {
                         write_timeout: Some(yinz_client::remote_recovery::WRITE_TIMEOUT),
-                        open_by: None,
+                        staged_until: None,
                     },
                     app.remote_participation(),
                 )?;

@@ -98,6 +98,12 @@ impl Peer {
             ClientToServerMsg::HostTerminalFocusChanged { .. }
         ));
         assert_eq!(self.receive(), ClientToServerMsg::RenderFrameAck { seq: 9 });
+        assert_eq!(
+            self.receive(),
+            ClientToServerMsg::HostTerminalShown {
+                focused: app.focused
+            }
+        );
     }
 }
 

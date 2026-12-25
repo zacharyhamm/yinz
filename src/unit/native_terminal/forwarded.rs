@@ -568,6 +568,7 @@ fn assert_forwarded_opening(opening: &Client, size: Size, window: bool) {
         ),
         timezone: yinz_runtime::client_time::capture_timezone(),
         retains_source_on_switch: window,
+        defer_cli_switch: !window,
         supports_session_requests: window,
         ..Default::default()
     };

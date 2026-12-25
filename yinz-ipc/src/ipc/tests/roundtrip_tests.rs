@@ -66,6 +66,7 @@ fn native_handoff_capabilities_roundtrip_and_default_off() {
         let assets = CliAssets {
             checked_native_layout,
             retains_source_on_switch,
+            defer_cli_switch: true,
             ..Default::default()
         };
         let wire = ProtoCliAssets::from(assets.clone()).encode_to_vec();
@@ -81,13 +82,16 @@ fn native_handoff_capabilities_roundtrip_and_default_off() {
     let decoded = CliAssets::try_from(ProtoCliAssets::decode(legacy.as_slice()).unwrap()).unwrap();
     assert!(!decoded.checked_native_layout);
     assert!(!decoded.retains_source_on_switch);
+    assert!(!decoded.defer_cli_switch);
     let mut json = serde_json::to_value(decoded).unwrap();
     let fields = json.as_object_mut().unwrap();
     fields.remove("checked_native_layout");
     fields.remove("retains_source_on_switch");
+    fields.remove("defer_cli_switch");
     let legacy: CliAssets = serde_json::from_value(json).unwrap();
     assert!(!legacy.checked_native_layout);
     assert!(!legacy.retains_source_on_switch);
+    assert!(!legacy.defer_cli_switch);
 }
 
 #[test]
@@ -95,16 +99,19 @@ fn parked_focus_keeps_legacy_focus_loss_and_rejects_contradictory_reports() {
     use crate::client_server_contract::client_server_contract as wire;
     use wire::client_to_server_msg::Message::HostTerminalFocusChanged;
 
-    let mut packet =
-        wire::ClientToServerMsg::try_from(ClientToServerMsg::HostTerminalParked).unwrap();
-    let Some(HostTerminalFocusChanged(report)) = packet.message.as_mut() else {
-        panic!("older servers must see a focus report")
-    };
-    assert!(!report.focused && report.parked);
-    report.focused = true;
-    assert!(ClientToServerMsg::try_from(packet).is_err());
+    for (focused, shown) in [(true, false), (false, true)] {
+        let mut packet =
+            wire::ClientToServerMsg::try_from(ClientToServerMsg::HostTerminalParked).unwrap();
+        let Some(HostTerminalFocusChanged(report)) = packet.message.as_mut() else {
+            panic!("older servers must see a focus report")
+        };
+        assert!(!report.focused && report.parked && !report.shown);
+        report.focused = focused;
+        report.shown = shown;
+        assert!(ClientToServerMsg::try_from(packet).is_err());
+    }
     let old = wire::HostTerminalFocusChangedMsg::decode(&b""[..]).unwrap();
-    assert!(!old.focused && !old.parked);
+    assert!(!old.focused && !old.parked && !old.shown);
 }
 
 #[test]
@@ -1003,6 +1010,7 @@ fn test_client_messages() {
             native_promotion: None,
             checked_native_layout: false,
             retains_source_on_switch: false,
+            defer_cli_switch: false,
             update_target: None,
             update_source_session: None,
             update_configuration: None,
@@ -1041,6 +1049,7 @@ fn test_client_messages() {
             native_promotion: None,
             checked_native_layout: false,
             retains_source_on_switch: false,
+            defer_cli_switch: false,
             update_target: None,
             update_source_session: None,
             update_configuration: None,
@@ -1153,6 +1162,7 @@ fn test_client_messages() {
             native_promotion: None,
             checked_native_layout: false,
             retains_source_on_switch: false,
+            defer_cli_switch: false,
             update_target: None,
             update_source_session: None,
             update_configuration: None,
@@ -4819,6 +4829,8 @@ fn test_client_messages() {
     test_client_roundtrip!(ClientToServerMsg::HostTerminalFocusChanged { focused: true });
     test_client_roundtrip!(ClientToServerMsg::HostTerminalFocusChanged { focused: false });
     test_client_roundtrip!(ClientToServerMsg::HostTerminalParked);
+    test_client_roundtrip!(ClientToServerMsg::HostTerminalShown { focused: true });
+    test_client_roundtrip!(ClientToServerMsg::HostTerminalShown { focused: false });
     test_client_roundtrip!(ClientToServerMsg::ModifiersHeld {
         modifiers: BTreeSet::new(),
     });

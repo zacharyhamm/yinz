@@ -238,6 +238,30 @@ fn cli_switch_excludes_only_parked_clients_until_they_return() {
 }
 
 #[test]
+fn cli_switch_deferral_only_filters_implicit_switches() {
+    let mut state = SessionState::new();
+    let cli = state.new_client().unwrap();
+    let staged = state.new_client().unwrap();
+    let viewer = state.new_client().unwrap();
+    state.update_client_assets.insert(
+        staged,
+        CliAssets {
+            defer_cli_switch: true,
+            retains_source_on_switch: true,
+            ..Default::default()
+        },
+    );
+    state.attach_interactive(staged, true);
+    state.attach_interactive(viewer, false);
+    assert_eq!(state.cli_switch_target(), Some(viewer));
+    assert_eq!(state.cli_action_target(cli, Some(staged)), staged);
+    assert_eq!(state.pick_forward_target(), Some(staged));
+    state.remove_client(viewer);
+    assert_eq!(state.cli_switch_target(), None);
+    assert!(state.supports_session_requests(&staged));
+}
+
+#[test]
 fn a_change_for_no_client_leaves_no_client_configuration() {
     let mut configuration = SessionConfiguration::default();
     let (config, changed) = configuration

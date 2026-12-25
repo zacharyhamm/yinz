@@ -42,8 +42,8 @@ pub struct Connection {
 pub(crate) struct Limits {
     /// The bound writes keep once the attachment is open; `None` leaves them unbounded.
     pub write_timeout: Option<Duration>,
-    /// When the opening message must be written by; `None` allows [`OPENING_TIMEOUT`].
-    pub open_by: Option<Instant>,
+    /// A staged attachment opens by this deadline and awaits window adoption.
+    pub staged_until: Option<Instant>,
 }
 
 /// A message in a bounded exchange must fit both its write budget and the exchange deadline.
@@ -707,6 +707,7 @@ pub(crate) fn forwarded(
             ),
             timezone: yinz_runtime::client_time::capture_timezone(),
             retains_source_on_switch: !args.headless,
+            defer_cli_switch: args.headless || limits.staged_until.is_some(),
             supports_open_url: true,
             supports_session_requests: interactive(args),
             native_participant: participant
@@ -725,7 +726,7 @@ pub(crate) fn forwarded(
         name,
         Endpoint::Forwarded(host),
         opening,
-        limits.open_by,
+        limits.staged_until,
         limits.write_timeout,
     )
 }
@@ -1142,6 +1143,7 @@ fn prepare_selected(
     | ClientToServerMsg::AttachClient { cli_assets, .. } = &mut opening
     {
         cli_assets.supports_session_requests = interactive(args);
+        cli_assets.defer_cli_switch |= target.is_some();
     }
     if let (
         Some(target),

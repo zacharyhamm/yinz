@@ -1536,7 +1536,13 @@ impl SessionState {
         }
     }
     fn cli_switch_target(&self) -> Option<ClientId> {
-        self.pick_interactive_client(|client| !self.parked_clients.contains(client))
+        self.pick_interactive_client(|client| {
+            !self.parked_clients.contains(client)
+                && self
+                    .update_client_assets
+                    .get(client)
+                    .is_none_or(|assets| !assets.defer_cli_switch)
+        })
     }
     /// The client a CLI action acts for: the attached client that last pressed a key, else the
     /// client the action names, else the longest-attached client. With nobody attached it is

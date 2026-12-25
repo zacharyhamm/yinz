@@ -1204,7 +1204,7 @@ fn forwarded_writes_keep_the_bound_their_opener_chose() {
             Size { rows: 2, cols: 10 },
             Limits {
                 write_timeout,
-                open_by: Some(Instant::now() + exchange),
+                staged_until: Some(Instant::now() + exchange),
             },
             Participation::Declined,
         )
@@ -1483,6 +1483,11 @@ fn only_interactive_openings_advertise_session_requests() {
                     assets.supports_session_requests, expected,
                     "{run}, {opening} session, {participation:?}"
                 );
+                assert_eq!(
+                    assets.defer_cli_switch,
+                    args.headless || target.is_some(),
+                    "{run}, {opening} session, {participation:?}"
+                );
             }
         }
         for (host, participation) in [
@@ -1515,6 +1520,7 @@ fn only_interactive_openings_advertise_session_requests() {
                 cli_assets.supports_session_requests, expected,
                 "{run}, forwarded from {host:?}, {participation:?}"
             );
+            assert_eq!(cli_assets.defer_cli_switch, args.headless);
         }
     }
 }

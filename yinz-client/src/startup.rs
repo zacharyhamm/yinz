@@ -166,6 +166,7 @@ impl<'a> StartupContext<'a> {
             native_promotion: None,
             checked_native_layout: false,
             retains_source_on_switch: false,
+            defer_cli_switch: false,
             creates_detached: false,
             update_target: None,
             update_source_session: None,
@@ -373,6 +374,7 @@ pub fn native_first_message(
         participant.then_some(yinz_types::update_client::NATIVE_PARTICIPANT_REVISION);
     cli_assets.checked_native_layout = checked_native_layout;
     cli_assets.retains_source_on_switch = graphical;
+    cli_assets.defer_cli_switch = !graphical;
     if new_session {
         ClientToServerMsg::FirstClientConnected { cli_assets }
     } else {
