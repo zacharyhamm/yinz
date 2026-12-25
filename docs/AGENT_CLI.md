@@ -1270,10 +1270,15 @@ Other agents need an adapter that emits the shared hook contract. Executable det
 Upgrade all Agent plugins and servers that share the database together.
 The additive `agent_run_entry` v5 schema retains JSON `tool` metadata and adds indexed, nullable `worker_id` and `conversation_turn_id` fields.
 Existing entries remain unchanged. Older declarations reject the new column as a removal.
-Version 8 adds a conversation page's filters to the index that orders it. The first server to
-declare it reads the whole table and then rebuilds the index. Agent and project features start only
-after that, once per database. The time depends on the disk and on how much of the file is cached.
-Other servers wait only for the rebuild, which took under 2 seconds for a 12 GB database.
+Version 8 adds a conversation page's filters to the index that orders it. On a database with history,
+a server that declares it builds the new index in the background. It reads the whole table first,
+which blocks nothing, and then replaces the old index. Agent and project features do not wait for
+this. Conversations open at the earlier speed until the index is ready.
+Writes from all servers wait for the replacement. It took under 2 seconds for a 12 GB database whose
+file stayed in the system's file cache. If it takes longer than 3 seconds, usually because there is
+too little free memory to cache the file, the server undoes it, keeps the old index and logs
+`gave up indexing`. Each server tries once, so free some memory and start another session to finish
+the upgrade.
 Refresh installed adapters on each local or remote agent host:
 
 ```sh

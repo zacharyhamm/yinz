@@ -1,14 +1,18 @@
 use super::*;
-use crate::data_access::PluginDataBackend;
 use crate::plugin_data_store::{
-    ddl::{archive_index_warm_up, WarmUp},
+    ddl::{archive_read, missing_archive_indexes, ArchiveRead},
     query::{build_count_sql, build_fetch_sql},
     schema::EntitySchema,
-    sqlite::{dialect::SQLITE, SqliteExec},
+    sqlite::{
+        dialect::SQLITE,
+        indexing::{build_missing, read_rows, turn_path, Outcome},
+        SqliteExec,
+    },
     value::SqlValue,
-    SqlitePluginDataBackend,
 };
 use rusqlite::Connection;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
 use yinz_types::agent::history::{Cursor, Range};
 
 const ARCHIVE: &str = "shared:yinz";
@@ -25,8 +29,37 @@ fn archive_def(version: u32) -> EntityDef {
         .attr(AttrDef::text("worker_id").indexed())
 }
 
+fn db_path(dir: &tempfile::TempDir) -> PathBuf {
+    dir.path().join("plugin-data.db")
+}
+
 fn connect(dir: &tempfile::TempDir) -> Connection {
-    Connection::open(dir.path().join("plugin-data.db")).unwrap()
+    Connection::open(db_path(dir)).unwrap()
+}
+
+/// Declare the archive, and wait for the indexes that the declaration leaves to another thread.
+fn declare_and_index(store: &PluginDataStore, dir: &tempfile::TempDir, def: &EntityDef) {
+    store.define_entity(ARCHIVE, OWNER, def, false).unwrap();
+    wait_for_indexes(&connect(dir), def);
+}
+
+/// The indexes are built by a thread that reports to nothing but the database.
+fn wait_for_indexes(conn: &Connection, def: &EntityDef) {
+    let deadline = Instant::now() + yinz_test_support::default_timeout();
+    while missing(conn, ARCHIVE, def) != 0 {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for the archive indexes, have {:?}",
+            archive_index_pages(conn)
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn missing(conn: &Connection, namespace: &str, def: &EntityDef) -> usize {
+    missing_archive_indexes(&mut SqliteExec(conn), namespace, def)
+        .unwrap()
+        .len()
 }
 
 fn schema(conn: &Connection, def: &EntityDef) -> EntitySchema {
@@ -209,7 +242,7 @@ fn archive_order_indexes_support_fresh_and_upgraded_history_queries() {
                 declare_version_7(&conn, &schema(&conn, &old));
             }
         }
-        store.define_entity(ARCHIVE, OWNER, &def, false).unwrap();
+        declare_and_index(&store, &dir, &def);
         let conn = connect(&dir);
         let schema = schema(&conn, &def);
         assert_eq!(archive_indexes(&conn), ["chronology", "revision"]);
@@ -274,7 +307,7 @@ fn servers_of_both_versions_share_the_archive_indexes_without_rebuilding_them() 
     let built = archive_index_pages(&conn);
     declare_version_7(&conn, &schema);
     assert_eq!(archive_index_pages(&conn), built);
-    assert!(warm_up(&conn, ARCHIVE, &def).is_none());
+    assert_eq!(missing(&conn, ARCHIVE, &def), 0);
     store.define_entity(ARCHIVE, OWNER, &def, false).unwrap();
     assert_eq!(archive_index_pages(&conn), built);
     let version = "SELECT version FROM store_entities WHERE id = ?1";
@@ -311,8 +344,11 @@ fn other_entities_get_no_archive_indexes() {
     assert!(archive_indexes(&connect(&dir)).is_empty());
 }
 
-fn warm_up(conn: &Connection, namespace: &str, def: &EntityDef) -> Option<WarmUp> {
-    archive_index_warm_up(&mut SqliteExec(conn), namespace, def).unwrap()
+/// What indexing the archive for `def` reads first.
+fn read_before(conn: &Connection, def: &EntityDef) -> Option<ArchiveRead> {
+    let exec = &mut SqliteExec(conn);
+    let missing = missing_archive_indexes(exec, ARCHIVE, def).unwrap();
+    archive_read(exec, &missing).unwrap()
 }
 
 fn put_entries(store: &PluginDataStore, count: i64) {
@@ -341,17 +377,14 @@ fn version_7_archive(count: i64) -> (PluginDataStore, tempfile::TempDir) {
 }
 
 #[test]
-fn the_warm_up_reads_every_row_only_while_an_archive_index_is_missing() {
+fn the_archive_is_read_whole_only_while_an_index_is_missing() {
     let (store, dir) = version_7_archive(0);
     let conn = connect(&dir);
     let def = archive_def(8);
-    assert!(
-        warm_up(&conn, ARCHIVE, &def).is_none(),
-        "nothing to read yet"
-    );
+    assert!(read_before(&conn, &def).is_none(), "nothing to read yet");
     put_entries(&store, 10);
 
-    let read = warm_up(&conn, ARCHIVE, &def).unwrap();
+    let read = read_before(&conn, &def).unwrap();
     // The table's own rows, including the columns stored after the text.
     assert!(read.sql.contains("worker_id"), "{}", read.sql);
     let table = schema(&conn, &def).table();
@@ -368,84 +401,68 @@ fn the_warm_up_reads_every_row_only_while_an_archive_index_is_missing() {
         assert_eq!(ids, (1..=10).collect::<Vec<_>>(), "{count} slices");
         assert!(read.slices(count).count() <= count as usize);
     }
-    assert!(warm_up(&conn, NS, &def).is_none());
-    assert!(warm_up(&conn, ARCHIVE, &archive_def(7)).is_none());
+    assert_eq!(missing(&conn, NS, &def), 0);
+    assert_eq!(missing(&conn, ARCHIVE, &archive_def(7)), 0);
 
-    store.define_entity(ARCHIVE, OWNER, &def, false).unwrap();
-    assert!(warm_up(&conn, ARCHIVE, &def).is_none());
+    declare_and_index(&store, &dir, &def);
+    assert!(read_before(&conn, &def).is_none());
 }
 
 #[test]
-fn preparing_an_archive_needs_no_write_lock_and_changes_nothing() {
+fn the_archive_is_read_without_the_write_lock_and_without_any_thread_the_system_refuses() {
     let (_store, dir) = version_7_archive(10);
     let writer = connect(&dir);
     writer.execute_batch("BEGIN IMMEDIATE").unwrap();
-    let built = archive_index_pages(&writer);
-    let backend = SqlitePluginDataBackend::new(dir.path());
-    assert!(backend.warm_up(ARCHIVE, &archive_def(8)).unwrap());
-    assert_eq!(archive_index_pages(&writer), built);
-    writer.execute_batch("ROLLBACK").unwrap();
-
-    let empty = tempfile::tempdir().unwrap();
-    SqlitePluginDataBackend::new(empty.path()).prepare_entity(ARCHIVE, &archive_def(8));
-    assert_eq!(std::fs::read_dir(empty.path()).unwrap().count(), 0);
-}
-
-/// Records the calls of one declaration, and whether the store's lock was free during each.
-#[derive(Default)]
-struct Recording {
-    store: std::sync::OnceLock<std::sync::Weak<PluginDataStore>>,
-    calls: std::sync::Mutex<Vec<(&'static str, bool)>>,
-}
-
-impl Recording {
-    fn record(&self, call: &'static str) {
-        let store = self.store.get().unwrap().upgrade().unwrap();
-        let free = store.operation.try_lock().is_ok();
-        self.calls.lock().unwrap().push((call, free));
-    }
-}
-
-impl PluginDataBackend for Recording {
-    fn prepare_entity(&self, _: &str, _: &EntityDef) {
-        self.record("prepare");
-    }
-    fn define_entity(
-        &self,
-        _: &str,
-        _: &str,
-        _: &EntityDef,
-        _: bool,
-    ) -> Result<DataSchemaInfo, DataError> {
-        self.record("define");
-        Err(DataError::Storage("recorded".into()))
-    }
-    fn catalog(&self, _: Option<&str>) -> Result<Vec<DataEntityInfo>, DataError> {
-        unreachable!()
-    }
-    fn fetch(&self, _: &str, _: &FetchRequest) -> Result<DataRows, DataError> {
-        unreachable!()
-    }
-    fn count(&self, _: &str, _: &FetchRequest) -> Result<u64, DataError> {
-        unreachable!()
-    }
-    fn apply(&self, _: &str, _: &[Mutation]) -> Result<ApplyReport, DataError> {
-        unreachable!()
-    }
+    let read = read_before(&writer, &archive_def(8)).unwrap();
+    // Two of the indexed columns have a value in every row.
+    let whole = Ok(20);
+    let builder = std::thread::Builder::new;
+    assert_eq!(read_rows(&db_path(&dir), &read, builder), whole);
+    // No address space has room for this stack.
+    let refused = || builder().stack_size(1 << 60);
+    assert!(refused().spawn(|| {}).is_err());
+    assert_eq!(read_rows(&db_path(&dir), &read, refused), whole);
 }
 
 #[test]
-fn an_entity_is_prepared_before_its_declaration_takes_the_stores_lock() {
-    let backend = std::sync::Arc::new(Recording::default());
-    let store = std::sync::Arc::new(PluginDataStore::from_backend(backend.clone()));
-    backend
-        .store
-        .set(std::sync::Arc::downgrade(&store))
+fn a_declaration_does_not_wait_for_the_archive_to_be_indexed() {
+    let (store, dir) = version_7_archive(10);
+    let conn = connect(&dir);
+    let old = archive_index_pages(&conn);
+    // Another server's turn to index it lasts for as long as it needs.
+    let turn = std::fs::File::create(turn_path(&db_path(&dir))).unwrap();
+    turn.lock().unwrap();
+    let def = archive_def(8);
+    store.define_entity(ARCHIVE, OWNER, &def, false).unwrap();
+    // The store serves the new version with the old index meanwhile.
+    assert_eq!(archive_index_pages(&conn), old);
+    let request = FetchRequest::entity(&def.name);
+    assert_eq!(store.count(ARCHIVE, &request).unwrap(), 10);
+    put_entries(&store, 1);
+    drop(turn);
+
+    wait_for_indexes(&conn, &def);
+    assert_eq!(archive_indexes(&conn), ["chronology", "revision"]);
+    assert_eq!(store.count(ARCHIVE, &request).unwrap(), 11);
+}
+
+#[test]
+fn an_index_that_takes_too_long_leaves_the_old_one_and_the_write_lock() {
+    let (store, dir) = version_7_archive(1000);
+    let conn = connect(&dir);
+    let old = archive_index_pages(&conn);
+    let def = archive_def(8);
+    let build = |limit| build_missing(&db_path(&dir), ARCHIVE, &def, limit);
+    assert_eq!(build(Duration::ZERO), Ok(Outcome::OutOfTime));
+    assert_eq!(archive_index_pages(&conn), old);
+    conn.execute_batch("PRAGMA busy_timeout=0; BEGIN IMMEDIATE; ROLLBACK")
         .unwrap();
-    let declared = store.define_entity(ARCHIVE, OWNER, &archive_def(8), false);
-    assert!(declared.is_err());
-    assert_eq!(
-        *backend.calls.lock().unwrap(),
-        [("prepare", true), ("define", false)]
-    );
+
+    // The next server to start has the time.
+    let limit = Duration::from_secs(60);
+    assert_eq!(build(limit), Ok(Outcome::Complete(1)));
+    assert_ne!(archive_index_pages(&conn), old);
+    assert_eq!(build(limit), Ok(Outcome::Complete(0)));
+    let request = FetchRequest::entity(&def.name);
+    assert_eq!(store.count(ARCHIVE, &request).unwrap(), 1000);
 }

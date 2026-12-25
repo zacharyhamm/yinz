@@ -130,7 +130,6 @@ impl PluginDataStore {
         allow_destructive: bool,
     ) -> Result<DataSchemaInfo, DataError> {
         def.validate()?;
-        self.backend.prepare_entity(namespace, def);
         let _guard = self.lock()?;
         self.backend
             .define_entity(namespace, owner_plugin, def, allow_destructive)

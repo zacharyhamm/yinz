@@ -1,15 +1,17 @@
-//! The SQLite backend: one file in the data dir, one connection behind one mutex. Only the read that
-//! precedes an archive index build uses connections of its own, which cannot write.
+//! The SQLite backend: one file in the data dir, one connection behind one mutex. Only [`indexing`]
+//! uses connections of its own.
 
 pub(super) mod dialect;
+pub(super) mod indexing;
 mod value;
 
 use crate::plugin_data_store::value::SqlValue;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use rusqlite::{Connection, OpenFlags, TransactionBehavior};
+use rusqlite::{Connection, TransactionBehavior};
 
 use crate::data_access::PluginDataBackend;
 use yinz_types::plugin_data::{
@@ -35,6 +37,8 @@ const DB_FILENAME: &str = "plugin-data.db";
 pub struct SqlitePluginDataBackend {
     db_path: PathBuf,
     connection: Mutex<Option<Connection>>,
+    /// Whether this backend has begun to build missing archive indexes, which it does once.
+    indexing: AtomicBool,
     clock: Box<dyn Fn() -> i64 + Send + Sync>,
 }
 
@@ -68,6 +72,7 @@ impl SqlitePluginDataBackend {
         Self {
             db_path: data_dir.join(DB_FILENAME),
             connection: Mutex::new(None),
+            indexing: AtomicBool::new(false),
             clock: Box::new(clock),
         }
     }
@@ -112,40 +117,26 @@ impl SqlitePluginDataBackend {
     }
 }
 
-/// Connections that read an archive before it is indexed. A cold read of one is mostly random, which
-/// a solid-state disk answers several times faster in parallel.
-const WARM_UP_READERS: usize = 8;
-/// Rows differ in size, so readers take one of these at a time instead of an equal share each.
-const WARM_UP_SLICES: i64 = 256;
-
 impl SqlitePluginDataBackend {
-    /// Read what declaring `def` is about to index. Returns whether there was anything to read.
-    pub(super) fn warm_up(&self, namespace: &str, def: &EntityDef) -> Result<bool, DataError> {
-        let conn = open_reader(&self.db_path)?;
-        let Some(read) = ddl::archive_index_warm_up(&mut SqliteExec(&conn), namespace, def)? else {
-            return Ok(false);
-        };
-        let slices = Mutex::new(read.slices(WARM_UP_SLICES));
-        let next = || slices.lock().ok().and_then(|mut slices| slices.next());
-        let read_slices = || {
-            let conn = open_reader(&self.db_path)?;
-            while let Some((from, to)) = next() {
-                let ids = [DataValue::Int(from), DataValue::Int(to)];
-                SqliteExec(&conn).query_i64(&read.sql, &ids)?;
-            }
-            Ok(())
-        };
-        std::thread::scope(|scope| {
-            let readers: Vec<_> = (0..WARM_UP_READERS)
-                .map(|_| scope.spawn(read_slices))
-                .collect();
-            readers.into_iter().try_for_each(|reader| {
-                reader.join().unwrap_or_else(|_| {
-                    Err(DataError::Storage("an archive reader panicked".to_owned()))
-                })
-            })
-        })?;
-        Ok(true)
+    /// Build the archive indexes that declaring `def` left out, on a thread of its own, so that
+    /// the plugin loading behind the declaration does not wait for it.
+    fn index_archive(&self, namespace: &str, def: &EntityDef) -> Result<(), DataError> {
+        if !ddl::is_archive(namespace, &def.name)
+            || self.indexing.load(Ordering::Acquire)
+            || self
+                .with_conn(|conn| {
+                    ddl::missing_archive_indexes(&mut SqliteExec(conn), namespace, def)
+                })?
+                .is_empty()
+            || self.indexing.swap(true, Ordering::AcqRel)
+        {
+            return Ok(());
+        }
+        indexing::start(&self.db_path, namespace, def).map_err(|e| {
+            // Let the next declaration try again.
+            self.indexing.store(false, Ordering::Release);
+            storage_err("failed to start a thread", e)
+        })
     }
 }
 
@@ -158,24 +149,6 @@ impl PluginDataBackend for SqlitePluginDataBackend {
         })
     }
 
-    fn prepare_entity(&self, namespace: &str, def: &EntityDef) {
-        // A new store has nothing to read, and this must not be what creates its file.
-        if !ddl::is_archive(namespace, &def.name) || !self.db_path.exists() {
-            return;
-        }
-        let started = Instant::now();
-        match self.warm_up(namespace, def) {
-            Ok(false) => {},
-            Ok(true) => log::info!(
-                "read `{}` to index it, elapsed={:?}",
-                def.name,
-                started.elapsed()
-            ),
-            // The declaration works without this, only with the locks held for longer.
-            Err(error) => log::warn!("cannot read `{}` before indexing it: {error}", def.name),
-        }
-    }
-
     fn define_entity(
         &self,
         namespace: &str,
@@ -184,20 +157,26 @@ impl PluginDataBackend for SqlitePluginDataBackend {
         allow_destructive: bool,
     ) -> Result<DataSchemaInfo, DataError> {
         // Repeated declarations must not make readers wait for another server's writer.
-        if !allow_destructive
+        let unchanged = !allow_destructive
             && self.with_conn(|conn| {
                 Ok(
                     registry::load_entity(&mut SqliteExec(conn), namespace, &def.name)?
                         .is_some_and(|existing| existing.def == *def),
                 )
+            })?;
+        let info = if unchanged {
+            registry::schema_info(namespace, def, false)
+        } else {
+            // Recheck under the write lock in case another server changed the schema meanwhile.
+            self.in_transaction("schema change", |exec| {
+                engine::define_entity(exec, namespace, owner_plugin, def, allow_destructive)
             })?
-        {
-            return Ok(registry::schema_info(namespace, def, false));
+        };
+        // The declaration stands without these. Queries that want one are only slower.
+        if let Err(error) = self.index_archive(namespace, def) {
+            log::warn!("cannot index `{}` now: {error}", def.name);
         }
-        // Recheck under the write lock in case another server changed the schema meanwhile.
-        self.in_transaction("schema change", |exec| {
-            engine::define_entity(exec, namespace, owner_plugin, def, allow_destructive)
-        })
+        Ok(info)
     }
 
     fn catalog(&self, namespace: Option<&str>) -> Result<Vec<DataEntityInfo>, DataError> {
@@ -221,16 +200,6 @@ impl PluginDataBackend for SqlitePluginDataBackend {
             engine::apply(exec, namespace, mutations, (self.clock)())
         })
     }
-}
-
-/// A second connection to an existing store, which cannot write to it.
-fn open_reader(db_path: &Path) -> Result<Connection, DataError> {
-    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-    let conn = Connection::open_with_flags(db_path, flags)
-        .with_ctx(|| format!("failed to open {:?} for reading", db_path))?;
-    conn.busy_timeout(Duration::from_secs(5))
-        .ctx("failed to set busy timeout")?;
-    Ok(conn)
 }
 
 /// Open the store's file, set its pragmas, and make sure the registry table exists.

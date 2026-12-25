@@ -3,6 +3,8 @@
 //! Tables and indexes use standard SQL; full-text index syntax comes
 //! from the dialect.
 
+use std::collections::BTreeSet;
+
 use yinz_types::plugin_data::{AttrDef, DataError, DataValue, EntityDef};
 
 use super::executor::Executor;
@@ -188,6 +190,13 @@ impl ArchiveIndex {
         Ok(built != 0)
     }
 
+    /// Create it on `table`, in place of any index of its name with an older definition.
+    fn replace(&self, exec: &mut dyn Executor, table: &str) -> Result<(), DataError> {
+        self.drop(exec, table)?;
+        exec.execute_batch(&self.definition(table))
+            .context("failed to create an archive ordering index")
+    }
+
     fn drop(&self, exec: &mut dyn Executor, table: &str) -> Result<(), DataError> {
         exec.execute_batch(&format!("DROP INDEX IF EXISTS {}", self.name(table)))
             .context("failed to drop an archive ordering index")
@@ -217,7 +226,10 @@ fn archive_indexes<'a>(
     })
 }
 
-/// Create the archive indexes that the definition calls for, replacing any of an older definition.
+/// Create the archive indexes that a declaration calls for, if its table is still empty.
+///
+/// Over stored rows an index takes as long to build as the table takes to read, with every other
+/// writer waiting. The backend builds those after the declaration, from [`missing_archive_indexes`].
 pub(super) fn create_archive_indexes(
     exec: &mut dyn Executor,
     namespace: &str,
@@ -225,12 +237,9 @@ pub(super) fn create_archive_indexes(
 ) -> Result<(), DataError> {
     let table = schema.table();
     for index in archive_indexes(namespace, &schema.def) {
-        if index.is_built(exec, &table)? {
-            continue;
+        if !index.is_built(exec, &table)? && last_row(exec, &table)? == 0 {
+            index.replace(exec, &table)?;
         }
-        index.drop(exec, &table)?;
-        exec.execute_batch(&index.definition(&table))
-            .context("failed to create an archive ordering index")?;
     }
     Ok(())
 }
@@ -250,15 +259,64 @@ pub(super) fn drop_archive_indexes(
         .try_for_each(|index| index.drop(exec, &table))
 }
 
-/// A read of every row that an archive index still to be built will read.
-pub(super) struct WarmUp {
-    /// Reads the rows whose ids are from `?1` to `?2`, and returns one integer.
+/// The highest row id of `table`, or 0 if it has no rows.
+fn last_row(exec: &mut dyn Executor, table: &str) -> Result<i64, DataError> {
+    let table = quote_ident(table);
+    exec.query_i64(
+        &format!("SELECT COALESCE(MAX(\"id\"), 0) FROM {table}"),
+        &[],
+    )
+}
+
+/// An archive index that a declared table does not have yet.
+pub(super) struct MissingIndex {
+    index: &'static ArchiveIndex,
+    table: String,
+}
+
+impl MissingIndex {
+    pub(super) fn create(&self, exec: &mut dyn Executor) -> Result<(), DataError> {
+        self.index.replace(exec, &self.table)
+    }
+}
+
+/// The archive indexes that `def` calls for and its stored table has the columns for, but not yet
+/// the index.
+pub(super) fn missing_archive_indexes(
+    exec: &mut dyn Executor,
+    namespace: &str,
+    def: &EntityDef,
+) -> Result<Vec<MissingIndex>, DataError> {
+    let mut missing = Vec::new();
+    if !is_archive(namespace, &def.name) {
+        return Ok(missing);
+    }
+    let Some(stored) = load_entity(exec, namespace, &def.name)? else {
+        return Ok(missing);
+    };
+    let table = stored.table();
+    for index in archive_indexes(namespace, def) {
+        // Another server's declaration may have removed a column since this one.
+        let has_columns = index.columns.iter().all(|c| stored.attr(c).is_some());
+        if has_columns && !index.is_built(exec, &table)? {
+            missing.push(MissingIndex {
+                index,
+                table: table.clone(),
+            });
+        }
+    }
+    Ok(missing)
+}
+
+/// A read of every row that the missing archive indexes will cover.
+pub(super) struct ArchiveRead {
+    /// Reads the rows whose ids are from `?1` to `?2`, and counts their indexed values.
     pub(super) sql: String,
     /// The first and last row ids.
     pub(super) rows: (i64, i64),
 }
 
-impl WarmUp {
+impl ArchiveRead {
     /// The rows in up to `count` slices of adjacent ids.
     pub(super) fn slices(&self, count: i64) -> impl Iterator<Item = (i64, i64)> + Send {
         let (first, last) = self.rows;
@@ -270,52 +328,34 @@ impl WarmUp {
     }
 }
 
-/// What to read before declaring `def`, or `None` when that builds no archive index.
-///
-/// Building an index reads the whole table under the database's write lock. On a large archive that
-/// is not in the page cache, the read outlasts the time other servers wait for that lock. Running
-/// this first, without the lock, leaves only the build itself under it.
-pub(super) fn archive_index_warm_up(
+/// What to read before creating `missing`, or `None` when there is nothing to read.
+pub(super) fn archive_read(
     exec: &mut dyn Executor,
-    namespace: &str,
-    def: &EntityDef,
-) -> Result<Option<WarmUp>, DataError> {
-    if !is_archive(namespace, &def.name) {
-        return Ok(None);
-    }
-    let Some(existing) = load_entity(exec, namespace, &def.name)? else {
+    missing: &[MissingIndex],
+) -> Result<Option<ArchiveRead>, DataError> {
+    let Some(MissingIndex { table, .. }) = missing.first() else {
         return Ok(None);
     };
-    let table = existing.table();
-    let mut reads = Vec::new();
-    for index in archive_indexes(namespace, def) {
-        if !index.is_built(exec, &table)? {
-            // A column that this declaration adds has nothing to read yet.
-            let stored = index.columns.iter();
-            reads.extend(
-                stored
-                    .filter(|column| existing.attr(column).is_some())
-                    .map(|column| format!("COUNT({})", quote_ident(column))),
-            );
-        }
-    }
-    let table = quote_ident(&table);
-    let mut row = |edge: &str| {
-        exec.query_i64(
-            &format!("SELECT COALESCE({edge}(\"id\"), 0) FROM {table}"),
-            &[],
-        )
-    };
-    let rows = (row("MIN")?, row("MAX")?);
-    if reads.is_empty() || rows.1 == 0 {
+    let last = last_row(exec, table)?;
+    if last == 0 {
         return Ok(None);
     }
-    Ok(Some(WarmUp {
+    let table = quote_ident(table);
+    let first = exec.query_i64(&format!("SELECT MIN(\"id\") FROM {table}"), &[])?;
+    let columns: BTreeSet<&str> = missing
+        .iter()
+        .flat_map(|missing| missing.index.columns.iter().copied())
+        .collect();
+    let counts: Vec<String> = columns
+        .into_iter()
+        .map(|column| format!("COUNT({})", quote_ident(column)))
+        .collect();
+    Ok(Some(ArchiveRead {
         // NOT INDEXED, or another index could answer it without reading the table.
         sql: format!(
             "SELECT {} FROM {table} NOT INDEXED WHERE \"id\" BETWEEN ?1 AND ?2",
-            reads.join(" + ")
+            counts.join(" + ")
         ),
-        rows,
+        rows: (first, last),
     }))
 }
