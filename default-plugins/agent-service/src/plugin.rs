@@ -69,6 +69,9 @@ struct Startup {
     session: SessionInfo,
     lookups: BTreeMap<TerminalId, BootstrapLookup>,
     effects: Effects,
+    /// Hooks, which nothing can judge before the first view, and what their panes did after them.
+    /// They keep their order: a hook applied after its agent has left would bring the agent back.
+    observations: Vec<(TerminalId, Event)>,
     held: Vec<Received>,
     /// The service's own hello came back, so every event that was queued before it has too.
     caught_up: bool,
@@ -159,6 +162,7 @@ impl Plugin for AgentService {
             session,
             lookups,
             effects: Effects::default(),
+            observations: Vec::new(),
             held: Vec::new(),
             caught_up: false,
         });
@@ -287,7 +291,8 @@ impl Service {
         self.dirty = logged(db, r).is_none();
         effects
     }
-    /// Show the view for the first time, then handle what waited for it.
+    /// Complete the view with the observations that waited for it and show it for the first time.
+    /// Then handle everything else that waited.
     fn finish_startup(&mut self, db: &Db) {
         let Some(startup) = self.startup.take() else {
             return;
@@ -295,6 +300,17 @@ impl Service {
         let mut effects = startup.effects;
         effects.append(self.bootstrap(db, startup.session, startup.lookups));
         self.apply(db, effects);
+        for (_, event) in startup.observations {
+            if let Some(effects) = self.observe(event, db) {
+                self.apply(db, effects);
+            }
+        }
+        // Without this, an agent that has left would be shown until the first timer.
+        if !self.state.is_settling() {
+            for id in self.state.pending_release.clone() {
+                self.look_up_command(db, TerminalId::new(id));
+            }
+        }
         self.publish(db, false, None);
         for received in startup.held {
             match received {
@@ -321,27 +337,37 @@ impl Service {
                 self.finish_startup(db);
                 return Some(received);
             },
-            // Nothing can judge a hook before the first view. All of them wait, to keep their order.
-            Received::Event(event)
-                if is_observation(&event) && !matches!(event, Event::AgentEvent(_)) =>
-            {
-                if let Some(mut effects) = self.observe(event, db) {
+            Received::Event(event) if is_observation(&event) => {
+                if let Some(pane) = observed_pane(&event)
+                    && (matches!(event, Event::AgentEvent(_))
+                        || startup.observations.iter().any(|(held, _)| *held == pane))
+                {
+                    startup.observations.push((pane, event));
+                } else if let Some(mut effects) = self.observe(event, db) {
                     logged(
                         db,
                         self.state
                             .apply_cleanup(std::mem::take(&mut effects.cleanup), db),
                     );
                     if let Some(startup) = &mut self.startup {
-                        // A waiting hook of a process that was replaced is not the new one's.
-                        startup.held.retain(|held| {
-                            !matches!(held, Received::Event(Event::AgentEvent(hook))
-                                if effects.panes.contains(&(hook.pane_id, PaneChange::Replaced)))
+                        // What a replaced process did is not the new one's.
+                        startup.observations.retain(|(pane, _)| {
+                            !effects.panes.contains(&(*pane, PaneChange::Replaced))
                         });
                         startup.effects.append(effects);
                     }
                 }
             },
-            received => startup.held.push(received),
+            received => {
+                // The host ends a CLI pipe when this callback returns, unless it is blocked. The
+                // handler unblocks it with its answer.
+                if let Received::Pipe(message) = &received
+                    && let Some(pipe) = answered_cli_pipe(message)
+                {
+                    send(db, [PluginCommand::BlockCliPipeInput(pipe.to_owned())]);
+                }
+                startup.held.push(received);
+            },
         }
         if self.startup.as_ref().is_some_and(|s| s.caught_up) && !self.state.is_settling() {
             self.finish_startup(db);
@@ -607,6 +633,18 @@ impl Service {
         }
         self.publish(db, force, None);
     }
+    /// Read what runs in a pane now. This releases an agent that has left the pane.
+    fn look_up_command(&mut self, db: &Db, pane: TerminalId) {
+        if let Ok(TypedReply::Strings(argv)) = db.command(PluginCommand::GetPaneRunningCommand {
+            pane_id: PaneId::Terminal(pane),
+        }) {
+            let e = self.state.observe_event(Observation::CommandLookup {
+                pane,
+                argv: Some(argv),
+            });
+            self.apply(db, e);
+        }
+    }
     fn tick(&mut self, db: &Db, elapsed: ElapsedMillis) {
         self.read_host(db);
         if !self.state.bootstrapped()
@@ -649,19 +687,13 @@ impl Service {
         for id in self.state.live_terminals() {
             let pane = TerminalId::new(id);
             let pane_id = PaneId::Terminal(pane);
-            if (self.state.pending_release.contains(&id)
+            if self.state.pending_release.contains(&id)
                 || self
                     .state
                     .all_panes()
-                    .any(|p| p.pane_id == id && p.command.is_none()))
-                && let Ok(TypedReply::Strings(argv)) =
-                    db.command(PluginCommand::GetPaneRunningCommand { pane_id })
+                    .any(|p| p.pane_id == id && p.command.is_none())
             {
-                let e = self.state.observe_event(Observation::CommandLookup {
-                    pane,
-                    argv: Some(argv),
-                });
-                self.apply(db, e);
+                self.look_up_command(db, pane);
             }
             if self
                 .state
@@ -844,6 +876,27 @@ fn is_observation(event: &Event) -> bool {
             | Event::CwdChanged(..)
             | Event::AgentEvent(_)
     )
+}
+/// The pane of an event about one terminal pane.
+fn observed_pane(event: &Event) -> Option<TerminalId> {
+    match event {
+        Event::CommandChanged(PaneId::Terminal(pane), ..)
+        | Event::CwdChanged(PaneId::Terminal(pane), ..) => Some(*pane),
+        Event::AgentEvent(event) => Some(event.pane_id),
+        _ => None,
+    }
+}
+/// The CLI pipe of a message that [`Service::pipe`] always answers and then unblocks.
+fn answered_cli_pipe(message: &PipeMessage) -> Option<&str> {
+    let PipeSource::Cli(pipe) = &message.source else {
+        return None;
+    };
+    match message.name.as_str() {
+        "agent_action" => Some(pipe),
+        // The end of the caller's input is not a request.
+        "llm_complete" if message.payload.is_some() => Some(pipe),
+        _ => None,
+    }
 }
 fn lookup_cwd(db: &Db, pane_id: PaneId) -> Option<String> {
     match db.command(PluginCommand::GetPaneCwd { pane_id }) {

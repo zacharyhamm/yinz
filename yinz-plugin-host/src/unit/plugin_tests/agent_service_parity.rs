@@ -2179,6 +2179,154 @@ fn a_hook_queued_during_a_load_reaches_only_the_process_that_sent_it() {
     }
 }
 
+/// The agent started and left its shell while the service loaded.
+#[test]
+fn an_agent_that_left_during_a_load_is_never_shown() {
+    for (reported, session_ends, hello_is_lost) in [
+        (false, false, false),
+        (false, true, false),
+        (true, false, false),
+        (true, true, false),
+        (true, false, true),
+    ] {
+        let mut current = session(true);
+        current.panes.panes.get_mut(&TabPosition::new(0)).unwrap()[0]
+            .process
+            .terminal_command = Some("zsh".into());
+        let (data, base) = host(Arc::new(AtomicU64::new(90_000)), current.clone(), false);
+        let responder: Responder = Arc::new(move |command| {
+            if matches!(command, PluginCommand::GetPaneRunningCommand { .. }) {
+                return Some(json_reply(["zsh"]));
+            }
+            base(command)
+        });
+        let mut service =
+            Live::load_with_queued_events(BTreeMap::new(), responder.clone(), None, parent());
+        let from_observer = |name: &str| message(name, PipeSource::Plugin(PluginId::new(9)), None);
+        service.pipe(&from_observer(wire::AGENT_COUNTS_SUBSCRIBE));
+        service.pipe(&from_observer(wire::AGENT_SUBSCRIBE));
+
+        let command = |argv: &str, is_foreground| {
+            Event::CommandChanged(
+                PaneId::Terminal(TerminalId::new(10)),
+                vec![argv.into()],
+                is_foreground,
+                vec![],
+            )
+        };
+        if reported {
+            service.update(&Event::PaneUpdate(current.panes));
+        }
+        service.update(&command("claude", true));
+        service.update(&hook("UserPromptSubmit", json!({"prompt":"queued"})));
+        if session_ends {
+            service.update(&hook("SessionEnd", json!({})));
+        }
+        service.update(&command("zsh", false));
+        if hello_is_lost {
+            service.update(&Event::Timer(FractionalSeconds::new(5.)));
+        } else {
+            service.end_queued_events(&responder);
+        }
+
+        let case = (reported, session_ends, hello_is_lost);
+        let published = service.take_commands();
+        let counts = pipe_sends(published.clone(), wire::AGENT_COUNTS);
+        assert!(!counts.is_empty(), "{case:?}");
+        for reply in counts {
+            let reply: Value = serde_json::from_str(&reply.message_payload.unwrap()).unwrap();
+            assert_eq!(reply["total"], 0, "{case:?} {reply}");
+        }
+        let snapshots = pipe_sends(published, wire::AGENT_SNAPSHOT);
+        assert!(!snapshots.is_empty(), "{case:?}");
+        for reply in snapshots {
+            let reply: Value = serde_json::from_str(&reply.message_payload.unwrap()).unwrap();
+            let pane = &reply["panes"][0];
+            assert_eq!(pane["command"], "zsh", "{case:?} {reply}");
+            assert!(pane["detected"].is_null(), "{case:?} {reply}");
+            assert!(reply["hooks"].get("10").is_none(), "{case:?} {reply}");
+            assert!(
+                reply["runs"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|run| !run["ended_at_ms"].is_null()),
+                "{case:?} {reply}"
+            );
+        }
+        let runs =
+            data.fetch(&FetchRequest::entity(agents::rows::RUN_ENTITY).in_namespace("shared:yinz"));
+        assert_eq!(runs.rows.len(), 1, "{case:?} the history keeps the run");
+    }
+}
+
+/// The host ends a CLI pipe whose callback returns without blocking it.
+#[test]
+fn a_cli_request_during_a_load_keeps_its_pipe_until_the_answer() {
+    let sent = |commands: &[Value], name: &str| {
+        commands
+            .iter()
+            .filter(|command| command.get(name).is_some())
+            .count()
+    };
+    let (_, responder) = host(Arc::new(AtomicU64::new(90_000)), session(true), true);
+    let mut service =
+        Live::load_with_queued_events(BTreeMap::new(), responder.clone(), None, parent());
+    service.take_commands();
+    let completion =
+        json!({"request_id":"queued","messages":[{"role":"user","content":"hello"}]}).to_string();
+    for (name, payload, is_answered) in [
+        ("llm_complete", Some(completion.as_str()), true),
+        ("llm_complete", Some("{"), true),
+        ("agent_action", Some("{"), true),
+        ("agent_action", None, true),
+        ("llm_complete", None, false),
+        ("agent_refresh", None, false),
+        ("of_another_plugin", Some("{}"), false),
+    ] {
+        service.pipe(&message(
+            name,
+            PipeSource::Cli(format!("{name} {payload:?}")),
+            payload.map(Into::into),
+        ));
+        let commands = service.take_commands();
+        assert_eq!(
+            sent(&commands, "BlockCliPipeInput"),
+            usize::from(is_answered),
+            "{name} {payload:?} {commands:?}"
+        );
+        assert_eq!(sent(&commands, "UnblockCliPipeInput"), 0, "{commands:?}");
+    }
+
+    service.end_queued_events(&responder);
+    let commands = service.take_commands();
+    let context = web_context(&commands);
+    assert_eq!(sent(&commands, "CliPipeOutput"), 3, "{commands:?}");
+    assert_eq!(sent(&commands, "UnblockCliPipeInput"), 3, "{commands:?}");
+    let pending = format!("llm_complete {:?}", Some(completion.as_str()));
+    assert!(
+        !commands
+            .iter()
+            .any(|command| command["UnblockCliPipeInput"] == pending.as_str()),
+        "{commands:?}"
+    );
+
+    service.update(&Event::WebRequestResult(
+        500,
+        BTreeMap::new(),
+        b"unavailable".to_vec(),
+        context,
+    ));
+    let commands = service.take_commands();
+    assert_eq!(sent(&commands, "CliPipeOutput"), 1, "{commands:?}");
+    assert!(
+        commands
+            .iter()
+            .any(|command| command["UnblockCliPipeInput"] == pending.as_str()),
+        "{commands:?}"
+    );
+}
+
 #[test]
 fn shared_watch_refreshes_only_the_owning_session_and_reload_restores_its_latch() {
     let data = DataHost::new("service-watch");
