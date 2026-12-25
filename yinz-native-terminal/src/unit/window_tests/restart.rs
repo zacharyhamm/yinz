@@ -117,8 +117,10 @@ fn target() -> SessionConnection {
     }
 }
 
+/// In memory where the host allows it: every restart record syncs several files, and one test makes
+/// nine records in turn.
 fn fixture() -> Fixture {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir_in(yinz_test_support::synced_fixture_parent()).unwrap();
     let executable = installation(dir.path());
     let mut app = window();
     // A failed restart reconnects to "local", which must not be the session of another test.
