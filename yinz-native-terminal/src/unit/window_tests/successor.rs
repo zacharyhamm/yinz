@@ -516,7 +516,10 @@ fn native_successor_remote_promotes_over_its_forward_and_stays_remote() {
                 Some(yinz_types::update_client::NATIVE_PARTICIPANT_REVISION)
             );
             assert!(assets.supports_source_update && assets.native_remote);
-            assert_eq!(assets.over_ssh, Some(true));
+            assert_eq!(
+                (assets.over_ssh, assets.over_quic),
+                (Some(true), Some(false))
+            );
             listener.set_nonblocking(true).unwrap();
             assert!(
                 listener.accept().is_err(),

@@ -183,8 +183,8 @@ fn tall_tab_edges_never_depend_on_the_tabs() {
 #[test]
 fn cutout_edges_never_depend_on_the_tabs_beside_a_shortened_session_name() {
     let heights = [(2, true), (3, true)];
-    check_edges_of("gardens", &heights, 100, 30..47, |rows| {
-        let shortened = rows.iter().any(|row| row.contains("SSH (ga…)"));
+    check_edges_of("garden", &heights, 100, 29..46, |rows| {
+        let shortened = rows.iter().any(|row| row.contains("🌐  (ga…)"));
         assert!(shortened, "{rows:#?}");
     });
 }

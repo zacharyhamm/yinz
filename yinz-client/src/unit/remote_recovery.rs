@@ -967,5 +967,9 @@ fn recovery_reattaches_with_over_ssh_set() {
         std::thread::sleep(Duration::from_millis(5));
     };
     drop(prepared);
-    assert_eq!(server.join().unwrap().over_ssh, Some(true));
+    let assets = server.join().unwrap();
+    assert_eq!(
+        (assets.over_ssh, assets.over_quic),
+        (Some(true), Some(false))
+    );
 }

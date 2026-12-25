@@ -7,6 +7,14 @@ const SIZE: Size = Size {
     rows: 30,
 };
 
+const MARK: &str = " 🌐 (test-";
+const TOOLTIP: &str = " SSH only · echo prediction off ";
+
+/// A pointer motion to these columns and rows, counted from 1.
+fn sgr_motion(column: usize, line: usize) -> Vec<u8> {
+    format!("\x1b[<35;{column};{line}M").into_bytes()
+}
+
 /// The row with the names and the tabs.
 fn bar(grid: &GridSnapshot) -> Option<&str> {
     grid.text
@@ -15,7 +23,7 @@ fn bar(grid: &GridSnapshot) -> Option<&str> {
 }
 
 fn shows(grid: &GridSnapshot, marked: bool, text: &str) -> bool {
-    bar(grid).is_some_and(|bar| bar.contains(" SSH (test-") == marked && bar.contains(text))
+    bar(grid).is_some_and(|bar| bar.contains(MARK) == marked && bar.contains(text))
 }
 
 /// The compact bar names the mode, and the status bar has only one key in it. A shared bar cannot
@@ -26,7 +34,8 @@ fn is_locked(grid: &GridSnapshot) -> bool {
 
 fn assert_never_marked(frames: Vec<(std::time::Instant, GridSnapshot)>) {
     for (_, frame) in frames {
-        assert!(!frame.contains(" SSH "), "{}", frame.text);
+        assert!(!frame.contains("🌐"), "{}", frame.text);
+        assert!(!frame.contains(TOOLTIP), "{}", frame.text);
     }
 }
 
@@ -66,6 +75,28 @@ fn each_client_keeps_its_own_bar(layout: LayoutInfo) {
     local.wait_until("locked locally", |grid| mode(grid, false, true));
     local.send_stdin(&keys::ctrl('g'));
     in_normal_mode(&local, &ssh);
+
+    // The mark says how its client is connected while the pointer is on it.
+    let grid = ssh.wait_until("the marked bar", |grid| shows(grid, true, "Tab #1"));
+    let row = grid
+        .text
+        .lines()
+        .position(|row| row.contains(MARK))
+        .unwrap();
+    let before = grid
+        .text
+        .lines()
+        .nth(row)
+        .unwrap()
+        .split_once("🌐")
+        .unwrap()
+        .0;
+    ssh.send_stdin(&sgr_motion(before.chars().count() + 1, row + 1));
+    ssh.wait_until("the tooltip", |grid| grid.contains(TOOLTIP));
+    ssh.send_stdin(&sgr_motion(SIZE.cols / 2, SIZE.rows / 2));
+    ssh.wait_until("the bar without the tooltip", |grid| {
+        !grid.contains(TOOLTIP) && shows(grid, true, "Tab #1")
+    });
 
     // Every bar is drawn again for a new tab.
     open_tab(&local, &older);

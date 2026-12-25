@@ -166,7 +166,8 @@ can have different sizes, and one resize can render them one after another. Key 
 layouts, such as rows and hit regions, by actor. Before a pointer or key event the
 host renders a shared plugin for the event's client again if it last rendered another
 client at another size. A single cache therefore matches that event only if the plugin
-draws the same for all viewers of one size, which `over_ssh` in `ModeInfo` can prevent.
+draws the same for all viewers of one size, which `over_ssh`, `over_quic` and
+`predictive_echo` in `ModeInfo` can prevent.
 
 `"Unchanged"` keeps what the client was shown. After a size change the host sends the
 client's last frame again if it had the size that is now asked for.
@@ -1070,6 +1071,11 @@ interface ModeInfo {
   // Whether the client reached the session over SSH. Absent means unknown, as for a client from an
   // older build. A `shared true` plugin gets an update for each client, so keep this by actor.
   over_ssh?: boolean;
+  // Only for a client over SSH, and absent if the client did not say: whether its connection goes
+  // through a QUIC tunnel (false is SSH alone), and whether it draws typed text before the session
+  // shows it. Keep these by actor too.
+  over_quic?: boolean;
+  predictive_echo?: boolean;
 }
 
 interface SessionInfo {

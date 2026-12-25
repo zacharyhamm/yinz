@@ -904,6 +904,16 @@ pub struct ModeInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "schema", schemars(required))]
     pub over_ssh: Option<bool>,
+    /// For a client over SSH, whether its connection goes through a QUIC tunnel: true through a
+    /// tunnel, false through SSH alone. Absent when unknown, and for a local client.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(required))]
+    pub over_quic: Option<bool>,
+    /// For a client over SSH, whether it draws typed text before the session shows it. Absent when
+    /// unknown, and for a local client.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(required))]
+    pub predictive_echo: Option<bool>,
 }
 
 /// A half-open range of columns, `start..end`, hidden behind a display cutout in the

@@ -361,23 +361,65 @@ impl Screen {
     /// Records how `client_id` reached this session in its own `ModeInfo`, before it attaches:
     /// the attachment then hands it to the plugins with everything else they are told. The
     /// default `ModeInfo` never holds it, since every later client starts from that.
-    pub(super) fn set_client_over_ssh(&mut self, client_id: ClientId, over_ssh: Option<bool>) {
+    pub(super) fn set_client_connection(
+        &mut self,
+        client_id: ClientId,
+        over_ssh: Option<bool>,
+        over_quic: Option<bool>,
+    ) {
         if over_ssh.is_none() && !self.core.mode_info.contains_key(&client_id) {
             return;
         }
+        let over_quic = over_quic.filter(|_| over_ssh == Some(true));
+        // A client that knows its transport also reports when it starts to predict.
+        let predictive_echo = over_quic.map(|_| false);
         let mode_info = self
             .core
             .mode_info
             .entry(client_id)
             .or_insert_with(|| self.core.default_mode_info.clone());
-        if mode_info.over_ssh == over_ssh {
+        let known = (
+            mode_info.over_ssh,
+            mode_info.over_quic,
+            mode_info.predictive_echo,
+        );
+        if known == (over_ssh, over_quic, predictive_echo) {
             return;
         }
         mode_info.over_ssh = over_ssh;
+        mode_info.over_quic = over_quic;
+        mode_info.predictive_echo = predictive_echo;
         let mode_info = mode_info.clone();
         for tab in self.core.tabs.values_mut() {
             tab.change_mode_info(mode_info.clone(), client_id);
         }
+    }
+
+    /// Records whether `client_id` draws typed text early, and tells the plugins if that changed.
+    pub(super) fn update_predictive_echo(
+        &mut self,
+        client_id: ClientId,
+        active: bool,
+    ) -> Result<()> {
+        // As in `update_top_row_cutout`, a late report must not recreate the `ModeInfo`.
+        if !self.connected_clients_contains(&client_id) {
+            return Ok(());
+        }
+        let Some(mode_info) = self.core.mode_info.get_mut(&client_id) else {
+            return Ok(());
+        };
+        if mode_info.over_ssh != Some(true) || mode_info.predictive_echo == Some(active) {
+            return Ok(());
+        }
+        mode_info.predictive_echo = Some(active);
+        let mode_info = mode_info.clone();
+        for tab in self.core.tabs.values_mut() {
+            tab.change_mode_info(mode_info.clone(), client_id);
+            tab.update_input_modes()
+                .context("tell plugins about predictive echo")?;
+        }
+        self.update_background_modes(client_id, &mode_info)
+            .context("tell background plugins about predictive echo")
     }
 
     pub fn update_sixel_support(&mut self, client_id: ClientId, supported: bool) -> Result<()> {

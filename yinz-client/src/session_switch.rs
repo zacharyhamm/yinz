@@ -467,6 +467,7 @@ impl<'a> Sessions<'a> {
                 supports_in_place_update: true,
                 supports_source_update: true,
                 over_ssh: Some(true),
+                over_quic: Some(false),
                 ..Default::default()
             }
         };

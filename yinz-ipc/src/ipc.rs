@@ -231,6 +231,11 @@ pub enum ClientToServerMsg {
     TopRowCutout {
         columns: Option<yinz_types::data::CutoutColumns>,
     },
+    /// Whether this window draws typed text before the session shows it. Sent when that starts or
+    /// ends on a connection, and only to servers that select `render_negotiation::ECHO_REPORTS`.
+    PredictiveEcho {
+        active: bool,
+    },
     BackgroundColor {
         color: String,
     },

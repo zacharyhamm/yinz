@@ -432,6 +432,7 @@ impl Recovery {
                 supports_in_place_update: true,
                 supports_source_update: true,
                 over_ssh: Some(true),
+                over_quic: Some(false),
                 update_resume: self.update_resume.clone(),
                 host_terminal_env:
                     yinz_runtime::host_terminal_env::host_terminal_env_with_overrides(&self.env),

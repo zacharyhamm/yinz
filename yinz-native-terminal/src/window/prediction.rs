@@ -26,7 +26,7 @@ impl App {
     /// At a connection's first frame: predict on it if the setting is on and the server agreed to
     /// report handled input. It is never started later, when some input would be missing from the
     /// count.
-    pub(super) fn start_prediction(&mut self) {
+    pub(super) fn start_prediction(&mut self) -> Result<()> {
         let agreed = self
             .state
             .negotiated(yinz_types::render_negotiation::INPUT_ACKS);
@@ -36,15 +36,34 @@ impl App {
                 predictor: Predictor::default(),
                 surface: None,
             });
+        let active = started.is_some();
         *self.prediction.borrow_mut() = started;
+        // The session takes it as off until it hears otherwise.
+        if active {
+            self.report_prediction(true)?;
+        }
+        Ok(())
+    }
+
+    /// Tell the session whether this window predicts, for the connection's icon in the tab bar.
+    fn report_prediction(&self, active: bool) -> Result<()> {
+        if !self
+            .state
+            .negotiated(yinz_types::render_negotiation::ECHO_REPORTS)
+        {
+            return Ok(());
+        }
+        self.send(ClientToServerMsg::PredictiveEcho { active })
     }
 
     /// After a reload: turning the setting off ends predictions at once. Turning it on waits for
     /// the next connection.
-    pub(super) fn sync_prediction_setting(&mut self) {
+    pub(super) fn sync_prediction_setting(&mut self) -> Result<()> {
         if !self.settings.predictive_echo_enabled() && self.prediction.take().is_some() {
             self.pacer.schedule();
+            self.report_prediction(false)?;
         }
+        Ok(())
     }
 
     /// Copy `message` for [`Self::input_written`], if predictions need it.

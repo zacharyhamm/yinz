@@ -487,6 +487,8 @@ pub enum ScreenInstruction {
     PaneTextSize(ClientId, yinz_types::structured_render::PaneTextSize),
     /// The top-row columns the client's display cutout hides, if any.
     TopRowCutout(ClientId, Option<yinz_types::data::CutoutColumns>),
+    /// Whether the client's window draws typed text before the session shows it.
+    PredictiveEcho(ClientId, bool),
     TerminalBackgroundColor(ClientId, String),
     TerminalForegroundColor(ClientId, String),
     TerminalColorRegisters(ClientId, Vec<(usize, String)>),
@@ -604,9 +606,14 @@ pub enum ScreenInstruction {
     /// The whitelisted environment of a client's host terminal (`HOST_TERMINAL_ENV_VARS`), from
     /// which the notification protocol the host speaks is resolved.
     SetClientTimezone(ClientId, Option<String>),
-    /// Whether a client that is about to attach reaches this session over SSH; `None` is unknown.
-    /// Sent before the instruction that attaches it, so its first frame already says so.
-    SetClientOverSsh(ClientId, Option<bool>),
+    /// How a client that is about to attach reaches this session: whether over SSH, and whether
+    /// through a QUIC tunnel then. `None` is unknown. Sent before the instruction that attaches it,
+    /// so its first frame already says so.
+    SetClientConnection {
+        client_id: ClientId,
+        over_ssh: Option<bool>,
+        over_quic: Option<bool>,
+    },
     SetClientHostTerminalEnv(ClientId, BTreeMap<String, String>),
     /// Desktop notifications a pane asked for, to be rendered per client in the protocol that
     /// client's host speaks.

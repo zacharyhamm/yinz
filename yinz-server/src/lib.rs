@@ -2195,7 +2195,7 @@ fn run_server(
                     );
                     let host_terminal_env = cli_assets.host_terminal_env.clone();
                     let timezone = cli_assets.timezone.clone();
-                    let over_ssh = opening_client_over_ssh(&cli_assets);
+                    let (over_ssh, over_quic) = opening_client_connection(&cli_assets);
                     let supports_session_requests = cli_assets.supports_session_requests;
                     let supports_open_url = cli_assets.supports_open_url;
                     // A replacement server is opened with its source's saved startup assets,
@@ -2402,9 +2402,11 @@ fn run_server(
                     with_session(&session_data, |session| {
                         session
                             .senders
-                            .send_to_screen(ScreenInstruction::SetClientOverSsh(
-                                client_id, over_ssh,
-                            ))
+                            .send_to_screen(ScreenInstruction::SetClientConnection {
+                                client_id,
+                                over_ssh,
+                                over_quic,
+                            })
                             .context("recording the first client's connection")
                             .non_fatal();
                     })?;
@@ -2620,10 +2622,11 @@ fn run_server(
                         .non_fatal();
                     session_data
                         .senders
-                        .send_to_screen(ScreenInstruction::SetClientOverSsh(
+                        .send_to_screen(ScreenInstruction::SetClientConnection {
                             client_id,
-                            cli_assets.over_ssh,
-                        ))
+                            over_ssh: cli_assets.over_ssh,
+                            over_quic: cli_assets.over_quic,
+                        })
                         .context("recording the attaching client's connection")
                         .non_fatal();
                     session_data
@@ -4637,13 +4640,14 @@ fn write_first_run_config(cli_assets: &CliAssets) -> bool {
     )
 }
 
-/// Whether the client that opens a session with `cli_assets` is over SSH, when that is known.
-/// A replacement server is opened with its source's saved startup assets, which describe the
-/// client that created the source, not the one opening this server.
-fn opening_client_over_ssh(cli_assets: &CliAssets) -> Option<bool> {
-    cli_assets
-        .over_ssh
-        .filter(|_| cli_assets.update_target.is_none())
+/// Whether the client that opens a session with `cli_assets` is over SSH, and through a QUIC
+/// tunnel, when that is known. A replacement server is opened with its source's saved startup
+/// assets, which describe the client that created the source, not the one opening this server.
+fn opening_client_connection(cli_assets: &CliAssets) -> (Option<bool>, Option<bool>) {
+    if cli_assets.update_target.is_some() {
+        return (None, None);
+    }
+    (cli_assets.over_ssh, cli_assets.over_quic)
 }
 
 fn native_startup_tabs(

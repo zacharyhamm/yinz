@@ -889,6 +889,8 @@ fn test_client_messages() {
         client_ids: vec![ClientId::new(1), ClientId::new(2), ClientId::new(999)],
     });
     test_client_roundtrip!(ClientToServerMsg::TopRowCutout { columns: None });
+    test_client_roundtrip!(ClientToServerMsg::PredictiveEcho { active: true });
+    test_client_roundtrip!(ClientToServerMsg::PredictiveEcho { active: false });
     test_client_roundtrip!(ClientToServerMsg::TopRowCutout {
         columns: Some(yinz_types::data::CutoutColumns {
             start: 0,
@@ -985,6 +987,7 @@ fn test_client_messages() {
             native_participant: None,
             native_remote: false,
             over_ssh: Some(false),
+            over_quic: None,
             creates_detached: false,
             config_file_path: Some(PathBuf::from("/path/to/config/file.kdl")),
             config_dir: Some(PathBuf::from("/path/to/config/dir")),
@@ -1024,6 +1027,7 @@ fn test_client_messages() {
             native_participant: None,
             native_remote: false,
             over_ssh: Some(true),
+            over_quic: Some(true),
             creates_detached: false,
             config_file_path: Some(PathBuf::from("/path/to/config/file.kdl")),
             config_dir: Some(PathBuf::from("/path/to/config/dir")),
@@ -1063,6 +1067,7 @@ fn test_client_messages() {
             native_participant: None,
             native_remote: false,
             over_ssh: None,
+            over_quic: None,
             creates_detached: false,
             config_file_path: Some(PathBuf::from("/path/to/config/file.kdl")),
             config_dir: Some(PathBuf::from("/path/to/config/dir")),
@@ -7196,12 +7201,18 @@ fn native_remote_participant_roundtrip() {
 }
 
 #[test]
-fn over_ssh_survives_both_openings_and_is_unknown_from_older_clients() {
+fn connection_survives_both_openings_and_is_unknown_from_older_clients() {
     use crate::client_server_contract::client_server_contract::CliAssets as WireCliAssets;
     use crate::ipc::ProtoClientToServerMsg;
-    for over_ssh in [None, Some(false), Some(true)] {
+    for (over_ssh, over_quic) in [
+        (None, None),
+        (Some(false), None),
+        (Some(true), Some(false)),
+        (Some(true), Some(true)),
+    ] {
         let assets = CliAssets {
             over_ssh,
+            over_quic,
             ..Default::default()
         };
         for message in [
@@ -7222,25 +7233,30 @@ fn over_ssh_survives_both_openings_and_is_unknown_from_older_clients() {
             else {
                 panic!("expected an opening message");
             };
-            assert_eq!(cli_assets.over_ssh, over_ssh);
+            assert_eq!(
+                (cli_assets.over_ssh, cli_assets.over_quic),
+                (over_ssh, over_quic)
+            );
             assert_eq!(decoded, message);
         }
         // The live-update journal stores the assets as JSON.
         let json = serde_json::to_value(&assets).unwrap();
+        let stored = |key| json.get(key).and_then(|value| value.as_bool());
         assert_eq!(
-            json.get("over_ssh").and_then(|value| value.as_bool()),
-            over_ssh
+            (stored("over_ssh"), stored("over_quic")),
+            (over_ssh, over_quic)
         );
         assert_eq!(serde_json::from_value::<CliAssets>(json).unwrap(), assets);
     }
 
-    // Clients built before tag 32 never write it.
+    // Clients built before tags 32 and 34 never write them.
     let older = WireCliAssets {
         terminal_window_size: Some(Size { rows: 24, cols: 80 }.into()),
         ..Default::default()
     };
     let decoded = WireCliAssets::decode(older.encode_to_vec().as_slice()).unwrap();
-    assert_eq!(CliAssets::try_from(decoded).unwrap().over_ssh, None);
+    let decoded = CliAssets::try_from(decoded).unwrap();
+    assert_eq!((decoded.over_ssh, decoded.over_quic), (None, None));
     let mut json = serde_json::to_value(CliAssets {
         over_ssh: Some(true),
         ..Default::default()

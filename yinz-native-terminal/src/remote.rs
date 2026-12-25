@@ -416,6 +416,7 @@ pub(crate) fn headless(
             crate::session::forwarded(
                 stream,
                 Some(prepared.host().to_owned()),
+                Some(prepared.over_quic()),
                 prepared.session().as_str().to_owned(),
                 args,
                 &Default::default(),

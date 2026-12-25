@@ -443,6 +443,7 @@ impl RemoteOpening {
                         let host = prepared.host().to_owned();
                         let session = prepared.session().as_str().to_owned();
                         let socket = prepared.socket().to_owned();
+                        let over_quic = prepared.over_quic();
                         *forward.lock().unwrap_or_else(|error| error.into_inner()) = Some(prepared);
                         anyhow::ensure!(
                             !cancelled.load(Ordering::Acquire),
@@ -458,6 +459,7 @@ impl RemoteOpening {
                         let connection = session::forwarded(
                             stream,
                             Some(host),
+                            Some(over_quic),
                             session,
                             &args,
                             &focus,

@@ -346,3 +346,23 @@ fn input_acks_are_selected_only_for_a_reader_that_offers_them() {
     offer.features = INPUT_ACKS;
     assert_eq!(offer.select(None).unwrap().features, INPUT_ACKS);
 }
+
+#[test]
+fn echo_reports_need_input_acks_on_both_sides() {
+    let both = INPUT_ACKS | ECHO_REPORTS;
+    let mut offer = Offer::reader(None);
+    assert_eq!(offer.features & both, 0);
+    offer.features |= ECHO_REPORTS;
+    assert_eq!(offer.select(None).unwrap().features & both, 0);
+    offer.features |= INPUT_ACKS;
+    let agreement = offer.select(None).unwrap();
+    assert_eq!(agreement.features & both, both);
+    // An older server still reports the input that it handled.
+    let older = offer
+        .intersect(&[4], READABLE & !ECHO_REPORTS, None, true)
+        .unwrap();
+    assert_eq!(older.features & both, INPUT_ACKS);
+    assert!(offer.accepts(&older, None));
+    let old_frames = offer.intersect(&[3], READABLE, None, true).unwrap();
+    assert_eq!(old_frames.features & both, 0);
+}

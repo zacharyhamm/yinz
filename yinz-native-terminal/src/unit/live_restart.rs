@@ -302,6 +302,7 @@ impl NativeParticipant {
                 let connection = session::forwarded(
                     prepared.connect()?,
                     Some(host),
+                    Some(prepared.over_quic()),
                     prepared.session().as_str().to_owned(),
                     &app.args,
                     &Default::default(),

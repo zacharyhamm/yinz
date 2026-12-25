@@ -1132,6 +1132,8 @@ fn plugin_schema_event_omissions() {
         max_agent_width: Some(0),
         tab_groups: Some(false),
         over_ssh: Some(false),
+        over_quic: Some(false),
+        predictive_echo: Some(false),
         ..Default::default()
     };
     mode.style.application = ApplicationBaseline::fallback(HostTerminalThemeMode::Light);
@@ -1146,6 +1148,8 @@ fn plugin_schema_event_omissions() {
             ("max_agent_width", Value::Null),
             ("tab_groups", Value::Null),
             ("over_ssh", Value::Null),
+            ("over_quic", Value::Null),
+            ("predictive_echo", Value::Null),
             ("style/terminal", Value::Null),
         ],
     );

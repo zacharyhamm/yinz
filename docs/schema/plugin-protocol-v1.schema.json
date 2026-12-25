@@ -11272,6 +11272,9 @@
           },
           "type": "array"
         },
+        "over_quic": {
+          "type": "boolean"
+        },
         "over_ssh": {
           "type": "boolean"
         },
@@ -11284,6 +11287,9 @@
               "type": "null"
             }
           ]
+        },
+        "predictive_echo": {
+          "type": "boolean"
         },
         "session_ancestry": {
           "items": {

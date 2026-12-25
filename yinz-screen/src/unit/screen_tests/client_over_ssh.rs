@@ -38,7 +38,7 @@ fn assert_told(capture: &ThemeCapture, expected: &[(ClientId, Option<bool>)]) {
 /// the value comes before the first tab.
 fn opened_by(over_ssh: Option<bool>) -> (Screen, ThemeCapture) {
     let (mut screen, capture) = create_new_screen_with_theme_capture(Size { cols: 80, rows: 20 });
-    screen.set_client_over_ssh(FIRST, over_ssh);
+    screen.set_client_connection(FIRST, over_ssh, None);
     new_tab(&mut screen, 1, TAB);
     add_pane_to_tab(&mut screen, TAB, PaneId::Plugin(BAR), false);
     capture.drain_plugin_updates();
@@ -48,7 +48,7 @@ fn opened_by(over_ssh: Option<bool>) -> (Screen, ThemeCapture) {
 /// Attaches a client as the server does. Its configuration follows, and with it the first mode
 /// update that the tab's plugins get for it.
 fn attach(screen: &mut Screen, over_ssh: Option<bool>) {
-    screen.set_client_over_ssh(SECOND, over_ssh);
+    screen.set_client_connection(SECOND, over_ssh, None);
     screen.add_client(SECOND).unwrap();
     configure(screen, SECOND, InputMode::Normal);
 }
@@ -109,8 +109,90 @@ fn over_ssh_of_a_departed_or_refused_client_is_forgotten() {
     assert_told(&capture, &[(FIRST, Some(false)), (SECOND, None)]);
 
     let (mut screen, _capture) = create_new_screen_with_theme_capture(Size { cols: 80, rows: 20 });
-    screen.set_client_over_ssh(SECOND, Some(true));
+    screen.set_client_connection(SECOND, Some(true), None);
     let refused = screen.register_client_transaction(SECOND, None, None, true);
     assert!(refused.is_err());
     assert!(!screen.core.mode_info.contains_key(&SECOND));
+}
+
+/// The transport and the prediction that a plugin was last told for this client.
+fn last_connection(
+    capture: &ThemeCapture,
+    client: ClientId,
+) -> Option<(Option<bool>, Option<bool>)> {
+    let mut updates = capture.drain_plugin_updates().into_iter().rev();
+    updates.find_map(|(_, to, event)| match event {
+        Event::ModeUpdate(mode) if to == Some(client) => {
+            Some((mode.over_quic, mode.predictive_echo))
+        },
+        _ => None,
+    })
+}
+
+#[test]
+fn transport_and_predictive_echo_reach_the_plugins_of_a_client_over_ssh() {
+    for (over_ssh, over_quic, told) in [
+        // A client that names its transport reports later that it predicts, and until then it does not.
+        (Some(true), Some(true), (Some(true), Some(false))),
+        (Some(true), Some(false), (Some(false), Some(false))),
+        // An older client says neither.
+        (Some(true), None, (None, None)),
+        (Some(false), None, (None, None)),
+        // Only a client over SSH has a transport.
+        (Some(false), Some(true), (None, None)),
+    ] {
+        let (mut screen, capture) = opened_by(Some(false));
+        screen.set_client_connection(SECOND, over_ssh, over_quic);
+        screen.add_client(SECOND).unwrap();
+        configure(&mut screen, SECOND, InputMode::Normal);
+        assert_eq!(last_connection(&capture, SECOND), Some(told));
+
+        let mut report = |active| {
+            screen.update_predictive_echo(SECOND, active).unwrap();
+            last_connection(&capture, SECOND)
+        };
+        if over_ssh != Some(true) {
+            assert_eq!(report(true), None);
+            continue;
+        }
+        assert_eq!(report(true), Some((told.0, Some(true))));
+        assert_eq!(report(true), None, "nothing changed");
+        assert_eq!(report(false), Some((told.0, Some(false))));
+    }
+}
+
+#[test]
+fn predictive_echo_of_a_departed_client_is_ignored() {
+    let (mut screen, _capture) = opened_by(Some(false));
+    screen.set_client_connection(SECOND, Some(true), Some(true));
+    screen.add_client(SECOND).unwrap();
+    screen.remove_client(SECOND).unwrap();
+    screen.update_predictive_echo(SECOND, true).unwrap();
+    assert!(!screen.core.mode_info.contains_key(&SECOND));
+}
+
+/// A background plugin is in no tab, and only its own client's connection concerns it.
+#[test]
+fn predictive_echo_reaches_background_plugins_of_its_client() {
+    let (mut screen, capture) = opened_by(Some(false));
+    screen.set_client_connection(SECOND, Some(true), Some(true));
+    screen.add_client(SECOND).unwrap();
+    let background = crate::PluginId::new(99);
+    for client in [FIRST, SECOND] {
+        screen
+            .core
+            .background_plugin_subscriptions
+            .insert((background, client), HashSet::from([EventType::ModeUpdate]));
+    }
+    capture.drain_plugin_updates();
+    screen.update_predictive_echo(SECOND, true).unwrap();
+    let told: Vec<_> = capture
+        .drain_plugin_updates()
+        .into_iter()
+        .filter(|(plugin, ..)| *plugin == Some(background))
+        .collect();
+    let [(_, client, Event::ModeUpdate(mode))] = told.as_slice() else {
+        panic!("{told:?}")
+    };
+    assert_eq!((*client, mode.predictive_echo), (Some(SECOND), Some(true)));
 }

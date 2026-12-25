@@ -1198,6 +1198,7 @@ fn forwarded_writes_keep_the_bound_their_opener_chose() {
         let connection = forwarded(
             UnixLocal::from(local).into(),
             Some("host".into()),
+            None,
             "work".into(),
             &TerminalArgs::default(),
             &Default::default(),
@@ -1253,6 +1254,7 @@ fn native_update_advertisement_stays_disabled_for_all_graphical_openings() {
     let (local, peer) = std::os::unix::net::UnixStream::pair().unwrap();
     let _connection = forwarded(
         Stream::from(local).into(),
+        None,
         None,
         "remote".into(),
         &args,
@@ -1320,6 +1322,7 @@ fn native_forwarded_participant_opening_advertises_remote_participation() {
         let _connection = forwarded(
             Stream::from(local).into(),
             host.map(str::to_owned),
+            None,
             "work".into(),
             &args,
             &Default::default(),
@@ -1368,16 +1371,22 @@ fn over_ssh_is_set_by_every_native_opening() {
         ..Default::default()
     };
     let windowed = TerminalArgs::default();
-    for (host, args, participation) in [
-        (Some("box"), &windowed, Participation::Participant),
-        (Some("box"), &windowed, Participation::Declined),
-        (Some("box"), &headless, Participation::Declined),
-        (None, &windowed, Participation::Declined),
+    for (host, over_quic, args, participation) in [
+        (
+            Some("box"),
+            Some(true),
+            &windowed,
+            Participation::Participant,
+        ),
+        (Some("box"), Some(false), &windowed, Participation::Declined),
+        (Some("box"), Some(true), &headless, Participation::Declined),
+        (None, None, &windowed, Participation::Declined),
     ] {
         let (local, peer) = std::os::unix::net::UnixStream::pair().unwrap();
         let _connection = forwarded(
             Stream::from(local).into(),
             host.map(str::to_owned),
+            over_quic,
             "work".into(),
             args,
             &Default::default(),
@@ -1394,6 +1403,7 @@ fn over_ssh_is_set_by_every_native_opening() {
             panic!("expected forwarded AttachClient");
         };
         assert_eq!(cli_assets.over_ssh, Some(true), "{host:?}");
+        assert_eq!(cli_assets.over_quic, over_quic, "{host:?}");
     }
     for (new, participant) in [(false, false), (false, true), (true, false), (true, true)] {
         let (ClientToServerMsg::FirstClientConnected { cli_assets }
@@ -1415,6 +1425,7 @@ fn over_ssh_is_set_by_every_native_opening() {
             panic!("unexpected native opening");
         };
         assert_eq!(cli_assets.over_ssh, Some(false));
+        assert_eq!(cli_assets.over_quic, None);
     }
 }
 
@@ -1499,6 +1510,7 @@ fn only_interactive_openings_advertise_session_requests() {
             let _connection = forwarded(
                 Stream::from(local).into(),
                 host.map(str::to_owned),
+                None,
                 "work".into(),
                 &args,
                 &Default::default(),

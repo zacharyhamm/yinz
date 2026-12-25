@@ -158,6 +158,7 @@ fn open(mut app: App, host: Host, endpoint: session::Endpoint) -> (App, Peer) {
             let conn = session::forwarded(
                 stream,
                 label,
+                None,
                 "forwarded".into(),
                 &app.args,
                 &Default::default(),

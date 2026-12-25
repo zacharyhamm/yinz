@@ -390,7 +390,7 @@ fn migrated_client_keeps_its_own_over_ssh_instead_of_the_sources() {
                 continue;
             }
             let mut screen = create_new_screen(Size { cols: 80, rows: 24 }, false, false);
-            screen.set_client_over_ssh(source, sources);
+            screen.set_client_connection(source, sources, sources);
             new_tab(&mut screen, 1, TabId::new(3));
             screen
                 .change_mode(InputMode::Pane, Some(InputMode::Locked), source)
@@ -404,7 +404,7 @@ fn migrated_client_keeps_its_own_over_ssh_instead_of_the_sources() {
                 panes: vec![(pane, pane)],
             };
             screen.transfer.completed_migration = Some((operation.clone(), inventory, mapping));
-            screen.set_client_over_ssh(destination, own);
+            screen.set_client_connection(destination, own, own);
             screen.add_client(destination).unwrap();
             let (reply, result) = crossbeam::channel::bounded(1);
             screen.session_migration(ScreenRequest::RestoreClient {
@@ -420,6 +420,10 @@ fn migrated_client_keeps_its_own_over_ssh_instead_of_the_sources() {
             let restored = &screen.core.mode_info[&destination];
             assert_eq!(restored.mode, InputMode::Pane, "the mode is the source's");
             assert_eq!(restored.over_ssh, own, "the source had {sources:?}");
+            // Only a client over SSH has these.
+            let over_ssh = own.filter(|over_ssh| *over_ssh);
+            assert_eq!(restored.over_quic, over_ssh);
+            assert_eq!(restored.predictive_echo, over_ssh.map(|_| false));
         }
     }
 }

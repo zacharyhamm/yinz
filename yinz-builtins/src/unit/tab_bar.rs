@@ -1,4 +1,5 @@
 use super::*;
+use std::collections::BTreeSet;
 use yinz_plugin_sdk::{
     testing::{parent, Harness},
     types::{
@@ -179,6 +180,9 @@ impl Bar {
 }
 
 /// Places characters the way the terminal does: one at a time, each at its own width.
+/// The SSH mark as [`cells`] has it: the icon, its second column and the blank after it.
+const SSH_ICON: &str = "🌐  ";
+
 fn cells(row: &str, arrow: &str) -> Vec<Cell> {
     let mut cells = vec![];
     let mut rest = row;
@@ -587,6 +591,7 @@ fn tab_bar_pointer_targets_end_exactly_where_wide_and_combining_text_does() {
     let command = |target| match target {
         Target::HostName => Some(run(Action::OpenSessions)),
         Target::HostSession => Some(PluginCommand::FocusHostSession),
+        Target::Connection => None,
         Target::Group(0) => Some(run(Action::SwitchTabGroup { id: 2 })),
         Target::Group(_) => Some(run(Action::SwitchTabGroup { id: 7 })),
         Target::NewGroup => Some(run(Action::NewTabGroup)),
@@ -3847,11 +3852,12 @@ fn tab_bar_host_name_opens_the_session_list() {
             });
             bar.tabs(&[tab(0, "main", true)]);
             let row = bar.render(1, 120).remove(0);
-            let names = format!(" zeus {}", if over_ssh { "SSH " } else { "" });
+            let names = format!(" zeus {}", if over_ssh { SSH_ICON } else { "" });
             assert!(row.starts_with(&format!("{names}{session}")), "{row}");
             assert_eq!(bar.host_name(), [(0, 0..6)]);
-            let ancestors = names.len()..names.len() + breadcrumb.chars().count();
-            assert_eq!(bar.start(Target::Tab(0)).1, names.len() + width(session));
+            let names = names.chars().count();
+            let ancestors = names..names + breadcrumb.chars().count();
+            assert_eq!(bar.start(Target::Tab(0)).1, names + width(session));
             for column in 0..bar.start(Target::Tab(0)).1 {
                 match column {
                     0..6 => bar.click((0, column), run(Action::OpenSessions)),
@@ -3939,7 +3945,11 @@ fn cutout_host_name_opens_the_session_list_in_its_own_rows() {
                     let expected: Vec<_> =
                         expected.iter().map(|row| (*row, label.clone())).collect();
                     assert_eq!(bar.host_name(), expected, "{case}");
-                    assert_eq!(drawn.concat().contains(" zeus SSH "), over_ssh, "{case}");
+                    assert_eq!(
+                        drawn.concat().contains(&format!(" zeus {SSH_ICON}")),
+                        over_ssh,
+                        "{case}"
+                    );
                     assert!(drawn.concat().contains(session), "{case}");
                     let breadcrumb = bar
                         .drawn(Target::HostSession)
@@ -4075,7 +4085,7 @@ fn tab_bar_host_name_highlights_like_a_tab() {
             let label = bar.host_name();
             let case = format!("{info:?}: {:?}", bar.render(rows, columns));
             assert_eq!(label.len(), highlighted, "{case}");
-            let marked = raw.contains("SSH ");
+            let marked = raw.contains(crate::connection::MARK);
             assert_eq!(marked, over_ssh && host == "zeus", "{case}");
             for (row, at) in &label {
                 for column in [at.start, at.end - 1] {
@@ -4106,9 +4116,13 @@ fn tab_bar_host_name_highlights_like_a_tab() {
                             }
                         }
                     }
-                    // Nothing is highlighted next to it, where the mark can be.
+                    // Nothing is highlighted next to it, where the mark can be with its tooltip.
                     assert_eq!(bar.hover((*row, at.end)), !arrow_fonts, "{case}");
-                    assert_eq!(bar.raw(rows, columns), raw, "{case}");
+                    let beside = bar.raw(rows, columns);
+                    let tooltip = beside
+                        .strip_prefix(&raw)
+                        .unwrap_or_else(|| panic!("{case}"));
+                    assert_eq!(tooltip.is_empty(), !marked, "{case}");
                 }
             }
         }
@@ -4396,14 +4410,14 @@ fn tall_host_name_without_a_notch_opens_the_session_list() {
                 }
                 let expected: Vec<_> = (0..height).map(|row| (row, 0..end)).collect();
                 assert_eq!(bar.host_name(), expected, "{case}");
-                let has_mark = row.starts_with(&format!("{label}SSH "));
+                let has_mark = row.starts_with(&format!("{label}{SSH_ICON}"));
                 marked += usize::from(has_mark);
                 assert!(!has_mark || over_ssh, "{case}");
                 for row in 0..height {
                     for column in 0..end {
                         bar.click((row, column), run(Action::OpenSessions));
                     }
-                    for column in (end..end + "SSH ".len()).filter(|_| has_mark) {
+                    for column in (end..end + MARK_COLS).filter(|_| has_mark) {
                         bar.click_does_nothing((row, column));
                     }
                 }

@@ -300,7 +300,7 @@ whichever is selected. Only the window's size and font, the host and session nam
 and the configured keys for swap layouts decide those columns.
 
 One tab fills the space left of the notch after the host and session names. A
-window [over SSH](REMOTE_SESSIONS.md#the-ssh-mark) has `SSH` after the host name.
+window [over SSH](REMOTE_SESSIONS.md#the-ssh-mark) has the icon 🌐 after the host name.
 With two or more tabs, the bar divides them in order between the two sides in
 proportion to the space available. On equal sides, an odd extra tab goes on the
 left. Buttons share each side evenly and shrink to 10 columns each, including
@@ -340,9 +340,9 @@ the left side is too narrow for it.
 Each side keeps room for a tab and an overflow arrow, and the right side for the
 new-tab button too. If the window is too narrow for that, the indicators on the right
 shrink to 15 columns, which leaves out keys beside the swap layout's name, and then
-give way. On the left the session name goes first. In a band of several rows, the `SSH`
+give way. On the left the session name goes first. In a band of several rows, the SSH
 mark takes its place if there is no room for the mark after the host name. A session name
-of seven columns or more is then shortened beside the mark, and a shorter one is left out.
+of six columns or more is then shortened beside the mark, and a shorter one is left out.
 Then the host name is shortened, and the mark goes last. The number of tabs, a hint or the
 scroll position never changes any of
 this: tabs that do not fit are behind the arrows. In a window too narrow even without
@@ -387,7 +387,7 @@ mode to take effect.
 `tall_tabs true` gives every fullscreen window the tab bar of notch mode. Where `notch_mode`
 applies, nothing changes: the bar is laid out around the notch. In any other fullscreen window,
 such as one on an external monitor, the same bar covers the whole width: the tabs share it evenly
-between the names and the new-tab button. The `SSH` mark and the click on the host name work there
+between the names and the new-tab button. The SSH mark and the click on the host name work there
 as they do beside a notch. Windows that are not fullscreen keep the normal bar.
 `tall_tabs` takes one plain boolean and defaults to `false`.
 
@@ -2022,7 +2022,7 @@ the current server only and lets that server switch.
 
 | Forwarded AttachClient fields | Values |
 |---|---|
-| Terminal assets | Reported size, host-terminal environment, timezone and requested tab/pane focus. `over_ssh` is true, also on the QUIC tunnel. |
+| Terminal assets | Reported size, host-terminal environment, timezone and requested tab/pane focus. `over_ssh` is true, also on the QUIC tunnel. `over_quic` says whether the window's forward is that tunnel, and is absent for a forward that Yinz did not make. |
 | Source retention | True for graphical switching, false for headless capture. |
 | Session requests | True for an interactive window, false for headless captures, recordings and duration-limited runs. |
 | In-place update, source update, checked native layout | False. Update and bootstrap fields are empty, and no forwarded window advertises the terminal client's in-place update. Only the interactive `yinz terminal --remote` window, over the forward its own process prepared, advertises the native participant revision, source updates and `native_remote_participant` (#260); embedded forwards (`run_forwarded`), recordings, duration-limited runs and headless captures never do. Local CLI windows advertise the revision and source updates (see [Native restart](#native-restart) and [SOURCE_UPDATES.md](SOURCE_UPDATES.md#native-windows)). |
@@ -2046,6 +2046,7 @@ images in its own medium.
 | Scroll metadata (32) | Signed lines for a pane indexed in the preceding applicable geometry. Requires v3 or later and geometry. The writer reports how far each pane's view moved through its scrollback since the previous frame, only when that frame carried the same geometry, the frame neither clears nor repaints fully, and the pane's scrollback was not reset, resized or swapped in between. The reader accepts the records only under this agreement and resolves each index before animating (see `smooth_scrolling`); unresolved indices are skipped. |
 | Pane associations (64) | Requires v4 and geometry. Each association identifies a terminal and its supervisor by index in this frame’s geometry. Local graphical CLI windows offer this feature when opened without a duration limit or a recording. Missing or ambiguous associations leave the selection out of a capture. |
 | Input acknowledgements (8192) | Requires v4. Record 16 tells the window how many of its inputs the server has finished with. Only a remote window with [`predictive_echo`](#predictive-echo) on asks for it. |
+| Echo reports (32768) | Requires input acknowledgements. The window sends `PredictiveEcho` when it starts or stops drawing typed text early on a connection. The session takes it as off until then. The tab bar shows it in the tooltip of [the SSH mark](REMOTE_SESSIONS.md#the-ssh-mark). |
 
 **Input acknowledgements.** A window that draws typed text early cannot tell from a frame that a
 program ignored a key: the screen may not have changed yet. With this feature, both sides count

@@ -762,6 +762,24 @@ fn a_recording_has_only_the_sessions_frames() {
     assert_eq!(std::fs::read(&path).unwrap(), recorded);
 }
 
+/// The message that tells the session whether the window predicts.
+fn reported(active: bool) -> String {
+    format!("{:?}", ClientToServerMsg::PredictiveEcho { active })
+}
+
+/// Such a server closes the connection at a message that it does not know.
+#[test]
+fn a_server_without_echo_reports_is_not_told_about_predictions() {
+    let mut remote = Remote::new(Some(true));
+    let mut offer = remote.offer();
+    offer.features &= !caps::ECHO_REPORTS;
+    remote.app.handshake = session::Handshake::Selected(offer.select(None).unwrap(), None);
+    remote.line("$ ", 0);
+    assert!(remote.app.prediction.borrow().is_some());
+    let sent = remote.sent();
+    assert!(!sent.contains(&reported(true)), "{sent:?}");
+}
+
 /// Without the setting, and in a local session with it, the window asks for nothing new, sends
 /// the same and draws the same.
 #[test]
@@ -790,10 +808,12 @@ fn predictive_echo_changes_only_a_remote_window() {
     assert_eq!(run(Some(false), local()), unset_local);
     assert_eq!(run(Some(true), local()), unset_local);
 
-    let (offer, sent, rows, _) = run(Some(true), forwarded());
+    let (offer, mut sent, rows, _) = run(Some(true), forwarded());
     let mut asked = unset.0.clone();
-    asked.features |= caps::INPUT_ACKS;
+    asked.features |= caps::INPUT_ACKS | caps::ECHO_REPORTS;
     assert_eq!(offer, asked);
+    let report = sent.iter().position(|message| *message == reported(true));
+    sent.remove(report.expect("a report"));
     assert_eq!(sent, unset.1, "input is sent as without the setting");
     assert_eq!(rows[0].trim_end(), "$ ab");
 }
@@ -905,6 +925,17 @@ impl Configured {
 
 impl Remote {
     fn reconnect(&mut self, agreement: caps::Agreement) {
+        let (id, peer) = self.stage_reconnect(agreement);
+        self.app.receive_switch(id, Instant::now()).unwrap();
+        assert_eq!(self.app.connection_id, id);
+        self.peer = peer;
+    }
+
+    /// Lose the forward, and have the first frame of a new attachment wait for the window.
+    fn stage_reconnect(
+        &mut self,
+        agreement: caps::Agreement,
+    ) -> (u64, IpcReceiverWithContext<ClientToServerMsg>) {
         let now = Instant::now();
         let (sender, peer) = switch_peer();
         let (id, messages) = stage_test_recovery(&mut self.app, sender, now);
@@ -923,10 +954,37 @@ impl Remote {
         messages
             .send(Ok(ServerToClientMsg::RenderFrame { frame }))
             .unwrap();
-        self.app.receive_switch(id, now).unwrap();
-        assert_eq!(self.app.connection_id, id);
-        self.peer = peer;
+        (id, peer)
     }
+}
+
+/// The report is the first message on an adopted connection, which can already be gone.
+#[test]
+fn a_connection_lost_while_its_prediction_is_reported_is_recovered() {
+    let mut remote = Remote::echoed(Some(true));
+    let agreement = remote.offer().select(None).unwrap();
+    let (id, peer) = remote.stage_reconnect(agreement);
+    let now = Instant::now();
+    let app = &mut remote.app;
+    let mut pending = app.pending_switch.take().unwrap();
+    let size = app.state.size();
+    let size = Size {
+        rows: size.rows,
+        cols: size.cols,
+    };
+    let cell = app.cache.metrics();
+    let shutdown = &app.requests.shutdown;
+    let polled = pending.poll(size, cell, &app.paints, None, shutdown);
+    let StagedUpdate::Frame(first) = polled.unwrap() else {
+        panic!("missing first frame")
+    };
+    drop(peer);
+    app.adopt_pending(pending, *first, None, size, now, false)
+        .unwrap();
+    assert_eq!(app.connection_id, id);
+    assert!(app.lost.borrow().is_some());
+    app.take_write_loss(now);
+    assert!(app.recovering());
 }
 
 #[test]
@@ -935,7 +993,9 @@ fn turning_the_setting_off_removes_typed_text_at_the_reload() {
     window.remote.type_text("bc");
     window.remote.draws(0, "$ abc");
     window.remote.refresh();
+    assert!(window.remote.sent().contains(&reported(true)));
     window.reload("predictive_echo false;");
+    assert!(window.remote.sent().contains(&reported(false)));
     window.remote.draws(0, "$ a");
     assert_eq!(window.remote.refresh(), [0]);
 
@@ -946,8 +1006,10 @@ fn turning_the_setting_off_removes_typed_text_at_the_reload() {
     window.remote.line("$ abcd", 4);
     window.remote.key('e');
     window.remote.draws(0, "$ abcd");
+    assert!(!window.remote.sent().contains(&reported(true)));
 
     window.reconnect();
+    assert!(window.remote.sent().contains(&reported(true)));
     window.remote.app.recovery_frame_presented(Instant::now());
     window.remote.key('x');
     window.remote.line("$ x", 1);

@@ -7,7 +7,8 @@ use super::*;
 
 const LOCAL: Actor = CLIENT;
 const SSH: Actor = OTHER;
-const MARK: &str = "SSH";
+/// The icon as [`cells`] has it, with its second column.
+const MARK: &str = "🌐 ";
 /// The session name as the bar shows it, except in a breadcrumb.
 const SESSION: &str = "(yinz)";
 const NAMES: [&str; 5] = ["editor", "server", "logs", "tests", "notes"];
@@ -89,7 +90,9 @@ impl Strip {
 struct Shown {
     raw: String,
     rows: Vec<String>,
+    /// Without those of the mark.
     regions: Vec<Region>,
+    mark: Vec<Region>,
     tabs: Strip,
     groups: Strip,
     buttons: Vec<Target>,
@@ -142,9 +145,26 @@ impl Shown {
         }
     }
 
+    /// Checks that the mark's target is the icon and the blank after it, in one row or in all of them.
+    fn check_mark(&self, case: &dyn Fn() -> String) {
+        assert_eq!(self.marked(), !self.mark.is_empty(), "{}", case());
+        let texts = self.mark.iter().map(|region| {
+            assert_eq!(region.columns, self.mark[0].columns, "{}", case());
+            let row = self.rows[region.row].chars().skip(region.columns.start);
+            row.take(region.columns.len()).collect::<String>()
+        });
+        let shown: Vec<_> = texts.filter(|text| !text.trim().is_empty()).collect();
+        assert!(
+            !self.marked() || shown == [SSH_ICON],
+            "{shown:?}: {}",
+            case()
+        );
+    }
+
     /// Whether this is the other bar with the mark in the columns of its session name.
     fn marked_for_session_of(&self, local: &Self) -> bool {
-        let blank = |row: &String, shown| row.replace(shown, &" ".repeat(width(shown)));
+        let blank =
+            |row: &String, shown: &str| row.replace(shown, &" ".repeat(shown.chars().count()));
         local.has(SESSION)
             && self.marked()
             && self.regions == local.regions
@@ -155,7 +175,7 @@ impl Shown {
                 let inside = match (session, mark) {
                     (Some(session), Some(mark)) => {
                         // The name has a blank on both sides over several rows.
-                        (session.saturating_sub(1)..=session + SESSION.len() - MARK.len() + 1)
+                        (session.saturating_sub(1)..=session + SESSION.len() - ICON_COLS + 1)
                             .contains(&mark)
                     },
                     (session, mark) => session.is_none() && mark.is_none(),
@@ -214,7 +234,9 @@ impl Pair {
             .filter(|_| !raw.is_empty())
             .map(|row| cells(row, arrow))
             .collect();
-        let regions = &self.bar.0.plugin().regions[&key];
+        let regions = self.bar.0.plugin().regions[&key].iter().cloned();
+        let (mark, regions): (Vec<_>, Vec<_>) =
+            regions.partition(|region| region.target == Target::Connection);
         let mut groups: Vec<_> = self.tabs.iter().map(|tab| group(tab).id).collect();
         groups.dedup();
         let active = self.tabs.iter().find(|tab| tab.active).map(group).unwrap();
@@ -232,13 +254,14 @@ impl Pair {
             breadcrumb: false,
             rows: drawn.iter().map(|row| text(row)).collect(),
             regions: regions.clone(),
+            mark,
             raw,
         };
-        for region in regions {
+        for region in &regions {
             let (strip, index) = match region.target {
                 Target::Tab(index) => (&mut shown.tabs, index),
                 Target::Group(index) => (&mut shown.groups, index),
-                Target::HostName => continue,
+                Target::HostName | Target::Connection => continue,
                 Target::HostSession => {
                     shown.breadcrumb = true;
                     continue;
@@ -298,6 +321,7 @@ impl Pair {
             }
             for shown in [&local, &ssh] {
                 shown.check_host_name(&self.hostname, &case);
+                shown.check_mark(&case);
             }
             assert!(!local.marked(), "{}", case());
             let whole = local.has(&format!(" {} ", self.hostname));
@@ -670,7 +694,7 @@ fn over_ssh_tab_bar_gives_up_the_session_name_then_the_mark_then_part_of_the_hos
     assert!(without_session > 0 && without_mark > 0 && shortened > 0);
     let wide = pair.draw(SSH, WIDEST);
     assert!(
-        wide.rows[0].starts_with(" workstation SSH (yinz) "),
+        wide.rows[0].starts_with(" workstation 🌐  (yinz) "),
         "{wide:?}"
     );
 }
@@ -694,7 +718,7 @@ fn over_ssh_tab_bar_mark_takes_the_place_of_the_session_name() {
     );
     assert_eq!(
         plain(&ssh),
-        " workstation SSH    | editor || server || logs || +2 → || + |"
+        " workstation 🌐      | editor || server || logs || +2 → || + |"
     );
     assert!(ssh.marked_for_session_of(&local));
 
@@ -706,7 +730,7 @@ fn over_ssh_tab_bar_mark_takes_the_place_of_the_session_name() {
             let under = ssh
                 .rows
                 .last()
-                .is_some_and(|row| row.starts_with("     SSH     "));
+                .is_some_and(|row| row.starts_with("     🌐       "));
             under && ssh.rows[0].starts_with(" workstation ") && ssh.marked_for_session_of(&local)
         });
         assert!(found, "{}", pair.describe(WIDEST));
@@ -752,19 +776,20 @@ fn check_short_name(hostname: &str, name: &str, short: &str, notch: Notch, rows:
     for columns in 1..=WIDEST {
         let (local, ssh) = (pair.draw(LOCAL, columns), pair.draw(SSH, columns));
         let case = || format!("{}\n{local:#?}\n{ssh:#?}", pair.describe(columns));
-        assert!(!local.has("SSH") && !local.has(&short), "{}", case());
+        assert!(!local.has(MARK) && !local.has(&short), "{}", case());
         if !ssh.marked() {
             assert_eq!(ssh.raw, local.raw, "{}", case());
             assert!(!local.has(&whole), "{}", case());
             continue;
         }
-        if !ssh.has("SSH (") || ssh.has(&whole) {
+        if !ssh.has(&format!("{SSH_ICON}(")) || ssh.has(&whole) {
             // Beside a notch the host name is shortened before the mark goes, but not while the mark has
             // room in the columns of the session name. The left side can be too narrow for a tab, and
             // then nothing moves for the mark.
             let no_session = !matches!(notch, Notch::None) && !local.has(&whole);
             assert!(
-                ssh.has(&format!(" {} SSH ", pair.hostname)) || (no_session && ssh.has("… SSH ")),
+                ssh.has(&format!(" {} {MARK} ", pair.hostname))
+                    || (no_session && ssh.has(&format!("… {MARK} "))),
                 "{}",
                 case()
             );
@@ -790,16 +815,16 @@ fn check_short_name(hostname: &str, name: &str, short: &str, notch: Notch, rows:
 
 #[test]
 fn over_ssh_tab_bar_mark_shortens_a_long_session_name_in_its_columns() {
-    let lizard = ("mbp", "fantastic-lizard", "SSH (fantastic-l…) ");
-    let notebooks = ("workstation", "notebooks", "SSH (note…) ");
+    let lizard = ("mbp", "fantastic-lizard", "🌐 (fantastic-li…) ");
+    let notebooks = ("workstation", "notebooks", "🌐 (noteb…) ");
     // The ellipsis leaves a column that is too narrow for the next character.
-    let wide = ("mbp", "開発機の作業場", "SSH (開発機の…)  ");
+    let wide = ("mbp", "開発機の作業場1", "🌐 (開発機の作…)  ");
     // The heart is wider as text than in the grid, and the shortened name leaves it out. The layout
     // still has to measure the label like the whole name.
-    let heart = ("mbp", "dashboard-❤\u{fe0f}", "SSH (dashbo…) ");
+    let heart = ("mbp", "dashboard-❤\u{fe0f}", "🌐 (dashboa…) ");
     // The shortest name that is still shown, and the longest that is not.
-    let seven = ("workstation", "gardens", "SSH (ga…) ");
-    let six = ("workstation", "garden", "SSH      ");
+    let six = ("workstation", "garden", "🌐 (ga…) ");
+    let five = ("workstation", "attic", "🌐      ");
     for (bar, notch, rows) in [
         (lizard, Notch::None, 1),
         (notebooks, Notch::Centered(2), 2),
@@ -807,7 +832,7 @@ fn over_ssh_tab_bar_mark_shortens_a_long_session_name_in_its_columns() {
         (notebooks, Notch::Tall(2), 2),
         (wide, Notch::None, 1),
         (heart, Notch::None, 1),
-        (seven, Notch::None, 1),
+        (six, Notch::None, 1),
     ] {
         let (hostname, name, short) = bar;
         let found = check_short_name(hostname, name, short, notch, rows);
@@ -832,22 +857,23 @@ fn over_ssh_tab_bar_mark_shortens_a_long_session_name_in_its_columns() {
     let (_, ssh) = row(lizard, 54);
     assert_eq!(
         plain(&ssh),
-        " mbp SSH (fantastic-l…) | editor || server || +3 → |"
+        " mbp 🌐  (fantastic-li…) | editor || server || +3 → |"
     );
     // The mark and the name keep the looks that they have after the host name.
     let looks = cells(&ssh.raw, "");
     let host = &looks[1].1;
     let mark = &looks[" mbp ".len()];
-    let name = &looks[" mbp SSH ".len()];
-    assert_eq!((mark.0, name.0), ('S', '('));
+    let name = &looks[" mbp ".len() + MARK_COLS];
+    assert_eq!((mark.0, name.0), ('🌐', '('));
     assert_eq!(host.strip_prefix("1;"), Some(mark.1.as_str()));
     assert_eq!(name.1, *host);
 
+    let blank_after = text(&cells(five.2, ""));
     let blank = (1..=WIDEST).any(|columns| {
-        let (local, ssh) = row(six, columns);
-        local.has("(garden) ")
+        let (local, ssh) = row(five, columns);
+        local.has("(attic) ")
             && ssh.regions == local.regions
-            && ssh.rows[0] == local.rows[0].replacen("(garden) ", six.2, 1)
+            && ssh.rows[0] == local.rows[0].replacen("(attic) ", &blank_after, 1)
     });
     assert!(blank);
 }
@@ -860,19 +886,19 @@ fn over_ssh_tab_bar_mark_keeps_the_steady_tabs_and_gives_up_the_session_name_for
         let mut pair = Pair::new("workstation", session(input), tabs, notch, 1);
         pair.draw(SSH, columns).rows[0].replace('\u{e0b0}', "|")
     };
-    // Only the bar without the session name keeps every tab here.
+    // With the session name after the mark, a tab would not fit here.
     assert_eq!(
-        start(InputMode::Normal, None, Notch::None, 62),
-        " workstation SSH | editor || server || logs || +2 → || + |"
+        start(InputMode::Normal, None, Notch::None, 58),
+        " workstation 🌐  | editor || server || logs || +2 → || + |"
     );
     // The session name fits in Locked mode, whose swap layout has no keys, but not in Normal mode.
     let locked = start(InputMode::Locked, Some("base"), Notch::None, 84);
-    assert!(locked.starts_with(" workstation SSH |"), "{locked}");
+    assert!(locked.starts_with(" workstation 🌐  |"), "{locked}");
     // Beside a notch neither the input mode nor the tabs decide what the names show.
     for input in [InputMode::Normal, InputMode::Locked] {
         for (columns, names) in [
-            (104, " workstation SSH (yinz) "),
-            (103, " workstation SSH "),
+            (102, " workstation 🌐  (yinz) "),
+            (101, " workstation 🌐  "),
         ] {
             let row = start(input, Some("base"), Notch::Centered(1), columns);
             assert!(row.starts_with(names), "{row}");
@@ -881,22 +907,22 @@ fn over_ssh_tab_bar_mark_keeps_the_steady_tabs_and_gives_up_the_session_name_for
     }
 }
 
-/// A breadcrumb is a click target, so the mark does not take its place. Neither does it cover a name
-/// that is narrower than the mark.
+/// A breadcrumb is a click target, so the mark does not take its place. The shortest label has just
+/// the columns of the mark.
 #[test]
-fn over_ssh_tab_bar_mark_leaves_a_breadcrumb_and_a_short_label() {
+fn over_ssh_tab_bar_mark_leaves_a_breadcrumb_and_replaces_the_shortest_label() {
     let mut empty = session(InputMode::Normal);
     empty.session_name = Some(SessionName::from(""));
-    for (mode, name) in [
-        (nested(session(InputMode::Normal)), "(parent ▸ child)"),
-        (empty, "()"),
+    for (mode, name, kept) in [
+        (nested(session(InputMode::Normal)), "(parent ▸ child)", true),
+        (empty, "() ", false),
     ] {
         let mut pair = Pair::new("workstation", mode, tabs(1, None, None), Notch::None, 1);
-        let kept = (1..=WIDEST).any(|columns| {
+        let same = (1..=WIDEST).any(|columns| {
             let (local, ssh) = (pair.draw(LOCAL, columns), pair.draw(SSH, columns));
             local.has(name) && ssh.raw == local.raw
         });
-        assert!(kept, "{name}");
+        assert_eq!(same, kept, "{name}");
     }
 }
 
@@ -909,7 +935,7 @@ fn over_ssh_mark_looks_like_the_host_name_without_its_weight() {
         let raw = pair.draw(SSH, WIDEST).raw;
         let row = cells(&raw, "");
         let (host, mark) = (&row[1].1, &row[" workstation ".len()]);
-        assert_eq!(mark.0, 'S');
+        assert_eq!(mark.0, '🌐');
         let host = if dim {
             host.as_str()
         } else {
@@ -1155,7 +1181,7 @@ fn over_ssh_shared_tab_bar_marks_each_viewer() {
             let row = pair.draw(viewer.clone(), 100).rows.remove(0);
             (viewer, columns_of(&row, "logs").start)
         });
-        assert_eq!(starts[0].1.abs_diff(starts[1].1), "SSH ".len());
+        assert_eq!(starts[0].1.abs_diff(starts[1].1), MARK_COLS);
         for (viewer, start) in starts {
             pair.bar.0.expect(switch(3), TypedReply::Unit(())).unwrap();
             pair.send(viewer, Event::Mouse(Mouse::LeftClick(0, start)));
@@ -1178,7 +1204,7 @@ fn over_ssh_shared_tab_bar_marks_each_viewer() {
     };
     assert!(!pair.draw(recycled, 100).marked());
     pair.bar.retire(SSH);
-    assert!(pair.bar.0.plugin().over_ssh.is_empty());
+    assert!(pair.bar.0.plugin().connections.is_empty());
     assert!(!pair.draw(SSH, 100).marked());
 }
 
@@ -1221,17 +1247,220 @@ fn over_ssh_tab_bar_shortens_the_host_name_for_the_mark_beside_a_notch_without_a
                 let rows = height.max(1 + usize::from(groups));
                 let (mut whole, mut shortened) = (0, 0);
                 // From the first of these columns on, a part of the host name fits before the mark.
-                for start in 27..=60 {
+                for start in 26..=60 {
                     let notch = Notch::From(start, height);
                     let mut pair =
                         Pair::new("workstation", mode.clone(), tabs.clone(), notch, rows);
                     let shown = pair.draw(SSH, start + NOTCH_WIDTH + 60);
                     assert!(shown.marked(), "{start}: {:#?}", shown.rows);
-                    whole += usize::from(shown.has(" workstation SSH "));
-                    shortened += usize::from(shown.has("… SSH "));
+                    whole += usize::from(shown.has(" workstation 🌐  "));
+                    shortened += usize::from(shown.has("… 🌐  "));
                 }
                 assert!(whole > 0 && shortened > 0);
             }
         }
     }
+}
+
+/// A frame without its tooltip, and where each row of the tooltip starts, with its text.
+fn split_tooltip(raw: &str) -> (&str, Vec<(usize, usize, String)>) {
+    let mut rows = vec![];
+    let mut bar = raw;
+    for (at, _) in raw.match_indices("\x1b[") {
+        let Some((position, _)) = raw[at + 2..].split_once('H') else {
+            break;
+        };
+        let Some((row, column)) = position.split_once(';') else {
+            continue;
+        };
+        let (Ok(row), Ok(column)) = (row.parse::<usize>(), column.parse::<usize>()) else {
+            continue;
+        };
+        if rows.is_empty() {
+            bar = &raw[..at];
+        }
+        let after = &raw[at + "\x1b[".len() + position.len() + "H".len()..];
+        let after = after.split("\x1b[0m").next().unwrap();
+        rows.push((row - 1, column - 1, text(&cells(after, ""))));
+    }
+    (bar, rows)
+}
+
+fn connected(over_quic: Option<bool>, predictive_echo: Option<bool>, mode: ModeInfo) -> ModeInfo {
+    ModeInfo {
+        over_ssh: Some(true),
+        over_quic,
+        predictive_echo,
+        ..mode
+    }
+}
+
+#[test]
+fn ssh_mark_says_how_the_client_is_connected_under_the_pointer() {
+    for (over_quic, predictive_echo, said) in [
+        (Some(false), Some(false), " SSH only · echo prediction off "),
+        (Some(false), Some(true), " SSH only · echo prediction on "),
+        (Some(true), Some(false), " QUIC · echo prediction off "),
+        (Some(true), Some(true), " QUIC · echo prediction on "),
+        // An older client says only that it is over SSH.
+        (None, None, " SSH "),
+    ] {
+        for arrow_fonts in [false, true] {
+            let mut mode = connected(over_quic, predictive_echo, session(InputMode::Normal));
+            mode.capabilities.arrow_fonts = arrow_fonts;
+            let mut bar = Bar::on("mbp");
+            bar.mode(&mode);
+            bar.tabs(&tabs(1, None, None));
+            let plain = bar.raw(1, 120);
+            let regions = bar.regions().to_vec();
+            assert_eq!(split_tooltip(&plain), (plain.as_str(), vec![]));
+            assert_eq!(bar.at(Target::Connection), (0, 5..8));
+            for (column, changed) in [(5, true), (6, false), (7, false)] {
+                assert_eq!(bar.hover((0, column)), changed);
+                let raw = bar.raw(1, 120);
+                assert_eq!(
+                    split_tooltip(&raw),
+                    (plain.as_str(), vec![(0, 8, said.into())])
+                );
+                assert_eq!(bar.regions(), regions, "nothing under it moves");
+            }
+            bar.click_does_nothing((0, 6));
+            // The pointer goes to a tab, or leaves the bar.
+            for leave in [bar.start(Target::Tab(2)), (0, usize::from(u16::MAX))] {
+                assert!(bar.hover(leave));
+                assert_eq!(split_tooltip(&bar.raw(1, 120)).1, []);
+                assert!(bar.hover((0, 5)));
+                assert_eq!(split_tooltip(&bar.raw(1, 120)).1.len(), 1);
+            }
+        }
+    }
+}
+
+/// The connection can change under the pointer.
+#[test]
+fn ssh_mark_tooltip_follows_the_connection() {
+    let mode = |echo| connected(Some(true), Some(echo), session(InputMode::Normal));
+    let mut bar = Bar::on("mbp");
+    bar.mode(&mode(false));
+    bar.tabs(&tabs(1, None, None));
+    bar.raw(1, 120);
+    bar.hover((0, 5));
+    for echo in [true, false] {
+        assert!(bar.event(Event::ModeUpdate(mode(echo))));
+        assert!(!bar.event(Event::ModeUpdate(mode(echo))));
+        let raw = bar.raw(1, 120);
+        let said = if echo {
+            "prediction on"
+        } else {
+            "prediction off"
+        };
+        assert!(split_tooltip(&raw).1[0].2.contains(said), "{raw}");
+    }
+    // A local connection has no mark and no tooltip.
+    assert!(bar.event(Event::ModeUpdate(session(InputMode::Normal))));
+    assert_eq!(split_tooltip(&bar.raw(1, 120)).1, []);
+}
+
+/// The tooltip stays on the mark's side of a notch, takes all of its rows and never reaches past the
+/// bar, wherever the mark is.
+#[test]
+fn ssh_mark_tooltip_fits_every_bar() {
+    let said = " SSH only · echo prediction off ";
+    let (mut whole, mut shortened) = (0, 0);
+    for (notch, rows, groups) in [
+        (Notch::None, 1, false),
+        (Notch::None, 2, true),
+        (Notch::Centered(1), 1, false),
+        (Notch::Centered(1), 2, true),
+        (Notch::Centered(2), 2, false),
+        (Notch::Centered(3), 3, true),
+        (Notch::Tall(2), 2, false),
+    ] {
+        for name in ["yinz", "fantastic-lizard"] {
+            for columns in 1..=WIDEST {
+                let mut mode = connected(Some(false), Some(false), session(InputMode::Normal));
+                mode.session_name = Some(SessionName::from(name));
+                mode.top_cutout = notch.cutout(columns);
+                let mut bar = Bar::on("workstation");
+                bar.mode(&mode);
+                let tabs = tabs(1, Some("base"), None);
+                bar.tabs(&if groups { in_groups(tabs) } else { tabs });
+                let plain = bar.raw(rows, columns);
+                if !bar.drawn(Target::Connection) {
+                    continue;
+                }
+                let at = bar.start(Target::Connection);
+                assert!(bar.hover(at));
+                let raw = bar.raw(rows, columns);
+                let (below, tooltip) = split_tooltip(&raw);
+                let case = format!("{notch:?}, {columns} columns: {tooltip:?}");
+                assert_eq!(below, plain, "{case}");
+                let height = notch.cutout(columns).map_or(1, |cutout| cutout.rows);
+                assert_eq!(tooltip.len(), height, "{case}");
+                let limit = match notch.cutout(columns) {
+                    Some(cutout) if !cutout.hides_nothing() => cutout.start,
+                    _ => columns - 1,
+                };
+                for (index, (row, start, text)) in tooltip.iter().enumerate() {
+                    assert_eq!((*row, *start), (index, tooltip[0].1), "{case}");
+                    assert!(start + text.chars().count() <= limit, "{case}");
+                    assert_eq!(text.trim().is_empty(), index != (height - 1) / 2, "{case}");
+                }
+                let text = &tooltip[(height - 1) / 2].2;
+                if text == said {
+                    whole += 1;
+                } else {
+                    assert!(
+                        text.ends_with('…') && limit < said.chars().count(),
+                        "{case}"
+                    );
+                    shortened += 1;
+                }
+            }
+        }
+    }
+    assert!(whole > 0 && shortened > 0, "{whole} {shortened}");
+}
+
+#[test]
+fn ssh_mark_tooltip_is_only_for_the_client_that_points_at_it() {
+    let mode = session(InputMode::Normal);
+    let mut pair = Pair::new("workstation", mode, tabs(1, None, None), Notch::None, 1);
+    let shown = pair.draw(SSH, 100);
+    let column = shown.mark[0].columns.start;
+    let local = pair.draw(LOCAL, 100);
+    assert!(pair.send(SSH, Event::Mouse(Mouse::Hover(0, column))));
+    let raw = frame_for(&mut pair.bar, SSH, 1, 100);
+    let (below, tooltip) = split_tooltip(&raw);
+    assert_eq!((below, tooltip.len()), (shown.raw.as_str(), 1));
+    assert_eq!(pair.draw(LOCAL, 100).raw, local.raw);
+    pair.bar.retire(SSH);
+    assert_eq!(pair.draw(LOCAL, 100).raw, local.raw);
+}
+
+/// Another client's pointer and a change of the tabs leave the tooltip alone. It goes when the
+/// pointer of its own client does.
+#[test]
+fn ssh_mark_tooltip_stays_until_the_pointer_of_its_client_leaves() {
+    let mode = session(InputMode::Normal);
+    let mut pair = Pair::new("workstation", mode, tabs(1, None, None), Notch::None, 1);
+    let column = pair.draw(SSH, 100).mark[0].columns.start;
+    pair.draw(LOCAL, 100);
+    let hover = |column| Event::Mouse(Mouse::Hover(0, column));
+    let shown = |pair: &mut Pair| {
+        let raw = frame_for(&mut pair.bar, SSH, 1, 100);
+        !split_tooltip(&raw).1.is_empty()
+    };
+    let away = usize::from(u16::MAX);
+    assert!(pair.send(SSH, hover(column)));
+    for other in [50, column, away] {
+        pair.send(LOCAL, hover(other));
+        assert!(shown(&mut pair), "{other}");
+    }
+    let mut more = tabs(2, None, None);
+    more.pop();
+    assert!(pair.send(SSH, Event::TabUpdate(more)));
+    assert!(shown(&mut pair));
+    assert!(pair.send(SSH, hover(away)));
+    assert!(!shown(&mut pair));
 }

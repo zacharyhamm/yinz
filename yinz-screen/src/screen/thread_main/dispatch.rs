@@ -1133,6 +1133,9 @@ pub(super) fn dispatch(
         ScreenInstruction::TopRowCutout(client_id, columns) => {
             screen.update_top_row_cutout(client_id, columns)?;
         },
+        ScreenInstruction::PredictiveEcho(client_id, active) => {
+            screen.update_predictive_echo(client_id, active)?;
+        },
         ScreenInstruction::TerminalPixelDimensions(client_id, pixel_dimensions) => {
             let character_cell_size_changed =
                 screen.update_pixel_dimensions(client_id, pixel_dimensions);
@@ -1354,8 +1357,12 @@ pub(super) fn dispatch(
         ScreenInstruction::SetClientTimezone(client_id, timezone) => {
             screen.set_client_timezone(client_id, timezone.as_deref());
         },
-        ScreenInstruction::SetClientOverSsh(client_id, over_ssh) => {
-            screen.set_client_over_ssh(client_id, over_ssh);
+        ScreenInstruction::SetClientConnection {
+            client_id,
+            over_ssh,
+            over_quic,
+        } => {
+            screen.set_client_connection(client_id, over_ssh, over_quic);
         },
         ScreenInstruction::SetClientHostTerminalEnv(client_id, host_terminal_env) => {
             screen.set_client_host_terminal_env(client_id, host_terminal_env);

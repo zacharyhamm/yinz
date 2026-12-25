@@ -161,6 +161,7 @@ impl ScreenInstruction {
             | Self::PaneMouse(..)
             | Self::PaneTextSize(..)
             | Self::TopRowCutout(..)
+            | Self::PredictiveEcho(..)
             | Self::TerminalBackgroundColor(..)
             | Self::TerminalForegroundColor(..)
             | Self::TerminalColorRegisters(..)
@@ -197,7 +198,7 @@ impl ScreenInstruction {
             | Self::SetTabBellFlash(..)
             | Self::HostTerminalFocusChanged(..)
             | Self::SetClientTimezone(..)
-            | Self::SetClientOverSsh(..)
+            | Self::SetClientConnection { .. }
             | Self::SetClientHostTerminalEnv(..)
             | Self::ForwardDesktopNotifications { .. }
             | Self::OverrideLayout(..)

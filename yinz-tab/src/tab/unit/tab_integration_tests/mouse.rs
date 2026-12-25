@@ -4850,6 +4850,35 @@ fn hiding_a_tab_clears_plugin_hover_once_per_client() {
 }
 
 #[test]
+fn leaving_a_tab_that_others_still_show_ends_only_that_clients_plugin_hover() {
+    use yinz_types::data::Mouse;
+    let client = TEST_TAB_CLIENT;
+    let other = ClientId::new(2);
+    let (mut tab, rx) = create_new_tab_with_plugin_receiver(
+        Size {
+            cols: 120,
+            rows: 20,
+        },
+        ModeInfo::default(),
+    );
+    let (pid, motion) = add_hover_plugin(&mut tab, "tab-bar");
+    tab.add_client(other, None).unwrap();
+    for viewer in [client, other] {
+        tab.handle_mouse_event(&motion, viewer).unwrap();
+    }
+    assert_eq!(plugin_mouse_events(&rx).len(), 2);
+    tab.drain_connected_clients(Some(vec![client]));
+    assert_eq!(
+        plugin_mouse_events(&rx),
+        [(
+            Some(pid),
+            Some(client),
+            Mouse::Hover(0, usize::from(u16::MAX))
+        )]
+    );
+}
+
+#[test]
 fn pane_grid_plugin_receives_distinct_positions_for_one_outer_cell() {
     let client = ClientId::new(1);
     let (mut tab, rx) =

@@ -2,7 +2,7 @@
 
 use std::{
     borrow::Cow,
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, HashMap},
     ops::Range,
 };
 
@@ -26,7 +26,8 @@ use yinz_plugin_sdk::{
 
 use crate::{
     common_ui::{color_sgr_params, ColorTarget},
-    tab_bar::{viewer, Viewer, SHORTEST_NAME, SSH_MARK},
+    connection::{move_to, tooltip_start, Connection, ICON, MARK, MARK_COLS},
+    tab_bar::{viewer, Viewer, SHORTEST_NAME},
 };
 
 #[path = "compact_tooltip.rs"]
@@ -38,6 +39,8 @@ pub enum Target {
     Tab(TabPosition),
     /// The host name's label as it is drawn, without the SSH mark after it.
     HostName,
+    /// The SSH mark. It has a tooltip and does nothing on a click.
+    Connection,
     HostSession,
 }
 
@@ -267,7 +270,7 @@ fn prefix(
         paint(text, Some(palette.base), palette.background, attrs)
     };
     if let Mark::AfterHost(_) = mark {
-        let mark = paint_mark(SSH_MARK);
+        let mark = paint_mark(MARK);
         if let Some(budget) = &mut locked_session_budget {
             *budget = budget.checked_sub(mark.width)?;
         } else {
@@ -279,7 +282,7 @@ fn prefix(
                 return None;
             }
         }
-        run.append(mark);
+        run.target(mark, Target::Connection, regions);
     }
     if let Some((ancestor, child)) = breadcrumb {
         run.target(ancestor, Target::HostSession, regions);
@@ -302,21 +305,24 @@ fn prefix(
                 paint(&name, Some(palette.base), palette.background, &attrs)
             };
             let whole = paint_name(&name);
-            let (short_mark, cols) = (SSH_MARK.trim_end(), whole.width);
             // As wide as the name, so that nothing else moves.
-            run.append(match mark {
-                Mark::ForSession if cols >= SSH_MARK.len() + "()".len() + SHORTEST_NAME => {
-                    let mut label = paint_mark(SSH_MARK);
-                    label.append(paint_name(&clip(&name, cols - label.width - "()".len())));
-                    // A wide character can leave a column unused.
-                    label.append(paint_mark(&" ".repeat(cols - label.width)));
-                    label
-                },
-                Mark::ForSession if cols >= cell_width(short_mark) => {
-                    paint_mark(&format!("{short_mark:cols$}"))
-                },
-                _ => whole,
-            });
+            let end = run.width + whole.width;
+            let mark = match mark {
+                Mark::ForSession if whole.width >= MARK_COLS => Some(MARK),
+                Mark::ForSession if whole.width >= cell_width(ICON) => Some(ICON),
+                _ => None,
+            };
+            if let Some(mark) = mark {
+                run.target(paint_mark(mark), Target::Connection, regions);
+                let room = (end - run.width).saturating_sub("()".len());
+                if room >= SHORTEST_NAME {
+                    run.append(paint_name(&clip(&name, room)));
+                }
+                // A wide character can leave a column unused.
+                run.append(paint_mark(&" ".repeat(end - run.width)));
+            } else {
+                run.append(whole);
+            }
         }
     }
     if locked_session_budget.is_some() || fits(run.width + cell_width(&label)) {
@@ -881,7 +887,10 @@ struct View {
     mode: ModeInfo,
     tabs: Vec<TabInfo>,
     // A shared bar without a tooltip has one view for all its clients, so these are by client.
-    over_ssh: BTreeSet<Viewer>,
+    /// The connections of the clients over SSH.
+    connections: BTreeMap<Viewer, Connection>,
+    /// The columns of the pointers in the bar's row.
+    pointers: BTreeMap<Viewer, usize>,
     regions: BTreeMap<Viewer, Vec<Region>>,
     installed: bool,
 }
@@ -939,9 +948,40 @@ impl View {
         send(host, PluginCommand::MessageToPlugin(message));
     }
 
-    fn mouse(&self, mouse: Mouse, host: &mut Host<'_>) {
+    /// The columns of the SSH mark, if the client's pointer is there.
+    fn hovered_mark(&self, viewer: &Viewer) -> Option<&Range<usize>> {
+        let pointer = self.pointers.get(viewer)?;
+        let mut regions = self.regions.get(viewer)?.iter();
+        let mark = regions.find(|region| region.target == Target::Connection)?;
+        Some(&mark.columns).filter(|columns| columns.contains(pointer))
+    }
+
+    /// What the SSH mark stands for, drawn over the parts of the bar beside it.
+    fn tooltip(&self, viewer: &Viewer, cols: usize) -> Option<String> {
+        let mark = self.hovered_mark(viewer)?;
+        let colors = self.mode.style.colors.ribbon_unselected;
+        let text = self.connections.get(viewer)?.tooltip();
+        let text = clip(&text, cols);
+        let attrs = if dimmed(&self.mode) { [3] } else { [1] };
+        let text = paint(&text, Some(colors.base), colors.emphasis_1, &attrs);
+        let start = tooltip_start(mark, text.width, &(0..cols));
+        Some(move_to(0, start) + &text.text)
+    }
+
+    /// Returns whether the bar changes.
+    fn mouse(&mut self, mouse: Mouse, host: &mut Host<'_>) -> bool {
+        if let Mouse::Hover(row, column) = mouse {
+            let viewer = viewer(host.actor());
+            let before = self.hovered_mark(&viewer).is_some();
+            if row == 0 {
+                self.pointers.insert(viewer.clone(), column);
+            } else {
+                self.pointers.remove(&viewer);
+            }
+            return self.hovered_mark(&viewer).is_some() != before;
+        }
         let Some(index) = self.tabs.iter().position(|tab| tab.active) else {
-            return;
+            return false;
         };
         let target = match mouse {
             Mouse::LeftClick(0, col) => self
@@ -971,8 +1011,9 @@ impl View {
                     send(host, PluginCommand::SwitchTabTo(TabNumber::new(n)));
                 }
             },
-            None => {},
+            Some(Target::Connection) | None => {},
         }
+        false
     }
 }
 
@@ -1154,11 +1195,12 @@ impl Plugin for CompactBar {
             },
             Event::ModeUpdate(mut info) => {
                 let viewer = viewer(host.actor());
-                let reconnected = if info.over_ssh.take() == Some(true) {
-                    view.over_ssh.insert(viewer)
-                } else {
-                    view.over_ssh.remove(&viewer)
+                let connection = Connection::take(&mut info);
+                let previous = match connection {
+                    Some(connection) => view.connections.insert(viewer, connection),
+                    None => view.connections.remove(&viewer),
                 };
+                let reconnected = previous != connection;
                 if info.keybinds.is_empty() {
                     info.keybinds = view.mode.keybinds.clone();
                 }
@@ -1195,10 +1237,8 @@ impl Plugin for CompactBar {
                 changed
             },
             _ if self.tooltip => false,
-            Event::Mouse(mouse) => {
-                view.mouse(mouse, host);
-                false
-            },
+            // The regions stay, because nothing moves.
+            Event::Mouse(mouse) => return view.mouse(mouse, host),
             Event::CopyToClipboard(dest) => self.copied.replace(dest) != Some(dest),
             Event::SystemClipboardFailure => {
                 self.failed = true;
@@ -1301,16 +1341,17 @@ impl Plugin for CompactBar {
             self.config.get("tooltip").map(String::as_str),
             self.selected,
             cols,
-            view.over_ssh.contains(&viewer),
+            view.connections.contains_key(&viewer),
         );
-        view.regions.insert(viewer, frame.regions);
-        frame.output
+        view.regions.insert(viewer.clone(), frame.regions);
+        frame.output + &view.tooltip(&viewer, cols).unwrap_or_default()
     }
 
     fn retire_client(&mut self, actor: Actor) {
         let viewer = viewer(&actor);
         for view in self.views.values_mut() {
-            view.over_ssh.remove(&viewer);
+            view.connections.remove(&viewer);
+            view.pointers.remove(&viewer);
             view.regions.remove(&viewer);
         }
     }

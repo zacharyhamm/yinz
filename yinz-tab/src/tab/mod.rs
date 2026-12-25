@@ -1680,9 +1680,10 @@ impl Tab {
             self.away_scaled_panes.insert(client_id, compact);
         }
         self.client_repaints.remove(&client_id);
-        // The client's later mouse events go to its new tab, so the release that would end a
-        // drag it started here never arrives.
+        // The client's later mouse events go to its new tab, so neither the release that would end
+        // a drag it started here nor the motion that would end a plugin's hover arrives.
         self.interrupt_mouse_gesture(client_id);
+        self.clear_plugin_hover(client_id);
         self.forget_host_cursor_state(client_id);
         (client_id, client_mode_info)
     }

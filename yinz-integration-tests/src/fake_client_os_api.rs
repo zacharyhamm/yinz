@@ -276,7 +276,9 @@ impl ServerConnection for FakeClientOsApi {
             match &mut msg {
                 ClientToServerMsg::FirstClientConnected { cli_assets, .. }
                 | ClientToServerMsg::AttachClient { cli_assets, .. } => {
-                    cli_assets.over_ssh = over_ssh
+                    cli_assets.over_ssh = over_ssh;
+                    // The terminal client has no QUIC tunnel.
+                    cli_assets.over_quic = (over_ssh == Some(true)).then_some(false);
                 },
                 _ => {},
             }

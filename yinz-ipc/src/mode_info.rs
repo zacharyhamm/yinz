@@ -36,5 +36,7 @@ pub fn get_mode_info(
         nested_descend_keys: vec![],
         top_cutout: None,
         over_ssh: None,
+        over_quic: None,
+        predictive_echo: None,
     }
 }

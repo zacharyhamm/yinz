@@ -62,6 +62,11 @@ pub struct CliAssets {
     /// machine. `None` is unknown: older clients do not send it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub over_ssh: Option<bool>,
+    /// For an opening over SSH, whether its stream goes through a QUIC tunnel (`Some(true)`) or
+    /// through SSH itself, also as the fallback of a tunnel (`Some(false)`). `None` is unknown or
+    /// a local opening: older clients do not send it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub over_quic: Option<bool>,
     /// The native client resolved its layout identity with checked reads.
     #[serde(default)]
     pub checked_native_layout: bool,

@@ -317,6 +317,11 @@ impl App {
         yinz_types::input::cli_assets::CliAssets {
             // How this window is connected now, not how the window it replaces was.
             over_ssh: self.reopen.as_ref().map(|reopen| reopen.remote.is_some()),
+            over_quic: self
+                .reopen
+                .as_ref()
+                .and_then(|reopen| reopen.remote.as_ref()?.forward.as_ref())
+                .map(yinz_client::remote_sessions::PreparedRemote::over_quic),
             terminal_window_size: size,
             host_terminal_env: yinz_runtime::host_terminal_env::host_terminal_env_with_overrides(
                 &Default::default(),

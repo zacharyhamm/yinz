@@ -1281,6 +1281,8 @@ impl Screen {
         let own = self.core.mode_info.get(&destination);
         mode.top_cutout = own.and_then(|mode_info| mode_info.top_cutout);
         mode.over_ssh = own.and_then(|mode_info| mode_info.over_ssh);
+        mode.over_quic = own.and_then(|mode_info| mode_info.over_quic);
+        mode.predictive_echo = own.and_then(|mode_info| mode_info.predictive_echo);
         self.core.mode_info.insert(destination, mode.clone());
         for tab in self.core.tabs.values_mut() {
             tab.change_mode_info(mode.clone(), destination);

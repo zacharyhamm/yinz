@@ -2,10 +2,7 @@
 //! cutout that crosses several text rows, the tabs take all of them that the groups leave. The host
 //! name is then above the session name, and the swap layout's keys are above its name.
 
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    ops::Range,
-};
+use std::{collections::BTreeMap, ops::Range};
 
 use yinz_plugin_sdk::{
     types::{
@@ -29,6 +26,7 @@ use crate::{
     bar_tips::paint_ansi,
     common_ui::fill_line,
     compact_bar::{client_slots, dimmed, edge, marker_label},
+    connection::{move_to, tooltip_start, Connection, ICON_COLS, MARK, MARK_COLS},
     status_render::{component_keys, grid_width, Line},
 };
 
@@ -48,8 +46,6 @@ const MIN_SLOT: usize = "[ SCROLL 2/20 ]".len();
 const HINT_SECONDS: f64 = 5.0;
 /// Emphasis levels a text component accepts.
 const TEXT_LEVELS: usize = 9;
-/// Follows the host name for a client over SSH.
-pub(crate) const SSH_MARK: &str = "SSH ";
 /// Resets the style that a text component leaves on. Beside a cutout, the row after it can start with
 /// a name that does not set all of its own.
 const COMPONENT_END: &str = "\x1b[0m";
@@ -58,6 +54,8 @@ const COMPONENT_END: &str = "\x1b[0m";
 enum Target {
     /// The host name's label, without the SSH mark after it.
     HostName,
+    /// The SSH mark. It has a tooltip and does nothing on a click.
+    Connection,
     HostSession,
     /// An index into the visible tabs. An overflow marker targets the nearest hidden tab.
     Tab(usize),
@@ -765,11 +763,12 @@ pub struct TabBar {
     /// The highlighted target and the client that pointed at it last. Every client sees it.
     hovered: Option<Target>,
     hovered_by: Viewer,
+    /// The row and column of each client's pointer, for the tooltip that only that client sees.
+    pointers: BTreeMap<Viewer, (isize, usize)>,
     /// Shared bars can receive different focus orders for the same active tab.
     focus_history: BTreeMap<Viewer, Vec<(usize, TabPosition)>>,
-    /// The clients that reached the session over SSH. A shared bar has one mode for all its clients,
-    /// so that cannot hold it.
-    over_ssh: BTreeSet<Viewer>,
+    /// The connections of the clients that reached the session over SSH.
+    connections: BTreeMap<Viewer, Connection>,
     /// What each client was shown last. Clients can have bars of different widths.
     regions: BTreeMap<Viewer, Vec<Region>>,
 }
@@ -879,8 +878,9 @@ impl Plugin for TabBar {
     fn retire_client(&mut self, actor: Actor) {
         let viewer = viewer(&actor);
         self.focus_history.remove(&viewer);
-        self.over_ssh.remove(&viewer);
+        self.connections.remove(&viewer);
         self.regions.remove(&viewer);
+        self.pointers.remove(&viewer);
         if self.hovered_by == viewer {
             self.hovered = None;
         }
@@ -907,8 +907,9 @@ impl TabBar {
             hint_timers: 0,
             hovered: None,
             hovered_by: Viewer::default(),
+            pointers: BTreeMap::new(),
             focus_history: BTreeMap::new(),
-            over_ssh: BTreeSet::new(),
+            connections: BTreeMap::new(),
             regions: BTreeMap::new(),
         }
     }
@@ -922,11 +923,12 @@ impl TabBar {
     }
 
     fn mode_changed(&mut self, viewer: Viewer, mut mode: ModeInfo) -> bool {
-        let reconnected = if mode.over_ssh.take() == Some(true) {
-            self.over_ssh.insert(viewer)
-        } else {
-            self.over_ssh.remove(&viewer)
+        let connection = Connection::take(&mut mode);
+        let previous = match connection {
+            Some(connection) => self.connections.insert(viewer, connection),
+            None => self.connections.remove(&viewer),
         };
+        let reconnected = previous != connection;
         if mode.keybinds.is_empty() {
             mode.keybinds = self.keybinds.clone();
         } else {
@@ -1024,11 +1026,18 @@ impl TabBar {
         let at = |row: isize, column| self.target_at(&viewer, row, column);
         match mouse {
             Mouse::Hover(row, column) => {
-                self.hovered = at(row, column).filter(|target| {
-                    !self.mode.capabilities.arrow_fonts && *target != Target::HostSession
+                let target = at(row, column);
+                let pointer = self.pointers.get(&viewer);
+                let was = pointer.and_then(|(row, column)| at(*row, *column));
+                let on_mark = |target| target == Some(Target::Connection);
+                let tooltip_changed = on_mark(was) != on_mark(target);
+                self.hovered = target.filter(|target| {
+                    !matches!(target, Target::Connection | Target::HostSession)
+                        && !self.mode.capabilities.arrow_fonts
                 });
+                self.pointers.insert(viewer.clone(), (row, column));
                 self.hovered_by = viewer;
-                return self.hovered != previous;
+                return tooltip_changed || self.hovered != previous;
             },
             Mouse::LeftClick(row, column) => {
                 if let Some(target) = at(row, column) {
@@ -1061,12 +1070,7 @@ impl TabBar {
     }
 
     fn target_at(&self, viewer: &Viewer, row: isize, column: usize) -> Option<Target> {
-        let row = usize::try_from(row).ok()?;
-        self.regions
-            .get(viewer)?
-            .iter()
-            .find(|region| region.row == row && region.columns.contains(&column))
-            .map(|region| region.target)
+        target_in(self.regions.get(viewer)?, row, column)
             // The active tab has nothing to do.
             .filter(|target| *target != Target::Tab(self.active))
     }
@@ -1076,6 +1080,7 @@ impl TabBar {
             Target::Tab(index) => return self.switch_to_tab(index + 1, host),
             Target::HostName => PluginCommand::RunAction(Action::OpenSessions, BTreeMap::new()),
             Target::HostSession => PluginCommand::FocusHostSession,
+            Target::Connection => return,
             Target::NewTab => PluginCommand::NewTab {
                 name: None,
                 cwd: None,
@@ -1124,7 +1129,8 @@ impl TabBar {
         let mut frame = Frame::default();
         let gap = self.mode.top_cutout.and_then(|gap| gap.within(0, cols));
         let cutout_rows = gap.map_or(0, |gap| gap.rows.min(rows));
-        let over_ssh = self.over_ssh.contains(viewer);
+        let connection = self.connections.get(viewer);
+        let over_ssh = connection.is_some();
         let fixed = gap.and_then(|gap| {
             let ends = self.fixed_ends(gap, cols, cutout_rows.max(1), group_row, over_ssh)?;
             Some(self.fixed_rows(
@@ -1158,7 +1164,53 @@ impl TabBar {
             }
             self.draw(&mut frame, row);
         }
+        if let Some(connection) = connection
+            && let Some((row, column)) = self.pointers.get(viewer)
+            && target_in(&frame.regions, *row, *column) == Some(Target::Connection)
+        {
+            self.draw_tooltip(&mut frame, *connection, gap, cutout_rows, cols);
+        }
         frame
+    }
+
+    /// Draws what the SSH mark stands for over the parts beside it, which stay where they are. It keeps
+    /// to the mark's side of a cutout, and takes all of the cutout's rows as a tile does.
+    fn draw_tooltip(
+        &self,
+        frame: &mut Frame,
+        connection: Connection,
+        gap: Option<CutoutColumns>,
+        cutout_rows: usize,
+        cols: usize,
+    ) {
+        let mut regions = frame.regions.iter();
+        let Some(mark) = regions.find(|region| region.target == Target::Connection) else {
+            return;
+        };
+        let within = match gap.filter(|gap| !gap.hides_nothing()) {
+            Some(gap) if mark.columns.start < gap.start => 0..gap.start,
+            Some(gap) => gap.end..cols,
+            None => 0..cols,
+        };
+        let colors = self.mode.style.colors.ribbon_unselected;
+        let text = ellipsize(&connection.tooltip(), within.len());
+        let text = self.label(&text, colors.base, colors.emphasis_1);
+        let start = tooltip_start(&mark.columns, text.cols, &within);
+        let rows = if mark.row < cutout_rows {
+            0..cutout_rows
+        } else {
+            mark.row..mark.row + 1
+        };
+        let middle = rows.start + middle(1, rows.len());
+        for row in rows {
+            let line = if row == middle {
+                text.clone()
+            } else {
+                center(Line::default(), text.cols, colors.emphasis_1)
+            };
+            frame.output.push_str(&move_to(row, start));
+            frame.output.push_str(&line.ansi);
+        }
     }
 
     /// What stands at both ends beside a cutout. Only the window, the names and the configured keys
@@ -2292,26 +2344,31 @@ impl TabBar {
         }
         // The host name has a blank on both sides. So does this, to be centered under it.
         let mut bottom = self.padding(1);
-        let mut breadcrumb = None;
+        let mut below_host = vec![];
         for (line, target) in session {
             let start = bottom.cols;
             bottom.add(line);
-            breadcrumb = breadcrumb.or(target.map(|target| (start..bottom.cols, target)));
+            below_host.extend(target.map(|target| (start..bottom.cols, target)));
         }
         let top = self.host_line(heading);
-        let host = 0..self.host_label(self.host_name()).cols;
+        let host = self.host_label(self.host_name()).cols;
         let (top_cols, bottom_cols) = (top.cols, bottom.cols);
         let mut block = stack(top, bottom, height, self.background());
         let (above, below) = stacked_rows(height);
         // A label with a shortened name is already where the whole name was.
         let named = bottom_cols.checked_sub(1).and_then(name_beside_mark);
-        if heading.mark == Mark::ForSession && breadcrumb.is_none() && named.is_none() {
+        let marked = |(_, target): &(_, Target)| *target == Target::Connection;
+        if named.is_none() && below_host.iter().any(marked) {
             // Centered like the name it stands for.
             let line = &mut block.lines[below];
-            *line = self.mark_for(
-                line,
-                line.cols.saturating_sub(SSH_MARK.trim_end().len()) / 2,
-            );
+            let start = line.cols.saturating_sub(ICON_COLS) / 2;
+            *line = self.mark_for(line, start);
+            below_host.clear();
+            block.links.push(Link {
+                row: below,
+                columns: start..start + MARK_COLS,
+                target: Target::Connection,
+            });
         }
         let cols = block.cols();
         let link = |row, line_cols, Range { start, end }: Range<usize>, target| {
@@ -2324,10 +2381,15 @@ impl TabBar {
         };
         block
             .links
-            .push(link(above, top_cols, host, Target::HostName));
-        if let Some((columns, target)) = breadcrumb {
-            block.links.push(link(below, bottom_cols, columns, target));
+            .push(link(above, top_cols, 0..host, Target::HostName));
+        if top_cols > host {
+            let mark = link(above, top_cols, host..top_cols, Target::Connection);
+            block.links.push(mark);
         }
+        let below_host = below_host.into_iter();
+        block
+            .links
+            .extend(below_host.map(|(columns, target)| link(below, bottom_cols, columns, target)));
         Some(block)
     }
 
@@ -2350,11 +2412,11 @@ impl TabBar {
 
     fn mark(&self) -> Line {
         let color = self.mode.style.colors.text_unselected.base;
-        self.name(SSH_MARK, color, "")
+        self.name(MARK, color, "")
     }
 
-    /// The mark after this many blank columns, measured like the line with the session name that it
-    /// replaces, so that nothing else moves. A line that is too short for it stays.
+    /// The mark after this many blank columns, in the place of this line with the session name and
+    /// measured like it, so that nothing else moves. A line that is too short for it stays.
     fn mark_for(&self, session: &Line, before: usize) -> Line {
         let mut line = self.padding(before);
         line.add(self.mark());
@@ -2366,15 +2428,16 @@ impl TabBar {
         line
     }
 
-    /// The mark and the start of this session name in the columns of the label with the whole name,
-    /// and measured like it, so that nothing else moves. This is nothing if too little of the name
-    /// would be left to read.
-    fn mark_with_name(&self, name: &str, label: &Line) -> Option<Line> {
-        let name = ellipsize(name, name_beside_mark(label.cols)?);
-        let mut line = self.mark();
-        line.add(self.session_name(&name));
-        line.add(self.padding(label.cols.checked_sub(line.cols)?));
-        line.len = label.len;
+    /// What follows the mark in the columns of the label with the whole session name: the start of the
+    /// name, or blanks if too little of it would be left to read. With the mark it is measured like the
+    /// label, so that nothing else moves. This is nothing if the label has no room for the mark.
+    fn beside_mark(&self, name: &str, label: &Line) -> Option<Line> {
+        let cols = label.cols.checked_sub(MARK_COLS)?;
+        let mut line = name_beside_mark(label.cols).map_or_else(Line::default, |room| {
+            self.session_name(&ellipsize(name, room))
+        });
+        line.add(self.padding(cols.checked_sub(line.cols)?));
+        line.len = label.len.checked_sub(MARK_COLS)?;
         Some(line)
     }
 
@@ -2384,19 +2447,27 @@ impl TabBar {
         self.name(&format!("({name}) "), color, "1")
     }
 
-    /// The host's line alone in this many text rows. The first `cols` columns are the name's label. Its
-    /// target and highlight take all the rows, because a native window can show it between two.
+    /// The host's line alone in this many text rows. The first `cols` columns are the name's label, and
+    /// the others the mark. Their targets and the highlight take all the rows, because a native window
+    /// can show the line between two.
     fn host_block(&self, line: Line, cols: usize, height: usize) -> Block {
         let mut blank = center(Line::default(), cols, self.host_background());
         blank.add(self.padding(line.cols - cols));
         // Measured like the name, so that it takes no more room than in a single row.
         blank.len = line.len;
+        let targets = [
+            (0..cols, Target::HostName),
+            (cols..line.cols, Target::Connection),
+        ];
         let mut lines = vec![blank; height];
         lines[middle(1, height)] = line;
-        let links = (0..height).map(|row| Link {
-            row,
-            columns: 0..cols,
-            target: Target::HostName,
+        let links = (0..height).flat_map(|row| {
+            let targets = targets.iter().filter(|(columns, _)| !columns.is_empty());
+            targets.map(move |(columns, target)| Link {
+                row,
+                columns: columns.clone(),
+                target: *target,
+            })
         });
         Block {
             lines,
@@ -2441,11 +2512,11 @@ impl TabBar {
         };
         let name = strip_control_characters(name.as_str());
         if self.mode.host_fullscreen != Some(true) || self.mode.session_ancestry.is_empty() {
-            let mut label = self.session_name(&name);
-            if heading.mark == Mark::ForSession {
-                label = self
-                    .mark_with_name(&name, &label)
-                    .unwrap_or_else(|| self.mark_for(&label, 0));
+            let label = self.session_name(&name);
+            if heading.mark == Mark::ForSession
+                && let Some(rest) = self.beside_mark(&name, &label)
+            {
+                return vec![(self.mark(), Some(Target::Connection)), (rest, None)];
             }
             return vec![(label, None)];
         }
@@ -2855,6 +2926,14 @@ fn marked_heading(layout: impl Fn(Heading, Status) -> Vec<Row>) -> Heading {
         .unwrap_or(Heading::MARK_FOR_SESSION)
 }
 
+fn target_in(regions: &[Region], row: isize, column: usize) -> Option<Target> {
+    let row = usize::try_from(row).ok()?;
+    regions
+        .iter()
+        .find(|region| region.row == row && region.columns.contains(&column))
+        .map(|region| region.target)
+}
+
 fn send(host: &mut Host<'_>, command: PluginCommand) {
     if let Err(error) = host.command(command) {
         host.log(&error.to_string());
@@ -2915,7 +2994,7 @@ fn middle(lines: usize, height: usize) -> usize {
 /// enough to read some of it.
 fn name_beside_mark(label_cols: usize) -> Option<usize> {
     label_cols
-        .checked_sub(SSH_MARK.len() + "() ".len())
+        .checked_sub(MARK_COLS + "() ".len())
         .filter(|&cols| cols >= SHORTEST_NAME)
 }
 

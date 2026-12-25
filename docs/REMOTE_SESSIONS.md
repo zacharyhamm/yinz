@@ -490,12 +490,26 @@ A named `SwitchSession` request, from a keybinding or `yinz action switch-sessio
 
 ## The SSH mark
 
-The tab bar and the compact bar show `SSH` after the host name to a client that reached the
+The tab bar and the compact bar show the icon 🌐 after the host name to a client that reached the
 session over SSH: `yinz attach --remote`, a native window opened with `--remote` (also on the
 QUIC tunnel), and a client that switched to a session on another machine. The mark belongs to
 the client, so others attached to the same session, and other viewers of a bar with
 `shared true`, see their own. A switch to a local session removes it, and a recovered
 connection keeps it.
+
+Point at the icon to see how your client is connected. A tooltip then covers the part of the bar
+beside the icon, and nothing in the bar moves. It says:
+
+- `QUIC` if the connection goes through the [QUIC tunnel](#quic-tunnel), or `SSH only` if it does
+  not.
+- `echo prediction on` while the window draws typed text early (see
+  [`predictive_echo`](native-terminal.md#predictive-echo)), or `echo prediction off`.
+
+It follows the connection, for example when a recovered window returns to the tunnel or when a
+reload turns `predictive_echo` off. A client from an older build, or a window opened with a forward
+that Yinz did not make, gets only what is known, such as `SSH`. A narrow bar shortens the text. A
+click on the icon does nothing. The tooltip needs `mouse_hover_bars` in the tab bar, and
+`mouse_hover_plugins` in the compact bar. Both are on by default.
 
 `yinz attach` typed in a shell that you opened with `ssh` has no mark, because that client
 connects to a session on its own machine.
@@ -510,8 +524,8 @@ mode, because the mode's name and keys take a different number of columns.
 
 Where the mark after the host name would hide a tab, a group, an arrow, a button or the compact
 bar's mode name, it takes the columns of the session name instead, and nothing else in the bar
-moves. A session name of seven columns or more is then shortened beside the mark, as in
-`SSH (fantastic-l…)`, and a shorter one is left out.
+moves. A session name of six columns or more is then shortened beside the mark, as in
+`🌐 (fantastic-li…)`, and a shorter one is left out.
 
 So over SSH a bar with a session name in parentheses has the mark, with two exceptions:
 

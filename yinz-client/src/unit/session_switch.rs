@@ -2451,5 +2451,7 @@ fn over_ssh_follows_the_destination_of_a_switch() {
         sessions.shutdown();
         let assets = server.join().unwrap();
         assert_eq!(assets.over_ssh, Some(over_ssh), "{case}");
+        // This client has no QUIC tunnel.
+        assert_eq!(assets.over_quic, over_ssh.then_some(false), "{case}");
     }
 }

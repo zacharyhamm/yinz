@@ -229,6 +229,9 @@ impl TryFrom<ClientToServerMsg> for ProtoClientToServerMsg {
                     }),
                 })
             },
+            ClientToServerMsg::PredictiveEcho { active } => {
+                client_to_server_msg::Message::PredictiveEcho(active)
+            },
             ClientToServerMsg::BackgroundColor { color } => {
                 client_to_server_msg::Message::BackgroundColor(BackgroundColorMsg { color })
             },
@@ -606,6 +609,9 @@ impl TryFrom<ProtoClientToServerMsg> for ClientToServerMsg {
                     })
                     .transpose()?;
                 Ok(ClientToServerMsg::TopRowCutout { columns })
+            },
+            Some(client_to_server_msg::Message::PredictiveEcho(active)) => {
+                Ok(ClientToServerMsg::PredictiveEcho { active })
             },
             Some(client_to_server_msg::Message::BackgroundColor(bg_color)) => {
                 Ok(ClientToServerMsg::BackgroundColor {
@@ -1494,6 +1500,7 @@ impl From<yinz_types::input::cli_assets::CliAssets>
             native_participant: cli_assets.native_participant,
             native_remote_participant: cli_assets.native_remote,
             over_ssh: cli_assets.over_ssh,
+            over_quic: cli_assets.over_quic,
             native_resume_json: cli_assets.native_resume.map(|claim| {
                 serde_json::to_string(&claim).expect("native resume claim is serializable")
             }),
@@ -1553,6 +1560,7 @@ impl TryFrom<crate::client_server_contract::client_server_contract::CliAssets>
             native_participant: cli_assets.native_participant,
             native_remote: cli_assets.native_remote_participant,
             over_ssh: cli_assets.over_ssh,
+            over_quic: cli_assets.over_quic,
             native_resume: cli_assets
                 .native_resume_json
                 .map(|claim| serde_json::from_str(&claim))

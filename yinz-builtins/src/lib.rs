@@ -7,6 +7,7 @@ pub mod bar_tips;
 pub mod common_ui;
 pub mod compact_bar;
 pub mod configuration_palette;
+mod connection;
 pub mod file_finder;
 pub mod host_command;
 pub mod layout_palette;

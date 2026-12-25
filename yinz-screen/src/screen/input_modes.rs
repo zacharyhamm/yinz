@@ -373,25 +373,7 @@ impl Screen {
             tab.mark_active_pane_for_rerender(client_id);
             tab.update_input_modes()?;
         }
-        // Notify background plugins subscribed to ModeUpdate
-        let mut bg_updates = vec![];
-        for ((bg_pid, bg_cid), subs) in &self.core.background_plugin_subscriptions {
-            if subs.contains(&EventType::ModeUpdate) && *bg_cid == client_id {
-                // A background plugin has no row of its own to avoid a cutout in.
-                let mode_info = ModeInfo {
-                    top_cutout: None,
-                    ..mode_info.clone()
-                };
-                bg_updates.push((Some(*bg_pid), Some(*bg_cid), Event::ModeUpdate(mode_info)));
-            }
-        }
-        if !bg_updates.is_empty() {
-            self.core
-                .bus
-                .senders
-                .send_to_plugin(PluginInstruction::Update(bg_updates))
-                .context("failed to update background plugins with mode info")?;
-        }
+        self.update_background_modes(client_id, &mode_info)?;
         // Passthrough updates the dimming and shortcut hints in the new mode. Publish it
         // after the mode update so the original ModeInfo cannot overwrite those hints.
         if browser_owned_input != self.notification_browser_owns_input(client_id)
@@ -545,6 +527,32 @@ impl Screen {
             }
         }
         plugin_ids
+    }
+    /// Send a client's mode info to its background plugins that subscribed to `ModeUpdate`.
+    pub(super) fn update_background_modes(
+        &self,
+        client_id: ClientId,
+        mode_info: &ModeInfo,
+    ) -> Result<()> {
+        let mut updates = vec![];
+        for ((plugin_id, owner), events) in &self.core.background_plugin_subscriptions {
+            if events.contains(&EventType::ModeUpdate) && *owner == client_id {
+                // A background plugin has no row of its own to avoid a cutout in.
+                let mode_info = ModeInfo {
+                    top_cutout: None,
+                    ..mode_info.clone()
+                };
+                updates.push((Some(*plugin_id), Some(*owner), Event::ModeUpdate(mode_info)));
+            }
+        }
+        if !updates.is_empty() {
+            self.core
+                .bus
+                .senders
+                .send_to_plugin(PluginInstruction::Update(updates))
+                .context("failed to update background plugins with mode info")?;
+        }
+        Ok(())
     }
     /// Broadcast a ModeUpdate event to active-tab plugins and subscribed background plugins.
     pub fn broadcast_mode_update(

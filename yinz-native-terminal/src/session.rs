@@ -682,7 +682,8 @@ pub(crate) fn interactive(args: &TerminalArgs) -> bool {
 /// Open an attachment over a forward. A participant opening is a remote CLI window's (#260):
 /// it advertises the native participant revision and source updates, and marks itself remote,
 /// so its restart record carries the forward's host. It never advertises the terminal client's
-/// in-place update, which replaces a terminal-attached process.
+/// in-place update, which replaces a terminal-attached process. `over_quic` says whether the
+/// forward is a QUIC tunnel, if that is known.
 #[expect(
     clippy::too_many_arguments,
     reason = "the forwarded opening's inputs, passed through once"
@@ -690,6 +691,7 @@ pub(crate) fn interactive(args: &TerminalArgs) -> bool {
 pub(crate) fn forwarded(
     stream: Stream,
     host: Option<String>,
+    over_quic: Option<bool>,
     name: String,
     args: &TerminalArgs,
     focus: &yinz_types::data::SessionConnection,
@@ -716,6 +718,7 @@ pub(crate) fn forwarded(
             native_remote: participant,
             // Every forward is an SSH one, whether or not this window can be resumed.
             over_ssh: Some(true),
+            over_quic,
             ..Default::default()
         },
         pane_to_focus: focus.pane_id,
@@ -889,7 +892,7 @@ impl Handshake {
                         caps::PANE_GRIDS | caps::COMPACT_TAB_BAR | caps::PANE_TEXT_SCALES | caps::PANE_TITLES | caps::TALL_TABS;
                 }
                 if input_acks {
-                    offer.features |= caps::INPUT_ACKS;
+                    offer.features |= caps::INPUT_ACKS | caps::ECHO_REPORTS;
                 }
                 tx.send_client_msg_until(
                     ClientToServerMsg::NativeRenderRequest(caps::Request::Offer(offer.clone())),

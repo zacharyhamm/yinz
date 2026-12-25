@@ -306,6 +306,7 @@ fn a_tunnel_takes_the_place_of_the_ssh_forward() {
     stub.assert_reaped(&["config", "relay"]);
     assert!(stub.read("closed").is_none());
     assert_eq!(prepared.tunnel_status(), Some(TunnelStatus::InContact));
+    assert!(prepared.over_quic());
 
     drop(prepared);
     assert!(stub.read("closed").is_some(), "the helper was killed");
@@ -388,6 +389,7 @@ fn each_listed_reason_falls_back_to_ssh_for_the_same_session() {
                 assert!(forward.contains(":/remote/socket "), "{forward}");
                 stub.assert_reaped(&["config", "relay", "helper"]);
                 assert_eq!(prepared.tunnel_status(), None, "{script:?}");
+                assert!(!prepared.over_quic());
                 drop(prepared);
                 stub.assert_released();
             });

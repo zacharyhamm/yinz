@@ -218,6 +218,7 @@ impl Replay {
                         .filter_map(|r| match r.target {
                             Target::HostName => Some(json!({"RunAction": ["OpenSessions", {}]})),
                             Target::HostSession => Some(json!("FocusHostSession")),
+                            Target::Connection => None,
                             Target::Tab(pos) => self
                                 .tabs
                                 .iter()

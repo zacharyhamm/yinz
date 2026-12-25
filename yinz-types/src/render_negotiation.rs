@@ -36,6 +36,9 @@ pub const INPUT_ACKS: u32 = 8192;
 /// a notch draws as a tall tab bar, and says with `structured_render::PaneGrid::tab_groups` that it
 /// needs one more for the groups.
 pub const TALL_TABS: u32 = 16384;
+/// With [`INPUT_ACKS`]: the server accepts `ClientToServerMsg::PredictiveEcho`, to tell plugins
+/// whether the window draws typed text early.
+pub const ECHO_REPORTS: u32 = 32768;
 pub const INLINE: u32 = 1;
 pub const SHARED: u32 = 2;
 /// Portable Kitty images split into ACK-paced transfer chunks. Selected only with Kitty,
@@ -52,7 +55,8 @@ const READABLE: u32 = PRODUCED
     | PANE_TEXT_SCALES
     | PANE_TITLES
     | INPUT_ACKS
-    | TALL_TABS;
+    | TALL_TABS
+    | ECHO_REPORTS;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MediaProof {
@@ -161,6 +165,9 @@ impl Offer {
         }
         if version < 4 {
             features &= !INPUT_ACKS;
+        }
+        if features & INPUT_ACKS == 0 {
+            features &= !ECHO_REPORTS;
         }
         if features & PANE_GRIDS == 0 {
             features &= !(COMPACT_TAB_BAR | PANE_TEXT_SCALES | PANE_TITLES | TALL_TABS);

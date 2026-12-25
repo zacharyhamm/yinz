@@ -456,6 +456,8 @@ pub fn run_forwarded(
     let connection = session::forwarded(
         stream,
         host,
+        // The transport owner does not say what carries the stream.
+        None,
         name,
         &args,
         focus,

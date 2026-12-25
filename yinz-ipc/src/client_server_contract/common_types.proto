@@ -1009,6 +1009,9 @@ message CliAssets {
   optional bool over_ssh = 32;
   // Skip implicit CLI switches until this attachment is shown in a window.
   bool defer_cli_switch = 33;
+  // With over_ssh: the stream goes through a QUIC tunnel (true) or SSH itself (false). Older
+  // clients omit it, which means unknown.
+  optional bool over_quic = 34;
 }
 
 message LayoutInfo {

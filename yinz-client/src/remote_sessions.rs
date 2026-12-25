@@ -1008,6 +1008,11 @@ impl PreparedRemote {
             .and_then(HostForward::tunnel_status)
     }
 
+    /// Whether a QUIC tunnel serves this forward, and not `ssh -L`.
+    pub fn over_quic(&self) -> bool {
+        self.tunnel_status().is_some()
+    }
+
     /// What the forward's child process has reported so far. Later reports are lost.
     pub fn diagnostics(&self) -> String {
         self.forward

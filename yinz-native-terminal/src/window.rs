@@ -2714,6 +2714,7 @@ impl App {
                             session::forwarded(
                                 stream,
                                 Some(prepared.host().to_owned()),
+                                Some(prepared.over_quic()),
                                 prepared.session().as_str().to_owned(),
                                 &args,
                                 &Default::default(),
@@ -4418,7 +4419,7 @@ impl App {
             &mut self.settings,
             &mut self.paints,
         );
-        self.sync_prediction_setting();
+        self.sync_prediction_setting()?;
         self.cursor_options_changed(previous_cursor);
         if self.cache.metrics() != previous_metrics || self.scroll_settings() != previous_scroll {
             self.cancel_scroll_animations();
@@ -4652,7 +4653,7 @@ impl App {
             }
         }
         if !had_frame {
-            self.start_prediction();
+            self.start_prediction()?;
         }
         self.predict_frame(applied.input_ack, received_at);
         // Recording and the ACK can block. Start the sweep when the frame is ready.
@@ -5124,7 +5125,9 @@ impl App {
             FrameOrigin::First(_, applied) => {
                 self.connection_geometry = ConnectionGeometry::new(size, now);
                 self.connection_geometry.reported = geometry;
-                self.start_prediction();
+                // From here on a failed write is a loss to recover from.
+                self.connection_geometry.received_frame = true;
+                self.start_prediction()?;
                 self.predict_frame(applied.input_ack, now);
                 Some(applied)
             },
@@ -5136,7 +5139,7 @@ impl App {
             } => {
                 self.connection_geometry = geometry;
                 self.prediction.replace(prediction.map(|p| *p));
-                self.sync_prediction_setting();
+                self.sync_prediction_setting()?;
                 self.predict_frame(input_ack, now);
                 None
             },

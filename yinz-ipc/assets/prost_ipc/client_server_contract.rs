@@ -1648,6 +1648,10 @@ pub struct CliAssets {
     /// Skip implicit CLI switches until this attachment is shown in a window.
     #[prost(bool, tag="33")]
     pub defer_cli_switch: bool,
+    /// With over_ssh: the stream goes through a QUIC tunnel (true) or SSH itself (false). Older
+    /// clients omit it, which means unknown.
+    #[prost(bool, optional, tag="34")]
+    pub over_quic: ::core::option::Option<bool>,
 }
 #[allow(clippy::derive_partial_eq_without_eq)]
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -3894,7 +3898,7 @@ impl ThemeHue {
 pub struct ClientToServerMsg {
     #[prost(bytes="vec", optional, tag="46")]
     pub attachment_generation: ::core::option::Option<::prost::alloc::vec::Vec<u8>>,
-    #[prost(oneof="client_to_server_msg::Message", tags="52, 53, 54, 51, 49, 48, 47, 45, 42, 43, 40, 41, 38, 37, 33, 34, 36, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 35, 44, 11, 39, 12, 32, 13, 16, 17, 18, 19, 20, 22, 23, 28, 24, 50, 25, 27, 29, 30, 31")]
+    #[prost(oneof="client_to_server_msg::Message", tags="52, 53, 54, 55, 51, 49, 48, 47, 45, 42, 43, 40, 41, 38, 37, 33, 34, 36, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 35, 44, 11, 39, 12, 32, 13, 16, 17, 18, 19, 20, 22, 23, 28, 24, 50, 25, 27, 29, 30, 31")]
     pub message: ::core::option::Option<client_to_server_msg::Message>,
 }
 /// Nested message and enum types in `ClientToServerMsg`.
@@ -3908,6 +3912,9 @@ pub mod client_to_server_msg {
         PaneMouse(super::PaneMouseMsg),
         #[prost(message, tag="54")]
         PaneTextSize(super::PaneTextSizeMsg),
+        /// Whether the native window draws typed text before the session shows it.
+        #[prost(bool, tag="55")]
+        PredictiveEcho(bool),
         #[prost(bool, tag="51")]
         QuerySessionRun(bool),
         #[prost(message, tag="49")]

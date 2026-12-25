@@ -23,13 +23,16 @@ fn identify(peer: &mut Peer, owners: &envs::SessionState) -> ClientId {
         .unwrap()
 }
 
+/// Whether a client is over SSH, and whether through a QUIC tunnel.
+type Connection = (Option<bool>, Option<bool>);
+
 /// What the threads were sent about each client.
 #[derive(Default)]
 struct SentToThreads {
     /// Its connection, and `None` for its attachment, in the order Screen gets them.
-    screen: Vec<(ClientId, Option<Option<bool>>)>,
+    screen: Vec<(ClientId, Option<Connection>)>,
     /// The connection in the last `ModeInfo` that a plugin got for it.
-    plugins: BTreeMap<ClientId, Option<bool>>,
+    plugins: BTreeMap<ClientId, Connection>,
 }
 
 #[test]
@@ -73,10 +76,12 @@ fn over_ssh_of_each_client_is_recorded_before_it_attaches() {
                 "layout { pane { plugin location=\"yinz:tab-bar\"; }; }".into(),
             )),
             over_ssh: Some(true),
+            over_quic: Some(true),
             ..Default::default()
         },
     });
-    let mut expected = BTreeMap::from([(identify(&mut first, &view.owners), Some(true))]);
+    let first_client = identify(&mut first, &view.owners);
+    let mut expected = BTreeMap::from([(first_client, (Some(true), Some(true)))]);
     // The server answers only once the session is published.
     first.request(&uuid::Uuid::new_v4().to_string(), Command::Inventory);
 
@@ -92,8 +97,13 @@ fn over_ssh_of_each_client_is_recorded_before_it_attaches() {
     let _observer = {
         let sent = sent.clone();
         observe(&senders, move |instruction| match instruction {
-            Sent::Screen(ScreenInstruction::SetClientOverSsh(client, over_ssh)) => {
-                sent.lock().screen.push((*client, Some(*over_ssh)));
+            Sent::Screen(ScreenInstruction::SetClientConnection {
+                client_id,
+                over_ssh,
+                over_quic,
+            }) => {
+                let connection = (*over_ssh, *over_quic);
+                sent.lock().screen.push((*client_id, Some(connection)));
             },
             Sent::Screen(ScreenInstruction::AddClient(client, ..)) => {
                 sent.lock().screen.push((*client, None));
@@ -101,7 +111,8 @@ fn over_ssh_of_each_client_is_recorded_before_it_attaches() {
             Sent::Plugin(PluginInstruction::Update(updates)) => {
                 for (_, client, event) in updates {
                     if let (Some(client), Event::ModeUpdate(mode_info)) = (client, event) {
-                        sent.lock().plugins.insert(*client, mode_info.over_ssh);
+                        let connection = (mode_info.over_ssh, mode_info.over_quic);
+                        sent.lock().plugins.insert(*client, connection);
                     }
                 }
             },
@@ -111,13 +122,21 @@ fn over_ssh_of_each_client_is_recorded_before_it_attaches() {
     };
     // Clients that are local, that are over SSH, and that are too old to say so.
     let mut attached = vec![];
-    for over_ssh in [Some(false), Some(true), None] {
+    let connections = [
+        (Some(false), None),
+        (Some(true), Some(false)),
+        (Some(true), Some(true)),
+        (None, None),
+    ];
+    for connection in connections {
+        let (over_ssh, over_quic) = connection;
         let mut peer = Peer::wait_for_listener(&endpoint);
         let client = identify(&mut peer, &view.owners);
         peer.send(ClientToServerMsg::AttachClient {
             cli_assets: CliAssets {
                 terminal_window_size: SIZE,
                 over_ssh,
+                over_quic,
                 ..Default::default()
             },
             tab_number_to_focus: None,
@@ -125,12 +144,12 @@ fn over_ssh_of_each_client_is_recorded_before_it_attaches() {
         });
         let order = sent.wait_until("the client to be added", WAIT, |sent| {
             let of_client = sent.screen.iter().filter(|(id, _)| *id == client);
-            let order: Vec<_> = of_client.map(|(_, over_ssh)| *over_ssh).collect();
+            let order: Vec<_> = of_client.map(|(_, connection)| *connection).collect();
             order.contains(&None).then_some(order)
         });
-        assert_eq!(order, [Some(over_ssh), None]);
+        assert_eq!(order, [Some(connection), None]);
         attached.push(peer);
-        expected.insert(client, over_ssh);
+        expected.insert(client, connection);
         sent.wait_until("each client's own value in the plugins", WAIT, |sent| {
             (sent.plugins == expected).then_some(())
         });
@@ -148,10 +167,11 @@ fn over_ssh_of_saved_startup_assets_is_ignored_by_an_update_target() {
     for over_ssh in [Some(true), Some(false), None] {
         let mut assets = CliAssets {
             over_ssh,
+            over_quic: over_ssh,
             ..Default::default()
         };
-        assert_eq!(opening_client_over_ssh(&assets), over_ssh);
+        assert_eq!(opening_client_connection(&assets), (over_ssh, over_ssh));
         assets.update_target = Some(uuid::Uuid::new_v4().to_string());
-        assert_eq!(opening_client_over_ssh(&assets), None);
+        assert_eq!(opening_client_connection(&assets), (None, None));
     }
 }

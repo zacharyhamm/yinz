@@ -1022,7 +1022,10 @@ fn a_switch_on_its_host_adopts_the_session_and_keeps_the_host() {
     assert_eq!(asked, focus);
     assert!(assets.native_remote && assets.native_participant.is_some());
     assert!(assets.supports_session_requests);
-    assert_eq!(assets.over_ssh, Some(true));
+    assert_eq!(
+        (assets.over_ssh, assets.over_quic),
+        (Some(true), Some(false))
+    );
     let created = RemoteTarget::Create("work".into());
     assert_eq!(
         route::prepare_asked(&source.app),

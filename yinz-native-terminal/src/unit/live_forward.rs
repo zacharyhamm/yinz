@@ -57,6 +57,7 @@ impl ForwardedWindow {
         let connection = session::forwarded(
             stream,
             host,
+            None,
             name,
             &args,
             focus,

@@ -14,7 +14,8 @@ use yinz_plugin_sdk::{
     Actor, Event, PluginCommand,
 };
 
-const MARK: &str = "SSH";
+/// The icon as [`columns`] has it, with its second column.
+const MARK: &str = "🌐 ";
 const NAMES: [&str; 5] = ["editor", "server", "logs", "tests", "notes"];
 /// Wider than any of these bars.
 const WIDEST: usize = 150;
@@ -56,6 +57,8 @@ struct Shown {
     right_marker: bool,
     /// The text of the host name's click region.
     host: Option<String>,
+    /// The text of the mark's region.
+    mark: Option<String>,
     /// The text of the breadcrumb's click region.
     breadcrumb: Option<String>,
 }
@@ -70,12 +73,14 @@ impl Shown {
             left_marker: false,
             right_marker: false,
             host: None,
+            mark: None,
             breadcrumb: None,
         };
         for region in &shown.frame.regions {
             let label: String = columns[region.columns.clone()].iter().collect();
             match region.target {
                 Target::HostName => shown.host = Some(label),
+                Target::Connection => shown.mark = Some(label),
                 Target::HostSession => shown.breadcrumb = Some(label),
                 _ if label.contains('←') => shown.left_marker = true,
                 _ if label.contains('→') => shown.right_marker = true,
@@ -92,6 +97,14 @@ impl Shown {
         self.text.contains(MARK)
     }
 
+    /// The regions without the mark's.
+    fn targets(&self) -> Vec<&Region> {
+        let regions = self.frame.regions.iter();
+        regions
+            .filter(|region| region.target != Target::Connection)
+            .collect()
+    }
+
     /// The session name, which can be shortened in Locked mode. A breadcrumb is not one.
     fn session(&self) -> Option<&str> {
         let start = self.text.find('(')?;
@@ -104,8 +117,7 @@ impl Shown {
     fn marked_for_session_of(&self, local: &Self) -> bool {
         local.session().is_some_and(|session| {
             let mark = format!("{MARK:0$}", cell_width(session));
-            self.text == local.text.replacen(session, &mark, 1)
-                && self.frame.regions == local.frame.regions
+            self.text == local.text.replacen(session, &mark, 1) && self.targets() == local.targets()
         })
     }
 
@@ -177,6 +189,7 @@ fn check(mode: &ModeInfo, tabs: &[TabInfo], hostname: &str, key: Option<&str>) {
             continue;
         }
         marked += 1;
+        assert_eq!(ssh.mark.as_deref(), Some("🌐  "), "{}", case());
         // Only a whole host name has the mark.
         let mark = format!(" {host} {MARK} ");
         assert!(whole && ssh.text.starts_with(&mark), "{}", case());
@@ -250,7 +263,7 @@ fn over_ssh_compact_bar_gives_up_the_session_name_before_the_mark() {
         });
         assert!(instead, "{input:?}");
         let [_, ssh] = both(&mode, &tabs, "workstation", None, WIDEST);
-        assert!(ssh.text.starts_with(" workstation SSH (yinz) "));
+        assert!(ssh.text.starts_with(" workstation 🌐  (yinz) "));
     }
 }
 
@@ -283,13 +296,13 @@ fn over_ssh_compact_bar_mark_shortens_a_long_session_name_in_its_columns() {
     let text = |label: &str| columns(label).iter().collect::<String>();
     let search = InputMode::EnterSearch;
     for (input, name, short) in [
-        (search, "a-long-session", "SSH (a-long-se…)"),
+        (search, "a-long-window", "🌐 (a-long-wi…)"),
         // The ellipsis leaves a column that is too narrow for the next character.
-        (search, "開発機の作業場", "SSH (開発機の…) "),
-        (InputMode::Normal, "notebooks", "SSH (note…)"),
+        (search, "開発機の作業1", "🌐 (開発機の…) "),
+        (InputMode::Normal, "notebook", "🌐 (note…)"),
         // The shortest name that is still shown, and the longest that is not.
-        (InputMode::Normal, "gardens", "SSH (ga…)"),
-        (InputMode::Normal, "garden", "SSH     "),
+        (InputMode::Normal, "garden", "🌐 (ga…)"),
+        (InputMode::Normal, "attic", "🌐     "),
     ] {
         let mut mode = session(input, false);
         mode.session_name = Some(SessionName::new(name));
@@ -297,7 +310,7 @@ fn over_ssh_compact_bar_mark_shortens_a_long_session_name_in_its_columns() {
         let mut found = 0;
         for cols in 0..=WIDEST {
             let [local, ssh] = both(&mode, &tabs, "mbp", None, cols);
-            if local.text.contains(&whole) && ssh.frame.regions == local.frame.regions {
+            if local.text.contains(&whole) && ssh.targets() == local.targets() {
                 found += 1;
                 assert_eq!(ssh.text, local.text.replacen(&whole, &short, 1));
             }
@@ -316,21 +329,21 @@ fn over_ssh_compact_bar_mark_shortens_a_long_session_name_in_locked_mode() {
     let mut found = 0;
     for cols in 0..=WIDEST {
         let [local, ssh] = both(&mode, &tabs, "mbp", None, cols);
-        if !ssh.marked() || ssh.frame.regions != local.frame.regions {
+        if !ssh.marked() || ssh.targets() != local.targets() {
             continue;
         }
         let label = local.text.find('(').unwrap()..local.text.find(')').unwrap() + 1;
-        let shown = cell_width(&local.text[label.clone()]);
+        let shown = local.text[label.clone()].chars().count();
         let (before, after) = (&local.text[..label.start], &local.text[label.end..]);
         let inside = ssh.text.strip_prefix(before);
         let inside = inside.and_then(|text| text.strip_suffix(after)).unwrap();
-        assert_eq!(cell_width(inside), shown, "{}", ssh.text);
+        assert_eq!(inside.chars().count(), shown, "{}", ssh.text);
         assert!(inside.starts_with(MARK) && inside.matches('…').count() <= 1);
         found += usize::from(inside.contains("(f"));
     }
     assert!(found > 0);
     let [_, ssh] = both(&mode, &tabs, "mbp", None, 67);
-    let start = " mbp SSH (fantastic-l…) LOCKED ";
+    let start = " mbp 🌐  (fantastic-li…) LOCKED ";
     assert!(ssh.text.starts_with(start), "{}", ssh.text);
 }
 
@@ -533,7 +546,10 @@ fn over_ssh_shared_compact_bar_marks_each_viewer() {
                     let (before, _) = row.split_once("logs").unwrap();
                     (viewer, cell_width(before))
                 });
-                assert_eq!(starts[0].1.abs_diff(starts[1].1), "SSH ".len());
+                assert_eq!(
+                    starts[0].1.abs_diff(starts[1].1),
+                    crate::connection::MARK_COLS
+                );
                 // Each viewer's click reaches the tab in its own frame.
                 let number = json!(tabs[2].position.get() + 1);
                 for (viewer, start) in &starts {
@@ -564,7 +580,7 @@ fn over_ssh_shared_compact_bar_marks_each_viewer() {
         let retire = Operation::RetireClient(Retire { client: SSH });
         bar.0.call(None, retire).unwrap();
         for view in bar.0.plugin().views.values() {
-            assert!(view.over_ssh.is_empty());
+            assert!(view.connections.is_empty());
             assert!(!view.regions.contains_key(&crate::tab_bar::viewer(&SSH)));
         }
         assert!(!bar.draw(&SSH, 120).contains(MARK));
@@ -613,5 +629,103 @@ fn compact_host_name_opens_the_session_list() {
             }
         }
         assert!(full > 0 && clipped > 0 && gone > 0 && marked > 0);
+    }
+}
+
+/// The tooltip that this frame has after the bar: its first column and its text.
+fn tooltip(frame: &str, bar: &str) -> Option<(usize, String)> {
+    let tooltip = frame.strip_prefix(bar).unwrap();
+    let (column, text) = tooltip.strip_prefix("\x1b[1;")?.split_once('H')?;
+    Some((column.parse::<usize>().unwrap() - 1, sanitize(text)))
+}
+
+#[test]
+fn compact_ssh_mark_says_how_the_client_is_connected_under_the_pointer() {
+    for (over_quic, predictive_echo, said) in [
+        (Some(false), Some(false), " SSH only · echo prediction off "),
+        (Some(true), Some(true), " QUIC · echo prediction on "),
+        (None, None, " SSH "),
+    ] {
+        for configuration in [&[][..], &[("shared", "true")]] {
+            let mut bar = Bar::named("mbp", configuration);
+            let mode = ModeInfo {
+                over_ssh: Some(true),
+                over_quic,
+                predictive_echo,
+                ..session(InputMode::Normal, false)
+            };
+            bar.send(&SSH, Event::ModeUpdate(mode.clone()));
+            bar.send(&SSH, Event::TabUpdate(tabs(&["a"], 0)));
+            let hover = |col| Event::Mouse(Mouse::Hover(0, col));
+            let away = usize::from(u16::MAX);
+            let (mut whole, mut clipped) = (0, 0);
+            for cols in 1..=120 {
+                let plain = bar.draw(&SSH, cols);
+                if !plain.contains(crate::connection::MARK) {
+                    continue;
+                }
+                // The columns of the icon and of the blank after it.
+                for (col, changed) in [(5, true), (6, false), (7, false)] {
+                    assert_eq!(bar.send(&SSH, hover(col)), changed);
+                    let (start, text) = tooltip(&bar.draw(&SSH, cols), &plain).unwrap();
+                    let shown = cell_width(&text);
+                    assert_eq!(shown, cell_width(said).min(cols), "{text}");
+                    assert_eq!(start, 8.min(cols - shown), "{text}");
+                    assert!(text == said || text.ends_with('…'), "{text}");
+                    whole += usize::from(text == said);
+                    clipped += usize::from(text != said);
+                }
+                assert_eq!(bar.clicked(&SSH, 6), Vec::<Json>::new());
+                assert!(bar.send(&SSH, hover(away)));
+                assert_eq!(bar.draw(&SSH, cols), plain);
+            }
+            assert!(whole > 0);
+            assert_eq!(clipped > 0, cell_width(said) > 20, "{said}");
+        }
+    }
+}
+
+/// The connection can change under the pointer, and other clients of a shared bar do not see it.
+#[test]
+fn compact_ssh_mark_tooltip_follows_the_connection_of_its_own_client() {
+    let mode = |echo| ModeInfo {
+        over_ssh: Some(true),
+        over_quic: Some(true),
+        predictive_echo: Some(echo),
+        ..session(InputMode::Normal, false)
+    };
+    let mut bar = Bar::named("mbp", &[("shared", "true")]);
+    bar.send(&LOCAL, Event::ModeUpdate(session(InputMode::Normal, false)));
+    bar.send(&SSH, Event::ModeUpdate(mode(false)));
+    bar.send(&SSH, Event::TabUpdate(tabs(&["a"], 0)));
+    let (local, plain) = (bar.draw(&LOCAL, 120), bar.draw(&SSH, 120));
+    assert!(bar.send(&SSH, Event::Mouse(Mouse::Hover(0, 5))));
+    for echo in [true, false] {
+        assert!(bar.send(&SSH, Event::ModeUpdate(mode(echo))));
+        assert!(!bar.send(&SSH, Event::ModeUpdate(mode(echo))));
+        let (_, text) = tooltip(&bar.draw(&SSH, 120), &plain).unwrap();
+        assert_eq!(text.contains("prediction on"), echo, "{text}");
+        assert_eq!(bar.draw(&LOCAL, 120), local);
+    }
+}
+
+/// The mark is only in the first row, and the pointer can be above or below it.
+#[test]
+fn compact_ssh_mark_tooltip_needs_the_pointer_in_the_row_of_the_mark() {
+    let mode = ModeInfo {
+        over_ssh: Some(true),
+        ..session(InputMode::Normal, false)
+    };
+    let mut bar = Bar::named("mbp", &[]);
+    bar.send(&SSH, Event::ModeUpdate(mode));
+    bar.send(&SSH, Event::TabUpdate(tabs(&["a"], 0)));
+    let plain = bar.draw(&SSH, 120);
+    for row in [-1, 1] {
+        assert!(!bar.send(&SSH, Event::Mouse(Mouse::Hover(row, 5))));
+        assert_eq!(bar.draw(&SSH, 120), plain);
+        assert!(bar.send(&SSH, Event::Mouse(Mouse::Hover(0, 5))));
+        assert!(tooltip(&bar.draw(&SSH, 120), &plain).is_some());
+        assert!(bar.send(&SSH, Event::Mouse(Mouse::Hover(row, 5))));
+        assert_eq!(bar.draw(&SSH, 120), plain);
     }
 }

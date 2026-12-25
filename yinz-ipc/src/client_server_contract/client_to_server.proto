@@ -10,6 +10,8 @@ message ClientToServerMsg {
     PaneMetricsMsg pane_metrics = 52;
     PaneMouseMsg pane_mouse = 53;
     PaneTextSizeMsg pane_text_size = 54;
+    // Whether the native window draws typed text before the session shows it.
+    bool predictive_echo = 55;
     bool query_session_run = 51;
     TopRowCutoutMsg top_row_cutout = 49;
     string native_transition_json = 48;

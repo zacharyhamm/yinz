@@ -323,6 +323,7 @@ impl ScreenInstruction {
             | I::PaneMouse(client, _)
             | I::PaneTextSize(client, _)
             | I::TopRowCutout(client, _)
+            | I::PredictiveEcho(client, _)
             | I::TerminalBackgroundColor(client, _)
             | I::TerminalForegroundColor(client, _)
             | I::TerminalColorRegisters(client, _)
@@ -525,7 +526,7 @@ impl ScreenInstruction {
             | I::SearchToggleWrap(..)
             | I::SetTabBellFlash(..)
             | I::SetClientTimezone(..)
-            | I::SetClientOverSsh(..)
+            | I::SetClientConnection { .. }
             | I::SetClientHostTerminalEnv(..)
             | I::ForwardDesktopNotifications { .. }
             | I::OverrideLayout(..)
