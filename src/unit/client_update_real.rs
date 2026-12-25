@@ -1701,8 +1701,21 @@ fn check_full_update_coordinator(from_source: bool, stale_clients: bool, use_mea
     } else {
         fixture.binary.clone()
     };
+    // This client syncs every chunk of the source archive four times. While other builds and tests
+    // kept the disk busy, those syncs took three quarters of the transfer, which then outlasted the
+    // limit below. The archive is the one large file here: executables are staged beside the
+    // installed one.
+    let synced = from_source.then(|| {
+        tempfile::Builder::new()
+            .prefix("second-client-")
+            .tempdir_in(yinz_test_support::synced_fixture_parent())
+            .unwrap()
+    });
     let second_data = if from_source || stale_clients {
-        let data = fixture.root.path().join("second-client-data");
+        let data = synced
+            .as_ref()
+            .map_or(fixture.root.path(), |directory| directory.path())
+            .join("second-client-data");
         yinz_runtime::builtin_generation::install(&data).unwrap();
         data
     } else {
@@ -1843,8 +1856,8 @@ fn check_full_update_coordinator(from_source: bool, stale_clients: bool, use_mea
     let completed = Watched::new(None);
     // Source transfer carries the much larger debug executable through the
     // production bounded request path; this test measures correctness, not speed.
-    // About 1,000 chunks at 200 ms each took 203 seconds on an otherwise idle test run, and
-    // more than 420 beside a full one.
+    // About 1,100 chunks take 100 ms each on a quiet machine and 130 beside a busy disk, which
+    // took 490 before the client's data was in memory. Hosts without such a directory still do.
     let worker_timeout = Duration::from_secs(if from_source { 600 } else { 180 });
     let status = std::thread::scope(|scope| {
         let completed = &completed;
