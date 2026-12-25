@@ -30,12 +30,19 @@ load_plugins clear-defaults=true {
 /// name in the foreground, and the test decides what the program prints and when it exits.
 const PROGRAMS: [&str; 4] = ["zsh", "vim", "codex", "claude"];
 
-/// Reads commands from the test, as [`PROGRAMS`] do without arguments.
+/// Reads commands from the test. [`PROGRAMS`] run it from a file: without one they are interactive
+/// shells, which source the machine's own `bashrc`, and that may set a title over the program's.
 const COMMAND_LOOP: &str = "while read -r line; do eval \"$line\"; done";
 
 /// A shell with job control that prints one prompt and then only what it is told to print.
 fn shell_script() -> String {
     format!("export PS1= PS2=\nset -m\nstty -echo\nprintf '$ '\n{COMMAND_LOOP}")
+}
+
+/// The [`COMMAND_LOOP`] file that agents run. [`start`] writes it once, because a shell reads its
+/// script as it goes.
+fn agent_commands() -> std::path::PathBuf {
+    test_env::init().join("home/agent-commands")
 }
 
 /// Start a session whose default shell is [`shell_script`]. A command sent before the panes
@@ -48,6 +55,7 @@ fn start(runner: TestRunner) -> TestSession {
         let _ = std::fs::remove_file(&path);
         std::os::unix::fs::symlink("/bin/sh", path).unwrap();
     }
+    std::fs::write(agent_commands(), COMMAND_LOOP).unwrap();
     let yinz = runner.start_with_plugin_server(&shell_script());
     yinz.wait_until("the focused shell's prompt", |screen| screen.contains("$ "));
     yinz
@@ -86,6 +94,11 @@ impl<'a> Program<'a> {
     fn run_foreground(&self, command: &str) {
         self.run(command);
         self.output("\\033[0m");
+    }
+
+    /// Run one of [`PROGRAMS`] as an agent that has not set a title.
+    fn run_agent(&self, program: &str) {
+        self.run_foreground(&format!("{program} '{}'", agent_commands().display()));
     }
 
     fn return_to_shell(&self) {
@@ -281,7 +294,7 @@ fn agent_names_follow_moves_to_existing_and_new_tabs() {
     );
     let [source, agent, destination] = [0, 1, 2].map(|id| Program::new(&yinz, id));
     source.output("SOURCE");
-    agent.run_foreground("codex");
+    agent.run_agent("codex");
     agent.output("MOVING_AGENT");
     destination.output("DESTINATION");
     mutate_store(
@@ -364,7 +377,7 @@ fn a_tab_is_named_after_the_project_its_agent_is_in() {
             .with_config(AGENT_PROJECT_CONFIG)
             .with_layout(LayoutInfo::Stringified(layout)),
     );
-    Program::new(&yinz, 0).run_foreground("claude");
+    Program::new(&yinz, 0).run_agent("claude");
 
     // The whole chain: the daemon probes the pane's folder, the store makes a
     // project of it, agent labels the tab, and the server puts the label on the
@@ -752,19 +765,17 @@ fn non_git_provider_labels_discovers_and_filters_agents() {
                 .tab_bar_line()
                 .is_some_and(|bar| bar.matches("MarkerWork").count() == 2)
     });
-    first.run_foreground("codex");
-    second.run_foreground("codex");
+    first.run_agent("codex");
+    second.run_agent("codex");
     yinz.send_stdin(b"\x05a");
     yinz.wait_until(
-        "both non-Git agents are discovered in the picker",
+        "both tabs name their non-Git agent and the picker opens on its project",
         |screen| {
-            screen.contains("MarkerWork")
-                && screen
-                    .lines()
-                    .iter()
-                    .filter(|line| line.contains("codex"))
-                    .count()
-                    >= 2
+            screen
+                .tab_bar_line()
+                .is_some_and(|bar| bar.matches("MarkerWork: codex").count() == 2)
+                && screen.contains("Do · Project: MarkerWork")
+                && screen.contains("Agent filters…")
         },
     );
     let socket = yinz_ipc::consts::ipc_connect(

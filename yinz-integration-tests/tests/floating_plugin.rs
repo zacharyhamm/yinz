@@ -22,11 +22,12 @@ keybinds {
 }
 "#,
         )
-        // The shell reports the size its pane gets.
+        // The shell reports the size its pane gets. It polls rather than reads: Bash restarts a
+        // `read` that SIGWINCH interrupts, so its trap would wait for input that never comes.
         .start_with_plugin_server(
             r#"trap 'printf "SIZE %s\r\n" "$(stty size)"' WINCH
 printf '$ '
-while :; do read -r _ || sleep 0.1; done"#,
+while :; do sleep 0.1; done"#,
         );
     yinz.wait_until("terminal ready", |grid| grid.contains("$ "));
     yinz.send_stdin(&keys::ctrl('b'));
