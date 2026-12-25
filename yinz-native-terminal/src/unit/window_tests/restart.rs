@@ -993,3 +993,94 @@ fn native_restart_exec_finds_a_staged_ssh_switch_released() {
     fixture.detached();
     fixture.reconnecting();
 }
+
+#[test]
+fn native_restart_checks_named_record_before_reuse() {
+    use yinz_client::update::resume::{
+        native_input::{BACKUP_FILE, MARKER_FILE},
+        open_input, record_recoverable,
+    };
+    for case in [
+        "present",
+        "consumed",
+        "pin",
+        "operation",
+        "client",
+        "missing",
+        "invalid",
+        "backup",
+        "directory",
+    ] {
+        let mut fixture = fixture();
+        let mut state = crate::window::local_entry_test::route::resume_state();
+        let id = uuid::Uuid::parse_str(&fixture.operation).unwrap();
+        state.operation = if case == "operation" {
+            uuid::Uuid::new_v4()
+        } else {
+            id
+        };
+        state.source_client = if case == "client" {
+            ClientId::new(8)
+        } else {
+            ORIGINAL
+        };
+        state.target = fixture.target.clone();
+        state.grant = None;
+        let root = fixture.app.paths.tmp_dir();
+        yinz_runtime::shared::ensure_secure_dir(root).unwrap();
+        let rollback = ExecutableIdentity::current().unwrap();
+        let forward = if case == "pin" {
+            rollback
+        } else {
+            ExecutableIdentity::of_path(&fixture.executable).unwrap()
+        };
+        let mut record = state
+            .write_bound_in(root, Executables { forward, rollback })
+            .unwrap();
+        let path = record.path();
+        let dir = path.parent().unwrap();
+        if case != "present" {
+            let ticket = record
+                .authorize(Direction::Rollback, &fixture.grant(1).claim)
+                .unwrap();
+            let _released = open_input(&path, &ticket)
+                .unwrap()
+                .consume()
+                .unwrap()
+                .relinquish();
+        }
+        match case {
+            "missing" => std::fs::remove_file(dir.join(MARKER_FILE)).unwrap(),
+            "invalid" => std::fs::write(dir.join(MARKER_FILE), b"invalid").unwrap(),
+            "backup" => std::fs::remove_file(dir.join(BACKUP_FILE)).unwrap(),
+            "directory" => std::fs::remove_dir_all(dir).unwrap(),
+            _ => {},
+        }
+        let contents = || {
+            std::fs::read_dir(dir)
+                .into_iter()
+                .flatten()
+                .map(|entry| {
+                    let entry = entry.unwrap();
+                    (entry.file_name(), std::fs::read(entry.path()).unwrap())
+                })
+                .collect::<std::collections::BTreeMap<_, _>>()
+        };
+        let before = contents();
+        let Ok(ClientReply::NativePrepared { record: actual }) =
+            fixture.prepare(Some(path.clone()))
+        else {
+            panic!("not prepared for {case}")
+        };
+        assert_eq!(
+            actual == path,
+            matches!(case, "present" | "consumed"),
+            "{case}"
+        );
+        assert!(record_recoverable(&actual, id, ORIGINAL).unwrap());
+        assert_eq!(contents(), before, "{case}");
+        fixture.app.discard_native_record();
+        drop(record);
+        assert!(!actual.parent().unwrap().exists());
+    }
+}

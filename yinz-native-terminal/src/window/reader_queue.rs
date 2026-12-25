@@ -166,6 +166,17 @@ impl ReaderMessages {
     /// queued, in its order. A full queue can hold the reader back in front of the message that
     /// says it, so the reader may then queue what it has, for at most `wait`.
     pub(super) fn ended(&self, wait: Duration) -> Option<anyhow::Error> {
+        self.check(wait, false, || Ok(())).err()
+    }
+
+    // Keep admission locked through the interrupt swap. Live readers must first drain all
+    // messages admitted in the background. Fresh readers keep their buffered foreground frames.
+    pub(super) fn check(
+        &self,
+        wait: Duration,
+        live: bool,
+        promote: impl FnOnce() -> anyhow::Result<()>,
+    ) -> anyhow::Result<bool> {
         enum End {
             Exit(ExitReason),
             Failed(anyhow::Error),
@@ -180,14 +191,14 @@ impl ReaderMessages {
                     Err(error) => End::Failed(anyhow::anyhow!("{error:#}")),
                 })
             });
-            said.or_else(|| (!state.sender_open).then_some(End::Closed))
+            said.or_else(|| (!state.sender_open || state.messages.is_none()).then_some(End::Closed))
         };
         let mut state = self.0.lock();
         let full = state
             .messages
             .as_ref()
             .is_some_and(|messages| messages.len() >= state.capacity);
-        if full {
+        if full && !wait.is_zero() && over(&state).is_none() {
             state.capacity = usize::MAX;
             self.0.space.notify_one();
             state = self
@@ -198,14 +209,25 @@ impl ReaderMessages {
                 .0;
             state.capacity = READER_QUEUE_CAPACITY;
         }
-        let end = over(&state)?;
-        drop(state);
-        // Only here, because `over` can find the same exit more than once, and this logs it.
-        Some(match end {
-            End::Exit(reason) => crate::session::switch_exit_error(reason),
-            End::Failed(error) => error,
-            End::Closed => anyhow::anyhow!("the session closed the connection"),
-        })
+        if let Some(end) = over(&state) {
+            drop(state);
+            // Only here, because `over` can find the same exit more than once, and this logs it.
+            return Err(match end {
+                End::Exit(reason) => crate::session::switch_exit_error(reason),
+                End::Failed(error) => error,
+                End::Closed => anyhow::anyhow!("the session closed the connection"),
+            });
+        }
+        if live
+            && state
+                .messages
+                .as_ref()
+                .is_some_and(|messages| !messages.is_empty())
+        {
+            return Ok(false);
+        }
+        promote()?;
+        Ok(true)
     }
 
     pub(super) fn retire(&self) -> VecDeque<ReaderResult> {

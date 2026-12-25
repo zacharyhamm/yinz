@@ -914,11 +914,27 @@ output received in the background. Each live bookmark counts as an attached
 client and uses memory and, over SSH, a forward and bandwidth. Only the visible
 session receives keyboard and mouse input. Closing the window releases its
 connections. If a background connection ends, the next shortcut tries a fresh
-attachment. A session update releases its background client. After system
-sleep, the window drops parked SSH forwards and lets QUIC tunnels resume.
+attachment. Clearing a number in another window releases the hidden client
+when this window next reads the shared list successfully. After system sleep,
+the window drops parked SSH forwards and lets QUIC tunnels resume.
 Recording, timed runs or a held mouse button can also require a fresh
-attachment. If a paste is still pending, the window keeps the current
-session visible. Try the numbered shortcut again after the paste finishes.
+attachment.
+
+If a paste is pending, finish it before switching to a bookmark. Finish or
+cancel text composition before switching to a bookmark or leaving one, even
+for an unnumbered session on another machine. The paste, queued keys and
+composed text stay with the original session. Retry with **Enter** in the
+palette, the numbered shortcut or the same server request. A key held across
+a bookmark switch must be released and pressed again to type in the new session.
+
+A hidden client that receives an update request disconnects so the update
+can proceed. Switching away while the visible client still owes its first
+restart reply also disconnects that client. Its number stays saved and a later
+visit opens a fresh connection. Abandoning a retry preserves the earlier
+reusable record. When a replacement window is waiting for the server to
+approve its restart, it briefly refuses switches. You can keep using the
+session. Retry **Enter**, the shortcut or the server request once the restart
+settles.
 
 In the command palette, **Switch session** lists the running sessions of this
 machine and of every remembered SSH host, and the saved sessions of the server
@@ -930,9 +946,11 @@ its running sessions. A saved session is restored on the machine that the window
 is on. To restore one on another machine, first switch to a running session
 there, or use `yinz terminal --remote HOST NAME --create`.
 
-While the destination opens, the window stays on its session, and Esc stops the
-switch. If the switch fails, the palette shows the reason and the window stays
-where it is.
+A live bookmark is ready immediately. If the palette needs to open a connection,
+the current session stays visible while you wait. Esc in the palette cancels
+the switch. If the destination closes during confirmation, the window keeps
+the current session and the palette explains the failure. After a successful
+switch, a normal exit of the new session closes the window.
 
 The `OpenSessions` action opens the list directly. So does a click on the host
 name in the tab bar or the compact bar. A click on the session name does
@@ -943,15 +961,19 @@ A `SwitchSession` keybinding gets tab metadata from the primary layout when
 available. Its swap is read only when that layout
 is selected. If a selected input is reported as unusable, restore a readable
 regular file or remove an optional input to use the layout's fallback before
-retrying. A graphical native window connected to a server from the same build
-keeps its source session active until the destination supplies its first
+retrying. A plain named request can resume a live bookmark on the same machine
+immediately. It keeps its own forward, environment and transport even on the
+same SSH alias. There is no first-frame wait or opportunity to cancel with Esc.
+A missing or stale connection or an explicit tab or pane target requires a fresh
+opening. For a fresh opening, a graphical native window connected to a server
+from the same build keeps its source active until the destination supplies its first
 structured frame. While you wait, the notice names the destination. If the
 source has already shown its first repaint, the notice names it as the session
 receiving input. Otherwise, pane input waits for the first repaint. A session on
 an SSH host is named `HOST / NAME`. A line that is too narrow for both leaves out
 the host. A second switch request leaves the current attempt in progress. Press
 Escape without modifiers to cancel the pending attachment and keep the source
-open. A destination session that has already started opening may still be
+open, unless a tunnel contact notice is showing. A destination session that has already started opening may still be
 available later. Use the same switch action to try again.
 
 If the destination fails to open or render, the window shows the error and
@@ -1663,8 +1685,8 @@ serving every paste request:
   owner does not freeze the window. Keys, typed text and further paste gestures
   that follow a pending paste wait behind it and are sent after it, in order,
   so a paste followed by Enter submits the pasted line. Mouse reports are not
-  held. A numbered bookmark shortcut during the read shows a reminder to
-  retry. A paste that yields no text releases the held input with a log
+  held. A bookmark switch during the read shows a reminder to retry with
+  Enter, the shortcut or the server request once the paste finishes. A paste that yields no text releases the held input with a log
   warning only.
 - Copies are served only on the display and seat the window itself uses. The
   default path follows `WAYLAND_DISPLAY` rather than the window, silently
@@ -1904,26 +1926,33 @@ while it continues to accept input and render the active session. Discovery
 reports progress for client-local sessions and remembered SSH aliases. A
 labeled forward identifies its source by alias, and an unlabeled forward
 identifies it as the current server. The server supplies its own running and
-saved rows. Replacing or cancelling a search retires its results. A snapshot
-larger than 256 KiB returns an explicit inventory error for that poll. An SSH
+saved rows. Replacing or cancelling a search retires its results. If adding
+bookmark numbers would push a snapshot over 256 KiB, that poll keeps all
+rows and omits the numbers. A smaller poll can show them again. A snapshot
+over 256 KiB without numbers returns an explicit inventory error for that poll. An SSH
 host whose raw inventory response exceeds 4 MiB shows a size error in its row.
 
 A graphical window of the `yinz` command can open a session on an SSH host beside the one
 it shows. The second attachment has its own forward. The source keeps its input and rendering
 until the window switches. A cancelled, failed or expired opening is released on another
 thread, so a slow `ssh` or tunnel does not hold up the window. Windows opened through the
-library cannot make such an opening. Two requests lead to one:
+library cannot make such an opening.
 
-- `SwitchSession` opens a session on the window's own host, which creates or restores the
-  session if necessary. The window switches on the destination's first frame.
-- A session request prepares a switch to a running session, on the window's own host or on
-  another one, or to a saved session of the window's own host. It attaches to a running session
-  and restores a saved one, and the window switches when a second request commits it.
+- A plain named `SwitchSession` or `yinz action switch-session` resumes a usable
+  live bookmark on the same SSH host with its own reader, forward, environment
+  and transport. There is no wait for a new frame and no Esc cancellation period.
+  A miss, stale connection or explicit tab or pane target uses a fresh opening.
+  The host creates or restores the session if needed. Unnamed requests and
+  layout or directory overrides are refused. The window switches on the first
+  frame unless you cancel with Esc.
+- The palette prepares a running session on this machine or a remembered
+  host, or restores a saved session on the current server. It switches only
+  when the palette commits the preparation. Numbered shortcuts attach only
+  to running sessions.
 
-Either way, an opening on the host of the session on screen uses the SSH environment and
-transport that the window connected to that host with. An opening on another host uses those
-that the window's configuration has at that time, and the window keeps them for that host
-once it has switched.
+A fresh opening on the same host uses the current connection's SSH environment
+and transport. A fresh opening on another host uses the current configuration.
+The window keeps those settings for the new connection.
 
 If the source's tunnel [loses contact](REMOTE_SESSIONS.md#when-the-tunnel-goes-silent) while a
 switch is opening or prepared, its notice says that typing may be lost, because the switch can
@@ -1934,24 +1963,26 @@ A session request can name a running session on this machine, on the server the 
 attached to, or on a remembered SSH host. The window attaches to that session beside the one
 it shows, so a session that has ended is reported as a failure and is not started again. A
 request for a saved session of the server that the window is attached to restores it on that
-machine, as `SwitchSession` does, also if the server is from an older build. The
-status is pending until the destination's full first frame has been applied, then ready. The
-window holds that frame, sends the destination nothing and stops reading from it. Meanwhile
-the current session keeps its input, Escape included, and its rendering. No opening notice is
-shown: the palette that asked shows the progress, and gets the reason for a failure from the
-status. A notice left by an earlier switch or restart is taken down when the preparation starts.
+machine, including on older servers. A fresh preparation is pending until
+the destination's first full frame arrives. The window holds that frame
+without acknowledging it and pauses reading until commit. A live bookmark
+is ready immediately and keeps applying and acknowledging hidden frames.
+Both leave input, including Escape, with the current session. The palette
+shows progress and reports failures.
 
 The window prepares one switch at a time. It refuses an invalid name, a host it does not
 remember, the session it already shows, and the server behind a forward without a valid host
 label, which it cannot reach again. It also refuses a saved session of any machine but the one
 it is on. A switch that the server requests during a preparation is ignored and logged.
 
-A cancelled request, a closed palette, a lost source connection, an error window and the end
-of the run release the prepared session and its SSH connection. So does the deadline, which
-covers the opening and the wait for a commit together: 10 seconds for a session on this
-machine and 85 seconds over SSH. A saved session that has been restored by then keeps running
-on its machine. The palette is gone with a lost source, so the window itself
-says that the switch was dropped, after it has reconnected or in the error that it ends with.
+Cancel or close the palette to release a fresh connection. A live bookmark
+returns to the background on cancellation while its number is still saved,
+so it continues to use its SSH connection and bandwidth. A failure, expiry
+or shutdown releases the prepared connection. The deadline covers opening
+and waiting for commit together, 10 seconds locally and 85 seconds over SSH.
+A restored session keeps running on its machine. Losing the source drops the
+switch and the palette. The window reports this after reconnecting or in the
+error that ends the attempt.
 
 A commit makes the prepared session the one on screen. The window first checks that the
 session is still connected and tells it the window's current size. If that fails, the commit
@@ -1959,10 +1990,9 @@ is refused with the reason, the prepared session is released and the current one
 session that ended or detached the window meanwhile, the reason is `the destination closed before
 the switch`. A
 commit that comes before the status is ready is refused too, and the preparation goes on.
-Otherwise the window answers on the current connection and shows the held frame, followed
-by what the session has sent since. It detaches from the previous session unless it keeps
-that session as a [live bookmark](#session-bookmarks-and-switching). A live bookmark is ready
-on the first request and stays connected if the palette cancels. Input goes only to the new
+Otherwise the window answers on the current connection and shows the latest live
+screen or the held first frame followed by what the session has sent since. It detaches from the previous session unless it keeps
+that session as a [live bookmark](#session-bookmarks-and-switching). Input goes only to the new
 session. A mouse button held across the commit is not released in the new session. If the
 answer cannot be written, the window switches all the same.
 
@@ -3288,6 +3318,7 @@ or stale holder, before or after Complete.
 | `superseded` after promotion | The window, still attached; the record and released lease untouched | The epoch is live, so a newer grant and attempt follow through `--resume-client`, before or after Complete. |
 | Successor's client detached after promotion | Nothing of the window: the server sends `Exit` before it removes the client, so the successor ends its attachment and exits before any Consume, even if a write of its own fails before it reads the `Exit`. The record stays untouched and recoverable, its input claim ends with the process, and a provisional lease claim returns the lease to released. The `detached` refusal answers only a decision request that the server reads after the removal. | `--resume-client` with another window as CURRENT: the epoch is live, so a newer grant and attempt follow, before or after Complete. |
 | Successor killed after its consumption marker, before the unlink | The original, the marker and the backup, recoverable after Complete | `--resume-client` with another window as CURRENT. The newer successor finishes the unlink from the marker, republished under its attempt, without consuming twice. Rerunning the interrupted attempt's own entry is refused `already-consumed-by-attempt`. |
+| Approval expires after Consume and before Activate | The original file is gone. The marker, verified backup and attempt remain under the same record name. The provisional publisher claim returns to released for the rest of its grace period. | While the replacement can still issue a grant, open a fresh eligible participant on the same installation and use `yinz update --resume-client ORIGINAL --client CURRENT --session SESSION` with that window as CURRENT. A newer attempt can use the backup. Publisher recovery still requires a valid lease and matching desktop. |
 | `retired` after promotion | The window, still attached under the session's new state | No newer native grant can follow for that operation, and `--resume-client` is refused after a rename. The record stays recoverable only by a newer attempt from another destination that can grant, and the released lease by a claimant within its grace, otherwise it retires as an orphan. |
 | macOS | Lease-free restart | The running image's identity is its path metadata, which is weaker than Linux's `/proc/self/exe`. |
 

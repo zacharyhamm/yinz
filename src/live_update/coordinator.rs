@@ -495,6 +495,33 @@ fn record_source_build_failure(store: &mut Store, error: &anyhow::Error) -> Resu
     Ok(())
 }
 
+fn source_client_targets(
+    store: &mut Store,
+    source: &mut Connection,
+    inventory: &Inventory,
+    targets: &mut std::collections::BTreeSet<String>,
+) -> Result<()> {
+    for client in &inventory.clients {
+        anyhow::ensure!(
+            client.supports_update && client.supports_source_update,
+            "client {} must be upgraded before a source update",
+            client.id
+        );
+        let Some(installation) = client_installation(store, source, inventory, client.id)
+            .context("inventory source-update client")?
+        else {
+            continue;
+        };
+        anyhow::ensure!(
+            installation.capabilities.source_update,
+            "client {} does not support source artifacts; upgrade it first",
+            client.id
+        );
+        targets.insert(installation.target);
+    }
+    Ok(())
+}
+
 fn build_source_release(
     paths: &yinz_runtime::RuntimePaths,
     store: &mut Store,
@@ -513,37 +540,7 @@ fn build_source_release(
             .unwrap_or(paths.data_dir()),
     )?;
     targets.insert(server.target);
-    for client in &inventory.clients {
-        anyhow::ensure!(
-            client.supports_update && client.supports_source_update,
-            "client {} must be upgraded before a source update",
-            client.id
-        );
-        // The inventory is read again after the build, without the clients detached here.
-        if detach_silent_client(store, source, client.id)? {
-            continue;
-        }
-        let reply =
-            client_participant(source, &operation, client.id, ParticipantRequest::Inventory);
-        let reply = match reply {
-            Ok(reply) => reply,
-            Err(error) => {
-                if client_lost(store, source, client.id).unwrap_or(false) {
-                    log::info!("client {} was lost before the build: {error:#}", client.id);
-                    continue;
-                }
-                return Err(error);
-            },
-        };
-        let installation: Installation =
-            serde_json::from_value(reply).context("inventory source-update client")?;
-        anyhow::ensure!(
-            installation.capabilities.source_update,
-            "client {} does not support source artifacts; upgrade it first",
-            client.id
-        );
-        targets.insert(installation.target);
-    }
+    source_client_targets(store, source, inventory, &mut targets)?;
     let migration: yinz_types::session_migration::SessionMigrationInventory =
         serde_json::from_value(source.request(&operation, Command::PrepareMigration)?)
             .context("preflight source update terminals")?;
@@ -782,6 +779,56 @@ fn wait_for_update_preparation_until(
     }
 }
 
+// Only an inventory read may be skipped after confirming the owner left the same server.
+fn client_installation(
+    store: &mut Store,
+    source: &mut Connection,
+    inventory: &Inventory,
+    client: ClientId,
+) -> Result<Option<Installation>> {
+    let operation = &store.journal.operation;
+    // Ask whether it answers first: this can run with the session paused.
+    let error = if detach_silent_client(store, source, client)? {
+        anyhow!("client {client} did not detach after failing to answer")
+    } else {
+        match client_participant(source, operation, client, ParticipantRequest::Inventory) {
+            Ok(value) => {
+                return serde_json::from_value(value)
+                    .context("decode client installation")
+                    .map(Some)
+            },
+            Err(error) => {
+                // A client may fall silent between the probe and its inventory reply.
+                if error
+                    .to_string()
+                    .contains(yinz_types::update_client::CLIENT_TIMED_OUT)
+                {
+                    detach_silent_client(store, source, client)?;
+                }
+                error
+            },
+        }
+    };
+    let current: Inventory = serde_json::from_value(
+        source
+            .request(operation, Command::Inventory)
+            .context("recheck update participants")?,
+    )
+    .context("decode update participants")?;
+    anyhow::ensure!(
+        server_identity(&current) == server_identity(inventory),
+        "server changed while checking disconnected client {client}"
+    );
+    if current.clients.iter().any(|c| c.id == client) {
+        return Err(error);
+    }
+    if !store.journal.disconnected_clients.contains(&client) {
+        store.journal.disconnected_clients.push(client);
+        store.save()?;
+    }
+    Ok(None)
+}
+
 fn inventory_update_clients(
     store: &mut Store,
     source: &mut Connection,
@@ -815,30 +862,16 @@ fn inventory_update_clients(
             store.save()?;
             continue;
         }
-        // Ask whether it answers first: this can run with the session paused.
-        let installation = if detach_silent_client(store, source, client.id)? {
-            None
-        } else {
-            match client_participant(source, &operation, client.id, ParticipantRequest::Inventory) {
-                Ok(value) => Some(value),
-                Err(_) if client_lost(store, source, client.id)? => None,
-                Err(error) => return Err(error),
-            }
+        let Some(installation) = client_installation(store, source, inventory, client.id)? else {
+            continue;
         };
-        match installation {
-            Some(value) => {
-                let installation: Installation =
-                    serde_json::from_value(value).context("decode client installation")?;
-                require_prerelease_support(release, &installation)?;
-                let state = store.journal.join_state(&installation);
-                store.journal.participants.push(Participant {
-                    installation,
-                    route: Route::Client(client.id),
-                    state,
-                });
-            },
-            None => store.journal.disconnected_clients.push(client.id),
-        }
+        require_prerelease_support(release, &installation)?;
+        let state = store.journal.join_state(&installation);
+        store.journal.participants.push(Participant {
+            installation,
+            route: Route::Client(client.id),
+            state,
+        });
         store.save()?;
     }
     Ok(())

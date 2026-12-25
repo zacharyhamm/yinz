@@ -110,15 +110,19 @@ The directory is usually `~/.cache/yinz` on Linux and
   An explicit disconnect from the server ends the attachment. Failures before the first
   frame end startup. Captures with `--headless` or `--duration-secs` and library attachments through
   `run_forwarded` or `run_prepared` end when the connection drops.
-- **Switching.** A `SwitchSession` keybinding, `yinz action switch-session` and a tab or pane
-  chosen in another session switch the window to that session on the same host, at the requested
-  tab and pane. As with `yinz attach --remote`, the host creates or restores a session that is not
-  running, so a mistyped name starts a new one. The session opens over a connection of its own,
-  with the settings that the current connection was opened with. Until it has drawn its first frame, the window
-  keeps the current session on screen and sends your input there. Press Esc to cancel the switch.
-  The host may have created the session by then. If the switch fails, the window shows the reason
-  and stays on the current session. A switch without a session name, or with a layout or a
-  directory, is refused. The window never opens a session of that name on this machine instead. To
+- **Switching.** A plain named `SwitchSession` keybinding or
+  `yinz action switch-session` stays on the same host. A usable live bookmark
+  resumes immediately on its own forward with its own SSH environment and
+  transport, even on the same alias. There is no first-frame wait or Esc
+  cancellation period. A missing or stale connection or a specific tab or
+  pane target opens a fresh connection with the current connection's settings.
+  The host creates or restores the named session if necessary, so a mistyped
+  name can start a new session. Until the first frame arrives, your input
+  goes to the current session. Esc cancels the opening unless the tunnel
+  contact notice is showing. The new session may already be running.
+  A failed opening leaves the current session visible. Unnamed requests
+  and layout or directory overrides are refused. There is no local fallback.
+  Numbered shortcuts attach only to running sessions. To
   move the window to another machine, choose a session from
   [**Switch session**](native-terminal.md) in the command palette. It lists the running sessions of
   this machine and of every remembered host. A new host must first be remembered: open a window
@@ -480,7 +484,7 @@ The remote host resolves session configuration, layouts, plugins, working direct
 
 Remote attach rejects `--index`, `--create-background`, `--force-run-commands`, layout overrides, data-directory overrides, and the `options` subcommand. Configure session behavior on the remote host before attaching.
 
-A named `SwitchSession` request, from a keybinding or `yinz action switch-session`, stays on the same SSH host, in the terminal client and in a native window opened with `--remote`. The command palette can also [switch to another machine](#local-sessions-from-other-builds). For a named request the client creates or restores that named session if necessary. Unnamed switch/create requests and switch requests with layout or directory overrides fail with an error.
+A named `SwitchSession` request, from a keybinding or `yinz action switch-session`, stays on the same SSH host, in the terminal client and in a native window opened with `--remote`. The command palette can also [switch to another machine](#local-sessions-from-other-builds). A native window can resume a live bookmark immediately with the settings of its existing forward. A fresh same-host opening uses the current connection's settings and can create or restore the named session. The palette prepares a choice and commits it separately. See [native switching](native-terminal.md#session-bookmarks-and-switching). Unnamed switch/create requests and switch requests with layout or directory overrides fail with an error.
 
 ## The SSH mark
 

@@ -68,7 +68,13 @@ impl Write for Budget {
     }
 }
 
-fn bounded(inventory: Inventory) -> Outcome {
+fn bounded(mut inventory: Inventory) -> Outcome {
+    if !inventory.bookmarks.is_empty() {
+        if serde_json::to_writer(Budget(LIMIT), &inventory).is_ok() {
+            return Ok(ClientReply::Inventory(inventory));
+        }
+        inventory.bookmarks.clear();
+    }
     serde_json::to_writer(Budget(LIMIT), &inventory).map_err(|_| TOO_LARGE.to_owned())?;
     Ok(ClientReply::Inventory(inventory))
 }
@@ -155,6 +161,7 @@ struct Admissions {
     #[cfg(test)]
     waiting_for_queries: Option<std::sync::mpsc::Sender<()>>,
     interrupt: Option<Box<dyn FnOnce() -> io::Result<()> + Send>>,
+    temporary: Option<Box<dyn FnOnce() -> io::Result<()> + Send>>,
 }
 
 #[derive(Default)]
@@ -163,7 +170,50 @@ pub(crate) struct Shutdown {
     drained: Condvar,
 }
 
+pub(super) struct SwitchInterrupt(Arc<Shutdown>);
+
+impl SwitchInterrupt {
+    fn promote(&self) -> Result<()> {
+        let mut state = lock(&self.0.state);
+        ensure!(
+            !state.sealed && state.temporary.is_some(),
+            "Window is shutting down"
+        );
+        let Admissions {
+            interrupt,
+            temporary,
+            ..
+        } = &mut *state;
+        std::mem::swap(interrupt, temporary);
+        Ok(())
+    }
+}
+
+impl Drop for SwitchInterrupt {
+    fn drop(&mut self) {
+        lock(&self.0.state).temporary.take();
+    }
+}
+
 impl Shutdown {
+    pub(super) fn sealed(&self) -> bool {
+        lock(&self.state).sealed
+    }
+
+    pub(super) fn stage(self: &Arc<Self>, sender: &super::Sender) -> Result<SwitchInterrupt> {
+        let interrupt = lock(sender)
+            .shutdown_handle()
+            .context("clone active socket for shutdown")?;
+        let mut state = lock(&self.state);
+        ensure!(!state.sealed, "Window is shutting down");
+        ensure!(
+            state.temporary.is_none(),
+            "A destination write is already in progress"
+        );
+        state.temporary = Some(Box::new(interrupt));
+        Ok(SwitchInterrupt(self.clone()))
+    }
+
     pub(super) fn install(&self, sender: &super::Sender) -> Result<()> {
         let interrupt = lock(sender)
             .shutdown_handle()
@@ -209,10 +259,13 @@ impl Shutdown {
         if let Some(flag) = state.current.take() {
             flag.store(true, Ordering::Release);
         }
-        if interrupt_source && let Some(interrupt) = state.interrupt.take() {
+        if interrupt_source {
+            let interrupts = [state.interrupt.take(), state.temporary.take()];
             drop(state);
-            if let Err(error) = interrupt() {
-                log::debug!("interrupting closing native socket: {error}");
+            for interrupt in interrupts.into_iter().flatten() {
+                if let Err(error) = interrupt() {
+                    log::debug!("interrupting closing native socket: {error}");
+                }
             }
             state = lock(&self.state);
         }
@@ -480,7 +533,7 @@ impl App {
         let Some(outcome) = self.answer_session_request(request, &token)? else {
             return Ok(());
         };
-        if token.is_empty() || self.lost.borrow().is_some() {
+        if self.stop_if_cancelled() || token.is_empty() || self.lost.borrow().is_some() {
             return Ok(());
         }
         #[cfg(test)]
@@ -580,11 +633,21 @@ impl App {
             machine != current || self.args.session_name.as_ref() != Some(&target.name),
             "Already attached to this session"
         );
+        ensure!(
+            !self.awaiting_transition(),
+            "{}",
+            bookmarks::RESTART_PENDING
+        );
         let (mut pending, first) =
             if !saved && let Some(parked) = self.take_parked(&machine, &target.name) {
                 (parked.pending, Some(parked.frame))
             } else {
-                (self.open_destination(machine, target.name, saved)?, None)
+                {
+                    let marked = !saved && self.bookmarked(&machine, &target.name);
+                    let mut pending = self.open_destination(machine, target.name, saved)?;
+                    pending.bookmark = marked;
+                    (pending, None)
+                }
             };
         let status = if first.is_some() {
             ClientReply::Ready
@@ -627,17 +690,16 @@ impl App {
         let Bookmark {
             destination, name, ..
         } = bookmark;
-        if self.paste_worker.pending() {
-            self.show_switch_notice(&name, &anyhow!(bookmarks::PASTE_PENDING));
+        if self.refuse_bookmark(&name) {
             return Ok(());
         }
         self.capture_pending = None;
-        if self.resume_parked(&destination, &name)? {
+        if self.resume_parked(&destination, &name)? || self.stop_if_cancelled() {
             return Ok(());
         }
         match self.open_destination(destination, name.clone(), false) {
             Ok(mut pending) => {
-                pending.shortcut = true;
+                pending.bookmark = true;
                 self.pending_switch = Some(pending);
             },
             Err(error) => self.show_switch_notice(&name, &error),
@@ -652,13 +714,21 @@ impl App {
         }) = self.take_parked(destination, name)
         {
             match self.confirm_destination(&mut pending, &mut frame) {
-                Ok(geometry) => {
+                Ok((geometry, _interrupt)) => {
                     let size = self.held_grid(&mut frame);
                     self.capture_pending = None;
                     self.adopt_pending(pending, *frame, geometry, size, Instant::now())?;
                     return Ok(true);
                 },
-                Err(error) => log::debug!("reopening stale bookmark: {error:#}"),
+                Err(error) => {
+                    self.retire_updates(pending.id);
+                    if self.switch_cancelled() {
+                        self.pending_switch = Some(pending);
+                        self.stop_if_cancelled();
+                        return Ok(true);
+                    }
+                    log::debug!("reopening stale bookmark: {error:#}");
+                },
             }
         }
         Ok(false)
@@ -686,6 +756,14 @@ impl App {
             Ok(_) => return Ok(Some("The session is not ready yet".into())),
             Err(reason) => return Ok(Some(reason)),
         }
+        if let Some(reason) = self
+            .pending_switch
+            .as_ref()
+            .and_then(|p| self.switch_refusal(p))
+        {
+            self.release_preparation(Some(id));
+            return Ok(Some(reason.into()));
+        }
         let mut pending = self
             .pending_switch
             .take()
@@ -695,7 +773,7 @@ impl App {
             .as_mut()
             .and_then(|preparation| preparation.first.take())
             .context("the prepared switch has no first frame")?;
-        let geometry = match self.confirm_destination(&mut pending, &mut first) {
+        let (geometry, _interrupt) = match self.confirm_destination(&mut pending, &mut first) {
             Ok(geometry) => geometry,
             Err(error) => {
                 let reason = format!("{error:#}");
@@ -706,7 +784,9 @@ impl App {
         };
         let held = first.needs_ack().is_some();
         let grid = self.held_grid(&mut first);
-        self.answer_commit(token);
+        if !self.switch_cancelled() {
+            self.answer_commit(token);
+        }
         self.adopt_pending(pending, *first, geometry, grid, now)?;
         // Only a fresh attachment stopped consuming wakes while it held its first frame.
         if held {
@@ -729,52 +809,113 @@ impl App {
         }
     }
 
-    /// Check that the prepared session is still connected, and tell it that the window shows its
-    /// first frame, at the grid it has now. From then on a signal interrupts this connection.
-    /// Returns the geometry it was told.
     fn confirm_destination(
         &mut self,
         pending: &mut PendingSwitch,
         first: &mut SwitchFrame,
-    ) -> Result<Option<Geometry>> {
+    ) -> Result<(Option<Geometry>, SwitchInterrupt)> {
         let geometry = self.live_geometry()?.or(self.last_measured_geometry);
+        self.confirm_switch(pending, first, geometry, true)
+            .map(|guard| (geometry, guard))
+            .with_context(|| format!("the window cannot switch to {}", pending.label()))
+    }
+
+    pub(super) fn confirm_switch(
+        &mut self,
+        pending: &mut PendingSwitch,
+        first: &mut SwitchFrame,
+        geometry: Option<Geometry>,
+        prepared: bool,
+    ) -> Result<SwitchInterrupt> {
         let wait = COMMIT_CHECK_LIMIT;
         #[cfg(test)]
         let wait = self.requests.hooks.commit_check.unwrap_or(wait);
-        match pending.messages.ended(wait) {
-            Some(error) => Err(error),
-            None => {
-                if first.needs_ack().is_none() {
-                    // A commit can overtake reader wakes. Drain hidden messages before reporting focus.
-                    let deadline = Instant::now() + COMMIT_REPLY_LIMIT;
-                    while pending.messages.queued() > 0 {
-                        ensure!(
-                            Instant::now() < deadline,
-                            "bookmarked session is too busy to resume"
-                        );
-                        if let Some(list) = first.receive_background(
-                            pending,
-                            &self.paints,
-                            self.cache.metrics(),
-                            self.paths.data_dir(),
-                        )? {
-                            self.retain_bookmarks(&list);
-                        }
-                    }
-                }
-                pending
-                    .report_ready(geometry, self.focused, first.needs_ack())
-                    .and_then(|sender| self.requests.shutdown.install(sender))
-            },
+        ensure!(!self.switch_cancelled(), "Window is shutting down");
+        let live = first.needs_ack().is_none();
+        let guard = self.requests.shutdown.stage(
+            &pending
+                .sender
+                .as_ref()
+                .context("missing destination sender")?
+                .0,
+        )?;
+        if (prepared || pending.bookmark)
+            && let Some(error) = pending
+                .messages
+                .ended(wait.min(pending.deadline.saturating_duration_since(Instant::now())))
+        {
+            return Err(error);
         }
-        .with_context(|| format!("the window cannot switch to {}", pending.label()))?;
-        Ok(geometry)
+        if live {
+            self.drain_live(
+                pending,
+                first,
+                (Instant::now() + COMMIT_REPLY_LIMIT).min(pending.deadline),
+            )?;
+        }
+        ensure!(!self.switch_cancelled(), "Window is shutting down");
+        pending.report_ready(geometry, self.focused, first.needs_ack())?;
+        if let super::FrameOrigin::Live {
+            geometry: previous, ..
+        } = &mut first.origin
+            && geometry.is_some()
+        {
+            previous.reported = geometry;
+        }
+        let deadline = (Instant::now() + COMMIT_REPLY_LIMIT).min(pending.deadline);
+        loop {
+            ensure!(!self.switch_cancelled(), "Window is shutting down");
+            if !pending.bookmark {
+                guard.promote()?;
+                break;
+            }
+            let wait = if live {
+                Duration::ZERO
+            } else {
+                wait.min(pending.deadline.saturating_duration_since(Instant::now()))
+            };
+            if pending.messages.check(wait, live, || guard.promote())? {
+                break;
+            }
+            self.drain_live(pending, first, deadline)?;
+            lock(
+                &pending
+                    .sender
+                    .as_ref()
+                    .context("missing destination sender")?
+                    .0,
+            )
+            .set_send_timeout(pending.write_timeout())
+            .context("restore native sender timeout")?;
+            ensure!(
+                Instant::now() < deadline,
+                "bookmarked session is too busy to resume"
+            );
+        }
+        Ok(guard)
     }
 
-    /// Answer the commit on the connection it leaves. If that fails, or a write there failed
-    /// before, the switch still stands: its destination has been told, and the server ends the
-    /// request with the connection. A message may be half written then, so the connection is closed
-    /// without a detach.
+    fn drain_live(
+        &mut self,
+        pending: &mut PendingSwitch,
+        first: &mut SwitchFrame,
+        deadline: Instant,
+    ) -> Result<()> {
+        while pending.messages.queued() > 0 {
+            ensure!(!self.switch_cancelled(), "Window is shutting down");
+            ensure!(
+                Instant::now() < deadline,
+                "bookmarked session is too busy to resume"
+            );
+            if let Some(list) =
+                first.receive_background(pending, &self.paints, self.paths.data_dir(), deadline)?
+            {
+                self.retain_bookmarks(&list);
+            }
+        }
+        Ok(())
+    }
+
     fn answer_commit(&mut self, token: &str) {
         let written = match &*self.lost.borrow() {
             Some(error) => Err(anyhow!("an earlier write failed: {error:#}")),
@@ -840,13 +981,14 @@ impl App {
                 .is_some_and(|preparation| id.is_none_or(|id| preparation.id == id))
         });
         if let Some(mut pending) = prepared {
-            self.retire_updates(pending.id);
             if let Some(frame) = pending.prepare.take().and_then(|p| p.first)
                 && frame.needs_ack().is_none()
             {
                 self.parked.push(Parked { pending, frame });
                 // Another window may have cleared it during preparation.
                 self.load_bookmarks().non_fatal();
+            } else {
+                self.retire_updates(pending.id);
             }
         }
     }

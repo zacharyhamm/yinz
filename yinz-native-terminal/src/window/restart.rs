@@ -22,6 +22,7 @@ use super::capture::CaptureIdentity;
 use super::*;
 use crate::resume::NativeResume;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use yinz_client::remote_sessions::TUNNEL_CLOSE_LIMIT;
 use yinz_client::update::resume::{
     input_error, AttemptTicket, BoundRecord, Direction, ExecutableIdentity, Executables,
@@ -86,6 +87,8 @@ pub(super) struct Departing {
     /// Whether the detach was written, so that the session will close the attachment.
     detached: bool,
     forward: yinz_client::remote_sessions::PreparedRemote,
+    #[cfg(test)]
+    peer_wait: Option<mpsc::Sender<bool>>,
 }
 
 impl Departing {
@@ -103,6 +106,10 @@ impl Departing {
                     break false;
                 }
             };
+            #[cfg(test)]
+            if let Some(wait) = self.peer_wait {
+                let _ = wait.send(closed);
+            }
             if !closed {
                 log::warn!(
                     "the session did not close the detached attachment before its forward was \
@@ -290,7 +297,9 @@ enum Stage {
         deadline: Instant,
     },
     Preparing {
-        result: mpsc::Receiver<std::result::Result<Prepared, Failure>>,
+        // Revoke admission before dropping any buffered result.
+        revoke: Revoke,
+        result: mpsc::Receiver<std::result::Result<Prepared<Option<BoundRecord>>, Failure>>,
         deadline: Instant,
     },
     /// `NativePrepared` was sent.
@@ -301,6 +310,10 @@ enum Stage {
 }
 
 impl Restart {
+    pub(super) fn unanswered(&self, connection: u64) -> bool {
+        self.request.connection == connection && !matches!(self.stage, Stage::Held { .. })
+    }
+
     pub(super) fn wake(&self, now: Instant) -> Instant {
         match &self.stage {
             Stage::Held { deadline, .. } => *deadline,
@@ -325,9 +338,19 @@ impl Restart {
     }
 }
 
-/// A record ready for launch.
-pub(super) struct Prepared {
-    record: BoundRecord,
+struct Revoke(Option<Arc<AtomicBool>>);
+
+impl Drop for Revoke {
+    fn drop(&mut self) {
+        if let Some(flag) = &self.0 {
+            flag.store(true, Ordering::Release);
+        }
+    }
+}
+
+/// A record ready for launch. While in transit, None means the window still owns the record.
+pub(super) struct Prepared<R = BoundRecord> {
+    record: R,
     forward: PinnedExecutable,
     lease: Lease,
 }
@@ -347,31 +370,27 @@ struct Lease {
     prepared: Option<crate::input::clipboard_publisher::lease::PublisherLease>,
 }
 
-impl Lease {
-    /// End a prepared (or refused) lease off the window thread; the controller sends the held
-    /// copies in their order.
-    fn cancel(self) {
-        #[cfg(target_os = "linux")]
-        if let Some(control) = self.control {
-            let cancelled = std::thread::Builder::new()
-                .name("native-restart-lease-cancel".into())
-                .spawn(move || {
-                    control
-                        .cancel_lease(Instant::now() + LEASE_STEP)
-                        .context("cancel the clipboard publisher lease")
-                        .non_fatal();
-                });
-            cancelled
-                .context("start clipboard publisher lease cancel")
-                .non_fatal();
-        }
+fn discard_record(record: BoundRecord) {
+    let path = record.hand_off();
+    match yinz_client::update::resume::discard_unclaimed(&path) {
+        Ok(outcome) => log_cleanup("unclaimed native resume record", outcome),
+        Err(error) => log::warn!("keeping native resume record {}: {error:#}", path.display()),
     }
+}
+
+#[cfg(test)]
+pub(super) type PreparationObserver = Box<dyn Fn(&'static str, Option<PathBuf>, bool) + Send>;
+#[cfg(test)]
+thread_local! {
+    pub(super) static OBSERVE_CLOSE: std::cell::Cell<Option<mpsc::Sender<bool>>> = const {std::cell::Cell::new(None)};
+    pub(super) static OBSERVE_PREPARATION: std::cell::Cell<Option<PreparationObserver>> = const {std::cell::Cell::new(None)};
 }
 
 /// What the preparation worker needs, captured on the window thread.
 struct Job {
     state: NativeResume,
-    own: Option<BoundRecord>,
+    retained: Option<ExecutableIdentity>,
+    revoked: Arc<AtomicBool>,
     request: Request,
     root: PathBuf,
     lease: Lease,
@@ -382,85 +401,83 @@ impl Job {
     /// Reuse the window's own record, or adopt the named one, when it is pinned to this
     /// executable. Otherwise prepare the lease and write a fresh record; a fresh record
     /// replaces whatever the window kept from an earlier restart.
-    fn run(self) -> std::result::Result<Prepared, Failure> {
+    fn run(self) -> std::result::Result<Prepared<Option<BoundRecord>>, Failure> {
+        #[cfg_attr(
+            not(target_os = "linux"),
+            expect(unused_mut, reason = "Linux publisher lease")
+        )]
         let Self {
             mut state,
-            own,
+            retained,
+            revoked,
             request,
             root,
             mut lease,
             deadline,
         } = self;
-        let forward = match PinnedExecutable::open(&request.executable) {
-            Ok(forward) => forward,
-            Err(error) => {
-                lease.cancel();
-                return Err(Failure { error, kept: own });
-            },
-        };
+        let fail = |error| Failure { error, kept: None };
+        let forward = PinnedExecutable::open(&request.executable).map_err(fail)?;
         let remote = state.remote.is_some();
-        let pinned = |record: &BoundRecord| record.executables().forward == forward.identity();
-        let hint = request.record.as_deref();
-        let (reused, stale) = match own {
-            Some(own) if hint == Some(own.path().as_path()) && pinned(&own) => (Some(own), None),
-            other => (None, other),
-        };
-        let reused = reused.or_else(|| {
-            let hint = hint.filter(|path| path.exists())?;
-            BoundRecord::adopt(hint, request.id, request.original)
+        if revoked.load(Ordering::Acquire) {
+            return Err(fail(anyhow!("restart preparation was cancelled")));
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(control) = &mut lease.control {
+            control.reserve(revoked.clone(), deadline).map_err(fail)?;
+        }
+        let own = retained == Some(forward.identity());
+        let mut record = None;
+        if !own && let Some(hint) = request.record.as_deref() {
+            record = BoundRecord::adopt(hint, request.id, request.original)
                 .context("adopt the recorded native resume record")
                 .to_log()
                 .ok()
-                .filter(pinned)
-        });
-        let (record, fresh) = match reused {
-            // A reused record carries the lease it was written with, if any, which the failed
-            // launch already ended. Its successor continues lease-free.
-            Some(record) => (record, false),
-            None => {
-                #[cfg(target_os = "linux")]
-                if let Some(control) = &lease.control {
-                    match control.prepare_lease(request.id, LEASE_GRACE, &root, deadline) {
-                        Ok(prepared) => lease.prepared = Some(prepared),
-                        Err(error) => log::info!(
-                            "continuing the native restart without a clipboard lease: {error:#}"
-                        ),
-                    }
+                .filter(|r| r.executables().forward == forward.identity());
+        }
+        let fresh = !own && record.is_none();
+        if fresh {
+            #[cfg(target_os = "linux")]
+            if let Some(control) = &lease.control {
+                use crate::input::clipboard_publisher::lease::Refusal;
+                match control.prepare_lease(request.id, LEASE_GRACE, &root, deadline) {
+                    Ok(prepared) => lease.prepared = Some(prepared),
+                    Err(error)
+                        if matches!(
+                            error.downcast_ref::<Refusal>(),
+                            Some(
+                                Refusal::Busy
+                                    | Refusal::TimedOut
+                                    | Refusal::Unavailable
+                                    | Refusal::Mismatch
+                            )
+                        ) =>
+                    {
+                        return Err(fail(error))
+                    },
+                    Err(error) => log::info!(
+                        "continuing the native restart without a clipboard lease: {error:#}"
+                    ),
                 }
-                #[cfg(target_os = "linux")]
-                {
-                    state.clipboard_lease = lease.prepared.clone();
-                }
-                let written = ExecutableIdentity::current().and_then(|rollback| {
-                    state.write_bound_in(
+                state.clipboard_lease = lease.prepared.clone();
+            }
+            let rollback = ExecutableIdentity::current().map_err(fail)?;
+            record = Some(
+                state
+                    .write_bound_in(
                         &root,
                         Executables {
                             forward: forward.identity(),
                             rollback,
                         },
                     )
-                });
-                match written {
-                    Ok(record) => (record, true),
-                    Err(error) => {
-                        lease.cancel();
-                        return Err(Failure { error, kept: stale });
-                    },
-                }
-            },
-        };
-        if let Err(error) = probe(&forward, &lease, remote, deadline) {
-            lease.cancel();
-            let kept = if fresh {
-                // Dropping a fresh launcher-owned record removes it.
-                stale
-            } else {
-                Some(record)
-            };
-            return Err(Failure { error, kept });
+                    .map_err(fail)?,
+            );
         }
-        if fresh && let Some(stale) = stale {
-            log_cleanup("replaced native resume record", stale.discard());
+        if let Err(error) = probe(&forward, &lease, remote, deadline) {
+            return Err(Failure {
+                error,
+                kept: if fresh { None } else { record },
+            });
         }
         Ok(Prepared {
             record,
@@ -481,7 +498,15 @@ fn probe(forward: &PinnedExecutable, lease: &Lease, remote: bool, deadline: Inst
     #[cfg(target_os = "linux")]
     if lease.prepared.is_some() {
         forward.check_publisher_lease_support()?;
-        PinnedExecutable::open(Path::new("/proc/self/exe"))
+        #[cfg(not(test))]
+        let running = Path::new("/proc/self/exe");
+        #[cfg(test)]
+        let running = &PathBuf::from(
+            std::env::var_os("YINZ_TEST_WORKER_BINARY").context("missing test worker")?,
+        )
+        .canonicalize()
+        .context("resolve test worker")?;
+        PinnedExecutable::open(running)
             .context("pin the running image")?
             .check_publisher_lease_support()?;
     }
@@ -738,12 +763,14 @@ impl App {
         };
         match restart.stage {
             Stage::Capturing { deadline } => match self.poll_capture_state(now) {
-                Ok(Some(state)) => match self.start_preparation(&restart.request, state) {
-                    Ok(stage) => {
-                        restart.stage = stage;
-                        self.restart = Some(restart);
-                    },
-                    Err(error) => self.fail_restart(restart.request, error, None, false),
+                Ok(Some(state)) => {
+                    match self.start_preparation(&restart.request, state, deadline) {
+                        Ok(stage) => {
+                            restart.stage = stage;
+                            self.restart = Some(restart);
+                        },
+                        Err(error) => self.fail_restart(restart.request, error, None, false),
+                    }
                 },
                 Ok(None) if now < deadline => self.restart = Some(restart),
                 Ok(None) => {
@@ -753,8 +780,50 @@ impl App {
                 },
                 Err(error) => self.fail_restart(restart.request, error, None, false),
             },
-            Stage::Preparing { result, deadline } => match result.try_recv() {
-                Ok(Ok(prepared)) => {
+            Stage::Preparing {
+                result,
+                deadline,
+                mut revoke,
+            } => match result.try_recv() {
+                Ok(Ok(Prepared {
+                    record,
+                    forward,
+                    lease,
+                })) => {
+                    let record = match record {
+                        Some(record) => {
+                            if let Some(previous) = self.native_record.take() {
+                                if previous.path() == record.path() {
+                                    previous.hand_off();
+                                } else {
+                                    discard_record(previous);
+                                }
+                            }
+                            record
+                        },
+                        None => {
+                            let Some(own) = self.native_record.take_if(|r| {
+                                restart.request.record.as_ref() == Some(&r.path())
+                                    && r.executables().forward == forward.identity()
+                            }) else {
+                                drop(lease);
+                                self.fail_restart(
+                                    restart.request,
+                                    anyhow!("the retained restart record changed"),
+                                    None,
+                                    false,
+                                );
+                                return;
+                            };
+                            own
+                        },
+                    };
+                    revoke.0 = None;
+                    let prepared = Prepared {
+                        record,
+                        forward,
+                        lease,
+                    };
                     let record = prepared.record.path();
                     let token = restart.request.token.clone();
                     match self.send_update_reply(token, Ok(ClientReply::NativePrepared { record }))
@@ -781,7 +850,11 @@ impl App {
                     self.fail_restart(restart.request, failure.error, None, false);
                 },
                 Err(mpsc::TryRecvError::Empty) if now < deadline => {
-                    restart.stage = Stage::Preparing { result, deadline };
+                    restart.stage = Stage::Preparing {
+                        result,
+                        deadline,
+                        revoke,
+                    };
                     self.restart = Some(restart);
                 },
                 Err(_) => {
@@ -801,7 +874,12 @@ impl App {
         }
     }
 
-    fn start_preparation(&mut self, request: &Request, state: NativeResume) -> Result<Stage> {
+    fn start_preparation(
+        &mut self,
+        request: &Request,
+        state: NativeResume,
+        deadline: Instant,
+    ) -> Result<Stage> {
         #[cfg_attr(not(target_os = "linux"), expect(unused_mut, reason = "Linux leases"))]
         let mut lease = Lease::default();
         #[cfg(target_os = "linux")]
@@ -813,13 +891,18 @@ impl App {
                 .lease_control()
                 .transpose()?;
         }
-        let deadline = Instant::now() + PREPARE_LIMIT;
         let root = self.paths.tmp_dir().to_owned();
         yinz_runtime::shared::ensure_secure_dir(&root)
             .context("prepare native resume temporary root")?;
+        let revoked = Arc::new(AtomicBool::new(false));
         let job = Job {
             state,
-            own: self.native_record.take(),
+            retained: self
+                .native_record
+                .as_ref()
+                .filter(|r| request.record.as_ref() == Some(&r.path()))
+                .map(|r| r.executables().forward),
+            revoked: revoked.clone(),
             request: request.clone(),
             root,
             lease,
@@ -828,18 +911,38 @@ impl App {
         let (send, result) = mpsc::channel();
         let wake = self.wake_reader.clone();
         let connection = self.connection_id;
+        #[cfg(test)]
+        let observe = OBSERVE_PREPARATION.take();
         std::thread::Builder::new()
             .name("native-restart-prepare".into())
             .spawn(move || {
-                if let Err(mpsc::SendError(Ok(prepared))) = send.send(job.run()) {
-                    // The window gave up on this preparation: undo it.
-                    prepared.lease.cancel();
-                    drop(prepared.record);
+                // Dropping an uncollected result cancels only its own gate and fresh record.
+                #[cfg(test)]
+                if let Some(observer) = &observe {
+                    observer("start", job.request.record.clone(), true);
                 }
+                let result = job.run();
+                #[cfg(test)]
+                if let Some(observer) = &observe {
+                    let record = match &result {
+                        Ok(prepared) => prepared.record.as_ref(),
+                        Err(failure) => failure.kept.as_ref(),
+                    };
+                    observer("result", record.map(BoundRecord::path), result.is_ok());
+                }
+                let _sent = send.send(result).is_ok();
                 wake(connection);
+                #[cfg(test)]
+                if let Some(observer) = &observe {
+                    observer("sent", None, _sent);
+                }
             })
             .context("start native restart preparation")?;
-        Ok(Stage::Preparing { result, deadline })
+        Ok(Stage::Preparing {
+            result,
+            deadline,
+            revoke: Revoke(Some(revoked)),
+        })
     }
 
     fn keep_record(&mut self, record: Option<BoundRecord>) {
@@ -853,7 +956,7 @@ impl App {
                 Some(replaced) if replaced.path() == path => {
                     replaced.hand_off();
                 },
-                Some(replaced) => log_cleanup("replaced native resume record", replaced.discard()),
+                Some(replaced) => discard_record(replaced),
                 None => {},
             }
         }
@@ -862,9 +965,11 @@ impl App {
     /// End an unfinished stage without a reply: cancel its lease and keep its record.
     fn abandon_stage(&mut self, stage: Stage, keep: bool) {
         if let Stage::Held { prepared, .. } = stage {
-            prepared.lease.cancel();
+            drop(prepared.lease);
             if keep {
                 self.keep_record(Some(prepared.record));
+            } else {
+                discard_record(prepared.record);
             }
         }
     }
@@ -901,11 +1006,11 @@ impl App {
                 .non_fatal();
         }
         if let Some(prepared) = prepared {
-            prepared.lease.cancel();
+            drop(prepared.lease);
             if replied || retryable(&error) {
                 self.keep_record(Some(prepared.record));
             } else {
-                log_cleanup("refused native resume record", prepared.record.discard());
+                discard_record(prepared.record);
             }
         }
         self.reconnect_after_restart(request.target, request.original, reason, lost);
@@ -1033,6 +1138,9 @@ impl App {
     /// with recovery's backoff.
     pub(super) fn leave_source_for_recovery(&mut self, diagnostic: &str, now: Instant) {
         self.detach_for_exec(Instant::now() + FORWARD_RELEASE_LIMIT);
+        if self.exit_requested {
+            return;
+        }
         self.resume_restart_recovery(diagnostic, now);
     }
 
@@ -1070,6 +1178,9 @@ impl App {
             // A remote reconnect staged beside its source (#260) releases that forward
             // gracefully, as before an exec.
             self.detach_for_exec(Instant::now() + FORWARD_RELEASE_LIMIT);
+            if self.exit_requested {
+                return;
+            }
         }
         self.startup_error = Some(failed.reconnect_failed_text(&error, self.paths.log_file()));
         self.error_title = "Yinz: update failed".to_owned();
@@ -1077,6 +1188,34 @@ impl App {
         self.error = Some(error.context("reconnect after a failed native restart"));
         self.release_error_window_state();
         self.show_error_window();
+    }
+
+    // The scoped worker borrows only launch state. A signal must close all forwards before
+    // joining it, even when the record or the publisher is still waiting for its peer.
+    fn launch_step<T: Send>(&mut self, task: impl FnOnce() -> Result<T> + Send) -> Result<T> {
+        std::thread::scope(|scope| {
+            let (send, done) = mpsc::channel();
+            let worker = std::thread::Builder::new()
+                .name("native-restart-launch".into())
+                .spawn_scoped(scope, move || {
+                    let _ = send.send(task());
+                })
+                .context("start native restart launch step")?;
+            let result = loop {
+                self.stop_if_cancelled();
+                match done.recv_timeout(DEPARTURE_POLL) {
+                    Ok(result) => break result,
+                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        break Err(anyhow!("native launch worker stopped"))
+                    },
+                }
+            };
+            worker
+                .join()
+                .map_err(|_| anyhow!("native launch worker panicked"))?;
+            result
+        })
     }
 
     fn launch(
@@ -1118,19 +1257,29 @@ impl App {
         else {
             bail!("the prepared native restart disappeared");
         };
-        let authorized = prepared
-            .record
-            .authorize(Direction::Forward, &grant.claim)
-            .and_then(|ticket| {
-                prepared
-                    .record
-                    .wait_unclaimed(deadline.min(Instant::now() + UNCLAIMED_LIMIT))?;
-                anyhow::ensure!(
-                    Instant::now() < deadline,
-                    "the native launch exceeded its time limit"
-                );
-                Ok(ticket)
-            });
+        if self.stop_if_cancelled() {
+            self.keep_record(Some(prepared.record));
+            return Ok(());
+        }
+        let authorized = self.launch_step(|| {
+            prepared
+                .record
+                .authorize(Direction::Forward, &grant.claim)
+                .and_then(|ticket| {
+                    prepared
+                        .record
+                        .wait_unclaimed(deadline.min(Instant::now() + UNCLAIMED_LIMIT))?;
+                    anyhow::ensure!(
+                        Instant::now() < deadline,
+                        "the native launch exceeded its time limit"
+                    );
+                    Ok(ticket)
+                })
+        });
+        if self.stop_if_cancelled() {
+            self.keep_record(Some(prepared.record));
+            return Ok(());
+        }
         let ticket = match authorized {
             Ok(ticket) => ticket,
             Err(error) => {
@@ -1139,6 +1288,10 @@ impl App {
             },
         };
         let restarting = self.send_update_reply(token, Ok(ClientReply::Restarting));
+        if self.stop_if_cancelled() {
+            self.keep_record(Some(prepared.record));
+            return Ok(());
+        }
         if let Err(error) = restarting {
             self.fail_restart(request, error, Some(prepared), true);
             return Ok(());
@@ -1146,7 +1299,12 @@ impl App {
         #[cfg(target_os = "linux")]
         let released = match (&prepared.lease.control, &prepared.lease.prepared) {
             (Some(control), Some(_)) => {
-                match control.release_for_exec(&prepared.record.path(), original, deadline) {
+                let path = prepared.record.path();
+                match self.launch_step(|| control.release_for_exec(&path, original, deadline)) {
+                    Err(_) if self.stop_if_cancelled() => {
+                        self.keep_record(Some(prepared.record));
+                        return Ok(());
+                    },
                     Ok(()) => true,
                     Err(error) => {
                         self.fail_restart(request, error, Some(prepared), true);
@@ -1156,19 +1314,40 @@ impl App {
             },
             _ => false,
         };
-        self.parked.clear();
-        self.detach_for_exec(detach_limit(Instant::now(), deadline));
-        // The new image could not reap a staged switch's `ssh`, or what an earlier recovery is
-        // still releasing. A failed exec keeps this image, where the switch's update jobs would
-        // have an owner that is gone.
-        if let Some(pending) = self.pending_switch.take() {
-            self.retire_updates(pending.id);
+        if !self.stop_if_cancelled() {
+            self.evict_bookmarks(|_| true, Instant::now() + DETACH_WRITE_LIMIT, 0);
         }
-        self.teardowns.join();
+        if !self.stop_if_cancelled() {
+            self.requests.detach();
+            self.retire_updates(self.connection_id);
+            let done = self.start_departure(detach_limit(Instant::now(), deadline));
+            if let Some(pending) = self.pending_switch.take() {
+                self.tear_down_switch(pending);
+            }
+            self.wait_departure(done);
+            self.teardowns.join();
+        }
+        if self.stop_if_cancelled() {
+            #[cfg(target_os = "linux")]
+            if released {
+                self.reclaim_lease(&prepared, &ticket);
+            }
+            self.keep_record(Some(prepared.record));
+            return Ok(());
+        }
         mark_close_on_exec()
             .context("close inherited descriptors on exec")
             .non_fatal();
+        if self.stop_if_cancelled() {
+            #[cfg(target_os = "linux")]
+            if released {
+                self.reclaim_lease(&prepared, &ticket);
+            }
+            self.keep_record(Some(prepared.record));
+            return Ok(());
+        }
         let error = (self.exec)(&prepared.record, &prepared.forward, &ticket, &grant);
+        self.stop_if_cancelled();
         log::error!("native restart exec failed: {error:#}");
         #[cfg(feature = "attachment-test-support")]
         self.restart_failures.push(format!("{error:#}"));
@@ -1177,18 +1356,20 @@ impl App {
             self.reclaim_lease(&prepared, &ticket);
         }
         let Prepared { record, lease, .. } = prepared;
-        #[cfg(target_os = "linux")]
-        if !released {
-            lease.cancel();
-        }
-        #[cfg(not(target_os = "linux"))]
-        lease.cancel();
+        drop(lease);
         if retryable(&error) {
             self.keep_record(Some(record));
         } else {
-            log_cleanup("refused native resume record", record.discard());
+            discard_record(record);
         }
-        self.reconnect_after_restart(request.target, request.original, refusal_text(&error), None);
+        if !self.stop_if_cancelled() {
+            self.reconnect_after_restart(
+                request.target,
+                request.original,
+                refusal_text(&error),
+                None,
+            );
+        }
         Ok(())
     }
 
@@ -1209,10 +1390,37 @@ impl App {
     /// adoption calls this after installing its destination's interrupt. Without a forward,
     /// the attachment is dropped, which detaches it.
     pub(super) fn release_source(&mut self, deadline: Instant) {
+        let done = self.start_departure(deadline);
+        self.wait_departure(done);
+    }
+
+    fn start_departure(&mut self, deadline: Instant) -> Option<mpsc::Receiver<()>> {
         let limit = deadline.min(Instant::now() + FORWARD_RELEASE_LIMIT);
-        if let Some(source) = self.detach_source(limit) {
-            source.release(limit, || false);
+        let source = self.detach_source(limit)?;
+        Some(self.teardowns.release_departing(
+            source,
+            limit,
+            self.requests.shutdown.clone(),
+            self.attachment.clone(),
+            #[cfg(test)]
+            self.recovery_observer.clone(),
+        ))
+    }
+
+    fn wait_departure(&mut self, done: Option<mpsc::Receiver<()>>) {
+        if let Some(done) = done {
+            while !self.switch_cancelled() {
+                match done.recv_timeout(DEPARTURE_POLL) {
+                    Ok(()) => break,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        log::warn!("native departure worker stopped without reporting completion");
+                        break;
+                    },
+                    Err(mpsc::RecvTimeoutError::Timeout) => {},
+                }
+            }
         }
+        self.stop_if_cancelled();
     }
 
     /// Write the detach on the current attachment, by `limit` and within [`DETACH_WRITE_LIMIT`], and
@@ -1235,6 +1443,8 @@ impl App {
             messages,
             detached,
             forward,
+            #[cfg(test)]
+            peer_wait: OBSERVE_CLOSE.take(),
         })
     }
 
@@ -1275,13 +1485,7 @@ impl App {
             self.abandon_stage(restart.stage, false);
         }
         if let Some(record) = self.native_record.take() {
-            match yinz_client::update::resume::discard_unclaimed(&record.path()) {
-                Ok(outcome) => log_cleanup("unclaimed native resume record", outcome),
-                Err(error) => log::warn!(
-                    "keeping native resume record {}: {error:#}",
-                    record.hand_off().display()
-                ),
-            }
+            discard_record(record);
         }
     }
 }

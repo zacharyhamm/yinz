@@ -68,6 +68,13 @@ the transfer. A remote pane whose connection is down stops the update until it i
 closed (see
 [Remote panes after a lost connection](REMOTE_SESSIONS.md#remote-panes-after-a-lost-connection)).
 
+A hidden native bookmark disconnects when asked for update inventory. During
+target selection or preparation, a failed client inventory request or poll
+triggers a fresh participant check. The coordinator records the departure
+and continues only if the same server confirms that the client is gone.
+A connected client's failure still stops the update. This exception applies
+only to inventory. The saved bookmark number remains available.
+
 ## Native windows
 
 An interactive native window, a graphical window started by the `yinz` CLI,

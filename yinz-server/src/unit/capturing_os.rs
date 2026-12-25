@@ -27,6 +27,7 @@ type CapturedClientMessages = Watched<HashMap<ClientId, Vec<ServerToClientMsg>>>
 #[derive(Clone, Default)]
 pub(crate) struct CapturingOs {
     pub(crate) server_to_client_messages: CapturedClientMessages,
+    pub(crate) on_remove: Option<std::sync::Arc<dyn Fn(ClientId) + Send + Sync>>,
     pub(crate) fail_client: Option<ClientId>,
     pub(crate) refused: Watched<Option<(ClientId, u64, std::time::Instant)>>,
     pub(crate) removed_clients: Watched<Vec<ClientId>>,
@@ -135,6 +136,9 @@ impl ClientTransport for CapturingOs {
         unimplemented!()
     }
     fn remove_client(&mut self, client_id: ClientId) -> Result<()> {
+        if let Some(observer) = &self.on_remove {
+            observer(client_id);
+        }
         self.removed_clients.lock().push(client_id);
         Ok(())
     }

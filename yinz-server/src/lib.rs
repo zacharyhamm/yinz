@@ -637,6 +637,7 @@ fn remove_client_and_flush_forwards(
             .context("invalidate the departing attachment")?;
         let provisional = state.provisional.remove(&client_id);
         state.attachments.retire_attachment(client_id);
+        state.update_requests.disconnect(client_id);
         drop(state);
         if let Some(transport) = provisional {
             transport.abort();
@@ -1313,6 +1314,7 @@ pub(crate) struct SessionState {
     /// Attached clients that advertised `CliAssets::supports_open_url`.
     open_url_clients: HashSet<ClientId>,
     session_requests: PendingSessionRequests,
+    update_requests: update::PendingRequests,
     update_client_assets: HashMap<ClientId, CliAssets>,
     update_startup_assets: Option<CliAssets>,
     update_executable: Option<PathBuf>,
@@ -1346,6 +1348,7 @@ impl SessionState {
             session_request_clients: HashSet::new(),
             open_url_clients: HashSet::new(),
             session_requests: HashMap::new(),
+            update_requests: Default::default(),
             update_client_assets: HashMap::new(),
             update_startup_assets: None,
             update_control_socket: None,
@@ -1368,6 +1371,7 @@ impl SessionState {
         let client_id = ClientId::for_attachment(id, generation);
         if let Some(previous) = self.attachments.register_attachment(client_id) {
             self.interactive_clients.remove(&previous);
+            self.update_requests.disconnect(previous);
             self.forget_session_requests(previous);
             self.clear_last_active_client(previous);
         }
@@ -1447,6 +1451,7 @@ impl SessionState {
 
     fn retire_interactive(&mut self, client_id: ClientId) -> Vec<u32> {
         self.interactive_clients.remove(&client_id);
+        self.update_requests.disconnect(client_id);
         self.forget_session_requests(client_id);
         self.clear_last_active_client(client_id);
         let stuck: Vec<u32> = self
@@ -1500,6 +1505,7 @@ impl SessionState {
     pub fn convert_client_to_watcher(&mut self, client_id: ClientId) {
         self.clients.remove(&client_id);
         self.interactive_clients.remove(&client_id);
+        self.update_requests.disconnect(client_id);
         self.forget_session_requests(client_id);
         self.watchers.insert(client_id);
     }
@@ -1933,7 +1939,6 @@ fn run_server(
     let mut exit_reason = "server instruction channel closed";
     let mut starting_session = None;
     let mut kill_session = false;
-    let mut update_requests = update::PendingRequests::default();
     let mut kill_completion_clients = Vec::new();
     let mut kill_progress_clients = Vec::new();
     // Until a first client has initialised the session, the wait is bounded by
@@ -3371,18 +3376,20 @@ fn run_server(
                         client,
                         request,
                         reply,
-                        &mut update_requests,
                         &mut os_input,
                         &session_state,
                         &session_data,
                     );
                 },
                 ServerInstruction::UpdateReply(client, reply) => {
+                    let mut state = session_state
+                        .write()
+                        .to_anyhow()
+                        .context("route client update reply")?;
                     if let Ok(yinz_types::update_client::ClientReply::Resumed {
                         operation,
                         source_client,
                     }) = &reply.result
-                        && let Ok(mut state) = session_state.write()
                         && state.is_interactive(&client)
                         && state.update_client_assets.get(&client).is_some_and(|a| {
                             update::update_participant(a)
@@ -3395,7 +3402,7 @@ fn run_server(
                     {
                         state.observe_resumed(client, (operation.clone(), *source_client));
                     }
-                    update_requests.answer(client, reply);
+                    state.update_requests.answer(client, reply);
                 },
                 ServerInstruction::NativeTransition { client, request } => {
                     let transition = request.transition;
@@ -3834,6 +3841,7 @@ fn run_server(
         }
     };
     if let Ok(mut state) = session_state.write() {
+        state.update_requests.shutdown();
         for (_, (sender, _)) in state.session_requests.drain() {
             let _ = sender.send(Err("Session is shutting down".into()));
         }

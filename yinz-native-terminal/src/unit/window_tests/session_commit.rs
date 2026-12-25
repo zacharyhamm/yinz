@@ -777,16 +777,27 @@ impl Update {
 
     /// Prepare a restart of the session `name` until the window holds it. Returns its record.
     fn prepare(&self, source: &mut Source, name: &str) -> PathBuf {
+        self.start(source, name, None);
+        Self::collect(source)
+    }
+
+    fn start(&self, source: &mut Source, name: &str, record: Option<PathBuf>) {
+        let token = self.publish_build(source);
+        self.restart(source, name, record, &token);
+    }
+
+    fn publish_build(&self, source: &mut Source) -> String {
         use update_client::{ClientReply, ClientRequest, ParticipantRequest};
         let publish = ParticipantRequest::Publish {
             operation: self.operation.clone(),
         };
-        Self::send(source, "publish", ClientRequest::Participant(publish));
+        let token = uuid::Uuid::new_v4().to_string();
+        Self::send(source, &token, ClientRequest::Participant(publish));
         assert_eq!(Self::reply(source).result, Ok(ClientReply::Pending));
         let end = Instant::now() + default_timeout();
         loop {
             let poll = ClientRequest::Poll {
-                token: "publish".into(),
+                token: token.clone(),
             };
             Self::send(source, "poll", poll);
             match Self::reply(source).result {
@@ -796,8 +807,13 @@ impl Update {
             assert!(Instant::now() < end, "the publication never finished");
             std::thread::park_timeout(Duration::from_millis(5));
         }
+        token
+    }
+
+    fn restart(&self, source: &mut Source, name: &str, record: Option<PathBuf>, token: &str) {
+        use update_client::ClientRequest;
         let restart = ClientRequest::Restart {
-            native: Some(update_client::NativeRestart { record: None }),
+            native: Some(update_client::NativeRestart { record }),
             operation: self.operation.clone(),
             source_client: ORIGINAL,
             executable: self.executable.clone(),
@@ -806,7 +822,11 @@ impl Update {
                 ..Default::default()
             },
         };
-        Self::send(source, "restart", restart);
+        Self::send(source, &format!("restart-{token}"), restart);
+    }
+
+    fn collect(source: &mut Source) -> PathBuf {
+        use update_client::ClientReply;
         let end = Instant::now() + PREPARE_LIMIT + Duration::from_secs(5);
         while source.app.restart.as_ref().is_some_and(|it| !it.held()) {
             assert!(Instant::now() < end, "the restart never prepared");
@@ -821,10 +841,11 @@ impl Update {
 
     /// Launch the held restart, whose exec fails. The session closes the detached attachment.
     fn fail_exec(&self, source: &mut Source) {
-        source.app.exec = refuse_exec;
-        let (unused, _) = std::os::unix::net::UnixStream::pair().unwrap();
-        let session = session_end(source.follow(RemotePeer::new(unused)), true);
-        let launch = update_client::ClientRequest::NativeLaunch {
+        self.fail_generation(source, 1);
+    }
+
+    fn launch(&self, generation: u32) -> update_client::ClientRequest {
+        update_client::ClientRequest::NativeLaunch {
             operation: self.operation.clone(),
             source_client: ORIGINAL,
             grant: NativeGrant {
@@ -833,14 +854,21 @@ impl Update {
                 source_client: ORIGINAL,
                 claim: NativeClaim {
                     attempt: uuid::Uuid::new_v4(),
-                    generation: 1,
+                    generation,
                     destination: yinz_types::session_update::ServerIdentity {
                         server_pid: 1,
                         server_instance: "session-commit-destination".into(),
                     },
                 },
             },
-        };
+        }
+    }
+
+    fn fail_generation(&self, source: &mut Source, generation: u32) {
+        source.app.exec = checked_exec;
+        let (unused, _) = std::os::unix::net::UnixStream::pair().unwrap();
+        let session = session_end(source.follow(RemotePeer::new(unused)), true);
+        let launch = self.launch(generation);
         Self::send(source, "launch", launch);
         let (replies, _peer) = session.join().unwrap();
         assert_eq!(
@@ -1157,6 +1185,42 @@ fn bookmark_slots_persist_reuse_holes_and_preserve_bad_data() {
     bookmark_key(&mut source, "b");
     assert_eq!(bookmarks::load(&dir).unwrap()[0].slot, 1);
     let file = dir.join("session-bookmarks.json");
+    let mut expected = bookmarks::load(&dir).unwrap();
+    for slot in 2..=9 {
+        let name = format!("local-{slot}");
+        source.app.args.session_name = Some(name.clone());
+        bookmark_key(&mut source, "b");
+        expected.push(yinz_types::session_destination::Bookmark {
+            destination: Destination::Local,
+            name,
+            slot,
+        });
+        assert_eq!(bookmarks::load(&dir).unwrap(), expected);
+    }
+    let full = std::fs::read(&file).unwrap();
+    source.app.args.session_name = Some("tenth".into());
+    bookmark_key(&mut source, "b");
+    assert!(source
+        .app
+        .switch_notice
+        .as_deref()
+        .unwrap()
+        .contains("All nine"));
+    assert_eq!(std::fs::read(&file).unwrap(), full);
+    let clear = keyboard::Press::new(
+        Key::Character("5".into()),
+        ModifiersState::CONTROL | ModifiersState::SHIFT | ModifiersState::ALT,
+    );
+    source.app.key_pressed(&clear, false).unwrap();
+    let mut replacement = expected.remove(4);
+    assert_eq!(bookmarks::load(&dir).unwrap(), expected);
+    replacement.name = "tenth".into();
+    expected.push(replacement);
+    bookmark_key(&mut source, "b");
+    let mut second = Source::local();
+    second.app.paths = source.app.paths.clone();
+    assert_eq!(second.app.load_bookmarks().unwrap(), expected);
+    second.finish();
     std::fs::write(&file, "broken").unwrap();
     bookmark_key(&mut source, "b");
     assert_eq!(std::fs::read_to_string(file).unwrap(), "broken");
@@ -1179,7 +1243,11 @@ fn parked_local() -> (Source, RemotePeer) {
 
 fn move_to_next(source: &mut Source) -> RemotePeer {
     let next = LocalSession::start(source, "next");
-    let mut peer = local_ready(source, &next, "next");
+    move_to_session(source, &next)
+}
+
+fn move_to_session(source: &mut Source, next: &LocalSession) -> RemotePeer {
+    let mut peer = local_ready(source, next, "next");
     assert_eq!(commit(source, "next"), Ok(ClientReply::Complete));
     assert!(matches!(
         peer.recv(),
@@ -1783,4 +1851,1818 @@ fn a_live_bookmark_restores_its_own_settings_on_the_same_host() {
         &source.app.recovery.as_ref().unwrap().reattach
     ));
     source.finish();
+}
+
+fn ime(source: &mut Source, event: winit::event::Ime) {
+    source
+        .app
+        .event_at(WindowEvent::Ime(event), Instant::now(), || {
+            panic!("unexpected exit")
+        })
+        .unwrap();
+}
+
+fn dispatch(
+    source: &mut Source,
+    key: winit::keyboard::KeyCode,
+    logical: Key,
+    repeat: bool,
+    modifiers: ModifiersState,
+) {
+    source
+        .app
+        .dispatch_key(
+            PhysicalKey::Code(key),
+            ElementState::Pressed,
+            false,
+            repeat,
+            &keyboard::Press::new(logical, modifiers),
+            Instant::now(),
+        )
+        .unwrap();
+}
+
+#[test]
+fn bookmark_source_keeps_composition_until_retry() {
+    use winit::event::Ime;
+    const TEST: &str =
+        "window::tests::session_commit::bookmark_source_keeps_composition_until_retry";
+    if stub_ssh() {
+        return;
+    }
+    for empty in [false, true] {
+        let mut source = Move::SshToLocal.source(TEST, "work", &Replacements::default());
+        let id = source.app.connection_id;
+        let mut writer = Source::local();
+        writer.app.paths = source.app.paths.clone();
+        if !empty {
+            bookmark_key(&mut source, "b");
+        }
+        let mut next = Next::prepare(&mut source, Move::SshToLocal, TEST);
+        assert!(!source.app.pending_switch.as_ref().unwrap().bookmark);
+        if empty {
+            writer.app.endpoint = session::Endpoint::Forwarded(Some("host".into()));
+            writer.app.args.session_name = Some("work".into());
+            bookmark_key(&mut writer, "b");
+        }
+        assert_eq!(source.app.load_bookmarks().unwrap().len(), 1);
+        ime(&mut source, Ime::Preedit("old".into(), None));
+        if empty {
+            ime(&mut source, Ime::Preedit(String::new(), None));
+        }
+        assert!(commit(&mut source, "a").unwrap_err().contains("composing"));
+        assert_eq!(next.peer.recv(), ClientToServerMsg::ClientExited);
+        assert_eq!(source.app.connection_id, id);
+        assert!(source.app.parked.is_empty() && source.forward().unwrap().alive());
+        cancel(&mut source, "a");
+        ime(&mut source, Ime::Commit("old".into()));
+        assert_eq!(source.peer.recv(), ClientToServerMsg::Text("old".into()));
+        drain_wakes(&mut source);
+        source.assert_unswitched();
+        let mut next = Next::prepare_beside(&mut source, Move::SshToLocal, TEST, next.local);
+        assert_eq!(commit(&mut source, "a"), Ok(ClientReply::Complete));
+        next.assert_confirmed(MEASURED);
+        let mut remote = source.follow(next.peer);
+        assert_eq!(
+            remote.recv(),
+            ClientToServerMsg::HostTerminalFocusChanged { focused: false }
+        );
+        assert_eq!(source.app.parked[0].pending.id, id);
+        ime(&mut source, Ime::Preedit("new".into(), None));
+        ime(&mut source, Ime::Commit("new".into()));
+        assert_eq!(source.peer.recv(), ClientToServerMsg::Text("new".into()));
+        source.assert_live();
+        bookmark_key(&mut source, "1");
+        assert_eq!(source.app.connection_id, id);
+        assert_eq!(
+            remote.recv(),
+            ClientToServerMsg::HostTerminalFocusChanged { focused: true }
+        );
+        writer.finish();
+        source.finish();
+    }
+}
+
+#[test]
+fn bookmark_held_keys_and_composition_stay_with_the_source() {
+    use winit::{event::Ime, keyboard::KeyCode};
+    use yinz_types::data::BareKey;
+    let chord = ModifiersState::SHIFT | ModifiersState::CONTROL;
+    let plain = ModifiersState::empty();
+    let enter = Key::Named(NamedKey::Enter);
+    for fresh in [false, true] {
+        let (mut source, mut old) = parked_local();
+        let local = if fresh {
+            old.send(ServerToClientMsg::Exit {
+                exit_reason: ExitReason::Normal,
+            });
+            source.pump("the old reader to close", |app| app.parked.is_empty());
+            Some(LocalSession::start(&source, "source"))
+        } else {
+            None
+        };
+        ime(&mut source, Ime::Preedit("text".into(), None));
+        dispatch(
+            &mut source,
+            KeyCode::Digit1,
+            Key::Character("1".into()),
+            false,
+            chord,
+        );
+        assert!(source
+            .app
+            .switch_notice
+            .as_deref()
+            .unwrap()
+            .contains("composing"));
+        ime(&mut source, Ime::Commit("text".into()));
+        assert_eq!(source.peer.recv(), ClientToServerMsg::Text("text".into()));
+        dispatch(
+            &mut source,
+            KeyCode::Digit1,
+            Key::Character("1".into()),
+            true,
+            plain,
+        );
+        dispatch(&mut source, KeyCode::Enter, enter.clone(), false, plain);
+        source.assert_received(BareKey::Enter);
+        for refuse in [true, false] {
+            if let Some(local) = &local {
+                assert_eq!(
+                    prepare(
+                        &mut source,
+                        "back",
+                        target(Destination::CurrentServer, "source")
+                    ),
+                    Ok(ClientReply::Pending)
+                );
+                (old, _) = local.open(&mut source);
+                negotiate_local(&mut source, &mut old);
+                draw(&mut source, &mut old);
+            } else {
+                prepare_return(&mut source);
+            }
+            if refuse {
+                dispatch(
+                    &mut source,
+                    KeyCode::Quote,
+                    Key::Dead(Some('´')),
+                    false,
+                    plain,
+                );
+                assert!(commit(&mut source, "back")
+                    .unwrap_err()
+                    .contains("composing"));
+                if fresh {
+                    assert_eq!(old.recv(), ClientToServerMsg::ClientExited);
+                }
+                ime(&mut source, Ime::Disabled);
+                source.app.composition.resolve();
+                dispatch(&mut source, KeyCode::Enter, enter.clone(), true, plain);
+                source.assert_received(BareKey::Enter);
+                continue;
+            }
+            dispatch(
+                &mut source,
+                KeyCode::KeyX,
+                Key::Character("x".into()),
+                false,
+                plain,
+            );
+            source.assert_received(BareKey::Char('x'));
+            assert_eq!(commit(&mut source, "back"), Ok(ClientReply::Complete));
+        }
+        assert_eq!(
+            old.recv(),
+            ClientToServerMsg::HostTerminalFocusChanged { focused: true }
+        );
+        if fresh {
+            assert_eq!(old.recv(), ClientToServerMsg::RenderFrameAck { seq: 9 });
+        }
+        source.follow(old);
+        source
+            .app
+            .dispatch_key(
+                PhysicalKey::Code(KeyCode::Enter),
+                ElementState::Released,
+                true,
+                false,
+                &keyboard::Press::new(enter.clone(), plain),
+                Instant::now(),
+            )
+            .unwrap();
+        dispatch(&mut source, KeyCode::Enter, enter.clone(), true, plain);
+        dispatch(
+            &mut source,
+            KeyCode::KeyX,
+            Key::Character("X".into()),
+            true,
+            ModifiersState::SHIFT,
+        );
+        source.assert_live();
+        source
+            .app
+            .dispatch_key(
+                PhysicalKey::Code(KeyCode::Enter),
+                ElementState::Released,
+                false,
+                false,
+                &keyboard::Press::new(enter.clone(), plain),
+                Instant::now(),
+            )
+            .unwrap();
+        dispatch(&mut source, KeyCode::Enter, enter.clone(), false, plain);
+        source.assert_received(BareKey::Enter);
+        dispatch(
+            &mut source,
+            KeyCode::KeyX,
+            Key::Character("x".into()),
+            false,
+            plain,
+        );
+        source.assert_received(BareKey::Char('x'));
+        source.assert_live();
+        source.finish();
+    }
+}
+
+fn host_query(token: u32, cell: bool) -> ServerToClientMsg {
+    ServerToClientMsg::ForwardQueryToHost {
+        token,
+        query_bytes: if cell { b"\x1b[16t" } else { b"\x1b[14t" }.to_vec(),
+        resolve_async: false,
+    }
+}
+
+fn expect_pixels(peer: &mut RemotePeer, token: u32, expected: &str) {
+    assert_eq!(
+        peer.recv(),
+        ClientToServerMsg::ForwardedReplyFromHost {
+            token,
+            reply_bytes: expected.as_bytes().to_vec()
+        }
+    );
+}
+
+fn expect_geometry(peer: &mut RemotePeer, geometry: Geometry) {
+    for message in geometry.messages(None) {
+        assert_eq!(peer.recv(), message);
+    }
+}
+
+// Replace only the destination's writer and reader queue. The original peer stays open.
+struct Blocked {
+    writer: Sender,
+    socket: std::os::unix::net::UnixStream,
+    peer: RemotePeer,
+    bytes: usize,
+    tx: Option<ReaderSender>,
+    _old: (Option<AttachedSender>, ReaderMessages),
+}
+
+impl Blocked {
+    fn new(pending: &mut PendingSwitch) -> Self {
+        use interprocess::os::unix::uds_local_socket::Stream;
+        let (socket, read) = std::os::unix::net::UnixStream::pair().unwrap();
+        let bytes = fill_send_buffer(&socket);
+        let writer = Arc::new(Mutex::new(yinz_ipc::ipc::IpcSenderWithContext::new(
+            Stream::from(socket.try_clone().unwrap()).into(),
+        )));
+        let (tx, messages) = reader_queue();
+        assert_eq!(socket.write_timeout().unwrap(), None);
+        Self {
+            writer: writer.clone(),
+            socket,
+            peer: RemotePeer::new(read),
+            bytes,
+            tx: Some(tx),
+            _old: (
+                pending.sender.replace(AttachedSender(writer)),
+                std::mem::replace(&mut pending.messages, messages),
+            ),
+        }
+    }
+
+    fn wait(&self) {
+        let end = Instant::now() + default_timeout();
+        while self.socket.write_timeout().unwrap().is_none() || self.writer.try_lock().is_ok() {
+            assert!(
+                Instant::now() < end,
+                "destination did not block in its first write"
+            );
+            std::thread::yield_now();
+        }
+    }
+
+    fn unblock(&mut self) {
+        use std::io::Read;
+        self.peer
+            .raw
+            .set_read_timeout(Some(default_timeout()))
+            .unwrap();
+        self.peer.raw.read_exact(&mut vec![0; self.bytes]).unwrap();
+    }
+}
+
+fn switch_back(source: &mut Source, prepared: bool) -> Answer {
+    if !prepared {
+        bookmark_key(source, "1");
+        return Ok(ClientReply::Complete);
+    }
+    source
+        .app
+        .handle_session_request(yinz_types::session_destination::Request {
+            token: "back".into(),
+            request: ClientRequest::Switch(SwitchRequest::Commit("back".into())),
+        })
+        .unwrap();
+    let ClientToServerMsg::SessionReply(reply) = source.peer.recv() else {
+        panic!("missing answer")
+    };
+    assert_eq!(reply.token, "back");
+    reply.result
+}
+
+#[test]
+fn bookmark_host_queries_follow_reported_geometry() {
+    let original = Geometry {
+        cell: SizeInPixels {
+            width: 8,
+            height: 16,
+        },
+        grid: Size { cols: 80, rows: 24 },
+    };
+    let current = Geometry {
+        cell: SizeInPixels {
+            width: 10,
+            height: 20,
+        },
+        grid: Size { cols: 64, rows: 19 },
+    };
+    for prepared in [false, true] {
+        for cell in [false, true] {
+            let mut source = Source::local();
+            let id = source.app.connection_id;
+            source.app.publish_geometry(original).unwrap();
+            expect_geometry(&mut source.peer, original);
+            bookmark_key(&mut source, "b");
+            let mut old = move_to_next(&mut source);
+            expect_geometry(&mut source.peer, original);
+            source.app.update_fonts(1.7, 1.0);
+            source.app.publish_geometry(current).unwrap();
+            expect_geometry(&mut source.peer, current);
+            let before = if cell {
+                "\x1b[6;16;8t"
+            } else {
+                "\x1b[4;384;640t"
+            };
+            let after = if cell {
+                "\x1b[6;20;10t"
+            } else {
+                "\x1b[4;380;640t"
+            };
+            for token in 1..=3 {
+                if token == 2 {
+                    prepare_return(&mut source);
+                }
+                if token == 3 {
+                    cancel(&mut source, "back");
+                }
+                old.send(host_query(token, cell));
+                while source.wakes.recv_timeout(default_timeout()).unwrap() != id {}
+                deliver_wake(&mut source.app, id);
+                expect_pixels(&mut old, token, before);
+            }
+            source.peer.send(host_query(4, cell));
+            let active = source.app.connection_id;
+            while source.wakes.recv_timeout(default_timeout()).unwrap() != active {}
+            deliver_wake(&mut source.app, active);
+            expect_pixels(&mut source.peer, 4, after);
+            if prepared {
+                prepare_return(&mut source);
+            }
+            let pending = if prepared {
+                source.app.pending_switch.as_mut().unwrap()
+            } else {
+                &mut source.app.parked[0].pending
+            };
+            let mut blocked = Blocked::new(pending);
+            let wake = source.app.wake_reader.clone();
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    blocked.wait();
+                    let tx = blocked.tx.as_ref().unwrap();
+                    tx.send(Ok(host_query(5, cell))).unwrap();
+                    tx.send(Ok(frame(10))).unwrap();
+                    wake(id);
+                    wake(id);
+                    blocked.unblock();
+                });
+                assert_eq!(
+                    switch_back(&mut source, prepared),
+                    Ok(ClientReply::Complete)
+                );
+            });
+            assert_eq!(
+                blocked.peer.recv(),
+                ClientToServerMsg::HostTerminalFocusChanged { focused: true }
+            );
+            expect_geometry(&mut blocked.peer, current);
+            expect_pixels(&mut blocked.peer, 5, after);
+            assert_eq!(
+                blocked.peer.recv(),
+                ClientToServerMsg::RenderFrameAck { seq: 10 }
+            );
+            assert_eq!(blocked.socket.write_timeout().unwrap(), None);
+            assert_eq!(source.app.connection_id, id);
+            drain_wakes(&mut source);
+            source
+                .app
+                .handle_message(host_query(6, cell), || panic!())
+                .unwrap();
+            expect_pixels(&mut blocked.peer, 6, after);
+            assert_eq!(first_cell(&source.app), 'k');
+            source.finish();
+        }
+    }
+    let (mut source, mut old) = parked_local();
+    let id = source.app.parked[0].pending.id;
+    let metrics = source.app.cache.metrics();
+    source.app.update_fonts(1.8, 1.0);
+    assert_ne!(metrics.width, source.app.cache.metrics().width);
+    old.send(host_query(7, true));
+    while source.wakes.recv_timeout(default_timeout()).unwrap() != id {}
+    bookmark_key(&mut source, "1");
+    expect_pixels(
+        &mut old,
+        7,
+        &format!("\x1b[6;{};{}t", metrics.height, metrics.width),
+    );
+    assert_eq!(
+        old.recv(),
+        ClientToServerMsg::HostTerminalFocusChanged { focused: true }
+    );
+    source.finish();
+}
+
+#[test]
+fn fresh_bookmark_checks_reader_at_handoff() {
+    for prepared in [false, true] {
+        for outcome in ["end", "read", "closed", "buffered", "full", "healthy"] {
+            let (mut source, _old) = parked_local();
+            source.app.retain_bookmarks(&[]);
+            let current = source.app.connection_id;
+            let session = LocalSession::start(&source, "source");
+            if prepared {
+                assert_eq!(
+                    prepare(
+                        &mut source,
+                        "back",
+                        target(Destination::CurrentServer, "source")
+                    ),
+                    Ok(ClientReply::Pending)
+                );
+            } else {
+                bookmark_key(&mut source, "1");
+            }
+            let (mut peer, _) = session.open(&mut source);
+            negotiate_local(&mut source, &mut peer);
+            if prepared {
+                draw(&mut source, &mut peer);
+            }
+            let pending = source.app.pending_switch.as_mut().unwrap();
+            assert!(pending.bookmark);
+            let id = pending.id;
+            let mut blocked = Blocked::new(pending);
+            if !prepared {
+                blocked
+                    .tx
+                    .as_ref()
+                    .unwrap()
+                    .send(Ok(destination_frame()))
+                    .unwrap();
+            }
+            let wake = source.app.wake_reader.clone();
+            let success = outcome == "healthy";
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    blocked.wait();
+                    let tx = blocked.tx.take().unwrap();
+                    let exit = Ok(ServerToClientMsg::Exit {
+                        exit_reason: ExitReason::Normal,
+                    });
+                    match outcome {
+                        "closed" => {
+                            drop(tx);
+                            blocked.unblock();
+                            return;
+                        },
+                        "read" => tx.send(Err(anyhow!("destination read failed"))).unwrap(),
+                        "buffered" => {
+                            tx.send(Ok(frame(10))).unwrap();
+                            tx.send(exit).unwrap();
+                        },
+                        "full" => {
+                            tx.send(Ok(frame(10))).unwrap();
+                            tx.send(Ok(frame(11))).unwrap();
+                            tx.send_observed(exit, || blocked.unblock()).unwrap();
+                        },
+                        "healthy" => tx.send(Ok(frame(10))).unwrap(),
+                        _ => tx.send(exit).unwrap(),
+                    }
+                    blocked.tx = Some(tx);
+                    wake(id);
+                    if outcome != "full" {
+                        blocked.unblock();
+                    }
+                });
+                if prepared {
+                    let answer = switch_back(&mut source, true);
+                    assert_eq!(answer.is_ok(), success, "{answer:?}");
+                    if !success {
+                        assert_eq!(status(&mut source, "back"), answer);
+                        cancel(&mut source, "back");
+                    }
+                } else {
+                    source.app.receive_switch(id, Instant::now()).unwrap();
+                }
+            });
+            assert_eq!(
+                blocked.peer.recv(),
+                ClientToServerMsg::HostTerminalFocusChanged { focused: true }
+            );
+            assert_eq!(
+                blocked.peer.recv(),
+                ClientToServerMsg::RenderFrameAck { seq: 9 }
+            );
+            drain_wakes(&mut source);
+            if success {
+                assert_eq!(source.app.connection_id, id);
+                assert_eq!(
+                    blocked.peer.recv(),
+                    ClientToServerMsg::RenderFrameAck { seq: 10 }
+                );
+                assert_eq!(first_cell(&source.app), 'k');
+            } else {
+                assert_eq!(blocked.peer.recv(), ClientToServerMsg::ClientExited);
+                assert_eq!(source.app.connection_id, current);
+                assert!(!source.app.exit_requested);
+                source.assert_unswitched();
+            }
+            source.finish();
+        }
+    }
+}
+
+fn plain(source: &mut Source, name: &str) {
+    source
+        .app
+        .handle_message(
+            ServerToClientMsg::SwitchSession {
+                connect_to_session: SessionConnection {
+                    name: Some(name.into()),
+                    ..Default::default()
+                },
+            },
+            || panic!("switch exited"),
+        )
+        .unwrap();
+}
+
+fn checked_exec(
+    record: &yinz_client::update::resume::BoundRecord,
+    exe: &yinz_client::update::resume::PinnedExecutable,
+    ticket: &yinz_client::update::resume::AttemptTicket,
+    grant: &NativeGrant,
+) -> anyhow::Error {
+    let path = record.path();
+    let watch = yinz_client::update::resume::AttemptWatch::open(
+        &path,
+        uuid::Uuid::parse_str(&grant.operation).unwrap(),
+        ORIGINAL,
+    )
+    .unwrap();
+    assert_eq!(watch.current().unwrap().as_ref(), Some(ticket));
+    #[cfg(target_os = "linux")]
+    if let Some(value) = recorded_state(&path)
+        .get("clipboard_lease")
+        .filter(|v| !v.is_null())
+    {
+        use crate::input::clipboard_publisher::lease;
+        let leased = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(
+            lease::status(&leased).unwrap().state,
+            lease::LeaseState::Released
+        );
+    }
+    refuse_exec(record, exe, ticket, grant)
+}
+
+struct Pause {
+    events: Receiver<(&'static str, Option<PathBuf>, bool)>,
+    go: mpsc::Sender<()>,
+}
+
+impl Pause {
+    fn at(source: &mut Source, point: &'static str) -> Self {
+        let (send, events) = mpsc::channel();
+        let (go, wait) = mpsc::channel();
+        restart::OBSERVE_PREPARATION.set(Some(Box::new(move |stage, path, ok| {
+            send.send((stage, path, ok)).unwrap();
+            if stage == point {
+                wait.recv_timeout(default_timeout()).unwrap();
+            }
+        })));
+        let end = Instant::now() + default_timeout();
+        while source.app.capture_pending.is_some() {
+            assert!(Instant::now() < end);
+            source.app.restart_tick(Instant::now());
+            std::thread::yield_now();
+        }
+        let pause = Self { events, go };
+        pause.expect("start", true);
+        pause
+    }
+
+    fn expect(&self, expected: &str, success: bool) -> Option<PathBuf> {
+        let (stage, path, ok) = self.events.recv_timeout(default_timeout()).unwrap();
+        assert_eq!((stage, ok), (expected, success));
+        path
+    }
+}
+
+fn resume_parked(
+    source: &mut Source,
+    mut old: RemotePeer,
+    prepared: bool,
+    held: bool,
+) -> RemotePeer {
+    let id = source.app.parked[0].pending.id;
+    let name = source.app.parked[0].pending.destination.clone();
+    if prepared {
+        prepare_return(source);
+        assert_eq!(switch_back(source, true), Ok(ClientReply::Complete));
+    } else {
+        plain(source, &name);
+    }
+    assert_eq!(source.app.connection_id, id);
+    assert!(source.app.restart.is_none() && source.app.capture_pending.is_none());
+    assert_eq!(
+        old.recv(),
+        ClientToServerMsg::HostTerminalFocusChanged { focused: true }
+    );
+    expect_geometry(&mut old, MEASURED);
+    if held {
+        assert_eq!(
+            source.peer.recv(),
+            ClientToServerMsg::HostTerminalFocusChanged { focused: false }
+        );
+        assert_eq!(source.app.parked.len(), 1);
+    } else {
+        assert_eq!(source.peer.recv(), ClientToServerMsg::ClientExited);
+        assert!(source.peer.receiver.recv_client_msg().msg().is_none());
+        assert!(source.app.parked.is_empty());
+    }
+    let departed = source.follow(old);
+    drain_wakes(source);
+    source.app.restart_tick(Instant::now());
+    source.assert_live();
+    assert_eq!(
+        bookmarks::load(source.app.paths.data_dir()).unwrap().len(),
+        2
+    );
+    departed
+}
+
+fn finish_opening(source: &mut Source, session: &LocalSession) {
+    let (mut peer, _) = session.open(source);
+    negotiate_local(source, &mut peer);
+    peer.send(destination_frame());
+    source.pump("new attachment", |app| app.pending_switch.is_none());
+    assert_eq!(
+        peer.recv(),
+        ClientToServerMsg::HostTerminalFocusChanged { focused: true }
+    );
+    assert_eq!(peer.recv(), ClientToServerMsg::RenderFrameAck { seq: 9 });
+    source.follow(peer);
+    source.app.switch_notice = None;
+}
+
+#[test]
+fn bookmark_switch_settles_unanswered_restart() {
+    for stage in ["capture", "result", "buffered", "held"] {
+        let mut source = Source::local();
+        bookmark_key(&mut source, "b");
+        let session = LocalSession::start(&source, "next");
+        let old = move_to_session(&mut source, &session);
+        bookmark_key(&mut source, "b");
+        source.app.last_measured_geometry = Some(MEASURED);
+        let id = source.app.connection_id;
+        let update = Update::publish(&mut source);
+        update.start(&mut source, "next", None);
+        assert!(source.app.restart.is_some() && source.app.capture_pending.is_some());
+        let held = stage == "held";
+        let record = held.then(|| Update::collect(&mut source));
+        let paused = matches!(stage, "result" | "buffered").then(|| {
+            let gate = Pause::at(&mut source, stage);
+            let path = gate.expect("result", true).unwrap();
+            assert!(path.exists());
+            if stage == "buffered" {
+                gate.expect("sent", true);
+            }
+            (gate, path)
+        });
+        let _departed = resume_parked(&mut source, old, stage == "buffered", held);
+        if let Some((gate, path)) = paused {
+            if stage == "result" {
+                gate.go.send(()).unwrap();
+                gate.expect("sent", false);
+            }
+            assert!(!path.parent().unwrap().exists());
+            drain_wakes(&mut source);
+            source.assert_live();
+        }
+        if let Some(record) = record {
+            assert!(record.exists());
+            bookmark_key(&mut source, "2");
+            assert_eq!(source.app.connection_id, id);
+        } else {
+            bookmark_key(&mut source, "2");
+            finish_opening(&mut source, &session);
+            assert_ne!(source.app.connection_id, id);
+        }
+        source.finish();
+    }
+}
+
+#[test]
+fn abandoned_bookmark_restart_preserves_reused_record() {
+    use yinz_client::update::resume::{
+        native_input::BACKUP_FILE, record_recoverable, AttemptWatch,
+    };
+    for buffered in [true, false] {
+        for outcome in ["fail", "reuse", "fresh"] {
+            let mut source = Source::local();
+            #[cfg(target_os = "linux")]
+            assert!(source
+                .app
+                .clipboard
+                .lock()
+                .unwrap()
+                .lease_control()
+                .is_none());
+            source.app.last_measured_geometry = Some(MEASURED);
+            let session = LocalSession::start(&source, "source");
+            let update = Update::publish(&mut source);
+            let id = uuid::Uuid::parse_str(&update.operation).unwrap();
+            let record = update.prepare(&mut source, "source");
+            update.fail_exec(&mut source);
+            finish_opening(&mut source, &session);
+            let watch = AttemptWatch::open(&record, id, ORIGINAL).unwrap();
+            let first = watch.current().unwrap().unwrap();
+            let contents = || {
+                (
+                    std::fs::read(&record).unwrap(),
+                    std::fs::read(record.parent().unwrap().join(BACKUP_FILE)).unwrap(),
+                )
+            };
+            let before = contents();
+            bookmark_key(&mut source, "b");
+            let mut old = move_to_next(&mut source);
+            expect_geometry(&mut source.peer, MEASURED);
+            bookmark_key(&mut source, "b");
+            plain(&mut source, "source");
+            assert_eq!(
+                old.recv(),
+                ClientToServerMsg::HostTerminalFocusChanged { focused: true }
+            );
+            expect_geometry(&mut old, MEASURED);
+            let mut next = source.follow(old);
+            assert_eq!(
+                next.recv(),
+                ClientToServerMsg::HostTerminalFocusChanged { focused: false }
+            );
+            let refuse = update.executable.with_extension("refuse");
+            if outcome == "fail" {
+                std::fs::write(&refuse, []).unwrap();
+            }
+            update.start(
+                &mut source,
+                "source",
+                (outcome != "fresh").then(|| record.clone()),
+            );
+            let gate = Pause::at(&mut source, if buffered { "buffered" } else { "result" });
+            let fresh = gate.expect("result", outcome != "fail");
+            assert_eq!(fresh.is_some(), outcome == "fresh");
+            if buffered {
+                gate.expect("sent", true);
+            }
+            resume_parked(&mut source, next, false, false);
+            if outcome == "fail" {
+                std::fs::remove_file(&refuse).unwrap();
+            }
+            bookmark_key(&mut source, "1");
+            finish_opening(&mut source, &session);
+            update.start(&mut source, "source", Some(record.clone()));
+            assert_eq!(Update::collect(&mut source), record);
+            if !buffered {
+                gate.go.send(()).unwrap();
+                gate.expect("sent", false);
+            }
+            if let Some(path) = fresh {
+                assert!(!path.parent().unwrap().exists());
+            }
+            drain_wakes(&mut source);
+            assert!(record_recoverable(&record, id, ORIGINAL).unwrap());
+            assert_eq!(contents(), before);
+            assert_eq!(watch.current().unwrap().unwrap(), first);
+            update.fail_generation(&mut source, 2);
+            assert_ne!(watch.current().unwrap().unwrap(), first);
+            finish_opening(&mut source, &session);
+            assert_eq!(source.app.native_record.as_ref().unwrap().path(), record);
+            source.finish();
+            assert!(!record.parent().unwrap().exists());
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn publisher(source: &mut Source) -> Receiver<(crate::input::clipboard::ClipboardTarget, String)> {
+    use crate::input::clipboard_publisher::{lease, real_publisher, test_context, PublisherHandle};
+    let (launch, served) = real_publisher(false);
+    let handle = PublisherHandle::scripted(test_context(), launch).unwrap();
+    let mut clipboard = source.app.clipboard.lock().unwrap();
+    clipboard.bind(
+        crate::input::clipboard_context::Binding::Bound(test_context()),
+        Some(lease::ProcessIdentity::current().unwrap()),
+        true,
+    );
+    clipboard.adopt(handle, test_context());
+    clipboard.set("before");
+    assert_eq!(served.recv_timeout(default_timeout()).unwrap().1, "before");
+    served
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn abandoned_bookmark_restart_preserves_retry_lease() {
+    use crate::input::clipboard_publisher::lease;
+    for stage in ["start", "result", "buffered", "held"] {
+        let mut source = Source::local();
+        bookmark_key(&mut source, "b");
+        let session = LocalSession::start(&source, "next");
+        let old = move_to_session(&mut source, &session);
+        bookmark_key(&mut source, "b");
+        source.app.last_measured_geometry = Some(MEASURED);
+        let served = publisher(&mut source);
+        let update = Update::publish(&mut source);
+        update.start(&mut source, "next", None);
+        let gate = Pause::at(&mut source, stage);
+        let prior = (stage != "start").then(|| {
+            let path = gate.expect("result", true).unwrap();
+            let lease: lease::PublisherLease =
+                serde_json::from_value(recorded_state(&path)["clipboard_lease"].clone()).unwrap();
+            assert_eq!(
+                lease::status(&lease).unwrap().state,
+                lease::LeaseState::Prepared
+            );
+            if stage != "result" {
+                gate.expect("sent", true);
+            }
+            if stage == "held" {
+                assert_eq!(Update::collect(&mut source), path);
+            }
+            (path, lease)
+        });
+        let mut departed = resume_parked(&mut source, old, false, stage == "held");
+        bookmark_key(&mut source, "2");
+        if stage != "held" {
+            finish_opening(&mut source, &session);
+        } else {
+            assert_eq!(
+                departed.recv(),
+                ClientToServerMsg::HostTerminalFocusChanged { focused: true }
+            );
+            expect_geometry(&mut departed, MEASURED);
+            source.follow(departed);
+        }
+        update.start(&mut source, "next", None);
+        if stage == "result" {
+            let retry = Pause::at(&mut source, "running");
+            source.assert_live();
+            gate.go.send(()).unwrap();
+            gate.expect("sent", false);
+            retry.expect("result", true);
+            retry.expect("sent", true);
+        }
+        let path = Update::collect(&mut source);
+        let leased: lease::PublisherLease =
+            serde_json::from_value(recorded_state(&path)["clipboard_lease"].clone()).unwrap();
+        assert_eq!(
+            lease::status(&leased).unwrap().state,
+            lease::LeaseState::Prepared
+        );
+        if stage == "start" {
+            gate.go.send(()).unwrap();
+            assert!(gate.expect("result", false).is_none());
+            gate.expect("sent", false);
+        }
+        if let Some((old, lease)) = prior {
+            assert!(!old.parent().unwrap().exists());
+            assert!(!lease.endpoint.exists());
+        }
+        drain_wakes(&mut source);
+        assert_eq!(
+            lease::status(&leased).unwrap().state,
+            lease::LeaseState::Prepared
+        );
+        update.fail_generation(&mut source, 2);
+        finish_opening(&mut source, &session);
+        source.app.clipboard.lock().unwrap().set("after reclaim");
+        assert_eq!(
+            served.recv_timeout(default_timeout()).unwrap().1,
+            "after reclaim"
+        );
+        source.finish();
+    }
+}
+
+#[test]
+fn parked_update_poll_belongs_to_the_live_attachment() {
+    use update_client::{
+        ClientReply as Reply, ClientRequest as Request, ParticipantRequest as Work,
+    };
+    let poll = |token: &str| Request::Poll {
+        token: token.into(),
+    };
+    for route in ["digit", "palette", "hidden", "evicted", "failed"] {
+        let mut source = Source::local();
+        let _update = Update::publish(&mut source);
+        let id = source.app.connection_id;
+        bookmark_key(&mut source, "b");
+        Update::send(&mut source, "held", Request::Participant(Work::Inventory));
+        assert_eq!(Update::reply(&mut source).result, Ok(Reply::Pending));
+        let end = Instant::now() + default_timeout();
+        loop {
+            assert!(Instant::now() < end);
+            Update::send(
+                &mut source,
+                "second",
+                Request::Participant(Work::Status {
+                    operation: "other".into(),
+                }),
+            );
+            match Update::reply(&mut source).result {
+                Err(error) if error.contains("still running") => std::thread::yield_now(),
+                result => break assert_eq!(result, Ok(Reply::Pending)),
+            }
+        }
+        loop {
+            assert!(Instant::now() < end);
+            Update::send(&mut source, "settle", poll("second"));
+            match Update::reply(&mut source).result {
+                Ok(Reply::Pending) => std::thread::yield_now(),
+                result => {
+                    break assert_eq!(result, Ok(Reply::Participant(serde_json::json!("status"))))
+                },
+            }
+        }
+        let mut old = move_to_next(&mut source);
+        Update::send(&mut source, "foreign", poll("held"));
+        assert!(Update::reply(&mut source)
+            .result
+            .unwrap_err()
+            .contains("unknown"));
+        match route {
+            "digit" => bookmark_key(&mut source, "1"),
+            "palette" => {
+                prepare_return(&mut source);
+                cancel(&mut source, "back");
+                prepare_return(&mut source);
+                assert_eq!(commit(&mut source, "back"), Ok(ClientReply::Complete));
+            },
+            "hidden" => {
+                old.send(ServerToClientMsg::UpdateRequest(update_client::Request {
+                    token: "late".into(),
+                    request: poll("held"),
+                }));
+                source.pump("hidden poll retirement", |app| app.parked.is_empty());
+            },
+            "evicted" => source.app.retain_bookmarks(&[]),
+            _ => {
+                prepare_return(&mut source);
+                old.send(ServerToClientMsg::Exit {
+                    exit_reason: ExitReason::Normal,
+                });
+                Next::wait_ended(&source);
+                assert!(switch_back(&mut source, true).is_err());
+            },
+        }
+        if matches!(route, "digit" | "palette") {
+            assert_eq!(source.app.connection_id, id);
+            source.follow(old);
+            Update::send(&mut source, "late", poll("held"));
+            let reply = Update::reply(&mut source);
+            assert_eq!(reply.token, "late");
+            let Ok(Reply::Participant(value)) = reply.result else {
+                panic!("lost owner")
+            };
+            assert_eq!(value["value"], "parked");
+        } else {
+            assert_eq!(old.recv(), ClientToServerMsg::ClientExited);
+            source
+                .app
+                .updates
+                .as_mut()
+                .unwrap()
+                .reply_to(
+                    id,
+                    update_client::Request {
+                        token: "probe".into(),
+                        request: poll("held"),
+                    },
+                    |reply| {
+                        assert!(reply.result.unwrap_err().contains("unknown"));
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            source.assert_live();
+        }
+        source.finish();
+    }
+}
+
+use std::sync::atomic::{AtomicBool as Flag, Ordering as Order};
+static RELEASED: Flag = Flag::new(false);
+
+fn terminate(status: i32) -> ! {
+    std::process::exit(if status == 143 && RELEASED.load(Order::Acquire) {
+        0
+    } else {
+        1
+    })
+}
+
+fn signal() {
+    nix::sys::signal::kill(nix::unistd::Pid::this(), nix::sys::signal::Signal::SIGTERM).unwrap();
+}
+
+fn watch_signal(app: &mut App) -> (impl Drop + use<>, Receiver<()>) {
+    let mut attachment = crate::remote::Attachment::default();
+    attachment.shutdown = app.requests.shutdown.clone();
+    let attachment = Arc::new(attachment);
+    assert!(attachment.attach());
+    app.attachment = Some(attachment.clone());
+    app.requests
+        .shutdown
+        .install(&app.sender.as_ref().unwrap().0)
+        .unwrap();
+    let (wake, woken) = mpsc::channel();
+    let signals = crate::remote::graphical_signals(
+        attachment,
+        crate::remote::RemoteExit {
+            publish: |_| {},
+            terminate,
+        },
+        Box::new(move || {
+            let _ = wake.send(());
+        }),
+    )
+    .unwrap();
+    (signals, woken)
+}
+
+fn signal_complete(source: &mut Source, woken: Receiver<()>, others: &[&Fixture]) -> ! {
+    woken.recv_timeout(default_timeout()).unwrap();
+    source.app.remote_wake(|| {});
+    source.app.release_run();
+    assert_eq!(source.app.cancelled, Some(143));
+    assert!(
+        source.app.parked.is_empty()
+            && source.app.pending_switch.is_none()
+            && source.app.sender.is_none()
+    );
+    for fixture in source.forward().into_iter().chain(others.iter().copied()) {
+        assert!(fixture.reaped() && !fixture.socket().exists());
+    }
+    RELEASED.store(true, Order::Release);
+    let (_send, wait) = mpsc::channel::<()>();
+    let _ = wait.recv_timeout(default_timeout());
+    panic!("signal fallback did not run");
+}
+
+#[derive(PartialEq)]
+pub(super) enum BlockedSwitch {
+    Idle,
+    Return,
+    Target,
+    Query,
+}
+
+pub(super) fn signal_switch(case: BlockedSwitch) {
+    if stub_ssh() || yinz_test_support::reexec_test() {
+        return;
+    }
+    let thread = std::thread::current();
+    let test = thread.name().unwrap();
+    let (mut source, _remote) = if matches!(case, BlockedSwitch::Idle | BlockedSwitch::Return) {
+        (
+            Source::on_host(test, Mode::Tunnel, &Replacements::default()),
+            None,
+        )
+    } else {
+        let (source, old) = parked_remote(test, Mode::Tunnel);
+        assert!(source.app.recovery.is_none() && source.app.parked.len() == 1);
+        (source, Some(old))
+    };
+    let (_signals, woken) = watch_signal(&mut source.app);
+    let _eof = source.forward().unwrap().stall();
+    let active = source.app.connection_id;
+    let mut held = Vec::new();
+    let mut blocked = if matches!(case, BlockedSwitch::Idle | BlockedSwitch::Return) {
+        for index in 0..8 {
+            let (mut local, peer) = parked_local();
+            let mut parked = local.app.parked.pop().unwrap();
+            parked.pending.id = 100 + index;
+            parked.pending.destination = format!("parked-{index}");
+            held.push((local, peer, Blocked::new(&mut parked.pending)));
+            source.app.parked.push(parked);
+        }
+        if case == BlockedSwitch::Idle {
+            signal();
+            signal_complete(&mut source, woken, &[]);
+        }
+        held.pop().unwrap().2
+    } else {
+        let session = LocalSession::start(&source, "third");
+        if case == BlockedSwitch::Target {
+            source.peer.send(ServerToClientMsg::SwitchSession {
+                connect_to_session: SessionConnection {
+                    name: Some("third".into()),
+                    tab_position: Some(yinz_types::internal_ids::TabNumber::new(1)),
+                    ..Default::default()
+                },
+            });
+            source.pump("targeted opening", |app| app.pending_switch.is_some());
+        } else {
+            let name = source.app.args.session_name.replace("third".into());
+            bookmark_key(&mut source, "b");
+            source.app.args.session_name = name;
+            bookmark_key(&mut source, "2");
+        }
+        let (mut peer, assets) = session.open(&mut source);
+        assert!(assets.supports_session_requests);
+        negotiate_local(&mut source, &mut peer);
+        let pending = source.app.pending_switch.as_mut().unwrap();
+        assert_eq!(pending.destination, "third");
+        assert_eq!(pending.bookmark, case == BlockedSwitch::Query);
+        assert_ne!(active, pending.id);
+        let blocked = Blocked::new(pending);
+        blocked
+            .tx
+            .as_ref()
+            .unwrap()
+            .send(Ok(if case == BlockedSwitch::Query {
+                host_query(1, false)
+            } else {
+                destination_frame()
+            }))
+            .unwrap();
+        blocked
+    };
+    std::thread::scope(|scope| {
+        let blocked = &mut blocked;
+        scope.spawn(move || {
+            blocked.wait();
+            signal();
+        });
+        if case == BlockedSwitch::Return {
+            assert!(source
+                .app
+                .resume_parked(&Destination::Local, "parked-7")
+                .unwrap());
+        } else {
+            let id = source.app.pending_switch.as_ref().unwrap().id;
+            source.app.receive_switch(id, Instant::now()).unwrap();
+        }
+    });
+    assert_eq!(source.app.connection_id, active);
+    assert!(source.app.requests.shutdown.sealed());
+    assert!(blocked.socket.write_timeout().unwrap().is_some());
+    blocked.tx.take();
+    signal_complete(&mut source, woken, &[]);
+}
+
+#[derive(PartialEq, Clone, Copy)]
+pub(super) enum Overlap {
+    Recovery,
+    Cancel,
+    Staged,
+    Ordering,
+    Holder,
+    #[cfg(target_os = "linux")]
+    Publisher,
+}
+
+thread_local! {
+    static CHECK_EXEC: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+}
+
+fn overlap_exec(
+    record: &yinz_client::update::resume::BoundRecord,
+    exe: &yinz_client::update::resume::PinnedExecutable,
+    ticket: &yinz_client::update::resume::AttemptTicket,
+    grant: &NativeGrant,
+) -> anyhow::Error {
+    CHECK_EXEC.take().expect("unexpected exec")();
+    refuse_exec(record, exe, ticket, grant)
+}
+
+fn two_tunnels(test: &str) -> (Source, RemotePeer, Fixture, Replacements) {
+    let (mut source, old) = parked_remote(test, Mode::Tunnel);
+    let id = source.app.parked[0].pending.id;
+    let (forward, prepared) = Fixture::start(test, Mode::Tunnel);
+    let replacements = Replacements::default();
+    replacements.push(Ok(prepared));
+    route::answer_with(replacements.reattach());
+    assert_eq!(
+        prepare(
+            &mut source,
+            "remote",
+            target(Destination::Remote("host".into()), "work")
+        ),
+        Ok(ClientReply::Pending)
+    );
+    let mut peer = RemotePeer::new(forward.accept_peer());
+    peer.opened(&source.app.paints);
+    source.pump("remote opening", |app| {
+        app.pending_switch.as_ref().unwrap().opening.is_none()
+    });
+    negotiate(&mut source.app, &source.wakes, &mut peer);
+    draw(&mut source, &mut peer);
+    assert_eq!(commit(&mut source, "remote"), Ok(ClientReply::Complete));
+    source.follow(peer);
+    assert!(source.app.updates.is_some() && source.app.recovery.is_some());
+    assert!(source.forward().unwrap().alive() && forward.alive());
+    assert_eq!(source.app.parked[0].pending.id, id);
+    (source, old, forward, replacements)
+}
+
+fn restart_reply(peer: &mut RemotePeer) {
+    let ClientToServerMsg::UpdateReply(reply) = peer.recv() else {
+        panic!("no launch reply")
+    };
+    assert_eq!(reply.token, "launch");
+    assert_eq!(reply.result, Ok(update_client::ClientReply::Restarting));
+}
+
+fn take_peer(source: &mut Source) -> RemotePeer {
+    let (unused, _) = std::os::unix::net::UnixStream::pair().unwrap();
+    source.follow(RemotePeer::new(unused))
+}
+
+pub(super) fn restart_overlap(case: Overlap) {
+    if stub_ssh() || yinz_test_support::reexec_test() {
+        return;
+    }
+    let thread = std::thread::current();
+    let test = thread.name().unwrap();
+    let (mut source, mut old, forward, replacements) = two_tunnels(test);
+    let (_signals, woken) = watch_signal(&mut source.app);
+    let a_eof = source.forward().unwrap().stall();
+    let id = source.app.connection_id;
+    let update = Update::publish(&mut source);
+    source.app.exec = overlap_exec;
+    if matches!(case, Overlap::Recovery | Overlap::Cancel) {
+        let b_eof = forward.stall();
+        let (replacement, prepared) = Fixture::start(test, Mode::Tunnel);
+        replacements.push(Ok(prepared));
+        let token = update.publish_build(&mut source);
+        super::remote_restart::write_installation(&update.executable, false);
+        update.restart(&mut source, "work", None, &token);
+        let end = Instant::now() + default_timeout();
+        while source.app.restart.is_some() {
+            assert!(Instant::now() < end);
+            source.app.restart_tick(Instant::now());
+            std::thread::yield_now();
+        }
+        assert!(Update::reply(&mut source)
+            .result
+            .unwrap_err()
+            .starts_with("unsupported-remote-target"));
+        assert!(source.app.reconnecting_beside_source().is_some());
+        let mut peer = RemotePeer::new(replacement.accept_peer());
+        assert!(peer
+            .opened_assets(&source.app.paints)
+            .native_participant
+            .is_some());
+        negotiate(&mut source.app, &source.wakes, &mut peer);
+        let mut current = take_peer(&mut source);
+        let attachment = source.app.attachment.clone().unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                assert_eq!(current.recv(), ClientToServerMsg::ClientExited);
+                if case == Overlap::Cancel {
+                    attachment.cancel(143);
+                    a_eof();
+                } else {
+                    current.raw.shutdown(std::net::Shutdown::Both).unwrap();
+                    b_eof();
+                    signal();
+                    a_eof();
+                }
+            });
+            peer.send(destination_frame());
+            source.pump("recovery cancellation", |app| app.cancelled.is_some());
+        });
+        assert_eq!(source.app.connection_id, id);
+        if case == Overlap::Cancel {
+            assert_eq!(source.app.cancelled, Some(143));
+            assert!(source.app.pending_switch.is_none() && source.app.parked.is_empty());
+            assert!(source.forward().unwrap().reaped() && forward.reaped() && replacement.reaped());
+            source.finish();
+            return;
+        }
+        signal_complete(&mut source, woken, &[&forward, &replacement]);
+    }
+    #[cfg(target_os = "linux")]
+    let _served = (case == Overlap::Publisher).then(|| publisher(&mut source));
+    let path = update.prepare(&mut source, "work");
+    if matches!(case, Overlap::Staged | Overlap::Ordering) {
+        let parked = source.app.parked[0].pending.id;
+        assert_eq!(
+            prepare(
+                &mut source,
+                "old",
+                target(Destination::Remote("host".into()), "old")
+            ),
+            Ok(ClientReply::Ready)
+        );
+        assert_eq!(source.app.pending_switch.as_ref().unwrap().id, parked);
+        assert!(source.app.parked.is_empty());
+        Update::send(&mut source, "wrong", update.launch(0));
+        assert!(Update::reply(&mut source)
+            .result
+            .unwrap_err()
+            .contains("does not match"));
+        assert!(source.app.restart.as_ref().unwrap().held());
+    }
+    let mut peer = take_peer(&mut source);
+    let launch = update.launch(1);
+    if case == Overlap::Ordering {
+        let b_eof = forward.stall();
+        let finish_a = source.forward().unwrap().finish_stall();
+        let finish_b = forward.finish_stall();
+        let check_a = source.forward().unwrap().at_exec();
+        let check_b = forward.at_exec();
+        let (send, closed) = mpsc::channel();
+        restart::OBSERVE_CLOSE.set(Some(send));
+        let (confirm, observed) = mpsc::channel();
+        CHECK_EXEC.set(Some(Box::new(move || {
+            observed.try_recv().unwrap();
+            check_a();
+            check_b();
+        })));
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                restart_reply(&mut peer);
+                assert_eq!(peer.recv(), ClientToServerMsg::ClientExited);
+                a_eof();
+                assert_eq!(old.recv(), ClientToServerMsg::ClientExited);
+                peer.raw.shutdown(std::net::Shutdown::Both).unwrap();
+                assert!(closed.recv_timeout(default_timeout()).unwrap());
+                b_eof();
+                confirm.send(()).unwrap();
+                finish_a();
+                finish_b();
+            });
+            Update::send(&mut source, "launch", launch);
+        });
+        assert!(CHECK_EXEC.take().is_none() && source.app.recovering());
+        source.finish();
+        return;
+    }
+    std::thread::scope(|scope| {
+        match case {
+            Overlap::Holder => {
+                let holder = nix::fcntl::Flock::lock(
+                    std::fs::File::open(&path).unwrap(),
+                    nix::fcntl::FlockArg::LockExclusive,
+                )
+                .unwrap();
+                let watch = yinz_client::update::resume::AttemptWatch::open(
+                    &path,
+                    uuid::Uuid::parse_str(&update.operation).unwrap(),
+                    ORIGINAL,
+                )
+                .unwrap();
+                scope.spawn(move || {
+                    let until = Instant::now() + default_timeout();
+                    while watch.current().unwrap().is_none() {
+                        assert!(Instant::now() < until);
+                        std::thread::yield_now();
+                    }
+                    signal();
+                    a_eof();
+                    assert!(path.exists());
+                    drop(holder);
+                    assert!(peer.receiver.recv_client_msg().msg().is_none());
+                });
+            },
+            Overlap::Staged => {
+                scope.spawn(move || {
+                    restart_reply(&mut peer);
+                    assert_eq!(peer.recv(), ClientToServerMsg::ClientExited);
+                    signal();
+                    a_eof();
+                });
+            },
+            #[cfg(target_os = "linux")]
+            Overlap::Publisher => {
+                use crate::input::clipboard_publisher::RELEASE_OBSERVER;
+                let (started, wait) = mpsc::channel();
+                let (release, gate) = mpsc::channel();
+                *RELEASE_OBSERVER.lock().unwrap() = Some((
+                    uuid::Uuid::parse_str(&update.operation).unwrap(),
+                    Box::new(move || {
+                        started.send(()).unwrap();
+                        gate.recv_timeout(default_timeout()).unwrap();
+                    }),
+                ));
+                scope.spawn(move || {
+                    restart_reply(&mut peer);
+                    wait.recv_timeout(default_timeout()).unwrap();
+                    signal();
+                    a_eof();
+                    release.send(()).unwrap();
+                });
+            },
+            _ => unreachable!(),
+        }
+        Update::send(&mut source, "launch", launch);
+    });
+    assert_eq!(source.app.connection_id, id);
+    assert!(source.app.restart_recovery.is_none());
+    signal_complete(&mut source, woken, &[&forward]);
+}
+
+#[test]
+fn hidden_messages_during_focus_do_not_become_foreground_actions() {
+    for prepared in [false, true] {
+        for event in ["actions", "poll", "exit", "update"] {
+            let (mut source, _old) = parked_local();
+            source.app.set_clipboard("visible".into());
+            source.app.last_measured_geometry = Some(MEASURED);
+            if prepared {
+                prepare_return(&mut source);
+            }
+            let pending = if prepared {
+                source.app.pending_switch.as_mut().unwrap()
+            } else {
+                &mut source.app.parked[0].pending
+            };
+            let id = pending.id;
+            let mut blocked = Blocked::new(pending);
+            let wake = source.app.wake_reader.clone();
+            let clip = || ServerToClientMsg::ClipboardUpdate {
+                content: "\x1b]52;c;aGlkZGVu\x07".into(),
+            };
+            let plain_request = || ServerToClientMsg::SwitchSession {
+                connect_to_session: SessionConnection {
+                    name: Some("unwanted".into()),
+                    ..Default::default()
+                },
+            };
+            let success = matches!(event, "actions" | "poll");
+            let retry = (!prepared && !success).then(|| LocalSession::start(&source, "source"));
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    blocked.wait();
+                    let messages = match event {
+                        "actions" => vec![clip(), plain_request()],
+                        "poll" => vec![
+                            frame(10),
+                            ServerToClientMsg::SessionRequest(
+                                yinz_types::session_destination::Request {
+                                    token: "hidden".into(),
+                                    request: ClientRequest::Inventory("picker".into()),
+                                },
+                            ),
+                        ],
+                        "exit" => vec![ServerToClientMsg::Exit {
+                            exit_reason: ExitReason::Normal,
+                        }],
+                        _ => vec![ServerToClientMsg::UpdateRequest(update_client::Request {
+                            token: "hidden".into(),
+                            request: update_client::ClientRequest::Participant(
+                                update_client::ParticipantRequest::Inventory,
+                            ),
+                        })],
+                    };
+                    for message in messages {
+                        blocked.tx.as_ref().unwrap().send(Ok(message)).unwrap();
+                        wake(id);
+                    }
+                    blocked.unblock();
+                });
+                let answer = switch_back(&mut source, prepared);
+                if prepared {
+                    assert_eq!(answer.is_ok(), success);
+                }
+            });
+            assert_eq!(
+                blocked.peer.recv(),
+                ClientToServerMsg::HostTerminalFocusChanged { focused: true }
+            );
+            expect_geometry(&mut blocked.peer, MEASURED);
+            if !success {
+                assert_eq!(blocked.peer.recv(), ClientToServerMsg::ClientExited);
+                if prepared {
+                    cancel(&mut source, "back");
+                }
+                if let Some(session) = retry {
+                    let (_peer, _) = session.open(&mut source);
+                    source.escape();
+                }
+                source.assert_unswitched();
+                source.app.requests.shutdown.drain(true);
+                assert!(source.peer.receiver.recv_client_msg().msg().is_none());
+            } else {
+                drain_wakes(&mut source);
+                assert_eq!(source.app.connection_id, id);
+                assert_eq!(blocked.socket.write_timeout().unwrap(), None);
+                assert_eq!(source.app.get_clipboard().as_deref(), Some("visible"));
+                assert!(source.app.pending_switch.is_none() && source.app.switch_notice.is_none());
+                if event == "poll" {
+                    assert_eq!(
+                        blocked.peer.recv(),
+                        ClientToServerMsg::RenderFrameAck { seq: 10 }
+                    );
+                    let ClientToServerMsg::SessionReply(reply) = blocked.peer.recv() else {
+                        panic!()
+                    };
+                    assert_eq!(reply.token, "hidden");
+                    assert!(matches!(reply.result, Ok(ClientReply::Inventory(_))));
+                } else {
+                    source.app.handle_message(clip(), || panic!()).unwrap();
+                    assert_eq!(source.app.get_clipboard().as_deref(), Some("hidden"));
+                    source.app.handle_message(frame(10), || panic!()).unwrap();
+                    assert_eq!(
+                        blocked.peer.recv(),
+                        ClientToServerMsg::RenderFrameAck { seq: 10 }
+                    );
+                    let _next = LocalSession::start(&source, "unwanted");
+                    source
+                        .app
+                        .handle_message(plain_request(), || panic!())
+                        .unwrap();
+                    assert_eq!(
+                        source.app.pending_switch.as_ref().unwrap().destination,
+                        "unwanted"
+                    );
+                }
+                assert_eq!(first_cell(&source.app), 'k');
+            }
+            source.finish();
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn paste_keeps_palette_and_server_switch_input_on_the_original_session() {
+    for case in ["plain", "live", "opening", "ready"] {
+        let (mut source, mut old) = parked_local();
+        let original = source.app.connection_id;
+        let live = source.app.parked[0].pending.id;
+        let fresh = matches!(case, "opening" | "ready");
+        let session = fresh.then(|| {
+            old.send(ServerToClientMsg::Exit {
+                exit_reason: ExitReason::Normal,
+            });
+            source.pump("bookmark retirement", |app| app.parked.is_empty());
+            LocalSession::start(&source, "source")
+        });
+        let mut peer = session.as_ref().map(|local| {
+            assert_eq!(
+                prepare(
+                    &mut source,
+                    "back",
+                    target(Destination::CurrentServer, "source")
+                ),
+                Ok(ClientReply::Pending)
+            );
+            let (mut peer, _) = local.open(&mut source);
+            negotiate_local(&mut source, &mut peer);
+            if case == "ready" {
+                draw(&mut source, &mut peer);
+            }
+            peer
+        });
+        if case == "live" {
+            prepare_return(&mut source);
+        }
+        let (release, wait) = mpsc::channel();
+        source.app.start_paste(Box::new(move || {
+            wait.recv_timeout(default_timeout()).unwrap();
+            Some("draft".into())
+        }));
+        source.app.type_text(" suffix".into()).unwrap();
+        source.key(Key::Named(NamedKey::Enter));
+        if case == "plain" {
+            plain(&mut source, "source");
+            assert!(source
+                .app
+                .switch_notice
+                .as_deref()
+                .unwrap()
+                .contains("paste"));
+        } else {
+            if case == "opening" {
+                draw(&mut source, peer.as_mut().unwrap());
+            }
+            assert_eq!(status(&mut source, "back"), Ok(ClientReply::Ready));
+            assert!(commit(&mut source, "back").unwrap_err().contains("paste"));
+            cancel(&mut source, "back");
+            if let Some(peer) = &mut peer {
+                assert_eq!(peer.recv(), ClientToServerMsg::ClientExited);
+            }
+        }
+        assert!(source.app.pending_switch.is_none());
+        assert_eq!(source.app.connection_id, original);
+        release.send(()).unwrap();
+        source.pump("ordered paste", |app| !app.paste_worker.pending());
+        assert_eq!(source.peer.recv(), ClientToServerMsg::Paste("draft".into()));
+        assert_eq!(
+            source.peer.recv(),
+            ClientToServerMsg::Text(" suffix".into())
+        );
+        source.assert_received(yinz_types::data::BareKey::Enter);
+        if let Some(session) = session {
+            bookmark_key(&mut source, "1");
+            finish_opening(&mut source, &session);
+            assert_ne!(source.app.connection_id, live);
+        } else {
+            plain(&mut source, "source");
+            assert_eq!(source.app.connection_id, live);
+        }
+        source.finish();
+    }
+}
+
+#[test]
+fn native_restart_joins_a_parked_ssh_forward_before_exec() {
+    if stub_ssh() {
+        return;
+    }
+    let thread = std::thread::current();
+    let test = thread.name().unwrap();
+    let mut source = Move::LocalToSsh.source(test, "source", &Replacements::default());
+    let update = Update::publish(&mut source);
+    let mut remote = Next::prepare(&mut source, Move::LocalToSsh, test);
+    assert_eq!(commit(&mut source, "a"), Ok(ClientReply::Complete));
+    remote.assert_confirmed(MEASURED);
+    source.follow(remote.peer);
+    bookmark_key(&mut source, "b");
+    let teardown = Teardown::hold(&mut source.app);
+    let mut local = Next::prepare_beside(&mut source, Move::SshToLocal, test, remote.local);
+    assert_eq!(commit(&mut source, "a"), Ok(ClientReply::Complete));
+    local.assert_confirmed(MEASURED);
+    let mut peer = source.follow(local.peer);
+    assert_eq!(
+        peer.recv(),
+        ClientToServerMsg::HostTerminalFocusChanged { focused: false }
+    );
+    let forward = remote.forward.unwrap();
+    update.prepare(&mut source, "work");
+    assert!(forward.alive());
+    let gate = teardown.gate.clone();
+    let peer = Mutex::new(peer);
+    let detached = Arc::new(Flag::new(false));
+    let seen = detached.clone();
+    *source.app.teardowns.joining.lock().unwrap() = Some(Box::new(move || {
+        struct Release<'a>(&'a TeardownGate);
+        impl Drop for Release<'_> {
+            fn drop(&mut self) {
+                self.0.open();
+            }
+        }
+        let _release = Release(&gate);
+        assert_eq!(peer.lock().unwrap().recv(), ClientToServerMsg::ClientExited);
+        seen.store(true, Order::Release);
+    }));
+    CHECK_EXEC.set(Some(Box::new(move || {
+        assert!(detached.load(Order::Acquire));
+        assert!(forward.reaped() && !forward.socket().exists());
+    })));
+    source.app.exec = overlap_exec;
+    let session = session_end(take_peer(&mut source), true);
+    Update::send(&mut source, "launch", update.launch(1));
+    let (replies, _) = session.join().unwrap();
+    assert_eq!(
+        replies,
+        [("launch".into(), Ok(update_client::ClientReply::Restarting))]
+    );
+    assert!(CHECK_EXEC.take().is_none() && source.app.pending_switch.is_some());
+    source.finish();
+}
+
+#[test]
+fn shutdown_interrupts_staged_writes_without_promotion() {
+    for stage in ["offer", "poll", "digit", "commit", "answer"] {
+        let (mut source, _old) = parked_local();
+        let id = source.app.connection_id;
+        let shutdown = source.app.requests.shutdown.clone();
+        let session = LocalSession::start(&source, "source");
+        source.app.retain_bookmarks(&[]);
+        let commit = matches!(stage, "commit" | "answer");
+        if commit {
+            assert_eq!(
+                prepare(&mut source, "back", target(Destination::Local, "source")),
+                Ok(ClientReply::Pending)
+            );
+        } else {
+            bookmark_key(&mut source, "1");
+        }
+        let (mut peer, _) = session.open(&mut source);
+        if stage != "offer" {
+            negotiate_local(&mut source, &mut peer);
+        }
+        if commit {
+            draw(&mut source, &mut peer);
+        }
+        let pending = source.app.pending_switch.as_mut().unwrap();
+        let staged = pending.id;
+        let mut blocked = Blocked::new(pending);
+        if stage == "answer" {
+            let sender = source.app.sender.replace(pending.sender.take().unwrap());
+            pending.sender = blocked._old.0.take();
+            blocked._old.0 = sender;
+        }
+        shutdown
+            .install(&source.app.sender.as_ref().unwrap().0)
+            .unwrap();
+        if !commit {
+            let message = match stage {
+                "offer" => advertisement(Some(yinz_types::render_negotiation::REVISION)),
+                "poll" => ServerToClientMsg::UpdateRequest(update_client::Request {
+                    token: "reply".into(),
+                    request: update_client::ClientRequest::Poll {
+                        token: "job".into(),
+                    },
+                }),
+                _ => destination_frame(),
+            };
+            blocked.tx.as_ref().unwrap().send(Ok(message)).unwrap();
+        }
+        std::thread::scope(|scope| {
+            let writer = &mut blocked;
+            scope.spawn(move || {
+                writer.wait();
+                shutdown.drain(true);
+            });
+            if commit {
+                source
+                    .app
+                    .handle_session_request(yinz_types::session_destination::Request {
+                        token: "back".into(),
+                        request: ClientRequest::Switch(SwitchRequest::Commit("back".into())),
+                    })
+                    .unwrap();
+            } else {
+                source.app.receive_switch(staged, Instant::now()).unwrap();
+            }
+        });
+        assert_eq!(source.app.connection_id, id);
+        assert!(
+            source.app.exit_requested
+                && source.app.sender.is_none()
+                && source.app.pending_switch.is_none()
+        );
+        assert!(matches!(
+            nix::sys::socket::send(
+                std::os::fd::AsRawFd::as_raw_fd(&blocked.socket),
+                &[1],
+                nix::sys::socket::MsgFlags::MSG_DONTWAIT
+            ),
+            Err(nix::errno::Errno::EPIPE | nix::errno::Errno::ENOTCONN)
+        ));
+        source.finish();
+    }
+}
+
+#[test]
+fn blocked_parked_detach_leaves_time_for_a_healthy_peer() {
+    let (mut source, _old) = parked_local();
+    let (mut second, mut healthy) = parked_local();
+    let mut next = second.app.parked.pop().unwrap();
+    next.pending.id = 100;
+    let _blocked = Blocked::new(&mut source.app.parked[0].pending);
+    source.app.parked.push(next);
+    source.app.release_run();
+    source.app.release_run();
+    assert_eq!(healthy.recv(), ClientToServerMsg::ClientExited);
+    assert!(healthy.receiver.recv_client_msg().msg().is_none());
+    second.finish();
 }

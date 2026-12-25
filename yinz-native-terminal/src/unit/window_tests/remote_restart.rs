@@ -39,7 +39,7 @@ pub(super) fn installation(dir: &Path) -> PathBuf {
 
 /// Write the installation at `path`. Without `remote`, it is an older image that answers the
 /// native probe but not the remote-target probe.
-fn write_installation(path: &Path, remote: bool) {
+pub(super) fn write_installation(path: &Path, remote: bool) {
     let support = yinz_client::update::resume::support_report(true).unwrap();
     let target = if remote {
         let report = yinz_client::update::resume::remote_target_support_report(true).unwrap();
@@ -54,15 +54,22 @@ fn write_installation(path: &Path, remote: bool) {
         path,
         &format!(
             r#"
+if [ "$1" = "{publisher}" ]; then printf '%s\n' '{publisher_report}'; exit 0; fi
+if [ "$1" = "{input}" ] && [ -e "{refusal}" ]; then exit 3; fi
 if [ "$1" = "{input}" ]; then printf '%s\n' '{support}'; exit 0; fi
 {target}
 input=$(cat)
 case "$input" in
+    *'"Inventory"'*) printf '{{"Ok":{{"capabilities":{{}},"value":"parked"}}}}\n' ;;
+    *'"Status"'*) printf '{{"Ok":"status"}}\n' ;;
     *'"Publish"'*) printf '{{"Ok":"publish"}}\n' ;;
     *) exit 2 ;;
 esac
 "#,
             input = update_client::NATIVE_INPUT_SUPPORT_ARG,
+            refusal = path.with_extension("refuse").display(),
+            publisher = update_client::NATIVE_CLIPBOARD_PUBLISHER_SUPPORT_ARG,
+            publisher_report = yinz_client::update::resume::publisher_support_report(true).unwrap(),
         ),
     );
 }
@@ -1060,4 +1067,35 @@ fn remote_duration_limited_window_declines_updates() {
     assert!(!assets.supports_session_requests);
     assert!(window.app.updates.is_none());
     window.finish();
+}
+
+#[test]
+fn signal_during_recovery_release_with_parked_tunnel() {
+    super::session_commit::restart_overlap(super::session_commit::Overlap::Recovery);
+}
+
+#[test]
+fn signal_during_native_launch_with_staged_bookmark() {
+    super::session_commit::restart_overlap(super::session_commit::Overlap::Staged);
+}
+
+#[test]
+fn signal_during_native_launch_record_wait() {
+    super::session_commit::restart_overlap(super::session_commit::Overlap::Holder);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn signal_during_native_launch_publisher_release() {
+    super::session_commit::restart_overlap(super::session_commit::Overlap::Publisher);
+}
+
+#[test]
+fn remote_native_restart_launch_with_staged_bookmark_ordering() {
+    super::session_commit::restart_overlap(super::session_commit::Overlap::Ordering);
+}
+
+#[test]
+fn remote_native_restart_cancel_during_recovery_release() {
+    super::session_commit::restart_overlap(super::session_commit::Overlap::Cancel);
 }

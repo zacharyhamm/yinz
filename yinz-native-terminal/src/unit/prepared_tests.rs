@@ -72,9 +72,22 @@ fn stub_helper(listener: &UnixListener) -> ! {
         .write(true)
         .open("/dev/fd/3")
         .unwrap();
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+    let mut notice = control.try_clone().unwrap();
+    let mut ack = control.try_clone().unwrap();
+    let stall = Arc::new(AtomicBool::new(false));
+    let stalled = stall.clone();
+    let (release, finish) = channel();
     let (relayed, all_relayed) = channel();
     std::thread::spawn(move || {
         let _ = std::io::copy(&mut std::io::stdin(), &mut std::io::sink());
+        if stalled.load(Ordering::Acquire) {
+            let _ = writeln!(notice, "eof");
+            let _ = finish.recv_timeout(Duration::from_secs(10));
+        }
         // The window's last message can still be on its way to the peer. The owner kills a helper
         // that takes longer than `TUNNEL_CLOSE_LIMIT`.
         let _ = all_relayed.recv_timeout(Duration::from_secs(1));
@@ -84,6 +97,16 @@ fn stub_helper(listener: &UnixListener) -> ! {
     relay_attachment(listener, &mut control, relayed);
     for line in BufReader::new(control).lines() {
         let line = line.unwrap();
+        if line == "stall" {
+            stall.store(true, Ordering::Release);
+            writeln!(ack, "stalled").unwrap();
+            continue;
+        }
+        if line == "finish" {
+            writeln!(ack, "finishing").unwrap();
+            let _ = release.send(());
+            continue;
+        }
         if line == "exit" {
             eprintln!("Error: Lost the connection: timed out");
             std::process::exit(1);
@@ -240,6 +263,46 @@ impl Fixture {
             default_timeout(),
             |control| control.lines.iter().any(|seen| seen == line).then_some(()),
         );
+    }
+
+    pub(crate) fn finish_stall(&self) -> impl FnOnce() + Send + use<> {
+        let control = self.control.clone();
+        move || {
+            writeln!(control.lock().writer.as_mut().unwrap(), "finish").unwrap();
+            control.wait_until("tunnel finishing", default_timeout(), |control| {
+                control
+                    .lines
+                    .iter()
+                    .any(|line| line == "finishing")
+                    .then_some(())
+            });
+        }
+    }
+
+    pub(crate) fn at_exec(&self) -> impl FnOnce() + use<> {
+        let socket = self.socket.clone();
+        let pid = self.pid;
+        move || {
+            assert!(!socket.exists());
+            assert_eq!(
+                nix::sys::wait::waitpid(
+                    nix::unistd::Pid::from_raw(pid),
+                    Some(nix::sys::wait::WaitPidFlag::WNOHANG)
+                ),
+                Err(nix::errno::Errno::ECHILD)
+            );
+        }
+    }
+
+    pub(crate) fn stall(&self) -> impl FnOnce() + Send + use<> {
+        self.tell("stall");
+        self.wait_for("stalled");
+        let control = self.control.clone();
+        move || {
+            control.wait_until("tunnel stdin EOF", default_timeout(), |control| {
+                control.lines.iter().any(|line| line == "eof").then_some(())
+            })
+        }
     }
 
     pub(crate) fn tell(&self, line: &str) {

@@ -65,9 +65,16 @@ fn with_bound_over(
     transport: impl FnOnce(UnixStream, PathBuf) -> super::super::Transport,
     exercise: impl FnOnce(&mut App, Server, UnixListener, &mut Bound, &Wakes),
 ) {
+    with_state(route::resume_state(), transport, exercise);
+}
+
+fn with_state(
+    mut state: NativeResume,
+    transport: impl FnOnce(UnixStream, PathBuf) -> super::super::Transport,
+    exercise: impl FnOnce(&mut App, Server, UnixListener, &mut Bound, &Wakes),
+) {
     let root = tempfile::tempdir_in("/tmp").unwrap();
     let paths = Arc::new(RuntimePaths::resolve(&PathInputs::for_root(root.path())).unwrap());
-    let mut state = route::resume_state();
     state.grant = None;
     let route::BoundRoute {
         record,
@@ -768,4 +775,333 @@ fn native_hooks_stay_out_of_refused_and_hookless_successors() {
         },
     );
     assert_eq!(ended.unwrap(), 0);
+}
+
+fn shortcut(app: &mut App, key: &str) {
+    let press = keyboard::Press::new(
+        winit::keyboard::Key::Character(key.into()),
+        winit::keyboard::ModifiersState::CONTROL | winit::keyboard::ModifiersState::SHIFT,
+    );
+    app.key_pressed(&press, false).unwrap();
+}
+
+fn try_switch(app: &mut App, ordinary: &mut Server, bound: &Bound) -> UnixListener {
+    use yinz_types::session_destination::{
+        ClientRequest, Destination, Request, SwitchRequest, SwitchTarget,
+    };
+    let before = bound.entries();
+    let id = app.connection_id;
+    app.awaiting_live_presentation = false;
+    shortcut(app, "b");
+    let name = app.args.session_name.replace("next".into());
+    shortcut(app, "b");
+    app.args.session_name = name;
+    std::fs::create_dir_all(app.paths.socket_dir()).unwrap();
+    let listener = UnixListener::bind(app.paths.socket_dir().join("next")).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    shortcut(app, "2");
+    assert!(app
+        .switch_notice
+        .as_deref()
+        .unwrap()
+        .contains("finishing a restart"));
+    for target in ["next", "unmarked"] {
+        let request = SwitchRequest::Prepare {
+            id: "wait".into(),
+            target: SwitchTarget {
+                destination: Destination::Local,
+                name: target.into(),
+                saved: false,
+            },
+        };
+        for switch in [request, SwitchRequest::Cancel("wait".into())] {
+            let cancel = matches!(switch, SwitchRequest::Cancel(_));
+            app.handle_session_request(Request {
+                token: "test".into(),
+                request: ClientRequest::Switch(switch),
+            })
+            .unwrap();
+            let reply = ordinary.pump_until(app, "correlated refusal", |message| match message {
+                ClientToServerMsg::SessionReply(reply) => Some(reply),
+                ClientToServerMsg::ClientExited
+                | ClientToServerMsg::HostTerminalFocusChanged { focused: false } => {
+                    panic!("left the successor")
+                },
+                _ => None,
+            });
+            assert_eq!(reply.token, "test");
+            if cancel {
+                assert!(reply.result.is_ok());
+            } else {
+                assert!(reply.result.unwrap_err().contains("finishing a restart"));
+            }
+        }
+        app.handle_message(
+            ServerToClientMsg::SwitchSession {
+                connect_to_session: SessionConnection {
+                    name: Some(target.into()),
+                    ..Default::default()
+                },
+            },
+            || panic!(),
+        )
+        .unwrap();
+        assert!(app.pending_switch.is_none() && app.parked.is_empty());
+    }
+    assert_eq!(app.connection_id, id);
+    assert_eq!(before, bound.entries());
+    app.type_text("still here".into()).unwrap();
+    ordinary.pump_until(app, "source input", |m| {
+        matches!(m,ClientToServerMsg::Text(ref text) if text=="still here").then_some(())
+    });
+    let mut repaint = FrameBuilder::new(30, 10, 2);
+    repaint.set_full_repaint(true);
+    ordinary.send(ServerToClientMsg::RenderFrame {
+        frame: repaint.finish(),
+    });
+    ordinary.pump_until(app, "repaint while waiting", |m| {
+        matches!(m, ClientToServerMsg::RenderFrameAck { seq: 2 }).then_some(())
+    });
+    listener
+}
+
+fn retry(app: &mut App, ordinary: &mut Server, next: UnixListener, wakes: &Wakes) {
+    let id = app.connection_id;
+    assert!(app.pending_switch.is_none() && app.parked.is_empty());
+    shortcut(app, "2");
+    wake_until(app, wakes, "explicit retry opening", |app| {
+        app.pending_switch
+            .as_ref()
+            .filter(|p| p.opening.is_none())
+            .map(|_| ())
+    });
+    let stream = next.accept().unwrap().0;
+    stream.set_nonblocking(false).unwrap();
+    let mut peer = Server::new(stream);
+    assert!(matches!(
+        peer.receive(),
+        ClientToServerMsg::AttachClient { .. }
+    ));
+    peer.send(connected());
+    wake_until(app, wakes, "retry negotiation", |app| {
+        app.pending_switch
+            .as_ref()
+            .filter(|p| matches!(p.handshake, session::Handshake::Offered(..)))
+            .map(|_| ())
+    });
+    let offer = loop {
+        if let ClientToServerMsg::NativeRenderRequest(caps::Request::Offer(offer)) = peer.receive()
+        {
+            break offer;
+        }
+    };
+    peer.send(ServerToClientMsg::NativeRenderResult(
+        caps::Decision::Selected(offer.select(None).unwrap()),
+    ));
+    peer.send(ServerToClientMsg::RenderFrame {
+        frame: frame(30, 10, "NEXT"),
+    });
+    wake_until(app, wakes, "retry adoption", |app| {
+        (app.connection_id != id).then_some(())
+    });
+    assert_eq!(app.session_label(), "next");
+    assert_eq!(app.parked[0].pending.id, id);
+    let mut repaint = FrameBuilder::new(30, 10, 3);
+    repaint.set_full_repaint(true);
+    ordinary.send(ServerToClientMsg::RenderFrame {
+        frame: repaint.finish(),
+    });
+    let end = Instant::now() + yinz_test_support::default_timeout();
+    loop {
+        let wake = wakes
+            .recv_timeout(end.saturating_duration_since(Instant::now()))
+            .unwrap();
+        app.dispatch_user_event(wake, || panic!("unexpected exit"));
+        if wake == id {
+            break;
+        }
+    }
+    while !matches!(
+        ordinary.receive(),
+        ClientToServerMsg::RenderFrameAck { seq: 3 }
+    ) {}
+    shortcut(app, "1");
+    assert_eq!(app.connection_id, id);
+    app.type_text("returned".into()).unwrap();
+    ordinary.pump_until(app, "input after return", |m| {
+        matches!(m,ClientToServerMsg::Text(ref text) if text=="returned").then_some(())
+    });
+    app.release_run();
+}
+
+#[test]
+fn bookmark_switch_waits_for_consume() {
+    for outcome in ["authorized", "expired", "refused"] {
+        with_bound(|app, provisional, listener, bound, wakes| {
+            let mut ordinary = promote(app, provisional, &listener, bound, wakes);
+            requested(app, &mut ordinary, bound, NativeTransition::Consume);
+            let next = try_switch(app, &mut ordinary, bound);
+            if outcome == "expired" {
+                app.successor_tick(Instant::now() + Duration::from_secs(60));
+            } else {
+                decide(
+                    app,
+                    &mut ordinary,
+                    NativeTransition::Consume,
+                    if outcome == "authorized" {
+                        Ok(())
+                    } else {
+                        Err(NativeTransitionRefusal::Detached)
+                    },
+                    settled,
+                );
+            }
+            let retired = outcome == "authorized";
+            assert_eq!(stage(app), Some(Stage::Settled { retired }));
+            assert_eq!(bound.path.parent().unwrap().exists(), !retired);
+            if !retired {
+                bound
+                    .record
+                    .wait_unclaimed(Instant::now() + Duration::from_secs(2))
+                    .unwrap();
+            }
+            retry(app, &mut ordinary, next, wakes);
+        });
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn bookmark_switch_waits_for_activate() {
+    use crate::input::{
+        clipboard::ClipboardTarget,
+        clipboard_context::Binding,
+        clipboard_publisher::{lease, real_publisher, test_context, PublisherHandle},
+    };
+    use yinz_client::update::resume::{
+        native_input::{BACKUP_FILE, MARKER_FILE},
+        record_recoverable, AttemptWatch,
+    };
+    for outcome in ["authorized", "expired", "refused"] {
+        let mut state = route::resume_state();
+        state.clipboard.memory = false;
+        let root = tempfile::tempdir().unwrap();
+        let (launch, served) = real_publisher(false);
+        let handle = PublisherHandle::scripted(test_context(), launch).unwrap();
+        let timeout = yinz_test_support::default_timeout();
+        handle.submit(ClipboardTarget::Regular, "initial");
+        assert_eq!(served.recv_timeout(timeout).unwrap().1, "initial");
+        let leased = handle
+            .prepare_lease(
+                state.operation,
+                Duration::from_secs(60),
+                root.path(),
+                Instant::now() + timeout,
+            )
+            .unwrap();
+        state.clipboard_lease = Some(leased.clone());
+        with_state(
+            state,
+            |local, socket| super::super::Transport::Local {
+                stream: UdsStream::from(local).into(),
+                socket,
+            },
+            |app, provisional, listener, bound, wakes| {
+                let watch =
+                    AttemptWatch::open(&bound.path, bound.operation, bound.original).unwrap();
+                let ticket = watch.current().unwrap().unwrap();
+                handle
+                    .release_for_exec(&bound.path, bound.original, Instant::now() + timeout)
+                    .unwrap();
+                app.clipboard.lock().unwrap().bind(
+                    Binding::Bound(test_context()),
+                    Some(lease::ProcessIdentity::current().unwrap()),
+                    true,
+                );
+                let mut ordinary = promote(app, provisional, &listener, bound, wakes);
+                requested(app, &mut ordinary, bound, NativeTransition::Consume);
+                decide(
+                    app,
+                    &mut ordinary,
+                    NativeTransition::Consume,
+                    Ok(()),
+                    |app| {
+                        matches!(
+                            stage(app),
+                            Some(Stage::Deciding {
+                                transition: NativeTransition::Activate,
+                                ..
+                            })
+                        )
+                    },
+                );
+                requested(app, &mut ordinary, bound, NativeTransition::Activate);
+                let dir = bound.path.parent().unwrap();
+                assert!(
+                    !bound.path.exists()
+                        && dir.join(MARKER_FILE).exists()
+                        && dir.join(BACKUP_FILE).exists()
+                );
+                app.clipboard.lock().unwrap().set("held");
+                let next = try_switch(app, &mut ordinary, bound);
+                assert!(served.try_recv().is_err());
+                assert_eq!(
+                    lease::status(&leased).unwrap().state,
+                    lease::LeaseState::Provisional(ticket.clone())
+                );
+                let retired = outcome == "authorized";
+                if outcome == "expired" {
+                    app.successor_tick(Instant::now() + Duration::from_secs(60));
+                    app.successor_decision(NativeTransitionDecision {
+                        transition: NativeTransition::Activate,
+                        result: Ok(()),
+                    });
+                } else {
+                    decide(
+                        app,
+                        &mut ordinary,
+                        NativeTransition::Activate,
+                        if retired {
+                            Ok(())
+                        } else {
+                            Err(NativeTransitionRefusal::Detached)
+                        },
+                        settled,
+                    );
+                }
+                assert_eq!(stage(app), Some(Stage::Settled { retired }));
+                if retired {
+                    assert!(!dir.exists() && !leased.endpoint.exists());
+                    assert_eq!(served.recv_timeout(timeout).unwrap().1, "held");
+                    app.clipboard.lock().unwrap().set("after");
+                    assert_eq!(served.recv_timeout(timeout).unwrap().1, "after");
+                } else {
+                    assert!(app.native_record.is_none() && !bound.path.exists());
+                    assert!(
+                        record_recoverable(&bound.path, bound.operation, bound.original).unwrap()
+                    );
+                    let adopted =
+                        BoundRecord::adopt(&bound.path, bound.operation, bound.original).unwrap();
+                    assert_eq!(adopted.executables(), bound.record.executables());
+                    adopted.wait_unclaimed(Instant::now() + timeout).unwrap();
+                    assert_eq!(watch.current().unwrap().unwrap(), ticket);
+                    let until = Instant::now() + timeout;
+                    while lease::status(&leased).unwrap().state != lease::LeaseState::Released {
+                        assert!(Instant::now() < until);
+                        std::thread::yield_now();
+                    }
+                    let desktop = lease::DesktopIdentity {
+                        context: test_context(),
+                        server: lease::ProcessIdentity::current().unwrap(),
+                    };
+                    let recovered = lease::claim(&leased, &ticket, &desktop)
+                        .unwrap()
+                        .activate(test_context())
+                        .unwrap();
+                    recovered.close_recovery(Instant::now() + timeout).unwrap();
+                }
+                retry(app, &mut ordinary, next, wakes);
+            },
+        );
+    }
 }

@@ -1471,7 +1471,9 @@ on that server when the client lacks this support. Older replies that omit it de
 The optional `bookmarks` array lists native shortcuts by machine, name and
 slot (1 through 9). Match a `CurrentServer` entry against `current_machine`.
 Only entries in the inventory are selectable. A bookmark adds no switching
-permissions. Clients without bookmarks omit the field. The host includes
+permissions. Clients without bookmarks omit the field. If the array alone
+would push the native inventory over 256 KiB, the window omits it for that
+poll and keeps all session rows. The host includes
 bookmarks only for bundled SDK plugins. It omits them from bare and tagged
 replies to external v1 plugins for compatibility with older typed readers.
 `SwitchSessionDestination` forwards the correlated successful client reply with

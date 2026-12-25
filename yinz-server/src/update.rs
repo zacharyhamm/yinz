@@ -26,12 +26,27 @@ fn identity() -> session_update::ServerIdentity {
         server_instance: yinz_bus::agent_launch::server_instance().to_owned(),
     }
 }
-#[derive(Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct PendingRequests {
     requests: HashMap<(ClientId, String), (Answer, Instant)>,
 }
 
 impl PendingRequests {
+    pub fn disconnect(&mut self, client: ClientId) {
+        self.requests.retain(|(owner, _), (sender, _)| {
+            if *owner == client {
+                let _ = sender.send(Err(update_client::DISCONNECTED_CLIENT.into()));
+            }
+            *owner != client
+        });
+    }
+
+    pub fn shutdown(&mut self) {
+        for (_, (sender, _)) in self.requests.drain() {
+            let _ = sender.send(Err("Session is shutting down".into()));
+        }
+    }
+
     pub fn answer(&mut self, client: ClientId, reply: update_client::Reply) {
         if let Some((sender, _)) = self.requests.remove(&(client, reply.token)) {
             let _ = sender.send(reply.result);
@@ -43,51 +58,51 @@ pub(crate) fn route_client_request(
     client: ClientId,
     request: update_client::Request,
     reply: Answer,
-    pending: &mut PendingRequests,
     os_input: &mut Box<dyn ServerOsApi>,
     state: &Arc<RwLock<SessionState>>,
     data: &Arc<RwLock<Option<SessionMetaData>>>,
 ) {
-    pending
-        .requests
-        .retain(|_, (_, at)| at.elapsed() < Duration::from_secs(30));
-    let refusal = match state.read() {
-        Ok(state) if !state.is_interactive(&client) => Some(update_client::DISCONNECTED_CLIENT),
-        Ok(state)
-            if !state
-                .update_client_assets
-                .get(&client)
-                .is_some_and(update_participant) =>
-        {
-            Some(update_client::UNSUPPORTED_CLIENT)
-        },
-        Ok(_) => None,
-        Err(_) => Some("Cannot inspect update client capabilities"),
-    };
-    if let Some(reason) = refusal {
-        let _ = reply.send(Err(reason.into()));
-        return;
-    }
     let key = (client, request.token.clone());
-    if pending.requests.contains_key(&key) {
-        let _ = reply.send(Err(
-            "An update request with this token is already pending".into()
-        ));
-        return;
+    {
+        let Ok(mut state) = state.write() else {
+            let _ = reply.send(Err("Cannot inspect update client capabilities".into()));
+            return;
+        };
+        if !state.is_interactive(&client) {
+            let _ = reply.send(Err(update_client::DISCONNECTED_CLIENT.into()));
+            return;
+        }
+        if !state
+            .update_client_assets
+            .get(&client)
+            .is_some_and(update_participant)
+        {
+            let _ = reply.send(Err(update_client::UNSUPPORTED_CLIENT.into()));
+            return;
+        }
+        let requests = &mut state.update_requests.requests;
+        requests.retain(|_, (_, at)| at.elapsed() < Duration::from_secs(30));
+        if requests.contains_key(&key) {
+            let _ = reply.send(Err(
+                "An update request with this token is already pending".into()
+            ));
+            return;
+        }
+        requests.insert(key.clone(), (reply, Instant::now()));
     }
-    pending
-        .requests
-        .insert(key.clone(), (reply, Instant::now()));
     if let Err(error) = os_input.send_to_client(client, ServerToClientMsg::UpdateRequest(request)) {
-        // Answer now: the coordinator would otherwise wait out its full timeout
-        // for a reply that the removed client can never send.
-        if let Some((reply, _)) = pending.requests.remove(&key) {
+        let failed = state
+            .write()
+            .ok()
+            .and_then(|mut state| state.update_requests.requests.remove(&key));
+        // A failed read-only request can trigger an immediate inventory recheck.
+        remove_client_and_flush_forwards(client, os_input, state, data).non_fatal();
+        if let Some((reply, _)) = failed {
             let _ = reply.send(Err(format!("deliver client update request: {error:#}")));
         }
         Err::<(), _>(error)
             .context("deliver client update request")
             .non_fatal();
-        remove_client_and_flush_forwards(client, os_input, state, data).non_fatal();
     }
 }
 
@@ -112,6 +127,7 @@ fn inventory(
         let mut clients: Vec<_> = state
             .interactive_client_ids()
             .into_iter()
+            .filter(|id| state.is_interactive(id))
             .map(|id| session_update::Client {
                 native_update: state
                     .update_client_assets

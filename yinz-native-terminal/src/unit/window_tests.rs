@@ -199,7 +199,7 @@ fn stage_test_switch(
         attempt: None,
         remote: None,
         prepare: None,
-        shortcut: false,
+        bookmark: false,
     });
     tx
 }
@@ -284,7 +284,7 @@ pub(super) fn begin_test_switch(
                 attempt: None,
                 remote: None,
                 prepare: None,
-                shortcut: false,
+                bookmark: false,
             })
         },
     );
@@ -1212,8 +1212,8 @@ fn paint_only_reload_refreshes_retained_ink_without_replacing_fonts() {
 #[test]
 fn host_pixel_reply_uses_current_window_grid_while_rendered_content_catches_up() {
     let metrics = crate::text::font::CellMetrics {
-        width: 21,
-        height: 62,
+        width: 10,
+        height: 20,
         baseline: 45,
         underline_top: 48,
         strikeout_top: 32,
@@ -1245,6 +1245,7 @@ fn host_pixel_reply_uses_current_window_grid_while_rendered_content_catches_up()
     let initial = host_query_geometry(None, old_frame_grid, metrics);
     assert_eq!(initial.rows, 57);
     assert_eq!(initial.cols, 132);
+    assert_eq!((initial.cell_width, initial.cell_height), (10, 20));
 }
 
 #[test]
@@ -11956,19 +11957,24 @@ fn stalled_sender() -> (AttachedSender, std::os::unix::net::UnixStream) {
 }
 
 #[cfg(unix)]
-fn fill_send_buffer(socket: &std::os::unix::net::UnixStream) {
+fn fill_send_buffer(socket: &std::os::unix::net::UnixStream) -> usize {
+    let mut bytes = 0;
     use nix::sys::socket::{send, MsgFlags};
     use std::os::fd::AsRawFd;
     // Per-write nonblocking I/O keeps the active reader and normal writer blocking.
     for chunk in [&[0u8; 8192][..], &[0][..]] {
         loop {
             match send(socket.as_raw_fd(), chunk, MsgFlags::MSG_DONTWAIT) {
-                Ok(count) => assert!(count > 0),
+                Ok(count) => {
+                    assert!(count > 0);
+                    bytes += count;
+                },
                 Err(nix::errno::Errno::EAGAIN) => break,
                 Err(error) => panic!("fill the socket: {error}"),
             }
         }
     }
+    bytes
 }
 
 #[cfg(unix)]
@@ -14168,4 +14174,28 @@ fn pane_grid_only_tagged_graphical_offers_opt_in_and_accept_old_agreements() {
         handshake.begin_frames(&mut state).unwrap();
         assert!(!state.negotiated(caps::PANE_GRIDS));
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn parked_bookmarks_release_tunnel_before_signal_deadline() {
+    session_commit::signal_switch(session_commit::BlockedSwitch::Idle);
+}
+
+#[cfg(unix)]
+#[test]
+fn signal_interrupts_a_blocked_bookmark_confirmation() {
+    session_commit::signal_switch(session_commit::BlockedSwitch::Return);
+}
+
+#[cfg(unix)]
+#[test]
+fn signal_interrupts_targeted_confirmation_with_parked_tunnel() {
+    session_commit::signal_switch(session_commit::BlockedSwitch::Target);
+}
+
+#[cfg(unix)]
+#[test]
+fn signal_interrupts_staged_query_with_parked_tunnel() {
+    session_commit::signal_switch(session_commit::BlockedSwitch::Query);
 }

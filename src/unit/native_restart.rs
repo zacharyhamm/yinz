@@ -1169,6 +1169,80 @@ fn native_restart_recovers_an_interrupted_consume() {
     assert_eq!(restart.journal().phase, Phase::Complete);
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn native_restart_reuses_consumed_backup_from_fresh_window() {
+    use std::os::unix::fs::MetadataExt;
+    use yinz_client::update::resume::AttemptWatch;
+    let mut restart = Restart::start("before-consume@1,after-consume@1", 0);
+    restart.defer_until_complete();
+    let original = restart.native;
+    let successor = restart.resumed()[0];
+    let launch = restart.source.event("launch");
+    let pin = identity(&launch.value["executable"]);
+    let record = restart.record();
+    restart.source.release();
+    restart.source.event("consumed");
+    restart.source.event("hold");
+    assert_eq!(running_image(restart.source.pid()), pin);
+    assert!(!record.exists());
+    let dir = record.parent().unwrap();
+    let entries = || {
+        [MARKER_FILE, BACKUP_FILE].map(|name| {
+            let path = dir.join(name);
+            (fs::metadata(&path).unwrap().ino(), fs::read(path).unwrap())
+        })
+    };
+    let saved = entries();
+    let inode = fs::metadata(dir).unwrap().ino();
+    let watch = AttemptWatch::open(
+        &record,
+        uuid::Uuid::parse_str(&restart.operation).unwrap(),
+        original,
+    )
+    .unwrap();
+    let first = watch.current().unwrap().unwrap();
+    assert_eq!(first.sequence, 1);
+    restart.source.kill();
+    restart.inventory_until("the held successor to leave", |inv| {
+        inv.clients.iter().all(|c| c.id != successor)
+    });
+    assert_eq!(restart.journal().phase, Phase::Complete);
+    assert!(restart.recoverable(&record));
+    assert!(restart.source.named("retired").is_empty());
+    let (mut window, current) = restart.fresh_window("current", "after-consume");
+    restart.coordinate(Some((original, current)), false);
+    let retry = window.event("launch");
+    assert_eq!(retry.value["record"], launch.value["record"]);
+    assert_eq!(restart.record(), record);
+    assert!(grant_of(&retry).0 > grant_of(&launch).0);
+    assert_ne!(grant_of(&retry).1, grant_of(&launch).1);
+    let entered = window.event("entered");
+    assert_eq!(entered.value["sequence"], 2);
+    assert_eq!(entered.value["pid"], retry.value["pid"]);
+    window.event("consumed");
+    window.event("hold");
+    assert_eq!(running_image(window.pid()), pin);
+    assert_eq!(identity(&retry.value["executable"]), pin);
+    assert_eq!(window.named("consumed").len(), 1);
+    assert_eq!(restart.resumed().len(), 1);
+    assert!(!record.exists());
+    assert_eq!(fs::metadata(dir).unwrap().ino(), inode);
+    assert_eq!(entries(), saved);
+    let next = watch.current().unwrap().unwrap();
+    assert_eq!(next.sequence, 2);
+    assert_ne!(next.fingerprint, first.fingerprint);
+    window.release();
+    assert_eq!(window.event("retired").value["complete"], true);
+    assert!(!dir.exists());
+    let journal = restart.journal();
+    assert_eq!(journal.phase, Phase::Complete);
+    assert!(journal.restarted_clients.contains(&original));
+    assert!(!journal.restart_required.contains(&original));
+    restart.coordinate(Some((original, original)), false);
+    assert_eq!(window.named("launch").len(), 1);
+}
+
 /// A4: rerunning a consumed attempt's own entry is refused with the documented
 /// already-consumed code and changes nothing.
 #[test]

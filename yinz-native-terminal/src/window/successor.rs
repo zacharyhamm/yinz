@@ -561,6 +561,17 @@ impl App {
         }
     }
 
+    pub(super) fn awaiting_transition(&self) -> bool {
+        self.successor
+            .as_ref()
+            .is_some_and(|successor| !matches!(successor.stage, Stage::Settled { .. }))
+            || self
+                .reopen
+                .as_ref()
+                .and_then(Reopen::bound_identity)
+                .is_some()
+    }
+
     /// Whether readiness requests belong to this window.
     pub(super) fn answers_readiness(&self) -> bool {
         self.successor.is_some()

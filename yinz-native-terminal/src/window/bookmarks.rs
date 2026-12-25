@@ -7,7 +7,10 @@ use yinz_types::session_destination::{Bookmark, ClientRequest, Destination, Repl
 
 const FILE: &str = "session-bookmarks.json";
 const SLOTS: std::ops::RangeInclusive<u8> = 1..=9;
-pub(super) const PASTE_PENDING: &str = "Try the shortcut again after the paste finishes.";
+pub(super) const RESTART_PENDING: &str =
+    "This window is finishing a restart. Try switching again in a moment.";
+const INPUT_PENDING: &str =
+    "Try switching again after the paste finishes or you finish composing text.";
 
 pub(super) fn load(dir: &Path) -> Result<Vec<Bookmark>> {
     let bytes = match std::fs::read(dir.join(FILE)) {
@@ -108,8 +111,8 @@ impl SwitchFrame {
         &mut self,
         pending: &mut PendingSwitch,
         paints: &Paints,
-        cell: crate::text::font::CellMetrics,
         data_dir: &Path,
+        deadline: Instant,
     ) -> Result<Option<Vec<Bookmark>>> {
         let Some(message) = receive_message(Some(&pending.messages))? else {
             return Ok(None);
@@ -120,7 +123,6 @@ impl SwitchFrame {
             .context("missing bookmark sender")?
             .0;
         let state = &mut self.state;
-        let deadline = Instant::now() + session_requests::COMMIT_REPLY_LIMIT;
         let mut refreshed = None;
         let reply = match message {
             ServerToClientMsg::RenderFrame { frame } => {
@@ -146,17 +148,20 @@ impl SwitchFrame {
             ServerToClientMsg::ForwardQueryToHost {
                 token, query_bytes, ..
             } => {
+                let FrameOrigin::Live { geometry, cell, .. } = &self.origin else {
+                    bail!("missing live bookmark geometry")
+                };
                 let size = state.size();
                 window_host_reply(
                     token,
                     &query_bytes,
                     host_query_geometry(
-                        None,
+                        geometry.reported,
                         Size {
                             rows: size.rows,
                             cols: size.cols,
                         },
-                        cell,
+                        *cell,
                     ),
                     paints,
                 )
@@ -199,9 +204,95 @@ impl SwitchFrame {
 }
 
 impl App {
+    pub(super) fn evict_bookmarks(
+        &mut self,
+        mut remove: impl FnMut(&mut Parked) -> bool,
+        deadline: Instant,
+        reserved: usize,
+    ) {
+        let removed: Vec<_> = self.parked.extract_if(.., |p| remove(p)).collect();
+        let mut removed = removed.into_iter();
+        while let Some(parked) = removed.next() {
+            self.release_parked(parked, deadline, removed.len() + reserved);
+        }
+    }
+
+    fn release_parked(&mut self, parked: Parked, deadline: Instant, reserved: usize) {
+        self.retire_updates(parked.pending.id);
+        parked.pending.dispose(deadline, reserved);
+    }
+
     pub(super) fn retain_bookmarks(&mut self, list: &[Bookmark]) {
+        self.evict_bookmarks(
+            |p| !list.iter().any(|b| p.matches(&b.destination, &b.name)),
+            Instant::now() + restart::DETACH_WRITE_LIMIT,
+            0,
+        );
+    }
+
+    pub(super) fn bookmarked(&self, machine: &Destination, name: &str) -> bool {
+        load(self.paths.data_dir())
+            .inspect_err(|e| log::warn!("loading session bookmarks: {e:#}"))
+            .is_ok_and(|list| {
+                list.iter()
+                    .any(|b| b.destination == *machine && b.name == name)
+            })
+    }
+
+    pub(super) fn parked_match(&self, name: &str) -> bool {
         self.parked
-            .retain(|p| list.iter().any(|b| p.matches(&b.destination, &b.name)));
+            .iter()
+            .any(|p| p.matches(&self.endpoint.machine(), name))
+    }
+
+    fn composing(&self) -> bool {
+        self.empty_preedit || self.composition.gate() != crate::input::composition::Gate::Open
+    }
+
+    fn can_park(&self, next: &PendingSwitch) -> bool {
+        let machine = self.endpoint.machine();
+        self.connection_geometry.received_frame
+            && self.lost.borrow().is_none()
+            && self.args.duration_secs.is_none()
+            && matches!(self.recorder, Recorder::Disabled)
+            && !self.paste_worker.pending()
+            && self.buttons == (false, false, false)
+            && self.sender.is_some()
+            && self.messages.is_some()
+            && (machine != next.endpoint().machine() || next.destination != self.session_label())
+            && (machine == Destination::Local
+                || (self.prepared.is_some() && self.recovery.is_some()))
+            && !self
+                .restart
+                .as_ref()
+                .is_some_and(|r| r.unanswered(self.connection_id))
+    }
+
+    pub(super) fn switch_refusal(&self, next: &PendingSwitch) -> Option<&'static str> {
+        if next.attempt.is_some() || next.restart.is_some() {
+            return None;
+        }
+        if self.awaiting_transition() {
+            return Some(RESTART_PENDING);
+        }
+        let busy = next.bookmark && self.paste_worker.pending()
+            || self.composing()
+                && (next.bookmark
+                    || self.can_park(next)
+                        && self.bookmarked(&self.endpoint.machine(), self.session_label()));
+        busy.then_some(INPUT_PENDING)
+    }
+
+    pub(super) fn refuse_bookmark(&mut self, name: &str) -> bool {
+        let reason = if self.awaiting_transition() {
+            RESTART_PENDING
+        } else if self.paste_worker.pending() || self.composing() {
+            INPUT_PENDING
+        } else {
+            return false;
+        };
+        self.show_switch_notice(name, &anyhow!(reason));
+        true
     }
 
     pub(super) fn load_bookmarks(&mut self) -> Result<Vec<Bookmark>> {
@@ -281,18 +372,20 @@ impl App {
         Ok(true)
     }
 
-    pub(super) fn park_source(&mut self, next: &PendingSwitch, state: TerminalState, now: Instant) {
+    pub(super) fn park_source(
+        &mut self,
+        next: &PendingSwitch,
+        state: TerminalState,
+        now: Instant,
+    ) -> bool {
         let destination = next.endpoint().machine();
-        self.parked
-            .retain(|p| !p.matches(&destination, &next.destination));
-        if !self.connection_geometry.received_frame
-            || self.lost.borrow().is_some()
-            || self.args.duration_secs.is_some()
-            || !matches!(self.recorder, Recorder::Disabled)
-            || self.paste_worker.pending()
-            || self.buttons != (false, false, false)
-        {
-            return;
+        self.evict_bookmarks(
+            |p| p.matches(&destination, &next.destination),
+            Instant::now() + restart::DETACH_WRITE_LIMIT,
+            0,
+        );
+        if !self.can_park(next) || self.composing() || self.switch_cancelled() {
+            return false;
         }
         let machine = self.endpoint.machine();
         let name = self.session_label().to_owned();
@@ -300,19 +393,16 @@ impl App {
             .load_bookmarks()
             .inspect_err(|error| log::warn!("{error:#}"))
         else {
-            return;
+            return false;
         };
-        if (destination == machine && next.destination == name)
-            || !list
-                .iter()
-                .any(|b| b.destination == machine && b.name == name)
-            || (machine != Destination::Local
-                && (self.prepared.is_none() || self.recovery.is_none()))
+        if !list
+            .iter()
+            .any(|b| b.destination == machine && b.name == name)
         {
-            return;
+            return false;
         }
         let Some(sender) = &self.sender else {
-            return;
+            return false;
         };
         // Releases of the shortcut modifiers go to the next session.
         let deadline = Instant::now() + session_requests::COMMIT_REPLY_LIMIT;
@@ -325,11 +415,11 @@ impl App {
         {
             if let Err(error) = session::send(&sender.0, message, Some(deadline)) {
                 log::warn!("cannot keep {name} connected: {error:#}");
-                return;
+                return false;
             }
         }
         let Some(messages) = self.messages.take() else {
-            return;
+            return false;
         };
         let pending = PendingSwitch {
             id: self.connection_id,
@@ -344,12 +434,13 @@ impl App {
             restart: None,
             attempt: None,
             prepare: None,
-            shortcut: false,
+            bookmark: true,
             reload: false,
         };
         let frame = Box::new(SwitchFrame {
             state,
             origin: FrameOrigin::Live {
+                cell: self.cache.metrics(),
                 geometry: std::mem::replace(
                     &mut self.connection_geometry,
                     ConnectionGeometry::new(Size::default(), now),
@@ -360,12 +451,14 @@ impl App {
             },
         });
         self.parked.push(Parked { pending, frame });
+        true
     }
 
     pub(super) fn take_parked(&mut self, machine: &Destination, name: &str) -> Option<Parked> {
         let index = self.parked.iter().position(|p| p.matches(machine, name))?;
         let mut parked = self.parked.swap_remove(index);
         if parked.pending.messages.ended(Duration::ZERO).is_some() {
+            self.release_parked(parked, Instant::now() + restart::DETACH_WRITE_LIMIT, 0);
             return None;
         }
         parked.pending.deadline = Instant::now()
@@ -385,14 +478,15 @@ impl App {
         match frame.receive_background(
             pending,
             &self.paints,
-            self.cache.metrics(),
             self.paths.data_dir(),
+            Instant::now() + session_requests::COMMIT_REPLY_LIMIT,
         ) {
             Ok(Some(list)) => self.retain_bookmarks(&list),
             Ok(None) => {},
             Err(error) => {
                 log::debug!("releasing background session: {error:#}");
-                self.parked.swap_remove(index);
+                let parked = self.parked.swap_remove(index);
+                self.release_parked(parked, Instant::now() + restart::DETACH_WRITE_LIMIT, 0);
             },
         }
         true

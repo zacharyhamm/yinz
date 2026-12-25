@@ -806,32 +806,60 @@ fn native_session_inventory_replacement_survives_promotion_with_the_same_discove
 fn native_session_inventory_reply_policy_exact_payload_boundary() {
     use yinz_cli::session_picker::{Destination as Pick, PickerRow};
     let mut peer = Peer::open(None);
-    // Measure the real wire shape with an empty name. ASCII adds one byte per
-    // character, including at the exact final byte of the native budget.
-    let template = Inventory {
+    const LIMIT: usize = 256 * 1024;
+    let bookmark = Bookmark {
+        destination: Destination::Local,
+        name: "here".into(),
+        slot: 3,
+    };
+    let dir = peer.window.app.paths.data_dir();
+    std::fs::create_dir_all(dir).unwrap();
+    std::fs::write(
+        dir.join("session-bookmarks.json"),
+        serde_json::to_vec(&[&bookmark]).unwrap(),
+    )
+    .unwrap();
+    let row = |name: &str| Entry {
+        destination: Destination::Local,
+        name: Some(name.into()),
+        status: "Running".into(),
+        current: false,
+        saved: false,
+    };
+    let mut template = Inventory {
         current_machine: Destination::CurrentServer,
         bookmarks: Vec::new(),
         current_server_only: false,
-        entries: vec![Entry {
-            destination: Destination::Local,
-            name: Some(String::new()),
-            status: "Running".into(),
-            current: false,
-            saved: false,
-        }],
+        entries: vec![row("here"), row("")],
     };
     let base = serde_json::to_vec(&template).unwrap().len();
-    for size in [256 * 1024, 256 * 1024 + 1] {
-        let name = "x".repeat(size - base);
+    template.bookmarks.push(bookmark);
+    let decorated = serde_json::to_vec(&template).unwrap().len();
+    for size in [
+        LIMIT - decorated,
+        LIMIT + 1 - decorated,
+        LIMIT - base,
+        LIMIT + 1 - base,
+        8,
+    ] {
+        let name = "x".repeat(size);
+        let mut expected = template.clone();
+        expected.entries[1] = row(&name);
+        if decorated + size > LIMIT {
+            expected.bookmarks.clear();
+        }
         peer.window.app.requests.hooks.local = Some(Arc::new(move |_| {
-            Ok(vec![PickerRow {
-                label: "boundary".into(),
-                destination: Some(Pick::Local(name.clone().into())),
-                status: None,
-                current: false,
-                age: Duration::ZERO,
-                listing: yinz_cli::sessions::SessionListing::Running,
-            }])
+            Ok(["here", &name]
+                .into_iter()
+                .map(|name| PickerRow {
+                    label: "boundary".into(),
+                    destination: Some(Pick::Local(name.into())),
+                    status: None,
+                    current: false,
+                    age: Duration::ZERO,
+                    listing: yinz_cli::sessions::SessionListing::Running,
+                })
+                .collect())
         }));
         // Read the reply concurrently. A boundary-sized valid frame can exceed
         // a socketpair's send buffer, just as it can on a live attachment.
@@ -870,12 +898,12 @@ fn native_session_inventory_reply_policy_exact_payload_boundary() {
                     assert!(Instant::now() < deadline)
                 },
                 Ok(ClientReply::Inventory(inv)) => {
-                    assert_eq!(size, 256 * 1024);
-                    assert_eq!(serde_json::to_vec(&inv).unwrap().len(), size);
+                    assert!(serde_json::to_vec(&inv).unwrap().len() <= LIMIT);
+                    assert_eq!(inv, expected);
                     break;
                 },
                 Err(error) => {
-                    assert_eq!(size, 256 * 1024 + 1);
+                    assert_eq!(base + size, LIMIT + 1);
                     assert!(error.contains("256 KiB"));
                     break;
                 },

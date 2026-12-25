@@ -346,18 +346,31 @@ impl Teardowns {
 
     /// Release a detached source once its session closed the attachment, or after `wait`, or as
     /// soon as the run ends.
-    fn release_departing(
+    pub(super) fn release_departing(
         &self,
         source: restart::Departing,
-        wait: Duration,
+        limit: Instant,
+        shutdown: Arc<session_requests::Shutdown>,
+        attachment: Option<Arc<crate::remote::Attachment>>,
         #[cfg(test)] observer: Option<RecoveryObserver>,
-    ) {
+    ) -> mpsc::Receiver<()> {
         let ending = self.ending.clone();
+        let (send, done) = mpsc::channel();
         self.run(
-            move || source.release(Instant::now() + wait, || ending.load(Ordering::Acquire)),
+            move || {
+                source.release(limit, || {
+                    ending.load(Ordering::Acquire)
+                        || shutdown.sealed()
+                        || attachment
+                            .as_ref()
+                            .is_some_and(|a| a.cancelled_status().is_some())
+                });
+                let _ = send.send(());
+            },
             #[cfg(test)]
             observer,
         );
+        done
     }
 
     /// The run is ending: nothing waits for a session to close its attachment any more. An exec
@@ -602,7 +615,7 @@ impl PendingSwitch {
             }),
             remote: None,
             prepare: None,
-            shortcut: false,
+            bookmark: false,
         })
     }
 
@@ -709,7 +722,7 @@ impl PendingSwitch {
                 observer: app.recovery_observer.clone(),
             }),
             prepare: None,
-            shortcut: false,
+            bookmark: false,
         }
     }
 
@@ -1042,6 +1055,7 @@ impl App {
                 silent.as_secs()
             ));
         }
+        self.retire_updates(self.connection_id);
         // Late wakes from the lost reader now name a retired id, which matches nothing.
         self.connection_id = self.next_connection_id;
         self.next_connection_id += 1;
@@ -1070,7 +1084,8 @@ impl App {
 
     /// Drop a staged switch. Its detach is sent here, before a recovery attempt's forward and
     /// worker go to a teardown thread. A [`StagedRemote`] goes there by itself.
-    fn tear_down_switch(&mut self, mut pending: PendingSwitch) {
+    pub(super) fn tear_down_switch(&mut self, mut pending: PendingSwitch) {
+        self.retire_updates(pending.id);
         let attempt = pending.attempt.take();
         if let Some(attempt) = &attempt {
             attempt.opening.cancel();
@@ -1185,7 +1200,11 @@ impl App {
             },
             None => true,
         };
-        self.parked.retain_mut(|p| survives(&mut p.pending));
+        self.evict_bookmarks(
+            |p| !survives(&mut p.pending),
+            Instant::now() + DETACH_WRITE_LIMIT,
+            0,
+        );
         if self.pending_switch.as_mut().is_some_and(|p| !survives(p)) {
             self.pending_failed(
                 anyhow!("the machine was suspended; the bookmarked SSH forward may be stale"),
@@ -1368,7 +1387,7 @@ impl App {
 
     /// Handle an error opening, negotiating or confirming the staged attachment.
     pub(super) fn pending_failed(&mut self, error: anyhow::Error, now: Instant) {
-        if self.stop_if_recovery_cancelled() {
+        if self.stop_if_cancelled() {
             return;
         }
         if self
@@ -1781,7 +1800,9 @@ impl App {
         if let Some(source) = self.detach_source(Instant::now() + DETACH_WRITE_LIMIT) {
             self.teardowns.release_departing(
                 source,
-                wait,
+                Instant::now() + wait,
+                self.requests.shutdown.clone(),
+                self.attachment.clone(),
                 #[cfg(test)]
                 self.recovery_observer.clone(),
             );

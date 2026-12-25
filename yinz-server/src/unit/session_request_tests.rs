@@ -146,3 +146,219 @@ fn a_url_opens_only_on_the_named_client_and_only_if_it_advertised_support() {
         )])
     );
 }
+
+use std::sync::mpsc::{channel, Receiver, TryRecvError};
+use yinz_types::{session_update, update_client as uc};
+
+type UpdateReceiver = Receiver<Result<uc::ClientReply, String>>;
+
+fn participant(state: &mut SessionState, number: u32) -> ClientId {
+    state.next_client_id = Some(number);
+    let id = state.new_client().unwrap();
+    state.attach_interactive(id, true);
+    state.update_client_assets.insert(
+        id,
+        CliAssets {
+            native_participant: Some(uc::NATIVE_PARTICIPANT_REVISION),
+            retains_source_on_switch: true,
+            ..Default::default()
+        },
+    );
+    id
+}
+
+fn route_update(
+    state: &Arc<RwLock<SessionState>>,
+    client: ClientId,
+    token: &str,
+) -> UpdateReceiver {
+    let (reply, rx) = channel();
+    let mut os: Box<dyn ServerOsApi> = Box::new(CapturingOs::default());
+    update::route_client_request(
+        client,
+        uc::Request {
+            token: token.into(),
+            request: uc::ClientRequest::Participant(uc::ParticipantRequest::Inventory),
+        },
+        reply,
+        &mut os,
+        state,
+        &Arc::new(RwLock::new(None)),
+    );
+    rx
+}
+
+#[test]
+fn parked_update_restart_settles_on_source_exit() {
+    let state = Arc::new(RwLock::new(SessionState::new()));
+    let data = Arc::new(RwLock::new(None));
+    let id = participant(&mut state.write().unwrap(), 1);
+    let capture = CapturingOs::default();
+    let mut os: Box<dyn ServerOsApi> = Box::new(capture.clone());
+    let request = uc::Request {
+        token: "restart".into(),
+        request: uc::ClientRequest::Restart {
+            operation: uuid::Uuid::new_v4().to_string(),
+            source_client: id,
+            executable: "/usr/bin/true".into(),
+            target: yinz_types::data::SessionConnection {
+                name: Some("source".into()),
+                ..Default::default()
+            },
+            native: Some(uc::NativeRestart { record: None }),
+        },
+    };
+    let (reply, rx) = channel();
+    update::route_client_request(id, request.clone(), reply, &mut os, &state, &data);
+    assert_eq!(
+        capture.server_to_client_messages.lock()[&id],
+        [ServerToClientMsg::UpdateRequest(request)]
+    );
+    let other = route_update(&state, id, "inventory");
+    handoff_session_switch(
+        id,
+        yinz_types::data::SessionConnection {
+            name: Some("next".into()),
+            ..Default::default()
+        },
+        &mut os,
+        &state,
+        &data,
+    )
+    .unwrap();
+    assert!(state.read().unwrap().is_interactive(&id));
+    assert_eq!(rx.try_recv(), Err(TryRecvError::Empty));
+    remove_client_and_flush_forwards(id, &mut os, &state, &data).unwrap();
+    assert!(!state.read().unwrap().is_interactive(&id));
+    for receiver in [rx, other] {
+        assert_eq!(
+            receiver.try_recv().unwrap(),
+            Err(uc::DISCONNECTED_CLIENT.into())
+        );
+        assert_eq!(receiver.try_recv(), Err(TryRecvError::Disconnected));
+    }
+    let new = participant(&mut state.write().unwrap(), 1);
+    let current = route_update(&state, new, "restart");
+    let answer = uc::Reply {
+        token: "restart".into(),
+        result: Ok(uc::ClientReply::Pending),
+    };
+    let mut state = state.write().unwrap();
+    state.update_requests.answer(id, answer.clone());
+    state.remove_client(id);
+    assert_eq!(current.try_recv(), Err(TryRecvError::Empty));
+    state.update_requests.answer(new, answer.clone());
+    assert_eq!(current.try_recv().unwrap(), answer.result);
+}
+
+#[test]
+fn parked_update_supersession_watcher_and_shutdown_settle_exact_owner() {
+    let state = Arc::new(RwLock::new(SessionState::new()));
+    let old = participant(&mut state.write().unwrap(), 1);
+    let first = route_update(&state, old, "one");
+    let new = participant(&mut state.write().unwrap(), 1);
+    assert_eq!(
+        first.try_recv().unwrap(),
+        Err(uc::DISCONNECTED_CLIENT.into())
+    );
+    let second = route_update(&state, new, "one");
+    assert!(route_update(&state, new, "one")
+        .try_recv()
+        .unwrap()
+        .unwrap_err()
+        .contains("already pending"));
+    state.write().unwrap().attach_interactive(new, false);
+    assert_eq!(second.try_recv(), Err(TryRecvError::Empty));
+    state.write().unwrap().convert_client_to_watcher(new);
+    assert_eq!(
+        second.try_recv().unwrap(),
+        Err(uc::DISCONNECTED_CLIENT.into())
+    );
+    let last = participant(&mut state.write().unwrap(), 2);
+    let final_reply = route_update(&state, last, "one");
+    state.write().unwrap().update_requests.shutdown();
+    assert!(final_reply
+        .try_recv()
+        .unwrap()
+        .unwrap_err()
+        .contains("shutting down"));
+}
+
+#[test]
+fn parked_update_delivery_failure_invalidates_inventory_before_notifying() {
+    let mut session = SessionState::new();
+    session.update_startup_assets = Some(Default::default());
+    let failed = participant(&mut session, 1);
+    let survivor = participant(&mut session, 2);
+    let state = Arc::new(RwLock::new(session));
+    let data = Arc::new(RwLock::new(Some(session_shutdown_tests::empty_session())));
+    let ids = {
+        let state = state.clone();
+        let data = data.clone();
+        move || {
+            let value = update::handle(
+                session_update::Request {
+                    token: "list".into(),
+                    operation: uuid::Uuid::new_v4().to_string(),
+                    command: session_update::Command::Inventory,
+                },
+                survivor,
+                &state,
+                &data,
+            )
+            .result
+            .unwrap();
+            value["clients"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|c| c["id"].as_u64().unwrap())
+                .collect::<Vec<_>>()
+        }
+    };
+    assert_eq!(ids(), [u64::from(failed.get()), u64::from(survivor.get())]);
+    let other = route_update(&state, failed, "other");
+    let (reply, rx) = channel();
+    let rx = Arc::new(std::sync::Mutex::new(rx));
+    let seen = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let observer = {
+        let (rx, seen, state, ids) = (rx.clone(), seen.clone(), state.clone(), ids.clone());
+        move |id| {
+            assert_eq!(id, failed);
+            assert_eq!(rx.lock().unwrap().try_recv(), Err(TryRecvError::Empty));
+            assert!(state.read().unwrap().interactive_clients.contains(&id));
+            assert_eq!(ids(), [u64::from(survivor.get())]);
+            seen.store(true, std::sync::atomic::Ordering::Release);
+        }
+    };
+    let mut os: Box<dyn ServerOsApi> = Box::new(CapturingOs {
+        fail_client: Some(failed),
+        on_remove: Some(Arc::new(observer)),
+        ..Default::default()
+    });
+    update::route_client_request(
+        failed,
+        uc::Request {
+            token: "failed".into(),
+            request: uc::ClientRequest::Participant(uc::ParticipantRequest::Inventory),
+        },
+        reply,
+        &mut os,
+        &state,
+        &data,
+    );
+    assert!(seen.load(std::sync::atomic::Ordering::Acquire));
+    assert!(!state.read().unwrap().interactive_clients.contains(&failed));
+    assert_eq!(ids(), [u64::from(survivor.get())]);
+    assert!(rx
+        .lock()
+        .unwrap()
+        .try_recv()
+        .unwrap()
+        .unwrap_err()
+        .contains("deliver client update request"));
+    assert_eq!(
+        other.try_recv().unwrap(),
+        Err(uc::DISCONNECTED_CLIENT.into())
+    );
+}

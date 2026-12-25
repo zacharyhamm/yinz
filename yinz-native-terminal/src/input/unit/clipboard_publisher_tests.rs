@@ -7,7 +7,7 @@ use yinz_test_support::{default_timeout, Watched};
 const REGULAR: ClipboardTarget = ClipboardTarget::Regular;
 const PRIMARY: ClipboardTarget = ClipboardTarget::Primary;
 
-pub(super) fn context() -> DesktopContext {
+pub(crate) fn context() -> DesktopContext {
     DesktopContext::Wayland {
         socket: "/run/test/wayland-1".into(),
         seat: WaylandSeat {
@@ -616,7 +616,7 @@ impl NonblockingForTest for std::fs::File {
 
 /// A launcher whose publisher is a real [`Publisher`] around `server` on a thread. Each
 /// write's text is reported on the returned channel in the order the publisher served it.
-fn real_publisher(
+pub(crate) fn real_publisher(
     fail: bool,
 ) -> (
     impl Fn() -> UnixStream + Send + Sync + 'static,
@@ -1015,4 +1015,41 @@ fn clipboard_publisher_wayland_output_waits_for_a_full_display_socket() {
     output.flush().unwrap();
     assert!(!output.pending());
     assert_eq!(output.descriptor().1, PollFlags::POLLIN);
+}
+
+#[test]
+fn clipboard_publisher_lease_reservation_orders_abandonment_and_retry() {
+    let root = tempfile::tempdir().unwrap();
+    let (launch, served) = real_publisher(false);
+    let handle = PublisherHandle::scripted(context(), launch).unwrap();
+    handle.submit(REGULAR, "first");
+    assert_eq!(served.recv_timeout(default_timeout()).unwrap().1, "first");
+    let mut old = handle.lease_control().unwrap();
+    let revoked = Arc::new(AtomicBool::new(false));
+    old.reserve(revoked.clone(), soon()).unwrap();
+    let lease = old
+        .prepare_lease(operation(), Duration::from_secs(30), root.path(), soon())
+        .unwrap();
+    handle.submit(REGULAR, "held");
+    revoked.store(true, Ordering::Release);
+    let mut stale = handle.lease_control().unwrap();
+    assert!(stale.reserve(revoked, soon()).is_err());
+    assert!(stale.cancel_lease(soon()).is_err());
+    let mut next = handle.lease_control().unwrap();
+    std::thread::scope(|scope| {
+        let retry = scope.spawn(|| next.reserve(Arc::new(AtomicBool::new(false)), soon()));
+        drop(old);
+        retry.join().unwrap().unwrap();
+    });
+    assert!(!lease.endpoint.exists());
+    assert_eq!(served.recv_timeout(default_timeout()).unwrap().1, "held");
+    let current = next
+        .prepare_lease(operation(), Duration::from_secs(30), root.path(), soon())
+        .unwrap();
+    drop(stale);
+    assert_eq!(lease::status(&current).unwrap().state, LeaseState::Prepared);
+    drop(next);
+    handle.submit(REGULAR, "after");
+    assert_eq!(served.recv_timeout(default_timeout()).unwrap().1, "after");
+    assert!(!current.endpoint.exists());
 }

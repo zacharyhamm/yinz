@@ -203,6 +203,8 @@ struct App {
     dropped_switch: Option<String>,
     canceled_switch_escape: bool,
     overlay_consumed_keys: HashSet<PhysicalKey>,
+    pane_keys: HashSet<PhysicalKey>,
+    empty_preedit: bool,
     recorder: Recorder,
     modifiers: ModifiersState,
     alt_keys: keyboard::AltKeys,
@@ -442,21 +444,32 @@ impl AttachedSender {
     }
 }
 
-impl Drop for AttachedSender {
-    fn drop(&mut self) {
-        if let Ok(mut sender) = self.0.lock() {
-            sender
-                .send_client_msg_until(
-                    ClientToServerMsg::ClientExited,
-                    Instant::now() + Duration::from_millis(100),
-                )
-                .context("detach native client")
-                .non_fatal();
+impl AttachedSender {
+    fn detach(connection: &Sender, deadline: Instant) {
+        if let Ok(mut sender) = connection.lock() {
+            if Instant::now() < deadline {
+                sender
+                    .send_client_msg_until(ClientToServerMsg::ClientExited, deadline)
+                    .context("detach native client")
+                    .non_fatal();
+            }
             sender
                 .shutdown()
                 .context("close native connection")
                 .non_fatal();
         }
+    }
+
+    fn dispose(self, end: Instant, remaining: usize) {
+        let now = Instant::now();
+        let share = end.saturating_duration_since(now) / (remaining as u32 + 1);
+        Self::detach(&self.into_inner(), (now + share).min(end));
+    }
+}
+
+impl Drop for AttachedSender {
+    fn drop(&mut self) {
+        Self::detach(&self.0, Instant::now() + restart::DETACH_WRITE_LIMIT);
     }
 }
 
@@ -547,8 +560,8 @@ struct PendingSwitch {
     /// Set for a switch that a session request prepares: it holds its first frame instead of
     /// being adopted, shows no notice and leaves Esc to the session.
     prepare: Option<session_requests::Preparation>,
-    /// A numbered shortcut opening a fresh attachment while the source still accepts input.
-    shortcut: bool,
+    /// Membership at preparation time survives a shared edit during the switch.
+    bookmark: bool,
     /// The recovery attempt this stages; `None` for a switch. Declared after the sender, so
     /// the attempt's forward outlives the detach that sender sends when dropped.
     attempt: Option<Attempt>,
@@ -573,6 +586,7 @@ enum FrameOrigin {
     First(Vec<u8>, FrameApplied),
     Live {
         geometry: ConnectionGeometry,
+        cell: crate::text::font::CellMetrics,
         prediction: Option<Box<prediction::ConnectionPrediction>>,
         input_ack: Option<u64>,
         inventory: Option<(String, Arc<session_requests::Outcome>)>,
@@ -622,6 +636,12 @@ fn reply_to_update(
 }
 
 impl PendingSwitch {
+    fn dispose(mut self, end: Instant, remaining: usize) {
+        if let Some(sender) = self.sender.take() {
+            sender.dispose(end, remaining);
+        }
+    }
+
     /// Open the local session `target` names, or create it.
     fn stage(app: &App, id: u64, target: SessionConnection, destination: String) -> Result<Self> {
         Self::stage_local(
@@ -722,7 +742,7 @@ impl PendingSwitch {
             attempt: None,
             remote: None,
             prepare: None,
-            shortcut: false,
+            bookmark: false,
         })
     }
 
@@ -747,6 +767,7 @@ impl PendingSwitch {
         cell: crate::text::font::CellMetrics,
         paints: &Paints,
         updates: Option<&mut Updates>,
+        shutdown: &Arc<session_requests::Shutdown>,
     ) -> Result<StagedUpdate> {
         if let Some(opening) = &self.opening {
             match opening.try_recv() {
@@ -772,6 +793,14 @@ impl PendingSwitch {
             .as_ref()
             .context("missing destination sender")?
             .0;
+        let _interrupt = matches!(
+            message,
+            ServerToClientMsg::Connected { .. }
+                | ServerToClientMsg::UpdateRequest(_)
+                | ServerToClientMsg::ForwardQueryToHost { .. }
+        )
+        .then(|| shutdown.stage(sender))
+        .transpose()?;
         if self.handshake.control(
             &message,
             &self.endpoint(),
@@ -2403,12 +2432,18 @@ fn host_query_geometry(
 ) -> session::Geometry {
     // A render frame can still carry the old grid while the server processes a
     // font/zoom/scale resize. Host replies must use the geometry just reported.
-    let grid = reported.map_or(fallback, |geometry| geometry.grid);
+    let Geometry { grid, cell } = reported.unwrap_or(Geometry {
+        grid: fallback,
+        cell: SizeInPixels {
+            width: metrics.width as usize,
+            height: metrics.height as usize,
+        },
+    });
     session::Geometry {
         rows: grid.rows,
         cols: grid.cols,
-        cell_width: metrics.width as usize,
-        cell_height: metrics.height as usize,
+        cell_width: cell.width,
+        cell_height: cell.height,
     }
 }
 
@@ -2541,6 +2576,8 @@ impl App {
             dropped_switch: None,
             canceled_switch_escape: false,
             overlay_consumed_keys: HashSet::new(),
+            pane_keys: HashSet::new(),
+            empty_preedit: false,
             recorder,
             clipboard: Arc::new(Mutex::new(clipboard())),
             middle_click_target,
@@ -2827,15 +2864,10 @@ impl App {
     /// torn down. Waiting for the host save comes last. Every step takes what it releases, so a
     /// second call does nothing. winit's `exiting` and the end of every entry call this.
     ///
-    /// After a signal this has to fit [`crate::remote::SIGNAL_GRACE`] (2 s), or `terminate` ends
-    /// the process with the same status. It takes up to 100 ms for each stalled sender, then up
-    /// to 1.5 s to close the attached session's QUIC tunnel, while a staged switch's closes in
-    /// parallel on its teardown thread, as does the tunnel that an adopted switch left. That thread
-    /// stops waiting for the session it left as soon as the run ends. A signal can also arrive
-    /// while a commit leaves a stalled source, once the interrupt is the new session's: the answer
-    /// and the detach on the source then take up to 250 ms together
-    /// ([`session_requests::COMMIT_REPLY_LIMIT`] and [`restart::DETACH_WRITE_LIMIT`]), which makes
-    /// about 1.85 s in all.
+    /// A signal interrupts both writers. The longest remaining operation is a 250 ms restart
+    /// reply (otherwise a 150 ms hidden reply, 100 ms check/detach or 10 ms poll). All remaining
+    /// detaches share 100 ms. Departures hurry within 10 ms and the 1.5 s tunnel closes overlap,
+    /// leaving about 140 ms of SIGNAL_GRACE for scheduling, reaping and unlinking.
     ///
     /// A staged recovery attempt is not part of that. It has no [`recovery::StagedRemote`], so
     /// [`Self::release_attachment`] drops its [`recovery::RemoteOpening`] on this thread, before the
@@ -2850,10 +2882,10 @@ impl App {
     /// [`yinz_client::remote_sessions`] ends the forwards that are registered.
     fn release_run(&mut self) {
         self.teardowns.end_run();
-        self.cancel_reopen();
-        self.discard_native_record();
         self.release_attachment();
         self.teardowns.join();
+        self.cancel_reopen();
+        self.discard_native_record();
         self.finish_remembering_host();
     }
 
@@ -2899,12 +2931,49 @@ impl App {
 
     /// Detach, then release the forward: the session hears the detach before it goes away.
     fn release_attachment(&mut self) {
-        self.parked.clear();
         self.requests.detach();
-        self.pending_switch.take();
+        let end = Instant::now() + restart::DETACH_WRITE_LIMIT;
+        let active = usize::from(self.sender.is_some());
+        self.evict_bookmarks(
+            |_| true,
+            end,
+            active + usize::from(self.pending_switch.is_some()),
+        );
+        if let Some(mut pending) = self.pending_switch.take() {
+            if let Some(sender) = pending.sender.take() {
+                sender.dispose(end, active);
+            }
+            if pending.attempt.is_some() && self.prepared.is_none() && self.sender.is_none() {
+                // A lone recovery attempt owns the window's last forward. Close joins it here.
+                self.retire_updates(pending.id);
+                drop(pending);
+            } else {
+                self.tear_down_switch(pending);
+            }
+        }
+        self.retire_updates(self.connection_id);
         self.messages.take();
-        self.sender.take();
+        if let Some(sender) = self.sender.take() {
+            sender.dispose(end, 0);
+        }
+        // The staged helpers are already closing in parallel. Callers expect this one reaped.
         self.prepared.take();
+    }
+
+    fn switch_cancelled(&self) -> bool {
+        self.recovery_cancelled_status().is_some() || self.requests.shutdown.sealed()
+    }
+
+    fn stop_if_cancelled(&mut self) -> bool {
+        if !self.switch_cancelled() {
+            return false;
+        }
+        self.cancelled = self.recovery_cancelled_status();
+        self.exit_requested = true;
+        self.teardowns.end_run();
+        self.release_attachment();
+        self.teardowns.join();
+        true
     }
 
     fn restore_title(&mut self) {
@@ -2951,15 +3020,9 @@ impl App {
 
     /// Drop what an error window no longer uses: the connection, its forward and its notices.
     fn release_error_window_state(&mut self) {
-        self.parked.clear();
-        self.requests.detach();
+        self.release_attachment();
         self.capture_pending = None;
         self.updates = None;
-        self.pending_switch = None;
-        self.messages = None;
-        self.sender = None;
-        // The forward lives exactly as long as the attachment.
-        self.prepared = None;
         self.connecting = None;
         self.picker = None;
         self.switch_notice = None;
@@ -4447,19 +4510,39 @@ impl App {
                 exit();
             },
             ServerToClientMsg::SwitchSession { connect_to_session } => {
-                if self.pending_switch.is_none()
-                    && let SessionConnection {
+                let mut marked = false;
+                if self.pending_switch.is_none() {
+                    if self.awaiting_transition() {
+                        self.show_switch_notice(
+                            "another session",
+                            &anyhow!(bookmarks::RESTART_PENDING),
+                        );
+                        return Ok(());
+                    }
+                    if let SessionConnection {
                         name: Some(name),
                         tab_position: None,
                         pane_id: None,
                         layout: None,
                         cwd: None,
                     } = &connect_to_session
-                    && self.resume_parked(&self.endpoint.machine(), name.as_str())?
-                {
+                        && self.parked_match(name.as_str())
+                    {
+                        if self.refuse_bookmark(name.as_str())
+                            || self.resume_parked(&self.endpoint.machine(), name.as_str())?
+                        {
+                            return Ok(());
+                        }
+                        marked = true;
+                    }
+                }
+                if self.stop_if_cancelled() {
                     return Ok(());
                 }
                 self.begin_switch(connect_to_session, PendingSwitch::stage);
+                if marked && let Some(pending) = &mut self.pending_switch {
+                    pending.bookmark = true;
+                }
             },
             ServerToClientMsg::NativeTransitionDecision(decision) => {
                 self.successor_decision(decision);
@@ -4805,7 +4888,7 @@ impl App {
         if self.indexed_startup.is_some() {
             self.duration_elapsed(now)?;
         }
-        if (recovering && self.stop_if_recovery_cancelled()) || self.expire_pending(now) {
+        if self.stop_if_cancelled() || self.expire_pending(now) {
             return Ok(());
         }
         // A fresh first frame waits for commit. A live bookmark keeps processing background traffic.
@@ -4816,8 +4899,8 @@ impl App {
                 Some(first) if first.needs_ack().is_none() => first.receive_background(
                     pending,
                     &self.paints,
-                    self.cache.metrics(),
                     self.paths.data_dir(),
+                    Instant::now() + session_requests::COMMIT_REPLY_LIMIT,
                 ),
                 _ => Ok(None),
             };
@@ -4842,7 +4925,21 @@ impl App {
             .as_mut()
             .context("poll pending native switch")?;
         let was_opening = pending.opening.is_some();
-        let first = match pending.poll(size, cell, &self.paints, self.updates.as_mut()) {
+        let polled = pending.poll(
+            size,
+            cell,
+            &self.paints,
+            self.updates.as_mut(),
+            &self.requests.shutdown,
+        );
+        if self.stop_if_cancelled() {
+            return Ok(());
+        }
+        let pending = self
+            .pending_switch
+            .as_mut()
+            .context("poll pending native switch")?;
+        let mut first = match polled {
             // The destination hears nothing of a held frame: no acknowledgement, focus or geometry.
             Ok(StagedUpdate::Frame(first)) => match &mut pending.prepare {
                 Some(preparation) => {
@@ -4858,6 +4955,7 @@ impl App {
                 return Ok(());
             },
             Ok(StagedUpdate::Exit(reason)) => {
+                self.retire_updates(id);
                 self.pending_switch = None;
                 self.finish_recovery_end(Ok(reason));
                 return Ok(());
@@ -4873,31 +4971,23 @@ impl App {
                 return Ok(());
             },
         };
-        if pending.shortcut {
-            if let Some(error) = pending.messages.ended(session_requests::COMMIT_CHECK_LIMIT) {
-                self.pending_failed(error, now);
-                return Ok(());
-            }
-            if self.paste_worker.pending() {
-                self.pending_failed(anyhow!(bookmarks::PASTE_PENDING), now);
-                return Ok(());
-            }
-        }
-        // Keep the source and its interrupt registered until destination setup succeeds.
-        if let Err(error) = pending
-            .report_ready(geometry, self.focused, first.needs_ack())
-            .and_then(|sender| self.requests.shutdown.install(sender))
-        {
-            self.pending_failed(error, now);
-            return Ok(());
-        }
-        if recovering && self.stop_if_recovery_cancelled() {
-            return Ok(());
-        }
-        let pending = self
+        let mut pending = self
             .pending_switch
             .take()
             .context("finish pending native switch")?;
+        if let Some(reason) = self.switch_refusal(&pending) {
+            self.pending_switch = Some(pending);
+            self.pending_failed(anyhow!(reason), now);
+            return Ok(());
+        }
+        let _interrupt = match self.confirm_switch(&mut pending, &mut first, geometry, false) {
+            Ok(guard) => guard,
+            Err(error) => {
+                self.pending_switch = Some(pending);
+                self.pending_failed(error, now);
+                return Ok(());
+            },
+        };
         self.adopt_pending(pending, first, geometry, size, now)
     }
 
@@ -4932,25 +5022,48 @@ impl App {
         size: Size,
         now: Instant,
     ) -> Result<()> {
+        if self.switch_cancelled() {
+            self.pending_switch = Some(pending);
+            self.stop_if_cancelled();
+            return Ok(());
+        }
         if let FrameOrigin::First(bytes, _) = &first.origin
             && let Err(error) = self.recorder.frame(bytes)
         {
             self.retire_updates(pending.id);
             return Err(error);
         }
-        self.retire_updates(self.connection_id);
-        self.abandon_restart();
         let previous = std::mem::replace(&mut self.state, first.state);
+        let parked = pending.attempt.is_none()
+            && pending.restart.is_none()
+            && self.park_source(&pending, previous, now);
+        if self.switch_cancelled() {
+            self.pending_switch = Some(pending);
+            self.stop_if_cancelled();
+            return Ok(());
+        }
+        self.abandon_restart();
+        if !parked {
+            self.retire_updates(self.connection_id);
+        }
+        if parked || pending.bookmark {
+            self.overlay_consumed_keys.extend(self.pane_keys.drain());
+        }
         if pending.attempt.is_some() {
             // A recovery attempt brings its own forward. A source still attached beside it,
             // after a failed restart (#260), is detached and its forward released only once
             // the session closed the attachment, so the forward carries the detach rather
             // than ending with it unsent.
+            self.pending_switch = Some(pending);
             self.release_source(Instant::now() + restart::FORWARD_RELEASE_LIMIT);
-        } else {
-            if pending.restart.is_none() {
-                self.park_source(&pending, previous, now);
+            if self.exit_requested {
+                return Ok(());
             }
+            pending = self
+                .pending_switch
+                .take()
+                .context("recover the staged attachment")?;
+        } else {
             self.adopt_machine(&mut pending, now);
         }
         self.requests.cancel();
@@ -4970,6 +5083,7 @@ impl App {
         }
         self.clear_selection();
         self.composition = Composition::new();
+        self.empty_preedit = false;
         self.mouse_mode = pending.mouse_mode;
         // The adopted attachment holds no pointer state for this client.
         self.last_mouse = None;
@@ -5002,6 +5116,7 @@ impl App {
         let applied = match first.origin {
             FrameOrigin::First(_, applied) => {
                 self.connection_geometry = ConnectionGeometry::new(size, now);
+                self.connection_geometry.reported = geometry;
                 self.start_prediction();
                 self.predict_frame(applied.input_ack, now);
                 Some(applied)
@@ -5019,7 +5134,6 @@ impl App {
                 None
             },
         };
-        self.connection_geometry.reported = geometry;
         self.connection_geometry.received_frame = true;
         if let Some(geometry) = geometry {
             self.last_measured_geometry = Some(geometry);
@@ -5408,13 +5522,18 @@ impl App {
             WindowEvent::CursorEntered { .. } | WindowEvent::CursorLeft { .. } => {
                 self.last_mouse = None;
             },
-            WindowEvent::Ime(event) if pane_ready => match self.composition.ime(event) {
-                Reaction::Commit(chars) => {
-                    self.type_text(chars)?;
-                    self.composition_changed(now);
-                },
-                Reaction::Redraw => self.composition_changed(now),
-                Reaction::Nothing => {},
+            WindowEvent::Ime(event) if pane_ready => {
+                // winit can send an empty preedit immediately before a commit in this batch.
+                self.empty_preedit =
+                    matches!(&event,winit::event::Ime::Preedit(text,_) if text.is_empty());
+                match self.composition.ime(event) {
+                    Reaction::Commit(chars) => {
+                        self.type_text(chars)?;
+                        self.composition_changed(now);
+                    },
+                    Reaction::Redraw => self.composition_changed(now),
+                    Reaction::Nothing => {},
+                }
             },
             WindowEvent::Ime(winit::event::Ime::Commit(text)) => self.picker_text(&text),
             WindowEvent::KeyboardInput {
@@ -5625,6 +5744,7 @@ impl App {
         }
         if state == ElementState::Released || !repeat {
             self.overlay_consumed_keys.remove(&physical);
+            self.pane_keys.remove(&physical);
         }
         if state == ElementState::Released {
             return Ok(());
@@ -5642,14 +5762,28 @@ impl App {
         } else if self.overlay_consumed_keys.contains(&physical) {
             return Ok(());
         }
-        self.key_pressed_at(press, repeat, now)
+        if !self.overlay_consumed_keys.contains(&physical) {
+            self.pane_keys.insert(physical);
+        }
+        self.pane_press(press, repeat, now, Some(physical))
     }
 
+    #[cfg(any(test, feature = "attachment-test-support"))]
     fn key_pressed_at(
         &mut self,
         press: &keyboard::Press,
         repeat: bool,
         now: Instant,
+    ) -> Result<()> {
+        self.pane_press(press, repeat, now, None)
+    }
+
+    fn pane_press(
+        &mut self,
+        press: &keyboard::Press,
+        repeat: bool,
+        now: Instant,
+        physical: Option<PhysicalKey>,
     ) -> Result<()> {
         if self.recovery_blocks_input() {
             self.recovery_key(press, repeat, now);
@@ -5692,6 +5826,9 @@ impl App {
             return self.paste();
         }
         if pane_ready && self.bookmark_key(press, repeat)? {
+            if let Some(key) = physical {
+                self.overlay_consumed_keys.insert(key);
+            }
             return Ok(());
         }
         if pane_ready && self.compose_key(press, now)? {
@@ -6251,6 +6388,7 @@ impl ApplicationHandler<u64> for App {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        self.empty_preedit = false;
         if event_loop.exiting() {
             return;
         }

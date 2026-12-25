@@ -15,6 +15,7 @@ struct Server {
     stop: Arc<AtomicBool>,
     worker: Option<std::thread::JoinHandle<()>>,
     commands: yinz_test_support::Watched<Vec<Command>>,
+    fail_recheck: Arc<AtomicBool>,
 }
 
 /// How the session answers the read-only check and each request to pause for the transfer.
@@ -85,6 +86,8 @@ impl Server {
         let stopping = stop.clone();
         let commands = yinz_test_support::Watched::new(Vec::new());
         let received = commands.clone();
+        let fail_recheck = Arc::new(AtomicBool::new(false));
+        let unavailable = fail_recheck.clone();
         let detached = Arc::new(std::sync::Mutex::new(Vec::new()));
         let gone = detached.clone();
         let inventory = move || {
@@ -101,6 +104,7 @@ impl Server {
                 }
                 let inventory = &inventory;
                 let received = &received;
+                let unavailable = &unavailable;
                 let client_reply = &client_reply;
                 let terminals = &terminals;
                 let silent = &silent;
@@ -112,6 +116,8 @@ impl Server {
                         .unwrap();
                     let mut sender = receiver.get_sender::<ServerToClientMsg>().unwrap();
                     let mut preparations = 0;
+                    let mut pending: Option<(ClientId, String)> = None;
+                    let mut failed = false;
                     loop {
                         match receiver.recv_client_msg() {
                             IpcRecv::Msg(ClientToServerMsg::ConnStatus, _) => {
@@ -148,6 +154,11 @@ impl Server {
                                         Ok(serde_json::to_value(server_identity(&inventory()))
                                             .unwrap())
                                     },
+                                    Command::Inventory
+                                        if failed && unavailable.load(Ordering::Acquire) =>
+                                    {
+                                        Err("inventory unavailable".into())
+                                    },
                                     Command::Inventory => {
                                         Ok(serde_json::to_value(inventory()).unwrap())
                                     },
@@ -160,16 +171,24 @@ impl Server {
                                             {
                                                 Err(CLIENT_TIMED_OUT.into())
                                             },
-                                            // No scripted client leaves its work pending.
-                                            ClientRequest::Poll { .. } if attached => {
-                                                Err("unknown update request token".into())
-                                            },
-                                            ClientRequest::Poll { .. } => {
+                                            ClientRequest::Poll { .. } if !attached => {
                                                 Err(yinz_types::update_client::DISCONNECTED_CLIENT
                                                     .into())
                                             },
-                                            request => client_reply(client, request)
-                                                .map(|reply| serde_json::to_value(reply).unwrap()),
+                                            // A liveness probe polls a token this client never saw.
+                                            ClientRequest::Poll { ref token }
+                                                if !pending.as_ref().is_some_and(
+                                                    |(id, job)| *id == client && job == token,
+                                                ) =>
+                                            {
+                                                Err("unknown update request token".into())
+                                            },
+                                            message => client_reply(client, message).map(|reply| {
+                                                if matches!(reply, ClientReply::Pending) {
+                                                    pending = Some((client, request.token));
+                                                }
+                                                serde_json::to_value(reply).unwrap()
+                                            }),
                                         }
                                     },
                                     Command::DisconnectUpdateClient { client } => {
@@ -187,6 +206,7 @@ impl Server {
                                         "unexpected preparation/recovery command: {command:?}"
                                     ),
                                 };
+                                failed = result.is_err();
                                 sender
                                     .send_server_msg(ServerToClientMsg::SessionUpdateReply(
                                         yinz_types::session_update::Reply {
@@ -211,6 +231,7 @@ impl Server {
             stop,
             worker: Some(worker),
             commands,
+            fail_recheck,
         }
     }
 }
@@ -1726,5 +1747,192 @@ mod session_rollback_feedback {
             .lock()
             .iter()
             .any(|command| matches!(command, Command::Notify { text } if text.contains(&error))));
+    }
+}
+
+#[test]
+fn parked_update_inventory_confirms_departure_on_same_source() {
+    use yinz_types::update_client::DISCONNECTED_CLIENT;
+    for preflight in [true, false] {
+        for case in [
+            "departed",
+            "live",
+            "refused",
+            "silent",
+            "timeout reply",
+            "changed",
+            "invalid",
+            "unsupported",
+            "missing capability",
+            "recheck failed",
+        ] {
+            if !preflight && matches!(case, "unsupported" | "missing capability") {
+                continue;
+            }
+            let root = tempfile::tempdir_in(yinz_test_support::synced_fixture_parent()).unwrap();
+            let socket = root.path().join("session");
+            let op = uuid::Uuid::new_v4().to_string();
+            let mut store = Store::open(&socket, root.path(), &op).unwrap();
+            let mut original = source_inventory(root.path().join("server"));
+            let hidden = ClientId::new(1);
+            let survivor = ClientId::new(2);
+            for id in [hidden, survivor] {
+                original.clients.push(yinz_types::session_update::Client {
+                    native_update: true,
+                    supports_source_update: case != "unsupported",
+                    ..update_client(id)
+                });
+            }
+            let polled = Arc::new(AtomicBool::new(false));
+            let recheck = {
+                let initial = original.clone();
+                let polled = polled.clone();
+                move || {
+                    let mut current = initial.clone();
+                    if polled.load(Ordering::Acquire) {
+                        if matches!(case, "departed" | "changed") {
+                            current.clients.remove(0);
+                        }
+                        if case == "changed" {
+                            current.server_instance.push('2');
+                        }
+                    }
+                    current
+                }
+            };
+            let silent = Silent::default();
+            let delivered = polled.clone();
+            let server = Server::with_clients(
+                socket.clone(),
+                recheck,
+                UNSETTLED,
+                silent.clone(),
+                move |id, request| {
+                    if id == hidden {
+                        if matches!(
+                            request,
+                            ClientRequest::Participant(ParticipantRequest::Inventory)
+                        ) {
+                            return Ok(ClientReply::Pending);
+                        }
+                        assert!(matches!(request, ClientRequest::Poll { .. }));
+                        delivered.store(true, Ordering::Release);
+                        match case {
+                            "invalid" => {
+                                return Ok(ClientReply::Participant(serde_json::Value::Null))
+                            },
+                            "silent" => {
+                                silent.lock().unwrap().push(hidden);
+                                return Err(CLIENT_TIMED_OUT.into());
+                            },
+                            "timeout reply" => return Err(CLIENT_TIMED_OUT.into()),
+                            "live" | "missing capability" => {},
+                            _ => return Err(DISCONNECTED_CLIENT.into()),
+                        }
+                    }
+                    let mut installation = Installation {
+                        host: "local".into(),
+                        executable: "/client/yinz".into(),
+                        data_dir: "/client/data".into(),
+                        running_version: "1.0.0".into(),
+                        installed_version: "1.0.0".into(),
+                        target: if id == hidden {
+                            "aarch64-unknown-linux-gnu"
+                        } else {
+                            "x86_64-unknown-linux-gnu"
+                        }
+                        .into(),
+                        capabilities: capabilities(),
+                    };
+                    installation.capabilities.source_update = case != "missing capability";
+                    Ok(ClientReply::Participant(
+                        serde_json::to_value(installation).unwrap(),
+                    ))
+                },
+            );
+            server
+                .fail_recheck
+                .store(case == "recheck failed", Ordering::Release);
+            let mut source = Connection::connect(&socket).unwrap();
+            let mut targets = std::collections::BTreeSet::new();
+            let result = if preflight {
+                source_client_targets(&mut store, &mut source, &original, &mut targets)
+            } else {
+                inventory_update_clients(
+                    &mut store,
+                    &mut source,
+                    &original,
+                    &update::Release {
+                        tag_name: "2.0.0".into(),
+                        channel: ReleaseChannel::Stable,
+                        assets: vec![],
+                        source: None,
+                    },
+                )
+            };
+            let commands = server.commands.lock();
+            // Only a poll with the job's original token reaches the scripted client.
+            assert_eq!(polled.load(Ordering::Acquire), case != "unsupported");
+            if !matches!(case, "silent" | "timeout reply") {
+                // Each probe reads the session name independently of a failed poll.
+                let probes = commands
+                    .iter()
+                    .filter(|c| matches!(c, Command::Identity))
+                    .count();
+                let reads = commands
+                    .iter()
+                    .filter(|c| matches!(c, Command::Inventory))
+                    .count();
+                let recheck = matches!(case, "departed" | "changed" | "refused" | "recheck failed");
+                assert_eq!(reads, probes + usize::from(recheck), "{case}: {commands:?}");
+            }
+            assert_eq!(
+                commands.iter().any(
+                    |c| matches!(c, Command::DisconnectUpdateClient { client } if *client == hidden)
+                ),
+                case == "silent"
+            );
+            if matches!(case, "departed" | "live" | "silent") {
+                result.unwrap();
+                if preflight {
+                    assert!(targets.contains("x86_64-unknown-linux-gnu"));
+                    assert_eq!(
+                        targets.contains("aarch64-unknown-linux-gnu"),
+                        case == "live"
+                    );
+                } else {
+                    let routes = &store.journal.participants;
+                    assert!(routes
+                        .iter()
+                        .any(|p| matches!(p.route,Route::Client(id) if id==survivor)));
+                    assert_eq!(
+                        routes
+                            .iter()
+                            .any(|p| matches!(p.route,Route::Client(id) if id==hidden)),
+                        case == "live"
+                    );
+                }
+            } else {
+                let error = format!("{:#}", result.unwrap_err());
+                let expected = match case {
+                    "refused" => DISCONNECTED_CLIENT,
+                    "timeout reply" => CLIENT_TIMED_OUT,
+                    "changed" => "server changed",
+                    "recheck failed" => "inventory unavailable",
+                    "unsupported" => "must be upgraded",
+                    "missing capability" => "does not support source artifacts",
+                    "invalid" => "decode client installation",
+                    _ => unreachable!(),
+                };
+                assert!(error.contains(expected), "{case}: {error}");
+            }
+            if matches!(case, "departed" | "silent") {
+                drop(store);
+                store = Store::open(&socket, root.path(), &op).unwrap();
+                assert_eq!(store.journal.disconnected_clients, [hidden]);
+            } else {
+                assert!(store.journal.disconnected_clients.is_empty());
+            }
+        }
     }
 }

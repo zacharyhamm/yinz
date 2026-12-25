@@ -36,7 +36,10 @@ use std::{
     },
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::{Arc, Condvar, Mutex, MutexGuard},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Condvar, Mutex, MutexGuard,
+    },
     time::{Duration, Instant},
 };
 use yinz_client::update::resume::{AttemptTicket, AttemptWatch};
@@ -681,6 +684,14 @@ impl<S: Server> Publisher<S> {
             Refusal::Mismatch
         })?;
         served.watch = Some(watch);
+        #[cfg(test)]
+        if let Some((_, gate)) = RELEASE_OBSERVER
+            .lock()
+            .unwrap()
+            .take_if(|(operation, _)| *operation == served.lease.operation)
+        {
+            gate();
+        }
         served.phase = Phase::Released;
         served.deadline = Some(Instant::now() + Duration::from_millis(served.lease.grace_ms));
         Ok(())
@@ -1067,6 +1078,10 @@ struct State {
     gated: bool,
     /// A lease is prepared or adopted and not yet canceled or closed.
     leased: bool,
+    // An admitted restart owns the gate until the controller acknowledges cleanup.
+    restart: Option<Arc<AtomicBool>>,
+    cancelling: bool,
+    exchanging: bool,
     lease_request: Option<(LeaseRequest, Instant)>,
     lease_reply: Option<std::result::Result<LeaseReply, Refusal>>,
 }
@@ -1271,6 +1286,7 @@ impl PublisherHandle {
     /// window's clipboard lock (#257).
     pub(crate) fn lease_control(&self) -> Result<LeaseControl> {
         Ok(LeaseControl {
+            owner: None,
             shared: self.shared.clone(),
             wake: self
                 .wake
@@ -1344,11 +1360,63 @@ impl PublisherHandle {
 /// The lease steps of one publisher controller (#333), shared with a worker thread so the
 /// window's event loop never waits on a settle, a preparation or a release (#257).
 pub(crate) struct LeaseControl {
+    owner: Option<Arc<AtomicBool>>,
     shared: Arc<Shared>,
     wake: UnixStream,
 }
 
+impl Drop for LeaseControl {
+    fn drop(&mut self) {
+        let Some(owner) = &self.owner else {
+            return;
+        };
+        let mut state = self.shared.lock();
+        if !state
+            .restart
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, owner))
+        {
+            return;
+        }
+        if state.worker_gone || !state.gated {
+            state.restart = None;
+            self.shared.changed.notify_all();
+        } else {
+            state.cancelling = true;
+            drop(state);
+            self.wake();
+        }
+    }
+}
+
 impl LeaseControl {
+    pub(crate) fn reserve(&mut self, revoked: Arc<AtomicBool>, deadline: Instant) -> Result<()> {
+        let mut state = self.shared.lock();
+        loop {
+            anyhow::ensure!(
+                !revoked.load(Ordering::Acquire),
+                "restart preparation was cancelled"
+            );
+            anyhow::ensure!(!state.worker_gone, "clipboard publisher controller stopped");
+            let left = deadline.saturating_duration_since(Instant::now());
+            anyhow::ensure!(
+                !left.is_zero(),
+                "timed out waiting for clipboard publisher cleanup"
+            );
+            if state.restart.is_none() && !state.exchanging && !state.gated {
+                state.restart = Some(revoked.clone());
+                self.owner = Some(revoked);
+                return Ok(());
+            }
+            state = self
+                .shared
+                .changed
+                .wait_timeout(state, left)
+                .unwrap_or_else(|error| error.into_inner())
+                .0;
+        }
+    }
+
     fn wake(&self) {
         use std::io::Write as _;
         // A full wake pipe already holds a wake.
@@ -1405,6 +1473,16 @@ impl LeaseControl {
             if state.worker_gone {
                 return Err(Refusal::Unavailable);
             }
+            match (&state.restart, &self.owner) {
+                (Some(current), Some(owner))
+                    if Arc::ptr_eq(current, owner) && !owner.load(Ordering::Acquire) => {},
+                (None, None) => {},
+                _ => return Err(Refusal::Busy),
+            }
+            if state.exchanging {
+                return Err(Refusal::Busy);
+            }
+            state.exchanging = true;
             if let LeaseRequest::Prepare(_) = request {
                 // The gate closes before the fence, so no copy can slip past it.
                 state.gated = true;
@@ -1418,6 +1496,10 @@ impl LeaseControl {
             state.worker_gone || state.lease_reply.is_some()
         });
         let mut state = self.shared.lock();
+        if state.lease_reply.is_some() || state.worker_gone {
+            state.exchanging = false;
+            self.shared.changed.notify_all();
+        }
         match state.lease_reply.take() {
             Some(reply) => reply,
             None if answered => Err(Refusal::Unavailable),
@@ -2024,7 +2106,14 @@ impl Worker {
         loop {
             let (writes, settle, stop, lease_request) = {
                 let mut state = self.shared.lock();
-                let lease_request = state.lease_request.take();
+                let lease_request = state.lease_request.take().or_else(|| {
+                    state.cancelling.then(|| {
+                        (
+                            LeaseRequest::Cancel,
+                            Instant::now() + Duration::from_secs(2),
+                        )
+                    })
+                });
                 // A turn that runs a lease step leaves the copies queued: the step ends the
                 // turn, and the next turn sends them unless the step closed the gate.
                 let writes: Vec<_> = if state.gated || lease_request.is_some() {
@@ -2047,9 +2136,28 @@ impl Worker {
                 break;
             }
             if let Some((request, deadline)) = lease_request {
+                let cancelling =
+                    matches!(request, LeaseRequest::Cancel) && self.shared.lock().cancelling;
                 let reply = self.lease_step(request, deadline);
+                if matches!(reply, Err(Refusal::TimedOut | Refusal::Mismatch))
+                    || (cancelling && reply.is_err())
+                {
+                    // No later exchange may consume a late response on this control channel.
+                    self.lost_publisher("uncertain clipboard lease exchange");
+                }
                 let mut state = self.shared.lock();
-                state.lease_reply = Some(reply);
+                if cancelling {
+                    if let Err(error) = reply {
+                        log::warn!("clipboard lease cancellation failed: {error}");
+                    }
+                    state.gated = false;
+                    state.cancelling = false;
+                    state.exchanging = false;
+                    state.restart = None;
+                    state.lease_reply = None;
+                } else {
+                    state.lease_reply = Some(reply);
+                }
                 self.shared.changed.notify_all();
                 drop(state);
                 if self.released {
@@ -2209,3 +2317,11 @@ pub(crate) fn running_image() -> PathBuf {
 #[cfg(test)]
 #[path = "unit/clipboard_publisher_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+pub(crate) use tests::{context as test_context, real_publisher};
+
+#[cfg(test)]
+type ReleaseObserver = (uuid::Uuid, Box<dyn FnOnce() + Send>);
+#[cfg(test)]
+pub(crate) static RELEASE_OBSERVER: Mutex<Option<ReleaseObserver>> = Mutex::new(None);
