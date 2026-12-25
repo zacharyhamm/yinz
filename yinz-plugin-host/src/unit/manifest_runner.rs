@@ -4215,6 +4215,33 @@ fn manifest_build_failure_never_starts_stale_output() {
     }
 }
 
+/// A panic in the build worker ends the load like a failed build. Without a result the load
+/// stayed pending, so the plugin was loading for good and no session update could start.
+#[test]
+fn manifest_build_panic_fails_the_load() {
+    let (_dir, root) = fixture("pane", "pane");
+    compiler(&root, COMPILE);
+    let mut test = TestBridge::new();
+    test.bridge.registry = Arc::new(crate::runner_registry::RunnerRegistry(
+        Default::default(),
+        || panic!("the build worker broke"),
+    ));
+    let error = failed_build(&mut test, &root);
+    assert!(error.contains("the build worker broke"), "{error}");
+
+    let id = *test.bridge.latest_plugin_errors.keys().next().unwrap();
+    pump_build(&mut test, true);
+    let screen = test.receiver::<ScreenInstruction>();
+    let _ = screen.try_iter().count();
+    test.bridge.check_loads(vec![id]);
+    assert!(
+        screen.try_iter().any(|(instruction, _)| {
+            matches!(instruction, ScreenInstruction::PluginLoadsEnded(ended) if ended == [id])
+        }),
+        "the load must have ended"
+    );
+}
+
 #[test]
 fn manifest_build_failed_start_keeps_assignment_until_stop() {
     use yinz_types::cli::{PluginOperation as Op, PluginState};

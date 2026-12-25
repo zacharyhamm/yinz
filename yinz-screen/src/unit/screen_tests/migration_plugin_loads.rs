@@ -142,26 +142,41 @@ fn a_commit_applies_the_plugin_reports_it_held_back_in_order() {
     }
 }
 
-/// An adopting session places plugin panes at once, but not ahead of the report that the same
-/// plugin waits for its repository: replaying that one last would record a load without an end.
+/// An adopting session places plugin panes at once, but not ahead of a report about the same
+/// plugin that the pane ends. Replaying the wait for its repository last would record a load
+/// without an end, replaying that it runs headless would take the pane away again, and replaying
+/// what it subscribed to without a pane would send it those events twice.
 #[test]
-fn a_plugin_pane_stays_behind_the_wait_for_its_repository() {
-    let mut harness = Harness::new();
-    let screen = &mut harness.screen;
-    screen
-        .transfer
-        .enter_migration_stage_for_test(Some(Stage::Adopting));
-    screen
-        .core
-        .bus
-        .senders
-        .session_update_quiesced
-        .store(true, std::sync::atomic::Ordering::Release);
-    hold_back(screen, vec![resolving(PLUGIN), pane(PLUGIN, 0, None)]);
-    assert!(screen.defer_for_migration(pane(OTHER, 0, None)).is_some());
+fn a_plugin_pane_stays_behind_the_reports_it_ends() {
+    let subscribed = |plugin| {
+        ScreenInstruction::UpdateBackgroundPluginSubscriptions(
+            plugin,
+            CLIENT,
+            [yinz_types::data::EventType::PaneUpdate].into(),
+        )
+    };
+    for report in [
+        resolving as fn(PluginId) -> ScreenInstruction,
+        paneless,
+        subscribed,
+    ] {
+        let mut harness = Harness::new();
+        let screen = &mut harness.screen;
+        screen
+            .transfer
+            .enter_migration_stage_for_test(Some(Stage::Adopting));
+        screen
+            .core
+            .bus
+            .senders
+            .session_update_quiesced
+            .store(true, std::sync::atomic::Ordering::Release);
+        hold_back(screen, vec![report(PLUGIN), pane(PLUGIN, 0, None)]);
+        assert!(screen.defer_for_migration(pane(OTHER, 0, None)).is_some());
 
-    let deferred = screen.transfer.migration_deferred.make_contiguous();
-    assert_eq!(names(deferred), ["PluginResolving", "AddPlugin"]);
+        let deferred = screen.transfer.migration_deferred.make_contiguous();
+        assert_eq!(names(deferred), [names(&[report(PLUGIN)])[0], "AddPlugin"]);
+    }
 }
 
 /// A source that takes its session back restores its tabs and panes under new ids. A plugin pane
@@ -204,6 +219,8 @@ fn a_recovered_source_places_late_plugin_panes_in_what_it_restored() {
         client: CLIENT,
         reply,
     });
+    // Its tabs are still to come, so there is nowhere to place this one yet.
+    hold_back(&mut screen, vec![pane(OTHER, 3, Some(terminal(1)))]);
     screen.session_migration(ScreenRequest::TabReplayed {
         operation: operation.clone(),
         tab: TabId::new(0),
@@ -212,15 +229,20 @@ fn a_recovered_source_places_late_plugin_panes_in_what_it_restored() {
         .recv_timeout(yinz_test_support::default_timeout())
         .unwrap()
         .unwrap();
+    // A pane under the id it has now, as when a commit that failed is tried again.
+    new_tab(&mut screen, 21, TabId::new(6));
     hold_back(
         &mut screen,
         vec![
             pane(PLUGIN, 3, None),
             pane(PLUGIN, 3, Some(terminal(1))),
+            pane(PLUGIN, 3, Some(terminal(21))),
             pane(PLUGIN, 4, Some(terminal(2))),
+            ScreenInstruction::GiveUpSlot(terminal(1)),
+            ScreenInstruction::GiveUpSlot(terminal(2)),
         ],
     );
-    let _finished = finish(&mut screen, &operation);
+    let finished = finish(&mut screen, &operation);
     let placed: Vec<_> = replayed(&mut screen)
         .into_iter()
         .map(|instruction| match instruction {
@@ -237,11 +259,24 @@ fn a_recovered_source_places_late_plugin_panes_in_what_it_restored() {
     assert_eq!(
         placed,
         [
+            (restored, true, Some(terminal(11)), None),
             (restored, false, None, None),
             (restored, true, Some(terminal(11)), None),
+            (restored, true, Some(terminal(21)), None),
             (None, false, None, Some(true)),
         ]
     );
+
+    screen.session_migration(ScreenRequest::PluginsResumed {
+        operation,
+        result: Ok(()),
+    });
+    finished.try_recv().unwrap().unwrap();
+    // The slot that did not return has nothing left to give up.
+    assert!(matches!(
+        replayed(&mut screen).as_slice(),
+        [ScreenInstruction::GiveUpSlot(slot)] if *slot == terminal(11)
+    ));
 }
 
 /// Asks the screen to prepare the update, as the coordinator does every 100 ms, and returns the
@@ -356,4 +391,37 @@ fn an_update_names_the_plugins_it_waits_for() {
     });
     let error = refused.recv().unwrap().unwrap_err();
     assert!(error.contains(&expected.join(", ")), "{error}");
+    // A source update asks for nothing but this check before it builds. If a record missed the end
+    // of its load, the refusal has to clear it, or every retry would be refused as well.
+    assert!(harness.plugin_instructions().iter().any(|instruction| {
+        matches!(instruction, PluginInstruction::CheckLoads(plugins)
+            if *plugins == [PLUGIN, OTHER, PluginId::new(9)])
+    }));
+}
+
+/// The names go into a notice that the server refuses above 8 KiB, which would end the update.
+#[test]
+fn an_update_names_only_so_many_loading_plugins() {
+    let mut harness = Harness::new();
+    let run = RunPluginOrAlias::RunPlugin(yinz_types::input::layout::RunPlugin {
+        location: yinz_types::input::layout::RunPluginLocation::File(
+            format!("/{}", "\u{1f50c}".repeat(5000)).into(),
+        ),
+        ..Default::default()
+    });
+    for id in 1..=100 {
+        harness
+            .screen
+            .core
+            .resolving_plugins
+            .insert(PluginId::new(id), run.clone());
+    }
+    let (reply, named) = crossbeam::channel::bounded(1);
+    harness
+        .screen
+        .session_migration(ScreenRequest::LoadingPlugins { reply });
+    let names = named.recv().unwrap().unwrap();
+    assert!(names[0].starts_with("plugin_1 (file:/"), "{}", names[0]);
+    assert_eq!(names.last().unwrap(), "95 more");
+    assert!(names.join(" and ").len() < 8192 / 2);
 }

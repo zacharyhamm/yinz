@@ -2284,6 +2284,16 @@ mod admission {
                 true,
                 FINISHING,
             ),
+            (I::NotificationPolicy(Some(PLUGIN), None), false, FINISHING),
+            (
+                I::NotificationPolicyUnavailable {
+                    plugin_id: PLUGIN,
+                    reason: String::new(),
+                    disable: true,
+                },
+                false,
+                FINISHING,
+            ),
             // No list named it: it waits behind the whole migration.
             (
                 I::WriteCharacter(None, vec![], false, CLIENT, None),
@@ -2319,6 +2329,9 @@ mod admission {
             [
                 "AddPlugin",
                 "ManifestIdentity",
+                "NotificationPolicy",
+                "NotificationPolicyUnavailable",
+                "PaneTabLoaded",
                 "PluginBuildQueued",
                 "PluginFailed",
                 "PluginLoadsEnded",
@@ -2331,6 +2344,7 @@ mod admission {
                 "StartPluginLoadingAnimation",
                 "StartPluginLoadingIndication",
                 "StopPluginLoadingAnimation",
+                "UpdateBackgroundPluginSubscriptions",
                 "UpdatePluginLoadingStage",
                 "UpdatePluginLocation",
             ]

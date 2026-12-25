@@ -298,11 +298,9 @@ impl ScreenInstruction {
             | I::TabReleasedForWarp { .. }
             | I::AdoptedTabReady { .. }
             | I::OverlayTabCwd { .. }
-            | I::PaneTabLoaded { .. }
             | I::RemoveWatcherClient(..)
             | I::AgentSpawned(..)
-            | I::AgentWorktreeResolved { .. }
-            | I::UpdateBackgroundPluginSubscriptions(..) => Profile::new(PREPARATION),
+            | I::AgentWorktreeResolved { .. } => Profile::new(PREPARATION),
             // What became of a plugin the plugin thread owns. Loads already in flight finish
             // before the handoff, and one that ends during it is recorded as it commits. Each of
             // these can undo an earlier one, so they stay together, in order.
@@ -314,6 +312,8 @@ impl ScreenInstruction {
             | I::PluginUnloaded(..)
             | I::PluginLoadsEnded(..)
             | I::PluginSearchDirectories(..)
+            | I::PaneTabLoaded { .. }
+            | I::UpdateBackgroundPluginSubscriptions(..)
             | I::ManifestIdentity(..)
             | I::UpdatePluginLocation(..)
             | I::UpdatePluginLoadingStage(..)
@@ -321,6 +321,14 @@ impl ScreenInstruction {
             | I::StartClientPluginLoadingIndication(..)
             | I::StartPluginLoadingAnimation(..)
             | I::StopPluginLoadingAnimation(..) => Profile::new(PLUGIN_REPORT),
+            // Which plugin decides on notifications, and whether it still runs. Reported once too:
+            // without the report, notifications go on waiting for a plugin that is gone.
+            I::NotificationPolicy(..) | I::NotificationPolicyUnavailable { .. } => {
+                Profile::new(MigrationAdmission {
+                    at_commit: AtCommit::Apply,
+                    ..HELD
+                })
+            },
             // These carry a pane id, but they create or place the pane they name.
             I::NewPane(..) | I::OpenInPlaceEditor(..) | I::ReplacePane(..) => {
                 Profile::new(PREPARATION)
@@ -575,8 +583,6 @@ impl ScreenInstruction {
             | I::UpdateSessionInfos(..)
             | I::SerializeLayoutForResurrection
             | I::RenameSession(..)
-            | I::NotificationPolicy(..)
-            | I::NotificationPolicyUnavailable { .. }
             | I::BindNotificationRequest { .. }
             | I::ResolveNotification { .. }
             | I::DismissNotification(..)

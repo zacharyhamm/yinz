@@ -169,6 +169,19 @@ fn background<T: Send + 'static>(
     });
 }
 
+/// Runs `work`, and turns a panic into an error. A worker that ended without a result would
+/// leave its load pending for good, and every session update waits for the loads.
+fn catch_panic<T>(work: impl FnOnce() -> Result<T>) -> Result<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).unwrap_or_else(|payload| {
+        let reason = payload
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("no reason given");
+        Err(anyhow!("plugin preparation panicked: {reason}"))
+    })
+}
+
 impl PluginBridge {
     fn show_attachment_build(&mut self, id: PluginId, client: ClientId, failure: Option<&str>) {
         if self.panes.lock().unwrap().surface(id) != Some(Surface::Pane) {
@@ -360,7 +373,7 @@ impl PluginBridge {
             let cancel = attempt.cancel.clone();
             let (tx, rx) = mpsc::channel();
             background(self.senders.clone(), ticket, tx, move || {
-                git::resolve(&data, &source, &entries, &cancel)
+                catch_panic(|| git::resolve(&data, &source, &entries, &cancel))
                     .context(LogIdentity::repository(&source).marker())
             });
             self.builds.pending.insert(
@@ -539,24 +552,27 @@ impl PluginBridge {
         let load_cancel = pending.attempt.token.clone();
         background(self.senders.clone(), ticket, tx, move || {
             selection.runner = selection.runner.and_then(|runner| {
-                let search = (selection.registry.1)()
-                    .find_map(|(key, value)| (key == "PATH").then_some(value));
-                manifest_build::run(
-                    &root,
-                    runner.build().context("missing build command")?,
-                    selection
-                        .marker
-                        .as_deref()
-                        .context("missing manifest identity")?,
-                    search.as_deref(),
-                    || cancel.load(Ordering::Acquire) || load_cancel.load(Ordering::Acquire),
-                    manifest_build::TIMEOUT,
-                )?;
-                let entry = runner.read_entry(&selection.config, [None, None], &data)?;
-                let prepared = runner.prepare(entry, true)?;
-                runner
-                    .spec(&prepared, &selection.registry)
-                    .context("validate build output")?;
+                catch_panic(|| {
+                    let search = (selection.registry.1)()
+                        .find_map(|(key, value)| (key == "PATH").then_some(value));
+                    manifest_build::run(
+                        &root,
+                        runner.build().context("missing build command")?,
+                        selection
+                            .marker
+                            .as_deref()
+                            .context("missing manifest identity")?,
+                        search.as_deref(),
+                        || cancel.load(Ordering::Acquire) || load_cancel.load(Ordering::Acquire),
+                        manifest_build::TIMEOUT,
+                    )?;
+                    let entry = runner.read_entry(&selection.config, [None, None], &data)?;
+                    let prepared = runner.prepare(entry, true)?;
+                    runner
+                        .spec(&prepared, &selection.registry)
+                        .context("validate build output")?;
+                    Ok(())
+                })?;
                 Ok(runner)
             });
             selection
