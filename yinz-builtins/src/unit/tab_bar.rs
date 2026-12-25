@@ -1752,7 +1752,6 @@ fn cutout_hover_survives_a_title_change_but_clears_when_a_group_moves() {
         let column = row.iter().position(|cell| cell.0 == name).unwrap();
         (column, row[column].clone())
     };
-    // Without arrows, every other tile already has the hover color.
     let mut tabs = [tab(0, "A", true), tab(1, "B", false), tab(2, "C", false)];
     bar.tabs(&tabs);
     let (column, plain) = label(&mut bar, 1, 'C');
@@ -2366,6 +2365,7 @@ fn check_filled_sides(crossed: usize) {
                     let plus = regions
                         .iter()
                         .find(|region| region.row == 0 && region.target == plus)
+                        .cloned()
                         .unwrap_or_else(|| panic!("no button: {case}"));
                     let status = "[ SCROLL 2/20 ]";
                     let end = columns - 1 - MIN_SLOT;
@@ -2375,17 +2375,29 @@ fn check_filled_sides(crossed: usize) {
 
                     let [left, right] = sides_of(&bar, &gap);
                     assert!(!left.is_empty() || !right.is_empty(), "{case}");
-                    // Without arrows, neighbors are told apart by their backgrounds.
-                    let background = |column: usize| {
-                        let (_, background) = cells[column].1.split_once("48;").unwrap();
-                        background.to_owned()
-                    };
-                    let start = plus.columns.start;
-                    assert!(
-                        right.last().is_none_or(|last| last.columns.end < start)
-                            || background(start - 1) != background(start),
-                        "{case}"
-                    );
+                    // Without arrows, the window tells neighbors apart by their button marks. Only
+                    // the active one has another color.
+                    let raw = bar.raw(rows, columns);
+                    let marked = faces(raw.split("\r\n").nth((height - 1) / 2).unwrap());
+                    assert_eq!(marked.len(), left.len() + right.len() + 1, "{case}");
+                    for tile in left.iter().chain(&right).chain([&plus]) {
+                        let selected = if groups {
+                            Target::Group(active)
+                        } else {
+                            Target::Tab(active)
+                        };
+                        let color = if tile.target == selected {
+                            "48;5;3"
+                        } else {
+                            "48;5;2"
+                        };
+                        assert!(
+                            cells[tile.columns.clone()]
+                                .iter()
+                                .all(|cell| cell.1.contains(color)),
+                            "{case}"
+                        );
+                    }
                     // No side stays empty while a tab is hidden, unless it is too short for a marker
                     // and a tab with a shortened name.
                     let hidden = row.contains(['←', '→']);
@@ -2412,17 +2424,9 @@ fn check_filled_sides(crossed: usize) {
                         if tiles.iter().all(marker) {
                             continue;
                         }
-                        let Some((last, others)) = tiles.split_last() else {
-                            continue;
-                        };
-                        assert_eq!(last.columns.end, end, "{case}");
-                        assert!(
-                            others.iter().all(|tile| {
-                                let end = tile.columns.end;
-                                background(end - 1) != background(end)
-                            }),
-                            "{case}"
-                        );
+                        if let Some(last) = tiles.last() {
+                            assert_eq!(last.columns.end, end, "{case}");
+                        }
                     }
                 }
             }
@@ -2454,6 +2458,79 @@ fn only_rows_beside_a_cutout_lose_their_arrows() {
             assert!(drawn.concat().contains('→'), "a marker: {drawn:?}");
             for (row, text) in drawn.iter().enumerate() {
                 assert_eq!(text.contains(ARROW), row >= crossed, "{crossed}: {text}");
+            }
+        }
+    }
+}
+
+/// Leaving fullscreen must not change which tabs, groups and buttons look highlighted.
+#[test]
+fn cutout_tiles_have_the_colors_of_a_plain_bar() {
+    let targets = [
+        Target::Group(0),
+        Target::Group(1),
+        Target::Group(2),
+        Target::NewGroup,
+        Target::Tab(0),
+        Target::Tab(1),
+        Target::Tab(2),
+        Target::Tab(3),
+        Target::NewTab,
+    ];
+    for (arrow_fonts, dimmed) in [(false, false), (false, true), (true, false), (true, true)] {
+        for active in 0..4 {
+            let mut bars =
+                [None, Some((60, 77, 1)), Some((60, 77, 3)), Some((0, 0, 3))].map(|gap| {
+                    let mut info = mode(arrow_fonts);
+                    info.session_dimmed = Some(dimmed);
+                    let colors = &mut info.style.colors;
+                    colors.ribbon_unselected.background = PaletteColor::EightBit(2);
+                    colors.ribbon_unselected.emphasis_1 = PaletteColor::EightBit(4);
+                    colors.ribbon_selected.background = PaletteColor::EightBit(3);
+                    info.top_cutout =
+                        gap.map(|(start, end, rows)| CutoutColumns { start, end, rows });
+                    let mut bar = Bar::new();
+                    bar.mode(&info);
+                    let mut tabs: Vec<_> = (0..4)
+                        .map(|index| grouped(tab(index, "tab", index == active), 0, "first"))
+                        .collect();
+                    tabs.push(grouped(tab(4, "tab", false), 1, "second"));
+                    tabs.push(grouped(tab(5, "tab", false), 2, "third"));
+                    bar.tabs(&tabs);
+                    bar
+                });
+            let mut colors = |hovered: Option<Target>| {
+                bars.each_mut().map(|bar| {
+                    bar.raw(3, 160);
+                    // The last column is free.
+                    bar.hover(hovered.map_or((0, 159), |target| bar.start(target)));
+                    let drawn = bar.cells(3, 160);
+                    targets.map(|target| {
+                        let (row, columns) = bar.at(target);
+                        // After an arrow, if there is one.
+                        let style = &drawn[row][columns.start + 1].1;
+                        style.split_once("48;").unwrap().1.to_owned()
+                    })
+                })
+            };
+            for hovered in [None].into_iter().chain(targets.map(Some)) {
+                let [plain, others @ ..] = colors(hovered);
+                for other in others {
+                    assert_eq!(plain, other, "{arrow_fonts} {dimmed} {active} {hovered:?}");
+                }
+                if !arrow_fonts && !dimmed {
+                    for (target, color) in targets.iter().zip(&plain) {
+                        let selected = [Target::Group(0), Target::Tab(active)].contains(target);
+                        let expected = if selected {
+                            "5;3"
+                        } else if hovered == Some(*target) {
+                            "5;4"
+                        } else {
+                            "5;2"
+                        };
+                        assert_eq!(color, expected, "{target:?} {hovered:?}");
+                    }
+                }
             }
         }
     }

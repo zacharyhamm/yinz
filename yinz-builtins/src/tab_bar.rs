@@ -1622,7 +1622,7 @@ impl TabBar {
         } else {
             (gap.start.checked_sub(row.cols)?, gap.end)
         };
-        let button = self.button(strip, strip.count).cols();
+        let button = self.button(strip).cols();
         let right = cols.checked_sub(start + button + status.cols())?;
         let spaces = Spaces { left, right };
         let (range, free) = self.notch_range(viewer, strip, spaces)?;
@@ -1633,7 +1633,7 @@ impl TabBar {
         };
         let middle = range.start + free.tabs_on_left(range.len());
         if range.start > 0 {
-            let marker = self.marker(range.start, true, strip, range.start - 1);
+            let marker = self.marker(range.start, true, strip);
             row.target(marker.block(), (strip.target)(range.start - 1));
         }
         for (indices, width) in [
@@ -1650,15 +1650,10 @@ impl TabBar {
             row.cols = row.cols.max(gap.end);
         }
         if range.end < strip.count {
-            let marker = self.marker(strip.count - range.end, false, strip, range.end);
+            let marker = self.marker(strip.count - range.end, false, strip);
             row.target(marker.block(), (strip.target)(range.end));
         }
-        let place = range.end + usize::from(range.end < strip.count);
-        row.place(
-            self.button(strip, place),
-            Some(strip.plus),
-            start + spaces.right,
-        );
+        row.place(self.button(strip), Some(strip.plus), start + spaces.right);
         row.place(status.clone(), None, cols - status.cols());
         Some(row)
     }
@@ -1732,7 +1727,7 @@ impl TabBar {
             .min()
             .unwrap_or(0);
         let marker = sides.least_beside(shortest, whole);
-        let button_room = self.button(strip, strip.count).room();
+        let button_room = self.button(strip).room();
         let on_right = whole.right >= button_room;
         // Two tiles can straddle the gap where their single marker cannot fit.
         let all = std::cell::OnceCell::new();
@@ -1872,14 +1867,8 @@ impl TabBar {
         }
         let mut left = self.shown(strip, tiles, visible);
         let right = left.split_off(on_left);
-        // The button differs from the tab or marker before it.
-        let before = if on_right { right.last() } else { left.last() };
-        let place = match before {
-            Some((_, Target::Tab(index) | Target::Group(index), _)) => index + 1,
-            _ => strip.count,
-        };
         let controls: Vec<_> = with_button
-            .then(|| (self.button(strip, place), Some(strip.plus)))
+            .then(|| (self.button(strip), Some(strip.plus)))
             .into_iter()
             .chain(status.map(|status| (status, None)))
             .collect();
@@ -2044,13 +2033,13 @@ impl TabBar {
         let hidden = tiles.len() - end;
         let mut shown = vec![];
         if visible.left_marker {
-            let marker = self.marker(start, true, strip, start - 1);
+            let marker = self.marker(start, true, strip);
             shown.push((marker, target(start - 1), false));
         }
         let tabs = tiles.into_iter().enumerate().take(end).skip(start);
         shown.extend(tabs.map(|(index, tile)| (tile, target(index), true)));
         if visible.right_marker {
-            let marker = self.marker(hidden, false, strip, end);
+            let marker = self.marker(hidden, false, strip);
             shown.push((marker, target(end), false));
         }
         shown
@@ -2100,7 +2089,7 @@ impl TabBar {
         }
         row.add(self.fill());
 
-        let button = self.button(strip, strip.count);
+        let button = self.button(strip);
         let free = cols.saturating_sub(row.room() + status_width);
         if spare.is_some() && free >= button.room() {
             row.target(button, strip.plus);
@@ -2112,13 +2101,12 @@ impl TabBar {
         row
     }
 
-    /// The plus button. `place` is its number in a row of tiles with alternating backgrounds.
-    fn button(&self, strip: &Strip, place: usize) -> Block {
-        let hovered = self.hovered == Some(strip.plus);
+    /// The plus button. It continues the alternating backgrounds of tabs without arrow fonts.
+    fn button(&self, strip: &Strip) -> Block {
         let highlighted = if self.mode.capabilities.arrow_fonts {
-            place % 2 == 1
+            strip.count % 2 == 1
         } else {
-            hovered || (strip.flat && place % 2 == 1)
+            self.hovered == Some(strip.plus)
         };
         let colors = &self.mode.style.colors.ribbon_unselected;
         let background = if highlighted && !dimmed(&self.mode) {
@@ -2495,8 +2483,7 @@ impl TabBar {
         } else {
             &colors.ribbon_unselected
         };
-        let highlighted = (flat && index % 2 == 1) || self.hovered == Some(Target::Group(index));
-        let background = if !selected && !dim && highlighted {
+        let background = if !selected && !dim && self.hovered == Some(Target::Group(index)) {
             palette.emphasis_1
         } else {
             palette.background
@@ -2525,7 +2512,8 @@ impl TabBar {
         } else {
             &colors.ribbon_unselected
         };
-        let alternate = index % 2 == 1 && (flat || self.mode.capabilities.arrow_fonts);
+        // Beside a cutout the colors are the same: the window draws edges between flat tiles.
+        let alternate = index % 2 == 1 && self.mode.capabilities.arrow_fonts;
         let highlighted = alternate || self.hovered == Some(Target::Tab(index));
         let background = if highlighted && !tab.active && !dim {
             palette.emphasis_1
@@ -2609,15 +2597,10 @@ impl TabBar {
         }
     }
 
-    /// Stands for the hidden tiles on one side, of which `nearest` is next to the visible ones.
-    fn marker(&self, hidden: usize, left: bool, strip: &Strip, nearest: usize) -> Tile {
+    /// Stands for the hidden tiles on one side.
+    fn marker(&self, hidden: usize, left: bool, strip: &Strip) -> Tile {
         let colors = &self.mode.style.colors.ribbon_unselected;
-        // Like that tile, it differs from its visible neighbor.
-        let background = if strip.flat && nearest % 2 == 1 && !dimmed(&self.mode) {
-            colors.emphasis_1
-        } else {
-            colors.background
-        };
+        let background = colors.background;
         let label = self.label(&marker_label(hidden, left), colors.base, background);
         let body = self.body(vec![label], strip.height);
         self.tile(body, Shown::OneLine, background, strip.flat, false)

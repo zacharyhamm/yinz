@@ -319,11 +319,12 @@ button, between words where possible, and is shortened if it still does not
 fit. The window centres titles in both directions, placing a single line
 between two rows when needed. The text beside the buttons moves along, and the
 lines at each end are centred in the whole band, as described below. Tabs, groups
-and the new-tab button have no arrows in the band and alternate their background
-colours instead. The new-tab button and the swap-layout, scroll and hint indicators
-stay at the right edge. The indicators share a fixed number of columns, which stay
-empty when there is nothing to show: enough for
-the swap layout's keys and a name of 10 columns, and at least 15. Longer
+and the new-tab button have no arrows in the band. Their colours are the same as in
+other tab bars, and [the edges of the buttons](#button-font-and-depth) separate them,
+so with `button_depth false` only their titles do. The new-tab button and the
+swap-layout, scroll and hint indicators stay at the right edge. The indicators
+share a fixed number of columns, which stay empty when there is nothing to show:
+enough for the swap layout's keys and a name of 10 columns, and at least 15. Longer
 layout names are shortened, and long scroll positions leave out the word `SCROLL`. A
 hint that is too wide gives way to a shorter version or the other indicators.
 Clicks over the notch do nothing.
