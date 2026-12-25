@@ -35,12 +35,12 @@ function boundedInt(value, fallback, min, max) {
   return Number.isInteger(value) && value >= min && value <= max ? value : fallback;
 }
 
-// Plugin sections (see yinz-web-agent-section). The SDK validates registrations;
-// these checks repeat its rules because a wrapper can rewrite the bootstrap.
+// Plugin sections. The host validates HttpSection registrations with these rules. They
+// are repeated here because a custom web app writes its own bootstrap.
 export const MAX_SECTIONS = 8;
 const SECTION_ID = /^[a-z][a-z0-9-]{0,31}$/;
 const SECTION_MODULE = /^\/static\/plugins\/(?:[A-Za-z0-9_~-][A-Za-z0-9._~-]*\/)+[A-Za-z0-9_~-][A-Za-z0-9._~-]*\.js$/;
-// C0, DEL and C1 controls, as in the SDK's text checks.
+// C0, DEL and C1 controls, as in the host's label check.
 const CONTROL = /[\u0000-\u001f\u007f-\u009f]/;
 
 export function validSectionId(id) {

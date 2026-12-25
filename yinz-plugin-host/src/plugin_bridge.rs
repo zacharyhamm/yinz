@@ -2213,6 +2213,19 @@ impl PluginBridge {
             .any(|(loading, _)| *loading == id)
     }
 
+    /// Tell the builtin app to read its sections again and publish its pages with them.
+    pub(crate) fn web_sections_changed(&self, app: PluginId) {
+        self.senders
+            .send_to_plugin(PluginInstruction::Update(vec![(
+                Some(app),
+                None,
+                Event::CustomMessage("web-sections-changed".into(), String::new()),
+            )]))
+            .context("tell the web app about changed sections")
+            .non_fatal();
+    }
+
+    /// Queue one request for the instance that [`crate::web_host::WebHost::owner`] resolved.
     pub(crate) fn plugin_web(
         &self,
         id: PluginId,
@@ -2244,7 +2257,7 @@ impl PluginBridge {
                 let mut plugin = instance.lock().unwrap();
                 if plugin.is_unavailable()
                     || plugin.env().require_capability("web").is_err()
-                    || plugin.env().web.selected(id) != Some(generation)
+                    || plugin.env().web.owner(&request.segments) != Some((id, generation))
                 {
                     reply.send(crate::web_host::unavailable());
                     return;
@@ -2257,12 +2270,13 @@ impl PluginBridge {
                     queued.delivered();
                     return;
                 }
-                if let Err(error) =
-                    plugin
-                        .env()
-                        .web
-                        .admit(id, generation, request.id, reply.clone())
-                {
+                if let Err(error) = plugin.env().web.admit(
+                    id,
+                    generation,
+                    &request.segments,
+                    request.id,
+                    reply.clone(),
+                ) {
                     reply.send(error);
                     return;
                 }

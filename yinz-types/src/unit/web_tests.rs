@@ -36,6 +36,34 @@ fn web_site_lookup_prefers_pages_then_the_longest_asset_prefix() {
 }
 
 #[test]
+fn web_site_lookup_serves_a_section_only_below_its_own_prefix() {
+    let mut site = Site::default();
+    site.pages.insert("/".into(), file("index"));
+    site.assets
+        .entry("/static/".into())
+        .or_default()
+        .insert("app.js".into(), file("app"));
+    site.section_assets
+        .entry("/static/plugins/lab/".into())
+        .or_default()
+        .extend([
+            ("main.js".into(), file("lab")),
+            ("../../app.js".into(), file("escape")),
+        ]);
+    let etag = |path: &str| site.lookup(path).map(|file| file.etag.as_str());
+    assert_eq!(etag("/static/plugins/lab/main.js"), Some("\"lab\""));
+    assert_eq!(etag("/static/app.js"), Some("\"app\""));
+    assert_eq!(etag("/"), Some("\"index\""));
+    for missing in [
+        "/static/plugins/lab/other.js",
+        "/static/plugins/other/main.js",
+        "/main.js",
+    ] {
+        assert_eq!(etag(missing), None, "{missing}");
+    }
+}
+
+#[test]
 fn web_site_handle_is_shared_between_clones() {
     let handle = SiteHandle::default();
     let reader = handle.clone();

@@ -210,7 +210,7 @@ fn plugins_docs_navigation_and_skill_commands() {
         let content = value["content"].as_str().unwrap();
         let (source, count) = match section {
             "runners" => (include_str!("../../docs/PLUGIN_RUNNERS.md"), 4),
-            "sdk" => (include_str!("../../docs/PLUGIN_SDK.md"), 0),
+            "sdk" => (include_str!("../../docs/PLUGIN_SDK.md"), 1),
             "protocol" => (include_str!("../../docs/PLUGIN_PROTOCOL.md"), 0),
             "testing" => (include_str!("../../docs/PLUGIN_TESTING.md"), 0),
             "repositories" => (include_str!("../../docs/GIT_PLUGINS.md"), 0),

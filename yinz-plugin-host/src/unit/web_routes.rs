@@ -1122,3 +1122,16 @@ fn guest_requests_keep_repeated_keys_and_absent_bodies() {
         check_error(&refused(&malformed), 500, "internal", None, false);
     }
 }
+
+/// The host sends requests below `/api/plugins/<id>` to that section's plugin.
+#[test]
+fn web_section_prefix_holds_no_standard_route() {
+    assert!(!ROUTES.is_empty());
+    for route in ROUTES {
+        assert!(
+            !route.segments.starts_with(&["api", "plugins"]),
+            "{:?}",
+            route.segments
+        );
+    }
+}

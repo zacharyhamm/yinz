@@ -7,6 +7,7 @@ mod network;
 mod notifications;
 mod observers;
 mod peers;
+mod sections;
 mod site;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod native {
@@ -341,6 +342,12 @@ mod native {
                     mode: mode.into(),
                     pending: Default::default(),
                 })?)
+            },
+            Some(mode @ ("web-section" | "web-section-failed" | "web-section-none")) => {
+                let mut peer = super::sections::Sections::default();
+                peer.fail = mode == "web-section-failed";
+                peer.without = mode == "web-section-none";
+                return Ok(run(peer)?);
             },
             Some("observer") => return Ok(run(super::notifications::Observer::default())?),
             Some("policy") => return Ok(run(super::notifications::Policy::default())?),

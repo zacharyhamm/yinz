@@ -42,7 +42,11 @@ impl WebRequests {
             return;
         };
         bridge.reconcile_web_permissions();
-        match self.host.pulse(now) {
+        let action = self.host.pulse(now);
+        if let Some(id) = self.host.take_section_notice() {
+            bridge.web_sections_changed(id);
+        }
+        match action {
             Action::None => return,
             Action::Expire => {
                 if let Some(id) = self.host.target() {
@@ -106,9 +110,9 @@ impl WebRequests {
         _client: ClientId,
         shutdown: tokio::sync::mpsc::Sender<()>,
     ) {
-        if let Some(id) = self.host.target()
-            && self.host.status().is_some_and(|s| s.ready())
-            && let Some(generation) = self.host.selected(id)
+        // Sections belong to the app, so their requests also wait for it to be ready.
+        if self.host.status().is_some_and(|s| s.ready())
+            && let Some((id, generation)) = self.host.owner(&request.segments)
         {
             bridge.plugin_web(id, generation, request, reply, shutdown);
         } else {

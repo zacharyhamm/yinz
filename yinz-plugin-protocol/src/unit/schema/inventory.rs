@@ -55,6 +55,7 @@ const GROUPS: &[(&str,&str)] = &[
     ("DataApply","DataApply:O"),
     ("FsList","FsList:O"),
     ("FsMetadata","FsMetadata:O"),
+    ("WebSections","GetHttpSections:U"),
     ("Pick","Pick:N"),
     ("LaunchNullableTerminal","OpenFile:T OpenFileFloating:T OpenFileInPlace:T OpenFileNearPlugin:T
         OpenFileFloatingNearPlugin:T OpenFileInPlaceOfPlugin:T OpenTerminal:N
@@ -89,6 +90,7 @@ const GROUPS: &[(&str,&str)] = &[
         FocusPluginPane:T RenameTerminalPane:T RenamePluginPane:T RenameTab:T ReportPanic:N
         RequestPluginPermissions:N SwitchSession:N DeleteDeadSession:N DeleteAllDeadSessions:U
         SubscribePaneOutput:N AgentControl:O HttpRespond:O HttpAssets:O HttpPublish:O AgentView:O
+        HttpSection:O
         RunCommand:T WebRequest:T CancelWebRequest:N RenameSession:N Notify:T UnblockCliPipeInput:N
         BlockCliPipeInput:N CliPipeOutput:T MessageToPlugin:N DisconnectOtherClients:U
         KillSessions:N ScanHostFolder:N WatchFilesystem:U GrantPluginPermissions:O CloseSelf:U
@@ -158,8 +160,8 @@ fn verify(document: &Value, guide: &str) -> anyhow::Result<()> {
             );
         }
     }
-    ensure!(expected.len() == 294 && models.len() == 57);
-    ensure!(expected.values().filter(|(m, _)| *m == "Unit").count() == 168);
+    ensure!(expected.len() == 296 && models.len() == 58);
+    ensure!(expected.values().filter(|(m, _)| *m == "Unit").count() == 169);
     ensure!(
         expected
             .values()
@@ -167,7 +169,7 @@ fn verify(document: &Value, guide: &str) -> anyhow::Result<()> {
             .count()
             == 29
     );
-    for (form, count) in [("U", 59), ("N", 106), ("T", 56), ("O", 73)] {
+    for (form, count) in [("U", 60), ("N", 106), ("T", 56), ("O", 74)] {
         ensure!(expected.values().filter(|(_, f)| *f == form).count() == count);
     }
     let defs = &document["definitions"];
@@ -186,10 +188,10 @@ fn verify(document: &Value, guide: &str) -> anyhow::Result<()> {
             "wrong reply {name}"
         );
     }
-    ensure!(kinds.len() == 294 && lookup.len() == 294);
+    ensure!(kinds.len() == 296 && lookup.len() == 296);
     let union = defs["GrantedSuccess"]["anyOf"].as_array().unwrap();
     ensure!(
-        union.len() == 57
+        union.len() == 58
             && union
                 .iter()
                 .map(|v| v["$ref"].as_str().unwrap().to_owned())
@@ -242,7 +244,7 @@ fn verify(document: &Value, guide: &str) -> anyhow::Result<()> {
         }
     }
     ensure!(
-        seen.len() == 294
+        seen.len() == 296
             && seen == rows(guide, "CommandArgs")
             && seen == rows(guide, "CommandReplies")
     );

@@ -298,6 +298,8 @@ fn host_command_refuses_exactly_these_commands() {
         HttpRespond,
         HttpAssets,
         HttpPublish,
+        HttpSection,
+        GetHttpSections,
         // Answered by a later event.
         RunCommand,
         WebRequest,

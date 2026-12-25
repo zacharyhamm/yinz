@@ -201,6 +201,7 @@ pub struct StaticFile {
 ///
 /// Built by the plugin host from `HttpAssets` and `HttpPublish`, served by `yinz-web`. A new
 /// plugin generation starts a fresh `Site`, so files from two generations are never mixed.
+/// Other plugins add only `section_assets`, through `HttpSection`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Site {
     pub plugin_id: Option<crate::internal_ids::PluginId>,
@@ -208,6 +209,9 @@ pub struct Site {
     /// URL prefix (for example `/static/`, with both slashes) to files keyed by their path
     /// relative to that prefix.
     pub assets: BTreeMap<String, BTreeMap<String, StaticFile>>,
+    /// The files of the live plugin sections, keyed like `assets` by `/static/plugins/<id>/`.
+    /// They belong to the section's plugin, so they say nothing about whether the app published.
+    pub section_assets: BTreeMap<String, BTreeMap<String, StaticFile>>,
     /// Exact paths (for example `/` and `/login`) to pre-rendered pages.
     pub pages: BTreeMap<String, StaticFile>,
 }
@@ -221,6 +225,7 @@ impl Site {
         }
         self.assets
             .iter()
+            .chain(&self.section_assets)
             .filter(|(prefix, _)| path.starts_with(prefix.as_str()))
             .max_by_key(|(prefix, _)| prefix.len())
             .and_then(|(prefix, files)| files.get(&path[prefix.len()..]))

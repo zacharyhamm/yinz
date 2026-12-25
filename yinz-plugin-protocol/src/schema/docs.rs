@@ -325,6 +325,9 @@ pub(crate) fn tables(document: &Value) -> Result<[String; 3]> {
             "HttpAssets" => args.push_str(
                 "  /** Web interface commands for the configured web plugin; see \"Web interface commands\". */\n",
             ),
+            "HttpSection" => args.push_str(
+                "  /** Adds a section to the builtin web app; see \"Web interface commands\". */\n",
+            ),
             _ => {},
         }
         if let Some(body) = body {

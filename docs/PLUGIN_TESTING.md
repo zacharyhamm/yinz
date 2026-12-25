@@ -115,10 +115,12 @@ Yinz. The test is `#[ignore]`d, so the unfiltered integration suite and
 `cargo x ci check` skip it; select it with `--run-ignored only`. Selected without
 its tooling, it fails with the provisioning command instead of skipping.
 `web_builtin_browser_phone_flows_plugin_sections` runs the same tooling with
-`run.mjs --suite=sections` against the staged SDK sections peer, and the same
-filter selects it. It always runs its whole short suite: the scenario
-selection variables below apply only to the default suite. `web_sections_fixture_publishes_bootstrap_nested_assets_and_authenticated_routes`
-checks that fixture over HTTP without a browser.
+`run.mjs --suite=sections` against the builtin app and a staged SDK plugin that
+registers eight sections, and the same filter selects it. It always runs its whole short suite: the scenario
+selection variables below apply only to the default suite. The `web_registered_sections_`
+integration tests check that plugin over HTTP without a browser, including reload,
+crash and unload. `web_sections_fixture_publishes_bootstrap_nested_assets_and_authenticated_routes`
+checks a custom app that supplies its own sections.
 
 The browser fixture mirrors the default agent-row and agent-header structures
 and checks preview boundaries, Unicode, escaping and raw
@@ -474,7 +476,7 @@ receive YINZ_TEST_EXAMPLES. Neither variable is required by installed plugins.
 | `agent-provider.scm` and `secondary-agent.scm` | `external_fixture_real_session_provider_events` stages two shared SDK plugins and checks both `AgentProvidersChanged` snapshots and the final `GetAgentProviders` reply. |
 | observe.scm, timezone pane/provider, image and one-shot panes | agent_service tests same-host and other-host replacement. client_timezone checks attached and disconnected clients and palette execution. kitty_graphics checks terminal bytes. |
 | clock, capabilities, forms, notification-policy, marker-project, palette-table, agent-waiting, busy-agent-guard and agent-stack | rust-clock and rust-plugin-examples use Harness. Whole-app tests stage the programs for keyboard, hook, policy, provider, close-guard and pane arrangement behavior. |
-| Transport, web-app, web-custom, web-sections, web-annotations | Host transport and restored publication tests stage manifest peers. HTTP tests use custom-web, native AgentView replies, remote duplication, authenticated sections and annotation redaction. SDK site tests cover filtering, order, escaping and duplicate replies. Browser sections use the same staged frontend. |
+| Transport, web-app, web-custom, web-sections, web-annotations | Host transport and restored publication tests stage manifest peers. HTTP tests use custom-web, native AgentView replies, remote duplication, authenticated sections and annotation redaction. SDK site tests cover filtering, order, escaping and duplicate replies. Browser sections use the builtin app with the `web-section` peer. |
 
 ### Configured web recovery
 
@@ -508,6 +510,6 @@ Run individual cases with
     cargo x test -p yinz-plugin-host -E 'test(plugin_fixtures_and_examples)' --no-tests fail
     cargo x integration-test -- --test plugin_testing -j 16 -E 'test(/external_fixture_|builtin_inventory/)' --no-tests fail
     cargo x test -p yinz-plugin-host -E 'test(/manifest_runner::|plugin_tests::|web_transport_|web_startup_|external_fixture_/)'
-    cargo x integration-test -j 16 -E 'test(/external_fixture_|web_sections_|web_agents_|web_sdk_|web_custom_|web_startup_/)'
+    cargo x integration-test -j 16 -E 'test(/external_fixture_|web_sections_|web_registered_sections_|web_agents_|web_sdk_|web_custom_|web_startup_/)'
 
 The ignored browser and remote SSH suites are separate.

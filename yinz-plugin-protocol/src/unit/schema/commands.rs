@@ -51,7 +51,7 @@ fn command_forms() {
         command(&json!({&name:{"unexpected":42}}), open);
         command(&json!({&name: null,"extra":true}), false);
     }
-    assert_eq!(count, 59);
+    assert_eq!(count, 60);
     for value in [
         json!("Unknown"),
         json!({"Unknown":null}),
@@ -241,6 +241,7 @@ fn command_boundaries() {
         json!({"RunCommand":[["x"],{},"/",{},null,false]}),
         json!({"ResolveNotification":{"id":7,"decision":"Pass"}}),
         json!({"HttpPublish":{"path":"/","content_type":"text/plain","body":"x"}}),
+        json!({"HttpSection":{"id":"lab","label":"Lab","module":"main.js","directory":"web"}}),
     ] {
         assert_eq!(encode(decode_command(sample.clone()).unwrap()), sample);
     }
@@ -278,6 +279,8 @@ fn command_boundaries() {
         json!({"RunCommand":[["x"],{},"/",{},null]}),
         json!({"SetProjectContext":[[],[]]}),
         json!({"SetTimeout":null}),
+        json!({"HttpSection":{"id":"lab","label":"Lab","module":"main.js"}}),
+        json!({"GetHttpSections":{}}),
         json!({"SetPaneMetadata":[7,"key",null]}),
         json!({"CommandPalette":{"type":"register","id":"a","registration":"r","static_actions":false,"title":"a"}}),
     ] {

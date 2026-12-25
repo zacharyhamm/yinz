@@ -5776,6 +5776,9 @@
         "GetFocusedPaneInfo": {
           "$ref": "#/definitions/ReplyFocusedPaneInfo"
         },
+        "GetHttpSections": {
+          "$ref": "#/definitions/ReplyWebSections"
+        },
         "GetLayoutDir": {
           "$ref": "#/definitions/ReplyString"
         },
@@ -5885,6 +5888,9 @@
           "$ref": "#/definitions/ReplyUnit"
         },
         "HttpRespond": {
+          "$ref": "#/definitions/ReplyUnit"
+        },
+        "HttpSection": {
           "$ref": "#/definitions/ReplyUnit"
         },
         "InspectConfiguration": {
@@ -9974,6 +9980,9 @@
         },
         {
           "$ref": "#/definitions/ReplyValidatedProjectMatch"
+        },
+        {
+          "$ref": "#/definitions/ReplyWebSections"
         }
       ]
     },
@@ -16458,6 +16467,43 @@
         {
           "additionalProperties": false,
           "properties": {
+            "HttpSection": {
+              "additionalProperties": false,
+              "properties": {
+                "directory": {
+                  "type": "string"
+                },
+                "id": {
+                  "type": "string"
+                },
+                "label": {
+                  "type": "string"
+                },
+                "module": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "id",
+                "label",
+                "module",
+                "directory"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "HttpSection"
+          ],
+          "type": "object"
+        },
+        {
+          "const": "GetHttpSections",
+          "type": "string"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
             "RunCommand": {
               "items": [
                 {
@@ -22399,6 +22445,12 @@
     },
     "ReplyValidatedProjectMatch": {
       "$ref": "#/definitions/ValidatedProjectMatch"
+    },
+    "ReplyWebSections": {
+      "items": {
+        "$ref": "#/definitions/WebSection"
+      },
+      "type": "array"
     },
     "Resize": {
       "enum": [
@@ -29226,6 +29278,26 @@
       },
       "required": [
         "request"
+      ],
+      "type": "object"
+    },
+    "WebSection": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "label": {
+          "type": "string"
+        },
+        "module": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "label",
+        "module"
       ],
       "type": "object"
     },

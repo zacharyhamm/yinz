@@ -507,45 +507,132 @@ See [plugin tests](PLUGIN_TESTING.md) for session coverage.
 
 ## Adding a section
 
-A custom web wrapper can add a page at `#/s/lab` while keeping Agents first.
-Use a v1 manifest with `RunCommands`. In the wrapper's Rust runner, serve the
-app assets at `/static/` and register the section before publishing the pages.
-This helper adds one section to an app configuration that has none.
+A loaded plugin can add a page at `#/s/lab` to the builtin web app, with its
+own files and authenticated requests. Agents stays first. The app must be the
+default `yinz:web`. Declare a v1 manifest with `RunCommands`:
 
-```rust
-use yinz_plugin_sdk::{json, Error, Host, Json};
+```kdl
+name "lab"
+version "0.1.0"
+runner "exec"
+command "./lab"
+permissions "RunCommands"
+```
 
-fn add_lab(host: &mut Host<'_>, config: &mut Json) -> Result<(), Error> {
-    host.raw_json(json!({"HttpAssets": {
-        "prefix": "/static/plugins/lab/", "directory": "sections"
-    }}))?;
-    config["sections"] = json!([{
-        "id": "lab", "label": "Lab", "module": "/static/plugins/lab/main.js"
-    }]);
-    Ok(())
+Load it once for the session. A section needs `shared true`, so that it stays
+when a terminal detaches:
+
+```kdl
+load_plugins {
+    "file:/absolute/path/lab/plugin.kdl" { shared true; }
 }
 ```
 
-Create `sections/main.js` relative to the manifest directory.
-The app calls the module's named export when the user opens the section.
+Register the section in `load` and answer its requests in `web`:
+
+```rust
+use std::collections::BTreeMap;
+use yinz_plugin_sdk::{
+    json, web::{Request, Response, Section}, Capabilities, Host, Json, Plugin,
+};
+
+struct Lab;
+impl Plugin for Lab {
+    const CAPABILITIES: Capabilities = Capabilities { web: true, ..Capabilities::NONE };
+    fn load(&mut self, _: BTreeMap<String, String>, host: &mut Host<'_>) {
+        if let Err(error) = host.register_web_section(Section {
+            id: "lab".into(),
+            label: "Lab".into(),
+            module: "main.js".into(),
+            directory: "web".into(),
+        }) {
+            host.log(&error.to_string());
+        }
+    }
+    fn web(&mut self, request: Json, host: &mut Host<'_>) {
+        let sent = Request::parse(&request).and_then(|request| {
+            let response = match request.section() {
+                Some(("lab", [path])) if path == "status" => {
+                    Response::json(200, &json!({"ready": true}))
+                },
+                _ => Response::json(404, &json!({"error": {"code": "not_found"}})),
+            };
+            host.respond_web(request.id, response)
+        });
+        if let Err(error) = sent {
+            host.log(&error.to_string());
+        }
+    }
+}
+```
+
+Create `web/main.js` in the plugin's directory. The app calls its `mount`
+export when the user opens the section:
 
 ```js
 export function mount(element, ctx) {
-  element.textContent = "Lab";
+  ctx.api.get(`/api/plugins/${ctx.section.id}/status`).then((reply) => {
+    element.textContent = reply.ok ? "Ready" : "Unavailable";
+  });
 }
+```
+
+The ID decides both addresses:
+
+- `/static/plugins/lab/` serves the files in `directory`. **They are public**,
+  even to a browser that is not signed in. Never put secrets in them. The host
+  reads them when you register, with the limits of
+  [`HttpAssets`](PLUGIN_PROTOCOL.md#authenticated-http-transport). Register
+  again, or reload the plugin, to publish changed files.
+- `/api/plugins/lab` and every path below it reach your `web` callback.
+  The host checks the browser's sign-in first. `request.section()` returns the
+  ID and the decoded segments after it. You can answer later: keep `request.id`
+  and call `respond_web` from another callback before `deadline_ms`.
+
+Registering the same ID again replaces your section. A failed registration
+returns an error and changes nothing. The rules are:
+
+- The ID is 1 to 32 lowercase letters, digits and hyphens, and starts with a
+  letter. The label is 1 to 32 characters, not blank and without control
+  characters. The module is a `.js` file inside `directory`, and its whole URL
+  has at most 256 characters.
+- The first plugin to register an ID keeps it. Another plugin gets an error for
+  that ID, and its other sections still work.
+- The app has room for eight sections from all plugins together.
+
+Pages list a change within about a second. A browser that is already open shows
+it after a page reload.
+
+A reload removes the section and answers its open requests with `503`. The ID
+stays yours: requests get `503` with `Retry-After: 5` until the new instance
+registers it in `load`. A crash or a failed reload also keeps the ID, until you
+reload or stop the plugin. IDs that the new instance does not register are
+free when its load finishes. Stopping the plugin frees all its IDs.
+
+If the session has no web app, or uses a custom one, a valid registration
+succeeds and has no effect. An older Yinz refuses the command, so log the error
+and continue.
+
+### Sections in a custom app
+
+A custom web app (`web { plugin … }`) supplies its own sections, and plugins
+cannot add to them. Serve the frontend at `/static/` and each section's files
+below `/static/plugins/<folder>/` with `HttpAssets`. List the sections in the
+page configuration:
+
+```json
+{"sections": [{"id": "lab", "label": "Lab", "module": "/static/plugins/lab/main.js"}]}
 ```
 
 Serialize the complete configuration into
 `<script type="application/json" id="yinz-config">…</script>` before the module
 script on both `/` and `/login`. Escape literal `<` in the JSON as `\u003c` so
 a value cannot end the script. Publish each HTML page with `HttpPublish` as in
-[the Rust site fixture](../yinz-plugin-sdk/src/unit/site.rs).
+[the Rust site fixture](../yinz-plugin-sdk/src/unit/site.rs). The app receives
+every authenticated request, including those below `/api/plugins/`. The limits on
+the ID, label, URL and number of sections are the same.
 
-The app accepts up to eight sections. Use a unique ID matching
-`^[a-z][a-z0-9-]{0,31}$`, a nonblank label of up to 32 characters without
-controls, and a same-origin `.js` path under `/static/plugins/<folder>/` of
-at most 256 characters. See [web navigation](WEB.md#what-the-app-offers) for
-how users reach a section.
+See [web navigation](WEB.md#what-the-app-offers) for how users reach a section.
 
 ## Pane metadata
 

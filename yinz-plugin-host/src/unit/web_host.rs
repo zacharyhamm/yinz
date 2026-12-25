@@ -94,12 +94,12 @@ fn admission_caps_sweeps_duplicates_and_rejects_retired_generations() {
     let mut receivers = Vec::new();
     for id in 0..64 {
         let (slot, receiver) = ReplySlot::new();
-        host.admit(PluginId::new(1), 1, id, slot).unwrap();
+        host.admit(PluginId::new(1), 1, &[], id, slot).unwrap();
         receivers.push(receiver);
     }
     let (overflow, _) = ReplySlot::new();
     assert!(matches!(
-        host.admit(PluginId::new(1), 1, 65, overflow),
+        host.admit(PluginId::new(1), 1, &[], 65, overflow),
         Err(WebReply::Unavailable {
             retry_after_s: 2,
             ..
@@ -107,15 +107,16 @@ fn admission_caps_sweeps_duplicates_and_rejects_retired_generations() {
     ));
     drop(receivers.remove(0));
     let (duplicate, receiver) = ReplySlot::new();
-    assert!(host.admit(PluginId::new(1), 1, 1, duplicate).is_err());
+    assert!(host.admit(PluginId::new(1), 1, &[], 1, duplicate).is_err());
     drop(receiver);
     let (replacement, receiver) = ReplySlot::new();
-    host.admit(PluginId::new(1), 1, 65, replacement).unwrap();
+    host.admit(PluginId::new(1), 1, &[], 65, replacement)
+        .unwrap();
     assert_eq!(pending.lock().unwrap().len(), 64);
     host.retire(1);
     assert!(receiver.blocking_recv().is_ok());
     let (stale, _) = ReplySlot::new();
-    assert!(host.admit(PluginId::new(1), 1, 0, stale).is_err());
+    assert!(host.admit(PluginId::new(1), 1, &[], 0, stale).is_err());
 }
 
 #[test]
@@ -266,4 +267,344 @@ fn web_startup_permission_generation_load_and_retirement_guards() {
     host.permissions_pending(id, 2, &HashSet::from([11]));
     assert_eq!(host.status().unwrap().phase, Phase::Stopped);
     assert_eq!(site.current().unwrap().generation, 11);
+}
+
+const APP: PluginId = PluginId::new(1);
+const LAB: PluginId = PluginId::new(2);
+const RIVAL: PluginId = PluginId::new(3);
+
+fn section_params(site: &SiteHandle) -> yinz_bus::web::WebPluginParams {
+    use yinz_types::input::layout::{RunPlugin, RunPluginLocation, RunPluginOrAlias};
+    yinz_bus::web::WebPluginParams {
+        plugin: RunPluginOrAlias::RunPlugin(RunPlugin {
+            location: RunPluginLocation::Yinz(yinz_types::data::PluginTag::new("web")),
+            ..Default::default()
+        }),
+        site: site.clone(),
+        application: Default::default(),
+    }
+}
+fn page() -> StaticFile {
+    crate::web_assets::freeze(b"page".to_vec(), "text/plain; charset=utf-8")
+}
+/// The builtin app, ready as generation 1, and two section plugins as generations 2 and 3.
+fn section_host() -> (WebHost, SiteHandle) {
+    let (host, site) = host();
+    host.configure(&section_params(&site));
+    assert!(host.sections_active());
+    host.begin_load(APP, 1);
+    register(&host, 1);
+    host.publish_page(APP, 1, "/".into(), page()).unwrap();
+    host.loaded(APP, 1);
+    for (plugin, generation) in [(LAB, 2), (RIVAL, 3)] {
+        instance(&host, plugin, generation);
+    }
+    (host, site)
+}
+fn instance(host: &WebHost, plugin: PluginId, generation: u64) -> Arc<AtomicBool> {
+    let unavailable = Arc::<AtomicBool>::default();
+    host.register(plugin, generation, Default::default(), unavailable.clone());
+    unavailable
+}
+fn claim(host: &WebHost, plugin: PluginId, generation: u64, id: &str) -> Result<()> {
+    let request = SectionRequest::new(id.into(), format!("{id} label"), "js/main.js".into())?;
+    let files = [("js/main.js".to_owned(), page())].into();
+    host.register_section(plugin, generation, request, files)
+}
+fn route(host: &WebHost, id: &str) -> Option<(PluginId, u64)> {
+    host.owner(&["api", "plugins", id, "x"].map(str::to_owned))
+}
+fn listed(host: &WebHost) -> Vec<String> {
+    let sections = host.sections(APP, 1).unwrap();
+    sections.into_iter().map(|section| section.id).collect()
+}
+
+#[test]
+fn web_section_fields_follow_the_frontend_rules() {
+    let valid = |id: &str, label: &str, module: &str| {
+        SectionRequest::new(id.into(), label.into(), module.into()).is_ok()
+    };
+    for id in ["a", "lab-2", &"a".repeat(32)] {
+        assert!(valid(id, "Lab", "main.js"), "{id}");
+    }
+    for id in [
+        "",
+        "2lab",
+        "-lab",
+        "Lab",
+        "la_b",
+        "lab/x",
+        "é",
+        &"a".repeat(33),
+    ] {
+        assert!(!valid(id, "Lab", "main.js"), "{id}");
+    }
+    for label in ["é", " Lab ", &"é".repeat(32), "<b>"] {
+        assert!(valid("lab", label, "main.js"), "{label}");
+    }
+    for label in [
+        "",
+        "  ",
+        "\u{feff}\u{a0}",
+        "a\nb",
+        "a\u{85}",
+        "a\u{7f}",
+        &"é".repeat(33),
+    ] {
+        assert!(!valid("lab", label, "main.js"), "{label:?}");
+    }
+    for module in ["main.js", "js/Main_1.min~.js", "-.js"] {
+        assert!(valid("lab", "Lab", module), "{module}");
+    }
+    for module in [
+        "",
+        ".js",
+        "main.mjs",
+        "main.css",
+        "/main.js",
+        "../main.js",
+        "js//main.js",
+        "js/.hidden.js",
+        "a b.js",
+        "main.js?x",
+        "a%2fb.js",
+        "é.js",
+    ] {
+        assert!(!valid("lab", "Lab", module), "{module}");
+    }
+    // The limit covers the whole URL, as the frontend measures it.
+    let room = 256 - "/static/plugins/lab/".len() - ".js".len();
+    assert!(valid("lab", "Lab", &format!("{}.js", "a".repeat(room))));
+    assert!(!valid(
+        "lab",
+        "Lab",
+        &format!("{}.js", "a".repeat(room + 1))
+    ));
+}
+
+#[test]
+fn web_section_ids_belong_to_the_first_plugin_and_refusals_change_nothing() {
+    let (host, site) = section_host();
+    claim(&host, LAB, 2, "lab").unwrap();
+    claim(&host, RIVAL, 3, "rival").unwrap();
+    let before = site.current().unwrap();
+    let error = claim(&host, RIVAL, 3, "lab").unwrap_err();
+    assert!(error.to_string().contains("belongs to another plugin"));
+    let missing = SectionRequest::new("lab".into(), "Lab".into(), "missing.js".into()).unwrap();
+    assert!(host
+        .register_section(LAB, 2, missing, Default::default())
+        .is_err());
+    // An unknown generation, another plugin's generation and a worker never registered.
+    for (plugin, generation) in [(LAB, 9), (LAB, 3)] {
+        assert!(claim(&host, plugin, generation, "lab").is_err());
+    }
+    assert!(Arc::ptr_eq(&before, &site.current().unwrap()));
+    assert_eq!((before.plugin_id, before.generation), (Some(APP), 1));
+    assert_eq!(listed(&host), ["lab", "rival"]);
+
+    let renamed = SectionRequest::new("lab".into(), "Renamed".into(), "new.js".into()).unwrap();
+    host.register_section(LAB, 2, renamed, [("new.js".to_owned(), page())].into())
+        .unwrap();
+    let sections = host.sections(APP, 1).unwrap();
+    assert_eq!(
+        sections[0],
+        WebSection {
+            id: "lab".into(),
+            label: "Renamed".into(),
+            module: "/static/plugins/lab/new.js".into(),
+        }
+    );
+    let current = site.current().unwrap();
+    assert!(current.lookup("/static/plugins/lab/new.js").is_some());
+    assert!(current.lookup("/static/plugins/lab/js/main.js").is_none());
+
+    for n in 3..=MAX_SECTIONS {
+        claim(&host, LAB, 2, &format!("more-{n}")).unwrap();
+    }
+    assert!(claim(&host, RIVAL, 3, "ninth").is_err());
+    claim(&host, LAB, 2, "lab").unwrap();
+    host.release_sections(LAB);
+    claim(&host, RIVAL, 3, "ninth").unwrap();
+    assert_eq!(listed(&host), ["rival", "ninth"]);
+}
+
+#[test]
+fn web_section_routes_reach_only_their_plugin() {
+    let (host, _) = section_host();
+    claim(&host, LAB, 2, "lab").unwrap();
+    let owner = |path: &[&str]| {
+        let segments: Vec<_> = path.iter().map(|&part| part.to_owned()).collect();
+        host.owner(&segments)
+    };
+    assert_eq!(owner(&["api", "plugins", "lab"]), Some((LAB, 2)));
+    assert_eq!(owner(&["api", "plugins", "lab", "a", "b"]), Some((LAB, 2)));
+    for app in [
+        &["api", "agents"][..],
+        &["api", "plugins"],
+        &["api", "plugins", "other"],
+        &["api", "plugins", "lab/x"],
+        &["api", "lab"],
+        &["plugins", "lab"],
+        &[],
+    ] {
+        assert_eq!(owner(app), Some((APP, 1)), "{app:?}");
+    }
+    let admit = |plugin, generation, path: [&str; 3]| {
+        let (slot, _receiver) = ReplySlot::new();
+        host.admit(plugin, generation, &path.map(str::to_owned), 1, slot)
+            .is_ok()
+    };
+    let (section, standard) = (["api", "plugins", "lab"], ["api", "agent", "history"]);
+    assert!(admit(LAB, 2, section));
+    assert!(admit(APP, 1, standard));
+    assert!(!admit(APP, 1, section));
+    assert!(!admit(RIVAL, 3, section));
+    assert!(!admit(LAB, 2, standard));
+    // The section plugin still cannot publish, or read the sections.
+    assert!(host.publish_page(LAB, 2, "/x".into(), page()).is_err());
+    assert!(host.sections(LAB, 2).is_err());
+}
+
+#[test]
+fn web_section_reload_reserves_ids_until_the_replacement_finishes() {
+    let (host, site) = section_host();
+    for id in ["lab", "old"] {
+        claim(&host, LAB, 2, id).unwrap();
+    }
+    let ticket = host.retire_for_reload(LAB);
+    // The retired instance's last callback reports that it is loaded, and may register again.
+    host.loaded(LAB, 2);
+    assert!(claim(&host, LAB, 2, "lab").is_err());
+    for id in ["lab", "old"] {
+        assert!(claim(&host, RIVAL, 3, id).is_err());
+        assert_eq!(route(&host, id), None);
+    }
+    assert!(site.current().unwrap().section_assets.is_empty());
+    assert!(host.status().unwrap().ready());
+    assert_eq!(listed(&host), [""; 0]);
+
+    instance(&host, LAB, 4);
+    claim(&host, LAB, 4, "lab").unwrap();
+    assert_eq!(route(&host, "lab"), Some((LAB, 4)));
+    // A late retirement of the old generation leaves the replacement's section alone.
+    host.retire(2);
+    host.finish_section_reload(LAB, ticket);
+    assert_eq!(listed(&host), ["lab"]);
+    claim(&host, RIVAL, 3, "old").unwrap();
+    assert_eq!(route(&host, "old"), Some((RIVAL, 3)));
+}
+
+#[test]
+fn web_section_overlapping_failed_and_unloaded_reloads_release_only_their_own_ids() {
+    let (host, _) = section_host();
+    claim(&host, LAB, 2, "lab").unwrap();
+    let first = host.retire_for_reload(LAB);
+    let second = host.retire_for_reload(LAB);
+    host.finish_section_reload(LAB, first);
+    assert!(claim(&host, RIVAL, 3, "lab").is_err());
+    // Nothing finishes a failed reload, so the ID stays reserved until the next one.
+    let third = host.retire_for_reload(LAB);
+    host.finish_section_reload(LAB, second);
+    host.finish_section_reload(RIVAL, third);
+    assert_eq!(route(&host, "lab"), None);
+    host.release_sections(LAB);
+    claim(&host, RIVAL, 3, "lab").unwrap();
+    host.finish_section_reload(LAB, third);
+    assert_eq!(route(&host, "lab"), Some((RIVAL, 3)));
+}
+
+#[test]
+fn web_section_of_an_unavailable_instance_is_neither_listed_nor_routed() {
+    let (host, site) = section_host();
+    let unavailable = instance(&host, LAB, 4);
+    claim(&host, LAB, 4, "lab").unwrap();
+    unavailable.store(true, Ordering::Release);
+    assert_eq!(route(&host, "lab"), None);
+    assert_eq!(listed(&host), [""; 0]);
+    assert!(claim(&host, LAB, 4, "lab").is_err());
+    // A crash retires the instance and keeps the ID.
+    host.retire(4);
+    assert!(site.current().unwrap().section_assets.is_empty());
+    assert!(claim(&host, RIVAL, 3, "lab").is_err());
+}
+
+#[test]
+fn web_section_assets_never_publish_the_app_and_outlive_its_reload() {
+    let (host, site) = section_host();
+    claim(&host, LAB, 2, "lab").unwrap();
+    let asset = "/static/plugins/lab/js/main.js";
+    assert!(site.current().unwrap().lookup(asset).is_some());
+    host.reset(APP);
+    host.retire_plugin(APP);
+    assert!(site.current().is_none());
+    host.begin_load(APP, 2);
+    register(&host, 5);
+    // An app that has published only an empty prefix is not ready, whatever sections serve.
+    host.publish_assets(APP, 5, "/static/".into(), BTreeMap::new())
+        .unwrap();
+    host.loaded(APP, 5);
+    assert!(site.current().unwrap().lookup(asset).is_some());
+    assert!(!host.status().unwrap().ready());
+    // Section prefixes also leave the app its own four.
+    for prefix in ["/b/", "/c/", "/d/"] {
+        host.publish_assets(APP, 5, prefix.into(), BTreeMap::new())
+            .unwrap();
+    }
+    host.publish_page(APP, 5, "/".into(), page()).unwrap();
+    assert!(host.status().unwrap().ready());
+    let current = site.current().unwrap();
+    assert_eq!((current.generation, current.plugin_id), (5, Some(APP)));
+    assert!(current.lookup(asset).is_some());
+}
+
+#[test]
+fn web_section_changes_are_announced_once_to_a_loaded_app() {
+    let (host, _) = section_host();
+    assert_eq!(host.sections(APP, 1).unwrap(), []);
+    assert_eq!(host.take_section_notice(), None);
+    claim(&host, LAB, 2, "lab").unwrap();
+    claim(&host, LAB, 2, "more").unwrap();
+    assert_eq!(host.take_section_notice(), Some(APP));
+    assert_eq!(host.take_section_notice(), None, "once for each revision");
+    assert_eq!(listed(&host), ["lab", "more"]);
+    assert_eq!(host.take_section_notice(), None);
+    // A change between the query and the publication is another revision.
+    host.retire(2);
+    assert_eq!(host.take_section_notice(), Some(APP));
+    assert_eq!(listed(&host), [""; 0]);
+    // Releasing an ID that was not live changes nothing the app shows.
+    host.release_sections(LAB);
+    assert_eq!(host.take_section_notice(), None);
+    // A replacement app reads the sections as it loads.
+    host.retire_plugin(APP);
+    assert_eq!(host.take_section_notice(), None);
+    register(&host, 5);
+    assert_eq!(host.take_section_notice(), None);
+    assert_eq!(host.sections(APP, 5).unwrap(), []);
+    host.loaded(APP, 5);
+    assert_eq!(host.take_section_notice(), None);
+    claim(&host, RIVAL, 3, "rival").unwrap();
+    assert_eq!(host.take_section_notice(), Some(APP));
+}
+
+#[test]
+fn web_section_registry_is_active_only_for_the_builtin_app() {
+    use yinz_types::input::layout::{RunPlugin, RunPluginLocation, RunPluginOrAlias};
+    assert!(!WebHost::new(None).sections_active());
+    for location in [
+        RunPluginLocation::File("/custom/plugin.kdl".into()),
+        RunPluginLocation::Yinz(yinz_types::data::PluginTag::new("webby")),
+    ] {
+        let (host, site) = host();
+        host.configure(&yinz_bus::web::WebPluginParams {
+            plugin: RunPluginOrAlias::RunPlugin(RunPlugin {
+                location,
+                ..Default::default()
+            }),
+            ..section_params(&site)
+        });
+        assert!(!host.sections_active());
+        register(&host, 1);
+        assert_eq!(route(&host, "lab"), Some((APP, 1)));
+    }
 }

@@ -13,7 +13,7 @@ use yinz_types::{
         CommandType, FileMetadata, FsEntry, LayoutMetadata, NotificationInfo,
         OpenPaneInNewTabResponse, OrphanedPane, PaneContents, PaneGitProbe, PaneId, PaneInfo,
         PluginIds, PluginInstanceInfo, RebindOutcome, ResolvedProject, SessionListSnapshot,
-        TabInfo,
+        TabInfo, WebSection,
     },
     internal_ids::{ClientId, PluginId, TabId},
     multipane::MultipaneInfo,
@@ -220,6 +220,7 @@ reply_models! {
     DataApply(ApplyReport),
     FsList(Vec<FsEntry>),
     FsMetadata(Option<FileMetadata>),
+    WebSections(Vec<WebSection>),
 }
 
 /// Select the engine-free schema of the granted success for every command.
@@ -297,6 +298,7 @@ pub fn reply_model(command: &CommandType) -> ReplyModel {
         DataApply => ReplyModel::DataApply,
         FsList => ReplyModel::FsList,
         FsMetadata => ReplyModel::FsMetadata,
+        GetHttpSections => ReplyModel::WebSections,
         Pick => ReplyModel::Pick,
         OpenFile
         | OpenFileFloating
@@ -404,6 +406,7 @@ pub fn reply_model(command: &CommandType) -> ReplyModel {
         | HttpAssets
         | HttpPublish
         | AgentView
+        | HttpSection
         | RunCommand
         | WebRequest
         | CancelWebRequest

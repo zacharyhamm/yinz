@@ -11,8 +11,8 @@
 // LIVE (real server): /login and / pages, /static/** assets and module graph,
 // POST /api/login, GET /api/session, POST /api/logout and /api/logout-all.
 // The phone file preview scenario also uses live /api/history and /api/file.
-// The sections suite also uses the live /api/fixture-section/status route and the
-// fixture's frozen /static/plugins/fixture/ modules.
+// The sections suite also uses the live /api/plugins/<id>/status routes and the
+// section plugin's frozen /static/plugins/<id>/ modules.
 // INTERCEPTED (page.route fixtures, labelled `intercepted` below): the agent-data routes
 // /api/agents, /api/history, /api/hit, /api/event, /api/tools, /api/usage, /api/prompts and
 // /api/agent/*. Each intercepted request first replays its Authorization header against the
@@ -1122,7 +1122,8 @@ async function waitPolls(page, fx, n = 2) {
 const results = [];
 const RESULTS_DIR = path.join(REPO, 'target', 'web-browser-results');
 
-// `--suite=sections` runs the plugin-section scenarios against the section fixture.
+// `--suite=sections` runs the plugin-section scenarios against the builtin app with the
+// section plugin.
 const OPTIONS = process.argv.slice(3);
 const SUITE = (OPTIONS.find((arg) => arg.startsWith('--suite=')) || '--suite=default').slice('--suite='.length);
 if (!['default', 'sections'].includes(SUITE)) setupFailure(`unknown suite ${SUITE}`);
@@ -6951,10 +6952,10 @@ async function logoutFlows(open) {
 }
 
 // ---------------------------------------------------------------------------------------
-// Plugin sections (--suite=sections runs against the web-sections manifest fixture; the
-// default suite checks that the builtin app without sections is unchanged).
-// LIVE in the sections suite: /api/fixture-section/status and the fixture's frozen
-// /static/plugins/fixture/ modules.
+// Plugin sections (--suite=sections runs against the builtin app and an external plugin that
+// registers eight sections; the default suite checks that the app without sections is unchanged).
+// LIVE in the sections suite: /api/plugins/<id>/status and the plugin's frozen
+// /static/plugins/<id>/ modules.
 
 const SECTION_LABELS = ['Agents', 'Fixture', 'Broken fixture',
   ...[3, 4, 5, 6, 7, 8].map((n) => `Fixture section with long name ${n}`)];

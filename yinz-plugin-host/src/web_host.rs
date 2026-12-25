@@ -6,6 +6,7 @@ use std::sync::{
 };
 use yinz_bus::web::ReplySlot;
 use yinz_runtime::errors::prelude::*;
+use yinz_types::data::WebSection;
 use yinz_types::internal_ids::PluginId;
 use yinz_types::web::{Site, SiteHandle, StaticFile, WebReply};
 
@@ -45,6 +46,76 @@ struct Instance {
     unavailable: Arc<AtomicBool>,
     loaded: bool,
 }
+
+/// The builtin app lists at most this many sections, counting the reserved ones.
+const MAX_SECTIONS: usize = 8;
+
+/// A section ID and the plugin it is reserved for. The first plugin to register an ID keeps it
+/// until it unloads, so a reload or a crash cannot hand its routes to another plugin.
+#[derive(Debug)]
+struct Section {
+    id: String,
+    plugin: PluginId,
+    /// `None` while the plugin has no running instance that registered it.
+    live: Option<LiveSection>,
+    /// The ticket of the reload that retired this section, until its replacement registers it.
+    reload: Option<u64>,
+}
+#[derive(Debug)]
+struct LiveSection {
+    generation: u64,
+    label: String,
+    module: String,
+    files: BTreeMap<String, StaticFile>,
+}
+
+/// One `HttpSection` call whose ID, label and module passed [`SectionRequest::new`].
+#[derive(Debug)]
+pub(crate) struct SectionRequest {
+    id: String,
+    label: String,
+    module: String,
+}
+impl SectionRequest {
+    /// The rules of the frontend's `normalizeSections`, which drops a section that fails them.
+    pub fn new(id: String, label: String, module: String) -> Result<Self> {
+        let mut letters = id.bytes();
+        anyhow::ensure!(
+            id.len() <= 32
+                && letters.next().is_some_and(|byte| byte.is_ascii_lowercase())
+                && letters.all(|byte| {
+                    byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-'
+                }),
+            "invalid section ID: use 1 to 32 lowercase letters, digits and hyphens, starting \
+             with a letter"
+        );
+        anyhow::ensure!(
+            label.chars().count() <= 32
+                && !label.chars().any(char::is_control)
+                // JavaScript's trim also removes U+FEFF.
+                && !label.chars().all(|c| c.is_whitespace() || c == '\u{feff}'),
+            "invalid section label: use 1 to 32 characters without control characters"
+        );
+        let component = |part: &str| {
+            !part.is_empty()
+                && !part.starts_with('.')
+                && part
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"._~-".contains(&byte))
+        };
+        anyhow::ensure!(
+            module.ends_with(".js")
+                && module.split('/').all(component)
+                && section_prefix(&id).len() + module.len() <= 256,
+            "invalid section module: name a .js file inside the section directory"
+        );
+        Ok(Self { id, label, module })
+    }
+}
+fn section_prefix(id: &str) -> String {
+    format!("/static/plugins/{id}/")
+}
+
 #[derive(Default, Debug)]
 struct State {
     target: Option<PluginId>,
@@ -53,6 +124,15 @@ struct State {
     permission_generation: Option<u64>,
     site: Option<SiteHandle>,
     instances: BTreeMap<u64, Instance>,
+    /// In registration order, which a reload keeps.
+    sections: Vec<Section>,
+    /// Counts the changes to the live sections.
+    section_revision: u64,
+    /// The app generation that last read the sections, and the revision it was given.
+    sections_read: Option<(u64, u64)>,
+    /// The app generation and revision of the last change notice.
+    sections_noticed: Option<(u64, u64)>,
+    last_section_reload: u64,
 }
 impl WebHost {
     pub fn new(site: Option<SiteHandle>) -> Self {
@@ -269,16 +349,46 @@ impl WebHost {
             })
             .map(|(generation, _)| *generation)
     }
-    /// Admit under the same lock as retirement, so an unload cannot miss a new slot.
+    /// The instance that answers a request with these decoded path segments: a section's plugin
+    /// below `/api/plugins/<id>`, otherwise the app. `None` while that instance is unavailable,
+    /// so a reserved section's requests never reach the app or another plugin.
+    pub fn owner(&self, segments: &[String]) -> Option<(PluginId, u64)> {
+        Self::owner_in(&self.state(), segments)
+    }
+    fn owner_in(state: &State, segments: &[String]) -> Option<(PluginId, u64)> {
+        if let [api, plugins, id, ..] = segments
+            && api == "api"
+            && plugins == "plugins"
+            && let Some(section) = state.sections.iter().find(|section| section.id == *id)
+        {
+            return Self::live_in(state, section).map(|live| (section.plugin, live.generation));
+        }
+        let target = state.target?;
+        Self::selected_in(state, target).map(|generation| (target, generation))
+    }
+    fn live_in<'a>(state: &State, section: &'a Section) -> Option<&'a LiveSection> {
+        section
+            .live
+            .as_ref()
+            .filter(|live| Self::instance_available(state, section.plugin, live.generation))
+    }
+    fn instance_available(state: &State, id: PluginId, generation: u64) -> bool {
+        state.instances.get(&generation).is_some_and(|instance| {
+            instance.id == id && !instance.unavailable.load(Ordering::Acquire)
+        })
+    }
+    /// Admit under the same lock as retirement, so an unload cannot miss a new slot. The owner
+    /// is resolved again here, because a reload can retire it while the request is queued.
     pub fn admit(
         &self,
         id: PluginId,
         generation: u64,
+        segments: &[String],
         request_id: u64,
         slot: ReplySlot,
     ) -> std::result::Result<(), WebReply> {
         let state = self.state();
-        if state.target != Some(id) || Self::selected_in(&state, id) != Some(generation) {
+        if Self::owner_in(&state, segments) != Some((id, generation)) {
             return Err(unavailable());
         }
         let instance = state.instances.get(&generation).ok_or_else(unavailable)?;
@@ -294,17 +404,12 @@ impl WebHost {
         Ok(())
     }
 
-    fn edit_site(
-        &self,
-        id: PluginId,
-        generation: u64,
-        edit: impl FnOnce(&mut Site) -> Result<()>,
-    ) -> Result<()> {
-        let mut state = self.state();
+    /// Refuse a command that only the selected instance of the configured app can use.
+    fn require_selected(state: &mut State, id: PluginId, generation: u64) -> Result<()> {
         use yinz_types::web::{PublicationRejection, PublicationRejectionReason as Reason};
         let selected = state
             .target
-            .and_then(|target| Self::selected_in(&state, target));
+            .and_then(|target| Self::selected_in(state, target));
         let reason = if state.target.is_none() {
             Reason::UnsetTarget
         } else if state.target != Some(id) {
@@ -328,6 +433,17 @@ impl WebHost {
             }
             bail!("only the live configured web plugin can publish the site: {rejection:?}; load={:?}", state.startup.as_ref().and_then(|s| s.status().load));
         }
+        Ok(())
+    }
+
+    fn edit_site(
+        &self,
+        id: PluginId,
+        generation: u64,
+        edit: impl FnOnce(&mut Site) -> Result<()>,
+    ) -> Result<()> {
+        let mut state = self.state();
+        Self::require_selected(&mut state, id, generation)?;
         let handle = state
             .site
             .as_ref()
@@ -339,6 +455,7 @@ impl WebHost {
             _ => Site {
                 plugin_id: Some(id),
                 generation,
+                section_assets: Self::section_assets(&state),
                 ..Default::default()
             },
         };
@@ -390,8 +507,160 @@ impl WebHost {
             Ok(())
         })
     }
+
+    /// Only the builtin app shows registered sections. A custom app supplies its own.
+    pub fn sections_active(&self) -> bool {
+        use yinz_types::input::layout::RunPluginLocation;
+        self.state().configured.as_ref().is_some_and(
+            |run| matches!(&run.location, RunPluginLocation::Yinz(tag) if tag.to_string() == "web"),
+        )
+    }
+    /// Register or replace one section of a running plugin. A refusal changes nothing.
+    pub fn register_section(
+        &self,
+        plugin: PluginId,
+        generation: u64,
+        request: SectionRequest,
+        files: BTreeMap<String, StaticFile>,
+    ) -> Result<()> {
+        let SectionRequest { id, label, module } = request;
+        anyhow::ensure!(
+            files.contains_key(&module),
+            "the section directory has no module {module}"
+        );
+        let mut state = self.state();
+        // A reload or unload retires the instance before its last callbacks run.
+        anyhow::ensure!(
+            Self::instance_available(&state, plugin, generation),
+            "only a running plugin can register a section"
+        );
+        let live = Some(LiveSection {
+            generation,
+            label,
+            module: format!("{}{module}", section_prefix(&id)),
+            files,
+        });
+        if let Some(section) = state.sections.iter_mut().find(|section| section.id == id) {
+            anyhow::ensure!(
+                section.plugin == plugin,
+                "section {id} belongs to another plugin"
+            );
+            section.live = live;
+            section.reload = None;
+        } else {
+            anyhow::ensure!(
+                state.sections.len() < MAX_SECTIONS,
+                "the web app has room for only {MAX_SECTIONS} sections"
+            );
+            state.sections.push(Section {
+                id,
+                plugin,
+                live,
+                reload: None,
+            });
+        }
+        Self::sections_changed(&mut state);
+        Ok(())
+    }
+    /// The live sections, for the selected app instance. Remembers what that instance was told.
+    pub fn sections(&self, id: PluginId, generation: u64) -> Result<Vec<WebSection>> {
+        let mut state = self.state();
+        Self::require_selected(&mut state, id, generation)?;
+        state.sections_read = Some((generation, state.section_revision));
+        Ok(state
+            .sections
+            .iter()
+            .filter_map(|section| {
+                let live = Self::live_in(&state, section)?;
+                Some(WebSection {
+                    id: section.id.clone(),
+                    label: live.label.clone(),
+                    module: live.module.clone(),
+                })
+            })
+            .collect())
+    }
+    /// The app to tell that its sections are stale, at most once for each revision.
+    pub fn take_section_notice(&self) -> Option<PluginId> {
+        let mut state = self.state();
+        let id = state.target?;
+        let generation = Self::selected_in(&state, id)?;
+        // An app still loading reads the sections itself.
+        if !state.instances.get(&generation)?.loaded {
+            return None;
+        }
+        let read = state
+            .sections_read
+            .filter(|(reader, _)| *reader == generation)
+            .map_or(0, |(_, revision)| revision);
+        let current = Some((generation, state.section_revision));
+        if read == state.section_revision || state.sections_noticed == current {
+            return None;
+        }
+        state.sections_noticed = current;
+        Some(id)
+    }
+    /// Release every ID of a plugin that unloaded.
+    pub fn release_sections(&self, plugin: PluginId) {
+        self.forget_sections(|section| section.plugin == plugin);
+    }
+    /// Retire a plugin that is about to be replaced, keeping its section IDs reserved. Pass the
+    /// returned ticket to [`Self::finish_section_reload`] once the replacement has loaded.
+    pub fn retire_for_reload(&self, plugin: PluginId) -> u64 {
+        let mut state = self.state();
+        Self::retire_plugin_in(&mut state, plugin);
+        state.last_section_reload += 1;
+        let ticket = state.last_section_reload;
+        for section in &mut state.sections {
+            if section.plugin == plugin {
+                section.reload = Some(ticket);
+            }
+        }
+        ticket
+    }
+    /// Release the IDs that a successful reload did not register again. The caller must be that
+    /// reload: callbacks of the retired instance can still return after it was retired.
+    pub fn finish_section_reload(&self, plugin: PluginId, ticket: u64) {
+        self.forget_sections(|section| section.plugin == plugin && section.reload == Some(ticket));
+    }
+    fn forget_sections(&self, forget: impl Fn(&Section) -> bool) {
+        let mut state = self.state();
+        let was_live = state
+            .sections
+            .iter()
+            .any(|section| section.live.is_some() && forget(section));
+        state.sections.retain(|section| !forget(section));
+        if was_live {
+            Self::sections_changed(&mut state);
+        }
+    }
+    fn section_assets(state: &State) -> BTreeMap<String, BTreeMap<String, StaticFile>> {
+        state
+            .sections
+            .iter()
+            .filter_map(|section| {
+                Self::live_in(state, section)
+                    .map(|live| (section_prefix(&section.id), live.files.clone()))
+            })
+            .collect()
+    }
+    /// Serve the live sections with the site the app already published, if there is one.
+    fn sections_changed(state: &mut State) {
+        state.section_revision += 1;
+        if let Some(handle) = &state.site
+            && let Some(site) = handle.current()
+        {
+            let mut site = Site::clone(&site);
+            site.section_assets = Self::section_assets(state);
+            handle.set(Some(Arc::new(site)));
+        }
+    }
+
     pub fn retire_plugin(&self, id: PluginId) {
         let mut state = self.state();
+        Self::retire_plugin_in(&mut state, id);
+    }
+    fn retire_plugin_in(state: &mut State, id: PluginId) {
         let generations: Vec<_> = state
             .instances
             .iter()
@@ -399,9 +668,9 @@ impl WebHost {
             .map(|(generation, _)| *generation)
             .collect();
         for generation in generations {
-            Self::retire_in(&mut state, generation);
+            Self::retire_in(state, generation);
         }
-        Self::refresh_in(&mut state, std::time::Instant::now());
+        Self::refresh_in(state, std::time::Instant::now());
     }
     pub fn retire(&self, generation: u64) {
         let mut state = self.state();
@@ -426,6 +695,16 @@ impl WebHost {
                 .is_some_and(|site| site.generation == generation)
         {
             handle.set(None);
+        }
+        let mut retired = false;
+        for section in &mut state.sections {
+            retired |= section
+                .live
+                .take_if(|live| live.generation == generation)
+                .is_some();
+        }
+        if retired {
+            Self::sections_changed(state);
         }
     }
 }

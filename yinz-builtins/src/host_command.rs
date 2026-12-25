@@ -163,7 +163,9 @@ fn refusal(kind: CommandType) -> Option<&'static str> {
         | CommandType::SubscribePaneOutput
         | CommandType::HttpRespond
         | CommandType::HttpAssets
-        | CommandType::HttpPublish => "it manages something that the sending plugin owns",
+        | CommandType::HttpPublish
+        | CommandType::HttpSection
+        | CommandType::GetHttpSections => "it manages something that the sending plugin owns",
         CommandType::RunCommand | CommandType::WebRequest | CommandType::CancelWebRequest => {
             "its result arrives in a later event. Use the shell instead"
         },

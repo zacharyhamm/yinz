@@ -370,6 +370,7 @@ interface CommandArgs {
   GetClientTimezone: { client_id?: Integer };
   GetDisconnectTargets: undefined;
   GetFocusedPaneInfo: undefined;
+  GetHttpSections: undefined;
   GetLayoutDir: undefined;
   GetLocalTime: { epoch_ms: Integer };
   GetLocalUtcOffset: { client_id?: Integer; epoch_ms: Integer; timezone?: string };
@@ -408,6 +409,8 @@ interface CommandArgs {
   HttpAssets: { directory: string; prefix: string };
   HttpPublish: { body: string; content_type: string; path: string };
   HttpRespond: { request_id: Integer; response: string };
+  /** Adds a section to the builtin web app; see "Web interface commands". */
+  HttpSection: { directory: string; id: string; label: string; module: string };
   /** Pass a theme name to load its fields; null returns searchable theme names. */
   InspectConfiguration: string | null;
   InterceptKeyPresses: undefined;
@@ -671,6 +674,7 @@ interface CommandReplies {
   GetClientTimezone: string | null;
   GetDisconnectTargets: Integer[];
   GetFocusedPaneInfo: { pane_id: Wire<"PaneId">; tab_id: Integer }; // Wire<"FocusedPaneInfo">
+  GetHttpSections: Wire<"WebSection">[];
   GetLayoutDir: string;
   GetLocalTime: string;
   GetLocalUtcOffset: Integer | null;
@@ -708,6 +712,7 @@ interface CommandReplies {
   HttpAssets: null;
   HttpPublish: null;
   HttpRespond: null;
+  HttpSection: null;
   InspectConfiguration: Wire<"ConfigurationSnapshot">;
   InterceptKeyPresses: null;
   KillConfirmedSessions: boolean;
@@ -2040,9 +2045,13 @@ rate-limited checks back off from 15 minutes to one hour while honoring longer
 
 ## Web interface commands
 
-Four commands serve the mobile web interface. Only the configured web plugin can
-use them, from a v1 runner or the Rust builtin. Each requires `RunCommands`.
+Six commands serve the mobile web interface. Each requires `RunCommands`.
 
+- `HttpSection {id, label, module, directory}` adds a section to the builtin web
+  app, or replaces the sender's section with that ID. Any plugin with the web
+  capability and `shared true` can send it. The reply is Unit.
+- `GetHttpSections` returns the live sections in registration order, each with
+  `id`, `label` and the module's URL.
 - `HttpRespond {request_id, response}` answers one web request delivered to
   this instance. `response` is JSON:
   `{"status":200,"headers":{"content-type":"…"},"body":"…"}`. An unknown or
@@ -2056,9 +2065,41 @@ use them, from a v1 runner or the Rust builtin. Each requires `RunCommands`.
   arrives as `CustomMessage("agent-view-response", {"id", "reply"})`, where
   `reply` is `{"ok": …}` or `{"error": {"code", "message"}}`.
 
-`HttpAssets`, `HttpPublish` and `AgentView` are reserved for the configured
-web plugin (`web { plugin … }`) and builtin plugins; any other plugin gets the
-error "reserved for the configured web plugin".
+`HttpAssets`, `HttpPublish`, `AgentView` and `GetHttpSections` are reserved for
+the configured web plugin (`web { plugin … }`) and builtin plugins; any other
+plugin gets the error "reserved for the configured web plugin".
+
+### Web sections
+
+`HttpSection` freezes `directory`, a plugin-relative directory, with the limits
+of `HttpAssets`. The host derives every address from `id`: the files are at
+`/static/plugins/<id>/`, the module is `/static/plugins/<id>/<module>`, and
+authenticated requests at `/api/plugins/<id>` and below reach the sender's web
+hook. The files are public.
+
+| Field | Rule |
+|---|---|
+| `id` | `^[a-z][a-z0-9-]{0,31}$` |
+| `label` | 1 to 32 characters, not blank, no control characters |
+| `module` | A `.js` path inside `directory`. Components use letters, digits and `. _ ~ -`, and do not start with a dot. The whole URL has at most 256 characters |
+
+The first plugin to register an ID keeps it until it unloads. Another plugin's
+request for that ID fails, and so does a ninth section. A refused command
+changes nothing. An instance that is unloading, reloading or crashed cannot
+register, including in `BeforeClose`.
+
+A reload or crash withdraws the plugin's sections and reserves their IDs. Their
+requests get `503` with `Retry-After: 5`. A reload that finishes frees the IDs
+that the new instance did not register in its load. A reload that fails keeps
+them all reserved.
+
+When the live sections change, the host sends the builtin app
+`CustomMessage("web-sections-changed", "")` with the next listener pulse, at
+most 500 ms later. The app reads the sections again and publishes its pages.
+
+Sections apply only to the builtin app, `yinz:web`. With a custom app or without
+a web interface, the host checks the fields and the sender, then ignores the
+section. Hosts from before this command refuse it as unknown.
 
 ### Native agent views
 
@@ -2405,7 +2446,10 @@ schema continues to serve Yinz clients and servers.
 
 ## Authenticated HTTP transport
 
-The configured web plugin receives authenticated requests through its v1 web hook. Each request includes `id`, `method`,
+The configured web plugin receives authenticated requests through its v1 web hook.
+Requests below `/api/plugins/<id>` go to the plugin that registered
+[that section](#web-sections) with the builtin app. Until the app is ready, all
+requests get `503`. Each request includes `id`, `method`,
 `path`, `segments`, `query` (last value wins), `query_pairs` (ordered duplicates),
 `headers`, `body`, `auth`, `client`, `attached`, `server.session` and `deadline_ms`.
 Only `accept`, `accept-language`, `content-type`, `if-none-match` and `user-agent`
@@ -2415,7 +2459,7 @@ client. An attached call and its continuations retain the selected acting client
 
 `HttpRespond`, `HttpAssets`, `HttpPublish` and `AgentView` require `RunCommands`.
 The last three also require a builtin identity or the configured web target.
-Only the selected live parent instance of that target can publish its site;
+A section plugin answers its own requests with `HttpRespond`. Only the selected live parent instance of that target can publish its site;
 named workers cannot publish or answer a parent's requests. Each incarnation has
 its own reply slots, capped at 64. Unknown, duplicate and closed replies are ignored.
 Unload, reload, failed initialization and crashes close waiting slots as unavailable.

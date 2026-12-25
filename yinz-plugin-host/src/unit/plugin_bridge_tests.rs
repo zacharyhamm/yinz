@@ -8300,6 +8300,331 @@ fn web_sdk_real_host_sync_deferred_and_detached_actor() {
     test.bridge.unload_plugin(plugin).unwrap();
 }
 
+/// A bridge whose builtin web app is ready. The app is only a registered instance, because the
+/// real one needs a server executable; the integration tests run it.
+struct SectionBridge {
+    test: TestBridge,
+    requests: crate::web_requests::WebRequests,
+    client: ClientId,
+}
+const SECTION_APP: PluginId = PluginId::new(9000);
+/// Far from the generations that the bridge gives to the peers it loads.
+const SECTION_APP_GENERATION: u64 = 1 << 40;
+impl SectionBridge {
+    fn new() -> Self {
+        let mut test = TestBridge::new();
+        let client = ClientId::new(1);
+        test.connect(&[client]);
+        let site = yinz_types::web::SiteHandle::default();
+        let web = crate::web_host::WebHost::new(Some(site.clone()));
+        test.bridge.web = web.clone();
+        let requests = crate::web_requests::WebRequests::new(
+            Some(yinz_bus::web::WebPluginParams {
+                plugin: RunPluginOrAlias::RunPlugin(RunPlugin {
+                    location: RunPluginLocation::Yinz(yinz_types::data::PluginTag::new("web")),
+                    ..Default::default()
+                }),
+                site,
+                application: Default::default(),
+            }),
+            &web,
+        );
+        web.set_target(Some(SECTION_APP));
+        web.begin_load(SECTION_APP, 1);
+        web.register(
+            SECTION_APP,
+            SECTION_APP_GENERATION,
+            Default::default(),
+            Default::default(),
+        );
+        let page = crate::web_assets::freeze(b"app".to_vec(), "text/plain; charset=utf-8");
+        web.publish_page(SECTION_APP, SECTION_APP_GENERATION, "/".into(), page)
+            .unwrap();
+        web.loaded(SECTION_APP, SECTION_APP_GENERATION);
+        assert!(web.status().unwrap().ready());
+        Self {
+            test,
+            requests,
+            client,
+        }
+    }
+
+    /// Stage a section peer in its own directory and load it as a shared background plugin.
+    fn load(&mut self, name: &str, sections: &str) -> (PluginId, PathBuf) {
+        let root = self.test._dirs[0].path().join(name);
+        std::fs::create_dir(&root).unwrap();
+        let dir =
+            yinz_test_support::stage_sdk_peer(&root, "web-section", r#"permissions "RunCommands""#);
+        std::fs::create_dir(dir.join("sections")).unwrap();
+        std::fs::write(dir.join("sections/main.js"), "export function mount() {}").unwrap();
+        let mut run = RunPlugin {
+            location: RunPluginLocation::File(dir.clone()),
+            ..Default::default()
+        };
+        run.configuration.insert("shared", "true");
+        run.configuration.insert("sections", sections);
+        let (id, _) = self
+            .test
+            .bridge
+            .start_background_plugin(RunPluginOrAlias::RunPlugin(run), self.client, true)
+            .unwrap();
+        finish_manifest(&mut self.test, id);
+        (id, dir)
+    }
+
+    /// Reload the peer in `dir` as another of its modes.
+    fn reload_as(&mut self, id: PluginId, dir: &std::path::Path, mode: &str) {
+        std::fs::write(
+            dir.join("plugin.kdl"),
+            format!(
+                "runner \"exec\"\ncommand \"./peer\" \"{mode}\"\npermissions \"RunCommands\"\n"
+            ),
+        )
+        .unwrap();
+        self.test.bridge.reload_plugin_with_id(id).unwrap();
+        if mode == "web-section-failed" {
+            self.test.finish_failed_reload(id);
+        } else {
+            finish_manifest(&mut self.test, id);
+        }
+    }
+
+    fn owner(&self, section: &str) -> Option<PluginId> {
+        let segments = ["api", "plugins", section].map(str::to_owned);
+        self.test.bridge.web.owner(&segments).map(|(id, _)| id)
+    }
+
+    /// Send a request as the listener does, resolving its owner on the plugin thread.
+    fn request(
+        &mut self,
+        id: u64,
+        path: &str,
+    ) -> tokio::sync::oneshot::Receiver<yinz_types::web::WebReply> {
+        let (slot, receiver) = yinz_bus::web::ReplySlot::new();
+        let request = yinz_types::web::WebRequest {
+            id,
+            method: yinz_types::web::WebMethod::Get,
+            path: path.into(),
+            segments: path[1..].split('/').map(str::to_owned).collect(),
+            query: vec![],
+            headers: vec![],
+            body: None,
+            auth: yinz_types::web::WebAuth {
+                session: "public".into(),
+                label: "fixture".into(),
+            },
+            deadline_ms: i64::MAX,
+        };
+        let shutdown = tokio::sync::mpsc::channel(1).0;
+        self.requests.request(
+            &mut self.test.bridge,
+            Box::new(request),
+            slot,
+            self.client,
+            shutdown,
+        );
+        receiver
+    }
+
+    fn register(&self, plugin: PluginId, id: &str) -> Result<()> {
+        let instance = self
+            .test
+            .bridge
+            .plugin_map
+            .lock()
+            .unwrap()
+            .get_running_plugin(plugin, None)
+            .unwrap();
+        let mut instance = instance.lock().unwrap();
+        crate::yinz_exports::run_plugin_command(
+            instance.env_mut(),
+            yinz_types::data::PluginCommand::HttpSection {
+                id: id.into(),
+                label: "Claimed".into(),
+                module: "main.js".into(),
+                directory: "sections".into(),
+            },
+        )
+        .map(|_| ())
+    }
+}
+
+fn section_body(reply: yinz_types::web::WebReply) -> serde_json::Value {
+    let yinz_types::web::WebReply::Response(reply) = reply else {
+        panic!("expected a response, got {reply:?}")
+    };
+    serde_json::from_str(&reply.body).unwrap()
+}
+
+#[test]
+fn web_section_real_peer_reload_keeps_its_id_until_a_replacement_drops_it() {
+    use yinz_types::web::WebReply::Unavailable;
+    let mut host = SectionBridge::new();
+    let (lab, dir) = host.load("lab", "lab");
+    let (rival, _) = host.load("rival", "rival");
+    for (id, section) in [(1, "lab"), (2, "rival")] {
+        let mut reply = host.request(id, &format!("/api/plugins/{section}/status"));
+        host.test.wait_for_executor(host.owner(section).unwrap());
+        let body = section_body(reply.try_recv().unwrap());
+        assert_eq!(body["section"], section);
+        assert_eq!(body["label"], "fixture");
+    }
+    let mut held = host.request(3, "/api/plugins/lab/held");
+    host.test.wait_for_executor(lab);
+
+    host.reload_as(lab, &dir, "web-section-failed");
+    assert!(matches!(held.try_recv().unwrap(), Unavailable { .. }));
+    // The retired instance could not register again in BeforeClose.
+    let late = std::fs::read_to_string(dir.join("before-close")).unwrap();
+    assert!(late.contains("only a running plugin"), "{late}");
+    assert_eq!(host.owner("lab"), None);
+    let mut reserved = host.request(4, "/api/plugins/lab/status");
+    assert!(matches!(
+        reserved.try_recv().unwrap(),
+        Unavailable {
+            retry_after_s: 5,
+            ..
+        }
+    ));
+    let error = format!("{:#}", host.register(rival, "lab").unwrap_err());
+    assert!(error.contains("belongs to another plugin"), "{error}");
+    assert_eq!(host.owner("rival"), Some(rival));
+
+    host.reload_as(lab, &dir, "web-section");
+    assert_eq!(host.owner("lab"), Some(lab));
+    host.reload_as(lab, &dir, "web-section-none");
+    assert_eq!(host.owner("lab"), Some(SECTION_APP));
+    host.register(rival, "lab").unwrap();
+    assert_eq!(host.owner("lab"), Some(rival));
+    host.test.bridge.unload_plugin(rival).unwrap();
+    for section in ["lab", "rival"] {
+        assert_eq!(host.owner(section), Some(SECTION_APP));
+    }
+    assert!(host.test.bridge.web.status().unwrap().ready());
+}
+
+#[test]
+fn web_section_requests_queued_across_a_reload_are_unavailable() {
+    let mut host = SectionBridge::new();
+    let (lab, _) = host.load("lab", "lab");
+    let gate = host.test.hold_executor(lab);
+    let mut queued = host.request(1, "/api/plugins/lab/status");
+    assert!(queued.try_recv().is_err());
+    host.test.bridge.reload_plugin_with_id(lab).unwrap();
+    gate.send(()).unwrap();
+    finish_manifest(&mut host.test, lab);
+    assert!(matches!(
+        queued.try_recv().unwrap(),
+        yinz_types::web::WebReply::Unavailable { .. }
+    ));
+    let mut next = host.request(2, "/api/plugins/lab/status");
+    host.test.wait_for_executor(lab);
+    assert_eq!(section_body(next.try_recv().unwrap())["section"], "lab");
+}
+
+#[test]
+fn web_section_requests_wait_for_the_app_to_be_ready() {
+    let mut host = SectionBridge::new();
+    let (lab, _) = host.load("lab", "lab");
+    let web = host.test.bridge.web.clone();
+    web.reset(SECTION_APP);
+    web.retire_plugin(SECTION_APP);
+    assert!(!web.status().unwrap().ready());
+    assert_eq!(host.owner("lab"), Some(lab));
+    let mut early = host.request(1, "/api/plugins/lab/status");
+    assert!(matches!(
+        early.try_recv().unwrap(),
+        yinz_types::web::WebReply::Unavailable { .. }
+    ));
+}
+
+#[test]
+fn web_section_crash_stops_only_its_own_plugin() {
+    let mut host = SectionBridge::new();
+    let (lab, _) = host.load("lab", "lab");
+    let (rival, _) = host.load("rival", "rival");
+    let mut held = host.request(1, "/api/plugins/lab/held");
+    let mut crash = host.request(2, "/api/plugins/lab/crash");
+    host.test.wait_for_executor(lab);
+    assert!(matches!(
+        crash.try_recv().unwrap(),
+        yinz_types::web::WebReply::Failed(_)
+    ));
+    assert!(matches!(
+        held.try_recv().unwrap(),
+        yinz_types::web::WebReply::Unavailable { .. }
+    ));
+    assert_eq!(host.owner("lab"), None);
+    assert!(host.register(rival, "lab").is_err());
+    let web = host.test.bridge.web.clone();
+    assert!(web.status().unwrap().ready());
+    assert_eq!(web.selected(SECTION_APP), Some(SECTION_APP_GENERATION));
+    let mut other = host.request(3, "/api/plugins/rival/status");
+    host.test.wait_for_executor(rival);
+    assert_eq!(section_body(other.try_recv().unwrap())["section"], "rival");
+}
+
+#[test]
+fn web_section_registered_by_a_load_that_outlives_its_unload_is_released() {
+    let mut host = SectionBridge::new();
+    let (lab, _) = host.load("lab", "lab");
+    let (rival, _) = host.load("rival", "rival");
+    let gate = host.test.hold_executor(lab);
+    host.test.bridge.unload_plugin(lab).unwrap();
+    // What a load still running at the unload can do before it notices.
+    let web = host.test.bridge.web.clone();
+    web.register(lab, u64::MAX, Default::default(), Default::default());
+    let request =
+        crate::web_host::SectionRequest::new("lab".into(), "Lab".into(), "main.js".into()).unwrap();
+    let file = crate::web_assets::freeze(vec![], "text/javascript; charset=utf-8");
+    web.register_section(lab, u64::MAX, request, [("main.js".into(), file)].into())
+        .unwrap();
+    assert_eq!(host.owner("lab"), Some(lab));
+    gate.send(()).unwrap();
+    host.test.wait_for_executor(lab);
+    assert_eq!(host.owner("lab"), Some(SECTION_APP));
+    host.register(rival, "lab").unwrap();
+}
+
+#[test]
+fn web_section_change_reaches_the_app_with_the_next_pulse_only_once() {
+    let mut host = SectionBridge::new();
+    let (lab, _) = host.load("lab", "lab");
+    let notices = |host: &mut SectionBridge| {
+        host.requests.activate(&mut host.test.bridge, host.client);
+        let instructions = host.test.receiver::<PluginInstruction>();
+        let mut targets = vec![];
+        for (instruction, _) in instructions.try_iter() {
+            if let PluginInstruction::Update(updates) = instruction {
+                for (plugin, client, event) in updates {
+                    if matches!(event, Event::CustomMessage(name, _) if name == "web-sections-changed")
+                    {
+                        assert_eq!(client, None);
+                        targets.push(plugin);
+                    }
+                }
+            }
+        }
+        targets
+    };
+    assert_eq!(notices(&mut host), [Some(SECTION_APP)]);
+    assert_eq!(notices(&mut host), []);
+    let web = host.test.bridge.web.clone();
+    assert_eq!(
+        web.sections(SECTION_APP, SECTION_APP_GENERATION)
+            .unwrap()
+            .len(),
+        1
+    );
+    host.test.bridge.unload_plugin(lab).unwrap();
+    assert_eq!(notices(&mut host), [Some(SECTION_APP)]);
+    assert_eq!(
+        web.sections(SECTION_APP, SECTION_APP_GENERATION).unwrap(),
+        []
+    );
+    assert_eq!(notices(&mut host), []);
+}
+
 fn web_publisher(test: &TestBridge) -> RunPluginOrAlias {
     let dir = yinz_test_support::stage_sdk_peer(
         test._dirs[0].path(),
@@ -10178,8 +10503,16 @@ fn v1_web_capability_publication_delivery_and_pending() {
         prefix: "/".into(),
         directory: "static".into(),
     };
-    let result = crate::yinz_exports::run_plugin_command(instance.env_mut(), publish);
-    assert!(format!("{:#}", result.err().unwrap()).contains("capability web"));
+    let section = PluginCommand::HttpSection {
+        id: "lab".into(),
+        label: "Lab".into(),
+        module: "main.js".into(),
+        directory: "static".into(),
+    };
+    for command in [publish, section] {
+        let result = crate::yinz_exports::run_plugin_command(instance.env_mut(), command);
+        assert!(format!("{:#}", result.err().unwrap()).contains("capability web"));
+    }
     drop(instance);
     let before = wire_ops(&log);
     let (_, mut rx) = web_transport_request(&test, id, generation, 1, "/api/test");

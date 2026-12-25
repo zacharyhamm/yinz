@@ -29,12 +29,9 @@ fn pages(h: &mut Host<'_>, sections: bool) {
         )
         .unwrap();
         config["sections"]=Json::Array((1..=8).map(|n|{
-            let (id,label,module)=match n{
-                1=>("fixture".into(),"Fixture".into(),"main"),
-                2=>("fixture-broken".into(),"Broken fixture".into(),"broken"),
-                _=>(format!("filler-{n}"),format!("Fixture section with long name {n}"),"main"),
-            };
-            json!({"id":id,"label":label,"module":format!("/static/plugins/fixture/{module}.js")})
+            let id=match n{1=>"fixture".into(),2=>"fixture-broken".into(),_=>format!("filler-{n}")};
+            let (label,module)=super::sections::describe(&id);
+            json!({"id":id,"label":label,"module":format!("/static/plugins/fixture/{module}")})
         }).collect());
     }
     for (path, module, html) in [
@@ -162,6 +159,15 @@ impl Plugin for Site {
     }
     fn web(&mut self, r: Json, h: &mut Host<'_>) {
         let id = r["id"].as_u64().unwrap();
+        // A custom app also receives the routes that the builtin app gives to sections.
+        if self.mode == "sections"
+            && let [api, plugins, _, status] = r["segments"].as_array().unwrap().as_slice()
+            && api == "api"
+            && plugins == "plugins"
+            && status == "status"
+        {
+            return answer(h, id, json!({"label":r["auth"]["label"]}).to_string());
+        }
         let mut op = match (r["method"].as_str().unwrap(), r["path"].as_str().unwrap()) {
             ("GET", "/api/probe") if self.mode == "permission-peer" => {
                 return answer(h, id, "selected authenticated app".into())

@@ -170,6 +170,9 @@ fn sample(command: CommandType) -> TypedReply {
         DataApply => json!({"rows_written":1,"rows_deleted":0,"ids":[2],"per_mutation":[1]}),
         FsList => json!([{"path":"/a","metadata":null}]),
         FsMetadata => json!({"is_dir":false,"is_file":true,"is_symlink":false,"len":9}),
+        WebSections => {
+            json!([{"id":"lab","label":"Lab","module":"/static/plugins/lab/main.js"}])
+        },
         Pick => {
             json!({"options":{"kind":"file","roots":["/"],"extensions":["rs","tar.gz"],"hidden":true,"timeoutMs":10},"cwd":"/"})
         },
@@ -244,6 +247,7 @@ fn invalid(model: ReplyModel, valid: &Value) -> Value {
         DataApply => missing("per_mutation"),
         FsList => first_missing("metadata"),
         FsMetadata => missing("len"),
+        WebSections => first_missing("module"),
         Pick => replace(valid, "/options/roots", json!([])),
         Launch(kind) => match kind {
             LaunchReplyModel::Terminal | LaunchReplyModel::NullableTerminal => json!({"Plugin":7}),
@@ -282,8 +286,8 @@ fn every_command_validates_both_granted_writers() {
             message(&envelope(Ok(value)), true, true, &name);
         }
     }
-    assert_eq!(visited.len(), 294);
-    assert_eq!(validators.len(), 57);
+    assert_eq!(visited.len(), 296);
+    assert_eq!(validators.len(), 58);
     let selected = CommandType::iter()
         .map(|cmd| format!("#/definitions/Reply{}", inventory::model_name(&cmd)))
         .collect::<BTreeSet<_>>();

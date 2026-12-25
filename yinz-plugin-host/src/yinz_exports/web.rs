@@ -104,19 +104,53 @@ fn safe_location(value: &str) -> bool {
         })
 }
 pub(super) fn assets(env: &mut PluginEnv, prefix: String, directory: String) -> Result<()> {
+    let generation = env.generation.context("plugin has no generation")?;
+    let files = freeze_directory(env, directory)?;
+    env.web
+        .publish_assets(env.plugin_id, generation, prefix, files)
+}
+/// Validate the whole request even in a session that ignores it, so a mistake shows everywhere.
+pub(super) fn section(
+    env: &mut PluginEnv,
+    id: String,
+    label: String,
+    module: String,
+    directory: String,
+) -> Result<()> {
+    // A plugin with one instance per client has no single owner for the section's requests.
+    anyhow::ensure!(
+        env.plugin_config.is_shared(),
+        "web section plugins require shared true in their configuration"
+    );
+    let request = crate::web_host::SectionRequest::new(id, label, module)?;
+    if !env.web.sections_active() {
+        return Ok(());
+    }
+    let generation = env.generation.context("plugin has no generation")?;
+    let files = freeze_directory(env, directory)?;
+    env.web
+        .register_section(env.plugin_id, generation, request, files)
+}
+pub(super) fn sections(env: &PluginEnv) -> Result<Vec<yinz_types::data::WebSection>> {
+    env.web.sections(
+        env.plugin_id,
+        env.generation.context("plugin has no generation")?,
+    )
+}
+fn freeze_directory(
+    env: &PluginEnv,
+    directory: String,
+) -> Result<std::collections::BTreeMap<String, yinz_types::web::StaticFile>> {
     // SDK builtins have no source file, so they can publish only `builtin:` directories.
     let source = env.resolved_source_path.clone();
     let data_dir = env.yinz_data_dir.clone();
-    let generation = env.generation.context("plugin has no generation")?;
     let task = yinz_bus::global_async_runtime::get_tokio_runtime().spawn_blocking(move || {
         crate::web_assets::load_directory(&data_dir, source.as_deref(), &directory)
     });
     // This callback remains part of the pinned executor's tracked job through completion.
-    let files = yinz_bus::global_async_runtime::get_tokio_runtime()
+    yinz_bus::global_async_runtime::get_tokio_runtime()
         .block_on(task)
-        .context("join asset freeze")??;
-    env.web
-        .publish_assets(env.plugin_id, generation, prefix, files)
+        .context("join asset freeze")?
 }
 pub(super) fn publish(
     env: &mut PluginEnv,

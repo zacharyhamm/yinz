@@ -2133,6 +2133,17 @@ pub enum GetPaneGitProbeResponse {
 /// particular are not codes to be matched on: when a warp fails after the pane's
 /// supervisor has been released, the message is the only place the recovery
 /// instructions exist.
+/// One section that a plugin added to the builtin web app with
+/// [`PluginCommand::HttpSection`], as its navigation needs it.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebSection {
+    pub id: String,
+    pub label: String,
+    /// The URL of the section's JavaScript module, below `/static/plugins/<id>/`.
+    pub module: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum WarpPaneResponse {
     Ok(String),
@@ -3397,6 +3408,24 @@ pub enum PluginCommand {
         id: String,
         request: String,
     },
+    /// Adds a section to the builtin web app, or replaces this plugin's section with the same
+    /// `id`. The host derives everything the section owns from `id`: it freezes `directory`
+    /// (plugin-relative) at `/static/plugins/<id>/`, and sends authenticated requests at
+    /// `/api/plugins/<id>` and below to this plugin. `module` is a `.js` file in `directory`.
+    ///
+    /// Needs the web capability and a shared plugin. Another plugin's `id` is refused until
+    /// that plugin unloads. A session without the builtin web app accepts and ignores a valid
+    /// section.
+    HttpSection {
+        id: String,
+        label: String,
+        module: String,
+        directory: String,
+    },
+    /// The live sections in registration order. Reserved for the running instance of the
+    /// configured web plugin. The host sends it `CustomMessage` `"web-sections-changed"` when
+    /// the answer changes.
+    GetHttpSections,
     RunCommand(
         Vec<String>,              // command
         BTreeMap<String, String>, // env_variables

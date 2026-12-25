@@ -90,7 +90,7 @@ impl Host<'_> {
             crate::types::data::PluginMessage::new_to_plugin(name, payload),
         ))
     }
-    fn call_unit(&mut self, command: PluginCommand) -> Result<(), Error> {
+    pub(crate) fn call_unit(&mut self, command: PluginCommand) -> Result<(), Error> {
         self.call(command, |reply| match reply {
             TypedReply::Unit(()) => Some(()),
             _ => None,

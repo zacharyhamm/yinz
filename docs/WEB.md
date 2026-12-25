@@ -561,10 +561,11 @@ plugin configuration or secrets.
   shows **No longer waiting**, and new ones join when the pointer leaves.
   **Log out** signs out this device. To revoke every sign-in, choose **Log out all**,
   then **Yes** next to **Revoke all?**.
-- **Plugin sections** (`#/s/<id>` and `#/s/<id>/<path>`) appear only when a
-  configured wrapper plugin registers them
-  ([Adding a section](PLUGIN_SDK.md#adding-a-section)); the builtin app has
-  none and shows no section navigation. Agents stays first and is the default.
+- **Plugin sections** (`#/s/<id>` and `#/s/<id>/<path>`) appear when a
+  loaded plugin registers them
+  ([Adding a section](PLUGIN_SDK.md#adding-a-section)). Without any, the app
+  shows no section navigation. An open page shows a new or removed section after
+  a reload. Agents stays first and is the default.
   Below 1100 CSS pixels, **Menu** lists Agents and each section, and a section
   page has a header with **Back**, its label and **Menu**. At 1100 CSS pixels
   and wider, the command bar lists them after the title; a long list scrolls
@@ -1035,7 +1036,10 @@ loaded yet" before the first answer ("showing an earlier copy" if this tab has o
 
 App routes return `503` with `Retry-After: 5` when native agent views are
 `paused` (during an update) or `unavailable`. Native dispatch failures keep
-their own `Retry-After` values.
+their own `Retry-After` values. Requests below `/api/plugins/<id>` go to the
+plugin that registered that section, after the same sign-in check. They return
+`503` with `Retry-After: 5` while that plugin reloads or after it crashes; the
+rest of the app keeps working.
 
 ### Page policy
 
@@ -1214,14 +1218,16 @@ are recorded in the implementation evidence, not here.
 | Static tree | `cargo x test -p yinz --bin yinz -E 'test(/web_tests::/)'` | Shipped `web/static` files: installation, served-file allowlist and limits, page and manifest references, import graph, vendor provenance and digests, the single HTML sink, CSP-safe templates | — |
 | Retained builtin assets | `cargo x test -p yinz-runtime -E 'test(nested_static_assets_survive_exchange_without_unserved_records)'` | Nested `web/static` files across installation exchange | Temporary data directory |
 | Frontend logic | `node --test yinz-builtins/src/unit/web/{api,login,section,timeline,submission,push}.test.mjs` | `api.js`, `login.js`, `app-route.js`, `section-host.js`, `timeline.js`, `submission.js`, `push.js` | Injected fetch, storage, clocks, timers and section modules |
-| Plugin sections | `cargo x integration-test -E 'test(web_sections_)' -j 16` | Listener, auth, plugin host and the SDK sections peer: sections bootstrap, nested `/static/plugins/` assets, authenticated section route, unchanged CSP | Fake PTY |
+| Registered plugin sections | `cargo x integration-test -E 'test(/web_registered_sections_/)' -j 16` | The default builtin with external section plugins: both load orders, pages, assets, authenticated routes, unchanged CSP, one owner for each ID, reload, crash, unload and app reload | Scripted shell |
+| Section ownership and reload order | `cargo x test -p yinz-plugin-host -E 'test(/web_section/)'` | Section registry, host dispatcher and external SDK peers, including a failed reload and a registration in `BeforeClose` | The app instance |
+| Custom app sections | `cargo x integration-test -E 'test(web_sections_)' -j 16` | Listener, auth, plugin host and the SDK sections peer: sections bootstrap, nested `/static/plugins/` assets, authenticated section route, unchanged CSP | Fake PTY |
 | Production HTTP | `cargo x integration-test -E 'test(web_builtin_production_http)' -j 16` | Listener, password and bearer auth, plugin host, the default builtin from this checkout in its own process, real terminals | Scripted shell |
 | Clean and stale installations | `cargo x integration-test -E 'test(/web_builtin_(clean_install_without_scheme\|ignores_stale_scheme)/)' -j 16` | Default app without Scheme files, and beside a stale `web.scm` | Scripted shell |
 | Rejected checkout and detached client | `cargo x integration-test -E 'test(/web_builtin_(rejected_checkout\|answers_a_launch)/)' -j 16` | Launches through Git in a real server: `launch_rejected`, its replay, one corrected agent, a worktree kept after a failed hook, and a reply after the only terminal detaches | Scripted provider executables |
 | Startup recovery | `cargo x integration-test -E 'test(web_startup_)' -j 16` | Production listener/pulse/host/publication, GET/login/HEAD recovery, finite budget, real 60-second unpublished deadline, native auth/subscriptions | Disposable fault in a custom app or in the builtin's static tree; fake PTY for the custom app |
 | Live update and rollback | `cargo x test -p yinz -E 'test(web_startup_live_update_)' -j 4` | Real source/destination binaries, headless inventory, paused restoration, pages/assets and existing browser identity | Disposable local installation |
 | Custom app compatibility | `cargo x integration-test -- -E 'test(enabled_health_starting_rename_clear_and_terminal_usable) \| test(missing_invalid_password_then_write_binds_and_config_waits_for_next_start) \| test(web_transport_authenticated_external_fixture_and_native_frozen_site) \| test(web_sdk_authenticated_routes_pages_assets_and_failures)' -j 16` | Existing auth, permission, publication, reload/stop and startup-only configuration callers | Disposable sessions; fake PTY |
-| Browser flows | `web_builtin_browser_phone_flows` and `web_builtin_browser_phone_flows_plugin_sections`, see below | Headless Firefox via Playwright, frozen pages, native login; the sections test also runs the fixture's modules and live section route | Agent-data API, intercepted with fixed fixtures |
+| Browser flows | `web_builtin_browser_phone_flows` and `web_builtin_browser_phone_flows_plugin_sections`, see below | Headless Firefox via Playwright, frozen pages, native login; the sections test also runs an external plugin's modules and live section routes | Agent-data API, intercepted with fixed fixtures |
 
 The default app runs the server's executable, which in-process test sessions do
 not have, so its tests use `TestRunner::start_with_plugin_server` with scripted
@@ -1234,7 +1240,7 @@ attached" after detaching.
 
 The browser tests need a pinned, test-only Playwright package and a Firefox
 build in this worktree's `target/`. The filter selects both tests: the default
-app (no sections) and the section fixture at phone, split and desktop widths. Neither is shipped or installed with Yinz.
+app without sections and with an external section plugin, at phone, split and desktop widths. Neither is shipped or installed with Yinz.
 The test is ignored by default, so `cargo x ci check` does not run it; select it
 with `--run-ignored only`:
 

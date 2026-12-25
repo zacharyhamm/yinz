@@ -68,7 +68,8 @@ pub trait Plugin {
     }
     /// Until [crate::palette::register] succeeds, the palette payload is the bare guest JSON message. Use [crate::palette::decode] for typed delivery.
     fn palette(&mut self, _message: Json, _host: &mut Host<'_>) {}
-    /// Preserves the host's guest projection, including ordered query pairs.
+    /// Preserves the host's guest projection, including ordered query pairs. Read it with
+    /// [crate::web::Request::parse].
     fn web(&mut self, _request: Json, _host: &mut Host<'_>) {}
     /// Return the whole frame. An empty string clears the previous frame.
     fn render(&mut self, _rows: usize, _columns: usize, _host: &mut Host<'_>) -> String {

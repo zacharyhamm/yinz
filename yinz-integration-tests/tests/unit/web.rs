@@ -2681,16 +2681,20 @@ fn stage_site(dir: &Path, mode: &str) -> (PathBuf, String) {
     use yinz_runtime::builtin_generation::{asset_dir, copy_tree};
     copy_tree(&asset_dir().join("web/static"), &root.join("static")).unwrap();
     if mode == "sections" {
-        copy_tree(
-            &Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/web-sections"),
-            &root.join("sections"),
-        )
-        .unwrap();
+        copy_section_modules(&root);
     }
     (
         root.join("plugin.kdl"),
         format!("file:{}", root.join("plugin.kdl").display()),
     )
+}
+
+fn copy_section_modules(root: &Path) {
+    yinz_runtime::builtin_generation::copy_tree(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/web-sections"),
+        &root.join("sections"),
+    )
+    .unwrap();
 }
 
 fn section_fixture_session(dir: &Path) -> (yinz_integration_tests::TestSession, Records) {
@@ -2753,12 +2757,325 @@ fn web_sections_fixture_publishes_bootstrap_nested_assets_and_authenticated_rout
     );
     assert!(get(addr, "/static/plugins/fixture/missing.js").starts_with("HTTP/1.1 404"));
     // Section data stays behind the native bearer check.
-    let anonymous = api(addr, "GET", "/api/fixture-section/status", None, "");
+    let anonymous = api(addr, "GET", "/api/plugins/fixture/status", None, "");
     assert!(anonymous.starts_with("HTTP/1.1 401"), "{anonymous}");
     let token = login(addr);
-    let signed = api(addr, "GET", "/api/fixture-section/status", Some(&token), "");
+    let signed = api(addr, "GET", "/api/plugins/fixture/status", Some(&token), "");
     assert!(signed.starts_with("HTTP/1.1 200"), "{signed}");
     assert!(signed.ends_with(r#"{"label":"Phone"}"#), "{signed}");
+    session.quit();
+    records.empty();
+}
+
+/// Stage a plugin that only adds sections to the builtin app, in its own directory. Returns its
+/// directory and target.
+fn stage_section_plugin(dir: &Path, name: &str) -> (PathBuf, String) {
+    let root = dir.join(name);
+    std::fs::create_dir(&root).unwrap();
+    let root =
+        yinz_test_support::stage_sdk_peer(&root, "web-section", r#"permissions "RunCommands""#);
+    copy_section_modules(&root);
+    let url = format!("file:{}", root.join("plugin.kdl").display());
+    (root, url)
+}
+
+/// The builtin app with these shared section plugins in `load_plugins`.
+fn registered_section_session(
+    dir: &Path,
+    panes: &Panes,
+    plugins: &[(&str, &str)],
+) -> (yinz_integration_tests::TestSession, Records) {
+    let plugins: String = plugins
+        .iter()
+        .map(|(url, sections)| format!("{url:?} {{ shared true; sections {sections:?}; }}\n"))
+        .collect();
+    let records = Records::new(dir.to_owned());
+    let session = TestRunner::new(TERMINAL_SIZE)
+        .with_data_dir(dir.to_owned())
+        .with_config(&format!(
+            "web {{ enabled true; port 0; }}\nload_plugins {{\n{plugins}}}"
+        ))
+        .start_with_plugin_server(&panes.script());
+    (session, records)
+}
+
+/// The sections in the bootstrap configuration of a published page.
+fn page_sections(addr: SocketAddr, path: &str) -> Option<serde_json::Value> {
+    let page = get(addr, path);
+    let (_, config) = page.split_once(r#"id="yinz-config">"#)?;
+    let config: serde_json::Value =
+        serde_json::from_str(config.split_once("</script>")?.0).unwrap();
+    Some(config["sections"].clone())
+}
+
+/// Wait until both pages list exactly these section IDs. Plugins load in any order.
+#[track_caller]
+fn wait_sections(addr: SocketAddr, expected: &[&str]) {
+    let listed = |path| {
+        let sections = page_sections(addr, path)?;
+        let mut ids: Vec<_> = sections
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|section| section["id"].as_str().unwrap().to_owned())
+            .collect();
+        ids.sort();
+        Some(ids)
+    };
+    wait_http("the pages' plugin sections", || {
+        ["/", "/login"]
+            .into_iter()
+            .all(|path| listed(path).is_some_and(|ids| ids == expected))
+    });
+}
+
+fn section_status(addr: SocketAddr, token: &str, id: &str) -> Reply {
+    call(
+        addr,
+        "GET",
+        &format!("/api/plugins/{id}/status"),
+        Some(token),
+        "",
+    )
+}
+
+#[track_caller]
+fn assert_section_answers(addr: SocketAddr, token: &str, id: &str) {
+    let reply = section_status(addr, token, id);
+    assert_eq!(reply.status, 200, "{reply}");
+    assert_eq!(
+        reply.json(),
+        serde_json::json!({"section": id, "label": "Phone"})
+    );
+}
+
+#[test]
+fn web_registered_sections_join_the_builtin_app_with_assets_and_authenticated_routes() {
+    let panes = Panes::install(&[]);
+    let dir = private_data();
+    set(dir.path());
+    let (_, url) = stage_section_plugin(dir.path(), "first");
+    let (_, rival) = stage_section_plugin(dir.path(), "second");
+    let (mut session, records) = registered_section_session(
+        dir.path(),
+        &panes,
+        &[(&url, "fixture,fixture-broken"), (&rival, "rival")],
+    );
+    let addr = records.serving(session.session_name());
+    wait_sections(addr, &["fixture", "fixture-broken", "rival"]);
+    let sections = page_sections(addr, "/").unwrap();
+    assert_eq!(sections, page_sections(addr, "/login").unwrap());
+    let fixture = serde_json::json!({
+        "id": "fixture", "label": "Fixture", "module": "/static/plugins/fixture/main.js",
+    });
+    assert!(
+        sections.as_array().unwrap().contains(&fixture),
+        "{sections}"
+    );
+
+    // The same policy as an app without sections, for the pages and the public modules.
+    let page = fetch(addr, "GET", "/", "");
+    assert_page(&page);
+    let module = fetch(addr, "GET", "/static/plugins/fixture/main.js", "");
+    assert_eq!(module.status, 200, "{module}");
+    assert!(module
+        .text()
+        .contains("export function mount(element, ctx)"));
+    assert_eq!(
+        page.header("content-security-policy"),
+        Some(
+            "default-src 'none'; script-src 'self'; worker-src 'self'; style-src 'self'; \
+             img-src 'self' data:; font-src 'self'; connect-src 'self'; manifest-src 'self'; \
+             base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+        )
+    );
+    for (path, status) in [
+        ("/static/app.js", 200),
+        ("/static/plugins/fixture-broken/broken.js", 200),
+        ("/static/plugins/fixture/missing.js", 404),
+        ("/static/plugins/unknown/main.js", 404),
+    ] {
+        assert_eq!(fetch(addr, "GET", path, "").status, status, "{path}");
+    }
+
+    // Signed out, a section that exists and one that does not look the same.
+    let anonymous = |path| call(addr, "GET", path, None, "");
+    let known = anonymous("/api/plugins/fixture/status");
+    let unknown = anonymous("/api/plugins/unknown/status");
+    assert_eq!((known.status, unknown.status), (401, 401));
+    assert_eq!(known.body, unknown.body);
+
+    let token = login(addr);
+    for id in ["fixture", "fixture-broken", "rival"] {
+        assert_section_answers(addr, &token, id);
+    }
+    let signed = |path| call(addr, "GET", path, Some(&token), "");
+    assert_eq!(
+        signed("/api/plugins/fixture").error_code(404),
+        "section_route"
+    );
+    for app in ["/api/plugins/unknown/status", "/api/plugins"] {
+        assert_eq!(signed(app).error_code(404), "not_found", "{app}");
+    }
+    assert_eq!(signed("/api/agents").status, 200);
+
+    // The rest of the web surface stays reserved for the app.
+    let refusals = signed("/api/plugins/fixture/refusals").json();
+    for command in ["HttpAssets", "HttpPublish", "AgentView", "GetHttpSections"] {
+        let error = refusals[command].as_str().unwrap();
+        assert!(error.contains("reserved for"), "{command}: {error}");
+    }
+    assert_page(&fetch(addr, "GET", "/", ""));
+    session.quit();
+    records.empty();
+}
+
+#[test]
+fn web_registered_sections_keep_their_owner_through_reload_and_leave_on_unload() {
+    use yinz_types::cli::PluginOperation as Op;
+    let panes = Panes::install(&[]);
+    let dir = private_data();
+    set(dir.path());
+    let (owner_dir, owner) = stage_section_plugin(dir.path(), "owner");
+    let (_, rival) = stage_section_plugin(dir.path(), "rival");
+    let (mut session, records) = registered_section_session(dir.path(), &panes, &[(&owner, "lab")]);
+    let addr = records.serving(session.session_name());
+    wait_sections(addr, &["lab"]);
+    let token = login(addr);
+    assert_section_answers(addr, &token, "lab");
+
+    // Started once the app is ready. Its second section works although the first is taken.
+    start_section_plugin(&session, &rival, "lab,rival");
+    wait_sections(addr, &["lab", "rival"]);
+    let results = call_ok(addr, "GET", "/api/plugins/rival/registrations", &token, "");
+    let refused = results[0]["error"].as_str().unwrap();
+    assert!(refused.contains("belongs to another plugin"), "{results}");
+    assert_eq!(
+        results[1],
+        serde_json::json!({"id": "rival", "error": null})
+    );
+
+    // A reload ends the requests that the plugin holds and keeps its section.
+    std::thread::scope(|scope| {
+        let held = scope.spawn(|| call(addr, "GET", "/api/plugins/lab/held", Some(&token), ""));
+        wait_http("the held request's delivery", || {
+            owner_dir.join("held").exists()
+        });
+        configured_operation(&session, Op::Reload, &owner);
+        let held = held.join().unwrap();
+        assert_eq!(held.status, 503, "{held}");
+        assert_eq!(held.header("retry-after"), Some("5"));
+    });
+    wait_http("the reloaded section", || {
+        section_status(addr, &token, "lab").status == 200
+    });
+    wait_sections(addr, &["lab", "rival"]);
+    let late = std::fs::read_to_string(owner_dir.join("before-close")).unwrap();
+    assert!(late.contains("only a running plugin"), "{late}");
+
+    configured_operation(&session, Op::Stop, &owner);
+    wait_sections(addr, &["rival"]);
+    assert_eq!(
+        section_status(addr, &token, "lab").error_code(404),
+        "not_found"
+    );
+    assert_eq!(
+        fetch(addr, "GET", "/static/plugins/lab/main.js", "").status,
+        404
+    );
+    // The freed ID is available to the plugin that asked for it.
+    configured_operation(&session, Op::Reload, &rival);
+    wait_sections(addr, &["lab", "rival"]);
+    assert_section_answers(addr, &token, "lab");
+    configured_operation(&session, Op::Stop, &rival);
+    wait_sections(addr, &[]);
+    assert_eq!(
+        call(addr, "GET", "/api/agents", Some(&token), "").status,
+        200
+    );
+    session.quit();
+    records.empty();
+}
+
+/// Start a shared section plugin in a running session.
+fn start_section_plugin(session: &yinz_integration_tests::TestSession, url: &str, ids: &str) {
+    let configuration = [("shared", "true"), ("sections", ids)]
+        .map(|(key, value)| (key.to_owned(), value.to_owned()));
+    let mut run =
+        yinz_runtime::plugin_location::run_plugin_or_alias_from_url(url, &None, None, None)
+            .unwrap()
+            .get_run_plugin()
+            .unwrap();
+    for (key, value) in &configuration {
+        run.configuration.insert(key.clone(), value.clone());
+    }
+    yinz_client::store_client::plugin_request(
+        &yinz_client::session_target::SessionTarget::local(
+            &yinz_integration_tests::test_env::paths(),
+            &session.session_name().into(),
+        ),
+        yinz_types::cli::PluginRequest {
+            operation: yinz_types::cli::PluginOperation::Start,
+            target: Some(url.into()),
+            configuration: Some(configuration.into()),
+            fallback: Some(run),
+            candidates: vec![],
+            caller: None,
+        },
+    )
+    .unwrap();
+}
+
+#[test]
+fn web_registered_sections_survive_an_app_reload_and_their_own_plugins_crash() {
+    use yinz_types::cli::PluginOperation as Op;
+    let panes = Panes::install(&[]);
+    let dir = private_data();
+    set(dir.path());
+    let (_, lab) = stage_section_plugin(dir.path(), "lab");
+    let (_, other) = stage_section_plugin(dir.path(), "other");
+    let (mut session, records) =
+        registered_section_session(dir.path(), &panes, &[(&lab, "lab"), (&other, "other")]);
+    let addr = records.serving(session.session_name());
+    wait_sections(addr, &["lab", "other"]);
+    let token = login(addr);
+    let generation = || {
+        records
+            .values
+            .wait_until("the app is ready", default_timeout(), |rows| {
+                rows.iter().find_map(|row| {
+                    let status = row.application.as_ref()?;
+                    status.ready().then_some(status.generation)
+                })
+            })
+    };
+    let before = generation();
+    configured_operation(&session, Op::Reload, "yinz:web");
+    records
+        .values
+        .wait_until("the reloaded app", default_timeout(), |rows| {
+            rows.iter().find_map(|row| {
+                let status = row.application.as_ref()?;
+                (status.ready() && status.generation != before).then_some(())
+            })
+        });
+    wait_sections(addr, &["lab", "other"]);
+    for id in ["lab", "other"] {
+        assert_section_answers(addr, &token, id);
+    }
+
+    let crash = call(addr, "GET", "/api/plugins/lab/crash", Some(&token), "");
+    assert!([502, 503].contains(&crash.status), "{crash}");
+    wait_sections(addr, &["other"]);
+    // Its ID stays reserved, so no other plugin or the app answers for it.
+    let reserved = section_status(addr, &token, "lab");
+    assert_eq!(reserved.status, 503, "{reserved}");
+    assert_eq!(reserved.header("retry-after"), Some("5"));
+    assert_section_answers(addr, &token, "other");
+    assert_eq!(
+        call(addr, "GET", "/api/agents", Some(&token), "").status,
+        200
+    );
     session.quit();
     records.empty();
 }
@@ -2766,18 +3083,24 @@ fn web_sections_fixture_publishes_bootstrap_nested_assets_and_authenticated_rout
 #[test]
 #[ignore = "needs the test-only Playwright package and Firefox; see docs/PLUGIN_TESTING.md"]
 fn web_builtin_browser_phone_flows_plugin_sections() {
-    // The same live listener and native login as web_builtin_browser_phone_flows, with
-    // the plugin-section fixture wrapping the standard app. run.mjs --suite=sections
-    // leaves /api/fixture-section/* live and intercepts the usual agent-data routes. It ignores
-    // the default suite's YINZ_WEB_BROWSER_FILTER, _EXPECT and _SHARD (DEFAULT_SUITE_SELECTION).
+    // The same live listener and native login as web_builtin_browser_phone_flows, with an
+    // external plugin that registers its sections with the builtin app. run.mjs
+    // --suite=sections leaves /api/plugins/* live and intercepts the usual agent-data routes.
+    // It ignores the default suite's YINZ_WEB_BROWSER_FILTER, _EXPECT and _SHARD
+    // (DEFAULT_SUITE_SELECTION).
     let tooling = browser_tooling();
-    yinz_integration_tests::test_env::init();
+    let panes = Panes::install(&[]);
     let dir = private_data();
     set(dir.path());
-    let (session, records) = section_fixture_session(dir.path());
-    let _terminal = claim_first_terminal_and_wait_for_prompt(&session);
+    let (_, url) = stage_section_plugin(dir.path(), "browser");
+    let fillers = "filler-3,filler-4,filler-5,filler-6,filler-7,filler-8";
+    let ids = format!("fixture,fixture-broken,{fillers}");
+    let (session, records) = registered_section_session(dir.path(), &panes, &[(&url, &ids)]);
+    panes.shell();
     let addr = records.serving(session.session_name());
-    wait_sections_published(addr);
+    let mut expected: Vec<_> = ids.split(',').collect();
+    expected.sort();
+    wait_sections(addr, &expected);
     run_browser_checks(tooling, addr, BrowserSuite::Sections, session, records);
 }
 

@@ -4,7 +4,7 @@ use std::{cell::Cell, rc::Rc, time::Duration};
 use yinz_plugin_sdk::{
     protocol,
     testing::{parent, Harness},
-    types::units::FractionalSeconds,
+    types::{data::WebSection, units::FractionalSeconds},
     v1::{self, Port},
     Actor, PluginCommand as C, TypedReply,
 };
@@ -32,27 +32,41 @@ fn configuration(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
         .collect()
 }
 
-fn publication(configuration: &BTreeMap<String, String>) -> Vec<C> {
-    let page = |path: &str, page: &str| C::HttpPublish {
+fn pages(configuration: &BTreeMap<String, String>, sections: &[WebSection]) -> [C; 2] {
+    let sections: Vec<_> = sections.iter().map(|section| json!(section)).collect();
+    [("/", "app"), ("/login", "login")].map(|(path, page)| C::HttpPublish {
         path: path.into(),
         content_type: "text/html; charset=utf-8".into(),
         body: web_render::document(&web_render::standard_context(
             page,
             &json!(configuration),
-            &[],
+            &sections,
         ))
         .unwrap()
         .into_string(),
-    };
-    vec![
+    })
+}
+
+/// The commands of a load that finds no sections. Its pages are those of an app without them.
+fn publication(configuration: &BTreeMap<String, String>) -> Vec<C> {
+    let mut commands = vec![
         C::Subscribe([EventType::CustomMessage].into()),
+        C::GetHttpSections,
         C::HttpAssets {
             prefix: "/static/".into(),
             directory: "builtin:web/static".into(),
         },
-        page("/", "app"),
-        page("/login", "login"),
-    ]
+    ];
+    commands.extend(pages(configuration, &[]));
+    commands
+}
+
+fn section(id: &str, label: &str) -> WebSection {
+    WebSection {
+        id: id.into(),
+        label: label.into(),
+        module: format!("/static/plugins/{id}/main.js"),
+    }
 }
 
 struct App {
@@ -91,7 +105,19 @@ impl App {
     }
 
     fn unit(&mut self, command: C) {
-        self.sdk.expect(command, TypedReply::Unit(())).unwrap();
+        let reply = match command {
+            C::GetHttpSections => TypedReply::WebSections(vec![]),
+            _ => TypedReply::Unit(()),
+        };
+        self.sdk.expect(command, reply).unwrap();
+    }
+
+    fn sections_changed(&mut self) -> v1::Finished {
+        let event = Event::CustomMessage("web-sections-changed".into(), String::new());
+        let done = self.sdk.update(actor(1), event).unwrap();
+        assert_eq!(done.value, Ok(v1::Value::Unit), "{done:?}");
+        assert!(!done.render_requested);
+        done
     }
 
     fn arm(&mut self, seconds: f64) {
@@ -239,6 +265,7 @@ fn a_refused_publication_step_fails_the_load_with_a_readable_diagnostic() {
     let configuration = configuration(&[("title", "private title"), ("secret", "private")]);
     let steps = [
         "subscribe to agent view replies",
+        "read the plugin sections",
         "publish builtin:web/static",
         "publish page /",
         "publish page /login",
@@ -268,6 +295,73 @@ fn a_refused_publication_step_fails_the_load_with_a_readable_diagnostic() {
         assert_eq!(app.sdk.commands().len(), failing + 1);
         app.sdk.verify_script().unwrap();
     }
+}
+
+#[test]
+fn a_load_lists_the_sections_registered_before_it() {
+    let mut app = App::start();
+    let configuration = configuration(&[("title", "Lab")]);
+    let sections = [section("lab", "Lab </script>"), section("runs", "Runs")];
+    app.unit(C::Subscribe([EventType::CustomMessage].into()));
+    app.sdk
+        .expect(
+            C::GetHttpSections,
+            TypedReply::WebSections(sections.to_vec()),
+        )
+        .unwrap();
+    app.unit(C::HttpAssets {
+        prefix: "/static/".into(),
+        directory: "builtin:web/static".into(),
+    });
+    for page in pages(&configuration, &sections) {
+        let C::HttpPublish { body, .. } = &page else {
+            unreachable!()
+        };
+        assert!(body.contains(r#""sections":[{"id":"lab""#), "{body}");
+        assert!(!body.contains("Lab </script>"), "{body}");
+        app.unit(page);
+    }
+    let loaded = app.sdk.load(actor(1), configuration, false).unwrap();
+    assert_eq!(loaded.value, Ok(v1::Value::Unit));
+    app.sdk.verify().unwrap();
+}
+
+#[test]
+fn a_section_change_republishes_only_the_pages_with_the_loaded_configuration() {
+    let pairs = [("title", "Kept title")];
+    let mut app = App::open(&pairs);
+    let configuration = configuration(&pairs);
+    for sections in [vec![section("lab", "Lab")], vec![]] {
+        app.sdk
+            .expect(
+                C::GetHttpSections,
+                TypedReply::WebSections(sections.clone()),
+            )
+            .unwrap();
+        for page in pages(&configuration, &sections) {
+            app.unit(page);
+        }
+        assert_eq!(app.sections_changed().diagnostics, Port::default());
+    }
+    app.sdk.verify().unwrap();
+}
+
+#[test]
+fn a_failed_section_change_is_logged_and_the_app_keeps_answering() {
+    let mut app = App::open(&[]);
+    app.sdk.expect_raw(
+        protocol::encode_command(C::GetHttpSections).unwrap(),
+        Err("fixture refusal".into()),
+    );
+    assert_eq!(
+        app.sections_changed().diagnostics,
+        Port::Text(
+            "cannot update the app's sections: read the plugin sections: host: fixture refusal\n"
+                .into()
+        )
+    );
+    app.answer(1, "usage", json!({"usage":null}), &json!({"usage":null}));
+    app.sdk.verify_script().unwrap();
 }
 
 #[test]

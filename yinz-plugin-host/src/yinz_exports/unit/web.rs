@@ -57,6 +57,7 @@ fn command_permissions_identity_and_instance_slots() {
             id: "x".into(),
             request: "{}".into(),
         },
+        PluginCommand::GetHttpSections,
     ];
     for command in &commands {
         assert_eq!(
@@ -167,4 +168,81 @@ fn web_agents_annotations_permission_is_captured_only_after_command_admission() 
             assert!(rx.is_empty());
         }
     }
+}
+
+#[test]
+fn web_section_command_needs_a_grant_and_a_shared_plugin_and_reports_why() {
+    use yinz_types::data::{PermissionStatus, PermissionType, PluginCommand, PluginTag};
+    use yinz_types::input::layout::{RunPlugin, RunPluginLocation, RunPluginOrAlias};
+    let data = tempfile::tempdir().unwrap();
+    std::fs::create_dir(data.path().join("web")).unwrap();
+    std::fs::write(
+        data.path().join("web/main.js"),
+        "export function mount() {}",
+    )
+    .unwrap();
+    let mut env = crate::test_env::test_env();
+    env.generation = Some(7);
+    env.resolved_source_path = Some(data.path().join("plugin.kdl"));
+    let command = |id: &str, module: &str, directory: &str| PluginCommand::HttpSection {
+        id: id.into(),
+        label: "Lab".into(),
+        module: module.into(),
+        directory: directory.into(),
+    };
+    assert_eq!(
+        crate::yinz_exports::check_command_permission(&env, &command("lab", "main.js", "web")),
+        (PermissionStatus::Denied, Some(PermissionType::RunCommands))
+    );
+    *env.permissions.lock().unwrap() = Some([PermissionType::RunCommands].into());
+    fn refused(env: &mut PluginEnv, command: PluginCommand) -> String {
+        format!(
+            "{:#}",
+            crate::yinz_exports::run_plugin_command(env, command).unwrap_err()
+        )
+    }
+    let error = refused(&mut env, command("lab", "main.js", "web"));
+    assert!(error.contains("shared true"), "{error}");
+    env.plugin_config
+        .initial_userspace_configuration
+        .insert("shared", "true");
+
+    // Without the builtin app, a mistake is still refused and a valid section has no effect.
+    let error = refused(&mut env, command("Lab", "main.js", "web"));
+    assert!(error.contains("invalid section ID"), "{error}");
+    crate::yinz_exports::run_plugin_command(&mut env, command("lab", "main.js", "missing"))
+        .unwrap();
+    let route = ["api", "plugins", "lab"].map(str::to_owned);
+    assert_eq!(env.web.owner(&route), None);
+
+    let site = yinz_types::web::SiteHandle::default();
+    env.web = crate::web_host::WebHost::new(Some(site.clone()));
+    env.web.configure(&yinz_bus::web::WebPluginParams {
+        plugin: RunPluginOrAlias::RunPlugin(RunPlugin {
+            location: RunPluginLocation::Yinz(PluginTag::new("web")),
+            ..Default::default()
+        }),
+        site,
+        application: Default::default(),
+    });
+    let error = refused(&mut env, command("lab", "main.js", "web"));
+    assert!(error.contains("only a running plugin"), "{error}");
+    env.web.register(
+        env.plugin_id,
+        7,
+        env.web_pending.clone(),
+        env.unavailable.clone(),
+    );
+    for (module, directory) in [
+        ("main.js", "missing"),
+        ("main.js", "../web"),
+        ("other.js", "web"),
+    ] {
+        refused(&mut env, command("lab", module, directory));
+        assert_eq!(env.web.owner(&route), None, "{module} {directory}");
+    }
+    crate::yinz_exports::run_plugin_command(&mut env, command("lab", "main.js", "web")).unwrap();
+    assert_eq!(env.web.owner(&route), Some((env.plugin_id, 7)));
+    let error = refused(&mut env, PluginCommand::GetHttpSections);
+    assert!(error.contains(RESERVED), "{error}");
 }

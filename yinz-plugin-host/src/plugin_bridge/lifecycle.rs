@@ -885,6 +885,7 @@ impl PluginBridge {
         self.attaching.retain(|(id, _), _| *id != pid);
         self.builds.cancel(pid);
         self.web.retire_plugin(pid);
+        self.web.release_sections(pid);
         self.pane_hooks.retain(|_, plugin_id| *plugin_id != pid);
         self.cancel_plugin_picks(pid);
         let _ = self
@@ -984,9 +985,12 @@ impl PluginBridge {
                     .send_to_background_jobs(BackgroundJob::StopPluginLoadingAnimation(pid));
             }
             let unloaded_while_loading = self.unloaded_while_loading.clone();
+            let web = self.web.clone();
             self.plugin_executor
                 .execute_plugin_unload(pid, move |senders, _, _| {
                     unloaded_while_loading.lock().unwrap().remove(&pid);
+                    // A load still running at the unload could register a section after it.
+                    web.release_sections(pid);
                     if pending_manifest {
                         reset_manifest_registrations(&senders, pid, None);
                     }
@@ -1006,6 +1010,7 @@ impl PluginBridge {
         {
             clear_screen_registrations(&self.senders, plugin_id, Some(client_id));
             let retired_manifest = retired_manifest.clone();
+            let web = self.web.clone();
 
             let cleanup =
                 move |senders: ThreadSenders,
@@ -1020,6 +1025,7 @@ impl PluginBridge {
                     ) {
                         retired_manifest.store(true, Ordering::Relaxed);
                     }
+                    web.release_sections(plugin_id);
                     if index == last_cleanup && retired_manifest.load(Ordering::Relaxed) {
                         reset_manifest_registrations(&senders, pid, None);
                     }
@@ -1313,7 +1319,8 @@ impl PluginBridge {
         let cwd = self.cwd_of_plugin_id(plugin_id);
 
         self.web.reset(plugin_id);
-        self.web.retire_plugin(plugin_id);
+        let web = self.web.clone();
+        let section_reload = web.retire_for_reload(plugin_id);
         // Retire queued callbacks before the reload notification can release an active host call.
         let cancel = self.cancel_token(plugin_id);
         {
@@ -1546,6 +1553,7 @@ impl PluginBridge {
             plugin_map.reload_data_dirs.remove(&plugin_id);
             match loaded {
                 Ok(_) => {
+                    web.finish_section_reload(plugin_id, section_reload);
                     if let Some(manifest) = plugin_map
                         .cached_metadata(plugin_id)
                         .and_then(|metadata| metadata.config.local_manifest())

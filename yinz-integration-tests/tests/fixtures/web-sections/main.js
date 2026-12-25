@@ -45,7 +45,7 @@ export function mount(element, ctx) {
   };
   async function loadStatus() {
     status.textContent = 'Loading status…';
-    const reply = await ctx.api.get('/api/fixture-section/status');
+    const reply = await ctx.api.get(`/api/plugins/${ctx.section.id}/status`);
     if (ctx.signal.aborted) return;
     status.textContent = reply.ok ? `Signed in as ${reply.data.label}` : `Status failed: ${reply.status}`;
     loaded = true;

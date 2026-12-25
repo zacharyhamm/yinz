@@ -637,6 +637,19 @@ pub fn run_plugin_command(env: &mut PluginEnv, command: PluginCommand) -> Result
                 anyhow::ensure!(web::is_web_plugin(env), web::RESERVED);
                 web::publish(env, path, content_type, body)?;
             },
+            PluginCommand::HttpSection {
+                id,
+                label,
+                module,
+                directory,
+            } => {
+                env.require_capability("web")?;
+                web::section(env, id, label, module, directory).map_err(guest_error)?;
+            },
+            PluginCommand::GetHttpSections => {
+                anyhow::ensure!(web::is_web_plugin(env), web::RESERVED);
+                return granted(&kind, TypedReply::WebSections(web::sections(env)?));
+            },
             PluginCommand::AgentView { id, request } => {
                 anyhow::ensure!(web::is_web_plugin(env), web::RESERVED);
                 env.senders

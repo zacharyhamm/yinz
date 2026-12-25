@@ -118,6 +118,8 @@ pub(crate) fn denied(
         | GetAgentProviders
         | RegisterProjectProvider
         | GetProjectProviders
+        | HttpSection
+        | GetHttpSections
         | SetCommands
         | ReplyToCall
         | CallCommand

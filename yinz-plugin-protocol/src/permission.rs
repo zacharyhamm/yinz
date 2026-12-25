@@ -75,6 +75,8 @@ pub fn command_permission(kind: CommandType) -> Option<PermissionType> {
         | CommandType::HttpAssets
         | CommandType::HttpPublish
         | CommandType::AgentView
+        | CommandType::HttpSection
+        | CommandType::GetHttpSections
         | CommandType::RegisterProjectProvider
         | CommandType::GetProjectProviders
         | CommandType::ValidateProjectMatch

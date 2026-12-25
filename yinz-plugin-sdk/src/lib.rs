@@ -138,6 +138,11 @@
 //! then [palette::escape_literal] for literal text in Markdown. Rendering
 //! Markdown in the plugin still requires the `markdown` feature.
 //!
+//! # Web sections
+//!
+//! A shared plugin with the web capability and the `RunCommands` grant can add
+//! sections to the builtin web app. See [web].
+//!
 //! # Continuing inside a host call
 //!
 //! [Host::defer] queues a one-shot callback for the end of this call.
@@ -295,6 +300,7 @@ mod stdio;
 pub mod testing;
 #[cfg(feature = "ui")]
 pub mod ui;
+pub mod web;
 mod wire;
 mod workers;
 pub use workers::{Job, Worker, Workers};
@@ -389,6 +395,9 @@ extern crate self as yinz_plugin_sdk;
 #[cfg(test)]
 #[path = "unit/external.rs"]
 mod external;
+#[cfg(test)]
+#[path = "unit/sections.rs"]
+mod sections;
 #[cfg(test)]
 #[path = "unit/site.rs"]
 mod site;
