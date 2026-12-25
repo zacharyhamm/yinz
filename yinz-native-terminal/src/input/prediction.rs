@@ -87,6 +87,9 @@ const UNDERLINE_ABOVE: Duration = Duration::from_millis(160);
 const PLAIN_AT: Duration = Duration::from_millis(100);
 /// How many of the newest latency measurements count.
 const RECENT: usize = 8;
+/// Few links have longer round trips than this, but many stalls are longer. A quick answer among
+/// such measurements is more likely to show a fast link that stalls than a slow link.
+const LIKELY_STALL_ABOVE: Duration = Duration::from_millis(250);
 /// Input this old that the program has not shown marks its prediction as unconfirmed. The window's
 /// notice about a silent tunnel takes as long.
 const UNANSWERED: Duration = Duration::from_secs(3);
@@ -1607,9 +1610,14 @@ impl Speed {
         // The second measurement is half of them, so a stall as the first one wears off at once.
         let stays_slow = was_slow && longer_than(count.saturating_sub(1) / 2, until);
         // But the second one can also be the quick answer of a slow link. Such a link is slow again
-        // once no more than a quarter are short.
+        // once no more than a quarter are short, unless the others look like stalls. The middle one
+        // tells, so that a single stall does not count. If all but one are long, the link is slow
+        // again at `RECENT` in any case.
         let first_was_slow = new_link && self.recent.front().is_some_and(|it| *it > until);
-        let was_misjudged = first_was_slow && count >= 4 && longer_than(count / 4, until);
+        let was_misjudged = first_was_slow
+            && count >= 4
+            && longer_than(count / 4, until)
+            && !longer_than(count / 2, LIKELY_STALL_ABOVE);
         becomes_slow || stays_slow || was_misjudged
     }
 }

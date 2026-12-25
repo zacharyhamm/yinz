@@ -1921,7 +1921,56 @@ fn a_few_quick_answers_do_not_make_a_new_slow_link_fast() {
     assert!(drawn[RECENT - 1..].iter().all(|drawn| *drawn), "{drawn:?}");
 }
 
-/// Once a fast link that began with stalls counts as fast, later stalls do not change that.
+/// With one ordinary stall among the first four, the answers still look like those of a slow link.
+#[test]
+fn a_stall_does_not_keep_a_slow_link_with_a_quick_answer_fast() {
+    for stall in [0, 2, 3] {
+        let mut latencies = [90; 2 * RECENT];
+        latencies[1] = 20;
+        latencies[stall] = 700;
+        let mut expected = [true; 2 * RECENT];
+        expected[1..3].fill(false);
+        assert_eq!(drawn_after(&latencies), expected, "with a stall at {stall}");
+    }
+}
+
+/// Such a link looks like a fast one that stalls until only one of `RECENT` answers was quick.
+#[test]
+fn a_quick_second_answer_stops_letters_for_longer_on_a_very_slow_link() {
+    let mut latencies = [600; 2 * RECENT];
+    latencies[1] = 0;
+    let mut expected = [true; 2 * RECENT];
+    expected[1..RECENT - 1].fill(false);
+    assert_eq!(drawn_after(&latencies), expected);
+}
+
+/// One quick answer between stalls is enough. More stalls do not make the link slow again while at
+/// least two of `RECENT` answers are quick.
+#[test]
+fn stalls_around_the_first_quick_answer_do_not_make_a_fast_link_slow_again() {
+    for latency in [5, 20, 40] {
+        for stall in [300, 700] {
+            let start = [stall, latency, stall, stall];
+            let quick = [latency; 2 * RECENT];
+            let stalls = [latency, latency, stall, stall, stall];
+            for latencies in [
+                [&start[..], &quick[..]].concat(),
+                start.repeat(8),
+                [&start[..], &[stall], &stalls.repeat(6)[..]].concat(),
+            ] {
+                let mut expected = vec![false; latencies.len()];
+                expected[0] = true;
+                assert_eq!(drawn_after(&latencies), expected, "{latencies:?}");
+                for count in 2..=latencies.len() {
+                    assert!(!measured(&latencies[..count]).underline);
+                }
+            }
+        }
+    }
+}
+
+/// Two quick answers in a row after the first stalls make the link fast, and the usual pattern of
+/// stalls does not change that.
 #[test]
 fn stalls_at_the_start_of_a_fast_link_wear_off_once() {
     for stalls in 1..=3 {
