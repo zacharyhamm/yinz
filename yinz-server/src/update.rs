@@ -3,7 +3,10 @@ use super::*;
 pub(crate) mod native_attachment;
 use crate::thread_bus::ThreadSenders;
 use std::{collections::HashMap, sync::mpsc, time::Instant};
-use yinz_types::{session_update, update_client};
+use yinz_types::{
+    session_migration::{MigrationPreparation, PreparationWork},
+    session_update, update_client,
+};
 
 type Answer = mpsc::Sender<Result<update_client::ClientReply, String>>;
 
@@ -216,11 +219,14 @@ pub(crate) fn handle(
     state: &Arc<RwLock<SessionState>>,
     data: &Arc<RwLock<Option<SessionMetaData>>>,
 ) -> session_update::Reply {
-    let result = dispatch(&request, client, state, data).map_err(|error| format!("{error:#}"));
+    let mut loading_plugins = Vec::new();
+    let result = dispatch(&request, client, state, data, &mut loading_plugins)
+        .map_err(|error| format!("{error:#}"));
     session_update::Reply {
         token: request.token,
         operation: request.operation,
         result,
+        loading_plugins,
     }
 }
 
@@ -240,6 +246,7 @@ fn dispatch(
     client: ClientId,
     state: &Arc<RwLock<SessionState>>,
     data: &Arc<RwLock<Option<SessionMetaData>>>,
+    loading_plugins: &mut Vec<String>,
 ) -> Result<serde_json::Value> {
     use session_update::Command;
     anyhow::ensure!(
@@ -444,6 +451,17 @@ fn dispatch(
                 client,
                 Duration::from_secs(60),
             )?;
+            if let MigrationPreparation::Waiting(work) = &value
+                && work.contains(&PreparationWork::PluginLoad)
+            {
+                // Only for people to read: the preparation goes on without them.
+                match yinz_bus::migration::loading_plugins(&senders, Duration::from_secs(60)) {
+                    Ok(plugins) => *loading_plugins = plugins,
+                    Err(error) => {
+                        log::warn!("cannot name the plugins an update waits for: {error:#}")
+                    },
+                }
+            }
             serde_json::to_value(value).context("encode session preparation progress")
         },
         Command::PrepareMigration => {

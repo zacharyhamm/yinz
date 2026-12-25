@@ -219,6 +219,45 @@ impl PluginBridge {
         true
     }
 
+    /// The screen has recorded `plugins` as loading. Tell it which of them are not, and what it
+    /// can have missed about those: whether they run headless.
+    ///
+    /// A load that begins after this answer is reported after it, so it cannot be taken for one
+    /// of these.
+    pub(crate) fn check_loads(&self, mut plugins: Vec<PluginId>) {
+        plugins.retain(|id| !self.load_in_progress(*id));
+        if plugins.is_empty() {
+            return;
+        }
+        log::info!(
+            "session update: the screen has {} recorded as loading, but no such load is in progress",
+            plugins
+                .iter()
+                .map(|id| format!("plugin_{id}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        for id in &plugins {
+            let failed = self.latest_plugin_errors.contains_key(id)
+                && !self.plugin_map.lock().unwrap().has_available_instance(*id);
+            let effects = self.panes.lock().unwrap().restate_headless(*id, failed);
+            send_effects(&self.senders, effects);
+        }
+        self.senders
+            .send_to_screen(ScreenInstruction::PluginLoadsEnded(plugins))
+            .context("report plugin loads that ended")
+            .non_fatal();
+    }
+
+    /// Whether a load, a reload or a client's attachment of the plugin is still to end.
+    fn load_in_progress(&self, id: PluginId) -> bool {
+        self.loading_plugins
+            .iter()
+            .any(|(loading, _)| *loading == id)
+            || self.builds.busy(id)
+            || self.attaching.keys().any(|(attaching, _)| *attaching == id)
+    }
+
     pub(crate) fn cancel_builds(&self) {
         for p in self.builds.pending.values() {
             p.attempt.cancel.store(true, Ordering::Release);
@@ -417,6 +456,16 @@ impl PluginBridge {
         if !matches!(selection.config.location, RunPluginLocation::Git(_)) {
             self.acknowledge(&attempt);
         }
+        let Some(path) = selection
+            .config
+            .manifest
+            .as_ref()
+            .map(|manifest| manifest.root.clone())
+        else {
+            // Published, so that the load ends and is reported.
+            selection.runner = Err(anyhow!("missing build selection"));
+            return self.publish(attempt, selection, false);
+        };
         // Git may have answered the launch long before build admission.
         if let Purpose::Initial(_) = attempt.purpose
             && let Some(load) = attempt.load
@@ -431,13 +480,6 @@ impl PluginBridge {
         // never sort ahead of an already running build or reuse its notification.
         self.builds.next += 1;
         let ticket = self.builds.next;
-        let path = selection
-            .config
-            .manifest
-            .as_ref()
-            .context("missing build selection")?
-            .root
-            .clone();
         if let Purpose::Attach(client) = attempt.purpose {
             self.track_attachment(attempt.id, client);
             self.show_attachment_build(attempt.id, client, None);
@@ -548,9 +590,12 @@ impl PluginBridge {
         }
         match pending.phase {
             Phase::Resolving(rx, mut config) => {
+                // A selection that cannot be read fails the load like one that failed, or the
+                // plugin would stay in `loading_plugins` with nothing left to end its load.
                 let result = rx
                     .try_recv()
-                    .context("receive Git selection")?
+                    .context("receive Git selection")
+                    .and_then(|installed| installed)
                     .map(|installed| {
                         config.path = installed.entrypoint;
                         config.repository_root = Some(installed.root);

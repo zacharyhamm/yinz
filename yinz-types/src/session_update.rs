@@ -103,6 +103,10 @@ pub struct Reply {
     pub token: String,
     pub operation: String,
     pub result: Result<serde_json::Value, String>,
+    /// Names the plugins that [`Command::PrepareUpdate`] waits for, when it waits for any. Not
+    /// part of `result`, whose format older coordinators read; older servers leave it out.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub loading_plugins: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

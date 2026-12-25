@@ -9,6 +9,8 @@ use yinz_types::{
 };
 #[path = "session_update_control.rs"]
 mod control;
+#[path = "session_update_plugin_loads.rs"]
+mod plugin_loads;
 #[path = "update_previous_release.rs"]
 mod previous_release;
 
@@ -87,6 +89,13 @@ impl Peer {
         operation: &str,
         command: UpdateCommand,
     ) -> Result<serde_json::Value, String> {
+        self.reply(operation, command).result
+    }
+    fn reply(
+        &mut self,
+        operation: &str,
+        command: UpdateCommand,
+    ) -> yinz_types::session_update::Reply {
         let token = uuid::Uuid::new_v4().to_string();
         self.sender
             .send_client_msg(ClientToServerMsg::SessionUpdate(Request {
@@ -101,7 +110,7 @@ impl Peer {
                 IpcRecv::Msg(ServerToClientMsg::SessionUpdateReply(reply), _)
                     if reply.token == token =>
                 {
-                    return reply.result
+                    return reply
                 },
                 IpcRecv::Msg(_, _) => {},
                 IpcRecv::Eof => panic!("update server disconnected before replying"),
@@ -677,7 +686,6 @@ fn live_update_retries_partial_source_readoption_after_transient_supervisor_fail
 }
 
 /// Starts an update's transfer, after which the update can rename the session.
-#[cfg(target_os = "linux")]
 fn release(session: &Session, source: &mut Peer, operation: &str) -> PathBuf {
     source.prepare_update(operation);
     let snapshot = session.0.path().join("snapshot.json");

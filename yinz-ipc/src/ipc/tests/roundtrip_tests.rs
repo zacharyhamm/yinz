@@ -5242,14 +5242,22 @@ fn test_server_messages() {
         Ok(serde_json::json!({"state": "preparing", "clients": [7, 42]})),
         Err("operation cancelled".into()),
     ] {
-        test_server_roundtrip!(ServerToClientMsg::SessionUpdateReply(
-            session_update::Reply {
-                token: "reply-token".into(),
-                operation: "operation".into(),
-                result,
-            }
-        ));
+        for loading_plugins in [vec![], vec!["plugin_7 (yinz:link)".into()]] {
+            test_server_roundtrip!(ServerToClientMsg::SessionUpdateReply(
+                session_update::Reply {
+                    token: "reply-token".into(),
+                    operation: "operation".into(),
+                    result: result.clone(),
+                    loading_plugins,
+                }
+            ));
+        }
     }
+    // A server from before it named the plugins an update waits for.
+    let older = serde_json::json!({"token": "t", "operation": "o", "result": {"Ok": null}});
+    let reply: session_update::Reply = serde_json::from_value(older.clone()).unwrap();
+    assert!(reply.loading_plugins.is_empty());
+    assert_eq!(serde_json::to_value(reply).unwrap(), older);
 
     use yinz_types::session_destination::*;
     test_server_roundtrip!(ServerToClientMsg::NativeRenderResult(

@@ -34,6 +34,13 @@ pub(super) struct PendingOverlayTabs {
     launches: Vec<(usize, ClientId, Option<NotificationEnd>)>,
 }
 
+impl PendingOverlayTabs {
+    /// What the overlay's first tab, which it waits for, is loaded from.
+    pub(super) fn loading_location(&self) -> &str {
+        &self.layout.tabs[self.first].location
+    }
+}
+
 /// Match the host's published manifest identity. Keep the original request for
 /// a miss so that reload can repeat selection from the declaration.
 fn focus_location(request: &RunPluginOrAlias, directories: &[PathBuf]) -> Option<RunPluginOrAlias> {

@@ -2,7 +2,7 @@
 
 use crate::route::NotificationEnd;
 use crate::screen::{
-    Migrating, MigrationAdmission, PaneRefs, PaneTarget, ScreenInstruction, TabTarget,
+    AtCommit, Migrating, MigrationAdmission, PaneRefs, PaneTarget, ScreenInstruction, TabTarget,
 };
 use crate::{ClientId, PaneId, PluginId, TerminalId};
 use tokio::sync::oneshot;
@@ -54,6 +54,7 @@ fn a_pane_exit_closes_while_a_migration_prepares_but_a_requested_close_waits() {
             MigrationAdmission {
                 preparing,
                 migrating: Migrating::Never,
+                at_commit: AtCommit::Discard,
             },
             "{instruction:?}"
         );

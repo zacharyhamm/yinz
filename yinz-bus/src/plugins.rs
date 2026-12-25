@@ -164,6 +164,9 @@ pub enum PluginInstruction {
     /// Publish InputReceived for a host layout import, including while its actor is detached.
     LayoutImportInput(ClientId),
     InputBarrier(PluginId, NotificationEnd),
+    /// The screen has recorded these plugins as loading, and a session update waits for them.
+    /// Answered with `ScreenInstruction::PluginLoadsEnded` for those that are not.
+    CheckLoads(Vec<PluginId>),
     /// Drain preceding guest/worker/clipboard writes and pause later execution.
     QuiesceForUpdate {
         operation: String,

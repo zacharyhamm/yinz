@@ -82,6 +82,17 @@ impl Connection {
         command: session_update::Command,
         deadline: Instant,
     ) -> Result<serde_json::Value> {
+        self.reply_until(operation, command, deadline)?
+            .result
+            .map_err(anyhow::Error::msg)
+    }
+    /// Like [`Self::request_until`], with what the server says besides the result.
+    pub fn reply_until(
+        &mut self,
+        operation: &str,
+        command: session_update::Command,
+        deadline: Instant,
+    ) -> Result<session_update::Reply> {
         let token = uuid::Uuid::new_v4().to_string();
         self.sender
             .send_client_msg_until(
@@ -98,7 +109,7 @@ impl Connection {
                 ServerToClientMsg::SessionUpdateReply(reply)
                     if reply.token == token && reply.operation == operation =>
                 {
-                    return reply.result.map_err(anyhow::Error::msg)
+                    return Ok(reply)
                 },
                 ServerToClientMsg::Exit { exit_reason } => {
                     bail!("update server exited: {exit_reason}")

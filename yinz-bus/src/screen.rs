@@ -11,7 +11,7 @@ use crate::loading_indication::LoadingIndication;
 use crate::plugins::{DumpSessionLayoutResponse, PluginId, PluginRenderAsset};
 use crate::pty::{AdoptedTabPanes, ClientTabIndexOrPaneId, ReplacedPane, VteBytes};
 use crate::route::NotificationEnd;
-pub use crate::screen_profile::{Migrating, MigrationAdmission, PaneRefs, Profile};
+pub use crate::screen_profile::{AtCommit, Migrating, MigrationAdmission, PaneRefs, Profile};
 pub use crate::screen_target::{PaneMovement, PaneTarget, ScrollMotion, SwapDirection, TabTarget};
 use crate::warp::ReleasedPaneForWarp;
 use crate::ClientId;
@@ -665,6 +665,8 @@ pub enum ScreenInstruction {
     PluginRecovered(PluginId),
     /// The plugin was unloaded; forget everything the screen keeps for it.
     PluginUnloaded(PluginId),
+    /// The plugin thread's answer to `PluginInstruction::CheckLoads`: it is not loading these.
+    PluginLoadsEnded(Vec<PluginId>),
     /// A pane held for a plugin that will not have one there (a multipane child that declares no
     /// pane or fails to load) is given up. A multipane member leaves its container, which keeps
     /// the sibling; any other pane closes as `ClosePane` closes it. Either way the pty frees what

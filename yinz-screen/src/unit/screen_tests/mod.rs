@@ -2340,6 +2340,7 @@ mod typed_input_renders;
 mod waiting_pulse;
 
 mod migration;
+mod migration_plugin_loads;
 
 /// The runtime context screen test buses carry: paths under one scratch root for the test
 /// process, and the fixed host id the tests compare written rows against.

@@ -19,11 +19,14 @@ struct Server {
 }
 
 /// How the session answers the read-only check and each request to pause for the transfer.
+#[derive(Clone, Copy)]
 struct Terminals {
     preflight: fn() -> Result<SessionMigrationInventory, String>,
     /// Given how many times the session was asked, including this one. `None` withholds the
     /// reply.
     prepare: fn(usize) -> Option<MigrationPreparation>,
+    /// The plugins it names while it waits for some. Older servers name none.
+    loading_plugins: &'static [&'static str],
 }
 
 /// Clients that are still attached but no longer read their connection, like one on a machine that
@@ -43,6 +46,7 @@ fn unfinished_work() -> MigrationPreparation {
 const UNSETTLED: Terminals = Terminals {
     preflight: || Err("a pane transfer is already active".into()),
     prepare: |_| Some(unfinished_work()),
+    loading_plugins: &[],
 };
 
 fn transferable() -> SessionMigrationInventory {
@@ -139,6 +143,7 @@ impl Server {
                             },
                             IpcRecv::Msg(ClientToServerMsg::SessionUpdate(request), _) => {
                                 received.lock().push(request.command.clone());
+                                let mut loading_plugins = vec![];
                                 let result = match request.command {
                                     Command::PrepareMigration => (terminals.preflight)()
                                         .map(|ready| serde_json::to_value(ready).unwrap()),
@@ -148,6 +153,11 @@ impl Server {
                                         else {
                                             continue;
                                         };
+                                        loading_plugins = terminals
+                                            .loading_plugins
+                                            .iter()
+                                            .map(|plugin| plugin.to_string())
+                                            .collect();
                                         Ok(serde_json::to_value(progress).unwrap())
                                     },
                                     Command::Identity => {
@@ -213,6 +223,7 @@ impl Server {
                                             token: request.token,
                                             operation: request.operation,
                                             result,
+                                            loading_plugins,
                                         },
                                     ))
                                     .unwrap();
@@ -266,7 +277,29 @@ fn stalled_update_preparation_reports_pending_work_and_runs_failure_cleanup() {
         prepare: |asked| (asked == 1).then(unfinished_work),
         ..UNSETTLED
     };
-    for terminals in [UNSETTLED, stalled] {
+    let loading = Terminals {
+        prepare: |_| {
+            Some(MigrationPreparation::Waiting(vec![
+                PreparationWork::Layout,
+                PreparationWork::PluginLoad,
+            ]))
+        },
+        ..UNSETTLED
+    };
+    let named = Terminals {
+        loading_plugins: &["plugin_7 (git://issues)", "plugin_9 (yinz:link)"],
+        ..loading
+    };
+    let unfinished = "pane transfers, terminal host replies";
+    for (terminals, waiting_for) in [
+        (UNSETTLED, unfinished),
+        (stalled, unfinished),
+        (loading, "layout application, plugin loading"),
+        (
+            named,
+            "layout application, plugin loading of plugin_7 (git://issues) and plugin_9 (yinz:link)",
+        ),
+    ] {
         let root = tempfile::tempdir().unwrap();
         let socket = root.path().join("session");
         let mut store =
@@ -292,7 +325,7 @@ fn stalled_update_preparation_reports_pending_work_and_runs_failure_cleanup() {
         let error = format!("{:#}", result.unwrap_err());
         assert!(error.contains("preparation timed out"), "{error}");
         assert!(
-            error.contains("pane transfers, terminal host replies"),
+            error.contains(&format!("waiting for {waiting_for}: ")),
             "{error}"
         );
         assert!(started.elapsed() < yinz_test_support::default_timeout());
@@ -304,7 +337,7 @@ fn stalled_update_preparation_reports_pending_work_and_runs_failure_cleanup() {
             .iter()
             .any(|error| error.contains("preparation timed out")));
         let commands = server.commands.lock();
-        assert!(commands.iter().any(|command| matches!(command, Command::Notify { text } if text.contains("pane transfers, terminal host replies"))));
+        assert!(commands.iter().any(|command| matches!(command, Command::Notify { text } if text.contains(&format!("waiting for {waiting_for}…")))));
         assert!(commands
             .iter()
             .any(|command| matches!(command, Command::AbortMigration)));
@@ -500,6 +533,7 @@ fn session_that_must_settle_first_is_reopened_before_staging() {
                 _ => unfinished_work(),
             })
         },
+        ..UNSETTLED
     });
     let mut paused = false;
     let mut staged = 0;

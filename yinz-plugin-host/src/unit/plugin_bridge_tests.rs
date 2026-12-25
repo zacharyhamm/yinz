@@ -2589,6 +2589,60 @@ fn unloading_pending_plugin_stops_animation_before_executor_retirement() {
     );
 }
 
+/// The screen asks about plugins it has recorded as loading. What it hears must not end the
+/// record of a load in progress, and must make up for a report that it missed.
+#[test]
+fn a_load_check_reports_ended_loads_and_which_of_them_run_headless() {
+    let mut test = TestBridge::new();
+    let [loading, attaching, paned, headless, failed] = [3, 4, 5, 6, 7].map(PluginId::new);
+    test.bridge.loading_plugins.insert((loading, run_plugin()));
+    test.bridge.attaching.insert(
+        (attaching, ClientId::new(1)),
+        AttachmentCache {
+            showing_build: false,
+            ticket: 1,
+            global_prefix: 0,
+            messages: vec![],
+        },
+    );
+    test.owns_pane(paned);
+    for plugin in [headless, failed] {
+        let mut panes = test.bridge.panes.lock().unwrap();
+        panes.request(plugin, 0, shown());
+        let _ = panes.declare(plugin, 0, false);
+    }
+    test.bridge
+        .latest_plugin_errors
+        .insert(failed, "no such file".into());
+    let screen = test.receiver::<ScreenInstruction>();
+    screen.try_iter().for_each(drop);
+    let reports = |plugins: Vec<PluginId>| -> Vec<String> {
+        test.bridge.check_loads(plugins);
+        screen
+            .try_iter()
+            .map(|(instruction, _)| match instruction {
+                ScreenInstruction::PluginPaneless { plugin_id, .. } => {
+                    format!("{plugin_id} headless")
+                },
+                ScreenInstruction::PluginFailed(plugin_id) => format!("{plugin_id} failed"),
+                ScreenInstruction::PluginLoadsEnded(plugins) => format!("ended {plugins:?}"),
+                other => panic!("unexpected report: {other:?}"),
+            })
+            .collect()
+    };
+
+    assert!(reports(vec![loading, attaching]).is_empty());
+    assert_eq!(
+        reports(vec![loading, attaching, paned, headless, failed]),
+        [
+            "6 headless".to_owned(),
+            "7 headless".to_owned(),
+            "7 failed".to_owned(),
+            format!("ended {:?}", vec![paned, headless, failed]),
+        ]
+    );
+}
+
 #[test]
 fn a_stale_runner_failure_does_not_paint_an_error() {
     let mut test = TestBridge::new();

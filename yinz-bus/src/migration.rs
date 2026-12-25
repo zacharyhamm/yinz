@@ -32,6 +32,10 @@ pub enum ScreenRequest {
         client: ClientId,
         reply: Reply<MigrationPreparation>,
     },
+    /// Name the plugins that the screen has recorded as loading.
+    LoadingPlugins {
+        reply: Reply<Vec<String>>,
+    },
     Prepare {
         operation: String,
         client: ClientId,
@@ -213,6 +217,13 @@ pub fn prepare_update(
     request(senders, timeout, |reply| ScreenRequest::PrepareUpdate {
         operation: operation.into(),
         client,
+        reply,
+    })
+}
+/// Name the plugins that a preparation waiting for
+/// [`PreparationWork::PluginLoad`](yinz_types::session_migration::PreparationWork) waits for.
+pub fn loading_plugins(senders: &ThreadSenders, timeout: Duration) -> Result<Vec<String>> {
+    request(senders, timeout, |reply| ScreenRequest::LoadingPlugins {
         reply,
     })
 }

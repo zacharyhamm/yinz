@@ -101,6 +101,7 @@ impl Discovery {
                                         token: request.token,
                                         operation: request.operation,
                                         result: Ok(value),
+                                        loading_plugins: vec![],
                                     },
                                 ))
                                 .unwrap();

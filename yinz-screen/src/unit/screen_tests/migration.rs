@@ -2141,7 +2141,9 @@ mod admission {
                 FINISHING,
             ),
             (I::PluginFailed(PLUGIN), true, FINISHING),
+            (I::PluginBuildQueued(PLUGIN, CLIENT), true, FINISHING),
             (I::PluginRecovered(PLUGIN), true, FINISHING),
+            (I::PluginLoadsEnded(vec![PLUGIN]), true, FINISHING),
             (I::PluginUnloaded(PLUGIN), true, FINISHING),
             (I::PluginSearchDirectories(vec![]), true, FINISHING),
             (I::ManifestIdentity(PLUGIN, PathBuf::new()), true, FINISHING),
@@ -2298,6 +2300,41 @@ mod admission {
                 FINISHING,
             ),
         ]
+    }
+
+    /// Every report that sets or clears the record of a load, and what the screen would not
+    /// hear again about a plugin that loaded.
+    #[test]
+    fn a_commit_applies_only_what_became_of_plugins() {
+        let mut applied: Vec<&'static str> = instructions()
+            .into_iter()
+            .filter_map(|(mut instruction, ..)| {
+                (instruction.profile().migration.at_commit == yinz_bus::screen::AtCommit::Apply)
+                    .then(|| (&instruction).into())
+            })
+            .collect();
+        applied.sort();
+        assert_eq!(
+            applied,
+            [
+                "AddPlugin",
+                "ManifestIdentity",
+                "PluginBuildQueued",
+                "PluginFailed",
+                "PluginLoadsEnded",
+                "PluginPaneless",
+                "PluginRecovered",
+                "PluginResolving",
+                "PluginSearchDirectories",
+                "PluginUnloaded",
+                "StartClientPluginLoadingIndication",
+                "StartPluginLoadingAnimation",
+                "StartPluginLoadingIndication",
+                "StopPluginLoadingAnimation",
+                "UpdatePluginLoadingStage",
+                "UpdatePluginLocation",
+            ]
+        );
     }
 
     #[test]

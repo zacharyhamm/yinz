@@ -727,28 +727,32 @@ fn wait_for_update_preparation_until(
     source: &mut Connection,
     deadline: Instant,
 ) -> Result<yinz_types::session_migration::SessionMigrationInventory> {
-    use yinz_types::session_migration::MigrationPreparation;
+    use yinz_types::session_migration::{MigrationPreparation, PreparationWork};
     let operation = &store.journal.operation;
     let mut reported = None;
     let mut last_report = Instant::now();
     let mut pending = "preparation progress from the session".to_owned();
     let result = (|| loop {
         anyhow::ensure!(Instant::now() < deadline, "preparation deadline reached");
-        let progress: MigrationPreparation = serde_json::from_value(source.request_until(
-            operation,
-            Command::PrepareUpdate,
-            deadline,
-        )?)
-        .context("decode update preparation progress")?;
+        let reply = source.reply_until(operation, Command::PrepareUpdate, deadline)?;
+        let progress: MigrationPreparation =
+            serde_json::from_value(reply.result.map_err(anyhow::Error::msg)?)
+                .context("decode update preparation progress")?;
         match progress {
             MigrationPreparation::Ready(inventory) => return Ok(inventory),
             MigrationPreparation::Waiting(work) => {
+                let plugins = reply.loading_plugins;
                 pending = work
                     .iter()
-                    .map(|work| work.description())
+                    .map(|work| match work {
+                        PreparationWork::PluginLoad if !plugins.is_empty() => {
+                            format!("{} of {}", work.description(), plugins.join(" and "))
+                        },
+                        work => work.description().to_owned(),
+                    })
                     .collect::<Vec<_>>()
                     .join(", ");
-                if reported.as_ref() != Some(&work)
+                if reported.as_ref() != Some(&pending)
                     || last_report.elapsed() >= Duration::from_secs(5)
                 {
                     source.request_until(
@@ -758,7 +762,7 @@ fn wait_for_update_preparation_until(
                         },
                         deadline,
                     )?;
-                    reported = Some(work);
+                    reported = Some(pending.clone());
                     last_report = Instant::now();
                 }
                 // Polling releases both server threads to consume completion

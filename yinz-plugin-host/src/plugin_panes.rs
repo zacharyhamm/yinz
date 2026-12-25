@@ -1015,6 +1015,23 @@ impl PaneLedger {
         self.entries.contains_key(&plugin_id)
     }
 
+    /// Tell the screen again that the plugin runs headless, if it does. `failed` is whether its
+    /// latest load or instance failed, so that nothing of it runs.
+    pub(crate) fn restate_headless(&self, plugin_id: PluginId, failed: bool) -> Vec<PaneEffect> {
+        let Some(PaneState::Headless { origin, .. }) =
+            self.entries.get(&plugin_id).map(|entry| &entry.state)
+        else {
+            return vec![];
+        };
+        let mut effects = vec![paneless(plugin_id, origin.run(), None)];
+        if failed {
+            effects.push(PaneEffect::Screen(ScreenInstruction::PluginFailed(
+                plugin_id,
+            )));
+        }
+        effects
+    }
+
     /// Whether the plugin's declaration is still unknown: its first load has not read it yet (a
     /// git plugin still resolving its repository) or failed before it could.
     pub(crate) fn pending(&self, plugin_id: PluginId) -> bool {

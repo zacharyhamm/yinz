@@ -32,6 +32,20 @@ pub struct MigrationAdmission {
     /// The handoff stages it runs in. Every instruction runs while the handoff finishes or
     /// repairs, so that plugins can complete their startup work.
     pub migrating: Migrating,
+    /// What becomes of it if it is still held back when the handoff commits.
+    pub at_commit: AtCommit,
+}
+
+/// What a commit does with an instruction that the handoff held back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AtCommit {
+    /// Drop it. It asks for a change to a session that has moved since. The screen itself keeps
+    /// the few of these that report on a pane that moved.
+    Discard,
+    /// Run it, in order and before anything newer. The plugin thread reports once what became of
+    /// a plugin it owns, and loads go on during a handoff, so dropping the report would leave the
+    /// screen with a plugin that is loading forever, or without one that runs.
+    Apply,
 }
 
 /// The handoff stages an instruction runs in.
@@ -80,21 +94,31 @@ pub enum PaneRefs<'a> {
 const HELD: MigrationAdmission = MigrationAdmission {
     preparing: false,
     migrating: Migrating::Never,
+    at_commit: AtCommit::Discard,
 };
 /// Finishes in-flight work while a migration prepares, then waits behind the handoff.
 const PREPARATION: MigrationAdmission = MigrationAdmission {
     preparing: true,
     migrating: Migrating::Never,
+    at_commit: AtCommit::Discard,
+};
+/// Reports what became of a plugin: like [`PREPARATION`], but the commit applies it.
+const PLUGIN_REPORT: MigrationAdmission = MigrationAdmission {
+    preparing: true,
+    migrating: Migrating::Never,
+    at_commit: AtCommit::Apply,
 };
 /// Runs throughout a migration.
 const THROUGHOUT: MigrationAdmission = MigrationAdmission {
     preparing: true,
     migrating: Migrating::Always,
+    at_commit: AtCommit::Discard,
 };
 /// Places panes and plugins: while a migration prepares, and while the destination adopts.
 const PLACEMENT: MigrationAdmission = MigrationAdmission {
     preparing: true,
     migrating: Migrating::Adopting,
+    at_commit: AtCommit::Discard,
 };
 
 impl<'a> Profile<'a> {
@@ -216,19 +240,25 @@ impl ScreenInstruction {
             I::AddClient(client, ..) => Profile::new(MigrationAdmission {
                 preparing: true,
                 migrating: Adopted,
+                at_commit: AtCommit::Discard,
             })
             .reported_by(Some(*client)),
             I::RecomputeTabSize(client, _) | I::RequestRepaint(client) => {
                 Profile::new(MigrationAdmission {
                     preparing: false,
                     migrating: Adopted,
+                    at_commit: AtCommit::Discard,
                 })
                 .reported_by(Some(*client))
             },
 
             // These carry a pane id, but they create, place or restore the pane they name.
+            // A plugin that loads after the adoption gets its pane once the handoff commits.
+            I::AddPlugin(..) => Profile::new(MigrationAdmission {
+                at_commit: AtCommit::Apply,
+                ..PLACEMENT
+            }),
             I::ApplyLayout(..)
-            | I::AddPlugin(..)
             | I::HoldPane(..)
             | I::RestoreHeldPane(..)
             | I::RestoreWarpedAgentInput(..) => Profile::new(PLACEMENT),
@@ -260,20 +290,6 @@ impl ScreenInstruction {
             | I::CloseSelf(..)
             | I::ConfirmTerminalPlacement(..)
             | I::OverrideLayoutComplete(..)
-            | I::PluginPaneless { .. }
-            | I::PluginResolving { .. }
-            | I::PluginBuildQueued(..)
-            | I::PluginFailed(..)
-            | I::PluginRecovered(..)
-            | I::PluginUnloaded(..)
-            | I::PluginSearchDirectories(..)
-            | I::ManifestIdentity(..)
-            | I::UpdatePluginLocation(..)
-            | I::UpdatePluginLoadingStage(..)
-            | I::StartPluginLoadingIndication(..)
-            | I::StartClientPluginLoadingIndication(..)
-            | I::StartPluginLoadingAnimation(..)
-            | I::StopPluginLoadingAnimation(..)
             | I::RequestStateUpdateForPlugins
             | I::PaneWarpFinished(..)
             | I::AdoptedPaneFinished(..)
@@ -287,6 +303,24 @@ impl ScreenInstruction {
             | I::AgentSpawned(..)
             | I::AgentWorktreeResolved { .. }
             | I::UpdateBackgroundPluginSubscriptions(..) => Profile::new(PREPARATION),
+            // What became of a plugin the plugin thread owns. Loads already in flight finish
+            // before the handoff, and one that ends during it is recorded as it commits. Each of
+            // these can undo an earlier one, so they stay together, in order.
+            I::PluginPaneless { .. }
+            | I::PluginResolving { .. }
+            | I::PluginBuildQueued(..)
+            | I::PluginFailed(..)
+            | I::PluginRecovered(..)
+            | I::PluginUnloaded(..)
+            | I::PluginLoadsEnded(..)
+            | I::PluginSearchDirectories(..)
+            | I::ManifestIdentity(..)
+            | I::UpdatePluginLocation(..)
+            | I::UpdatePluginLoadingStage(..)
+            | I::StartPluginLoadingIndication(..)
+            | I::StartClientPluginLoadingIndication(..)
+            | I::StartPluginLoadingAnimation(..)
+            | I::StopPluginLoadingAnimation(..) => Profile::new(PLUGIN_REPORT),
             // These carry a pane id, but they create or place the pane they name.
             I::NewPane(..) | I::OpenInPlaceEditor(..) | I::ReplacePane(..) => {
                 Profile::new(PREPARATION)

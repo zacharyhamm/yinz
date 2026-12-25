@@ -9,13 +9,14 @@ use std::{
 use yinz_bus::{
     migration::{self, PtyRequest, RenameOutcome, Reply, ScreenRequest},
     pty::PtyInstruction,
-    screen::{Migrating, ScreenInstruction},
+    screen::{AtCommit, Migrating, ScreenInstruction},
 };
 use yinz_ipc::ipc::ServerToClientMsg;
 use yinz_runtime::errors::prelude::*;
 use yinz_types::{
     data::{HeldTerminal, WarpedPane, WarpedTab},
-    internal_ids::{ClientId, TabId, TerminalId},
+    input::layout::Run,
+    internal_ids::{ClientId, PluginId, TabId, TerminalId},
     pane_id::PaneId,
     session_migration::*,
 };
@@ -115,11 +116,21 @@ impl Screen {
         if self.has_pending_tabs() {
             pending.push(PreparationWork::Layout);
         }
-        if !self.core.resolving_plugins.is_empty()
-            || !self.core.animating_plugin_loads.is_empty()
-            || self.core.pending_overlay_tabs.is_some()
-        {
+        let loading = self.loading_plugin_ids();
+        if !loading.is_empty() || self.core.pending_overlay_tabs.is_some() {
             pending.push(PreparationWork::PluginLoad);
+        }
+        if !loading.is_empty() {
+            // Only the plugin thread knows whether they still load. It answers with
+            // `PluginLoadsEnded` for those that do not, so a record that missed the end of its
+            // load holds up this preparation until a later poll, not until its deadline.
+            self.core
+                .bus
+                .senders
+                .send_to_plugin(yinz_bus::plugins::PluginInstruction::CheckLoads(
+                    loading.into_iter().collect(),
+                ))
+                .context("check plugin loads for session update")?;
         }
         for tab in self.core.tabs.values_mut() {
             tab.prepare_migration()
@@ -252,9 +263,15 @@ impl Screen {
             !self.has_pending_tabs(),
             "a layout is still being applied; retry after it finishes"
         );
+        let loading = self.loading_plugin_ids();
         anyhow::ensure!(
-            self.core.resolving_plugins.is_empty() && self.core.animating_plugin_loads.is_empty(),
-            "a plugin is still loading; retry after it finishes"
+            loading.is_empty(),
+            "still loading {}; retry after that finishes",
+            loading
+                .iter()
+                .map(|id| self.describe_plugin(*id))
+                .collect::<Vec<_>>()
+                .join(", ")
         );
         let mut ordered: Vec<_> = self
             .core
@@ -404,8 +421,91 @@ impl Screen {
         if self.transfer.preparing_migration.is_none() && !self.migration_blocks_normal_work() {
             self.transfer.migration_deferred.pop_front()
         } else {
-            None
+            self.transfer.next_deferred_plugin_report()
         }
+    }
+
+    /// Point the plugin panes that a recovered source held back at the tabs and panes its own
+    /// snapshot restored: the ones they were requested for are gone, and another pane may use
+    /// their ids by now. One that was to replace a pane that did not return floats instead.
+    fn retarget_deferred_plugin_panes(&mut self) {
+        let Some(state) = self.transfer.migration.as_ref() else {
+            return;
+        };
+        if state.snapshot.inventory.instance_id != self.core.instance_id.to_string() {
+            return;
+        }
+        let map = &state.snapshot.mapping;
+        for event in &mut self.transfer.migration_deferred {
+            let ScreenInstruction::AddPlugin(request) = event else {
+                continue;
+            };
+            request.tab_id = request.tab_id.and_then(|tab| {
+                map.tabs
+                    .iter()
+                    .find_map(|(from, to)| (*from == tab).then_some(*to))
+            });
+            if let Some(replaced) = request.pane_id_to_replace {
+                request.pane_id_to_replace = map
+                    .panes
+                    .iter()
+                    .find_map(|(from, to)| (*from == replaced).then_some(*to));
+                if request.pane_id_to_replace.is_none() {
+                    request.should_be_in_place = false;
+                    request.should_float = Some(true);
+                }
+            }
+        }
+    }
+
+    /// The plugins the screen has recorded as loading.
+    fn loading_plugin_ids(&self) -> std::collections::BTreeSet<PluginId> {
+        self.core
+            .resolving_plugins
+            .keys()
+            .chain(&self.core.animating_plugin_loads)
+            .copied()
+            .collect()
+    }
+
+    /// `id` as the CLI takes it, with what it was loaded from.
+    fn describe_plugin(&self, id: PluginId) -> String {
+        let pane_id = PaneId::Plugin(id);
+        let pane = || {
+            let tab = self.tab_containing_pane(pane_id)?;
+            match tab.get_pane_with_id(pane_id)?.invoked_with() {
+                Some(Run::Plugin(run)) => Some(run),
+                _ => None,
+            }
+        };
+        match self.core.resolving_plugins.get(&id).or_else(pane) {
+            Some(run) => format!("plugin_{id} ({})", run.location_string()),
+            None => format!("plugin_{id}"),
+        }
+    }
+
+    /// What a preparation that waits for [`PreparationWork::PluginLoad`] waits for.
+    fn describe_loading_plugins(&self) -> Vec<String> {
+        self.loading_plugin_ids()
+            .into_iter()
+            .map(|id| self.describe_plugin(id))
+            .chain(
+                self.core
+                    .pending_overlay_tabs
+                    .as_ref()
+                    .map(|pending| format!("overlay {}", pending.loading_location())),
+            )
+            .collect()
+    }
+
+    /// The plugin thread is not loading `plugins`, whatever the screen last heard.
+    pub(super) fn plugin_loads_ended(&mut self, plugins: Vec<PluginId>) -> Result<()> {
+        for id in plugins {
+            self.core.resolving_plugins.remove(&id);
+            self.core.animating_plugin_loads.remove(&id);
+        }
+        self.sync_animation_clock(std::time::Instant::now())?;
+        self.render()
     }
 
     fn remove_migration_tabs(&mut self, prepared: &[(TabId, PreparedTabWarp)]) {
@@ -452,6 +552,9 @@ impl Screen {
                 if let Err(error) = self.prepare_update(&operation, client, reply.clone()) {
                     let _ = reply.send(Err(format!("prepare update {operation}: {error:#}")));
                 }
+            },
+            ScreenRequest::LoadingPlugins { reply } => {
+                let _ = reply.send(Ok(self.describe_loading_plugins()));
             },
             ScreenRequest::Prepare {
                 operation,
@@ -980,6 +1083,14 @@ impl Screen {
                         matches!(state.stage, Stage::Adopted | Stage::Repairing),
                         "session migration is not ready to commit"
                     );
+                    if state.stage == Stage::Adopted {
+                        self.retarget_deferred_plugin_panes();
+                    }
+                    let state = self
+                        .transfer
+                        .migration
+                        .as_mut()
+                        .context("no migration is active")?;
                     state.stage = Stage::Finishing;
                     state.finish_replies.push(reply.clone());
                     // Paused background services must see the complete restored
@@ -1063,7 +1174,11 @@ impl Screen {
                     // stale structural callbacks must not target reused IDs.
                     // Agent reports are kept too: the hook was acknowledged, and carried
                     // lifecycle tracking would otherwise miss the transition it reported.
+                    // So are plugin reports, which are still here when Finish failed at once.
                     self.transfer.migration_deferred.retain_mut(|event| {
+                        if event.profile().migration.at_commit == AtCommit::Apply {
+                            return true;
+                        }
                         let id = match event {
                             ScreenInstruction::HoldPane(id, ..)
                             | ScreenInstruction::ClosePane(id, ..) => id,
@@ -1570,6 +1685,19 @@ impl super::MigrationController {
 }
 
 impl super::MigrationController {
+    /// The next report of what became of a plugin that the handoff held back, once it commits.
+    /// The event loop asks before it receives anything newer, which could undo the report.
+    fn next_deferred_plugin_report(&mut self) -> Option<ScreenInstruction> {
+        if self.migration.as_ref()?.stage != Stage::Finishing {
+            return None;
+        }
+        let position = self
+            .migration_deferred
+            .iter_mut()
+            .position(|event| event.profile().migration.at_commit == AtCommit::Apply)?;
+        self.migration_deferred.remove(position)
+    }
+
     /// Holds `event` back in order unless its profile admits it at this point of the
     /// migration.
     pub(super) fn defer_for_migration(
@@ -1587,7 +1715,8 @@ impl super::MigrationController {
         // Finish is the coordinator's irreversible commit boundary. Plugin
         // startup callbacks must be able to complete their normal host work
         // before the readiness acknowledgement; old deferred source events
-        // remain separate and are discarded when commit completes.
+        // remain separate and are discarded when commit completes, except the
+        // plugin reports that `next_deferred_plugin_report` applies first.
         if matches!(state.stage, Stage::Finishing | Stage::Repairing) {
             // Deferred agent reports replay only after plugins resume. A newer report for the
             // same pane must queue behind them, or the older transition would overwrite it.
@@ -1610,6 +1739,14 @@ impl super::MigrationController {
             Migrating::Adopting => matches!(state.stage, Stage::Adopting | Stage::Finishing),
             Migrating::Never => false,
         };
+        // A plugin's pane ends the wait for its repository. If the report that began that wait is
+        // held back, the pane must stay behind it, or the commit would begin the wait again.
+        let allowed = allowed
+            && !matches!(&event, ScreenInstruction::AddPlugin(request)
+            if self.migration_deferred.iter().any(|deferred| {
+                matches!(deferred, ScreenInstruction::PluginResolving { plugin_id, .. }
+                    if *plugin_id == request.plugin_id)
+            }));
         if allowed {
             Some(event)
         } else {

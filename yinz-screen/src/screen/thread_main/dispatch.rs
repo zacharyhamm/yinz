@@ -1578,6 +1578,9 @@ pub(super) fn dispatch(
         ScreenInstruction::PluginRecovered(plugin_id) => {
             screen.core.failed_paneless_plugins.remove(&plugin_id);
         },
+        ScreenInstruction::PluginLoadsEnded(plugins) => {
+            screen.plugin_loads_ended(plugins)?;
+        },
         // Here rather than in `Screen`: the key intercepts are this loop's.,
         ScreenInstruction::PluginUnloaded(plugin_id) => {
             screen.plugin_unloaded(plugin_id, &mut state.keybind_intercepts, &mut state.pending)?;

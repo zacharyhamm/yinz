@@ -458,6 +458,7 @@ pub fn plugin_thread_main(
             PluginInstruction::InputBarrier(plugin_id, completion) => {
                 plugin_bridge.input_barrier(plugin_id, completion);
             },
+            PluginInstruction::CheckLoads(plugins) => plugin_bridge.check_loads(plugins),
             PluginInstruction::QuiesceForUpdate { operation, reply } => {
                 if let Some(pause) = &update_pause {
                     if pause.operation == operation {

@@ -215,6 +215,7 @@ impl ScreenInstruction {
             | Self::PluginFailed(..)
             | Self::PluginRecovered(..)
             | Self::PluginUnloaded(..)
+            | Self::PluginLoadsEnded(..)
             | Self::GiveUpSlot(..)
             | Self::PluginSearchDirectories(..)
             | Self::ManifestIdentity(..)
