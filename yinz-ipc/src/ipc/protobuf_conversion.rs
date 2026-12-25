@@ -390,7 +390,12 @@ impl TryFrom<ClientToServerMsg> for ProtoClientToServerMsg {
             },
             ClientToServerMsg::HostTerminalFocusChanged { focused } => {
                 client_to_server_msg::Message::HostTerminalFocusChanged(
-                    HostTerminalFocusChangedMsg { focused },
+                    HostTerminalFocusChangedMsg { focused, parked: false },
+                )
+            },
+            ClientToServerMsg::HostTerminalParked => {
+                client_to_server_msg::Message::HostTerminalFocusChanged(
+                    HostTerminalFocusChangedMsg { focused: false, parked: true },
                 )
             },
             ClientToServerMsg::ModifiersHeld { modifiers } => {
@@ -782,6 +787,10 @@ impl TryFrom<ProtoClientToServerMsg> for ClientToServerMsg {
             },
             Some(client_to_server_msg::Message::RequestSessionList(_)) => {
                 Ok(ClientToServerMsg::RequestSessionList)
+            },
+            Some(client_to_server_msg::Message::HostTerminalFocusChanged(msg)) if msg.parked => {
+                anyhow::ensure!(!msg.focused, "A parked terminal cannot have focus");
+                Ok(ClientToServerMsg::HostTerminalParked)
             },
             Some(client_to_server_msg::Message::HostTerminalFocusChanged(msg)) => {
                 Ok(ClientToServerMsg::HostTerminalFocusChanged {

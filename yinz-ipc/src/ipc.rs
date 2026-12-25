@@ -331,6 +331,8 @@ pub enum ClientToServerMsg {
     HostTerminalFocusChanged {
         focused: bool,
     },
+    /// Focus loss because the native window is now showing a different session.
+    HostTerminalParked,
     /// Which modifier keys the host terminal says are physically down, sent when the set
     /// changes. The set is complete each time, so an empty one means everything came back up.
     ModifiersHeld {

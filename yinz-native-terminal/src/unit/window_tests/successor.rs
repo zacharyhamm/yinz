@@ -824,6 +824,7 @@ fn try_switch(app: &mut App, ordinary: &mut Server, bound: &Bound) -> UnixListen
             let reply = ordinary.pump_until(app, "correlated refusal", |message| match message {
                 ClientToServerMsg::SessionReply(reply) => Some(reply),
                 ClientToServerMsg::ClientExited
+                | ClientToServerMsg::HostTerminalParked
                 | ClientToServerMsg::HostTerminalFocusChanged { focused: false } => {
                     panic!("left the successor")
                 },

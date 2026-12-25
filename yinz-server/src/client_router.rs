@@ -1231,8 +1231,21 @@ pub(crate) fn route_thread_main(
                             let client_id = if is_cli_client {
                                 // A CLI connection has no focus, mode or tab of its own: actions
                                 // such as move focus, switch mode or quit act for one interactive client.
-                                session_state.read().to_anyhow().context("access routed session state")?
-                                    .cli_action_target(client_id, maybe_client_id)
+                                let target = {
+                                    let state = session_state.read().to_anyhow().context("access routed session state")?;
+                                    if maybe_client_id.is_none() && matches!(action, Action::SwitchSession { .. }) {
+                                        state.cli_switch_target()
+                                    } else {
+                                        Some(state.cli_action_target(client_id, maybe_client_id))
+                                    }
+                                };
+                                let Some(target) = target else {
+                                    os_input.send_to_client(cli_client_id, ServerToClientMsg::LogError {
+                                        lines: vec!["No window is showing this session. Return to its bookmark or attach to it, then retry switch-session.".into()],
+                                    }).context("report missing window for CLI switch")?;
+                                    return Ok(false);
+                                };
+                                target
                             } else {
                                 match maybe_client_id {
                                     None => client_id,
@@ -1717,7 +1730,10 @@ pub(crate) fn route_thread_main(
                                 )]))
                             }).transpose().with_context(err_context).non_fatal();
                         },
-                        ClientToServerMsg::HostTerminalFocusChanged { focused } => {
+                        ClientToServerMsg::HostTerminalFocusChanged { .. } | ClientToServerMsg::HostTerminalParked => {
+                            let focused = matches!(instruction, ClientToServerMsg::HostTerminalFocusChanged { focused: true });
+                            session_state.write().to_anyhow().context("track parked terminal")?
+                                .set_parked(client_id, matches!(instruction, ClientToServerMsg::HostTerminalParked));
                             send_to_screen_or_retry_queue!(
                                 senders,
                                 ScreenInstruction::HostTerminalFocusChanged(client_id, focused),

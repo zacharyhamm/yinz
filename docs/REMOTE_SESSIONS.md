@@ -381,6 +381,8 @@ Typing will be sent when the link returns.
 
 The number counts up from there and is accurate to about half a second. In a small window, the
 notice shortens its second line and then leaves out the host. It disappears when contact returns.
+You can still add or remove a bookmark locally. When space allows, the window shows the assigned
+number, removal or error below the typing warning. Esc still goes to the session.
 While a switch to another session is opening, the second line is
 `Typing may be lost: a switch is opening.`, because the window can leave the silent session before
 the tunnel resumes.

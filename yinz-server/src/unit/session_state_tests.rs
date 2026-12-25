@@ -215,6 +215,29 @@ fn a_cli_action_acts_for_an_attached_client_whenever_there_is_one() {
 }
 
 #[test]
+fn cli_switch_excludes_only_parked_clients_until_they_return() {
+    let mut state = SessionState::new();
+    let cli = state.new_client().unwrap();
+    let older = state.new_client().unwrap();
+    let newer = state.new_client().unwrap();
+    state.attach_interactive(older, true);
+    state.attach_interactive(newer, true);
+    state.set_last_active_client(newer);
+    state.set_parked(newer, true);
+    assert_eq!(state.cli_switch_target(), Some(older));
+    assert_eq!(state.cli_action_target(cli, None), newer);
+    assert_eq!(state.pick_forward_target(), Some(newer));
+    state.set_parked(older, true);
+    assert_eq!(state.cli_switch_target(), None);
+    state.set_parked(newer, false);
+    assert_eq!(state.cli_switch_target(), Some(newer));
+    state.set_parked(newer, true);
+    state.convert_client_to_watcher(older);
+    state.remove_client(newer);
+    assert!(state.parked_clients.is_empty());
+}
+
+#[test]
 fn a_change_for_no_client_leaves_no_client_configuration() {
     let mut configuration = SessionConfiguration::default();
     let (config, changed) = configuration

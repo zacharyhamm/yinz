@@ -11752,6 +11752,61 @@ fn quic_contact_notice_waits_for_the_first_live_presentation() {
 
 #[cfg(unix)]
 #[test]
+fn quic_contact_notice_shows_bookmark_results_and_keeps_escape_for_the_pane() {
+    use crate::prepared_tests::{stub_ssh, Mode};
+    const TEST: &str =
+        "window::tests::quic_contact_notice_shows_bookmark_results_and_keeps_escape_for_the_pane";
+    if stub_ssh() {
+        return;
+    }
+    let (_root, paths) = own_paths();
+    let (mut window, _) =
+        RemoteWindow::attach_over(Mode::Tunnel, TEST, true, &Replacements::default(), |app| {
+            app.paths = paths;
+        });
+    let clocks = Clocks::start();
+    clocks.tick(&mut window);
+    clocks.lose_contact(&mut window);
+    let chord = ModifiersState::CONTROL | ModifiersState::SHIFT;
+    for (key, modifiers, result, saved) in [
+        (
+            "b",
+            chord,
+            "Saved bookmark 1 · Ctrl+Shift+1 returns to work",
+            true,
+        ),
+        ("b", chord, "Removed bookmark 1 for host / work", false),
+        (
+            "1",
+            chord | ModifiersState::ALT,
+            "That bookmark is empty",
+            false,
+        ),
+    ] {
+        window.press(Key::Character(key.into()), modifiers, false);
+        let scene = window.overlay();
+        let warning = window.app.drawn_contact.as_ref().unwrap().text(100, 12);
+        assert_eq!(scene, Some(window.notice(&format!("{warning}\n{result}"))));
+        let list = bookmarks::load(window.app.paths.data_dir()).unwrap();
+        assert_eq!(list.first().map(|b| b.slot), saved.then_some(1));
+    }
+    window.press(Key::Named(NamedKey::Escape), ModifiersState::empty(), false);
+    assert!(
+        matches!(window.peer.as_mut().unwrap().recv(), ClientToServerMsg::Key { key, .. }
+        if key.bare_key == yinz_types::data::BareKey::Esc)
+    );
+    clocks.restore_contact(&mut window);
+    assert_eq!(
+        window.overlay(),
+        Some(window.notice("That bookmark is empty · Esc dismisses"))
+    );
+    window.press(Key::Named(NamedKey::Escape), ModifiersState::empty(), false);
+    assert_eq!(window.overlay(), None);
+    window.finish();
+}
+
+#[cfg(unix)]
+#[test]
 fn quic_contact_notice_outranks_a_switch_notice() {
     use crate::prepared_tests::stub_ssh;
     use yinz_types::data::BareKey;

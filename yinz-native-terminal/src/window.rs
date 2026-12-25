@@ -5181,8 +5181,11 @@ impl App {
         } else if let Some(connecting) = &self.connecting {
             Notice::Text(&connecting.notice)
         } else if let Some(contact) = contact {
-            // Before a switch notice, which stays until Esc and could hide the whole outage.
-            Notice::Contact(contact)
+            let bookmark = self
+                .switch_notice
+                .as_deref()
+                .and_then(|text| text.strip_suffix(bookmarks::DISMISS_HINT));
+            Notice::Contact(contact, bookmark)
         } else if let Some(text) = self.switch_notice.as_deref() {
             Notice::Text(text)
         } else if let Some(failed) = self
@@ -5819,7 +5822,7 @@ impl App {
                     return Ok(());
                 }
             }
-            // Under a contact notice nobody sees the switch notice, so Esc is for the pane.
+            // Esc stays with the pane while the contact warning is visible.
             if self.contact_overlay(now).is_none() && self.dismiss_switch_notice() {
                 return Ok(());
             }
@@ -6314,7 +6317,10 @@ impl App {
         }
     }
     fn dispatch_user_event(&mut self, id: u64, mut exit: impl FnMut()) {
-        if self.stop_if_recovery_cancelled() {
+        // A local foreground can have parked tunnels and queued replies ahead of REMOTE_WAKE.
+        if self.stop_if_recovery_cancelled()
+            || (!self.parked.is_empty() && self.stop_if_cancelled())
+        {
             exit();
             return;
         }

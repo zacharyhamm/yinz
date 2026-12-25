@@ -6,6 +6,7 @@ use yinz_client::remote_sessions::{validate_host, validate_name, CONNECT_BUDGET}
 use yinz_types::session_destination::{Bookmark, ClientRequest, Destination, Reply};
 
 const FILE: &str = "session-bookmarks.json";
+pub(super) const DISMISS_HINT: &str = " · Esc dismisses";
 const SLOTS: std::ops::RangeInclusive<u8> = 1..=9;
 pub(super) const RESTART_PENDING: &str =
     "This window is finishing a restart. Try switching again in a moment.";
@@ -80,7 +81,7 @@ fn edit(
             name: name.into(),
             slot,
         });
-        format!("Bookmarked {name} · Ctrl+Shift+{slot} to return")
+        format!("Saved bookmark {slot} · Ctrl+Shift+{slot} returns to {name}")
     };
     let mut staged = tempfile::NamedTempFile::new_in(dir).context("stage session bookmarks")?;
     serde_json::to_writer(&mut staged, &list).context("encode session bookmarks")?;
@@ -363,7 +364,7 @@ impl App {
             )
             .map(|(list, notice)| {
                 self.retain_bookmarks(&list);
-                self.switch_notice = Some(format!("{notice} · Esc dismisses"));
+                self.switch_notice = Some(format!("{notice}{DISMISS_HINT}"));
                 None
             })
         };
@@ -375,7 +376,7 @@ impl App {
                 }
             },
             Ok(None) => {},
-            Err(error) => self.switch_notice = Some(format!("{error:#} · Esc dismisses")),
+            Err(error) => self.switch_notice = Some(format!("{error:#}{DISMISS_HINT}")),
         }
         self.pacer.schedule();
         Ok(true)
@@ -420,7 +421,7 @@ impl App {
         });
         for message in clear
             .into_iter()
-            .chain([ClientToServerMsg::HostTerminalFocusChanged { focused: false }])
+            .chain([ClientToServerMsg::HostTerminalParked])
         {
             if let Err(error) = session::send(&sender.0, message, Some(deadline)) {
                 log::warn!("cannot keep {name} connected: {error:#}");

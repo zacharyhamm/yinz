@@ -200,6 +200,8 @@ message RequestSessionListMsg {
 
 message HostTerminalFocusChangedMsg {
   bool focused = 1;
+  // A live bookmark is hidden until the next ordinary focus report, even an unfocused one.
+  bool parked = 2;
 }
 
 // A complete report. Acceptance transfers ownership to the in-memory screen queue.

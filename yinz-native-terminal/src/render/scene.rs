@@ -133,7 +133,7 @@ pub(crate) struct NoticeScroll {
 pub(crate) enum Notice<'a> {
     Text(&'a str),
     Recovery(RecoveryNotice),
-    Contact(ContactNotice),
+    Contact(ContactNotice, Option<&'a str>),
     /// A startup failure, which may use every row the window has.
     Startup(&'a str),
     Picker(&'a mut yinz_cli::session_picker::PickerState),
@@ -488,7 +488,14 @@ pub(crate) fn notice_scene(
             Cow::Borrowed(text)
         },
         Notice::Recovery(recovery) => Cow::Owned(recovery.text(columns, rows)),
-        Notice::Contact(contact) => Cow::Owned(contact.text(columns, rows)),
+        Notice::Contact(contact, bookmark) => {
+            let mut text = contact.text(columns, rows);
+            if let Some(result) = bookmark {
+                let spare = rows.min(ContactNotice::ROWS) - text.lines().count() as u32;
+                push_notice_lines(&mut text, "", result, columns, spare);
+            }
+            Cow::Owned(text)
+        },
         Notice::Pending {
             destination,
             input_source,

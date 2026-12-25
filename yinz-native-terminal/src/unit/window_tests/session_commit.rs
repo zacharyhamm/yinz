@@ -1090,7 +1090,7 @@ fn bookmarks_keep_local_and_ssh_readers_live_for_shortcuts_and_the_palette() {
     let mut remote = source.follow(next.peer);
     assert!(matches!(
         remote.recv(),
-        ClientToServerMsg::HostTerminalFocusChanged { focused: false }
+        ClientToServerMsg::HostTerminalParked
     ));
     assert!(source.forward().unwrap().alive());
     bookmark_key(&mut source, "b");
@@ -1131,7 +1131,7 @@ fn bookmarks_keep_local_and_ssh_readers_live_for_shortcuts_and_the_palette() {
     let mut local = source.follow(remote);
     assert!(matches!(
         local.recv(),
-        ClientToServerMsg::HostTerminalFocusChanged { focused: false }
+        ClientToServerMsg::HostTerminalParked
     ));
     source.key(Key::Character("n".into()));
     source.assert_received(yinz_types::data::BareKey::Char('n'));
@@ -1258,10 +1258,7 @@ fn move_to_session(source: &mut Source, next: &LocalSession) -> RemotePeer {
         ClientToServerMsg::RenderFrameAck { seq: 9 }
     ));
     let mut old = source.follow(peer);
-    assert_eq!(
-        old.recv(),
-        ClientToServerMsg::HostTerminalFocusChanged { focused: false }
-    );
+    assert_eq!(old.recv(), ClientToServerMsg::HostTerminalParked);
     old
 }
 
@@ -1664,10 +1661,7 @@ fn parked_remote(test: &str, mode: Mode) -> (Source, RemotePeer) {
     assert_eq!(commit(&mut source, "a"), Ok(ClientReply::Complete));
     next.assert_confirmed(MEASURED);
     let mut old = source.follow(next.peer);
-    assert_eq!(
-        old.recv(),
-        ClientToServerMsg::HostTerminalFocusChanged { focused: false }
-    );
+    assert_eq!(old.recv(), ClientToServerMsg::HostTerminalParked);
     (source, old)
 }
 
@@ -1947,10 +1941,7 @@ fn bookmark_source_keeps_composition_until_retry() {
             assert!(source.app.parked.is_empty());
             assert_eq!(remote.recv(), ClientToServerMsg::ClientExited);
         } else {
-            assert_eq!(
-                remote.recv(),
-                ClientToServerMsg::HostTerminalFocusChanged { focused: false }
-            );
+            assert_eq!(remote.recv(), ClientToServerMsg::HostTerminalParked);
             assert_eq!(source.app.parked[0].pending.id, id);
             bookmark_key(&mut source, "1");
             assert_eq!(source.app.connection_id, id);
@@ -2581,10 +2572,7 @@ fn resume_parked(
     );
     expect_geometry(&mut old, MEASURED);
     if held {
-        assert_eq!(
-            source.peer.recv(),
-            ClientToServerMsg::HostTerminalFocusChanged { focused: false }
-        );
+        assert_eq!(source.peer.recv(), ClientToServerMsg::HostTerminalParked);
         assert_eq!(source.app.parked.len(), 1);
     } else {
         assert_eq!(source.peer.recv(), ClientToServerMsg::ClientExited);
@@ -2706,10 +2694,7 @@ fn abandoned_bookmark_restart_preserves_reused_record() {
             );
             expect_geometry(&mut old, MEASURED);
             let mut next = source.follow(old);
-            assert_eq!(
-                next.recv(),
-                ClientToServerMsg::HostTerminalFocusChanged { focused: false }
-            );
+            assert_eq!(next.recv(), ClientToServerMsg::HostTerminalParked);
             let refuse = update.executable.with_extension("refuse");
             if outcome == "fail" {
                 std::fs::write(&refuse, []).unwrap();
@@ -3004,6 +2989,10 @@ fn watch_signal(app: &mut App) -> (impl Drop + use<>, Receiver<()>) {
 fn signal_complete(source: &mut Source, woken: Receiver<()>, others: &[&Fixture]) -> ! {
     woken.recv_timeout(default_timeout()).unwrap();
     source.app.remote_wake(|| {});
+    check_signal_cleanup(source, others)
+}
+
+fn check_signal_cleanup(source: &mut Source, others: &[&Fixture]) -> ! {
     source.app.release_run();
     assert_eq!(source.app.cancelled, Some(143));
     assert!(
@@ -3075,6 +3064,47 @@ fn recovery_exit_with_parked_tunnel(queued: bool) {
     });
     assert!(source.app.error.is_none() && source.app.recovery.is_none());
     signal_complete(&mut source, woken, &[&forward, &replacement]);
+}
+
+#[test]
+fn signal_before_queued_parked_replies_releases_the_tunnel() {
+    if stub_ssh() || yinz_test_support::reexec_test() {
+        return;
+    }
+    let thread = std::thread::current();
+    let (mut source, _remote) = parked_remote(thread.name().unwrap(), Mode::Tunnel);
+    assert!(source.app.recovery.is_none());
+    let (_signals, woken) = watch_signal(&mut source.app);
+    let _eof = source.forward().unwrap().stall();
+    let mut held = Vec::new();
+    let wakes = 100..105;
+    for id in wakes.clone() {
+        let (mut local, peer) = parked_local();
+        let mut parked = local.app.parked.pop().unwrap();
+        parked.pending.id = id;
+        parked.pending.destination = format!("parked-{id}");
+        let blocked = Blocked::new(&mut parked.pending);
+        blocked
+            .tx
+            .as_ref()
+            .unwrap()
+            .send(Ok(host_query(1, false)))
+            .unwrap();
+        held.push((local, peer, blocked));
+        source.app.parked.push(parked);
+    }
+    signal();
+    woken.recv_timeout(default_timeout()).unwrap();
+    // The signal wake is behind the five queries. winit stops dispatching on exit.
+    let mut exited = false;
+    for id in wakes {
+        source.app.dispatch_user_event(id, || exited = true);
+        if exited {
+            assert_eq!(id, 100);
+            check_signal_cleanup(&mut source, &[]);
+        }
+    }
+    panic!("no parked wake observed cancellation");
 }
 
 #[derive(PartialEq)]
@@ -3694,10 +3724,7 @@ fn native_restart_joins_a_parked_ssh_forward_before_exec() {
     assert_eq!(commit(&mut source, "a"), Ok(ClientReply::Complete));
     local.assert_confirmed(MEASURED);
     let mut peer = source.follow(local.peer);
-    assert_eq!(
-        peer.recv(),
-        ClientToServerMsg::HostTerminalFocusChanged { focused: false }
-    );
+    assert_eq!(peer.recv(), ClientToServerMsg::HostTerminalParked);
     let forward = remote.forward.unwrap();
     update.prepare(&mut source, "work");
     assert!(forward.alive());

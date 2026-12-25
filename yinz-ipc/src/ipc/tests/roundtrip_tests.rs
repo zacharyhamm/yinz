@@ -91,6 +91,23 @@ fn native_handoff_capabilities_roundtrip_and_default_off() {
 }
 
 #[test]
+fn parked_focus_keeps_legacy_focus_loss_and_rejects_contradictory_reports() {
+    use crate::client_server_contract::client_server_contract as wire;
+    use wire::client_to_server_msg::Message::HostTerminalFocusChanged;
+
+    let mut packet =
+        wire::ClientToServerMsg::try_from(ClientToServerMsg::HostTerminalParked).unwrap();
+    let Some(HostTerminalFocusChanged(report)) = packet.message.as_mut() else {
+        panic!("older servers must see a focus report")
+    };
+    assert!(!report.focused && report.parked);
+    report.focused = true;
+    assert!(ClientToServerMsg::try_from(packet).is_err());
+    let old = wire::HostTerminalFocusChangedMsg::decode(&b""[..]).unwrap();
+    assert!(!old.focused && !old.parked);
+}
+
+#[test]
 fn client_ids_preserve_detach_bytes() {
     use crate::client_server_contract::client_server_contract::ClientToServerMsg as ProtoClientToServerMsg;
     use prost::Message;
@@ -4801,6 +4818,7 @@ fn test_client_messages() {
     test_client_roundtrip!(ClientToServerMsg::RequestSessionList);
     test_client_roundtrip!(ClientToServerMsg::HostTerminalFocusChanged { focused: true });
     test_client_roundtrip!(ClientToServerMsg::HostTerminalFocusChanged { focused: false });
+    test_client_roundtrip!(ClientToServerMsg::HostTerminalParked);
     test_client_roundtrip!(ClientToServerMsg::ModifiersHeld {
         modifiers: BTreeSet::new(),
     });

@@ -1298,6 +1298,8 @@ pub(crate) struct SessionState {
     /// newer one.
     next_client_id: Option<u32>,
     interactive_clients: HashSet<ClientId>,
+    /// Still interactive for rendering, host queries and updates, but unable to switch a window.
+    parked_clients: HashSet<ClientId>,
     pipes: HashMap<String, ClientId>,     // String => pipe_id
     watchers: HashSet<ClientId>,          // watcher clients (read-only observers)
     last_active_client: Option<ClientId>, // last client that sent a Key message
@@ -1341,6 +1343,7 @@ impl SessionState {
             attachments: Default::default(),
             next_client_id: Some(1),
             interactive_clients: HashSet::new(),
+            parked_clients: HashSet::new(),
             pipes: HashMap::new(),
             watchers: HashSet::new(),
             last_active_client: None,
@@ -1370,9 +1373,7 @@ impl SessionState {
         let generation = AttachmentGeneration(*uuid::Uuid::new_v4().as_bytes());
         let client_id = ClientId::for_attachment(id, generation);
         if let Some(previous) = self.attachments.register_attachment(client_id) {
-            self.interactive_clients.remove(&previous);
-            self.update_requests.disconnect(previous);
-            self.forget_session_requests(previous);
+            self.forget_interactive(previous);
             self.clear_last_active_client(previous);
         }
         self.clients.insert(client_id);
@@ -1449,10 +1450,15 @@ impl SessionState {
         });
     }
 
-    fn retire_interactive(&mut self, client_id: ClientId) -> Vec<u32> {
+    fn forget_interactive(&mut self, client_id: ClientId) {
         self.interactive_clients.remove(&client_id);
+        self.parked_clients.remove(&client_id);
         self.update_requests.disconnect(client_id);
         self.forget_session_requests(client_id);
+    }
+
+    fn retire_interactive(&mut self, client_id: ClientId) -> Vec<u32> {
+        self.forget_interactive(client_id);
         self.clear_last_active_client(client_id);
         let stuck: Vec<u32> = self
             .forwards_in_flight
@@ -1504,9 +1510,7 @@ impl SessionState {
     }
     pub fn convert_client_to_watcher(&mut self, client_id: ClientId) {
         self.clients.remove(&client_id);
-        self.interactive_clients.remove(&client_id);
-        self.update_requests.disconnect(client_id);
-        self.forget_session_requests(client_id);
+        self.forget_interactive(client_id);
         self.watchers.insert(client_id);
     }
     pub fn is_watcher(&self, client_id: &ClientId) -> bool {
@@ -1523,6 +1527,16 @@ impl SessionState {
     }
     pub fn get_last_active_client(&self) -> Option<ClientId> {
         self.last_active_client
+    }
+    fn set_parked(&mut self, client: ClientId, parked: bool) {
+        if parked && self.is_interactive(&client) {
+            self.parked_clients.insert(client);
+        } else {
+            self.parked_clients.remove(&client);
+        }
+    }
+    fn cli_switch_target(&self) -> Option<ClientId> {
+        self.pick_interactive_client(|client| !self.parked_clients.contains(client))
     }
     /// The client a CLI action acts for: the attached client that last pressed a key, else the
     /// client the action names, else the longest-attached client. With nobody attached it is

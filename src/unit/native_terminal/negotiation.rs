@@ -1901,6 +1901,63 @@ fn attachment_generation_invalid_offer_and_withdraw_diverge() {
 }
 
 #[test]
+fn cli_switch_skips_parked_bookmarks_but_accepts_unfocused_windows() {
+    // A reply on this connection fences the focus report before the separate CLI connects.
+    fn report(stream: &mut UnixStream, message: Client) {
+        send(stream, message);
+        send(stream, Client::QuerySessionRun);
+        loop {
+            match server_message(&read_packet(stream)) {
+                Server::SessionRun(_) => return,
+                Server::SwitchSession { .. } => panic!("a hidden attachment received the switch"),
+                _ => {},
+            }
+        }
+    }
+    let fixture = start_server(1);
+    let mut first = text_viewer(&fixture);
+    let mut second = text_viewer(&fixture);
+    send(&mut first, Client::Text("x".into()));
+    report(&mut first, Client::HostTerminalParked);
+    report(&mut second, Client::HostTerminalParked);
+    let output = fixture
+        .command()
+        .args([
+            "--session",
+            SESSION,
+            "action",
+            "switch-session",
+            "destination",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        error.contains("bookmark") && error.contains("retry"),
+        "{error}"
+    );
+
+    report(
+        &mut second,
+        Client::HostTerminalFocusChanged { focused: false },
+    );
+    fixture.action(SESSION, &["switch-session", "destination"]);
+    report(
+        &mut first,
+        Client::HostTerminalFocusChanged { focused: true },
+    );
+    loop {
+        if let Server::SwitchSession { connect_to_session } =
+            server_message(&read_packet(&mut second))
+        {
+            assert_eq!(connect_to_session.name, Some("destination".into()));
+            break;
+        }
+    }
+}
+
+#[test]
 fn attachment_generation_graphical_keybinding_keeps_source_until_promotion() {
     let fixture = NativeFixture::new();
     let root = fixture.fixture.path();

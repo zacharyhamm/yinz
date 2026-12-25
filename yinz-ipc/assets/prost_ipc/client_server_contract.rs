@@ -4206,6 +4206,9 @@ pub struct RequestSessionListMsg {
 pub struct HostTerminalFocusChangedMsg {
     #[prost(bool, tag="1")]
     pub focused: bool,
+    /// A live bookmark is hidden until the next ordinary focus report, even an unfocused one.
+    #[prost(bool, tag="2")]
+    pub parked: bool,
 }
 /// A complete report. Acceptance transfers ownership to the in-memory screen queue.
 #[allow(clippy::derive_partial_eq_without_eq)]
