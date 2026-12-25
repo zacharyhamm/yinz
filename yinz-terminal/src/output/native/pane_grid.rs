@@ -709,6 +709,12 @@ impl Output {
             local.titles.push(title);
         }
     }
+    /// Drop the titles of `client` in this pass that `keep` refuses.
+    pub fn retain_pane_titles(&mut self, client: ClientId, keep: impl FnMut(&PaneTitle) -> bool) {
+        if let Some(local) = self.pane_local.get_mut(&client) {
+            local.titles.retain(keep);
+        }
+    }
     /// Rows a pane rendered at its own grid size, before anything crops or covers them.
     /// `origin` is the pane's content position in the chunks' coordinates.
     pub fn add_pane_local_content(

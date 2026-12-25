@@ -2259,7 +2259,8 @@ them out for, and an entry for each title: the geometry index of the pane it bel
 first column, row and number of columns in the frame, its number of title cells, and its cells
 with a cluster table. There are enough cells to fill the columns, and the window cuts off what
 the last one has beyond them. The window draws `─` and `│` in a title as thick as the
-frame's borders and in the frame's row, so that they meet. Panes and popups painted after the owner cover the title. A stack header
+frame's borders and in the frame's row, so that they meet. Panes and popups painted after the owner cover the title.
+The server leaves out titles behind an expanded pane, also beside its column. A stack header
 belongs to the stack's visible pane. A frame without the record changes no title. A record lists
 every title there is; an entry without cells keeps those the window has at the same place. A
 full repaint drops them all. A decoder rejects an entry outside the frame or without a pane, one

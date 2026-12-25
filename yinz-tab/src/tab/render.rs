@@ -312,7 +312,18 @@ impl Tab {
     ) -> Result<()> {
         self.render_tiled_panes_and_chrome(output, client_id_override)?;
         self.render_floating_panes_and_overlays(output, client_id_override)?;
+        let expanded = self.expanded_areas();
         for client in self.clients_in_frame(client_id_override) {
+            // Panes under an expanded one are drawn too, and give their titles.
+            output.retain_pane_titles(client, |title| {
+                let row = CellRect {
+                    x: title.x,
+                    y: title.y,
+                    cols: title.cols,
+                    rows: 1,
+                };
+                !is_behind_expanded(&expanded, self.pane_z_index(title.pane), &row)
+            });
             let Some((x, y, true)) = self.get_active_terminal_cursor_position(client) else {
                 continue;
             };
@@ -721,6 +732,17 @@ impl Tab {
         layers
     }
 
+    /// The expanded panes' places in the occlusion stack, each with all it hides. The window draws a
+    /// grid or a title of its own size wherever no pane of the geometry covers it, and so also
+    /// beside an expanded pane that a width limit makes narrower than that.
+    fn expanded_areas(&self) -> Vec<(usize, PaneGeom)> {
+        let stack = self.occlusion_stack().map_or(vec![], |stack| stack.layers);
+        self.fullscreen_layers()
+            .into_iter()
+            .filter_map(|(index, _)| Some((index, *stack.get(index)?)))
+            .collect()
+    }
+
     /// Draw this tab's floating panes and then its overlays.
     ///
     /// The overlays go last, and with a z-index offset of the floating layer count, because
@@ -900,14 +922,17 @@ impl Tab {
         }
     }
     fn active_pane_z_index(&self, client_id: ClientId) -> Option<usize> {
+        self.pane_z_index(self.get_active_pane_id(client_id)?)
+    }
+
+    /// The pane's place in the occlusion stack. A tiled pane has none.
+    fn pane_z_index(&self, pane_id: PaneId) -> Option<usize> {
         // Match the flat floating-then-overlay order used by occlusion_stack and rendering.
-        self.get_active_pane_id(client_id).and_then(|pane_id| {
-            self.floating_panes.get_pane_z_index(pane_id).or_else(|| {
-                self.overlay_panes
-                    .get_pane_z_index(pane_id)
-                    .filter(|_| self.overlays_are_rendered())
-                    .map(|index| index + self.floating_layer_count())
-            })
+        self.floating_panes.get_pane_z_index(pane_id).or_else(|| {
+            self.overlay_panes
+                .get_pane_z_index(pane_id)
+                .filter(|_| self.overlays_are_rendered())
+                .map(|index| index + self.floating_layer_count())
         })
     }
 
@@ -1165,27 +1190,13 @@ impl Tab {
         }
         let mut drawn = self.tiled_panes.rendered_pane_ids();
         drawn.extend(self.floating_panes.rendered_pane_ids());
-        // The window draws a grid wherever no pane of the geometry covers it, and so also beside an
-        // expanded pane that a width limit makes narrower than what it hides.
-        let stack = self.occlusion_stack().map_or(vec![], |stack| stack.layers);
-        let expanded: Vec<_> = self
-            .fullscreen_layers()
-            .into_iter()
-            .filter_map(|(index, _)| Some((index, stack.get(index)?)))
-            .collect();
-        let behind_expanded = |rect: &PaneRect, pane: PaneId| {
-            let below = self
-                .floating_panes
-                .get_pane_z_index(pane)
-                .map_or(0, |index| index + 1);
-            expanded
-                .iter()
-                .any(|(index, area)| *index >= below && pane_bounds(*rect).intersects_geom(area))
-        };
+        let expanded = self.expanded_areas();
         let mut cells = yinz_types::structured_render::MAX_GRID_CELLS;
         self.native_panes(client, false)
             .filter(|(rect, entry)| {
-                drawn.contains(&entry.pane) && !behind_expanded(rect, entry.pane)
+                let z_index = self.pane_z_index(entry.pane);
+                drawn.contains(&entry.pane)
+                    && !is_behind_expanded(&expanded, z_index, &pane_bounds(*rect))
             })
             .filter_map(|(rect, entry)| {
                 let scale = *inputs.scales.get(&entry.pane)?;
@@ -1582,6 +1593,17 @@ impl Tab {
         }
         yinz_terminal::output::serialize_provisional_snapshot(size, geometry, chunks)
     }
+}
+
+/// Whether an expanded pane above the layer `z_index`, or above the tiled panes, hides `rect`.
+fn is_behind_expanded(
+    expanded: &[(usize, PaneGeom)],
+    z_index: Option<usize>,
+    rect: &CellRect,
+) -> bool {
+    expanded
+        .iter()
+        .any(|(index, area)| Some(*index) > z_index && rect.intersects_geom(area))
 }
 
 fn pane_bounds(rect: PaneRect) -> CellRect {

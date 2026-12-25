@@ -2208,6 +2208,79 @@ fn pane_titles_name_the_floating_and_overlay_pane_that_owns_them() {
     }
 }
 
+/// An expanded agent that a width limit narrows also hides the titles beside its column, where the
+/// window would draw them. Its own title stays, and so does one of a pane above it.
+#[test]
+fn pane_titles_beside_an_expanded_agent_are_hidden_with_their_panes() {
+    let size = Size {
+        cols: 200,
+        rows: 20,
+    };
+    for overlay in [false, true] {
+        let mut scene = Scene::offering(caps::PANE_TITLES);
+        scene.screen.set_client_size(NATIVE, size).unwrap();
+        frames(&mut scene, yinz_types::input::options::PaneFrameStyle::Full);
+        scene.tab().set_max_agent_width(80);
+        let agent = terminal(30);
+        let float = terminal(31);
+        for (id, placement) in [
+            (float, NewPanePlacement::Floating(None)),
+            (
+                agent,
+                if overlay {
+                    NewPanePlacement::Overlay(Default::default())
+                } else {
+                    NewPanePlacement::Floating(None)
+                },
+            ),
+        ] {
+            scene
+                .tab()
+                .new_pane(id, None, None, false, true, placement, Some(NATIVE), None)
+                .unwrap();
+        }
+        let pane = scene.tab().get_pane_with_id_mut(agent).unwrap();
+        pane.terminal_mut().unwrap().set_detected_agent(true);
+        scene.settle();
+        let before = shown_titles(&scene);
+        assert_eq!(before.len(), 4, "overlay={overlay} {before:?}");
+
+        scene.tab().toggle_pane_fullscreen(agent);
+        scene.settle();
+        let drawn = |scene: &mut Scene, id| {
+            let geom = scene.tab().get_pane_with_id(id).unwrap().render_geom();
+            (geom.x as u16, geom.y as u16, geom.cols.as_usize())
+        };
+        let (x, y, cols) = drawn(&mut scene, agent);
+        assert_eq!((x, cols), (59, 82));
+        let titles = shown_titles(&scene);
+        let owners: Vec<_> = titles.iter().map(|(rect, ..)| (rect.x, rect.y)).collect();
+        assert_eq!(owners, [(x, y)], "overlay={overlay} {titles:?}");
+
+        if overlay {
+            let (_, popup) = super::super::overlays::open_overlay_plugin(
+                &mut scene.screen,
+                PluginId::new(9),
+                TAB,
+                super::super::overlays::popup_coordinates(),
+            );
+            scene.settle();
+            assert_eq!(drawn(&mut scene, agent), (x, y, cols));
+            let (left, top, _) = drawn(&mut scene, popup);
+            let titles = shown_titles(&scene);
+            let owners: Vec<_> = titles.iter().map(|(rect, ..)| (rect.x, rect.y)).collect();
+            assert_eq!(owners, [(x, y), (left, top)], "{titles:?}");
+            scene.tab().close_pane(popup, false, None);
+            scene.settle();
+        }
+
+        // They return with their panes.
+        scene.tab().toggle_pane_fullscreen(agent);
+        scene.settle();
+        assert_eq!(shown_titles(&scene), before, "overlay={overlay}");
+    }
+}
+
 #[test]
 fn stack_headers_are_titles_of_the_visible_member() {
     let mut scene = Scene::offering(caps::PANE_TITLES);
