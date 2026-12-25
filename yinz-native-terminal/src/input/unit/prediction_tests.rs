@@ -1850,6 +1850,91 @@ fn a_few_quick_answers_do_not_make_a_slow_link_fast() {
     assert_eq!(shows, [true, true, true, false]);
 }
 
+/// Type letters on a new connection with these latencies. For each, tell whether the next letter is
+/// drawn early.
+fn drawn_after(latencies: &[u64]) -> Vec<bool> {
+    let mut window = Window::at(400, "$ ");
+    let mut line = "$ ".to_owned();
+    latencies
+        .iter()
+        .map(|latency| echo_after(&mut window, &mut line, *latency).is_some())
+        .collect()
+}
+
+#[test]
+fn one_quick_answer_does_not_make_a_new_slow_link_fast() {
+    for quick in 2..RECENT {
+        for (latency, underline) in [(50, false), (90, false), (150, true), (200, true)] {
+            let mut latencies = [latency; 2 * RECENT];
+            latencies[quick] = 0;
+            assert_eq!(
+                drawn_after(&latencies),
+                [true; 2 * RECENT],
+                "at {latency} ms with a quick answer at {quick}"
+            );
+            for count in 1..=latencies.len() {
+                assert_eq!(measured(&latencies[..count]).underline, underline);
+            }
+        }
+    }
+}
+
+/// The second answer cannot tell a stall before it from a slow link with one quick answer. The
+/// fourth one can.
+#[test]
+fn a_quick_second_answer_makes_a_slow_link_fast_only_briefly() {
+    for latency in [50, 90, 150] {
+        let mut latencies = [latency; 2 * RECENT];
+        latencies[1] = 0;
+        let mut expected = [true; 2 * RECENT];
+        expected[1..3].fill(false);
+        assert_eq!(drawn_after(&latencies), expected, "at {latency} ms");
+        assert_eq!(
+            measured(&latencies[..4]).underline,
+            measured(&[latency]).underline
+        );
+    }
+}
+
+#[test]
+fn a_few_quick_answers_do_not_make_a_new_slow_link_fast() {
+    let jitter = [90, 35, 80, 100, 38, 75, 110, 95];
+    for start in 0..jitter.len() {
+        let mut latencies = jitter;
+        latencies.rotate_left(start);
+        if latencies[0] <= 40 {
+            // The first answer decides alone.
+            continue;
+        }
+        let drawn = drawn_after(&latencies.repeat(5));
+        // Only a quick second answer counts for more, and not for long.
+        let from = if latencies[1] <= 40 { 3 } else { 0 };
+        assert!(
+            drawn[from..].iter().all(|drawn| *drawn),
+            "{latencies:?}: {drawn:?}"
+        );
+    }
+
+    // Two quick answers among the first four are half of them, but two among eight are few.
+    let drawn = drawn_after(&[90, 35, 38, 100, 75, 110, 95, 90, 90, 35, 38, 100]);
+    assert_eq!(drawn.iter().position(|drawn| !drawn), Some(1));
+    assert!(drawn[RECENT - 1..].iter().all(|drawn| *drawn), "{drawn:?}");
+}
+
+/// Once a fast link that began with stalls counts as fast, later stalls do not change that.
+#[test]
+fn stalls_at_the_start_of_a_fast_link_wear_off_once() {
+    for stalls in 1..=3 {
+        // Up to three stalls, then the pattern of `stalls_do_not_make_a_fast_link_slow`.
+        let mut latencies = vec![700; stalls];
+        latencies.extend([20, 20, 700, 700, 700].repeat(10));
+        let drawn = drawn_after(&latencies);
+        let switches = drawn.windows(2).filter(|pair| pair[0] != pair[1]).count();
+        assert_eq!((drawn[0], switches), (true, 1), "{stalls}: {drawn:?}");
+        assert!(!drawn[2 * RECENT]);
+    }
+}
+
 /// The count of a letter comes before its echo if the program is busy. A Backspace typed since then
 /// leaves the text as the frame shows it, but the program cannot have answered it yet.
 #[test]

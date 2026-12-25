@@ -1576,33 +1576,41 @@ impl Default for Speed {
 }
 
 impl Speed {
-    /// The shortest recent measurement after the `left_out` shortest ones, or the shortest of all
-    /// until there are [`RECENT`]. A busy program or computer only ever adds time, so the shortest
-    /// ones are closest to the link's own. An average would follow every stall, and text would be
-    /// drawn early for a few letters and then not, in the middle of a word.
-    fn latency(&self, left_out: usize) -> Option<Duration> {
-        let mut sorted: Vec<_> = self.recent.iter().copied().collect();
-        sorted.sort_unstable();
-        let left_out = if sorted.len() == RECENT { left_out } else { 0 };
-        sorted.get(left_out).copied()
-    }
-
     /// Add a measurement. `drawn` tells that text is still drawn early after it. Such text would
     /// vanish until its echo, so the link counts as fast only once there is none.
-    ///
-    /// The link becomes slow by the second shortest measurement, in case the shortest matched an
-    /// echo to the wrong key. It becomes fast once half of them are short, because a link with
-    /// jitter always has a few that are.
     fn record(&mut self, sample: Duration, drawn: bool) {
-        if self.recent.len() == RECENT {
+        let new_link = self.recent.len() < RECENT;
+        if !new_link {
             self.recent.pop_front();
         }
         self.recent.push_back(sample);
-        let (Some(low), Some(middle)) = (self.latency(1), self.latency(RECENT / 2 - 1)) else {
-            return;
-        };
-        self.show = low > SHOW_ABOVE || (self.show && (drawn || middle > HIDE_AT));
-        self.underline = low > UNDERLINE_ABOVE || (self.underline && middle > PLAIN_AT);
+        self.show = self.is_slow(self.show, SHOW_ABOVE, HIDE_AT, new_link) || (self.show && drawn);
+        self.underline = self.is_slow(self.underline, UNDERLINE_ABOVE, PLAIN_AT, new_link);
+    }
+
+    /// Whether the link is slow, if it becomes so above `above` and stops at `until`. `new_link`
+    /// tells that `recent` still has every measurement of the connection.
+    ///
+    /// A busy program or computer only ever adds time, so the shortest measurements are closest to
+    /// the link's own. An average would follow every stall, and text would be drawn early for a few
+    /// letters and then not, in the middle of a word.
+    fn is_slow(&self, was_slow: bool, above: Duration, until: Duration, new_link: bool) -> bool {
+        let mut sorted: Vec<_> = self.recent.iter().copied().collect();
+        sorted.sort_unstable();
+        let count = sorted.len();
+        let longer_than = |rank: usize, limit| sorted.get(rank).is_some_and(|it| *it > limit);
+
+        // The second shortest decides, in case the shortest matched an echo to the wrong key.
+        // Until there are `RECENT`, a few stalls can be all but one of them.
+        let becomes_slow = longer_than(usize::from(count == RECENT), above);
+        // At least half of them must be short, because a link with jitter always has a few that are.
+        // The second measurement is half of them, so a stall as the first one wears off at once.
+        let stays_slow = was_slow && longer_than(count.saturating_sub(1) / 2, until);
+        // But the second one can also be the quick answer of a slow link. Such a link is slow again
+        // once no more than a quarter are short.
+        let first_was_slow = new_link && self.recent.front().is_some_and(|it| *it > until);
+        let was_misjudged = first_was_slow && count >= 4 && longer_than(count / 4, until);
+        becomes_slow || stays_slow || was_misjudged
     }
 }
 
