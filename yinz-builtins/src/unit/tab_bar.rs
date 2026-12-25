@@ -2539,6 +2539,29 @@ fn cutout_hint_that_is_short_is_not_shown_in_a_plain_row() {
     assert!((1..71).contains(&hinted), "{hinted}");
 }
 
+/// A window that attaches reports its notch after its first frame, so the short version of a hint
+/// comes when the plain ones are on screen, and stays its own five seconds.
+#[test]
+fn cutout_hint_that_is_short_replaces_a_plain_one() {
+    let mut bar = Bar::new();
+    bar.tabs(&[tab(0, "editor", true), tab(1, "server", false)]);
+    bar.mode(&ModeInfo {
+        top_cutout: None,
+        ..cutout(55, 72)
+    });
+    let (long, short) = (" [ SUSPENDED ] <ENTER> resume", "<ENTER> resume");
+    bar.hint(long.len(), long);
+    assert!(bar.render(1, 127)[0].contains(long));
+    bar.mode(&cutout(55, 72));
+    assert!(!bar.render(1, 127)[0].contains(short));
+    bar.hint(short.len(), short);
+    bar.timer();
+    let row = &bar.render(1, 127)[0];
+    assert_eq!(row.find(short), Some(126 - short.len()), "{row}");
+    bar.timer();
+    assert!(!bar.render(1, 127)[0].contains(short));
+}
+
 /// Beside a notch the window can move a hint into the next row, which only has the bar's color.
 #[test]
 fn cutout_hints_have_the_background_of_the_bar() {

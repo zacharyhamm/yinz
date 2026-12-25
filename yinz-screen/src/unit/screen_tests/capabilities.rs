@@ -2733,6 +2733,71 @@ fn plugins_hear_a_top_row_cutout_again_when_the_tab_moves_under_it() {
     assert_eq!(received(&capture), alone);
 }
 
+/// A native window reports its cutout only after its first frame, so a client that attaches beside
+/// a notch has the plain hint of its focused pane before its plugins are told the cutout.
+#[test]
+fn a_client_that_attaches_beside_a_cutout_gets_the_short_hint_of_its_pane() {
+    use yinz_types::data::CutoutColumns;
+    let size = Size { cols: 80, rows: 20 };
+    let pane = PaneId::Terminal(TerminalId::new(1));
+    for (suspended, expected) in [(true, "<ENTER> resume"), (false, "<ENTER> re-run")] {
+        let (mut screen, capture) = create_new_screen_with_theme_capture(size);
+        let _server = screen_wired_to_server(&mut screen);
+        new_tab(&mut screen, 1, TabId::new(0));
+        add_pane_to_tab(&mut screen, TabId::new(0), PaneId::Plugin(PLUGIN_77), false);
+        let client = ClientId::new(2);
+        screen.add_client(client).unwrap();
+        screen.set_client_size(client, size).unwrap();
+        let tab = screen.get_active_tab_mut(client).unwrap();
+        tab.focus_pane_with_id(pane, false, false, client).unwrap();
+        if suspended {
+            tab.set_pane_suspended(pane, true).unwrap();
+        } else {
+            tab.hold_pane(pane, Some(1), false, Default::default());
+        }
+        let plugin = tab.get_pane_with_id(PaneId::Plugin(PLUGIN_77)).unwrap();
+        assert_eq!(plugin.get_content_y(), 0);
+        let cutout = CutoutColumns {
+            start: plugin.get_content_x() + 2,
+            end: plugin.get_content_x() + 6,
+            rows: 1,
+        };
+        // What the client's plugin is told: whether it has a cutout, and the shortest hint.
+        let told = |screen: &mut Screen| -> (Option<bool>, Option<String>) {
+            screen.render_to_clients().unwrap();
+            let mut told = (None, None);
+            for (plugin, to, event) in capture.drain_plugin_updates() {
+                if to != Some(client) || plugin.is_some_and(|plugin| plugin != PLUGIN_77) {
+                    continue;
+                }
+                match event {
+                    Event::ModeUpdate(mode) => told.0 = Some(mode.top_cutout.is_some()),
+                    Event::HintText(hint) => {
+                        told.1 = hint.into_values().next().map(|hint| hint.text);
+                    },
+                    _ => {},
+                }
+            }
+            told
+        };
+        // The plugin subscribes to hints after the client's first frame.
+        told(&mut screen);
+        for tab in screen.core.tabs.values_mut() {
+            tab.clear_hint_text_cache();
+        }
+        let (_, plain) = told(&mut screen);
+        let plain = plain.unwrap();
+        assert!(
+            plain.starts_with(" [ ") && plain.ends_with(expected),
+            "{plain}"
+        );
+
+        screen.update_top_row_cutout(client, Some(cutout)).unwrap();
+        assert_eq!(told(&mut screen), (Some(true), Some(expected.to_owned())));
+        assert_eq!(told(&mut screen), (None, None), "it is told once");
+    }
+}
+
 #[test]
 fn cutout_columns_translate_into_a_pane_or_miss_it() {
     use yinz_types::data::CutoutColumns;

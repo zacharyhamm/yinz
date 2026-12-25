@@ -674,7 +674,8 @@ fn compact_pane_under_a_notch_is_normal() {
 }
 
 /// A plain bar would take the columns of a short hint from its tabs, so only the plugins that were
-/// told a cutout get one, whatever else the client shows.
+/// told a cutout get one, whatever else the client shows. A window reports its cutout after its
+/// first frame, so a hint that is already on screen then is sent to them again.
 #[test]
 fn short_hint_goes_only_to_the_plugins_beside_a_cutout() {
     use crate::ui::hint_text::COMPACT_HINT_COLUMNS;
@@ -743,12 +744,53 @@ fn short_hint_goes_only_to_the_plugins_beside_a_cutout() {
         tab.change_mode_info(mode_info, CLIENT);
         tab.sync_top_cutouts(CLIENT, (0, 0)).unwrap();
         assert_eq!(tab.plugin_top_cutout(PLUGIN, CLIENT).is_some(), rows > row);
-        assert_eq!(sent(), [], "a cutout alone shows no hint again");
+        assert_eq!(sent(), [], "there is no hint to show");
         suspend(&mut tab, true);
         assert_eq!(sent(), expected, "{rows} rows");
         suspend(&mut tab, false);
         assert_eq!(sent(), [(None, false)], "no hint is left");
     }
+
+    let cutout = |start, rows| CutoutColumns {
+        start,
+        end: start + 4,
+        rows,
+    };
+    let report = |tab: &mut Tab, top_cutout| {
+        let mode_info = ModeInfo {
+            top_cutout,
+            ..Default::default()
+        };
+        tab.change_mode_info(mode_info, CLIENT);
+        tab.sync_top_cutouts(CLIENT, (0, 0)).unwrap();
+        pass(tab, SIZE, None);
+    };
+    report(&mut tab, None);
+    suspend(&mut tab, true);
+    sent();
+    for (top_cutout, expected, what) in [
+        (Some(cutout(start, row)), vec![], "it ends above the plugin"),
+        (
+            Some(cutout(start, row + 1)),
+            vec![(Some(PLUGIN), true)],
+            "the plugin has only the plain versions",
+        ),
+        (Some(cutout(start, row + 1)), vec![], "nothing changed"),
+        (Some(cutout(start + 1, row + 1)), vec![], "it only moved"),
+        (None, vec![], "the plugin has the plain versions too"),
+        (
+            Some(cutout(start, row + 1)),
+            vec![(Some(PLUGIN), true)],
+            "a plugin drops the short version with its cutout",
+        ),
+    ] {
+        report(&mut tab, top_cutout);
+        assert_eq!(sent(), expected, "{what}");
+    }
+    // A bar that subscribes late is sent everything.
+    tab.clear_hint_text_cache();
+    pass(&mut tab, SIZE, None);
+    assert_eq!(sent(), [(None, false), (Some(PLUGIN), true)]);
 }
 
 /// The builtin tab bar lays its tabs out around a notch in its own cells, if the window places

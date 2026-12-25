@@ -412,6 +412,13 @@ pub struct TabSharedState {
     pub currently_marking_pane_group: Rc<RefCell<HashMap<ClientId, bool>>>,
 }
 
+/// The hint a client's plugins were last sent.
+struct SentHint {
+    plain: BTreeMap<usize, StyledText>,
+    /// The plugins beside a cutout, which have the short version too.
+    beside_cutout: HashSet<PluginId>,
+}
+
 pub struct Tab {
     worker_stacks: HashMap<PaneId, WorkerStack>,
     agent_tab: AgentTabState,
@@ -553,7 +560,7 @@ pub struct Tab {
     mouse_last_pane_id: HashMap<ClientId, PaneId>,
     mouse_help_text_visible: HashMap<ClientId, bool>,
     last_mouse_activity_time: HashMap<ClientId, Instant>,
-    last_hint_text: HashMap<ClientId, BTreeMap<usize, StyledText>>,
+    last_hint_text: HashMap<ClientId, SentHint>,
     last_active_pane_scroll: HashMap<ClientId, Option<(usize, usize)>>,
     current_pane_group: Rc<RefCell<PaneGroups>>,
     mouse_options: TabMouseOptions,
@@ -1029,32 +1036,50 @@ impl Tab {
         }
         BTreeMap::new()
     }
+    /// Sends a hint once, and its short version once to each plugin beside a cutout. A window
+    /// reports its cutout only after its first frame, so a plugin can hear of one after the hint
+    /// was sent.
     pub fn emit_hint_text_if_changed(&mut self) -> Result<()> {
         let connected_clients: Vec<ClientId> = self.connected_clients.to_vec();
         let mut plugin_updates = vec![];
         for client_id in connected_clients {
-            let hint_text = self.resolve_hint_text(client_id, HintBar::Plain);
-            if self.last_hint_text.get(&client_id) == Some(&hint_text) {
+            let plain = self.resolve_hint_text(client_id, HintBar::Plain);
+            let beside_cutout: HashSet<PluginId> = self
+                .sent_top_cutouts
+                .keys()
+                .filter_map(|(client, plugin_id)| (*client == client_id).then_some(*plugin_id))
+                .collect();
+            let last = self
+                .last_hint_text
+                .get(&client_id)
+                .filter(|last| last.plain == plain);
+            if last.is_some_and(|last| last.beside_cutout == beside_cutout) {
                 continue;
             }
-            self.last_hint_text.insert(client_id, hint_text.clone());
-            let shown = !hint_text.is_empty();
-            plugin_updates.push((None, Some(client_id), Event::HintText(hint_text)));
-            if !shown {
-                continue;
+            if last.is_none() {
+                plugin_updates.push((None, Some(client_id), Event::HintText(plain.clone())));
             }
-            // Replaces what the plugins that know of a cutout just got. A plugin takes a batch of
-            // updates before it draws.
-            let beside_cutout = self.resolve_hint_text(client_id, HintBar::BesideCutout);
-            for (client, plugin_id) in self.sent_top_cutouts.keys() {
-                if *client == client_id {
+            // Replaces the plain versions. A plugin takes a batch of updates before it draws.
+            let has_short = |plugin_id: &PluginId| {
+                last.is_some_and(|last| last.beside_cutout.contains(plugin_id))
+            };
+            if !plain.is_empty() {
+                let short = self.resolve_hint_text(client_id, HintBar::BesideCutout);
+                for plugin_id in beside_cutout.iter().filter(|id| !has_short(id)) {
                     plugin_updates.push((
                         Some(*plugin_id),
                         Some(client_id),
-                        Event::HintText(beside_cutout.clone()),
+                        Event::HintText(short.clone()),
                     ));
                 }
             }
+            self.last_hint_text.insert(
+                client_id,
+                SentHint {
+                    plain,
+                    beside_cutout,
+                },
+            );
         }
         if !plugin_updates.is_empty() {
             self.senders
