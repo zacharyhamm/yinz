@@ -589,6 +589,58 @@ fn configuration_pages_save_a_renamed_plugin_in_place_of_the_old_one() {
     check_rename("plugins", &[], plugins, "name", ["foo", "bar"]);
 }
 
+/// The shipped configuration runs `yinz:link`, and a file adds it with options of its own.
+#[test]
+fn configuration_pages_change_one_of_two_entries_for_a_background_plugin() {
+    let config = r#"load_plugins { "yinz:link" { example "x"; }; }"#;
+    let mut pages = Pages::new(Host::new(config, ""));
+    let links = |nodes: &[Node]| -> Vec<Vec<Value>> {
+        let list = nodes.iter().find(|node| node.name == "load_plugins");
+        let entries = list.unwrap().children.iter();
+        let links = entries.filter(|entry| entry.name == "yinz:link");
+        links
+            .map(|link| {
+                let options = link.children.iter();
+                options.map(|option| option.arguments[0].clone()).collect()
+            })
+            .collect()
+    };
+    let both = |value: &str| vec![vec![], vec![json!(value)]];
+    let before = pages.host.borrow().inspect();
+    assert_eq!(links(&before.saved), both("x"));
+
+    pages.find("load_plugins", "load_plugins");
+    let found = pages.search("");
+    let rows: Vec<_> = found.iter().filter(|row| row.cells.is_some()).collect();
+    let ids: BTreeSet<_> = rows.iter().map(|row| &row.id).collect();
+    assert_eq!(ids.len(), rows.len());
+    let names: Vec<_> = rows.iter().map(|row| cells(row)[0].clone()).collect();
+    assert!(names.contains(&"link (no options)".into()), "{names:?}");
+    assert!(names.contains(&"link (example x)".into()), "{names:?}");
+
+    open_entry(&mut pages, "load_plugins", &["plugin:2:yinz:link"]);
+    press_with(&mut pages, SESSION, Some(("options", "example y")));
+    let session = pages.host.borrow().inspect();
+    assert_eq!(session.saved, before.saved);
+    for nodes in session.clients.values() {
+        assert_eq!(links(nodes), both("y"));
+    }
+
+    open_entry(&mut pages, "load_plugins", &["plugin:2:yinz:link"]);
+    press_with(&mut pages, PERMANENT, None);
+    let question = pages.form();
+    assert!(question.confirmation);
+    assert_eq!(
+        question.title,
+        "link is saved with other options. Replace them?"
+    );
+    assert_eq!(question.description, "Saved: example x");
+    pages.press(&question.submit_label, Values::new());
+    let after = pages.host.borrow().inspect();
+    assert_eq!(links(&after.saved), both("y"));
+    assert_eq!(after.clients, session.clients);
+}
+
 /// An entry that got a new name in the session, and is then saved, is there once: the saved
 /// configuration and the session differ from before by the name only.
 fn check_rename(section: &str, page: &[&str], rows: [&str; 2], field: &str, names: [&str; 2]) {

@@ -19,7 +19,7 @@ use super::{
     InputField,
 };
 use crate::{
-    configuration_drafts::{key, Draft, NodeId, Scalar},
+    configuration_drafts::{key, Draft, DraftNode, NodeId, Scalar},
     session_palette::single_line,
 };
 use serde_json::{json, Value};
@@ -77,16 +77,19 @@ impl Advanced {
         root_id(&self.model.borrow())
     }
 
-    /// The entry at a path that another draft of the same section has.
-    pub fn find(&self, path: &[String]) -> Result<NodeId, Error> {
+    /// The entry at a path that another draft of the same section has. If several entries have
+    /// this path, only one with the same values as `entry` is sure to be the right one.
+    pub fn find(&self, path: &[String], entry: &Node) -> Result<NodeId, Error> {
         let draft = self.model.borrow();
-        let mut node = draft.root();
+        let mut found: Vec<_> = draft.root().into_iter().collect();
         for part in path.iter().skip(1) {
-            node = node.and_then(|node| {
-                let mut children = node.children().iter();
-                children.find(|child| key(&child.node()) == *part)
-            });
+            let children = found.into_iter().flat_map(DraftNode::children);
+            found = children
+                .filter(|child| key(&child.node()) == *part)
+                .collect();
         }
+        let same = found.iter().find(|node| node.node() == *entry);
+        let node = same.or(found.first().filter(|_| found.len() == 1));
         let node = node
             .ok_or_else(|| message("The draft of the advanced editor no longer has this entry"))?;
         Ok(node.id())

@@ -5,6 +5,7 @@ use std::thread::JoinHandle;
 
 use yinz_runtime::envs::{child_session_env, SessionState};
 use yinz_runtime::errors::prelude::*;
+use yinz_types::input::options::copy_program_and_args;
 
 type TransferCompletion = Arc<Mutex<mpsc::Receiver<()>>>;
 
@@ -19,11 +20,10 @@ pub struct CopyCommand {
 
 impl CopyCommand {
     pub fn new(command: String, session: SessionState) -> Self {
-        let mut command_with_args = command.split(' ').map(String::from);
-
+        let (command, args) = copy_program_and_args(&command);
         Self {
-            command: command_with_args.next().expect("missing command"),
-            args: command_with_args.collect(),
+            command,
+            args,
             session,
         }
     }

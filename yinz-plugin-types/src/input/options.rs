@@ -546,6 +546,13 @@ pub struct MouseHoverEffects {
     pub plugins: bool,
 }
 
+/// The program and arguments that an [`Options::copy_command`] runs. A space always separates two
+/// words, as no shell reads it.
+pub fn copy_program_and_args(copy_command: &str) -> (String, Vec<String>) {
+    let mut words = copy_command.split(' ').map(String::from);
+    (words.next().unwrap_or_default(), words.collect())
+}
+
 impl Options {
     pub fn resolved_mouse_hover_effects(&self) -> MouseHoverEffects {
         let enabled = self.mouse_hover_effects.unwrap_or(true);

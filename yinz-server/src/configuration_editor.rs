@@ -8,6 +8,7 @@ use yinz_types::configuration::{
 };
 use yinz_types::input::command::RunCommand;
 use yinz_types::input::layout::RunPluginLocation;
+use yinz_types::input::options::copy_program_and_args;
 
 const RUNNERS: &str = "plugin_runners";
 
@@ -119,16 +120,19 @@ fn check_usable_values(config: &Config, patches: &[Patch]) -> Result<(), String>
             .iter()
             .any(|patch| patch.node.is_some() && patch.path == [name])
     };
-    let [shell, editor, folder, session_name] = [
+    let checked = [
         "default_shell",
         "scrollback_editor",
+        "copy_command",
         "default_cwd",
+        "layout_dir",
         "session_name",
     ]
     .map(sets);
-    if !(shell || editor || folder || session_name) {
+    if !checked.contains(&true) {
         return Ok(());
     }
+    let [shell, editor, copy, folder, layouts, session_name] = checked;
     let options = editor::apply(config, patches)?.options;
     if shell
         && let Some(TerminalAction::RunCommand(command)) =
@@ -144,8 +148,28 @@ fn check_usable_values(config: &Config, patches: &[Patch]) -> Result<(), String>
             ..Default::default()
         })?;
     }
-    if folder && let Some(folder) = &options.default_cwd {
-        check_starting_folder(folder)?;
+    if copy && let Some(copy) = &options.copy_command {
+        let (command, args) = copy_program_and_args(copy);
+        check_program(&RunCommand {
+            command: command.into(),
+            args,
+            ..Default::default()
+        })?;
+    }
+    // A session that cannot open in its starting folder opens where Yinz was started, without a
+    // message. An empty value asks for that.
+    if folder
+        && let Some(folder) = &options.default_cwd
+        && !folder.as_os_str().is_empty()
+    {
+        check_folder("starting folder", folder)?;
+    }
+    // Without a message, the layouts of a folder that cannot be read are not in any list.
+    if layouts && let Some(folder) = &options.layout_dir {
+        check_folder("layouts folder", folder)?;
+        std::fs::read_dir(folder).map_err(|error| {
+            format!("Yinz cannot read the folder {}: {error}", folder.display())
+        })?;
     }
     if session_name && let Some(name) = &options.session_name {
         validate_session_name(name.as_str())?;
@@ -157,25 +181,32 @@ fn check_program(command: &RunCommand) -> Result<(), String> {
     if command_exists(command) {
         return Ok(());
     }
+    if command.command.as_os_str().is_empty() {
+        return Err("The command has to start with the name of a program".into());
+    }
     Err(format!(
         "Yinz cannot find the program {}",
         command.command.display()
     ))
 }
 
-/// A session that cannot open in its starting folder opens where Yinz was started, without a
-/// message. An empty value asks for that.
-fn check_starting_folder(folder: &Path) -> Result<(), String> {
-    if folder.as_os_str().is_empty() || folder.is_absolute() && folder.is_dir() {
-        return Ok(());
+/// `~` is not expanded, and another relative path depends on where Yinz is started.
+fn check_folder(label: &str, folder: &Path) -> Result<(), String> {
+    let name = folder.display();
+    if folder.as_os_str().is_empty() {
+        return Err(format!(
+            "The {label} needs a full path that starts with /, not an empty one"
+        ));
     }
-    let folder_name = folder.display();
-    // `~` is not expanded, and another relative path depends on where Yinz is started.
-    Err(if folder.is_absolute() {
-        format!("Yinz cannot find the folder {folder_name}")
-    } else {
-        format!("The starting folder needs a full path that starts with /, not {folder_name}")
-    })
+    if !folder.is_absolute() {
+        return Err(format!(
+            "The {label} needs a full path that starts with /, not {name}"
+        ));
+    }
+    if !folder.is_dir() {
+        return Err(format!("Yinz cannot find the folder {name}"));
+    }
+    Ok(())
 }
 
 /// The plugins that the node at `path` names, where a file that is not there goes unnoticed.

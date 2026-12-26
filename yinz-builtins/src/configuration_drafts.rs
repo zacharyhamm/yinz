@@ -363,6 +363,21 @@ impl Draft {
         self.stage(Placement::Insert(parent, index), node)
     }
 
+    /// Add an entry at the end, next to those with the same name. [`Self::stage_insert`] takes
+    /// the place of one of them instead.
+    pub fn insert_beside(&mut self, parent: NodeId, node: Node) -> Result<NodeId> {
+        let indices = self.position(parent)?;
+        if self.setting().is_some() {
+            bail!("A setting has no entries");
+        }
+        validate_payload(&node, indices.len() + 1)?;
+        let entry = DraftNode::new(node);
+        let id = entry.id;
+        let parent = self.live.at_mut(&indices).context("Missing parent")?;
+        parent.children.push(entry);
+        Ok(id)
+    }
+
     pub fn stage_replace(&self, id: NodeId, node: Node) -> Result<PendingChange> {
         self.stage(Placement::Replace(id), node)
     }

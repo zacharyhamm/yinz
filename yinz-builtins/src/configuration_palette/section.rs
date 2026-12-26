@@ -15,8 +15,8 @@ use super::{
 };
 use crate::{
     configuration_drafts::{
-        groups_entries, key, within, ChangeKind, Draft, DraftChange, DraftNode, Inspection, Layer,
-        NodeId,
+        entries_at, groups_entries, key, within, ChangeKind, Draft, DraftChange, DraftNode,
+        Inspection, Layer, NodeId,
     },
     session_palette::single_line,
 };
@@ -382,7 +382,7 @@ impl Opened {
     ) -> Result<Form, Error> {
         let path = self.draft.path(id).map_err(message)?;
         let mut form = self.named_form(title, fields, vec![path.clone()], change);
-        let saved = self.saved_line(&path);
+        let saved = self.saved_line(id, &path)?;
         form.description = self.describe([help.to_owned()].into_iter().chain(saved));
         form.actions.extend(buttons);
         form.actions.extend(self.reset_buttons(id)?);
@@ -392,29 +392,42 @@ impl Opened {
     /// Opens an entry in the advanced editor, for the values that its form does not have.
     pub fn advanced_button(&self, id: NodeId) -> Result<Choice, Error> {
         let path = self.draft.path(id).map_err(message)?;
+        let entry = self.draft.entry(id).map_err(message)?.node();
         let (site, to) = (self.site.clone(), self.to);
         Ok(action("advanced", "Advanced editor…", move |host, _| {
             let draft = site.advanced(host)?;
-            let id = draft.find(&path)?;
+            let id = draft.find(&path, &entry)?;
             advanced::page(&Pages::new(&site, &draft, to), id, to)
         }))
     }
 
     /// The saved values, if they are not those of the session.
-    fn saved_line(&self, path: &[String]) -> Option<String> {
+    fn saved_line(&self, id: NodeId, path: &[String]) -> Result<Option<String>, Error> {
         if self.draft.permanent_only() {
-            return None;
+            return Ok(None);
         }
-        let state = Inspection::new(self.draft.snapshot(), &self.site.client).entry(path);
+        let only_here = || Some("Only this session has it. It is not saved.".into());
+        let (snapshot, client) = (self.draft.snapshot(), &self.site.client);
+        let entries = |nodes: &[Node]| -> Vec<Node> {
+            let entries = nodes.iter().flat_map(|node| entries_at(Some(node), path));
+            entries.cloned().collect()
+        };
+        let saved = entries(&snapshot.saved);
+        if saved.len() > 1 || entries(themes::nodes(snapshot, client)).len() > 1 {
+            // Only the values tell which of the entries with this path is saved.
+            let entry = self.draft.entry(id).map_err(message)?.node();
+            return Ok(only_here().filter(|_| !saved.contains(&entry)));
+        }
+        let state = Inspection::new(snapshot, client).entry(path);
         let same = |a: &Node, b: &Node| a.properties == b.properties && a.children == b.children;
-        match (state.saved, state.client) {
-            (None, Some(_)) => Some("Only this session has it. It is not saved.".into()),
+        Ok(match (state.saved, state.client) {
+            (None, Some(_)) => only_here(),
             (Some(saved), Some(client))
                 if !same(saved, client) || saved.arguments != client.arguments =>
             {
                 // Layers can spell a key differently.
                 if path[0] == "keybinds" && same(saved, client) {
-                    return None;
+                    return Ok(None);
                 }
                 let values = describe_values(std::slice::from_ref(saved), path, false);
                 let values = if values.is_empty() {
@@ -428,7 +441,7 @@ impl Opened {
                 ))
             },
             _ => None,
-        }
+        })
     }
 
     /// The entry that gives up a saved change of the only entry of its section. An older Yinz

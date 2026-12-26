@@ -883,9 +883,9 @@ made meanwhile are kept. A setting that another file in the configuration direct
 be saved from the palette. For a section, the message after the save names what another file still
 decides.
 
-A value that a session cannot use is refused with the reason, such as a **Shell** or **Editor**
-program or a **Starting folder** that is not there. Write the starting folder as a full path: `~`
-is not expanded.
+A value that a session cannot use is refused with the reason, such as a **Shell**, **Editor** or
+**Copy command** program that is not there, or a **Starting folder** or **Layouts folder** that is
+not there. Write these folders as full paths: `~` is not expanded.
 
 See [WEB.md](WEB.md) for the builtin web app and custom sites.
 

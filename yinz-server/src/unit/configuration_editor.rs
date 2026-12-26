@@ -2747,6 +2747,98 @@ fn an_editor_that_a_session_cannot_run_is_refused() {
 }
 
 #[test]
+fn a_layouts_folder_that_a_session_cannot_read_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    // This folder is missing too. Only an edit that sets the layouts folder is about it.
+    let source = "mouse_mode true\nlayout_dir \"/missing/before\"\n";
+    let config = dir.path().join("config.kdl");
+    std::fs::write(&config, source).unwrap();
+    let folder = |folder: &str| set(&["layout_dir"], json!(folder));
+    let full_path = "The layouts folder needs a full path that starts with /, not";
+    let not_there = "Yinz cannot find the folder";
+    let file = config.to_str().unwrap();
+    let mut refused = vec![];
+    for (name, reason) in [
+        ("/nope/dir", format!("{not_there} /nope/dir")),
+        (file, format!("{not_there} {file}")),
+        ("~/layouts", format!("{full_path} ~/layouts")),
+        ("layouts", format!("{full_path} layouts")),
+        ("", format!("{full_path} an empty one")),
+    ] {
+        for destination in [Destination::Session, Destination::Permanent] {
+            refused.push((destination, folder(name), reason.clone()));
+        }
+    }
+    assert_refused(dir.path(), &refused);
+
+    let (mut session, _screen) = with_clients(dir.path());
+    save(&mut session, vec![mouse(false)], vec![]);
+    let layouts = dir.path().join("my layouts");
+    std::fs::create_dir(&layouts).unwrap();
+    let name = layouts.to_str().unwrap();
+    submit(
+        &mut session,
+        Destination::Session,
+        vec![folder(name)],
+        vec![],
+    )
+    .unwrap();
+    save(&mut session, vec![folder(name)], vec![]);
+    assert_eq!(
+        load_saved(dir.path()).options.layout_dir,
+        Some(layouts.clone())
+    );
+    save(&mut session, vec![remove(&["layout_dir"])], vec![]);
+}
+
+#[test]
+fn a_copy_command_that_a_session_cannot_run_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    // This program is missing too. Only an edit that sets the copy command is about it.
+    let source = "mouse_mode true\ncopy_command \"missing-before\"\n";
+    std::fs::write(dir.path().join("config.kdl"), source).unwrap();
+    let copy = |command: &str| set(&["copy_command"], json!(command));
+    let program = dir.path().join("my copy");
+    yinz_test_support::write_warm_script(&program, "exit 0\n");
+    let spaced = program.to_str().unwrap();
+    // Copying splits the command at each space, so it cannot run this program.
+    let first_word = spaced.split(' ').next().unwrap();
+    let not_there = "Yinz cannot find the program";
+    let no_program = "The command has to start with the name of a program";
+    let mut refused = vec![];
+    for (command, reason) in [
+        ("no-such-copy --x", format!("{not_there} no-such-copy")),
+        ("/missing/copy", format!("{not_there} /missing/copy")),
+        // A folder is there but does not run.
+        ("/usr/bin", format!("{not_there} /usr/bin")),
+        (spaced, format!("{not_there} {first_word}")),
+        ("", no_program.into()),
+        (" sh", no_program.into()),
+    ] {
+        for destination in [Destination::Session, Destination::Permanent] {
+            refused.push((destination, copy(command), reason.clone()));
+        }
+    }
+    assert_refused(dir.path(), &refused);
+
+    let (mut session, _screen) = with_clients(dir.path());
+    save(&mut session, vec![mouse(false)], vec![]);
+    let plain = dir.path().join("copy");
+    yinz_test_support::write_warm_script(&plain, "exit 0\n");
+    submit(
+        &mut session,
+        Destination::Session,
+        vec![copy("sh -s")],
+        vec![],
+    )
+    .unwrap();
+    let command = format!("{} --selection clipboard", plain.display());
+    save(&mut session, vec![copy(&command)], vec![]);
+    assert_eq!(load_saved(dir.path()).options.copy_command, Some(command));
+    save(&mut session, vec![remove(&["copy_command"])], vec![]);
+}
+
+#[test]
 fn a_session_takes_overlay_tabs_for_the_next_overlay() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("config.kdl"), "mouse_mode true\n").unwrap();

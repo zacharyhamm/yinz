@@ -8,6 +8,7 @@ use super::{
     inspect,
     menu::SEPARATOR_HELP,
     message,
+    plugin_lists::own_options,
     plugins::Shown,
     search::{limited, status, Query, Searched},
     section::{self, Kept, Removed, Site, REMOVED},
@@ -486,9 +487,10 @@ fn entry_items<'a>(
             id: format!("{}:{index}:{name}", section.name),
             kind: Kind::Entry,
             category: section.category.into(),
-            value: entry_value(section.name, child, |name| {
-                Shown::new(snapshot, client, name)
-            }),
+            value: match section.name {
+                "load_plugins" => own_options(children, child).unwrap_or_default(),
+                name => entry_value(name, child, |name| Shown::new(snapshot, client, name)),
+            },
             set_by: "",
             listed: false,
             target: Target::Position(section, vec![index]),

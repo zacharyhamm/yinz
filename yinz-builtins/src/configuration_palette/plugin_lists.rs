@@ -2,21 +2,27 @@
 
 use super::{
     actions::bare,
-    choice_field, input, message,
+    choice_field,
+    format::{clip_marked, describe_values, entry_label},
+    input, message,
     plugins::{self, changed_values, described, Settings, Shown},
     root_id,
     section::{put, Changed, Opened, Site},
     show,
     table::{self, Row},
     typed,
+    write::Question,
 };
 use crate::configuration_drafts::{key, Draft, DraftNode, NodeId};
 use serde_json::{json, Value};
 use yinz_plugin_sdk::{
-    palette::{self, Choice, Field, Outcome, Response, Values},
+    palette::{self, escape_literal, Choice, Field, Outcome, Response, Values},
     types::{configuration::Node, structured_render::TextScale},
     Error, Host,
 };
+
+/// A list shows at most this much of the options that tell two entries apart.
+const OPTIONS_CHARS: usize = 80;
 
 /// A section whose entries each name a plugin.
 type EntryForm = fn(&Opened, &DraftNode) -> Response;
@@ -70,14 +76,36 @@ pub(super) fn background(site: &Site) -> Outcome {
                 help,
                 new_background,
             ));
-            for entry in opened.entries() {
-                let name = key(&entry.node());
-                let shown = shown(&opened, &name);
+            let entries: Vec<_> = opened.entries().iter().map(DraftNode::node).collect();
+            for (index, entry) in entries.iter().enumerate() {
+                let name = &entry.name;
+                let shown = shown(&opened, name);
+                let options = own_options(&entries, entry);
+                let label = match &options {
+                    Some(options) => format!("{} ({options})", shown.label),
+                    None => shown.label.clone(),
+                };
+                let earlier = entries[..index].iter().filter(|other| other.name == *name);
+                let id = match earlier.count() {
+                    0 => format!("plugin:{name}"),
+                    earlier => format!("plugin:{}:{name}", earlier + 1),
+                };
+                let (site, entry) = (site.clone(), entry.clone());
                 rows.push(Row::entry(
-                    &format!("plugin:{name}"),
-                    &[&shown.label, &shown.location, shown.help],
-                    shown.searched(&name),
-                    open_entry(site, name.clone(), background_form),
+                    &id,
+                    &[&label, &shown.location, shown.help],
+                    shown.searched(name),
+                    move |host, request| {
+                        let opened = site.open(host, request.scope().view)?;
+                        let named: Vec<_> = named(opened.entries(), &entry.name).collect();
+                        let same = named.iter().find(|other| other.node() == entry);
+                        match (same, &named[..]) {
+                            (Some(same), _) => background_form(&opened, same),
+                            // Someone else can have changed the only entry of a plugin meanwhile.
+                            (None, [only]) if options.is_none() => background_form(&opened, only),
+                            _ => Err(message("The entry is no longer there")),
+                        }
+                    },
                 ));
             }
             Ok(rows)
@@ -85,14 +113,64 @@ pub(super) fn background(site: &Site) -> Outcome {
     )
 }
 
+/// The entries for one plugin. Each of them has another folder or other options.
+fn named<'a>(
+    entries: &'a [DraftNode],
+    name: &'a str,
+) -> impl Iterator<Item = &'a DraftNode> + Clone {
+    entries
+        .iter()
+        .filter(move |entry| entry.node().name == name)
+}
+
+/// What tells a background plugin from the others of the same name, if there are any: its options.
+pub(super) fn own_options(entries: &[Node], entry: &Node) -> Option<String> {
+    let same: Vec<_> = entries
+        .iter()
+        .filter(|other| other.name == entry.name)
+        .collect();
+    if same.len() < 2 {
+        return None;
+    }
+    let texts: Vec<_> = same.iter().map(|entry| options_text(entry)).collect();
+    let index = same.iter().position(|other| *other == entry)?;
+    let own = &texts[index];
+    // Hidden or long values can look the same.
+    let alike = texts.iter().filter(|text| *text == own).count() > 1;
+    Some(if alike {
+        format!("{own}, {} of {}", index + 1, same.len())
+    } else {
+        own.clone()
+    })
+}
+
+fn options_text(entry: &Node) -> String {
+    let path = ["load_plugins".to_owned(), entry.name.clone()];
+    let options = entry.children.iter().map(|option| {
+        let label = entry_label(&path, &option.name);
+        let path = [&path[..], std::slice::from_ref(&option.name)].concat();
+        let value = describe_values(std::slice::from_ref(option), &path, false);
+        format!("{label} {value}").trim_end().to_owned()
+    });
+    match options.collect::<Vec<_>>().join("; ").as_str() {
+        "" => "no options".into(),
+        options => clip_marked(options, OPTIONS_CHARS),
+    }
+}
+
 fn new_background(opened: &Opened, name: &str) -> Response {
     let shown = shown(opened, name);
     let settings = Settings::new(&[]);
     let title = opened.site.title(&["add", &shown.label]);
     let new = format!("{} runs in the background", shown.label);
-    let change = change_background(bare(name), settings.clone(), move |_, _| new.clone());
-    let mut form = opened.form(&title, settings.fields()?, change);
-    form.description = described(&shown);
+    let fields = settings.fields()?;
+    let change = change_background(opened, None, bare(name), settings, move |_, _| new.clone());
+    let mut form = opened.form(&title, fields, change);
+    let mut lines = vec![shown.description()];
+    if opened.entry(name).is_some() {
+        lines.push("It is in the list already. This adds it again with other options.".into());
+    }
+    form.description = escape_literal(&lines.join("\n"));
     show(form)
 }
 
@@ -107,7 +185,7 @@ pub(super) fn background_form(opened: &Opened, entry: &DraftNode) -> Response {
     let title = opened.site.title(&[&shown.label]);
     let fields = settings.fields()?;
     let label = shown.label.clone();
-    let change = change_background(node, settings, move |old, new| {
+    let change = change_background(opened, Some(entry.id()), node, settings, move |old, new| {
         let what = changed_values(old, new);
         what.map_or_else(|| label.clone(), |what| format!("{label}: {what}"))
     });
@@ -122,22 +200,67 @@ pub(super) fn background_form(opened: &Opened, entry: &DraftNode) -> Response {
     show(form?)
 }
 
-/// `text` says what a change from one entry to another did.
+/// `id` is the entry that the page shows, or nothing for a new one. `text` says what a change
+/// from one entry to another did.
 fn change_background(
+    opened: &Opened,
+    id: Option<NodeId>,
     node: Node,
     settings: Settings,
     text: impl Fn(&Node, &Node) -> String + 'static,
 ) -> impl Fn(&mut Draft, &Values) -> Result<Changed, Error> + 'static {
+    let listed: Vec<_> = named(opened.entries(), &node.name)
+        .map(DraftNode::node)
+        .collect();
+    let label = shown(opened, &node.name).label;
     move |draft, values| {
         let new = Node {
             children: settings.read(values)?,
             ..node.clone()
         };
-        let changed = Changed::new(text(&node, &new));
+        let mut changed = Changed::new(text(&node, &new));
         let root = root_id(draft)?;
-        put(draft, root, Some(&node.name), new)?;
+        if let Some(id) = id.filter(|id| draft.entry(*id).is_ok()) {
+            replace(draft, id, new)?;
+            return Ok(changed);
+        }
+        // A new entry, or one that the session has and the saved configuration may not have.
+        let others: Vec<_> = named(draft.entry(root).map_err(message)?.children(), &node.name)
+            .map(|other| (other.id(), other.node()))
+            .collect();
+        if others.iter().any(|(_, other)| *other == new) {
+            return Ok(changed);
+        }
+        if others.is_empty() {
+            put(draft, root, None, new)?;
+            return Ok(changed);
+        }
+        let saved = |entry: &&Node| others.iter().any(|(_, other)| other == *entry);
+        let unsaved = listed.iter().filter(|entry| !saved(entry)).count();
+        let mut old = others.iter().filter(|(_, other)| !listed.contains(other));
+        match (old.next(), old.next()) {
+            // The session changed this one, and no other.
+            (Some((old, was)), None) if id.is_some() && unsaved == 1 => {
+                if listed.len() > 1 || others.len() > 1 {
+                    let title = format!("{label} is saved with other options. Replace them?");
+                    let was = format!("Saved: {}", options_text(was));
+                    changed.question = Question::new(&title, vec![was])?;
+                }
+                replace(draft, *old, new)?;
+            },
+            _ => drop(draft.insert_beside(root, new).map_err(message)?),
+        }
         Ok(changed)
     }
+}
+
+fn replace(draft: &mut Draft, id: NodeId, new: Node) -> Result<(), Error> {
+    if draft.entry(id).map_err(message)?.node() == new {
+        return Ok(());
+    }
+    let change = draft.stage_replace(id, new).map_err(message)?;
+    draft.apply(change, true).map_err(message)?;
+    Ok(())
 }
 
 pub(super) fn overlay(site: &Site) -> Outcome {

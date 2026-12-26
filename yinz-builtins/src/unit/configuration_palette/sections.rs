@@ -438,6 +438,249 @@ fn background_plugins_come_from_the_plugin_list_or_a_file() {
     );
 }
 
+fn link(options: &[(&str, &str)]) -> Node {
+    let options = options.iter().map(|(name, value)| variable(name, value));
+    node("yinz:link", vec![], options.collect())
+}
+
+/// The first cell of each row.
+fn names(editor: &mut Editor) -> Vec<String> {
+    let rows = editor.table().into_iter();
+    rows.map(|cells| cells[0].replace('\\', "")).collect()
+}
+
+/// The saved entries of the section.
+fn saved(editor: &Editor) -> &[Node] {
+    &editor.state.saved[1].children
+}
+
+#[test]
+fn background_entries_for_one_plugin_have_rows_of_their_own() {
+    let long = "x".repeat(200);
+    let state = with(
+        "load_plugins",
+        vec![
+            link(&[]),
+            leaf("mine"),
+            link(&[("cwd", "/src"), ("example", "x")]),
+            link(&[("token", "one")]),
+            link(&[("token", "two")]),
+            link(&[("example", &long)]),
+        ],
+    );
+    let mut editor = Editor::open(state.clone(), "load_plugins");
+    let rows = editor.look();
+    let rows: Vec<_> = rows.iter().filter(|id| id.starts_with("plugin:")).collect();
+    assert_eq!(
+        rows,
+        [
+            "plugin:yinz:link",
+            "plugin:mine",
+            "plugin:2:yinz:link",
+            "plugin:3:yinz:link",
+            "plugin:4:yinz:link",
+            "plugin:5:yinz:link",
+        ]
+    );
+    let shown = names(&mut editor);
+    // Secrets stay hidden, so only the place tells those two apart.
+    assert_eq!(
+        shown[..5],
+        [
+            "link (no options)",
+            "mine",
+            "link (Folder /src; example x)",
+            "link (token (hidden), 3 of 5)",
+            "link (token (hidden), 4 of 5)",
+        ]
+    );
+    assert!(shown[5].starts_with("link (example xxx") && shown[5].len() < 120);
+
+    // The search on the first page tells them apart too.
+    let mut editor = Editor::start(state);
+    editor.search("background plugin link");
+    let found: Vec<_> = editor
+        .table()
+        .into_iter()
+        .filter(|cells| cells[0].ends_with(": yinz:link"))
+        .map(|cells| cells[1].replace('\\', ""))
+        .collect();
+    assert_eq!(found.len(), 5, "{found:?}");
+    let distinct: std::collections::BTreeSet<_> = found.iter().collect();
+    assert_eq!(distinct.len(), 5, "{found:?}");
+}
+
+#[test]
+fn a_page_changes_the_background_entry_that_it_shows() {
+    let first = link(&[("example", "x")]);
+    let second = link(&[("example", "y")]);
+    let state = || with("load_plugins", vec![first.clone(), second.clone()]);
+    let changed = link(&[("example", "z")]);
+    let values = json!({"folder": "", "options": "example z"});
+    for (row, expected) in [
+        ("plugin:yinz:link", [&changed, &second]),
+        ("plugin:2:yinz:link", [&first, &changed]),
+    ] {
+        for destination in [SESSION, PERMANENT] {
+            let mut editor = Editor::open(state(), "load_plugins");
+            editor.choose(row);
+            editor.write(destination, values.clone());
+            editor.written();
+            assert_eq!(entries(&editor).iter().collect::<Vec<_>>(), expected);
+            if destination == PERMANENT {
+                assert_eq!(saved(&editor).iter().collect::<Vec<_>>(), expected);
+            }
+        }
+    }
+    // The same from a search result.
+    let mut editor = Editor::find(
+        state(),
+        "background plugin link",
+        "load_plugins:1:yinz:link",
+    );
+    assert_eq!(editor.field("options")["initialValue"], "example y");
+    editor.submit(values);
+    editor.written();
+    assert_eq!(entries(&editor), [first.clone(), changed]);
+
+    for destination in [SESSION, PERMANENT] {
+        let mut editor = Editor::open(state(), "load_plugins");
+        editor.choose_all(&["plugin:2:yinz:link", "remove"]);
+        editor.apply(destination);
+        editor.written();
+        assert_eq!(entries(&editor), std::slice::from_ref(&first));
+    }
+
+    // An unchanged page of the second one writes nothing.
+    let mut editor = Editor::open(state(), "load_plugins");
+    editor.choose("plugin:2:yinz:link");
+    editor.write(PERMANENT, json!({"folder": "", "options": "example y"}));
+    editor.unchanged();
+}
+
+/// The entries of a list can change while it is on screen.
+#[test]
+fn a_row_never_opens_another_background_entry_for_the_same_plugin() {
+    let [x, y, z] = ["x", "y", "z"].map(|value| link(&[("example", value)]));
+    let mut editor = Editor::open(
+        with("load_plugins", vec![x.clone(), y.clone()]),
+        "load_plugins",
+    );
+    editor.look();
+    let row = editor.handle("plugin:2:yinz:link");
+    editor.state = with("load_plugins", vec![y.clone(), z.clone()]);
+    editor.execute(&row, None).unwrap();
+    assert_eq!(editor.field("options")["initialValue"], "example y");
+
+    let mut editor = Editor::open(with("load_plugins", vec![x.clone(), y]), "load_plugins");
+    editor.look();
+    let row = editor.handle("plugin:2:yinz:link");
+    editor.state = with("load_plugins", vec![x.clone()]);
+    let error = editor.execute(&row, None).unwrap_err();
+    assert_eq!(error, "The entry is no longer there");
+
+    // The only entry of a plugin is still the one that the row is for.
+    let mut editor = Editor::open(with("load_plugins", vec![x]), "load_plugins");
+    editor.look();
+    let row = editor.handle("plugin:yinz:link");
+    editor.state = with("load_plugins", vec![z]);
+    editor.execute(&row, None).unwrap();
+    assert_eq!(editor.field("options")["initialValue"], "example z");
+}
+
+/// Save what only the session changed.
+#[test]
+fn saving_one_of_several_background_entries_keeps_the_others() {
+    let [x, y, z] = ["x", "y", "z"].map(|value| link(&[("example", value)]));
+    let state = |session: &[&Node], file: &[&Node]| {
+        let list = |nodes: &[&Node]| nodes.iter().map(|node| (*node).clone()).collect();
+        let mut state = with("load_plugins", list(session));
+        state.saved[1].children = list(file);
+        state
+    };
+    let save = |state: ConfigurationSnapshot, row: &str, options: &str| {
+        let mut editor = Editor::open(state, "load_plugins");
+        editor.choose(row);
+        let only = "Only this session has it. It is not saved.";
+        let not_saved = editor.description().contains(only);
+        editor.write(PERMANENT, json!({"folder": "", "options": options}));
+        (editor, not_saved)
+    };
+    // One entry changed in the session, so it takes the place of the saved one after a question.
+    let (mut editor, not_saved) = save(
+        state(&[&x, &z], &[&x, &y]),
+        "plugin:2:yinz:link",
+        "example z",
+    );
+    assert!(not_saved);
+    assert_eq!(
+        editor.question(),
+        "link is saved with other options. Replace them?"
+    );
+    assert_eq!(editor.description(), "Saved: example y");
+    assert!(editor.writes.is_empty());
+    editor.approve();
+    editor.written();
+    assert_eq!(saved(&editor), [x.clone(), z.clone()]);
+
+    // The session has one more, and which entry it came from is not known.
+    let (editor, not_saved) = save(state(&[&x, &z], &[&x]), "plugin:2:yinz:link", "example z");
+    assert!(not_saved);
+    editor.written();
+    assert_eq!(saved(&editor), [x.clone(), z.clone()]);
+
+    // This one is saved, and only the other is not.
+    let (editor, not_saved) = save(state(&[&x, &z], &[&x, &y]), "plugin:yinz:link", "example x");
+    assert!(!not_saved);
+    editor.unchanged();
+    assert_eq!(saved(&editor), [x, y]);
+}
+
+#[test]
+fn a_plugin_that_runs_already_is_added_beside_its_other_entries() {
+    let file = "file:///x/plugin.kdl";
+    let with_options = |options: Vec<Node>| node(file, vec![], options);
+    let state = || with("load_plugins", vec![leaf(file)]);
+    let add = |state, options: &str, destination| {
+        let mut editor = Editor::open(state, "load_plugins");
+        editor.choose_all(&["add", "file"]);
+        editor.submit(json!({"file": "/x/plugin.kdl"}));
+        let line = "It is in the list already. This adds it again with other options.";
+        assert!(editor.description().ends_with(line));
+        editor.write(destination, json!({"folder": "", "options": options}));
+        editor
+    };
+    let added = with_options(vec![variable("speed", "2")]);
+    for destination in [SESSION, PERMANENT] {
+        let editor = add(state(), "speed 2", destination);
+        editor.written();
+        assert_eq!(entries(&editor), [leaf(file), added.clone()]);
+        if destination == PERMANENT {
+            assert_eq!(saved(&editor), [leaf(file), added.clone()]);
+        }
+        // The same entry again changes nothing.
+        add(state(), "", destination).unchanged();
+    }
+}
+
+#[test]
+fn the_advanced_editor_opens_the_background_entry_of_the_page() {
+    let complex = |value: &str| {
+        let both = node("example", vec![json!(value), json!("more")], vec![]);
+        node("yinz:link", vec![], vec![both])
+    };
+    let state = with("load_plugins", vec![complex("x"), complex("y")]);
+    for (row, value) in [("plugin:yinz:link", "x"), ("plugin:2:yinz:link", "y")] {
+        let mut editor = Editor::open(state.clone(), "load_plugins");
+        editor.choose_all(&[row, "advanced"]);
+        editor.look();
+        let shown = json!(editor.found).to_string() + &editor.view.to_string();
+        let other = if value == "x" { "y" } else { "x" };
+        assert!(shown.contains(&format!("{value} more")), "{shown}");
+        assert!(!shown.contains(&format!("{other} more")), "{shown}");
+    }
+}
+
 #[test]
 fn a_built_in_background_plugin_comes_back_after_its_removal() {
     let state = with("load_plugins", vec![leaf("yinz:link")]);
