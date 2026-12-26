@@ -1340,12 +1340,33 @@ fn every_launch_path_gives_a_pane_only_to_a_plugin_that_declares_one() {
     }
 }
 
-/// G5: a headless plugin has no pane for a new pane to go near, so one it opens without focus is
-/// placed against its client rather than against a pane it does not have.
+/// G5: a headless plugin has no pane for a new pane to go near, so one it opens is placed against
+/// its client rather than against a pane it does not have. A plugin with a pane has the new one
+/// opened beside it, and the target says whether the request asked for the focus to be left alone.
 #[test]
 fn a_headless_plugin_opens_panes_against_its_client() {
-    use yinz_bus::pty::ClientTabIndexOrPaneId;
-    for surface in [Surface::Headless, Surface::Pane] {
+    use yinz_bus::pty::ClientTabIndexOrPaneId as Target;
+    let client = crate::test_env::test_env().client_id;
+    let own_pane = PaneId::Plugin(crate::test_env::test_env().plugin_id);
+    for (surface, near_current_pane, no_focus, expected) in [
+        (
+            Surface::Headless,
+            false,
+            true,
+            Target::ClientIdNoFocus(client),
+        ),
+        (
+            Surface::Headless,
+            true,
+            true,
+            Target::ClientIdNoFocus(client),
+        ),
+        (Surface::Headless, true, false, Target::ClientId(client)),
+        (Surface::Pane, false, true, Target::PaneIdNoFocus(own_pane)),
+        (Surface::Pane, true, true, Target::PaneIdNoFocus(own_pane)),
+        (Surface::Pane, true, false, Target::PaneId(own_pane)),
+    ] {
+        let case = format!("{surface:?}, near={near_current_pane}, no_focus={no_focus}");
         let (to_pty, pty) = channels::unbounded();
         let mut env = crate::test_env::test_env();
         env.surface = surface;
@@ -1373,8 +1394,8 @@ fn a_headless_plugin_opens_panes_against_its_client() {
                     direction: None,
                     command: None,
                     pane_name: None,
-                    near_current_pane: false,
-                    no_focus: true,
+                    near_current_pane,
+                    no_focus,
                     borderless: None,
                     tab_id: None,
                 },
@@ -1382,12 +1403,7 @@ fn a_headless_plugin_opens_panes_against_its_client() {
             ),
         )
         .unwrap();
-        let placement = placed.join().unwrap();
-        let expected = match surface {
-            Surface::Headless => ClientTabIndexOrPaneId::ClientIdNoFocus(env.client_id),
-            Surface::Pane => ClientTabIndexOrPaneId::PaneId(PaneId::Plugin(env.plugin_id)),
-        };
-        assert_eq!(placement, expected, "{surface:?}");
+        assert_eq!(placed.join().unwrap(), expected, "{case}");
     }
 }
 
