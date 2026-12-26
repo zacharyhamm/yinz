@@ -208,6 +208,7 @@ impl Server {
                                         journal::atomic_json(
                                             &snapshot,
                                             &SessionMigrationSnapshot {
+                                                terminals: vec![],
                                                 format: SESSION_MIGRATION_FORMAT,
                                                 operation: request.operation.clone(),
                                                 inventory: transferable(),

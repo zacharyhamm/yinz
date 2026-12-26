@@ -18,6 +18,7 @@ fn relative_data_directory_and_interrupted_snapshot_become_absolute() {
         store.directory.join("snapshot.json")
     );
     let snapshot = SessionMigrationSnapshot {
+        terminals: vec![],
         format: SESSION_MIGRATION_FORMAT,
         operation: operation.clone(),
         inventory: SessionMigrationInventory {
@@ -411,6 +412,37 @@ fn old_journals_default_to_stable_and_reject_prerelease_starts() {
     let resumed = Store::open(&socket, &data, &operation).unwrap();
     assert_eq!(resumed.journal.channel, ReleaseChannel::Stable);
     assert_eq!(resumed.journal.operation, operation);
+}
+
+/// Journals of v0.1.3 and earlier do not say which process had a recorded pid.
+#[test]
+fn server_incarnations_are_absent_from_old_journals_and_survive_a_save() {
+    let root = tempfile::tempdir().unwrap();
+    let socket = root.path().join("session");
+    let data = root.path().join("data");
+    let operation = uuid::Uuid::new_v4().to_string();
+    let store = Store::open(&socket, &data, &operation).unwrap();
+    let written = serde_json::to_value(&store.journal).unwrap();
+    for field in [
+        "source_incarnation",
+        "replacement_incarnation",
+        "recovery_source_incarnation",
+    ] {
+        assert!(written.get(field).is_none(), "{field}");
+    }
+    drop(store);
+    let mut store = Store::open(&socket, &data, &operation).unwrap();
+    assert_eq!(store.journal.source_incarnation, None);
+    let incarnation = yinz_process::liveness::incarnation(std::process::id()).unwrap();
+    store.journal.source_incarnation = Some(incarnation.clone());
+    store.journal.replacement_incarnation = Some(incarnation.clone());
+    store.journal.recovery_source_incarnation = Some(incarnation.clone());
+    store.save().unwrap();
+    drop(store);
+    let journal = Store::open(&socket, &data, &operation).unwrap().journal;
+    assert_eq!(journal.source_incarnation, Some(incarnation.clone()));
+    assert_eq!(journal.replacement_incarnation, Some(incarnation.clone()));
+    assert_eq!(journal.recovery_source_incarnation, Some(incarnation));
 }
 
 /// Journals written before native restart (#257) have no native records and still open;

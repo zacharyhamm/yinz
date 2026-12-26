@@ -1,5 +1,6 @@
 //! Conservative process-exit observations for recoverable ownership transfers.
 use yinz_runtime::errors::prelude::*;
+use yinz_types::session_migration::ProcessIncarnation;
 
 /// A missing PID or an observed zombie (or reaping) process cannot retain server descriptors. A live
 /// reused PID is deliberately indistinguishable from the original owner here:
@@ -13,6 +14,63 @@ pub fn has_exited(pid: u32) -> Result<bool> {
         Ok(()) => Ok(true),
     };
     observe_exit(signal_probe, || terminated(raw))
+}
+
+/// What tells the process that has `pid` now from every other one that gets it. An error if it
+/// has exited.
+pub fn incarnation(pid: u32) -> Result<ProcessIncarnation> {
+    anyhow::ensure!(!has_exited(pid)?, "process {pid} has exited");
+    let id = sysinfo::Pid::from_u32(pid);
+    let mut system = sysinfo::System::new();
+    system.refresh_processes_specifics(
+        sysinfo::ProcessesToUpdate::Some(&[id]),
+        true,
+        sysinfo::ProcessRefreshKind::nothing(),
+    );
+    let started = system
+        .process(id)
+        .and_then(crate::process_start::start_token)
+        .with_context(|| format!("read when process {pid} started"))?;
+    Ok(ProcessIncarnation {
+        started,
+        boot: boot()?,
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn boot() -> Result<Option<String>> {
+    let id =
+        std::fs::read_to_string("/proc/sys/kernel/random/boot_id").context("read the boot id")?;
+    Ok(Some(id.trim().to_owned()))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn boot() -> Result<Option<String>> {
+    Ok(None)
+}
+
+/// [`has_exited`] for the process that had `pid` when `recorded` was read: another process that
+/// has the pid now proves that one gone. Without a record, any live process counts as it.
+pub fn incarnation_has_exited(pid: u32, recorded: Option<&ProcessIncarnation>) -> Result<bool> {
+    if has_exited(pid)? {
+        return Ok(true);
+    }
+    let Some(recorded) = recorded else {
+        return Ok(false);
+    };
+    match incarnation(pid) {
+        Ok(current) => Ok(is_another(recorded, &current)),
+        // It can exit in between.
+        Err(error) => match has_exited(pid) {
+            Ok(true) => Ok(true),
+            _ => Err(error),
+        },
+    }
+}
+
+fn is_another(recorded: &ProcessIncarnation, current: &ProcessIncarnation) -> bool {
+    recorded.started != current.started
+        || matches!((&recorded.boot, &current.boot), (Some(then), Some(now)) if then != now)
 }
 
 /// Whether the process has terminated and only waits to be reaped, or `None` when it could not

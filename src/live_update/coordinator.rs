@@ -1,3 +1,5 @@
+mod ending;
+
 use super::*;
 use super::{
     journal::{same_installation, Journal, Participant, Phase, Route, Store},
@@ -480,8 +482,7 @@ fn execute(
     let inventory: Inventory =
         serde_json::from_value(source.request(&operation, Command::Inventory)?)
             .context("decode source session inventory")?;
-    store.journal.source = Some(inventory.clone());
-    store.save()?;
+    record_source(store, &inventory)?;
     source.request(
         &operation,
         Command::Notify {
@@ -1295,8 +1296,7 @@ pub(super) fn execute_release(
     release: update::Release,
 ) -> Result<()> {
     let operation = store.journal.operation.clone();
-    store.journal.source = Some(inventory.clone());
-    store.save()?;
+    record_source(store, &inventory)?;
     let target = update::version(&release.tag_name)?;
     anyhow::ensure!(
         release.source.is_some() || update::version(&inventory.running_version)? <= target,
@@ -2485,11 +2485,62 @@ fn source_identity(store: &Store) -> Result<yinz_types::session_update::ServerId
         .context("missing source process incarnation")
 }
 
-/// A missing or exited process cannot retain ownership. A live PID may have
-/// been reused and is never authority to signal or steal its terminals.
-fn ensure_process_dead(identity: &yinz_types::session_update::ServerIdentity) -> Result<()> {
-    anyhow::ensure!(yinz_process::liveness::has_exited(identity.server_pid)?,
-        "recorded server pid {} is still present or reused; its incarnation must be inspected before recovery",identity.server_pid);
+/// A server that the journal names.
+#[derive(Clone, Debug)]
+struct RecordedServer {
+    identity: yinz_types::session_update::ServerIdentity,
+    incarnation: Option<yinz_types::session_migration::ProcessIncarnation>,
+}
+
+/// The server that has the source's terminals: the original one, or the one that a recovery
+/// started in its place.
+fn source_server(store: &Store) -> Result<RecordedServer> {
+    let journal = &store.journal;
+    Ok(RecordedServer {
+        identity: source_identity(store)?,
+        incarnation: if journal.recovery_source_identity.is_some() {
+            journal.recovery_source_incarnation.clone()
+        } else {
+            journal.source_incarnation.clone()
+        },
+    })
+}
+
+fn replacement_server(store: &Store) -> Option<RecordedServer> {
+    Some(RecordedServer {
+        identity: store.journal.replacement_identity.clone()?,
+        incarnation: store.journal.replacement_incarnation.clone(),
+    })
+}
+
+/// What tells the process of a server that has just answered from a later one. Without it, a
+/// reused pid keeps a recovery waiting, so a failure is only logged.
+fn read_incarnation(
+    identity: &yinz_types::session_update::ServerIdentity,
+) -> Option<yinz_types::session_migration::ProcessIncarnation> {
+    yinz_process::liveness::incarnation(identity.server_pid)
+        .context("identify the process of an update server")
+        .to_log()
+        .ok()
+}
+
+fn record_source(store: &mut Store, inventory: &Inventory) -> Result<()> {
+    store.journal.source_incarnation =
+        read_incarnation(&server_identity(inventory)).or(store.journal.source_incarnation.take());
+    store.journal.source = Some(inventory.clone());
+    store.save()
+}
+
+/// A missing or exited process cannot retain ownership, nor can one whose pid another process
+/// has. Without a recorded incarnation, a live PID may have been reused and is never authority
+/// to signal or steal its terminals.
+fn ensure_process_dead(server: &RecordedServer) -> Result<()> {
+    let pid = server.identity.server_pid;
+    anyhow::ensure!(
+        yinz_process::liveness::incarnation_has_exited(pid, server.incarnation.as_ref())?,
+        "recorded server pid {pid} is still present or reused; its incarnation must be inspected \
+         before recovery"
+    );
     Ok(())
 }
 
@@ -2615,8 +2666,8 @@ fn nothing_released(store: &Store) -> bool {
 }
 
 fn source_exited(store: &Store) -> bool {
-    source_identity(store)
-        .and_then(|identity| ensure_process_dead(&identity))
+    source_server(store)
+        .and_then(|server| ensure_process_dead(&server))
         .is_ok()
 }
 
@@ -2662,7 +2713,7 @@ fn recreate_source(paths: &yinz_runtime::RuntimePaths, store: &mut Store) -> Res
         "cannot cold-roll back a committed handoff"
     );
     anyhow::ensure!(!store.journal.source_restored,"the restored source already resumed input; use normal session recovery instead of replaying its stale update snapshot");
-    ensure_process_dead(&source_identity(store)?)?;
+    ensure_process_dead(&source_server(store)?)?;
     store.phase(Phase::Recovering)?;
     let operation = store.journal.operation.clone();
     let mut destination = locate_server(store, true)?;
@@ -2688,8 +2739,8 @@ fn recreate_source(paths: &yinz_runtime::RuntimePaths, store: &mut Store) -> Res
             }
             destination.request(&operation, Command::AbortMigration)?;
         }
-    } else if let Some(identity) = &store.journal.replacement_identity {
-        ensure_process_dead(identity)?;
+    } else if let Some(replacement) = replacement_server(store) {
+        ensure_process_dead(&replacement)?;
     }
     release_cold_snapshot(store)?;
     forget_agent_tracking(store, true).context("omit agent tracking from a cold recovery")?;
@@ -2719,7 +2770,9 @@ fn recreate_source(paths: &yinz_runtime::RuntimePaths, store: &mut Store) -> Res
         .executable
         .clone();
     let mut recovery = start_server_at(&executable, &socket)?;
-    store.journal.recovery_source_identity = Some(query_identity(&mut recovery, &operation)?);
+    let identity = query_identity(&mut recovery, &operation)?;
+    store.journal.recovery_source_incarnation = read_incarnation(&identity);
+    store.journal.recovery_source_identity = Some(identity);
     for client in &store
         .journal
         .source
@@ -2852,6 +2905,8 @@ fn record_listener(store: &mut Store, replacement: &mut Connection) -> Result<()
             "source and replacement refer to the same server"
         );
     }
+    store.journal.replacement_incarnation =
+        read_incarnation(&identity).or(store.journal.replacement_incarnation.take());
     store.journal.replacement_identity = Some(identity);
     store.save()
 }
@@ -2879,18 +2934,15 @@ fn public_socket(journal: &Journal) -> std::path::PathBuf {
 }
 
 fn locate_server(store: &Store, replacement: bool) -> Result<Option<Connection>> {
-    let expected = if replacement {
-        store.journal.replacement_identity.clone()
+    let server = if replacement {
+        replacement_server(store)
     } else {
-        store
-            .journal
-            .recovery_source_identity
-            .clone()
-            .or_else(|| store.journal.source.as_ref().map(server_identity))
+        source_server(store).ok()
     };
-    let Some(expected) = expected else {
+    let Some(server) = server else {
         return Ok(None);
     };
+    let expected = &server.identity;
     let retired = store
         .journal
         .source_socket
@@ -2913,13 +2965,18 @@ fn locate_server(store: &Store, replacement: bool) -> Result<Option<Connection>>
             continue;
         };
         match query_identity(&mut connection, &store.journal.operation) {
-            Ok(identity) if identity == expected => return Ok(Some(connection)),
+            Ok(identity) if &identity == expected => return Ok(Some(connection)),
             // Reading a name is never authority to mutate the unrelated session
             // that may now own it, including after a PID has been reused.
             _ => continue,
         }
     }
-    if replacement || yinz_process::liveness::has_exited(expected.server_pid)? {
+    if replacement
+        || yinz_process::liveness::incarnation_has_exited(
+            expected.server_pid,
+            server.incarnation.as_ref(),
+        )?
+    {
         return Ok(None);
     }
     // The source can be renamed until it is paused, and the journal learns its new name only
@@ -2936,7 +2993,7 @@ fn locate_server(store: &Store, replacement: bool) -> Result<Option<Connection>>
         }
         if let Ok(mut connection) = Connection::connect(&entry.path())
             && query_identity(&mut connection, &store.journal.operation)
-                .is_ok_and(|identity| identity == expected)
+                .is_ok_and(|identity| &identity == expected)
         {
             return Ok(Some(connection));
         }
@@ -3083,7 +3140,7 @@ fn commit_participant(
                 }
             }
             if source.is_none() {
-                ensure_process_dead(&source_identity(store)?)?;
+                ensure_process_dead(&source_server(store)?)?;
                 let release: update::Release = serde_json::from_value(
                     store
                         .journal
@@ -3319,15 +3376,9 @@ fn finish_retired(
             "source session is not retired; retain installation backups"
         );
     } else {
-        ensure_process_dead(&source_identity(store)?)?;
+        ensure_process_dead(&source_server(store)?)?;
     }
-    ensure_process_dead(
-        store
-            .journal
-            .replacement_identity
-            .as_ref()
-            .context("missing replacement incarnation")?,
-    )?;
+    ensure_process_dead(&replacement_server(store).context("missing replacement incarnation")?)?;
     for index in unique_participants(&store.journal) {
         let participant = &store.journal.participants[index];
         if participant.state == "committed" {
@@ -3405,7 +3456,7 @@ fn finish_forward(
         if let Some(source) = source.as_deref_mut() {
             reconnect_clients(store, source, replacement)?;
         } else {
-            ensure_process_dead(&source_identity(store)?)
+            ensure_process_dead(&source_server(store)?)
                 .context("source attachment ownership remains uncertain")?;
             let ready: Vec<_> = inventory
                 .clients
@@ -3511,10 +3562,10 @@ fn release_destination(store: &Store, destination: &mut Connection, original: &s
 
 /// [`ensure_process_dead`] for a server whose connection was just lost: it closes its connections
 /// a moment before its process is gone.
-fn await_process_death(identity: &yinz_types::session_update::ServerIdentity) -> Result<()> {
+fn await_process_death(server: &RecordedServer) -> Result<()> {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
-        let dead = ensure_process_dead(identity);
+        let dead = ensure_process_dead(server);
         if dead.is_ok() || Instant::now() >= deadline {
             return dead;
         }
@@ -3558,11 +3609,11 @@ fn recover(
             found = locate_server(store, true)?;
             if let Some(destination) = found.as_mut() {
                 release_destination(store, destination, &original)?;
-            } else if let Some(identity) = &store.journal.replacement_identity {
+            } else if let Some(server) = replacement_server(store) {
                 if lost {
-                    await_process_death(identity)
+                    await_process_death(&server)
                 } else {
-                    ensure_process_dead(identity)
+                    ensure_process_dead(&server)
                 }
                 .context("replacement ownership is uncertain")?;
                 if store.journal.snapshot.exists() && !store.journal.source_restored {
@@ -3661,12 +3712,8 @@ fn recover(
             && let Err(error) = destination.kill()
         {
             // It has given everything back, so it only has to be gone.
-            let identity = store
-                .journal
-                .replacement_identity
-                .as_ref()
-                .context("missing replacement incarnation")?;
-            await_process_death(identity).context(error)?;
+            let server = replacement_server(store).context("missing replacement incarnation")?;
+            await_process_death(&server).context(error)?;
         }
         anyhow::ensure!(
             failures.is_empty(),

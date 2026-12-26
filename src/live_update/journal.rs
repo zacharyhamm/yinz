@@ -5,6 +5,7 @@ use std::{
     io::Write,
     path::PathBuf,
 };
+use yinz_types::session_migration::ProcessIncarnation;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Phase {
@@ -81,6 +82,14 @@ pub struct Journal {
     pub replacement: Option<yinz_types::session_update::Inventory>,
     #[serde(default)]
     pub replacement_identity: Option<yinz_types::session_update::ServerIdentity>,
+    /// Tell the servers recorded here from processes that got their pids later. Absent if they
+    /// could not be read, and from the journals of v0.1.3 and earlier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_incarnation: Option<ProcessIncarnation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replacement_incarnation: Option<ProcessIncarnation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_source_incarnation: Option<ProcessIncarnation>,
     /// A restarted old-generation server recovering a pre-commit source crash.
     #[serde(default)]
     pub recovery_source_identity: Option<yinz_types::session_update::ServerIdentity>,
@@ -398,6 +407,9 @@ impl Store {
                 replacement: None,
                 replacement_identity: None,
                 recovery_source_identity: None,
+                source_incarnation: None,
+                replacement_incarnation: None,
+                recovery_source_incarnation: None,
                 source_restored: false,
                 handoff_committed: false,
                 migration: None,

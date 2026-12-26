@@ -152,6 +152,35 @@ pub struct SessionMigrationSnapshot {
     pub mapping: SessionMigrationMap,
     pub errors: Vec<String>,
     pub ownership: Vec<(PaneId, MigrationOwnership)>,
+    /// What runs each terminal, so that a recovery can tell whether anything is left of it.
+    /// Absent from the snapshots of v0.1.3 and earlier. A terminal without an entry is unknown.
+    #[serde(default)]
+    pub terminals: Vec<(PaneId, TerminalOwner)>,
+}
+
+/// Where the program of a terminal runs.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub enum TerminalOwner {
+    /// Its command has ended and only its output is kept.
+    Held,
+    /// On another host, which only its broker can speak for.
+    Remote,
+    Supervisor {
+        pid: u32,
+        /// `None` if it could not be read. The pid alone cannot be told from a reused one.
+        #[serde(default)]
+        incarnation: Option<ProcessIncarnation>,
+    },
+}
+
+/// Tells a process from every other one that had or will have its pid.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProcessIncarnation {
+    /// When it started, in the unit of the operating system. Not a timestamp.
+    pub started: u64,
+    /// The boot that `started` counts from, on Linux.
+    #[serde(default)]
+    pub boot: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]

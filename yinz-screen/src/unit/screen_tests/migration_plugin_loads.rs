@@ -198,6 +198,7 @@ fn a_recovered_source_places_late_plugin_panes_in_what_it_restored() {
     migration::save_snapshot(
         &path,
         &SessionMigrationSnapshot {
+            terminals: vec![],
             format: SESSION_MIGRATION_FORMAT,
             operation: operation.clone(),
             inventory,

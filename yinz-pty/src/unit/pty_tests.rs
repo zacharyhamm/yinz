@@ -5984,6 +5984,7 @@ fn adoption_records_missing_terminal_state_before_taking_ownership() {
     let path = directory.path().join("migration.json");
     let id = PaneId::Terminal(TerminalId::new(23));
     let snapshot = SessionMigrationSnapshot {
+        terminals: vec![],
         format: SESSION_MIGRATION_FORMAT,
         operation: operation.clone(),
         inventory: migration_inventory(),
@@ -6046,6 +6047,7 @@ fn migration_reconciles_partial_source_release_without_killing_or_releasing_abse
     let path = directory.path().join("migration.json");
     let source_panes: Vec<_> = ids.iter().copied().map(PaneId::Terminal).collect();
     let snapshot = SessionMigrationSnapshot {
+        terminals: vec![],
         format: SESSION_MIGRATION_FORMAT,
         operation: operation.clone(),
         inventory: migration_inventory(),
@@ -6200,6 +6202,7 @@ fn migration_snapshot_with_states(
 ) -> yinz_types::session_migration::SessionMigrationSnapshot {
     use yinz_types::session_migration::*;
     SessionMigrationSnapshot {
+        terminals: vec![],
         format: SESSION_MIGRATION_FORMAT,
         operation: operation.to_owned(),
         inventory: migration_inventory(),
@@ -7184,7 +7187,7 @@ impl ReleasedMigration {
         let directory = tempfile::tempdir_in(yinz_test_support::synced_fixture_parent()).unwrap();
         let path = directory.path().join("migration.json");
         let slots = MIGRATED.map(PaneId::Terminal);
-        let snapshot = migration_snapshot_with_states(
+        let mut snapshot = migration_snapshot_with_states(
             &operation,
             MigrationPhase::Releasing,
             slots.to_vec(),
@@ -7199,6 +7202,7 @@ impl ReleasedMigration {
             &slots,
             MigrationOwnership::Source,
         );
+        snapshot.terminals = Self::terminals();
         yinz_bus::migration::save_snapshot(&path, &snapshot).unwrap();
         let mut released = Self {
             mock,
@@ -7227,6 +7231,20 @@ impl ReleasedMigration {
 
     fn supervisor(id: TerminalId) -> ProcessId {
         ProcessId::new(100 + id.get())
+    }
+
+    fn terminals() -> Vec<(PaneId, yinz_types::session_migration::TerminalOwner)> {
+        MIGRATED
+            .map(|id| {
+                (
+                    PaneId::Terminal(id),
+                    yinz_types::session_migration::TerminalOwner::Supervisor {
+                        pid: Self::supervisor(id).get(),
+                        incarnation: None,
+                    },
+                )
+            })
+            .to_vec()
     }
 
     fn snapshot(&self) -> yinz_types::session_migration::SessionMigrationSnapshot {
@@ -7364,6 +7382,28 @@ fn migration_gives_up_a_lost_terminal_after_an_aborted_attempt() {
         let adopted = migration.adopt().unwrap();
         migration.assert_given_up(lost, &adopted, "\r\n");
     }
+}
+
+/// A recovery proves from this list that nothing is left, whoever wrote the snapshot last.
+#[test]
+fn migration_release_and_adoption_keep_what_runs_each_terminal() {
+    let mut migration = ReleasedMigration::new();
+    assert_eq!(
+        migration.snapshot().terminals,
+        ReleasedMigration::terminals()
+    );
+    migration.adopt().unwrap_err();
+    assert_eq!(
+        migration.snapshot().terminals,
+        ReleasedMigration::terminals()
+    );
+    migration.set_reachable(&MIGRATED);
+    migration.abort();
+    migration.adopt().unwrap();
+    assert_eq!(
+        migration.snapshot().terminals,
+        ReleasedMigration::terminals()
+    );
 }
 
 /// Giving up a terminal whose process may still run would abandon it, so every doubt fails the

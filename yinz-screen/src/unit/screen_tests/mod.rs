@@ -293,6 +293,8 @@ struct FakeInputOutput {
     /// How many upcoming `write_private_file` calls fail, as the real backend's do for an
     /// unsafe dump folder.
     failing_private_writes: Arc<std::sync::atomic::AtomicUsize>,
+    /// The supervisor of each terminal. The backend refuses the address of any other.
+    supervisors: HashMap<TerminalId, ProcessId>,
 }
 
 impl SupervisorThemeHooks for FakeInputOutput {}
@@ -358,6 +360,33 @@ impl TerminalProcesses for FakeInputOutput {
 }
 
 impl TerminalSupervision for FakeInputOutput {
+    fn terminal_migration_address(
+        &self,
+        terminal_id: TerminalId,
+    ) -> Result<yinz_bus::os_input_output::ReleasedPane> {
+        let host_pid = self
+            .supervisors
+            .get(&terminal_id)
+            .context("this terminal has no address")?;
+        Ok(yinz_bus::os_input_output::ReleasedPane::Local(
+            yinz_bus::os_input_output::ReleasedPtyHost {
+                host_id: yinz_types::internal_ids::SupervisorId::new(format!("host-{terminal_id}")),
+                host_pid: *host_pid,
+                control_socket: None,
+            },
+        ))
+    }
+
+    fn process_incarnation(
+        &self,
+        pid: ProcessId,
+    ) -> Result<yinz_types::session_migration::ProcessIncarnation> {
+        Ok(yinz_types::session_migration::ProcessIncarnation {
+            started: u64::from(pid.get()) * 10,
+            boot: None,
+        })
+    }
+
     fn terminal_for_pane_ref(
         &self,
         reference: &yinz_types::internal_ids::SupervisorId,

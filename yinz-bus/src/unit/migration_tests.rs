@@ -3,6 +3,7 @@ use yinz_types::internal_ids::SessionName;
 
 fn snapshot(operation: &str) -> SessionMigrationSnapshot {
     SessionMigrationSnapshot {
+        terminals: vec![],
         format: SESSION_MIGRATION_FORMAT,
         operation: operation.into(),
         inventory: SessionMigrationInventory {

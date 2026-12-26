@@ -750,7 +750,8 @@ impl Screen {
                             .is_none_or(|active| active == operation),
                         "another session migration is preparing"
                     );
-                    let (inventory, prepared, _, held) = self.migration_inventory(client)?;
+                    let (inventory, prepared, ids, held) = self.migration_inventory(client)?;
+                    let terminals = self.core.terminal_owners(&ids, &held);
                     let document = SessionMigrationSnapshot {
                         format: SESSION_MIGRATION_FORMAT,
                         operation: operation.clone(),
@@ -760,6 +761,7 @@ impl Screen {
                         mapping: Default::default(),
                         errors: vec![],
                         ownership: vec![],
+                        terminals,
                     };
                     migration::save_snapshot(&snapshot, &document)?;
                     self.revoke_provisional_epoch();
@@ -2079,6 +2081,7 @@ impl super::MigrationController {
                 mapping: Default::default(),
                 errors: vec![],
                 ownership: vec![],
+                terminals: vec![],
             },
             prepared: vec![],
             held: HashMap::new(),
@@ -2424,6 +2427,55 @@ impl super::ScreenCore {
         })
     }
 
+    /// What runs each terminal before any of them is paused. One whose address the backend
+    /// refuses gets no entry: the pause asks for the same address and decides then.
+    fn terminal_owners(
+        &self,
+        terminals: &[TerminalId],
+        held: &HashMap<TerminalId, HeldTerminal>,
+    ) -> Vec<(PaneId, TerminalOwner)> {
+        terminals
+            .iter()
+            .filter_map(|id| {
+                let owner = if held.contains_key(id) {
+                    TerminalOwner::Held
+                } else {
+                    let address = self
+                        .bus
+                        .os_input
+                        .as_ref()?
+                        .terminal_migration_address(*id)
+                        .with_context(|| format!("record what runs terminal_{id}"));
+                    match address {
+                        Ok(address) => self.terminal_owner(&address),
+                        Err(error) => {
+                            log::warn!("{error:#}");
+                            return None;
+                        },
+                    }
+                };
+                Some((PaneId::Terminal(*id), owner))
+            })
+            .collect()
+    }
+
+    fn terminal_owner(&self, address: &crate::os_input_output::ReleasedPane) -> TerminalOwner {
+        use crate::os_input_output::ReleasedPane;
+        match address {
+            ReleasedPane::Held(_) => TerminalOwner::Held,
+            ReleasedPane::Remote(_) => TerminalOwner::Remote,
+            ReleasedPane::Local(host) => TerminalOwner::Supervisor {
+                pid: host.host_pid.get(),
+                incarnation: self.bus.os_input.as_ref().and_then(|os| {
+                    os.process_incarnation(host.host_pid)
+                        .with_context(|| format!("identify supervisor {}", host.host_pid))
+                        .to_log()
+                        .ok()
+                }),
+            },
+        }
+    }
+
     fn migration_tab_snapshot(
         &self,
         agents: &super::AgentController,
@@ -2616,6 +2668,10 @@ impl super::MigrationController {
             state.snapshot.ownership = addresses
                 .keys()
                 .map(|id| (PaneId::Terminal(*id), MigrationOwnership::Source))
+                .collect();
+            state.snapshot.terminals = addresses
+                .iter()
+                .map(|(id, address)| (PaneId::Terminal(*id), core.terminal_owner(address)))
                 .collect();
             anyhow::ensure!(
                 Instant::now() < state.deadline,

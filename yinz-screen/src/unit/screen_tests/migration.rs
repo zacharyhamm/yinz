@@ -2,7 +2,7 @@ use super::*;
 use yinz_bus::migration::{self, ScreenRequest};
 use yinz_types::{
     internal_ids::{PluginId, SessionName, SupervisorId},
-    session_migration::MigrationPhase,
+    session_migration::{MigrationPhase, ProcessIncarnation, TerminalOwner},
 };
 
 fn operation() -> String {
@@ -124,6 +124,23 @@ fn migration_accepts_incomplete_terminal_parser_before_release() {
 fn releasing_the_last_tab_retains_source_server_and_durable_recovery_state() {
     let (mut screen, _held, server) =
         create_new_screen_with_capture(Size { cols: 80, rows: 24 }, false, false, true, true);
+    let terminal = PaneId::Terminal(TerminalId::new(1));
+    let supervisor = |pid| {
+        vec![(
+            terminal,
+            TerminalOwner::Supervisor {
+                pid,
+                incarnation: Some(ProcessIncarnation {
+                    started: u64::from(pid) * 10,
+                    boot: None,
+                }),
+            },
+        )]
+    };
+    screen.core.bus.os_input = Some(Box::new(FakeInputOutput {
+        supervisors: HashMap::from([(TerminalId::new(1), ProcessId::new(41))]),
+        ..Default::default()
+    }));
     new_tab(&mut screen, 1, TabId::new(0));
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("session.json");
@@ -139,10 +156,12 @@ fn releasing_the_last_tab_retains_source_server_and_durable_recovery_state() {
         reply,
     });
     assert!(screen.transfer.migration.is_some());
-    assert_eq!(
-        migration::load_snapshot(&path, &operation).unwrap().phase,
-        MigrationPhase::Prepared
-    );
+    // If the source dies now, this is all that says what ran.
+    let first = migration::load_snapshot(&path, &operation).unwrap();
+    assert_eq!(first.phase, MigrationPhase::Prepared);
+    assert!(first.tabs.is_empty() && first.ownership.is_empty());
+    assert_eq!(first.inventory.tabs[0].panes, [terminal]);
+    assert_eq!(first.terminals, supervisor(41));
     let address = ReleasedPane::Local(ReleasedPtyHost {
         host_id: SupervisorId::new("test-supervisor"),
         host_pid: ProcessId::new(42),
@@ -199,10 +218,9 @@ fn releasing_the_last_tab_retains_source_server_and_durable_recovery_state() {
         panic!("missing drained input acknowledgement");
     };
     screen.session_migration(request);
-    assert_eq!(
-        migration::load_snapshot(&path, &operation).unwrap().phase,
-        MigrationPhase::Releasing
-    );
+    let releasing = migration::load_snapshot(&path, &operation).unwrap();
+    assert_eq!(releasing.phase, MigrationPhase::Releasing);
+    assert_eq!(releasing.terminals, supervisor(42), "the released address");
     screen.session_migration(ScreenRequest::Released {
         operation: operation.clone(),
         results: vec![(
@@ -230,6 +248,62 @@ fn releasing_the_last_tab_retains_source_server_and_durable_recovery_state() {
         screen.defer_for_migration(ScreenInstruction::Exit),
         Some(ScreenInstruction::Exit)
     ));
+}
+
+/// The pause asks for every address again and decides, so the first save only leaves out what it
+/// does not know.
+#[test]
+fn the_first_save_records_held_terminals_and_leaves_out_a_refused_address() {
+    let (live, refused, held) = (TerminalId::new(1), TerminalId::new(2), TerminalId::new(3));
+    let mut screen = create_new_screen(Size { cols: 80, rows: 24 }, false, false);
+    screen.core.bus.os_input = Some(Box::new(FakeInputOutput {
+        supervisors: HashMap::from([(live, ProcessId::new(41)), (held, ProcessId::new(43))]),
+        ..Default::default()
+    }));
+    for (index, id) in [live, refused, held].into_iter().enumerate() {
+        new_tab(&mut screen, id.get(), TabId::new(index));
+    }
+    screen.core.tabs.get_mut(&TabId::new(2)).unwrap().hold_pane(
+        PaneId::Terminal(held),
+        Some(0),
+        false,
+        RunCommand::default(),
+    );
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("session.json");
+    let operation = operation();
+    let (reply, received) = crossbeam::channel::bounded(1);
+    screen.session_migration(ScreenRequest::Release {
+        operation: operation.clone(),
+        snapshot: path.clone(),
+        client: ClientId::new(1),
+        deadline: std::time::Instant::now() + yinz_test_support::default_timeout(),
+        forward_agent_reports: false,
+        destination_pane_metadata: false,
+        reply,
+    });
+    assert!(received.try_recv().is_err(), "the release goes on");
+    assert!(screen.transfer.migration.is_some());
+    let mut terminals = migration::load_snapshot(&path, &operation)
+        .unwrap()
+        .terminals;
+    terminals.sort_by_key(|(id, _)| *id);
+    assert_eq!(
+        terminals,
+        [
+            (
+                PaneId::Terminal(live),
+                TerminalOwner::Supervisor {
+                    pid: 41,
+                    incarnation: Some(ProcessIncarnation {
+                        started: 410,
+                        boot: None
+                    }),
+                }
+            ),
+            (PaneId::Terminal(held), TerminalOwner::Held),
+        ]
+    );
 }
 
 #[test]
@@ -469,6 +543,7 @@ fn repeated_destination_abort_does_not_overwrite_later_source_recovery() {
     let path = directory.path().join("snapshot.json");
     let operation = operation();
     let mut snapshot = SessionMigrationSnapshot {
+        terminals: vec![],
         format: SESSION_MIGRATION_FORMAT,
         operation: operation.clone(),
         inventory,
@@ -517,6 +592,7 @@ fn migration_serializes_overlapping_abort_requests_and_retries_failed_handback()
     let path = directory.path().join("snapshot.json");
     let operation = operation();
     let snapshot = SessionMigrationSnapshot {
+        terminals: vec![],
         format: SESSION_MIGRATION_FORMAT,
         operation: operation.clone(),
         inventory,
@@ -585,6 +661,7 @@ fn migration_plugin_failure_keeps_terminals_interactive_and_finish_retryable() {
     let path = directory.path().join("snapshot.json");
     let operation = operation();
     let snapshot = SessionMigrationSnapshot {
+        terminals: vec![],
         format: SESSION_MIGRATION_FORMAT,
         operation: operation.clone(),
         inventory,
@@ -1264,6 +1341,7 @@ fn replacement_applies_deferred_agent_reports(plugins_ready: bool) {
     let path = directory.path().join("snapshot.json");
     let operation = operation();
     let snapshot = SessionMigrationSnapshot {
+        terminals: vec![],
         format: SESSION_MIGRATION_FORMAT,
         operation: operation.clone(),
         inventory,

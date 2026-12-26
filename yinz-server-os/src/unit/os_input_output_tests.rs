@@ -3478,9 +3478,12 @@ fn released_supervisor_is_reported_exited_only_once_its_process_is_gone() {
         .unwrap();
     let pid = ProcessId::new(supervisor.id());
     assert!(!server.released_supervisor_exited(pid).unwrap());
+    let incarnation = server.process_incarnation(pid).unwrap();
+    assert_eq!(server.process_incarnation(pid).unwrap(), incarnation);
     drop(supervisor.stdin.take());
     assert!(supervisor.wait().unwrap().success());
     assert!(server.released_supervisor_exited(pid).unwrap());
+    server.process_incarnation(pid).unwrap_err();
     server
         .released_supervisor_exited(ProcessId::new(0))
         .unwrap_err();

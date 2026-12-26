@@ -345,6 +345,13 @@ pub trait TerminalSupervision: Send + Sync {
     fn released_supervisor_exited(&self, _host_pid: ProcessId) -> Result<bool> {
         Err(anyhow!("this backend cannot inspect a released supervisor"))
     }
+    /// What tells this process from a later one with the same pid. An error if it has exited.
+    fn process_incarnation(
+        &self,
+        _pid: ProcessId,
+    ) -> Result<yinz_types::session_migration::ProcessIncarnation> {
+        Err(anyhow!("this backend cannot identify a process"))
+    }
     fn reserve_terminal_id_for_migration(&self, _terminal_id: TerminalId) -> Result<()> {
         Err(anyhow!(
             "this backend cannot preserve migration terminal identities"

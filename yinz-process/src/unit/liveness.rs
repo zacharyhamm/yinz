@@ -110,3 +110,47 @@ fn zombie_and_reaping_processes_are_terminated() {
     assert!(!is_terminated(ProcessStatus::Sleep));
     assert!(!is_terminated(ProcessStatus::UninterruptibleDiskSleep));
 }
+
+#[test]
+fn an_incarnation_is_stable_and_ends_with_its_process() {
+    let mut child = std::process::Command::new("/bin/cat")
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let pid = child.id();
+    let recorded = incarnation(pid).unwrap();
+    assert_eq!(incarnation(pid).unwrap(), recorded);
+    assert_eq!(recorded.boot.is_some(), cfg!(target_os = "linux"));
+    assert!(!incarnation_has_exited(pid, Some(&recorded)).unwrap());
+    assert!(!incarnation_has_exited(pid, None).unwrap());
+    drop(child.stdin.take());
+    child.wait().unwrap();
+    incarnation(pid).unwrap_err();
+    assert!(incarnation_has_exited(pid, Some(&recorded)).unwrap());
+    assert!(incarnation_has_exited(pid, None).unwrap());
+}
+
+/// A pid is reused after a crash, and starts are counted again after a reboot.
+#[test]
+fn another_process_with_the_pid_proves_the_recorded_one_gone() {
+    let pid = std::process::id();
+    let current = incarnation(pid).unwrap();
+    let earlier = ProcessIncarnation {
+        started: current.started - 1,
+        ..current.clone()
+    };
+    assert!(incarnation_has_exited(pid, Some(&earlier)).unwrap());
+    let before_the_reboot = ProcessIncarnation {
+        boot: Some("another boot".into()),
+        ..current.clone()
+    };
+    assert_eq!(
+        incarnation_has_exited(pid, Some(&before_the_reboot)).unwrap(),
+        cfg!(target_os = "linux")
+    );
+    let without_a_boot = ProcessIncarnation {
+        boot: None,
+        ..current
+    };
+    assert!(!incarnation_has_exited(pid, Some(&without_a_boot)).unwrap());
+}
