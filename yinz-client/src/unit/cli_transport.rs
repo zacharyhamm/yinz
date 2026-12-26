@@ -1,6 +1,15 @@
 use super::*;
 use interprocess::local_socket::{prelude::*, GenericFilePath, ListenerOptions};
-use yinz_ipc::ipc::IpcSenderWithContext;
+use std::io;
+use yinz_ipc::ipc::{IpcReceiverWithContext, IpcSenderWithContext};
+
+/// Bounds every read of a fixture. Call it before the first read: macOS refuses to set the limit
+/// once the client has left.
+fn limit_reads(receiver: &IpcReceiverWithContext<ClientToServerMsg>) {
+    receiver
+        .set_recv_timeout(Some(Duration::from_secs(30)))
+        .unwrap();
+}
 
 #[test]
 fn requests_are_correlated_and_a_lost_mutation_is_not_retried() {
@@ -15,6 +24,7 @@ fn requests_are_correlated_and_a_lost_mutation_is_not_retried() {
             let mut sender =
                 IpcSenderWithContext::<ServerToClientMsg>::new(listener.accept().unwrap());
             let mut receiver = sender.get_receiver::<ClientToServerMsg>().unwrap();
+            limit_reads(&receiver);
             assert!(matches!(
                 receiver.recv_client_msg(),
                 IpcRecv::Msg(ClientToServerMsg::DataRequest { .. }, _)
@@ -32,9 +42,6 @@ fn requests_are_correlated_and_a_lost_mutation_is_not_retried() {
                         .unwrap();
                 }
             }
-            receiver
-                .set_recv_timeout(Some(Duration::from_secs(5)))
-                .unwrap();
             assert!(
                 matches!(
                     receiver.recv_client_msg(),
@@ -95,6 +102,7 @@ fn call(
     let server = std::thread::spawn(move || {
         let mut sender = IpcSenderWithContext::<ServerToClientMsg>::new(listener.accept().unwrap());
         let mut receiver = sender.get_receiver::<ClientToServerMsg>().unwrap();
+        limit_reads(&receiver);
         let IpcRecv::Msg(
             ClientToServerMsg::Action {
                 action:
@@ -116,13 +124,27 @@ fn call(
         assert_eq!(name.as_deref(), Some("pr.open"));
         assert_eq!(payload.as_deref(), Some("{}"));
         assert_eq!(plugin.as_deref(), Some("plugin_7"));
-        for reply in replies(pipe_id) {
-            sender.send_server_msg(reply).unwrap();
+        let mut answered = false;
+        for reply in replies(pipe_id.clone()) {
+            let answers = match &reply {
+                ServerToClientMsg::CliPipeOutput { pipe_name, .. }
+                | ServerToClientMsg::UnblockCliPipeInput { pipe_name } => *pipe_name == pipe_id,
+                _ => false,
+            };
+            if let Err(error) = sender.send_server_msg(reply) {
+                // The client leaves as soon as it has its answer. Only what follows the answer can
+                // find it gone.
+                let has_left = error.downcast_ref::<io::Error>().is_some_and(|error| {
+                    matches!(
+                        error.kind(),
+                        io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
+                    )
+                });
+                assert!(answered && has_left, "{error:?}");
+            }
+            answered |= answers;
         }
         if !hang_up {
-            receiver
-                .set_recv_timeout(Some(Duration::from_secs(30)))
-                .unwrap();
             assert!(
                 matches!(
                     receiver.recv_client_msg(),
@@ -219,14 +241,12 @@ fn unanswered(operation: yinz_types::cli::PluginOperation) -> String {
     let server = std::thread::spawn(move || {
         let sender = IpcSenderWithContext::<ServerToClientMsg>::new(listener.accept().unwrap());
         let mut receiver = sender.get_receiver::<ClientToServerMsg>().unwrap();
+        limit_reads(&receiver);
         assert!(matches!(
             receiver.recv_client_msg(),
             IpcRecv::Msg(ClientToServerMsg::PluginRequest { request, .. }, _)
                 if request.operation == operation
         ));
-        receiver
-            .set_recv_timeout(Some(Duration::from_secs(30)))
-            .unwrap();
         assert!(
             matches!(
                 receiver.recv_client_msg(),

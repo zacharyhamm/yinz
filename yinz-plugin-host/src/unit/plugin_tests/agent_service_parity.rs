@@ -748,10 +748,37 @@ fn hook(name: &str, extra: Value) -> Event {
         raw: raw.to_string(),
     })
 }
-fn stored_equal(wasm: &DataHost, sdk: &DataHost) {
-    compare_rows(wasm, sdk, false);
+/// The start folder that each run of a scenario must have. A run that is not listed has none.
+type Started = &'static [(&'static str, &'static str)];
+/// The conversation of [`hook`], whose first hook names its folder.
+const STARTED: Started = &[("claude:conversation-1", "/work/topic")];
+
+fn assert_start_folder(run: &str, folder: Option<&str>, started: Started) {
+    let expected = started.iter().find(|(id, _)| *id == run);
+    assert_eq!(
+        folder,
+        expected.map(|(_, folder)| *folder),
+        "start of {run}"
+    );
 }
-fn compare_rows(wasm: &DataHost, sdk: &DataHost, repeated_summary: bool) {
+/// Checks the start folder of a stored run and removes it, because the recordings predate it.
+fn without_start_folder<T: serde::Serialize + serde::de::DeserializeOwned>(
+    stored: &mut DataValue,
+    started: Started,
+    start_folder: impl FnOnce(&mut T) -> (&String, &mut Option<String>),
+) {
+    let DataValue::Text(text) = stored else {
+        panic!("expected a stored run, found {stored:?}")
+    };
+    let mut run: T = serde_json::from_str(text).unwrap();
+    let (id, folder) = start_folder(&mut run);
+    assert_start_folder(id, folder.take().as_deref(), started);
+    *text = serde_json::to_string(&run).unwrap();
+}
+fn stored_equal(wasm: &DataHost, sdk: &DataHost, started: Started) {
+    compare_rows(wasm, sdk, started, false);
+}
+fn compare_rows(wasm: &DataHost, sdk: &DataHost, started: Started, repeated_summary: bool) {
     for entity in [
         "agent_run",
         "agent_run_entry",
@@ -797,7 +824,19 @@ fn compare_rows(wasm: &DataHost, sdk: &DataHost, repeated_summary: bool) {
             }
             rows
         };
-        let actual = without_ids(sdk);
+        let mut actual = without_ids(sdk);
+        if entity == "agent_run" {
+            let [header, payload] =
+                ["header", "payload"].map(|column| actual.column_index(column).unwrap());
+            for row in &mut actual.rows {
+                without_start_folder::<agents::AgentRunHeader>(&mut row[header], started, |run| {
+                    (&run.id, &mut run.start_cwd)
+                });
+                without_start_folder::<agents::AgentRun>(&mut row[payload], started, |run| {
+                    (&run.id, &mut run.start_cwd)
+                });
+            }
+        }
         let mut expected = without_ids(wasm);
         // The archived web reply repeats the live summary. Runs::edit skips the unchanged header.
         if repeated_summary && entity == "agent_run" {
@@ -817,6 +856,7 @@ fn agent_service_actual_runtimes_match_hooks_prose_deduplication_and_persistence
         "agent_service_actual_runtimes_match_hooks_prose_deduplication_and_persistence",
     );
     let (mut pair, clock, wasm, sdk) = pair_with_session(session(true));
+    pair.started = STARTED;
     pair.pipe(message(
         "agent_subscribe",
         PipeSource::Plugin(PluginId::new(7)),
@@ -856,7 +896,7 @@ fn agent_service_actual_runtimes_match_hooks_prose_deduplication_and_persistence
     ] {
         clock.fetch_add(100, Ordering::SeqCst);
         pair.event(hook(name, extra));
-        stored_equal(&wasm, &sdk);
+        stored_equal(&wasm, &sdk, pair.started);
     }
 }
 
@@ -913,7 +953,7 @@ fn agent_service_actual_runtimes_match_operation_authorization_and_registration(
         } else {
             pair.pipe(message);
         }
-        stored_equal(&wasm, &sdk);
+        stored_equal(&wasm, &sdk, pair.started);
     }
     let expected = wasm.changed();
     let actual = sdk.changed();
@@ -1026,6 +1066,7 @@ fn agent_service_actual_runtimes_match_live_and_archived_summary_replies() {
     );
     for configured in [false, true] {
         let (mut pair, clock, wasm, sdk) = pair_configured(session(true), configured);
+        pair.started = STARTED;
         pair.pipe(message(
             "agent_subscribe",
             PipeSource::Plugin(PluginId::new(7)),
@@ -1067,7 +1108,7 @@ fn agent_service_actual_runtimes_match_live_and_archived_summary_replies() {
                 context,
             ));
         }
-        stored_equal(&wasm, &sdk);
+        stored_equal(&wasm, &sdk, pair.started);
         clock.fetch_add(100, Ordering::SeqCst);
         let commands = pair.event(hook("SessionEnd", json!({})));
         if configured {
@@ -1079,7 +1120,7 @@ fn agent_service_actual_runtimes_match_live_and_archived_summary_replies() {
                 context,
             ));
         }
-        compare_rows(&wasm, &sdk, configured);
+        compare_rows(&wasm, &sdk, pair.started, configured);
         let commands = pipe_commands(
             &mut pair,
             message(
@@ -1097,7 +1138,7 @@ fn agent_service_actual_runtimes_match_live_and_archived_summary_replies() {
                 context,
             ));
         }
-        compare_rows(&wasm, &sdk, configured);
+        compare_rows(&wasm, &sdk, pair.started, configured);
     }
 }
 fn summary_body() -> Vec<u8> {
@@ -1207,7 +1248,7 @@ fn agent_service_actual_runtimes_match_reload_claim_and_released_run_ownership()
         "UserPromptSubmit",
         json!({"prompt":"Continue after reload"}),
     ));
-    stored_equal(&wasm, &sdk);
+    stored_equal(&wasm, &sdk, pair.started);
     let rows = wasm.fetch(&FetchRequest {
         namespace: Some("shared:yinz".into()),
         ..agent_proto::agents::rows::run_by_id_request(&run.id)
@@ -1232,7 +1273,7 @@ fn agent_service_actual_runtimes_match_reload_claim_and_released_run_ownership()
     let event = Event::PaneUpdate(PaneManifest::default());
     assert_eq!(pair.sdk.update(&event), pair.wasm.update(&event));
     pair.commands();
-    stored_equal(&wasm, &sdk);
+    stored_equal(&wasm, &sdk, pair.started);
     let rows = wasm.fetch(&FetchRequest {
         namespace: Some("shared:yinz".into()),
         ..agent_proto::agents::rows::run_by_id_request(&run.id)
@@ -1377,6 +1418,8 @@ fn agent_service_actual_runtimes_match_tool_capture_partial_messages_and_context
         "agent_service_actual_runtimes_match_tool_capture_partial_messages_and_context_clear",
     );
     let (mut pair, clock, wasm, sdk) = pair_with_session(session(true));
+    // The first hook of the other conversation names no folder.
+    pair.started = &[("claude:conversation-2", "/work/topic")];
     let mut tool:yinz_types::agent::AgentHook=serde_json::from_value(json!({"hook_event_name":"PreToolUse","session_id":"conversation-1","tool_name":"Bash","tool_use_id":"secret-call","tool_input":{"command":"echo token","password":"must-be-redacted"}})).unwrap();
     tool.tool_mut().tool_capture = (yinz_types::agent::tool_capture::prepare("claude", &tool))
         .map(Into::into)
@@ -1415,7 +1458,7 @@ fn agent_service_actual_runtimes_match_tool_capture_partial_messages_and_context
     ] {
         clock.fetch_add(100, Ordering::SeqCst);
         pair.event(hook(name, extra));
-        stored_equal(&wasm, &sdk);
+        stored_equal(&wasm, &sdk, pair.started);
     }
 }
 
@@ -1511,7 +1554,7 @@ fn agent_service_actual_runtimes_match_project_and_pane_operations() {
         ("pane_unpin", json!({"pane_id":"terminal_12"})),
     ] {
         action(&mut pair, op, args);
-        stored_equal(&wasm, &sdk);
+        stored_equal(&wasm, &sdk, pair.started);
     }
     // The SDK only prunes on a paired pane and tab report.
     pair.sdk
@@ -1519,7 +1562,7 @@ fn agent_service_actual_runtimes_match_project_and_pane_operations() {
         .update(actor(), Event::PaneUpdate(PaneManifest::default()))
         .unwrap();
     pair.event(Event::TabUpdate(vec![]));
-    stored_equal(&wasm, &sdk);
+    stored_equal(&wasm, &sdk, pair.started);
 }
 #[test]
 fn agent_service_actual_runtimes_match_remote_repository_refresh() {
@@ -1567,6 +1610,7 @@ fn agent_service_actual_runtimes_match_delayed_bootstrap_after_newer_pane_event(
         sh,
         Some(clock.clone()),
     );
+    pair.started = STARTED;
     let mut fresh = session(true);
     fresh.panes.panes.get_mut(&TabPosition::new(0)).unwrap()[0].title = "Newer live title".into();
     // The SDK waits for the owner before probing. Compare the entire bootstrap batch.
@@ -1586,7 +1630,7 @@ fn agent_service_actual_runtimes_match_delayed_bootstrap_after_newer_pane_event(
         "UserPromptSubmit",
         json!({"prompt":"startup finished"}),
     ));
-    stored_equal(&wasm, &sdk);
+    stored_equal(&wasm, &sdk, pair.started);
 }
 
 #[test]
@@ -1904,6 +1948,7 @@ impl Live {
 }
 struct Pair {
     extra_revision_sent: bool,
+    started: Started,
     wasm: WasmReference,
     sdk: Live,
 }
@@ -1919,6 +1964,7 @@ impl Pair {
         let root = fixture.path();
         let mut pair = Self {
             extra_revision_sent: false,
+            started: &[],
             wasm: WasmReference::with_clock(name, config.clone(), root, a, clock.clone()),
             sdk: Live::with_clock(name, config, root, b, clock),
         };
@@ -1995,7 +2041,17 @@ impl Pair {
                     })
                     .collect::<Vec<_>>()
             };
-            let actual = select(&actual);
+            let mut actual = select(&actual);
+            for run in actual
+                .iter_mut()
+                .filter(|message| message["message_name"] == wire::AGENT_SNAPSHOT)
+                .flat_map(|message| message["message_payload"]["runs"].as_array_mut().unwrap())
+            {
+                let run = run.as_object_mut().unwrap();
+                let folder = run.remove("start_cwd");
+                let folder = folder.as_ref().map(|folder| folder.as_str().unwrap());
+                assert_start_folder(run["id"].as_str().unwrap(), folder, self.started);
+            }
             let expected = select(&expected);
             if name == "MessageToPlugin"
                 && expected.is_empty()
