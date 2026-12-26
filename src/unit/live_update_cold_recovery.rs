@@ -790,6 +790,13 @@ impl Interrupted {
         assert!(!self.store.journal.snapshot.exists());
     }
 
+    /// The programs may still run, so the snapshot that names them is kept. The recovery puts the
+    /// previous installation back before it starts a server from it, which cannot start here.
+    fn assert_kept(&self) {
+        assert_eq!(self.store.journal.phase, Phase::RecoveryRequired);
+        assert!(self.store.journal.snapshot.exists());
+    }
+
     fn assert_blocked(&self) {
         assert_eq!(self.store.journal.phase, Phase::RecoveryRequired);
         assert_eq!(self.status(), update::transaction::Status::Published);
@@ -874,6 +881,42 @@ fn dead_transfer_stays_open_for_an_installation_of_this_host_that_cannot_be_roll
     // Nothing else kept it open.
     transfer.recover().unwrap();
     transfer.assert_ended();
+}
+
+/// Its process can hold terminals, and nothing tells which one it is.
+#[test]
+fn replacement_whose_process_was_not_recorded_is_not_taken_for_ended() {
+    let mut transfer = Interrupted::dead();
+    transfer.store.journal.replacement = Some(inventory_of(exited_pid(), "replacement"));
+    transfer.store.save().unwrap();
+    transfer.recover().unwrap_err();
+    transfer.assert_kept();
+}
+
+#[test]
+fn recovery_that_waits_for_a_taken_name_says_what_to_do_about_it() {
+    let mut transfer = Interrupted::new(|operation| {
+        let mut snapshot = released_snapshot(operation, vec![(terminal_id(1), live_payload())]);
+        snapshot.terminals = vec![(terminal_id(1), supervised_by(std::process::id()))];
+        snapshot
+    });
+    let note = "Another session is now called session";
+    let error = format!("{:#}", transfer.recover().unwrap_err());
+    assert!(!error.contains(note), "{error}");
+    transfer.assert_kept();
+
+    let socket = transfer.socket("session");
+    let _claimed = yinz_ipc::session_ownership::SessionOwnership::acquire(&socket)
+        .unwrap()
+        .unwrap();
+    let _server = preparation_tests::Server::new(
+        socket,
+        inventory_of(1, "another session"),
+        preparation_tests::UNSETTLED,
+    );
+    let error = format!("{:#}", transfer.recover().unwrap_err());
+    assert!(error.contains(note), "{error}");
+    transfer.assert_kept();
 }
 
 /// A restored session whose client could not be reached for its rollback.
@@ -1375,7 +1418,7 @@ fn committed_ssh_host_can_be_offline_for_the_rest_of_the_update() {
 
 #[test]
 fn helper_that_cannot_be_removed_does_not_keep_the_next_one() {
-    let mut transfer = retired("case $command in *.1*) echo no >&2; exit 1;; esac");
+    let mut transfer = retired("case $command in *.*.1*) echo no >&2; exit 1;; esac");
     let first = transfer.add_ssh_host("committed");
     let second = first.with_extension("2");
     transfer.add_helper(&second);
