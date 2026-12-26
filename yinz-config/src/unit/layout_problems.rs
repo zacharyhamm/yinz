@@ -128,10 +128,7 @@ fn a_layout_that_does_not_load_leaves_only_its_actions_without_one() {
             assert!(is_unresolved(&item(&config)), "{action}");
 
             let problems = config.layout_problems(Some(&dir.layouts()));
-            let places: Vec<_> = problems
-                .iter()
-                .map(|p| p.unresolved.binding.as_str())
-                .collect();
+            let places: Vec<_> = problems.iter().map(|p| p.binding.as_str()).collect();
             assert_eq!(
                 places,
                 ["Alt d in normal mode", "context menu item \"Dev\""]
@@ -484,6 +481,100 @@ fn a_layout_that_loads_now_is_still_reported() {
         "loads now",
         "absolute path",
     ] {
+        assert!(text.contains(part), "{text}");
+    }
+}
+
+/// A `shared` block binds a key in nearly every mode, and one report of it is enough.
+#[test]
+fn a_key_of_many_modes_is_one_problem() {
+    let dir = Dir::new();
+    let config = dir.parse(
+        r#"keybinds {
+            shared_except "locked" {
+                bind "Alt y" { NewTab { layout "one"; }; }
+                bind "Alt z" { NewTab { layout "two"; }; }
+            }
+            locked { bind "Alt z" { NewTab { layout "three"; }; }; }
+        }"#,
+    );
+    let count = config.unresolved_layouts().len();
+    let modes = (count - 1) / 2;
+    assert!(modes > 10, "{count}");
+    let problems = config.layout_problems(Some(&dir.layouts()));
+    let lines: Vec<_> = problems.iter().map(ToString::to_string).collect();
+    let missing = |layout: &str| {
+        let path = dir.layouts().join(layout);
+        format!("{}.kdl: The layout was not found", path.display())
+    };
+    assert_eq!(
+        lines,
+        [
+            format!("Alt y in {modes} modes: {}", missing("one")),
+            format!("Alt z in locked mode: {}", missing("three")),
+            format!("Alt z in {modes} modes: {}", missing("two")),
+        ]
+    );
+}
+
+/// A notification has six rows of 46 columns.
+#[test]
+fn a_notice_names_every_layout_in_the_rows_that_it_has() {
+    let problem = |binding: &str, layout: &str| LayoutProblem {
+        binding: binding.into(),
+        layout: layout.into(),
+        message: format!("/a/long/path/to/the/folder/of/{layout}.kdl: The layout was not found"),
+    };
+    assert_eq!(notice(&[]), None);
+    let one = problem("Alt a in normal mode", "one");
+    let text = notice(std::slice::from_ref(&one)).unwrap();
+    assert_eq!(text, format!("A layout could not be loaded. {one}"));
+
+    let two = [
+        one.clone(),
+        problem("Alt b in 16 modes", "one"),
+        problem("Alt c in 16 modes", "two"),
+    ];
+    assert_eq!(
+        notice(&two).unwrap(),
+        "Layouts that could not be loaded:\n\
+         one: Alt a in normal mode and 1 more\n\
+         two: Alt c in 16 modes\n\
+         The session log has the reasons."
+    );
+    for count in 2..8 {
+        let many: Vec<_> = (0..count)
+            .map(|n| problem("Alt a in 16 modes", &format!("layout-{n}")))
+            .collect();
+        let text = notice(&many).unwrap();
+        assert!(text.lines().count() <= 6, "{text}");
+        assert!(text.lines().all(|line| line.len() <= 46), "{text}");
+        let named = text.matches("layout-").count();
+        assert_eq!(named, if count > 4 { 3 } else { count }, "{text}");
+        assert_eq!(
+            text.contains(&format!("and {} more", count - named)),
+            count > 4,
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn a_refusal_gives_the_reason_and_then_the_way_out() {
+    let dir = Dir::new();
+    let refusal = || refusal(Path::new("dev"), Some(&dir.layouts()));
+    let file = dir.path("layouts/dev.kdl").display().to_string();
+    assert_eq!(
+        refusal(),
+        format!("The layout \"dev\" could not be loaded. {file}: The layout was not found")
+    );
+    dir.write("layouts/dev.kdl", BROKEN);
+    let text = refusal();
+    assert!(text.contains(&format!("{file}:")), "{text}");
+    assert!(!text.contains("not found"), "{text}");
+    dir.write("layouts/dev.kdl", TAB_LAYOUT);
+    let text = refusal();
+    for part in ["loads now", "Set the binding again", "restart the session"] {
         assert!(text.contains(part), "{text}");
     }
 }

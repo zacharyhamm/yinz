@@ -2457,7 +2457,8 @@ fn run_server(
                             config_dir: cli_assets.config_dir.clone(),
                             search: paths.config().clone(),
                         },
-                    };
+                    }
+                    .opened_with(cli_assets.configuration_options.clone());
                     let session = starting_session
                         .as_mut()
                         .context("session workers were initialized")?;

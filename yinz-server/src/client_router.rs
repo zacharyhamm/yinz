@@ -8,7 +8,7 @@ use crate::{
     panes::PaneId,
     plugins::PluginInstruction,
     screen::{ScreenInstruction, FOCUSED_DIALOG_WANTS_KEY},
-    with_session_mut, ServerInstruction, SessionMetaData, SessionState,
+    with_session, with_session_mut, ServerInstruction, SessionMetaData, SessionState,
 };
 use std::thread;
 use std::time::{Duration, Instant};
@@ -26,8 +26,8 @@ use {
 };
 
 use crate::route::{
-    actions_dismiss_context_menu, actions_leave_clipboard_message, route_action,
-    wait_for_action_completion, ActionCaller, NotificationEnd,
+    actions_dismiss_context_menu, actions_leave_clipboard_message, explain_unresolved_layout,
+    route_action, wait_for_action_completion, ActionCaller, NotificationEnd,
 };
 use crate::{ClientId, PluginId};
 
@@ -1312,8 +1312,9 @@ pub(crate) fn route_thread_main(
                                         {
                                             continue;
                                         }
-                                        let names_unresolved_layout =
-                                            action.unresolved_layout().is_some();
+                                        let unresolved_layout = action
+                                            .unresolved_layout()
+                                            .map(std::path::Path::to_path_buf);
                                         // Send user input to plugin thread for logging
                                         senders.send_to_plugin(PluginInstruction::UserInput {
                                                 client_id,
@@ -1345,12 +1346,29 @@ pub(crate) fn route_thread_main(
                                                 if route_action_should_break {
                                                     should_break = true;
                                                 }
-                                                if names_unresolved_layout {
+                                                if let Some(layout) = unresolved_layout {
                                                     layout_refused = true;
                                                     // Nothing else reads a key's completion.
-                                                    if let Some(reason) =
+                                                    if let Some(error) =
                                                         completion.and_then(|c| c.error_message)
                                                     {
+                                                        // The file is read without the lock.
+                                                        let layout_dir =
+                                                            with_session(&session_data, |session| {
+                                                                session
+                                                                    .session_configuration
+                                                                    .client_layout_dir(&client_id)
+                                                            })
+                                                            .context("finding the layouts of a key binding")
+                                                            .to_log()
+                                                            .ok()
+                                                            .flatten()
+                                                            .flatten();
+                                                        let reason = explain_unresolved_layout(
+                                                            error,
+                                                            &layout,
+                                                            layout_dir.as_deref(),
+                                                        );
                                                         senders.send_to_screen(ScreenInstruction::Notify(
                                                             reason, None, None, None,
                                                         )).with_context(err_context).non_fatal();

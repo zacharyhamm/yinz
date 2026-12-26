@@ -2238,6 +2238,12 @@ pub enum ConfigWatchDirs {
     },
     /// Keep the client's selection even when a directory for future drop-ins appears later.
     Named(yinz_runtime::session_checkpoint::NamedConfig),
+    /// Either of these, for a session that was opened with command-line `options`. Its themes
+    /// stay in use while the files select one that does not load.
+    Opened {
+        dirs: Box<ConfigWatchDirs>,
+        options: Box<Options>,
+    },
 }
 
 #[derive(PartialEq, Eq)]
@@ -2329,10 +2335,19 @@ fn load_config_and_theme_dir(
         .map_err(ReloadError::SelectedLayout)?
         .resolve_repositories_in(Some(config_file_path), layout_repository_dir)
         .map_err(ReloadError::Config)?;
-    let config_options = apply_themes_with(&mut config, None, config_dir.clone(), mode)
-        .map_err(ReloadError::Themes)?;
-    let theme_dir = config_options
+    if let Err(error) = apply_themes_with(&mut config, None, config_dir.clone(), mode) {
+        dirs.opening_options()
+            .and_then(|options| {
+                keep_opening_themes(&mut config, options, config_dir.clone(), mode).ok()
+            })
+            .ok_or(ReloadError::Themes(error))?;
+    }
+    // The directory that the files name, also while the session uses another: a repair there
+    // must be seen.
+    let theme_dir = config
+        .options
         .theme_dir
+        .clone()
         .or_else(|| home::get_theme_dir(config_dir).filter(|dir| dir.exists()));
     Ok((
         DiskConfigObservation {
@@ -2345,7 +2360,41 @@ fn load_config_and_theme_dir(
     ))
 }
 
+/// Select the themes as the session's start did, with its command-line `options` over the files.
+/// Fails when the session has no theme of its own that loads.
+fn keep_opening_themes(
+    config: &mut Config,
+    options: &Options,
+    config_dir: Option<PathBuf>,
+    mode: ConfigRead,
+) -> Result<(), ConfigError> {
+    let selected = apply_themes_with(config, Some(options.clone()), config_dir, mode)?;
+    config.options.theme = selected.theme;
+    config.options.theme_dark = selected.theme_dark;
+    config.options.theme_light = selected.theme_light;
+    config.options.explicit_theme_hue = selected.explicit_theme_hue;
+    Ok(())
+}
+
 impl ConfigWatchDirs {
+    /// These directories for a session that was opened with command-line `options`.
+    pub fn opened_with(self, options: Option<Options>) -> Self {
+        match options {
+            Some(options) => Self::Opened {
+                dirs: Box::new(self),
+                options: Box::new(options),
+            },
+            None => self,
+        }
+    }
+
+    fn opening_options(&self) -> Option<&Options> {
+        match self {
+            Self::Opened { options, .. } => Some(options),
+            Self::Session { .. } | Self::Named(_) => None,
+        }
+    }
+
     /// An explicit main must be readable. An absent implicit main still allows drop-ins.
     pub fn observe(&self, main: Option<&Path>) -> Result<DiskConfigObservation, ConfigError> {
         let fallback = self.layers().map(|dir| dir.join(DEFAULT_CONFIG_FILE_NAME));
@@ -2456,6 +2505,7 @@ impl ConfigWatchDirs {
                 resolve_config_dir(config_dir.as_deref(), search)
             },
             Self::Named(choice) => choice.layer_destination().map(Path::to_path_buf),
+            Self::Opened { dirs, .. } => dirs.layers(),
         }
     }
 
@@ -2463,6 +2513,7 @@ impl ConfigWatchDirs {
         match self {
             Self::Session { .. } => None,
             Self::Named(choice) => choice.site_dir(),
+            Self::Opened { dirs, .. } => dirs.site_dir(),
         }
     }
 
@@ -2478,6 +2529,7 @@ impl ConfigWatchDirs {
         match self {
             Self::Session { .. } => layers,
             Self::Named(choice) => choice.session_layers(),
+            Self::Opened { dirs, .. } => dirs.repository_dir(layers),
         }
     }
 

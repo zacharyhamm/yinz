@@ -8,6 +8,7 @@ use yinz_config::config::{
     ReconfigurationFragment, WriteFailureKind,
 };
 use yinz_config::editor;
+use yinz_config::layout_problems::{LayoutProblem, UnresolvedLayout};
 use yinz_config::screen_config::ApplicationThemeConfig;
 use yinz_types::cli::{KeyBinding, KeyBindings};
 use yinz_types::configuration::{Node, Patch};
@@ -426,6 +427,9 @@ struct PendingRunnerSave {
     superseded: bool,
 }
 
+/// The bindings of each client that have no layout, with the folder for its layouts.
+type UnresolvedByClient = BTreeMap<ClientId, (Vec<UnresolvedLayout>, Option<PathBuf>)>;
+
 #[derive(Debug, Clone, Default)]
 pub(crate) struct SessionConfiguration {
     /// Fallback for plugin workers when the first opening read site layers and saves per user.
@@ -495,16 +499,9 @@ impl SessionConfiguration {
         seed
     }
 
-    /// The bindings of each client that have no layout, with the folder for its layouts.
-    fn unresolved_layouts(
-        &self,
-    ) -> BTreeMap<
-        ClientId,
-        (
-            Vec<yinz_config::layout_problems::UnresolvedLayout>,
-            Option<PathBuf>,
-        ),
-    > {
+    /// The bindings of each client that have no layout, with the folder for its layouts. Without
+    /// clients, those of the settings that the session keeps for the next one.
+    fn unresolved_layouts(&self) -> UnresolvedByClient {
         let session_dir = self.layout_dir();
         let of = |config: &Config| {
             let layout_dir = config.options.layout_dir.clone();
@@ -513,6 +510,10 @@ impl SessionConfiguration {
                 layout_dir.or_else(|| session_dir.clone()),
             )
         };
+        if self.runtime_config.is_empty() {
+            let detached = self.get_client_configuration(&ClientId::NONE);
+            return BTreeMap::from([(ClientId::NONE, of(&detached))]);
+        }
         self.runtime_config
             .keys()
             .map(|client| match self.editor_effective.get(client) {
@@ -520,6 +521,12 @@ impl SessionConfiguration {
                 None => (*client, of(&self.get_client_configuration(client))),
             })
             .collect()
+    }
+
+    /// The folder in which the bindings of `client` find layouts by name.
+    pub(super) fn client_layout_dir(&self, client: &ClientId) -> Option<PathBuf> {
+        let configured = self.get_client_configuration(client).options.layout_dir;
+        configured.or_else(|| self.layout_dir())
     }
 
     /// The folder in which the session's configuration finds layouts by name.
@@ -2330,32 +2337,25 @@ pub(super) fn reporting_new_layout_problems<T>(
     session_data: &Arc<RwLock<Option<SessionMetaData>>>,
     change: impl FnOnce() -> T,
 ) -> T {
-    let unresolved = || {
-        with_session(session_data, |session| {
-            session.session_configuration.unresolved_layouts()
-        })
-        .to_log()
-        .ok()
-        .flatten()
-        .unwrap_or_default()
-    };
-    let before = unresolved();
+    with_new_layout_problems(session_data, change).0
+}
+
+/// [`reporting_new_layout_problems`], for a caller that passes them on as well.
+fn with_new_layout_problems<T>(
+    session_data: &Arc<RwLock<Option<SessionMetaData>>>,
+    change: impl FnOnce() -> T,
+) -> (T, Vec<LayoutProblem>) {
+    let before = unresolved_layouts(session_data);
     let result = change();
-    let mut reported = HashSet::new();
-    let mut lines = vec![];
-    for (client, (now, layout_dir)) in unresolved() {
-        let known = before.get(&client).map(|(known, _)| known.as_slice());
-        let new = now
-            .into_iter()
-            .filter(|unresolved| !known.unwrap_or_default().contains(unresolved))
-            .filter(|unresolved| reported.insert(unresolved.clone()))
-            .collect();
-        let problems = yinz_config::layout_problems::explain(new, layout_dir.as_deref());
-        lines.extend(problems.iter().map(ToString::to_string));
+    let problems = layout_problems_where(session_data, |client, _| {
+        let known = before.get(&client).map(|(known, _)| known.clone());
+        let known = known.unwrap_or_default();
+        move |unresolved| !known.contains(unresolved)
+    });
+    for problem in &problems {
+        log::error!("A layout could not be loaded. {problem}");
     }
-    if !lines.is_empty() {
-        let text = format!("A layout could not be loaded. {}", lines.join("\n"));
-        log::error!("{text}");
+    if let Some(text) = yinz_config::layout_problems::notice(&problems) {
         with_session(session_data, |session| {
             session
                 .senders
@@ -2365,7 +2365,67 @@ pub(super) fn reporting_new_layout_problems<T>(
         .context("reporting bindings without a layout")
         .non_fatal();
     }
-    result
+    (result, problems)
+}
+
+fn unresolved_layouts(session_data: &Arc<RwLock<Option<SessionMetaData>>>) -> UnresolvedByClient {
+    with_session(session_data, |session| {
+        session.session_configuration.unresolved_layouts()
+    })
+    .to_log()
+    .ok()
+    .flatten()
+    .unwrap_or_default()
+}
+
+/// The bindings without a layout that `select` picks for a client and the folder of its layouts.
+/// One that several clients have is given once.
+fn layout_problems_where<F: Fn(&UnresolvedLayout) -> bool>(
+    session_data: &Arc<RwLock<Option<SessionMetaData>>>,
+    select: impl Fn(ClientId, Option<&Path>) -> F,
+) -> Vec<LayoutProblem> {
+    let mut seen = HashSet::new();
+    let mut problems = vec![];
+    for (client, (now, layout_dir)) in unresolved_layouts(session_data) {
+        let picked = select(client, layout_dir.as_deref());
+        let found = now
+            .into_iter()
+            .filter(|unresolved| picked(unresolved) && seen.insert(unresolved.clone()))
+            .collect();
+        problems.extend(yinz_config::layout_problems::explain(
+            found,
+            layout_dir.as_deref(),
+        ));
+    }
+    problems
+}
+
+/// What to tell the caller of an applied `yinz action reconfigure` about the bindings in its
+/// `fragment` that have no layout. It is told each time, also about a binding that the session
+/// already had: a repeated command must not look as if it had repaired the first one. `new` are
+/// the problems that the change brought, for a fragment that does not parse without the session's
+/// settings.
+fn fragment_layout_error(
+    fragment: &str,
+    new: Vec<LayoutProblem>,
+    session_data: &Arc<RwLock<Option<SessionMetaData>>>,
+) -> Option<String> {
+    let mut problems = layout_problems_where(session_data, |_, layout_dir| {
+        let named = Config::from_kdl_in(fragment, None, layout_dir)
+            .map(|config| config.unresolved_layouts())
+            .unwrap_or_default();
+        move |unresolved| named.contains(unresolved)
+    });
+    if problems.is_empty() {
+        problems = new;
+    }
+    let lines: Vec<_> = problems.iter().map(ToString::to_string).collect();
+    (!lines.is_empty()).then(|| {
+        format!(
+            "The change was applied, but a layout could not be loaded:\n{}",
+            lines.join("\n")
+        )
+    })
 }
 
 /// Log the bindings whose layout did not load. `setup --check` reads only the files on disk, and
@@ -2800,119 +2860,118 @@ pub(super) fn reconfigure_all_clients(
     session_state: &Arc<RwLock<SessionState>>,
     session_data: &Arc<RwLock<Option<SessionMetaData>>>,
 ) -> bool {
-    reporting_new_layout_problems(session_data, || {
-        let result = (|| -> Result<bool> {
-            let inspected = inspect_reconfiguration(&config, write_config_to_disk)?;
-            if inspected.axes_only {
-                return save_startup_axes(&config, session_data).map(|()| true);
-            }
-            let client_ids = session_state
-                .read()
-                .to_anyhow()
-                .context("read clients for reconfiguration")?
-                .interactive_client_ids();
-            // Validate the whole change before mutating live configuration. Background
-            // declarations are session-wide; notify the plugin thread once for the batch.
-            let client_ids = if client_ids.is_empty() {
-                vec![ClientId::NONE]
-            } else {
-                client_ids
-            };
-            if write_config_to_disk {
-                reconfigure_target(
-                    ConfigurationTarget {
-                        client_id: client_ids[0],
-                        save_only: false,
-                    },
-                    config.clone(),
-                    Some(|fragment: &str| write_managed_config_fragment(session_data, fragment)),
-                    session_data,
-                )?
-                .context("session is unavailable")?;
-            } else {
-                let saved_terminal = SavedTerminalReconfigure::read(&config, session_data)?;
-                with_session_mut(session_data, |session| -> Result<()> {
-                    let mut staged = session.session_configuration.clone();
-                    // `yinz action reconfigure` is session-wide, so it is the session's theme too.
-                    let source = staged.application_theme_source_with(
-                        &config,
+    let mut plugins = None;
+    let (result, new_problems) = with_new_layout_problems(session_data, || -> Result<bool> {
+        let inspected = inspect_reconfiguration(&config, write_config_to_disk)?;
+        if inspected.axes_only {
+            return save_startup_axes(&config, session_data).map(|()| true);
+        }
+        let client_ids = session_state
+            .read()
+            .to_anyhow()
+            .context("read clients for reconfiguration")?
+            .interactive_client_ids();
+        // Validate the whole change before mutating live configuration. Background
+        // declarations are session-wide; notify the plugin thread once for the batch.
+        let client_ids = if client_ids.is_empty() {
+            vec![ClientId::NONE]
+        } else {
+            client_ids
+        };
+        if write_config_to_disk {
+            reconfigure_target(
+                ConfigurationTarget {
+                    client_id: client_ids[0],
+                    save_only: false,
+                },
+                config.clone(),
+                Some(|fragment: &str| write_managed_config_fragment(session_data, fragment)),
+                session_data,
+            )?
+            .context("session is unavailable")?;
+        } else {
+            let saved_terminal = SavedTerminalReconfigure::read(&config, session_data)?;
+            with_session_mut(session_data, |session| -> Result<()> {
+                let mut staged = session.session_configuration.clone();
+                // `yinz action reconfigure` is session-wide, so it is the session's theme too.
+                let source = staged.application_theme_source_with(
+                    &config,
+                    session.config_dir.as_deref(),
+                    &session.config_search()?,
+                )?;
+                staged.set_application_theme_source(source);
+                let mut changes = vec![];
+                for client_id in client_ids {
+                    let (new_config, _) = staged.reconfigure_runtime_config(
+                        &client_id,
+                        config.clone(),
+                        session.config_file_path.as_deref(),
                         session.config_dir.as_deref(),
                         &session.config_search()?,
                     )?;
-                    staged.set_application_theme_source(source);
-                    let mut changes = vec![];
-                    for client_id in client_ids {
-                        let (new_config, _) = staged.reconfigure_runtime_config(
-                            &client_id,
-                            config.clone(),
-                            session.config_file_path.as_deref(),
-                            session.config_dir.as_deref(),
-                            &session.config_search()?,
-                        )?;
-                        validate_unsaved_native_settings(
-                            &session
-                                .session_configuration
-                                .get_client_configuration(&client_id),
-                            &staged.get_client_configuration(&client_id),
-                            saved_terminal
-                                .saved_changes
-                                .as_deref()
-                                .map_err(|error| anyhow!("{error:#}"))?,
-                        )?;
-                        if let Some(new_config) = new_config
-                            && session
-                                .session_configuration
-                                .get_client_configuration(&client_id)
-                                .client_settings_changed(&new_config)
-                        {
-                            changes.push((client_id, new_config));
-                        }
+                    validate_unsaved_native_settings(
+                        &session
+                            .session_configuration
+                            .get_client_configuration(&client_id),
+                        &staged.get_client_configuration(&client_id),
+                        saved_terminal
+                            .saved_changes
+                            .as_deref()
+                            .map_err(|error| anyhow!("{error:#}"))?,
+                    )?;
+                    if let Some(new_config) = new_config
+                        && session
+                            .session_configuration
+                            .get_client_configuration(&client_id)
+                            .client_settings_changed(&new_config)
+                    {
+                        changes.push((client_id, new_config));
                     }
-                    session.session_configuration = staged;
-                    session.try_propagate_configuration_changes(changes, false)
-                })?
-                .context("session is unavailable")??;
-            }
-            if inspected.has_load_plugins {
-                let senders = with_session(session_data, |session| session.senders.clone())?
-                    .context("session is unavailable")?;
-                let (reply, receiver) = std::sync::mpsc::channel();
-                senders
-                    .send_to_plugin(PluginInstruction::PluginRequest {
-                        request: yinz_types::cli::PluginRequest {
-                            operation: yinz_types::cli::PluginOperation::List,
-                            target: None,
-                            configuration: None,
-                            fallback: None,
-                            candidates: vec![],
-                            caller: None,
-                        },
-                        client_id: ClientId::NONE,
-                        reply,
-                    })
-                    .context("query scheduled background plugins")?;
-                complete_plugin_reconfiguration(
-                    receiver,
-                    completion.take(),
-                    Duration::from_secs(30),
-                );
-            }
-            // A session theme change can come without a per-client difference.
-            with_session_mut(session_data, |session| session.publish_application_theme())?;
-            Ok(false)
-        })();
-        match result {
-            Ok(notify_disk_write) => notify_disk_write,
-            Err(error) => {
-                if let Some(completion) = completion.as_mut() {
-                    completion.set_exit_status(1);
-                    completion.set_error_message(format!("{error:#}"));
                 }
-                log::error!("reconfigure: {error:#}");
-                false
-            },
+                session.session_configuration = staged;
+                session.try_propagate_configuration_changes(changes, false)
+            })?
+            .context("session is unavailable")??;
         }
-    })
+        if inspected.has_load_plugins {
+            let senders = with_session(session_data, |session| session.senders.clone())?
+                .context("session is unavailable")?;
+            let (reply, receiver) = std::sync::mpsc::channel();
+            senders
+                .send_to_plugin(PluginInstruction::PluginRequest {
+                    request: yinz_types::cli::PluginRequest {
+                        operation: yinz_types::cli::PluginOperation::List,
+                        target: None,
+                        configuration: None,
+                        fallback: None,
+                        candidates: vec![],
+                        caller: None,
+                    },
+                    client_id: ClientId::NONE,
+                    reply,
+                })
+                .context("query scheduled background plugins")?;
+            plugins = Some(receiver);
+        }
+        // A session theme change can come without a per-client difference.
+        with_session_mut(session_data, |session| session.publish_application_theme())?;
+        Ok(false)
+    });
+    let error = match &result {
+        Ok(_) => fragment_layout_error(&config, new_problems, session_data),
+        Err(error) => {
+            log::error!("reconfigure: {error:#}");
+            Some(format!("{error:#}"))
+        },
+    };
+    if let (Some(error), Some(completion)) = (error, completion.as_mut()) {
+        completion.set_exit_status(1);
+        completion.set_error_message(error);
+    }
+    if let Some(receiver) = plugins {
+        complete_plugin_reconfiguration(receiver, completion, Duration::from_secs(30));
+    }
+    result.unwrap_or(false)
 }
 
 fn complete_plugin_reconfiguration(

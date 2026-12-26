@@ -29,7 +29,8 @@ The baseline comes only from the session's own configuration:
   line) when the session starts;
 - a config file reload from disk, which replaces the session theme. This means
   the creator's command-line theme options last only until the next
-  config-file change, as other runtime settings already do;
+  config-file change, as other runtime settings already do. They stay while the
+  theme that the files select is broken;
 - saved changes: `yinz action reconfigure --write` and plugin saves. Only the
   saved fragment is applied, never the writing client's whole configuration;
 - session-wide unsaved changes: `yinz action reconfigure` without `--write`, or
@@ -72,7 +73,8 @@ changes, and nothing for a configuration reload that leaves the mode alone.
 A theme file that cannot be read or parsed is skipped with a log line. If `theme`,
 `theme_dark` or `theme_light` selects a theme that is missing for that reason,
 Yinz does not start, and the error names the file. A reload keeps the working
-configuration instead. See
+configuration instead, unless the session was opened with a theme on the command
+line that loads: it then keeps that theme and applies the other settings. See
 [Broken theme and layout files](native-terminal.md#broken-theme-and-layout-files).
 
 ## Rendering and chrome

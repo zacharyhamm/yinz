@@ -1597,6 +1597,82 @@ fn a_broken_selected_theme_is_named_and_its_repair_reloads() {
         });
 }
 
+/// `options --theme` opens a session although the files select a broken theme. Edits of the files
+/// must still reach it, and it keeps its own theme until the selected one loads.
+#[test]
+fn a_session_with_its_own_theme_reloads_beside_a_broken_selection() {
+    let opened_with = |theme: &str, theme_dir: Option<&Path>| Options {
+        theme: Some(theme.into()),
+        theme_dir: theme_dir.map(Path::to_path_buf),
+        ..Default::default()
+    };
+    let adwaita = include_str!("../../assets/themes/adwaita.kdl");
+    let named = |name: &str| adwaita.replacen("\"adwaita\" {", &format!("{name} {{"), 1);
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let main = root.join("config.kdl");
+    let theme = root.join("themes/mine.kdl");
+    let elsewhere = root.join("elsewhere");
+    std::fs::create_dir(theme.parent().unwrap()).unwrap();
+    std::fs::create_dir(&elsewhere).unwrap();
+    // Unit tests have no builtin themes.
+    std::fs::write(theme.with_file_name("nord.kdl"), named("nord")).unwrap();
+    std::fs::write(elsewhere.join("own.kdl"), named("own")).unwrap();
+    let dirs = |options| {
+        ConfigWatchDirs::Session {
+            config_dir: Some(root.clone()),
+            search: ConfigSearch::empty(),
+        }
+        .opened_with(options)
+    };
+    let select = |text: &str| std::fs::write(&main, text).unwrap();
+    std::fs::write(&theme, "themes {\n    mine {\n").unwrap();
+    select("theme \"mine\"");
+
+    // Without a theme of its own that loads, the reload still names the broken file.
+    for options in [
+        None,
+        Some(Options::default()),
+        Some(opened_with("mine", None)),
+    ] {
+        let error = dirs(options).observe(Some(&main)).unwrap_err();
+        let text = error.diagnostic_message();
+        assert!(text.contains("mine.kdl:"), "{text}");
+    }
+    for (name, theme_dir) in [("nord", None), ("own", Some(elsewhere.as_path()))] {
+        select("theme \"mine\"");
+        std::fs::write(&theme, "themes {\n    mine {\n").unwrap();
+        let dirs = dirs(Some(opened_with(name, theme_dir)));
+        let seed = dirs.observe(Some(&main)).unwrap();
+        let watching = Watching::start_seeded(main.clone(), dirs, Some(Some(seed)), |_| {});
+        select("theme \"mine\"\npane_frames false");
+        watching
+            .changes
+            .wait_until("the edit beside the broken theme", WAIT, |changes| {
+                let config = &changes.last()?.config;
+                (config.options.pane_frames == Some(false)).then(|| {
+                    assert_eq!(config.options.theme.as_deref(), Some(name));
+                    assert!(config.themes.get_theme(name).is_some());
+                })
+            });
+        std::fs::write(&theme, named("mine")).unwrap();
+        watching
+            .changes
+            .wait_until("the repaired selection", WAIT, |changes| {
+                let config = &changes.last()?.config;
+                (config.options.theme.as_deref() == Some("mine")
+                    && config.themes.get_theme("mine").is_some())
+                .then_some(())
+            });
+    }
+    // A theme in the files that loads replaces the session's, as in every reload.
+    let view = dirs(Some(opened_with("nord", None))).observe(Some(&main));
+    assert_eq!(
+        view.unwrap().resolved.options.theme.as_deref(),
+        Some("mine")
+    );
+}
+
 /// Only the return of the layout reads the configuration again, and an idle session with a broken
 /// binding publishes nothing.
 #[test]

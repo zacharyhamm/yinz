@@ -24,6 +24,7 @@
 //!   would keep its glyphs. [`Screen::close_context_menu`] force-renders every tab and the global
 //!   panes, exactly as `advance_notification_animations` does when a toast leaves.
 
+use std::path::Path;
 use std::thread;
 use yinz_types::internal_ids::ContextMenuRequestId;
 use yinz_types::internal_ids::PluginId;
@@ -45,7 +46,9 @@ use crate::background_jobs::BackgroundJob;
 use crate::output::Output;
 use crate::panes::PaneId;
 use crate::plugins::PluginInstruction;
-use crate::route::{actions_leave_clipboard_message, route_action, ActionCaller};
+use crate::route::{
+    actions_leave_clipboard_message, explain_unresolved_layout, route_action, ActionCaller,
+};
 use crate::ui::context_menu::{
     context_menu_chunks, context_menu_contains, context_menu_item_at, context_menu_layout,
     next_selectable, ContextMenuLayout,
@@ -471,6 +474,7 @@ impl Screen {
         default_shell: Option<TerminalAction>,
     ) {
         let senders = self.core.bus.senders.clone();
+        let layout_dir = self.core.layout_dir.clone();
         // `UserInput` calls this a terminal id, and the only other place the two are related -
         // routing a CLI action - reads one back as `PaneId::Terminal`. A menu over a plugin pane
         // therefore has no terminal to name.
@@ -555,6 +559,7 @@ impl Screen {
                         );
                     let focus_toggled_pane = palette_tab.is_some()
                         && matches!(action, Action::TogglePaneEmbedOrFloatingByPaneId { .. });
+                    let unresolved = action.unresolved_layout().map(Path::to_path_buf);
                     let result = route_action(
                         action,
                         client_id,
@@ -607,6 +612,14 @@ impl Screen {
                             error
                         },
                         _ => None,
+                    };
+                    let error = match (error, unresolved) {
+                        (Some(error), Some(layout)) => Some(explain_unresolved_layout(
+                            error,
+                            &layout,
+                            layout_dir.as_deref(),
+                        )),
+                        (error, _) => error,
                     };
                     if let Some(error) = error {
                         log::error!("overlay action '{name}' failed: {error}");

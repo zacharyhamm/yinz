@@ -890,23 +890,35 @@ All other themes and settings load. Yinz refuses to start only when `theme`,
 `theme_dark` or `theme_light` selects a theme that is missing because its file was
 skipped. If a builtin theme has the same name, Yinz uses that one. The native
 window does the same: it logs an unreadable theme file that is not selected and
-opens. Saved edits inside a theme whose file was skipped stay in their file and
-take effect once the theme file is repaired. Until then a new edit of that theme
-is refused. A managed save is still refused while a theme file cannot be read at
+opens. A session that was opened with a good theme on the command line, such as
+`yinz options --theme nord`, keeps that theme when the configuration is reloaded
+while the theme in the files is broken. The other edits apply. Saved edits inside
+a theme whose file was skipped stay in their file and take effect once the theme
+file is repaired. Until then a new edit of that theme is refused. A managed save
+is still refused while a theme file cannot be read at
 all, for example because of its permissions. The error names the file.
 
 A key binding or context menu item can name a layout that is missing or broken.
 Only that `NewTab` or `OverrideLayout` stops working. The other bindings and
 settings load, and the binding is written back unchanged by a save. Using it
-opens nothing and shows a notification, and the later actions of the same key are
-skipped, except `SwitchToMode`.
+opens nothing and shows a notification with the layout file and the reason, or
+says that the file loads by now and the binding must be set again. The later
+actions of the same key are skipped, except `SwitchToMode`.
 
-`yinz setup --check` reports both, one line for each problem. It reads the
-configuration on disk. The session log also reports the bindings of session layouts.
+A change that brings such a binding is applied, and a notification names its
+layout. `yinz action reconfigure` also prints the layout file and the reason to
+stderr and exits with status 2, with or without an attached client. The rest of
+the fragment stays applied, and saved with `--write`.
+
+`yinz setup --check` reports broken themes and layouts, one line for each theme
+file and for each key or menu item with its layout. A key that is bound in
+several modes is reported once. The check reads the configuration on disk. The
+session log also reports the bindings of session layouts.
 
 ```text
 [THEME ERROR]: <the theme file, the line and the reason>
 [LAYOUT ERROR]: Alt d in normal mode: <path>: The layout was not found
+[LAYOUT ERROR]: Alt e in 16 modes: <path>: The layout was not found
 ```
 
 When a missing or broken layout file is repaired, the session reloads its saved

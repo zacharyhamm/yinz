@@ -380,6 +380,74 @@ fn a_mistyped_layout_is_saved_and_reported_once() {
     }
 }
 
+/// `yinz action reconfigure` answers its caller, who may be a script without any client attached.
+/// The change is applied, so a repeated command gets the same answer.
+#[test]
+fn a_reconfigure_with_a_mistyped_layout_fails_for_its_caller() {
+    let bind = |key: &str, layout: &str| {
+        format!(
+            r#"keybinds {{ normal {{ bind "{key}" {{ NewTab {{ layout "{layout}"; }}; }}; }}; }}"#
+        )
+    };
+    for clients in [&[][..], &[CLIENT], &[CLIENT, ClientId::new(2)]] {
+        for save in [false, true] {
+            let context = format!("{clients:?} {save}");
+            let (f, _) = Fixture::binding(clients, ACTIONS[0], Layout::Loaded);
+            let target = clients.first().copied().unwrap_or(ClientId::NONE);
+            for repeated in [false, true] {
+                let error = f
+                    .apply(target, &bind("Alt m", "dve"), save, true)
+                    .unwrap_err()
+                    .to_string();
+                let line = format!(
+                    "Alt m in normal mode: {}: The layout was not found",
+                    f.folder("layouts/dve.kdl").display()
+                );
+                assert_eq!(
+                    error,
+                    format!("The change was applied, but a layout could not be loaded:\n{line}"),
+                    "{context}"
+                );
+                let notices = f.notices();
+                assert_eq!(
+                    notices.len(),
+                    usize::from(!repeated),
+                    "{context} {notices:?}"
+                );
+                assert_eq!(
+                    f.action(target, "Alt m").unresolved_layout(),
+                    Some(Path::new("dve")),
+                    "{context}"
+                );
+            }
+            // Neither a good layout nor another setting is blamed for the broken binding.
+            f.apply(target, &bind("Alt n", "dev"), save, true).unwrap();
+            assert!(is_loaded(&f.action(target, "Alt n")), "{context}");
+            f.apply(target, "mouse_mode false", save, true).unwrap();
+            assert_eq!(f.notices(), Vec::<String>::new(), "{context}");
+        }
+    }
+}
+
+/// A key of a `shared` block is bound in many modes, and must not push the next layout out of
+/// the notification.
+#[test]
+fn a_notice_of_shared_keys_names_every_layout() {
+    let (f, _) = Fixture::binding(&[CLIENT], ACTIONS[0], Layout::Loaded);
+    let fragment = r#"keybinds { shared_except "locked" {
+        bind "Alt y" { NewTab { layout "one"; }; }
+        bind "Alt z" { NewTab { layout "two"; }; }
+    }; }"#;
+    let error = f.apply(CLIENT, fragment, false, true).unwrap_err();
+    assert_eq!(error.to_string().lines().count(), 3, "{error}");
+    let notices = f.notices();
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    let rows: Vec<_> = notices[0].lines().collect();
+    assert_eq!(rows.len(), 4, "{notices:?}");
+    assert!(rows[1].starts_with("one: Alt y in "), "{notices:?}");
+    assert!(rows[2].starts_with("two: Alt z in "), "{notices:?}");
+}
+
 /// An older plugin does not know the field that names the layout, and sends the bare action back.
 #[test]
 fn a_binding_sent_back_by_an_older_plugin_keeps_its_layout() {

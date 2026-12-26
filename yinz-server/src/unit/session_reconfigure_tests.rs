@@ -4824,8 +4824,13 @@ keybinds {{ normal {{ bind "Alt e" {{ Copy; }}; }}; }}"#,
             );
             f.apply(peer, &private, false, false).unwrap();
             f.drain();
-            f.apply(CLIENT, &format!("{B}\n{settings}"), true, save_all)
-                .unwrap();
+            let applied = f.apply(CLIENT, &format!("{B}\n{settings}"), true, save_all);
+            // Only `yinz action reconfigure`, which is for all clients, has a caller to tell.
+            assert_eq!(applied.is_err(), save_all, "{applied:?}");
+            if let Err(error) = applied {
+                let error = error.to_string();
+                assert!(error.contains("private/dev.kdl"), "{error}");
+            }
             let notices: Vec<_> = f
                 .screen
                 .try_iter()

@@ -1,5 +1,6 @@
 //! Completion payloads carried by the thread bus. Action dispatch lives in `yinz-routing`.
 use crate::PaneId;
+use std::path::Path;
 use tokio::sync::oneshot;
 use yinz_types::{data::UnblockCondition, internal_ids::TabId};
 
@@ -507,14 +508,35 @@ mod tests;
 
 use yinz_types::input::actions::Action;
 
-/// Why an action's layout cannot be opened, if it cannot.
+/// Why an action's layout cannot be opened, if it cannot. Callers that know the folder of the
+/// layouts tell the user more with [`explain_unresolved_layout`].
 pub fn validate_action_layout(action: &Action) -> Result<(), String> {
     if let Some(layout) = action.unresolved_layout() {
-        return Err(format!(
-            "The layout {layout:?} could not be loaded. Run `yinz setup --check` for details."
-        ));
+        return Err(unresolved_layout_error(layout));
     }
     validate_layout_actions(action).map_err(|error| error.to_string())
+}
+
+fn unresolved_layout_error(layout: &Path) -> String {
+    format!(
+        "The layout {layout:?} could not be loaded when the binding was read. The session log has \
+         the reason."
+    )
+}
+
+/// Replace the error of a refused action that names `layout` by the reason: the file in
+/// `layout_dir` that is missing or broken, or that it loads by now. Another error, such as one
+/// from a session update, stays.
+pub fn explain_unresolved_layout(
+    error: String,
+    layout: &Path,
+    layout_dir: Option<&Path>,
+) -> String {
+    if error == unresolved_layout_error(layout) {
+        yinz_config::layout_problems::refusal(layout, layout_dir)
+    } else {
+        error
+    }
 }
 
 fn validate_layout_actions(

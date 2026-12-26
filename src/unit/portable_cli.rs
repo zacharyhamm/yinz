@@ -5309,7 +5309,7 @@ fn a_check_names_each_binding_whose_layout_does_not_load() {
             bind "Alt a" { NewTab { layout "gone"; }; }
             bind "Alt b" { OverrideLayout { layout "broken"; }; }
             bind "Alt c" { NewTab { layout "compact"; }; }
-        }; }"#,
+        }; shared_except "locked" { bind "Alt d" { NewTab { layout "gone"; }; }; }; }"#,
     )
     .unwrap();
     let output = command(dir.path())
@@ -5321,7 +5321,9 @@ fn a_check_names_each_binding_whose_layout_does_not_load() {
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(output.status.success(), "{output:?}");
     assert!(stdout.contains("[CONFIG FILE]: Well defined."), "{stdout}");
-    assert_eq!(stdout.matches("[LAYOUT ERROR]").count(), 2, "{stdout}");
+    // One line for each key, however many modes it is bound in.
+    assert_eq!(stdout.matches("[LAYOUT ERROR]").count(), 3, "{stdout}");
+    assert_eq!(stdout.matches("Alt d in ").count(), 1, "{stdout}");
     for (key, file) in [("Alt a", "gone.kdl"), ("Alt b", "broken.kdl:")] {
         let line = format!(
             "[LAYOUT ERROR]: {key} in normal mode: {}",

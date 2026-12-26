@@ -285,12 +285,21 @@ fn an_action_whose_layout_did_not_load_is_refused() {
     let confirmed = Action::SkipConfirm {
         action: Box::new(unresolved.clone()),
     };
+    let dir = tempfile::tempdir().unwrap();
+    let layout = std::path::Path::new("dev");
+    let explain = |error: &str| explain_unresolved_layout(error.into(), layout, Some(dir.path()));
     for action in [&unresolved, &confirmed] {
+        let error = validate_action_layout(action).unwrap_err();
         assert_eq!(
-            validate_action_layout(action).unwrap_err(),
-            "The layout \"dev\" could not be loaded. Run `yinz setup --check` for details."
+            error,
+            "The layout \"dev\" could not be loaded when the binding was read. The session log has \
+             the reason."
         );
+        let reason = explain(&error);
+        let file = dir.path().join("dev.kdl").display().to_string();
+        assert!(reason.contains(&file), "{reason}");
     }
+    assert_eq!(explain("another error"), "another error");
     let bare = unresolved.without_unresolved_layout().unwrap();
     assert_eq!(validate_action_layout(&bare), Ok(()));
 }

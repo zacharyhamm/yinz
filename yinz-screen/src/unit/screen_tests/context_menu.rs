@@ -1153,6 +1153,47 @@ fn activating_an_item_enqueues_rather_than_acting_inline() {
     );
 }
 
+/// The configuration on disk may not hold the item, so the notification itself says which file is
+/// missing, and later that it was not read again.
+#[test]
+fn an_item_whose_layout_did_not_load_says_why() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = yinz_config::config::Config::from_kdl_in(
+        r#"context_menu { "Dev" { NewTab { layout "dev"; }; Copy; }; }"#,
+        None,
+        Some(dir.path()),
+    )
+    .unwrap();
+    let (to_screen, screen_receiver) = channels::unbounded::<(ScreenInstruction, ErrorContext)>();
+    let (mut screen, _held1, _held2) = screen_with_open_menu((10, 5));
+    screen.core.bus.senders.to_screen = Some(SenderWithContext::new(to_screen));
+    screen.core.layout_dir = Some(dir.path().into());
+    let mut run = || {
+        screen.dispatch_context_menu_actions(
+            PaneId::Terminal(crate::TerminalId::new(1)),
+            config.context_menu.items()[0].actions.clone(),
+            ClientId::new(1),
+        );
+        loop {
+            let (instruction, _) = screen_receiver
+                .recv_timeout(std::time::Duration::from_secs(30))
+                .unwrap();
+            match instruction {
+                ScreenInstruction::Notify(text, ..) => return text,
+                ScreenInstruction::FocusPaneWithId(..) => {},
+                other => panic!("the item opened something: {other:?}"),
+            }
+        }
+    };
+    let file = dir.path().join("dev.kdl");
+    let text = run();
+    let missing = format!("{}: The layout was not found", file.display());
+    assert!(text.ends_with(&missing), "{text}");
+    std::fs::write(&file, "layout { pane; }").unwrap();
+    let text = run();
+    assert!(text.contains("loads now"), "{text}");
+}
+
 /// The pane can still go between the click that activated an item and the instruction that runs
 /// it. An item offering to act on a pane that no longer exists has to do nothing at all - running
 /// its focus-relative actions anyway would aim them at whatever took that pane's place.

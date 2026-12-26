@@ -1,27 +1,33 @@
 //! Key bindings and menu items whose layout could not be loaded.
 use crate::config::Config;
 use crate::kdl::action_layout::{candidates, diagnose};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use yinz_types::input::actions::Action;
 
 /// An action that has no layout, by where it is bound and the layout that it names.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct UnresolvedLayout {
+    /// The key, or the menu item.
     pub binding: String,
+    /// The input mode of a key.
+    pub mode: Option<String>,
     pub layout: PathBuf,
 }
 
-/// An [`UnresolvedLayout`] with the reason: `path[:line]: message`.
+/// A key or menu item whose layout does not load, for all modes in which the key names it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LayoutProblem {
-    pub unresolved: UnresolvedLayout,
+    /// `Alt d in normal mode`, `Alt d in 16 modes` or `context menu item "Dev"`.
+    pub binding: String,
+    pub layout: PathBuf,
+    /// `path[:line]: message`.
     pub message: String,
 }
 
 impl std::fmt::Display for LayoutProblem {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}: {}", self.unresolved.binding, self.message)
+        write!(f, "{}: {}", self.binding, self.message)
     }
 }
 
@@ -29,10 +35,11 @@ impl Config {
     /// The unresolved actions of the key bindings and the context menu. Reads no file.
     pub fn unresolved_layouts(&self) -> Vec<UnresolvedLayout> {
         let mut found = vec![];
-        let mut find = |binding: &dyn Fn() -> String, actions: &[Action]| {
+        let mut find = |binding: &dyn Fn() -> String, mode: Option<&str>, actions: &[Action]| {
             for layout in actions.iter().filter_map(Action::unresolved_layout) {
                 found.push(UnresolvedLayout {
                     binding: binding(),
+                    mode: mode.map(str::to_owned),
                     layout: layout.into(),
                 });
             }
@@ -40,15 +47,13 @@ impl Config {
         for (mode, keys) in &self.keybinds.0 {
             let mode = format!("{mode:?}").to_lowercase();
             for (key, actions) in keys {
-                find(
-                    &|| format!("{} in {mode} mode", key.to_keybind_string()),
-                    actions,
-                );
+                find(&|| key.to_keybind_string(), Some(&mode), actions);
             }
         }
         for item in self.context_menu.items() {
             find(
                 &|| format!("context menu item {:?}", item.label),
+                None,
                 &item.actions,
             );
         }
@@ -67,31 +72,96 @@ impl Config {
     }
 }
 
-/// The reason for each of `unresolved`, whose bare names are looked up in `layout_dir`.
+/// The reason for each of `unresolved`, whose bare names are looked up in `layout_dir`. A key
+/// that is bound in many modes, as in a `shared` block, gives one problem.
 pub fn explain(unresolved: Vec<UnresolvedLayout>, layout_dir: Option<&Path>) -> Vec<LayoutProblem> {
+    let mut modes: BTreeMap<(String, PathBuf), BTreeSet<String>> = BTreeMap::new();
+    for UnresolvedLayout {
+        binding,
+        mode,
+        layout,
+    } in unresolved
+    {
+        modes.entry((binding, layout)).or_default().extend(mode);
+    }
     let mut read: HashMap<PathBuf, String> = HashMap::new();
-    unresolved
+    modes
         .into_iter()
-        .map(|unresolved| {
+        .map(|((binding, layout), modes)| {
             let message = read
-                .entry(unresolved.layout.clone())
-                .or_insert_with(|| message(&unresolved.layout, layout_dir))
+                .entry(layout.clone())
+                .or_insert_with(|| message(&layout, layout_dir))
                 .clone();
+            let binding = match (modes.len(), modes.first()) {
+                (1, Some(mode)) => format!("{binding} in {mode} mode"),
+                (0, _) => binding,
+                (count, _) => format!("{binding} in {count} modes"),
+            };
             LayoutProblem {
-                unresolved,
+                binding,
+                layout,
                 message,
             }
         })
         .collect()
 }
 
+/// The text of a notification about `problems`, which has room for six short rows: the reason of
+/// a single problem, else the layouts and one binding of each.
+pub fn notice(problems: &[LayoutProblem]) -> Option<String> {
+    const LISTED: usize = 4;
+    if let [problem] = problems {
+        return Some(format!("A layout could not be loaded. {problem}"));
+    }
+    let mut layouts: BTreeMap<&Path, Vec<&str>> = BTreeMap::new();
+    for problem in problems {
+        let bindings = layouts.entry(&problem.layout).or_default();
+        bindings.push(&problem.binding);
+    }
+    if layouts.is_empty() {
+        return None;
+    }
+    let mut rows = vec!["Layouts that could not be loaded:".to_owned()];
+    // The last listed row makes way for the count of the rest.
+    let shown = if layouts.len() > LISTED {
+        LISTED - 1
+    } else {
+        layouts.len()
+    };
+    rows.extend(layouts.iter().take(shown).map(|(layout, bindings)| {
+        let more = match bindings.len() {
+            1 => String::new(),
+            count => format!(" and {} more", count - 1),
+        };
+        format!("{}: {}{more}", layout.display(), bindings[0])
+    }));
+    if layouts.len() > shown {
+        rows.push(format!("and {} more", layouts.len() - shown));
+    }
+    rows.push("The session log has the reasons.".to_owned());
+    Some(rows.join("\n"))
+}
+
+/// What to do about a binding whose layout has returned, when nothing reads the binding again.
+const SET_AGAIN: &str = "Set the binding again, or restart the session if its layout holds the \
+                         binding. If that does not help, name the layout by its absolute path.";
+
+/// Why an action that names `layout` is refused when it runs. The configuration on disk may not
+/// hold its binding, so this gives the reason itself.
+pub fn refusal(layout: &Path, layout_dir: Option<&Path>) -> String {
+    match diagnose(layout, layout_dir) {
+        Ok(reason) => format!("The layout {layout:?} could not be loaded. {reason}"),
+        Err(_) => format!(
+            "The layout {layout:?} loads now, but it did not when the binding was read. {SET_AGAIN}"
+        ),
+    }
+}
+
 /// Why the action that names `layout` has none.
 pub fn message(layout: &Path, layout_dir: Option<&Path>) -> String {
     diagnose(layout, layout_dir).unwrap_or_else(|path| {
         format!(
-            "{path}: The layout loads now, but it did not when the binding was read. Reload the \
-             configuration. If the binding is in a session layout, name this layout by its \
-             absolute path"
+            "{path}: The layout loads now, but it did not when the binding was read. {SET_AGAIN}"
         )
     })
 }

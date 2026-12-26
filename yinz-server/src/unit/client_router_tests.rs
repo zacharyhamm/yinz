@@ -3404,22 +3404,33 @@ fn only_input_from_a_window_completes_once_it_is_queued() {
     }
 }
 
-/// Press Alt d, bound to `actions`, in a session with or without `layouts/dev.kdl`. Returns the
-/// notices, the names of the screen and server instructions, and the actions plugins heard of.
-fn press_layout_binding(
-    actions: &str,
-    exists: bool,
-) -> (Vec<String>, Vec<&'static str>, Vec<Action>) {
+/// When `dev.kdl` is there.
+#[derive(Clone, Copy, PartialEq)]
+enum Dev {
+    Always,
+    Never,
+    /// Since the binding was read.
+    Later,
+}
+
+/// Press Alt d, bound to `actions`, in a session with `dev.kdl` or not. Returns the notices, the
+/// names of the screen and server instructions, and the actions plugins heard of.
+fn press_layout_binding(actions: &str, dev: Dev) -> (Vec<String>, Vec<&'static str>, Vec<Action>) {
     let dir = tempfile::tempdir().unwrap();
-    if exists {
-        std::fs::write(dir.path().join("dev.kdl"), "layout { pane; }").unwrap();
+    let write = || std::fs::write(dir.path().join("dev.kdl"), "layout { pane; }").unwrap();
+    if dev == Dev::Always {
+        write();
     }
-    let config = yinz_config::config::Config::from_kdl_in(
+    let mut config = yinz_config::config::Config::from_kdl_in(
         &format!(r#"keybinds {{ pane {{ bind "Alt d" {{ {actions}; }}; }}; }}"#),
         None,
         Some(dir.path()),
     )
     .unwrap();
+    config.options.layout_dir = Some(dir.path().into());
+    if dev == Dev::Later {
+        write();
+    }
     let (mut session, threads) = paused_session();
     session
         .session_configuration
@@ -3479,10 +3490,15 @@ fn a_key_whose_layout_is_missing_opens_nothing_and_changes_only_the_mode() {
         let binding = format!(
             r#"WriteChars "before"; {action} {{ layout "dev"; }}; WriteChars "x"; SwitchToMode "Normal""#
         );
-        let (notices, names, heard) = press_layout_binding(&binding, false);
-        assert_eq!(
-            notices,
-            ["The layout \"dev\" could not be loaded. Run `yinz setup --check` for details."]
+        let (notices, names, heard) = press_layout_binding(&binding, Dev::Never);
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        assert!(
+            notices[0].starts_with("The layout \"dev\" could not be loaded. /"),
+            "{notices:?}"
+        );
+        assert!(
+            notices[0].ends_with("/dev.kdl: The layout was not found"),
+            "{notices:?}"
         );
         let count = |name: &str| names.iter().filter(|seen| **seen == name).count();
         assert_eq!(count("WriteCharacter"), 1, "{names:?}");
@@ -3496,7 +3512,15 @@ fn a_key_whose_layout_is_missing_opens_nothing_and_changes_only_the_mode() {
         );
         assert_eq!(heard[2], normal);
 
-        let (notices, names, heard) = press_layout_binding(&binding, true);
+        let (notices, names, heard) = press_layout_binding(&binding, Dev::Later);
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        for part in ["loads now", "Set the binding again", "restart the session"] {
+            assert!(notices[0].contains(part), "{notices:?}");
+        }
+        assert!(!names.contains(&"NewTab") && !names.contains(&"OverrideLayout"));
+        assert_eq!(heard.len(), 3, "{heard:?}");
+
+        let (notices, names, heard) = press_layout_binding(&binding, Dev::Always);
         assert_eq!(notices, Vec::<String>::new());
         let count = |name: &str| names.iter().filter(|seen| **seen == name).count();
         assert_eq!(count("WriteCharacter"), 2, "{names:?}");
