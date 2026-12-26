@@ -228,6 +228,8 @@ terminal {
     title_font_italic true
     title_font_size 11.0
     scroll_animation_duration 100
+    bookmark_swipe true
+    bookmark_swipe_duration 200
     startup_mode "remember"
     macos_option_as_alt "none"
     open_links true
@@ -834,6 +836,7 @@ explicit `true` against an unset saved value is equivalent. `smooth_scrolling`,
 `button_depth` and `scroll_animation_duration` work the same way: each requires
 `--write` or a saved edit and is compared with the effective saved files, where
 omission means `true`, `true` and 100 milliseconds respectively. So do
+`bookmark_swipe` and `bookmark_swipe_duration` (`true` and 200 milliseconds),
 `button_pressed_depth`, `button_edge` and the `button_font*` and `title_font*`
 settings, whose defaults are under [Button font and depth](#button-font-and-depth).
 A label size equal to the saved size it would inherit is therefore equivalent.
@@ -922,6 +925,16 @@ when this window next reads the shared list successfully. After system sleep,
 the window drops parked SSH forwards and lets QUIC tunnels resume.
 Recording, timed runs or a held mouse button can also require a fresh
 attachment.
+
+A numbered shortcut to a session that stayed connected slides it in from the
+side while the current one slides out: from the right for a higher number, from
+the left for a lower one. Your typing goes to the new session at once. The first
+visit, which opens a connection, and switches from the palette or a command
+change the window without a slide. Set `bookmark_swipe false` in the `terminal`
+block to always switch at once. `bookmark_swipe_duration` sets the length of the
+slide, as a plain integer from 1 to 1000 milliseconds, 200 by default. A saved
+change to either applies when the window reloads its configuration. A resize
+ends a running slide.
 
 `yinz --session SOURCE action switch-session DESTINATION` and
 `yinz --session SOURCE action open-sessions` skip hidden bookmarks, headless

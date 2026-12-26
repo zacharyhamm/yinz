@@ -2612,7 +2612,8 @@ pub enum CliAction {
     /// Changing effective native terminal cell_width,
     /// line_height, baseline_offset, underline_offset, underline_thickness,
     /// cursor_trail, cursor_unfocused_hollow, smooth_scrolling, scroll_animation_duration,
-    /// button_depth, button_pressed_depth, button_edge, button_font, title_font (and their
+    /// bookmark_swipe, bookmark_swipe_duration, button_depth, button_pressed_depth,
+    /// button_edge, button_font, title_font (and their
     /// _weight, _italic and _size), ligatures/font_ligatures, font_features, padding
     /// (padding, padding_top, padding_right, padding_bottom, padding_left), padding_balance,
     /// padding_color, notch_mode, notch_width, notch_height, tall_tabs, minimum_contrast, opacity,
@@ -2633,7 +2634,8 @@ pub enum CliAction {
         /// effective native cell_width, line_height,
         /// baseline_offset, underline_offset, underline_thickness, cursor_trail,
         /// cursor_unfocused_hollow, smooth_scrolling, scroll_animation_duration,
-        /// button_depth, button_pressed_depth, button_edge, button_font, title_font (and their
+        /// bookmark_swipe, bookmark_swipe_duration, button_depth, button_pressed_depth,
+        /// button_edge, button_font, title_font (and their
         /// _weight, _italic and _size), ligatures/font_ligatures, font_features, padding (padding,
         /// padding_top, padding_right, padding_bottom, padding_left), padding_balance,
         /// padding_color, notch_mode, notch_width, notch_height, tall_tabs, minimum_contrast,

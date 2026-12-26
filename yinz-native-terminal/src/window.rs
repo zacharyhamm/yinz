@@ -20,7 +20,7 @@ use crate::platform::Platform;
 use crate::render::atlas::GlyphCache;
 use crate::render::cursor_trail::{CursorTrail, TrailMesh};
 use crate::render::pacing::{Decision, Pacer};
-use crate::render::renderer::{Band, Frame, Renderer};
+use crate::render::renderer::{Band, Frame, Renderer, SwipeSide};
 use crate::render::retained::{blink_active, blink_damage, RetainedScene};
 use crate::render::scene::{
     notice_scene, BlinkPhase, ButtonEdges, ContactNotice, CursorOptions, Margins, NamedSession,
@@ -80,6 +80,7 @@ pub(crate) mod reopen;
 use reader_queue::{reader_queue, ReaderMessages, ReaderSender};
 
 mod recovery;
+mod swipe;
 use recovery::{Attempt, Recovery};
 
 #[cfg(target_os = "linux")]
@@ -242,6 +243,8 @@ struct App {
     /// Smooth scrolls of panes whose scrollback offset the session reported.
     scroll_animations: ScrollAnimations,
     scroll_layer: ScrollLayer,
+    /// The slide of a bookmarked session into the window.
+    swipe: Option<swipe::Swipe>,
     blink: BlinkPhase,
     /// When the blink phase next flips; `None` while nothing on screen blinks, so an idle
     /// window does not wake for it (#463).
@@ -347,6 +350,18 @@ struct App {
     write_timeout: Option<Duration>,
     /// Set when recovery ends the run, which the loop's handlers then exit.
     exit_requested: bool,
+}
+
+/// What [`App::paint`] drew and the window still has to present.
+struct Painted {
+    size: (u32, u32),
+    origin: (i32, i32),
+    band: Option<Band>,
+    splash: bool,
+    notice: Option<RowScene>,
+    pane_cursor: Option<compact_panes::CursorArea>,
+    /// Whether a cursor trail or scroll animation needs another frame.
+    moving: bool,
 }
 
 /// What [`App::refresh_rows`] rebuilt.
@@ -2603,6 +2618,7 @@ impl App {
             cursor_trail: CursorTrail::default(),
             trail_mesh: TrailMesh::default(),
             scroll_animations: ScrollAnimations::default(),
+            swipe: None,
             scroll_layer: ScrollLayer::default(),
             blink: BlinkPhase::On,
             next_blink: None,
@@ -4423,6 +4439,9 @@ impl App {
         if self.cache.metrics() != previous_metrics || self.scroll_settings() != previous_scroll {
             self.cancel_scroll_animations();
         }
+        if !self.settings.bookmark_swipe_enabled() {
+            self.end_swipe();
+        }
         if self.cache.metrics() != previous_metrics || !self.cursor_trail_enabled() {
             self.cursor_trail.reset();
             if had_trail {
@@ -4533,7 +4552,7 @@ impl App {
                         && self.parked_match(name.as_str())
                     {
                         if self.refuse_bookmark(name.as_str())
-                            || self.resume_parked(&self.endpoint.machine(), name.as_str())?
+                            || self.resume_parked(&self.endpoint.machine(), name.as_str(), None)?
                         {
                             return Ok(());
                         }
@@ -5148,6 +5167,8 @@ impl App {
         self.cursor_trail.reset();
         self.scroll_animations.cancel();
         self.scroll_layer.clear();
+        // One that this adoption begins is set once it is over.
+        self.swipe = None;
         if let Some(surfaces) = &mut self.surfaces {
             surfaces.renderer.clear_images();
             surfaces.window.set_title(self.state.restore_title());
@@ -5307,7 +5328,9 @@ impl App {
         }))
     }
 
-    fn draw(&mut self) -> Result<()> {
+    /// Draw the session into the window's back buffer, or into one side of a swipe. `None` if there
+    /// is nothing to draw on.
+    fn paint(&mut self, side: Option<SwipeSide>) -> Result<Option<Painted>> {
         let geometry = self.live_geometry()?;
         let size = self.surfaces.as_ref().map(Surfaces::size);
         let Some(RefreshedRows {
@@ -5316,7 +5339,7 @@ impl App {
             preedit,
         }) = self.refresh_rows(size)?
         else {
-            return Ok(());
+            return Ok(None);
         };
         let base_preedit = preedit.as_ref().filter(|_| self.cursor_surface().is_none());
         let scrolling = self.build_scroll_layer(Instant::now(), base_preedit);
@@ -5350,6 +5373,7 @@ impl App {
             bar.cut_out_of(&mut margins, origin);
         }
         if let Some(surfaces) = &mut surfaces {
+            surfaces.renderer.draw_into(side);
             surfaces.renderer.draw_retained(
                 &self.retained,
                 self.cache.atlases(),
@@ -5365,9 +5389,40 @@ impl App {
                     panes: pane_pass.as_ref(),
                 },
             );
+            surfaces.renderer.draw_into(None);
         }
         drop(pane_pass);
         self.surfaces = surfaces;
+        Ok(Some(Painted {
+            size,
+            origin,
+            band,
+            splash: splash.is_some(),
+            notice,
+            pane_cursor,
+            moving: trail_active || scrolling,
+        }))
+    }
+
+    fn draw(&mut self) -> Result<()> {
+        self.retire_swipe(Instant::now());
+        let side = self.swipe.is_some().then_some(SwipeSide::Incoming);
+        let Some(Painted {
+            size,
+            origin,
+            band,
+            splash,
+            notice,
+            pane_cursor,
+            moving,
+        }) = self.paint(side)?
+        else {
+            return Ok(());
+        };
+        if let (Some(swipe), Some(surfaces)) = (&mut self.swipe, &mut self.surfaces) {
+            let (outgoing, incoming) = swipe.columns(Instant::now(), self.pacer.interval(), size.0);
+            surfaces.renderer.draw_swipe(outgoing, incoming);
+        }
         if let Some(surfaces) = &mut self.surfaces {
             let metrics = self.cache.metrics();
             let area = pane_cursor.unwrap_or_else(|| {
@@ -5396,8 +5451,8 @@ impl App {
                 .context("present native terminal frame")?;
             let presented = Instant::now();
             self.pacer.drawn(presented);
-            self.frame_presented(presented, splash.is_some(), notice.as_ref())?;
-            if trail_active || scrolling {
+            self.frame_presented(presented, splash, notice.as_ref())?;
+            if moving || self.swipe.is_some() {
                 self.pacer.schedule();
             }
         }

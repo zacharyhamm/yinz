@@ -87,6 +87,16 @@ void main() {
 }
 "#;
 
+/// Copies premultiplied pixels unchanged.
+pub(crate) const COPY_FRAGMENT: &str = r#"uniform sampler2D u_atlas;
+in vec2 v_texcoord;
+in vec3 v_color;
+out vec4 o_color;
+void main() {
+    o_color = texture(u_atlas, v_texcoord);
+}
+"#;
+
 pub(super) unsafe fn premultiplied_blending(gl: &glow::Context) {
     unsafe {
         gl.blend_func_separate(

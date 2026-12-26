@@ -1822,6 +1822,42 @@ fn smooth_scrolling_and_scroll_animation_duration_validate_roundtrip_and_overlay
 }
 
 #[test]
+fn bookmark_swipe_settings_validate_roundtrip_and_overlay() {
+    let unset = Config::from_kdl("terminal { padding 2; }", None).unwrap();
+    assert!(unset.terminal.bookmark_swipe_enabled());
+    assert_eq!(unset.terminal.bookmark_swipe_duration_ms(), 200);
+    assert!(!unset.to_string(false).unwrap().contains("bookmark_swipe"));
+    let config = Config::from_kdl(
+        "terminal { bookmark_swipe false; bookmark_swipe_duration 350; }",
+        Some(unset),
+    )
+    .unwrap();
+    assert!(!config.terminal.bookmark_swipe_enabled());
+    assert_eq!(config.terminal.bookmark_swipe_duration_ms(), 350);
+    let text = config.to_string(false).unwrap();
+    assert_eq!(
+        Config::from_kdl(&text, None).unwrap().terminal,
+        config.terminal
+    );
+    const BOOLEAN: &str = "terminal bookmark_swipe must be a plain boolean true or false";
+    const DURATION: &str =
+        "terminal bookmark_swipe_duration must be a plain integer between 1 and 1000 milliseconds";
+    for (bad, expected) in [
+        ("bookmark_swipe 1", BOOLEAN),
+        ("bookmark_swipe_duration 0", DURATION),
+        ("bookmark_swipe_duration 1001", DURATION),
+        ("bookmark_swipe_duration \"200\"", DURATION),
+    ] {
+        let ConfigError::KdlError(error) =
+            Config::from_kdl(&format!("terminal {{ {bad}; }}"), None).unwrap_err()
+        else {
+            panic!("{bad}: expected KdlError");
+        };
+        assert_eq!(error.error_message, expected, "{bad}");
+    }
+}
+
+#[test]
 fn notch_settings_parse_validate_merge_and_roundtrip() {
     let config = Config::from_kdl(
         "terminal { notch_mode true; notch_width 210.5; notch_height 32; }",

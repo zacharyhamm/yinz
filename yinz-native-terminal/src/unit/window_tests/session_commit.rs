@@ -1122,6 +1122,13 @@ fn bookmarks_keep_local_and_ssh_readers_live_for_shortcuts_and_the_palette() {
 
     bookmark_key(&mut source, "1");
     assert_eq!(source.app.connection_id, remote_id);
+    // The number of the session that is left is the higher one, so the other comes from the left.
+    let swipe = source
+        .app
+        .swipe
+        .expect("a shortcut slides a connected session in");
+    assert_eq!(swipe.entry, swipe::EnterFrom::Left);
+    assert_eq!(swipe.duration, Duration::from_millis(200));
     assert_eq!(first_cell(&source.app), 'k');
     assert!(matches!(
         remote.recv(),
@@ -1155,6 +1162,14 @@ fn bookmarks_keep_local_and_ssh_readers_live_for_shortcuts_and_the_palette() {
     }
     assert_eq!(commit(&mut source, "return"), Ok(ClientReply::Complete));
     assert_eq!(source.app.connection_id, next.id);
+    assert!(source.app.swipe.is_none(), "the palette does not swipe");
+    source.app.settings.bookmark_swipe = Some(false);
+    bookmark_key(&mut source, "1");
+    assert_eq!(source.app.connection_id, remote_id);
+    assert!(
+        source.app.swipe.is_none(),
+        "the setting turns the swipe off"
+    );
     assert!(matches!(
         local.recv(),
         ClientToServerMsg::HostTerminalFocusChanged { focused: true }
@@ -3366,7 +3381,7 @@ pub(super) fn signal_switch(case: BlockedSwitch) {
         if case == BlockedSwitch::Return {
             assert!(source
                 .app
-                .resume_parked(&Destination::Local, "parked-7")
+                .resume_parked(&Destination::Local, "parked-7", None)
                 .unwrap());
         } else {
             let id = source.app.pending_switch.as_ref().unwrap().id;

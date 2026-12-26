@@ -14,15 +14,18 @@ mod atlas_upload;
 mod images;
 pub(crate) mod programs;
 mod rows;
+mod swipe;
 mod vertices;
 
 use atlas_upload::{atlas_texture, upload_atlas, AtlasTexture};
 use images::{ImageBatch, ImageDepth, ImageTexture};
 use programs::{
     attribute, draw_pass, link, premultiplied_blending, solid_pass, textured_pass, trail_pass,
-    COLOR_FRAGMENT, GLYPH_FRAGMENT, GLYPH_VERTEX, SOLID_FRAGMENT, SOLID_VERTEX, TRAIL_FRAGMENT,
-    TRAIL_VERTEX,
+    COLOR_FRAGMENT, COPY_FRAGMENT, GLYPH_FRAGMENT, GLYPH_VERTEX, SOLID_FRAGMENT, SOLID_VERTEX,
+    TRAIL_FRAGMENT, TRAIL_VERTEX,
 };
+pub use swipe::SwipeSide;
+
 use rows::{draw_rows, sync_rows, RowChanges, RowVertices};
 use vertices::{
     bytemuck_cast, push_glyph_vertices, push_image_vertices, push_solid_vertices,
@@ -123,6 +126,8 @@ pub struct Renderer {
     layer_color: Pass,
     layer_image: Pass,
     trail: Pass,
+    copy: Pass,
+    swipe: Option<swipe::SwipeTargets>,
     layer_vertices: Vec<f32>,
     mask_atlas: AtlasTexture,
     color_atlas: AtlasTexture,
@@ -152,6 +157,7 @@ impl Renderer {
             let trail_program = link(&gl, dialect, TRAIL_VERTEX, TRAIL_FRAGMENT)?;
             let glyph_program = link(&gl, dialect, GLYPH_VERTEX, GLYPH_FRAGMENT)?;
             let color_program = link(&gl, dialect, GLYPH_VERTEX, COLOR_FRAGMENT)?;
+            let copy_program = link(&gl, dialect, GLYPH_VERTEX, COPY_FRAGMENT)?;
 
             let solid = Pass {
                 viewport: gl.get_uniform_location(solid_program, "u_viewport"),
@@ -221,6 +227,7 @@ impl Renderer {
             let layer_color = textured_pass(&gl, color_program)?;
             let layer_image = textured_pass(&gl, color_program)?;
             let trail = trail_pass(&gl, trail_program)?;
+            let copy = textured_pass(&gl, copy_program)?;
 
             let mask_atlas = atlas_texture(&gl, glow::RED, glow::R8 as i32)?;
             let color_atlas = atlas_texture(&gl, glow::RGBA, glow::RGBA8 as i32)?;
@@ -243,6 +250,8 @@ impl Renderer {
                 layer_color,
                 layer_image,
                 trail,
+                copy,
+                swipe: None,
                 layer_vertices: Vec::new(),
                 mask_atlas,
                 color_atlas,

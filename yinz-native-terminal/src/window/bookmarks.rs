@@ -349,14 +349,16 @@ impl App {
         {
             self.load_bookmarks()
                 .and_then(|list| {
+                    let from = list
+                        .iter()
+                        .find(|b| b.destination == machine && b.name == self.session_label())
+                        .map(|b| b.slot);
                     list.iter()
                         .find(|b| b.slot == slot)
-                        .cloned()
+                        .map(|b| (b.clone(), from))
                         .with_context(|| {
-                            let hint = match list.iter().find(|b| {
-                                b.destination == machine && b.name == self.session_label()
-                            }) {
-                                Some(b) => format!("This session is already bookmark {}.", b.slot),
+                            let hint = match from {
+                                Some(slot) => format!("This session is already bookmark {slot}."),
                                 None => "Ctrl+Shift+B assigns the first free number.".into(),
                             };
                             format!("Bookmark {slot} is empty. {hint}")
@@ -377,10 +379,10 @@ impl App {
             })
         };
         match result {
-            Ok(Some(bookmark)) => {
+            Ok(Some((bookmark, from))) => {
                 self.dismiss_switch_notice();
                 if bookmark.destination != machine || bookmark.name != self.session_label() {
-                    self.switch_bookmark(bookmark)?;
+                    self.switch_bookmark(bookmark, from)?;
                 }
             },
             Ok(None) => {},

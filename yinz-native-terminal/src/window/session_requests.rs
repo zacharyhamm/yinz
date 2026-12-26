@@ -16,6 +16,7 @@
 //! A commit makes the prepared session the one on screen, see [`App::commit_switch`]. Until the
 //! prepared session has confirmed that it is still there, a failure leaves the current one as it
 //! was. The answer goes out on the connection that is then left.
+use super::swipe::EnterFrom;
 use super::{
     bookmarks::{self, Parked},
     session, App, AttachedSender, Geometry, PendingSwitch, ReaderMessages, ReaderWake, SwitchFrame,
@@ -690,15 +691,19 @@ impl App {
         }
     }
 
-    pub(super) fn switch_bookmark(&mut self, bookmark: Bookmark) -> Result<()> {
+    /// Go to `bookmark` from the session on screen, whose own number is `from`.
+    pub(super) fn switch_bookmark(&mut self, bookmark: Bookmark, from: Option<u8>) -> Result<()> {
         let Bookmark {
-            destination, name, ..
+            destination,
+            name,
+            slot,
         } = bookmark;
         if self.refuse_bookmark(&name) {
             return Ok(());
         }
         self.capture_pending = None;
-        if self.resume_parked(&destination, &name)? || self.stop_if_cancelled() {
+        let entry = EnterFrom::between(from, slot);
+        if self.resume_parked(&destination, &name, Some(entry))? || self.stop_if_cancelled() {
             return Ok(());
         }
         match self.open_destination(destination, name.clone(), false) {
@@ -711,7 +716,13 @@ impl App {
         Ok(())
     }
 
-    pub(super) fn resume_parked(&mut self, destination: &Destination, name: &str) -> Result<bool> {
+    /// Show a parked session again, sliding it in from the side `entry` if there is one.
+    pub(super) fn resume_parked(
+        &mut self,
+        destination: &Destination,
+        name: &str,
+        entry: Option<EnterFrom>,
+    ) -> Result<bool> {
         if let Some(Parked {
             mut pending,
             mut frame,
@@ -721,7 +732,15 @@ impl App {
                 Ok((geometry, _interrupt)) => {
                     let size = self.held_grid(&mut frame);
                     self.capture_pending = None;
+                    let id = pending.id;
+                    let swipe = entry.and_then(|entry| self.picture_source(entry));
                     self.adopt_pending(pending, *frame, geometry, size, Instant::now(), true)?;
+                    // A reload during the adoption can have turned the slide off.
+                    if self.connection_id == id && self.settings.bookmark_swipe_enabled() {
+                        self.swipe = swipe;
+                    } else {
+                        self.end_swipe();
+                    }
                     return Ok(true);
                 },
                 Err(error) => {

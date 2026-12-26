@@ -9354,6 +9354,8 @@ Config {
         cursor_unfocused_hollow: None,
         smooth_scrolling: None,
         scroll_animation_duration: None,
+        bookmark_swipe: None,
+        bookmark_swipe_duration: None,
         button_depth: None,
         open_links: None,
         middle_click_paste: None,
