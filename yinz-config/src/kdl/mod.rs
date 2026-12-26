@@ -1033,6 +1033,11 @@ macro_rules! kdl_get_int_entry {
     };
 }
 
+/// Whether a file was read and holds something other than UTF-8 text.
+fn is_invalid_text(error: &ConfigError) -> bool {
+    matches!(error, ConfigError::IoPath(error, _) if error.kind() == std::io::ErrorKind::InvalidData)
+}
+
 fn kdl_layout_error(kdl_error: kdl::KdlError, file_name: String, raw_layout: &str) -> ConfigError {
     let error_message = match kdl_error.kind {
         kdl::KdlErrorKind::Context("valid node terminator") => {
@@ -1930,33 +1935,49 @@ impl Themes {
         let kdl_config = read(&path_to_theme_file)
             .map_err(|e| ConfigError::IoPath(e, path_to_theme_file.clone()))?;
         let sourced_from_external_file = true;
+        let file_name = path_to_theme_file.display().to_string();
         Themes::from_string(&kdl_config, sourced_from_external_file).map_err(|e| match e {
-            ConfigError::KdlError(kdl_error) => ConfigError::KdlError(
-                kdl_error.add_src(path_to_theme_file.display().to_string(), kdl_config),
-            ),
+            ConfigError::KdlError(kdl_error) => {
+                ConfigError::KdlError(kdl_error.add_src(file_name, kdl_config))
+            },
+            ConfigError::KdlDeserializationError(kdl_error) => {
+                kdl_layout_error(kdl_error, file_name, &kdl_config)
+            },
             e => e,
         })
     }
-    pub fn from_dir(path_to_theme_dir: PathBuf) -> Result<Self, ConfigError> {
-        Self::from_dir_with(path_to_theme_dir, |path| std::fs::read_to_string(path))
-    }
 
+    /// Merge the theme files of a directory in file-name order. A file that does not load is
+    /// returned with its error instead of failing the others. Only for a saved snapshot does a
+    /// file that cannot be read fail the whole directory: what it holds is then unknown.
     pub(crate) fn from_dir_with(
         path_to_theme_dir: PathBuf,
-        read: fn(&Path) -> std::io::Result<String>,
-    ) -> Result<Self, ConfigError> {
-        let mut themes = Themes::default();
+        mode: ConfigRead,
+    ) -> Result<(Self, Vec<(PathBuf, ConfigError)>), ConfigError> {
         let directory_error = |error| ConfigError::ThemeDirectory(error, path_to_theme_dir.clone());
+        let mut paths = Vec::new();
         for entry in std::fs::read_dir(&path_to_theme_dir).map_err(directory_error)? {
-            let entry = entry.map_err(directory_error)?;
-            let path = entry.path();
-            if let Some(extension) = path.extension()
-                && extension == "kdl"
-            {
-                themes = themes.merge(Themes::from_path_with(path, read)?);
+            let path = entry.map_err(directory_error)?.path();
+            if path.extension().is_some_and(|extension| extension == "kdl") {
+                paths.push(path);
             }
         }
-        Ok(themes)
+        paths.sort();
+        let mut themes = Themes::default();
+        let mut skipped = Vec::new();
+        for path in paths {
+            // A pipe among the theme files must not block any reader.
+            match Themes::from_path_with(path.clone(), ConfigRead::Checked.reader()) {
+                Ok(loaded) => themes = themes.merge(loaded),
+                Err(error @ ConfigError::IoPath(..))
+                    if mode == ConfigRead::Saved && !is_invalid_text(&error) =>
+                {
+                    return Err(error);
+                },
+                Err(error) => skipped.push((path, error)),
+            }
+        }
+        Ok((themes, skipped))
     }
     pub fn to_kdl(&self) -> Option<KdlNode> {
         // we do not serialize themes that have been defined in external files so as not to

@@ -186,6 +186,39 @@ pub struct Config {
     pub web: WebConfig,
     #[serde(default)]
     pub terminal: yinz_types::input::native_terminal::TerminalConfig,
+    /// The theme files that the last load of the theme directory left out. Edits inside a theme
+    /// that they may define wait until the file is repaired; see `editor::apply`.
+    #[serde(skip)]
+    pub skipped_themes: Vec<SkippedTheme>,
+}
+
+/// A theme file that could not be loaded, and why.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SkippedTheme {
+    pub path: PathBuf,
+    /// Names the file, and the line of a syntax error.
+    pub message: String,
+}
+
+/// The skipped file to name when the theme `name` is missing: the one named after it, else the
+/// first. The names in a file with a syntax error are not known.
+fn skipped_theme_file<'a>(paths: impl Iterator<Item = &'a Path>, name: &str) -> Option<usize> {
+    let mut first = None;
+    for (index, path) in paths.enumerate() {
+        if path.file_stem().is_some_and(|stem| stem == name) {
+            return Some(index);
+        }
+        first.get_or_insert(index);
+    }
+    first
+}
+
+impl Config {
+    /// The skipped file that probably defines the theme `name`; see [`skipped_theme_file`].
+    pub(crate) fn skipped_theme(&self, name: &str) -> Option<&SkippedTheme> {
+        let paths = self.skipped_themes.iter().map(|file| file.path.as_path());
+        skipped_theme_file(paths, name).map(|index| &self.skipped_themes[index])
+    }
 }
 
 #[derive(Error, Debug, Serialize, Deserialize)]
@@ -1270,7 +1303,13 @@ impl Config {
                 let text = std::fs::read_to_string(&path)
                     .map_err(|e| ConfigError::IoPath(e, path.clone()))?;
                 if crate::editor::edits_themes(&text) {
-                    apply_themes_with(&mut config, None, config_dir.clone(), ConfigRead::Ordinary)?;
+                    // A later drop-in can still select another theme.
+                    preload_themes_with(
+                        &mut config,
+                        None,
+                        config_dir.clone(),
+                        ConfigRead::Ordinary,
+                    )?;
                 }
                 config = Self::from_path_in(
                     &path,
@@ -1346,10 +1385,12 @@ impl Config {
                     continue;
                 },
             };
-            // Leaf edits to a directory theme need that definition before overlay parsing.
+            // Leaf edits to a directory theme need that definition before overlay parsing. The
+            // selection is checked once all layers are read: here it would drop the settings.
             let mut base = self.clone();
-            if crate::editor::edits_themes(&text)
-                && let Err(error) = apply_themes_with(
+            let edits_themes = crate::editor::edits_themes(&text);
+            if edits_themes
+                && let Err(error) = preload_themes_with(
                     &mut base,
                     None,
                     overlay_dir.parent().map(Path::to_path_buf),
@@ -1377,8 +1418,19 @@ impl Config {
                     .is_some_and(|name| name == MANAGED_CONFIG_FILE_NAME))
             .then(|| ManagedConfigRevision(std::sync::Arc::new(text.clone())));
             let layout_dir = home::get_layout_dir(overlay_dir.parent().map(Path::to_path_buf));
+            let edits = edits_themes.then(|| text.clone());
             match Config::parse_layer_text(&path, text, Some(base), mode, layout_dir.as_deref()) {
                 Ok((layered, layer_layout)) => {
+                    let held = edits
+                        .map(|text| crate::editor::held_themes_in(&layered, &text))
+                        .unwrap_or_default();
+                    if !held.is_empty() {
+                        log::error!(
+                            "Edits of themes in config drop-in {} wait for a theme file to be repaired: {}",
+                            path.display(),
+                            held.join("; ")
+                        );
+                    }
                     *self = layered;
                     layout.include(layer_layout);
                     if let Some(revision) = revision
@@ -1577,6 +1629,8 @@ impl Config {
             None => Config::from_default_assets()
                 .map_err(|e| WriteFailure::config("defaults", &path, e))?,
         };
+        crate::editor::refuse_held_fragment(&defaults, &fragment.to_string())
+            .map_err(|e| WriteFailure::validation("edits", &path, e))?;
         let layout_dir = home::get_layout_dir(overlay_dir.parent().map(Path::to_path_buf));
         Config::from_kdl_with(&text, Some(defaults), mode, layout_dir.as_deref()).map_err(
             |error| {
@@ -2203,13 +2257,17 @@ fn read_main(path: &Path) -> io::Result<MainConfig> {
 enum ReloadError {
     Config(ConfigError),
     SelectedLayout(ConfigError),
+    /// The theme directory, or the file of a selected theme. Repairing it needs no edit of a
+    /// watched file.
+    Themes(ConfigError),
 }
 
 impl ReloadError {
     fn retries_dependency(&self) -> bool {
         matches!(
             self,
-            Self::Config(ConfigError::IoPath(..) | ConfigError::ThemeDirectory(..))
+            Self::Themes(_)
+                | Self::Config(ConfigError::IoPath(..) | ConfigError::ThemeDirectory(..))
                 | Self::SelectedLayout(
                     ConfigError::IoPath(..)
                         | ConfigError::KdlError(..)
@@ -2220,7 +2278,7 @@ impl ReloadError {
 
     fn diagnostic(&self, main_path: &Path) -> String {
         let error = match self {
-            Self::Config(error) | Self::SelectedLayout(error) => error,
+            Self::Config(error) | Self::SelectedLayout(error) | Self::Themes(error) => error,
         };
         if matches!(error, ConfigError::IoPath(..)) {
             format!(
@@ -2271,7 +2329,7 @@ fn load_config_and_theme_dir(
         .resolve_repositories_in(Some(config_file_path), layout_repository_dir)
         .map_err(ReloadError::Config)?;
     let config_options = apply_themes_with(&mut config, None, config_dir.clone(), mode)
-        .map_err(ReloadError::Config)?;
+        .map_err(ReloadError::Themes)?;
     let theme_dir = config_options
         .theme_dir
         .or_else(|| home::get_theme_dir(config_dir).filter(|dir| dir.exists()));
@@ -2308,7 +2366,9 @@ impl ConfigWatchDirs {
         load_config_and_theme_dir(path, self, text)
             .map(|(view, _)| view)
             .map_err(|e| match e {
-                ReloadError::Config(e) | ReloadError::SelectedLayout(e) => e,
+                ReloadError::Config(e)
+                | ReloadError::SelectedLayout(e)
+                | ReloadError::Themes(e) => e,
             })
     }
 
@@ -2968,18 +3028,84 @@ pub fn apply_checked_themes(
     apply_themes_with(config, cli_config_options, config_dir, ConfigRead::Checked)
 }
 
+/// The themes of a second view of a configuration whose load already logged the skipped files.
+pub fn apply_themes_unlogged(
+    config: &mut Config,
+    cli_config_options: Option<Options>,
+    config_dir: Option<PathBuf>,
+    checked: bool,
+    search: &ConfigSearch,
+) -> Result<Options, ConfigError> {
+    let config_dir = resolve_config_dir(config_dir.as_deref(), search);
+    let mode = if checked {
+        ConfigRead::Checked
+    } else {
+        ConfigRead::Ordinary
+    };
+    select_themes(config, cli_config_options, config_dir, mode)
+}
+
+/// The final theme load of a configuration: log the files that were left out, and fail when
+/// `theme`, `theme_dark` or `theme_light` names a theme that one of them may define.
 pub(crate) fn apply_themes_with(
     config: &mut Config,
     cli_config_options: Option<Options>,
     config_dir: Option<PathBuf>,
     mode: ConfigRead,
 ) -> Result<Options, ConfigError> {
+    let options = select_themes(config, cli_config_options, config_dir, mode)?;
+    for file in &config.skipped_themes {
+        log::error!("Skipping theme file {}", file.message);
+    }
+    Ok(options)
+}
+
+fn select_themes(
+    config: &mut Config,
+    cli_config_options: Option<Options>,
+    config_dir: Option<PathBuf>,
+    mode: ConfigRead,
+) -> Result<Options, ConfigError> {
+    let (options, mut skipped) = merge_themes(config, cli_config_options, config_dir, mode)?;
+    // The shipped colors carry the name `default` without a theme file of their own.
+    let missing = [&options.theme, &options.theme_dark, &options.theme_light]
+        .into_iter()
+        .flatten()
+        .find(|name| *name != "default" && config.themes.get_theme(name).is_none());
+    // Keep the original error: callers add their remedy to a file that cannot be read.
+    if let Some(name) = missing
+        && let Some(index) =
+            skipped_theme_file(skipped.iter().map(|(path, _)| path.as_path()), name)
+    {
+        return Err(skipped.swap_remove(index).1);
+    }
+    Ok(options)
+}
+
+/// [`apply_themes_with`] before all layers are read, or for the settings editor: a selected theme
+/// that is missing is not an error, because another layer or edit can still select a good one.
+pub(crate) fn preload_themes_with(
+    config: &mut Config,
+    cli_config_options: Option<Options>,
+    config_dir: Option<PathBuf>,
+    mode: ConfigRead,
+) -> Result<(), ConfigError> {
+    merge_themes(config, cli_config_options, config_dir, mode).map(|_| ())
+}
+
+fn merge_themes(
+    config: &mut Config,
+    cli_config_options: Option<Options>,
+    config_dir: Option<PathBuf>,
+    mode: ConfigRead,
+) -> Result<(Options, Vec<(PathBuf, ConfigError)>), ConfigError> {
     let config_options = match cli_config_options {
         Some(cli_config_options) => config.options.merge(cli_config_options),
         None => config.options.clone(),
     };
 
     config.themes = crate::assets::get_default_themes().merge(std::mem::take(&mut config.themes));
+    config.skipped_themes.clear();
 
     let user_theme_dir = match config_options.theme_dir.clone() {
         Some(dir) => Some(dir),
@@ -2989,12 +3115,20 @@ pub(crate) fn apply_themes_with(
             _ => None,
         },
     };
+    let mut skipped = Vec::new();
     if let Some(user_theme_dir) = user_theme_dir {
-        config.themes = config
-            .themes
-            .merge(Themes::from_dir_with(user_theme_dir, mode.reader())?);
+        let (themes, broken) = Themes::from_dir_with(user_theme_dir, mode)?;
+        config.themes = config.themes.merge(themes);
+        config.skipped_themes = broken
+            .iter()
+            .map(|(path, error)| SkippedTheme {
+                path: path.clone(),
+                message: error.diagnostic_message_for_file(path),
+            })
+            .collect();
+        skipped = broken;
     }
-    Ok(config_options)
+    Ok((config_options, skipped))
 }
 
 #[cfg(test)]

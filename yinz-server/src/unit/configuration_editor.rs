@@ -4150,3 +4150,79 @@ fn a_saved_terminal_edit_makes_open_windows_read_their_settings_again() {
     assert_eq!(window(), None);
     assert!(!dir.path().join("config.kdl").exists());
 }
+
+#[test]
+fn a_reload_that_skips_a_theme_file_keeps_the_other_session_overrides() {
+    let dir = tempfile::tempdir().unwrap();
+    let theme = dir.path().join("themes/mine.kdl");
+    std::fs::create_dir(theme.parent().unwrap()).unwrap();
+    let valid = "themes { mine { fg 1; bg 2; red 3; green 4; yellow 5; blue 6; magenta 7; orange 8; cyan 9; black 10; white 11; }; }";
+    std::fs::write(&theme, valid).unwrap();
+    std::fs::write(dir.path().join("config.kdl"), "mouse_mode true").unwrap();
+    let (mut session, _screen) = session(dir.path());
+    let loaded = loaded_theme_config(dir.path());
+    let state = &mut session.session_configuration;
+    state.set_saved_configuration(loaded.clone());
+    state.set_client_runtime_configuration(ClientId::new(1), loaded);
+    let leaf = |value: u8| Patch {
+        reset: false,
+        path: ["themes", "mine", "text_unselected", "base"]
+            .map(String::from)
+            .to_vec(),
+        node: Some(yinz_types::configuration::Node {
+            name: "base".into(),
+            arguments: vec![json!(value)],
+            properties: Default::default(),
+            children: vec![],
+        }),
+    };
+    submit(
+        &mut session,
+        Destination::Session,
+        vec![leaf(7), mouse(false)],
+        vec![],
+    )
+    .unwrap();
+    std::fs::write(&theme, "themes {\n    mine {\n").unwrap();
+    let state = &mut session.session_configuration;
+    state.reload_saved_config(loaded_theme_config(dir.path()));
+    let client = state.get_client_configuration(&ClientId::new(1));
+    assert!(client.themes.get_theme("mine").is_none());
+    assert_eq!(client.options.mouse_mode, Some(false));
+
+    // A new edit of the broken theme is refused with its file, for either destination.
+    for destination in [Destination::Session, Destination::Permanent] {
+        let error = submit(&mut session, destination, vec![leaf(8)], vec![]).unwrap_err();
+        assert!(error.contains(theme.to_str().unwrap()), "{error}");
+    }
+    let error = session
+        .session_configuration
+        .reconfigure_runtime_config(
+            &ClientId::new(1),
+            r#"configuration_edits { set "themes" "mine" "text_unselected" "base" { base 8; }; }"#
+                .into(),
+            None,
+            Some(dir.path()),
+            &yinz_runtime::ConfigSearch::empty(),
+        )
+        .unwrap_err();
+    assert!(
+        format!("{error:#}").contains(theme.to_str().unwrap()),
+        "{error:#}"
+    );
+
+    std::fs::write(&theme, valid).unwrap();
+    let state = &mut session.session_configuration;
+    state.reload_saved_config(loaded_theme_config(dir.path()));
+    let client = state.get_client_configuration(&ClientId::new(1));
+    assert_eq!(
+        client
+            .themes
+            .get_theme("mine")
+            .unwrap()
+            .palette
+            .text_unselected
+            .base,
+        yinz_types::data::PaletteColor::EightBit(7)
+    );
+}

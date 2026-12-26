@@ -1550,3 +1550,49 @@ fn plugin_runners_watcher_layers() {
                 .map(|_| ())
         });
 }
+
+#[test]
+fn a_broken_selected_theme_is_named_and_its_repair_reloads() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let main = root.join("config.kdl");
+    let theme = root.join("themes/watched.kdl");
+    std::fs::create_dir(theme.parent().unwrap()).unwrap();
+    let valid =
+        include_str!("../../assets/themes/adwaita.kdl").replacen("\"adwaita\" {", "watched {", 1);
+    assert!(valid.contains("watched {"));
+    std::fs::write(&theme, "themes {\n    watched {\n").unwrap();
+    std::fs::write(&main, "theme \"default\"").unwrap();
+    let watching = Watching::start(main.clone(), root);
+    let logs = captured_config_logs();
+    std::fs::write(&main, "theme \"watched\"\npane_frames false").unwrap();
+    logs.wait_until("the log names the theme file", WAIT, |logs| {
+        logs.iter()
+            .any(|line| {
+                line.starts_with(&format!(
+                    "Failed to reload config from {}:",
+                    theme.display()
+                ))
+            })
+            .then_some(())
+    });
+    watching.clear();
+    std::fs::write(&theme, valid).unwrap();
+    watching
+        .changes
+        .wait_until("the repaired theme is published", WAIT, |changes| {
+            let config = &changes.last()?.config;
+            (config.themes.get_theme("watched").is_some()
+                && config.options.pane_frames == Some(false))
+            .then_some(())
+        });
+    // A theme file that nobody selects does not hold back a reload.
+    std::fs::write(theme.with_file_name("other.kdl"), "themes {").unwrap();
+    watching
+        .changes
+        .wait_until("the broken file is only reported", WAIT, |changes| {
+            let config = &changes.last()?.config;
+            (config.skipped_themes.len() == 1 && config.themes.get_theme("watched").is_some())
+                .then_some(())
+        });
+}

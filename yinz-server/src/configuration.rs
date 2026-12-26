@@ -877,6 +877,7 @@ impl SessionConfiguration {
     ) -> Result<(Option<Config>, bool)> {
         let current = self.get_client_configuration(client_id);
         let base = self.base_client_configuration(client_id);
+        editor::refuse_held_fragment(&base, &stringified_config).map_err(|e| anyhow!("{e}"))?;
         // The fragment's actions name layouts as the session's config does.
         let layout_dir = yinz_config::config::session_layout_dir(config_dir, search);
         let new_config =

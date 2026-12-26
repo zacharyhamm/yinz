@@ -621,6 +621,35 @@ fn a_check_does_not_report_a_linked_configuration_as_ignored() {
 }
 
 #[test]
+fn a_check_names_broken_theme_files_and_fails_only_for_a_selected_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let theme = dir.path().join("themes/mine.kdl");
+    let config = dir.path().join("config.kdl");
+    std::fs::create_dir(theme.parent().unwrap()).unwrap();
+    std::fs::write(&theme, "themes {\n    mine {\n").unwrap();
+    let check = |name: &str| {
+        std::fs::write(&config, format!("theme \"{name}\"")).unwrap();
+        command(dir.path())
+            .arg("--config-dir")
+            .arg(dir.path())
+            .args(["setup", "--check"])
+            .output()
+            .unwrap()
+    };
+    let output = check("default");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{output:?}");
+    let line = format!("[THEME ERROR]: {}:", theme.display());
+    assert_eq!(stdout.matches(&line).count(), 1, "{stdout}");
+    assert!(stdout.contains("[CONFIG FILE]: Well defined."), "{stdout}");
+
+    let output = check("mine");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(stderr.contains(theme.to_str().unwrap()), "{stderr}");
+}
+
+#[test]
 fn underline_metrics_setup_validation_points_to_a_copyable_example() {
     use yinz_config::config::Config;
 

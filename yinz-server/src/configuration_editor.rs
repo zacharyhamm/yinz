@@ -657,9 +657,13 @@ impl SessionMetaData {
             staged.editor_overrides.extend(edit.patches.clone());
         }
         let mut notice = "Applied to this session, including future clients".to_owned();
+        if edit.destination == Destination::Session {
+            editor::refuse_held_edits(&self.session_configuration.saved_config, &edit.patches)?;
+        }
         let write = if edit.destination == Destination::Permanent {
             let disk = disk.ok_or("Permanent edits require the saved configuration")?;
             let (fragment, saved, underlay) = disk.preview(&edit.patches, &edit.reset)?;
+            editor::refuse_held_edits(&underlay, &edit.patches)?;
             // Keep client-specific values; only the submitted paths are reconciled with disk.
             let saved_nodes = nodes_at(&saved, &touched)?;
             let saved_patches: Vec<_> = touched

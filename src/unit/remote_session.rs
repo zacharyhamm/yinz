@@ -629,3 +629,27 @@ fn discovery_deadline_kills_and_reaps_ssh() {
         Err(nix::errno::Errno::ECHILD)
     );
 }
+
+#[test]
+fn a_broken_selected_theme_is_named_when_attaching_to_a_remote() {
+    let root = tempfile::tempdir().unwrap();
+    let paths =
+        yinz_runtime::RuntimePaths::resolve(&yinz_runtime::PathInputs::for_root(root.path()))
+            .unwrap();
+    let dir = root.path().join("chosen");
+    let theme = dir.join("themes/mine.kdl");
+    std::fs::create_dir_all(theme.parent().unwrap()).unwrap();
+    std::fs::write(&theme, "themes {\n    mine {\n").unwrap();
+    std::fs::write(dir.join("config.kdl"), "theme \"mine\"").unwrap();
+    let opts = CliArgs {
+        config_dir: Some(dir.clone()),
+        ..Default::default()
+    };
+    let error = format!("{:#}", load_local_config(&paths, &opts).unwrap_err());
+    let position = error
+        .split_once(&format!("{}:", theme.display()))
+        .and_then(|(_, rest)| rest.split(':').next()?.parse::<usize>().ok());
+    assert!(position.is_some(), "{error}");
+    std::fs::write(dir.join("config.kdl"), "theme \"default\"").unwrap();
+    load_local_config(&paths, &opts).unwrap();
+}

@@ -14491,3 +14491,46 @@ fn signal_interrupts_targeted_confirmation_with_parked_tunnel() {
 fn signal_interrupts_staged_query_with_parked_tunnel() {
     session_commit::signal_switch(session_commit::BlockedSwitch::Query);
 }
+
+#[cfg(unix)]
+#[test]
+fn native_window_settings_skip_unselected_unreadable_theme() {
+    let dir = tempfile::tempdir().unwrap();
+    let config_dir = dir.path().canonicalize().unwrap();
+    let main = config_dir.join("config.kdl");
+    let themes = config_dir.join("themes");
+    std::fs::create_dir(&themes).unwrap();
+    let missing = themes.join("missing.kdl");
+    std::os::unix::fs::symlink("absent", &missing).unwrap();
+    std::fs::write(
+        themes.join("good.kdl"),
+        "themes { good { fg 1; bg 2; red 3; green 4; yellow 5; blue 6; magenta 7; orange 8; cyan 9; black 10; white 11; }; }",
+    )
+    .unwrap();
+    let opts = CliArgs {
+        config: Some(main.clone()),
+        config_dir: Some(config_dir),
+        ..Default::default()
+    };
+    let settings = "terminal { system_fonts false; }";
+    std::fs::write(&main, format!("theme \"good\"\n{settings}")).unwrap();
+    let paths = crate::testing::paths();
+    let (config, _) = load_native_config(&opts, &paths).unwrap();
+    assert!(config.themes.get_theme("good").is_some());
+    let active = effective_font_options(&config.terminal, 1.0, 1.0);
+    PreparedReload::load(&paths, &opts, &active, 1.0, 1.0).unwrap();
+
+    std::fs::write(&main, format!("theme \"missing\"\n{settings}")).unwrap();
+    let errors = [
+        load_native_config(&opts, &paths).err(),
+        PreparedReload::load(&paths, &opts, &active, 1.0, 1.0).err(),
+    ];
+    for error in errors {
+        let error = format!("{:#}", error.expect("a selected theme is required"));
+        assert!(
+            error.contains(missing.to_str().unwrap())
+                && error.contains("Restore a readable regular file at the reported path"),
+            "{error}"
+        );
+    }
+}

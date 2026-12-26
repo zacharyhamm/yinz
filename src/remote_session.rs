@@ -568,7 +568,7 @@ pub(crate) fn load_local_config(
         opts.config_dir.clone(),
         paths.config(),
     )
-    .map_err(|e| anyhow!("{e}"))
+    .map_err(|e| anyhow!("{}", e.diagnostic_message()))
     .context("load local terminal theme")?;
     Ok((config, options))
 }

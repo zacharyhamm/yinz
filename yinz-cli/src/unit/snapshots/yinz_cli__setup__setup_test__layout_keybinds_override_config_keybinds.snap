@@ -831,4 +831,5 @@ Config {
         title_font_italic: None,
         title_font_size: None,
     },
+    skipped_themes: [],
 }

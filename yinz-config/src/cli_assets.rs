@@ -8,7 +8,7 @@ use {
 use yinz_types::input::cli_assets::CliAssets;
 
 /// Merges the built-in themes beneath `config`'s own `themes` block and the user's theme
-/// directory above it. An unreadable theme directory is logged and skipped.
+/// directory above it. An unreadable theme directory or file is logged and skipped.
 ///
 /// Serialized configuration omits file-sourced themes, so a configuration rebuilt from its own
 /// KDL - as an in-place update's replacement server does - needs this to regain them.
@@ -19,7 +19,7 @@ pub fn attach_themes(config: &mut Config, assets: &CliAssets, search: &ConfigSea
         assets.config_dir.clone(),
         search,
     )
-    .map_err(|error| anyhow!("{error}"))
+    .map_err(|error| anyhow!("{}", error.diagnostic_message()))
     .context("load the user's theme directory")
     .non_fatal();
 }
@@ -56,7 +56,7 @@ pub fn restore_themes(
     if !carried.trim().is_empty() {
         let sourced_from_external_file = true;
         let themes = Themes::from_string(carried, sourced_from_external_file)
-            .map_err(|error| anyhow!("{error}"))
+            .map_err(|error| anyhow!("{}", error.diagnostic_message()))
             .context("decode carried file themes")?;
         config.themes = config.themes.merge(themes);
     }
@@ -250,7 +250,7 @@ pub fn load_config_and_layout(
         config_dir.clone(),
         crate::config::ConfigRead::Ordinary,
     )
-    .map_err(|error| anyhow!("{error}"))
+    .map_err(|error| anyhow!("{}", error.diagnostic_message()))
     .context("load the user's theme directory")
     .non_fatal();
 

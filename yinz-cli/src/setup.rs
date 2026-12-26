@@ -314,17 +314,18 @@ impl Setup {
             )
         })?;
         let config_options_without_layout = startup_stage("cli.themes_without_layout", || {
-            apply_themes(
+            yinz_config::config::apply_themes_unlogged(
                 &mut config_without_layout,
                 cli_config_options,
                 cli_args.config_dir.clone(),
+                checked,
                 search,
             )
         })?;
 
         if let Some(Command::Setup(setup)) = &cli_args.command {
             setup
-                .from_cli_with_options(cli_args, &config_options, paths)
+                .from_cli_with_options(cli_args, &config_options, &config, paths)
                 .map_or_else(
                     |e| {
                         eprintln!("{:?}", e);
@@ -381,10 +382,11 @@ impl Setup {
         &self,
         opts: &CliArgs,
         config_options: &Options,
+        config: &Config,
         paths: &RuntimePaths,
     ) -> Result<()> {
         if self.check {
-            Setup::check_defaults_config(opts, config_options, paths)?;
+            Setup::check_defaults_config(opts, config_options, config, paths)?;
             std::process::exit(0);
         }
 
@@ -394,6 +396,7 @@ impl Setup {
     pub fn check_defaults_config(
         opts: &CliArgs,
         config_options: &Options,
+        config: &Config,
         paths: &RuntimePaths,
     ) -> std::io::Result<()> {
         let search = paths.config();
@@ -482,6 +485,9 @@ impl Setup {
                 CONFIG_NAME,
             )
             .unwrap();
+        }
+        for file in &config.skipped_themes {
+            writeln!(&mut message, "[THEME ERROR]: {}", file.message).unwrap();
         }
         writeln!(&mut message, "[CACHE DIR]: {}", paths.cache_dir().display()).unwrap();
         writeln!(&mut message, "[DATA DIR]: \"{}\"", data_dir.display()).unwrap();

@@ -499,7 +499,7 @@ fn native_theme_directory_recovery_distinguishes_files() {
     use std::os::unix::fs::symlink;
     let fixture = NativeFixture::new();
     let themes = fixture.fixture.path().join("custom-themes");
-    let launch = |flags: &[&str]| {
+    let launch = |flags: &[&str], options: &[&str]| {
         let mut command = fixture.command();
         command
             .arg("terminal")
@@ -507,7 +507,8 @@ fn native_theme_directory_recovery_distinguishes_files() {
             .arg("--working-directory")
             .arg(fixture.fixture.path().join("absent-cwd"))
             .args(["--create", "demo", "options", "--theme-dir"])
-            .arg(&themes);
+            .arg(&themes)
+            .args(options);
         let output = GuardedChild::spawn(&mut command)
             .wait_with_output()
             .unwrap();
@@ -515,10 +516,10 @@ fn native_theme_directory_recovery_distinguishes_files() {
         assert_eq!(output.status.code(), Some(1), "{stderr}");
         stderr
     };
-    let assert_remedy = |path: &Path, remedy: &str, wrong: &str| {
+    let assert_remedy = |path: &Path, options: &[&str], remedy: &str, wrong: &str| {
         // A bounded graphical launch checks window settings before opening the display.
         for flags in [&["--duration-secs", "1"][..], &["--headless"]] {
-            let stderr = launch(flags);
+            let stderr = launch(flags, options);
             assert!(
                 stderr.contains(path.to_str().unwrap()) && stderr.contains(remedy),
                 "{stderr}"
@@ -528,16 +529,29 @@ fn native_theme_directory_recovery_distinguishes_files() {
     };
     let directory = "Select or create a readable theme directory";
     let file = "Restore a readable regular file";
-    assert_remedy(&themes, directory, file);
+    assert_remedy(&themes, &[], directory, file);
     fs::write(&themes, "").unwrap();
-    assert_remedy(&themes, directory, file);
+    assert_remedy(&themes, &[], directory, file);
     fs::remove_file(&themes).unwrap();
     fs::create_dir(&themes).unwrap();
     let theme = themes.join("missing.kdl");
     symlink("absent", &theme).unwrap();
-    assert_remedy(&theme, file, directory);
+    // A selected theme stops the launch.
+    assert_remedy(&theme, &["--theme", "missing"], file, directory);
+    // Any other file is only logged.
+    let stderr = launch(&["--headless"], &[]);
+    assert!(
+        stderr.contains("resolve native working directory"),
+        "{stderr}"
+    );
+    assert!(
+        !stderr.contains(theme.to_str().unwrap()) && !stderr.contains(file),
+        "{stderr}"
+    );
+    let log = fs::read_to_string(&fixture.log).unwrap();
+    assert!(log.contains(theme.to_str().unwrap()), "{log}");
     fs::remove_file(&theme).unwrap();
-    assert!(launch(&["--headless"]).contains("resolve native working directory"));
+    assert!(launch(&["--headless"], &[]).contains("resolve native working directory"));
 }
 
 #[test]

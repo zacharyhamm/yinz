@@ -572,3 +572,272 @@ fn every_builtin_has_explicit_pane_surround() {
     }
     assert_eq!(count, 734);
 }
+
+mod broken_files {
+    use crate::config::{apply_themes, Config, ConfigError};
+    use crate::editor::Disk;
+    use std::path::Path;
+    use yinz_runtime::ConfigSearch;
+    use yinz_types::configuration::Patch;
+    use yinz_types::data::PaletteColor;
+
+    const GOOD: &str = include_str!("../../assets/themes/swamp.kdl");
+    /// The third line opens a block that nothing closes.
+    const UNCLOSED: &str =
+        "themes {\n    mine {\n        text_unselected {\n            base 1 2 3\n";
+    const LEAF_EDIT: &str = r#"set "themes" "mine" "text_unselected" "base" { base 7; }"#;
+
+    fn config_dir(files: &[(&str, &[u8])]) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, contents) in files {
+            let path = dir.path().join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, contents).unwrap();
+        }
+        dir
+    }
+
+    fn load(dir: &Path) -> Result<Config, ConfigError> {
+        let search = ConfigSearch::empty();
+        let mut config = Config::load(None, Some(dir), false, &search)?;
+        apply_themes(&mut config, None, Some(dir.into()), &search)?;
+        Ok(config)
+    }
+
+    fn renamed(name: &str) -> String {
+        GOOD.replacen("swamp {", &format!("{name} {{"), 1)
+    }
+
+    #[test]
+    fn a_file_that_is_not_selected_is_reported_and_the_others_load() {
+        let good = renamed("good");
+        let dir = config_dir(&[
+            ("config.kdl", b"theme \"good\"\npane_frames false\n"),
+            ("themes/good.kdl", good.as_bytes()),
+            ("themes/mine.kdl", UNCLOSED.as_bytes()),
+            ("themes/empty.kdl", b"other {}"),
+            (
+                "themes/color.kdl",
+                b"themes { c { text_unselected { base \"#ggg\"; }; }; }",
+            ),
+            ("themes/bytes.kdl", b"\xff\xfe"),
+        ]);
+        let config = load(dir.path()).unwrap();
+        assert!(config.themes.get_theme("good").is_some());
+        assert_eq!(config.options.pane_frames, Some(false));
+        let messages: Vec<_> = config.skipped_themes.iter().map(|f| &f.message).collect();
+        let themes = dir.path().join("themes");
+        let names = ["bytes.kdl", "color.kdl", "empty.kdl", "mine.kdl"];
+        assert_eq!(messages.len(), names.len(), "{messages:?}");
+        for (message, name) in messages.iter().zip(names) {
+            assert!(
+                message.contains(themes.join(name).to_str().unwrap()),
+                "{message}"
+            );
+        }
+        // The position of a syntax error, as for config.kdl.
+        let line = messages[3]
+            .strip_prefix(&format!("{}:", themes.join("mine.kdl").display()))
+            .and_then(|rest| rest.split(':').next()?.parse::<usize>().ok());
+        assert!(
+            line.is_some_and(|line| (1..=5).contains(&line)),
+            "{messages:?}"
+        );
+    }
+
+    #[test]
+    fn a_selected_file_fails_with_its_path_and_line() {
+        for option in ["theme", "theme_dark", "theme_light"] {
+            // Another broken file sorts first, so the name has to pick the right one.
+            let dir = config_dir(&[
+                ("config.kdl", format!("{option} \"mine\"").as_bytes()),
+                ("themes/another.kdl", b"themes {"),
+                ("themes/mine.kdl", UNCLOSED.as_bytes()),
+            ]);
+            let error = load(dir.path()).unwrap_err();
+            let message = error.diagnostic_message();
+            let path = dir.path().join("themes/mine.kdl");
+            assert!(
+                message.starts_with(&format!("{}:", path.display())),
+                "{option}: {message}"
+            );
+            assert!(matches!(error, ConfigError::KdlError(_)), "{error:?}");
+        }
+        // The file does not have to be named after the theme.
+        let dir = config_dir(&[
+            ("config.kdl", b"theme \"mine\""),
+            ("themes/pack.kdl", UNCLOSED.as_bytes()),
+        ]);
+        let message = load(dir.path()).unwrap_err().diagnostic_message();
+        assert!(message.contains("themes/pack.kdl:"), "{message}");
+        // `default` names the shipped colors, which no theme file defines.
+        let dir = config_dir(&[
+            ("config.kdl", b"theme \"default\""),
+            ("themes/mine.kdl", UNCLOSED.as_bytes()),
+        ]);
+        assert_eq!(load(dir.path()).unwrap().skipped_themes.len(), 1);
+        // Without a broken file, an unknown name falls back as before.
+        let dir = config_dir(&[("config.kdl", b"theme \"mine\"")]);
+        std::fs::create_dir(dir.path().join("themes")).unwrap();
+        assert!(load(dir.path()).unwrap().skipped_themes.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_file_matters_only_when_it_is_selected() {
+        let good = renamed("good");
+        let dir = config_dir(&[("themes/good.kdl", good.as_bytes())]);
+        let missing = dir.path().join("themes/missing.kdl");
+        std::os::unix::fs::symlink("absent", &missing).unwrap();
+        let config = load(dir.path()).unwrap();
+        assert!(config.themes.get_theme("good").is_some());
+        assert_eq!(config.skipped_themes[0].path, missing);
+        std::fs::write(dir.path().join("config.kdl"), "theme \"missing\"").unwrap();
+        let error = load(dir.path()).unwrap_err();
+        assert!(
+            matches!(&error, ConfigError::IoPath(_, path) if path == &missing),
+            "{error}"
+        );
+    }
+
+    fn managed(theme: &str, edits: &str) -> String {
+        format!("theme \"{theme}\"\npane_frames false\nconfiguration_edits {{ {edits}; }}\n")
+    }
+
+    #[test]
+    fn edits_inside_a_broken_theme_wait_and_the_rest_of_the_drop_in_loads() {
+        let search = ConfigSearch::empty();
+        let style = r#"set "themes" "mine" "text_unselected" { text_unselected { base 1; background 2; emphasis_0 3; emphasis_1 4; emphasis_2 5; emphasis_3 6; }; }"#;
+        for edit in [LEAF_EDIT, style] {
+            let dir = config_dir(&[
+                ("themes/mine.kdl", UNCLOSED.as_bytes()),
+                (
+                    "config.d/yinz-managed.kdl",
+                    managed("mine", edit).as_bytes(),
+                ),
+            ]);
+            let layers = Config::load(None, Some(dir.path()), false, &search).unwrap();
+            assert_eq!(layers.options.theme.as_deref(), Some("mine"), "{edit}");
+            assert_eq!(layers.options.pane_frames, Some(false), "{edit}");
+            assert!(layers.themes.get_theme("mine").is_none(), "{edit}");
+            let message = load(dir.path()).unwrap_err().diagnostic_message();
+            assert!(message.contains("themes/mine.kdl:"), "{edit}: {message}");
+            // `yinz plugins` checks the drop-ins alone.
+            Config::validate_plugin_overlays(None, Some(dir.path()), &search).unwrap();
+        }
+
+        let good = renamed("good");
+        let edits =
+            format!(r#"{LEAF_EDIT}; set "themes" "good" "text_unselected" "base" {{ base 9; }}"#);
+        let dir = config_dir(&[
+            ("themes/mine.kdl", UNCLOSED.as_bytes()),
+            ("themes/good.kdl", good.as_bytes()),
+            (
+                "config.d/yinz-managed.kdl",
+                managed("good", &edits).as_bytes(),
+            ),
+        ]);
+        let base = |config: &Config, theme: &str| {
+            let theme = config.themes.get_theme(theme).unwrap();
+            theme.palette.text_unselected.base
+        };
+        let layers = Config::load(None, Some(dir.path()), false, &search).unwrap();
+        assert_eq!(base(&layers, "good"), PaletteColor::EightBit(9));
+        assert_eq!(load(dir.path()).unwrap().options.pane_frames, Some(false));
+
+        // Unrelated saves keep the held edit.
+        let overlay = dir.path().join("config.d");
+        Config::write_managed_fragment(&overlay, "mouse_mode false").unwrap();
+        let read = || Disk::read(None, Some(dir.path()), &search).unwrap();
+        let option = |name: &str| {
+            Patch {
+            path: vec![name.into()],
+            node: serde_json::from_value(
+                serde_json::json!({ "name": name, "arguments": [true], "properties": {}, "children": [] }),
+            )
+            .unwrap(),
+            reset: false,
+        }
+        };
+        let disk = read();
+        let (fragment, _, underlay) = disk.preview(&[option("copy_on_select")], &[]).unwrap();
+        Config::try_write_editor_fragment(&overlay, &fragment, underlay, || Ok(())).unwrap();
+        let text = std::fs::read_to_string(overlay.join("yinz-managed.kdl")).unwrap();
+        assert!(
+            text.contains(r#""mine" "text_unselected" "base""#),
+            "{text}"
+        );
+
+        // A new edit of the broken theme names its file.
+        let submitted = LEAF_EDIT.replace("base 7", "base 8");
+        let refused = Config::write_managed_fragment(
+            &overlay,
+            &format!("configuration_edits {{ {submitted}; }}"),
+        )
+        .unwrap_err();
+        assert!(refused.contains("themes/mine.kdl:"), "{refused}");
+        assert_eq!(
+            std::fs::read_to_string(overlay.join("yinz-managed.kdl")).unwrap(),
+            text
+        );
+
+        // Repaired: the saved edit counts.
+        std::fs::write(dir.path().join("themes/mine.kdl"), renamed("mine")).unwrap();
+        let layers = Config::load(None, Some(dir.path()), false, &search).unwrap();
+        assert_eq!(base(&layers, "mine"), PaletteColor::EightBit(7));
+        assert_eq!(layers.options.mouse_mode, Some(false));
+        assert_eq!(layers.options.copy_on_select, Some(true));
+        assert!(load(dir.path()).unwrap().skipped_themes.is_empty());
+    }
+
+    #[test]
+    fn without_a_broken_file_an_edit_of_an_unknown_theme_is_an_error() {
+        let dir = config_dir(&[(
+            "config.d/yinz-managed.kdl",
+            managed("default", LEAF_EDIT).as_bytes(),
+        )]);
+        let config = load(dir.path()).unwrap();
+        assert_eq!(config.options.pane_frames, None);
+    }
+
+    #[test]
+    fn a_later_drop_in_can_select_a_good_theme() {
+        let search = ConfigSearch::empty();
+        let good = renamed("good");
+        let dir = config_dir(&[
+            ("config.kdl", b"theme \"mine\""),
+            ("themes/mine.kdl", UNCLOSED.as_bytes()),
+            ("themes/good.kdl", good.as_bytes()),
+            (
+                "config.d/10-select.kdl",
+                b"theme \"good\"\nconfiguration_edits { set \"themes\" \"good\" \"text_unselected\" \"base\" { base 9; }; }",
+            ),
+        ]);
+        Config::validate_plugin_overlays(None, Some(dir.path()), &search).unwrap();
+        let config = load(dir.path()).unwrap();
+        assert_eq!(config.options.theme.as_deref(), Some("good"));
+    }
+
+    #[test]
+    fn a_managed_save_ignores_wrong_contents_of_an_unselected_file() {
+        for contents in [
+            UNCLOSED.as_bytes(),
+            b"other {}",
+            b"themes { c { text_unselected { base \"#ggg\"; }; }; }",
+            b"\xff\xfe",
+        ] {
+            let dir = config_dir(&[
+                ("themes/mine.kdl", contents),
+                (
+                    "config.d/yinz-managed.kdl",
+                    b"configuration_edits { set \"pane_frames\" { pane_frames false; }; }",
+                ),
+            ]);
+            Config::write_managed_fragment(&dir.path().join("config.d"), "mouse_mode false")
+                .unwrap();
+            let config = load(dir.path()).unwrap();
+            assert_eq!(config.options.mouse_mode, Some(false));
+            assert_eq!(config.options.pane_frames, Some(false));
+        }
+    }
+}

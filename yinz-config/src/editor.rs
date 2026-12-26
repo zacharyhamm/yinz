@@ -660,6 +660,88 @@ impl Root {
     }
 }
 
+/// The normalized `patches` split into those that can apply and those inside a theme that is not
+/// there while the theme directory has files that did not load. One of them probably defines the
+/// theme, so the edit has to wait for its repair: a theme made from the edited value alone would
+/// be incomplete, or would hide that the real one is missing.
+fn split_held_edits(config: &Config, patches: Vec<Patch>) -> (Vec<Patch>, Vec<Patch>) {
+    if config.skipped_themes.is_empty() {
+        return (patches, vec![]);
+    }
+    let builtins = crate::assets::get_default_themes();
+    let mut defined = HashSet::new();
+    let (mut ready, mut held) = (vec![], vec![]);
+    for patch in patches {
+        if patch.path.first().is_none_or(|root| root != "themes") {
+            ready.push(patch);
+            continue;
+        }
+        match (patch.path.as_slice(), &patch.node) {
+            ([_], Some(node)) => defined.extend(node.children.iter().map(node_key)),
+            ([_, name], Some(_)) => {
+                defined.insert(name.clone());
+            },
+            ([_, name, _, ..], _)
+                if !defined.contains(name)
+                    && config.themes.get_theme(name).is_none()
+                    && builtins.get_theme(name).is_none() =>
+            {
+                held.push(patch);
+                continue;
+            },
+            _ => {},
+        }
+        ready.push(patch);
+    }
+    (ready, held)
+}
+
+/// The themes in `held`, each with the broken file that probably defines it.
+fn describe_held(config: &Config, held: &[Patch]) -> Vec<String> {
+    let names: std::collections::BTreeSet<_> = held.iter().map(|patch| &patch.path[1]).collect();
+    names
+        .into_iter()
+        .filter_map(|name| {
+            let file = config.skipped_theme(name)?;
+            Some(format!("theme `{name}`: {}", file.message))
+        })
+        .collect()
+}
+
+/// The themes whose edits in the drop-in `source` have no effect in `config` for now.
+pub(crate) fn held_themes_in(config: &Config, source: &str) -> Vec<String> {
+    describe_held(config, &split_held_edits(config, patches_in(source)).1)
+}
+
+/// The edits block of `source`. Text that does not parse has none; its own reader reports it.
+fn patches_in(source: &str) -> Vec<Patch> {
+    source
+        .parse::<KdlDocument>()
+        .ok()
+        .and_then(|document| patches_from_kdl(document.get(EDITS_BLOCK)?).ok())
+        .unwrap_or_default()
+}
+
+/// [`refuse_held_edits`] for the edits block of a submitted fragment.
+pub fn refuse_held_fragment(config: &Config, fragment: &str) -> Result<(), String> {
+    refuse_held_edits(config, &patches_in(fragment))
+}
+
+/// Only edits that are already saved wait for a broken theme file. Refuse a new one, unless it
+/// takes a saved edit back.
+pub fn refuse_held_edits(config: &Config, patches: &[Patch]) -> Result<(), String> {
+    let patches = normalize_patches(patches)?;
+    let (_, mut held) = split_held_edits(config, patches);
+    held.retain(|patch| !patch.reset);
+    if held.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "Cannot edit a theme that did not load. Repair its file, then retry. {}",
+        describe_held(config, &held).join("; ")
+    ))
+}
+
 pub(crate) fn apply_with(
     config: &Config,
     patches: &[Patch],
@@ -668,6 +750,7 @@ pub(crate) fn apply_with(
     invalid: impl Fn(String) -> ConfigError,
 ) -> Result<Config, ConfigError> {
     let patches = normalize_patches(patches).map_err(&invalid)?;
+    let (patches, _) = split_held_edits(config, patches);
     let mut result = config.clone();
     let roots: std::collections::BTreeSet<_> = patches
         .iter()
@@ -1477,8 +1560,13 @@ impl Disk {
                             .map_err(|e| WriteFailure::input("read", theme_dir, e))?
                             .path();
                         if path.extension().and_then(|v| v.to_str()) == Some("kdl") {
-                            let source =
-                                read(&path).map_err(|e| WriteFailure::input("read", &path, e))?;
+                            let source = match read(&path) {
+                                Ok(source) => source,
+                                Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+                                    "// not UTF-8 text".to_owned()
+                                },
+                                Err(e) => return Err(WriteFailure::input("read", &path, e)),
+                            };
                             disk.theme_files.insert(path, source);
                         }
                     }
@@ -1551,7 +1639,7 @@ impl Disk {
             )
             .map_err(|e| WriteFailure::config("layout", &self.overlay, e)),
         }?;
-        crate::config::apply_themes_with(&mut config, None, config_dir, mode)
+        crate::config::preload_themes_with(&mut config, None, config_dir, mode)
             .map_err(|e| disk_failure(mode, "themes", &self.overlay, e))?;
         Ok((fragment, config, underlay))
     }
@@ -1570,7 +1658,7 @@ impl Disk {
                 .ok_or_else(|| std::io::ErrorKind::NotFound.into())
         })
         .map_err(|error| disk_failure(mode, "primary", main.unwrap_or(&self.overlay), error))?;
-        crate::config::apply_themes_with(
+        crate::config::preload_themes_with(
             &mut config,
             None,
             config_dir.map(std::path::Path::to_path_buf),
