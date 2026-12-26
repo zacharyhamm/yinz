@@ -8,6 +8,7 @@ fn provider_command(root: &Path, executable: &Path, kind: &str) -> Command {
     let mut cmd = command(root);
     cmd.env_remove("CLAUDE_CONFIG_DIR")
         .env_remove("YINZ_AGENT_THEME_REF")
+        .env_remove("YINZ_AGENT_THEME_HOST_PID")
         .env_remove("YINZ_REMOTE_PANE_TOKEN")
         .env("YINZ_PANE_ID", "99")
         .args(["agent", kind, "--command"])
@@ -310,13 +311,20 @@ printf '5;42mTEXT'
 fn exiting_ui_cancels_a_blocked_theme_probe() {
     let root = tempfile::tempdir().unwrap();
     nix::unistd::mkfifo(&root.path().join("gate"), nix::sys::stat::Mode::S_IRWXU).unwrap();
+    let fifo = root.path().join("helper");
+    nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::S_IRWXU).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        let mut helper = std::fs::File::open(fifo).unwrap();
+        tx.send(helper.read(&mut [0]).unwrap()).unwrap();
+    });
     let executable = root.path().join("provider");
     yinz_test_support::write_warm_script(
         &executable,
         r#"
 if [ "$1" = --version ]; then
-    echo started > "$HOME/gate"
-    exec /bin/sleep 60
+    /bin/sh -c 'echo started > "$HOME/gate"; exec /bin/sleep 60' > "$HOME/helper"
+    exit
 fi
 read -r started < "$HOME/gate"
 exit 42
@@ -324,6 +332,12 @@ exit 42
     );
     let output = terminal_output(&mut provider_command(root.path(), &executable, "claude"));
     assert_eq!(output.status.code(), Some(42));
+    // The grandchild acquired the FIFO before allowing the UI to exit.
+    assert_eq!(
+        rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap(),
+        0
+    );
+    reader.join().unwrap();
     let reports = events(&output.stdout);
     assert_eq!(reports.len(), 2);
     assert!(reports[0].snapshot.as_ref().unwrap().is_detection_pending());
@@ -405,6 +419,11 @@ if [ "$1" = --version ]; then echo '2.1.296 (Claude Code)'; exit; fi
 if [ "$STOP" = yes ]; then
     printf 'BEFORE_STOP'
     kill -STOP $$
+    if [ "$BUSY" = yes ]; then
+        echo busy > "$HOME/busy"
+        # Keep computing until the launcher hands us the tty.
+        while [ "$(ps -o tpgid= -p $$ | tr -d ' ')" != "$$" ]; do :; done
+    fi
     read -r answer
     printf 'AFTER_RESUME:%s' "$answer"
 else
@@ -412,6 +431,7 @@ else
 fi
 "#,
     );
+    nix::unistd::mkfifo(&root.path().join("busy"), nix::sys::stat::Mode::S_IRWXU).unwrap();
     let mut shell = Command::new("/bin/bash");
     shell
         .env("HOME", root.path())
@@ -442,47 +462,54 @@ printf 'SHELL_BETWEEN'
     assert!(String::from_utf8_lossy(&output.stdout)
         .contains("\x1b\\SHELL_BETWEEN\x1b]777;yinz-agent-theme;"));
 
-    let mut shell = Command::new("/bin/bash");
-    shell
-        .env("HOME", root.path())
-        .env("TMPDIR", root.path())
-        .env("YINZ_SOCKET_DIR", root.path())
-        .env("YINZ_PANE_ID", "99")
-        .env_remove("YINZ_PANE_REF")
-        .env_remove("YINZ_AGENT_THEME_REF")
-        .env("YINZ_LAUNCHER", env!("CARGO_BIN_EXE_yinz"))
-        .env("PROVIDER", &provider)
-        .env("STOP", "yes")
-        .current_dir(root.path())
-        .args([
-            "-ic",
-            r#"
+    for busy in ["no", "yes"] {
+        let mut shell = Command::new("/bin/bash");
+        shell
+            .env("HOME", root.path())
+            .env("TMPDIR", root.path())
+            .env("YINZ_SOCKET_DIR", root.path())
+            .env("YINZ_PANE_ID", "99")
+            .env_remove("YINZ_PANE_REF")
+            .env_remove("YINZ_AGENT_THEME_REF")
+            .env("YINZ_LAUNCHER", env!("CARGO_BIN_EXE_yinz"))
+            .env("PROVIDER", &provider)
+            .env("STOP", "yes")
+            .current_dir(root.path())
+            .args([
+                "-ic",
+                r#"
 set -m
 "$YINZ_LAUNCHER" agent claude --command "$PROVIDER" &
 job=$!
 wait "$job"
+if [ "$BUSY" = yes ]; then
+    bg
+    read -r busy < "$HOME/busy"
+fi
 printf 'LAUNCHER_STOPPED\033[38;2;215;119;87mSHELL_TEXT'
 fg
 "#,
-        ]);
-    let output = terminal_output_with_input(&mut shell, b"terminal-input\n");
-    assert!(output.status.success(), "{output:?}");
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(
-        stdout.contains("BEFORE_STOP")
-            && stdout.contains("LAUNCHER_STOPPED")
-            && stdout.contains("AFTER_RESUME:terminal-input"),
-        "{stdout} STDERR: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let launches = events(&output.stdout);
-    assert_eq!(launches.len(), 3);
-    assert_eq!(launches[0], launches[1]);
-    assert!(launches[2].snapshot.is_none());
-    let pause = stdout.find("yinz-agent-theme-pause;").unwrap();
-    let shell = stdout.find("SHELL_TEXT").unwrap();
-    let resume = stdout[shell..].find("yinz-agent-theme;").unwrap() + shell;
-    assert!(pause < shell && resume < stdout.find("AFTER_RESUME").unwrap());
+            ]);
+        shell.env("BUSY", busy);
+        let output = terminal_output_with_input(&mut shell, b"terminal-input\n");
+        assert!(output.status.success(), "{output:?}");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains("BEFORE_STOP")
+                && stdout.contains("LAUNCHER_STOPPED")
+                && stdout.contains("AFTER_RESUME:terminal-input"),
+            "{stdout} STDERR: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let launches = events(&output.stdout);
+        assert_eq!(launches.len(), 3);
+        assert_eq!(launches[0], launches[1]);
+        assert!(launches[2].snapshot.is_none());
+        let pause = stdout.find("yinz-agent-theme-pause;").unwrap();
+        let shell = stdout.find("SHELL_TEXT").unwrap();
+        let resume = stdout[shell..].find("yinz-agent-theme;").unwrap() + shell;
+        assert!(pause < shell && resume < stdout.find("AFTER_RESUME").unwrap());
+    }
 }
 
 #[test]
@@ -591,9 +618,19 @@ printf 'IGNORED_INT'
 }
 
 #[test]
-fn unsupervised_theme_reply_follows_the_complete_provider_stream() {
+fn local_theme_repaints_while_idle_and_keeps_split_csi_intact_through_dedicated_stop() {
+    for legacy in [false, true] {
+        check_local_theme_delivery(legacy);
+    }
+}
+
+fn check_local_theme_delivery(legacy: bool) {
     use nix::poll::{poll, PollFd, PollFlags};
     use std::os::fd::AsFd;
+    use std::sync::Arc;
+    use yinz_bus::os_input_output::{SupervisorThemeHooks, TerminalSupervision};
+    use yinz_runtime::{PathInputs, RuntimeContext, RuntimePaths};
+    use yinz_types::internal_ids::{HostId, ProcessId, TerminalId};
     let root = tempfile::tempdir().unwrap();
     nix::unistd::mkfifo(&root.path().join("gate"), nix::sys::stat::Mode::S_IRWXU).unwrap();
     let executable = root.path().join("provider");
@@ -607,6 +644,7 @@ if [ "$1" = --version ]; then
 fi
 printf '\033[38;'
 echo ready > "$HOME/gate"
+kill -STOP $$
 read -r finish
 printf '5;42mTEXT'
 "#,
@@ -616,32 +654,76 @@ printf '5;42mTEXT'
     nix::sys::termios::cfmakeraw(&mut attrs);
     nix::sys::termios::tcsetattr(&pty.slave, nix::sys::termios::SetArg::TCSANOW, &attrs).unwrap();
     let mut master = std::fs::File::from(pty.master);
-    let child = provider_command(root.path(), &executable, "claude")
+    let mut command = provider_command(root.path(), &executable, "claude");
+    if legacy {
+        // A v2 supervisor accepts a start and cannot return a resolution.
+        command.env("YINZ_AGENT_THEME_REF", "abcdef012345");
+    }
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let child = command
         .stdin(std::fs::File::from(pty.slave.try_clone().unwrap()))
         .stdout(std::fs::File::from(pty.slave))
         .spawn()
         .unwrap();
+    drop(command);
     let mut bytes = Vec::new();
     while !bytes.ends_with(b"\x1b[38;") {
         let mut byte = [0];
         master.read_exact(&mut byte).unwrap();
         bytes.push(byte[0]);
     }
-    // The provider is idle mid-CSI. Even a completed lookup must leave the
-    // stream quiet for the entire idle interval.
+    let mut status = 0;
+    let pid = child.id() as i32;
+    assert_eq!(
+        unsafe { libc::waitpid(pid, &mut status, libc::WUNTRACED) },
+        pid
+    );
+    assert!(libc::WIFSTOPPED(status));
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGCONT) }, 0);
+    let mut inputs = PathInputs::for_root(root.path());
+    inputs.socket_dir = Some(root.path().to_owned());
+    let paths = Arc::new(RuntimePaths::resolve(&inputs).unwrap());
+    let server = yinz_server_os::get_server_os_input().unwrap();
+    server.set_runtime_context(Arc::new(RuntimeContext::new(
+        paths.clone(),
+        HostId::new("test"),
+    )));
+    let id = TerminalId::new(99);
+    let start = events(&bytes).remove(0);
+    server.retain_agent_theme(id, start.clone()).unwrap();
     let mut fds = [PollFd::new(master.as_fd(), PollFlags::POLLIN)];
-    assert_eq!(poll(&mut fds, 1000u16).unwrap(), 0);
+    let deadline = std::time::Instant::now() + yinz_test_support::default_timeout();
+    loop {
+        // Exercise the normal polling cadence. No application byte or marker
+        // should be readable before we tell the provider to complete its CSI.
+        assert_eq!(poll(&mut fds, 100u16).unwrap(), 0);
+        if let Some(Some(reply)) = server.poll_agent_theme(id, Some(ProcessId::new(child.id()))) {
+            assert_eq!(reply.launch_id, start.launch_id);
+            assert_eq!(reply.snapshot.unwrap().theme, "dark");
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "missing idle palette");
+    }
     master.write_all(b"finish\n").unwrap();
     if let Err(error) = master.read_to_end(&mut bytes) {
         assert_eq!(error.raw_os_error(), Some(libc::EIO));
     }
     assert!(child.wait_with_output().unwrap().status.success());
     let stdout = String::from_utf8_lossy(&bytes);
-    assert!(
-        stdout.contains("\x1b[38;5;42mTEXT\x1b]777;yinz-agent-theme-resolved;"),
-        "{stdout}"
-    );
+    assert!(stdout.contains("\x1b[38;5;42mTEXT\x1b]777;"), "{stdout}");
     assert_eq!(events(&bytes).len(), 2);
+    assert_eq!(stdout.contains("yinz-agent-theme-resolved;"), !legacy);
+    assert!(std::fs::read_dir(paths.socket_dir().join("pty"))
+        .unwrap()
+        .next()
+        .is_none());
 }
 
 #[test]

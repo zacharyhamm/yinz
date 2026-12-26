@@ -32,7 +32,7 @@
 //! See `acquire_controlling_tty`. A supervisor that cannot take the terminal
 //! falls back to `login_tty` and the pane behaves exactly as it did before.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::io::{Read, Write};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -41,6 +41,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use yinz_types::agent::theme::{AgentThemeLaunch, AgentThemeSnapshot};
 use yinz_types::internal_ids::ProcessId;
 use yinz_types::internal_ids::SessionName;
 use yinz_types::internal_ids::SupervisorId;
@@ -316,7 +317,9 @@ pub fn serve(mut control: UnixStream, config: ServeConfig) -> Result<()> {
         .context("failed to read Hello")?
         .ok_or_else(|| anyhow!("control channel closed before Hello"))?;
     let ServerToHostMsg::Hello {
-        protocol_version, ..
+        protocol_version,
+        theme_replies,
+        ..
     } = hello
     else {
         return Err(anyhow!("expected Hello as the first message"));
@@ -388,6 +391,8 @@ pub fn serve(mut control: UnixStream, config: ServeConfig) -> Result<()> {
     };
 
     let mut ctx = HostContext {
+        theme_replies,
+        paused_themes: BTreeMap::new(),
         requested_theme: None,
         previous_sessions: Some(vec![]),
         host_id,
@@ -417,6 +422,10 @@ pub fn serve(mut control: UnixStream, config: ServeConfig) -> Result<()> {
     ctx.cmd.project_directory = project_directory;
     let mut env = env;
     env.push(("YINZ_AGENT_THEME_REF".into(), ctx.host_id.to_string()));
+    env.push((
+        "YINZ_AGENT_THEME_HOST_PID".into(),
+        std::process::id().to_string(),
+    ));
     match start_session(
         &ctx.cmd,
         TerminalId::new(terminal_id),
@@ -468,6 +477,8 @@ pub fn serve(mut control: UnixStream, config: ServeConfig) -> Result<()> {
 }
 
 struct HostContext {
+    theme_replies: bool,
+    paused_themes: BTreeMap<String, AgentThemeLaunch>,
     requested_theme: Option<String>,
     previous_sessions: Option<Vec<SessionName>>,
     host_id: SupervisorId,
@@ -483,7 +494,25 @@ struct HostContext {
     sockets: PathBuf,
 }
 
+fn merge_theme_samples(target: &mut AgentThemeSnapshot, observed: &AgentThemeSnapshot) {
+    if target.provider == "codex" && observed.provider == target.provider {
+        for (code, rgb) in yinz_types::codex_terminal_colors::terminal_colors(observed) {
+            if let Some(rgb) = rgb {
+                yinz_types::codex_terminal_colors::observe(target, code, rgb);
+            }
+        }
+    }
+}
+
 impl HostContext {
+    fn managed_theme_mut(&mut self, id: &str) -> Option<&mut AgentThemeLaunch> {
+        self.cmd
+            .agent_theme
+            .as_mut()
+            .filter(|a| a.launch_id == id)
+            .or_else(|| self.paused_themes.get_mut(id))
+    }
+
     // The terminal's pending marker and the launcher's result travel on different
     // channels. Whichever arrives last completes the request, exactly once.
     fn reply_to_theme_request(&mut self, control: &mut UnixStream) -> Result<()> {
@@ -684,7 +713,7 @@ fn event_loop(
                         match listener.accept() {
                             Ok((stream, _)) => {
                                 match serve_cli_connection(ctx, stream, &mut questions) {
-                                    CliOutcome::ThemeResolved => {
+                                    CliOutcome::ThemeChanged => {
                                         if let Some(control) = attached_control.as_mut() {
                                             ctx.reply_to_theme_request(control).non_fatal();
                                         }
@@ -753,9 +782,9 @@ fn handle_server_msg(
     event_rx: &Receiver<HostEvent>,
 ) -> Result<ControlOutcome> {
     match msg {
-        ServerToHostMsg::Question(_) | ServerToHostMsg::ResolveAgentTheme(_) => {
-            Ok(ControlOutcome::Continue)
-        },
+        ServerToHostMsg::Question(_)
+        | ServerToHostMsg::PauseAgentTheme(_)
+        | ServerToHostMsg::ResolveAgentTheme(_) => Ok(ControlOutcome::Continue),
         ServerToHostMsg::Relabel {
             expected_session,
             session_name,
@@ -831,14 +860,20 @@ fn handle_server_msg(
                     .is_some_and(|s| s.exit_status.is_none())
                 && let Some(snapshot) = event.snapshot
             {
-                if snapshot.is_detection_pending() {
+                if ctx.theme_replies && snapshot.is_detection_pending() {
                     ctx.requested_theme = Some(event.launch_id.clone());
                 }
-                if let Some(active) = &mut ctx.cmd.agent_theme
-                    && active.launch_id == event.launch_id
-                    && active.snapshot.is_detection_pending() == snapshot.is_detection_pending()
+                if let Some(active) = ctx.managed_theme_mut(&event.launch_id)
+                    && active.snapshot.provider == snapshot.provider
                 {
-                    active.snapshot = snapshot;
+                    // Control and the named socket are independent. A still-pending
+                    // grid can report a first sample after the host has resolved.
+                    if snapshot.is_detection_pending() {
+                        merge_theme_samples(&mut active.snapshot, &snapshot);
+                    } else if !active.snapshot.is_detection_pending() {
+                        // A resolved grid already supplied its derived definitions.
+                        active.snapshot = snapshot;
+                    }
                 }
                 ctx.reply_to_theme_request(control).non_fatal();
             }
@@ -859,6 +894,7 @@ fn on_child_exited(
     control: Option<&mut UnixStream>,
 ) -> Result<()> {
     ctx.cmd.agent_theme = None;
+    ctx.paused_themes.clear();
     if let Some(session) = ctx.session.as_mut() {
         if session.exit_status.is_some() {
             return Ok(());
@@ -964,7 +1000,7 @@ fn drain_wake(wake_rx: &mut UnixStream) {
 
 /// What an accepted named-socket connection asked us to do.
 enum CliOutcome {
-    ThemeResolved,
+    ThemeChanged,
     /// Answered in place; the connection is finished with.
     Done,
     Terminate,
@@ -994,37 +1030,42 @@ fn serve_cli_connection(
             }
             CliOutcome::Done
         },
-        Ok(Some(ServerToHostMsg::AgentTheme(event))) => {
-            if ctx
-                .session
-                .as_ref()
-                .is_some_and(|session| session.exit_status.is_none())
-            {
-                event.apply(&mut ctx.cmd.agent_theme);
+        Ok(Some(ServerToHostMsg::PauseAgentTheme(id))) => {
+            if let Some(launch) = ctx.cmd.agent_theme.take_if(|a| a.launch_id == id) {
+                ctx.paused_themes.insert(id, launch);
             }
             let _ = write_msg(&mut stream, &HostToServerMsg::Status(ctx.status()));
             CliOutcome::Done
         },
+        Ok(Some(ServerToHostMsg::AgentTheme(event))) => {
+            if event.valid()
+                && ctx
+                    .session
+                    .as_ref()
+                    .is_some_and(|session| session.exit_status.is_none())
+            {
+                let previous = ctx.paused_themes.remove(&event.launch_id);
+                if let (Some(launch), Some(_)) = (previous, &event.snapshot) {
+                    ctx.cmd.agent_theme = Some(launch);
+                } else {
+                    event.apply(&mut ctx.cmd.agent_theme);
+                }
+            }
+            let _ = write_msg(&mut stream, &HostToServerMsg::Status(ctx.status()));
+            // A resumed launch may already have resolved while paused.
+            CliOutcome::ThemeChanged
+        },
         Ok(Some(ServerToHostMsg::ResolveAgentTheme(event))) => {
             let outcome = if event.valid()
                 && let (Some(active), Some(mut snapshot)) =
-                    (&mut ctx.cmd.agent_theme, event.snapshot)
-                && active.launch_id == event.launch_id
+                    (ctx.managed_theme_mut(&event.launch_id), event.snapshot)
                 && active.snapshot.provider == snapshot.provider
                 && active.snapshot.is_detection_pending()
                 && !snapshot.is_detection_pending()
             {
-                // The original grid may already be gone. Recompute derived colors
-                // from its samples against the final provider definitions.
-                for (code, rgb) in
-                    yinz_types::codex_terminal_colors::terminal_colors(&active.snapshot)
-                {
-                    if let Some(rgb) = rgb {
-                        yinz_types::codex_terminal_colors::observe(&mut snapshot, code, rgb);
-                    }
-                }
+                merge_theme_samples(&mut snapshot, &active.snapshot);
                 active.snapshot = snapshot;
-                CliOutcome::ThemeResolved
+                CliOutcome::ThemeChanged
             } else {
                 CliOutcome::Done
             };
@@ -1065,6 +1106,7 @@ fn serve_cli_connection(
         },
         Ok(Some(ServerToHostMsg::Attach {
             protocol_version,
+            theme_replies,
             terminal_id,
             session_name,
             ..
@@ -1072,6 +1114,7 @@ fn serve_cli_connection(
             ctx,
             stream,
             protocol_version,
+            theme_replies,
             TerminalId::new(terminal_id),
             session_name,
         ),
@@ -1104,6 +1147,7 @@ fn attach(
     ctx: &mut HostContext,
     mut stream: UnixStream,
     protocol_version: u32,
+    theme_replies: bool,
     terminal_id: TerminalId,
     session_name: Option<SessionName>,
 ) -> CliOutcome {
@@ -1191,6 +1235,7 @@ fn attach(
         return CliOutcome::Done;
     }
 
+    ctx.theme_replies = theme_replies;
     ctx.terminal_id = terminal_id;
     ctx.previous_sessions = previous_sessions;
     ctx.session_name = session_name;

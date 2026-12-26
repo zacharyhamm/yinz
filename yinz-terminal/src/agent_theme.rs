@@ -216,16 +216,7 @@ impl SourcePalette {
         let changed = self.snapshot.borrow_mut().as_mut().is_some_and(|snapshot| {
             // Preserve observations in the existing snapshot format through
             // handoffs while keeping pending output visually unchanged.
-            let pending = snapshot.is_detection_pending();
-            let availability = snapshot.availability.clone();
-            if pending {
-                snapshot.availability = yinz_types::agent::theme::Availability::Available;
-            }
-            let changed = codex_terminal_colors::observe(snapshot, code, rgb);
-            if pending {
-                snapshot.availability = availability;
-            }
-            changed
+            codex_terminal_colors::observe(snapshot, code, rgb)
         });
         if changed {
             self.recompile(style);

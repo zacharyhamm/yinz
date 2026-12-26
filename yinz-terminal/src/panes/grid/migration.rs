@@ -35,6 +35,8 @@ struct Snapshot {
     alternate: Option<AlternateState>,
     palettes: Vec<Option<AgentThemeSnapshot>>,
     active_palette: usize,
+    #[serde(default)]
+    paused_themes: Vec<yinz_types::agent::theme::HandoffLaunch>,
     links: LinkHandler,
     changed_colors: Option<Vec<Option<AnsiCode>>>,
     horizontal_tabstops: BTreeSet<usize>,
@@ -478,6 +480,17 @@ impl Grid {
         self.validate_migration()?;
         let mut palettes = vec![];
         let active_palette = palette_id(&self.agent_theme.active, &mut palettes);
+        let paused_themes = self
+            .agent_theme
+            .paused
+            .iter()
+            .map(
+                |(launch, palette)| yinz_types::agent::theme::HandoffLaunch {
+                    launch_id: launch.launch_id.clone(),
+                    palette: palette_id(palette, &mut palettes),
+                },
+            )
+            .collect();
         let links = self.link_handler.borrow();
         let lines_above = hidden_rows(&self.lines_above, &mut palettes, &links);
         let viewport = rows(&self.viewport, &mut palettes);
@@ -521,6 +534,7 @@ impl Grid {
                 .map(|palette| palette.snapshot().map(|snapshot| snapshot.clone()))
                 .collect(),
             active_palette,
+            paused_themes,
             links: links.clone(),
             changed_colors: self.changed_colors.map(|colors| colors.to_vec()),
             horizontal_tabstops: self.horizontal_tabstops.clone(),
@@ -602,6 +616,29 @@ impl Grid {
             .get(state.active_palette)
             .cloned()
             .context("unknown active terminal palette")?;
+        anyhow::ensure!(
+            yinz_types::agent::theme::HandoffLaunch::valid_owners(
+                state
+                    .agent_launch
+                    .as_ref()
+                    .map(|a| (a.launch_id.as_str(), state.active_palette)),
+                &state.paused_themes,
+                palettes.len(),
+            ),
+            "invalid terminal theme ownership"
+        );
+        let mut paused = Vec::new();
+        for owner in state.paused_themes {
+            let palette = palettes
+                .get(owner.palette)
+                .context("unknown paused terminal palette")?;
+            let snapshot = palette.snapshot().context("missing paused theme")?.clone();
+            let launch = yinz_types::agent::theme::AgentThemeLaunch {
+                launch_id: owner.launch_id,
+                snapshot,
+            };
+            paused.push((launch, palette.clone()));
+        }
         let mut merged_links = self.link_handler.borrow().clone();
         let links = merged_links
             .merge_migration(&state.links)
@@ -697,6 +734,7 @@ impl Grid {
         self.height = state.height;
         self.selection = state.selection;
         self.agent_theme.launch = state.agent_launch;
+        self.agent_theme.paused = paused;
         self.agent_theme.request_pending_theme();
         self.agent_theme.detected_interval = state.detected_theme_interval;
         self.copied_text_selection = state.copied_text_selection;

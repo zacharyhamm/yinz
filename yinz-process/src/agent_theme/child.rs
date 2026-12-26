@@ -9,6 +9,7 @@ pub struct AgentChild {
     signals: signal_hook::iterator::Signals,
     terminal_fd: i32,
     foreground: bool,
+    paused: bool,
     finished: bool,
 }
 
@@ -74,6 +75,7 @@ impl AgentChild {
             signals,
             terminal_fd,
             foreground,
+            paused: false,
             finished: false,
             theme: None,
         };
@@ -87,7 +89,20 @@ impl AgentChild {
         set_foreground(self.terminal_fd, group);
     }
 
+    fn resume_if_foreground(&mut self) {
+        if self.paused && unsafe { libc::tcgetpgrp(self.terminal_fd) == libc::getpgrp() } {
+            self.paused = false;
+            self.foreground = true;
+            if let Some(theme) = &self.theme {
+                theme.mark_job_control(false);
+            }
+            self.set_foreground(self.child.id() as i32);
+        }
+    }
+
     pub fn poll(&mut self) -> Result<Option<ExitStatus>> {
+        // A running background job can be foregrounded without another SIGCONT.
+        self.resume_if_foreground();
         for signal in self.signals.pending() {
             unsafe {
                 libc::kill(-(self.child.id() as i32), signal);
@@ -111,21 +126,19 @@ impl AgentChild {
                 if self.foreground {
                     self.set_foreground(unsafe { libc::getpgrp() });
                 }
-                if let Some(theme) = &self.theme {
+                if !self.paused
+                    && let Some(theme) = &self.theme
+                {
                     theme.mark_job_control(true);
                 }
+                self.foreground = false;
+                self.paused = true;
                 // Expose the stop to the shell or pane supervisor. After `fg`/resume,
                 // restore the provider's foreground group before waking it.
                 unsafe {
                     libc::raise(libc::SIGSTOP);
                 }
-                self.foreground = unsafe { libc::tcgetpgrp(self.terminal_fd) == libc::getpgrp() };
-                if let Some(theme) = &self.theme {
-                    theme.mark_job_control(false);
-                }
-                if self.foreground {
-                    self.set_foreground(self.child.id() as i32);
-                }
+                self.resume_if_foreground();
                 unsafe {
                     libc::kill(-(self.child.id() as i32), libc::SIGCONT);
                 }

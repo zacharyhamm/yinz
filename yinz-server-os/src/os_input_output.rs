@@ -1409,6 +1409,14 @@ impl SupervisorThemeHooks for ServerOsInputOutput {
         terminal_id: TerminalId,
         event: yinz_types::agent::theme::AgentThemeEvent,
     ) -> Result<()> {
+        if event.launch_id.starts_with("local:") {
+            self.detected_themes
+                .lock()
+                .to_anyhow()?
+                .entry(terminal_id)
+                .or_default()
+                .request_local_theme(&event);
+        }
         self.pty_backend.retain_agent_theme(terminal_id, event)
     }
     fn poll_agent_theme(
@@ -1425,6 +1433,11 @@ impl SupervisorThemeHooks for ServerOsInputOutput {
         let pid = self.theme_foreground_pid(terminal_id, child_pid);
         let mut detectors = self.detected_themes.lock().ok()?;
         let detector = detectors.entry(terminal_id).or_default();
+        if let Ok(runtime) = self.runtime()
+            && let Some(theme) = detector.take_local_theme(runtime.context.paths.socket_dir())
+        {
+            return Some(Some(theme));
+        }
         detector
             .needs_poll(pid)
             .then(|| detector.poll(Some(pid), yinz_process::agent_theme::ExecutionTarget::Local))

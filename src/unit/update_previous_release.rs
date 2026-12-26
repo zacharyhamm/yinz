@@ -279,6 +279,7 @@ fn previous_release_supervisor_adopts_without_restarting_command_and_refuses_wro
     protocol::write_msg(
         &mut wrong,
         &protocol::ServerToHostMsg::Attach {
+            theme_replies: false,
             protocol_version: protocol::PROTOCOL_VERSION + 1,
             yinz_version: "0.1.1".into(),
             terminal_id: 2,

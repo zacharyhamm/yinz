@@ -93,6 +93,25 @@ pub struct HandoffLaunch {
     pub palette: usize,
 }
 
+impl HandoffLaunch {
+    /// Each live job can mutate only its own palette. Check before expanding
+    /// references to snapshots in either transfer format.
+    pub fn valid_owners(active: Option<(&str, usize)>, paused: &[Self], count: usize) -> bool {
+        let mut ids = BTreeSet::new();
+        let mut palettes = BTreeSet::new();
+        active
+            .into_iter()
+            .chain(paused.iter().map(|a| (a.launch_id.as_str(), a.palette)))
+            .all(|(id, palette)| {
+                !id.is_empty()
+                    && id.len() <= 128
+                    && palette < count
+                    && ids.insert(id)
+                    && palettes.insert(palette)
+            })
+    }
+}
+
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentThemeHandoff {
@@ -100,6 +119,8 @@ pub struct AgentThemeHandoff {
     pub snapshots: Vec<AgentThemeSnapshot>,
     pub associations: Vec<PaletteAssociation>,
     pub active: Option<HandoffLaunch>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub paused: Vec<HandoffLaunch>,
 }
 
 impl Default for AgentThemeHandoff {
@@ -109,6 +130,7 @@ impl Default for AgentThemeHandoff {
             snapshots: vec![],
             associations: vec![],
             active: None,
+            paused: vec![],
         }
     }
 }
@@ -124,6 +146,10 @@ impl AgentThemeHandoff {
 
     pub fn associate(&mut self, offset: usize, snapshot: Option<&AgentThemeSnapshot>) {
         let palette = snapshot.map(|s| self.intern(s));
+        self.associate_palette(offset, palette);
+    }
+
+    pub fn associate_palette(&mut self, offset: usize, palette: Option<usize>) {
         if self
             .associations
             .last()
@@ -146,11 +172,13 @@ impl AgentThemeHandoff {
                 contents.is_char_boundary(a.offset)
                     && a.palette.is_none_or(|i| i < self.snapshots.len())
             })
-            && self.active.as_ref().is_none_or(|a| {
-                !a.launch_id.is_empty()
-                    && a.launch_id.len() <= 128
-                    && a.palette < self.snapshots.len()
-            })
+            && HandoffLaunch::valid_owners(
+                self.active
+                    .as_ref()
+                    .map(|a| (a.launch_id.as_str(), a.palette)),
+                &self.paused,
+                self.snapshots.len(),
+            )
     }
 
     /// Drop a prefix of content and its associations together, retaining the owner at the cut.
@@ -179,7 +207,12 @@ impl AgentThemeHandoff {
             .associations
             .iter_mut()
             .filter_map(|a| a.palette.as_mut())
-            .chain(self.active.iter_mut().map(|a| &mut a.palette))
+            .chain(
+                self.active
+                    .iter_mut()
+                    .chain(&mut self.paused)
+                    .map(|a| &mut a.palette),
+            )
         {
             *index = *indices.entry(*index).or_insert_with(|| {
                 self.snapshots.push(old[*index].clone());

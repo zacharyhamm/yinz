@@ -1510,17 +1510,24 @@ fn test_client_messages() {
             recovery_output: vec![],
             agent_tracking: None,
             agent_theme: Some(yinz_types::agent::theme::AgentThemeHandoff {
-                version: 1,
-                snapshots: vec![yinz_types::agent::theme::AgentThemeSnapshot {
-                    version: 1,
-                    provider: "claude".into(),
-                    provider_version: "fixture".into(),
-                    theme: "dark".into(),
-                    provenance: vec![],
-                    availability: yinz_types::agent::theme::Availability::Available,
-                    definitions: vec![],
-                    collisions: vec![],
+                paused: vec![yinz_types::agent::theme::HandoffLaunch {
+                    launch_id: "paused".into(),
+                    palette: 1,
                 }],
+                version: 1,
+                snapshots: vec![
+                    yinz_types::agent::theme::AgentThemeSnapshot {
+                        version: 1,
+                        provider: "claude".into(),
+                        provider_version: "fixture".into(),
+                        theme: "dark".into(),
+                        provenance: vec![],
+                        availability: yinz_types::agent::theme::Availability::Available,
+                        definitions: vec![],
+                        collisions: vec![],
+                    },
+                    yinz_types::agent::theme::AgentThemeSnapshot::pending("codex"),
+                ],
                 associations: vec![yinz_types::agent::theme::PaletteAssociation {
                     offset: 0,
                     palette: Some(0),

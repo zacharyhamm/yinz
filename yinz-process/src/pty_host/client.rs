@@ -399,6 +399,7 @@ fn handshake_and_spawn(
     write_msg(
         &mut stream,
         &ServerToHostMsg::Hello {
+            theme_replies: true,
             protocol_version: PROTOCOL_VERSION,
             yinz_version: VERSION.to_owned(),
         },
@@ -653,6 +654,7 @@ fn try_attach(params: &AttachParams<'_>) -> Result<PendingAttach> {
     write_msg(
         &mut stream,
         &ServerToHostMsg::Attach {
+            theme_replies: true,
             protocol_version: PROTOCOL_VERSION,
             yinz_version: VERSION.to_owned(),
             terminal_id: params.terminal_id.get(),

@@ -69,6 +69,7 @@ impl TestHost {
             handle: Some(handle),
         };
         host.send(&ServerToHostMsg::Hello {
+            theme_replies: true,
             protocol_version: PROTOCOL_VERSION,
             yinz_version: VERSION.to_owned(),
         });
@@ -574,6 +575,8 @@ fn host_with_process_group(member_script: &str) -> (TestHost, PathBuf, GroupProc
     );
     let (session, event_rx, wake_rx) = session_with_child(leader.child.take().unwrap());
     let mut ctx = HostContext {
+        theme_replies: false,
+        paused_themes: Default::default(),
         requested_theme: None,
         previous_sessions: Some(vec![]),
         sockets: yinz_runtime::RuntimePaths::from_process()
@@ -842,6 +845,7 @@ fn losing_the_server_detaches_rather_than_killing_the_child() {
         handle: Some(handle),
     };
     host.send(&ServerToHostMsg::Hello {
+        theme_replies: true,
         protocol_version: PROTOCOL_VERSION,
         yinz_version: VERSION.to_owned(),
     });
@@ -984,6 +988,7 @@ fn a_detached_supervisor_does_not_spin_after_its_child_exits() {
         handle: Some(handle),
     };
     host.send(&ServerToHostMsg::Hello {
+        theme_replies: true,
         protocol_version: PROTOCOL_VERSION,
         yinz_version: VERSION.to_owned(),
     });
@@ -1130,6 +1135,7 @@ fn a_protocol_mismatch_is_refused_cleanly() {
         handle: Some(handle),
     };
     host.send(&ServerToHostMsg::Hello {
+        theme_replies: true,
         protocol_version: PROTOCOL_VERSION + 1,
         yinz_version: "99.0.0".to_owned(),
     });
@@ -1293,6 +1299,7 @@ fn a_malformed_cli_request_does_not_take_the_supervisor_down() {
     write_msg(
         &mut cli,
         &ServerToHostMsg::Hello {
+            theme_replies: true,
             protocol_version: PROTOCOL_VERSION,
             yinz_version: VERSION.to_owned(),
         },
@@ -1498,6 +1505,8 @@ fn failed_attach_preserves_owner_output_and_loss_count_for_retry() {
     let pty = openpty(None, None).unwrap();
     let (_reaped_tx, child_reaped) = mpsc::channel();
     let mut ctx = HostContext {
+        theme_replies: false,
+        paused_themes: Default::default(),
         requested_theme: None,
         previous_sessions: Some(vec![]),
         sockets: yinz_runtime::RuntimePaths::from_process()
@@ -1534,6 +1543,7 @@ fn failed_attach_preserves_owner_output_and_loss_count_for_retry() {
             &mut ctx,
             host,
             PROTOCOL_VERSION,
+            true,
             TerminalId::new(42),
             Some("failed-owner".into()),
         ),
@@ -1564,6 +1574,7 @@ fn failed_attach_preserves_owner_output_and_loss_count_for_retry() {
             &mut ctx,
             host,
             PROTOCOL_VERSION,
+            true,
             TerminalId::new(43),
             Some("retry-owner".into()),
         ),
@@ -1610,6 +1621,7 @@ fn attach_over_socket(
     write_msg(
         &mut stream,
         &ServerToHostMsg::Attach {
+            theme_replies: true,
             protocol_version: PROTOCOL_VERSION,
             yinz_version: VERSION.to_owned(),
             terminal_id: terminal_id.get(),
@@ -2073,6 +2085,7 @@ fn an_attach_with_a_mismatched_protocol_version_is_refused() {
     write_msg(
         &mut stream,
         &ServerToHostMsg::Attach {
+            theme_replies: true,
             protocol_version: PROTOCOL_VERSION + 1,
             yinz_version: VERSION.to_owned(),
             terminal_id: 42,
@@ -2121,6 +2134,7 @@ fn attaching_after_the_child_exited_reports_the_exit() {
     write_msg(
         &mut stream,
         &ServerToHostMsg::Attach {
+            theme_replies: true,
             protocol_version: PROTOCOL_VERSION,
             yinz_version: VERSION.to_owned(),
             terminal_id: 42,
@@ -2695,6 +2709,7 @@ fn adoption_before_conditional_termination_keeps_the_pane_alive() {
     write_msg(
         &mut adopted,
         &ServerToHostMsg::Attach {
+            theme_replies: true,
             protocol_version: PROTOCOL_VERSION,
             yinz_version: VERSION.to_owned(),
             terminal_id: 3,
@@ -3669,64 +3684,173 @@ fn managed_agent_theme_replies_when_both_resolution_and_subscription_arrive() {
 #[test]
 fn pending_codex_theme_samples_survive_detached_resolution_and_adoption() {
     use yinz_types::agent::theme::*;
+    for resolution_first in [false, true] {
+        let (mut host, _, socket) = TestHost::start();
+        let socket = socket.unwrap();
+        let (_, master) = host.spawn(sh("read line"));
+        let report = |msg| {
+            let mut stream = UnixStream::connect(&socket).unwrap();
+            stream.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+            write_msg(&mut stream, &msg).unwrap();
+            assert!(matches!(
+                read_msg::<HostToServerMsg, _>(&mut stream).unwrap(),
+                Some(HostToServerMsg::Status(_))
+            ));
+        };
+        let mut event = AgentThemeEvent {
+            version: EVENT_VERSION,
+            launch_id: "pending".into(),
+            snapshot: Some(AgentThemeSnapshot::pending("codex")),
+        };
+        report(ServerToHostMsg::AgentTheme(event.clone()));
+        let mut observations = AgentThemeSnapshot::pending("codex");
+        observations.availability = Availability::Available;
+        let fg = (205, 206, 207);
+        let bg = (25, 35, 48);
+        for (code, rgb) in [(10, fg), (11, bg)] {
+            assert!(yinz_types::codex_terminal_colors::observe(
+                &mut observations,
+                code,
+                rgb
+            ));
+        }
+        let mut learned = event.clone();
+        learned.snapshot.as_mut().unwrap().definitions = observations.definitions;
+        let snapshot = event.snapshot.as_mut().unwrap();
+        snapshot.availability = Availability::Available;
+        snapshot.theme = "dracula".into();
+        if resolution_first {
+            report(ServerToHostMsg::ResolveAgentTheme(event.clone()));
+        }
+        host.send(&ServerToHostMsg::AgentTheme(learned));
+        host.control.shutdown(std::net::Shutdown::Both).unwrap();
+        drop(master);
+        wait_until(|| !query_status(&socket).attached, "server disconnect");
+        if !resolution_first {
+            report(ServerToHostMsg::ResolveAgentTheme(event));
+        }
+        let (reply, master) = attach_over_socket(
+            &socket,
+            yinz_types::internal_ids::TerminalId::new(42),
+            Some("recovered"),
+        );
+        let HostToServerMsg::AttachAck { cmd, .. } = reply else {
+            panic!("expected adoption")
+        };
+        let restored = cmd.agent_theme.unwrap().snapshot;
+        assert_eq!(restored.theme, "dracula");
+        assert_eq!(
+            yinz_types::codex_terminal_colors::terminal_colors(&restored),
+            [(10, Some(fg)), (11, Some(bg))]
+        );
+        assert!(restored
+            .definitions
+            .iter()
+            .any(|d| d.token == "codex.terminal.composer-plan"));
+        drop(master);
+        crate::pty_host::client::terminate_via_socket(&socket).unwrap();
+        host.join();
+    }
+}
+
+#[test]
+fn legacy_theme_observations_never_enable_replies_after_reattach() {
+    use yinz_types::agent::theme::*;
     let (mut host, _, socket) = TestHost::start();
     let socket = socket.unwrap();
-    let (_, master) = host.spawn(sh("read line"));
+    let (_, _master) = host.spawn(sh("read line"));
+    host.send(&ServerToHostMsg::Release);
+    let mut legacy = UnixStream::connect(&socket).unwrap();
+    legacy.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+    write_msg(
+        &mut legacy,
+        &serde_json::json!({"Attach":{
+            "protocol_version":2,"yinz_version":"old","terminal_id":42,"session_name":"old"
+        }}),
+    )
+    .unwrap();
+    assert!(matches!(
+        read_msg::<HostToServerMsg, _>(&mut legacy).unwrap(),
+        Some(HostToServerMsg::AttachAck { .. })
+    ));
+    let _fd = recv_fd(&legacy).unwrap();
+    host.control = legacy;
+    let mut event = AgentThemeEvent {
+        version: EVENT_VERSION,
+        launch_id: "new".into(),
+        snapshot: Some(AgentThemeSnapshot::pending("codex")),
+    };
     let report = |msg| {
         let mut stream = UnixStream::connect(&socket).unwrap();
-        stream.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
         write_msg(&mut stream, &msg).unwrap();
         assert!(matches!(
             read_msg::<HostToServerMsg, _>(&mut stream).unwrap(),
             Some(HostToServerMsg::Status(_))
         ));
     };
-    let mut event = AgentThemeEvent {
-        version: EVENT_VERSION,
-        launch_id: "pending".into(),
-        snapshot: Some(AgentThemeSnapshot::pending("codex")),
-    };
     report(ServerToHostMsg::AgentTheme(event.clone()));
-    let mut observations = AgentThemeSnapshot::pending("codex");
-    observations.availability = Availability::Available;
-    let fg = (205, 206, 207);
-    let bg = (25, 35, 48);
-    for (code, rgb) in [(10, fg), (11, bg)] {
-        assert!(yinz_types::codex_terminal_colors::observe(
-            &mut observations,
-            code,
-            rgb
-        ));
-    }
-    let mut learned = event.clone();
-    learned.snapshot.as_mut().unwrap().definitions = observations.definitions;
-    host.send(&ServerToHostMsg::AgentTheme(learned));
-    host.control.shutdown(std::net::Shutdown::Both).unwrap();
-    drop(master);
-    wait_until(|| !query_status(&socket).attached, "server disconnect");
-    let snapshot = event.snapshot.as_mut().unwrap();
-    snapshot.availability = Availability::Available;
-    snapshot.theme = "dracula".into();
+    let mut observation = event.clone();
+    assert!(yinz_types::codex_terminal_colors::observe(
+        observation.snapshot.as_mut().unwrap(),
+        10,
+        (205, 206, 207)
+    ));
+    host.send(&ServerToHostMsg::AgentTheme(observation));
+    host.send(&ServerToHostMsg::Query);
+    assert!(matches!(host.recv(), HostToServerMsg::Status(_)));
+    event.snapshot.as_mut().unwrap().availability = Availability::Available;
     report(ServerToHostMsg::ResolveAgentTheme(event));
-    let (reply, master) = attach_over_socket(
-        &socket,
-        yinz_types::internal_ids::TerminalId::new(42),
-        Some("recovered"),
-    );
-    let HostToServerMsg::AttachAck { cmd, .. } = reply else {
-        panic!("expected adoption")
-    };
-    let restored = cmd.agent_theme.unwrap().snapshot;
-    assert_eq!(restored.theme, "dracula");
-    assert_eq!(
-        yinz_types::codex_terminal_colors::terminal_colors(&restored),
-        [(10, Some(fg)), (11, Some(bg))]
-    );
-    assert!(restored
-        .definitions
-        .iter()
-        .any(|d| d.token == "codex.terminal.composer-plan"));
-    drop(master);
-    crate::pty_host::client::terminate_via_socket(&socket).unwrap();
+    // The status response is a barrier after resolution on this same connection.
+    host.send(&ServerToHostMsg::Query);
+    assert!(matches!(host.recv(), HostToServerMsg::Status(_)));
+    host.send(&ServerToHostMsg::Terminate);
     host.join();
+}
+
+#[test]
+fn suspended_theme_survives_an_intervening_launch_and_resolution_in_either_order() {
+    use yinz_types::agent::theme::*;
+    for during_stop in [true, false] {
+        let (mut host, _, socket) = TestHost::start();
+        let socket = socket.unwrap();
+        let (_, _master) = host.spawn(sh("read line"));
+        let report = |msg| {
+            let mut stream = UnixStream::connect(&socket).unwrap();
+            write_msg(&mut stream, &msg).unwrap();
+            assert!(matches!(
+                read_msg::<HostToServerMsg, _>(&mut stream).unwrap(),
+                Some(HostToServerMsg::Status(_))
+            ));
+        };
+        let a = AgentThemeEvent {
+            version: EVENT_VERSION,
+            launch_id: "a".into(),
+            snapshot: Some(AgentThemeSnapshot::pending("claude")),
+        };
+        let mut b = a.clone();
+        b.launch_id = "b".into();
+        let mut resolved = a.clone();
+        resolved.snapshot.as_mut().unwrap().availability = Availability::Available;
+        report(ServerToHostMsg::AgentTheme(a.clone()));
+        report(ServerToHostMsg::PauseAgentTheme("a".into()));
+        report(ServerToHostMsg::AgentTheme(b.clone()));
+        host.send(&ServerToHostMsg::AgentTheme(b.clone()));
+        if during_stop {
+            report(ServerToHostMsg::ResolveAgentTheme(resolved.clone()));
+        }
+        host.send(&ServerToHostMsg::Query);
+        assert!(matches!(host.recv(), HostToServerMsg::Status(_)));
+        b.snapshot = None;
+        report(ServerToHostMsg::AgentTheme(b));
+        report(ServerToHostMsg::AgentTheme(a.clone()));
+        host.send(&ServerToHostMsg::AgentTheme(a));
+        if !during_stop {
+            report(ServerToHostMsg::ResolveAgentTheme(resolved));
+        }
+        assert!(
+            matches!(host.recv(),HostToServerMsg::ResolvedAgentTheme(launch) if launch.launch_id == "a" && !launch.snapshot.is_detection_pending())
+        );
+        host.send(&ServerToHostMsg::Terminate);
+        host.join();
+    }
 }

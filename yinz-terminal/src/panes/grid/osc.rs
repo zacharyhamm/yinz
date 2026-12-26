@@ -487,6 +487,15 @@ impl Grid {
             Some(b"end") => {
                 if let Some((metadata, palettes)) = self.agent_theme.history_replay.take() {
                     self.begin_agent_run();
+                    for owner in metadata.paused {
+                        let launch = AgentThemeLaunch {
+                            launch_id: owner.launch_id,
+                            snapshot: metadata.snapshots[owner.palette].clone(),
+                        };
+                        self.agent_theme
+                            .paused
+                            .push((launch, palettes[owner.palette].clone()));
+                    }
                     if let Some(active) = metadata.active {
                         self.agent_theme.active = palettes[active.palette].clone();
                         self.agent_theme.launch = Some(AgentThemeLaunch {

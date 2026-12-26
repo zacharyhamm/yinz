@@ -30,6 +30,7 @@ fn sample_run_command() -> RunCommand {
 fn framed_messages_round_trip() {
     let msgs = vec![
         ServerToHostMsg::Hello {
+            theme_replies: true,
             protocol_version: PROTOCOL_VERSION,
             yinz_version: yinz_runtime::consts::VERSION.to_owned(),
         },
@@ -203,6 +204,7 @@ fn rebuilt_termios_is_applied_by_openpty() {
 #[test]
 fn unknown_fields_are_tolerated() {
     let mut value = serde_json::to_value(&ServerToHostMsg::Hello {
+        theme_replies: true,
         protocol_version: PROTOCOL_VERSION,
         yinz_version: "9.9.9".to_owned(),
     })
@@ -337,6 +339,7 @@ fn host_statuses(tc: &hegel::TestCase) -> HostStatus {
 fn server_to_host_msgs(tc: &hegel::TestCase) -> ServerToHostMsg {
     match tc.draw(generators::integers::<u8>().max_value(5)) {
         0 => ServerToHostMsg::Hello {
+            theme_replies: true,
             protocol_version: tc.draw(generators::integers::<u32>()),
             yinz_version: tc.draw(generators::text()),
         },
@@ -356,6 +359,7 @@ fn server_to_host_msgs(tc: &hegel::TestCase) -> ServerToHostMsg {
         2 => ServerToHostMsg::Terminate,
         3 => ServerToHostMsg::Release,
         4 => ServerToHostMsg::Attach {
+            theme_replies: true,
             protocol_version: tc.draw(generators::integers::<u32>()),
             yinz_version: tc.draw(generators::text()),
             terminal_id: tc.draw(generators::integers::<u32>()),
@@ -803,4 +807,16 @@ fn legacy_attach_frame_preserves_numeric_terminal_id() {
     let mut encoded = Vec::new();
     write_msg(&mut encoded, &message).unwrap();
     assert_eq!(encoded, frame);
+}
+
+#[test]
+fn legacy_theme_handshake_defaults_to_no_replies() {
+    let hello = serde_json::json!({"Hello":{"protocol_version":2,"yinz_version":"old"}});
+    assert!(matches!(
+        serde_json::from_value::<ServerToHostMsg>(hello).unwrap(),
+        ServerToHostMsg::Hello {
+            theme_replies: false,
+            ..
+        }
+    ));
 }

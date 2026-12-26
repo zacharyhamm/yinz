@@ -157,7 +157,7 @@ fn supervisor_socket(sockets: &Path) -> Option<PathBuf> {
 
 /// Reports are ordered on the named listener. A status reply adds no delivery
 /// guarantee (the host applies the event before writing it). Never wait for one.
-async fn retain(event: &AgentThemeEvent, socket: &Path) -> Result<()> {
+async fn retain(event: &AgentThemeEvent, socket: &Path, pause: bool) -> Result<()> {
     use crate::pty_host::protocol::{self, ServerToHostMsg};
     use tokio::io::AsyncWriteExt;
     if serde_json::to_vec(event)
@@ -167,7 +167,9 @@ async fn retain(event: &AgentThemeEvent, socket: &Path) -> Result<()> {
     {
         bail!("agent theme event exceeds metadata limit");
     }
-    let report = if event
+    let report = if pause {
+        ServerToHostMsg::PauseAgentTheme(event.launch_id.clone())
+    } else if event
         .snapshot
         .as_ref()
         .is_some_and(|s| !s.is_detection_pending())
@@ -202,21 +204,54 @@ fn release(token: &str) -> Option<&str> {
     .then_some(token)
 }
 
+/// Only for expendable theme readers. Wrappers can wait for helpers which
+/// inherit stdout and would otherwise outlive cancellation of the wrapper.
+pub struct ProbeChild(tokio::process::Child);
+
+impl ProbeChild {
+    pub fn take_streams(
+        &mut self,
+    ) -> Result<(tokio::process::ChildStdin, tokio::process::ChildStdout)> {
+        let stdin = self.0.stdin.take().context("open theme probe stdin")?;
+        let stdout = self.0.stdout.take().context("open theme probe stdout")?;
+        Ok((stdin, stdout))
+    }
+
+    pub fn spawn(command: &mut tokio::process::Command) -> Result<Self> {
+        command
+            .process_group(0)
+            .kill_on_drop(true)
+            .spawn()
+            .map(Self)
+            .context("start theme probe process group")
+    }
+}
+
+impl Drop for ProbeChild {
+    fn drop(&mut self) {
+        // An unreaped child reserves its pid. Never signal a reused group
+        // after a successful wait, or the launcher's own process group.
+        if let Some(pid) = self.0.id() {
+            unsafe {
+                libc::kill(-(pid as i32), libc::SIGKILL);
+            }
+        }
+    }
+}
+
 async fn bounded_output(command: Command, timeout: Duration) -> Result<Vec<u8>> {
     // A regular temporary file avoids pipe backpressure and bounds the bytes we read into memory.
     let output = tempfile::tempfile().context("create agent version capture")?;
-    let status = tokio::time::timeout(
-        timeout,
+    let mut child = ProbeChild::spawn(
         tokio::process::Command::from(command)
             .stdin(Stdio::null())
             .stdout(output.try_clone().context("clone version capture")?)
-            .stderr(Stdio::null())
-            .kill_on_drop(true)
-            .status(),
-    )
-    .await
-    .context("agent version query timed out")?
-    .context("query agent version")?;
+            .stderr(Stdio::null()),
+    )?;
+    let status = tokio::time::timeout(timeout, child.0.wait())
+        .await
+        .context("agent version query timed out")?
+        .context("query agent version")?;
     if !status.success() {
         bail!("agent version query failed");
     }

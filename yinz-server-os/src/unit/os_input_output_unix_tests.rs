@@ -410,6 +410,17 @@ fn project_terminal_rejects_a_changed_folder_on_both_local_backends() {
 
 #[test]
 fn both_local_pane_paths_use_current_session_without_mutating_parent_environment() {
+    if std::env::var_os("YINZ_TEST_OUTER_THEME").is_none() {
+        // Set a real parent environment without mutating other tests' process.
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("--exact").arg("os_input_output_unix::tests::both_local_pane_paths_use_current_session_without_mutating_parent_environment")
+            .env("YINZ_TEST_OUTER_THEME", "1")
+            .env("YINZ_AGENT_THEME_REF", "abcdef012345")
+            .env("YINZ_AGENT_THEME_HOST_PID", "123")
+            .status().unwrap();
+        assert!(status.success());
+        return;
+    }
     let inherited_name = std::env::var_os("YINZ_SESSION_NAME");
     let inherited_yinz = std::env::var_os("YINZ");
     let dir = tempfile::tempdir().unwrap();
@@ -440,11 +451,15 @@ fn both_local_pane_paths_use_current_session_without_mutating_parent_environment
                 args: vec![
                     "-c".into(),
                     "[ \"$YINZ\" = 0 ] && [ \"$YINZ_SESSION_NAME\" = \"$1\" ] \\
-                     && [ \"${YINZ_SESSION_DATA_DIR-unset}\" = \"$2\" ]"
+                     && [ \"${YINZ_SESSION_DATA_DIR-unset}\" = \"$2\" ] \\
+                     && [ \"$YINZ_AGENT_THEME_REF\" != abcdef012345 ] \\
+                     && [ \"${YINZ_AGENT_THEME_REF:+present}\" = \"$3\" ] \\
+                     && [ \"${YINZ_AGENT_THEME_HOST_PID:+present}\" = \"$3\" ]"
                         .into(),
                     "check-session".into(),
                     expected.into(),
                     expected_data_dir.into(),
+                    if detachable { "present" } else { "" }.into(),
                 ],
                 ..Default::default()
             };

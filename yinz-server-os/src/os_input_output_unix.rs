@@ -214,6 +214,8 @@ fn handle_openpty(
             // would otherwise hand every pane the outer pane's token, and a hook
             // reads that before the pane id.
             .env_remove(crate::pty_host::PANE_REF_ENV_KEY)
+            .env_remove("YINZ_AGENT_THEME_REF")
+            .env_remove("YINZ_AGENT_THEME_HOST_PID")
             .env_remove(crate::pty_host::remote::broker::PANE_TOKEN_ENV)
             // Structured launches set this again through their env wrapper.
             .env_remove("YINZ_CLAUDE_INLINE_HOOKS")

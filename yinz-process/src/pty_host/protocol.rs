@@ -43,7 +43,12 @@ pub enum ServerToHostMsg {
     AgentTheme(yinz_types::agent::theme::AgentThemeEvent),
     /// Named socket only. A delayed resolution must never start a launch.
     ResolveAgentTheme(yinz_types::agent::theme::AgentThemeEvent),
+    /// Move this launch out of the foreground until its next named start.
+    PauseAgentTheme(String),
     Hello {
+        /// Opt in per connection. Legacy v2 grids also send pending observations.
+        #[serde(default)]
+        theme_replies: bool,
         protocol_version: u32,
         yinz_version: String,
     },
@@ -129,6 +134,9 @@ pub enum ServerToHostMsg {
     /// the new control channel, which is why it cannot be a control-channel
     /// message.
     Attach {
+        /// Opt in per connection. Legacy v2 grids also send pending observations.
+        #[serde(default)]
+        theme_replies: bool,
         protocol_version: u32,
         yinz_version: String,
         terminal_id: u32,
@@ -178,7 +186,7 @@ pub enum HostToServerMsg {
     ChildContinued,
     Status(HostStatus),
     /// Only sent after the attached screen requests a pending managed launch
-    /// via AgentTheme. Older clients never opt in.
+    /// via AgentTheme and opted in during Hello or Attach.
     ResolvedAgentTheme(yinz_types::agent::theme::AgentThemeLaunch),
     Relabelled,
     TerminationComplete {

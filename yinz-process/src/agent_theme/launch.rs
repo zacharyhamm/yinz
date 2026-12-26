@@ -1,5 +1,10 @@
 use super::*;
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
+
+struct JobChange {
+    paused: bool,
+    sent: std::sync::mpsc::Sender<()>,
+}
 
 /// Only the small ownership marker must precede the child. Probes and supervisor
 /// reports run off the launch path, in the final execution environment.
@@ -7,6 +12,8 @@ pub struct LaunchGuard(Option<Run>);
 
 struct Run {
     pending: AgentThemeEvent,
+    job_changes: Option<mpsc::UnboundedSender<JobChange>>,
+    dedicated: bool,
     cancel: oneshot::Sender<()>,
     finished: std::sync::mpsc::Receiver<Option<AgentThemeEvent>>,
 }
@@ -42,9 +49,25 @@ impl LaunchGuard {
         }
         let result = (|| -> Result<Run> {
             let context = LaunchContext::current(executable, arguments)?;
+            let socket = supervisor_socket(sockets);
+            let sid = unsafe { libc::getsid(0) };
+            let host_pid = std::env::var("YINZ_AGENT_THEME_HOST_PID")
+                .ok()
+                .and_then(|pid| pid.parse::<i32>().ok());
+            let current_host = socket.is_some() && host_pid == Some(sid);
+            // login_tty makes a dedicated command its own session leader.
+            // With job control, the supervisor is its parent and session leader.
+            let dedicated =
+                unsafe { sid == libc::getpid() || (current_host && sid == libc::getppid()) };
+            let local = !current_host && !matches!(context.target, ExecutionTarget::Remote);
+            let id = uuid::Uuid::new_v4();
             let pending = AgentThemeEvent {
                 version: EVENT_VERSION,
-                launch_id: uuid::Uuid::new_v4().to_string(),
+                launch_id: if local {
+                    format!("local:{id}")
+                } else {
+                    id.to_string()
+                },
                 snapshot: Some(AgentThemeSnapshot::pending(provider)),
             };
             emit("yinz-agent-theme", &pending)?;
@@ -52,8 +75,9 @@ impl LaunchGuard {
                 snapshot: None,
                 ..pending.clone()
             };
-            let provider = provider.to_owned();
-            let socket = supervisor_socket(sockets);
+            let (job_changes, changes) = mpsc::unbounded_channel();
+            let job_changes = socket.as_ref().map(|_| job_changes);
+            let sockets = sockets.to_owned();
             let start = pending.clone();
             let (cancel, cancelled) = oneshot::channel();
             let (done, finished) = std::sync::mpsc::channel();
@@ -62,8 +86,9 @@ impl LaunchGuard {
                 .spawn(move || {
                     let reply = run(
                         start,
+                        &sockets,
                         socket.as_deref(),
-                        &provider,
+                        changes,
                         context,
                         backend,
                         cancelled,
@@ -78,6 +103,8 @@ impl LaunchGuard {
                 .context("start agent palette worker")?;
             Ok(Run {
                 pending,
+                dedicated,
+                job_changes,
                 finished,
                 cancel,
             })
@@ -90,7 +117,23 @@ impl LaunchGuard {
     }
 
     pub(super) fn mark_job_control(&self, paused: bool) {
-        if let Some(run) = &self.0 {
+        if let Some(run) = &self.0
+            && !run.dedicated
+        {
+            if run.job_changes.is_some()
+                && run.pending.launch_id.starts_with("local:")
+                && legacy_command_pane()
+            {
+                return;
+            }
+            // Order reports with start and resolution before the launcher
+            // itself stops. This waits only for a bounded write, never a reply.
+            if let Some(changes) = &run.job_changes {
+                let (sent, received) = std::sync::mpsc::channel();
+                if changes.send(JobChange { paused, sent }).is_ok() {
+                    let _ = received.recv_timeout(Duration::from_millis(250));
+                }
+            }
             let tag = if paused {
                 "yinz-agent-theme-pause"
             } else {
@@ -112,10 +155,58 @@ impl LaunchGuard {
     }
 }
 
+// A v2 supervisor from before theme replies exported no host pid. Check
+// its invocation only on job control, never on the UI launch path. A login
+// shell may also be both parent and session leader.
+fn legacy_command_pane() -> bool {
+    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+    let parent = unsafe { libc::getppid() };
+    if parent != unsafe { libc::getsid(0) } {
+        return false;
+    }
+    let pid = Pid::from_u32(parent as u32);
+    let mut system = System::new();
+    system.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&[pid]),
+        false,
+        ProcessRefreshKind::nothing().with_cmd(UpdateKind::Always),
+    );
+    system
+        .process(pid)
+        .and_then(|process| process.cmd().get(1))
+        .is_some_and(|arg| arg == crate::pty_host::PTY_HOST_FLAG)
+}
+
+// Older local supervisors cannot forward a reply. The same launch-scoped
+// file serves in-process PTYs. Publish atomically in the private runtime
+// directory, with no path supplied by the terminal or application.
+pub(super) fn local_path(sockets: &Path, id: &str) -> Option<PathBuf> {
+    let uuid = uuid::Uuid::parse_str(id.strip_prefix("local:")?).ok()?;
+    Some(crate::pty_host::protocol::socket_dir(sockets).join(format!("theme-{uuid}")))
+}
+
+fn publish(path: PathBuf, event: &AgentThemeEvent) -> Result<tempfile::TempPath> {
+    use std::os::unix::fs::DirBuilderExt;
+    let dir = path.parent().context("theme runtime directory")?;
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+        .context("prepare theme runtime directory")?;
+    let bytes = serde_json::to_vec(event).context("encode local palette")?;
+    anyhow::ensure!(bytes.len() <= MAX_SNAPSHOT_BYTES, "oversized local palette");
+    let mut file = tempfile::NamedTempFile::new_in(dir).context("stage local palette")?;
+    file.write_all(&bytes).context("write local palette")?;
+    file.persist_noclobber(&path)
+        .context("publish local palette")?;
+    Ok(tempfile::TempPath::from_path(path))
+}
+
 fn run(
     mut event: AgentThemeEvent,
+    sockets: &Path,
     socket: Option<&Path>,
-    provider: &str,
+    mut changes: mpsc::UnboundedReceiver<JobChange>,
     context: LaunchContext,
     backend: Option<CodexConfigReader>,
     mut cancelled: oneshot::Receiver<()>,
@@ -125,49 +216,56 @@ fn run(
         .build()
         .context("start agent theme runtime")?;
     runtime.block_on(async {
-        let lookup = async {
+        let start = event.clone();
+        let provider = &start.snapshot.as_ref().context("missing pending palette")?.provider;
+        let mut publication = None;
+        let work = async {
             if let Some(socket) = socket {
-                retain(&event, socket)
-                    .await
-                    .context("start retained palette")
-                    .non_fatal();
+                retain(&start, socket, false).await.context("start retained palette").non_fatal();
             }
-            if let Some(snapshot) = resolve_async(provider, &context, backend).await {
-                if !matches!(snapshot.availability, Availability::Available)
-                    || !snapshot.collisions.is_empty()
-                {
-                    log::warn!(
-                        "agent theme {provider}: {:?}; collisions: {:?}",
-                        snapshot.availability,
-                        snapshot.collisions
-                    );
-                }
-                event.snapshot = Some(snapshot);
-                if let Some(socket) = socket {
-                    retain(&event, socket)
-                        .await
-                        .context("resolve retained palette")
-                        .non_fatal();
+            let lookup = resolve_async(provider, &context, backend);
+            tokio::pin!(lookup);
+            let mut resolved = false;
+            loop {
+                tokio::select! {
+                    Some(change) = changes.recv() => {
+                        if let Some(socket) = socket {
+                            retain(&start, socket, change.paused).await.context("retain job state").non_fatal();
+                        }
+                        let _ = change.sent.send(());
+                    }
+                    result = &mut lookup, if !resolved => {
+                        resolved = true;
+                        let Some(snapshot) = result else { continue };
+                        if !matches!(snapshot.availability, Availability::Available)
+                            || !snapshot.collisions.is_empty()
+                        {
+                            log::warn!("agent theme {provider}: {:?}; collisions: {:?}", snapshot.availability, snapshot.collisions);
+                        }
+                        event.snapshot = Some(snapshot);
+                        if let Some(path) = local_path(sockets, &event.launch_id) {
+                            publication = publish(path, &event).map_err(|error| log::warn!("{error:#}")).ok();
+                        }
+                        if let Some(socket) = socket {
+                            retain(&event, socket, false).await.context("resolve retained palette").non_fatal();
+                        }
+                    }
+                    else => std::future::pending::<()>().await,
                 }
             }
         };
         tokio::select! {
             biased;
             _ = &mut cancelled => {},
-            _ = lookup => {
-                if socket.is_none() {
-                    return Ok(Some(event));
-                }
-                let _ = cancelled.await;
-            }
+            _ = work => {},
         }
         if let Some(socket) = socket {
             event.snapshot = None;
-            retain(&event, socket)
-                .await
-                .context("end retained agent palette")?;
+            retain(&event, socket, false).await.context("end retained agent palette")?;
+            Ok(None)
+        } else {
+            Ok(event.snapshot.as_ref().is_some_and(|s| !s.is_detection_pending()).then_some(event))
         }
-        Ok(None)
     })
 }
 
@@ -176,7 +274,7 @@ impl Drop for LaunchGuard {
         if let Some(run) = self.0.take() {
             let _ = run.cancel.send(());
             // A worker cannot safely splice an OSC into the provider's writes.
-            // Only publish a finished unsupervised result after child teardown.
+            // Keep the exit fallback for older unsupervised readers.
             match run.finished.recv_timeout(Duration::from_millis(150)) {
                 Ok(Some(reply)) => emit("yinz-agent-theme-resolved", &reply).non_fatal(),
                 Ok(None) => {},

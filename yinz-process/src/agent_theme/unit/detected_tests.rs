@@ -232,10 +232,14 @@ fn replacing_or_dropping_detector_cancels_blocked_version_probe() {
         let root = fixture._root.path();
         let fifo = root.join("probe");
         nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::S_IRWXU).unwrap();
-        yinz_test_support::write_warm_script(
-            &root.join("claude"),
-            r#"exec /bin/sleep 60 > "$HOME/probe""#,
-        );
+        let script = match target {
+            ExecutionTarget::Local => {
+                r#"/bin/sleep 60 > "$HOME/probe"
+exit 0"#
+            },
+            _ => r#"exec /bin/sleep 60 > "$HOME/probe""#,
+        };
+        yinz_test_support::write_warm_script(&root.join("claude"), script);
         let (tx, rx) = mpsc::channel();
         let reader = std::thread::spawn(move || {
             let mut probe = std::fs::File::open(fifo).unwrap();

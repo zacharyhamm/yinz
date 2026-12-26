@@ -291,13 +291,18 @@ fn end_link(last_styles: &CharacterStyles, osc8_hyperlinks: bool, vte_output: &m
     }
 }
 
+struct HandoffWriter<'a> {
+    metadata: &'a mut yinz_types::agent::theme::AgentThemeHandoff,
+    live: &'a [Rc<crate::agent_theme::SourcePalette>],
+}
+
 fn serialize_chunks_with_newlines(
     character_chunks: Vec<(CharacterChunk, bool, Option<usize>)>,
     link_handler: Option<&mut Rc<RefCell<LinkHandler>>>,
     styled_underlines: bool,
     osc8_hyperlinks: bool,
     max_size: Option<Size>,
-    mut handoff: Option<&mut yinz_types::agent::theme::AgentThemeHandoff>,
+    mut handoff: Option<HandoffWriter<'_>>,
 ) -> Result<String> {
     let err_context = || "failed to serialize input chunks".to_string();
 
@@ -323,15 +328,19 @@ fn serialize_chunks_with_newlines(
         let chunk_changed_colors = character_chunk.changed_colors();
         let pane_default_fg = character_chunk.pane_default_fg;
         let pane_default_bg = character_chunk.pane_default_bg;
-        if let Some(handoff) = handoff.as_deref_mut() {
-            handoff.associate(
-                vte_output.len(),
-                character_chunk
-                    .agent_theme
-                    .as_ref()
-                    .and_then(|p| p.snapshot())
-                    .as_deref(),
-            );
+        if let Some(writer) = &mut handoff {
+            let index = character_chunk.agent_theme.as_ref().and_then(|palette| {
+                if let Some(index) = writer.live.iter().position(|p| Rc::ptr_eq(palette, p)) {
+                    return Some(index);
+                }
+                // An ended pending run must stay unmapped, even if its value
+                // matches the snapshot of a live run.
+                palette
+                    .snapshot()
+                    .filter(|s| !s.is_detection_pending())
+                    .map(|s| writer.metadata.intern(&s))
+            });
+            writer.metadata.associate_palette(vte_output.len(), index);
         }
         if is_canonical || vte_output.is_empty() {
             vte_output.push_str("\n\r");
@@ -2907,22 +2916,14 @@ impl OutputBuffer {
         width: usize,
         osc8_hyperlinks: bool,
         handoff: &mut yinz_types::agent::theme::AgentThemeHandoff,
-        active: &Rc<crate::agent_theme::SourcePalette>,
+        live: &[Rc<crate::agent_theme::SourcePalette>],
     ) -> Result<String> {
         let mut chunks = Vec::new();
         for (y, row) in rows.iter().enumerate() {
             // Include implicit background cells: these also have palette ownership.
             let characters = self.extract_characters_from_row(row, row.width().max(width));
             let parts = row.split_palette_chunks(CharacterChunk::new(characters, 0, y));
-            for (index, mut part) in parts.into_iter().enumerate() {
-                // Value interning must never make a previous run share the
-                // active mutable palette. Ended pending spans stay unmapped.
-                if part.agent_theme.as_ref().is_some_and(|palette| {
-                    !Rc::ptr_eq(palette, active)
-                        && palette.snapshot().is_some_and(|s| s.is_detection_pending())
-                }) {
-                    part.agent_theme = None;
-                }
+            for (index, part) in parts.into_iter().enumerate() {
                 chunks.push((part, index == 0 && row.starts_line(), Some(row.width())));
             }
         }
@@ -2932,7 +2933,10 @@ impl OutputBuffer {
             self.styled_underlines,
             osc8_hyperlinks,
             None,
-            Some(handoff),
+            Some(HandoffWriter {
+                metadata: handoff,
+                live,
+            }),
         )
     }
     /// The rows to render. After a full-height scroll every row is returned; with `fresh_rows`

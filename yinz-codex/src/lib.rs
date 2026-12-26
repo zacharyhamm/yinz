@@ -756,21 +756,26 @@ fn daemon_connection(
     tokio::process::Child,
     impl AsyncRead + AsyncWrite + Unpin + use<>,
 )> {
-    let mut command = tokio::process::Command::new(program);
-    command.args(["app-server", "proxy"]);
-    if let Some(socket) = socket {
-        command.arg("--sock").arg(socket);
-    }
-    let mut backend = command
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
+    let mut backend = proxy_command(program, socket)
         .spawn()
         .context("connect to the Codex daemon")?;
     let input = backend.stdin.take().context("open Codex daemon input")?;
     let output = backend.stdout.take().context("open Codex daemon output")?;
     Ok((backend, tokio::io::join(output, input)))
+}
+
+fn proxy_command(program: &Path, socket: Option<&Path>) -> tokio::process::Command {
+    let mut command = tokio::process::Command::new(program);
+    command.args(["app-server", "proxy"]);
+    if let Some(socket) = socket {
+        command.arg("--sock").arg(socket);
+    }
+    command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    command
 }
 
 async fn capability_request<S: AsyncRead + AsyncWrite + Unpin>(
@@ -1166,7 +1171,10 @@ async fn theme_configuration(
     cwd: PathBuf,
     include_layers: bool,
 ) -> Result<Value> {
-    let (mut child, stream) = daemon_connection(program, socket)?;
+    let mut child =
+        yinz_process::agent_theme::ProbeChild::spawn(&mut proxy_command(program, socket))?;
+    let (input, output) = child.take_streams()?;
+    let stream = tokio::io::join(output, input);
     let limit = Some(4 * 1024 * 1024);
     let (mut ws, _) = tokio_tungstenite::client_async_with_config(
         "ws://localhost",
@@ -1192,15 +1200,13 @@ async fn theme_configuration(
     ws.send(Message::text(r#"{"method":"initialized"}"#))
         .await
         .context("initialize Codex theme reader")?;
-    let response = capability_request(
+    capability_request(
         &mut ws,
         1,
         "config/read",
         serde_json::json!({"cwd":cwd,"includeLayers":include_layers}),
     )
-    .await;
-    let _ = child.kill().await;
-    response
+    .await
 }
 
 /// Run the ordinary Codex UI through a pane-aware connection to its backend.

@@ -17,7 +17,8 @@ pub fn observe(snapshot: &mut AgentThemeSnapshot, code: u8, rgb: Rgb) -> bool {
     // Later releases reuse these derivations; the resolver records the version difference.
     if snapshot.version != SNAPSHOT_VERSION
         || snapshot.provider != "codex"
-        || matches!(snapshot.availability, Availability::Unavailable(_))
+        || (matches!(snapshot.availability, Availability::Unavailable(_))
+            && !snapshot.is_detection_pending())
     {
         return false;
     }

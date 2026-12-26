@@ -42,12 +42,26 @@ are idempotent. A stale end or palette reply cannot replace a newer launch.
 Supervised panes request the resolved palette over the control channel after
 processing the start marker, keeping the reply separate from the application's
 terminal byte stream. Remote panes renew outstanding requests on reconnect.
-A control failure leaves the original colors in place. The launcher never
-waits for a supervisor acknowledgement on exit. Without a supervisor, the
-launcher cannot safely insert a reply while the provider is writing. It keeps
-the live UI in its original colors and sends any completed palette in a
-separate escape sequence at exit to repaint retained output. Suspending a
-managed UI pauses ownership until it resumes, leaving shell text unchanged.
+Each server opts in to palette replies when it spawns or attaches to a
+supervisor. Older servers can still send terminal color samples safely. The
+launcher never waits for a supervisor acknowledgement on exit.
+
+In-process panes and local shells kept across an update from an older
+supervisor use a private, temporary palette file under the socket directory.
+The updated server reads it only for the launch ID in the start marker. This
+allows an idle editor to repaint without a write to its terminal. The
+launcher removes the file on exit. If the runtime directory is inaccessible,
+the live UI keeps its original colors. An unsupervised launch also sends a
+completed palette after the provider exits to repaint retained output.
+After updating, use the current server and launcher in the existing shell.
+If that shell still uses an older launcher, start the agent again with the
+updated binary.
+
+Suspending a managed shell job pauses ownership. Running it with `bg`
+leaves shell text unchanged. Returning it to the foreground restores its
+palette, even after another job has run. A dedicated command pane keeps
+ownership across a stop, so continuing the command with Enter leaves split
+terminal sequences intact.
 A matching end or pane teardown clears active metadata. Remote palette observation and retention use
 broker protocol version 9, requiring matching local and remote Yinz versions.
 
@@ -56,7 +70,7 @@ Writes and erasures take the active palette; untouched text, scrolling, reflow,
 and alternate screens retain their associations. Ordinary ANSI captures contain
 original SGR and no palette metadata. Pane and tab warps include optional version 1
 metadata with a deduplicated snapshot table, associations to the serialized ANSI
-bytes, and the active launch. Content and metadata share the transfer budget and
+bytes, and the active and suspended launches. Content and metadata share the transfer budget and
 are trimmed together. Historical ownership is restored before the current launch
 and buffered output. Missing metadata uses legacy replay; invalid metadata is
 ignored.
@@ -113,7 +127,7 @@ blank fills and completed frames share the enriched palette, so the editor repai
 without application output or a restart. Handoffs preserve observations and derived
 definitions in the existing snapshot format, including partial observations.
 Local supervisors also retain these enriched snapshots for crash recovery via
-`pty-host adopt`. Updates apply only to the active launch, and duplicate startup
+`pty-host adopt`. Updates apply only to the matching launch. Duplicate startup
 reports cannot overwrite observations. Selected secondary text uses the theme's
 selection foreground and background after resolving Codex's contrast corrections.
 

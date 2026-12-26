@@ -1609,3 +1609,61 @@ fn stopped_theme_repaints_both_agent_intervals_without_the_shell() {
         );
     }
 }
+
+#[test]
+fn paused_theme_keeps_its_own_rows_and_samples_across_both_warp_formats() {
+    for semantic in [true, false] {
+        let mut grid = create_grid_with_content("");
+        grid.update_theme(style().colors);
+        let pending = || Some(AgentThemeSnapshot::pending("codex"));
+        event(&mut grid, "job", pending());
+        grid.observe_agent_terminal_color(10, (205, 206, 207));
+        feed_bytes(&mut grid, b"\x1b[32mA");
+        tagged_event(&mut grid, "yinz-agent-theme-pause", "job", pending());
+        feed_bytes(&mut grid, b"S");
+        event(&mut grid, "other", pending());
+        grid.observe_agent_terminal_color(10, (205, 206, 207));
+        feed_bytes(&mut grid, b"O");
+        grid.take_pending_agent_theme_updates();
+        let mut restored = create_grid_with_content("");
+        restored.update_theme(style().colors);
+        if semantic {
+            let state = grid.migration_state().unwrap();
+            let mut aliased = state.clone();
+            aliased["paused_themes"][0]["palette"] = state["active_palette"].clone();
+            assert!(restored.restore_migration_state(aliased).is_err());
+            restored.restore_migration_state(state).unwrap();
+        } else {
+            let (contents, metadata) = grid.serialize_handoff(Some(0), 100_000).unwrap();
+            let mut aliased = metadata.clone().unwrap();
+            aliased.paused[0].palette = aliased.active.as_ref().unwrap().palette;
+            assert!(!aliased.valid(&contents));
+            feed_bytes(
+                &mut restored,
+                &crate::agent_theme::handoff_replay(contents, metadata),
+            );
+        }
+        event(&mut restored, "other", None);
+        event(&mut restored, "job", pending());
+        feed_bytes(&mut restored, b"\r\n\x1b[32mB");
+        restored.update_detected_agent_theme(Some(DetectedAgentTheme {
+            launch_id: "job".into(),
+            provider: "codex".into(),
+            snapshot: Some(source("codex", Role::Success)),
+        }));
+        let launch = restored.agent_theme.launch.as_ref().unwrap();
+        assert_eq!(
+            yinz_types::codex_terminal_colors::terminal_colors(&launch.snapshot)[0].1,
+            Some((205, 206, 207))
+        );
+        let text: Vec<_> = painted(&mut restored)
+            .into_iter()
+            .filter(|c| !c.0.is_whitespace())
+            .collect();
+        assert_eq!(text.iter().map(|c| c.0).collect::<String>(), "ASOB");
+        assert_eq!(
+            text.iter().map(|c| c.1).collect::<Vec<_>>(),
+            [SUCCESS, GREEN, GREEN, SUCCESS]
+        );
+    }
+}

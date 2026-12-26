@@ -25,6 +25,7 @@ pub struct Detector {
     state: Option<DetectedAgentTheme>,
     retained: Option<yinz_types::agent::theme::AgentThemeLaunch>,
     pending: Option<Pending>,
+    local_request: Option<String>,
 }
 
 // Dropping the sender on replacement, foreground loss or teardown cancels
@@ -43,6 +44,53 @@ impl Identity {
 }
 
 impl Detector {
+    /// Only the grid that parsed the launch marker can request its local reply.
+    pub fn request_local_theme(&mut self, event: &yinz_types::agent::theme::AgentThemeEvent) {
+        if event.valid() && event.launch_id.starts_with("local:") {
+            if event
+                .snapshot
+                .as_ref()
+                .is_some_and(|s| s.is_detection_pending())
+            {
+                self.local_request = Some(event.launch_id.clone());
+            } else if self.local_request.as_ref() == Some(&event.launch_id) {
+                self.local_request = None;
+            }
+        }
+    }
+
+    pub fn take_local_theme(&mut self, sockets: &Path) -> Option<DetectedAgentTheme> {
+        use std::io::Read;
+        use std::os::unix::fs::OpenOptionsExt;
+        use yinz_types::agent::theme::{AgentThemeEvent, MAX_SNAPSHOT_BYTES};
+        let id = self.local_request.as_ref()?;
+        let path = super::launch::local_path(sockets, id)?;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
+            .open(path)
+            .ok()?;
+        let metadata = file.metadata().ok()?;
+        if !metadata.is_file() || metadata.len() > MAX_SNAPSHOT_BYTES as u64 {
+            return None;
+        }
+        let mut bytes = Vec::new();
+        file.take(MAX_SNAPSHOT_BYTES as u64)
+            .read_to_end(&mut bytes)
+            .ok()?;
+        let reply: AgentThemeEvent = serde_json::from_slice(&bytes).ok()?;
+        if !reply.valid() || &reply.launch_id != id {
+            return None;
+        }
+        let snapshot = reply.snapshot.filter(|s| !s.is_detection_pending())?;
+        self.local_request = None;
+        Some(DetectedAgentTheme {
+            launch_id: reply.launch_id,
+            provider: snapshot.provider.clone(),
+            snapshot: Some(snapshot),
+        })
+    }
+
     /// Resume only when the retained palette identifies the same execution-host process.
     pub fn adopt(&mut self, launch: yinz_types::agent::theme::AgentThemeLaunch) {
         self.retained = Some(launch);

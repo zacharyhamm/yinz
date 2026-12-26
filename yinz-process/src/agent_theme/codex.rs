@@ -275,15 +275,14 @@ async fn read_configuration(
     for value in overrides {
         command.args(["-c", value]);
     }
-    let mut child = command
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .spawn()
-        .context("start Codex configuration reader")?;
-    let mut stdin = child.stdin.take().context("Codex config reader stdin")?;
-    let stdout = child.stdout.take().context("Codex config reader stdout")?;
+    let mut child = ProbeChild::spawn(
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null()),
+    )
+    .context("start Codex configuration reader")?;
+    let (mut stdin, stdout) = child.take_streams()?;
     let mut lines = BufReader::new(stdout.take(4 * 1024 * 1024)).lines();
     let initialize = json!({"id":1,"method":"initialize","params":{"clientInfo":{"name":"yinz_theme_resolver","version":"1"},"capabilities":{"experimentalApi":true}}});
     stdin
@@ -312,7 +311,6 @@ async fn read_configuration(
                 .get_mut("result")
                 .map(Value::take)
                 .context("Codex could not resolve invocation configuration")?;
-            let _ = child.kill().await;
             return Ok(result);
         }
     }

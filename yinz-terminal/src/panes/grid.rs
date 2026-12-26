@@ -2547,11 +2547,24 @@ impl Grid {
             return serialize_legacy();
         }
         let mut metadata = AgentThemeHandoff::default();
+        // The first entries are live. Equal snapshots from different jobs
+        // must keep distinct identities across text replay.
+        let mut live = Vec::new();
         if let Some(active) = &self.agent_theme.launch {
+            live.push(self.agent_theme.active.clone());
             metadata.active = Some(HandoffLaunch {
                 launch_id: active.launch_id.clone(),
-                palette: metadata.intern(&active.snapshot),
+                palette: 0,
             });
+            metadata.snapshots.push(active.snapshot.clone());
+        }
+        for (launch, palette) in &self.agent_theme.paused {
+            metadata.paused.push(HandoffLaunch {
+                launch_id: launch.launch_id.clone(),
+                palette: live.len(),
+            });
+            live.push(palette.clone());
+            metadata.snapshots.push(launch.snapshot.clone());
         }
         let mut contents = self
             .output_buffer
@@ -2560,7 +2573,7 @@ impl Grid {
                 self.width,
                 self.osc8_hyperlinks,
                 &mut metadata,
-                &self.agent_theme.active,
+                &live,
             )
             .ok()?;
         if metadata.snapshots.is_empty() {
