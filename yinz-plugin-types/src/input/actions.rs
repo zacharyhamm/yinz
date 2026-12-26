@@ -106,11 +106,6 @@ impl FromStr for SearchOption {
     }
 }
 
-// As these actions are bound to the default config, please
-// do take care when refactoring - or renaming.
-// They might need to be adjusted in the default config
-// as well `../../assets/config/default.yaml`
-/// Actions that can be bound to keys.
 /// The layout reference of an [`Action::OverrideLayout`] whose layout could not be loaded, with
 /// the settings that a loaded layout takes into its tabs.
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -124,6 +119,11 @@ pub struct UnresolvedLayout {
     pub cwd: Option<PathBuf>,
 }
 
+// As these actions are bound to the default config, please
+// do take care when refactoring - or renaming.
+// They might need to be adjusted in the default config
+// as well `../../assets/config/default.yaml`
+/// Actions that can be bound to keys.
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(
     Clone,

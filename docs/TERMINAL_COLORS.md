@@ -69,6 +69,12 @@ These never change it:
 `CSI ? 997 ; 1 n` (dark) or `CSI ? 997 ; 2 n` (light) when the baseline mode
 changes, and nothing for a configuration reload that leaves the mode alone.
 
+A theme file that cannot be read or parsed is skipped with a log line. If `theme`,
+`theme_dark` or `theme_light` selects a theme that is missing for that reason,
+Yinz does not start, and the error names the file. A reload keeps the working
+configuration instead. See
+[Broken theme and layout files](native-terminal.md#broken-theme-and-layout-files).
+
 ## Rendering and chrome
 
 When the baseline has a terminal block, panes are painted with the same block

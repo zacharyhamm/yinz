@@ -195,17 +195,21 @@ fn sdk_invalid_turns_and_eof() {
         assert_eq!(d.plugin.calls, 0);
         assert_eq!(d.wire.io.sent.len(), 2);
     }
-    for op in [
-        Operation::Update(Event { event: Json::Null }),
-        Operation::Pipe(Delivery {
-            message: Json::Null,
-        }),
+    // Only the event of an update may be unknown.
+    for (op, skipped) in [
+        (Operation::Update(Event { event: Json::Null }), true),
+        (
+            Operation::Pipe(Delivery {
+                message: Json::Null,
+            }),
+            false,
+        ),
     ] {
         let mut d = driver();
         d.wire.io.input = frame(HostMessage::Call(call(3, op))).into();
         assert!(d.step().unwrap());
         assert!(
-            matches!(d.wire.io.sent.last(),Some(RunnerMessage::Finished(f)) if f.value.is_err())
+            matches!(d.wire.io.sent.last(),Some(RunnerMessage::Finished(f)) if f.value.is_ok() == skipped)
         );
         assert_eq!(d.plugin.calls, 0);
     }

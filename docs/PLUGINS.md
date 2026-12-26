@@ -341,6 +341,8 @@ yinz plugins reload ./palette/plugin.kdl --configuration-json '{"shared":"true"}
 
 The JSON object uses string values. `{}` selects empty configuration explicitly.
 A shared plugin has one session runtime. A per-client plugin has one runtime for each interactive client.
+When a client detaches, its runtimes run `BeforeClose` and `unload` as at an unload, then end. See
+[When cleanup runs](PLUGIN_SDK.md#when-cleanup-runs) for the time limits.
 Lifecycle operations apply to the selected identity across the session.
 
 ## Read runtime status

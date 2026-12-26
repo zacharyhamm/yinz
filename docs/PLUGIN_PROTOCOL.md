@@ -1317,7 +1317,7 @@ interface ActionPayloads {
   LaunchPlugin: {plugin: RunPluginOrAlias; should_float: boolean; should_open_in_place: boolean; close_replaced_pane: boolean; skip_cache: boolean; cwd: string | null; no_focus: boolean; tab_id: number | null};
   MouseEvent: {event: MouseEvent}; SkipConfirm: {action: Action}; SearchInput: {input: Bytes}; Search: {direction: 'Down' | 'Up'};
   SearchToggleOption: {option: 'CaseSensitivity' | 'WholeWord' | 'Wrap'};
-  OverrideLayout: {tabs: TabLayoutInfo[]; retain_existing_terminal_panes: boolean; retain_existing_plugin_panes: boolean; apply_only_to_active_tab: boolean};
+  OverrideLayout: {tabs: TabLayoutInfo[]; retain_existing_terminal_panes: boolean; retain_existing_plugin_panes: boolean; apply_only_to_active_tab: boolean; unresolved_layout?: {layout: string; name?: string | null; cwd?: string | null} | null};
   NewTiledPluginPane: PluginPaneLaunch & {cwd: string | null}; NewFloatingPluginPane: PluginPaneLaunch & {cwd: string | null; placement: NewPanePlacement};
   NewInPlacePluginPane: PluginPaneLaunch & {close_replaced_pane: boolean}; StartOrReloadPlugin: {plugin: RunPluginOrAlias};
   CloseTerminalPane: {pane_id: number}; ClosePluginPane: {pane_id: number};
@@ -1452,6 +1452,19 @@ count. The action that Yinz runs keeps them. An action that still has no JSON
 form, such as one with a path that is not UTF-8, arrives as `"NoOp"`, and its key
 stays bound. `yinz plugins keys` names that action. `RebindKeysGuarded` accepts
 the received form as `expected`.
+
+`"NoOp"` also stands for an action that is newer than the plugin's SDK, alone or
+inside `SkipConfirm`, because an SDK that does not know an action cannot read the
+event. Yinz compares the version in `Ready.runner` with the release that added the
+action. This applies to external runners named `yinz-plugin-sdk`. A runner with
+another name, and a builtin, receives every action, so it must tolerate names that
+it does not know. A `yinz-plugin-sdk` version that cannot be parsed counts as the
+oldest.
+
+`unresolved_layout` is present in an `OverrideLayout` whose layout could not be
+loaded. `layout` is the reference as the configuration names it. `tabs` is then
+empty, and running the action opens nothing. A runner that drops the field can
+still move the binding and use it as `expected`.
 
 A received action whose swap layouts are null is not a full copy. When a
 `RebindKeys` or `RebindKeysGuarded` request binds an action that equals the

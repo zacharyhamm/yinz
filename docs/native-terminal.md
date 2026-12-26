@@ -256,7 +256,9 @@ Later fields override earlier fields, in either alias spelling. A changed regula
 family logs the previous and winning requests and later-layer precedence. Invalid
 drop-ins are logged with their paths and skipped as a whole. Invalid main
 configuration prevents startup. Omission inherits the earlier
-request; an empty or whitespace-only string explicitly clears it. A blank `font`
+request; an empty or whitespace-only string explicitly clears it. [Broken theme
+and layout files](#broken-theme-and-layout-files) do not make a configuration
+invalid. A blank `font`
 uses embedded defaults; a blank style family resumes regular-family selection.
 Managed configuration writes replace either regular-family spelling as one setting.
 
@@ -880,6 +882,41 @@ can also be removed to use the layout's fallback. The watcher also retries
 malformed KDL in the selected primary layout or swap layout. Correcting the
 reported layout or removing an optional swap applies the pending configuration
 without another edit to the main file or a drop-in.
+
+#### Broken theme and layout files
+
+A theme file that cannot be read or parsed is skipped, and the log names it.
+All other themes and settings load. Yinz refuses to start only when `theme`,
+`theme_dark` or `theme_light` selects a theme that is missing because its file was
+skipped. If a builtin theme has the same name, Yinz uses that one. The native
+window does the same: it logs an unreadable theme file that is not selected and
+opens. Saved edits inside a theme whose file was skipped stay in their file and
+take effect once the theme file is repaired. Until then a new edit of that theme
+is refused. A managed save is still refused while a theme file cannot be read at
+all, for example because of its permissions. The error names the file.
+
+A key binding or context menu item can name a layout that is missing or broken.
+Only that `NewTab` or `OverrideLayout` stops working. The other bindings and
+settings load, and the binding is written back unchanged by a save. Using it
+opens nothing and shows a notification, and the later actions of the same key are
+skipped, except `SwitchToMode`.
+
+`yinz setup --check` reports both, one line for each problem. It reads the
+configuration on disk. The session log also reports the bindings of session layouts.
+
+```text
+[THEME ERROR]: <the theme file, the line and the reason>
+[LAYOUT ERROR]: Alt d in normal mode: <path>: The layout was not found
+```
+
+When a missing or broken layout file is repaired, the session reloads its saved
+configuration and the binding works. Repair does not reach a binding that was
+applied without saving, or one from a session layout. Apply such a binding again.
+In every other case a refused binding stays refused until the configuration is
+reloaded or the binding is set again: through edits of other settings, a live
+update and a client resume, even if the file came back meanwhile. A binding that
+did load keeps its layout through the same changes when its file is later removed
+or broken, except that a live update or a resume reads the file again.
 
 On a session file-update notification, each native window rereads its own
 `--config` and `--config-dir` layers. Use shared watched paths for automatic

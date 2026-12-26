@@ -85,8 +85,7 @@ Before offering a chord such as Ctrl+Shift+A, check
 
 ### Rust command palette
 
-The Git pin above predates the palette helpers. Use a checkout containing
-`yinz_plugin_sdk::palette`. The [standalone greeting example](../yinz-plugin-sdk/src/unit/consumer/examples/palette.rs)
+The [standalone greeting example](../yinz-plugin-sdk/src/unit/consumer/examples/palette.rs)
 uses default features. Grant the parent plugin `ReadApplicationState` and
 set `palette: true` in `Plugin::CAPABILITIES`.
 
@@ -211,6 +210,35 @@ on the next call if it arrives, skipping its hook. `host.cancel(id)` revokes
 a callback and cancels an open picker. Other external work can continue.
 In `unload` use `await_unload` for command, web or timer tasks that must
 delay cleanup. Interruption can cut cleanup short.
+
+#### When cleanup runs
+
+`Event::BeforeClose` (if subscribed) and then `unload` run once when the plugin is
+unloaded or reloaded, and when the client of an instance detaches. Save state
+there. The hooks act for the client that owned the instance. After a detach that
+client gets no events or frames. A plugin with `shared true` has one instance for
+the session, which a detach does not end.
+
+A call that is running when the cleanup is due may take three more seconds. After
+a detach `BeforeClose` has three seconds as well. `unload`, with everything it
+awaits, has two. A call that takes longer is interrupted, and the remaining hooks
+are skipped. Workers stop after the hooks, so the parent can still save through
+them. A worker's running call is then interrupted at once.
+
+Neither hook runs after a crash or a failed load, and neither is guaranteed once
+the session's shutdown deadline has passed. Plugins share threads. One that loops
+when its client detaches delays the loads and events of the other plugins on its
+thread until it is interrupted, also for a client that attaches meanwhile. The
+session itself does not wait.
+
+#### Newer hosts
+
+A host can be newer than the SDK in the plugin. An SDK that has this section reads
+an action it does not know as `Action::NoOp` and keeps the rest of the event. An
+event that it cannot read is skipped without a call to `update`, and logged once
+for each event name. A malformed call still ends the plugin. For an older SDK the
+host itself sends `NoOp` for the actions that the SDK does not know. See
+`"NoOp"` in `yinz plugins docs protocol`.
 
 Use `host.sleep_with_result` when an accepted wait needs a terminal outcome
 for a later host timer refusal. A `WaitSetupError` returns immediately without
