@@ -124,6 +124,37 @@ fn restart_distinguishes_option_values_from_separators() {
 }
 
 #[test]
+fn a_restart_leaves_one_separator_before_a_prompt_that_starts_with_a_dash() {
+    let started = |prompt: &str| {
+        let (command, _) = plan(&Spec {
+            kind: Some("claude".into()),
+            model: Some("X".into()),
+            prompt: Some(prompt.into()),
+            ..Default::default()
+        })
+        .unwrap();
+        (command.path, command.args)
+    };
+    let (program, original) = started("- old task");
+    let restart = |program: &Path, args: &[String], prompt| {
+        restart_with_prompt(program, args, None, Some(prompt)).unwrap()
+    };
+    let again = restart(&program, &original, "- new task");
+    assert_eq!(again, started("- new task").1);
+    assert_eq!(restart(&program, &again, "new task"), started("new task").1);
+
+    // Neither the separator of `env` nor the value of an option ends the options of the agent.
+    let options = strings(&["--", "SETTING=1", "claude", "--system-prompt", "--"]);
+    for old in [vec!["old task"], vec!["--", "- old task"]] {
+        let original = [options.clone(), strings(&old)].concat();
+        assert_eq!(
+            restart(Path::new("env"), &original, "- new task"),
+            [options.clone(), strings(&["--", "- new task"])].concat()
+        );
+    }
+}
+
+#[test]
 fn managed_codex_restart_rejects_preserved_permission_overrides() {
     for mode in std::iter::once(None).chain(
         crate::launch::CODEX_PERMISSION_MODES

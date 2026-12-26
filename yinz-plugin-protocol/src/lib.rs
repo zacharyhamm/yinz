@@ -32,7 +32,7 @@ pub mod supervisor;
 pub use command::decode_command;
 pub use command_validation::validate_command_native_metadata;
 pub use encode::encode_command;
-pub use event::{decode_event, encode_event};
+pub use event::{decode_event, encode_event, json_form, make_pane_paths_readable};
 pub use launch_reply::{decode_launch_reply, encode_launch_reply, LaunchReply};
 pub use permission::command_permission;
 pub use pick_request_reply::{decode_pick_request_reply, encode_pick_request_reply};

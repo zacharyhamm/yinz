@@ -1121,6 +1121,7 @@ fn recorded_run(root: &Path) -> agent_proto::agents::AgentRun {
         host_id: yinz_types::internal_ids::HostId::new("test-host"),
         origin_run_id: None,
         previous_run_id: Some("previous".into()),
+        start_cwd: None,
         session_id: "archived".into(),
         kind: "codex".into(),
         cwd: Some(root.to_string_lossy().into_owned()),

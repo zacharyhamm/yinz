@@ -286,7 +286,7 @@ fn host_script(
     assert!(!init.server.binary.is_empty());
     assert!(init.server.session.is_some());
     assert!(init.server.incarnation.is_some_and(|s| s.len() == 36));
-    let worker = mode == "host-worker";
+    let worker = mode.starts_with("host-worker");
     let mut f = Finished::success(2, Value::Unit);
     if worker {
         assert_eq!(
@@ -328,6 +328,10 @@ fn host_script(
         "host-worker" => &["tick", "message", "tick"],
         "host-interrupt" => &["held"],
         "host-pending" => &["unload", "status", "held"],
+        // The host leaves out what it cannot send before each `event` and `lone answer`.
+        "host-worker-event" => &["event"],
+        "host-lone-answer" => &["lone answer"],
+        "host-unload-event" => &["unload", "pending", "pending", "event", "status", "cancel"],
         _ => panic!("unknown host script"),
     };
     for &step in steps {
@@ -339,8 +343,9 @@ fn host_script(
         assert_eq!(c.generation, init.plugin.generation);
         assert_eq!(
             c.group,
-            if matches!(step, "answer" | "status" | "cancel")
+            if matches!(step, "answer" | "status" | "cancel" | "pending")
                 || (step == "held" && mode == "host-pending")
+                || (step == "event" && !worker)
             {
                 Group::Continue
             } else {
@@ -357,11 +362,14 @@ fn host_script(
         );
         let actor = c.actor;
         let expected = match step {
-            "status" => None,
+            "status" | "pending" => None,
             "save" => Some(2),
             "held" if mode == "host-pending" => Some(3),
             // Cleanup acts for the instance owner, not the last caller.
-            "load" | "permission" | "answer" | "held" | "unload" | "cancel" => Some(1),
+            "load" | "permission" | "answer" | "lone answer" | "held" | "unload" | "cancel" => {
+                Some(1)
+            },
+            "event" if !worker => Some(1),
             _ => Some(2),
         };
         assert_eq!(actor.as_ref().map(|a| a.id), expected, "{step}");
@@ -415,7 +423,10 @@ fn host_script(
             ("permission", Operation::Update(e)) => {
                 assert_eq!(e.event, json!({"PermissionRequestResult":"Granted"}))
             },
-            ("answer", Operation::PermissionResult(p)) => {
+            ("event", Operation::Update(e) | Operation::Event(e)) => {
+                assert_eq!(e.event, json!("ConfigWasWrittenToDisk"));
+            },
+            ("answer" | "lone answer", Operation::PermissionResult(p)) => {
                 assert_eq!(p.id, "read");
                 assert_eq!(p.outcome, Ok(PermissionStatus::Granted));
             },
@@ -451,9 +462,9 @@ fn host_script(
                     Value::Unchanged
                 };
             },
-            ("status", Operation::UnloadStatus) => {
+            ("status" | "pending", Operation::UnloadStatus) => {
                 value = Value::Status(Status {
-                    finished: mode == "host-parent",
+                    finished: step == "status" && mode != "host-pending",
                 })
             },
             ("tick", Operation::Tick)
@@ -463,7 +474,8 @@ fn host_script(
         }
         let mut f = Finished::success(id, value);
         f.busy = worker.then_some(step == "message");
-        f.render_requested = !worker && matches!(step, "tick" | "resume" | "answer");
+        f.render_requested =
+            !worker && matches!(step, "tick" | "resume" | "answer" | "lone answer");
         CODEC.write_json(output, &RunnerMessage::Finished(f))?;
     }
     // Keep the process alive through the host's final validated read.

@@ -859,8 +859,11 @@ impl<const PANE: bool> Plugin for TabReporter<PANE> {
         let name = match event {
             Event::Hook {
                 point,
-                payload: HookPayload::PaneExit { pane_id, .. },
-            } => format!("{point}:{}", pane_id.get()),
+                payload: HookPayload::PaneExit { pane_id, cwd, .. },
+            } => {
+                let cwd = cwd.map(|cwd| format!(" in {}", cwd.display()));
+                format!("{point}:{}{}", pane_id.get(), cwd.unwrap_or_default())
+            },
             Event::Hook {
                 point,
                 payload: HookPayload::SessionStart { session_name, .. },

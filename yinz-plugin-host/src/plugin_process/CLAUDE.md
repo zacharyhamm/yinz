@@ -74,4 +74,6 @@ replacement. Worker replies and timers carry the worker's generation.
 
 Decode compact binary markers only at typed byte positions. Keep ordinary
 JSON objects with the same key unchanged. Preserve canonical pane IDs.
+Skip and log an event that cannot be encoded or does not fit in a frame. It must
+not retire the runner or lose the permission results that came with it.
 Keep bounded stderr separate from frames and retain source identity for logs.

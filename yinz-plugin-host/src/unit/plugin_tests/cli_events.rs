@@ -255,3 +255,44 @@ pub fn an_unknown_event_type_is_refused_with_the_streamable_ones() {
         "nothing was streamed"
     );
 }
+
+#[cfg(unix)]
+#[test]
+#[serial(plugin_tests)]
+pub fn a_cli_subscriber_gets_a_path_that_is_not_utf8_in_its_readable_form() {
+    use std::os::unix::ffi::OsStringExt;
+    let (plugin_thread_sender, server_receiver, screen_receiver, teardown) =
+        owned_server(None, None);
+    teardown.screen_log(screen_receiver);
+    let received = teardown.server_log(server_receiver);
+    let _ = plugin_thread_sender.send(PluginInstruction::SubscribeCliClientToEvents {
+        client_id: ClientId::new(7),
+        event_types: vec!["cwd_changed".to_owned()],
+    });
+    let mut moved = cwd_changed(3);
+    let Event::CwdChanged(_, cwd, _) = &mut moved else {
+        unreachable!()
+    };
+    *cwd = std::ffi::OsString::from_vec(b"/tmp/caf\xe9".to_vec()).into();
+    let next = cwd_changed(4);
+    let _ = plugin_thread_sender.send(PluginInstruction::Update(vec![
+        (None, None, moved),
+        (None, None, next.clone()),
+    ]));
+    let next = serde_json::to_string(&next).unwrap();
+    observed!(
+        teardown,
+        received.wait("the event after the odd path", |log| {
+            let events = forwarded(log);
+            events
+                .iter()
+                .any(|(_, _, json)| *json == next)
+                .then_some(())
+        })
+    );
+    teardown.finish();
+    let events = forwarded(&received.lock());
+    assert_eq!(events.len(), 2, "{events:?}");
+    let first: serde_json::Value = serde_json::from_str(&events[0].2).unwrap();
+    assert_eq!(first["CwdChanged"][1], "/tmp/caf\u{fffd}");
+}

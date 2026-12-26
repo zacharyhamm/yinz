@@ -2,7 +2,8 @@
 //!
 //! Deletes only a checkout that the user confirmed in full and that is still the same, clean
 //! and merged when the second Delete is pressed. A checkout of the base branch is never
-//! deleted, since that branch cannot prove that its own commits are merged.
+//! deleted, since that branch cannot prove that its own commits are merged. Files that the
+//! checkout ignores are in no commit and count as clean, so the confirmation names them.
 
 use std::{
     collections::BTreeMap,
@@ -16,7 +17,7 @@ use yinz_plugin_sdk::{
     },
     ui::{
         serialize_text_with_coordinates,
-        text::{truncate_with_ellipsis, wrap},
+        text::{truncate, truncate_with_ellipsis, width, wrap},
         Text,
     },
     Capabilities, Error, Event, Host, Plugin, PluginCommand, TypedReply,
@@ -27,6 +28,11 @@ const OUTPUT_LIMIT: usize = 1024 * 1024;
 /// Names the operation in a command's context, which its result echoes.
 const CONTEXT_KEY: &str = "agent-exit";
 const EXITED: &str = "Agent exited.";
+/// What the host appends to output that it cut at `OUTPUT_LIMIT`.
+const TRUNCATED: &str = "\n[truncated]";
+/// How many ignored entries the confirmation names, and how wide each name may be.
+const NAMED_ENTRIES: usize = 3;
+const NAME_COLUMNS: usize = 30;
 
 /// One entry of `git worktree list`.
 #[derive(Clone)]
@@ -51,6 +57,82 @@ impl Checkout {
     }
 }
 
+/// What the worktree ignores. `git worktree remove` deletes it without a word.
+#[derive(Clone, PartialEq)]
+enum Ignored {
+    /// The entries as Git prints them. A folder that is ignored as a whole is one entry.
+    Listed {
+        entries: Vec<String>,
+        /// The host cut the output, so there are more entries than these.
+        truncated: bool,
+    },
+    Unavailable,
+}
+
+impl Ignored {
+    const NOTHING: Self = Self::Listed {
+        entries: vec![],
+        truncated: false,
+    };
+
+    fn read(outcome: Outcome) -> Self {
+        let Ok(output) = outcome else {
+            return Self::Unavailable;
+        };
+        // Every whole entry ends in a NUL, so only cut output can end in the marker.
+        let cut = output.strip_suffix(TRUNCATED);
+        let whole = cut.map_or(output.as_str(), |cut| {
+            cut.rsplit_once('\0').map_or("", |(whole, _)| whole)
+        });
+        Self::Listed {
+            entries: whole
+                .split('\0')
+                .filter(|entry| !entry.is_empty())
+                .map(str::to_owned)
+                .collect(),
+            truncated: cut.is_some(),
+        }
+    }
+
+    /// Why a deletion that was confirmed with `self` must stop, now that Git reports `current`.
+    fn refusal(&self, current: &Self) -> Option<&'static str> {
+        match (self, current) {
+            _ if self == current => None,
+            (Self::Unavailable, current) if *current == Self::NOTHING => None,
+            (Self::Listed { .. }, Self::Unavailable) => {
+                Some("The ignored files can no longer be checked; worktree and branch preserved.")
+            },
+            _ => Some("The ignored files changed; worktree and branch preserved."),
+        }
+    }
+
+    /// The line for the confirmation, with as many names as fit in it.
+    fn describe(&self, columns: usize) -> Option<String> {
+        let (entries, truncated) = match self {
+            Self::Unavailable => {
+                return Some("Ignored files could not be checked. Any are deleted too.".into());
+            },
+            Self::Listed { entries, truncated } => (entries, *truncated),
+        };
+        let mut line = match entries.len() {
+            _ if truncated => "Also deletes many ignored files".to_owned(),
+            0 => return None,
+            1 => "Also deletes 1 ignored entry".to_owned(),
+            count => format!("Also deletes {count} ignored entries"),
+        };
+        for (index, entry) in entries.iter().take(NAMED_ENTRIES).enumerate() {
+            let separator = if index == 0 { ": " } else { ", " };
+            let name = entry.replace(char::is_control, "\u{fffd}");
+            let longer = format!("{line}{separator}{}", truncate(&name, NAME_COLUMNS));
+            if width(&longer) > columns {
+                break;
+            }
+            line = longer;
+        }
+        Some(line)
+    }
+}
+
 /// One confirmed deletion, checked against the checkout that the user saw.
 struct Deletion {
     original: Checkout,
@@ -68,6 +150,8 @@ enum Step {
         path: String,
     },
     Recheck(Checkout),
+    /// List what the confirmation must name.
+    ListIgnored,
     ResolveBase(Deletion),
     Fetch(Deletion),
     Verify(Deletion),
@@ -76,6 +160,8 @@ enum Step {
         deletion: Deletion,
         reference: String,
     },
+    /// List it again, directly before the removal.
+    CompareIgnored(Checkout),
     RemoveWorktree(Checkout),
     DeleteBranch,
 }
@@ -96,6 +182,8 @@ pub struct AgentExit {
     /// The project's base branch when the view opened, unless its configuration was unreadable.
     base: Option<String>,
     checkout: Option<Checkout>,
+    /// What the checkout ignored when the confirmation was prepared.
+    ignored: Ignored,
     worktree_removed: bool,
     status: String,
     last_failure: Option<String>,
@@ -124,6 +212,7 @@ impl AgentExit {
             pane: None,
             base: None,
             checkout: None,
+            ignored: Ignored::NOTHING,
             worktree_removed: false,
             status: EXITED.into(),
             last_failure: None,
@@ -166,6 +255,23 @@ impl AgentExit {
 
     fn list_worktrees(&mut self, directory: &str, step: Step, host: &mut Host<'_>) {
         let args = ["-C", directory, "worktree", "list", "--porcelain", "-z"];
+        self.git(&args, step, None, host);
+    }
+
+    /// `git status --ignored` would list every file of a folder that ignores itself, or walk
+    /// each ignored folder in full.
+    fn list_ignored(&mut self, directory: &str, step: Step, host: &mut Host<'_>) {
+        let args = [
+            "-C",
+            directory,
+            "ls-files",
+            "--others",
+            "--ignored",
+            "--exclude-standard",
+            "--directory",
+            "--no-empty-directory",
+            "-z",
+        ];
         self.git(&args, step, None, host);
     }
 
@@ -240,17 +346,25 @@ impl AgentExit {
             (Step::Recheck(checkout), Ok(output)) => {
                 match secondary(worktrees(&output), &checkout.worktree.path) {
                     Some(current) => {
+                        let path = current.worktree.path.clone();
                         self.checkout = Some(Checkout {
                             primary: checkout.primary,
                             ..current
                         });
-                        self.ask_confirmation(host);
+                        self.list_ignored(&path, Step::ListIgnored, host);
                     },
                     None => self.refuse(
                         "The secondary worktree is unavailable; deletion was refused.",
                         host,
                     ),
                 }
+            },
+            (Step::ListIgnored, outcome) => {
+                if let Err(message) = &outcome {
+                    host.log(message);
+                }
+                self.ignored = Ignored::read(outcome);
+                self.ask_confirmation(host);
             },
             (Step::ResolveBase(mut deletion), outcome) => {
                 let reference = format!("refs/heads/{}", deletion.base);
@@ -295,10 +409,8 @@ impl AgentExit {
                 }
             },
             (Step::Prove { deletion, .. }, Ok(output)) if output.trim().is_empty() => {
-                let Checkout { worktree, primary } = deletion.original.clone();
-                let args = ["-C", &primary, "worktree", "remove", "--", &worktree.path];
-                let step = Step::RemoveWorktree(deletion.original);
-                self.git(&args, step, None, host);
+                let path = deletion.original.worktree.path.clone();
+                self.list_ignored(&path, Step::CompareIgnored(deletion.original), host);
             },
             (
                 Step::Prove {
@@ -311,6 +423,15 @@ impl AgentExit {
                     deletion.diagnostics.push(format!("{reference}: {message}"));
                 }
                 self.prove(deletion, host);
+            },
+            (Step::CompareIgnored(original), outcome) => {
+                if let Some(refusal) = self.ignored.refusal(&Ignored::read(outcome)) {
+                    self.refuse(refusal, host);
+                    return;
+                }
+                let Checkout { worktree, primary } = original.clone();
+                let args = ["-C", &primary, "worktree", "remove", "--", &worktree.path];
+                self.git(&args, Step::RemoveWorktree(original), None, host);
             },
             (Step::RemoveWorktree(original), Ok(_)) => {
                 self.worktree_removed = true;
@@ -565,18 +686,24 @@ impl AgentExit {
             "Delete worktree and branch?"
         };
         let branch = branch.as_deref().unwrap_or("detached HEAD (checkout only)");
-        let mut lines = wrap_all(
-            [
-                question,
-                &format!("Worktree: {path}"),
-                &format!("Branch: {branch}"),
-                &format!("Revision: {head}"),
+        let ignored = (!self.worktree_removed)
+            .then(|| self.ignored.describe(columns))
+            .flatten();
+        let checkout = [
+            format!("Worktree: {path}"),
+            format!("Branch: {branch}"),
+            format!("Revision: {head}"),
+        ];
+        let text = [question]
+            .into_iter()
+            .chain(checkout.iter().map(String::as_str))
+            .chain(ignored.as_deref())
+            .chain([
                 "Deletion requires a clean worktree and commits merged into the local base \
                  branch or its freshly fetched origin branch.",
                 "Delete again: confirm deletion. Esc: cancel.",
-            ],
-            columns,
-        );
+            ]);
+        let mut lines = wrap_all(text, columns);
         let visible = columns > 0 && lines.len() <= rows;
         if !visible {
             let footer = wrap_all(

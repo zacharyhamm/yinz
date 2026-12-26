@@ -1088,6 +1088,7 @@ fn a_run_history_is_the_whole_timeline_oldest_first() {
         host_id: HostId::new(HOST),
         origin_run_id: None,
         previous_run_id: None,
+        start_cwd: None,
         session_id: "session-1".to_owned(),
         kind: "claude".to_owned(),
         cwd: None,
@@ -1255,6 +1256,7 @@ fn a_summary_somebody_asked_for_is_drawn_on_the_timeline_whatever_the_run_is_doi
         host_id: HostId::new(HOST),
         origin_run_id: None,
         previous_run_id: None,
+        start_cwd: None,
         session_id: "session-1".to_owned(),
         kind: "claude".to_owned(),
         cwd: None,
@@ -1347,6 +1349,7 @@ fn filing_a_summary_skips_one_that_repeats_the_newest() {
         host_id: HostId::new(HOST),
         origin_run_id: None,
         previous_run_id: None,
+        start_cwd: None,
         session_id: "session-1".to_owned(),
         kind: "claude".to_owned(),
         cwd: None,
@@ -1405,6 +1408,7 @@ fn active_and_archived_runs_keep_results_visible_after_summarization() {
         host_id: HostId::new(HOST),
         origin_run_id: None,
         previous_run_id: None,
+        start_cwd: None,
         session_id: "session-1".to_owned(),
         kind: "claude".to_owned(),
         cwd: None,
@@ -1500,6 +1504,7 @@ fn an_agent_run_round_trips_through_the_shared_store() {
         host_id: HostId::new(HOST),
         origin_run_id: None,
         previous_run_id: None,
+        start_cwd: None,
         session_id: "session-1".to_owned(),
         kind: "claude".to_owned(),
         cwd: Some("/work".to_owned()),
@@ -1693,6 +1698,31 @@ fn active_run_can_be_resumed_only_when_its_session_on_this_host_abandoned_it() {
         run.outcome = RunOutcome::Closed;
         run.ended_at_ms = Some(2);
         assert!(!may_be_live(&run, &here, |_| unreachable!()), "{case}");
+    }
+}
+
+/// A provider can look for the conversation under the folder that it started in.
+#[test]
+fn a_run_resumes_in_its_start_folder_and_falls_back_to_the_last_one() {
+    let mut run = a_run_with_entries("claude:session-1", "yinz", 7, &["asked"]);
+    run.cwd = Some("/work/sub".into());
+    let unknown = serde_json::to_value(&run).unwrap();
+    assert_eq!(unknown.get("start_cwd"), None);
+    let older: AgentRun = serde_json::from_value(unknown).unwrap();
+    assert_eq!(older, run);
+    for (start, cwd, expected) in [
+        (Some("/work"), Some("/work/sub"), Some("/work")),
+        (Some("/work"), None, Some("/work")),
+        (None, Some("/work/sub"), Some("/work/sub")),
+        (Some(" "), Some("/work/sub"), Some("/work/sub")),
+        (Some(""), Some(" "), None),
+        (None, None, None),
+    ] {
+        run.start_cwd = start.map(str::to_owned);
+        run.cwd = cwd.map(str::to_owned);
+        let header = run.header();
+        let directory = crate::launch::resume_directory(&header, &run.host_id, |_| true);
+        assert_eq!(directory.ok(), expected, "{start:?} {cwd:?}");
     }
 }
 
@@ -1972,6 +2002,7 @@ fn a_run_with_entries(id: &str, session: &str, pane_id: u32, entries: &[&str]) -
         host_id: HostId::new(HOST),
         origin_run_id: None,
         previous_run_id: None,
+        start_cwd: None,
         session_id: "session-1".to_owned(),
         kind: "claude".to_owned(),
         cwd: Some("/work".to_owned()),
@@ -5260,6 +5291,7 @@ fn a_pane_run() -> AgentRun {
         host_id: HostId::new(HOST),
         origin_run_id: None,
         previous_run_id: None,
+        start_cwd: None,
         session_id: "session-1".to_owned(),
         kind: "claude".to_owned(),
         cwd: None,
@@ -5934,6 +5966,7 @@ fn the_worktree_cell_names_the_checkout_a_run_worked_in() {
         session_id: "session-1".to_owned(),
         origin_run_id: None,
         previous_run_id: None,
+        start_cwd: None,
         kind: "claude".to_owned(),
         cwd: cwd.map(str::to_owned),
         host: host.map(str::to_owned),

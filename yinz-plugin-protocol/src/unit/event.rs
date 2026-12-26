@@ -515,3 +515,134 @@ fn context_menu_events_omit_actions_and_decode_with_empty_actions() {
         assert_eq!(decode_event(wire).unwrap(), expected);
     }
 }
+
+/// The host fails a plugin whose event it cannot encode. A folder or file whose name is not
+/// UTF-8 is ordinary on Unix, so it must reach the plugin as readable text instead.
+#[cfg(unix)]
+#[test]
+fn events_with_a_path_that_is_not_utf8_carry_its_readable_form() {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt, path::PathBuf};
+    use yinz_types::{
+        command::PaneTarget,
+        data::{HookPayload, PaneInfo, PaneInfoProcess, PaneManifest, SessionInfo},
+        input::hooks::HookPoint,
+        internal_ids::{TabPosition, TerminalId},
+        pane_tabs::{PaneTabDescriptor, PaneTabInfo, PaneTabsId, PaneTabsInfo},
+    };
+
+    let raw = PathBuf::from(OsStr::from_bytes(b"/work/caf\xe9"));
+    let readable = PathBuf::from("/work/caf\u{fffd}");
+    let pane_id = PaneId::Terminal(TerminalId::new(3));
+    let files = |path: &PathBuf| vec![("/work/plain".into(), None), (path.clone(), None)];
+    let pane_tabs = |path: &PathBuf| PaneTabsInfo {
+        overlay_group: false,
+        id: PaneTabsId(1),
+        pane_id,
+        tabs: vec![PaneTabInfo {
+            descriptor: PaneTabDescriptor {
+                metadata: Default::default(),
+                label: "Files".into(),
+                location: "yinz:strider".into(),
+                configuration: Default::default(),
+                initial_cwd: Some(path.clone()),
+            },
+            plugin_id: None,
+            terminal_id: None,
+            state: Default::default(),
+        }],
+        active: 0,
+        bar_focused: vec![],
+    };
+    let manifest = |path: &PathBuf| PaneManifest {
+        panes: [(
+            TabPosition::new(0),
+            vec![PaneInfo {
+                id: pane_id,
+                pane_tabs: Some(pane_tabs(path)),
+                process: PaneInfoProcess {
+                    target: PaneTarget::Bubblewrap { root: path.clone() },
+                    ..Default::default()
+                },
+                ..Default::default()
+            }],
+        )]
+        .into(),
+    };
+    let events = |path: &PathBuf| {
+        let mut session = SessionInfo::new("work".into());
+        session.panes = manifest(path);
+        [
+            Event::Hook {
+                point: HookPoint::PaneExit,
+                payload: HookPayload::PaneExit {
+                    pane_id: TerminalId::new(3),
+                    exit_code: Some(1),
+                    cwd: Some(path.clone()),
+                    command: Some("make".into()),
+                    held: true,
+                },
+            },
+            Event::CwdChanged(pane_id, path.clone(), vec![ClientId::new(1)]),
+            Event::HostFolderChanged(path.clone()),
+            Event::FileSystemCreate(files(path)),
+            Event::FileSystemRead(files(path)),
+            Event::FileSystemUpdate(files(path)),
+            Event::FileSystemDelete(files(path)),
+            Event::PaneUpdate(manifest(path)),
+            Event::PaneTabsUpdate(vec![pane_tabs(path)]),
+            Event::SessionUpdate(vec![session], vec![]),
+            Event::ModeUpdate(ModeInfo {
+                editor: Some(path.clone()),
+                shell: Some(path.clone()),
+                ..Default::default()
+            }),
+        ]
+    };
+    let mut refused = vec![];
+    for (event, expected) in events(&raw).into_iter().zip(events(&readable)) {
+        match encode_event(&event) {
+            Ok(wire) => assert_eq!(decode_event(wire).unwrap(), expected),
+            Err(error) => {
+                refused.push(format!(
+                    "{:?}: {error:#}",
+                    yinz_types::data::EventType::from(&event)
+                ));
+            },
+        }
+    }
+    assert!(refused.is_empty(), "not encoded: {refused:#?}");
+}
+
+/// Only the parts that JSON refuses change, also when an event needs both projections.
+#[cfg(unix)]
+#[test]
+fn a_mode_update_projects_its_paths_and_its_actions_and_keeps_the_rest() {
+    use std::{ffi::OsString, os::unix::ffi::OsStringExt, path::PathBuf};
+    let raw = || PathBuf::from(OsString::from_vec(b"/bin/caf\xe9".to_vec()));
+    let mut refused = new_tab(swaps(&[]));
+    let Action::NewTab { cwd, .. } = &mut refused else {
+        unreachable!()
+    };
+    *cwd = Some(raw());
+    let mode = |action: Action, editor: PathBuf| {
+        Event::ModeUpdate(ModeInfo {
+            keybinds: vec![(
+                InputMode::Normal,
+                vec![("a".parse().unwrap(), vec![Action::Copy, action])],
+            )],
+            editor: Some(editor),
+            shell: Some("/bin/z\u{fffd}sh λ".into()),
+            session_name: Some("work".into()),
+            ..Default::default()
+        })
+    };
+    assert_eq!(
+        encode_event(&mode(refused, raw())).unwrap(),
+        serde_json::to_value(mode(Action::NoOp, "/bin/caf\u{fffd}".into())).unwrap()
+    );
+    let valid = mode(Action::Copy, "/bin/vi".into());
+    assert_eq!(
+        encode_event(&valid).unwrap(),
+        serde_json::to_value(&valid).unwrap()
+    );
+}

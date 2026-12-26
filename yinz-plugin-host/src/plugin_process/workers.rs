@@ -93,13 +93,10 @@ pub(crate) fn run(
                         "Event({:?})",
                         yinz_types::data::EventType::from(&event)
                     ));
-                    let event = crate::event::event_to_json(&event)?;
-                    let Some(state) =
-                        plugin.try_lifecycle(|runtime| runtime.worker_event(event))?
-                    else {
+                    let Some(now_busy) = plugin.worker_event(&event, busy)? else {
                         break;
                     };
-                    busy = state.busy;
+                    busy = now_busy;
                 }
             },
             Message::Exit => break,

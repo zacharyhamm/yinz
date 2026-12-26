@@ -516,6 +516,89 @@ fn pending_unload_grace_retires_process() {
     }
 }
 
+/// Output larger than any event can carry.
+pub(crate) fn too_large() -> Event {
+    let output = vec![0; yinz_types::compact_bytes::MAX_BYTES + 1];
+    Event::RunCommandResult(Some(0), output, vec![], Default::default())
+}
+
+/// The runner has seen neither the event nor its actor, so the permission result that came with it
+/// is the first call.
+#[test]
+fn a_permission_result_arrives_when_its_event_cannot_be_sent() {
+    let _direct = rv::direct().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = path(&dir);
+    let trace = Trace::default();
+    let _hook = trace.observe(&path);
+    let mut plugin =
+        PluginProcess::start(spec(&path, "host-lone-answer"), test_env(), Arc::default()).unwrap();
+    let generation = plugin.generation();
+    let completion = crate::permissions::Completion {
+        request: crate::permissions::Request::new(
+            generation,
+            plugin.env().client_id,
+            vec![PermissionType::ReadApplicationState],
+            "read".into(),
+        ),
+        result: Ok(PermissionStatus::Granted),
+    };
+    // JSON writes each of these characters as six bytes, which is more than a frame holds.
+    let event = Value::String("\u{1}".repeat(client::MAX_FRAME / 6 + 1));
+    let mut unsent = None;
+    let state = plugin
+        .with_lifecycle(|runtime| {
+            let state;
+            (state, unsent) = runtime.update_with_permissions(event, vec![completion])?;
+            Ok(state)
+        })
+        .unwrap();
+    let unsent = format!("{:#}", anyhow!(unsent.expect("the event fits in no frame")));
+    assert!(unsent.contains("frame payload exceeds"), "{unsent}");
+    assert!(state.render_requested);
+    trace.check(generation, &["PermissionResult"], 1);
+    plugin.dispose_with_cleanup(false);
+}
+
+#[test]
+fn unload_goes_on_after_a_reply_that_cannot_be_sent() {
+    capture_history();
+    let _direct = rv::direct().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = path(&dir);
+    let trace = Trace::default();
+    let _hook = trace.observe(&path);
+    let mut env = test_env();
+    env.resolved_source_path = Some(path.clone());
+    let owner = env.owner_client_id;
+    let mut plugin =
+        PluginProcess::start(spec(&path, "host-unload-event"), env, Arc::default()).unwrap();
+    let generation = plugin.generation();
+    let _replies = [
+        queued(generation, owner, too_large()),
+        queued(generation, owner, Event::ConfigWasWrittenToDisk),
+    ];
+    plugin.dispose_with_cleanup(true);
+    trace.check(
+        generation,
+        &[
+            "Unload",
+            "UnloadStatus",
+            "UnloadStatus",
+            "Update",
+            "UnloadStatus",
+            "Cancel",
+        ],
+        6,
+    );
+    let history = history(&path);
+    assert!(
+        history.contains("skipped the event RunCommandResult"),
+        "{history}"
+    );
+    assert!(!history.contains("unloading fixture plugin"), "{history}");
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) mod registry {
     use super::*;

@@ -807,7 +807,9 @@ impl PluginBridge {
     }
 
     fn forward_event_to_cli_subscribers(&self, event_type: EventType, event: &Event) {
-        let event_json = match serde_json::to_string(event) {
+        let event_json = match serde_json::to_string(event)
+            .or_else(|_| serde_json::to_string(&yinz_plugin_protocol::json_form(event)))
+        {
             Ok(event_json) => event_json,
             Err(e) => {
                 log::error!(

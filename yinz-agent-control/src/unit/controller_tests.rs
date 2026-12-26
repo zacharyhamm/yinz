@@ -21,6 +21,7 @@ use yinz_types::{
 struct RecordingHost {
     pane: PaneId,
     current: AgentInfo,
+    start_cwd: Option<String>,
     live_input: bool,
     replacement: RefCell<Option<(u64, AgentProvider)>>,
     writes: Vec<Vec<u8>>,
@@ -61,6 +62,7 @@ impl RecordingHost {
                 session_id: Some("old".into()),
                 run_id: None,
             },
+            start_cwd: None,
             live_input: false,
             replacement: Default::default(),
             writes: vec![],
@@ -78,6 +80,12 @@ impl RecordingHost {
     }
 }
 impl AgentHost for RecordingHost {
+    fn agent_start_cwd(&self, _pane: PaneId) -> Option<String> {
+        self.start_cwd.clone()
+    }
+    fn set_agent_start_cwd(&mut self, _pane: PaneId, cwd: Option<String>) {
+        self.start_cwd = cwd;
+    }
     fn terminal_output_paused(&self, _pane: PaneId) -> bool {
         self.output_paused.get()
     }
@@ -825,6 +833,27 @@ fn expiry_preserves_wait_ownership_and_run_identity_through_handoff() {
         assert_eq!(restored.claude.notifications, expected_notifications);
         assert_eq!(destination.agent_worker_waits[&pane], workers);
         assert_eq!(destination.claude.permission_waits[&pane], permission);
+    }
+}
+
+#[test]
+fn a_handoff_sets_the_start_folder_also_when_the_source_does_not_know_it() {
+    for start in [Some("/start".to_owned()), None] {
+        let mut agents = AgentController::default();
+        let mut host = RecordingHost::new();
+        host.live_input = true;
+        let pane = host.pane;
+        observe(&mut agents, &host, &hook("SessionStart"));
+        host.start_cwd.clone_from(&start);
+        let transfer = agents.capture_agent_tracking(&host, pane).unwrap();
+        assert_eq!(transfer.agent_start_cwd, start);
+        // What the destination pane takes from the identity alone.
+        host.start_cwd = Some("/moved".into());
+        let mut destination = AgentController::default();
+        let identity = Some(transfer.agent.clone());
+        destination.stage_transfer_identity(pane, (identity, Some(transfer)));
+        assert!(destination.restore_transfer_state(&mut host, pane));
+        assert_eq!(host.start_cwd, start);
     }
 }
 

@@ -191,12 +191,14 @@ impl Held {
     }
 }
 
-/// Whether two headers differ only in what a server that does not own the run may write.
+/// Whether two headers differ only in what a server that does not own the run may write. An older
+/// one also drops the start folder.
 fn is_same_claim(left: &AgentRun, right: &AgentRun) -> bool {
     let right = AgentRun {
         revision: left.revision,
         summarized_revision: left.summarized_revision,
         summary: left.summary.clone(),
+        start_cwd: right.start_cwd.clone().or_else(|| left.start_cwd.clone()),
         ..right.clone()
     };
     *left == right
@@ -284,6 +286,11 @@ fn merge(held: &Held, owner: &Owner, backend: &impl Backend) -> Result<Held> {
         }
         if run.cwd != base.cwd {
             target.cwd.clone_from(&run.cwd);
+        }
+        // A stored start folder never changes. A missing one was dropped by an older server if this
+        // server knows it, but after a failed read this is only the folder of the next hook.
+        if target.start_cwd.is_none() && !held.is_unread {
+            target.start_cwd.clone_from(&run.start_cwd);
         }
         if run.host != base.host {
             target.host.clone_from(&run.host);

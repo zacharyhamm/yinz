@@ -999,3 +999,98 @@ fn long_history_is_written_by_its_new_entries_only() {
     assert_eq!(db.header(X).revision, 8003);
     assert_eq!(server.held(X).run.entries.len(), 802);
 }
+
+fn started_in(start_cwd: Option<&str>) -> AgentRun {
+    AgentRun {
+        cwd: Some("/work".to_owned()),
+        start_cwd: start_cwd.map(str::to_owned),
+        ..stored_run("x", 7)
+    }
+}
+
+/// A prompt from the folder that the agent moved to.
+fn moved_prompt(text: &str) -> serde_json::Value {
+    let mut moved = prompt("x", text);
+    moved["cwd"] = json!("/work/sub");
+    moved
+}
+
+fn stored_folders(db: &Db) -> (Option<String>, Option<String>) {
+    let run = db.header(X);
+    (run.start_cwd, run.cwd)
+}
+
+fn folders(start_cwd: Option<&str>, cwd: &str) -> (Option<String>, Option<String>) {
+    (start_cwd.map(str::to_owned), Some(cwd.to_owned()))
+}
+
+/// The hook that a server records after a failed read names the folder of the moment.
+#[test]
+fn a_run_that_could_not_be_read_does_not_get_a_guessed_start_folder() {
+    for (stored, start) in [
+        (Some(started_in(None)), None),
+        (Some(started_in(Some("/work"))), Some("/work")),
+        // Without a row the hook is the first one of its conversation.
+        (None, Some("/work/sub")),
+    ] {
+        let db = Db::new();
+        if let Some(run) = &stored {
+            db.save(run);
+        }
+        let mut server = Server::new(&db, "h1", "main");
+        db.page.set(u32::MAX);
+        server.update(vec![shell(7)]);
+        db.unreadable(X);
+        assert!(server.event(7, moved_prompt("new")).1.is_err());
+        db.heal();
+        server.persist().unwrap();
+        assert_eq!(db.header(X).start_cwd.as_deref(), start);
+        assert_eq!(db.texts(X).len(), 1 + usize::from(stored.is_some()));
+    }
+}
+
+#[test]
+fn a_stored_run_without_a_start_folder_keeps_none() {
+    let db = Db::new();
+    db.save(&started_in(None));
+    let (mut server, _) = Server::started(&db, vec![agent(7, "x")]);
+    server.hook(7, moved_prompt("new"));
+    server.persist().unwrap();
+    assert_eq!(stored_folders(&db), folders(None, "/work/sub"));
+}
+
+#[test]
+fn a_merge_keeps_the_start_folder_that_is_stored_or_restores_a_dropped_one() {
+    for (stored, start) in [(Some("/other"), "/other"), (None, "/work")] {
+        let db = Db::new();
+        db.save(&started_in(Some("/work")));
+        let (mut server, _) = Server::started(&db, vec![agent(7, "x")]);
+        db.save(&started_in(stored));
+        server.hook(7, moved_prompt("new"));
+        server.persist().unwrap();
+        assert_eq!(stored_folders(&db), folders(Some(start), "/work/sub"));
+        assert_eq!(stored_texts(&db), ["original", "new"]);
+    }
+}
+
+/// An older server adds to the run and drops the folder before this one learns that its own write
+/// was stored.
+#[test]
+fn a_write_without_a_reply_is_recognized_after_an_older_server_drops_the_start_folder() {
+    let db = Db::new();
+    db.save(&started_in(Some("/work")));
+    let (mut server, _) = Server::started(&db, vec![agent(7, "x"), shell(9)]);
+    lose_replies(&db);
+    rename(&mut server, "renamed", agent(7, "x"));
+    assert!(server.persist().is_err());
+    db.heal();
+    let mut dropped = db.header(X);
+    assert_eq!(dropped.owner().yinz_session_name.as_str(), "renamed");
+    dropped.start_cwd = None;
+    db.write(vec![rows::run_mutation(&dropped, db.revision(X))]);
+
+    rename(&mut server, "renamed again", agent(7, "x"));
+    server.persist().unwrap();
+    assert_eq!(db.header(X).owner(), *server.state.owner());
+    assert_eq!(stored_folders(&db), folders(Some("/work"), "/work"));
+}

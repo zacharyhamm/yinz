@@ -1,5 +1,8 @@
 //! Shared automation entry point. Waits run outside the plugin executor.
-use super::agent_launch::{prepare_agent, spawn_agent_prepared, AgentSpawnError, PreparedAgent};
+use super::agent_launch::{
+    may_reuse, prepare_agent, refuse_unusable_reuse, spawn_agent_prepared, AgentSpawnError,
+    PreparedAgent,
+};
 use crate::{PaneId, PluginInstruction};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -818,6 +821,39 @@ pub(super) fn prepare_automation_agent(
             reused: false,
         });
     }
+    let source = automation_source(spec, cwd, project, data)?;
+    prepare_agent(paths, spec, source, None, data, session_name)
+}
+
+/// Refuse a launch that would join a checkout no agent can work in, before a pane is reserved
+/// for it. The preparation reports every other problem.
+pub(super) fn refuse_unusable_automation_reuse(
+    request: &yinz_types::agent::launch::LaunchRequest,
+    data: &DataAccess,
+) -> Result<(), String> {
+    let mut spec = request.spec.clone();
+    if !may_reuse(&spec)
+        || request.new_project.is_some()
+        || request.remote_host.is_some()
+        || validate_automation_spec(&mut spec).is_err()
+    {
+        return Ok(());
+    }
+    let (cwd, project) = (request.cwd.clone(), request.project.clone());
+    match automation_source(&mut spec, cwd, project, data) {
+        Ok(source) => refuse_unusable_reuse(&spec, &source, data, yinz_agent_runtime::launch::plan),
+        Err(_) => Ok(()),
+    }
+}
+
+/// The folder that a local automation launch starts from. A named project also supplies its
+/// worktree directory.
+fn automation_source(
+    spec: &mut AgentSpawnSpec,
+    cwd: Option<PathBuf>,
+    project: Option<String>,
+    data: &DataAccess,
+) -> Result<PathBuf, AgentSpawnError> {
     let registry = project
         .as_ref()
         .map(|_| projects(data).map(|rows| project_data::projects::from_rows(&rows)))
@@ -862,7 +898,7 @@ pub(super) fn prepare_automation_agent(
     if !source.is_dir() {
         return Err("agent cwd is not a directory".into());
     }
-    prepare_agent(paths, spec, source, None, data, session_name)
+    Ok(source)
 }
 
 /// Other live agents whose folder is the one a reused worktree put this agent in.

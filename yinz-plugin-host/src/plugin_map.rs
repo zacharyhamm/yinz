@@ -1777,9 +1777,9 @@ impl RunningPlugin {
 
     /// Call the plugin's `update` entrypoint, returning whether it asked to be re-rendered.
     ///
-    /// An event the host cannot encode is deliberately non-fatal: it is logged and dropped
-    /// rather than returned as an error, because the caller turns any error here into a plugin
-    /// crash and the plugin is not the thing that failed.
+    /// An event that the host cannot encode, or that does not fit in a frame, is logged and
+    /// skipped. The plugin has not seen it, so it did not fail. The caller marks the plugin failed
+    /// for any error returned here, which comes after the event was sent or from a dead process.
     pub fn update(&mut self, event: &Event) -> Result<bool> {
         self.runtime.update(event)
     }

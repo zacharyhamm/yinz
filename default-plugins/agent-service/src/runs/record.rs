@@ -38,6 +38,14 @@ impl Queued {
         self.hook.session_id().trim()
     }
 
+    /// The folder of a conversation that this event is the first to name.
+    fn start_cwd(&self) -> Option<String> {
+        self.hook
+            .cwd()
+            .filter(|cwd| !cwd.is_empty() && !self.session().is_empty())
+            .map(str::to_owned)
+    }
+
     fn is(&self, hook: &str) -> bool {
         self.hook.hook_event_name() == hook
     }
@@ -322,6 +330,7 @@ impl Runs {
             previous_run_id: None,
             kind: event.kind.clone(),
             cwd: event.hook.cwd().map(str::to_owned),
+            start_cwd: event.start_cwd(),
             host: pane.and_then(|pane| pane.host.clone()),
             bubblewrap: pane.and_then(|pane| pane.bubblewrap.clone()),
             started_at_ms: event.at_ms,
@@ -544,8 +553,10 @@ impl Runs {
             return;
         };
         held.edit_header(&self.owner, Pending::Edit, |run| {
+            // The start of a stored run that has a session but no start folder is unknown.
             if run.session_id.is_empty() {
                 run.session_id = event.hook.session_id().to_owned();
+                run.start_cwd = event.start_cwd();
             }
             if let Some(cwd) = event.hook.cwd().filter(|cwd| !cwd.is_empty()) {
                 run.cwd = Some(cwd.to_owned());

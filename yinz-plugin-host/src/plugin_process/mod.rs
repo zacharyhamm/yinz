@@ -5,7 +5,7 @@ pub use spec::probe_manifest;
 pub(crate) mod workers;
 pub(crate) use spec::{Recipe, RunnerSpec};
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -17,12 +17,14 @@ use client::runner::{
     check_output, Actor, Client, Entry, EvalError, Group, Initialization, LifecycleResult,
     LogBuffer, Outcome,
 };
-use client::InterruptHandle;
+use client::{InterruptHandle, NotSent};
 use serde_json::Value;
 use yinz_bus::global_async_runtime::get_tokio_runtime;
 use yinz_bus::thread_bus::PluginReplies;
 use yinz_runtime::errors::prelude::*;
-use yinz_types::data::{CommandType, Event, PermissionStatus, PipeMessage, PluginCommand};
+use yinz_types::data::{
+    CommandType, Event, EventType, PermissionStatus, PipeMessage, PluginCommand,
+};
 
 use crate::plugin_map::{PluginEnv, CANCELLED_BY_HOST};
 use crate::response::DecodedResponse;
@@ -137,6 +139,26 @@ pub struct PluginProcess {
     first_render_started: Option<Instant>,
     // The tab bar measures ribbon edges using its last delivered mode, even for shared renders.
     pub(crate) ribbon_arrows: Option<bool>,
+    skipped_events: SkippedEvents,
+}
+
+/// The types of the events that could not be sent. Each is logged once: a lasting cause would
+/// otherwise repeat the line with every event.
+#[derive(Default)]
+struct SkippedEvents(HashSet<EventType>);
+
+impl SkippedEvents {
+    fn note(&mut self, tag: &str, event: EventType, error: &anyhow::Error) {
+        if self.0.insert(event) {
+            publish_error(
+                tag,
+                &format!(
+                    "skipped the event {event}, which cannot be sent: {error:#} \
+                     (further skips of this event are not logged)"
+                ),
+            );
+        }
+    }
 }
 
 /// A client's last frame. The pane can drop or crop a frame when the client's size changes, and a
@@ -270,6 +292,27 @@ impl<'a> Callback<'a> {
         })
     }
 
+    /// Deliver one event. An event that does not fit in a frame is handed back: the runner has
+    /// seen neither the event nor its actor, and can take the next call.
+    fn event(
+        &mut self,
+        client: crate::ClientId,
+        fresh: bool,
+        operation: v::Operation,
+    ) -> Result<Result<LifecycleResult, NotSent>> {
+        let entered = self.entered;
+        match self.selected(client, fresh, |worker, entry| {
+            worker.call(Some(entry), operation)
+        }) {
+            Ok(outcome) => self.collect(outcome).map(Ok),
+            Err(error) => {
+                let unsent = error.downcast::<NotSent>()?;
+                self.entered = entered;
+                Ok(Err(unsent))
+            },
+        }
+    }
+
     pub(crate) fn collect<T>(&mut self, mut outcome: Outcome<T>) -> Result<T> {
         self.output.push_str(&outcome.output);
         outcome.collect_logs(&mut self.logs);
@@ -354,9 +397,8 @@ impl<'a> Callback<'a> {
         self.collect(outcome)
     }
 
-    fn worker_event(&mut self, event: Value) -> Result<LifecycleResult> {
-        let outcome = self.acting(Op::Event(v::Event { event }))?;
-        self.collect(outcome)
+    fn worker_event(&mut self, event: Value) -> Result<Result<LifecycleResult, NotSent>> {
+        self.event(self.client, !self.entered, Op::Event(v::Event { event }))
     }
 
     fn tick(&mut self) -> Result<LifecycleResult> {
@@ -402,9 +444,30 @@ impl<'a> Callback<'a> {
         self.collect(outcome)
     }
 
-    fn update(&mut self, event: Value) -> Result<LifecycleResult> {
-        let outcome = self.acting(Op::Update(v::Event { event }))?;
-        self.collect(outcome)
+    fn update(&mut self, event: Value) -> Result<Result<LifecycleResult, NotSent>> {
+        self.event(self.client, !self.entered, Op::Update(v::Event { event }))
+    }
+
+    /// Deliver an event and the permission results that came with it. The results arrive even if
+    /// the event cannot be sent.
+    fn update_with_permissions(
+        &mut self,
+        event: Value,
+        completions: Vec<crate::permissions::Completion>,
+    ) -> Result<(LifecycleResult, Option<NotSent>)> {
+        let (mut result, unsent) = match self.update(event)? {
+            Ok(result) => (result, None),
+            Err(unsent) => (LifecycleResult::default(), Some(unsent)),
+        };
+        let mut changed = result.render_requested;
+        for completion in completions {
+            if let Some(delivered) = deliver_permission(self, completion)? {
+                changed |= delivered.render_requested;
+                result = delivered;
+            }
+        }
+        result.render_requested = changed;
+        Ok((result, unsent))
     }
 
     fn pipe(&mut self, message: Value) -> Result<LifecycleResult> {
@@ -650,6 +713,7 @@ impl PluginProcess {
             render_owners: Default::default(),
             first_render_started: Some(started),
             ribbon_arrows,
+            skipped_events: SkippedEvents::default(),
         };
         if plugin.env().require_capability("web").is_ok()
             && plugin
@@ -730,6 +794,13 @@ impl PluginProcess {
         })
     }
 
+    fn log_tag(&self) -> Arc<str> {
+        let env = self.env();
+        env.manifest_attempt.tag.get().cloned().unwrap_or_else(|| {
+            log_tag(&env.log_identity(), &self.label, &env.plugin_config.path).into()
+        })
+    }
+
     pub(crate) fn with_runtime<T: Default>(
         &mut self,
         allow_host: bool,
@@ -741,20 +812,7 @@ impl PluginProcess {
         if self.thread != thread::current().id() {
             bail!("plugin must run on its pinned executor thread");
         }
-        let log_tag = self
-            .env()
-            .manifest_attempt
-            .tag
-            .get()
-            .cloned()
-            .unwrap_or_else(|| {
-                log_tag(
-                    &self.env().log_identity(),
-                    &self.label,
-                    &self.env().plugin_config.path,
-                )
-                .into()
-            });
+        let log_tag = self.log_tag();
         let client = self.env().client_id;
         let detached_owner = (client == self.env().owner_client_id
             && !self.env().senders.session.owns_attachment(client))
@@ -900,6 +958,14 @@ impl PluginProcess {
             "Update({:?})",
             yinz_types::data::EventType::from(event)
         ));
+        // Encode before the permission results are taken, so that a skip cannot lose them.
+        let encoded = match crate::event::event_to_json(event) {
+            Ok(encoded) => encoded,
+            Err(error) => {
+                self.skip_event(event, &error);
+                return Ok(false);
+            },
+        };
         let completions = if matches!(event, Event::PermissionRequestResult(_)) {
             if let Some(workers) = &self.env().workers
                 && workers.parent_generation == self.generation
@@ -916,8 +982,8 @@ impl PluginProcess {
             || (matches!(event, Event::InputReceived) && admission != EventAdmission::LayoutImport)
             || matches!(event, Event::ModeUpdate(_))
             || (self.env().builtin_sdk && matches!(event, Event::Key(_) | Event::Mouse(_)));
-        let encoded = crate::event::event_to_json(event)?;
         let mut delivered = false;
+        let mut unsent = None;
         let redraw = self.call_for_redraw(|runtime| {
             if initial_keybinds || requires_attachment {
                 let env = runtime
@@ -943,24 +1009,56 @@ impl PluginProcess {
                     return Ok(LifecycleResult::default());
                 }
             }
-            let mut result = runtime.update(encoded)?;
-            delivered = true;
-            let mut changed = result.render_requested;
-            for completion in completions {
-                if let Some(delivered) = deliver_permission(runtime, completion)? {
-                    changed |= delivered.render_requested;
-                    result = delivered;
-                }
-            }
-            result.render_requested = changed;
+            let result;
+            (result, unsent) = runtime.update_with_permissions(encoded, completions)?;
+            delivered = unsent.is_none();
             Ok(result)
         })?;
+        if let Some(unsent) = unsent {
+            self.skip_event(event, &unsent.into());
+        }
         if delivered
             && let (Some(arrows), Event::ModeUpdate(mode)) = (&mut self.ribbon_arrows, event)
         {
             *arrows = !mode.capabilities.arrow_fonts;
         }
         Ok(redraw)
+    }
+
+    /// Log an event that could not be sent. The plugin has not seen it and did not fail.
+    fn skip_event(&mut self, event: &Event, error: &anyhow::Error) {
+        let tag = self.log_tag();
+        self.skipped_events
+            .note(&tag, EventType::from(event), error);
+    }
+
+    /// Send an event to a named worker, and return whether the worker is busy after it. `None`
+    /// means that the worker is disposed.
+    fn worker_event(&mut self, event: &Event, busy: bool) -> Result<Option<bool>> {
+        let encoded = match crate::event::event_to_json(event) {
+            Ok(encoded) => encoded,
+            Err(error) => {
+                self.skip_event(event, &error);
+                return Ok(Some(busy));
+            },
+        };
+        let mut unsent = None;
+        let state = self.try_lifecycle(|runtime| {
+            Ok(match runtime.worker_event(encoded)? {
+                Ok(state) => state,
+                Err(error) => {
+                    unsent = Some(error);
+                    LifecycleResult {
+                        busy,
+                        ..Default::default()
+                    }
+                },
+            })
+        })?;
+        if let Some(unsent) = unsent {
+            self.skip_event(event, &unsent.into());
+        }
+        Ok(state.map(|state| state.busy))
     }
 
     fn permission_completions(&mut self) -> Result<Vec<crate::permissions::Completion>> {
@@ -1148,6 +1246,8 @@ impl PluginProcess {
             } else {
                 "plugin".into()
             };
+            let log_tag = self.log_tag();
+            let mut skipped = std::mem::take(&mut self.skipped_events);
             let cleanup = self.with_runtime(true, |runtime| {
                 runtime.unload()?;
                 loop {
@@ -1167,11 +1267,15 @@ impl PluginProcess {
                     if let Ok((client, event)) =
                         replies.recv_timeout(remaining.min(Duration::from_millis(10)))
                     {
-                        let event = crate::event::event_to_json(&event)?;
-                        let outcome = runtime.selected(client, true, |worker, entry| {
-                            worker.call(Some(entry), Op::Update(v::Event { event }))
-                        })?;
-                        runtime.collect(outcome)?;
+                        let sent = match crate::event::event_to_json(&event) {
+                            Ok(event) => runtime
+                                .event(client, true, Op::Update(v::Event { event }))?
+                                .map_err(anyhow::Error::from),
+                            Err(error) => Err(error),
+                        };
+                        if let Err(error) = sent {
+                            skipped.note(&log_tag, EventType::from(&event), &error);
+                        }
                     }
                 }
             });

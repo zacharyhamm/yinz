@@ -515,6 +515,7 @@ fn stored_payload(run: &AgentRun) -> String {
         session_id: run.session_id.clone(),
         kind: run.kind.clone(),
         cwd: run.cwd.clone(),
+        start_cwd: run.start_cwd.clone(),
         host: run.host.clone(),
         bubblewrap: run.bubblewrap.clone(),
         started_at_ms: run.started_at_ms,

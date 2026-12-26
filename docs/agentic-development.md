@@ -53,6 +53,7 @@ The view stays on after `Enter` and after the panel is hidden. `w`, `c`, or `Esc
 Press `Enter` to focus the selected live agent, which also puts the panel away.
 On an archived run, `Enter` moves into the run's history, and a second `Enter` reads the event.
 Use `/` to search history and `r` to resume a selected archived run. A resume that starts puts the panel away.
+The agent resumes in the folder where its conversation started, even if it moved to another one later. Runs recorded before Yinz kept that folder resume in their last one.
 A run that was active when its session on this host was killed is listed as `Session stopped` and can be resumed too.
 Such a run stays out of the archive while an agent can still be on it: while any session on this host has the conversation open, or a running session does not say which agents it has.
 A server that crashes leaves its panes running. Find them with `yinz pty-host list`. Take one over with `yinz pty-host adopt <id>`, or end them all with `yinz kill-session <name>`, if they are still orphaned.
@@ -81,6 +82,17 @@ Yinz does not add those features in this change.
 Unread receipts need reliable completion events and acknowledgements tied to the displayed conversation.
 Context meters and child-agent graphs need provider data that Yinz does not yet collect consistently.
 Model-generated activity phases would also require inference settings and explicit handling of model usage.
+
+## Closing an exited agent
+
+When an agent exits, a prompt over its pane can restart it with `Enter` or close the pane with `Esc`.
+In a linked worktree that is not on the base branch, `Delete` offers to remove the worktree and its branch and close the pane. A second `Delete` confirms.
+The worktree must be clean, and its commits must be merged into the local base branch or its freshly fetched origin branch.
+
+Files that Git ignores do not make a worktree unclean, but they are deleted with it.
+The confirmation counts them and names the first ones, for example `Also deletes 2 ignored entries: .env, target/`. A folder that is ignored as a whole counts as one entry.
+If Git cannot list them, the confirmation says so.
+If the entries change after the confirmation, or can no longer be checked, Yinz keeps the worktree and branch. Press `Delete` again to review the current entries. Changes inside a folder that counts as one entry are not noticed.
 
 ## Launching agents
 

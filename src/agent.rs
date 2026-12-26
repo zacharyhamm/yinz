@@ -196,8 +196,11 @@ fn run_inner(
         let provider_session = run["session_id"]
             .as_str()
             .context("recorded provider session missing")?;
-        let cwd = run["cwd"]
-            .as_str()
+        // Claude keeps the transcript under the folder that the conversation started in.
+        let cwd = [&run["start_cwd"], &run["cwd"]]
+            .into_iter()
+            .filter_map(serde_json::Value::as_str)
+            .find(|cwd| !cwd.trim().is_empty())
             .context("recorded working directory missing")?;
         let path = yinz_agent_runtime::history::transcript(cwd, provider_session)
             .context("local Claude transcript unavailable")?;

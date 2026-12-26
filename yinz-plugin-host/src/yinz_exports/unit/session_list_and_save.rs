@@ -10,7 +10,7 @@ fn project(kind: CommandType, reply: Result<TypedReply>) -> crate::response::Dec
 }
 
 #[test]
-fn pane_tab_cwd_must_be_utf8_in_pane_and_session_replies() {
+fn pane_paths_that_are_not_utf8_are_readable_in_pane_and_session_replies() {
     use super::super::queries::pane_info_reply;
     use std::ffi::OsStr;
     use std::os::unix::ffi::OsStrExt;
@@ -20,6 +20,10 @@ fn pane_tab_cwd_must_be_utf8_in_pane_and_session_replies() {
     };
 
     let pane_with_cwd = |cwd: &OsStr| PaneInfo {
+        process: yinz_types::data::PaneInfoProcess {
+            target: yinz_types::command::PaneTarget::Bubblewrap { root: cwd.into() },
+            ..Default::default()
+        },
         pane_tabs: Some(PaneTabsInfo {
             id: PaneTabsId(1),
             pane_id: PaneId::default(),
@@ -41,42 +45,40 @@ fn pane_tab_cwd_must_be_utf8_in_pane_and_session_replies() {
         }),
         ..Default::default()
     };
-    let invalid = pane_with_cwd(OsStr::from_bytes(b"/work/\xff"));
+    let raw = pane_with_cwd(OsStr::from_bytes(b"/work/\xff"));
+    let readable = pane_with_cwd(OsStr::new("/work/\u{fffd}"));
     let valid = pane_with_cwd(OsStr::new("/work/λ"));
-    assert_eq!(
-        project(
-            CommandType::GetPaneInfo,
-            pane_info_reply(Some(invalid.clone()))
-        )
-        .expect_json(),
-        serde_json::Value::Null
-    );
-    assert_eq!(
-        project(
-            CommandType::GetPaneInfo,
-            pane_info_reply(Some(valid.clone()))
-        )
-        .expect_json(),
-        serde_json::json!(valid)
-    );
+    for (pane, expected) in [(&raw, &readable), (&valid, &valid)] {
+        assert_eq!(
+            project(
+                CommandType::GetPaneInfo,
+                pane_info_reply(Some(pane.clone()))
+            )
+            .expect_json(),
+            serde_json::json!(expected)
+        );
+    }
 
-    let mut affected = SessionInfo::new("affected".into());
-    affected
-        .panes
-        .panes
-        .insert(TabPosition::new(0), vec![invalid]);
-    let mut peer = SessionInfo::new("peer".into());
-    peer.panes.panes.insert(TabPosition::new(0), vec![valid]);
-    let expected = serde_json::json!({"live_sessions": [peer], "resurrectable_sessions": []});
+    let sessions = |odd: PaneInfo| {
+        [("odd", odd), ("peer", valid.clone())].map(|(name, pane)| {
+            let mut session = SessionInfo::new(name.into());
+            session.panes.panes.insert(TabPosition::new(0), vec![pane]);
+            session
+        })
+    };
     let reply = project(
         CommandType::GetSessionList,
         session_list_reply(SessionListSnapshot {
-            live_sessions: vec![affected, peer],
+            live_sessions: sessions(raw).into(),
             ..Default::default()
         }),
     )
     .expect_json();
-    assert_eq!(reply, expected);
+    let expected = sessions(readable);
+    assert_eq!(
+        reply,
+        serde_json::json!({"live_sessions": expected, "resurrectable_sessions": []})
+    );
 }
 
 #[test]

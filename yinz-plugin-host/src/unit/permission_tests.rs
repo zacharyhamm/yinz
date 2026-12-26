@@ -2311,6 +2311,119 @@ fn branch(primary: &std::path::Path, name: &str) {
         .success());
 }
 
+/// Git lists a linked worktree until it is pruned, even when its folder is gone. An agent cannot
+/// work in that folder, so the request fails and says how to continue. The entry stays: the folder
+/// can be on a drive that is not mounted now.
+#[test]
+fn a_listed_worktree_whose_folder_is_gone_is_not_reused() {
+    let repository = repository();
+    let gone = worktree(repository.path(), "topic", "topic");
+    std::fs::remove_dir_all(&gone).unwrap();
+    let new_worktree = |branch: &str, path: &str| GitCheckout::NewWorktree {
+        branch: branch.to_owned(),
+        base: "main".to_owned(),
+        path: path.into(),
+    };
+    for (request, checkout) in [
+        ("the folder", new_worktree("other", gone.to_str().unwrap())),
+        (
+            "the branch, in a new worktree",
+            new_worktree("topic", ".worktrees/elsewhere"),
+        ),
+        (
+            "the branch, in this checkout",
+            GitCheckout::NewBranch {
+                branch: "topic".to_owned(),
+                base: "main".to_owned(),
+            },
+        ),
+    ] {
+        for guard in [WorktreeGuard::Waived, WorktreeGuard::Required] {
+            let error = prepare_git_checkout_in(
+                repository.path().to_owned(),
+                checkout.clone(),
+                true,
+                guard,
+            )
+            .map(|prepared| prepared.path)
+            .expect_err(request);
+            assert!(error.contains(".worktrees/topic"), "{request}: {error}");
+            assert!(error.contains("git worktree prune"), "{request}: {error}");
+        }
+    }
+    let listed = process::Command::new("git")
+        .arg("-C")
+        .arg(repository.path())
+        .args(["worktree", "list", "--porcelain"])
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&listed.stdout).contains("branch refs/heads/topic"));
+    assert!(!super::agent_launch::branch_exists(
+        repository.path(),
+        "other"
+    ));
+}
+
+/// Git lists physical paths. A missing folder cannot be resolved, but its parent can.
+#[test]
+fn a_missing_worktree_is_found_through_a_symlinked_parent() {
+    let repository = repository();
+    let gone = worktree(repository.path(), "topic", "topic");
+    std::fs::remove_dir_all(&gone).unwrap();
+    let link = repository.path().join("link");
+    std::os::unix::fs::symlink(gone.parent().unwrap(), &link).unwrap();
+    let request = |path: PathBuf| {
+        reusing_checkout_in(
+            repository.path().to_owned(),
+            GitCheckout::NewWorktree {
+                branch: "other".to_owned(),
+                base: "main".to_owned(),
+                path,
+            },
+        )
+    };
+    let error = request(link.join("topic")).unwrap_err();
+    assert!(error.contains("git worktree prune"), "{error}");
+    // A free name beside it is still a new worktree.
+    let made = request(link.join("free")).unwrap();
+    assert!(made.join(".git").is_file());
+}
+
+/// With `--separate-git-dir`, Git names the metadata folder as the primary checkout when it is
+/// asked from a linked worktree. That folder is there, and pruning would not help.
+#[test]
+fn a_primary_checkout_with_separate_git_metadata_is_not_called_a_missing_worktree() {
+    let repository = repository();
+    let external = tempfile::tempdir().unwrap();
+    let metadata = external.path().join("metadata");
+    assert!(process::Command::new("git")
+        .arg("-C")
+        .arg(repository.path())
+        .args(["init", "-q", "--separate-git-dir"])
+        .arg(&metadata)
+        .status()
+        .unwrap()
+        .success());
+    let linked = worktree(repository.path(), "topic", "topic");
+    let request = |source: &std::path::Path| {
+        reusing_checkout_in(
+            source.to_owned(),
+            GitCheckout::NewBranch {
+                branch: "main".to_owned(),
+                base: "topic".to_owned(),
+            },
+        )
+    };
+    let error = request(&linked).unwrap_err();
+    assert!(
+        error.contains("start the agent from the primary checkout"),
+        "{error}"
+    );
+    assert!(!error.contains("prune"), "{error}");
+    let found = request(repository.path()).unwrap();
+    assert_eq!(resolved(&found), resolved(repository.path()));
+}
+
 /// The point of the whole reuse path: an agent asked for where work already
 /// is, rather than an error saying it is already there.
 #[test]

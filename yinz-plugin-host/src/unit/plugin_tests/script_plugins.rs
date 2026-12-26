@@ -1291,6 +1291,24 @@ pub(super) fn pane_exit_payload(pane_id: u32) -> HookFiring {
 #[test]
 #[serial(plugin_tests)]
 pub fn a_headless_hook_is_loaded_on_first_fire_and_receives_the_event() {
+    check_headless_hook(pane_exit_payload(7), "pane_exit:7");
+}
+
+/// The hook would never hear of a command that exited in such a folder, and its plugin would fail.
+#[cfg(unix)]
+#[test]
+#[serial(plugin_tests)]
+pub fn a_headless_hook_receives_a_cwd_that_is_not_utf8_in_its_readable_form() {
+    use std::os::unix::ffi::OsStringExt;
+    let mut firing = pane_exit_payload(7);
+    let HookFiring::Headless(HookPayload::PaneExit { cwd, .. }) = &mut firing else {
+        unreachable!()
+    };
+    *cwd = Some(std::ffi::OsString::from_vec(b"/work/caf\xe9".to_vec()).into());
+    check_headless_hook(firing, "pane_exit:7 in /work/caf\u{fffd}");
+}
+
+fn check_headless_hook(payload: HookFiring, reported: &str) {
     let temp_folder = tempdir().unwrap();
     let plugin_host_folder = PathBuf::from(temp_folder.path());
     let cache_path = plugin_host_folder.join("permissions_test.kdl");
@@ -1315,7 +1333,7 @@ pub fn a_headless_hook_is_loaded_on_first_fire_and_receives_the_event() {
     let _ = plugin_thread_sender.send(PluginInstruction::RunHook {
         point: HookPoint::PaneExit,
         pane_id: Some(PaneId::Terminal(crate::TerminalId::new(7))),
-        payload: pane_exit_payload(7),
+        payload,
         client_id,
     });
     observed!(
@@ -1330,7 +1348,7 @@ pub fn a_headless_hook_is_loaded_on_first_fire_and_receives_the_event() {
     let instructions = received_screen_instructions.lock();
     assert_eq!(
         tab_names_set(&instructions),
-        vec!["pane_exit:7".to_owned()],
+        vec![reported.to_owned()],
         "got: {instructions:?}"
     );
     assert_eq!(

@@ -296,6 +296,8 @@ pub struct TerminalPane {
     last_agent_kind: Option<String>,
     last_agent_cwd: Option<String>,
     last_agent_session_id: Option<String>,
+    /// Goes with `last_agent_session_id`: whatever clears or replaces one does so to the other.
+    agent_start_cwd: Option<String>,
     last_hook_at_ms: Option<i64>,
     pending_agent_escape_clients: HashSet<ClientId>,
     frame: HashMap<ClientId, PaneFrame>,
@@ -614,7 +616,11 @@ impl TerminalPaneOps for TerminalPane {
                 .is_some_and(|id| !id.trim().is_empty())
         {
             saved.session_id = agent.session_id.clone();
-            saved.cwd = agent.cwd.clone().or_else(|| saved.cwd.take());
+            saved.cwd = self
+                .agent_start_cwd
+                .clone()
+                .or_else(|| agent.cwd.clone())
+                .or_else(|| saved.cwd.take());
         }
         self.invoked_with = Some(Run::Command(run_command.clone()));
         // A held pane has no running process to be stopped, and a stale flag
@@ -691,8 +697,7 @@ impl TerminalPaneOps for TerminalPane {
         // Explicit resumes restore their selected session in Screen::restart_agent_pane.
         let fresh_agent = cleaned.is_some() || replacement.is_some();
         if fresh_agent {
-            self.last_hook_at_ms = None;
-            self.last_agent_session_id = None;
+            self.clear_agent_session_id();
         }
         self.is_held.take().map(|(_, _, mut run_command)| {
             run_command.agent_theme = None;
@@ -809,6 +814,7 @@ impl TerminalPaneOps for TerminalPane {
     fn clear_agent_session_id(&mut self) {
         self.last_hook_at_ms = None;
         self.last_agent_session_id = None;
+        self.agent_start_cwd = None;
     }
 
     fn agent_info(&self) -> Option<&AgentInfo> {
@@ -842,10 +848,14 @@ impl TerminalPaneOps for TerminalPane {
         if let Some(agent) = &agent {
             if self.last_agent_kind.as_deref() != Some(agent.kind.as_str()) {
                 self.last_agent_session_id = None;
+                self.agent_start_cwd = None;
             }
             self.last_agent_kind = Some(agent.kind.clone());
-            if let Some(id) = agent.session_id.as_ref().filter(|id| !id.is_empty()) {
+            if let Some(id) = agent.session_id.as_ref().filter(|id| !id.is_empty())
+                && self.last_agent_session_id.as_ref() != Some(id)
+            {
                 self.last_agent_session_id = Some(id.clone());
+                self.agent_start_cwd = agent.cwd.clone();
             }
             if agent.cwd.is_some() {
                 self.last_agent_cwd = agent.cwd.clone();
@@ -890,6 +900,12 @@ impl TerminalPaneOps for TerminalPane {
     }
     fn last_agent_session_id(&self) -> Option<&str> {
         self.last_agent_session_id.as_deref()
+    }
+    fn agent_start_cwd(&self) -> Option<&str> {
+        self.agent_start_cwd.as_deref()
+    }
+    fn set_agent_start_cwd(&mut self, cwd: Option<String>) {
+        self.agent_start_cwd = cwd;
     }
     fn last_agent_kind(&self) -> Option<&str> {
         self.last_agent_kind.as_deref()
@@ -2622,6 +2638,7 @@ impl TerminalPane {
         self.last_agent_kind = None;
         self.last_agent_cwd = None;
         self.last_agent_session_id = None;
+        self.agent_start_cwd = None;
         self.detected_agent = false;
         self.agent_input_revision = 0;
         self.agent_enter_revision = 0;
@@ -2816,6 +2833,10 @@ impl TerminalPane {
             last_agent_cwd: agent.as_ref().and_then(|agent| agent.cwd.clone()),
             last_hook_at_ms: None,
             last_agent_session_id: agent.as_ref().and_then(|agent| agent.session_id.clone()),
+            agent_start_cwd: agent
+                .as_ref()
+                .filter(|agent| agent.session_id.as_ref().is_some_and(|id| !id.is_empty()))
+                .and_then(|agent| agent.cwd.clone()),
             agent,
             waiting_pulse_started_at: None,
             waiting_pulse: None,

@@ -6775,6 +6775,7 @@ fn warp_agent_tracking_roundtrip_preserves_provider_evidence() {
         let tracking = AgentTrackingHandoff {
             events: EventTrackingHandoff::default(),
             agent: agent.clone(),
+            agent_start_cwd: Some("/work".into()),
             input_revision: 91,
             input_consumed: None,
             lifecycle: Some(LifecycleState {

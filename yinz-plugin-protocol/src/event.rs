@@ -1,13 +1,15 @@
 //! Bare plugin events, including the host's compact byte and pane ID projections.
 
-use std::{borrow::Cow, collections::BTreeMap};
+use std::{borrow::Cow, collections::BTreeMap, path::PathBuf};
 
 use anyhow::{anyhow, ensure, Context, Result};
 use serde_json::{json, Value};
 use yinz_types::{
+    command::PaneTarget,
     compact_bytes::MAX_BYTES,
-    data::{Event, ModeInfo, PaneContents, PaneId},
+    data::{Event, HookPayload, KeybindsVec, PaneContents, PaneId, PaneInfo},
     input::actions::Action,
+    pane_tabs::PaneTabsInfo,
 };
 
 use crate::{
@@ -82,35 +84,96 @@ fn encode(event: &Event) -> Result<Value> {
         },
         _ => {
             return serde_json::to_value(event)
-                .or_else(|error| match project_actions(event) {
-                    Some(event) => serde_json::to_value(event),
-                    None => Err(error),
-                })
+                .or_else(|_| serde_json::to_value(json_form(event)))
                 .context("projecting event")
         },
     };
     insert(scaffold, EVENT_SLOTS, buffers, false)
 }
 
-/// The event with its actions in the form that JSON can carry. One key binding must not cost
-/// its plugin every other binding.
-fn project_actions(event: &Event) -> Option<Event> {
+/// The event in the form that JSON can carry, for an event that serde has refused. A path that is
+/// not UTF-8 is in its `to_string_lossy()` form, and an action that JSON cannot carry is in
+/// its form for plugin events. One key binding or folder must not cost its plugin all the rest.
+pub fn json_form(event: &Event) -> Event {
     let mut event = event.clone();
-    let project = |action: &mut Action| {
-        if let Cow::Owned(projected) = action.for_plugin_event() {
-            *action = projected;
-        }
-    };
     match &mut event {
-        Event::UserAction(action, ..) | Event::ActionComplete(action, ..) => project(action),
-        Event::InitialKeybinds(keybinds) | Event::ModeUpdate(ModeInfo { keybinds, .. }) => keybinds
+        Event::UserAction(action, ..) | Event::ActionComplete(action, ..) => {
+            project_action(action);
+        },
+        Event::InitialKeybinds(keybinds) => project_keybinds(keybinds),
+        Event::ModeUpdate(mode) => {
+            project_keybinds(&mut mode.keybinds);
+            [&mut mode.editor, &mut mode.shell]
+                .into_iter()
+                .flatten()
+                .for_each(make_readable);
+        },
+        Event::CwdChanged(_, path, _)
+        | Event::HostFolderChanged(path)
+        | Event::Hook {
+            payload: HookPayload::PaneExit {
+                cwd: Some(path), ..
+            },
+            ..
+        } => make_readable(path),
+        Event::FileSystemCreate(files)
+        | Event::FileSystemRead(files)
+        | Event::FileSystemUpdate(files)
+        | Event::FileSystemDelete(files) => {
+            files.iter_mut().for_each(|(path, _)| make_readable(path));
+        },
+        Event::PaneUpdate(manifest) => manifest
+            .panes
+            .values_mut()
+            .flatten()
+            .for_each(make_pane_paths_readable),
+        Event::PaneTabsUpdate(groups) => groups.iter_mut().for_each(make_tab_paths_readable),
+        Event::SessionUpdate(sessions, _) => sessions
             .iter_mut()
-            .flat_map(|(_, bindings)| bindings)
-            .flat_map(|(_, actions)| actions)
-            .for_each(project),
-        _ => return None,
+            .flat_map(|session| session.panes.panes.values_mut())
+            .flatten()
+            .for_each(make_pane_paths_readable),
+        _ => {},
     }
-    Some(event)
+    event
+}
+
+fn project_keybinds(keybinds: &mut KeybindsVec) {
+    keybinds
+        .iter_mut()
+        .flat_map(|(_, bindings)| bindings)
+        .flat_map(|(_, actions)| actions)
+        .for_each(project_action);
+}
+
+fn project_action(action: &mut Action) {
+    if let Cow::Owned(projected) = action.for_plugin_event() {
+        *action = projected;
+    }
+}
+
+/// Put the paths of a pane that are not UTF-8 in their `to_string_lossy()` form.
+pub fn make_pane_paths_readable(pane: &mut PaneInfo) {
+    if let PaneTarget::Bubblewrap { root } = &mut pane.process.target {
+        make_readable(root);
+    }
+    if let Some(tabs) = &mut pane.pane_tabs {
+        make_tab_paths_readable(tabs);
+    }
+}
+
+fn make_tab_paths_readable(group: &mut PaneTabsInfo) {
+    group
+        .tabs
+        .iter_mut()
+        .filter_map(|tab| tab.descriptor.initial_cwd.as_mut())
+        .for_each(make_readable);
+}
+
+fn make_readable(path: &mut PathBuf) {
+    if let Cow::Owned(readable) = path.to_string_lossy() {
+        *path = readable.into();
+    }
 }
 
 /// Decode an owned bare event with compact markers or legacy arrays in typed fields.

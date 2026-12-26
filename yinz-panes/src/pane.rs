@@ -385,6 +385,11 @@ pub trait TerminalPaneOps: TerminalPaneIo {
     fn set_last_hook_at_ms(&mut self, at: i64);
     fn last_agent_cwd(&self) -> Option<&str>;
     fn last_agent_session_id(&self) -> Option<&str>;
+    /// The folder that the conversation of [`last_agent_session_id`](Self::last_agent_session_id)
+    /// started in, if it is known. A provider can find the conversation from there, while
+    /// [`last_agent_cwd`](Self::last_agent_cwd) follows the agent to other folders.
+    fn agent_start_cwd(&self) -> Option<&str>;
+    fn set_agent_start_cwd(&mut self, cwd: Option<String>);
     fn last_agent_kind(&self) -> Option<&str>;
     /// Counts user input delivered to this pane, independent of its current tab.
     fn agent_input_revision(&self) -> u64;

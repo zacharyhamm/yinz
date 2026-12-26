@@ -479,6 +479,7 @@ pub(crate) fn archived(id: &str, host: &str, session: &str, started_at_ms: i64) 
         session_id: id.into(),
         origin_run_id: None,
         previous_run_id: None,
+        start_cwd: None,
         kind: "codex".into(),
         cwd: Some("/work/tree".into()),
         host: None,

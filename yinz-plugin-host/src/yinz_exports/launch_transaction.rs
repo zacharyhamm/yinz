@@ -1,7 +1,8 @@
 //! Session launch coordination and durable, secret-free receipts. Runs on host workers.
 use super::{
     agent_control::{
-        finish_spawn, prepare_automation_agent, prepare_new_project_agent, NewProjectProgress,
+        finish_spawn, prepare_automation_agent, prepare_new_project_agent,
+        refuse_unusable_automation_reuse, NewProjectProgress,
     },
     agent_launch::{spawn_agent_prepared_with_gate, AgentSpawnError, OpeningPromptPolicy},
 };
@@ -323,6 +324,7 @@ pub(super) fn launch_with_prepare(
     title: Option<String>,
     prepare: Option<Preparation<'_>>,
 ) -> AgentResponse {
+    let automation = prepare.is_none().then(|| request.clone());
     launch_with_preflight(
         id,
         request,
@@ -334,6 +336,9 @@ pub(super) fn launch_with_prepare(
         title,
         LaunchSource::Cli,
         |_| {
+            if let Some(request) = automation {
+                refuse_unusable_automation_reuse(&request, data)?;
+            }
             Ok(LaunchPreflight {
                 prepare,
                 ..Default::default()

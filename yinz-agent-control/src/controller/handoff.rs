@@ -190,6 +190,7 @@ impl super::AgentController {
             events: self.agent_event_tracking(pane),
             input_consumed,
             agent,
+            agent_start_cwd: host.agent_start_cwd(pane),
             input_revision: host.agent_input_revision(pane),
             lifecycle,
             dialog_input: self.agent_dialog_inputs.get(&pane).cloned(),
@@ -330,7 +331,14 @@ impl super::AgentController {
                 // record while the destination command synthesized a new Busy record.
                 self.claude.permission_waits.remove(&pane);
                 let staged = self.stage_agent(host, pane, agent, false, false);
-                (!matches!(staged, super::reports::AgentUpdate::Missing)).then_some(tracking)
+                if matches!(staged, super::reports::AgentUpdate::Missing) {
+                    return None;
+                }
+                // The pane took the folder that the agent is in now for the start. Correct that
+                // before anything saves the pane, also when the source does not know the start.
+                let start = tracking.as_ref().and_then(|t| t.agent_start_cwd.clone());
+                host.set_agent_start_cwd(pane, start);
+                Some(tracking)
             });
         // Restore independently of identity/tracking availability or acceptance.
         if let Some(state) = self.pending_terminal_states.remove(&pane) {

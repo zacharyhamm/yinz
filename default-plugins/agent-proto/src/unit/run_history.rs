@@ -100,6 +100,7 @@ pub(super) fn run(id: &str, kind: &str, session: &str, started_at_ms: i64) -> Ag
         host_id: HostId::new(HOST),
         origin_run_id: None,
         previous_run_id: None,
+        start_cwd: None,
         session_id: id.to_owned(),
         kind: kind.to_owned(),
         cwd: Some("/work/agent".to_owned()),

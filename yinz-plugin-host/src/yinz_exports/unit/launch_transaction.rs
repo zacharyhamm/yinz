@@ -1470,3 +1470,135 @@ fn modal_provider(available: bool) {
         assert!(!root.path().join(".worktrees/review").exists());
     }
 }
+
+/// A repository whose `review` branch is checked out in a worktree that is gone, and a request to
+/// join that worktree.
+fn missing_worktree() -> (
+    tempfile::TempDir,
+    DataAccess,
+    LaunchRequest,
+    std::path::PathBuf,
+) {
+    let (root, data, mut request) = repository();
+    let gone = root.path().canonicalize().unwrap().join("review-folder");
+    let added = Command::new("git")
+        .arg("-C")
+        .arg(root.path())
+        .args(["worktree", "add", "-q", "-b", "review"])
+        .arg(&gone)
+        .output()
+        .unwrap();
+    assert!(added.status.success(), "{added:?}");
+    std::fs::remove_dir_all(&gone).unwrap();
+    request.spec.reuse = Some(true);
+    (root, data, request, gone)
+}
+
+impl Host {
+    fn assert_untouched(&self) {
+        assert!(self.resolutions.lock().is_empty(), "no tab was asked for");
+        assert!(self.commands.lock().is_empty(), "no agent was started");
+        // The fixture records a gate for every reserved pane.
+        assert!(self.senders.launches.gates.lock().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn launch_transaction_refuses_a_missing_worktree_before_it_reserves_a_pane() {
+    for (placement, worktree) in [
+        (AgentPlacement::NewTab(None), None),
+        (AgentPlacement::NewTab(None), Some(false)),
+        (AgentPlacement::Automatic, Some(true)),
+    ] {
+        let (_root, data, mut request, gone) = missing_worktree();
+        request.placement = placement;
+        request.spec.worktree = worktree;
+        let host = Host::new(false, true, false);
+        let id = format!("{}.missing-worktree", server_instance());
+        let ask = || {
+            launch(
+                id.clone(),
+                request.clone(),
+                crate::ClientId::new(1),
+                &host.senders,
+                &data,
+            )
+        };
+        let refused = ask();
+        assert_eq!(refused.outcome, AgentOutcome::Rejected, "{refused:?}");
+        let message = refused.message.unwrap();
+        assert!(message.contains(gone.to_str().unwrap()), "{message}");
+        assert!(message.contains("git worktree prune"), "{message}");
+        let receipt = refused.launch.unwrap();
+        assert_eq!(receipt.outcome, LaunchOutcome::Rejected);
+        assert_eq!(receipt.process, ProcessState::NotStarted);
+        // The same launch ID answers from its receipt, also when the folder is back.
+        std::fs::create_dir(&gone).unwrap();
+        std::fs::write(gone.join(".git"), "").unwrap();
+        assert_eq!(ask().launch.unwrap(), receipt);
+        host.assert_untouched();
+    }
+}
+
+#[test]
+fn launch_transaction_plugin_spawn_refuses_a_missing_worktree_before_it_reserves_a_pane() {
+    let (root, data, request, gone) = missing_worktree();
+    let host = Host::new(false, true, false);
+    let mut env = crate::test_env::test_env();
+    env.senders = host.senders.clone();
+    env.data_access = Arc::new(data);
+    env.plugin_cwd = root.path().to_owned();
+    *env.permissions.lock().unwrap() = Some(std::collections::HashSet::from([
+        yinz_types::data::PermissionType::RunCommands,
+    ]));
+    let spawn = yinz_types::data::PluginCommand::SpawnAgent {
+        spec: request.spec,
+        source_directory: None,
+        cwd: None,
+        name: None,
+        context: Default::default(),
+        start_suppressed: false,
+    };
+    let Err(error) = super::super::run_plugin_command(&mut env, spawn) else {
+        panic!("the worktree is gone");
+    };
+    let error = format!("{error:#}");
+    assert!(error.contains(gone.to_str().unwrap()), "{error}");
+    host.assert_untouched();
+}
+
+/// The folder can also disappear after its preparation. Both pty backends call `prepare_command`,
+/// which must refuse the start instead of choosing another folder.
+#[test]
+fn launch_transaction_agent_command_refuses_a_folder_that_disappeared() {
+    let (_root, data, request) = repository();
+    let host = Host::new(false, true, false);
+    let launched = |name: &str, request: LaunchRequest| {
+        let response = launch(
+            format!("{}.{name}", server_instance()),
+            request,
+            crate::ClientId::new(1),
+            &host.senders,
+            &data,
+        );
+        let outcome = response.launch.as_ref().unwrap().outcome;
+        assert_eq!(outcome, LaunchOutcome::Started, "{response:?}");
+        host.commands.lock().last().unwrap().clone()
+    };
+    let command = launched("missing-folder", request.clone());
+    let cwd = command.cwd.clone().unwrap();
+    let prepared = yinz_process::command::prepare_command(&command).unwrap();
+    assert_eq!(prepared.get_current_dir(), Some(cwd.as_path()));
+    std::fs::remove_dir_all(&cwd).unwrap();
+    let error = yinz_process::command::prepare_command(&command).unwrap_err();
+    let error = format!("{error:#}");
+    assert!(error.contains(cwd.to_str().unwrap()), "{error}");
+
+    // The folder of an SSH agent is on the other machine.
+    let mut remote = request;
+    remote.spec.branch = None;
+    remote.spec.allow_outside_worktree = Some(true);
+    remote.cwd = Some("/srv/project".into());
+    remote.remote_host = Some("build".into());
+    assert!(!launched("remote", remote).require_cwd);
+}

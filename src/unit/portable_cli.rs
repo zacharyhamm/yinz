@@ -1394,6 +1394,31 @@ fn background_operations_data_revisions_and_waits_work_without_chat() {
             assert_eq!(report["repair"]["messages"][0]["text"], "recovered");
         }
     }
+    // The agent moved to another folder, but Claude keeps the transcript under the first one.
+    let run = json!({"id":"claude:moved","pane_id":43,"host_id":host,"yinz_session_name":"portable-test","kind":"claude","session_id":"moved","cwd":"/repo/sub","start_cwd":"/repo","started_at_ms":1,"ended_at_ms":2,"revision":0,"entries":[]});
+    let archived = Mutation::put("agent_run")
+        .uid("claude:moved")
+        .expect_rev(yinz_types::plugin_data::REV_ABSENT)
+        .set("pane_id", 43_i64)
+        .set("session_id", "moved")
+        .set("host_id", host.clone())
+        .set("yinz_session_name", "portable-test")
+        .set("kind", "claude")
+        .set("active", false)
+        .set("started_at_ms", 1_i64)
+        .set("header", run.to_string())
+        .set("payload", run.to_string())
+        .build();
+    success(apply(json!([archived])));
+    std::fs::write(project.join("moved.jsonl"), "").unwrap();
+    let report = success(
+        session
+            .cmd(&["agent", "history-repair", "claude:moved"])
+            .env("CLAUDE_CONFIG_DIR", session.0.path())
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(report["repair"]["added"], 0, "{report}");
     success(apply(json!([guarded(rev)])));
     failure(apply(json!([guarded(rev)])), "revision");
     let fresh =

@@ -303,6 +303,14 @@ pub(crate) const B_BYTES: usize = POST_OVERHEAD + 23 + 43;
 
 impl Live {
     pub(crate) fn start(source: &str, trace: Option<&crate::plugin_process::peer::Trace>) -> Self {
+        Self::start_script("host-worker", source, trace)
+    }
+
+    fn start_script(
+        script: &str,
+        source: &str,
+        trace: Option<&crate::plugin_process::peer::Trace>,
+    ) -> Self {
         LazyLock::force(&INSTALL);
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().canonicalize().unwrap().join("worker.kdl");
@@ -313,7 +321,7 @@ impl Live {
             0
         });
         let _trace = trace.map(|t| t.observe(&path));
-        let spec = { crate::plugin_process::peer::spec(&path, "host-worker") };
+        let spec = crate::plugin_process::peer::spec(&path, script);
         let observations = Observations::new(&path);
         let mut env = crate::test_env::test_env();
         env.plugin_config.path = path.with_file_name("plugin.kdl");
@@ -571,6 +579,31 @@ fn ordinary_named_worker_binding() {
         matches!(crate::test_env::notification(g,actor,Event::InputReceived),PluginInstruction::PluginEvent(_,_,generation,_) if generation==g)
     );
     trace.check(g, &["Tick", "Message", "Tick"], 3);
+}
+
+#[test]
+fn a_worker_gets_the_event_after_one_that_cannot_be_sent() {
+    let trace = crate::plugin_process::peer::Trace::default();
+    let mut w = Live::start_script("host-worker-event", "", Some(&trace));
+    w.bind();
+    for _ in 0..2 {
+        let too_large = crate::plugin_process::peer::too_large();
+        w.send(Message::Event(w.actor, too_large, None));
+        // The worker is as busy as before a skipped event.
+        w.turn(true, 0, 0);
+    }
+    w.send(Message::Event(w.actor, Event::ConfigWasWrittenToDisk, None));
+    w.turn(false, 0, 0);
+    trace.check(w.generation, &["Event"], 1);
+    let skipped = w
+        .records()
+        .into_iter()
+        .filter(|(level, line)| {
+            *level == log::Level::Error && line.contains("skipped the event RunCommandResult")
+        })
+        .count();
+    assert_eq!(skipped, 1, "one line for each type: {:?}", w.records());
+    w.finish(true);
 }
 
 impl Workers {

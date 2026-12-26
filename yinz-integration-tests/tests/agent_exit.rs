@@ -245,6 +245,39 @@ fn refused_cleanup_keeps_the_worktree_and_restarts_the_same_pane() {
 }
 
 #[test]
+fn ignored_files_that_change_after_the_confirmation_keep_the_worktree() {
+    let fixture = Fixture::new();
+    let revision = fixture.revision("refs/heads/topic");
+    fs::write(fixture.repo().join(".git/info/exclude"), "*.env\n").unwrap();
+    let (local, other) = (
+        fixture.topic().join("local.env"),
+        fixture.topic().join("other.env"),
+    );
+    fs::write(&local, "only here").unwrap();
+    let mut yinz = fixture.exited_agent();
+
+    yinz.send_stdin(DELETE);
+    wait_for_text(&yinz, "Also deletes 1 ignored entry: local.env");
+    wait_for_text(&yinz, CONFIRM);
+    fs::write(&other, "also only here").unwrap();
+    yinz.send_stdin(DELETE);
+    wait_for_text(&yinz, "The ignored files changed");
+    fixture.assert_preserved(&revision);
+    assert_eq!(fs::read_to_string(&local).unwrap(), "only here");
+    assert_eq!(fs::read_to_string(&other).unwrap(), "also only here");
+
+    yinz.send_stdin(DELETE);
+    wait_for_text(
+        &yinz,
+        "Also deletes 2 ignored entries: local.env, other.env",
+    );
+    wait_for_text(&yinz, CONFIRM);
+    yinz.send_stdin(DELETE);
+    wait_for("the worktree to be removed", || !fixture.topic().exists());
+    yinz.quit();
+}
+
+#[test]
 fn a_base_that_is_another_name_of_the_branch_proves_nothing() {
     let fixture = Fixture::new();
     fixture.commit_topic();

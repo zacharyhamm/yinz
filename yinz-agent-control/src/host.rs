@@ -125,6 +125,9 @@ pub trait AgentHost {
         &self,
     ) -> Option<yinz_runtime::channels::SenderWithContext<yinz_bus::screen::ScreenInstruction>>;
     fn set_agent(&mut self, pane: PaneId, agent: Option<AgentInfo>) -> bool;
+    /// The folder that the pane's agent conversation started in, if it is known.
+    fn agent_start_cwd(&self, pane: PaneId) -> Option<String>;
+    fn set_agent_start_cwd(&mut self, pane: PaneId, cwd: Option<String>);
     fn write_key(
         &mut self,
         pane: PaneId,

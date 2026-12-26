@@ -485,6 +485,101 @@ fn start_link(root: &std::path::Path) -> RunningPlugin {
     link
 }
 
+/// A folder whose name is not UTF-8, or a command that printed more than a plugin can be sent,
+/// says nothing about the plugin. It must stay available and see what comes next.
+#[cfg(unix)]
+#[test]
+fn an_event_that_cannot_be_encoded_leaves_the_plugin_running() {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+    use yinz_types::compact_bytes::MAX_BYTES;
+
+    let _owner = crate::reply_verifier::direct();
+    let root = tempfile::tempdir().unwrap();
+    let client = ClientId::new(1);
+    let pane = PaneId::Terminal(yinz_types::internal_ids::TerminalId::new(7));
+    let moved = |path: &OsStr| Event::CwdChanged(pane, PathBuf::from(path), vec![client]);
+    let too_large = vec![0; MAX_BYTES + 1];
+    for (name, event) in [
+        ("path", moved(OsStr::from_bytes(b"/work/caf\xe9"))),
+        (
+            "output",
+            Event::RunCommandResult(Some(0), too_large, vec![], Default::default()),
+        ),
+    ] {
+        let mut link = start_link(root.path());
+        let (sender, screen) = yinz_runtime::channels::unbounded();
+        link.env_mut().senders.to_screen =
+            Some(yinz_runtime::channels::SenderWithContext::new(sender));
+        let senders = link.env().senders.clone();
+        let batch = [event, moved(root.path().as_os_str())]
+            .map(|event| (client, event, EventAdmission::Standard));
+        let result = apply_events_to_plugin(
+            link.env().plugin_id,
+            &[],
+            &mut link,
+            &batch,
+            &mut vec![],
+            senders,
+        );
+        assert!(
+            !link.is_unavailable(),
+            "{name}: the plugin was marked failed: {:#}",
+            result.unwrap_err()
+        );
+        let highlighted = screen.try_iter().any(|(instruction, _)| {
+            matches!(
+                instruction,
+                ScreenInstruction::SetPluginRegexHighlights { .. }
+            )
+        });
+        assert!(highlighted, "{name}: the next event was not delivered");
+    }
+}
+
+/// An event can be encoded and still not fit in a frame. Nothing was sent then either.
+#[test]
+fn an_event_that_does_not_fit_in_a_frame_leaves_the_plugin_running() {
+    let _owner = crate::reply_verifier::direct();
+    let root = tempfile::tempdir().unwrap();
+    let mut link = start_link(root.path());
+    // JSON writes each of these characters as six bytes.
+    let text = "\u{1}".repeat(yinz_plugin_protocol::v1::MAX_FRAME / 6 + 1);
+    let large = Event::CustomMessage("large".into(), text);
+    let generation = link.generation();
+    for _ in 0..2 {
+        assert!(!link.update(&large).unwrap());
+    }
+    link.update(&Event::ConfigWasWrittenToDisk).unwrap();
+    link.check_running().unwrap();
+    assert_eq!(link.generation(), generation);
+    assert!(!link.is_unavailable());
+}
+
+/// Only an event that was not sent is skipped. A plugin that dies on an event has failed.
+#[test]
+fn a_plugin_that_dies_on_an_event_is_marked_failed() {
+    let _owner = crate::reply_verifier::direct();
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().canonicalize().unwrap().join("plugin.kdl");
+    // The script reads the event, calls the host and panics.
+    let process = crate::plugin_process::PluginProcess::start(
+        crate::plugin_process::peer::spec(&path, "host-interrupt"),
+        crate::test_env::test_env(),
+        Default::default(),
+    )
+    .unwrap();
+    let mut plugin = RunningPlugin::new(process, 5, 40);
+    let event = (
+        ClientId::new(1),
+        Event::ConfigWasWrittenToDisk,
+        EventAdmission::Standard,
+    );
+    let senders = plugin.env().senders.clone();
+    let id = plugin.env().plugin_id;
+    apply_events_to_plugin(id, &[], &mut plugin, &[event], &mut vec![], senders).unwrap_err();
+    assert!(plugin.is_unavailable());
+}
+
 /// `/tmp` in text that a program printed is the host's `/tmp`, not the plugin's own.
 #[test]
 fn a_clicked_file_in_the_temporary_folder_is_the_file_that_opens() {

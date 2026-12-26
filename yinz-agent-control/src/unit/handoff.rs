@@ -22,6 +22,7 @@ fn adoption_remaps_consumption_and_permission_thresholds_independently() {
                     session_id: Some(conversation.clone()),
                     run_id: None,
                 },
+                agent_start_cwd: None,
                 input_revision: 7,
                 input_consumed: None,
                 events: EventTrackingHandoff::default(),

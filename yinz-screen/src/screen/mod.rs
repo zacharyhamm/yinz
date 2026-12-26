@@ -545,10 +545,20 @@ impl LayoutPurpose {
     fn apply_agent(
         self,
         pane: PaneLayoutMetadata,
-        agent: Option<&yinz_types::agent::AgentInfo>,
+        terminal: Option<&dyn yinz_panes::pane::TerminalPaneOps>,
     ) -> PaneLayoutMetadata {
         match self {
-            LayoutPurpose::SessionSave => pane.with_resumable_agent(agent),
+            LayoutPurpose::SessionSave => {
+                let agent = terminal.and_then(|term| {
+                    let mut agent = term.agent_info()?.clone();
+                    // The provider may not find the conversation from the folder it moved to.
+                    if let Some(start) = term.agent_start_cwd() {
+                        agent.cwd = Some(start.to_owned());
+                    }
+                    Some(agent)
+                });
+                pane.with_resumable_agent(agent.as_ref())
+            },
             LayoutPurpose::Dump => pane.without_resume_agent(),
             LayoutPurpose::Warp => pane,
         }
@@ -4760,10 +4770,7 @@ impl Screen {
                         },
                     );
                     project(p, &mut pane)?;
-                    Some((
-                        pane_id,
-                        purpose.apply_agent(pane, p.terminal().and_then(|term| term.agent_info())),
-                    ))
+                    Some((pane_id, purpose.apply_agent(pane, p.terminal())))
                 })
                 .collect();
             let floating_panes: Vec<(PaneId, PaneLayoutMetadata)> = if for_warp {
@@ -4823,10 +4830,7 @@ impl Screen {
                     },
                 );
                 project(p, &mut pane)?;
-                Some((
-                    pane_id,
-                    purpose.apply_agent(pane, p.terminal().and_then(|term| term.agent_info())),
-                ))
+                Some((pane_id, purpose.apply_agent(pane, p.terminal())))
             })
             .collect();
             (tiled_panes, floating_panes, hide_floating_panes)

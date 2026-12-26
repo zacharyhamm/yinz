@@ -914,3 +914,62 @@ fn superseded_split_report_cannot_record_a_prompt_on_the_next_process() {
     assert!(!words(&server.held(X).run).contains(&"old process"));
     assert_eq!(words(&server.held(Y).run), ["new process"]);
 }
+
+/// Claude keeps a conversation under the folder it was started in, and its hooks name the folder
+/// the agent works in now.
+#[test]
+fn an_ended_run_resumes_in_the_folder_where_its_conversation_started() {
+    let db = Db::new();
+    let (mut server, _) = Server::started(&db, vec![agent(7, "x")]);
+    for (mut hook, cwd) in [
+        (start("x", "startup"), "/work"),
+        (prompt("x", "look into the parser"), "/work"),
+        (event("Stop", "x", json!({})), "/work/crates/parser"),
+        (end("x", &[]), "/work/crates/parser"),
+    ] {
+        hook["cwd"] = json!(cwd);
+        server.hook(7, hook);
+    }
+    let run = server.held(X).run.header();
+    let directory = agent_proto::launch::resume_directory(&run, &run.host_id, |_| true);
+    assert_eq!(directory.unwrap(), "/work");
+}
+
+#[test]
+fn a_conversation_after_a_context_clear_has_its_own_start_folder() {
+    let db = Db::new();
+    let (mut server, _) = Server::started(&db, vec![agent(7, "x")]);
+    let at = |mut hook: serde_json::Value, cwd: &str| {
+        hook["cwd"] = json!(cwd);
+        hook
+    };
+    server.hook(7, at(start("x", "startup"), "/work"));
+    server.hook(7, at(prompt("x", "go"), "/work/sub"));
+    server.update(vec![agent(7, "y")]);
+    server.hook(7, at(start("y", "clear"), "/work/sub"));
+    server.hook(7, at(prompt("y", "go"), "/elsewhere"));
+    for (run, start, cwd) in [(X, "/work", "/work/sub"), (Y, "/work/sub", "/elsewhere")] {
+        let run = &server.held(run).run;
+        assert_eq!(run.start_cwd.as_deref(), Some(start));
+        assert_eq!(run.cwd.as_deref(), Some(cwd));
+    }
+}
+
+/// The folder of the event that names the conversation is the start, not that of an earlier one.
+#[test]
+fn a_run_gets_its_start_folder_with_its_session() {
+    let db = Db::new();
+    let (mut server, _) = Server::started(&db, vec![record(7, json!({}))]);
+    let mut unnamed = prompt("", "first");
+    unnamed["cwd"] = json!("/before");
+    server.hook(7, unnamed);
+    let run = server.bound()[0].1.to_owned();
+    assert_eq!(server.held(&run).run.start_cwd, None);
+    for cwd in ["/work", "/work/sub"] {
+        let mut named = prompt("x", cwd);
+        named["cwd"] = json!(cwd);
+        server.hook(7, named);
+        assert_eq!(server.held(&run).run.start_cwd.as_deref(), Some("/work"));
+    }
+    assert_eq!(server.held(&run).run.session_id, "x");
+}

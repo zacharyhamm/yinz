@@ -114,6 +114,11 @@ pub(super) fn spawn_agent(
                     .as_ref()
                     .map(|p| p.plan(spec).map(|pair| pair.0))
                     .transpose()?;
+                let plan = move |spec: &AgentSpawnSpec| match &provider {
+                    Some(p) => p.plan(spec),
+                    None => yinz_agent_runtime::launch::plan(spec),
+                };
+                refuse_unusable_reuse(spec, &source, &env.data_access, &plan)?;
                 Ok(super::launch_transaction::LaunchPreflight {
                     placeholder,
                     source_pane: None,
@@ -125,10 +130,7 @@ pub(super) fn spawn_agent(
                             cwd,
                             &env.data_access,
                             &env.server_session.current(),
-                            |spec| match &provider {
-                                Some(p) => p.plan(spec),
-                                None => yinz_agent_runtime::launch::plan(spec),
-                            },
+                            plan,
                         )
                     })),
                 })
@@ -298,10 +300,7 @@ pub(super) fn prepare_agent_with_plan(
     };
 
     apply_project_worktree_dir(&mut checkout, spec.worktree_dir.as_deref(), &source, || {
-        data_access.plugin_data().fetch(
-            project_data::store::SHARED,
-            &project_data::store::project_list_request(),
-        )
+        project_rows(data_access)
     })?;
     let requested_branch = match &checkout {
         GitCheckout::NewBranch { branch, .. } | GitCheckout::NewWorktree { branch, .. } => {
@@ -628,7 +627,9 @@ pub(super) fn spawn_agent_prepared_with_gate(
     resources.created_tab_id = destination.as_ref().filter(|p| p.created).map(|p| p.tab_id);
     before_start(&resources, &prepared.git)?;
     let command = prepared.command;
-    let action: RunCommand = RunCommandAction {
+    // Another folder is no substitute for the prepared one, which can disappear at any time.
+    let require_cwd = !command.target.is_remote();
+    let mut action: RunCommand = RunCommandAction {
         command: command.path,
         args: command.args,
         cwd: command.cwd,
@@ -639,6 +640,7 @@ pub(super) fn spawn_agent_prepared_with_gate(
         ..Default::default()
     }
     .into();
+    action.require_cwd = require_cwd;
     let (tx, rx) = oneshot::channel();
     let mut completion = NotificationEnd::new(tx);
     completion.set_affected_pane_id(slot.pane_id);
@@ -1014,6 +1016,74 @@ pub(super) fn prepare_git_checkout_in(
     )
 }
 
+/// The checkout that Git work for `checkout` starts from.
+fn checkout_root(source: &Path, checkout: &GitCheckout) -> Result<PathBuf, String> {
+    match checkout {
+        // Anchor new worktrees to the primary entry, including when the repository is bare.
+        GitCheckout::NewWorktree { .. } => primary_worktree(source),
+        GitCheckout::Current | GitCheckout::NewBranch { .. } => {
+            let output = process::Command::new("git")
+                .arg("-C")
+                .arg(source)
+                .args(["rev-parse", "--show-toplevel"])
+                .output()
+                .map_err(|error| format!("failed to run git: {error}"))?;
+            if !output.status.success() {
+                return Err(git_error("find the repository root", &output.stderr));
+            }
+            Ok(PathBuf::from(
+                String::from_utf8_lossy(&output.stdout).trim(),
+            ))
+        },
+    }
+}
+
+/// Whether the launch joins a checkout that already exists.
+pub(super) fn may_reuse(spec: &AgentSpawnSpec) -> bool {
+    spec.reuse.unwrap_or(false) && spec.branch.is_some()
+}
+
+/// Refuse a launch that would join a checkout no agent can work in, before a pane is reserved
+/// for it. This only reads. The preparation looks again, since the folder can disappear in
+/// between, and reports every other problem.
+pub(super) fn refuse_unusable_reuse(
+    spec: &AgentSpawnSpec,
+    source: &Path,
+    data_access: &DataAccess,
+    plan: impl Fn(&AgentSpawnSpec) -> Result<(CommandToRun, GitCheckout), String>,
+) -> Result<(), String> {
+    if !may_reuse(spec) {
+        return Ok(());
+    }
+    let lookup = || -> Result<(), LookupError> {
+        let (_, mut checkout) = plan(spec)?;
+        let dir = spec.worktree_dir.as_deref();
+        apply_project_worktree_dir(&mut checkout, dir, source, || project_rows(data_access))?;
+        let root = checkout_root(source, &checkout)?;
+        match checkout {
+            GitCheckout::Current => {},
+            GitCheckout::NewBranch { branch, .. } => {
+                worktree_holding(&root, &branch)?;
+            },
+            GitCheckout::NewWorktree { branch, path, .. } => {
+                worktree_at_or_holding(&root, &root.join(path), &branch)?;
+            },
+        }
+        Ok(())
+    };
+    match lookup() {
+        Err(LookupError::Unusable(refusal)) => Err(refusal),
+        Ok(()) | Err(LookupError::Failed(_)) => Ok(()),
+    }
+}
+
+fn project_rows(data_access: &DataAccess) -> Result<yinz_types::data::DataRows, DataError> {
+    data_access.plugin_data().fetch(
+        project_data::store::SHARED,
+        &project_data::store::project_list_request(),
+    )
+}
+
 pub(super) fn prepare_git_checkout_in_tracked(
     source_directory: PathBuf,
     checkout: GitCheckout,
@@ -1035,22 +1105,7 @@ pub(super) fn prepare_git_checkout_in_tracked(
         });
         Ok::<(), String>(())
     };
-    let root = match checkout {
-        // Anchor new worktrees to the primary entry, including when the repository is bare.
-        GitCheckout::NewWorktree { .. } => primary_worktree(&source_directory)?,
-        GitCheckout::Current | GitCheckout::NewBranch { .. } => {
-            let output = process::Command::new("git")
-                .arg("-C")
-                .arg(&source_directory)
-                .args(["rev-parse", "--show-toplevel"])
-                .output()
-                .map_err(|error| format!("failed to run git: {error}"))?;
-            if !output.status.success() {
-                return Err(git_error("find the repository root", &output.stderr));
-            }
-            PathBuf::from(String::from_utf8_lossy(&output.stdout).trim())
-        },
-    };
+    let root = checkout_root(&source_directory, &checkout)?;
     match checkout {
         GitCheckout::Current => {
             guard.check(&root)?;
@@ -1068,15 +1123,9 @@ pub(super) fn prepare_git_checkout_in_tracked(
                 // A branch checked out somewhere else cannot be switched to here -
                 // git allows one checkout of a branch at a time - so the agent goes
                 // to the worktree already holding it rather than nowhere at all.
-                if let Some(worktree) = worktree_holding(&root, &branch)? {
-                    guard.check(&worktree)?;
-                    return Ok(PreparedCheckout {
-                        created_branch: false,
-                        created_worktree: false,
-                        reused_worktree: true,
-                        path: worktree,
-                        branch: Some(branch),
-                    });
+                if let Some(existing) = worktree_holding(&root, &branch)? {
+                    guard.check(&existing.path)?;
+                    return Ok(existing.reused());
                 }
             }
             // Every route left lands in `root` - this checkout moves to the branch - so
@@ -1122,36 +1171,12 @@ pub(super) fn prepare_git_checkout_in_tracked(
         },
         GitCheckout::NewWorktree { branch, base, path } => {
             validate_git_names(&root, &branch, &base)?;
-            let path = if path.is_absolute() {
-                path
-            } else {
-                root.join(path)
-            };
+            // An absolute path replaces the root.
+            let path = root.join(path);
             if reuse {
-                // The path first, because it is the more specific of the two ways a
-                // request can already be satisfied: a worktree sitting there is the
-                // folder the caller named, whatever branch it happens to hold, and
-                // nothing about it is changed. That branch is what is answered - the
-                // one asked for was not used - and a detached checkout holds none.
-                if let Some(existing) = worktree_at(&root, &path)? {
+                if let Some(existing) = worktree_at_or_holding(&root, &path, &branch)? {
                     guard.check(&existing.path)?;
-                    return Ok(PreparedCheckout {
-                        created_branch: false,
-                        created_worktree: false,
-                        reused_worktree: true,
-                        path: existing.path,
-                        branch: existing.branch,
-                    });
-                }
-                if let Some(existing) = worktree_holding(&root, &branch)? {
-                    guard.check(&existing)?;
-                    return Ok(PreparedCheckout {
-                        created_branch: false,
-                        created_worktree: false,
-                        reused_worktree: true,
-                        path: existing,
-                        branch: Some(branch),
-                    });
+                    return Ok(existing.reused());
                 }
                 let path_string = path.to_string_lossy().into_owned();
                 // An existing branch already has a history, so it is checked out as
@@ -1393,10 +1418,24 @@ pub(super) fn primary_worktree(root: &std::path::Path) -> Result<PathBuf, String
 ///
 /// `branch` is `None` for a detached head and for the bare entry a bare
 /// repository lists first - neither can be reused for a branch request.
+#[derive(Debug)]
 pub(super) struct Worktree {
     bare: bool,
     pub(super) path: PathBuf,
     pub(super) branch: Option<String>,
+}
+
+impl Worktree {
+    /// The checkout as it stands, for an agent that joins the work in it.
+    fn reused(self) -> PreparedCheckout {
+        PreparedCheckout {
+            created_branch: false,
+            created_worktree: false,
+            reused_worktree: true,
+            path: self.path,
+            branch: self.branch,
+        }
+    }
 }
 
 /// Existing checkouts offered for launching. A bare repository has no working
@@ -1492,18 +1531,81 @@ pub(super) fn parse_worktrees(porcelain: &[u8]) -> Vec<Worktree> {
 pub(super) fn worktree_at(
     root: &std::path::Path,
     path: &std::path::Path,
-) -> Result<Option<Worktree>, String> {
-    Ok(worktrees(root)?
-        .into_iter()
-        .find(|worktree| same_path(&worktree.path, path)))
+) -> Result<Option<Worktree>, LookupError> {
+    existing_worktree(root, |worktree| same_path(&worktree.path, path))
 }
 
 /// The checkout that has `branch` out, if any has.
-fn worktree_holding(root: &std::path::Path, branch: &str) -> Result<Option<PathBuf>, String> {
-    Ok(worktrees(root)?
-        .into_iter()
-        .find(|worktree| worktree.branch.as_deref() == Some(branch))
-        .map(|worktree| worktree.path))
+fn worktree_holding(root: &std::path::Path, branch: &str) -> Result<Option<Worktree>, LookupError> {
+    existing_worktree(root, |worktree| worktree.branch.as_deref() == Some(branch))
+}
+
+/// The checkout that already satisfies a request for a worktree.
+///
+/// The path first, because it is the more specific of the two ways: a worktree sitting there is
+/// the folder the caller named, whatever branch it happens to hold, and nothing about it is
+/// changed. That branch is what is answered - the one asked for was not used - and a detached
+/// checkout holds none.
+fn worktree_at_or_holding(
+    root: &std::path::Path,
+    path: &std::path::Path,
+    branch: &str,
+) -> Result<Option<Worktree>, LookupError> {
+    match worktree_at(root, path)? {
+        Some(existing) => Ok(Some(existing)),
+        None => worktree_holding(root, branch),
+    }
+}
+
+/// Why there is no checkout to work in.
+#[derive(Debug)]
+pub(super) enum LookupError {
+    /// The lookup itself failed.
+    Failed(String),
+    /// Git lists the checkout, but no agent can work in it.
+    Unusable(String),
+}
+
+impl From<String> for LookupError {
+    fn from(message: String) -> Self {
+        Self::Failed(message)
+    }
+}
+
+impl From<LookupError> for String {
+    fn from(error: LookupError) -> Self {
+        match error {
+            LookupError::Failed(message) | LookupError::Unusable(message) => message,
+        }
+    }
+}
+
+/// The first listed checkout that `matches`. Git lists a linked worktree until it is pruned, even
+/// when its folder is gone. Yinz does not prune: the folder can be on a drive that is not mounted.
+fn existing_worktree(
+    root: &std::path::Path,
+    matches: impl Fn(&Worktree) -> bool,
+) -> Result<Option<Worktree>, LookupError> {
+    let listed = worktrees(root)?.into_iter().enumerate();
+    let Some((index, worktree)) = listed.into_iter().find(|(_, worktree)| matches(worktree)) else {
+        return Ok(None);
+    };
+    if worktree.bare || worktree.path.join(".git").exists() {
+        return Ok(Some(worktree));
+    }
+    let path = worktree.path.display();
+    Err(LookupError::Unusable(if index == 0 {
+        // With --separate-git-dir, Git cannot name the primary checkout from a linked one.
+        format!(
+            "{path} holds the Git data of the primary checkout and is not a working folder; \
+             start the agent from the primary checkout"
+        )
+    } else {
+        format!(
+            "the folder of the worktree {path} is missing; restore it, or run \
+             `git worktree prune` to forget the worktree"
+        )
+    }))
 }
 
 /// Whether `branch` is a local branch of this repository.
@@ -1524,10 +1626,10 @@ pub(super) fn branch_exists(root: &std::path::Path, branch: &str) -> bool {
 /// Whether two paths name the same folder.
 ///
 /// Git answers with physical paths while a requested worktree path is usually
-/// one that does not exist yet, so the resolved comparison is tried first and
-/// the literal one is what is left when either side cannot be resolved.
+/// one that does not exist yet, so the existing part of each path is resolved, and
+/// the literal comparison is what is left when either side cannot be resolved.
 fn same_path(one: &std::path::Path, other: &std::path::Path) -> bool {
-    match (std::fs::canonicalize(one), std::fs::canonicalize(other)) {
+    match (resolve_fs_ancestors(one), resolve_fs_ancestors(other)) {
         (Ok(one), Ok(other)) => one == other,
         _ => one == other,
     }

@@ -72,14 +72,12 @@ pub(super) fn get_focused_pane_info(env: &mut PluginEnv) -> Result<TypedReply> {
     }
 }
 
-/// Guest pane snapshots use 32-bit sizes and UTF-8 paths in pane-tab descriptors.
+/// Guest pane snapshots use 32-bit sizes, and paths that are not UTF-8 in their readable form.
 pub(super) fn project_pane(pane: &mut PaneInfo) -> bool {
     for index in pane.index_in_pane_group.values_mut() {
         *index = *index as u32 as usize;
     }
-    if let yinz_types::command::PaneTarget::Bubblewrap { root } = &mut pane.process.target {
-        *root = root.display().to_string().into();
-    }
+    yinz_plugin_protocol::make_pane_paths_readable(pane);
     u32::try_from(pane.geometry.outer.x).is_ok()
         && u32::try_from(pane.geometry.outer.y).is_ok()
         && u32::try_from(pane.geometry.content.x).is_ok()
@@ -92,12 +90,6 @@ pub(super) fn project_pane(pane: &mut PaneInfo) -> bool {
             .geometry
             .cursor
             .is_none_or(|cursor| i64::try_from(cursor.x).is_ok() && i64::try_from(cursor.y).is_ok())
-        && pane
-            .pane_tabs
-            .iter()
-            .flat_map(|group| &group.tabs)
-            .filter_map(|tab| tab.descriptor.initial_cwd.as_deref())
-            .all(|cwd| cwd.to_str().is_some())
 }
 
 pub(super) fn project_tab(tab: &mut yinz_types::data::TabInfo) -> bool {

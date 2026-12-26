@@ -389,3 +389,57 @@ fn project_provider_registration_requires_permissions_shared_manifest_and_owned_
     env.clear_agent_providers();
     assert!(!providers().iter().any(|p| p.id == "host-project-fixture"));
 }
+
+/// Only a checkout that was just prepared for the command is worth refusing the start for. The
+/// folder of an SSH command is on the other machine.
+#[test]
+fn a_command_in_a_prepared_checkout_requires_its_folder() {
+    use yinz_bus::pty::PtyInstruction;
+    use yinz_types::command::{CommandToRun, PaneTarget};
+    use yinz_types::input::command::TerminalAction;
+
+    let local = || PaneTarget::Local;
+    for (target, prepared, required) in [
+        (local(), true, true),
+        (local(), false, false),
+        (PaneTarget::ssh("build").unwrap(), true, false),
+    ] {
+        let mut env = crate::test_env::test_env();
+        let (to_pty, pty) = channels::unbounded();
+        env.senders.to_pty = Some(channels::SenderWithContext::new(to_pty));
+        let host = std::thread::spawn(move || {
+            let (instruction, _) = pty.recv_timeout(Duration::from_secs(30)).unwrap();
+            let PtyInstruction::SpawnTerminal(
+                Some(TerminalAction::RunCommand(command)),
+                _,
+                _,
+                _,
+                _,
+                Some(mut completion),
+                _,
+            ) = instruction
+            else {
+                panic!("expected a terminal spawn, got {instruction:?}");
+            };
+            completion.set_affected_pane_id(PaneId::Terminal(TerminalId::new(7)));
+            command
+        });
+        let command = CommandToRun {
+            path: "/usr/bin/true".into(),
+            cwd: Some("/project".into()),
+            target: target.clone(),
+            ..Default::default()
+        };
+        super::pane_creation::spawn_command_pane_near_plugin(
+            &env,
+            command,
+            BTreeMap::new(),
+            None,
+            prepared,
+            false,
+        )
+        .unwrap();
+        let command = host.join().unwrap();
+        assert_eq!(command.require_cwd, required, "{target:?}, {prepared}");
+    }
+}

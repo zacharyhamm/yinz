@@ -10,6 +10,10 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentTrackingHandoff {
     pub agent: AgentInfo,
+    /// The folder that the agent's conversation started in, if it is known. `agent` names the
+    /// folder that it works in now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_start_cwd: Option<String>,
     pub input_revision: u64,
     /// Consumption can be unknown even when the source composer revision is zero.
     pub input_consumed: Option<bool>,

@@ -36,6 +36,8 @@ struct Replay {
     last_run: (Value, Value),
     /// Git commands that the plugin runs and the recording does not.
     added_runs: u64,
+    /// The plugin waits for the listing that precedes its confirmation.
+    rechecking: bool,
     /// Keys that the recording acted on after it had closed. The plugin ignores them.
     ignored_after_closing: usize,
 }
@@ -76,6 +78,7 @@ impl Replay {
             project,
             last_run: Default::default(),
             added_runs: 0,
+            rechecking: false,
             ignored_after_closing: 0,
         };
         // The plugin subscribes once. The recordings subscribe again before each command.
@@ -154,11 +157,48 @@ impl Replay {
             .step(json!({"update":recorded}), self.now.get());
         let commands = self.recorded_commands();
         let typed: Event = serde_json::from_value(event.clone()).unwrap();
-        let fetches = commands
-            .iter()
-            .any(|command| command["RunCommand"][0][3] == json!("fetch"));
-        let render_requested = if fetches {
-            self.resolve_base_before_fetching(commands, typed)
+        let position = |subcommand: &[&str]| {
+            commands.iter().position(|command| {
+                command["RunCommand"][0]
+                    .as_array()
+                    .is_some_and(|argv| argv[3..].iter().zip(subcommand).all(|(a, b)| a == b))
+            })
+        };
+        let rechecks = matches!(typed, Event::Key(_)) && position(&["worktree", "list"]).is_some();
+        let rechecked = std::mem::replace(&mut self.rechecking, rechecks);
+        let render_requested = if let Some(fetch) = position(&["fetch"]) {
+            // The recording fetched the base branch at once. The plugin first asks which branch
+            // the local base stands for, because an alias of the worktree's own branch proves
+            // nothing.
+            let mut before = commands;
+            let fetch_and_timeout = before.split_off(fetch);
+            let resolve = [
+                "/repo",
+                "rev-parse",
+                "--symbolic-full-name",
+                "refs/heads/main",
+            ];
+            self.add_run(
+                typed,
+                before,
+                &resolve,
+                "refs/heads/main\n",
+                fetch_and_timeout,
+            )
+        } else if rechecked || position(&["worktree", "remove"]).is_some() {
+            // The plugin lists what the worktree ignores before it asks for the confirmation, and
+            // again before it removes the worktree.
+            let ignored = [
+                "/repo/topic",
+                "ls-files",
+                "--others",
+                "--ignored",
+                "--exclude-standard",
+                "--directory",
+                "--no-empty-directory",
+                "-z",
+            ];
+            self.add_run(typed, vec![], &ignored, "", commands)
         } else {
             self.expect_commands(commands);
             self.plugin.update(CLIENT, typed).unwrap().render_requested
@@ -171,34 +211,40 @@ impl Replay {
         );
     }
 
-    /// The recording fetched the base branch at once. The plugin first asks which branch the
-    /// local base stands for, because an alias of the worktree's own branch proves nothing.
-    fn resolve_base_before_fetching(&mut self, commands: Vec<Value>, event: Event) -> bool {
-        let fetch = commands
-            .iter()
-            .position(|command| command.get("RunCommand").is_some())
-            .unwrap();
-        let mut before = commands;
-        let fetch_and_timeout = before.split_off(fetch);
-        let mut resolve = fetch_and_timeout[0].clone();
-        resolve["RunCommand"][0] = json!([
-            "git",
-            "-C",
-            "/repo",
-            "rev-parse",
-            "--symbolic-full-name",
-            "refs/heads/main"
-        ]);
-        before.push(resolve);
+    /// On `event`, the plugin sends `before` and runs `git -C` with `args`, which the recording
+    /// did not. It sends the rest of the recorded commands, `after`, once Git printed `stdout`.
+    fn add_run(
+        &mut self,
+        event: Event,
+        before: Vec<Value>,
+        args: &[&str],
+        stdout: &str,
+        after: Vec<Value>,
+    ) -> bool {
         self.expect_commands(before);
+        self.added_runs += 1;
+        let recorded: u64 = self.last_run.0.as_str().unwrap().parse().unwrap();
+        let context = BTreeMap::from([(
+            PLUGIN_KEY.to_owned(),
+            (recorded + self.added_runs).to_string(),
+        )]);
+        let command = PluginCommand::RunCommand(
+            ["git", "-C"]
+                .iter()
+                .chain(args)
+                .map(|arg| arg.to_string())
+                .collect(),
+            BTreeMap::new(),
+            "/".into(),
+            context.clone(),
+            Some(1_048_576),
+            None,
+        );
+        self.plugin.expect(command, TypedReply::Unit(())).unwrap();
         let asked = self.plugin.update(CLIENT, event).unwrap().render_requested;
         self.plugin.verify().unwrap();
-        let answer: Event = serde_json::from_value(json!({"RunCommandResult":[
-            0, b"refs/heads/main\n", b"", {PLUGIN_KEY: self.last_run.1}
-        ]}))
-        .unwrap();
-        self.added_runs += 1;
-        self.expect_commands(fetch_and_timeout);
+        let answer = Event::RunCommandResult(Some(0), stdout.into(), vec![], context);
+        self.expect_commands(after);
         self.plugin.update(CLIENT, answer).unwrap().render_requested || asked
     }
 

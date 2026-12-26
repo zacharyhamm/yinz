@@ -535,6 +535,7 @@ fn seed_run(
         host_id: yinz_integration_tests::test_env::host_id(),
         origin_run_id: None,
         previous_run_id: Some("previous".into()),
+        start_cwd: None,
         session_id: "web-native".into(),
         kind: "codex".into(),
         cwd: cwd.map(|path| path.to_str().unwrap().to_owned()),

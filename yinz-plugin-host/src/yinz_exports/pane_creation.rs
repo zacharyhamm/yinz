@@ -1091,7 +1091,10 @@ pub(super) fn spawn_command_pane_near_plugin(
         run_command_action(env, command_to_run, false, context)
     }
     .ok_or_else(|| "invalid pane command".to_owned())?;
-    let run_cmd = TerminalAction::RunCommand(run_command_action.into());
+    let mut run_command: RunCommand = run_command_action.into();
+    // The command belongs in the checkout that was prepared for it, not in another folder.
+    run_command.require_cwd = preserve_cwd;
+    let run_cmd = TerminalAction::RunCommand(run_command);
 
     // Create completion channel
     let (completion_tx, completion_rx) = oneshot::channel();

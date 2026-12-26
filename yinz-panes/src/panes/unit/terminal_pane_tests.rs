@@ -3791,6 +3791,111 @@ fn resurrected_agent_retry_preserves_session_but_explicit_fresh_clears_it() {
     );
 }
 
+/// A pane whose agent was restored from a saved session, and the command that did it.
+fn restored_agent(session: &str, cwd: &str) -> (TerminalPane, RunCommand) {
+    let command = RunCommand {
+        command: "claude".into(),
+        hold_on_close: true,
+        resume_agent: Some(agent_at(session, cwd)),
+        ..Default::default()
+    };
+    let run = super::Run::Command(command.clone());
+    (agent_pane_with_run(Some(run)), command)
+}
+
+fn agent_at(session: &str, cwd: &str) -> AgentInfo {
+    AgentInfo {
+        kind: "claude".into(),
+        state: AgentState::Busy,
+        source: AgentSource::Reported,
+        detail: None,
+        waiting_on: None,
+        wait_reason: None,
+        wait_needs_a_person: false,
+        cwd: Some(cwd.into()),
+        session_id: Some(session.into()),
+        run_id: None,
+    }
+}
+
+#[test]
+fn a_rerun_resumes_in_the_folder_where_the_conversation_started() {
+    let (mut pane, mut command) = restored_agent("saved", "/work");
+    for (session, cwd, expected) in [
+        ("saved", "/work/inner", "/work"),
+        // The rerun has not reported yet.
+        ("saved", "/work/inner", "/work"),
+        ("cleared", "/other", "/other"),
+        ("cleared", "/other/inner", "/other"),
+    ] {
+        pane.set_agent_info(Some(agent_at(session, cwd)));
+        assert_eq!(pane.last_agent_cwd(), Some(cwd));
+        pane.hold(Some(1), false, command);
+        command = pane.respawn(None, true).unwrap();
+        let resumed = command.resume_agent.clone().unwrap();
+        assert_eq!(resumed.session_id.as_deref(), Some(session));
+        assert_eq!(resumed.cwd.as_deref(), Some(expected), "{session} {cwd}");
+    }
+}
+
+#[test]
+fn the_start_folder_is_forgotten_with_its_conversation() {
+    let moved = || {
+        let (mut pane, command) = restored_agent("saved", "/work");
+        pane.set_agent_info(Some(agent_at("saved", "/work/inner")));
+        assert_eq!(pane.agent_start_cwd(), Some("/work"));
+        (pane, command)
+    };
+    let (mut fresh, _) = moved();
+    fresh.clear_agent_session_id();
+    let (mut replaced, command) = moved();
+    replaced.hold(Some(1), false, command.clone());
+    let replacement = RunCommand {
+        resume_agent: None,
+        ..command
+    };
+    replaced.respawn(Some(replacement), true).unwrap();
+    let (mut other_kind, _) = moved();
+    other_kind.set_agent_info(Some(AgentInfo {
+        kind: "codex".into(),
+        session_id: None,
+        ..agent_at("", "/elsewhere")
+    }));
+    for pane in [fresh, replaced, other_kind] {
+        assert_eq!(pane.last_agent_session_id(), None);
+        assert_eq!(pane.agent_start_cwd(), None);
+    }
+
+    // The next conversation can report itself before it reports a folder.
+    let (mut unknown, _) = moved();
+    unknown.set_agent_info(Some(AgentInfo {
+        cwd: None,
+        ..agent_at("next", "")
+    }));
+    assert_eq!(unknown.agent_start_cwd(), None);
+}
+
+#[test]
+fn migration_keeps_a_known_start_folder_and_leaves_a_missing_one_unknown() {
+    let (mut source, _) = restored_agent("saved", "/work");
+    source.set_agent_info(Some(agent_at("saved", "/work/inner")));
+    let snapshot = source.migration_state().unwrap();
+    let mut older = snapshot.clone();
+    assert!(older
+        .as_object_mut()
+        .unwrap()
+        .remove("agent_start_cwd")
+        .is_some());
+    for (snapshot, expected) in [(snapshot, Some("/work")), (older, None)] {
+        let mut target = make_terminal_pane_for_bell();
+        target.restore_migration_state(snapshot).unwrap();
+        assert_eq!(target.last_agent_session_id(), Some("saved"));
+        assert_eq!(target.agent_start_cwd(), expected);
+        target.set_agent_info(Some(agent_at("saved", "/work/deeper")));
+        assert_eq!(target.agent_start_cwd(), expected);
+    }
+}
+
 #[test]
 fn warp_terminal_state_keeps_destination_identity_geometry_and_input_modes() {
     use crate::pane::AdjustedInput;

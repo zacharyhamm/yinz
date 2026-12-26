@@ -111,7 +111,9 @@ pub fn restart_with_prompt(
         let separator = separator.unwrap_or(cleaned.len());
         result.extend_from_slice(&cleaned[prefix_len..separator]);
         result.extend(flags);
-        result.extend(prompt_args(Some(&kind), provider.as_deref(), &spec)?);
+        // Cleaning dropped the separator of a builtin agent.
+        let prompt = prompt_args(Some(&kind), provider.as_deref(), &spec, false)?;
+        result.extend(prompt);
         result.extend_from_slice(&cleaned[separator..]);
         Ok(result)
     })

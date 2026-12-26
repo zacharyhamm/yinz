@@ -1540,6 +1540,7 @@ fn palette_messages_match_panel_text_spacing_and_styles() {
         session_id: "test".into(),
         origin_run_id: None,
         previous_run_id: None,
+        start_cwd: None,
         cwd: None,
         host: None,
         bubblewrap: None,

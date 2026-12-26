@@ -4605,6 +4605,12 @@
         "agent": {
           "$ref": "#/definitions/AgentInfo"
         },
+        "agent_start_cwd": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "dialog_input": {
           "anyOf": [
             {

@@ -589,6 +589,7 @@ pub(super) fn tracking() -> AgentTrackingHandoff {
             session_id: Some("conversation".into()),
             run_id: None,
         },
+        agent_start_cwd: None,
         input_revision: 42,
         input_consumed: Some(true),
         lifecycle: None,

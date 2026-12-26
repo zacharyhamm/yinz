@@ -162,6 +162,13 @@ pub struct AgentRun {
     pub kind: String,
     #[serde(default)]
     pub cwd: Option<String>,
+    /// The folder of the first event that named `session_id`. The agent can move `cwd` to another
+    /// folder, while its provider keeps the conversation under this one.
+    ///
+    /// Absent when the start was not seen: on runs written before this field existed, and on those
+    /// that an older server has rewritten since.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_cwd: Option<String>,
     /// The machine `cwd` is on, absent for this one.
     ///
     /// Beside the folder rather than folded into it, exactly as `AgentPane` keeps it: a run
@@ -244,6 +251,7 @@ impl AgentRun {
             session_id: self.session_id.clone(),
             kind: self.kind.clone(),
             cwd: self.cwd.clone(),
+            start_cwd: self.start_cwd.clone(),
             host: self.host.clone(),
             bubblewrap: self.bubblewrap.clone(),
             started_at_ms: self.started_at_ms,
@@ -276,6 +284,9 @@ pub struct AgentRunHeader {
     pub kind: String,
     #[serde(default)]
     pub cwd: Option<String>,
+    /// The folder the conversation started in. See [`AgentRun::start_cwd`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_cwd: Option<String>,
     /// The machine `cwd` is on, absent for this one. See [`AgentRun::host`].
     #[serde(default)]
     pub host: Option<String>,

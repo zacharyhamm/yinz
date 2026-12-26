@@ -100,6 +100,20 @@ impl AgentHost for ScreenCore {
     fn instance_id(&self) -> uuid::Uuid {
         self.instance_id
     }
+    fn agent_start_cwd(&self, pane: PaneId) -> Option<String> {
+        self.tab_containing_pane(pane)?
+            .get_terminal(pane)?
+            .agent_start_cwd()
+            .map(str::to_owned)
+    }
+    fn set_agent_start_cwd(&mut self, pane: PaneId, cwd: Option<String>) {
+        if let Some(tab) = self.tab_containing_pane_mut(pane)
+            && let Some(pane) = tab.get_pane_with_id_mut(pane)
+            && let Some(term) = pane.terminal_mut()
+        {
+            term.set_agent_start_cwd(cwd);
+        }
+    }
     fn held_agent_conversation(&self, pane: PaneId) -> Option<Option<&str>> {
         self.tab_containing_pane(pane)?
             .get_terminal(pane)
@@ -463,6 +477,9 @@ impl AgentHost for ScreenCore {
         current: &AgentInfo,
     ) -> Result<(), String> {
         let pane_id = PaneId::Terminal(terminal_id);
+        // The replacement makes the pane forget the conversation that a resume continues, and the
+        // new record names the folder of the command.
+        let start = self.agent_start_cwd(pane_id);
         let tab = self
             .tab_containing_pane_mut(pane_id)
             .ok_or("target pane does not exist")?;
@@ -476,6 +493,9 @@ impl AgentHost for ScreenCore {
             term.clear_agent_session_id();
         }
         tab.set_pane_agent(pane_id, Some(current.clone()));
+        if !fresh {
+            self.set_agent_start_cwd(pane_id, start);
+        }
         Ok(())
     }
     fn explicit_close_is_single_pane(&self, pane: PaneId) -> bool {

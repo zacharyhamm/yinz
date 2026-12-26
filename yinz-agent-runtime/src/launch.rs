@@ -683,7 +683,8 @@ fn plan_command(
     // like a flag is still a prompt, and what the agent was asked to do says nothing about
     // how it was asked to run.
     let env = launch_environment(spec, kind);
-    args.extend(prompt_args(kind, provider, spec)?);
+    let options_ended = ends_options(&program, &spec.args);
+    args.extend(prompt_args(kind, provider, spec, options_ended)?);
 
     let (program, args) = match kind {
         Some("codex") if spec.hooks.unwrap_or(true) => wrap_codex(program, args),
@@ -753,11 +754,22 @@ fn plan_command(
     ))
 }
 
-/// Opening prompt grammar shared by launches and restarts of held commands.
+/// Whether the caller's own arguments have a separator that ends the options of the agent. One in
+/// front of an agent that runs inside a wrapper such as `env` ends the options of the wrapper.
+fn ends_options(program: &str, args: &[String]) -> bool {
+    yinz_types::agent::unwrapped_program_and_args(std::path::Path::new(program), args)
+        .map_or(args, |(_, own)| own)
+        .iter()
+        .any(|arg| arg == "--")
+}
+
+/// Opening prompt grammar shared by launches and restarts of held commands. `options_ended` is
+/// whether the arguments before the prompt already have a separator that ends the agent's options.
 pub(crate) fn prompt_args(
     kind: Option<&str>,
     provider: Option<&yinz_types::agent::provider::AgentProvider>,
     spec: &Spec,
+    options_ended: bool,
 ) -> Result<Vec<String>, String> {
     // `muse resume` takes no opening prompt - the parser rejects the combination -
     // so a spec asking for both is refused rather than planned into a command
@@ -785,6 +797,12 @@ pub(crate) fn prompt_args(
         } else {
             if kind == Some("agy") {
                 args.push("--prompt-interactive".to_owned());
+            } else if prompt.starts_with('-')
+                && !options_ended
+                && matches!(kind, Some("claude" | "codex" | "cursor" | "muse" | "pi"))
+            {
+                // A Markdown list or the name of an option is still a prompt.
+                args.push("--".to_owned());
             }
             args.push(prompt.to_owned());
         }

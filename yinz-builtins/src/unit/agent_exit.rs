@@ -88,6 +88,20 @@ fn unmerged(reference: &str, head: &str) -> Scripted {
     git(&["-C", "/repo", "rev-list", "--max-count=1", &range, "--"])
 }
 
+fn ignored() -> Scripted {
+    git(&[
+        "-C",
+        "/repo/topic",
+        "ls-files",
+        "--others",
+        "--ignored",
+        "--exclude-standard",
+        "--directory",
+        "--no-empty-directory",
+        "-z",
+    ])
+}
+
 fn remove() -> Scripted {
     git(&["-C", "/repo", "worktree", "remove", "--", "/repo/topic"])
 }
@@ -223,9 +237,24 @@ impl View {
     }
 
     fn confirm(&mut self, listed: &str) {
-        self.key("Delete", vec![list("/repo")]);
-        self.succeed(listed, true, vec![]);
+        self.list_for_confirmation(listed, Some(""));
         assert!(self.text().contains(CONFIRM));
+    }
+
+    /// The first Delete. `files` is Git's list of ignored files, or None if that fails.
+    fn list_for_confirmation(&mut self, listed: &str, files: Option<&str>) {
+        self.key("Delete", vec![list("/repo")]);
+        self.succeed(listed, false, vec![ignored()]);
+        match files {
+            Some(files) => self.succeed(files, true, vec![]),
+            None => self.fail(128, "cannot list", true, vec![]),
+        }
+    }
+
+    /// The commits are merged and there are still no ignored files, so the removal starts.
+    fn prove(&mut self) {
+        self.succeed("", false, vec![ignored()]);
+        self.succeed("", false, vec![remove()]);
     }
 
     fn start_fetch(&mut self, base: &str) {
@@ -399,7 +428,7 @@ fn merge_proof_requires_local_or_freshly_fetched_base() {
             let last = index + 1 == asked;
             let next = match (last, proven) {
                 (false, _) => vec![unmerged("refs/remotes/origin/main", HEAD)],
-                (true, Some(_)) => vec![remove()],
+                (true, Some(_)) => vec![ignored()],
                 (true, None) => vec![],
             };
             let redraw = last && proven.is_none();
@@ -409,6 +438,7 @@ fn merge_proof_requires_local_or_freshly_fetched_base() {
             }
         }
         if proven.is_some() {
+            view.succeed("", false, vec![remove()]);
             view.succeed("", false, vec![delete_branch("topic", HEAD)]);
             view.succeed("", false, vec![close_pane(), close_self()]);
             view.assert_closed();
@@ -446,7 +476,7 @@ fn fetch_deadline_ignores_late_results_and_never_uses_stale_remote_proof() {
         view.deliver(fetch.clone(), false, vec![]);
         view.succeed("", false, vec![unmerged("refs/heads/main", HEAD)]);
         if local_proof {
-            view.succeed("", false, vec![remove()]);
+            view.prove();
             view.succeed("", false, vec![delete_branch("topic", HEAD)]);
             view.succeed("", false, vec![close_pane(), close_self()]);
             continue;
@@ -481,7 +511,7 @@ fn completed_fetch_cancels_its_deadline() {
         view.deliver(fetch, false, vec![]);
         view.succeed(&listing(), false, vec![status()]);
         view.succeed("", false, vec![unmerged("refs/heads/main", HEAD)]);
-        view.succeed("", false, vec![remove()]);
+        view.prove();
         view.succeed("", false, vec![delete_branch("topic", HEAD)]);
         view.succeed("", false, vec![close_pane(), close_self()]);
     }
@@ -539,7 +569,7 @@ fn dirty_changed_and_missing_checkouts_are_preserved() {
 fn partial_cleanup_keeps_its_error_and_retries_only_the_branch() {
     let mut view = View::fetching();
     view.fail_fetch_and_verify(&listing(), HEAD);
-    view.succeed("", false, vec![remove()]);
+    view.prove();
     view.succeed("", false, vec![delete_branch("topic", HEAD)]);
     view.fail(
         128,
@@ -574,7 +604,7 @@ fn partial_cleanup_keeps_its_error_and_retries_only_the_branch() {
 fn failed_worktree_removal_never_touches_the_branch() {
     let mut view = View::fetching();
     view.fail_fetch_and_verify(&listing(), HEAD);
-    view.succeed("", false, vec![remove()]);
+    view.prove();
     view.fail(128, "worktree is locked", true, vec![]);
     view.assert_shows("Deletion failed: Error: git failed (128): worktree is locked");
     view.assert_shows("Enter: restart agent");
@@ -589,7 +619,7 @@ fn detached_checkout_never_deletes_a_branch() {
     view.assert_shows("Branch: detached HEAD (checkout only)");
     view.start_fetch("main");
     view.fail_fetch_and_verify(&detached, HEAD);
-    view.succeed("", false, vec![remove()]);
+    view.prove();
     view.succeed("", false, vec![close_pane(), close_self()]);
     view.assert_closed();
 }
@@ -602,7 +632,9 @@ fn confirmation_shows_and_deletes_the_refreshed_checkout() {
     view.assert_shows("Checking current checkout before deletion...");
     view.assert_shows("Waiting for this operation to finish...");
     view.key("Delete", vec![]);
-    view.succeed(&rebased, true, vec![]);
+    view.succeed(&rebased, false, vec![ignored()]);
+    view.key("Delete", vec![]);
+    view.succeed("", true, vec![]);
     // The confirmation is not on screen yet.
     view.key("Delete", vec![]);
     assert_eq!(
@@ -619,7 +651,7 @@ fn confirmation_shows_and_deletes_the_refreshed_checkout() {
     );
     view.start_fetch("main");
     view.fail_fetch_and_verify(&rebased, MOVED);
-    view.succeed("", false, vec![remove()]);
+    view.prove();
     view.succeed("", false, vec![delete_branch("rebased", MOVED)]);
     view.succeed("", false, vec![close_pane(), close_self()]);
 }
@@ -849,7 +881,7 @@ fn a_worktree_on_the_branch_that_the_base_names_is_refused() {
         let next = vec![fetch("main"), timeout(10.0)];
         view.succeed("refs/heads/master\n", false, next);
         view.fail_fetch_and_verify(&listed, HEAD);
-        view.succeed("", false, vec![remove()]);
+        view.prove();
     }
 }
 
@@ -866,7 +898,7 @@ fn a_base_that_cannot_be_resolved_leaves_only_the_fetched_one_as_proof() {
             view.succeed(&listing(), false, vec![status()]);
             let remote = unmerged("refs/remotes/origin/main", HEAD);
             view.succeed("", false, vec![remote]);
-            view.succeed("", false, vec![remove()]);
+            view.prove();
             continue;
         }
         view.fail(128, "origin unavailable", false, vec![list("/repo")]);
@@ -885,7 +917,7 @@ fn a_topic_beside_a_feature_checkout_is_still_deleted() {
     view.confirm(&listed);
     view.start_fetch("main");
     view.fail_fetch_and_verify(&listed, MOVED);
-    view.succeed("", false, vec![remove()]);
+    view.prove();
     view.succeed("", false, vec![delete_branch("topic", MOVED)]);
     view.succeed("", false, vec![close_pane(), close_self()]);
     view.assert_closed();
@@ -940,6 +972,13 @@ fn refused_git_commands_become_visible_failures() {
     view.assert_shows(shown);
     view.assert_preserved();
 
+    // Without a list of ignored files, the confirmation says so.
+    let mut view = View::open("local", &listing());
+    view.key("Delete", vec![list("/repo")]);
+    view.succeed(&listing(), true, vec![refused(ignored())]);
+    view.assert_shows("Ignored files could not be checked.");
+    view.assert_shows(CONFIRM);
+
     let verify = |view: &mut View| view.succeed("", false, vec![list("/repo")]);
     let mut view = View::fetching();
     view.succeed("", true, vec![refused(list("/repo"))]);
@@ -966,13 +1005,14 @@ fn refused_git_commands_become_visible_failures() {
 
     let mut view = View::fetching();
     view.fail_fetch_and_verify(&listing(), HEAD);
+    view.succeed("", false, vec![ignored()]);
     view.succeed("", true, vec![refused(remove())]);
     view.assert_shows(shown);
     view.assert_shows("Worktree cleanup is incomplete.");
 
     let mut view = View::fetching();
     view.fail_fetch_and_verify(&listing(), HEAD);
-    view.succeed("", false, vec![remove()]);
+    view.prove();
     view.succeed("", true, vec![refused(delete_branch("topic", HEAD))]);
     view.assert_shows(shown);
     view.assert_shows("Worktree removed; branch cleanup remains.");
@@ -1016,7 +1056,7 @@ fn refused_restart_or_close_keeps_the_view_open() {
     // Everything is deleted, so the view offers only to close the pane again.
     let mut view = View::fetching();
     view.fail_fetch_and_verify(&listing(), HEAD);
-    view.succeed("", false, vec![remove()]);
+    view.prove();
     view.succeed("", false, vec![delete_branch("topic", HEAD)]);
     view.succeed("", true, vec![refused(close_pane())]);
     assert_eq!(
@@ -1035,7 +1075,7 @@ fn refused_restart_or_close_keeps_the_view_open() {
     // A refusal while the branch remains does not give up the retry.
     let mut view = View::fetching();
     view.fail_fetch_and_verify(&listing(), HEAD);
-    view.succeed("", false, vec![remove()]);
+    view.prove();
     view.succeed("", false, vec![delete_branch("topic", HEAD)]);
     view.fail(128, "branch is locked", true, vec![]);
     view.key("Esc", vec![refused(close_pane())]);
@@ -1072,7 +1112,7 @@ fn confirmation_stays_on_screen_during_and_after_deletion() {
     let remote = unmerged("refs/remotes/origin/main", HEAD);
     view.succeed(HEAD, false, vec![remote]);
     assert_eq!(view.text(), confirmation);
-    view.succeed("", false, vec![remove()]);
+    view.prove();
     assert_eq!(view.text(), confirmation);
     for key in ["Enter", "Esc", "Delete"] {
         view.key(key, vec![]);
@@ -1118,7 +1158,8 @@ fn unrelated_and_repeated_results_are_ignored() {
     let foreign = Event::RunCommandResult(Some(0), vec![], vec![], BTreeMap::new());
     view.deliver(foreign, false, vec![]);
     view.deliver(Event::InputReceived, false, vec![]);
-    view.succeed(&listing(), true, vec![]);
+    view.succeed(&listing(), false, vec![ignored()]);
+    view.succeed("", true, vec![]);
     view.assert_shows(CONFIRM);
 }
 
@@ -1172,4 +1213,279 @@ fn worktree_list_skips_entries_without_a_head() {
         ]
     );
     assert!(worktrees("").is_empty());
+}
+
+/// Run Git without the user's configuration.
+fn run_git(argv: &[String]) -> std::process::Output {
+    let (program, args) = argv.split_first().unwrap();
+    std::process::Command::new(program)
+        .args(args)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env_remove("GIT_CONFIG_PARAMETERS")
+        .output()
+        .unwrap()
+}
+
+/// A view over a real `topic` worktree. Its Git commands run.
+struct RealCheckout {
+    view: View,
+    topic: std::path::PathBuf,
+    results: Rc<std::cell::RefCell<std::collections::VecDeque<Event>>>,
+    _temp: tempfile::TempDir,
+}
+
+impl RealCheckout {
+    fn open(gitignore: &str, files: &[&str]) -> Self {
+        let temp = tempfile::tempdir().unwrap();
+        let primary = temp.path().canonicalize().unwrap().join("repo");
+        let topic = temp.path().canonicalize().unwrap().join("topic");
+        let run = |args: &[&str]| {
+            let mut argv = ["git", "-C", primary.to_str().unwrap()]
+                .map(str::to_owned)
+                .to_vec();
+            argv.extend(args.iter().map(|arg| arg.to_string()));
+            let output = run_git(&argv);
+            assert!(output.status.success(), "{argv:?}: {output:?}");
+        };
+        let cwd = topic.to_str().unwrap();
+        std::fs::create_dir(&primary).unwrap();
+        run(&["init", "-q", "-b", "main"]);
+        run(&["config", "user.name", "Test"]);
+        run(&["config", "user.email", "test@example.com"]);
+        std::fs::write(primary.join(".gitignore"), gitignore).unwrap();
+        run(&["add", ".gitignore"]);
+        run(&["commit", "-q", "-m", "initial"]);
+        run(&["worktree", "add", "-q", "-b", "topic", cwd]);
+
+        let results = Rc::new(std::cell::RefCell::new(std::collections::VecDeque::new()));
+        let mut view = View {
+            test: Harness::start(AgentExit::with_clock(Instant::now), parent()).unwrap(),
+            now: Rc::default(),
+            runs: 0,
+        };
+        let (sent, root) = (results.clone(), primary.clone());
+        view.test.respond_with(move |command| {
+            Ok(match command {
+                PluginCommand::RunCommand(argv, _, _, context, ..) => {
+                    let output = run_git(argv);
+                    sent.borrow_mut().push_back(Event::RunCommandResult(
+                        output.status.code(),
+                        output.stdout,
+                        output.stderr,
+                        context.clone(),
+                    ));
+                    yinz_plugin_sdk::Json::Null
+                },
+                PluginCommand::ProjectConfigRead { .. } => yinz_plugin_sdk::json!({
+                    "root": root, "source": null, "config": {"default_branch": null}, "error": null,
+                }),
+                _ => yinz_plugin_sdk::Json::Null,
+            })
+        });
+        let configuration = configuration(&[
+            ("agent_cwd", cwd),
+            ("agent_target", "local"),
+            ("agent_pane_id", "7"),
+        ]);
+        view.test.load(CLIENT, configuration, false).unwrap();
+        let mut checkout = Self {
+            view,
+            topic,
+            results,
+            _temp: temp,
+        };
+        for file in files {
+            checkout.write(file);
+        }
+        checkout.settle();
+        checkout.view.assert_shows(OFFER);
+        checkout
+    }
+
+    /// Write a file of the worktree. A `.gitignore` ignores the folder that holds it.
+    fn write(&self, name: &str) {
+        let file = self.topic.join(name);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, "*\n").unwrap();
+    }
+
+    fn settle(&mut self) {
+        while let Some(event) = { self.results.borrow_mut().pop_front() } {
+            self.view.test.update(CLIENT, event).unwrap();
+        }
+    }
+
+    /// Press Delete, and return what the view shows when Git is done.
+    fn delete(&mut self) -> String {
+        let key = Event::Key("Delete".parse().unwrap());
+        self.view.test.update(CLIENT, key).unwrap();
+        self.settle();
+        self.view.text()
+    }
+}
+
+/// `git status` does not list ignored files, so the worktree reads as clean, and removing it
+/// deletes them. They are in no commit: the user must be told of them first.
+#[test]
+fn ignored_files_are_shown_before_they_are_deleted() {
+    let mut checkout = RealCheckout::open("local.env\n", &["local.env"]);
+    let shown = checkout.delete();
+    assert!(
+        shown.contains("Also deletes 1 ignored entry: local.env\n"),
+        "{shown}"
+    );
+    assert!(checkout.topic.join("local.env").exists());
+    checkout.delete();
+    assert!(!checkout.topic.exists(), "{}", checkout.view.text());
+}
+
+/// Caches such as these write their own `.gitignore`, and may change at any time.
+#[test]
+fn a_folder_that_ignores_itself_counts_as_one_entry() {
+    let open = || {
+        let mut checkout = RealCheckout::open(
+            "target/\n*.env\n",
+            &[
+                ".pytest_cache/.gitignore",
+                ".pytest_cache/README",
+                ".pytest_cache/v/nodeids",
+                ".venv/.gitignore",
+                ".venv/bin/python",
+                "local.env",
+                "target/debug/app",
+            ],
+        );
+        let shown = checkout.delete();
+        assert!(
+            shown.contains("Also deletes 4 ignored entries: .pytest_cache/, .venv/, local.env\n"),
+            "{shown}"
+        );
+        checkout
+    };
+    let mut checkout = open();
+    checkout.write(".pytest_cache/CACHEDIR.TAG");
+    checkout.write(".venv/bin/pip");
+    checkout.delete();
+    assert!(!checkout.topic.exists(), "{}", checkout.view.text());
+
+    let mut checkout = open();
+    checkout.write("other.env");
+    let refused = checkout.delete();
+    assert!(refused.contains(IGNORED_CHANGED), "{refused}");
+    assert!(checkout.topic.join("other.env").exists());
+}
+
+const IGNORED_CHANGED: &str =
+    "Deletion failed: Error: The ignored files changed; worktree and branch preserved.";
+
+#[test]
+fn ignored_files_must_be_the_confirmed_ones_when_the_worktree_is_removed() {
+    const UNREADABLE: &str = "Deletion failed: Error: The ignored files can no longer be \
+                              checked; worktree and branch preserved.";
+    const CUT: &str = "a.env\0b.en\n[truncated]";
+    // None stands for a listing that fails.
+    for (confirmed, current, refusal) in [
+        (Some("a.env\0"), Some("a.env\0"), None),
+        (Some(CUT), Some(CUT), None),
+        (None, None, None),
+        (None, Some(""), None),
+        (Some(""), Some("a.env\0"), Some(IGNORED_CHANGED)),
+        (Some("a.env\0"), Some(""), Some(IGNORED_CHANGED)),
+        (Some("a.env\0"), Some("b.env\0"), Some(IGNORED_CHANGED)),
+        (Some("a.env\0"), Some(CUT), Some(IGNORED_CHANGED)),
+        (None, Some("a.env\0"), Some(IGNORED_CHANGED)),
+        (Some(""), None, Some(UNREADABLE)),
+        (Some("a.env\0"), None, Some(UNREADABLE)),
+    ] {
+        let mut view = View::open("local", &listing());
+        view.list_for_confirmation(&listing(), confirmed);
+        view.assert_shows(CONFIRM);
+        view.start_fetch("main");
+        view.fail_fetch_and_verify(&listing(), HEAD);
+        view.succeed("", false, vec![ignored()]);
+        let next = match refusal {
+            Some(_) => vec![],
+            None => vec![remove()],
+        };
+        match current {
+            Some(current) => view.succeed(current, refusal.is_some(), next),
+            None => view.fail(128, "cannot list", refusal.is_some(), next),
+        }
+        if let Some(refusal) = refusal {
+            view.assert_shows(refusal);
+            // The next confirmation shows what is there now.
+            view.list_for_confirmation(&listing(), Some("new.env\0"));
+            view.assert_shows("Also deletes 1 ignored entry: new.env");
+            view.key("Esc", vec![]);
+            view.assert_preserved();
+            continue;
+        }
+        // Only the branch is left, so the retry has no ignored files to name.
+        view.succeed("", false, vec![delete_branch("topic", HEAD)]);
+        view.fail(128, "branch is locked", true, vec![]);
+        view.key("Delete", vec![]);
+        view.assert_shows("Worktree removed. Delete remaining branch?");
+        assert!(!view.text().to_lowercase().contains("ignored"));
+    }
+}
+
+#[test]
+fn the_confirmation_names_ignored_files_on_one_line() {
+    let long = format!("{}/", "x".repeat(40));
+    let shortened = format!("Also deletes 1 ignored entry: {}…", "x".repeat(29));
+    let four = "a/\0b.env\0c\0d\0";
+    let cut = "a/\0b.en\n[truncated]";
+    for (listed, columns, expected) in [
+        (Some(""), 100, None),
+        (
+            Some(four),
+            100,
+            Some("Also deletes 4 ignored entries: a/, b.env, c"),
+        ),
+        (
+            Some(four),
+            41,
+            Some("Also deletes 4 ignored entries: a/, b.env"),
+        ),
+        (Some(four), 40, Some("Also deletes 4 ignored entries: a/")),
+        (Some(four), 33, Some("Also deletes 4 ignored entries")),
+        (Some(&*long), 100, Some(&*shortened)),
+        (
+            Some("two\nlines\u{1b}[2J\0"),
+            100,
+            Some("Also deletes 1 ignored entry: two\u{fffd}lines\u{fffd}[2J"),
+        ),
+        (Some(cut), 100, Some("Also deletes many ignored files: a/")),
+        (
+            Some("cut.en\n[truncated]"),
+            100,
+            Some("Also deletes many ignored files"),
+        ),
+        (
+            None,
+            100,
+            Some("Ignored files could not be checked. Any are deleted too."),
+        ),
+    ] {
+        let mut view = View::open("local", &listing());
+        view.list_for_confirmation(&listing(), listed);
+        let rows = view.rows(30, columns);
+        let shown: Vec<_> = rows
+            .iter()
+            .filter(|row| row.to_lowercase().contains("ignored"))
+            .collect();
+        assert_eq!(shown, Vec::from_iter(expected), "{listed:?} in {columns}");
+    }
+}
+
+/// The line about ignored files counts as a part of the confirmation.
+#[test]
+fn deletion_needs_room_for_the_ignored_files() {
+    let mut view = View::open("local", &listing());
+    view.list_for_confirmation(&listing(), Some("a.env\0"));
+    view.rows(6, 200);
+    view.key("Delete", vec![]);
+    view.rows(7, 200);
+    view.start_fetch("main");
 }

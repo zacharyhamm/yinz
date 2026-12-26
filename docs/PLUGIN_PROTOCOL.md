@@ -1453,6 +1453,17 @@ gone stays without its swap layouts, and a tab that it opens uses the session's.
 Never bind or run a received `"NoOp"` in place of the action it stands for: it
 does nothing.
 
+A folder or file path that is not UTF-8 arrives in readable form, with U+FFFD in
+place of each invalid sequence, in the events that carry one: `ModeUpdate`,
+`CwdChanged`, `HostFolderChanged`, `PaneUpdate`, `PaneTabsUpdate`,
+`SessionUpdate`, the `FileSystem` events and the `PaneExit` hook. The rest of the
+event is complete. Such a path is for display: it does not name the folder or
+file that Yinz means.
+
+An event that still cannot be sent to a plugin, such as one larger than a frame,
+is skipped for that plugin or worker. Yinz logs the first skip of each event type
+for a plugin instance. The plugin keeps running and gets the next event.
+
 The `split_size` of a `TiledPaneLayout` is measured along its parent's
 `children_split_direction`. A percentage is a share of the parent, less the
 parent's fixed-size children, and not of the tab. Children without a size share
@@ -1685,6 +1696,7 @@ or empty descriptor `metadata`, whose values are open JSON. The writer omits
 these empty collections and absent options. An omitted `overlay_group` or
 explicit false reads as false and is omitted on write. A configured group
 writes true. The pane-tabs cwd and a pane's Bubblewrap root are UTF-8 strings.
+Yinz writes a native path that is not UTF-8 in the readable form that events use.
 The SDK rejects an unrepresentable native path in the entire supplied reply.
 
 A populated `agent` object on either pane path requires `kind` and `state`.

@@ -98,6 +98,15 @@ agent without an opening task; `--file -` reads one from stdin. Muse refuses
 resume with an opening prompt. Unsafe or ambiguous restart arguments are
 returned as errors.
 
+A prompt can start with `-`, like a Markdown list. Restart and every launch with
+an opening prompt then put `--` before it for Claude, Codex, Cursor, Muse and Pi,
+unless the launch's own arguments already end the agent's options.
+
+An agent can move to another folder while it works, but a provider can keep the
+conversation under the folder that it started in. A pane remembers that folder
+through a resume restart and a move to another session, and a saved session
+resumes the agent there. A fresh restart forgets it.
+
 The JSON response includes `restarted: {pane_id, session_id, command}`. The
 session id is null for fresh launches until the provider reports its new one.
 A successful response confirms acceptance for spawning, not provider startup.
@@ -448,7 +457,9 @@ yinz agent spawn --kind codex --permission-mode on-request --allow-yinz \
 
    Read `spawned.pane_id`, `spawned.branch` and `spawned.cwd` from the response.
    A branch collision can change the requested branch name. `--reuse` permits an
-   existing checkout. `--allow-outside-worktree` permits a launch outside a
+   existing checkout. If Git still lists a worktree for the branch but its folder
+   is missing, the launch is refused before it opens a pane. Restore the folder or
+   run `git worktree prune`. `--allow-outside-worktree` permits a launch outside a
    linked Git worktree. Launches use the existing agent launch planner.
    Status retains the launch branch when known. It does not probe Git for later
    branch changes.
@@ -1154,6 +1165,8 @@ subscription. Subscription loss never cancels agent work.
 
 Existing `events` subscriptions keep their behavior. An empty event-type list
 selects the existing plugin events only. Select `agent_lifecycle` explicitly.
+Plugin events show a path that is not UTF-8 in the
+[readable form that plugins receive](PLUGIN_PROTOCOL.md).
 `agent_event` continues to carry raw provider hooks. Mixed subscriptions have no
 ordering guarantee between event families. Cursors cover only `agent_lifecycle`.
 An older server rejects the unknown family. Upgrade that session before watching.
@@ -1196,6 +1209,8 @@ with `--offset NEXT_OFFSET`. A run timeline exposes boolean `more` and numeric
 `next_revision`; continue `agent run RUN_ID` with `--from-revision NEXT_REVISION`.
 Keep the original filters when continuing. `history-search` instead exposes
 `truncated`; narrow its query or filters when the returned results are incomplete.
+`cwd` in `agent runs` and `agent run` is the folder of the run's last hook. It can
+differ from the folder that the conversation started in.
 
 The root `--session NAME` selects the server handling the query, not the archived
 records' owner. Use both `--host-id HOST` and `--run-session SESSION` on `runs` or
@@ -1333,7 +1348,8 @@ yinz agent history-repair RUN_ID --apply  # guarded import through the owning se
 ```
 
 Select the run's owning server with `--session`. Repair currently reads local Claude
-transcripts from the provider's configured root and the recorded working directory.
+transcripts from the provider's configured root and the folder that the conversation
+started in. A run without a recorded start folder uses its last working directory.
 Remote and Bubblewrap transcripts require recovery in their original environment.
 Only assistant text from verified session/worker records is eligible. Existing text
 and revisions are preserved. Stable source IDs make repeated application idempotent;

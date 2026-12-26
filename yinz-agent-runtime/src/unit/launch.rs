@@ -905,3 +905,144 @@ fn agy_launch_spec_translation() {
         assert_eq!(command.args, [arg]);
     }
 }
+
+/// Whether `prompt` reaches the agent as its prompt: as the value of the option before it, after
+/// the separator that ends the options, or as text that no parser takes for an option.
+#[track_caller]
+fn assert_reads_as_prompt(kind: &str, args: &[String], prompt: &str) {
+    // The launchers in front of the agent's own arguments have a separator too.
+    let own = args
+        .iter()
+        .position(|arg| arg == "--command")
+        .map_or(0, |at| at + 3);
+    let own = &args[own..];
+    let (last, options) = own.split_last().unwrap();
+    assert_eq!(last.trim(), prompt, "{kind}: {args:?}");
+    let separators = options.iter().filter(|arg| *arg == "--").count();
+    let is_value = options
+        .last()
+        .is_some_and(|option| option == "--prompt-interactive");
+    assert!(
+        is_value || separators == 1 || !last.starts_with('-'),
+        "{kind} reads the prompt {prompt:?} as an option: {own:?}"
+    );
+    assert!(separators <= 1, "{kind}: {own:?}");
+}
+
+/// A prompt can be a Markdown list or name an option. It is still a prompt, not an option of the
+/// agent, which would refuse to start or change how it runs.
+#[test]
+fn a_prompt_that_starts_with_a_dash_is_not_an_option() {
+    for prompt in [
+        "- fix the build\n- run the tests",
+        "--version prints nothing",
+    ] {
+        for kind in ["claude", "codex", "cursor", "muse", "pi", "agy"] {
+            for hooks in [Some(false), None] {
+                let (command, _) = plan(&Spec {
+                    prompt: Some(prompt.to_owned()),
+                    model: Some("m".to_owned()),
+                    hooks,
+                    ..spec(kind)
+                })
+                .unwrap();
+                assert_reads_as_prompt(kind, &command.args, prompt);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_restart_prompt_that_starts_with_a_dash_is_not_an_option() {
+    let prompt = "- fix the build";
+    for (kind, held) in [
+        ("claude", vec!["--model", "m", "old task"]),
+        ("claude", vec!["--model", "m", "--", "- old task"]),
+        ("codex", vec!["--model", "m", "--", "- old task"]),
+        ("cursor-agent", vec!["--model", "m", "old task"]),
+        ("muse", vec!["--model", "m", "old task"]),
+        ("pi", vec!["--model", "m", "old task"]),
+        ("agy", vec!["--prompt-interactive", "- old task"]),
+    ] {
+        let held: Vec<String> = held.into_iter().map(str::to_owned).collect();
+        let args =
+            crate::restart_with_prompt(std::path::Path::new(kind), &held, None, Some(prompt))
+                .unwrap();
+        assert_reads_as_prompt(kind, &args, prompt);
+        assert!(!args.concat().contains("old task"), "{kind}: {args:?}");
+    }
+}
+
+#[test]
+fn a_prompt_gets_no_second_separator() {
+    let prompt = "- fix the build";
+    for (command, args, expected) in [
+        (None, vec!["--"], vec!["--", prompt]),
+        (
+            None,
+            vec!["--verbose", "--"],
+            vec!["--verbose", "--", prompt],
+        ),
+        // The first separator belongs to `env`.
+        (
+            Some("env"),
+            vec!["--", "SETTING=1", "claude"],
+            vec!["--", "SETTING=1", "claude", "--", prompt],
+        ),
+        (
+            Some("env"),
+            vec!["--", "SETTING=1", "claude", "--"],
+            vec!["--", "SETTING=1", "claude", "--", prompt],
+        ),
+    ] {
+        let (planned, _) = plan(&Spec {
+            command: command.map(str::to_owned),
+            args: args.iter().map(|arg| (*arg).to_owned()).collect(),
+            prompt: Some(prompt.to_owned()),
+            hooks: Some(false),
+            ..spec("claude")
+        })
+        .unwrap();
+        let launcher = planned.args.iter().position(|arg| arg == "--command");
+        let own = &planned.args[launcher.unwrap() + 3..];
+        assert_eq!(own, expected, "{command:?} {args:?}");
+    }
+}
+
+#[test]
+fn only_a_positional_prompt_that_starts_with_a_dash_gets_a_separator() {
+    for (kind, prompt, expected) in [
+        ("claude", "fix - the build", vec!["fix - the build"]),
+        ("codex", "fix --all", vec!["fix --all"]),
+        ("cursor", "fix it", vec!["fix it"]),
+        ("muse", "fix it", vec!["fix it"]),
+        ("pi", "fix it", vec!["fix it"]),
+        ("agy", "- fix it", vec!["--prompt-interactive", "- fix it"]),
+        ("samplebot", "- fix it", vec!["--prompt", "- fix it"]),
+    ] {
+        let mut spec = spec(kind);
+        spec.hooks = Some(false);
+        let (plain, _) = plan(&spec).unwrap();
+        spec.prompt = Some(prompt.to_owned());
+        let (planned, _) = plan(&spec).unwrap();
+        let added = planned.args.strip_prefix(plain.args.as_slice());
+        assert_eq!(added.unwrap(), expected, "{kind}");
+    }
+}
+
+/// The bridge refuses options that it does not know, and a prompt is not one of them.
+#[test]
+fn a_codex_launch_with_a_prompt_that_starts_with_a_dash_stays_managed() {
+    for prompt in ["- fix the build", "--help is wrong", "--add-dir /tmp"] {
+        let (command, _) = plan(&Spec {
+            prompt: Some(prompt.to_owned()),
+            model: Some("m".to_owned()),
+            ..spec("codex")
+        })
+        .unwrap();
+        assert_eq!(command.args[..2], ["agent", "codex"]);
+        let own = &command.args[5..];
+        assert_eq!(own, ["--model", "m", "--", prompt]);
+        assert!(crate::codex::bridge_options(own).is_some(), "{prompt}");
+    }
+}

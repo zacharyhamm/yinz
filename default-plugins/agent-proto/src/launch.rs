@@ -51,9 +51,11 @@ pub fn resume_directory<'a>(
     if !run.host_id.is_empty() && &run.host_id != host_id {
         return Err("Run belongs to an unmapped foreign host; resume on its owning host".into());
     }
-    run.cwd
-        .as_deref()
-        .filter(|cwd| !cwd.trim().is_empty())
+    [&run.start_cwd, &run.cwd]
+        .into_iter()
+        .flatten()
+        .map(String::as_str)
+        .find(|cwd| !cwd.trim().is_empty())
         .ok_or_else(|| "Run has no recorded directory".into())
 }
 

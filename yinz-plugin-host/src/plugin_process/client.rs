@@ -101,6 +101,20 @@ impl std::fmt::Display for RunnerExit {
     }
 }
 impl std::error::Error for RunnerExit {}
+/// A call that does not fit in a frame. No byte of it was sent, so the runner is still usable.
+/// A bare [`FrameError`] can also come from a reply, after the runner has seen its call.
+#[derive(Debug)]
+pub struct NotSent(FrameError);
+impl std::fmt::Display for NotSent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("stage runner call")
+    }
+}
+impl std::error::Error for NotSent {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
+    }
+}
 pub mod runner;
 mod wire;
 pub use wire::Initialization;
@@ -418,7 +432,7 @@ impl WorkerRuntime {
         state.call(&call)?;
         let frame = v1::CODEC
             .encode_json(&v1::HostMessage::Call(call))
-            .context("stage runner call")?;
+            .map_err(NotSent)?;
         #[cfg(test)]
         if let Some(observer) = &self.observer {
             observer(Observation::Encoded);
