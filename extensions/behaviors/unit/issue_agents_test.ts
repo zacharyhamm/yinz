@@ -7082,6 +7082,70 @@ Deno.test("adjudication advances the driver without another submission or implem
   assert(effectivePlanFindings(presented)[0].resolution);
   equal(presented.approval, undefined);
   assert(!result(h).presentation.includes("Cover the caller"));
+  // The controller needed no permission, so the user learns of it here.
+  assert(!handoff.presentation.includes(settledByController));
+  assert(
+    result(h).presentation.includes(
+      `${settledByController}\n- review_plan/gap (reported as critical): rejected. Inspected caller; existing guard covers it\n`,
+    ),
+    result(h).presentation,
+  );
+});
+
+const settledByController =
+  "Plan findings settled by the controlling agent, not by you";
+
+Deno.test("plan approval shows every disposition of a downgraded finding with its reported severity", async () => {
+  const h = harness();
+  h.controls.evidenceForRole = blockedPlanEvidence;
+  await h.drive.execute({ agent: options }, h.context);
+  for (
+    const [severity, rationale] of [
+      ["medium", "Only one caller is affected"],
+      ["low", "That caller is test-only"],
+    ] as const
+  ) {
+    const state = await loadState(h.context);
+    await saveState(
+      h.context,
+      "adjudicate_plan",
+      transition(state, "adjudicate_plan", {
+        planVersion: 2,
+        reviewFingerprint: result(h).reviewFingerprint,
+        dispositions: [{
+          findingId: "gap",
+          disposition: "downgraded",
+          severity,
+          rationale,
+          evidence: ["src/lib.rs:42"],
+        }],
+      }),
+    );
+    await h.drive.execute({}, h.context);
+    equal(result(h).decision, "approve_plan");
+  }
+  const { presentation } = result(h);
+  // The finding no longer blocks and is listed at its lowered severity.
+  assert(!presentation.includes("--ignore-remaining"));
+  assert(presentation.includes("- review_plan/gap (low) Cover the caller"));
+  assert(
+    presentation.includes(
+      [
+        settledByController,
+        "- review_plan/gap (reported as critical): downgraded to medium. Only one caller is affected",
+        "- review_plan/gap (reported as critical): downgraded to low. That caller is test-only",
+      ].join("\n"),
+    ),
+    presentation,
+  );
+});
+
+Deno.test("plan approval omits the disposition heading when the controller settled nothing", async () => {
+  const h = harness();
+  h.controls.evidenceForRole = driverEvidence;
+  await h.drive.execute({ agent: options }, h.context);
+  equal(result(h).decision, "approve_plan");
+  assert(!result(h).presentation.includes(settledByController));
 });
 
 Deno.test("a user decision that the plan is sufficient defers its findings and drive continues into implementation", async () => {

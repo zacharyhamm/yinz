@@ -346,6 +346,28 @@ function mergeAttemptLines(state: LifecycleState, issueName: string) {
   return lines;
 }
 
+/** The controller settles findings without the user, so approval must name them. */
+function controllerDispositions(state: LifecycleState): string[] {
+  const fingerprint = reviewFingerprint(state);
+  const dispositions = (state.planningContext?.adjudications ?? [])
+    .filter((a) => a.reviewFingerprint === fingerprint)
+    .flatMap((a) => a.dispositions);
+  if (!dispositions.length) return [];
+  return [
+    "Plan findings settled by the controlling agent, not by you",
+    ...dispositions.map((d) => {
+      const reported = state.planReview?.findings.find((f) =>
+        f.id === d.findingId
+      );
+      return `- review_plan/${d.findingId} (reported as ${
+        reported?.severity ?? "unknown"
+      }): ${d.disposition}${
+        d.severity ? ` to ${d.severity}` : ""
+      }. ${d.rationale}`;
+    }),
+  ];
+}
+
 function present(
   handoff: Omit<Handoff, "presentation">,
   state: LifecycleState,
@@ -691,6 +713,7 @@ function present(
           ),
         );
       }
+      if (approving) lines.push(...controllerDispositions(state));
       continue;
     }
     lines.push(`${label} findings:`);

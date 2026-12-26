@@ -207,7 +207,8 @@ If a blocker remains at `approve_plan`, inspect its evidence. Record supported
 dispositions with `adjudicate-plan --handoff <id> --input-file <{dispositions}>`.
 Each entry needs `findingId`, `disposition` (`resolved`, `rejected` or
 `downgraded`), `rationale` and nonempty source `evidence`. A downgrade also needs
-a lower `severity`. Preserve the original review.
+a lower `severity`. Preserve the original review. The next `approve_plan` handoff
+lists these dispositions. Show them to the user with the plan.
 
 Only the user may accept an unresolved finding. With their explicit direction,
 run `approve --handoff <id> --request '<their words>'` with

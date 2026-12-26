@@ -420,7 +420,10 @@ during unresolved workers or saved reservations are rejected. Rollback retaining
 a review retains its applicable dispositions; removed or changed reviews cannot
 use them. Supported dispositions require source inspection and an explained
 judgment. Accepting unresolved blocking risk is user direction, never a
-controller disposition, and never becomes a resolution.
+controller disposition, and never becomes a resolution. For a brief plan, the
+`approve_plan` handoff lists each disposition that applies to the current review
+with the finding's ID, reported severity and rationale, so the user sees what the
+controller resolved, rejected or downgraded before approving.
 
 ### User-directed plan approval
 
