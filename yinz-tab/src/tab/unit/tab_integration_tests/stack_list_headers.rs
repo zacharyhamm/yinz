@@ -736,10 +736,10 @@ fn refused_embed_preserves_fullscreen_and_floating_list_membership() {
         assert!(tab.tiled_panes.insert_pane(id, pane, None).is_none());
     }
     tab.resize_whole_tab(Size { cols: 18, rows: 8 }).unwrap();
-    assert!(!tab.tiled_panes.has_room_for_new_pane());
+    assert!(!tab.tiled_panes.has_room_for_new_pane(None));
     let fullscreen = PaneId::Terminal(TerminalId::new(10));
     tab.tiled_panes.toggle_pane_fullscreen(fullscreen);
-    assert!(tab.tiled_panes.has_room_for_new_pane());
+    assert!(tab.tiled_panes.has_room_for_new_pane(None));
     assert!(!tab.embed_floating_pane(list.visible, Some(CLIENT)).unwrap());
     assert_eq!(tab.tiled_panes.fullscreen_pane_id(), Some(fullscreen));
     let after = &tab.stack_lists[&tab.stack_list_id_of_member(&list.visible).unwrap()];

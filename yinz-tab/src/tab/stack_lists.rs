@@ -75,11 +75,11 @@ impl Tab {
             return false;
         }
         match self.stack_list_id_of_member(&pane_id) {
-            Some(stack_list_id) => {
+            Some(stack_list_id) if self.open_member_holds_a_slot(stack_list_id) => {
                 self.select_stack_list_member(stack_list_id, pane_id, client_id);
                 true
             },
-            None => false,
+            _ => false,
         }
     }
     pub(super) fn floating_stack_headers_visible(&self, list: &StackList) -> bool {
@@ -245,7 +245,7 @@ impl Tab {
         self.hidden_behind(stand_in)
     }
     /// The pane, if any, that `stand_in` is holding the place of.
-    fn hidden_behind(&self, stand_in: PaneId) -> Option<PaneId> {
+    pub(super) fn hidden_behind(&self, stand_in: PaneId) -> Option<PaneId> {
         self.suppressed_panes
             .iter()
             .find(|(_, suppressed)| {
@@ -307,6 +307,9 @@ impl Tab {
             None => return,
         };
         if current_visible == target_member {
+            return;
+        }
+        if !self.open_member_holds_a_slot(stack_list_id) {
             return;
         }
         let target_box = match self.suppressed_panes.remove(&target_member) {
@@ -424,6 +427,9 @@ impl Tab {
             Some(sid) => sid,
             None => return StackListRemoval::NotRemoved,
         };
+        if !self.open_member_holds_a_slot(stack_list_id) {
+            return StackListRemoval::DissolvedInPlace;
+        }
         let is_visible = self
             .stack_lists
             .get(&stack_list_id)
@@ -523,7 +529,23 @@ impl Tab {
             self.set_should_clear_display_before_rendering();
         }
     }
-    fn dissolve_stack_list(&mut self, stack_list_id: StackListId) {
+    /// Whether the open member of a list is where the list can swap another member in. If it is
+    /// not, the swap would drop that member with its process still running, so the list is
+    /// dissolved: its members stay suppressed, and can each be asked for by ID.
+    fn open_member_holds_a_slot(&mut self, stack_list_id: StackListId) -> bool {
+        let Some(list) = self.stack_lists.get(&stack_list_id) else {
+            return false;
+        };
+        if self.tiled_panes.panes_contain(&list.visible)
+            || self.floating_panes.panes_contain(&list.visible)
+        {
+            return true;
+        }
+        log::error!("the open member of {list:?} holds no slot; dissolving the stack");
+        self.dissolve_stack_list(stack_list_id);
+        false
+    }
+    pub(super) fn dissolve_stack_list(&mut self, stack_list_id: StackListId) {
         if let Some(list) = self.stack_lists.get(&stack_list_id) {
             let members = list.members.clone();
             let floating = self.floating_panes.panes_contain(&list.visible);

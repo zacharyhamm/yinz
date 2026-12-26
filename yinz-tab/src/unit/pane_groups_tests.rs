@@ -50,6 +50,29 @@ fn get_client_pane_group_returns_correct_panes() {
     }
 }
 
+#[test]
+fn remove_pane_takes_a_pane_out_of_every_group_and_says_whether_it_was_in_one() {
+    let mut pane_groups = create_test_pane_groups();
+    let screen_size = create_test_screen_size();
+    let [closed, other] = [1, 2].map(|id| PaneId::Terminal(TerminalId::new(id)));
+    let [first, second, third] = [1, 2, 3].map(ClientId::new);
+    for (client, panes) in [
+        (first, vec![closed, other]),
+        (second, vec![closed]),
+        (third, vec![other]),
+    ] {
+        for pane in panes {
+            pane_groups.add_pane_id_to_group(pane, screen_size, LAUNCH_TAB, &client);
+        }
+    }
+    assert!(pane_groups.remove_pane(closed));
+    assert_eq!(
+        pane_groups.clone_inner(),
+        HashMap::from([(first, vec![other]), (second, vec![]), (third, vec![other])])
+    );
+    assert!(!pane_groups.remove_pane(closed));
+}
+
 /// The one thing `PaneGroups` does besides bookkeeping: opening the multiple-select
 /// plugin the first time a client's group becomes non-empty. Every other test in this
 /// module drops that instruction unobserved, so this is the only place the predicate is
@@ -382,6 +405,16 @@ impl PaneGroupsModel {
         self.real.clear_pane_group(&client_id);
         if let Some(group) = self.model.get_mut(&client_id) {
             group.clear();
+        }
+    }
+
+    #[rule]
+    fn remove_pane(&mut self, tc: hegel::TestCase) {
+        let pane_id = tc.draw(any_pane_id());
+        let was_marked = self.model.values().any(|group| group.contains(&pane_id));
+        assert_eq!(self.real.remove_pane(pane_id), was_marked);
+        for group in self.model.values_mut() {
+            group.retain(|p| p != &pane_id);
         }
     }
 

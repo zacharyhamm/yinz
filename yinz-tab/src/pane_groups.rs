@@ -54,6 +54,16 @@ impl PaneGroups {
             p.clear()
         }
     }
+    /// Take a closed pane out of every client's group. Answers whether it was in one.
+    pub fn remove_pane(&mut self, pane_id: PaneId) -> bool {
+        let mut removed = false;
+        for group in self.panes_in_group.values_mut() {
+            let before = group.len();
+            group.retain(|id| *id != pane_id);
+            removed |= group.len() != before;
+        }
+        removed
+    }
     /// Forget a client that has gone, group and all.
     pub fn remove_client(&mut self, client_id: &ClientId) {
         self.panes_in_group.remove(client_id);

@@ -539,9 +539,9 @@ impl<'a> LayoutApplier<'a> {
         })
     }
 
-    pub fn has_room_for_tiled_placement(&mut self) -> bool {
+    pub fn has_room_for_tiled_placement(&mut self, client_id: Option<ClientId>) -> bool {
         if !self.tiled_panes.fullscreen_is_active() {
-            return self.tiled_panes.has_room_for_new_pane();
+            return self.tiled_panes.has_room_for_new_pane(client_id);
         }
         // LayoutPane::existing captures the underlying geometry of every pane, including
         // covered panes. Solve at the current display size in case it changed while fullscreen.
@@ -556,7 +556,7 @@ impl<'a> LayoutApplier<'a> {
             })
             .collect();
         self.tiled_panes
-            .has_room_after_fullscreen(panes, self.terminal_io.clone())
+            .has_room_after_fullscreen(panes, self.terminal_io.clone(), client_id)
     }
 
     /// The tiled geometry the solver settles on for the tab's UI panes together with `regions`,

@@ -58,18 +58,17 @@ impl Screen {
     }
 
     /// Take `pane_id` out of `source` on its way to another tab, with what it needs to be put
-    /// back if the destination refuses it. `dont_swap_if_suppressed` is passed to
-    /// [`crate::tab::Tab::extract_pane_leaving_tab`].
+    /// back if the destination refuses it. A pane that it was standing in for gets the slot back,
+    /// as with [`crate::tab::Tab::extract_pane_leaving_tab`].
     pub(super) fn extract_pane_for_transfer(
         &mut self,
         source: TabId,
         pane_id: PaneId,
-        dont_swap_if_suppressed: bool,
     ) -> Option<ExtractedPaneWithSource> {
         let tab = self.core.tabs.get_mut(&source)?;
         let original = tab.placement_for_extraction(pane_id);
         let respawn = tab.take_pending_respawn(pane_id);
-        match tab.extract_pane_leaving_tab(pane_id, dont_swap_if_suppressed) {
+        match tab.extract_pane_leaving_tab(pane_id) {
             Some(pane) => Some((source, original, pane, respawn)),
             _ => {
                 if let Some(entry) = respawn {
@@ -195,7 +194,7 @@ impl Screen {
             .get_mut(&source_tab_id)
             .with_context(err_context)?;
         let carried_respawn = source.take_pending_respawn(active_pane_id);
-        let Some(active_pane) = source.extract_pane_leaving_tab(active_pane_id, false) else {
+        let Some(active_pane) = source.extract_pane_leaving_tab(active_pane_id) else {
             if let Some(entry) = carried_respawn {
                 source.restore_pending_respawn(active_pane_id, entry);
             }
@@ -326,7 +325,7 @@ impl Screen {
                 let carried_respawn = tab.take_pending_respawn(pane_id);
                 // here we pass None instead of the client_id we have because we do not need to
                 // necessarily trigger a relayout for this tab
-                match tab.extract_pane_leaving_tab(pane_id, true) {
+                match tab.extract_pane_leaving_tab(pane_id) {
                     Some(pane) => {
                         extracted_panes.push((placement, pane, carried_respawn));
                         break;
@@ -481,9 +480,7 @@ impl Screen {
                 self.render()?;
                 return Ok(());
             }
-            // `false`: a pane standing in for a suppressed one leaves it behind in its slot
-            let Some(extracted) = self.extract_pane_for_transfer(source_tab_id, active, false)
-            else {
+            let Some(extracted) = self.extract_pane_for_transfer(source_tab_id, active) else {
                 return Err(anyhow!("pane {active:?} could not be taken out of its tab"))
                     .with_context(err_context);
             };
@@ -671,7 +668,7 @@ impl Screen {
                 outcome.returned_to_source.push(pane_id);
                 continue;
             }
-            if let Some(pane) = self.extract_pane_for_transfer(source, pane_id, true) {
+            if let Some(pane) = self.extract_pane_for_transfer(source, pane_id) {
                 let transferred =
                     self.accept_transferred_panes(vec![(pane, destination_placement)], tab_id);
                 outcome.moved.extend(transferred.moved);

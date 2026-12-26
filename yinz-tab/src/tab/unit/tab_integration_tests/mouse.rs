@@ -4239,7 +4239,7 @@ fn a_plugin_leaving_mid_drag_releases_its_capture() {
         );
         match departure {
             "close" => tab.close_pane(id, false, None),
-            "leave tab" => assert!(tab.extract_pane_leaving_tab(id, false).is_some()),
+            "leave tab" => assert!(tab.extract_pane_leaving_tab(id).is_some()),
             _ => {
                 // Stands for a departure that cleared nothing: the release alone must end it.
                 tab.close_pane(id, false, None);

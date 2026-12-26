@@ -177,6 +177,7 @@ impl Tab {
         }
         self.selecting_with_mouse_in_pane
             .retain(|_, pane_id| *pane_id != id);
+        self.pending_command_respawns.remove(&id);
         if let PaneId::Terminal(pid) = id {
             self.pending_vte_events.remove(&pid);
             self.pids_waiting_resize.remove(&pid);

@@ -3014,9 +3014,7 @@ impl Screen {
                 log::warn!(
                     "Tab {destination} has no room for plugin pane {plugin_pane_id:?}; focusing it in tab {source}"
                 );
-            } else if let Some(extracted) =
-                self.extract_pane_for_transfer(source, plugin_pane_id, true)
-            {
+            } else if let Some(extracted) = self.extract_pane_for_transfer(source, plugin_pane_id) {
                 let pane_id = extracted.2.pid();
                 let moved = match placement {
                     Some(placement) => self
@@ -3393,6 +3391,10 @@ impl Screen {
             self.drop_quit_notice(plugin_id);
         }
         self.forget_pane_close_guards(id);
+        if self.core.current_pane_group.borrow_mut().remove_pane(id) {
+            // This also ends the marking mode of a client whose group is empty now.
+            self.retain_only_existing_panes_in_pane_groups();
+        }
         self.clear_nested_guest(id);
         self.core.pane_output_activity.remove(&id);
         for state in self.core.native_render_clients.values_mut() {
@@ -4188,7 +4190,7 @@ impl Screen {
                 let pane = if tab_of_existing_pane == tab_of_pane_to_replace {
                     t.extract_pane(pane_id_of_existing_pane, true)
                 } else {
-                    t.extract_pane_leaving_tab(pane_id_of_existing_pane, true)
+                    t.extract_pane_leaving_tab(pane_id_of_existing_pane)
                 };
                 pane.map(|pane| (pane, carried_respawn, retains_tab))
             })
@@ -4313,7 +4315,7 @@ impl Screen {
                     let extracted = if *tab_id == root_tab_id {
                         tab.extract_pane(*pane_id, false)
                     } else {
-                        tab.extract_pane_leaving_tab(*pane_id, false)
+                        tab.extract_pane_leaving_tab(*pane_id)
                     };
                     match extracted {
                         Some(pane) => {

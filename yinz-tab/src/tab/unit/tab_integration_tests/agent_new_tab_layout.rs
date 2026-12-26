@@ -276,7 +276,7 @@ fn a_tiled_pane_without_room_is_parked_rather_than_dropped() {
     let mut tab = create_new_tab(Size { cols: 20, rows: 10 }, ModeInfo::default());
     assert!(!tab.is_pending());
     let mut next = 2;
-    while tab.tiled_panes.has_room_for_new_pane() {
+    while tab.tiled_panes.has_room_for_new_pane(None) {
         assert!(next < 100, "the tab never ran out of room");
         let id = PaneId::Terminal(TerminalId::new(next));
         let pane = tab.build_pane(id, None, None, None).unwrap();
@@ -365,5 +365,5 @@ fn framed_selectable_plugin_panes_remain_split_targets() {
     let mut tab = plugin_tab(false, false);
     assert_eq!(tab.tiled_content_pane_count(), 1);
     assert_eq!(tab.worker_split_anchor(), Some(TAB_BAR));
-    assert!(tab.tiled_panes.has_room_for_new_pane());
+    assert!(tab.tiled_panes.has_room_for_new_pane(None));
 }

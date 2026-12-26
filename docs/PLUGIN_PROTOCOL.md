@@ -1862,6 +1862,24 @@ whether that pane was lent or not. To close a whole stack, close its bottom pane
 For example, `CloseTerminalPane` on `A` closes `A`, `P`, and `C`. A slot lent
 before a session warp arrives as an ordinary suppression.
 
+An explicit close stops at the first pane that lent its slot. That pane stays
+open and takes the slot back, even if the pane it lent the slot to was itself
+hidden. If the slot belonged to a child of a multipane that closes, the pane takes
+the place of the multipane.
+
+When a new pane replaces and closes the pane in a slot, the panes hidden behind the
+closed pane wait for the new one. A lent slot stays lent, and an ordinary
+suppression stays one unit with the new pane. For example, if `P` stands in for `A`
+and `C` replaces and closes `P`, then `A` returns when `C` exits.
+
+A pane that moves to another tab gives its slot back to the pane hidden behind it,
+which stays in the first tab. A session warp moves both. A pane moved with
+`ReplacePaneWithExistingPane` keeps its pane tabs.
+
+A stand-in that is hidden on request does not give the slot back. This happens with
+`HideSelf`, and when `ReplacePaneWithExistingPane` suppresses the stand-in. The pane
+behind it stays hidden, also when the stand-in exits, until it is shown by ID.
+
 `OpenPluginPaneInPlaceOfPaneId` and `OpenTerminalPaneInPlaceOfPaneId` require
 `OpenTerminalsOrPlugins`. `OpenEditPaneInPlaceOfPaneId` requires `OpenFiles`, and
 `OpenCommandPaneInPlaceOfPaneId` requires `RunCommands`.

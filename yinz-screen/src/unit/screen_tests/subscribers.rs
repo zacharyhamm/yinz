@@ -1627,3 +1627,207 @@ fn pane_render_report_is_built_and_sent_only_while_a_plugin_wants_it() {
         messages.lock().unwrap().get(&subscriber)
     );
 }
+
+/// What takes the slot of a pane, which closes without anyone closing it.
+#[derive(Clone, Copy, Debug)]
+enum Displaced {
+    NewPane,
+    ExistingPane,
+    Layout,
+}
+
+/// A screen with one tab of terminals 1, 2 and 3, and what its panes tell the other threads.
+struct DisplacedPanes {
+    screen: Screen,
+    messages: CapturedClientMessages,
+    pty: Receiver<(PtyInstruction, ErrorContext)>,
+    from_tab: Receiver<(ScreenInstruction, ErrorContext)>,
+}
+
+impl DisplacedPanes {
+    const TAB: TabId = TabId::new(0);
+    const CLIENT: ClientId = ClientId::new(1);
+    const REPLACED: PaneId = PaneId::Terminal(TERMINAL_1);
+    const EXISTING: PaneId = PaneId::Terminal(TerminalId::new(2));
+    const OTHER: PaneId = PaneId::Terminal(TerminalId::new(3));
+    const NEW: PaneId = PaneId::Terminal(TerminalId::new(9));
+
+    fn new() -> Self {
+        let (mut screen, messages) = create_new_screen_with_message_capture(Size {
+            cols: 121,
+            rows: 40,
+        });
+        let (to_pty, pty) = channels::unbounded();
+        screen.core.bus.senders.to_pty = Some(SenderWithContext::new(to_pty));
+        screen.core.current_pane_group = std::rc::Rc::new(std::cell::RefCell::new(
+            yinz_tab::pane_groups::PaneGroups::new(screen.core.bus.senders.clone()),
+        ));
+        new_tab(&mut screen, 1, Self::TAB);
+        let tab = screen.core.tabs.get_mut(&Self::TAB).unwrap();
+        for id in [Self::EXISTING, Self::OTHER] {
+            tab.vertical_split(id, None, None, Self::CLIENT, None, None)
+                .unwrap();
+        }
+        let (to_screen, from_tab) = channels::unbounded();
+        tab.senders_mut().to_screen = Some(SenderWithContext::new(to_screen));
+        DisplacedPanes {
+            screen,
+            messages,
+            pty,
+            from_tab,
+        }
+    }
+
+    /// Close `REPLACED` by one of the ways, and handle the notifications that the tab queued for
+    /// the screen thread.
+    fn displace(&mut self, how: Displaced) -> Vec<PaneId> {
+        match how {
+            Displaced::NewPane => assert!(self.screen.replace_pane(
+                Self::NEW,
+                None,
+                None,
+                None,
+                yinz_bus::pty::ReplacedPane::Close,
+                ClientTabIndexOrPaneId::PaneId(Self::REPLACED),
+                &mut None,
+            )),
+            Displaced::ExistingPane => self
+                .screen
+                .replace_pane_with_existing_pane(Self::REPLACED, Self::EXISTING, false, None)
+                .unwrap(),
+            Displaced::Layout => self
+                .screen
+                .core
+                .tabs
+                .get_mut(&Self::TAB)
+                .unwrap()
+                .override_layout(
+                    // None of the panes runs this, so none of them is kept.
+                    TiledPaneLayout {
+                        run: Some(Run::Command(RunCommand {
+                            command: "new".into(),
+                            ..Default::default()
+                        })),
+                        ..Default::default()
+                    },
+                    vec![],
+                    None,
+                    None,
+                    vec![(TerminalId::new(9), None)],
+                    vec![],
+                    Default::default(),
+                    false,
+                    false,
+                    Self::CLIENT,
+                    None,
+                )
+                .unwrap(),
+        }
+        let closed: Vec<_> = self
+            .from_tab
+            .try_iter()
+            .filter_map(|(instruction, _)| match instruction {
+                ScreenInstruction::NotifyPaneClosedToSubscribers { pane_id } => Some(pane_id),
+                _ => None,
+            })
+            .collect();
+        for id in &closed {
+            self.screen.cleanup_closed_pane(*id);
+            self.screen.notify_pane_closed_to_subscribers(*id);
+        }
+        closed
+    }
+
+    fn mark(&mut self, id: PaneId) {
+        self.screen.toggle_pane_id_in_group(id, &Self::CLIENT);
+    }
+
+    fn marked(&self) -> Vec<PaneId> {
+        let groups = self.screen.core.current_pane_group.borrow().clone_inner();
+        groups.get(&Self::CLIENT).cloned().unwrap_or_default()
+    }
+
+    /// The marking mode of the client, or `None` if it is not in it.
+    fn marking(&self) -> Option<bool> {
+        let marking = self.screen.core.currently_marking_pane_group.borrow();
+        marking.get(&Self::CLIENT).copied()
+    }
+
+    fn start_marking(&mut self) {
+        self.screen
+            .core
+            .currently_marking_pane_group
+            .borrow_mut()
+            .insert(Self::CLIENT, true);
+    }
+
+    /// How often the multiple-select control was opened since the last call.
+    fn control_launches(&self) -> usize {
+        self.pty
+            .try_iter()
+            .filter(|(instruction, _)| matches!(instruction, PtyInstruction::FillPluginCwd(_)))
+            .count()
+    }
+}
+
+const DISPLACED: [Displaced; 3] = [
+    Displaced::NewPane,
+    Displaced::ExistingPane,
+    Displaced::Layout,
+];
+
+#[test]
+fn a_subscriber_hears_once_that_its_pane_was_replaced_or_left_out_of_a_new_layout() {
+    let subscriber = ClientId::new(100);
+    for how in DISPLACED {
+        let mut panes = DisplacedPanes::new();
+        let id = DisplacedPanes::REPLACED;
+        panes
+            .screen
+            .subscribe_to_pane_renders(subscriber, vec![id], None, false);
+        panes.displace(how);
+        let told = panes.messages.lock().unwrap()[&subscriber]
+            .iter()
+            .filter(
+                |message| matches!(message, ServerToClientMsg::SubscribedPaneClosed { pane_id } if *pane_id == id),
+            )
+            .count();
+        assert_eq!(told, 1, "{how:?}");
+        assert!(panes.screen.core.destroyed_panes.contains(&id), "{how:?}");
+        assert!(panes.screen.tab_containing_pane(id).is_none(), "{how:?}");
+    }
+}
+
+#[test]
+fn a_marked_pane_that_is_replaced_or_left_out_of_a_new_layout_leaves_the_pane_group() {
+    for how in DISPLACED {
+        let mut panes = DisplacedPanes::new();
+        panes.start_marking();
+        panes.mark(DisplacedPanes::REPLACED);
+        assert_eq!(panes.control_launches(), 1);
+        let closed = panes.displace(how);
+        assert!(closed.contains(&DisplacedPanes::REPLACED), "{how:?}");
+        assert_eq!(panes.marked(), [], "{how:?}");
+        assert_eq!(panes.marking(), None, "{how:?}");
+        panes.control_launches();
+        // The group is empty, so the next pane opens the control again.
+        panes.mark(match how {
+            Displaced::ExistingPane => DisplacedPanes::EXISTING,
+            _ => DisplacedPanes::NEW,
+        });
+        assert_eq!(panes.control_launches(), 1, "{how:?}");
+    }
+}
+
+#[test]
+fn other_marked_panes_stay_marked_when_one_is_replaced() {
+    for how in [Displaced::NewPane, Displaced::ExistingPane] {
+        let mut panes = DisplacedPanes::new();
+        panes.mark(DisplacedPanes::REPLACED);
+        panes.mark(DisplacedPanes::OTHER);
+        panes.start_marking();
+        assert_eq!(panes.displace(how), [DisplacedPanes::REPLACED]);
+        assert_eq!(panes.marked(), [DisplacedPanes::OTHER], "{how:?}");
+        assert_eq!(panes.marking(), Some(true), "{how:?}");
+    }
+}

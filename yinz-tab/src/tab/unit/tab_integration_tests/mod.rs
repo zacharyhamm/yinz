@@ -1257,6 +1257,7 @@ mod pane_content;
 mod pane_creation;
 mod pane_pan;
 mod pane_tabs;
+mod pane_tabs_in_stacks;
 mod rendering;
 mod stack_list_headers;
 mod stacked_panes;

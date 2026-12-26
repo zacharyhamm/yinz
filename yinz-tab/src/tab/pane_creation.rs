@@ -1202,15 +1202,7 @@ impl Tab {
                 }
                 if close_replaced_pane {
                     if let Some(replaced_pane) = replaced_pane {
-                        let pid = replaced_pane.pid();
-                        if self.pane_tabs_of(pid).is_some() {
-                            self.park_pane(replaced_pane);
-                            self.close_pane_explicitly(pid, None);
-                        } else {
-                            self.senders
-                                .send_to_pty(PtyInstruction::ClosePane(pid, None))
-                                .with_context(err_context)?;
-                        }
+                        self.end_replaced_pane(replaced_pane, PaneId::Terminal(new_pane_id), None);
                     }
                 } else {
                     match replaced_pane {
@@ -1276,15 +1268,7 @@ impl Tab {
                 }
                 if close_replaced_pane {
                     if let Some(replaced_pane) = replaced_pane {
-                        let pid = replaced_pane.pid();
-                        if self.pane_tabs_of(pid).is_some() {
-                            self.park_pane(replaced_pane);
-                            self.close_pane_explicitly(pid, None);
-                        } else {
-                            self.senders
-                                .send_to_pty(PtyInstruction::ClosePane(pid, None))
-                                .with_context(err_context)?;
-                        }
+                        self.end_replaced_pane(replaced_pane, PaneId::Plugin(plugin_pid), None);
                     }
                 } else {
                     match replaced_pane {
@@ -1340,19 +1324,32 @@ impl Tab {
             self.track_stack_list_member_id_swap(pane_id_to_replace, replacement_pane_id);
         }
         if let Some(replaced_pane) = replaced_pane.take() {
-            let pane_id = replaced_pane.pid();
-            if self.pane_tabs_of(pane_id).is_some() {
-                self.park_pane(replaced_pane);
-                self.close_pane_explicitly(pane_id, completion_tx);
-                return;
-            }
-            let _ = self
-                .senders
-                .send_to_pty(PtyInstruction::ClosePane(pane_id, completion_tx));
-            self.announce_pane_closed(pane_id);
-            drop(replaced_pane);
-            self.forget_departed_pane(pane_id);
+            self.end_replaced_pane(replaced_pane, replacement_pane_id, completion_tx);
         }
+    }
+    /// Close `replaced`, which has given its slot to `replacement`. The panes hidden behind it
+    /// wait for the replacement from now on.
+    fn end_replaced_pane(
+        &mut self,
+        replaced: Box<dyn Pane>,
+        replacement: PaneId,
+        completion_tx: Option<NotificationEnd>,
+    ) {
+        let id = replaced.pid();
+        // Before the explicit close below, which would take the panes behind it along.
+        self.wait_for_instead(id, replacement);
+        if self.pane_tabs_of(id).is_some() {
+            self.park_pane(replaced);
+            self.close_pane_explicitly(id, completion_tx);
+            return;
+        }
+        self.senders
+            .send_to_pty(PtyInstruction::ClosePane(id, completion_tx))
+            .with_context(|| format!("failed to close replaced pane {id:?}"))
+            .non_fatal();
+        self.announce_pane_closed(id);
+        drop(replaced);
+        self.forget_departed_pane(id);
     }
     /// Hand `pane` back when `pane_id_to_replace` holds a slot it can take. Otherwise park it
     /// here and return `None`: every collection consumes the pane it is asked to put in place
@@ -1360,8 +1357,10 @@ impl Tab {
     fn park_unless_slot_held(
         &mut self,
         pane_id_to_replace: PaneId,
-        pane: Box<dyn Pane>,
+        mut pane: Box<dyn Pane>,
     ) -> Option<Box<dyn Pane>> {
+        // An extracted pane carries its hidden pane tabs. They belong to this tab from now on.
+        self.retain_pane_tabs_transfer(&mut pane);
         if self.has_non_suppressed_pane_with_pid(&pane_id_to_replace) {
             return Some(pane);
         }
@@ -1383,6 +1382,7 @@ impl Tab {
         else {
             return;
         };
+        let replacement_pane_id = pane_to_replace_with.pid();
         let mut replaced_pane = if self.floating_panes.panes_contain(&pane_id_to_replace) {
             self.floating_panes
                 .replace_pane(pane_id_to_replace, pane_to_replace_with)
@@ -1400,6 +1400,7 @@ impl Tab {
             // parked rather than suppressed behind its replacement: this one is not
             // restored by the replacement closing, it has to be asked for by name
             self.park_pane(replaced_pane);
+            self.track_stack_list_member_id_swap(pane_id_to_replace, replacement_pane_id);
         }
     }
     pub fn horizontal_split(

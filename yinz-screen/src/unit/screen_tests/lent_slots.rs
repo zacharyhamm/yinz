@@ -8,7 +8,7 @@ use crate::route::NotificationEnd;
 use crate::screen::thread_main::PendingEvents;
 use yinz_bus::pty::ReplacedPane;
 use yinz_types::input::layout::RunPluginOrAlias;
-use yinz_types::internal_ids::{PluginId, TabId};
+use yinz_types::internal_ids::{PluginId, TabId, TabNumber};
 
 const TAB: TabId = TabId::new(0);
 const CLIENT: ClientId = ClientId::new(1);
@@ -400,4 +400,402 @@ fn a_new_in_place_pane_whose_target_holds_no_slot_is_refused_without_stopping_th
     assert!(answer.error_message.is_some(), "{answer:?}");
     // A screen thread that returned the refusal as an error panics here.
     mock_screen.teardown(vec![screen_thread]);
+}
+
+const OTHER_TAB: TabId = TabId::new(1);
+const fn terminal(id: u32) -> PaneId {
+    PaneId::Terminal(TerminalId::new(id))
+}
+
+fn cover(screen: &mut Screen, pane: PaneId, with: PaneId, replaced: ReplacedPane) {
+    let run = matches!(with, PaneId::Plugin(_)).then(plugin_run);
+    assert!(screen.replace_pane(
+        with,
+        None,
+        run,
+        None,
+        replaced,
+        ClientTabIndexOrPaneId::PaneId(pane),
+        &mut None,
+    ));
+}
+
+fn open_floating(screen: &mut Screen, tab: TabId, id: PaneId) {
+    screen
+        .core
+        .tabs
+        .get_mut(&tab)
+        .unwrap()
+        .new_pane(
+            id,
+            None,
+            None,
+            false,
+            true,
+            NewPanePlacement::Floating(None),
+            Some(CLIENT),
+            None,
+        )
+        .unwrap();
+}
+
+/// Two tabs with a shell each, 1 and 2, and the client on the first.
+fn two_tabs() -> (Screen, Captured) {
+    let (mut screen, captured) = screen();
+    new_tab(&mut screen, 2, OTHER_TAB);
+    screen.go_to_tab(TabNumber::new(1), CLIENT).unwrap();
+    (screen, captured)
+}
+
+/// The ways a pane leaves its tab without the pane that is hidden behind it.
+#[derive(Clone, Copy, Debug)]
+enum Leaves {
+    /// Takes the slot of a pane in the other tab, which closes or is hidden.
+    IntoSlot {
+        suppress: bool,
+    },
+    ToTab,
+    ToNewTab,
+    /// A running plugin that is asked for from the other tab, and moves there.
+    FocusedPlugin {
+        in_place: bool,
+    },
+}
+
+fn leave(screen: &mut Screen, id: PaneId, how: Leaves) {
+    match how {
+        Leaves::IntoSlot { suppress } => screen
+            .replace_pane_with_existing_pane(terminal(2), id, suppress, None)
+            .unwrap(),
+        Leaves::ToTab => {
+            screen
+                .break_multiple_panes_to_tab_with_id(vec![id], OTHER_TAB, false, CLIENT)
+                .unwrap();
+        },
+        Leaves::ToNewTab => {
+            screen
+                .break_multiple_panes_to_new_tab(vec![id], None, false, None, CLIENT)
+                .unwrap();
+            for tab in screen.core.tabs.values_mut() {
+                if tab.is_pending() {
+                    tab.finish_pending_layout();
+                }
+            }
+        },
+        Leaves::FocusedPlugin { in_place } => {
+            screen.go_to_tab(TabNumber::new(2), CLIENT).unwrap();
+            let Run::Plugin(run) = plugin_run() else {
+                unreachable!()
+            };
+            assert!(screen
+                .focus_plugin_pane(&run, false, true, in_place, CLIENT, &mut None)
+                .unwrap());
+        },
+    }
+    assert!(!screen.core.tabs[&TAB].has_pane_with_pid(&id));
+}
+
+/// The pane behind it would wait for a pane of another tab, and its tab could close with it.
+#[test]
+fn a_stand_in_that_leaves_its_tab_gives_the_slot_back() {
+    let ways = [
+        Leaves::IntoSlot { suppress: false },
+        Leaves::IntoSlot { suppress: true },
+        Leaves::ToTab,
+        Leaves::ToNewTab,
+        Leaves::FocusedPlugin { in_place: false },
+        Leaves::FocusedPlugin { in_place: true },
+    ];
+    let mut failures = vec![];
+    for how in ways {
+        for replaced in [ReplacedPane::Suppress, ReplacedPane::Lend] {
+            for (floating, beside) in [(false, false), (false, true), (true, false), (true, true)] {
+                let (mut screen, captured) = two_tabs();
+                let shell = if floating {
+                    open_floating(&mut screen, TAB, terminal(50));
+                    screen.close_pane_explicitly(terminal(1), None);
+                    terminal(50)
+                } else {
+                    terminal(1)
+                };
+                if beside {
+                    open_floating(&mut screen, TAB, terminal(60));
+                }
+                let stand_in = match how {
+                    Leaves::FocusedPlugin { .. } => HOOK,
+                    _ => GATE,
+                };
+                cover(&mut screen, shell, stand_in, replaced);
+                leave(&mut screen, stand_in, how);
+                let tab = &screen.core.tabs[&TAB];
+                let in_slot = tab.has_non_suppressed_pane_with_pid(&shell);
+                let on_its_layer = tab.pane_id_is_floating(&shell) == floating;
+                for tab in screen.core.tabs.values() {
+                    tab.assert_invariants();
+                }
+                // With everything else gone, the session lasts as long as the shell does.
+                for id in [stand_in, terminal(2), terminal(60)] {
+                    if screen.tab_containing_pane(id).is_some() {
+                        screen.close_pane_explicitly(id, None);
+                    }
+                }
+                screen.settle_tabs().unwrap();
+                let lives = screen.tab_containing_pane(shell).is_some()
+                    && !closed_by_pty(&captured).contains(&shell);
+                if !(in_slot && on_its_layer && lives) {
+                    failures.push(format!(
+                        "{how:?} {replaced:?} floating={floating} beside={beside}: \
+                         in_slot={in_slot} on_its_layer={on_its_layer} lives={lives}"
+                    ));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+#[test]
+fn a_hidden_stand_in_that_leaves_its_tab_leaves_the_chain_together() {
+    for suppress in [false, true] {
+        let (mut screen, _captured) = two_tabs();
+        cover(&mut screen, AGENT, HOOK, ReplacedPane::Lend);
+        cover(&mut screen, HOOK, GATE, ReplacedPane::Suppress);
+        leave(&mut screen, HOOK, Leaves::IntoSlot { suppress });
+        assert_eq!(suppressed(&screen, GATE), Some(false));
+        assert_eq!(suppressed(&screen, AGENT), Some(true));
+        let tab = screen.core.tabs.get_mut(&TAB).unwrap();
+        tab.close_pane(GATE, false, Some(0));
+        assert!(tab.has_non_suppressed_pane_with_pid(&AGENT));
+        tab.assert_invariants();
+    }
+}
+
+#[test]
+fn a_stacked_stand_in_that_leaves_its_tab_gives_its_place_in_the_stack_back() {
+    let other = terminal(9);
+    for replaced in [ReplacedPane::Suppress, ReplacedPane::Lend] {
+        for hidden in [false, true] {
+            let (mut screen, _captured) = two_tabs();
+            screen.core.stacked_pane_list.set(true);
+            let tab = screen.core.tabs.get_mut(&TAB).unwrap();
+            tab.new_pane(
+                other,
+                None,
+                None,
+                false,
+                true,
+                NewPanePlacement::Stacked {
+                    pane_id_to_stack_under: Some(AGENT),
+                    borderless: None,
+                },
+                Some(CLIENT),
+                None,
+            )
+            .unwrap();
+            assert!(tab.pane_is_stack_list_member(&AGENT));
+            tab.focus_pane_with_id(AGENT, false, false, CLIENT).unwrap();
+            cover(&mut screen, AGENT, GATE, replaced);
+            if hidden {
+                let tab = screen.core.tabs.get_mut(&TAB).unwrap();
+                tab.focus_pane_with_id(other, false, false, CLIENT).unwrap();
+            }
+            leave(&mut screen, GATE, Leaves::IntoSlot { suppress: false });
+            let tab = screen.core.tabs.get_mut(&TAB).unwrap();
+            let what = format!("{replaced:?} hidden={hidden}");
+            for id in [other, AGENT] {
+                assert!(tab.pane_is_stack_list_member(&id), "{what}: {id}");
+                tab.focus_pane_with_id(id, false, false, CLIENT).unwrap();
+                assert!(tab.has_non_suppressed_pane_with_pid(&id), "{what}: {id}");
+                assert!(!tab.pane_id_is_floating(&id), "{what}: {id}");
+            }
+            tab.assert_invariants();
+        }
+    }
+}
+
+const FIRST: PaneId = PaneId::Plugin(PluginId::new(40));
+const SECOND: PaneId = PaneId::Plugin(PluginId::new(41));
+
+/// A tiled pane of the first tab with two loaded pane tabs, `FIRST` and `SECOND`, and the second
+/// of them displayed.
+fn open_pane_tabs(screen: &mut Screen) -> yinz_types::pane_tabs::PaneTabsId {
+    use yinz_types::pane_tabs::{PaneTabDescriptor, PaneTabsLayout};
+    let tab = screen.core.tabs.get_mut(&TAB).unwrap();
+    tab.new_pane(
+        FIRST,
+        None,
+        None,
+        false,
+        true,
+        NewPanePlacement::default(),
+        Some(CLIENT),
+        None,
+    )
+    .unwrap();
+    let layout = PaneTabsLayout {
+        active: 0,
+        tabs: ["First", "Second"]
+            .map(|label| PaneTabDescriptor {
+                metadata: Default::default(),
+                label: label.into(),
+                location: "yinz:fixture-plugin-for-tests".into(),
+                initial_cwd: None,
+                configuration: Default::default(),
+            })
+            .to_vec(),
+    };
+    let id = tab.mount_pane_tabs(FIRST, layout, 0, CLIENT).unwrap().id;
+    tab.select_pane_tab(id, 1, CLIENT).unwrap();
+    let run = yinz_runtime::plugin_location::run_plugin_or_alias_from_url(
+        "yinz:fixture-plugin-for-tests",
+        &None,
+        None,
+        None,
+    )
+    .unwrap();
+    tab.pane_tab_loaded(id, 1, 1, Ok((PluginId::new(41), run)))
+        .unwrap();
+    assert_eq!(tab.pane_tabs_info(id).unwrap().pane_id, SECOND);
+    id
+}
+
+/// The tab used to learn about the hidden pane tabs of a pane that was moved into a slot only
+/// when it rendered.
+#[test]
+fn an_existing_pane_that_is_moved_into_a_slot_keeps_its_pane_tabs() {
+    for suppress in [false, true] {
+        for from_another_tab in [false, true] {
+            let (mut screen, captured) = two_tabs();
+            let id = open_pane_tabs(&mut screen);
+            let (target, tab_id) = if from_another_tab {
+                (terminal(2), OTHER_TAB)
+            } else {
+                (terminal(1), TAB)
+            };
+            screen
+                .replace_pane_with_existing_pane(target, SECOND, suppress, None)
+                .unwrap();
+            let what = format!("suppress={suppress} from_another_tab={from_another_tab}");
+            let tab = screen.core.tabs.get_mut(&tab_id).unwrap();
+            assert!(tab.pane_tabs_info(id).is_some(), "{what}");
+            assert!(tab.has_pane_with_pid(&FIRST), "{what}");
+            tab.select_pane_tab(id, 0, CLIENT).unwrap();
+            assert!(tab.has_non_suppressed_pane_with_pid(&FIRST), "{what}");
+            tab.assert_invariants();
+            closed_by_pty(&captured);
+            screen.close_pane_explicitly(FIRST, None);
+            let mut ended = closed_by_pty(&captured);
+            ended.sort_unstable();
+            assert_eq!(ended, [FIRST, SECOND], "{what}");
+            assert!(screen.tab_containing_pane(SECOND).is_none(), "{what}");
+        }
+    }
+}
+
+#[test]
+fn a_tabbed_stand_in_that_leaves_its_tab_takes_its_pane_tabs_and_gives_the_slot_back() {
+    for suppress in [false, true] {
+        for displayed in [FIRST, SECOND] {
+            let (mut screen, _captured) = two_tabs();
+            let id = open_pane_tabs(&mut screen);
+            cover(&mut screen, AGENT, GATE, ReplacedPane::Suppress);
+            screen
+                .replace_pane_with_existing_pane(GATE, SECOND, false, None)
+                .unwrap();
+            let tab = screen.core.tabs.get_mut(&TAB).unwrap();
+            if displayed == FIRST {
+                tab.select_pane_tab(id, 0, CLIENT).unwrap();
+            }
+            assert_eq!(tab.stands_in_for_a_pane(displayed), Some(AGENT));
+            leave(&mut screen, displayed, Leaves::IntoSlot { suppress });
+            let tab = &screen.core.tabs[&TAB];
+            assert!(tab.has_non_suppressed_pane_with_pid(&AGENT));
+            assert_eq!(tab.get_all_pane_ids(), [AGENT]);
+            tab.assert_invariants();
+            let tab = &screen.core.tabs[&OTHER_TAB];
+            assert_eq!(tab.pane_tabs_info(id).unwrap().pane_id, displayed);
+            assert!([FIRST, SECOND].iter().all(|id| tab.has_pane_with_pid(id)));
+            tab.assert_invariants();
+        }
+    }
+}
+
+#[test]
+fn the_only_tab_stays_while_a_shell_waits_behind_its_last_visible_pane() {
+    let last = terminal(5);
+    for lent in [false, true] {
+        for explicit in [false, true] {
+            let (mut screen, captured) = screen();
+            let how = if lent {
+                ReplacedPane::Lend
+            } else {
+                ReplacedPane::Suppress
+            };
+            cover(&mut screen, AGENT, HOOK, how);
+            cover(&mut screen, HOOK, GATE, ReplacedPane::Suppress);
+            cover(&mut screen, GATE, last, ReplacedPane::Close);
+            closed_by_pty(&captured);
+            if explicit {
+                screen.close_pane_explicitly(last, None);
+            } else {
+                // The front exits, and then what comes back for it.
+                let tab = screen.core.tabs.get_mut(&TAB).unwrap();
+                for id in [last, HOOK] {
+                    assert!(tab.has_non_suppressed_pane_with_pid(&id));
+                    tab.close_pane(id, false, Some(0));
+                }
+            }
+            screen.settle_tabs().unwrap();
+            let stays = lent || !explicit;
+            assert_eq!(screen.core.tabs.len(), usize::from(stays));
+            assert_eq!(suppressed(&screen, AGENT), stays.then_some(false));
+            assert_eq!(closed_by_pty(&captured).contains(&AGENT), !stays);
+        }
+    }
+}
+
+#[test]
+fn the_only_tab_stays_when_a_lender_takes_the_place_of_its_multipane() {
+    use yinz_types::multipane::{MultipaneDirection, MultipaneOperation, MultipaneSplit};
+    let sibling = terminal(23);
+    for (replaced, close, stays) in [
+        (ReplacedPane::Lend, GATE, true),
+        (ReplacedPane::Lend, sibling, true),
+        (ReplacedPane::Suppress, GATE, false),
+        (ReplacedPane::Suppress, sibling, false),
+    ] {
+        let (mut screen, _captured) = screen();
+        screen
+            .core
+            .tabs
+            .get_mut(&TAB)
+            .unwrap()
+            .vertical_split(sibling, None, None, CLIENT, None, None)
+            .unwrap();
+        screen
+            .multipane_command(
+                MultipaneOperation::Create {
+                    children: [AGENT, sibling],
+                    split: MultipaneSplit {
+                        direction: MultipaneDirection::LeftRight,
+                        ratio: 5000,
+                    },
+                    placement: OverlayPlacement::dismissible(None),
+                    focus: Some(0),
+                    min_cells: 0,
+                },
+                CLIENT,
+            )
+            .unwrap();
+        cover(&mut screen, AGENT, GATE, replaced);
+        screen.close_pane_explicitly(close, None);
+        screen.settle_tabs().unwrap();
+        let what = format!("{replaced:?}, close {close}");
+        assert_eq!(screen.core.tabs.len(), usize::from(stays), "{what}");
+        assert_eq!(suppressed(&screen, AGENT), stays.then_some(false), "{what}");
+        if stays {
+            assert_eq!(screen.active_pane_id(CLIENT), Some(AGENT), "{what}");
+            screen.core.tabs[&TAB].assert_invariants();
+        }
+    }
 }

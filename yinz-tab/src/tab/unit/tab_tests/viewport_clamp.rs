@@ -98,7 +98,7 @@ fn a_pane_added_beside_only_chrome_fills_the_viewport() {
     let content = PaneId::Terminal(crate::TerminalId::new(1));
     let pane = tab.extract_pane(content, true).expect("content pane");
     let viewport = tab.viewport.get();
-    assert!(tab.tiled_panes.has_room_for_new_pane());
+    assert!(tab.tiled_panes.has_room_for_new_pane(None));
 
     assert!(tab.tiled_panes.insert_pane(content, pane, None).is_none());
     let geom = tab.tiled_panes.get_pane(content).unwrap().current_geom();

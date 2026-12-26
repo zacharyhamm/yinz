@@ -446,6 +446,10 @@ impl Tab {
                 )
             })
             .context("pane tabs content disappeared")?;
+        let covered_by = self
+            .suppressed_panes
+            .get(&current)
+            .and_then(|pane| pane.restored_by);
         let mut child = self
             .suppressed_panes
             .remove(&target)
@@ -462,8 +466,9 @@ impl Tab {
                 .replace_pane(current, child)
                 .context("failed to replace floating tab")?
         } else if self.suppressed_panes.contains_key(&current) {
-            self.suppressed_panes
-                .insert(target, SuppressedPane::parked(child));
+            let mut hidden = SuppressedPane::parked(child);
+            hidden.restored_by = covered_by;
+            self.suppressed_panes.insert(target, hidden);
             self.suppressed_panes
                 .remove(&current)
                 .context("hidden pane tabs disappeared")?
@@ -473,6 +478,8 @@ impl Tab {
                 .replace_pane(current, child)
                 .context("failed to replace tiled tab")?
         };
+        self.track_stack_list_member_id_swap(current, target);
+        self.wait_for_instead(current, target);
         if let Some(index) = self.pane_tabs[&id].blank_slot {
             let metadata = std::mem::take(previous.metadata_mut());
             if self.pane_tabs[&id].info.tabs[index].pane_id() == Some(target) {

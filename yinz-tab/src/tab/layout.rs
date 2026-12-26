@@ -569,7 +569,13 @@ impl Tab {
             }
             return Err(error);
         }
-        let should_show_floating_panes = self
+        let displayed_before: Vec<PaneId> = self
+            .tiled_panes
+            .pane_ids()
+            .chain(self.floating_panes.pane_ids())
+            .copied()
+            .collect();
+        let overridden = self
             .layout_applier(blocking_terminal)
             .override_layout(
                 layout.clone(),
@@ -581,7 +587,26 @@ impl Tab {
                 retain_existing_plugin_panes,
                 client_id,
             )
-            .context("failed to override tab layout")?;
+            .context("failed to override tab layout");
+        // The applier ends the processes of the panes that it drops, and leaves the rest to us.
+        for id in displayed_before {
+            if self.has_pane_with_pid(&id) {
+                continue;
+            }
+            let pane_tab_children = self.release_panes_hidden_with(id);
+            self.announce_pane_closed(id);
+            self.forget_departed_pane(id);
+            for child in pane_tab_children {
+                let retained = match child {
+                    PaneId::Terminal(_) => retain_existing_terminal_panes,
+                    PaneId::Plugin(_) => retain_existing_plugin_panes,
+                };
+                if !retained {
+                    self.close_pane_explicitly(child, None);
+                }
+            }
+        }
+        let should_show_floating_panes = overridden?;
         // The applier removes tiled/floating pane objects directly. Release the
         // dormant descriptors of a mounted strip once its last live pane is gone.
         if !self.pane_tabs.is_empty() {

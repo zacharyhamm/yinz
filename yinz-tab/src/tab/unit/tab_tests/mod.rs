@@ -408,6 +408,7 @@ fn drain_pty_writer(
 mod clients;
 mod closing;
 mod closing_fixed_panes;
+mod closing_replaced_panes;
 mod floating_fullscreen;
 mod focus_guards;
 mod focus_movement;
@@ -418,6 +419,7 @@ mod migration;
 mod native_geometry;
 mod pane_id_api;
 mod paste;
+mod placing_beside_fixed_panes;
 mod renaming;
 mod resize_down;
 mod resize_left;

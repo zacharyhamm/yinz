@@ -96,6 +96,30 @@ With `--block-until-exit`, `--block-until-exit-success` or
   command has succeeded in the one before. Any other status ends `new-tab`, which
   exits with it.
 
+## Where a new tiled pane opens
+
+Without a direction, `action new-pane` divides an existing pane across its longer
+side. Yinz never divides a dimension with a fixed size, such as `size=20` in a
+layout, so a pane with fixed rows is divided into columns and a pane with fixed
+columns into rows.
+
+- With `stacked_resize` on, a pane that a client opens starts from that client's
+  active pane. If that pane is in a stack with room, the new pane joins it. If the
+  pane cannot be divided, the new pane forms a stack with it. A pane that is fixed
+  in both dimensions is stacked only if no other pane can be divided.
+- Otherwise the largest pane that can be divided is. If there is none, the new
+  pane joins a stack that has room.
+
+A new pane is hidden only if none of this is possible. It keeps running, and can be
+shown by its ID.
+
+## Closed panes
+
+A subscriber to a pane's output receives one pane-closed message when the pane
+closes. This includes a pane that another pane replaces in place and closes, and a
+pane that a layout override leaves out. A pane that is only hidden, or that the
+override retains, stays subscribed.
+
 ## Tab groups
 
 Create a group with a fresh tab and capture its stable ID:

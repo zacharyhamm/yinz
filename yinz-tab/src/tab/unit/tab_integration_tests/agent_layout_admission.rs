@@ -855,12 +855,12 @@ fn an_extracted_pane_is_returned_when_only_a_worker_title_row_would_fit() {
     worker(&mut tab, SHELL, agent(2));
     worker(&mut tab, SHELL, agent(3));
     assert_active_layout(&tab, "pair");
-    assert!(tab.tiled_panes.has_room_for_new_pane());
+    assert!(tab.tiled_panes.has_room_for_new_pane(None));
     assert!(tab.worker_split(1).is_none());
 
     let mut source = default_tab();
     ordinary_pane(&mut source, agent(4));
-    let pane = source.extract_pane_leaving_tab(agent(4), true).unwrap();
+    let pane = source.extract_pane_leaving_tab(agent(4)).unwrap();
     let geometry = pane.position_and_size();
     let AcceptedPane::NoRoom(pane) = tab.accept_extracted_pane(pane, ExtractedPanePlacement::Tiled)
     else {
@@ -932,7 +932,7 @@ fn a_transfer_can_be_placed_as_a_hidden_ordinary_list_member() {
         tab.stacked_pane_list.set(true);
         worker(&mut tab, SHELL, agent(2));
         tab.resize_whole_tab(Size { cols: 15, rows: 8 }).unwrap();
-        assert!(!tab.tiled_panes.has_room_for_new_pane());
+        assert!(!tab.tiled_panes.has_room_for_new_pane(None));
         assert!(tab.has_room_for_extracted_pane(
             &ExtractedPanePlacement::Tiled,
             &LayoutPane::new_pane(agent(3), None),
@@ -945,7 +945,7 @@ fn a_transfer_can_be_placed_as_a_hidden_ordinary_list_member() {
         ));
         let mut source = default_tab();
         ordinary_pane(&mut source, agent(3));
-        let pane = source.extract_pane_leaving_tab(agent(3), true).unwrap();
+        let pane = source.extract_pane_leaving_tab(agent(3)).unwrap();
         assert!(matches!(
             tab.accept_extracted_pane(pane, ExtractedPanePlacement::Tiled),
             AcceptedPane::Accepted

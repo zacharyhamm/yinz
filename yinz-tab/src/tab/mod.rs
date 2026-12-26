@@ -2840,7 +2840,7 @@ impl Tab {
             self.drop_stack_list_ledger(id, &members);
         }
         ids.iter()
-            .filter_map(|id| self.extract_pane_leaving_tab(*id, true))
+            .filter_map(|id| self.extract_pane_leaving_with_chain(*id))
             .collect()
     }
 

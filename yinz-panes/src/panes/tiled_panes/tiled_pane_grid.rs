@@ -1921,6 +1921,7 @@ impl<'a, G: TiledGridPane + ?Sized> TiledPaneGrid<'a, G> {
     pub fn find_room_for_new_pane(
         &self,
         cursor_height_width_ratio: Option<usize>,
+        folded_stacks: &HashMap<PaneId, usize>,
     ) -> Option<(PaneId, SplitDirection)> {
         let panes = self.panes.borrow();
         room_in_geometries(
@@ -1928,7 +1929,9 @@ impl<'a, G: TiledGridPane + ?Sized> TiledPaneGrid<'a, G> {
                 .iter()
                 // UI panes (eg. the tab and status bars) are never split, even before their
                 // plugin has loaded and marked itself unselectable.
-                .filter(|(_, pane)| !super::is_ui_pane(&***pane))
+                .filter(|(id, pane)| {
+                    !super::is_ui_pane(&***pane) && !folded_stacks.contains_key(id)
+                })
                 .map(|(id, pane)| {
                     (
                         *id,
@@ -1949,24 +1952,18 @@ impl<'a, G: TiledGridPane + ?Sized> TiledPaneGrid<'a, G> {
         // right now the minimum here is hard-coded to a sane "I don't want my terminal smaller"
         // number, but we might want to change this to be a percentage of the current screen if it
         // feels better
-        let panes = self.panes.borrow();
-        let pane_to_split = panes.get(active_pane_id)?;
-        let direction = if pane_to_split.rows()
-            * cursor_height_width_ratio.unwrap_or(DEFAULT_CURSOR_HEIGHT_WIDTH_RATIO)
-            > pane_to_split.cols()
-            && pane_to_split.rows() > 10 * 2
-        {
-            Some(SplitDirection::Horizontal)
-        } else if pane_to_split.cols() > 30 * 2 {
-            Some(SplitDirection::Vertical)
-        } else {
-            None
-        };
-
-        direction.map(|direction| (*active_pane_id, direction))
+        let geom = self.get_pane_geom(active_pane_id)?;
+        let ratio = cursor_height_width_ratio.unwrap_or(DEFAULT_CURSOR_HEIGHT_WIDTH_RATIO);
+        split_direction(&geom, ratio, 30 * 2, 10 * 2).map(|direction| (*active_pane_id, direction))
     }
-    pub fn has_room_for_new_stacked_pane(&self) -> bool {
+    pub fn has_room_for_new_stacked_pane(&self, folded_stacks: &HashMap<PaneId, usize>) -> bool {
         let panes = self.panes.borrow();
+        if panes
+            .iter()
+            .any(|(id, _)| self.has_room_in_folded_stack(id, folded_stacks) == Some(true))
+        {
+            return true;
+        }
         let flexible_pane_in_stack: Vec<(&PaneId, &&mut G)> = panes
             .iter()
             .filter(|(_, p)| p.selectable() && p.current_geom().is_expanded_in_stack())
@@ -1974,6 +1971,17 @@ impl<'a, G: TiledGridPane + ?Sized> TiledPaneGrid<'a, G> {
         flexible_pane_in_stack
             .iter()
             .any(|(_p_id, p)| p.current_geom().rows.as_usize() > MIN_TERMINAL_HEIGHT)
+    }
+    /// Whether the stack that a stack list unfolds into has room for another member. `folded_stacks`
+    /// has the header rows above the open pane of each list, one more than the list has members.
+    pub fn has_room_in_folded_stack(
+        &self,
+        open_pane: &PaneId,
+        folded_stacks: &HashMap<PaneId, usize>,
+    ) -> Option<bool> {
+        let rows = self.get_pane_geom(open_pane)?.rows.as_usize();
+        let hidden_members = folded_stacks.get(open_pane)?.saturating_sub(2);
+        Some(rows > MIN_TERMINAL_HEIGHT + hidden_members)
     }
     pub fn room_left_in_stack_of_pane_id(&mut self, pane_id: &PaneId) -> Option<usize> {
         StackedPanes::new(self.panes.clone()).room_left_in_stack_of_pane_id(pane_id)
@@ -2623,32 +2631,45 @@ pub fn split(direction: SplitDirection, rect: &PaneGeom) -> Option<(PaneGeom, Pa
     }
 }
 
+/// The direction to divide a pane in, if it can be. A dimension can be divided if it is flexible
+/// and larger than its minimum. The rows of a pane are divided if they are the longer side, at
+/// `ratio` columns to a row, or if its columns are fixed.
+fn split_direction(
+    geom: &PaneGeom,
+    ratio: usize,
+    min_cols: usize,
+    min_rows: usize,
+) -> Option<SplitDirection> {
+    let rows_fit = geom.rows.is_percent() && geom.rows.as_usize() > min_rows;
+    let cols_fit = geom.cols.is_percent() && geom.cols.as_usize() > min_cols;
+    let prefers_rows = geom.rows.as_usize() * ratio > geom.cols.as_usize();
+    if rows_fit && (prefers_rows || geom.cols.is_fixed()) {
+        Some(SplitDirection::Horizontal)
+    } else if cols_fit {
+        Some(SplitDirection::Vertical)
+    } else {
+        None
+    }
+}
+
 /// Selects the largest splittable pane with deterministic ID tie-breaking.
 fn room_in_geometries<K: Copy + Ord>(
     panes: impl Iterator<Item = (K, PaneGeom, usize, usize)>,
     ratio: Option<usize>,
 ) -> Option<(K, SplitDirection)> {
     let ratio = ratio.unwrap_or(DEFAULT_CURSOR_HEIGHT_WIDTH_RATIO);
-    let (id, geom, min_width, min_height) = panes
-        .filter(|(_, geom, min_width, min_height)| {
+    panes
+        .filter(|(_, geom, _, _)| {
             !geom.is_stacked()
                 && geom.cols.as_usize() >= MIN_TERMINAL_WIDTH
                 && geom.rows.as_usize() >= MIN_TERMINAL_HEIGHT
-                && (geom.cols.as_usize() > min_width * 2 || geom.rows.as_usize() > min_height * 2)
         })
-        .max_by_key(|(id, geom, _, _)| {
-            (geom.rows.as_usize() * ratio * geom.cols.as_usize(), *id)
-        })?;
-    let direction = if geom.rows.as_usize() * ratio > geom.cols.as_usize()
-        && geom.rows.as_usize() > min_height * 2
-    {
-        SplitDirection::Horizontal
-    } else if geom.cols.as_usize() > min_width * 2 {
-        SplitDirection::Vertical
-    } else {
-        return None;
-    };
-    Some((id, direction))
+        .filter_map(|(id, geom, min_width, min_height)| {
+            split_direction(&geom, ratio, min_width * 2, min_height * 2)
+                .map(|direction| (id, geom, direction))
+        })
+        .max_by_key(|(id, geom, _)| (geom.rows.as_usize() * geom.cols.as_usize(), *id))
+        .map(|(id, _, direction)| (id, direction))
 }
 
 #[cfg(test)]

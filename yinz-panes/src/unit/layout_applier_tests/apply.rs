@@ -1323,7 +1323,7 @@ fn fullscreen_placement_check_keeps_scratch_resizes_off_the_live_senders() {
     assert!(tiled_panes.fullscreen_is_active());
     plugin_receiver.try_iter().for_each(drop);
 
-    let has_room = applier!().has_room_for_tiled_placement();
+    let has_room = applier!().has_room_for_tiled_placement(None);
 
     assert!(has_room);
     assert_eq!(plugin_resizes(&plugin_receiver), 0);

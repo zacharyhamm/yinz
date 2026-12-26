@@ -8,6 +8,7 @@ use super::AcceptedPane;
 use super::BufferedTabInstruction;
 use super::ExtractedPanePlacement;
 use super::StackListRemoval;
+use super::StandIn;
 use super::SuppressedPane;
 use super::SuppressedPanes;
 use super::Tab;
@@ -209,16 +210,66 @@ impl Tab {
         }
     }
 
-    fn reconnect_restoration_chain(&mut self, id: PaneId, successor: Option<super::StandIn>) {
+    fn reconnect_restoration_chain(&mut self, id: PaneId, successor: Option<StandIn>) {
         let successor = successor.filter(|stand_in| self.has_pane_with_pid(&stand_in.pane_id));
         for predecessor in self.suppressed_panes.values_mut() {
             if predecessor
                 .restored_by
                 .is_some_and(|stand_in| stand_in.pane_id == id)
             {
-                predecessor.restored_by = successor;
+                // A pane that lent its place gets it back from whoever has it now.
+                let lent = predecessor.restored_by.is_some_and(|link| link.lent);
+                predecessor.restored_by = successor.map(|stand_in| StandIn {
+                    lent: lent || stand_in.lent,
+                    ..stand_in
+                });
             }
         }
+    }
+
+    /// Let the panes hidden behind `old` wait for `new`, which has taken its place, on the terms
+    /// that they agreed with `old`.
+    pub(super) fn wait_for_instead(&mut self, old: PaneId, new: PaneId) {
+        // `new` can have brought a hidden pane of its own. The one that the slot belongs to comes
+        // back first, and the other one after it.
+        if let Some(first) = self.hidden_behind(old)
+            && self.hidden_behind(new).is_some()
+        {
+            self.move_restoration_links(new, first);
+        }
+        self.move_restoration_links(old, new);
+    }
+
+    /// Let every pane that waits for `old` wait for `new`. Only a pane that would then wait for
+    /// itself keeps its link.
+    fn move_restoration_links(&mut self, old: PaneId, new: PaneId) {
+        for (id, hidden) in &mut self.suppressed_panes {
+            if let Some(stand_in) = &mut hidden.restored_by
+                && stand_in.pane_id == old
+                && *id != new
+            {
+                stand_in.pane_id = new;
+            }
+        }
+    }
+
+    /// The pane that a chain of hidden panes with `id` in it waits for in the end, which is the
+    /// one in the slot.
+    fn front_of_restoration_chain(&self, id: PaneId) -> PaneId {
+        let mut front = id;
+        // No chain is longer than this, so a cycle ends as well.
+        for _ in 0..self.suppressed_panes.len() {
+            let Some(stand_in) = self
+                .suppressed_panes
+                .get(&front)
+                .and_then(|hidden| hidden.restored_by)
+                .filter(|stand_in| self.has_pane_with_pid(&stand_in.pane_id))
+            else {
+                break;
+            };
+            front = stand_in.pane_id;
+        }
+        front
     }
 
     /// Take a pane out of this tab's layout. A pane that comes back to this tab keeps its scroll
@@ -241,8 +292,19 @@ impl Tab {
 
     /// [`Self::extract_pane`] for a pane that leaves this tab. Output queued while it was
     /// scrolled is keyed by this tab and cannot follow it, so it goes into the pane's grid first,
-    /// along with that of the hidden pane tabs it carries.
-    pub fn extract_pane_leaving_tab(
+    /// along with that of the hidden pane tabs it carries. A pane hidden behind it stays, and gets
+    /// the slot back now: once the leaving pane is in another tab, nothing here would restore it.
+    pub fn extract_pane_leaving_tab(&mut self, id: PaneId) -> Option<Box<dyn Pane>> {
+        self.extract_leaving_pane(id, false)
+    }
+
+    /// [`Self::extract_pane_leaving_tab`] for a pane that leaves together with the panes hidden
+    /// behind it, which are extracted one by one as well. None of them gets the slot back.
+    pub(super) fn extract_pane_leaving_with_chain(&mut self, id: PaneId) -> Option<Box<dyn Pane>> {
+        self.extract_leaving_pane(id, true)
+    }
+
+    fn extract_leaving_pane(
         &mut self,
         id: PaneId,
         dont_swap_if_suppressed: bool,
@@ -480,6 +542,7 @@ impl Tab {
                 };
                 if replaced_pane.is_some() {
                     self.track_stack_list_member_id_swap(pane_id, suppressed_pane_id);
+                    self.move_restoration_links(pane_id, suppressed_pane_id);
                 }
                 if let Some(suppressed_pane) = self
                     .floating_panes
@@ -520,6 +583,43 @@ impl Tab {
         let _ = self
             .senders
             .send_to_screen(ScreenInstruction::NotifyPaneClosedToSubscribers { pane_id: id });
+    }
+    /// Release the panes that only `id` could have brought back, after a new layout has closed it
+    /// and dropped its slot. They stay suppressed, where they can be asked for by ID: a pane that
+    /// waited for `id`, and the hidden members of a stack that `id` was the open member of. Pane
+    /// tabs that displayed `id` end; the answer is the children that they leave behind.
+    pub(super) fn release_panes_hidden_with(&mut self, id: PaneId) -> Vec<PaneId> {
+        for hidden in self.suppressed_panes.values_mut() {
+            if hidden
+                .restored_by
+                .is_some_and(|stand_in| stand_in.pane_id == id)
+            {
+                hidden.restored_by = None;
+            }
+        }
+        if let Some(list) = self.stack_list_id_of_member(&id) {
+            self.dissolve_stack_list(list);
+        }
+        let Some(tabs) = self
+            .pane_tabs_of(id)
+            .filter(|tabs| self.pane_tabs[tabs].info.pane_id == id)
+            .and_then(|tabs| self.pane_tabs.remove(&tabs))
+        else {
+            return vec![];
+        };
+        let children: Vec<_> = tabs
+            .info
+            .tabs
+            .iter()
+            .filter_map(PaneTabInfo::pane_id)
+            .filter(|child| *child != id && self.has_pane_with_pid(child))
+            .collect();
+        for child in &children {
+            if let Some(pane) = self.get_pane_with_id_mut(*child) {
+                pane.set_pane_tabs(None);
+            }
+        }
+        children
     }
     /// Whether explicit close is confined to this pane, without closing related work.
     pub fn explicit_close_is_single_pane(&self, id: PaneId) -> bool {
@@ -610,7 +710,6 @@ impl Tab {
         if closed.is_empty() {
             return closed;
         }
-        let mut containers = vec![];
         for current in &closed {
             if let Some(tabs_id) = self.pane_tabs_of(*current)
                 && let Some(tabs) = self.pane_tabs.remove(&tabs_id)
@@ -627,12 +726,24 @@ impl Tab {
                     }
                 }
             }
-            if self.multipane_info(*current).is_some()
-                && let Some(container) = self.overlay_panes.take_container(*current)
+        }
+        // A pane that lent its place stays. If the pane it lent it to is hidden itself, nothing
+        // would bring the lender back, so it waits for the pane that holds the slot.
+        let lenders: Vec<_> = self
+            .suppressed_panes
+            .iter()
+            .filter(|(id, _)| !closed.contains(id))
+            .filter_map(|(id, hidden)| Some((*id, hidden.restored_by?.pane_id)))
+            .filter(|(_, stand_in)| closed.contains(stand_in))
+            .map(|(id, stand_in)| (id, self.front_of_restoration_chain(stand_in)))
+            .collect();
+        for (lender, front) in lenders {
+            if let Some(stand_in) = self
+                .suppressed_panes
+                .get_mut(&lender)
+                .and_then(|lender| lender.restored_by.as_mut())
             {
-                containers.push(container);
-                self.set_should_clear_display_before_rendering();
-                self.set_force_render();
+                stand_in.pane_id = front;
             }
         }
         // Break restoration links before removing anything, including a suppressed stand-in.
@@ -641,12 +752,32 @@ impl Tab {
                 pane.restored_by = None;
             }
         }
+        // `close_pane` does not close a child of a multipane, so the closing ones are taken out
+        // here. It does give the slot of a child back to the lender that waits for it: such a
+        // child stays until then, and the lender takes over what is left of the multipane.
+        let mut taken_out: Vec<Box<dyn Pane>> = vec![];
+        for current in &closed {
+            let Some(multipane) = self.multipane_info(*current) else {
+                continue;
+            };
+            let (awaited, unawaited): (Vec<_>, Vec<_>) = multipane
+                .children
+                .into_iter()
+                .partition(|child| self.stands_in_for_a_pane(*child).is_some());
+            if awaited.is_empty() {
+                if let Some(container) = self.overlay_panes.take_container(*current) {
+                    taken_out.extend(container.into_panes());
+                }
+            } else {
+                for child in unawaited {
+                    taken_out.extend(self.overlay_panes.remove_multipane_member(child));
+                }
+            }
+            self.set_should_clear_display_before_rendering();
+            self.set_force_render();
+        }
         for closing in closed.iter().rev() {
-            if containers
-                .iter()
-                .any(|container| container.pane_ids().any(|pane| pane == *closing))
-            {
-                self.pending_command_respawns.remove(closing);
+            if taken_out.iter().any(|pane| pane.pid() == *closing) {
                 self.forget_departed_pane(*closing);
                 self.announce_pane_closed(*closing);
             } else {
@@ -737,7 +868,7 @@ impl Tab {
                 self.add_floating_pane(entry.pane, pane_id, None, true, None)
                     .non_fatal();
             }
-        } else if let Some(placement) = self.placement_to_embed(pane_id, true)
+        } else if let Some(placement) = self.placement_to_embed(pane_id, None)
             && let Some(mut entry) = self.suppressed_panes.remove(&pane_id)
         {
             match self.apply_tiled_placement(entry.pane, pane_id, placement, None, false) {
@@ -1217,7 +1348,7 @@ impl Tab {
             self.dissolve_stack_lists_for_classic_mutation();
         }
         if matches!(placement, TiledPlacement::Grid { .. })
-            && !self.tiled_panes.has_room_for_new_pane()
+            && !self.tiled_panes.has_room_for_new_pane(client_id)
         {
             self.sync_stacked_pane_list_mode();
             return Ok(Some(pane));
@@ -1302,7 +1433,7 @@ impl Tab {
         id: PaneId,
         client: Option<ClientId>,
     ) -> Result<bool> {
-        let Some(placement) = self.placement_to_embed(id, client.is_none()) else {
+        let Some(placement) = self.placement_to_embed(id, client) else {
             return Ok(false);
         };
         let visible = self.floating_panes.panes_are_visible();
@@ -1324,22 +1455,28 @@ impl Tab {
         Ok(true)
     }
 
-    fn placement_to_embed(&mut self, id: PaneId, preserve_focus: bool) -> Option<TiledPlacement> {
+    fn placement_to_embed(
+        &mut self,
+        id: PaneId,
+        client: Option<ClientId>,
+    ) -> Option<TiledPlacement> {
         let pane = self.get_pane_with_id(id)?;
         let incoming = LayoutPane::incoming(pane);
         let is_ui = crate::panes::is_ui_pane(pane);
-        self.available_tiled_placement(&incoming, is_ui, preserve_focus)
+        self.available_tiled_placement(&incoming, is_ui, client)
     }
 
     fn available_tiled_placement(
         &mut self,
         incoming: &LayoutPane,
         is_ui: bool,
-        preserve_focus: bool,
+        client: Option<ClientId>,
     ) -> Option<TiledPlacement> {
-        let placement = self.tiled_placement(incoming, is_ui, false, false, preserve_focus)?;
+        let placement = self.tiled_placement(incoming, is_ui, false, false, client.is_none())?;
         if matches!(placement, TiledPlacement::Grid { .. })
-            && !self.layout_applier(None).has_room_for_tiled_placement()
+            && !self
+                .layout_applier(None)
+                .has_room_for_tiled_placement(client)
         {
             return None;
         }
@@ -1390,7 +1527,7 @@ impl Tab {
                 .find_room_for_new_pane()
                 .is_some_and(|geometry| geometry.rows.as_usize() >= *min_height),
             ExtractedPanePlacement::Tiled => self
-                .available_tiled_placement(incoming, is_ui, true)
+                .available_tiled_placement(incoming, is_ui, None)
                 .is_some(),
             ExtractedPanePlacement::TiledStack { members } => {
                 self.tiled_stack_placement(incoming, *members).is_some()
@@ -1450,7 +1587,7 @@ impl Tab {
                     self.available_tiled_placement(
                         &LayoutPane::incoming(pane.as_ref()),
                         crate::panes::is_ui_pane(pane.as_ref()),
-                        true,
+                        None,
                     )
                 };
                 let Some(prepared) = prepared else {

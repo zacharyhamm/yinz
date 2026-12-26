@@ -392,3 +392,73 @@ fn closing_with_unavailable_neighbor_geometry_removes_only_the_grid_reference() 
     assert!(!grid.fill_space_over_pane(closing.id));
     assert!(grid.panes.borrow().contains_key(&closing.id));
 }
+
+/// What `split_direction` answers for two flexible dimensions: the longer side, or the columns.
+/// Written out because the size of a cell must keep deciding where panes open in such layouts.
+fn direction_for_a_flexible_pane(
+    cols: usize,
+    rows: usize,
+    ratio: usize,
+    min_cols: usize,
+    min_rows: usize,
+) -> Option<SplitDirection> {
+    if rows * ratio > cols && rows > min_rows {
+        Some(SplitDirection::Horizontal)
+    } else if cols > min_cols {
+        Some(SplitDirection::Vertical)
+    } else {
+        None
+    }
+}
+
+#[test]
+fn a_pane_is_divided_along_a_flexible_dimension_only() {
+    use SplitDirection::{Horizontal, Vertical};
+    let sides = [1, 9, 10, 11, 20, 21, 30, 40, 60, 61, 116, 240];
+    for (cols, rows) in sides
+        .into_iter()
+        .flat_map(|cols| sides.map(|rows| (cols, rows)))
+    {
+        for (ratio, (min_cols, min_rows)) in [1, 2, 4]
+            .into_iter()
+            .flat_map(|ratio| [(10, 10), (60, 20)].map(|min| (ratio, min)))
+        {
+            let direction = |cols_are_fixed, rows_are_fixed| {
+                let dimension = |size, is_fixed| {
+                    if is_fixed {
+                        Dimension::fixed(size)
+                    } else {
+                        dim_pct(50.0, size)
+                    }
+                };
+                let geom = PaneGeom {
+                    cols: dimension(cols, cols_are_fixed),
+                    rows: dimension(rows, rows_are_fixed),
+                    ..Default::default()
+                };
+                let direction = split_direction(&geom, ratio, min_cols, min_rows);
+                assert!(direction.is_none_or(|direction| split(direction, &geom).is_some()));
+                direction
+            };
+            let what = format!("{cols}x{rows}, ratio {ratio}, above {min_cols}x{min_rows}");
+            assert_eq!(
+                direction(false, false),
+                direction_for_a_flexible_pane(cols, rows, ratio, min_cols, min_rows),
+                "{what}"
+            );
+            assert_eq!(
+                direction(true, false),
+                (rows > min_rows).then_some(Horizontal),
+                "{what}, fixed columns"
+            );
+            // Flexible columns that are too short are no reason to divide the rows instead, and
+            // the same goes the other way around.
+            assert_eq!(
+                direction(false, true),
+                (cols > min_cols).then_some(Vertical),
+                "{what}, fixed rows"
+            );
+            assert_eq!(direction(true, true), None, "{what}, fixed");
+        }
+    }
+}

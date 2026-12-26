@@ -275,7 +275,11 @@ A guard covers these requests, including one from the guarding plugin itself:
   including a hidden one. A refused group keeps every tab
 
 `CloseTerminalPane` and the other close commands reply `null` even when
-refused. Subscribe to `PaneClosed` to learn that a pane has closed.
+refused. Subscribe to `PaneClosed` to learn that a pane has closed. The event arrives
+once per pane. It also covers a pane that an in-place replacement closes and a pane
+that a layout override leaves out. Panes that the override retains, and hidden
+panes, stay open and send no event. The exception is the hidden pane tabs of a pane
+that the override closes: they close too, unless the override retains their kind.
 
 A guard does not cover:
 

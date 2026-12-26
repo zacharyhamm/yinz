@@ -58,7 +58,7 @@ fn remove_last_tiled_pane(tab: &mut Tab, departure: Departure) {
     match departure {
         Departure::Close => tab.close_pane(SHELL, false, Some(0)),
         Departure::MoveToAnotherTab => {
-            assert!(tab.extract_pane_leaving_tab(SHELL, true).is_some());
+            assert!(tab.extract_pane_leaving_tab(SHELL).is_some());
             tab.ensure_selectable_focus(CLIENT).unwrap();
         },
     }

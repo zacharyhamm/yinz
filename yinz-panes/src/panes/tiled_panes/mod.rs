@@ -137,6 +137,16 @@ pub struct TabBarRows {
     pub cutout: usize,
 }
 
+/// Where a new pane goes in a grid that has no free area.
+enum NewPaneSpot {
+    /// Next to this pane, which is divided in this direction.
+    Beside(PaneId, SplitDirection),
+    /// In a new stack with this pane.
+    NewStackWith(PaneId),
+    /// In the stack of this pane, or in the first one that has room.
+    InStack(Option<PaneId>),
+}
+
 pub struct TiledPanes {
     panes: BTreeMap<PaneId, Box<dyn Pane>>,
     context: PaneManagerContext,
@@ -416,11 +426,12 @@ impl TiledPanes {
         &self,
         panes: BTreeMap<PaneId, Box<dyn Pane>>,
         terminal_io: Arc<dyn TerminalIo>,
+        client_id: Option<ClientId>,
     ) -> bool {
         let mut scratch = self.scratch_grid(panes, terminal_io);
         scratch.fullscreen_covers_ui.set(false);
         scratch.rerun_layout_solver_and_rerender();
-        scratch.has_room_for_new_pane()
+        scratch.has_room_for_new_pane(client_id)
     }
 
     pub fn set_pane_logical_position(&mut self, pane_id: PaneId, logical_position: usize) {
@@ -481,21 +492,81 @@ impl TiledPanes {
         }
         bars.iter().all(|bar| !overlap(&area, bar)).then_some(area)
     }
-    pub fn has_room_for_new_pane(&mut self) -> bool {
-        if self.free_area().is_some() {
-            return true;
-        }
-        let cursor_height_width_ratio = self.cursor_height_width_ratio();
-        let pane_grid = TiledPaneGrid::new(
+    /// Whether [`insert_pane`](Self::insert_pane) would place a pane that `client_id` opens, or
+    /// that opens for no client. A stack list counts as the stack that it is laid out as before
+    /// an insertion.
+    pub fn has_room_for_new_pane(&mut self, client_id: Option<ClientId>) -> bool {
+        let lists_are_folded = true;
+        self.free_area().is_some()
+            || self
+                .spot_for_new_pane(client_id, true, lists_are_folded)
+                .is_some()
+    }
+    /// The one decision on where a new pane goes, for the check above and for the insertion.
+    ///
+    /// With stacked resize, a client starts from its active pane: in its stack, else beside it,
+    /// else in a new stack with it. Then, and for everyone else, the largest pane that can be
+    /// divided is, and only without one does the pane go in a stack elsewhere.
+    ///
+    /// `lists_are_folded` treats the open pane of a stack list, which alone is in the grid, as the
+    /// stack of all members. An insertion passes `false`: the lists are laid out by then, and the
+    /// rows still reserved for their headers say nothing about the grid.
+    fn spot_for_new_pane(
+        &mut self,
+        client_id: Option<ClientId>,
+        allow_stack: bool,
+        lists_are_folded: bool,
+    ) -> Option<NewPaneSpot> {
+        let ratio = self.cursor_height_width_ratio();
+        let active_pane_id = client_id
+            .filter(|client_id| self.stacked_resize.get() && self.is_connected(client_id))
+            .and_then(|client_id| self.active_panes.get(&client_id).copied());
+        let no_lists = HashMap::new();
+        let folded_stacks = if lists_are_folded {
+            &self.reserved_top_rows
+        } else {
+            &no_lists
+        };
+        let mut pane_grid = TiledPaneGrid::new(
             &mut self.panes,
             &self.panes_to_hide,
             display_area_viewport(&self.context.display_area),
             self.context.viewport.get(),
         );
-        let has_room_for_new_pane = pane_grid
-            .find_room_for_new_pane(cursor_height_width_ratio)
-            .is_some();
-        has_room_for_new_pane || pane_grid.has_room_for_new_stacked_pane() || self.panes.is_empty()
+        let beside_any_pane = pane_grid
+            .find_room_for_new_pane(ratio, folded_stacks)
+            .map(|(id, direction)| NewPaneSpot::Beside(id, direction));
+        // The active pane can have left the grid, if a plugin hid it or a scrollback editor took
+        // its place, and the client was not focused anywhere since. The new pane then goes where
+        // it would without the client.
+        if let Some(id) = active_pane_id
+            && let Some(geom) = pane_grid.get_pane_geom(&id)
+        {
+            let folded_stack_has_room = pane_grid.has_room_in_folded_stack(&id, folded_stacks);
+            if folded_stack_has_room.is_some() || geom.is_stacked() {
+                let has_room = folded_stack_has_room.unwrap_or_else(|| {
+                    pane_grid
+                        .room_left_in_stack_of_pane_id(&id)
+                        .is_some_and(|room| room > 0)
+                });
+                if has_room {
+                    return Some(NewPaneSpot::InStack(Some(id)));
+                }
+            } else if let Some((id, direction)) = pane_grid.split_pane(&id, ratio) {
+                return Some(NewPaneSpot::Beside(id, direction));
+            } else {
+                // A pane of fixed size keeps all of it as long as there is room elsewhere.
+                let keeps_its_size =
+                    geom.rows.is_fixed() && geom.cols.is_fixed() && beside_any_pane.is_some();
+                if geom.rows.as_usize() > MIN_TERMINAL_HEIGHT && !keeps_its_size {
+                    return Some(NewPaneSpot::NewStackWith(id));
+                }
+            }
+        }
+        beside_any_pane.or_else(|| {
+            (allow_stack && pane_grid.has_room_for_new_stacked_pane(folded_stacks))
+                .then_some(NewPaneSpot::InStack(None))
+        })
     }
     pub fn room_left_in_stack_of_pane_id(&mut self, pane_id: &PaneId) -> Option<usize> {
         let mut pane_grid = TiledPaneGrid::new(
@@ -560,7 +631,7 @@ impl TiledPanes {
                 Err(_e) => {
                     let should_relayout = false;
                     if let Some(pane) =
-                        self.add_pane_without_stacked_resize(pane.pid(), pane, should_relayout)
+                        self.add_pane_at_spot(pane.pid(), pane, should_relayout, None, true)
                     {
                         not_placed.push(pane);
                     }
@@ -584,15 +655,7 @@ impl TiledPanes {
             self.panes.insert(pane_id, pane);
             return None;
         }
-        let stacked_resize = self.stacked_resize.get();
-
-        if let Some(client_id) = client_id
-            && stacked_resize
-            && self.is_connected(&client_id)
-        {
-            return self.add_pane_with_stacked_resize(pane_id, pane, should_relayout, client_id);
-        }
-        self.add_pane_without_stacked_resize(pane_id, pane, should_relayout)
+        self.add_pane_at_spot(pane_id, pane, should_relayout, client_id, true)
     }
     /// Insert in a separate tiled region, without falling back to an existing stack.
     pub fn insert_pane_separate(
@@ -603,173 +666,68 @@ impl TiledPanes {
         if self.free_area().is_some() {
             return self.add_pane(pane_id, pane, true, None);
         }
-        self.add_pane_without_stack_fallback(pane_id, pane, true, false)
+        self.add_pane_at_spot(pane_id, pane, true, None, false)
     }
 
-    fn add_pane_without_stacked_resize(
-        &mut self,
-        pane_id: PaneId,
-        pane: Box<dyn Pane>,
-        should_relayout: bool,
-    ) -> Option<Box<dyn Pane>> {
-        self.add_pane_without_stack_fallback(pane_id, pane, should_relayout, true)
-    }
-    fn add_pane_without_stack_fallback(
+    /// Put `pane` where [`spot_for_new_pane`](Self::spot_for_new_pane) says. Whenever that does
+    /// not work out, the pane goes back to the caller: dropping it would leave its process running
+    /// with nothing that could ever close it.
+    fn add_pane_at_spot(
         &mut self,
         pane_id: PaneId,
         mut pane: Box<dyn Pane>,
         should_relayout: bool,
+        client_id: Option<ClientId>,
         allow_stack: bool,
     ) -> Option<Box<dyn Pane>> {
-        let cursor_height_width_ratio = self.cursor_height_width_ratio();
-        let mut pane_grid = TiledPaneGrid::new(
-            &mut self.panes,
-            &self.panes_to_hide,
-            display_area_viewport(&self.context.display_area),
-            self.context.viewport.get(),
-        );
-        let pane_id_and_split_direction =
-            pane_grid.find_room_for_new_pane(cursor_height_width_ratio);
-        match pane_id_and_split_direction {
-            Some((pane_id_to_split, split_direction)) => {
-                // The grid picks the pane to split from this layer's own panes, so this lookup
-                // does not fail. If it ever did, the pane is not placed and goes back to the
-                // caller: a lookup failure is not a reason to destroy it.
-                let Some(pane_to_split) = self.panes.get_mut(&pane_id_to_split) else {
-                    Err::<(), _>(anyhow!(
-                        "pane {pane_id_to_split:?} chosen for a split is not a tiled pane"
-                    ))
-                    .non_fatal();
+        let lists_are_folded = false;
+        match self.spot_for_new_pane(client_id, allow_stack, lists_are_folded) {
+            Some(NewPaneSpot::Beside(id, direction)) => {
+                let Some((divided, (first_geom, second_geom))) =
+                    self.panes.get_mut(&id).and_then(|divided| {
+                        let geoms = split(direction, &divided.position_and_size())?;
+                        Some((divided, geoms))
+                    })
+                else {
+                    log::error!("pane {id:?}, chosen to be divided, cannot be");
                     return Some(pane);
                 };
-                let size_of_both_panes = pane_to_split.position_and_size();
-                if let Some((first_geom, second_geom)) = split(split_direction, &size_of_both_panes)
-                {
-                    pane_to_split.set_geom(first_geom);
-                    pane.set_geom(second_geom);
-                    self.panes.insert(pane_id, pane);
-                    if should_relayout {
-                        self.relayout(!split_direction);
-                    }
-                    None
-                } else {
-                    // the pane it was going to be split off is too small to
-                    // divide, which is a reason not to place this pane and not a
-                    // reason to destroy it
-                    Some(pane)
+                divided.set_geom(first_geom);
+                pane.set_geom(second_geom);
+                self.panes.insert(pane_id, pane);
+                if should_relayout {
+                    self.relayout(!direction);
                 }
+                None
             },
-            None if !allow_stack => Some(pane),
-            None => {
-                // we couldn't add the pane normally, let's see if there's room in one of the
-                // stacks...
-                match pane_grid.make_room_in_stack_for_pane() {
+            Some(NewPaneSpot::NewStackWith(id)) => {
+                self.add_pane_to_stack_of_pane_id(pane_id, pane, id)
+            },
+            Some(NewPaneSpot::InStack(member)) => {
+                let mut pane_grid = TiledPaneGrid::new(
+                    &mut self.panes,
+                    &self.panes_to_hide,
+                    display_area_viewport(&self.context.display_area),
+                    self.context.viewport.get(),
+                );
+                let new_pane_geom = match member {
+                    Some(member) => pane_grid.make_room_in_stack_of_pane_id_for_pane(&member),
+                    None => pane_grid.make_room_in_stack_for_pane(),
+                };
+                match new_pane_geom {
                     Ok(new_pane_geom) => {
                         pane.set_geom(new_pane_geom);
                         self.add_pane_with_existing_geom(pane_id, pane);
                         self.expand_pane_in_stack(pane_id);
                         None
                     },
-                    Err(e) => {
-                        log::error!("Failed to add pane to stack: {:?}", e);
+                    Err(error) => {
+                        log::error!("Failed to add pane to stack: {error:?}");
                         Some(pane)
                     },
                 }
             },
-        }
-    }
-    fn add_pane_with_stacked_resize(
-        &mut self,
-        pane_id: PaneId,
-        mut pane: Box<dyn Pane>,
-        should_relayout: bool,
-        client_id: ClientId,
-    ) -> Option<Box<dyn Pane>> {
-        let cursor_height_width_ratio = self.cursor_height_width_ratio();
-        let mut pane_grid = TiledPaneGrid::new(
-            &mut self.panes,
-            &self.panes_to_hide,
-            display_area_viewport(&self.context.display_area),
-            self.context.viewport.get(),
-        );
-        let Some(active_pane_id) = self.active_panes.get(&client_id) else {
-            // Placed without reference to the client rather than not placed at
-            // all: `pane` is owned here, so returning would drop it — the pane
-            // would cease to exist with no `PaneClosed`, no `ClosePane` for the
-            // pty thread and nothing left that could ever reap its process.
-            // Stacked resize is about *where* a pane goes, and having nowhere in
-            // particular to put it is not a reason to destroy it.
-            //
-            // Reachable whenever the client's active pane has left the grid — a
-            // plugin hid it, a scrollback editor took its place — and the client
-            // has not been focused anywhere since.
-            drop(pane_grid);
-            return self.add_pane_without_stacked_resize(pane_id, pane, should_relayout);
-        };
-        if pane_grid
-            .get_pane_geom(active_pane_id)
-            .map(|p| p.is_stacked())
-            .unwrap_or(false)
-        {
-            // try to add the pane to the stack of the active pane
-            match pane_grid.make_room_in_stack_of_pane_id_for_pane(active_pane_id) {
-                Ok(new_pane_geom) => {
-                    pane.set_geom(new_pane_geom);
-                    self.panes.insert(pane_id, pane);
-
-                    self.expand_pane_in_stack(pane_id);
-                    return None;
-                },
-                Err(_e) => {
-                    return self.add_pane_without_stacked_resize(pane_id, pane, should_relayout);
-                },
-            }
-        }
-        let pane_id_and_split_direction =
-            pane_grid.split_pane(active_pane_id, cursor_height_width_ratio);
-        match pane_id_and_split_direction {
-            Some((pane_id_to_split, split_direction)) => {
-                // The grid picks the pane to split from this layer's own panes, so this lookup
-                // does not fail. If it ever did, the pane is not placed and goes back to the
-                // caller: a lookup failure is not a reason to destroy it.
-                let Some(pane_to_split) = self.panes.get_mut(&pane_id_to_split) else {
-                    Err::<(), _>(anyhow!(
-                        "pane {pane_id_to_split:?} chosen for a split is not a tiled pane"
-                    ))
-                    .non_fatal();
-                    return Some(pane);
-                };
-                let size_of_both_panes = pane_to_split.position_and_size();
-                if let Some((first_geom, second_geom)) = split(split_direction, &size_of_both_panes)
-                {
-                    pane_to_split.set_geom(first_geom);
-                    pane.set_geom(second_geom);
-                    self.panes.insert(pane_id, pane);
-                    if should_relayout {
-                        self.relayout(!split_direction);
-                    }
-                    None
-                } else {
-                    Some(pane)
-                }
-            },
-            None => {
-                // we couldn't add the pane normally, let's see if there's room in one of the
-                // stacks...
-                let newly_stacked = pane_grid.make_pane_stacked(active_pane_id).is_ok();
-                match pane_grid.make_room_in_stack_of_pane_id_for_pane(active_pane_id) {
-                    Ok(new_pane_geom) => {
-                        self.insert_into_stack(pane_id, new_pane_geom, pane);
-                        None
-                    },
-                    Err(_e) => {
-                        if newly_stacked {
-                            pane_grid.unstack_pane(active_pane_id);
-                        }
-                        self.add_pane_without_stacked_resize(pane_id, pane, should_relayout)
-                    },
-                }
-            },
+            None => Some(pane),
         }
     }
     /// Put `pane` in the stack of `client_id`'s active pane, making a stack of that pane

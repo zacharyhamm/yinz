@@ -2008,16 +2008,23 @@ fn refused_reveal_restores_parked_pane_tab_children() {
     tab.suppress_pane(owner, None);
     let respawn = (RunCommand::default(), true);
     tab.restore_pending_respawn(child, respawn.clone());
-    // The region has enough cells for a split, but fixed dimensions reject it at insertion.
+    // A stack list with as many members as fit is all there is, and no pane goes beside it.
     let anchor = PaneId::Terminal(TerminalId::new(2));
-    let mut pane = tab.build_pane(anchor, None, None, None).unwrap();
-    pane.set_geom(yinz_types::pane_size::PaneGeom {
-        cols: yinz_types::pane_size::Dimension::fixed(80),
-        rows: yinz_types::pane_size::Dimension::fixed(24),
-        ..Default::default()
-    });
-    tab.tiled_panes.add_pane_with_existing_geom(anchor, pane);
-    assert!(tab.tiled_panes.has_room_for_new_pane());
+    let pane = tab.build_pane(anchor, None, None, None).unwrap();
+    assert!(tab.tiled_panes.insert_pane(anchor, pane, None).is_none());
+    for id in (3..).map(|id| PaneId::Terminal(TerminalId::new(id))) {
+        let pane = tab.build_pane(id, None, None, None).unwrap();
+        let refused = tab
+            .tiled_panes
+            .add_pane_to_stack_of_pane_id(id, pane, anchor);
+        if refused.is_some() {
+            break;
+        }
+    }
+    tab.stacked_pane_list.set(true);
+    tab.sync_stacked_pane_list_mode();
+    assert_eq!(tab.stack_lists.len(), 1);
+    assert!(!tab.tiled_panes.has_room_for_new_pane(None));
     tab.unsuppress_pane(owner, false);
     assert!(tab.suppressed_panes.contains_key(&owner));
     assert!(tab.suppressed_panes.contains_key(&child));

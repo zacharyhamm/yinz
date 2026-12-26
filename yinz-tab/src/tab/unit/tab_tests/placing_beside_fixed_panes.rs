@@ -1,0 +1,365 @@
+//! Opening a pane in a layout whose largest pane has a fixed width or height. A fixed dimension
+//! cannot be divided, so the pane goes where there is room that can be.
+
+use super::*;
+
+const CLIENT: ClientId = TEST_TAB_CLIENT;
+const NEW: PaneId = PaneId::Terminal(TerminalId::new(100));
+
+fn terminal(id: u32) -> PaneId {
+    PaneId::Terminal(TerminalId::new(id))
+}
+
+/// A tab with the panes of `layout`, numbered from 0 in its order, and the focus on `focused`.
+fn tab_with(layout: &str, display: Size, focused: u32) -> Tab {
+    let (layout, _) = yinz_config::layout::from_str(layout, "layout".into(), None, None)
+        .unwrap()
+        .new_tab();
+    let mut tab = create_new_tab_with_layout(display, layout);
+    let focused = terminal(focused);
+    tab.focus_pane_with_id(focused, false, false, CLIENT)
+        .unwrap();
+    tab
+}
+
+/// Alt n opens a pane for a client, which starts from its active pane, and `yinz run` from
+/// outside opens one for none.
+fn open(tab: &mut Tab, client: Option<ClientId>) {
+    tab.new_pane(
+        NEW,
+        None,
+        None,
+        false,
+        client.is_some(),
+        NewPanePlacement::default(),
+        client,
+        None,
+    )
+    .unwrap();
+}
+
+const WIDE_FIXED_PANE: &str =
+    r#"layout { pane split_direction="vertical" { pane size=110; pane; }; }"#;
+
+#[test]
+fn a_new_pane_opens_beside_a_large_pane_of_fixed_width() {
+    let display = Size {
+        cols: 200,
+        rows: 24,
+    };
+    for focused in [0, 1] {
+        for client in [Some(CLIENT), None] {
+            let mut tab = tab_with(WIDE_FIXED_PANE, display, focused);
+            let context = format!("focus on pane {focused}, opened by {client:?}");
+            open(&mut tab, client);
+            assert!(
+                tab.tiled_panes.panes_contain(&NEW),
+                "{context}: the new pane is hidden, but there is room for it"
+            );
+            assert_panes_tile_the_whole_display(&tab, display);
+            let fixed = tab
+                .get_pane_with_id(terminal(0))
+                .unwrap()
+                .position_and_size();
+            assert_eq!(fixed.cols.as_usize(), 110, "{context}");
+        }
+    }
+}
+
+#[test]
+fn a_new_pane_opens_beside_a_large_pane_of_fixed_height() {
+    let display = Size { cols: 70, rows: 60 };
+    for focused in [0, 1] {
+        for client in [Some(CLIENT), None] {
+            let mut tab = tab_with("layout { pane size=35; pane; }", display, focused);
+            let context = format!("focus on pane {focused}, opened by {client:?}");
+            open(&mut tab, client);
+            assert!(
+                tab.tiled_panes.panes_contain(&NEW),
+                "{context}: the new pane is hidden, but there is room for it"
+            );
+            assert_panes_tile_the_whole_display(&tab, display);
+            let fixed = tab
+                .get_pane_with_id(terminal(0))
+                .unwrap()
+                .position_and_size();
+            assert_eq!(fixed.rows.as_usize(), 35, "{context}");
+        }
+    }
+}
+
+/// What a caller asks before it takes a pane from elsewhere has to match what happens then.
+#[test]
+fn a_tab_reports_room_only_if_a_pane_fits() {
+    let display = Size {
+        cols: 200,
+        rows: 24,
+    };
+    let mut tab = tab_with(WIDE_FIXED_PANE, display, 0);
+    let mut next = 100;
+    while tab.tiled_panes.has_room_for_new_pane(None) {
+        let id = terminal(next);
+        let pane = tab.build_pane(id, None, None, None).unwrap();
+        tab.add_tiled_pane(pane, id, false, None).unwrap();
+        assert!(
+            tab.tiled_panes.panes_contain(&id),
+            "the tab has room for {id}, but hides it"
+        );
+        next += 1;
+        assert!(next < 200, "the tab never ran out of room");
+    }
+    assert_panes_tile_the_whole_display(&tab, display);
+}
+
+/// What decides where a pane opens, besides the layout and the focus.
+#[derive(Clone, Copy, Debug)]
+struct Setup {
+    display: Size,
+    cell: Option<SizeInPixels>,
+    stacked_resize: bool,
+}
+
+/// A character cell twice as high as it is wide. Without a known cell size, the ratio is 4.
+const CELL: Option<SizeInPixels> = Some(SizeInPixels {
+    height: 16,
+    width: 8,
+});
+
+/// As `tab_with`, for a given setup. `None` if the layout does not fit.
+fn tab_with_setup(layout: &str, setup: Setup, focused: u32) -> Option<Tab> {
+    let (layout, _) = yinz_config::layout::from_str(layout, "layout".into(), None, None)
+        .unwrap()
+        .new_tab();
+    let mut test_tab = TestTab::new(
+        setup.display,
+        ModeInfo::default(),
+        Box::<FakeInputOutput>::default(),
+        test_tab_senders(),
+    );
+    test_tab.shared.character_cell_size = Rc::new(RefCell::new(setup.cell));
+    test_tab.shared.stacked_resize = Rc::new(Cell::new(setup.stacked_resize));
+    test_tab.shared.stacked_pane_list = Rc::new(Cell::new(false));
+    let mut tab = test_tab.build();
+    let ids = (0..layout.extract_run_instructions().len())
+        .map(|id| (TerminalId::new(id as u32), None))
+        .collect();
+    tab.apply_layout(layout, vec![], ids, vec![], HashMap::new(), CLIENT, None)
+        .ok()?;
+    tab.focus_pane_with_id(terminal(focused), false, false, CLIENT)
+        .ok()?;
+    Some(tab)
+}
+
+const FOUR_FIXED_PANES: &str = r#"layout {
+    pane size=12 split_direction="vertical" { pane size=40; pane size=40; }
+    pane size=12 split_direction="vertical" { pane size=40; pane size=40; }
+}"#;
+const TWO_FIXED_COLUMNS: &str =
+    r#"layout { pane split_direction="vertical" { pane size=50; pane size=50; }; }"#;
+const TWO_FLEXIBLE_COLUMNS: &str = r#"layout { pane split_direction="vertical" { pane; pane; }; }"#;
+const FIXED_PANE_IN_A_CORNER: &str = r#"layout {
+    pane size=12 split_direction="vertical" { pane size=40; pane; }
+    pane
+}"#;
+
+/// Columns, rows, and whether the pane is in a stack.
+fn shape(tab: &Tab, id: PaneId) -> (usize, usize, bool) {
+    let geom = tab.get_pane_with_id(id).unwrap().position_and_size();
+    (
+        geom.cols.as_usize(),
+        geom.rows.as_usize(),
+        geom.is_stacked(),
+    )
+}
+
+#[test]
+fn a_new_pane_divides_another_pane_if_the_active_one_is_fixed_in_both_directions() {
+    let display = Size {
+        cols: 120,
+        rows: 40,
+    };
+    for cell in [None, CELL] {
+        for client in [Some(CLIENT), None] {
+            let setup = Setup {
+                display,
+                cell,
+                stacked_resize: true,
+            };
+            let mut tab = tab_with_setup(FIXED_PANE_IN_A_CORNER, setup, 0).unwrap();
+            assert!(tab.tiled_panes.has_room_for_new_pane(client));
+            open(&mut tab, client);
+            assert!(tab.tiled_panes.panes_contain(&NEW), "{client:?} {cell:?}");
+            assert_eq!(shape(&tab, terminal(0)), (40, 12, false), "{client:?}");
+            assert!(!shape(&tab, NEW).2, "{client:?} {cell:?}");
+            assert_panes_tile_the_whole_display(&tab, display);
+        }
+    }
+}
+
+#[test]
+fn a_new_pane_is_stacked_on_the_active_one_if_no_pane_can_be_divided() {
+    for (layout, cols, rows, expected) in [
+        (FOUR_FIXED_PANES, 80, 24, (40, 11, true)),
+        (TWO_FIXED_COLUMNS, 100, 10, (50, 9, true)),
+    ] {
+        for cell in [None, CELL] {
+            let setup = Setup {
+                display: Size { cols, rows },
+                cell,
+                stacked_resize: true,
+            };
+            let mut tab = tab_with_setup(layout, setup, 0).unwrap();
+            assert!(tab.tiled_panes.has_room_for_new_pane(Some(CLIENT)));
+            // Without a client there is no active pane to stack on.
+            assert!(!tab.tiled_panes.has_room_for_new_pane(None));
+            open(&mut tab, Some(CLIENT));
+            assert!(tab.tiled_panes.panes_contain(&NEW), "{cols}x{rows}");
+            assert_eq!(shape(&tab, NEW), expected);
+            assert_eq!(shape(&tab, terminal(0)), (expected.0, 1, true));
+
+            // The same for a floating pane that goes into the grid.
+            let mut tab = tab_with_setup(layout, setup, 0).unwrap();
+            let pane = tab.build_pane(NEW, None, None, None).unwrap();
+            tab.add_floating_pane(pane, NEW, None, true, Some(CLIENT))
+                .unwrap();
+            assert!(tab.floating_panes.panes_contain(&NEW));
+            assert!(tab.embed_floating_pane(NEW, Some(CLIENT)).unwrap());
+            assert_eq!(shape(&tab, NEW), expected);
+        }
+    }
+}
+
+/// The longer side of a flexible pane is the one to divide, even if only the other is long enough.
+#[test]
+fn flexible_panes_are_divided_in_the_same_direction_as_ever() {
+    let display = Size {
+        cols: 116,
+        rows: 24,
+    };
+    for (cell, expected) in [(CELL, (58, 23, true)), (None, (58, 12, false))] {
+        let setup = Setup {
+            display,
+            cell,
+            stacked_resize: true,
+        };
+        let mut tab = tab_with_setup(TWO_FLEXIBLE_COLUMNS, setup, 0).unwrap();
+        open(&mut tab, Some(CLIENT));
+        assert_eq!(shape(&tab, NEW), expected, "{cell:?}");
+    }
+}
+
+/// A pane of fixed height that is too narrow to divide is stacked on, as a flexible one of its
+/// size is.
+#[test]
+fn a_stack_made_from_a_pane_of_fixed_height_keeps_that_height() {
+    for (cols, rows, height) in [(116, 24, 12), (100, 40, 15)] {
+        let layout = format!(
+            r#"layout {{ pane split_direction="vertical" {{ pane {{ pane size={height}; pane; }}; pane; }}; }}"#
+        );
+        let mut tab = tab_with(&layout, Size { cols, rows }, 0);
+        open(&mut tab, Some(CLIENT));
+        let [fixed, new] =
+            [terminal(0), NEW].map(|id| tab.get_pane_with_id(id).unwrap().position_and_size());
+        assert!(fixed.stacked.is_some() && fixed.stacked == new.stacked);
+        assert_eq!(fixed.rows.as_usize() + new.rows.as_usize(), height);
+    }
+}
+
+/// Whether a pane that no stack holds could be divided above the smallest size of a terminal,
+/// read from the geometry alone.
+fn a_pane_can_be_divided(tab: &Tab) -> bool {
+    use yinz_types::pane_size::{MIN_TERMINAL_HEIGHT, MIN_TERMINAL_WIDTH};
+    tab.tiled_panes.get_panes().any(|(_, pane)| {
+        let geom = pane.position_and_size();
+        let (cols, rows) = (geom.cols.as_usize(), geom.rows.as_usize());
+        !geom.is_stacked()
+            && cols >= MIN_TERMINAL_WIDTH
+            && rows >= MIN_TERMINAL_HEIGHT
+            && ((geom.cols.is_percent() && cols > 2 * MIN_TERMINAL_WIDTH)
+                || (geom.rows.is_percent() && rows > 2 * MIN_TERMINAL_HEIGHT))
+    })
+}
+
+/// `has_room_for_new_pane` against the insertion itself, for tabs of all kinds. The two share a
+/// decision, so what the check refuses is also tested without it.
+#[test]
+fn the_check_for_room_agrees_with_the_insertion() {
+    let layouts = [
+        WIDE_FIXED_PANE,
+        "layout { pane size=35; pane; }",
+        FOUR_FIXED_PANES,
+        TWO_FIXED_COLUMNS,
+        TWO_FLEXIBLE_COLUMNS,
+        FIXED_PANE_IN_A_CORNER,
+        r#"layout { pane split_direction="vertical" { pane size=40; pane size=60 stacked=true { pane; pane; pane; }; }; }"#,
+    ];
+    let sizes = [(20, 6), (58, 13), (100, 10), (100, 24), (200, 24)];
+    let modes = [
+        (None, true, true),
+        (CELL, true, true),
+        (CELL, true, false),
+        (None, false, true),
+    ];
+    let mut answers = std::collections::BTreeSet::new();
+    for (layout, (cols, rows)) in layouts
+        .iter()
+        .flat_map(|layout| sizes.map(|size| (layout, size)))
+    {
+        for ((cell, stacked_resize, lists), members) in modes
+            .iter()
+            .flat_map(|mode| [0, 1, 4, 19].map(|members| (*mode, members)))
+        {
+            for (focused, client) in [(0, Some(CLIENT)), (1, Some(CLIENT)), (0, None)] {
+                let setup = Setup {
+                    display: Size { cols, rows },
+                    cell,
+                    stacked_resize,
+                };
+                let what = format!(
+                    "{layout} {setup:?}, lists={lists}, {members} members, focus on {focused}, \
+                     for {client:?}"
+                );
+                let Some(mut tab) = tab_with_setup(layout, setup, focused) else {
+                    continue;
+                };
+                for id in (200..200 + members).map(terminal) {
+                    let pane = tab.build_pane(id, None, None, None).unwrap();
+                    // A stack that is full takes no more.
+                    drop(
+                        tab.tiled_panes
+                            .add_pane_to_stack_of_pane_id(id, pane, terminal(0)),
+                    );
+                }
+                tab.stacked_pane_list.set(lists);
+                tab.sync_stacked_pane_list_mode();
+                let folded = tab.has_stack_lists();
+                let room = tab.tiled_panes.has_room_for_new_pane(client);
+                assert!(
+                    room || !tab.tiled_panes.has_room_for_new_pane(None),
+                    "{what}: no room for a client, but for none"
+                );
+                // As every insertion does first.
+                tab.dissolve_stack_lists_for_classic_mutation();
+                if !room {
+                    assert!(!a_pane_can_be_divided(&tab), "{what}");
+                    if stacked_resize && let Some(client) = client {
+                        let id = terminal(300);
+                        let pane = tab.build_pane(id, None, None, None).unwrap();
+                        assert!(
+                            tab.tiled_panes
+                                .add_pane_to_stack_of_active_pane(id, pane, client)
+                                .is_some(),
+                            "{what}: the active pane could be stacked on"
+                        );
+                    }
+                }
+                let pane = tab.build_pane(NEW, None, None, None).unwrap();
+                let placed = tab.tiled_panes.insert_pane(NEW, pane, client).is_none();
+                assert_eq!(room, placed, "{what}");
+                assert_eq!(tab.tiled_panes.panes_contain(&NEW), placed, "{what}");
+                answers.insert((client.is_some(), folded, room));
+            }
+        }
+    }
+    assert_eq!(answers.len(), 8, "a kind of tab is missing: {answers:?}");
+}

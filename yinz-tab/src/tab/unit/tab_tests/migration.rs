@@ -172,9 +172,7 @@ fn closing_a_scrolled_pane_explicitly_leaves_no_queued_output() {
 #[test]
 fn extracting_a_scrolled_pane_takes_its_queued_output_along() {
     let (mut tab, pid) = tab_with_scrolled_second_pane();
-    let pane = tab
-        .extract_pane_leaving_tab(PaneId::Terminal(pid), true)
-        .unwrap();
+    let pane = tab.extract_pane_leaving_tab(PaneId::Terminal(pid)).unwrap();
     assert!(tab.pending_vte_events.is_empty());
     tab.migration_state().unwrap();
     assert!(!pane.terminal().unwrap().is_scrolled());
