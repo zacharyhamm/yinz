@@ -99,6 +99,30 @@ fn notification_return_defaults_and_custom_binding_roundtrip() {
     }
 }
 
+/// Whether any mode of `config` binds `key`.
+fn binds(config: &Config, key: &str) -> bool {
+    let key = key.parse().unwrap();
+    config
+        .keybinds
+        .0
+        .values()
+        .any(|keys| keys.contains_key(&key))
+}
+
+#[test]
+fn every_global_unbind_line_applies() {
+    let base = || Some(Config::from_default_assets().unwrap());
+    let one_line = Config::from_kdl(r#"keybinds { unbind "Ctrl g" "Ctrl q"; }"#, base()).unwrap();
+    let two_lines =
+        Config::from_kdl(r#"keybinds { unbind "Ctrl g"; unbind "Ctrl q"; }"#, base()).unwrap();
+    for key in ["Ctrl g", "Ctrl q"] {
+        assert!(binds(&base().unwrap(), key), "{key} is bound by default");
+        assert!(!binds(&one_line, key), "{key} on one line with the other");
+        assert!(!binds(&two_lines, key), "{key} on its own line");
+    }
+    assert_eq!(two_lines.keybinds, one_line.keybinds);
+}
+
 #[test]
 fn default_command_palette_binding_is_shared_by_every_mode() {
     let config = Config::from_default_assets().unwrap();
@@ -390,7 +414,7 @@ mod props {
     struct KeybindsBlock {
         clear_defaults: bool,
         modes: Vec<ModeBlock>,
-        global_unbind: Vec<KeyWithModifier>,
+        global_unbinds: Vec<Vec<KeyWithModifier>>,
     }
 
     #[hegel::composite]
@@ -440,8 +464,33 @@ mod props {
             // hides the per-mode clear-defaults and override rules behind it
             clear_defaults: tc.draw(generators::integers::<usize>().max_value(3)) == 0,
             modes,
-            // only the first global `unbind` node is read, so generate at most one
-            global_unbind: tc.draw(generators::vecs(any_key()).max_size(2)),
+            global_unbinds: tc.draw(generators::vecs(any_keys()).max_size(2)),
+        }
+    }
+
+    fn render_ops(ops: &[Op], out: &mut String) {
+        for op in ops {
+            match op {
+                Op::Bind { keys, actions } => {
+                    out.push_str("bind");
+                    for key in keys {
+                        out.push_str(&format!(" \"{}\"", key));
+                    }
+                    out.push_str(" { ");
+                    for action in actions {
+                        out.push_str(action_table()[*action].0);
+                        out.push(' ');
+                    }
+                    out.push_str("}\n");
+                },
+                Op::Unbind { keys } => {
+                    out.push_str("unbind");
+                    for key in keys {
+                        out.push_str(&format!(" \"{}\"", key));
+                    }
+                    out.push('\n');
+                },
+            }
         }
     }
 
@@ -457,34 +506,12 @@ mod props {
                 out.push_str(" clear-defaults=true");
             }
             out.push_str(" {\n");
-            for op in &mode_block.ops {
-                match op {
-                    Op::Bind { keys, actions } => {
-                        out.push_str("bind");
-                        for key in keys {
-                            out.push_str(&format!(" \"{}\"", key));
-                        }
-                        out.push_str(" { ");
-                        for action in actions {
-                            out.push_str(action_table()[*action].0);
-                            out.push(' ');
-                        }
-                        out.push_str("}\n");
-                    },
-                    Op::Unbind { keys } => {
-                        out.push_str("unbind");
-                        for key in keys {
-                            out.push_str(&format!(" \"{}\"", key));
-                        }
-                        out.push('\n');
-                    },
-                }
-            }
+            render_ops(&mode_block.ops, &mut out);
             out.push_str("}\n");
         }
-        if !block.global_unbind.is_empty() {
+        for keys in &block.global_unbinds {
             out.push_str("unbind");
-            for key in &block.global_unbind {
+            for key in keys {
                 out.push_str(&format!(" \"{}\"", key));
             }
             out.push('\n');
@@ -497,7 +524,7 @@ mod props {
 
     /// The naive reading of the documented rules: clear-defaults wipes its scope, binds
     /// insert in order, all unbinds in a mode block happen after all of its binds, and
-    /// the block-level `unbind` is applied last, to every mode.
+    /// every block-level `unbind` is applied last, to every mode.
     fn apply(block: &KeybindsBlock, base: Model) -> Model {
         let mut model = if block.clear_defaults {
             Model::new()
@@ -529,7 +556,7 @@ mod props {
             }
         }
         for mode_keybinds in model.values_mut() {
-            for key in &block.global_unbind {
+            for key in block.global_unbinds.iter().flatten() {
                 mode_keybinds.remove(key);
             }
         }
@@ -578,7 +605,7 @@ mod props {
                     }
                 }
             }
-            keys.extend(block.global_unbind.iter().cloned());
+            keys.extend(block.global_unbinds.iter().flatten().cloned());
         }
         for mode in InputMode::iter() {
             for key in &keys {
@@ -609,6 +636,61 @@ mod props {
                 );
             }
         }
+    }
+
+    /// Fragments saved one after another load to the keybinds of the session that applied them.
+    ///
+    /// The blocks of one case are all of modes or all shared: whatever the order of the saves, a
+    /// file applies its shared blocks before its mode blocks.
+    #[hegel::test]
+    fn saved_fragments_load_to_the_running_keybinds(tc: hegel::TestCase) {
+        let of_modes = tc.draw(generators::booleans());
+        let titles = if of_modes {
+            vec!["normal", "pane", "Normal"]
+        } else {
+            vec![
+                "shared",
+                "shared_except \"pane\"",
+                "shared_except \"locked\"",
+                "shared_among \"normal\" \"pane\"",
+            ]
+        };
+        let count = tc.draw(generators::integers::<usize>().min_value(1).max_value(5));
+        let mut running = Config::default();
+        let mut saved = kdl::KdlDocument::new();
+        let mut fragments = String::new();
+        for _ in 0..count {
+            let mut fragment = String::from("keybinds");
+            if tc.draw(generators::integers::<usize>().max_value(7)) == 0 {
+                fragment.push_str(" clear-defaults=true");
+            }
+            fragment.push_str(" {\n");
+            for _ in 0..tc.draw(generators::integers::<usize>().min_value(1).max_value(3)) {
+                fragment.push_str(tc.draw(generators::sampled_from(titles.clone())));
+                if of_modes && tc.draw(generators::integers::<usize>().max_value(3)) == 0 {
+                    fragment.push_str(" clear-defaults=true");
+                }
+                fragment.push_str(" {\n");
+                render_ops(
+                    &tc.draw(generators::vecs(any_op()).min_size(1).max_size(3)),
+                    &mut fragment,
+                );
+                fragment.push_str("}\n");
+            }
+            for keys in tc.draw(generators::vecs(any_keys()).max_size(2)) {
+                render_ops(&[Op::Unbind { keys }], &mut fragment);
+            }
+            fragment.push_str("}\n");
+            running = Config::from_kdl(&fragment, Some(running)).unwrap();
+            crate::config::merge_kdl_fragment(&mut saved, &fragment.parse().unwrap());
+            fragments.push_str(&fragment);
+        }
+        let loaded = Config::from_kdl(&saved.to_string(), None).unwrap();
+        let changes = crate::editor::keybinding_changes(&running.keybinds, &loaded.keybinds);
+        assert!(
+            changes.is_empty(),
+            "{changes:?}\nafter\n{fragments}\nsaved:\n{saved}"
+        );
     }
 }
 

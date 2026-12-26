@@ -82,26 +82,38 @@ impl<'a> StartupContext<'a> {
     ///
     /// `options` supplies the layout dir and default layout. It is not always
     /// `self.config_options`: when attaching, the options resolved against
-    /// the target session take precedence.
+    /// the target session take precedence. Without a configured layout dir,
+    /// names resolve in the config dir's, as they do for a new `yinz`.
     fn resolve_layout(
         &self,
         explicit: Option<LayoutInfo>,
         options: &Options,
     ) -> Option<LayoutInfo> {
         explicit.or_else(|| {
+            // The server joins a relative path to its own layout dir, so send an absolute one.
+            let layout_dir = options
+                .layout_dir
+                .clone()
+                .or_else(|| {
+                    yinz_config::config::session_layout_dir(
+                        self.cli_args.config_dir.as_deref(),
+                        self.paths.config(),
+                    )
+                })
+                .map(|dir| dir.canonicalize().unwrap_or(dir));
             self.cli_args
                 .layout
                 .as_ref()
                 .and_then(|l| {
                     yinz_config::layout::layout_info_from_cli(
-                        &options.layout_dir,
+                        &layout_dir,
                         &Some(l.clone()),
                         std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
                     )
                 })
                 .or_else(|| {
                     yinz_config::layout::layout_info_from_config(
-                        &options.layout_dir,
+                        &layout_dir,
                         &options.default_layout,
                     )
                 })

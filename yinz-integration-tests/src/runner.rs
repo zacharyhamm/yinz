@@ -619,6 +619,11 @@ impl TestSession {
         self.fake_server_os_api.hold_next_metadata_collection()
     }
 
+    /// Hold the thread that sends the next output of a CLI action until the test releases it.
+    pub fn hold_next_client_log(&self) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+        self.fake_server_os_api.hold_next_client_log()
+    }
+
     pub fn run_cli_action_async(&self, action: CliAction) -> CliClientHandle {
         CliClientHandle {
             thread: self.spawn_cli_client(action).0,
@@ -1146,6 +1151,26 @@ impl TestSession {
                     floating,
                     close_on_exit,
                     false,
+                    block_until_exit,
+                ))
+                .0,
+        }
+    }
+
+    /// `yinz run --block-until-exit --start-suspended`: the command runs once the user presses
+    /// Enter in its pane.
+    pub fn run_suspended_blocking_command(&self, command: &[&str]) -> CliClientHandle {
+        let floating = false;
+        let close_on_exit = false;
+        let start_suspended = true;
+        let block_until_exit = true;
+        CliClientHandle {
+            thread: self
+                .spawn_cli_client(new_pane_cli_action(
+                    command,
+                    floating,
+                    close_on_exit,
+                    start_suspended,
                     block_until_exit,
                 ))
                 .0,

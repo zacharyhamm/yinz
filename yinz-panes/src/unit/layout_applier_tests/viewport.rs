@@ -220,6 +220,21 @@ fn incomplete_ui_rows_and_all_plugin_layouts_retain_usable_viewports() {
                 cols: 120,
             },
         ),
+        // The last strip of a covered display can be too small for any pane.
+        (
+            r#"pane {
+            pane borderless=true { plugin location="yinz:compact-bar"; }
+            pane size=1 borderless=true { plugin location="yinz:status-bar"; }
+        }
+        pane size=1 borderless=true { plugin location="yinz:tab-bar"; }"#,
+            0,
+            Viewport {
+                x: 0,
+                y: 0,
+                rows: 40,
+                cols: 120,
+            },
+        ),
     ] {
         let layout = format!(
             "layout {{ {body}\nfloating_panes {{ pane x=\"25%\" y=\"25%\" width=\"50%\" height=\"50%\"; }}; }}"
@@ -230,7 +245,11 @@ fn incomplete_ui_rows_and_all_plugin_layouts_retain_usable_viewports() {
                 (1..=terminals)
                     .map(|id| (TerminalId::new(id), None))
                     .collect(),
-                vec![("yinz:compact-bar", 100), ("yinz:status-bar", 101)],
+                vec![
+                    ("yinz:compact-bar", 100),
+                    ("yinz:status-bar", 101),
+                    ("yinz:tab-bar", 102)
+                ],
                 Size {
                     cols: 120,
                     rows: 40

@@ -881,8 +881,9 @@ fn parent(path: &str) -> String {
     format!("{root}{}", parts.join("/"))
 }
 
-/// A path to open a pane with. The host reads a few top-level names as the plugin's own folders,
-/// so the user's real `/tmp` has to be spelled in a way that does not start with one of them.
+/// A path to open a pane with. The host reads `/host` as the plugin's own folder, so a real folder
+/// of that name has to be spelled in a way that does not start with it. The names that only an
+/// external plugin has for its folders are spelled the same way.
 fn real_path(path: &str) -> PathBuf {
     let own_folder = matches!(
         components(path).next(),

@@ -662,6 +662,7 @@ pub fn start_client(
         if let Some(connection) = outcome.prepared_connection.take() {
             cli_args.update_resume = None;
             cli_args.update_source_client = None;
+            cli_args.forget_start_layout();
             info = match &connection.machine {
                 yinz_types::session_destination::Destination::Remote(host) => ClientInfo::Remote {
                     host: host.clone(),
@@ -696,6 +697,7 @@ pub fn start_client(
         pane = target.pane_id;
         cli_args.update_resume = None;
         cli_args.update_source_client = None;
+        cli_args.forget_start_layout();
         reconnect = true;
         if remote_host.is_none() {
             local_config.reload(&cli_args, &paths);

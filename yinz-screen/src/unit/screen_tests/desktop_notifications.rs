@@ -620,8 +620,16 @@ fn notify_from_agent_pane(
     kind: Option<&str>,
     bytes: &str,
 ) -> (String, Vec<yinz_types::data::NotificationResolution>) {
-    let (mut screen, server_receiver) =
+    let client =
         screen_with_a_client_for_notifications(HostNotificationProtocol::Auto, kitty_env());
+    notify_client_from_agent_pane(client, kind, bytes)
+}
+
+fn notify_client_from_agent_pane(
+    (mut screen, server_receiver): (Screen, ServerReceiver),
+    kind: Option<&str>,
+    bytes: &str,
+) -> (String, Vec<yinz_types::data::NotificationResolution>) {
     let terminal = TerminalId::new(1);
     let agent = kind.map(|kind| {
         let HookOutcome::Reported(agent) = hook_outcome(
@@ -705,6 +713,40 @@ fn claude_idle_reminders_are_suppressed_from_a_claude_pane() {
             "{bytes:?}"
         );
         assert!(resolved[0].original.body.contains(CLAUDE_IDLE), "{bytes:?}");
+    }
+}
+
+/// A window asks for attention once for every message, and it cannot assemble or answer OSC 99
+/// even when it was started from kitty. So it is sent the text of what is shown and no more.
+#[test]
+fn a_native_window_is_sent_only_notifications_that_show_something() {
+    use yinz_types::render_negotiation::{Offer, Request};
+    let permission = "Claude needs your permission to use Bash";
+    let [_, _, idle] = each_protocol(CLAUDE_IDLE);
+    let [_, _, asks] = each_protocol(permission);
+    for protocol in [
+        HostNotificationProtocol::Auto,
+        HostNotificationProtocol::Osc99,
+    ] {
+        for (bytes, expected) in [
+            ("\x1b]99;i=1:p=?;\x07", String::new()),
+            ("\x1b]99;i=1:p=alive;\x07", String::new()),
+            ("\x1b]99;i=1:p=close;\x07", String::new()),
+            (idle.as_str(), String::new()),
+            (
+                asks.as_str(),
+                format!("\x1b]9;Claude Code: {permission}\x07"),
+            ),
+        ] {
+            let (mut screen, receiver) =
+                screen_with_a_client_for_notifications(protocol, kitty_env());
+            screen
+                .negotiate_render(ClientId::new(1), Request::Offer(Offer::reader(None)))
+                .unwrap();
+            let (sent, _) =
+                notify_client_from_agent_pane((screen, receiver), Some("claude"), bytes);
+            assert_eq!(sent, expected, "{protocol:?} {bytes:?}");
+        }
     }
 }
 

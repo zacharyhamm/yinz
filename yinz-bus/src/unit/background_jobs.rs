@@ -208,6 +208,36 @@ fn scan_session_list_reads_published_checkpoints() {
     );
 }
 
+/// The palette, plugins and `delete-all-sessions` scan every session, so one whose checkpoint is
+/// stuck must not hide the others.
+#[test]
+fn scan_session_list_does_not_wait_for_checkpoints_that_are_being_written() {
+    let sock_dir = tempdir().unwrap();
+    let info_dir = tempfile::tempdir_in(yinz_test_support::synced_fixture_parent()).unwrap();
+    let _listener = make_socket(sock_dir.path(), "live");
+    let writers: Vec<_> = ["live", "dead"]
+        .into_iter()
+        .map(|name| {
+            publish(info_dir.path(), name);
+            let lock = fs::File::open(info_dir.path().join(name).join(".checkpoint.lock")).unwrap();
+            lock.lock().unwrap();
+            lock
+        })
+        .collect();
+    let (scanned, result) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn({
+        let (sockets, saved) = (sock_dir.path().to_owned(), info_dir.path().to_owned());
+        move || scanned.send(scan("me", &sockets, &saved))
+    });
+    // Short enough that a failure is reported before the test runner gives up.
+    let result = result.recv_timeout(Duration::from_secs(30));
+    drop(writers);
+    let _ = worker.join().unwrap();
+    let (live, resurrectable) = result.expect("the scan waited for a checkpoint");
+    assert!(live.keys().map(SessionName::as_str).eq(["live"]));
+    assert!(resurrectable.keys().map(SessionName::as_str).eq(["dead"]));
+}
+
 #[test]
 fn scan_session_list_returns_empty_when_no_peers() {
     let sock_dir = tempdir().unwrap();
@@ -424,6 +454,30 @@ fn recovery_acknowledgement_follows_checkpoint_rename_in_both_orders() {
             .join(format!("recovery-ack-{run}"))
             .exists());
     }
+}
+
+/// A session whose panes moved away must not be restorable by a save that was already under way.
+#[test]
+fn a_discarded_checkpoint_stays_away() {
+    let root = tempdir().unwrap();
+    let writer = SessionCheckpointWriter::new(root.path().to_owned());
+    let (old, name) = (SessionName::new("old"), SessionName::new("renamed"));
+    let info = SessionInfo::new(name.clone());
+    let layout = ("layout {}".to_owned(), BTreeMap::new());
+    writer.write(old.clone(), info.clone(), &layout).unwrap();
+    writer.rename(&old, &name, || Ok(())).unwrap();
+    fs::create_dir(root.path().join("other")).unwrap();
+
+    // Deliberately supply a name read before the rename.
+    writer.discard(old.clone()).unwrap();
+    assert!(!root.path().join(&name).exists());
+    assert!(writer.write(old.clone(), info.clone(), &layout).is_err());
+    assert!(writer.write_last(old.clone(), info, &layout).is_err());
+    assert!(!root.path().join(&name).exists());
+    assert!(root.path().join("other").exists());
+    writer
+        .discard(old)
+        .expect("a session that never saved has nothing to discard");
 }
 
 /// The checkpoint task copies the last reported layout and then waits for the writer. The last

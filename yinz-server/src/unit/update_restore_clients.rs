@@ -282,7 +282,7 @@ fn native_resume_assets_cannot_fall_through_to_ordinary_attach() {
 
 /// A promoted native original is restored once per grant. Its state stays aside, and only a
 /// newer grant (`--resume-client` recovering an unretired successor, #428) re-arms it. An
-/// ordinary original may attach repeatedly.
+/// ordinary original may attach repeatedly until its client confirms that it resumed.
 #[test]
 fn promoted_native_restore_is_rearmed_only_by_a_newer_grant() {
     let mut state = crate::SessionState::new();
@@ -309,4 +309,60 @@ fn promoted_native_restore_is_rearmed_only_by_a_newer_grant() {
     assert!(state.take_update_restore(&native, true).is_none());
     state.rearm_native_restore(&ordinary);
     assert!(state.take_update_restore(&ordinary, false).is_some());
+}
+
+/// A remote client sends the identity it resumed with every reconnect. Restoring it again after it
+/// confirmed would undo what its user did since the update.
+#[test]
+fn ordinary_original_is_restored_only_until_its_client_confirms() {
+    let mut state = crate::SessionState::new();
+    let original = ("operation".to_owned(), ClientId::from(4));
+    let other = ("operation".to_owned(), ClientId::from(5));
+    for identity in [&original, &other] {
+        state
+            .pending_update_clients
+            .insert(identity.clone(), (Config::default(), InputMode::Locked));
+    }
+    let attach = |state: &mut crate::SessionState, participant| {
+        let client = state.new_client().unwrap();
+        state.update_client_assets.insert(
+            client,
+            CliAssets {
+                supports_in_place_update: participant,
+                update_resume: Some(original.clone()),
+                ..Default::default()
+            },
+        );
+        let restored = state.take_update_restore(&original, false).is_some();
+        state.recognize_resumed(client);
+        (client, restored)
+    };
+
+    // The link was lost before the client could confirm.
+    let (lost, restored) = attach(&mut state, true);
+    assert!(restored);
+    assert!(!state.resumed_updates.contains_key(&lost));
+    state.remove_client(lost);
+
+    let (resumed, restored) = attach(&mut state, true);
+    assert!(restored);
+    state.observe_resumed(resumed, original.clone());
+    state.remove_client(resumed);
+
+    let (reconnected, restored) = attach(&mut state, true);
+    assert!(!restored, "the client already has its state back");
+    assert_eq!(
+        state.resumed_updates.get(&reconnected),
+        Some(&original),
+        "the update must still find the client that confirmed"
+    );
+    // A recovery of the update sends the captured clients again.
+    state
+        .pending_update_clients
+        .insert(original.clone(), (Config::default(), InputMode::Locked));
+    assert!(state.take_update_restore(&original, false).is_none());
+
+    let (unable, _) = attach(&mut state, false);
+    assert!(!state.resumed_updates.contains_key(&unable));
+    assert!(state.take_update_restore(&other, false).is_some());
 }

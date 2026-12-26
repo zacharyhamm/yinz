@@ -76,6 +76,9 @@ const STUCK_THREAD_EXIT_TIMEOUT: Duration = Duration::from_millis(500);
 /// How long an ending session waits, before it gives up its socket, for the note that it ended
 /// on purpose.
 const ENDED_RUN_TIMEOUT: Duration = Duration::from_secs(1);
+/// How long a session whose last pane closed waits for the threads that report how blocking
+/// commands ended. They know by then and only have to run, so this is reached only if one is stuck.
+const BLOCKING_COMMAND_ANSWER_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How many client connections the server will serve at once.
 ///
@@ -466,7 +469,7 @@ impl SessionMetaData {
         self.final_save.timed_out = true;
     }
 
-    /// Wait for the note of `acknowledge_ended_run`, calling `progress` about once a second.
+    /// Wait for the note of `note_ended_session`, calling `progress` about once a second.
     ///
     /// A session with nothing to save finishes its final save at once, although a periodic
     /// checkpoint can be stuck. The note waits for the same writer, so it shows that too.
@@ -493,8 +496,8 @@ impl SessionMetaData {
             progress();
         }
         log::error!(
-            "could not record within {timeout:?} that the session ended on purpose, so it may be \
-             offered for recovery (checkpoint {})",
+            "could not record within {timeout:?} how the session ended, so it may be offered for \
+             recovery, or for restoring if its panes moved away (checkpoint {})",
             self.senders.session_checkpoint.progress()
         );
         self.senders.session_checkpoint.close();
@@ -585,25 +588,57 @@ fn wait_until_finished(handle: &thread::JoinHandle<()>, timeout: Duration) -> bo
 }
 
 /// Record that the session of `run` ended on purpose, so that it is not offered for recovery.
-///
-/// This normally finishes before the session gives up its socket, from which moment others can
-/// take it for interrupted. The note waits for a checkpoint that is being written, and that can
-/// be stuck on its disk or its lock, so a thread writes it. A note that is still waiting is
-/// returned for a last look once the session has saved.
 fn acknowledge_ended_run(
     checkpoint: &Arc<background_jobs::SessionCheckpointWriter>,
     session_name: yinz_types::internal_ids::SessionName,
     run: &str,
 ) -> Option<thread::JoinHandle<()>> {
-    let writer = Arc::clone(checkpoint);
     let run = run.to_owned();
+    note_ended_session(checkpoint, move |writer| {
+        writer.acknowledge_recovery(session_name, &run)
+    })
+}
+
+/// Delete the save of a session whose panes all live on in other sessions. `run` is acknowledged
+/// first, so that a folder that cannot be deleted is at least not offered for recovery.
+fn discard_moved_session(
+    checkpoint: &Arc<background_jobs::SessionCheckpointWriter>,
+    ownership: Arc<yinz_ipc::session_ownership::SessionOwnership>,
+    session_name: yinz_types::internal_ids::SessionName,
+    run: Option<String>,
+) -> Option<thread::JoinHandle<()>> {
+    note_ended_session(checkpoint, move |writer| {
+        // Until the name is free, no new session by it can have a save here to lose.
+        let _claim = ownership;
+        if let Some(run) = run {
+            writer
+                .acknowledge_recovery(session_name.clone(), &run)
+                .non_fatal();
+        }
+        writer
+            .discard(session_name)
+            .context("the session's panes moved away, but it can still be restored")
+    })
+}
+
+/// Bring what is saved of an ending session up to date.
+///
+/// This normally finishes before the session gives up its socket, from which moment others can
+/// take it for interrupted. `note` waits for a checkpoint that is being written, and that can
+/// be stuck on its disk or its lock, so it runs on a thread. A note that is still waiting is
+/// returned for a last look once the session has saved.
+fn note_ended_session(
+    checkpoint: &Arc<background_jobs::SessionCheckpointWriter>,
+    note: impl FnOnce(&background_jobs::SessionCheckpointWriter) -> Result<()> + Send + 'static,
+) -> Option<thread::JoinHandle<()>> {
+    let writer = Arc::clone(checkpoint);
     let note = match thread::Builder::new()
         .name("ended_run".to_string())
-        .spawn(move || writer.acknowledge_recovery(session_name, &run).non_fatal())
+        .spawn(move || note(&writer).non_fatal())
     {
         Ok(note) => note,
         Err(error) => {
-            log::error!("could not record that the session ended on purpose: {error}");
+            log::error!("could not record how the session ended: {error}");
             return None;
         },
     };
@@ -1300,6 +1335,10 @@ pub(crate) struct SessionState {
     interactive_clients: HashSet<ClientId>,
     /// Still interactive for rendering, host queries and updates, but unable to switch a window.
     parked_clients: HashSet<ClientId>,
+    /// Connections whose router is running a blocking command and has not reported its end yet.
+    blocking_commands: HashSet<ClientId>,
+    /// See [`opening_asks_to_run`].
+    opening_asks_to_run: bool,
     pipes: HashMap<String, ClientId>,     // String => pipe_id
     watchers: HashSet<ClientId>,          // watcher clients (read-only observers)
     last_active_client: Option<ClientId>, // last client that sent a Key message
@@ -1327,6 +1366,9 @@ pub(crate) struct SessionState {
     /// Promoted native successors' validity points, see [`update::native_attachment::NativeReadiness`].
     native_readiness: HashMap<ClientId, update::native_attachment::NativeReadiness>,
     pending_update_clients: HashMap<(String, ClientId), (Config, InputMode)>,
+    /// Originals whose client confirmed that it resumed. A remote client sends the same identity
+    /// with every later reconnect.
+    confirmed_updates: HashSet<(String, ClientId)>,
     /// Restored state of native originals whose successor promoted, kept for a newer grant: a
     /// promoted successor may never retire its record, and `--resume-client` then recovers the
     /// original through a newer attempt (#428).
@@ -1344,6 +1386,8 @@ impl SessionState {
             next_client_id: Some(1),
             interactive_clients: HashSet::new(),
             parked_clients: HashSet::new(),
+            blocking_commands: HashSet::new(),
+            opening_asks_to_run: false,
             pipes: HashMap::new(),
             watchers: HashSet::new(),
             last_active_client: None,
@@ -1359,6 +1403,7 @@ impl SessionState {
             pending_native_resumed: HashMap::new(),
             native_readiness: HashMap::new(),
             pending_update_clients: HashMap::new(),
+            confirmed_updates: HashSet::new(),
             promoted_update_clients: HashMap::new(),
             update_executable: std::env::current_exe()
                 .ok()
@@ -1405,13 +1450,18 @@ impl SessionState {
 
     /// The restored state an attaching client of `identity` receives. A promoted native
     /// original is restored once per grant: its state moves aside until a newer grant re-arms
-    /// it ([`Self::rearm_native_restore`]). Other originals may attach repeatedly.
+    /// it ([`Self::rearm_native_restore`]). Another original gets it back however often it
+    /// attaches, until its client confirms that it resumed. From then on it attaches like a
+    /// client that no update restarted ([`Self::restore_original_again`]).
     fn take_update_restore(
         &mut self,
         identity: &(String, ClientId),
         native_promotion: bool,
     ) -> Option<(Config, InputMode)> {
         if !native_promotion {
+            if self.confirmed_updates.contains(identity) {
+                return None;
+            }
             return self.pending_update_clients.get(identity).cloned();
         }
         let restored = self.pending_update_clients.remove(identity)?;
@@ -1436,7 +1486,31 @@ impl SessionState {
         if let Some(readiness) = self.native_readiness.get_mut(&client) {
             readiness.observe(&resumed);
         }
+        self.confirmed_updates.insert(resumed.clone());
         self.resumed_updates.insert(client, resumed);
+    }
+
+    /// A client is about to restart in the place of `identity`. It has none of the state that an
+    /// earlier client confirmed, and it counts as resumed only once it confirms by itself.
+    fn restore_original_again(&mut self, identity: &(String, ClientId)) {
+        self.confirmed_updates.remove(identity);
+    }
+
+    /// A client that lost its link after confirming its resume still counts as resumed when it
+    /// attaches again: the update may not have looked for it before. A promoted native successor
+    /// confirms each promotion by itself.
+    fn recognize_resumed(&mut self, client: ClientId) {
+        let resumed = self
+            .update_client_assets
+            .get(&client)
+            .filter(|assets| {
+                assets.native_promotion.is_none() && update::update_participant(assets)
+            })
+            .and_then(|assets| assets.update_resume.clone())
+            .filter(|identity| self.confirmed_updates.contains(identity));
+        if let Some(resumed) = resumed {
+            self.observe_resumed(client, resumed);
+        }
     }
 
     fn forget_session_requests(&mut self, client: ClientId) {
@@ -2369,11 +2443,16 @@ fn run_server(
                     session
                         .current_input_modes
                         .insert(client_id, default_input_mode);
-                    // An update target opens no initial tabs: the update restores them.
-                    session
-                        .senders
+                    // An update target opens no initial tabs: the update restores them. The screen
+                    // clears the second flag once the first is clear, so it is set last.
+                    let opens_tabs = cli_assets.update_target.is_none();
+                    let senders = &session.senders;
+                    senders
                         .initial_tabs_pending
-                        .store(cli_assets.update_target.is_none(), Ordering::Release);
+                        .store(opens_tabs, Ordering::Release);
+                    senders
+                        .initial_layout_pending
+                        .store(opens_tabs, Ordering::Release);
                     publish_session(
                         &mut starting_session,
                         &session_state,
@@ -2382,11 +2461,16 @@ fn run_server(
                         client_attributes.size,
                         supports_session_requests,
                     )?;
-                    session_state
-                        .write()
-                        .to_anyhow()
-                        .context("record URL support of the first client")?
-                        .set_open_url_support(client_id, supports_open_url);
+                    let force = named.as_ref().is_some_and(|selection| selection.force);
+                    {
+                        let mut state = session_state
+                            .write()
+                            .to_anyhow()
+                            .context("record what the first client opens")?;
+                        state.set_open_url_support(client_id, supports_open_url);
+                        // Before the tabs are opened, so before any of them can ask.
+                        state.opening_asks_to_run = opening_asks_to_run(&layout, force);
+                    }
                     let recovery_session = if named.is_some() {
                         session_identity.current()
                     } else {
@@ -2427,11 +2511,7 @@ fn run_server(
                     } else {
                         first_opening_client = Some((client_id, cli_assets.terminal_window_size));
                         let focused = layout.focused_tab_index().unwrap_or(TabPosition::new(0));
-                        let tabs = native_startup_tabs(
-                            &layout,
-                            named.as_ref().is_some_and(|selection| selection.force),
-                            should_launch_setup_wizard,
-                        );
+                        let tabs = native_startup_tabs(&layout, force, should_launch_setup_wizard);
                         with_session(&session_data, |session| {
                             session
                                 .senders
@@ -2602,6 +2682,7 @@ fn run_server(
                             .context("access server session state")?;
                         state.attach_interactive(client_id, supports_session_requests);
                         state.set_open_url_support(client_id, supports_open_url);
+                        state.recognize_resumed(client_id);
                     }
 
                     log::info!(
@@ -3145,7 +3226,10 @@ fn run_server(
                         }
                     }
                 },
-                ServerInstruction::Render(None) | ServerInstruction::OpeningLayoutFailed { .. } => {
+                ServerInstruction::Render(None)
+                | ServerInstruction::SessionMovedAway
+                | ServerInstruction::OpeningLayoutFailed { .. } => {
+                    let moved_away = matches!(instruction, ServerInstruction::SessionMovedAway);
                     let opening_failure = match instruction {
                         ServerInstruction::OpeningLayoutFailed { client_id, cause } =>
                             first_opening_client.filter(|(id, _)| *id == client_id).map(|(_, grid)| (
@@ -3154,13 +3238,26 @@ fn run_server(
                             )),
                         _ => None,
                     };
-                    let client_ids = session_state
+                    let mut client_ids = session_state
                         .read()
                         .to_anyhow()
                         .context("access server session state")?
                         .client_ids();
+                    // If the last pane was that of a blocking command, the command's router still
+                    // has to report how it ended. Its client stops at the first `Exit`, so let
+                    // that one go first, but do not keep any window open for it.
+                    let is_unanswered = |client_id: &ClientId| {
+                        session_state
+                            .read()
+                            .is_ok_and(|state| state.blocking_commands.contains(client_id))
+                    };
+                    client_ids.sort_by_cached_key(is_unanswered);
+                    let deadline = std::time::Instant::now() + BLOCKING_COMMAND_ANSWER_TIMEOUT;
                     // Keep IDs reserved for shutdown so plugin unload can finish.
                     for client_id in client_ids {
+                        while is_unanswered(&client_id) && std::time::Instant::now() < deadline {
+                            thread::sleep(Duration::from_millis(5));
+                        }
                         let exit_reason = match &opening_failure {
                             Some((opening_client, message)) if *opening_client == client_id => {
                                 ExitReason::Error(message.clone())
@@ -3190,14 +3287,24 @@ fn run_server(
                         );
                         let _ = os_input.remove_client(watcher_id);
                     }
-                    if let Some(run) = &recovery_run {
-                        ended_run_note = acknowledge_ended_run(
+                    if moved_away {
+                        ended_run_note = discard_moved_session(
                             &session_checkpoint,
+                            ownership.clone(),
                             session_identity.current(),
-                            run,
+                            recovery_run.take(),
                         );
+                        exit_reason = "the last pane moved to another session";
+                    } else {
+                        if let Some(run) = &recovery_run {
+                            ended_run_note = acknowledge_ended_run(
+                                &session_checkpoint,
+                                session_identity.current(),
+                                run,
+                            );
+                        }
+                        exit_reason = "the last pane closed";
                     }
-                    exit_reason = "the last pane closed";
                     break;
                 },
                 ServerInstruction::Error(backtrace) => {
@@ -4262,6 +4369,7 @@ fn init_session(
         .map(|params| (params.site.clone(), params.application.clone()));
     let session_update_quiesced = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let initial_tabs_pending = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let initial_layout_pending = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let agent_reports_sealed = Arc::new(std::sync::Mutex::new(false));
     let render_pacing = Arc::new(yinz_bus::render_pacing::RenderPacing::default());
     let session = starting_session.insert(SessionMetaData {
@@ -4276,6 +4384,7 @@ fn init_session(
             session: session_identity.clone(),
             session_update_quiesced: session_update_quiesced.clone(),
             initial_tabs_pending: initial_tabs_pending.clone(),
+            initial_layout_pending: initial_layout_pending.clone(),
             agent_reports_sealed: agent_reports_sealed.clone(),
             render_pacing: render_pacing.clone(),
             to_screen: Some(to_screen.clone()),
@@ -4367,6 +4476,7 @@ fn init_session(
         screen_bus.senders.session = session_identity.clone();
         screen_bus.senders.session_update_quiesced = session_update_quiesced.clone();
         screen_bus.senders.initial_tabs_pending = initial_tabs_pending.clone();
+        screen_bus.senders.initial_layout_pending = initial_layout_pending.clone();
         screen_bus.senders.agent_reports_sealed = agent_reports_sealed.clone();
         screen_bus.senders.render_pacing = render_pacing.clone();
         screen_bus.senders.session_checkpoint = session_checkpoint.clone();
@@ -4648,6 +4758,20 @@ fn opening_client_connection(cli_assets: &CliAssets) -> (Option<bool>, Option<bo
         return (None, None);
     }
     (cli_assets.over_ssh, cli_assets.over_quic)
+}
+
+/// Whether a command of the opening layout starts only when the user confirms it, as those of a
+/// saved session do. Its pane takes Enter and Space for a yes, so what was typed before it could
+/// ask must not reach it.
+fn opening_asks_to_run(layout: &Layout, force: bool) -> bool {
+    let mut confirmed = layout.clone();
+    if layout.has_tabs() {
+        // The template is for tabs that are opened later.
+        confirmed.recursively_add_start_suspended(Some(false));
+    } else {
+        confirmed.recursively_add_start_suspended_including_template(Some(false));
+    }
+    !force && confirmed != *layout
 }
 
 fn native_startup_tabs(

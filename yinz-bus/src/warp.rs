@@ -95,26 +95,39 @@ pub const WARP_PULL_TIMEOUT: Duration = Duration::from_secs(4 * WARP_TIMEOUT.as_
 /// evidence there will be about which leg was slow.
 const SLOW_WARP: Duration = Duration::from_secs(1);
 
-/// Keeps the source session open while one of its panes is between sessions.
+/// Keeps the source session open while one of its panes or tabs is between sessions.
 ///
-/// Screen creates one when it parks a pane warp, and it travels with the pane
-/// through the release, the handoff and any rollback. `PaneWarpFinished` is
-/// sent when the last copy drops, which is after the work that leg queued, not
-/// when a caller stops waiting. Shared rather than unique only because thread
-/// instructions are `Clone`.
+/// Screen creates one when it parks a pane warp or gives a tab up, and it
+/// travels with the pane or tab through the release, the handoff and any
+/// rollback. `PaneWarpFinished` is sent when the last copy drops, which is after
+/// the work that leg queued, not when a caller stops waiting. Shared rather than
+/// unique only because thread instructions are `Clone`.
 #[derive(Clone)]
 pub struct PaneWarpHold(std::sync::Arc<PaneWarpHoldInner>);
 
 struct PaneWarpHoldInner {
     senders: ThreadSenders,
     id: u64,
+    delivered: std::sync::atomic::AtomicBool,
 }
 
 impl PaneWarpHold {
     pub fn new(senders: ThreadSenders) -> Self {
         static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        Self(std::sync::Arc::new(PaneWarpHoldInner { senders, id }))
+        Self(std::sync::Arc::new(PaneWarpHoldInner {
+            senders,
+            id,
+            delivered: Default::default(),
+        }))
+    }
+
+    /// The other session confirmed that it has what was released. A hold that drops without
+    /// this leaves open where the processes are, so the source keeps what it saved of them.
+    fn delivered(&self) {
+        self.0
+            .delivered
+            .store(true, std::sync::atomic::Ordering::Release);
     }
 
     pub fn id(&self) -> u64 {
@@ -125,7 +138,10 @@ impl PaneWarpHold {
 impl Drop for PaneWarpHoldInner {
     fn drop(&mut self) {
         self.senders
-            .send_to_screen(ScreenInstruction::PaneWarpFinished(self.id))
+            .send_to_screen(ScreenInstruction::PaneWarpFinished {
+                id: self.id,
+                delivered: *self.delivered.get_mut(),
+            })
             .context("failed to finish pane warp")
             .non_fatal();
     }
@@ -137,7 +153,7 @@ impl std::fmt::Debug for PaneWarpHold {
     }
 }
 
-/// A released tab and its source reservation.
+/// A released tab and the hold that keeps its source session open.
 pub type ReleasedTabWarp = (Box<WarpedTab>, PaneWarpHold);
 
 /// A released pane and the hold that keeps its source session open.
@@ -332,8 +348,8 @@ fn bound_reply_time(stream: &interprocess::local_socket::Stream, timeout: Durati
 /// The far session answered by shutting down.
 ///
 /// Its own error type so that callers can tell it apart from a session that
-/// simply said something unexpected: [`warp_tab_from_session`] expects it when
-/// asking for a session's last tab, and [`warp_pane_from_session`] reports it.
+/// simply said something unexpected: [`warp_tab_from_session`] expects it from an
+/// older server asked for its last tab, and [`warp_pane_from_session`] reports it.
 #[derive(Debug)]
 struct SessionEnded;
 
@@ -496,6 +512,7 @@ pub fn warp_pane_to_session(
         let warning = report_transfer_warnings(warnings);
         match send_pane_to_session(&mut sender, outgoing, placement) {
             Ok(()) => {
+                hold.delivered();
                 log_if_slow("handing the pane over", handed_off_at);
                 Ok(format!("Moved pane to session '{to_session}'{warning}"))
             },
@@ -641,6 +658,8 @@ pub fn warp_pane_from_session(
 /// design for the same reason, only with more at stake: between the release and
 /// the adoption a whole tab's worth of processes belong to nobody, so nothing is
 /// released until the far session has answered.
+///
+/// Returns the warp's hold for the same reason too.
 pub fn warp_tab_to_session(
     senders: &ThreadSenders,
     client_id: ClientId,
@@ -648,97 +667,102 @@ pub fn warp_tab_to_session(
     current_session: &SessionName,
     to_session: &SessionName,
     timeout: Duration,
-) -> std::result::Result<String, String> {
-    let started_at = std::time::Instant::now();
-    if to_session == current_session {
-        return Err(format!("this tab is already in session '{to_session}'"));
-    }
-    let sockets = senders
-        .context()
-        .map_err(|e| format!("{e:#}"))?
-        .paths
-        .socket_dir()
-        .to_path_buf();
+) -> (std::result::Result<String, String>, Option<PaneWarpHold>) {
+    let mut reply_hold = None;
+    let result = (|| {
+        let started_at = std::time::Instant::now();
+        if to_session == current_session {
+            return Err(format!("this tab is already in session '{to_session}'"));
+        }
+        let sockets = senders
+            .context()
+            .map_err(|e| format!("{e:#}"))?
+            .paths
+            .socket_dir()
+            .to_path_buf();
 
-    let (
-        supports_companions,
-        supports_held,
-        supports_tracking,
-        supports_metadata,
-        terminal_version,
-    ) = warp_capabilities(&sockets, to_session, timeout).map_err(|e| format!("{e:#}"))?;
-    let mut sender =
-        connect_to_session(&sockets, to_session, timeout).map_err(|e| format!("{e:#}"))?;
-
-    let (response_sender, response_receiver) = crossbeam::channel::unbounded();
-    // See `warp_pane_to_session`: one clock, shared all the way down. It matters
-    // more here — a tab releases several panes, and before this was plumbed
-    // through each of them spent an unrelated budget in turn.
-    let deadline = Instant::now() + timeout;
-    senders
-        .send_to_screen(ScreenInstruction::WarpTab {
+        let (
             supports_companions,
             supports_held,
             supports_tracking,
             supports_metadata,
-            tab_id,
-            client_id,
-            response_channel: response_sender,
-            deadline,
-        })
-        .map_err(|e| format!("{e:#}"))?;
+            terminal_version,
+        ) = warp_capabilities(&sockets, to_session, timeout).map_err(|e| format!("{e:#}"))?;
+        let mut sender =
+            connect_to_session(&sockets, to_session, timeout).map_err(|e| format!("{e:#}"))?;
 
-    let (mut payload, hold) = match response_receiver.recv_timeout(timeout) {
-        Ok(Ok(payload)) => payload,
-        Ok(Err(reason)) => return Err(reason),
-        Err(e) => return Err(preparation_failed("tab", e)),
-    };
-    log_if_slow("releasing the tab", started_at);
+        let (response_sender, response_receiver) = crossbeam::channel::unbounded();
+        // See `warp_pane_to_session`: one clock, shared all the way down. It matters
+        // more here — a tab releases several panes, and before this was plumbed
+        // through each of them spent an unrelated budget in turn.
+        let deadline = Instant::now() + timeout;
+        senders
+            .send_to_screen(ScreenInstruction::WarpTab {
+                supports_companions,
+                supports_held,
+                supports_tracking,
+                supports_metadata,
+                tab_id,
+                client_id,
+                response_channel: response_sender,
+                deadline,
+            })
+            .map_err(|e| format!("{e:#}"))?;
 
-    // From here every pane in the tab belongs to nobody until someone adopts it.
-    let recoveries: Vec<String> = payload
-        .tiled_panes
-        .iter()
-        .chain(payload.floating_panes.iter())
-        .map(recovery_command)
-        .filter(|command| !command.is_empty())
-        .collect();
-    let recovery = if recoveries.is_empty() {
-        "The held terminal state could not be restored.".to_owned()
-    } else {
-        format!(
-            "The transferred processes are still running — recover them with: {}",
-            recoveries.join("; ")
-        )
-    };
-    let handed_off_at = std::time::Instant::now();
-    let mut outgoing = payload.clone();
-    let mut warnings = vec![];
-    for pane in outgoing
-        .tiled_panes
-        .iter_mut()
-        .chain(&mut outgoing.floating_panes)
-    {
-        prepare_terminal_transfer(pane, terminal_version, &mut warnings);
-    }
-    let warning = report_transfer_warnings(warnings);
-    match send_tab_to_session(&mut sender, outgoing) {
-        Ok(()) => {
-            log_if_slow("handing the tab over", handed_off_at);
-            Ok(format!("Moved tab to session '{to_session}'{warning}"))
-        },
-        Err(e) => {
-            // Take it back. As with a pane, adopting is the same operation from
-            // this side, so the rollback is the feature's own primitive.
-            for pane in payload
-                .tiled_panes
-                .iter_mut()
-                .chain(&mut payload.floating_panes)
-            {
-                restore_failed_adoption_output(pane, &e);
-            }
-            let rollback = adopt_tab_here(senders, client_id, payload, Some(hold), timeout);
-            Err(match rollback {
+        let (mut payload, hold) = match response_receiver.recv_timeout(timeout) {
+            Ok(Ok(payload)) => payload,
+            Ok(Err(reason)) => return Err(reason),
+            Err(e) => return Err(preparation_failed("tab", e)),
+        };
+        reply_hold = Some(hold.clone());
+        log_if_slow("releasing the tab", started_at);
+
+        // From here every pane in the tab belongs to nobody until someone adopts it.
+        let recoveries: Vec<String> = payload
+            .tiled_panes
+            .iter()
+            .chain(payload.floating_panes.iter())
+            .map(recovery_command)
+            .filter(|command| !command.is_empty())
+            .collect();
+        let recovery = if recoveries.is_empty() {
+            "The held terminal state could not be restored.".to_owned()
+        } else {
+            format!(
+                "The transferred processes are still running — recover them with: {}",
+                recoveries.join("; ")
+            )
+        };
+        let handed_off_at = std::time::Instant::now();
+        let mut outgoing = payload.clone();
+        let mut warnings = vec![];
+        for pane in outgoing
+            .tiled_panes
+            .iter_mut()
+            .chain(&mut outgoing.floating_panes)
+        {
+            prepare_terminal_transfer(pane, terminal_version, &mut warnings);
+        }
+        let warning = report_transfer_warnings(warnings);
+        match send_tab_to_session(&mut sender, outgoing) {
+            Ok(()) => {
+                hold.delivered();
+                log_if_slow("handing the tab over", handed_off_at);
+                Ok(format!("Moved tab to session '{to_session}'{warning}"))
+            },
+            Err(e) => {
+                // Take it back. As with a pane, adopting is the same operation from
+                // this side, so the rollback is the feature's own primitive, and the
+                // hold goes with it.
+                for pane in payload
+                    .tiled_panes
+                    .iter_mut()
+                    .chain(&mut payload.floating_panes)
+                {
+                    restore_failed_adoption_output(pane, &e);
+                }
+                let rollback = adopt_tab_here(senders, client_id, payload, Some(hold), timeout);
+                Err(match rollback {
                 Ok(_) => format!(
                     "Could not move the tab to '{to_session}' ({e:#}); it is back in this session{warning}"
                 ),
@@ -747,8 +771,10 @@ pub fn warp_tab_to_session(
                      back either ({rollback_error}). {recovery}{warning}"
                 ),
             })
-        },
-    }
+            },
+        }
+    })();
+    (result, reply_hold)
 }
 
 /// Take a released tab into this session.
@@ -834,11 +860,11 @@ pub fn warp_tab_from_session(
         })
         .map_err(|e| format!("failed to ask '{from_session}' for the tab: {e:#}"))?;
 
-    // A source that has just given away its only tab is a source with nothing
-    // left, and it shuts down — so the reply to the last tab a session owns is
-    // its orderly goodbye rather than a line of prose. That only happens *after*
-    // the tab has been delivered, which is why it reads as success here and not
-    // as the missing answer it looks like.
+    // The source answers before a warp can end it (see `warp_tab_to_session`),
+    // but an older one ends as soon as it has released its last tab, and then its
+    // orderly goodbye is all that is read here. It still delivers the tab in the
+    // ordinary case, so the goodbye counts as success rather than as the missing
+    // answer it looks like.
     let brought = match read_cli_reply(&mut sender) {
         Err(e) if e.downcast_ref::<SessionEnded>().is_some() => Ok(String::new()),
         other => other.map_err(|e| format!("{e:#}")),

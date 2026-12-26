@@ -583,7 +583,8 @@ impl Screen {
         Ok(())
     }
 
-    /// Only interactive clients viewing this tab contribute to its bounds.
+    /// Only interactive clients viewing this tab contribute to its bounds, and a client whose
+    /// window shows another session views nothing.
     /// Without a contributing viewer, the tab retains its current geometry.
     pub(super) fn tab_surface_size(&self, tab_id: TabId) -> Option<Size> {
         self.min_client_size(|client_id| self.core.active_tab_ids.get(client_id) == Some(&tab_id))

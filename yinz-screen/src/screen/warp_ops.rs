@@ -1315,6 +1315,7 @@ impl Screen {
                 .iter()
                 .map(|(_, pane)| pane.clone())
                 .collect::<Vec<_>>(),
+            tab.free_tiled_area(),
             viewport,
         )?;
         arrangement.tiled_layout.tab_group = self.tab_group_info(tab_index);
@@ -1411,6 +1412,8 @@ impl Screen {
     /// Closing the tab is the other careful part. `close_tab_by_id` ends by
     /// telling the pty thread to close whatever panes are left, which would
     /// SIGHUP every child; taking the panes out first leaves it nothing to kill.
+    /// A session's only tab stays, emptied, until `hold` drops: closing it ends the
+    /// session, and a tab that the destination refuses comes back to this one.
     pub(super) fn take_released_tab_for_warp(
         &mut self,
         hold: Option<&yinz_bus::warp::PaneWarpHold>,
@@ -1595,7 +1598,12 @@ impl Screen {
                 self.remove_plugin_pane_quietly(id);
                 self.unload_paneless_plugin(id);
             }
-            self.empty_and_close_tab(tab_index);
+            if hold.is_some() && self.core.tabs.len() == 1 {
+                self.empty_tab(tab_index);
+                self.refresh_agent_worktrees();
+            } else {
+                self.empty_and_close_tab(tab_index);
+            }
         }
 
         Ok(Box::new(WarpedTab {
@@ -1625,6 +1633,16 @@ impl Screen {
     /// hidden members of the tab's stack lists — they are travelling, and being
     /// re-homed would leave them in another tab with their supervisors handed away.
     pub(super) fn empty_and_close_tab(&mut self, tab_index: TabId) {
+        self.empty_tab(tab_index);
+        self.close_tab_by_id(tab_index).non_fatal();
+        if self.core.deferred_tab_closes.contains(&tab_index) {
+            // Teardown will publish again after relocation. Until then this tab
+            // is still visible, with the released panes already removed.
+            self.refresh_agent_worktrees();
+        }
+    }
+
+    fn empty_tab(&mut self, tab_index: TabId) {
         let mut emptied = vec![];
         if let Some(tab) = self.core.tabs.get_mut(&tab_index) {
             // Hidden stack-list members first: closing a list's *visible* member
@@ -1660,12 +1678,23 @@ impl Screen {
             }
             self.clear_nested_guest(pane_id);
         }
-        self.close_tab_by_id(tab_index).non_fatal();
-        if self.core.deferred_tab_closes.contains(&tab_index) {
-            // Teardown will publish again after relocation. Until then this tab
-            // is still visible, with the released panes already removed.
-            self.refresh_agent_worktrees();
-        }
+    }
+
+    /// Whether the session is ending because other sessions took all that ran in it. What its
+    /// save describes then runs on there, and restoring it would start a second copy.
+    ///
+    /// A hidden terminal that ends with the session runs nowhere else, so the save stays for it.
+    /// With serialization off the save is not this session's own, and stays as well.
+    pub(super) fn moved_away(&self) -> bool {
+        self.core.session_serialization
+            && self.warp.in_flight_pane_warps == 0
+            && self.warp.departures_delivered == Some(true)
+            && !self
+                .core
+                .tabs
+                .values()
+                .flat_map(|tab| tab.get_all_pane_ids())
+                .any(|id| matches!(id, PaneId::Terminal(_)))
     }
 
     /// Give an adopted supervisor a pane in this session.
@@ -2325,8 +2354,9 @@ pub(super) fn capture_terminal_for_warp(
 }
 
 impl crate::screen::WarpController {
-    pub(in crate::screen) fn finish_pane_warp(&mut self, id: u64) {
+    pub(in crate::screen) fn finish_pane_warp(&mut self, id: u64, delivered: bool) {
         self.released_metadata_bytes.remove(&id);
+        self.departures_delivered = Some(delivered && self.departures_delivered.unwrap_or(true));
         match self.in_flight_pane_warps.checked_sub(1) {
             Some(remaining) => self.in_flight_pane_warps = remaining,
             None => log::warn!("a pane warp finished that was never started"),

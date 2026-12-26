@@ -1,5 +1,7 @@
 //! A checkpoint is published by replacing one symlink, after all of its files are durable.
-//! Readers keep the shared lock until layout parsing has loaded the pane contents too.
+//! Readers keep the shared lock until layout parsing has loaded the pane contents too. A writer
+//! holds that lock while it syncs, which a slow disk can make long, so a caller that needs only
+//! one file uses [`saved_layout`] or [`saved_metadata`], which do not wait.
 
 use crate::errors::prelude::*;
 use std::collections::BTreeMap;
@@ -12,6 +14,7 @@ pub const LAYOUT: &str = "session-layout.kdl";
 const CURRENT: &str = "current";
 const LOCK: &str = ".checkpoint.lock";
 const PREFIX: &str = ".checkpoint-";
+const MISSING_LOCK: &str = "session checkpoint has a current pointer but no lock file";
 
 /// Frozen inputs for a named native daemon. Only its launching process supplies these.
 #[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
@@ -108,7 +111,7 @@ impl SessionCheckpoint {
                 // A legacy reader racing the first publication can safely finish reading
                 // the flat files: migration never changes or removes those files.
                 if fs::symlink_metadata(session_dir.join(CURRENT)).is_ok() {
-                    bail!("session checkpoint has a current pointer but no lock file");
+                    bail!(MISSING_LOCK);
                 }
                 return Ok(Self {
                     directory: session_dir.to_owned(),
@@ -148,7 +151,7 @@ impl SessionCheckpoint {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 match fs::symlink_metadata(session_dir.join(CURRENT)) {
                     Err(error) if error.kind() == io::ErrorKind::NotFound => {},
-                    Ok(_) => bail!("session checkpoint has a current pointer but no lock file"),
+                    Ok(_) => bail!(MISSING_LOCK),
                     Err(error) => return Err(error).context("inspect checkpoint pointer"),
                 }
                 return Ok(Self {
@@ -189,7 +192,75 @@ fn single_component(path: &Path) -> bool {
     matches!(components.next(), Some(Component::Normal(_))) && components.next().is_none()
 }
 
-fn current_directory(session_dir: &Path) -> Result<Option<PathBuf>> {
+/// The file that a session is restored from, or `None` if there is none. Answers while a
+/// checkpoint is being written.
+pub fn saved_layout(session_dir: &Path) -> Result<Option<fs::Metadata>> {
+    published(session_dir, |directory| {
+        fs::metadata(directory.join(LAYOUT))
+    })
+    .context("failed to inspect saved session layout")
+}
+
+/// What the session last saved about itself, or `None` if it saved nothing. Answers while a
+/// checkpoint is being written.
+pub fn saved_metadata(session_dir: &Path) -> Result<Option<String>> {
+    published(session_dir, |directory| {
+        fs::read_to_string(directory.join(METADATA))
+    })
+    .context("failed to read saved session metadata")
+}
+
+/// Reads one file of the last published checkpoint without the lock.
+///
+/// One rename publishes a checkpoint and its files never change afterwards, so a single file is
+/// always complete. Only a reader that combines files needs the lock: a checkpoint is removed
+/// when the second one after it is published. If that happens here, the pointer has changed, and
+/// the file is read again from the checkpoint that replaced it.
+fn published<T>(session_dir: &Path, read: impl Fn(&Path) -> io::Result<T>) -> Result<Option<T>> {
+    let mut target = current_target(session_dir)?;
+    loop {
+        let found = published_at(session_dir, target.as_deref(), &read);
+        if matches!(found, Ok(Some(_))) {
+            return found;
+        }
+        let latest = current_target(session_dir)?;
+        if latest == target {
+            return found;
+        }
+        target = latest;
+    }
+}
+
+fn published_at<T>(
+    session_dir: &Path,
+    target: Option<&Path>,
+    read: impl Fn(&Path) -> io::Result<T>,
+) -> Result<Option<T>> {
+    let directory = match target {
+        Some(target) => {
+            // `SessionCheckpoint::read` refuses to restore from this, so it is not a saved
+            // session here either.
+            if !session_dir
+                .join(LOCK)
+                .try_exists()
+                .context("failed to inspect session checkpoint lock")?
+            {
+                bail!(MISSING_LOCK);
+            }
+            target_directory(session_dir, target)?
+        },
+        None => session_dir.to_owned(),
+    };
+    match read(&directory) {
+        Ok(value) => Ok(Some(value)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error)
+            .with_context(|| format!("failed to read checkpoint in {}", directory.display())),
+    }
+}
+
+/// The name of the published checkpoint's directory in `session_dir`.
+fn current_target(session_dir: &Path) -> Result<Option<PathBuf>> {
     let target = match fs::read_link(session_dir.join(CURRENT)) {
         Ok(target) => target,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -198,6 +269,10 @@ fn current_directory(session_dir: &Path) -> Result<Option<PathBuf>> {
     if !single_component(&target) || !target.to_string_lossy().starts_with(PREFIX) {
         bail!("invalid session checkpoint target: {}", target.display());
     }
+    Ok(Some(target))
+}
+
+fn target_directory(session_dir: &Path, target: &Path) -> Result<PathBuf> {
     let directory = session_dir.join(target);
     if !fs::metadata(&directory)
         .context("current session checkpoint is missing")?
@@ -205,7 +280,13 @@ fn current_directory(session_dir: &Path) -> Result<Option<PathBuf>> {
     {
         bail!("current session checkpoint is not a directory");
     }
-    Ok(Some(directory))
+    Ok(directory)
+}
+
+fn current_directory(session_dir: &Path) -> Result<Option<PathBuf>> {
+    current_target(session_dir)?
+        .map(|target| target_directory(session_dir, &target))
+        .transpose()
 }
 
 pub fn write_checkpoint(

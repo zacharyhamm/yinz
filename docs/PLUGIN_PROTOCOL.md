@@ -1453,6 +1453,16 @@ gone stays without its swap layouts, and a tab that it opens uses the session's.
 Never bind or run a received `"NoOp"` in place of the action it stands for: it
 does nothing.
 
+The `split_size` of a `TiledPaneLayout` is measured along its parent's
+`children_split_direction`. A percentage is a share of the parent, less the
+parent's fixed-size children, and not of the tab. Children without a size share
+equally what the percentages leave. In a split smaller than the tab along that axis,
+when every child has a size, percentages that do not add up to 100 fill it in their
+ratio. In one as large as the tab, the last percentage takes what is left. A child
+without a fixed size gets at least the room its panes need, 5 rows or columns for
+each, and larger children give up the cells for it. Rounding a nested split can take
+one of them. A layout whose panes do not fit at that size is rejected.
+
 In a `RunCommand`, `require_cwd: true` makes the launch fail when `cwd` is not an
 available directory. Without it, the command starts in the directory inherited from
 the session. It applies to one launch, and saved layouts drop it.

@@ -48,6 +48,10 @@ pub struct PluginMap {
     /// from before the plugin loads until it is unloaded, and copied into every new instance's
     /// [`ResizeSlot`]. The screen withdraws a size before or after the client itself leaves.
     client_sizes: HashMap<PluginId, ClientSizes>,
+    /// The newest (rows, columns) the screen asked of each plugin's pane, which every new
+    /// instance's [`ResizeSlot`] starts at. The screen sends a size once, so an instance that is
+    /// registered after the others were resized finds it only here.
+    pane_sizes: HashMap<PluginId, (usize, usize)>,
     client_cancellations: HashMap<(PluginId, ClientId), (Option<u64>, Arc<AtomicBool>)>,
     workers: HashMap<(PluginId, ClientId), Arc<crate::background_worker::Workers>>,
     /// Each instance's [`InstanceHost`]: what the plugin thread reads and changes of it without
@@ -451,6 +455,7 @@ impl PluginMap {
         self.availability.retain(|(id, _), _| *id != pid);
         self.resize_slots.retain(|(id, _), _| *id != pid);
         self.client_sizes.remove(&pid);
+        self.pane_sizes.remove(&pid);
         self.plugin_metadata.remove(&pid);
         self.workers.retain(|(id, _), _| *id != pid);
         self.instance_hosts.retain(|(id, _), _| *id != pid);
@@ -554,6 +559,14 @@ impl PluginMap {
                 Some((key.1, running_plugin.clone(), slot.clone()))
             })
             .collect()
+    }
+    /// Keep the pane size that instances registered from here on start at.
+    pub fn set_pane_size(&mut self, plugin_id: PluginId, rows: usize, columns: usize) {
+        self.pane_sizes.insert(plugin_id, (rows, columns));
+    }
+    /// The newest (rows, columns) asked of the plugin's pane, if the screen has asked for any.
+    pub fn pane_size(&self, plugin_id: PluginId) -> Option<(usize, usize)> {
+        self.pane_sizes.get(&plugin_id).copied()
     }
     /// Keep the size `client`'s frames must have, or with `None` forget it, here and in every
     /// instance that draws for the client. `draws` is whether the change owes the client a
@@ -830,6 +843,9 @@ impl PluginMap {
                 .unwrap_or_default();
             sizes.retain(|client, _| shared || *client == client_id);
             plugin.resize.start_with_clients(sizes);
+            if let Some((rows, columns)) = self.pane_size(plugin_id) {
+                plugin.resize.record_pane(rows, columns);
+            }
             self.resize_slots
                 .insert((plugin_id, client_id), plugin.resize.clone());
             self.instance_cwds

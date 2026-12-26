@@ -1,9 +1,10 @@
 use super::*;
 use yinz_bus::screen::{
-    AddPluginRequest, ApplyLayoutRequest, DumpScreenRequest, LaunchOrFocusPluginRequest,
-    LaunchPluginRequest, NewFloatingPluginPaneRequest, NewInPlacePluginPaneRequest, NewPaneRequest,
-    NewTabRequest, NewTiledPluginPaneRequest, OverrideLayoutCompleteRequest, OverrideLayoutRequest,
-    PaneMovement, PaneTarget, ReplacePaneRequest, ScrollMotion, SwapDirection, TabTarget,
+    AddPluginRequest, ApplyLayoutRequest, DumpScreenRequest, InitialTabOrigin,
+    LaunchOrFocusPluginRequest, LaunchPluginRequest, NewFloatingPluginPaneRequest,
+    NewInPlacePluginPaneRequest, NewPaneRequest, NewTabRequest, NewTiledPluginPaneRequest,
+    OverrideLayoutCompleteRequest, OverrideLayoutRequest, PaneMovement, PaneTarget,
+    ReplacePaneRequest, ScrollMotion, SwapDirection, TabTarget,
 };
 use yinz_types::geometry::Direction;
 
@@ -1012,17 +1013,24 @@ pub(super) fn dispatch(
             swap_floating,
             focused,
             client_id,
-        } => tabs::open_initial_tabs(
-            screen,
-            origin,
-            cwd,
-            default_shell,
-            tabs,
-            swap_tiled,
-            swap_floating,
-            focused,
-            client_id,
-        )?,
+        } => {
+            let opened = tabs::open_initial_tabs(
+                screen,
+                origin,
+                cwd,
+                default_shell,
+                tabs,
+                swap_tiled,
+                swap_floating,
+                focused,
+                client_id,
+            );
+            // Also if they were refused or one failed: the session can go on without them.
+            if origin == InitialTabOrigin::Startup {
+                tabs::initial_tabs_settled(screen);
+            }
+            opened?;
+        },
         ScreenInstruction::NewTab(request) => {
             let NewTabRequest {
                 cwd,
@@ -1354,6 +1362,13 @@ pub(super) fn dispatch(
         },
         ScreenInstruction::HostTerminalFocusChanged(client_id, focused) => {
             screen.host_terminal_focus_changed(client_id, focused);
+        },
+        ScreenInstruction::HostTerminalParked(client_id, parked) => {
+            // An incomplete reflow retries on the next frame, as after a client's resize.
+            screen
+                .set_client_parked(client_id, parked)
+                .context("failed to resize tabs for a client its window hid or showed")
+                .non_fatal();
         },
         ScreenInstruction::SetClientTimezone(client_id, timezone) => {
             screen.set_client_timezone(client_id, timezone.as_deref());
@@ -1757,8 +1772,8 @@ pub(super) fn dispatch(
             response_channel,
             deadline,
         )?,
-        ScreenInstruction::PaneWarpFinished(id) => {
-            screen.warp.finish_pane_warp(id);
+        ScreenInstruction::PaneWarpFinished { id, delivered } => {
+            screen.warp.finish_pane_warp(id, delivered);
         },
         ScreenInstruction::AdoptedPaneFinished(finish) => {
             screen.finish_adopted_pane(finish);

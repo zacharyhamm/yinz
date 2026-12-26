@@ -152,9 +152,11 @@ pub(crate) fn from_kdl_with(
             read_mode,
         )?;
     }
-    if let Some(global_unbind) = kdl_keybinds.children().and_then(|c| c.get("unbind")) {
-        crate::kdl::keybinds::unbind_keys_in_all_modes(global_unbind, &mut keybinds_from_config)?;
-    };
+    for node in kdl_children_nodes_or_error!(kdl_keybinds, "keybindings with no children") {
+        if kdl_name!(node) == "unbind" {
+            crate::kdl::keybinds::unbind_keys_in_all_modes(node, &mut keybinds_from_config)?;
+        }
+    }
     Ok(keybinds_from_config)
 }
 fn bind_actions_for_each_key(

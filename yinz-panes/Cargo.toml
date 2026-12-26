@@ -33,4 +33,5 @@ kdl = { workspace = true }
 hegeltest = "0.29.3"
 insta = "1.48"
 png = { version = "0.17.16", default-features = false }
+tokio = { workspace = true, features = ["sync"] }
 yinz-tile = { path = "../yinz-tile" }

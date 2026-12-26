@@ -52,6 +52,25 @@ fn a_render_frame_is_applied_after_a_recoverable_error() {
     assert_eq!(state.screen().cell(0, 0).character(), 'x');
 }
 
+/// What a server that takes a window started from kitty for a terminal sends it, as v0.1.3 does.
+#[test]
+fn only_a_notification_that_was_shown_asks_for_attention() {
+    for (message, tells) in [
+        ("\x1b]9;build finished\x07", true),
+        ("\x07", true),
+        ("\x1b]99;i=p1.1:p=?;\x07", false),
+        ("\x1b]99;i=p1.1:p=close;\x07", false),
+        // The start and the end of a Claude idle reminder that the server suppressed.
+        (
+            "\x1b]99;i=p1.idle:d=0:p=title:a=focus,report;Claude Code\x07",
+            false,
+        ),
+        ("\x1b]99;i=p1.idle:d=1:a=focus,report;\x07", false),
+    ] {
+        assert_eq!(tells_of_something(message), tells, "{message:?}");
+    }
+}
+
 #[test]
 fn recoverable_errors_allow_subsequent_messages() {
     let (sender, messages) = reader_queue();
@@ -196,6 +215,7 @@ fn stage_test_switch(
         messages,
         mouse_mode: true,
         reload: false,
+        attention: false,
         restart: None,
         attempt: None,
         remote: None,
@@ -281,6 +301,7 @@ pub(super) fn begin_test_switch(
                 messages,
                 mouse_mode: true,
                 reload: false,
+                attention: false,
                 restart: None,
                 attempt: None,
                 remote: None,

@@ -384,3 +384,76 @@ fn pipe_focus_survives_explicit_payload_stdin_and_eof() {
         );
     }
 }
+
+fn log(line: &str) -> ServerToClientMsg {
+    ServerToClientMsg::Log {
+        lines: vec![line.into()],
+    }
+}
+
+fn blocking_pane() -> Action {
+    Action::NewBlockingPane {
+        placement: Default::default(),
+        pane_name: None,
+        command: None,
+        unblock_condition: None,
+        near_current_pane: false,
+        no_focus: false,
+        tab_id: None,
+    }
+}
+
+/// Servers up to 0.1.3 answer a blocking pane that ended without an exit status with its ID and
+/// the router's unblock, and nothing after that.
+#[test]
+fn a_blocking_pane_without_an_exit_ends_at_the_unblock_that_follows_its_id() {
+    let Some(_socket_dir) = isolated_socket_dir() else {
+        return;
+    };
+    let os = FakeClientOsApi::default().capturing_stdout();
+    // An unblock before the ID belongs to another pane.
+    os.queue_from_server(ServerToClientMsg::UnblockInputThread);
+    os.queue_from_server(log("terminal_1"));
+    os.queue_from_server(ServerToClientMsg::UnblockInputThread);
+    // A client that reads on ends here instead of never.
+    os.queue_server_hangup();
+    let status = start_cli_client(
+        Box::new(os.clone()),
+        &crate::test_support::test_paths(),
+        &"test".into(),
+        vec![blocking_pane()],
+        None,
+    );
+    assert_eq!(os.stdout_bytes(), b"terminal_1\n");
+    assert_ne!(status, 0, "the command did not finish");
+    assert!(
+        matches!(os.recv_from_server(), IpcRecv::Eof),
+        "the client read past the end of its answer"
+    );
+}
+
+/// A session that ends tells everyone connected so, without a word about their commands. A script
+/// that goes on after a successful blocking run must not go on then. For an action that ends the
+/// session itself, the same message is the success it waits for.
+#[test]
+fn only_a_blocking_pane_fails_when_the_session_ends_before_its_answer() {
+    let Some(_socket_dir) = isolated_socket_dir() else {
+        return;
+    };
+    for (action, expected) in [(blocking_pane(), 2), (Action::Quit, 0)] {
+        for exit_reason in [ExitReason::Normal, ExitReason::KickedByHost] {
+            let what = format!("{action}: {exit_reason:?}");
+            let os = FakeClientOsApi::default();
+            os.queue_from_server(ServerToClientMsg::Exit { exit_reason });
+            os.queue_server_hangup();
+            let status = start_cli_client(
+                Box::new(os),
+                &crate::test_support::test_paths(),
+                &"test".into(),
+                vec![action.clone()],
+                None,
+            );
+            assert_eq!(status, expected, "{what}");
+        }
+    }
+}

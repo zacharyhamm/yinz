@@ -1,6 +1,6 @@
 use crate::{
     input::layout::{Layout, Run},
-    pane_size::PaneGeom,
+    pane_size::{PaneGeom, Viewport},
 };
 use std::path::PathBuf;
 #[derive(Default, Debug, Clone)]
@@ -15,6 +15,8 @@ pub struct GlobalLayoutManifest {
 pub struct TabLayoutManifest {
     pub tiled_panes: Vec<PaneLayoutManifest>,
     pub floating_panes: Vec<PaneLayoutManifest>,
+    /// The area that the tiled panes leave free, if all of them are bars.
+    pub free_area: Option<Viewport>,
     pub is_focused: bool,
     pub hide_floating_panes: bool,
     /// Whether the user chose the tab's name, so that it comes back holding off the project.

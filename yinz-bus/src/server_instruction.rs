@@ -55,6 +55,10 @@ pub enum ServerInstruction {
     SessionReply(ClientId, yinz_types::session_destination::Reply),
     FirstClientConnected(CliAssets, ClientId),
     Render(Option<HashMap<ClientId, String>>),
+    /// The final close of a session whose panes all live on in other sessions. Ends it as
+    /// `Render(None)` does, but its save is discarded: restoring it would start each of them a
+    /// second time.
+    SessionMovedAway,
     /// Final close after the initial layout failed before a usable tab landed.
     OpeningLayoutFailed {
         client_id: ClientId,

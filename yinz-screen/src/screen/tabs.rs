@@ -417,6 +417,24 @@ impl Screen {
         self.core.tabs.values().any(Tab::is_pending)
     }
 
+    /// Lets what was typed during startup through once the initial tabs are laid out. Judged from
+    /// the tabs themselves after every instruction, so that however an initial tab fails to
+    /// come - its layout refused, its panes not spawned, the tab closed while it was loading -
+    /// nobody's typing waits for it.
+    pub(super) fn settle_initial_layout(&self) {
+        use std::sync::atomic::Ordering;
+        let senders = &self.core.bus.senders;
+        // Acquire: the server sets this flag last, so seeing it set means the other is seen set too.
+        if senders.initial_layout_pending.load(Ordering::Acquire)
+            && !senders.initial_tabs_pending.load(Ordering::Acquire)
+            && !self.has_pending_tabs()
+        {
+            senders
+                .initial_layout_pending
+                .store(false, Ordering::Release);
+        }
+    }
+
     /// Gets the tab holding `pane_id`, if any.
     ///
     /// "Find the tab containing this pane, then act on it" is the single most repeated shape in
@@ -1406,7 +1424,9 @@ impl Screen {
             another_destination,
             doomed,
         } = self.tab_settlement(None);
-        if usable.is_empty() && self.warp.in_flight_pane_warps > 0 {
+        if !usable.is_empty() {
+            self.warp.departures_delivered = None;
+        } else if self.warp.in_flight_pane_warps > 0 {
             return Ok(());
         }
         // Relocate clients from retained hidden-work tabs. Teardown uses tab history for closing tabs.
@@ -1601,6 +1621,7 @@ impl Screen {
         layout_failure: Option<(ClientId, &str)>,
     ) -> Result<()> {
         let err_context = || format!("failed to close tab at index {tab_id:?}");
+        let moved_away = self.moved_away();
 
         let closing_panes = self
             .core
@@ -1741,6 +1762,7 @@ impl Screen {
                         cause: cause.to_owned(),
                     }
                 },
+                _ if moved_away => ServerInstruction::SessionMovedAway,
                 _ => ServerInstruction::Render(None),
             };
             self.core

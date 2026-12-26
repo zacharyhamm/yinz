@@ -98,17 +98,17 @@ fn flexible_panes_enforce_both_minimum_dimensions_after_splitting() {
             LayoutError::InsufficientSplitSpace,
         );
 
-        // Budgeting alone cannot catch a small percentage; validate the rounded leaves too.
+        // A small percentage takes the minimum, so it needs no more room than another size.
         layout.children[0].split_size = Some(SplitSize::Percent(10));
+        assert!(layout
+            .position_panes_in_space(&area(2 * minimum), None, false, false)
+            .is_ok());
         assert_eq!(
             layout
-                .position_panes_in_space(&area(4 * minimum), None, false, false)
+                .position_panes_in_space(&area(2 * minimum - 1), None, false, false)
                 .unwrap_err(),
-            LayoutError::UndersizedPane,
+            LayoutError::InsufficientSplitSpace,
         );
-        assert!(layout
-            .position_panes_in_space(&area(4 * minimum), None, true, false)
-            .is_ok());
 
         // An explicitly fixed bar can be smaller than the flexible minimum.
         layout.children[0].split_size = Some(SplitSize::Fixed(1));
@@ -130,12 +130,12 @@ fn flexible_panes_enforce_both_minimum_dimensions_after_splitting() {
         };
         assert_eq!(
             layout
-                .position_panes_in_space(&area(3 * minimum), None, false, false)
+                .position_panes_in_space(&area(3 * minimum - 1), None, false, false)
                 .unwrap_err(),
             LayoutError::InsufficientSplitSpace,
         );
         assert!(layout
-            .position_panes_in_space(&area(4 * minimum), None, false, false)
+            .position_panes_in_space(&area(3 * minimum), None, false, false)
             .is_ok());
     }
     for size in [Size { rows: 4, cols: 80 }, Size { rows: 24, cols: 4 }] {
@@ -280,13 +280,17 @@ fn fixed_size_pane_splits_its_space_among_flexible_children() {
             ],
         );
 
-        // A percent sibling resolves as before, and the flexible child takes the rest; with
-        // percentages ignored, both become flexible.
+        // A percentage is a share of the fixed space, in cells, and the flexible child takes the
+        // rest; with percentages ignored, both become flexible.
         let mut with_percent = vec![TiledPaneLayout::default(); 2];
-        with_percent[0].split_size = Some(SplitSize::Percent(10));
-        let sizes = leaves(with_percent.clone(), false);
-        assert!(sizes[0].is_percent());
-        assert_eq!(sizes[1], Dimension::fixed(fixed - sizes[0].as_usize()));
+        with_percent[0].split_size = Some(SplitSize::Percent(30));
+        assert_eq!(
+            leaves(with_percent.clone(), false),
+            vec![
+                Dimension::fixed(fixed * 30 / 100),
+                Dimension::fixed(fixed - fixed * 30 / 100)
+            ],
+        );
         assert_eq!(
             leaves(with_percent, true),
             vec![
@@ -311,6 +315,350 @@ fn fixed_size_pane_splits_its_space_among_flexible_children() {
             LayoutError::InsufficientSplitSpace,
         );
     }
+}
+
+/// One part of a split along the axis under test.
+#[derive(Clone)]
+struct Part(Option<SplitSize>, Vec<Part>);
+
+fn share(percent: usize, parts: impl Into<Vec<Part>>) -> Part {
+    Part(Some(SplitSize::Percent(percent)), parts.into())
+}
+
+fn cells(cells: usize, parts: impl Into<Vec<Part>>) -> Part {
+    Part(Some(SplitSize::Fixed(cells)), parts.into())
+}
+
+fn rest(parts: impl Into<Vec<Part>>) -> Part {
+    Part(None, parts.into())
+}
+
+/// Lay `parts` out in `space` cells along `direction`. Return the leaves' sizes in order.
+///
+/// With `crossed`, a split across `direction` stands between a split and the split inside it,
+/// as in every saved layout.
+fn sizes_in(
+    space: usize,
+    parts: &[Part],
+    direction: SplitDirection,
+    crossed: bool,
+) -> Result<Vec<Dimension>, LayoutError> {
+    fn split(parts: &[Part], direction: SplitDirection, crossed: bool) -> TiledPaneLayout {
+        let children = parts
+            .iter()
+            .map(|Part(size, inner)| {
+                let mut child = split(inner, direction, crossed);
+                if crossed && !inner.is_empty() {
+                    child = TiledPaneLayout {
+                        children_split_direction: !direction,
+                        children: vec![child],
+                        ..Default::default()
+                    };
+                }
+                child.split_size = *size;
+                child
+            })
+            .collect();
+        TiledPaneLayout {
+            children_split_direction: direction,
+            children,
+            ..Default::default()
+        }
+    }
+    let area = PaneGeom::from(&Size {
+        rows: space,
+        cols: space,
+    });
+    let start = |geom: &PaneGeom| match direction {
+        SplitDirection::Horizontal => geom.y,
+        SplitDirection::Vertical => geom.x,
+    };
+    let mut geoms: Vec<PaneGeom> = split(parts, direction, crossed)
+        .position_panes_in_space(&area, None, false, false)?
+        .into_iter()
+        .map(|(_, geom)| geom)
+        .collect();
+    geoms.sort_by_key(start);
+    assert_tiles(&geoms, direction, 0, space);
+    Ok(geoms
+        .iter()
+        .map(|geom| match direction {
+            SplitDirection::Horizontal => geom.rows,
+            SplitDirection::Vertical => geom.cols,
+        })
+        .collect())
+}
+
+/// Assert the leaves' cells in both directions, and that the shares the resizer lays the tab out
+/// by agree with them: each is its cells' part of what the fixed cells leave.
+#[track_caller]
+fn assert_sizes_in_200_cells(name: &str, parts: &[Part], expected: &[usize]) {
+    for direction in [SplitDirection::Horizontal, SplitDirection::Vertical] {
+        for crossed in [false, true] {
+            let sizes = sizes_in(200, parts, direction, crossed)
+                .unwrap_or_else(|error| panic!("{name}, {direction:?}: {error}"));
+            assert_eq!(
+                sizes.iter().map(Dimension::as_usize).collect::<Vec<_>>(),
+                expected,
+                "{name}, {direction:?}, crossed: {crossed}"
+            );
+            let fixed: usize = sizes
+                .iter()
+                .filter(|size| size.is_fixed())
+                .map(Dimension::as_usize)
+                .sum();
+            for size in sizes.iter().filter(|size| size.is_percent()) {
+                let share = 100.0 * size.as_usize() as f64 / (200 - fixed) as f64;
+                assert!(
+                    (size.as_percent().unwrap() - share).abs() < 0.01,
+                    "{name}, {direction:?}, crossed: {crossed}: {sizes:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_nested_percentage_is_a_share_of_the_split_that_holds_it() {
+    let halves = || [share(50, []), share(50, [])];
+    assert_sizes_in_200_cells(
+        "two levels",
+        &[share(50, []), share(50, halves())],
+        &[100, 50, 50],
+    );
+    assert_sizes_in_200_cells(
+        "three levels",
+        &[
+            share(50, []),
+            share(50, [share(50, []), share(50, halves())]),
+        ],
+        &[100, 50, 25, 25],
+    );
+    assert_sizes_in_200_cells(
+        "a split without a size",
+        &[share(60, []), rest([share(25, []), share(75, [])])],
+        &[120, 20, 60],
+    );
+}
+
+#[test]
+fn nested_panes_without_a_size_share_what_the_percentages_of_their_split_leave() {
+    assert_sizes_in_200_cells(
+        "one pane without a size",
+        &[share(50, []), share(50, [share(25, []), rest([])])],
+        &[100, 25, 75],
+    );
+    assert_sizes_in_200_cells(
+        "two panes without a size",
+        &[
+            share(50, []),
+            share(50, [rest([]), share(50, []), rest([])]),
+        ],
+        &[100, 25, 50, 25],
+    );
+}
+
+#[test]
+fn a_percentage_in_a_fixed_size_split_is_a_share_of_its_cells() {
+    let halves = || [share(50, []), share(50, [])];
+    assert_sizes_in_200_cells(
+        "percentages only",
+        &[rest([]), cells(40, halves())],
+        &[160, 20, 20],
+    );
+    assert_sizes_in_200_cells(
+        "beside a pane without a size",
+        &[rest([]), cells(40, [share(25, []), rest([])])],
+        &[160, 10, 30],
+    );
+    assert_sizes_in_200_cells(
+        "beside a fixed pane",
+        &[
+            rest([]),
+            cells(50, [cells(10, []), share(50, []), rest([])]),
+        ],
+        &[150, 10, 20, 20],
+    );
+    assert_sizes_in_200_cells(
+        "three levels",
+        &[rest([]), cells(80, [share(50, []), share(50, halves())])],
+        &[120, 40, 20, 20],
+    );
+}
+
+#[test]
+fn percentages_fill_a_fixed_size_split_whatever_they_add_up_to() {
+    let thirds = || [share(33, []), share(33, []), share(33, [])];
+    assert_sizes_in_200_cells(
+        "truncated thirds",
+        &[rest([]), cells(41, thirds())],
+        &[159, 13, 13, 15],
+    );
+    assert_sizes_in_200_cells(
+        "less than the split",
+        &[rest([]), cells(40, [share(10, []), share(30, [])])],
+        &[160, 10, 30],
+    );
+    // A percentage never asks for less than the minimum, and the larger panes make room for it.
+    assert_sizes_in_200_cells(
+        "raised to the minimum",
+        &[rest([]), cells(20, [share(20, []), share(80, [])])],
+        &[180, 5, 15],
+    );
+    assert_sizes_in_200_cells(
+        "raised to the minimum after a larger one",
+        &[
+            rest([]),
+            cells(21, [rest([]), share(60, []), share(10, [])]),
+        ],
+        &[179, 5, 11, 5],
+    );
+}
+
+/// The shares of a tab stay as they were given, for the tab to be resized by.
+#[test]
+fn the_last_percentage_takes_what_is_left_of_a_split_as_large_as_the_tab() {
+    let quarters = || [share(25, []), share(25, [])];
+    for (name, parts) in [
+        ("at the top level", quarters().to_vec()),
+        ("in a nested split", vec![rest(quarters())]),
+    ] {
+        for direction in [SplitDirection::Horizontal, SplitDirection::Vertical] {
+            let sizes = sizes_in(200, &parts, direction, false).unwrap();
+            let cells: Vec<_> = sizes.iter().map(Dimension::as_usize).collect();
+            let shares: Vec<_> = sizes.iter().map(Dimension::as_percent).collect();
+            assert_eq!(cells, [50, 150], "{name}, {direction:?}");
+            assert_eq!(shares, [Some(25.0); 2], "{name}, {direction:?}");
+        }
+    }
+}
+
+/// A layout fits exactly when its panes do at the minimum, whatever sizes it gives them. The
+/// pane resizer then has shares to lay out by that keep the minimum as well.
+#[test]
+fn a_part_with_too_small_a_share_gets_the_room_its_panes_need() {
+    let halves = || [share(50, []), share(50, [])];
+    let rests = |parts| vec![rest([]); parts];
+    for (name, space, parts, expected, needed) in [
+        (
+            // Halves of halves, saved as whole percentages: 12% of 38 cells are 4.56.
+            "saved shares near the minimum",
+            38,
+            vec![share(50, []), share(25, []), share(12, []), share(12, [])],
+            vec![19, 9, 5, 5],
+            20,
+        ),
+        (
+            "far below the minimum, before a larger pane",
+            40,
+            vec![share(1, []), share(99, [])],
+            vec![5, 35],
+            10,
+        ),
+        (
+            "far below the minimum, after a larger pane",
+            40,
+            vec![share(85, []), share(5, []), share(5, []), share(5, [])],
+            vec![25, 5, 5, 5],
+            20,
+        ),
+        (
+            "nothing left for a pane without a size",
+            40,
+            vec![share(100, []), rest([])],
+            vec![35, 5],
+            10,
+        ),
+        (
+            // 12% of 80 cells are 9.6, and the two panes need 10.
+            "a split of two panes",
+            80,
+            vec![
+                share(50, []),
+                share(25, []),
+                share(12, halves()),
+                share(12, []),
+            ],
+            vec![40, 20, 5, 5, 10],
+            25,
+        ),
+        (
+            "splits without a size",
+            20,
+            vec![rest([]), rest(rests(3))],
+            vec![5, 5, 5, 5],
+            20,
+        ),
+        (
+            "a split of two panes in a fixed-size one",
+            40,
+            vec![rest([]), cells(20, [share(80, []), share(20, halves())])],
+            vec![20, 10, 5, 5],
+            25,
+        ),
+    ] {
+        for direction in [SplitDirection::Horizontal, SplitDirection::Vertical] {
+            for crossed in [false, true] {
+                let context = format!("{name}, {direction:?}, crossed: {crossed}");
+                let sizes = sizes_in(space, &parts, direction, crossed)
+                    .unwrap_or_else(|error| panic!("{context}: {error}"));
+                assert_eq!(
+                    sizes.iter().map(Dimension::as_usize).collect::<Vec<_>>(),
+                    expected,
+                    "{context}"
+                );
+                let fixed: usize = sizes
+                    .iter()
+                    .filter(|size| size.is_fixed())
+                    .map(Dimension::as_usize)
+                    .sum();
+                for share in sizes.iter().filter_map(Dimension::as_percent) {
+                    let cells = share / 100.0 * (space - fixed) as f64;
+                    assert!(cells.round() >= 5.0, "{context}: {sizes:?}");
+                }
+                assert!(
+                    sizes_in(needed, &parts, direction, crossed).is_ok(),
+                    "{context}"
+                );
+                assert_eq!(
+                    sizes_in(needed - 1, &parts, direction, crossed),
+                    Err(LayoutError::InsufficientSplitSpace),
+                    "{context}"
+                );
+            }
+        }
+    }
+}
+
+/// Layouts that every meaning of a percentage agrees on.
+#[test]
+fn percentages_that_already_fill_their_split_keep_their_sizes() {
+    assert_sizes_in_200_cells(
+        "at the top level",
+        &[share(25, []), share(75, [])],
+        &[50, 150],
+    );
+    assert_sizes_in_200_cells(
+        "beside a fixed pane",
+        &[cells(20, []), share(50, []), rest([])],
+        &[20, 90, 90],
+    );
+    assert_sizes_in_200_cells(
+        "in a split as large as the tab",
+        &[rest([share(25, []), rest([])])],
+        &[50, 150],
+    );
+    assert_sizes_in_200_cells(
+        "without any percentage",
+        &[rest([]), rest([rest([]), rest([])])],
+        &[100, 50, 50],
+    );
+    // A layout can also give whole-tab percentages that add up to the split's own one.
+    assert_sizes_in_200_cells(
+        "whole-tab percentages",
+        &[share(50, []), share(50, [share(25, []), share(25, [])])],
+        &[100, 50, 50],
+    );
 }
 
 #[cfg(unix)]
@@ -440,4 +788,75 @@ fn a_children_position_past_the_end_inserts_after_the_last_pane() {
     let mut with_layout = slot;
     assert!(with_layout.insert_children_layout(&mut named("b")));
     assert_eq!(names(&with_layout), ["a", "b"]);
+}
+
+/// `position_panes_in_space` puts the bars of a tab without content around the area of the marked
+/// `children` node. In any other layout, a node that nothing replaced takes no space.
+#[test]
+fn only_a_marked_layout_of_sized_bars_leaves_the_area_of_its_children_node_free() {
+    fn plugin(split_size: Option<SplitSize>) -> TiledPaneLayout {
+        TiledPaneLayout {
+            split_size,
+            run: Some(Run::Plugin(RunPluginOrAlias::default())),
+            ..Default::default()
+        }
+    }
+    fn rows(layout: &TiledPaneLayout, max_panes: Option<usize>) -> Vec<(usize, usize)> {
+        layout
+            .position_panes_in_space(&space(30), max_panes, false, false)
+            .unwrap()
+            .iter()
+            .map(|(_, geom)| (geom.y, geom.rows.as_usize()))
+            .collect()
+    }
+    let around_slot = |panes: [TiledPaneLayout; 2]| TiledPaneLayout {
+        name: Some(FREE_AREA_NAME.to_owned()),
+        children: panes.to_vec(),
+        external_children_index: Some(1),
+        ..Default::default()
+    };
+    let one_row = Some(SplitSize::Fixed(1));
+
+    let bars = around_slot([plugin(one_row), plugin(one_row)]);
+    assert!(bars.has_only_bars());
+    assert_eq!(rows(&bars, None), [(0, 1), (29, 1)]);
+    assert_eq!(bars.place_of_free_area(), Some(1));
+    // A relayout for a given number of panes has no pane left for the node.
+    assert_eq!(rows(&bars, Some(2)), [(0, 1), (1, 1)]);
+    // Room for the bars is enough.
+    let geoms = bars
+        .position_panes_in_space(&space(2), None, false, false)
+        .unwrap();
+    assert_eq!(geoms.len(), 2);
+
+    let terminal = TiledPaneLayout {
+        split_size: one_row,
+        ..Default::default()
+    };
+    let with_terminal = around_slot([terminal, plugin(one_row)]);
+    assert!(!with_terminal.has_only_bars());
+    assert_eq!(with_terminal.place_of_free_area(), None);
+    assert_eq!(rows(&with_terminal, None), [(0, 1), (1, 1)]);
+
+    let with_flexible_plugin = around_slot([plugin(None), plugin(one_row)]);
+    assert!(!with_flexible_plugin.has_only_bars());
+    assert_eq!(rows(&with_flexible_plugin, None), [(0, 29), (29, 1)]);
+
+    // A template of a user, whose panes may be content.
+    for name in [None, Some("sidebar".to_owned())] {
+        let unmarked = TiledPaneLayout {
+            name,
+            ..bars.clone()
+        };
+        assert!(!unmarked.has_only_bars());
+        assert_eq!(unmarked.place_of_free_area(), None);
+        assert_eq!(rows(&unmarked, None), [(0, 1), (1, 1)]);
+    }
+
+    let filled = TiledPaneLayout {
+        external_children_index: None,
+        ..bars
+    };
+    assert!(!filled.has_only_bars());
+    assert_eq!(rows(&filled, None), [(0, 1), (1, 1)]);
 }

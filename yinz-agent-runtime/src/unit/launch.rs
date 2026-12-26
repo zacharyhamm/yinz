@@ -768,30 +768,15 @@ fn an_ssh_run_keeps_its_host() {
     assert_eq!(command.cwd, Some(PathBuf::from("/srv/w")));
 }
 
-/// The host reads a local command's cwd through the plugin mounts, so a run recorded in
-/// one of the four folders they claim would open its pane somewhere else entirely - in
-/// `$YINZ_TMP_DIR/plugin-tmp` rather than `/tmp`. A refusal says so; the silent version
-/// does not.
+/// A run's folder is a real one on its machine, whatever a plugin calls its own folders.
 #[test]
-fn a_local_folder_the_plugin_mounts_claim_is_refused() {
-    for cwd in ["/tmp/scratch-repo", "/host/w", "/data/w", "/cache/w"] {
-        let refused = resume_command("claude", "abc", Some(cwd), None, None).unwrap_err();
-        assert!(refused.contains("plugin mounts"), "{cwd}: {refused}");
+fn a_run_resumes_in_a_folder_that_shares_its_name_with_a_plugin_mount() {
+    for host in [None, Some("build-box")] {
+        for cwd in ["/tmp/scratch-repo", "/host/w", "/data/w", "/cache/w"] {
+            let command = resume_command("claude", "abc", Some(cwd), host, None).unwrap();
+            assert_eq!(command.cwd, Some(PathBuf::from(cwd)));
+        }
     }
-    // Only those four, and only on their own component boundaries.
-    assert!(resume_command("claude", "abc", Some("/tmpfoo/w"), None, None).is_ok());
-    assert!(resume_command("claude", "abc", Some("/home/u/proj"), None, None).is_ok());
-    // And not remotely: a remote cwd is a path on the far machine, which the host passes
-    // through untouched.
-    let command = resume_command(
-        "claude",
-        "abc",
-        Some("/tmp/scratch-repo"),
-        Some("build-box"),
-        None,
-    )
-    .unwrap();
-    assert_eq!(command.cwd, Some(PathBuf::from("/tmp/scratch-repo")));
 }
 
 #[test]
@@ -811,8 +796,6 @@ fn a_sandboxed_run_resumes_in_its_bubblewrap_environment() {
         }
     );
     assert_eq!(command.cwd, Some(PathBuf::from("/repo/.worktrees/task")));
-    // The pane is on this machine, so the plugin mounts still claim their paths.
-    assert!(resume_command("claude", "abc", Some("/tmp/w"), None, Some("/repo")).is_err());
     assert!(resume_command("claude", "abc", Some("/w"), None, Some("relative")).is_err());
     assert!(resume_command("claude", "abc", Some("/w"), Some("box"), Some("/repo")).is_err());
 }

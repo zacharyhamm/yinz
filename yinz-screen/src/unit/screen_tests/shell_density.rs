@@ -394,6 +394,24 @@ fn a_shell_keeps_its_size_while_nobody_is_attached() {
     rig.assert_sized(SHELL, NORMAL);
 }
 
+/// As for the size of the tab: nobody sees the shell in a window that shows another session.
+#[test]
+fn a_window_that_shows_another_session_sizes_the_shell_only_while_nobody_else_views_it() {
+    let mut rig = Rig::new();
+    rig.viewer(FIRST, SIXTEEN);
+    rig.compact(FIRST, true);
+    let parked = |parked| ScreenInstruction::HostTerminalParked(FIRST, parked);
+    assert_eq!(rig.run(parked(true)), []);
+    assert_eq!(rig.run(parked(false)), []);
+    rig.assert_sized(SHELL, SIXTEEN);
+
+    rig.attach(SECOND, SIZE);
+    assert_eq!(rig.run(parked(true)), [SHELL]);
+    rig.assert_sized(SHELL, NORMAL);
+    assert_eq!(rig.run(parked(false)), [SHELL]);
+    rig.assert_sized(SHELL, SIXTEEN);
+}
+
 #[test]
 fn a_request_waits_until_its_viewer_can_be_sized_for() {
     let mut rig = Rig::new();

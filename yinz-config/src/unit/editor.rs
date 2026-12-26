@@ -1690,6 +1690,36 @@ fn persisted_resets_preserve_unrelated_kdl_subtrees() {
 }
 
 #[test]
+fn resetting_one_global_unbind_keeps_the_other_lines() {
+    use strum::IntoEnumIterator;
+    use yinz_types::data::InputMode;
+
+    let dir = tempfile::tempdir().unwrap();
+    let overlay = dir.path().join("config.d");
+    Config::write_managed_fragment(
+        &overlay,
+        r#"keybinds { unbind "Ctrl g"; unbind "Ctrl q"; }"#,
+    )
+    .unwrap();
+    let disk = Disk::read(None, Some(dir.path()), &yinz_runtime::ConfigSearch::empty()).unwrap();
+    let reset = ["keybinds", "normal", r#"unbind:["Ctrl g"]"#].map(str::to_owned);
+    let (saved, config, _) = disk.preview(&[], &[reset.to_vec()]).unwrap();
+    let bound =
+        |mode: InputMode, key: &str| config.keybinds.0[&mode].contains_key(&key.parse().unwrap());
+    for mode in InputMode::iter() {
+        assert_eq!(
+            bound(mode, "Ctrl g"),
+            mode == InputMode::Normal,
+            "{mode:?}, {saved}"
+        );
+        assert!(
+            !bound(mode, "Ctrl q"),
+            "Ctrl q in {mode:?} mode, saved:\n{saved}"
+        );
+    }
+}
+
+#[test]
 fn global_unbind_resets_keep_identity_and_precedence_across_legacy_saves() {
     use strum::IntoEnumIterator;
     use yinz_types::{data::InputMode, input::actions::Action};
@@ -1733,9 +1763,9 @@ fn global_unbind_resets_keep_identity_and_precedence_across_legacy_saves() {
                 preview.keybinds
             );
         }
-        for binding in [
-            r#"bind "Ctrl b" { Copy; }"#,
-            r#"bind "Ctrl a" { Quit; }; bind "Ctrl b" { Copy; }"#,
+        for (binding, binds_the_key) in [
+            (r#"bind "Ctrl b" { Copy; }"#, false),
+            (r#"bind "Ctrl a" { Quit; }; bind "Ctrl b" { Copy; }"#, true),
         ] {
             Config::write_managed_fragment(
                 &overlay,
@@ -1751,19 +1781,29 @@ fn global_unbind_resets_keep_identity_and_precedence_across_legacy_saves() {
             .unwrap();
             for mode in InputMode::iter() {
                 let bindings = &loaded.keybinds.0[&mode];
+                // The newer binding ends the unbind in its mode, and the others keep it.
                 assert_eq!(
                     bindings.contains_key(&"Ctrl a".parse().unwrap()),
-                    mode == InputMode::Normal
+                    mode == InputMode::Normal || (binds_the_key && mode == InputMode::Locked)
                 );
-                assert_eq!(bindings[&"Ctrl c".parse().unwrap()], vec![Action::NoOp]);
+                // The second line applies as well. Only a reset of the whole mode lifts it.
+                assert_eq!(
+                    bindings.contains_key(&"Ctrl c".parse().unwrap()),
+                    mode == InputMode::Normal && !binding_only
+                );
             }
             assert_eq!(
                 loaded.keybinds.0[&InputMode::Locked][&"Ctrl b".parse().unwrap()],
                 vec![Action::Copy]
             );
         }
-        // Reconciliation of an ancestor editor edit must use the same ordering as loading.
-        let persisted: KdlDocument = std::fs::read_to_string(&path).unwrap().parse().unwrap();
+        // Reconciliation of an ancestor editor edit must use the same ordering as loading. An older
+        // version leaves a binding in the file beside the unbind that still ends it.
+        let mut persisted: KdlDocument = std::fs::read_to_string(&path).unwrap().parse().unwrap();
+        let ended: KdlDocument = r#"pane { bind "Ctrl a" { Quit; }; }"#.parse().unwrap();
+        let keybinds = persisted.get_mut("keybinds").unwrap().ensure_children();
+        keybinds.nodes_mut().extend_from_slice(ended.nodes());
+        persisted.fmt();
         let edits: KdlDocument = r#"configuration_edits { set "keybinds" { keybinds {}; }; }"#
             .parse()
             .unwrap();
@@ -1773,11 +1813,14 @@ fn global_unbind_resets_keep_identity_and_precedence_across_legacy_saves() {
         )
         .unwrap();
         let reconciled = Config::from_kdl(&reconciled.to_string(), None).unwrap();
-        assert!(!reconciled.keybinds.0[&InputMode::Locked].contains_key(&"Ctrl a".parse().unwrap()));
-        assert_eq!(
-            reconciled.keybinds.0[&InputMode::Locked][&"Ctrl b".parse().unwrap()],
-            vec![Action::Copy]
-        );
+        let loaded = Config::from_kdl(&persisted.to_string(), None).unwrap();
+        for keybinds in [&loaded.keybinds, &reconciled.keybinds] {
+            assert!(!keybinds.0[&InputMode::Pane].contains_key(&"Ctrl a".parse().unwrap()));
+            assert_eq!(
+                keybinds.0[&InputMode::Locked][&"Ctrl b".parse().unwrap()],
+                vec![Action::Copy]
+            );
+        }
 
         // Resetting another generated descendant must retain the original source identity.
         Config::write_managed_fragment(
@@ -1807,9 +1850,24 @@ fn global_unbind_resets_keep_identity_and_precedence_across_legacy_saves() {
         for bindings in loaded.keybinds.0.values() {
             assert!(!bindings.contains_key(&"Ctrl a".parse().unwrap()));
         }
-        assert!(!std::fs::read_to_string(&path)
+        // The new line replaced the pieces of the old one, and only those.
+        let persisted: KdlDocument = std::fs::read_to_string(&path).unwrap().parse().unwrap();
+        let split_lines: std::collections::BTreeSet<_> = persisted
+            .get("keybinds")
             .unwrap()
-            .contains(KEYBIND_BLOCK_SOURCE));
+            .children()
+            .unwrap()
+            .nodes()
+            .iter()
+            .filter_map(|block| keybind_block_source(block).unwrap())
+            .map(|source| source.to_string())
+            .collect();
+        let expected: &[&str] = if binding_only {
+            &[]
+        } else {
+            &[r#"unbind "Ctrl c""#]
+        };
+        assert!(split_lines.iter().eq(expected), "{split_lines:?}");
     }
 }
 

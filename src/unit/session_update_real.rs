@@ -995,13 +995,18 @@ fn retired_source_duplicate_update_returns_the_original_active_operation() {
 }
 
 /// Tiled terminal rectangles `(x, y, columns, rows)` of one tab, ordered by position.
-fn tab_rectangles(panes: &serde_json::Value, tab: &str) -> Vec<(u64, u64, u64, u64)> {
+///
+/// `tab` is the tab's position. The name it is listed with is not fixed: a tab with one pane
+/// takes the name of the running command once the session has polled for it.
+fn tab_rectangles(panes: &serde_json::Value, tab: u64) -> Vec<(u64, u64, u64, u64)> {
     let mut rectangles: Vec<_> = panes
         .as_array()
         .unwrap()
         .iter()
         .filter(|pane| {
-            pane["tab_name"] == tab && pane["is_plugin"] == false && pane["is_floating"] == false
+            pane["tab_position"] == tab
+                && pane["is_plugin"] == false
+                && pane["is_floating"] == false
         })
         .map(|pane| {
             let field = |name: &str| pane[name].as_u64().unwrap();
@@ -1020,7 +1025,7 @@ fn tab_rectangles(panes: &serde_json::Value, tab: &str) -> Vec<(u64, u64, u64, u
 /// Poll `list-panes` until the tab's rectangles satisfy `done`, describing the last read.
 fn wait_for_rectangles(
     session: &Session,
-    tab: &str,
+    tab: u64,
     what: &str,
     done: impl Fn(&[(u64, u64, u64, u64)]) -> bool + Sync,
 ) -> Vec<(u64, u64, u64, u64)> {
@@ -1093,7 +1098,7 @@ fn live_update_lays_out_adopted_tabs_for_the_replacement_screen() {
         NAME,
     ]);
     session.wait_for_panes(false);
-    let before = wait_for_rectangles(&session, "split", "all three split panes", |panes| {
+    let before = wait_for_rectangles(&session, 0, "all three split panes", |panes| {
         panes.len() == 3
     });
 
@@ -1156,7 +1161,7 @@ fn live_update_lays_out_adopted_tabs_for_the_replacement_screen() {
         &session
             .list_panes()
             .expect("the adopted session lists its panes"),
-        "split",
+        0,
     );
     assert_eq!(adopted.len(), 3, "{adopted:?}");
     for (index, &(x, y, cols, rows)) in adopted.iter().enumerate() {
@@ -1188,7 +1193,7 @@ fn live_update_lays_out_adopted_tabs_for_the_replacement_screen() {
         .unwrap();
     wait_for_rectangles(
         &session,
-        "split",
+        0,
         &format!("adopted panes to resize to the source layout {before:?}"),
         |current| current == before.as_slice(),
     );
@@ -1812,4 +1817,573 @@ fn compact_tooltip_migration(rollback: bool) {
         .send_client_msg(ClientToServerMsg::KillSession)
         .unwrap();
     assert_server_exited(inventory.server_pid);
+}
+
+/// A terminal attached to the session, with what the server has drawn on it since `forget_drawn`.
+struct Terminal {
+    peer: Peer,
+    id: yinz_types::internal_ids::ClientId,
+    drawn: String,
+    /// What an update has asked of it. This can arrive with any frame.
+    asked: Option<yinz_types::update_client::ClientRequest>,
+}
+
+impl Terminal {
+    /// Attaches and waits for the first frame.
+    fn attach(
+        session: &Session,
+        resume: Option<(String, yinz_types::internal_ids::ClientId)>,
+    ) -> Self {
+        let mut peer = Peer::connect(&session.socket());
+        peer.sender
+            .send_client_msg(ClientToServerMsg::AttachClient {
+                cli_assets: yinz_types::input::cli_assets::CliAssets {
+                    config_file_path: Some(session.0.path().join("config.kdl")),
+                    terminal_window_size: yinz_types::pane_size::Size { rows: 24, cols: 80 },
+                    supports_in_place_update: true,
+                    update_resume: resume,
+                    ..Default::default()
+                },
+                tab_number_to_focus: None,
+                pane_to_focus: None,
+            })
+            .unwrap();
+        let mut terminal = Self {
+            peer,
+            id: 0.into(),
+            drawn: String::new(),
+            asked: None,
+        };
+        terminal.wait_until_drawn("MIGRATION-CONTENT");
+        terminal.id = u32::try_from(terminal.identity()["requesting_client"].as_u64().unwrap())
+            .unwrap()
+            .into();
+        terminal
+    }
+
+    /// Asks the server which client this is. By then it has routed all this terminal sent before.
+    fn identity(&mut self) -> serde_json::Value {
+        let token = uuid::Uuid::new_v4().to_string();
+        self.peer
+            .sender
+            .send_client_msg(ClientToServerMsg::SessionUpdate(Request {
+                token: token.clone(),
+                operation: uuid::Uuid::new_v4().to_string(),
+                command: UpdateCommand::Identity,
+            }))
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            match self.receive(deadline) {
+                Some(ServerToClientMsg::SessionUpdateReply(reply)) if reply.token == token => {
+                    return reply.result.unwrap()
+                },
+                Some(_) => {},
+                None => panic!("the server never told the attached terminal which client it is"),
+            }
+        }
+    }
+
+    /// The next message, after noting what it draws or asks.
+    fn receive(&mut self, deadline: Instant) -> Option<ServerToClientMsg> {
+        let IpcRecv::Msg(message, _) = self.peer.receiver.recv_server_msg_until(deadline) else {
+            return None;
+        };
+        match &message {
+            ServerToClientMsg::Render { content } => self.drawn.push_str(content),
+            ServerToClientMsg::UpdateRequest(request) => self.asked = Some(request.request.clone()),
+            _ => {},
+        }
+        Some(message)
+    }
+
+    /// Waits until the server asks for `request` and gives it `answer`.
+    fn answer(
+        &mut self,
+        token: String,
+        request: yinz_types::update_client::ClientRequest,
+        answer: Result<yinz_types::update_client::ClientReply, String>,
+    ) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while self.asked.is_none() {
+            assert!(
+                self.receive(deadline).is_some(),
+                "client {} was never asked for {request:?}",
+                self.id
+            );
+        }
+        assert_eq!(self.asked.take(), Some(request));
+        self.peer
+            .sender
+            .send_client_msg(ClientToServerMsg::UpdateReply(
+                yinz_types::update_client::Reply {
+                    token,
+                    result: answer,
+                },
+            ))
+            .unwrap();
+    }
+
+    /// Confirms, once the server asks, that this terminal resumed `source_client` of the update.
+    fn acknowledge_resume(
+        &mut self,
+        (operation, source_client): (String, yinz_types::internal_ids::ClientId),
+    ) {
+        self.answer(
+            operation.clone(),
+            yinz_types::update_client::ClientRequest::Ready {
+                operation: operation.clone(),
+                source_client,
+            },
+            Ok(yinz_types::update_client::ClientReply::Resumed {
+                operation: operation.clone(),
+                source_client,
+            }),
+        );
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let resumed = Some((operation.clone(), source_client));
+        loop {
+            let inventory: Inventory = serde_json::from_value(
+                self.peer
+                    .request(&operation, UpdateCommand::Inventory)
+                    .unwrap(),
+            )
+            .unwrap();
+            if inventory
+                .clients
+                .iter()
+                .any(|client| client.id == self.id && client.resumed == resumed)
+            {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the server never recorded the resumed client: {inventory:?}"
+            );
+        }
+    }
+
+    /// Forgets everything the server has drawn so far, including what is still on its way here.
+    fn forget_drawn(&mut self, server: &mut Peer) {
+        // The server sends this request from the loop that sends the frames, so it comes after
+        // every frame that was drawn before.
+        let token = uuid::Uuid::new_v4().to_string();
+        let request = yinz_types::update_client::ClientRequest::Poll {
+            token: token.clone(),
+        };
+        server
+            .sender
+            .send_client_msg(ClientToServerMsg::SessionUpdate(Request {
+                token: token.clone(),
+                operation: uuid::Uuid::new_v4().to_string(),
+                command: UpdateCommand::Client {
+                    client: self.id,
+                    request: yinz_types::update_client::Request {
+                        token: token.clone(),
+                        request: request.clone(),
+                    },
+                },
+            }))
+            .unwrap();
+        self.answer(token, request, Err("nothing was started".into()));
+        self.drawn.clear();
+    }
+
+    /// Reads what the server draws until it includes `expected`.
+    fn wait_until_drawn(&mut self, expected: &str) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !self.drawn.contains(expected) {
+            assert!(
+                self.receive(deadline).is_some(),
+                "the server never drew {expected:?} on client {}; it drew {:?}",
+                self.id,
+                self.drawn
+            );
+        }
+    }
+
+    fn type_text(&mut self, text: &str) {
+        for character in text.chars() {
+            let (key, raw_bytes) = match character {
+                '\n' => ("Enter".to_owned(), vec![b'\r']),
+                character => (character.to_string(), character.to_string().into_bytes()),
+            };
+            self.peer
+                .sender
+                .send_client_msg(ClientToServerMsg::Key {
+                    key: key.parse().unwrap(),
+                    raw_bytes,
+                    is_kitty_keyboard_protocol: false,
+                })
+                .unwrap();
+        }
+    }
+
+    fn act(&mut self, action: yinz_types::input::actions::Action) {
+        self.peer
+            .sender
+            .send_client_msg(ClientToServerMsg::Action {
+                action,
+                terminal_id: None,
+                client_id: Some(self.id),
+                is_cli_client: false,
+            })
+            .unwrap();
+    }
+
+    fn go_to_tab(&mut self, number: u32) {
+        self.act(yinz_types::input::actions::Action::GoToTab {
+            index: yinz_types::internal_ids::TabNumber::new(number),
+        });
+    }
+}
+
+/// Where the session has `client`: its tab, pane and input mode.
+type Place = (
+    Option<yinz_types::internal_ids::TabId>,
+    Option<yinz_types::pane_id::PaneId>,
+    yinz_types::data::InputMode,
+);
+
+/// Asks a settled session. Settling it here would pause it, and a paused session drops what its
+/// clients do.
+fn place_of(peer: &mut Peer, client: yinz_types::internal_ids::ClientId) -> Option<Place> {
+    let operation = uuid::Uuid::new_v4().to_string();
+    let inventory: SessionMigrationInventory = serde_json::from_value(
+        peer.request(&operation, UpdateCommand::PrepareMigration)
+            .unwrap(),
+    )
+    .unwrap();
+    inventory
+        .clients
+        .into_iter()
+        .find(|focus| focus.client_id == client)
+        .map(|focus| (focus.tab_id, focus.pane_id, focus.mode_info.mode))
+}
+
+fn wait_for_place(peer: &mut Peer, client: yinz_types::internal_ids::ClientId, expected: &Place) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let place = place_of(peer, client);
+        if place.as_ref() == Some(expected) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "client {client} should be at {expected:?} and is at {place:?}"
+        );
+    }
+}
+
+/// Gives the session its terminals back, as an update that failed before its handoff does.
+fn restore_terminals(source: &mut Peer, operation: &str, snapshot: PathBuf) -> SessionMigrationMap {
+    let mapping = source
+        .request(operation, UpdateCommand::AdoptMigration { snapshot })
+        .unwrap_or_else(|error| panic!("the session could not take its terminals back: {error}"));
+    source
+        .request(operation, UpdateCommand::FinishMigration)
+        .unwrap();
+    serde_json::from_value(mapping).unwrap()
+}
+
+/// Gives the session's terminals and then its name to a replacement server. Returns the
+/// connection to it, its private socket and the snapshot of the terminals.
+fn publish_replacement(
+    session: &Session,
+    source: &mut Peer,
+    operation: &str,
+) -> (Peer, PathBuf, PathBuf) {
+    let inventory: Inventory =
+        serde_json::from_value(source.request(operation, UpdateCommand::Inventory).unwrap())
+            .unwrap();
+    let snapshot = release(session, source, operation);
+    let (mut destination, private) = target(session, &inventory, operation);
+    destination
+        .request(
+            operation,
+            UpdateCommand::RestoreClients {
+                clients: inventory.clients.clone(),
+            },
+        )
+        .unwrap();
+    destination
+        .request(
+            operation,
+            UpdateCommand::AdoptMigration {
+                snapshot: snapshot.clone(),
+            },
+        )
+        .unwrap();
+    for (peer, name) in [(source, "retired-update"), (&mut destination, NAME)] {
+        peer.request(
+            operation,
+            UpdateCommand::RenameSession { name: name.into() },
+        )
+        .unwrap();
+    }
+    (destination, private, snapshot)
+}
+
+/// Moves the session to a replacement server. Returns the replacement's connection and process.
+fn hand_over(session: &Session, source: &mut Peer, operation: &str) -> (Peer, u32) {
+    let (mut destination, ..) = publish_replacement(session, source, operation);
+    destination
+        .request(operation, UpdateCommand::FinishMigration)
+        .unwrap();
+    let server = server_pid(&mut destination, operation);
+    (destination, server)
+}
+
+fn server_pid(peer: &mut Peer, operation: &str) -> u32 {
+    peer.request(operation, UpdateCommand::Inventory).unwrap()["server_pid"]
+        .as_u64()
+        .unwrap()
+        .try_into()
+        .unwrap()
+}
+
+/// The clients stay attached while an update moves the terminals away and back. The session must
+/// go on drawing for them and taking their input, at the place they had.
+#[test]
+fn rollback_returns_attached_clients_to_their_tab_and_mode() {
+    let (session, pids) = setup();
+    let mut source = Peer::connect(&session.socket());
+    let tabs = source
+        .prepare_migration(&uuid::Uuid::new_v4().to_string())
+        .tabs;
+    let mut terminal = Terminal::attach(&session, None);
+    terminal.go_to_tab(2);
+    terminal.act(yinz_types::input::actions::Action::SwitchToMode {
+        input_mode: yinz_types::data::InputMode::Locked,
+    });
+    let place = (
+        Some(tabs[1].tab_id),
+        Some(tabs[1].panes[0]),
+        yinz_types::data::InputMode::Locked,
+    );
+    wait_for_place(&mut source, terminal.id, &place);
+
+    let operation = uuid::Uuid::new_v4().to_string();
+    let snapshot = release(&session, &mut source, &operation);
+    terminal.forget_drawn(&mut source);
+    let mapping = restore_terminals(&mut source, &operation, snapshot);
+    assert_alive(&pids);
+    let restored = |id| {
+        mapping
+            .panes
+            .iter()
+            .find(|(from, _)| *from == id)
+            .unwrap()
+            .1
+    };
+    assert_eq!(
+        place_of(&mut source, terminal.id),
+        Some((place.0, place.1.map(restored), place.2)),
+        "the attached client lost its place"
+    );
+    // The session draws for it again without being asked to.
+    terminal.wait_until_drawn("MIGRATION-CONTENT");
+    terminal.type_text("typed-after-rollback\n");
+    assert_terminal_output(&session, restored(tabs[1].panes[0]), "typed-after-rollback");
+    terminal.wait_until_drawn("rollback");
+}
+
+/// A client reports a new size once. A report that arrives while the session has no terminals must
+/// not be lost, or the session is drawn at the old size until the next one.
+#[test]
+fn rollback_fits_the_session_to_a_client_resized_meanwhile() {
+    let (session, _) = setup();
+    let mut source = Peer::connect(&session.socket());
+    let mut terminal = Terminal::attach(&session, None);
+    let wait_for_size = |columns, rows| {
+        wait_for_rectangles(
+            &session,
+            0,
+            &format!("the pane to fill a terminal of {columns} by {rows}"),
+            |panes| panes == [(0, 0, columns, rows)],
+        )
+    };
+    wait_for_size(80, 24);
+
+    let operation = uuid::Uuid::new_v4().to_string();
+    let snapshot = release(&session, &mut source, &operation);
+    terminal
+        .peer
+        .sender
+        .send_client_msg(ClientToServerMsg::TerminalResize {
+            new_size: yinz_types::pane_size::Size {
+                rows: 40,
+                cols: 120,
+            },
+        })
+        .unwrap();
+    terminal.identity();
+    restore_terminals(&mut source, &operation, snapshot);
+    wait_for_size(120, 40);
+}
+
+/// An update restores where its clients were once. A remote client that loses its link later
+/// reconnects with the same identity, and returns to where the session is now.
+#[test]
+fn reconnecting_after_a_resumed_update_keeps_the_current_tab_and_mode() {
+    let (session, _) = setup();
+    let mut source = Peer::connect(&session.socket());
+    let tabs = source
+        .prepare_migration(&uuid::Uuid::new_v4().to_string())
+        .tabs;
+    let mut original = Terminal::attach(&session, None);
+    original.act(yinz_types::input::actions::Action::SwitchToMode {
+        input_mode: yinz_types::data::InputMode::Locked,
+    });
+    let captured = (
+        Some(tabs[0].tab_id),
+        Some(tabs[0].panes[0]),
+        yinz_types::data::InputMode::Locked,
+    );
+    wait_for_place(&mut source, original.id, &captured);
+    let operation = uuid::Uuid::new_v4().to_string();
+    let (coordinator, _) = hand_over(&session, &mut source, &operation);
+    // The update leaves the session once it is done. A client that arrives would otherwise be
+    // placed beside it.
+    drop(coordinator);
+    let mut destination = Peer::connect(&session.socket());
+    let identity = (operation.clone(), original.id);
+    drop(original);
+
+    // The first attachment gets back everything the update captured.
+    let mut resumed = Terminal::attach(&session, Some(identity.clone()));
+    resumed.acknowledge_resume(identity.clone());
+    wait_for_place(&mut destination, resumed.id, &captured);
+    resumed.act(yinz_types::input::actions::Action::SwitchToMode {
+        input_mode: yinz_types::data::InputMode::Normal,
+    });
+    resumed.go_to_tab(2);
+    let current = (
+        Some(tabs[1].tab_id),
+        Some(tabs[1].panes[0]),
+        yinz_types::data::InputMode::Normal,
+    );
+    wait_for_place(&mut destination, resumed.id, &current);
+    drop(resumed);
+
+    let reconnected = Terminal::attach(&session, Some(identity));
+    assert_eq!(
+        place_of(&mut destination, reconnected.id),
+        Some(current),
+        "reconnecting undid what the client did since the update"
+    );
+}
+
+/// Updates a session, ends its new server and returns the sessions then offered for recovery.
+#[cfg(target_os = "linux")]
+fn offered_after_update(interrupt: bool) -> Vec<String> {
+    let (session, _) = setup();
+    let operation = uuid::Uuid::new_v4().to_string();
+    let mut source = Peer::connect(&session.socket());
+    let retired = server_pid(&mut source, &operation);
+    let (destination, server) = hand_over(&session, &mut source, &operation);
+    source
+        .sender
+        .send_client_msg(ClientToServerMsg::KillSession)
+        .unwrap();
+    assert_server_exited(retired);
+    let offered = offered_once_ended(&session, server, interrupt);
+    drop(destination);
+    offered
+}
+
+/// Ends the server that owns the session and returns the sessions then offered for recovery.
+#[cfg(target_os = "linux")]
+fn offered_once_ended(session: &Session, server: u32, interrupt: bool) -> Vec<String> {
+    session.success(&["--session", NAME, "action", "save-session"]);
+    if interrupt {
+        nix::sys::signal::kill(
+            nix::unistd::Pid::from_raw(server as i32),
+            nix::sys::signal::Signal::SIGKILL,
+        )
+        .unwrap();
+    } else {
+        session.success(&["kill-session", NAME]);
+    }
+    assert_server_exited(server);
+    session
+        .recovery_request(None)
+        .into_iter()
+        .map(|candidate| candidate.name)
+        .collect()
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn updated_session_is_offered_for_recovery_after_an_interruption() {
+    assert_eq!(offered_after_update(true), [NAME]);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn updated_session_that_was_ended_is_not_offered_for_recovery() {
+    assert_eq!(offered_after_update(false), Vec::<String>::new());
+}
+
+/// An update can fail after its replacement has taken the session's name and before the handoff
+/// is recorded. The replacement must give the name back, or no rollback can end.
+#[cfg(target_os = "linux")]
+#[test]
+fn replacement_that_took_the_session_name_gives_it_back_to_its_source() {
+    let (session, pids) = setup();
+    let operation = uuid::Uuid::new_v4().to_string();
+    let mut source = Peer::connect(&session.socket());
+    let server = server_pid(&mut source, &operation);
+    let (mut destination, private, snapshot) =
+        publish_replacement(&session, &mut source, &operation);
+    let replacement = server_pid(&mut destination, &operation);
+
+    // As the rollback of an update does.
+    let private = private.file_name().unwrap().to_str().unwrap();
+    destination
+        .request(
+            &operation,
+            UpdateCommand::RenameSession {
+                name: private.into(),
+            },
+        )
+        .unwrap_or_else(|error| panic!("the replacement kept the session's name: {error}"));
+    destination
+        .request(&operation, UpdateCommand::AbortMigration)
+        .unwrap();
+    let mapping: SessionMigrationMap = serde_json::from_value(
+        source
+            .request(&operation, UpdateCommand::AdoptMigration { snapshot })
+            .unwrap(),
+    )
+    .unwrap();
+    source
+        .request(
+            &operation,
+            UpdateCommand::RenameSession { name: NAME.into() },
+        )
+        .unwrap();
+    source
+        .request(&operation, UpdateCommand::FinishMigration)
+        .unwrap();
+    destination
+        .sender
+        .send_client_msg(ClientToServerMsg::KillSession)
+        .unwrap();
+    assert_server_exited(replacement);
+
+    assert_alive(&pids);
+    let pane = mapping.panes[0].1;
+    session.success(&[
+        "--session",
+        NAME,
+        "action",
+        "write-chars",
+        "--pane-id",
+        &pane.to_string(),
+        "usable-after-rollback\n",
+    ]);
+    assert_terminal_output(&session, pane, "usable-after-rollback");
+    // The replacement ended on purpose, which says nothing about the session it gave back.
+    assert_eq!(offered_once_ended(&session, server, true), [NAME]);
 }

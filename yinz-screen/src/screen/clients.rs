@@ -189,7 +189,7 @@ impl Screen {
             .borrow_mut()
             .remove(&client_id);
         self.core.connected_clients.borrow_mut().insert(client_id);
-        self.show_toasts_held_for_the_first_client()
+        self.show_toasts_held_for_the_first_client(client_id)
             .with_context(|| err_context(tab_index))?;
         self.core.tab_history.insert(client_id, tab_history);
         let tab = self
@@ -399,6 +399,10 @@ impl Screen {
         self.notices.forget_paint(client_id);
         self.core.pane_render_subscribers.remove(&client_id);
         self.core.client_host_focused.remove(&client_id);
+        self.core.parked_clients.remove(&client_id);
+        self.notices
+            .desktop_held_for_a_window
+            .take_if(|(first, _)| *first == client_id);
         self.core.client_notification_protocols.remove(&client_id);
         self.core.client_host_terminal_env.remove(&client_id);
         self.core.client_timezones.remove(&client_id);

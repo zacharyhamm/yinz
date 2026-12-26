@@ -1344,10 +1344,12 @@ mod kitty_relative_placement;
 mod kitty_shared_memory;
 mod kitty_spec;
 mod kitty_unicode_placeholders;
+mod large_counts;
 mod long_lines;
 mod notifications;
 mod osc133_navigation;
 mod osc133_selection;
+mod read_ahead;
 mod redraw_scrollback;
 mod resize_after_clear;
 mod row_shifts;
@@ -1356,6 +1358,7 @@ mod sixel_and_ui;
 mod synchronized_output;
 mod vttest;
 mod wide_chars;
+mod wrapped_dumps;
 mod wrapped_scrollback;
 
 #[test]

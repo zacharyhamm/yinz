@@ -4763,3 +4763,69 @@ fn recovering_a_viewer_remembers_where_the_others_have_a_fake_cursor() {
     let drawn = pane.drain_fake_cursors().unwrap();
     assert_eq!(drawn, [(0, 1), (2, 3)].into());
 }
+
+/// A command pane that a caller waits for, and what the caller is told once it stops waiting.
+fn waited_for_pane(
+    condition: Option<yinz_types::data::UnblockCondition>,
+) -> (
+    TerminalPane,
+    tokio::sync::oneshot::Receiver<crate::route::ActionCompletionResult>,
+) {
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    let mut pane = make_terminal_pane_for_bell();
+    pane.set_notification_end(Some(match condition {
+        Some(condition) => crate::route::NotificationEnd::new_with_condition(sender, condition),
+        None => crate::route::NotificationEnd::new(sender),
+    }));
+    (pane, receiver)
+}
+
+/// `None` is a run that a signal ended. It has exited, and not successfully.
+#[test]
+fn a_run_ended_by_a_signal_releases_whoever_waits_for_an_exit_or_a_failure() {
+    use yinz_types::data::UnblockCondition;
+    for (condition, released) in [
+        (None, false),
+        (Some(UnblockCondition::OnExitSuccess), false),
+        (Some(UnblockCondition::OnExitFailure), true),
+        (Some(UnblockCondition::OnAnyExit), true),
+    ] {
+        let (mut pane, mut waiter) = waited_for_pane(condition);
+        // `--start-suspended`: the pane is held, but nothing has run and exited yet.
+        pane.hold(None, true, RunCommand::default());
+        assert!(waiter.try_recv().is_err(), "{condition:?}: not started");
+        pane.rerun().unwrap();
+        pane.hold(None, false, RunCommand::default());
+        let answer = waiter.try_recv();
+        assert_eq!(answer.is_ok(), released, "{condition:?}");
+        // Closing the pane answers whoever is left.
+        let answer = answer.unwrap_or_else(|_| {
+            drop(pane);
+            waiter.try_recv().unwrap()
+        });
+        assert_eq!(answer.exit_status, None, "{condition:?}");
+        assert_eq!(answer.error_message, None, "{condition:?}");
+    }
+}
+
+/// A held pane can run its command again. The caller must not take an earlier success for the end
+/// of a run that a signal or the closing of the pane cut short.
+#[test]
+fn whoever_waits_for_a_pane_learns_how_its_last_run_ended() {
+    let status_after = |reruns: bool, ended: bool| {
+        let (mut pane, mut waiter) =
+            waited_for_pane(Some(yinz_types::data::UnblockCondition::OnExitFailure));
+        pane.hold(Some(0), false, RunCommand::default());
+        if reruns {
+            pane.rerun().unwrap();
+        }
+        if ended {
+            pane.hold(None, false, RunCommand::default());
+        }
+        drop(pane);
+        waiter.try_recv().unwrap().exit_status
+    };
+    assert_eq!(status_after(false, false), Some(0), "closed while held");
+    assert_eq!(status_after(true, false), None, "closed during the rerun");
+    assert_eq!(status_after(true, true), None, "rerun ended by a signal");
+}

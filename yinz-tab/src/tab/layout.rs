@@ -841,6 +841,12 @@ impl Tab {
         search_backwards: bool,
         preserve_focus: bool,
     ) -> Result<()> {
+        if self.tiled_panes.has_only_bars() {
+            // Every layout has a place for content, which it would give to one of the bars. They
+            // stay where they are, and the current layout remains in use for the next pane.
+            self.swap_layouts.reset_tiled_damage();
+            return self.finish_tiled_relayout();
+        }
         let mut prepared = self.prepare_tiled_swap(None, None, preserve_focus, search_backwards);
         if prepared.is_none() && preserve_focus {
             prepared = self.prepare_tiled_swap(None, None, false, search_backwards);

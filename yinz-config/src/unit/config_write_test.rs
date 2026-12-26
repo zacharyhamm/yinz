@@ -583,6 +583,206 @@ mod first_run {
     }
 }
 
+/// Apply `fragments` in order as `yinz action reconfigure --write` does. Returns what the running
+/// session has then, what the next start loads and the text of the managed file.
+fn apply_and_save(fragments: &[&str]) -> (Config, Config, String) {
+    // Each save syncs its file, and one test makes dozens of them.
+    let dir = tempfile::tempdir_in(yinz_test_support::synced_fixture_parent()).unwrap();
+    let overlay = dir.path().join(super::CONFIG_OVERLAY_DIR_NAME);
+    let load = || {
+        Config::load(
+            None,
+            Some(dir.path()),
+            false,
+            &yinz_runtime::ConfigSearch::empty(),
+        )
+        .unwrap()
+    };
+    let mut running = load();
+    let mut saved = String::new();
+    for fragment in fragments {
+        running = Config::from_kdl(fragment, Some(running)).unwrap();
+        let path = Config::write_managed_fragment(&overlay, fragment).unwrap();
+        saved = fs::read_to_string(path).unwrap();
+    }
+    (running, load(), saved)
+}
+
+/// The next start must have the keybindings of the session that saved them.
+#[track_caller]
+fn assert_keybindings_survive_a_restart(fragments: &[&str]) {
+    let (running, restarted, saved) = apply_and_save(fragments);
+    let changed: Vec<_> = crate::editor::keybinding_changes(&running.keybinds, &restarted.keybinds)
+        .iter()
+        .map(|change| {
+            let becomes = match &change.actions {
+                Some(actions) => format!("{actions:?}"),
+                None => "nothing".to_owned(),
+            };
+            format!("{:?} {}: {becomes}", change.mode, change.key)
+        })
+        .collect();
+    assert!(
+        changed.is_empty(),
+        "after\n{}\nthe next start changes {} bindings, first {:#?}\nsaved:\n{saved}",
+        fragments.join("\n"),
+        changed.len(),
+        &changed[..changed.len().min(3)]
+    );
+}
+
+#[test]
+fn a_second_saved_global_unbind_survives_a_restart() {
+    assert_keybindings_survive_a_restart(&[
+        r#"keybinds { unbind "Ctrl g"; }"#,
+        r#"keybinds { unbind "Ctrl q"; }"#,
+    ]);
+    // Every line also ends an older edit of its key.
+    assert_keybindings_survive_a_restart(&[
+        r#"configuration_edits {
+            set "keybinds" "normal" "bind:[\"Ctrl q\"]" { bind "Ctrl q" { NewPane; }; }
+        }"#,
+        r#"keybinds { unbind "Ctrl g"; unbind "Ctrl q"; }"#,
+    ]);
+}
+
+/// A file applies its global unbinds last, so a saved one gives up the keys that a later save binds.
+#[test]
+fn a_binding_saved_after_a_global_unbind_survives_a_restart() {
+    let unbinds = r#"keybinds { unbind "Alt F3"; unbind "Ctrl g" "Ctrl q"; }"#;
+    let bound_before = r#"keybinds {
+        normal { bind "Ctrl q" { NewPane; }; }
+        locked { bind "Ctrl q" { NewPane; }; }
+    }"#;
+    for block in [
+        "normal",
+        "normal clear-defaults=true",
+        "shared",
+        r#"shared_except "locked""#,
+    ] {
+        let bind =
+            |key: &str| format!(r#"keybinds {{ {block} {{ bind "{key}" {{ Detach; }}; }}; }}"#);
+        assert_keybindings_survive_a_restart(&[unbinds, &bind("Ctrl q"), &bind("Ctrl g")]);
+        // The older bindings that the unbind ended do not return without it.
+        assert_keybindings_survive_a_restart(&[bound_before, unbinds, &bind("Ctrl q")]);
+        // Within one save the unbind wins, as it does in the running session.
+        let both = format!(
+            r#"keybinds {{ {block} {{ bind "Ctrl q" {{ Detach; }}; }}; unbind "Ctrl q"; }}"#
+        );
+        assert_keybindings_survive_a_restart(&[unbinds, &both]);
+    }
+
+    let bind = r#"keybinds { normal { bind "Ctrl q" { Detach; }; }; }"#;
+    let (_, restarted, saved) = apply_and_save(&[unbinds, bind, unbinds]);
+    let key = "Ctrl q".parse().unwrap();
+    let bindings = &restarted.keybinds.0[&yinz_types::data::InputMode::Normal];
+    assert!(!bindings.contains_key(&key), "{saved}");
+    // The line took the place of the parts that the binding had split it into.
+    assert!(
+        !saved.contains(crate::editor::KEYBIND_BLOCK_SOURCE),
+        "{saved}"
+    );
+
+    // A save that binds none of its keys does not split the line.
+    let (_, _, saved) = apply_and_save(&[
+        unbinds,
+        r#"keybinds { normal { bind "Alt F1" { NewPane; }; unbind "Ctrl q"; }; }"#,
+    ]);
+    assert!(
+        !saved.contains(crate::editor::KEYBIND_BLOCK_SOURCE),
+        "{saved}"
+    );
+}
+
+#[test]
+fn a_saved_binding_keeps_the_ones_saved_before_it_in_the_same_block() {
+    for block in [
+        "normal",
+        r#"shared_except "locked""#,
+        r#"shared_among "normal" "pane""#,
+        "shared",
+    ] {
+        let bind = |key: &str, action: &str| {
+            format!(r#"keybinds {{ {block} {{ bind "{key}" {{ {action}; }}; }}; }}"#)
+        };
+        let unbind = format!(r#"keybinds {{ {block} {{ unbind "Ctrl g"; }}; }}"#);
+        let (a, b) = (bind("Alt F1", "NewPane"), bind("Alt F2", "CloseFocus"));
+        assert_keybindings_survive_a_restart(&[&a, &b]);
+        assert_keybindings_survive_a_restart(&[&unbind, &a]);
+        assert_keybindings_survive_a_restart(&[&a, &unbind]);
+        // The newest binding of a key wins, and it leaves the other key of an older line alone.
+        let both =
+            format!(r#"keybinds {{ {block} {{ bind "Alt F1" "Alt F2" {{ NewPane; }}; }}; }}"#);
+        assert_keybindings_survive_a_restart(&[&both, &b]);
+        assert_keybindings_survive_a_restart(&[&a, &unbind, &bind("Ctrl g", "CloseFocus")]);
+    }
+}
+
+/// The setup wizard saves a whole keymap that clears the defaults, so nothing else holds its keys.
+#[test]
+fn a_saved_binding_keeps_the_rest_of_its_mode_in_a_saved_keymap() {
+    assert_keybindings_survive_a_restart(&[
+        r#"keybinds clear-defaults=true {
+            pane { bind "n" { NewPane; }; bind "x" { CloseFocus; }; }
+            shared_except "pane" { bind "Ctrl p" { SwitchToMode "Pane"; }; }
+        }"#,
+        r#"keybinds { pane { bind "m" { NewPane; }; }; }"#,
+    ]);
+}
+
+#[test]
+fn a_block_that_clears_the_defaults_replaces_the_bindings_saved_before_it() {
+    let before = r#"keybinds { normal { bind "Alt F1" { NewPane; }; }; }"#;
+    let after = r#"keybinds { normal { bind "Alt F3" { NewPane; }; }; }"#;
+    for clearing in [
+        r#"keybinds { normal clear-defaults=true { bind "Alt F2" { NewPane; }; }; }"#,
+        r#"keybinds clear-defaults=true { normal { bind "Alt F2" { NewPane; }; }; }"#,
+        // The same mode, spelled as another block.
+        r#"keybinds { Normal clear-defaults=true { bind "Alt F2" { NewPane; }; }; }"#,
+    ] {
+        assert_keybindings_survive_a_restart(&[before, clearing]);
+        assert_keybindings_survive_a_restart(&[before, clearing, after]);
+        // The block still clears the defaults when its last binding moves out.
+        let moved = r#"keybinds { normal { bind "Alt F2" { Detach; }; }; }"#;
+        assert_keybindings_survive_a_restart(&[before, clearing, moved]);
+    }
+}
+
+/// A reset splits a shared block, and each piece covers fewer modes than the block's name says.
+#[test]
+fn a_saved_shared_binding_reaches_the_modes_that_a_reset_took_out_of_its_block() {
+    let bind = |key: &str| format!(r#"keybinds {{ shared {{ bind "{key}" {{ NewPane; }}; }}; }}"#);
+    let (_, restarted, saved) = apply_and_save(&[
+        &bind("Alt F1"),
+        r#"configuration_edits { reset "keybinds" "normal"; }"#,
+        &bind("Alt F3"),
+    ]);
+    for (mode, bindings) in &restarted.keybinds.0 {
+        assert!(
+            bindings.contains_key(&"Alt F3".parse().unwrap()),
+            "{mode:?}, saved:\n{saved}"
+        );
+    }
+}
+
+#[test]
+fn every_line_of_a_saved_fragment_is_kept() {
+    // The first save creates the block that the second one is merged into.
+    let (running, restarted, saved) = apply_and_save(&[
+        "web { port 7000; }",
+        r#"web { allowed_hosts "a.example"; allowed_hosts "b.example"; }"#,
+    ]);
+    assert_eq!(running.web.allowed_hosts, ["a.example", "b.example"]);
+    assert_eq!(restarted.web, running.web, "saved:\n{saved}");
+    assert_keybindings_survive_a_restart(&[
+        r#"keybinds { normal { bind "Alt F1" { NewPane; }; }; }"#,
+        r#"keybinds {
+            normal { bind "Alt F2" { NewPane; }; }
+            normal { bind "Alt F3" { NewPane; }; }
+        }"#,
+    ]);
+}
+
 #[test]
 fn plugin_runners_managed_raw_values() {
     let raw = r###"plugin_runners {

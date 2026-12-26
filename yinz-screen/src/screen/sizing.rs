@@ -17,6 +17,20 @@ impl Screen {
         Ok(())
     }
 
+    /// Record whether the client's window shows another session, and lay its tab out for whoever
+    /// is left looking at it, or for the client again.
+    pub(super) fn set_client_parked(&mut self, client_id: ClientId, parked: bool) -> Result<()> {
+        let changed = if parked {
+            self.core.parked_clients.insert(client_id)
+        } else {
+            self.core.parked_clients.remove(&client_id)
+        };
+        if !changed || self.core.tabs.is_empty() {
+            return Ok(());
+        }
+        self.resize_to_clients()
+    }
+
     pub(super) fn session_size(&self) -> Option<Size> {
         self.min_client_size(|_| true)
     }
@@ -32,8 +46,8 @@ impl Screen {
             })
     }
 
-    /// Attached clients that can shape a layout: no watchers, no retired attachments and none
-    /// that has yet to report its bounds.
+    /// Attached clients that can shape a layout: no watchers, no retired attachments, none whose
+    /// window shows another session and none that has yet to report its bounds.
     pub(super) fn sized_interactive_clients(&self) -> impl Iterator<Item = (ClientId, Size)> + '_ {
         let connected: Vec<ClientId> = self
             .core
@@ -46,6 +60,7 @@ impl Screen {
             .into_iter()
             .filter(|client_id| self.core.bus.senders.session.owns_attachment(*client_id))
             .filter(|client_id| !self.core.watcher_clients.contains_key(client_id))
+            .filter(|client_id| !self.core.parked_clients.contains(client_id))
             .filter_map(|client_id| Some((client_id, *self.core.client_sizes.get(&client_id)?)))
     }
 

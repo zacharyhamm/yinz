@@ -5,13 +5,14 @@ use yinz_types::command::PaneTarget;
 
 use yinz_types::{
     geometry::{PercentOrFixed, SplitDirection, SplitSize},
-    pane_size::Constraint,
+    pane_size::{Constraint, PaneGeom, Viewport},
 };
 use {
     yinz_types::input::layout::FloatingPaneLayout, yinz_types::input::layout::LayoutConstraint,
     yinz_types::input::layout::PluginUserConfiguration, yinz_types::input::layout::Run,
     yinz_types::input::layout::RunPluginOrAlias, yinz_types::input::layout::SwapFloatingLayout,
     yinz_types::input::layout::SwapTiledLayout, yinz_types::input::layout::TiledPaneLayout,
+    yinz_types::input::layout::FREE_AREA_NAME,
 };
 
 use yinz_types::session_manifest::{GlobalLayoutManifest, PaneLayoutManifest, TabLayoutManifest};
@@ -63,7 +64,8 @@ fn serialize_tab(
     is_focused: bool,
     hide_floating_panes: bool,
     user_named: bool,
-    tiled_panes: &Vec<PaneLayoutManifest>,
+    tiled_panes: &[PaneLayoutManifest],
+    free_area: Option<Viewport>,
     floating_panes: &[PaneLayoutManifest],
     pane_contents: &mut BTreeMap<String, String>,
 ) -> KdlNode {
@@ -72,7 +74,7 @@ fn serialize_tab(
     // Lossy: a tab whose arrangement is not a tree of splits still comes back
     // with every one of its panes, arranged as near as a layout gets. The
     // alternative is dropping the whole tab out of the serialized session.
-    let tiled_panes_layout = tiled_layout_from_panegeoms_lossy(tiled_panes);
+    let tiled_panes_layout = tiled_layout_from_panegeoms_lossy(tiled_panes, free_area);
     let floating_panes_layout = get_floating_panes_layout_from_panegeoms(floating_panes);
     let tiled_panes = tiled_panes_to_serialize(tiled_panes_layout);
     serialized_tab
@@ -109,8 +111,8 @@ fn serialize_tab(
 /// The `pane` nodes a layout root is written as.
 ///
 /// A root with children is written as those children, unless the split
-/// direction or stacking lives on the root itself, in which case the root has
-/// to be kept to carry them. A root that is itself a single pane has no
+/// direction, stacking or a free area lives on the root itself, in which case
+/// the root has to be kept to carry them. A root that is itself a single pane has no
 /// children to write, so it is the pane: dropping it wrote `tab { }` for any
 /// tab with exactly one tiled pane, and the pane was gone on resurrection. A
 /// root that is a bare default pane is left out, which is what a bare `tab`
@@ -125,6 +127,7 @@ fn tiled_panes_to_serialize(root: TiledPaneLayout) -> Vec<TiledPaneLayout> {
         }
     } else if root.children_split_direction != SplitDirection::default()
         || root.children_are_stacked
+        || root.external_children_index.is_some()
     {
         vec![root]
     } else {
@@ -675,6 +678,7 @@ fn serialize_multiple_tabs(
             hide_floating_panes,
             tab_layout_manifest.user_named,
             &tiled_panes,
+            tab_layout_manifest.free_area,
             &floating_panes,
             pane_contents,
         );
@@ -934,11 +938,60 @@ pub(crate) fn get_tiled_panes_layout_from_panegeoms(
 /// So the arrangement is approximated instead - see [`approximate_tiled_layout`].
 /// There is always an answer: no panes at all comes back as the smallest layout
 /// there is, which describes one empty pane.
+///
+/// `free_area` is what the panes leave free, if all of them are bars. The layout
+/// has a marked `children` node there, see [`TiledPaneLayout::has_only_bars`].
 pub(crate) fn tiled_layout_from_panegeoms_lossy(
-    geoms: &Vec<PaneLayoutManifest>,
+    geoms: &[PaneLayoutManifest],
+    free_area: Option<Viewport>,
 ) -> TiledPaneLayout {
-    get_tiled_panes_layout_from_panegeoms(geoms, None)
-        .unwrap_or_else(|| approximate_tiled_layout(geoms, None))
+    let free_area = free_area.filter(|_| !geoms.is_empty());
+    let mut geoms = geoms.to_vec();
+    geoms.extend(free_area.map(|area| pane_in_free_area(&geoms, area)));
+    let mut layout = get_tiled_panes_layout_from_panegeoms(&geoms, None)
+        .unwrap_or_else(|| approximate_tiled_layout(&geoms, None));
+    if free_area.is_some() {
+        replace_pane_in_free_area(&mut layout);
+    }
+    layout
+}
+
+/// The `Run` of the pane that [`pane_in_free_area`] makes. No real pane can have
+/// it, because no path contains a NUL.
+const FREE_AREA: &str = "\0yinz-free-area";
+
+/// A pane that fills the free area between `bars`, so that the arrangement has no
+/// gap.
+fn pane_in_free_area(bars: &[PaneLayoutManifest], area: Viewport) -> PaneLayoutManifest {
+    let bars: Vec<PaneGeom> = bars.iter().map(|bar| bar.geom).collect();
+    PaneLayoutManifest {
+        geom: PaneGeom::filling(area, &bars),
+        run: Some(Run::Cwd(PathBuf::from(FREE_AREA))),
+        ..Default::default()
+    }
+}
+
+/// Put a marked `children` node in the place of the pane that [`pane_in_free_area`] made.
+fn replace_pane_in_free_area(layout: &mut TiledPaneLayout) -> bool {
+    let Some(index) = layout.children.iter().position(
+        |pane| matches!(&pane.run, Some(Run::Cwd(path)) if path.as_os_str() == FREE_AREA),
+    ) else {
+        return layout.children.iter_mut().any(replace_pane_in_free_area);
+    };
+    let free_area = layout.children.remove(index);
+    // The node has no size, so it takes what the panes leave. An approximation leaves the larger
+    // side of a cut without a size, which would leave nothing.
+    if let Some(SplitSize::Percent(percent)) = free_area.split_size
+        && let Some(rest) = layout
+            .children
+            .iter_mut()
+            .find(|pane| pane.split_size.is_none())
+    {
+        rest.split_size = Some(SplitSize::Percent(100 - percent));
+    }
+    layout.external_children_index = Some(index);
+    layout.name = Some(FREE_AREA_NAME.to_owned());
+    true
 }
 
 /// The panes of one arrangement, grouped so that a stack stays one thing.
@@ -1549,6 +1602,10 @@ fn serialize_pane_tabs(tabs: &yinz_types::pane_tabs::PaneTabsLayout, node: &mut 
     }
     node.set_children(children);
 }
+
+#[cfg(test)]
+#[path = "unit/free_area.rs"]
+mod free_area_tests;
 
 #[cfg(test)]
 #[path = "unit/session_serialization_stacks.rs"]

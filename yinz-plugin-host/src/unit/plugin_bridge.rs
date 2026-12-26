@@ -218,9 +218,20 @@ fn start_builtin(
     client: ClientId,
     shared: bool,
 ) -> RunningPlugin {
+    start_builtin_on(root, tag, client, shared, Surface::Pane)
+}
+
+fn start_builtin_on(
+    root: &std::path::Path,
+    tag: &'static str,
+    client: ClientId,
+    shared: bool,
+    surface: Surface,
+) -> RunningPlugin {
     use crate::plugin_process::{PluginProcess, Recipe, RunnerSpec};
 
     let mut env = crate::test_env::test_env();
+    env.surface = surface;
     env.client_id = client;
     env.owner_client_id = client;
     env.senders.session.register_attachment(client);
@@ -465,4 +476,55 @@ fn tab_bar_ribbon_assets_follow_the_rendering_generation() {
     let mut other = start("quit-confirmation", a, false);
     other.update(&mode(false)).unwrap();
     assert_eq!(draw(&mut other, &[])[0].ribbon_arrows, None);
+}
+
+/// The link builtin with the filesystem root as its folder, as after its `ChangeHostFolder`.
+fn start_link(root: &std::path::Path) -> RunningPlugin {
+    let mut link = start_builtin_on(root, "link", ClientId::new(1), true, Surface::Headless);
+    link.env_mut().set_host_folder("/".into());
+    link
+}
+
+/// `/tmp` in text that a program printed is the host's `/tmp`, not the plugin's own.
+#[test]
+fn a_clicked_file_in_the_temporary_folder_is_the_file_that_opens() {
+    use yinz_bus::pty::PtyInstruction;
+    use yinz_types::input::command::TerminalAction;
+
+    let _owner = crate::reply_verifier::direct();
+    let root = tempfile::tempdir().unwrap();
+    let shared = tempfile::tempdir_in("/tmp").unwrap();
+    let file = shared.path().join("note.txt");
+    std::fs::write(&file, "kept").unwrap();
+    let mut link = start_link(root.path());
+    let (sender, pty) = yinz_runtime::channels::unbounded();
+    link.env_mut().senders.to_pty = Some(yinz_runtime::channels::SenderWithContext::new(sender));
+    let editor = std::thread::spawn(move || {
+        let (instruction, _) = pty
+            .recv_timeout(crate::reply_verifier::default_timeout())
+            .unwrap();
+        let PtyInstruction::SpawnTerminal(Some(TerminalAction::OpenFile(opened)), ..) = instruction
+        else {
+            panic!("expected an editor, got {instruction:?}");
+        };
+        opened.path
+    });
+    deliver(
+        &mut link,
+        ClientId::new(1),
+        Event::HighlightClicked {
+            pane_id: PaneId::Terminal(yinz_types::internal_ids::TerminalId::new(7)),
+            pattern: String::new(),
+            matched_string: file.to_str().unwrap().into(),
+            context: Default::default(),
+        },
+    );
+    let opened = editor.join().unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&opened).ok().as_deref(),
+        Some("kept"),
+        "the click on {} opened {}",
+        file.display(),
+        opened.display()
+    );
 }

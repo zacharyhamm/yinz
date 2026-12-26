@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 use yinz_runtime::common_path::common_path_all;
 use yinz_types::internal_ids::{PluginId, TerminalId};
-use yinz_types::pane_size::PaneGeom;
+use yinz_types::pane_size::{PaneGeom, Viewport};
 use {
     yinz_session::session_serialization::extract_command_and_args,
     yinz_session::session_serialization::extract_edit_and_line_number,
@@ -247,7 +247,14 @@ impl SessionLayoutMetadata {
             group_focused: false,
             tiled_panes,
             floating_panes,
+            free_area: None,
         })
+    }
+    /// The area that the tiled panes of the last tab leave free, if all of them are bars.
+    pub fn set_last_tab_free_area(&mut self, free_area: Option<Viewport>) {
+        if let Some(tab) = self.tabs.last_mut() {
+            tab.free_area = free_area;
+        }
     }
     pub fn set_last_tab_group(
         &mut self,
@@ -547,6 +554,7 @@ impl From<TabLayoutMetadata> for TabLayoutManifest {
         TabLayoutManifest {
             tiled_panes: val.tiled_panes.into_iter().map(|t| t.into()).collect(),
             floating_panes: val.floating_panes.into_iter().map(|t| t.into()).collect(),
+            free_area: val.free_area,
             is_focused: val.is_focused,
             hide_floating_panes: val.hide_floating_panes,
             user_named: val.user_named,
@@ -600,6 +608,7 @@ pub struct TabLayoutMetadata {
     name: Option<String>,
     tiled_panes: Vec<PaneLayoutMetadata>,
     floating_panes: Vec<PaneLayoutMetadata>,
+    free_area: Option<Viewport>,
     is_focused: bool,
     hide_floating_panes: bool,
     user_named: bool,

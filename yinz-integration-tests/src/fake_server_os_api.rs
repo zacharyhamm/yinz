@@ -71,7 +71,8 @@ pub struct FakeServerOsApi {
     cwds: Arc<Mutex<HashMap<ProcessId, PathBuf>>>,
     orphan_sweeps: Arc<Mutex<Vec<String>>>,
     orphan_sweep_error: Arc<Mutex<Option<String>>>,
-    metadata_barrier: Arc<Mutex<Option<MetadataBarrier>>>,
+    metadata_barrier: Arc<Mutex<Option<Barrier>>>,
+    client_log_barrier: Arc<Mutex<Option<Barrier>>>,
     /// Treat this server like a production one, which refuses to run SDK builtins from an
     /// executable that is not its own.
     pub refuse_sdk_builtins: bool,
@@ -79,22 +80,48 @@ pub struct FakeServerOsApi {
     pub(crate) agent_report: Arc<Mutex<Option<yinz_server::pty_host::client::AgentReportCb>>>,
 }
 
-struct MetadataBarrier {
+struct Barrier {
     entered: std::sync::mpsc::Sender<()>,
     release: std::sync::mpsc::Receiver<()>,
+}
+
+impl Barrier {
+    /// Holds the next thread that calls [`Self::pass`] on `barrier`. Returns what says that it got
+    /// there, and what lets it go on.
+    fn arm(
+        barrier: &Mutex<Option<Barrier>>,
+    ) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+        let (entered, reached) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        *barrier.lock().unwrap() = Some(Barrier {
+            entered,
+            release: released,
+        });
+        (reached, release)
+    }
+
+    fn pass(barrier: &Mutex<Option<Barrier>>) {
+        let barrier = barrier.lock().unwrap().take();
+        if let Some(barrier) = barrier {
+            barrier.entered.send(()).unwrap();
+            barrier
+                .release
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .unwrap();
+        }
+    }
 }
 
 impl FakeServerOsApi {
     pub fn hold_next_metadata_collection(
         &self,
     ) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
-        let (entered, reached) = std::sync::mpsc::channel();
-        let (release, released) = std::sync::mpsc::channel();
-        *self.metadata_barrier.lock().unwrap() = Some(MetadataBarrier {
-            entered,
-            release: released,
-        });
-        (reached, release)
+        Barrier::arm(&self.metadata_barrier)
+    }
+    pub fn hold_next_client_log(
+        &self,
+    ) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+        Barrier::arm(&self.client_log_barrier)
     }
     pub fn set_orphan_sweep_error(&self, error: String) {
         *self.orphan_sweep_error.lock().unwrap() = Some(error);
@@ -492,6 +519,9 @@ impl RemotePanes for FakeServerOsApi {
 
 impl ClientTransport for FakeServerOsApi {
     fn send_to_client(&self, client_id: ClientId, msg: ServerToClientMsg) -> Result<()> {
+        if matches!(msg, ServerToClientMsg::Log { .. }) {
+            Barrier::pass(&self.client_log_barrier);
+        }
         if let Some(non_blocking_client_sender) = self
             .non_blocking_client_senders
             .lock()
@@ -545,14 +575,7 @@ impl ServerEnvironment for FakeServerOsApi {
         &self,
         pids: Vec<ProcessId>,
     ) -> (HashMap<ProcessId, PathBuf>, HashMap<ProcessId, Vec<String>>) {
-        let barrier = self.metadata_barrier.lock().unwrap().take();
-        if let Some(barrier) = barrier {
-            barrier.entered.send(()).unwrap();
-            barrier
-                .release
-                .recv_timeout(std::time::Duration::from_secs(10))
-                .unwrap();
-        }
+        Barrier::pass(&self.metadata_barrier);
         // A fake pane runs no process of its own, so both halves are answered from
         // what it was spawned with rather than from the OS. The command half used
         // to be left empty, which left every pane looking like it ran nothing —

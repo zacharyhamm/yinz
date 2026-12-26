@@ -524,8 +524,8 @@ fn list_panes_asks_the_pty_thread_once_for_every_terminal_pane() {
 }
 
 /// Records what reaches clients.
-#[derive(Default)]
-struct RecordingClient(std::sync::Mutex<Vec<yinz_ipc::ipc::ServerToClientMsg>>);
+#[derive(Clone, Default)]
+struct RecordingClient(std::sync::Arc<std::sync::Mutex<Vec<yinz_ipc::ipc::ServerToClientMsg>>>);
 
 impl ClientTransport for RecordingClient {
     fn send_to_client(&self, _: ClientId, msg: yinz_ipc::ipc::ServerToClientMsg) -> Result<()> {
@@ -572,7 +572,7 @@ fn list_panes_without_command_lookup_answers_without_the_pty() {
             pane_cwd: None,
         })
         .to_vec();
-    let client = std::sync::Arc::new(RecordingClient::default());
+    let client = RecordingClient::default();
     let listing = {
         let client = client.clone();
         std::thread::spawn(move || {
@@ -586,7 +586,7 @@ fn list_panes_without_command_lookup_answers_without_the_pty() {
                 true, // omit_commands
                 &senders,
                 Some(ClientId::new(2)),
-                Some(client.as_ref()),
+                Some(&client),
                 ClientId::new(1),
             )
         })
@@ -666,4 +666,143 @@ fn legacy_scheme_layout_alias_refused_before_dispatch() {
     let result = result.unwrap();
     assert!(result.confirmed);
     assert!(result.error_message.unwrap().contains("plugin.kdl"));
+}
+
+/// The CLI reads until `Exit` when it runs a blocking pane: the pane's ID and an unblock do not end
+/// its wait, because older servers send unblocks that are not meant for it. A pane that is closed,
+/// or whose command a signal ends, has no exit status, and the CLI still has to be told to stop.
+#[test]
+fn a_blocking_pane_without_an_exit_status_still_ends_its_clients_wait() {
+    use yinz_ipc::ipc::{ExitReason, ServerToClientMsg};
+    use yinz_types::data::{NewPanePlacement, UnblockCondition};
+    use yinz_types::internal_ids::TerminalId;
+
+    let pane = PaneId::Terminal(TerminalId::new(42));
+    for unblock_condition in [
+        None,
+        Some(UnblockCondition::OnExitSuccess),
+        Some(UnblockCondition::OnExitFailure),
+        Some(UnblockCondition::OnAnyExit),
+    ] {
+        let (pty_tx, pty_rx) = yinz_runtime::channels::unbounded();
+        let client = RecordingClient::default();
+        let transport = client.clone();
+        let route = std::thread::spawn(move || {
+            route_action(
+                Action::NewBlockingPane {
+                    placement: NewPanePlacement::default(),
+                    pane_name: None,
+                    command: None,
+                    unblock_condition,
+                    near_current_pane: false,
+                    no_focus: false,
+                    tab_id: None,
+                },
+                ClientId::new(1),
+                Some(ClientId::new(2)),
+                None,
+                ThreadSenders {
+                    to_pty: Some(SenderWithContext::new(pty_tx)),
+                    ..Default::default()
+                }
+                .or_sink(),
+                None,
+                None,
+                Some(Box::new(transport)),
+                false,
+                true,
+            )
+            .unwrap()
+        });
+        let (PtyInstruction::SpawnTerminal(_, _, _, _, _, Some(mut completion), _), _) = pty_rx
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .unwrap()
+        else {
+            panic!("expected a terminal to be spawned");
+        };
+        // What a terminal pane sets when it is created, and all it has when it goes away without
+        // an exit status.
+        completion.set_affected_pane_id(pane);
+        drop(completion);
+        route.join().unwrap();
+
+        let sent = client.0.lock().unwrap();
+        assert!(
+            matches!(
+                sent.as_slice(),
+                [ServerToClientMsg::Log { lines }, ServerToClientMsg::Exit { exit_reason: ExitReason::Error(_) }]
+                    if lines == &[pane.to_string()]
+            ),
+            "{unblock_condition:?}: the client reads until an Exit after the pane ID, got {sent:?}"
+        );
+    }
+}
+
+/// The first terminal of a new tab can be waited for as well, but the CLI reads that answer only up
+/// to the ID. A layout of several tabs is one action for each on a single connection: whatever
+/// follows the ID is read as the answer for the next tab, and an `Exit` ends the command there. A
+/// command without an exit status must not add one.
+#[test]
+fn a_blocking_new_tab_is_sent_an_exit_only_for_an_exit_status() {
+    use yinz_ipc::ipc::{ExitReason, ServerToClientMsg};
+    use yinz_types::data::UnblockCondition;
+    use yinz_types::internal_ids::TerminalId;
+
+    let pane = PaneId::Terminal(TerminalId::new(42));
+    for exit_status in [Some(3), None] {
+        let (screen_tx, screen_rx) = yinz_runtime::channels::unbounded();
+        let client = RecordingClient::default();
+        let transport = client.clone();
+        let route = std::thread::spawn(move || {
+            route_action(
+                Action::NewTab {
+                    layout_source: None,
+                    tiled_layout: None,
+                    floating_layouts: vec![],
+                    swap_tiled_layouts: None,
+                    swap_floating_layouts: None,
+                    tab_name: None,
+                    should_change_focus_to_new_tab: true,
+                    cwd: None,
+                    initial_panes: None,
+                    first_pane_unblock_condition: Some(UnblockCondition::OnAnyExit),
+                },
+                ClientId::new(1),
+                Some(ClientId::new(2)),
+                None,
+                ThreadSenders {
+                    to_screen: Some(SenderWithContext::new(screen_tx)),
+                    ..Default::default()
+                }
+                .or_sink(),
+                None,
+                None,
+                Some(Box::new(transport)),
+                false,
+                true,
+            )
+            .unwrap()
+        });
+        let (ScreenInstruction::NewTab(request), _) = screen_rx
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .unwrap()
+        else {
+            panic!("expected a new tab");
+        };
+        let mut completion = request.completion_tx.unwrap();
+        completion.set_affected_pane_id(pane);
+        if let Some(exit_status) = exit_status {
+            completion.set_exit_status(exit_status);
+        }
+        drop(completion);
+        route.join().unwrap();
+
+        let mut expected = vec![ServerToClientMsg::Log {
+            lines: vec![pane.to_string()],
+        }];
+        expected.extend(exit_status.map(|exit_status| ServerToClientMsg::Exit {
+            exit_reason: ExitReason::CustomExitStatus(exit_status),
+        }));
+        assert_eq!(*client.0.lock().unwrap(), expected);
+    }
 }

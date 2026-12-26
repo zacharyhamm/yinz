@@ -52,17 +52,30 @@ fn wait_for_session_to_be_ready(session_data: &Arc<RwLock<Option<SessionMetaData
     wait_for_session_unless(session_data, |_| true, || false)
 }
 
-/// Waits until the session is published and `ready`, `stopped` returns true or
-/// [`SESSION_READY_WAIT`] ends.
-/// Holds no lock between polls, so startup can publish and other routers can work meanwhile.
+/// [`wait_for_session_until`] with [`SESSION_READY_WAIT`] from now as the deadline.
 fn wait_for_session_unless(
+    session_data: &Arc<RwLock<Option<SessionMetaData>>>,
+    ready: impl Fn(&ThreadSenders) -> bool,
+    stopped: impl Fn() -> bool,
+) -> bool {
+    wait_for_session_until(
+        Instant::now() + SESSION_READY_WAIT,
+        session_data,
+        ready,
+        stopped,
+    )
+}
+
+/// Waits until the session is published and `ready`, `stopped` returns true or `deadline` passes.
+/// Holds no lock between polls, so startup can publish and other routers can work meanwhile.
+fn wait_for_session_until(
+    deadline: Instant,
     session_data: &Arc<RwLock<Option<SessionMetaData>>>,
     ready: impl Fn(&ThreadSenders) -> bool,
     stopped: impl Fn() -> bool,
 ) -> bool {
     #[cfg(test)]
     tests::session_wait_started();
-    let deadline = Instant::now() + SESSION_READY_WAIT;
     loop {
         let ready = session_data
             .read()
@@ -80,6 +93,30 @@ fn wait_for_session_unless(
         }
         thread::sleep(SESSION_READY_POLL_INTERVAL);
     }
+}
+
+/// Whether `input` is a key that is bound to nothing but a change of the input mode or leaving
+/// the session. Such a key needs no pane.
+fn needs_no_pane(
+    input: &ClientToServerMsg,
+    client_id: ClientId,
+    session_data: &RwLock<Option<SessionMetaData>>,
+) -> bool {
+    let ClientToServerMsg::Key { key, .. } = input else {
+        return false;
+    };
+    session_data.read().is_ok_and(|session| {
+        session
+            .as_ref()
+            .and_then(|session| session.get_client_keybinds_and_mode(&client_id))
+            .and_then(|(keybinds, mode, _)| keybinds.get_actions_for_key_in_mode(mode, key))
+            .is_some_and(|actions| {
+                !actions.is_empty()
+                    && actions.iter().all(|action| {
+                        matches!(action, Action::SwitchToMode { .. } | Action::Detach)
+                    })
+            })
+    })
 }
 
 /// How long a plugin list may still wait for the screen, `elapsed` after its request arrived.
@@ -563,6 +600,13 @@ pub(crate) fn route_thread_main(
     let mut received_first_message = false;
     // Whether this client was told that a session update discards its input.
     let mut reported_update_pause = false;
+    // When this client's input stops waiting for the initial tabs. One deadline for all of it: if
+    // no tab ever opens, each key must not wait anew.
+    let mut type_ahead_deadline: Option<Instant> = None;
+    // Whether input was discarded because no tab was there to take it, and whether the user was
+    // told.
+    let mut discarded_type_ahead = false;
+    let mut reported_type_ahead_loss = false;
     receiver
         .set_recv_timeout(Some(first_message_timeout))
         .with_context(|| format!("failed to bound the first read from client {client_id}"))
@@ -677,6 +721,50 @@ pub(crate) fn route_thread_main(
                         }
                         return Ok(false);
                     }
+                    let published_senders = || {
+                        session_data
+                            .read()
+                            .to_anyhow()
+                            .with_context(err_context)
+                            .to_log()
+                            .ok()
+                            .and_then(|r| r.as_ref().map(|r| r.senders.clone()))
+                    };
+                    let mut senders = published_senders();
+                    // A client reads the terminal from the moment it starts, so its user can type
+                    // before there is a pane to type into. Hold that input here, as the tty of a
+                    // plain shell would: every client has its own route, so what follows on this
+                    // connection keeps its order, and nothing that startup does before the tabs are
+                    // laid out needs a client's answer. Everything below then sees the session,
+                    // and this attachment, as they are once the wait is over. Input that could
+                    // confirm a command nobody has seen yet is discarded instead. The keys that
+                    // detach do not wait, so that a session whose tabs never open can be left.
+                    let takes_input = |senders: &ThreadSenders| {
+                        !senders
+                            .initial_layout_pending
+                            .load(std::sync::atomic::Ordering::Acquire)
+                    };
+                    let mut discard_input = false;
+                    if instruction.is_counted_input()
+                        && !senders.as_ref().is_some_and(takes_input)
+                        && !needs_no_pane(&instruction, client_id, &session_data)
+                        && !session_state
+                            .read()
+                            .to_anyhow()
+                            .context("access routed session state")?
+                            .is_watcher(&client_id)
+                    {
+                        let deadline = *type_ahead_deadline
+                            .get_or_insert_with(|| Instant::now() + SESSION_READY_WAIT);
+                        discard_input =
+                            !wait_for_session_until(deadline, &session_data, takes_input, || {
+                                to_server.is_shutting_down()
+                                    || session_state
+                                        .read()
+                                        .is_ok_and(|state| state.opening_asks_to_run)
+                            });
+                        senders = published_senders();
+                    }
                     if !session_state
                         .read()
                         .to_anyhow()
@@ -687,16 +775,30 @@ pub(crate) fn route_thread_main(
                         return Ok(true);
                     }
                     let mut should_break = false;
-                    let published_senders = || {
-                        session_data
-                            .read()
-                            .to_anyhow()
-                            .with_context(err_context)
-                            .to_log()
-                            .ok()
-                            .and_then(|r| r.as_ref().map(|r| r.senders.clone()))
-                    };
-                    let senders = published_senders();
+                    if discard_input && !discarded_type_ahead && !to_server.is_shutting_down() {
+                        discarded_type_ahead = true;
+                        log::warn!("discarding what client {client_id} types until a tab opens");
+                    }
+                    // The screen keeps the notice until it has a client to show it to. A session
+                    // that is not published yet has no screen, so then this waits as well.
+                    if discarded_type_ahead
+                        && !reported_type_ahead_loss
+                        && let Some(senders) = &senders
+                    {
+                        reported_type_ahead_loss = true;
+                        senders
+                            .send_to_screen(ScreenInstruction::Notify(
+                                "What you typed before the first tab opened was discarded.".into(),
+                                None,
+                                None,
+                                None,
+                            ))
+                            .context("explain input discarded during startup")
+                            .non_fatal();
+                    }
+                    if discard_input {
+                        return Ok(false);
+                    }
 
                     if let ClientToServerMsg::AgentReport(report) = instruction {
                         accept_agent_report(senders.as_ref(), report, |reply| {
@@ -1283,6 +1385,17 @@ pub(crate) fn route_thread_main(
                                         terminal_id: maybe_pane_id,
                                         cli_client_id: is_cli_client.then_some(cli_client_id),
                                     }).with_context(err_context).non_fatal();
+                                    // The session does not end before this has sent the answer.
+                                    let is_blocking_command =
+                                        matches!(action, Action::NewBlockingPane { .. });
+                                    if is_blocking_command {
+                                        session_state
+                                            .write()
+                                            .to_anyhow()
+                                            .context("record a blocking command")?
+                                            .blocking_commands
+                                            .insert(cli_client_id);
+                                    }
                                     match route_action(
                                         action,
                                         client_id,
@@ -1303,6 +1416,14 @@ pub(crate) fn route_thread_main(
                                         Err(e) => {
                                             log::error!("{}", e);
                                         },
+                                    }
+                                    if is_blocking_command {
+                                        session_state
+                                            .write()
+                                            .to_anyhow()
+                                            .context("record the end of a blocking command")?
+                                            .blocking_commands
+                                            .remove(&cli_client_id);
                                     }
                                 }
                             }
@@ -1755,12 +1876,26 @@ pub(crate) fn route_thread_main(
                             if let Some(assets) = state.update_client_assets.get_mut(&client_id) {
                                 assets.defer_cli_switch = false;
                             }
+                            drop(state);
+                            send_to_screen_or_retry_queue!(
+                                senders,
+                                ScreenInstruction::HostTerminalParked(client_id, false),
+                                instruction,
+                                retry_queue
+                            ).with_context(err_context).non_fatal();
                         },
                         ClientToServerMsg::HostTerminalFocusChanged { .. } | ClientToServerMsg::HostTerminalParked => {
                             let focused = matches!(instruction, ClientToServerMsg::HostTerminalFocusChanged { focused: true });
                             if matches!(instruction, ClientToServerMsg::HostTerminalParked) {
                                 session_state.write().to_anyhow().context("track parked terminal")?
                                     .set_parked(client_id, true);
+                                // Without senders, the retry of this whole message below sends it.
+                                if let Some(senders) = senders.as_ref() {
+                                    senders
+                                        .send_to_screen(ScreenInstruction::HostTerminalParked(client_id, true))
+                                        .with_context(err_context)
+                                        .non_fatal();
+                                }
                             }
                             send_to_screen_or_retry_queue!(
                                 senders,

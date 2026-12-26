@@ -112,6 +112,30 @@ struct StoredImage {
 }
 
 impl StoredImage {
+    fn new(rgba: Vec<u8>, (width, height): (u32, u32), lru_stamp: u64) -> Self {
+        StoredImage {
+            image: KittyImage {
+                rgba,
+                width,
+                height,
+                scaled_variants: HashMap::new(),
+                frames: Vec::new(),
+                root_frame_gap_ms: 0,
+                current_frame: 1,
+                animation_state: 0,
+                animation_loop_count: 0,
+            },
+            refcount: 0,
+            lru_stamp,
+            base64_cache: HashMap::new(),
+            fitted: HashMap::new(),
+            fitted_is_hidden: false,
+            raster_revision: 0,
+            pending_invalidation: false,
+            protect_unscaled: false,
+            completed_rgba: None,
+        }
+    }
     fn raster(&self, key: ScaledImageKey) -> Option<&Vec<u8>> {
         let required = self.image.scaled_variants.get(&key);
         required.or_else(|| self.fitted.get(&key))
@@ -151,6 +175,34 @@ impl KittyImageStore {
             fitted_bytes: 0,
             next_placement_uid: 1,
             completed_frame_images: HashSet::new(),
+        }
+    }
+    /// Add the images `ids` of `other` with their ids and sizes, but blank and without the frames
+    /// of an animation. That is all a grid needs to tell how many cells an image takes up. The
+    /// zeroed pages of a blank one cost nothing until something reads them.
+    pub(super) fn add_blank_images(
+        &mut self,
+        other: &Self,
+        ids: impl Iterator<Item = InternalImageId>,
+    ) {
+        self.next_image_id = self.next_image_id.max(other.next_image_id);
+        self.next_placement_uid = self.next_placement_uid.max(other.next_placement_uid);
+        for id in ids {
+            // The grid names its last anonymous image twice.
+            let stored = other.images.get(&id);
+            let Some(stored) = stored.filter(|_| !self.images.contains_key(&id)) else {
+                continue;
+            };
+            let image = &stored.image;
+            let mut blank = StoredImage::new(
+                vec![0; image.rgba.len()],
+                (image.width, image.height),
+                stored.lru_stamp,
+            );
+            blank.refcount = stored.refcount;
+            self.next_lru_stamp = self.next_lru_stamp.max(stored.lru_stamp);
+            self.total_bytes += image.rgba.len();
+            self.images.insert(id, blank);
         }
     }
     pub fn next_placement_uid(&mut self) -> u64 {
@@ -194,31 +246,8 @@ impl KittyImageStore {
         let id = self.next_image_id;
         self.next_image_id += 1;
         let lru_stamp = self.bump_lru();
-        self.images.insert(
-            id,
-            StoredImage {
-                image: KittyImage {
-                    rgba,
-                    width,
-                    height,
-                    scaled_variants: HashMap::new(),
-                    frames: Vec::new(),
-                    root_frame_gap_ms: 0,
-                    current_frame: 1,
-                    animation_state: 0,
-                    animation_loop_count: 0,
-                },
-                refcount: 0,
-                lru_stamp,
-                base64_cache: HashMap::new(),
-                fitted: HashMap::new(),
-                fitted_is_hidden: false,
-                raster_revision: 0,
-                pending_invalidation: false,
-                protect_unscaled: false,
-                completed_rgba: None,
-            },
-        );
+        self.images
+            .insert(id, StoredImage::new(rgba, (width, height), lru_stamp));
         self.total_bytes += size;
         Ok(id)
     }

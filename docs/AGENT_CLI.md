@@ -1015,8 +1015,10 @@ and local input errors also produce a JSON response on stdout and return `1`.
 Malformed CLI arguments still produce plain errors on stderr and return `2`.
 
 `agent read --lines N` returns at most N terminal lines, including output below a
-scrolled viewport. Whitespace-only rows count as blank. Trailing blank rows do not
-count toward the limit. Internal blank rows count and remain in the output.
+scrolled viewport and output that arrived while the pane was scrolled, which the
+pane itself shows only at the bottom. Whitespace-only rows count as blank.
+Trailing blank rows do not count toward the limit. Internal blank rows count and
+remain in the output.
 Leading blank rows in the selected output are removed. Nonblank lines are preserved
 verbatim. An entirely blank terminal returns an empty string. The default is 80, and the accepted range is
 1–100000. Text and JSON responses contain the same retained content.

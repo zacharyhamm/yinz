@@ -385,7 +385,8 @@ impl RemoteHosts {
     ///
     /// Only a cached one: rebuilding a forward that this call built would not fix it, and against
     /// a host that cannot be reached it would cost a second ssh timeout. The same goes for an
-    /// error that `is_answer` says came from the broker, which would only repeat it.
+    /// error that `is_answer` says came from the broker, which would only repeat it. Every other
+    /// pane on the host reads through the same forward, and is disconnected when it is rebuilt.
     fn over_forward<T>(
         &self,
         target: &SshTarget,
@@ -748,6 +749,23 @@ fn start_forward(
     )
 }
 
+/// The broker could not start the pane's command, and said why.
+///
+/// An error type of its own, like [`ResumeRefusedError`], so that [`is_a_real_answer`] can tell it
+/// from a link that failed.
+#[derive(Debug)]
+struct SpawnRefusedError {
+    message: String,
+}
+
+impl std::fmt::Display for SpawnRefusedError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.message)
+    }
+}
+
+impl std::error::Error for SpawnRefusedError {}
+
 /// Say hello, ask for the pane, and wait for the far side to confirm it started.
 fn handshake_and_spawn(
     socket: &UnixStream,
@@ -789,7 +807,10 @@ fn handshake_and_spawn(
                 command: cmd.command.to_string_lossy().to_string(),
             }
             .into()),
-            SpawnFailureKind::Other => Err(anyhow!("{host} could not start the pane: {message}")),
+            SpawnFailureKind::Other => Err(SpawnRefusedError {
+                message: format!("{host} could not start the pane: {message}"),
+            }
+            .into()),
         },
         other => Err(anyhow!(
             "expected a spawn result from {host}, got {other:?}"
@@ -923,14 +944,14 @@ fn check_holder_over(socket: UnixStream, host: &str, pane_token: &str) -> Result
     }
 }
 
-/// Whether the far side answered rather than went missing.
+/// Whether the far side answered a spawn rather than went missing.
 ///
-/// A `YinzError` at this point was rebuilt from a `SpawnFailed` the broker
-/// sent, so a healthy broker is on the other end and a mistyped command is its
-/// answer. Rebuilding the forward under it would spend an ssh to be told the
-/// same thing.
+/// Both errors were built from a `SpawnFailed` the broker sent, so a healthy
+/// broker is on the other end and a command that cannot start is its answer.
+/// Rebuilding the forward under it would spend an ssh to be told the same thing,
+/// and disconnect every other pane that uses the forward.
 fn is_a_real_answer(err: &anyhow::Error) -> bool {
-    err.downcast_ref::<YinzError>().is_some()
+    err.is::<YinzError>() || err.is::<SpawnRefusedError>()
 }
 
 fn read_broker_msg(reader: &mut UnixStream) -> Result<BrokerToServerMsg> {

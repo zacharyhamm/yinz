@@ -609,11 +609,15 @@ struct NotificationController {
     notification_return_retry_until: HashMap<ClientId, Instant>,
     build_notices: HashMap<ClientId, (PluginId, Instant)>,
     notification_policy: notification_policy::NotificationPolicy,
-    /// Toasts committed before any client was ever connected, in arrival order: the session's
-    /// first layout can raise one while its first client is still being registered. They are
-    /// shown to that first client. `None` from then on, so a later attach never replays a toast
-    /// committed while the session was detached; see `commit_notifications`.
-    toasts_before_first_client: Option<Vec<NotificationId>>,
+    /// Notifications committed before any client was ever connected, in arrival order: the
+    /// session's first layout can raise one while its first client is still being registered.
+    /// That client is shown those it gets as toasts, which for desktop delivery depends on what
+    /// it is. `None` from then on, so a later attach never replays a toast committed while the
+    /// session was detached; see `commit_notifications`.
+    toasts_before_first_client: Option<Vec<notification_policy::Held>>,
+    /// Those of them with desktop delivery, while the first client is attached and has not said
+    /// that it is a native window. A terminal never says so, and was not sent them.
+    desktop_held_for_a_window: Option<(ClientId, Vec<notification_policy::Held>)>,
     /// The open notification browser per client in `Notifications` mode. See
     /// `screen::notification_browser`.
     notification_browsers: HashMap<ClientId, notification_browser::NotificationBrowser>,
@@ -654,8 +658,11 @@ struct WarpController {
     /// against this before starting is the only chance to notice in time.
     pending_warps: HashMap<TerminalId, (ParkedPaneWarp, std::time::Instant)>,
     /// Live `PaneWarpHold`s. While any exists, an emptied session keeps its last
-    /// tab and clients, because the pane may still come back.
+    /// tab and clients, because the pane or tab may still come back.
     in_flight_pane_warps: usize,
+    /// Whether the warps that finished since a tab here was last usable all delivered what
+    /// they took. `None` when none has. See `Screen::moved_away`.
+    departures_delivered: Option<bool>,
     /// The same idea as `pending_warps`, keyed by tab id rather than terminal id
     /// because a tab's release is answered once for the whole tab — and carrying
     /// the arrangement, which was worked out before the release so that a tab
@@ -987,6 +994,9 @@ struct ScreenCore {
     /// Whether each client's host terminal currently has keyboard focus, as reported through
     /// DECSET 1004. A client that never reported counts as focused.
     client_host_focused: HashMap<ClientId, bool>,
+    /// Attached clients whose window shows another session. They view nothing here, so they do not
+    /// size what others see. A window can be visible without focus, so this is not derived from it.
+    parked_clients: HashSet<ClientId>,
     /// The notification protocol resolved for each client from `host_notification_protocol`
     /// and its host terminal environment.
     client_notification_protocols: HashMap<ClientId, NotificationProtocol>,
@@ -1535,6 +1545,7 @@ impl Screen {
                 build_notices: HashMap::new(),
                 notification_policy: Default::default(),
                 toasts_before_first_client: Some(vec![]),
+                desktop_held_for_a_window: None,
                 notification_browsers: HashMap::new(),
                 next_notification_id: NotificationId::new(0),
                 notification_position,
@@ -1554,6 +1565,7 @@ impl Screen {
                 released_metadata_bytes: HashMap::new(),
                 staged_metadata: HashMap::new(),
                 in_flight_pane_warps: 0,
+                departures_delivered: None,
                 pending_pane_groups: HashMap::new(),
                 pending_group_placements: HashMap::new(),
                 pending_tab_adoptions: HashMap::new(),
@@ -1742,6 +1754,7 @@ impl Screen {
                 destroyed_panes: HashSet::new(),
                 pane_output_subscriptions: HashMap::new(),
                 client_host_focused: HashMap::new(),
+                parked_clients: HashSet::new(),
                 client_notification_protocols: HashMap::new(),
                 host_notification_protocol,
                 client_timezones: HashMap::new(),
@@ -2322,7 +2335,7 @@ impl Screen {
 
             if !layout_without_client && !self.core.active_tab_ids.contains_key(&client_id) {
                 self.core.connected_clients.borrow_mut().insert(client_id);
-                self.show_toasts_held_for_the_first_client()
+                self.show_toasts_held_for_the_first_client(client_id)
                     .with_context(err_context)?;
             }
 
@@ -4568,6 +4581,7 @@ impl Screen {
                 tiled_panes.into_iter().map(|(_, pane)| pane).collect(),
                 floating_panes.into_iter().map(|(_, pane)| pane).collect(),
             );
+            session_layout_metadata.set_last_tab_free_area(tab.free_tiled_area());
             // Persist the fallback, so derived project names do not replace it on restore.
             let group = self.core.tab_group_ids.get(tab_index).and_then(|id| {
                 self.core
@@ -5170,8 +5184,12 @@ impl Screen {
         }
     }
 
+    /// The protocol to send the client's host notifications with. A native window reports the
+    /// environment it was started from, but it is no host terminal: it can neither assemble an
+    /// OSC 99 notification from its parts nor answer a request, so it is told only what is shown.
     fn notification_protocol_for_client(&self, client_id: &ClientId) -> NotificationProtocol {
-        self.core
+        let protocol = self
+            .core
             .client_notification_protocols
             .get(client_id)
             .copied()
@@ -5180,7 +5198,14 @@ impl Screen {
                     self.core.host_notification_protocol,
                     &BTreeMap::new(),
                 )
-            })
+            });
+        if protocol == NotificationProtocol::Osc99
+            && self.core.native_render_clients.contains_key(client_id)
+        {
+            NotificationProtocol::Osc9
+        } else {
+            protocol
+        }
     }
 
     /// Sends the notifications a pane asked for to every connected client, each in the protocol

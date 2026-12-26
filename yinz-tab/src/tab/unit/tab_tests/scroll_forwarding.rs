@@ -764,3 +764,60 @@ fn output_held_back_by_a_host_query_stays_out_of_a_scrolled_viewport() {
         "{transcript}"
     );
 }
+
+/// The text of a styled dump, which has no control sequences but SGR.
+fn without_styles(dump: &str) -> String {
+    let mut parts = dump.split("\x1b[");
+    let before = parts.next().unwrap_or_default();
+    let after = parts.map(|part| part.split_once('m').expect("only styles in a dump").1);
+    std::iter::once(before).chain(after).collect()
+}
+
+/// `agent read` and `dump-screen --full` return what a pane has printed, also while somebody reads
+/// further up. They leave that reader where they are, and the output still arrives once for them.
+#[test]
+fn a_full_dump_of_a_scrolled_pane_includes_its_queued_output() {
+    type Dump = fn(&mut Tab) -> String;
+    let dumps: [(&str, Dump); 4] = [
+        ("pane ID", |tab| {
+            tab.get_dump_terminal_screen(QUEUE_PANE, true).unwrap()
+        }),
+        ("pane ID with styles", |tab| {
+            tab.get_dump_with_ansi_terminal_screen(QUEUE_PANE, true)
+                .unwrap()
+        }),
+        ("active pane", |tab| {
+            tab.get_dump_active_terminal_screen(QUEUE_CLIENT, true)
+        }),
+        ("active pane with styles", |tab| {
+            tab.get_dump_with_ansi_active_terminal_screen(QUEUE_CLIENT, true)
+        }),
+    ];
+    for (name, dump) in dumps {
+        let mut tab = tab_with_prompt_history();
+        tab.scroll_active_terminal_up_page(QUEUE_CLIENT);
+        let shown = tab.get_dump_terminal_screen(QUEUE_PANE, false).unwrap();
+        for output in ["\r\nstatus 10%", "\r\x1b[2Kstatus 100%\r\n", "QUESTION?"] {
+            tab.handle_pty_bytes(QUEUE_TERMINAL, output.as_bytes().to_vec())
+                .unwrap();
+        }
+        assert_queued(&tab, name);
+
+        let first = dump(&mut tab);
+        let text = without_styles(&first);
+        assert!(
+            text.contains("needle 29\nstatus 100%\nQUESTION?"),
+            "{name}: the dump ends before the output that waits: {text}"
+        );
+        assert_eq!(dump(&mut tab), first, "{name}: a second dump differs");
+        assert!(queue_pane_is_scrolled(&tab), "{name}: the dump scrolled");
+        assert_eq!(
+            tab.get_dump_terminal_screen(QUEUE_PANE, false).unwrap(),
+            shown,
+            "{name}: the dump moved the viewport"
+        );
+
+        tab.clear_active_terminal_scroll(QUEUE_CLIENT).unwrap();
+        assert_eq!(dump(&mut tab), first, "{name}: at the bottom");
+    }
+}

@@ -3,9 +3,9 @@
 use insta::assert_snapshot;
 use yinz_cli::args::CliAction;
 use yinz_integration_tests::{
-    claim_first_terminal_and_wait_for_prompt, col, keys, normalized,
+    claim_first_terminal_and_wait_for_prompt, col, keys, normalized, runner::CliClientHandle,
     split_right_and_wait_for_prompt, start_yinz, tab_bar_shows_no_lone_pane_id, Size, TestRunner,
-    PROMPT, TERMINAL_SIZE,
+    TestSession, PROMPT, TERMINAL_SIZE,
 };
 
 #[test]
@@ -336,6 +336,127 @@ fn a_plain_blocking_command_outlives_an_unrelated_pane_closing() {
     command_terminal.exit(Some(7));
     assert_eq!(blocking_command.wait_for_exit(), 7);
     yinz.quit();
+}
+
+/// Every blocking form also ends when its own pane is closed. The command did not finish, so the
+/// client must not report that it succeeded.
+#[test]
+fn a_blocking_command_ends_when_its_own_pane_is_closed() {
+    type Start = fn(&TestSession, &[&str]) -> CliClientHandle;
+    let mut yinz = start_yinz();
+    claim_first_terminal_and_wait_for_prompt(&yinz);
+
+    for (form, start) in [
+        (
+            "--blocking",
+            TestSession::run_plain_blocking_command as Start,
+        ),
+        (
+            "--block-until-exit",
+            TestSession::run_blocking_command_holding_on_exit,
+        ),
+    ] {
+        let command = start(&yinz, &["blocking-command"]);
+        let terminal = yinz.expect_pty_spawn();
+        yinz.wait_until("blocking command pane appeared", |grid_snapshot| {
+            grid_snapshot.contains("blocking-command")
+        });
+        yinz.run_cli_action(CliAction::ClosePane {
+            pane_ref: None,
+            pane_id: Some(format!("terminal_{}", terminal.terminal_id())),
+        });
+        yinz.wait_until("blocking command pane closed", |grid_snapshot| {
+            !grid_snapshot.contains("blocking-command")
+        });
+        assert_ne!(command.wait_for_exit(), 0, "{form}");
+    }
+    yinz.quit();
+}
+
+/// A command that a signal ends has no exit status. It has still exited, and not successfully.
+#[test]
+fn a_blocking_command_ends_when_a_signal_ends_its_command() {
+    type Start = fn(&TestSession, &[&str]) -> CliClientHandle;
+    let mut yinz = start_yinz();
+    claim_first_terminal_and_wait_for_prompt(&yinz);
+
+    for (form, start) in [
+        // The pane is held when its command exits, so nothing else can end the wait.
+        (
+            "--block-until-exit",
+            TestSession::run_blocking_command_holding_on_exit as Start,
+        ),
+        (
+            "--block-until-exit --close-on-exit",
+            TestSession::run_blocking_command,
+        ),
+        (
+            "--blocking --close-on-exit",
+            TestSession::run_plain_blocking_command,
+        ),
+    ] {
+        let command = start(&yinz, &["blocking-command"]);
+        yinz.expect_pty_spawn().exit(None);
+        assert_ne!(command.wait_for_exit(), 0, "{form}");
+    }
+    yinz.quit();
+}
+
+/// A pane that starts suspended is held before its command has run. That is not an exit, so the
+/// client keeps waiting and answers with the status of the run that follows.
+#[test]
+fn a_blocking_command_that_starts_suspended_waits_for_its_first_run() {
+    let mut yinz = start_yinz();
+    claim_first_terminal_and_wait_for_prompt(&yinz);
+
+    let command = yinz.run_suspended_blocking_command(&["suspended-command"]);
+    yinz.wait_until("suspended command pane waiting to run", |grid_snapshot| {
+        grid_snapshot.contains("<Ctrl-c>")
+    });
+    assert!(
+        !command.is_finished(),
+        "the client returned before its command ran"
+    );
+
+    yinz.send_stdin(&keys::ENTER);
+    yinz.expect_pty_spawn().exit(Some(3));
+    // A client released by the suspended start would have answered with a failure of its own.
+    assert_eq!(command.wait_for_exit(), 3);
+    yinz.quit();
+}
+
+/// The last pane of a session takes the session with it. The status of its command comes from the
+/// thread that serves the client and the end of the session from the server's main loop, and the
+/// status has to win however late that thread gets to run.
+#[test]
+fn a_blocking_command_in_the_last_pane_answers_before_the_session_ends() {
+    for exit_status in [0, 3] {
+        let mut yinz = start_yinz();
+        let shell = claim_first_terminal_and_wait_for_prompt(&yinz);
+        let command = yinz.run_plain_blocking_command(&["blocking-command"]);
+        let terminal = yinz.expect_pty_spawn();
+        yinz.run_cli_action(CliAction::ClosePane {
+            pane_ref: None,
+            pane_id: Some(format!("terminal_{}", shell.terminal_id())),
+        });
+        yinz.wait_until("only the blocking command left", |grid_snapshot| {
+            !grid_snapshot.contains("$ ") && grid_snapshot.contains("blocking-command")
+        });
+
+        // The pane's ID is the first part of the answer. The status follows it.
+        let (answering, release) = yinz.hold_next_client_log();
+        terminal.exit(Some(exit_status));
+        answering
+            .recv_timeout(yinz_integration_tests::default_timeout())
+            .unwrap();
+        yinz.wait_until("the session told its window that it ended", |s| {
+            s.contains("Bye from Yinz!")
+        });
+        release.send(()).unwrap();
+
+        assert_eq!(command.wait_for_exit(), exit_status);
+        yinz.wait_for_exit();
+    }
 }
 
 /// `yinz events` streams the session's state as it changes: a subscriber starts from the

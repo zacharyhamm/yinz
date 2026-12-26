@@ -27,7 +27,7 @@
 use std::path::PathBuf;
 
 use yinz_types::geometry::PercentOrFixed;
-use yinz_types::pane_size::Size;
+use yinz_types::pane_size::{Size, Viewport};
 use {
     crate::session_serialization::get_floating_panes_layout_from_panegeoms,
     crate::session_serialization::tiled_layout_from_panegeoms_lossy,
@@ -90,21 +90,24 @@ fn is_plugin(manifest: &PaneLayoutManifest) -> bool {
 
 /// Build a tab's layout and work out which pane fills each of its slots.
 ///
+/// `free_area` is what the tiled panes leave free, if all of them are bars.
+///
 /// `viewport` is the size the tab is being taken *from*, needed to express
 /// floating panes as fractions of it rather than as the cell counts they
 /// currently occupy.
 pub fn layout_for_warped_tab(
     tiled: &[PaneLayoutManifest],
     floating: &[PaneLayoutManifest],
+    free_area: Option<Viewport>,
     viewport: Size,
 ) -> Result<WarpedTabLayout, String> {
-    let all_tiled_order = tiled_slot_order(tiled)?;
+    let all_tiled_order = tiled_slot_order(tiled, free_area)?;
     let tiled_order = all_tiled_order
         .iter()
         .copied()
         .filter(|i| !is_plugin(&tiled[*i]))
         .collect();
-    let tiled_layout = tiled_layout_from_panegeoms_lossy(&tiled.to_vec());
+    let tiled_layout = tiled_layout_from_panegeoms_lossy(tiled, free_area);
 
     let mut floating_layout = get_floating_panes_layout_from_panegeoms(floating);
     scale_floating_to_viewport(&mut floating_layout, viewport);
@@ -133,7 +136,10 @@ pub fn layout_for_warped_tab(
 /// consumed in. Deriving the order from the layout rather than assuming the two
 /// traversals agree is the point: if they ever stop agreeing, this notices
 /// instead of silently swapping two panes.
-fn tiled_slot_order(tiled: &[PaneLayoutManifest]) -> Result<Vec<usize>, String> {
+fn tiled_slot_order(
+    tiled: &[PaneLayoutManifest],
+    free_area: Option<Viewport>,
+) -> Result<Vec<usize>, String> {
     // There is no layout that describes no panes: the smallest one describes a
     // single empty pane, so an empty tab would arrive with one slot the queue
     // has nothing to fill. Refused rather than reconstructed, because a tab with
@@ -159,7 +165,7 @@ fn tiled_slot_order(tiled: &[PaneLayoutManifest]) -> Result<Vec<usize>, String> 
     // The same builder the real layout goes through, on the same geometry: the
     // markers change what is *in* the leaves, never where they are, so both take
     // the same branch and this order describes the layout that travels.
-    let probe = tiled_layout_from_panegeoms_lossy(&marked);
+    let probe = tiled_layout_from_panegeoms_lossy(&marked, free_area);
     let order: Vec<usize> = probe
         .extract_run_instructions()
         .iter()

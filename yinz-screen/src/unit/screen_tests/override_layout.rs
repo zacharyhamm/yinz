@@ -1349,6 +1349,8 @@ fn startup_rejects_inherited_metadata_before_opening_any_tabs() {
     screen.core.bus.senders.to_server = Some(SenderWithContext::new(tx));
     let pending = screen.core.bus.senders.initial_tabs_pending.clone();
     pending.store(true, std::sync::atomic::Ordering::Release);
+    let layout_pending = screen.core.bus.senders.initial_layout_pending.clone();
+    layout_pending.store(true, std::sync::atomic::Ordering::Release);
     let tab = InitialTab {
         name: None,
         tiled: Some(Default::default()),
@@ -1375,6 +1377,8 @@ fn startup_rejects_inherited_metadata_before_opening_any_tabs() {
     assert!(rx.try_iter().any(|(op, _)| matches!(op, ServerInstruction::OpeningLayoutFailed { client_id, cause } if client_id == client && cause.contains("4 MiB"))));
     // A background session outlives this if its creator has left, and must accept plugin requests.
     assert!(!pending.load(std::sync::atomic::Ordering::Acquire));
+    // Nor may what its next client types wait for tabs that are not coming.
+    assert!(!layout_pending.load(std::sync::atomic::Ordering::Acquire));
 }
 
 /// Another client's tab can open before the initial ones and keep the session running.
@@ -1485,6 +1489,81 @@ fn initial_tabs_stay_pending_until_the_plugin_queue_holds_all_of_them() {
         );
         drop(screen);
         assert_eq!(plugins.join().unwrap(), 2);
+    }
+}
+
+/// The router holds what a client types during startup until the initial tabs are laid out. It must
+/// not hold it for a tab that is not coming, whatever became of that tab.
+#[test]
+fn typing_is_held_while_an_initial_tab_is_loading_and_no_longer() {
+    use crate::screen::thread_main::{process_instruction, EventLoopState};
+    use std::sync::atomic::Ordering;
+    use yinz_bus::screen::{ApplyLayoutRequest, InitialTab, InitialTabOrigin};
+    let client_id = ClientId::new(1);
+    let lands = |tab: u32| {
+        ScreenInstruction::ApplyLayout(Box::new(ApplyLayoutRequest {
+            layout: TiledPaneLayout::default(),
+            floating_panes_layout: vec![],
+            new_pane_pids: vec![(TerminalId::new(tab), None)],
+            new_floating_pane_pids: vec![],
+            adopted_terminals: vec![],
+            new_plugin_ids: HashMap::new(),
+            tab_id: TabId::new(tab as usize),
+            should_change_focus_to_new_tab: tab == 0,
+            client_id,
+            completion_tx: None,
+            blocking_terminal: None,
+        }))
+    };
+    let fails = |tab| ScreenInstruction::LayoutSpawnFailed(TabId::new(tab), None);
+    for (case, outcomes) in [
+        ("both land", [lands(0), lands(1)]),
+        ("the first fails", [fails(0), lands(1)]),
+        ("the second fails", [lands(0), fails(1)]),
+        ("both fail", [fails(0), fails(1)]),
+    ] {
+        let mut screen = create_fixed_size_screen();
+        let mut state = EventLoopState::default();
+        let senders = screen.core.bus.senders.clone();
+        senders.initial_tabs_pending.store(true, Ordering::Release);
+        senders
+            .initial_layout_pending
+            .store(true, Ordering::Release);
+        let held = || senders.initial_layout_pending.load(Ordering::Acquire);
+        let mut process = |instruction| {
+            assert!(process_instruction(&mut screen, &mut state, instruction)
+                .unwrap()
+                .is_continue());
+        };
+        // Startup has sent this ahead of the tabs. None exist yet, but they are coming.
+        process(ScreenInstruction::SetClientConnection {
+            client_id,
+            over_ssh: None,
+            over_quic: None,
+        });
+        assert!(held(), "{case}: before the tabs open");
+        let tab = InitialTab {
+            name: None,
+            tiled: Some(TiledPaneLayout::default()),
+            floating: vec![],
+            completion: None,
+        };
+        process(ScreenInstruction::OpenInitialTabs {
+            origin: InitialTabOrigin::Startup,
+            cwd: None,
+            default_shell: None,
+            tabs: vec![tab.clone(), tab],
+            swap_tiled: vec![],
+            swap_floating: vec![],
+            focused: TabPosition::new(0),
+            client_id,
+        });
+        assert!(held(), "{case}: both tabs are loading");
+        let [first, second] = outcomes;
+        process(first);
+        assert!(held(), "{case}: one tab is loading");
+        process(second);
+        assert!(!held(), "{case}: no tab is loading");
     }
 }
 

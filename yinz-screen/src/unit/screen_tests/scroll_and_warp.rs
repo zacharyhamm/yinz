@@ -1215,6 +1215,140 @@ fn the_sessions_only_pane_can_be_warped() {
     }
 }
 
+/// The destination can still refuse the tab, and then this session must be there to take it back.
+#[test]
+fn a_tab_warp_keeps_the_session_open_until_its_hold_drops() {
+    let mut screen = create_new_screen(Size { cols: 80, rows: 24 }, false, false);
+    new_tab(&mut screen, 1, TabId::new(0));
+    let (to_pty, _pty): ChannelWithContext<PtyInstruction> = channels::unbounded();
+    screen.core.bus.senders.to_pty = Some(SenderWithContext::new(to_pty));
+    let (to_server, server): ChannelWithContext<ServerInstruction> = channels::unbounded();
+    screen.core.bus.senders.to_server = Some(SenderWithContext::new(to_server));
+    let (response_tx, response_rx) = crossbeam::channel::unbounded();
+    screen
+        .warp_tab(
+            true,
+            true,
+            true,
+            true,
+            Some(TabId::new(0)),
+            ClientId::new(1),
+            response_tx,
+            warp_deadline(),
+        )
+        .expect("start warp");
+    screen.tab_released_for_warp(
+        TabId::new(0),
+        vec![(
+            TerminalId::new(1),
+            Ok(released_for_warp(ReleasedPane::Local(ReleasedPtyHost {
+                host_id: SupervisorId::new("host-1"),
+                host_pid: ProcessId::new(1),
+                control_socket: Some(PathBuf::from("/tmp/warp-test.sock")),
+            }))),
+        )],
+    );
+    let (_payload, hold) = response_rx
+        .try_recv()
+        .expect("warp response")
+        .expect("warped tab");
+    screen
+        .settle_tabs()
+        .expect("retain the rollback destination");
+    assert!(
+        !server
+            .try_iter()
+            .any(|(instruction, _)| matches!(instruction, ServerInstruction::Render(None))),
+        "the session ended before the other one had taken its tab"
+    );
+    let id = hold.id();
+    drop(hold);
+    // Stands in for the `PaneWarpFinished` the dropped hold sends.
+    screen.warp.finish_pane_warp(id, true);
+    screen.settle_tabs().expect("close the emptied session");
+    assert!(screen.core.tabs.is_empty());
+    assert!(server
+        .try_iter()
+        .any(|(instruction, _)| matches!(instruction, ServerInstruction::SessionMovedAway)));
+}
+
+/// What a session saved is given up only when all of it is certain to run on elsewhere.
+#[test]
+fn a_session_emptied_by_warps_ends_without_its_save_only_when_every_pane_arrived() {
+    for (delivered, serialized, hidden_terminal, moved_away) in [
+        (&[true][..], true, false, true),
+        (&[true, true], true, false, true),
+        // The caller left, or the destination refused and the rollback failed.
+        (&[false], true, false, false),
+        (&[false, true], true, false, false),
+        (&[true, false], true, false, false),
+        (&[true], false, false, false),
+        (&[true], true, true, false),
+    ] {
+        let case = format!("{delivered:?} {serialized} {hidden_terminal}");
+        let mut screen = create_new_screen(Size { cols: 80, rows: 24 }, false, false);
+        new_tab(&mut screen, 1, TabId::new(0));
+        screen.core.session_serialization = serialized;
+        let (to_server, server): ChannelWithContext<ServerInstruction> = channels::unbounded();
+        screen.core.bus.senders.to_server = Some(SenderWithContext::new(to_server));
+        let tab = screen.core.tabs.get_mut(&TabId::new(0)).unwrap();
+        if hidden_terminal {
+            tab.suppress_pane(PaneId::Terminal(TerminalId::new(1)), None);
+        } else {
+            tab.extract_warp_panes(&[PaneId::Terminal(TerminalId::new(1))]);
+        }
+
+        screen.warp.in_flight_pane_warps = delivered.len();
+        for delivered in delivered {
+            assert!(!screen.core.tabs.is_empty(), "{case}: ended too early");
+            screen.warp.finish_pane_warp(0, *delivered);
+            screen.settle_tabs().unwrap();
+        }
+        assert!(screen.core.tabs.is_empty(), "{case}");
+        let ends: Vec<_> = server
+            .try_iter()
+            .filter_map(|(instruction, _)| match instruction {
+                ServerInstruction::SessionMovedAway => Some(true),
+                ServerInstruction::Render(None) => Some(false),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ends, [moved_away], "{case}");
+    }
+}
+
+/// Another pane was there when the first arrived, and its program ends later. The session then
+/// ends for its own reasons, though no terminal is left and all that ever departed arrived.
+#[test]
+fn a_session_that_outlives_a_warp_keeps_its_save_when_it_ends() {
+    let mut screen = create_new_screen(Size { cols: 80, rows: 24 }, false, false);
+    new_tab(&mut screen, 1, TabId::new(0));
+    let (to_server, server): ChannelWithContext<ServerInstruction> = channels::unbounded();
+    screen.core.bus.senders.to_server = Some(SenderWithContext::new(to_server));
+    screen.warp.in_flight_pane_warps = 1;
+    screen.warp.finish_pane_warp(0, true);
+    screen.settle_tabs().unwrap();
+    assert_eq!(screen.core.tabs.len(), 1);
+
+    screen
+        .core
+        .tabs
+        .get_mut(&TabId::new(0))
+        .unwrap()
+        .close_pane(PaneId::Terminal(TerminalId::new(1)), false, None);
+    screen.settle_tabs().unwrap();
+    assert!(screen.core.tabs.is_empty());
+    let ends: Vec<_> = server
+        .try_iter()
+        .filter_map(|(instruction, _)| match instruction {
+            ServerInstruction::SessionMovedAway => Some("moved away"),
+            ServerInstruction::Render(None) => Some("ended"),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ends, ["ended"]);
+}
+
 #[test]
 fn a_pane_released_after_its_caller_left_is_taken_back_with_its_hold() {
     let mut screen = create_new_screen(Size { cols: 80, rows: 24 }, false, false);
@@ -1389,7 +1523,7 @@ fn closing_a_pending_group_tab_releases_its_warp_hold() {
     assert!(response_rx.try_recv().unwrap().is_err());
     assert!(receiver
         .try_iter()
-        .any(|(instruction, _)| matches!(instruction, ScreenInstruction::PaneWarpFinished(_))));
+        .any(|(instruction, _)| matches!(instruction, ScreenInstruction::PaneWarpFinished { .. })));
 }
 
 #[test]
@@ -4903,7 +5037,10 @@ fn a_pane_warp_keeps_the_last_tab_until_its_hold_drops() {
     let thread = mock.run(None, vec![]);
     // An unmatched finish is logged, not allowed to wrap the count.
     mock.to_screen
-        .send(ScreenInstruction::PaneWarpFinished(0))
+        .send(ScreenInstruction::PaneWarpFinished {
+            id: 0,
+            delivered: false,
+        })
         .unwrap();
     let (reply, released) = yinz_bus::warp::pane_warp_reply();
     mock.to_screen
@@ -5711,14 +5848,14 @@ fn pane_metadata_reservations_survive_overlapping_warps_and_held_rollback() {
         .update_pane_metadata(competing, "x".into(), Some(3.into()))
         .is_err());
     drop(outgoing.pop().unwrap());
-    let (ScreenInstruction::PaneWarpFinished(id), _) = messages
+    let (ScreenInstruction::PaneWarpFinished { id, delivered }, _) = messages
         .try_iter()
-        .find(|(msg, _)| matches!(msg, ScreenInstruction::PaneWarpFinished(_)))
+        .find(|(msg, _)| matches!(msg, ScreenInstruction::PaneWarpFinished { .. }))
         .unwrap()
     else {
         unreachable!()
     };
-    screen.warp.finish_pane_warp(id);
+    screen.warp.finish_pane_warp(id, delivered);
     assert!(screen
         .update_pane_metadata(competing, "x".into(), Some(3.into()))
         .unwrap());

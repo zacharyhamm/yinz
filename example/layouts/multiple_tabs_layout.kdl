@@ -38,6 +38,7 @@ layout {
             pane size="20%" {
                 plugin location="yinz:strider"
             }
+            // A percentage is a share of the split that directly holds the pane, not of the tab.
             pane size="80%" split_direction="Horizontal" {
                 pane size="50%"
                 pane size="50%"

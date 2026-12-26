@@ -90,7 +90,8 @@ impl SwapLayouts {
             ..Default::default()
         }
     }
-    pub fn set_base_layout(&mut self, layout: (TiledPaneLayout, Vec<FloatingPaneLayout>)) {
+    pub fn set_base_layout(&mut self, mut layout: (TiledPaneLayout, Vec<FloatingPaneLayout>)) {
+        layout.0.remove_free_area_mark();
         let mut base_swap_tiled_layout = BTreeMap::new();
         let mut base_swap_floating_layout = BTreeMap::new();
         let tiled_panes_count = layout.0.pane_count();
@@ -151,6 +152,9 @@ impl SwapLayouts {
     }
     pub fn reset_floating_damage(&mut self) {
         self.is_floating_damaged = false;
+    }
+    pub fn reset_tiled_damage(&mut self) {
+        self.is_tiled_damaged = false;
     }
     pub fn is_floating_damaged(&self) -> bool {
         self.is_floating_damaged

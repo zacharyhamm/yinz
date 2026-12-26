@@ -16,6 +16,7 @@ use crate::resize_pty;
 use tiled_pane_grid::{split, TiledPaneGrid, RESIZE_PERCENT};
 
 use crate::{
+    layout_applier::offset_viewport_for_ui_panes,
     os_input_output::TerminalIo,
     output::Output,
     pane::{
@@ -109,7 +110,22 @@ fn display_area_viewport(display_area: &Rc<Cell<Size>>) -> Viewport {
 /// because a plugin only reports it once it has loaded, and until then we'd be calculating (and
 /// sending to the pty) wrong sizes for the other panes in this tab.
 pub fn is_ui_pane(pane: &(impl TiledGridPane + ?Sized)) -> bool {
-    !pane.selectable() || (pane.borderless() && matches!(pane.pid(), PaneId::Plugin(_)))
+    pane.is_bar() || (pane.borderless() && matches!(pane.pid(), PaneId::Plugin(_)))
+}
+
+fn overlap(a: &Viewport, b: &Viewport) -> bool {
+    a.x < b.x + b.cols && b.x < a.x + a.cols && a.y < b.y + b.rows && b.y < a.y + a.rows
+}
+
+/// Whether none of `panes` is content: at most bars whose plugins said that they cannot be selected,
+/// or have yet to say so in a restored tab. Unlike [`is_ui_pane`], this leaves out a borderless
+/// plugin pane that can be, which may be all the content a tab has.
+///
+/// Every pane that cannot be selected counts as a bar. Content that its plugin made unselectable
+/// looks the same as a side bar with a share of the width, so it does not grow over the area that
+/// the last selectable pane leaves.
+fn only_bars<'p, G: TiledGridPane + ?Sized + 'p>(panes: impl IntoIterator<Item = &'p G>) -> bool {
+    panes.into_iter().all(TiledGridPane::is_bar)
 }
 
 /// What decides how many rows the builtin tab bar takes.
@@ -428,19 +444,45 @@ impl TiledPanes {
     /// Only UI panes that do not touch the viewport remain, such as the UI panes a warp leaves
     /// behind when it takes a tab's last content pane, or the tab and status bars of a new tab
     /// before their plugins have loaded and marked themselves unselectable.
-    pub fn has_no_content_in_viewport(&self) -> bool {
+    fn has_no_content_in_viewport(&self) -> bool {
         let viewport = self.context.viewport.get();
         self.panes.values().all(|pane| {
-            let geom = pane.current_geom();
-            let overlaps = geom.x < viewport.x + viewport.cols
-                && viewport.x < geom.x + geom.cols.as_usize()
-                && geom.y < viewport.y + viewport.rows
-                && viewport.y < geom.y + geom.rows.as_usize();
-            is_ui_pane(pane.as_ref()) && !overlaps
+            is_ui_pane(pane.as_ref()) && !overlap(&viewport, &pane.current_geom().into())
         })
     }
-    pub fn has_room_for_new_pane(&mut self) -> bool {
+    /// Only the tab and status bars remain, or nothing does. A tab stays open like this for its
+    /// floating panes. The bars mostly leave the area between them free, but unselectable panes can
+    /// also cover the whole tab: only [`free_area`](Self::free_area) says whether there is one.
+    pub fn has_only_bars(&self) -> bool {
+        only_bars(self.panes.values().map(|pane| pane.as_ref()))
+    }
+    /// The area that the next pane gets to itself, if no content pane is in the grid.
+    pub fn free_area(&self) -> Option<Viewport> {
         if self.has_no_content_in_viewport() {
+            return Some(self.context.viewport.get());
+        }
+        if !self.has_only_bars() {
+            return None;
+        }
+        // The viewport can still include a bar that borders another one, such as a side bar below
+        // the tab bar. Each pass takes away the bars that reach across what the last one left.
+        let bars: Vec<Viewport> = self
+            .panes
+            .values()
+            .map(|pane| pane.current_geom().into())
+            .collect();
+        let mut area = display_area_viewport(&self.context.display_area);
+        loop {
+            let previous = area;
+            offset_viewport_for_ui_panes(&mut area, &bars);
+            if area == previous {
+                break;
+            }
+        }
+        bars.iter().all(|bar| !overlap(&area, bar)).then_some(area)
+    }
+    pub fn has_room_for_new_pane(&mut self) -> bool {
+        if self.free_area().is_some() {
             return true;
         }
         let cursor_height_width_ratio = self.cursor_height_width_ratio();
@@ -535,16 +577,10 @@ impl TiledPanes {
         should_relayout: bool,
         client_id: Option<ClientId>,
     ) -> Option<Box<dyn Pane>> {
-        if self.has_no_content_in_viewport() {
+        if let Some(area) = self.free_area() {
             // A warp can leave an empty tab or only UI panes outside the viewport.
-            let viewport = self.context.viewport.get();
-            let mut geom = PaneGeom::from(&Size {
-                rows: viewport.rows,
-                cols: viewport.cols,
-            });
-            geom.x = viewport.x;
-            geom.y = viewport.y;
-            pane.set_geom(geom);
+            let bars: Vec<PaneGeom> = self.panes.values().map(|bar| bar.current_geom()).collect();
+            pane.set_geom(PaneGeom::filling(area, &bars));
             self.panes.insert(pane_id, pane);
             return None;
         }
@@ -564,7 +600,7 @@ impl TiledPanes {
         pane_id: PaneId,
         pane: Box<dyn Pane>,
     ) -> Option<Box<dyn Pane>> {
-        if self.has_no_content_in_viewport() {
+        if self.free_area().is_some() {
             return self.add_pane(pane_id, pane, true, None);
         }
         self.add_pane_without_stack_fallback(pane_id, pane, true, false)

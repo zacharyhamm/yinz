@@ -610,6 +610,7 @@ impl PendingSwitch {
             messages: started.messages,
             mouse_mode: true,
             reload: false,
+            attention: false,
             restart: None,
             attempt: Some(Attempt {
                 number,
@@ -713,6 +714,7 @@ impl PendingSwitch {
             messages: started.messages,
             mouse_mode: true,
             reload: false,
+            attention: false,
             restart: None,
             attempt: None,
             remote: Some(StagedRemote {

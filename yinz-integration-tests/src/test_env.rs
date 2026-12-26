@@ -306,19 +306,14 @@ pub fn write_config(session_name: &str, extra_config_kdl: &str) -> PathBuf {
 /// does not stand in for. `HOME` is the test root's by then, so there is no user
 /// config to trip over.
 ///
-/// Under `target/` rather than under the test root, which is the one thing here
-/// that is not about Git: a plugin's `run_command` has its cwd put through
-/// `translate_plugin_path`, which rewrites anything under `/tmp` into the
-/// plugin's own sandboxed tmp folder. The whole test root is under `/tmp`, so a
-/// checkout there would be probed at a path that does not exist.
+/// The test root is under `/tmp`, so a test that waits for a branch or a project
+/// name here also shows that the builtins' probes reach the host's `/tmp`, and
+/// not the folder that an external plugin has under that name.
 ///
 /// The commit matters. `git rev-parse --abbrev-ref HEAD` cannot resolve an
 /// unborn branch, so a repository with none reports no branch at all.
 pub fn write_git_repository(name: &str, branch: &str) -> PathBuf {
-    init();
-    let root = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../target/test-git"))
-        .join(std::process::id().to_string())
-        .join(name);
+    let root = init().join("git").join(name);
     // A rerun in the same process must not inherit the last one's history.
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();

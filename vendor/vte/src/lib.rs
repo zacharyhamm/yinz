@@ -51,7 +51,7 @@ const MAX_OSC_RAW: usize = 1024;
 ///
 /// Generic over the value for the size of the raw Operating System Command
 /// buffer. Only used when the `std` feature is not enabled.
-#[derive(Default)]
+#[derive(Clone, Default)]
 #[cfg_attr(
     all(feature = "std", feature = "serde"),
     derive(serde::Serialize, serde::Deserialize)
@@ -716,7 +716,7 @@ impl<const OSC_RAW_BUF_SIZE: usize> Parser<OSC_RAW_BUF_SIZE> {
                 let valid_bytes = err.valid_up_to();
                 // If we have any valid bytes, that means we partially copied another
                 // utf8 character into `partial_utf8`. Since we only care about the
-                // first character, we just ignore the rest.
+                // first character, we leave the rest to be read again.
                 if valid_bytes > 0 {
                     let c = unsafe {
                         let parsed = str::from_utf8_unchecked(&self.partial_utf8[..valid_bytes]);
@@ -726,7 +726,7 @@ impl<const OSC_RAW_BUF_SIZE: usize> Parser<OSC_RAW_BUF_SIZE> {
                     performer.print(c);
 
                     self.partial_utf8_len = 0;
-                    return valid_bytes - old_bytes;
+                    return c.len_utf8() - old_bytes;
                 }
 
                 match err.error_len() {
@@ -1494,6 +1494,26 @@ mod tests {
         assert_eq!(dispatcher.dispatched.len(), 2);
         assert_eq!(dispatcher.dispatched[0], Sequence::Print('ĸ'));
         assert_eq!(dispatcher.dispatched[1], Sequence::Print('🎉'));
+    }
+
+    #[test]
+    fn partial_utf8_before_ascii_and_partial_utf8() {
+        // The rest of the first character is copied together with the ASCII character and the
+        // first byte of the last one.
+
+        // "été"
+        const INPUT: &[u8] = b"\xC3\xA9t\xC3\xA9";
+
+        let mut dispatcher = Dispatcher::default();
+        let mut parser = Parser::new();
+
+        parser.advance(&mut dispatcher, &INPUT[..1]);
+        parser.advance(&mut dispatcher, &INPUT[1..]);
+
+        assert_eq!(dispatcher.dispatched.len(), 3);
+        assert_eq!(dispatcher.dispatched[0], Sequence::Print('é'));
+        assert_eq!(dispatcher.dispatched[1], Sequence::Print('t'));
+        assert_eq!(dispatcher.dispatched[2], Sequence::Print('é'));
     }
 
     #[test]

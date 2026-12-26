@@ -110,8 +110,9 @@ pub struct CommandToRun {
     pub args: Vec<String>,
     /// Where to start the command. Locally, `/host`, `/data`, `/cache` and `/tmp`
     /// name the plugin mounts and a relative path is joined onto the plugin's
-    /// cwd. With a remote `target`, the path is interpreted on that machine
-    /// exactly as written, and `None` means the login directory there.
+    /// cwd. For a builtin only `/host` is a mount. With a remote `target`, the
+    /// path is interpreted on that machine exactly as written, and `None` means
+    /// the login directory there.
     pub cwd: Option<PathBuf>,
     /// The machine the command runs on.
     pub target: PaneTarget,

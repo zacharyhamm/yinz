@@ -9,6 +9,10 @@ use yinz_types::internal_ids::PluginId;
 use yinz_types::notifications::{NotificationDecision, NotificationDelivery, NotificationSource};
 
 const POLICY: PluginId = PluginId::new(42);
+const SIZE: Size = Size {
+    cols: 121,
+    rows: 20,
+};
 
 fn policy_screen() -> (Screen, ServerReceiver, PluginReceiver, PluginInstanceId) {
     let (mut screen, _held, server) = create_new_screen_with_capture(
@@ -1371,6 +1375,154 @@ fn a_toast_raised_before_the_first_client_is_shown_to_that_client_only() {
         "a reattach must not replay toasts: {:?}",
         shown(&screen)
     );
+}
+
+fn become_native_window(screen: &mut Screen, client: ClientId) {
+    use yinz_types::render_negotiation::{Offer, Request};
+    screen
+        .negotiate_render(client, Request::Offer(Offer::reader(None)))
+        .unwrap();
+    assert!(screen.core.native_render_clients.contains_key(&client));
+}
+
+/// What is sent to the clients' desktops, and what is recorded, does not depend on the toast.
+#[test]
+fn desktop_delivery_is_also_a_toast_while_a_native_window_is_attached() {
+    let window = ClientId::new(2);
+    let deliver = |clients: &str, decision: NotificationDecision| {
+        let (mut screen, server, _plugins, instance) = policy_screen();
+        if clients != "terminal" {
+            screen.set_client_size(window, SIZE).unwrap();
+            screen.add_client(window).unwrap();
+            become_native_window(&mut screen, window);
+        }
+        match clients {
+            "window left" => screen.remove_client(window).unwrap(),
+            "window shows another session" => screen.set_client_parked(window, true).unwrap(),
+            "window, nothing forwarded" => {
+                screen.set_host_notification_protocol(HostNotificationProtocol::Off);
+            },
+            _ => {},
+        }
+        screen.forward_desktop_notifications(
+            vec![PendingNotification::Osc9 {
+                body: "build finished".into(),
+            }],
+            TerminalId::new(1),
+        );
+        while server.try_recv().is_ok() {}
+        decide(&mut screen, 0, instance, decision);
+        let sent = server.try_iter().find_map(|(instruction, _)| {
+            let ServerInstruction::DesktopNotification(clients) = instruction else {
+                return None;
+            };
+            clients.get(&ClientId::new(1)).cloned()
+        });
+        let record = &screen.notices.notification_history[0].info;
+        (
+            screen
+                .notices
+                .notifications
+                .iter()
+                .map(|toast| toast.text.clone())
+                .collect::<Vec<_>>(),
+            sent,
+            record.outcome.as_ref().unwrap().delivery,
+        )
+    };
+    let both = NotificationDecision::Replace {
+        title: None,
+        body: None,
+        delivery: Some(NotificationDelivery::Both),
+    };
+    let toast = vec!["build finished".to_owned()];
+
+    let (toasts, sent, delivery) = deliver("terminal", NotificationDecision::Pass);
+    assert!(toasts.is_empty(), "{toasts:?}");
+    assert!(sent.as_deref().unwrap().contains("build finished"));
+    assert_eq!(delivery, NotificationDelivery::Desktop);
+    assert_eq!(
+        deliver("terminal and window", NotificationDecision::Pass),
+        (toast.clone(), sent.clone(), delivery)
+    );
+    assert_eq!(
+        deliver("window left", NotificationDecision::Pass),
+        (vec![], sent.clone(), delivery)
+    );
+    // The terminal has its host notification, and the window does not show this session.
+    assert_eq!(
+        deliver("window shows another session", NotificationDecision::Pass),
+        (vec![], sent.clone(), delivery)
+    );
+    assert_eq!(
+        deliver("window, nothing forwarded", NotificationDecision::Pass),
+        (vec![], None, delivery)
+    );
+    let suppressed = deliver("terminal and window", NotificationDecision::Suppress);
+    assert_eq!((suppressed.0, suppressed.1), (vec![], None));
+    assert_eq!(deliver("terminal and window", both).0, toast);
+}
+
+/// As `a_toast_raised_before_the_first_client_is_shown_to_that_client_only`, for a notification
+/// that only a window needs to be shown. A window that starts the session can say what it is
+/// before its layout lands; one that attaches says so afterwards. It does not wait for hours in
+/// a session that nobody has attached to.
+#[test]
+fn a_desktop_notification_from_before_the_first_client_waits_for_a_window() {
+    let client = ClientId::new(1);
+    let shown = |(negotiates_after, protocol, waited): (
+        Option<bool>,
+        HostNotificationProtocol,
+        Duration,
+    )| {
+        let (mut screen, _held, _server) =
+            create_new_screen_with_capture(SIZE, true, true, true, true);
+        screen.set_host_notification_protocol(protocol);
+        let (tx, _plugin_receiver) = channels::unbounded();
+        screen.core.bus.senders.to_plugin = Some(SenderWithContext::new(tx));
+        screen.forward_desktop_notifications(
+            vec![PendingNotification::Osc9 {
+                body: "before anyone".into(),
+            }],
+            TerminalId::new(1),
+        );
+        assert!(screen.notices.notifications.is_empty());
+        screen.core.pinned_now = Some(Instant::now() + waited);
+        screen.set_client_size(client, SIZE).unwrap();
+        if negotiates_after == Some(false) {
+            become_native_window(&mut screen, client);
+        }
+        // `apply_layout` registers the session's first client.
+        new_tab(&mut screen, 1, TabId::new(0));
+        if negotiates_after == Some(true) {
+            assert!(screen.notices.notifications.is_empty());
+            become_native_window(&mut screen, client);
+        }
+        let shown = screen.notices.notifications.len();
+        screen.remove_client(client).unwrap();
+        screen.notices.notifications.clear();
+        screen.set_client_size(client, SIZE).unwrap();
+        screen.add_client(client).unwrap();
+        become_native_window(&mut screen, client);
+        assert!(
+            screen.notices.notifications.is_empty(),
+            "a later window must not be shown what the first client was told"
+        );
+        shown
+    };
+    use HostNotificationProtocol::{Auto, Off};
+    // A toast is gone after ten seconds in the configuration these screens have.
+    let [soon, late] = [2, 10].map(Duration::from_secs);
+    let clients = [
+        (None, Auto, soon),
+        (Some(false), Auto, soon),
+        (Some(true), Auto, soon),
+        (Some(false), Off, soon),
+        (Some(true), Off, soon),
+        (Some(false), Auto, late),
+        (Some(true), Auto, late),
+    ];
+    assert_eq!(clients.map(shown), [0, 1, 1, 0, 0, 0, 0]);
 }
 
 /// Track pane 1 as an idle Claude agent.

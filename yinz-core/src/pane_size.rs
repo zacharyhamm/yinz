@@ -178,21 +178,6 @@ impl Dimension {
         self.inner = inner;
     }
 
-    /// Resolve the constraint against `full_size`, rounding a percentage down.
-    ///
-    /// The rounding remainder is not returned: the one caller (`split_space`) corrects
-    /// rounding across all panes afterwards with `adjust_geoms_for_rounding_errors`.
-    pub fn adjust_inner(&mut self, full_size: usize) {
-        match self.constraint {
-            Constraint::Percent(percent) => {
-                let new_inner = (percent / 100.0) * full_size as f64;
-                self.set_inner(new_inner.floor() as usize);
-            },
-            Constraint::Fixed(fixed_size) => {
-                self.set_inner(fixed_size);
-            },
-        }
-    }
     pub fn increase_inner(&mut self, by: usize) {
         self.inner += by;
     }
@@ -298,6 +283,32 @@ impl Hash for Constraint {
 impl Eq for Constraint {}
 
 impl PaneGeom {
+    /// The geometry of a pane that fills the `area` that `bars` leave free. Its share of the tab is
+    /// what the bars in its row and in its column leave.
+    pub fn filling(area: Viewport, bars: &[PaneGeom]) -> Self {
+        let rest = |percentages: f64, size: usize| {
+            let mut rest = Dimension::percent((100.0 - percentages).max(0.0));
+            rest.set_inner(size);
+            rest
+        };
+        let in_row = |bar: &&PaneGeom| (bar.y..bar.y + bar.rows.as_usize()).contains(&area.y);
+        let in_column = |bar: &&PaneGeom| (bar.x..bar.x + bar.cols.as_usize()).contains(&area.x);
+        let cols = bars.iter().filter(in_row);
+        let rows = bars.iter().filter(in_column);
+        Self {
+            x: area.x,
+            y: area.y,
+            cols: rest(
+                cols.filter_map(|bar| bar.cols.as_percent()).sum(),
+                area.cols,
+            ),
+            rows: rest(
+                rows.filter_map(|bar| bar.rows.as_percent()).sum(),
+                area.rows,
+            ),
+            ..Default::default()
+        }
+    }
     pub fn contains(&self, point: &Position) -> bool {
         let col = point.column.get();
         let row = point.line.get() as usize;

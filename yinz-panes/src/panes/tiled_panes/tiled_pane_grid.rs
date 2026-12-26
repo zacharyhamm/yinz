@@ -79,6 +79,13 @@ impl<'a, G: TiledGridPane + ?Sized> TiledPaneGrid<'a, G> {
 
     pub fn layout(&mut self, direction: SplitDirection, space: usize) -> Result<()> {
         let mut pane_resizer = PaneResizer::new(self.panes.clone());
+        if super::only_bars(self.panes.borrow().values().map(|pane| &**pane)) {
+            // No pane takes the area between them, until a content pane is placed there.
+            pane_resizer.keep_gaps(match direction {
+                SplitDirection::Horizontal => self.display_area.cols,
+                SplitDirection::Vertical => self.display_area.rows,
+            });
+        }
         pane_resizer.layout(direction, space)
     }
     pub fn get_pane_geom(&self, pane_id: &PaneId) -> Option<PaneGeom> {
@@ -645,17 +652,21 @@ impl<'a, G: TiledGridPane + ?Sized> TiledPaneGrid<'a, G> {
             for span in &spans {
                 if span.size.is_percent()
                     && span.size.as_usize() < MIN_TERMINAL_WIDTH
+                    && let Some(id) = span.pid
                     && span.size.as_usize()
                         < self
-                            .get_pane_geom(&span.pid)
-                            .with_context(|| no_pane_id(&span.pid))?
+                            .get_pane_geom(&id)
+                            .with_context(|| no_pane_id(&id))?
                             .cols
                             .as_usize()
                 {
                     return Ok(None);
                 }
             }
-            let by_id: HashMap<_, _> = spans.iter().map(|span| (span.pid, span)).collect();
+            let by_id: HashMap<_, _> = spans
+                .iter()
+                .filter_map(|span| Some((span.pid?, span)))
+                .collect();
             let mut candidate = input.clone();
             for (id, geom, _, _) in &mut candidate {
                 let main = if geom.is_stacked() {
@@ -1670,7 +1681,7 @@ impl<'a, G: TiledGridPane + ?Sized> TiledPaneGrid<'a, G> {
         // A pane has a span in every row or column it crosses, and they can disagree.
         let mut areas = HashSet::new();
         for span in spans {
-            let Some(geom) = self.get_pane_geom(&span.pid) else {
+            let Some(geom) = span.pid.and_then(|id| self.get_pane_geom(&id)) else {
                 return false;
             };
             let (cols, rows) = (geom.cols.as_usize(), geom.rows.as_usize());

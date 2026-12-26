@@ -560,6 +560,37 @@ fn a_stuck_checkpoint_does_not_hold_up_the_note_that_a_session_ended() {
     );
 }
 
+/// The panes run on in another session, so nothing may offer to start them again here.
+#[test]
+fn a_session_that_moved_away_leaves_no_save() {
+    let root = tempfile::tempdir_in(yinz_test_support::synced_fixture_parent()).unwrap();
+    let name = SessionName::new("moved");
+    let directory = root.path().join(&name);
+    let sockets = tempfile::tempdir().unwrap();
+    let ownership = Arc::new(
+        yinz_ipc::session_ownership::SessionOwnership::acquire(&sockets.path().join("moved"))
+            .unwrap()
+            .unwrap(),
+    );
+    let checkpoint = Arc::new(background_jobs::SessionCheckpointWriter::new(
+        root.path().to_owned(),
+    ));
+    let run = yinz_runtime::session_recovery::begin(&directory).unwrap();
+    let layout = ("layout {}".to_owned(), Default::default());
+    checkpoint
+        .write(name.clone(), SessionInfo::default(), &layout)
+        .unwrap();
+    assert!(directory.join("current").exists());
+
+    let note = discard_moved_session(&checkpoint, ownership, name.clone(), Some(run));
+    assert!(note.is_none(), "a writer that is free is done at once");
+    assert!(!directory.exists());
+    assert!(checkpoint
+        .write(name, SessionInfo::default(), &layout)
+        .is_err());
+    assert!(!directory.exists(), "a late save brought the session back");
+}
+
 #[test]
 fn a_session_that_saves_nothing_does_not_wait_to_end() {
     let (mut session, release) = session_with_stuck_threads();

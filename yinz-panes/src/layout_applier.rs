@@ -173,6 +173,7 @@ pub struct LayoutPane {
     geom: PaneGeom,
     run: Option<Run>,
     selectable: bool,
+    is_bar: bool,
     borderless: bool,
 }
 
@@ -184,6 +185,7 @@ impl LayoutPane {
             tooltip_owner: None,
             geom: PaneGeom::default(),
             selectable: true,
+            is_bar: false,
             borderless: false,
         }
     }
@@ -206,6 +208,7 @@ impl LayoutPane {
             geom: pane.position_and_size(),
             run: pane.invoked_with().clone(),
             selectable: pane.selectable(),
+            is_bar: pane.is_bar(),
             borderless: pane.borderless(),
         }
     }
@@ -394,6 +397,7 @@ impl<'a> LayoutApplier<'a> {
                     }
                 }
             }
+            let has_only_bars = layout.has_only_bars();
             for (layout, geom) in remaining_positions {
                 if let Some(id) = allocate(
                     &layout.run,
@@ -407,6 +411,7 @@ impl<'a> LayoutApplier<'a> {
                         geom,
                         run: layout.run,
                         selectable: true,
+                        is_bar: has_only_bars,
                         borderless: layout.borderless.unwrap_or(false),
                     });
                 }
@@ -439,15 +444,14 @@ impl<'a> LayoutApplier<'a> {
                 }
             }
             tiled.sort_by_key(|pane| pane.id);
-            viewport = self.display_area.get().into();
             let ui_pane_geoms: Vec<_> = tiled
                 .iter()
                 .filter(|pane| {
-                    !pane.selectable || (pane.borderless && matches!(pane.id, PaneId::Plugin(_)))
+                    pane.is_bar || (pane.borderless && matches!(pane.id, PaneId::Plugin(_)))
                 })
                 .map(|pane| pane.geom.into())
                 .collect();
-            offset_viewport_for_ui_panes(&mut viewport, &ui_pane_geoms);
+            viewport = viewport_beside_ui_panes(self.display_area.get(), &ui_pane_geoms);
         }
         let mut floating_positions = vec![];
         let mut retained_floating = vec![];
@@ -621,6 +625,11 @@ impl<'a> LayoutApplier<'a> {
             blank.set_tooltip_owner(owner);
         }
         blank.set_selectable(pane.selectable);
+        if pane.is_bar
+            && let Some(plugin) = blank.plugin_control_mut()
+        {
+            plugin.restore_as_bar();
+        }
         blank.set_borderless(pane.borderless);
         blank
     }
@@ -685,6 +694,7 @@ impl<'a> LayoutApplier<'a> {
         )?;
         self.override_tiled_panes(
             prepared.tiled,
+            tiled_panes_layout.has_only_bars(),
             new_terminal_ids,
             &mut new_plugin_ids,
             retain_existing_terminal_panes,
@@ -774,6 +784,7 @@ impl<'a> LayoutApplier<'a> {
         }
 
         // look for matches according to the logical position in the layout
+        let mut best_effort_placements = vec![];
         let mut positions_left = vec![];
         for (layout, position_and_size) in positions_left_without_exact_matches {
             match existing_tab_state.find_and_extract_pane_with_same_logical_position(
@@ -781,7 +792,7 @@ impl<'a> LayoutApplier<'a> {
                 position_and_size.logical_position,
             ) {
                 Some(pane) => {
-                    placements.push((pane, position_and_size, layout));
+                    best_effort_placements.push((pane, position_and_size, layout));
                 },
                 _ => {
                     positions_left.push((layout, position_and_size));
@@ -795,9 +806,10 @@ impl<'a> LayoutApplier<'a> {
             if let Some(pane) = existing_tab_state
                 .find_and_extract_pane(&layout.run, position_and_size.logical_position)
             {
-                placements.push((pane, position_and_size, layout));
+                best_effort_placements.push((pane, position_and_size, layout));
             }
         }
+        placements.extend(keep_bars_out_of_content_slots(best_effort_placements));
 
         let remaining_pane_ids = existing_tab_state.pane_ids();
         // Inserting leftovers into arbitrary grid regions could split or join an owned stack.
@@ -934,6 +946,7 @@ impl<'a> LayoutApplier<'a> {
         )?;
         self.override_tiled_panes(
             prepared.tiled,
+            tiled_panes_layout.has_only_bars(),
             new_terminal_ids,
             new_plugin_ids,
             retain_existing_terminal_panes,
@@ -946,6 +959,7 @@ impl<'a> LayoutApplier<'a> {
     fn override_tiled_panes(
         &mut self,
         positions_in_layout: Vec<(TiledPaneLayout, PaneGeom)>,
+        has_only_bars: bool,
         mut new_terminal_ids: Vec<(TerminalId, HoldForCommand)>,
         new_plugin_ids: &mut HashMap<RunPluginOrAlias, Vec<PluginId>>,
         retain_existing_terminal_panes: bool,
@@ -992,6 +1006,7 @@ impl<'a> LayoutApplier<'a> {
             &mut new_terminal_ids,
             new_plugin_ids,
             &mut positions_left_without_exact_matches,
+            has_only_bars,
         );
 
         // we do this because we have to add the remaining tiled pane ids ONLY AFTER positioning
@@ -1088,10 +1103,15 @@ impl<'a> LayoutApplier<'a> {
                 )
             })
             .context("failed to position panes in layout")?;
-        for (logical_position, (_layout, position_and_size)) in
-            positions_in_layout.iter_mut().enumerate()
-        {
-            position_and_size.logical_position = Some(logical_position);
+        // Bars alone leave out the place of the pane that will take the free area. A layout for that
+        // pane then finds each of them in its place, also if it names their plugins differently.
+        let free_place = tiled_panes_count
+            .is_none()
+            .then(|| layout.place_of_free_area())
+            .flatten();
+        for (index, (_layout, position_and_size)) in positions_in_layout.iter_mut().enumerate() {
+            let is_after_free_place = free_place.is_some_and(|place| place <= index);
+            position_and_size.logical_position = Some(index + usize::from(is_after_free_place));
         }
         Ok(positions_in_layout)
     }
@@ -1111,6 +1131,7 @@ impl<'a> LayoutApplier<'a> {
             &mut new_terminal_ids,
             new_plugin_ids,
             &mut positions_in_layout,
+            layout.has_only_bars(),
         );
         self.handle_run_instructions_without_a_location(
             run_instructions_without_a_location,
@@ -1162,6 +1183,7 @@ impl<'a> LayoutApplier<'a> {
         new_terminal_ids: &mut Vec<(TerminalId, HoldForCommand)>,
         new_plugin_ids: &mut HashMap<RunPluginOrAlias, Vec<PluginId>>,
         positions_in_layout: &mut Vec<(TiledPaneLayout, PaneGeom)>,
+        has_only_bars: bool,
     ) -> (Option<PaneId>, Vec<PaneId>) {
         // returns: optional pane id to focus, pane ids
         // expanded in stack
@@ -1181,6 +1203,7 @@ impl<'a> LayoutApplier<'a> {
                     new_plugin_ids,
                     position_and_size,
                     layout,
+                    has_only_bars,
                 ) {
                     Ok(pid) => pid,
                     Err(error) => {
@@ -1227,6 +1250,7 @@ impl<'a> LayoutApplier<'a> {
         new_plugin_ids: &mut HashMap<RunPluginOrAlias, Vec<PluginId>>,
         position_and_size: &PaneGeom,
         layout: &TiledPaneLayout,
+        is_bar: bool,
     ) -> Result<PluginId> {
         let err_context = || "Failed to start new plugin pane".to_string();
         let pane_title = run.location_string();
@@ -1255,6 +1279,11 @@ impl<'a> LayoutApplier<'a> {
         }
 
         new_plugin.set_borderless(layout.borderless.unwrap_or(false));
+        if is_bar {
+            // Until the plugin runs, any relayout of a tab without other panes would take the bar
+            // for content and give it the free area.
+            new_plugin.restore_as_bar();
+        }
         if let Some(exclude_from_sync) = layout.exclude_from_sync {
             new_plugin.set_exclude_from_sync(exclude_from_sync);
         }
@@ -1796,9 +1825,10 @@ impl<'a> LayoutApplier<'a> {
         // reset viewport before reapplying offset
         viewport.set(display_area.get().into());
         let boundary_geoms = tiled_panes.non_selectable_pane_geoms_inside_viewport();
-        let mut offset = viewport.get();
-        offset_viewport_for_ui_panes(&mut offset, &boundary_geoms);
-        viewport.set(offset);
+        viewport.set(viewport_beside_ui_panes(
+            display_area.get(),
+            &boundary_geoms,
+        ));
         tiled_panes.set_pane_frames(pane_frame_style);
     }
     fn adjust_viewport(&mut self) {
@@ -1848,7 +1878,31 @@ impl<'a> LayoutApplier<'a> {
     }
 }
 
-fn offset_viewport_for_ui_panes(viewport: &mut Viewport, ui_pane_geoms: &[Viewport]) {
+/// What the UI panes leave of the display.
+///
+/// They can also cover all of it, like a side bar that has grown over the area of the last content
+/// pane. Taking them away one by one then ends at the area of the last one, which can be a single
+/// row. Floating panes can only open over the UI panes there, so all of the display is for them.
+fn viewport_beside_ui_panes(display_area: Size, ui_pane_geoms: &[Viewport]) -> Viewport {
+    let mut viewport = display_area.into();
+    offset_viewport_for_ui_panes(&mut viewport, ui_pane_geoms);
+    let has_room = FloatingPanes::find_room_in_viewport(viewport, &[]).is_some();
+    if !has_room && is_covered(&viewport, ui_pane_geoms) {
+        return display_area.into();
+    }
+    viewport
+}
+
+fn is_covered(area: &Viewport, geoms: &[Viewport]) -> bool {
+    let contains = |geom: &Viewport, x: usize, y: usize| {
+        (geom.x..geom.x + geom.cols).contains(&x) && (geom.y..geom.y + geom.rows).contains(&y)
+    };
+    (area.y..area.y + area.rows).all(|y| {
+        (area.x..area.x + area.cols).all(|x| geoms.iter().any(|geom| contains(geom, x, y)))
+    })
+}
+
+pub(crate) fn offset_viewport_for_ui_panes(viewport: &mut Viewport, ui_pane_geoms: &[Viewport]) {
     for geom in ui_pane_geoms {
         let row_strips = ui_pane_geoms.iter().map(|g| ((g.y, g.rows), (g.x, g.cols)));
         if let Some(remaining_rows) = shrink_by_edge_strip(
@@ -1903,6 +1957,43 @@ fn shrink_by_edge_strip(
         start
     };
     Some((remaining_start, len - strip_len))
+}
+
+type Placement = (Box<dyn Pane>, PaneGeom, TiledPaneLayout);
+
+/// Exchange each bar among `placements` that is in a slot for content with a pane that has a slot for
+/// a plugin and is no bar.
+///
+/// These panes got their slots by their position. A session is restored with the locations of its
+/// plugins, while its swap layouts can name them by alias, so a bar is not recognized. If it is not
+/// at the position that the layout has for it, it can end up in a slot for content, with a terminal
+/// in its place. This does nothing unless there is one slot for each bar.
+fn keep_bars_out_of_content_slots(mut placements: Vec<Placement>) -> Vec<Placement> {
+    let is_bar = |(pane, ..): &Placement| is_ui_pane(pane.as_ref());
+    let is_plugin_slot = |(.., layout): &Placement| matches!(layout.run, Some(Run::Plugin(_)));
+    let mut bars_in_content_slots = vec![];
+    let mut others_in_plugin_slots = vec![];
+    for (index, placement) in placements.iter().enumerate() {
+        let position = placement.1.logical_position;
+        match (is_bar(placement), is_plugin_slot(placement)) {
+            (true, false) => bars_in_content_slots.push((position, index)),
+            (false, true) => others_in_plugin_slots.push((position, index)),
+            _ => {},
+        }
+    }
+    if bars_in_content_slots.len() != others_in_plugin_slots.len() {
+        return placements;
+    }
+    bars_in_content_slots.sort_unstable();
+    others_in_plugin_slots.sort_unstable();
+    for ((_, bar), (_, other)) in bars_in_content_slots
+        .into_iter()
+        .zip(others_in_plugin_slots)
+    {
+        let (before, from) = placements.split_at_mut(bar.max(other));
+        std::mem::swap(&mut before[bar.min(other)].0, &mut from[0].0);
+    }
+    placements
 }
 
 struct ExistingTabState {

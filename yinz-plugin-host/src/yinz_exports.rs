@@ -63,6 +63,9 @@ mod filesystem;
 #[path = "unit/guarded_rebind.rs"]
 mod guarded_rebind_tests;
 #[cfg(test)]
+#[path = "unit/host_path_tests.rs"]
+mod host_path_tests;
+#[cfg(test)]
 #[path = "unit/input_layer.rs"]
 mod input_layer_tests;
 mod launch_transaction;

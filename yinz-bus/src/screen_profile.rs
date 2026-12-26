@@ -291,7 +291,7 @@ impl ScreenInstruction {
             | I::ConfirmTerminalPlacement(..)
             | I::OverrideLayoutComplete(..)
             | I::RequestStateUpdateForPlugins
-            | I::PaneWarpFinished(..)
+            | I::PaneWarpFinished { .. }
             | I::AdoptedPaneFinished(..)
             | I::PaneReleasedForWarp { .. }
             | I::AdoptedPaneReady { .. }
@@ -390,6 +390,7 @@ impl ScreenInstruction {
             | I::ChangeMode(_, _, client, _)
             | I::MouseEvent(_, client, _)
             | I::HostTerminalFocusChanged(client, _)
+            | I::HostTerminalParked(client, _)
             | I::ResetAgentEscape(client)
             | I::WatcherTerminalResize(client, _)
             | I::ClearMouseHelpText(client)

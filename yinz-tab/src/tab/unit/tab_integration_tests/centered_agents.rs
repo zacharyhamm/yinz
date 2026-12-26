@@ -2103,6 +2103,8 @@ fn horizontal_resize_ignores_unchanged_undersized_pane_after_terminal_shrink() {
             pane split_direction="vertical" { pane; pane; }
         }"#,
     );
+    // Placing the layout again would give the narrow pane the minimum.
+    tab.auto_layout = false;
     tab.resize_whole_tab(Size {
         cols: 400,
         rows: 40,

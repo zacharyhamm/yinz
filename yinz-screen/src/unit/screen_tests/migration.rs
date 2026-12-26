@@ -726,10 +726,12 @@ fn rollback_adoption_completion_releases_the_hold_during_update_preparation() {
     let (event, _) = events
         .recv_timeout(yinz_test_support::default_timeout())
         .unwrap();
-    let Some(ScreenInstruction::PaneWarpFinished(id)) = screen.defer_for_migration(event) else {
+    let Some(ScreenInstruction::PaneWarpFinished { id, delivered }) =
+        screen.defer_for_migration(event)
+    else {
         panic!("expected warp completion");
     };
-    screen.warp.finish_pane_warp(id);
+    screen.warp.finish_pane_warp(id, delivered);
     assert_eq!(screen.warp.in_flight_pane_warps, 0);
     let (tx, pty) = channels::unbounded();
     screen.core.bus.senders.to_pty = Some(SenderWithContext::new(tx));
@@ -836,7 +838,10 @@ fn migration_preparation_drains_completions_and_defers_new_structure() {
         ))
         .is_some());
     assert!(screen
-        .defer_for_migration(ScreenInstruction::PaneWarpFinished(0))
+        .defer_for_migration(ScreenInstruction::PaneWarpFinished {
+            id: 0,
+            delivered: false
+        })
         .is_some());
     assert!(screen
         .defer_for_migration(ScreenInstruction::ConfirmTerminalPlacement(
@@ -1438,6 +1443,236 @@ fn attachment_generation_source_replay_restores_serialized_live_focus() {
         assert_eq!(screen.core.mode_info[&owner].mode, saved.mode_info.mode);
         assert_eq!(screen.core.tab_history[&owner], saved.tab_history);
     }
+}
+
+#[test]
+fn source_readoption_returns_attached_clients_to_their_tabs() {
+    readopt_with_attached_clients(
+        false,
+        [
+            (ClientId::new(2), 0, InputMode::Pane),
+            (ClientId::new(3), 1, InputMode::Locked),
+        ],
+    );
+}
+
+/// A mirrored session shows every client the same tab. The update's own connection goes to the
+/// default tab, which is another one here, and must not take the clients along.
+#[test]
+fn source_readoption_returns_mirrored_clients_to_their_shared_tab() {
+    readopt_with_attached_clients(
+        true,
+        [
+            (ClientId::new(2), 1, InputMode::Pane),
+            (ClientId::new(3), 1, InputMode::Locked),
+        ],
+    );
+}
+
+/// A rollback gives the session its terminals back while its clients are still attached. They must
+/// be in a tab again, or they receive no frames and their input reaches nothing.
+///
+/// `clients` have the index of their tab and their mode.
+fn readopt_with_attached_clients(mirrored: bool, clients: [(ClientId, usize, InputMode); 2]) {
+    use crate::screen::thread_main::{process_instruction, EventLoopState};
+    use yinz_bus::pty::{AdoptedPane, AdoptedTabPanes};
+    use yinz_types::internal_ids::TabNumber;
+    let mut screen = create_new_screen(Size { cols: 80, rows: 24 }, false, false);
+    screen.core.session_is_mirrored = mirrored;
+    let (plugin_tx, _plugin_rx) = channels::unbounded();
+    screen.core.bus.senders.to_plugin = Some(SenderWithContext::new(plugin_tx));
+    let tabs = [
+        (TabId::new(3), TerminalId::new(1)),
+        (TabId::new(7), TerminalId::new(2)),
+    ];
+    for (tab, terminal) in tabs {
+        new_tab(&mut screen, terminal.get(), tab);
+    }
+    screen.remove_client(ClientId::new(1)).unwrap();
+    screen.core.global_last_active_tab_id = tabs[0].0;
+    let coordinator = ClientId::new(9);
+    let departed = ClientId::new(4);
+    screen.add_client(departed).unwrap();
+    for (client, tab, mode) in clients {
+        screen.add_client(client).unwrap();
+        screen
+            .go_to_tab(TabNumber::new(tab as u32 + 1), client)
+            .unwrap();
+        screen.change_mode(mode, None, client).unwrap();
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("snapshot.json");
+    let operation = operation();
+    let (reply, released) = crossbeam::channel::bounded(1);
+    screen.session_migration(ScreenRequest::Release {
+        operation: operation.clone(),
+        snapshot: path.clone(),
+        client: coordinator,
+        deadline: std::time::Instant::now() + yinz_test_support::default_timeout(),
+        forward_agent_reports: false,
+        destination_pane_metadata: false,
+        reply,
+    });
+    let addresses = tabs.map(|(_, terminal)| {
+        (
+            terminal,
+            ReleasedPane::Local(ReleasedPtyHost {
+                host_id: SupervisorId::new(format!("fixture-{terminal}")),
+                host_pid: ProcessId::new(42),
+                control_socket: Some(directory.path().join(format!("{terminal}.sock"))),
+            }),
+        )
+    });
+    screen.session_migration(ScreenRequest::InputDrained {
+        operation: operation.clone(),
+        result: Ok(addresses.to_vec()),
+    });
+    screen.session_migration(ScreenRequest::Released {
+        operation: operation.clone(),
+        results: addresses
+            .into_iter()
+            .map(|(terminal, pane)| {
+                (
+                    terminal,
+                    Ok(yinz_bus::warp::ReleasedPaneForWarp {
+                        pane,
+                        run_command: RunCommand::default(),
+                    }),
+                )
+            })
+            .collect(),
+    });
+    let snapshot = released.try_recv().unwrap().unwrap();
+    assert!(screen.core.tabs.is_empty());
+    screen.remove_client(departed).unwrap();
+    let resized = clients[0].0;
+    let resize =
+        |client, cols, rows| ScreenInstruction::RecomputeTabSize(client, Size { cols, rows });
+    for report in [
+        resize(resized, 100, 30),
+        ScreenInstruction::HostTerminalFocusChanged(resized, false),
+        ScreenInstruction::RequestRepaint(resized),
+        ScreenInstruction::HostTerminalParked(clients[1].0, true),
+        ScreenInstruction::SwitchTabNext(resized, None),
+    ] {
+        assert!(screen.defer_for_migration(report).is_none());
+    }
+    let layouts: Vec<_> = snapshot
+        .tabs
+        .iter()
+        .map(|tab| tab.payload.tiled_layout.clone())
+        .collect();
+
+    let (reply, adopted) = crossbeam::channel::bounded(1);
+    screen.session_migration(ScreenRequest::Adopt {
+        operation: operation.clone(),
+        snapshot: path.clone(),
+        client: coordinator,
+        reply: reply.clone(),
+    });
+    screen.session_migration(ScreenRequest::Adopted {
+        snapshot: Box::new(snapshot),
+        result: Ok(tabs
+            .map(|(_, terminal_id)| AdoptedTabPanes {
+                tiled: vec![AdoptedPane {
+                    terminal_id,
+                    cmd: RunCommand::default(),
+                    buffered: vec![],
+                    child_exit_status: None,
+                }],
+                floating: vec![],
+            })
+            .into()),
+        client: coordinator,
+        path,
+        reply,
+    });
+    for ((tab, terminal), layout) in tabs.into_iter().zip(layouts) {
+        screen
+            .apply_layout(
+                layout,
+                vec![],
+                vec![(terminal, None)],
+                vec![],
+                HashMap::new(),
+                tab,
+                true,
+                coordinator,
+                None,
+            )
+            .unwrap();
+        screen.session_migration(ScreenRequest::TabReplayed {
+            operation: operation.clone(),
+            tab,
+        });
+    }
+    adopted.try_recv().unwrap().unwrap();
+    // A newer size waits for the older one, which would otherwise be applied over it.
+    assert!(screen
+        .defer_for_migration(resize(resized, 60, 20))
+        .is_none());
+    assert!(screen
+        .defer_for_migration(resize(clients[1].0, 80, 24))
+        .is_some());
+    // Placing the tabs attached the update's own connection, which leaves when the update ends.
+    screen.remove_client(coordinator).unwrap();
+
+    for (client, tab, mode) in clients {
+        let (tab, terminal) = tabs[tab];
+        assert_eq!(
+            screen.core.active_tab_ids.get(&client),
+            Some(&tab),
+            "client {client} was left without its tab"
+        );
+        assert!(screen.core.tabs[&tab].has_connected_client(&client));
+        assert_eq!(
+            screen.get_active_pane_id(&client),
+            Some(PaneId::Terminal(terminal))
+        );
+        assert_eq!(screen.core.mode_info[&client].mode, mode);
+    }
+    assert!(
+        !screen.core.connected_clients.borrow().contains(&departed),
+        "a client that left during the update must not come back"
+    );
+
+    // The end of the update hands on what the clients reported of their terminals meanwhile and the
+    // repaint that one waits for, and nothing else they asked for.
+    let (reply, finished) = crossbeam::channel::bounded(1);
+    screen.session_migration(ScreenRequest::Finish {
+        operation: operation.clone(),
+        reply,
+    });
+    screen.session_migration(ScreenRequest::PluginsResumed {
+        operation,
+        result: Ok(()),
+    });
+    finished.try_recv().unwrap().unwrap();
+    let mut state = EventLoopState::default();
+    let mut applied = vec![];
+    while let Some(event) = screen.next_migration_event() {
+        applied.push(<&'static str>::from(&event));
+        assert!(process_instruction(&mut screen, &mut state, event)
+            .unwrap()
+            .is_continue());
+    }
+    assert_eq!(
+        applied,
+        [
+            "RecomputeTabSize",
+            "HostTerminalFocusChanged",
+            "RequestRepaint",
+            "HostTerminalParked",
+            "RecomputeTabSize"
+        ]
+    );
+    assert_eq!(
+        screen.size_of_tab_of_client(resized),
+        Size { cols: 60, rows: 20 }
+    );
+    assert_eq!(screen.core.client_host_focused.get(&resized), Some(&false));
+    assert!(screen.core.parked_clients.contains(&clients[1].0));
 }
 
 #[test]
@@ -2170,7 +2405,14 @@ mod admission {
             (I::StartPluginLoadingAnimation(PLUGIN), true, FINISHING),
             (I::StopPluginLoadingAnimation(PLUGIN), true, FINISHING),
             (I::RequestStateUpdateForPlugins, true, FINISHING),
-            (I::PaneWarpFinished(0), true, FINISHING),
+            (
+                I::PaneWarpFinished {
+                    id: 0,
+                    delivered: false,
+                },
+                true,
+                FINISHING,
+            ),
             (
                 I::AdoptedPaneFinished(yinz_bus::warp::AdoptedPaneFinish {
                     terminal_id: TERMINAL,

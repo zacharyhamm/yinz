@@ -279,6 +279,64 @@ fn client_size_set_around_an_attach_is_drawn() {
     }
 }
 
+/// A layout loads its plugins before it knows how large their panes are, so the first size comes
+/// while the plugin loads, and the end of that load gives it to the instances there are. A viewer
+/// whose own instance is still starting then is drawn at it too: the screen does not send again
+/// a size it has already sent.
+#[test]
+fn pane_size_given_out_by_an_earlier_load_reaches_a_viewer_still_loading() {
+    for sized in ["before the attach", "during the attach", "after the load"] {
+        let mut test = TestBridge::new();
+        test.bridge.add_client(A).unwrap();
+        let path = yinz_test_support::stage_sdk_peer(test._dirs[0].path(), "size", "pane");
+        let url = format!("file:{}", path.display());
+        let run = yinz_runtime::plugin_location::run_plugin_from_url(&url).unwrap();
+        let (plugin, _) = test
+            .bridge
+            .load_plugin(
+                &Some(run),
+                None,
+                Size::default(),
+                None,
+                false,
+                Some(A),
+                shown(),
+            )
+            .unwrap();
+        test.wait_for_executor(plugin);
+        // The first load has ended, and what it asked of the plugin thread waits behind the
+        // attach. The held executor keeps the second viewer's instance from starting until then.
+        if sized == "before the attach" {
+            test.size_pane(plugin, 40, 11);
+        }
+        let release = test.hold_executor(plugin);
+        test.bridge.add_client(B).unwrap();
+        if sized == "during the attach" {
+            test.size_pane(plugin, 40, 11);
+        }
+        let (shutdown, _receiver) = tokio::sync::mpsc::channel(1);
+        test.bridge
+            .apply_cached_events(vec![plugin], false, shutdown)
+            .unwrap();
+        if sized == "after the load" {
+            test.size_pane(plugin, 40, 11);
+        }
+        release.send(()).unwrap();
+        test.finish_reload(plugin);
+        let (of_a, of_b): (Vec<_>, Vec<_>) = test
+            .drawn(plugin)
+            .into_iter()
+            .partition(|(client, ..)| *client == A);
+        assert_eq!(of_a.last(), Some(&at_pane(A, "11x40")), "sized {sized}");
+        assert_eq!(of_b, [at_pane(B, "11x40")], "sized {sized}");
+        test.bridge.unload_plugin(plugin).unwrap();
+        // Nor is a size that crossed the unload kept.
+        test.size_pane(plugin, 50, 11);
+        let map = test.bridge.plugin_map.lock().unwrap();
+        assert_eq!(map.pane_size(plugin), None);
+    }
+}
+
 /// A watched viewer of a shared plugin keeps being drawn after it leaves, at the pane's size: its
 /// watchers see the pane without its compact text. Nobody receives an unwatched one's frames.
 #[test]

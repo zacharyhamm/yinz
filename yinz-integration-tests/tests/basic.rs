@@ -29,6 +29,35 @@ fn starts_with_one_terminal() {
     yinz.quit();
 }
 
+/// What the user types before the first shell runs is read by that shell, as in a plain terminal.
+#[test]
+fn input_typed_while_the_session_starts_reaches_the_first_shell() {
+    let mut yinz = start_yinz();
+    yinz.send_stdin(b"make test\r");
+    let terminal = yinz.expect_pty_spawn();
+    terminal.wait_for_stdin("what was typed at launch", |stdin| stdin == b"make test\r");
+    yinz.quit();
+}
+
+/// A saved command asks before it runs. What was typed before the question was on the screen must
+/// not start it, and a key typed after it does.
+#[test]
+fn input_typed_while_a_session_starts_does_not_confirm_its_suspended_command() {
+    let mut yinz = yinz_integration_tests::TestRunner::new(yinz_integration_tests::TERMINAL_SIZE)
+        .with_layout(yinz_types::data::LayoutInfo::Stringified(
+            r#"layout { pane command="saved-command" start_suspended=true; }"#.to_owned(),
+        ))
+        .start();
+    yinz.send_stdin(b"git status \r");
+    yinz.wait_until("the notice and the question", |s| {
+        s.contains("What you typed") && s.contains("Waiting to run")
+    });
+    yinz.assert_no_pty_spawn();
+    yinz.send_stdin(b"\r");
+    yinz.expect_pty_spawn();
+    yinz.quit();
+}
+
 #[test]
 fn split_terminals_vertically() {
     let mut yinz = start_yinz();

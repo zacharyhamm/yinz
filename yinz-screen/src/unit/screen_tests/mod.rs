@@ -1047,6 +1047,7 @@ impl MockScreen {
                 launches: Default::default(),
                 session_update_quiesced: Default::default(),
                 initial_tabs_pending: Default::default(),
+                initial_layout_pending: Default::default(),
                 agent_reports_sealed: Default::default(),
                 render_pacing: Default::default(),
                 to_screen: Some(to_screen.clone()),
@@ -2293,6 +2294,7 @@ mod command_palette;
 mod command_respawn;
 mod context_menu;
 mod desktop_notifications;
+mod floating_only_tab;
 mod floating_panes;
 mod hooks;
 mod host_focus;
@@ -2329,6 +2331,7 @@ mod reveal_pane;
 mod same_worktree;
 mod scroll_and_warp;
 mod shell_density;
+mod sidebar_template;
 mod sizing;
 mod subscribers;
 mod synchronized_output;

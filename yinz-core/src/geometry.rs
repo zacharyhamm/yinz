@@ -287,7 +287,7 @@ impl From<Direction> for SplitDirection {
 #[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
 pub enum SplitSize {
     #[serde(alias = "percent")]
-    Percent(usize), // 1 to 100
+    Percent(usize), // 1 to 100, of the split that directly holds the pane
     #[serde(alias = "fixed")]
     Fixed(usize), // An absolute number of columns or rows
 }

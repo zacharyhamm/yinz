@@ -59,6 +59,12 @@ impl Tab {
             invoked_with
         }
     }
+    /// Whether the next tiled pane has no other to be split from or stacked with, but an area of its
+    /// own. Bars alone do not mean that there is such an area: unselectable panes count as bars, and
+    /// they can cover the whole tab.
+    fn only_bars_around_free_area(&self) -> bool {
+        self.tiled_panes.has_only_bars() && self.tiled_panes.free_area().is_some()
+    }
     pub fn new_pane(
         &mut self,
         pid: PaneId,
@@ -71,6 +77,17 @@ impl Tab {
         blocking_notification: Option<NotificationEnd>,
     ) -> Result<()> {
         let invoked_with = self.normalize_invoked_with_for_default_shell(invoked_with);
+        let new_pane_placement = match new_pane_placement {
+            // There is no pane to split, and the area between the bars is free.
+            NewPanePlacement::Tiled {
+                direction: Some(_),
+                borderless,
+            } if self.only_bars_around_free_area() => NewPanePlacement::Tiled {
+                direction: None,
+                borderless,
+            },
+            placement => placement,
+        };
         match new_pane_placement {
             NewPanePlacement::NoPreference { borderless } => self.new_no_preference_pane(
                 pid,
@@ -126,7 +143,7 @@ impl Tab {
                     None => {
                         // Nobody to focus for (e.g. `yinz action new-pane -d right` against a
                         // session with no client attached): split the client's active pane if it
-                        // has one, else the first selectable pane, else just add a tiled pane.
+                        // has one, else the first selectable pane.
                         let target_pane_id = client_id
                             .and_then(|client_id| self.tiled_panes.get_active_pane_id(client_id))
                             .or_else(|| self.tiled_panes.first_selectable_pane_id());
@@ -152,16 +169,16 @@ impl Tab {
                                 )?;
                             },
                             None => {
-                                self.new_tiled_pane(
-                                    pid,
-                                    initial_pane_title,
-                                    invoked_with,
-                                    start_suppressed,
-                                    should_focus_pane,
-                                    client_id,
-                                    blocking_notification,
-                                    borderless,
-                                )?;
+                                // Unselectable panes cover the tab. A tiled pane would be hidden,
+                                // and a split without room is refused in any other tab as well.
+                                let message = "there is no pane to split and no free area";
+                                log::error!("Cannot place pane {pid:?}: {message}");
+                                if let Some(mut notification) = blocking_notification {
+                                    notification.set_error_message(message.into());
+                                }
+                                self.senders
+                                    .send_to_pty(PtyInstruction::ClosePane(pid, None))
+                                    .with_context(|| format!("failed to close pane {pid:?}"))?;
                             },
                         }
                     },
@@ -391,7 +408,7 @@ impl Tab {
             self.admit_worker_into_layout(pid, title, run)?
         {
             let anchor = if self.can_anchor_tiled_stack(controller)
-                || self.get_tiled_pane_ids().is_empty()
+                || self.tiled_panes.free_area().is_some()
             {
                 controller
             } else {
@@ -424,11 +441,10 @@ impl Tab {
         use yinz_types::agent::launch::LaunchReason;
         self.ensure_worker_pane_capacity()
             .map_err(|_| LaunchReason::PaneLimit)?;
-        if self.get_tiled_pane_ids().is_empty() {
-            // A floating controller needs no split anchor when its entire tiled layer is free.
-            let viewport = self.get_viewport();
-            if viewport.rows < yinz_panes::pane::MIN_TERMINAL_HEIGHT
-                || viewport.cols < yinz_panes::pane::MIN_TERMINAL_WIDTH
+        if let Some(area) = self.tiled_panes.free_area() {
+            // A floating controller needs no split anchor when no content is tiled.
+            if area.rows < yinz_panes::pane::MIN_TERMINAL_HEIGHT
+                || area.cols < yinz_panes::pane::MIN_TERMINAL_WIDTH
             {
                 return Err(LaunchReason::InsufficientRoom);
             }
@@ -967,6 +983,19 @@ impl Tab {
                 .non_fatal();
             Err::<(), _>(anyhow!(message)).non_fatal();
             return Ok(());
+        }
+        if self.tiled_panes.has_only_bars() {
+            // There is no pane to stack this one with. It goes where any other tiled pane would.
+            return self.new_tiled_pane(
+                pid,
+                initial_pane_title,
+                invoked_with,
+                start_suppressed,
+                should_focus_pane,
+                client_id,
+                blocking_notification,
+                borderless,
+            );
         }
         if should_focus_pane {
             self.hide_floating_panes();
@@ -1558,6 +1587,19 @@ impl Tab {
     ) -> Result<()> {
         let err_context =
             || format!("failed to split pane {target_pane_id:?} without changing focus");
+        if self.only_bars_around_free_area() {
+            // The target floats or is hidden, and the area between the bars is free.
+            return self.new_tiled_pane(
+                pid,
+                initial_pane_title,
+                invoked_with,
+                false,
+                false,
+                None,
+                completion_tx,
+                borderless,
+            );
+        }
         if self.floating_panes.panes_are_visible() {
             return Ok(());
         }

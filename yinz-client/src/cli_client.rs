@@ -237,6 +237,10 @@ fn individual_messages_client(
     // success the moment an unrelated pane went away. This server unblocks interactive clients
     // only.
     let is_blocking = matches!(&action, Action::NewBlockingPane { .. });
+    // The server names a blocking pane when the wait for it is over, and an `Exit` follows at once.
+    // Servers up to 0.1.3 send none if the pane was closed or a signal ended its command, so the
+    // unblock that ends their answer has to do.
+    let mut pane_named = false;
     // An older server's warp placement and rollback also broadcast input unblocks before their
     // result arrives.
     let wait_for_result = is_blocking
@@ -260,6 +264,10 @@ fn individual_messages_client(
             IpcRecv::Msg(ServerToClientMsg::UnblockInputThread, _) if !wait_for_result => {
                 return None;
             },
+            IpcRecv::Msg(ServerToClientMsg::UnblockInputThread, _) if pane_named => {
+                eprintln!("The pane was closed or moved to another session, or a signal ended its command");
+                return Some(2);
+            },
             IpcRecv::Msg(ServerToClientMsg::Log { lines: log_lines }, _) => {
                 if let Err(error) = write_log_lines(&mut os_input.get_stdout_writer(), &log_lines) {
                     return Some(output_error_status(error));
@@ -269,6 +277,7 @@ fn individual_messages_client(
                 if !is_blocking {
                     return None;
                 }
+                pane_named = true;
             },
             IpcRecv::Msg(ServerToClientMsg::LogError { lines: log_lines }, _) => {
                 log_lines.iter().for_each(|line| eprintln!("{line}"));
@@ -281,6 +290,14 @@ fn individual_messages_client(
                 },
                 ExitReason::CustomExitStatus(exit_status) => {
                     return Some(exit_status);
+                },
+                // Sent to everyone when the session ends. Whether the command succeeded is not
+                // known then, so do not report that it did.
+                _ if is_blocking => {
+                    eprintln!(
+                        "The session ended or disconnected this client before it reported the command's exit status"
+                    );
+                    return Some(2);
                 },
                 _ => {
                     return None;

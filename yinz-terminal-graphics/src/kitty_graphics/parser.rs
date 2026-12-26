@@ -266,6 +266,8 @@ impl EchoFields {
 #[derive(Debug, Clone)]
 pub struct KittyCommandParser {
     pending: Option<PendingUpload>,
+    /// Whether to leave the temporary files and shared memory objects that commands name.
+    keeps_files: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -277,7 +279,18 @@ struct PendingUpload {
 impl KittyCommandParser {
     #[allow(clippy::new_without_default)]
     pub fn new() -> Self {
-        KittyCommandParser { pending: None }
+        KittyCommandParser {
+            pending: None,
+            keeps_files: false,
+        }
+    }
+    /// A copy for commands that this parser is yet to be given as well. It reads the files they
+    /// name without removing them, so that this parser still finds them.
+    pub fn read_ahead(&self) -> Self {
+        KittyCommandParser {
+            pending: self.pending.clone(),
+            keeps_files: true,
+        }
     }
     pub fn parse(&mut self, raw: &[u8]) -> Option<Result<KittyCommand, KittyError>> {
         let (control, payload) = split_control_payload(raw);
@@ -334,7 +347,11 @@ impl KittyCommandParser {
                 }
                 let mut pending = self.pending.take().unwrap();
                 pending.command.more_chunks = false;
-                return Some(run_payload_pipeline(pending.command, &pending.payload_b64));
+                return Some(run_payload_pipeline(
+                    pending.command,
+                    &pending.payload_b64,
+                    self.keeps_files,
+                ));
             }
         }
         let command = match parse_control_data(control) {
@@ -364,7 +381,7 @@ impl KittyCommandParser {
                     });
                     None
                 } else {
-                    Some(run_payload_pipeline(command, payload))
+                    Some(run_payload_pipeline(command, payload, self.keeps_files))
                 }
             },
         }
@@ -707,12 +724,13 @@ fn read_range(
 /// Read a `t=s` POSIX shared memory object and unlink it, as the spec requires: "The terminal
 /// emulator must read the data from the memory object and then unlink and close it on POSIX."
 /// The unlink happens whatever the read did, so a client that sent an unreadable object does not
-/// leak it until reboot.
+/// leak it until reboot. With `keep`, somebody else is yet to read and unlink it.
 #[cfg(unix)]
 fn read_shared_memory_object(
     name: &str,
     command: &KittyCommand,
     echo: &EchoFields,
+    keep: bool,
 ) -> Result<Vec<u8>, KittyError> {
     use std::os::unix::io::FromRawFd;
 
@@ -731,8 +749,10 @@ fn read_shared_memory_object(
         Ok(metadata) => read_range(file, metadata.len(), command, echo, UNREADABLE),
         Err(_) => Err(echo.error(KittyErrorCode::Ebadf, UNREADABLE)),
     };
-    // SAFETY: same string, still valid; unlinking a name that is already gone is harmless.
-    unsafe { libc::shm_unlink(name.as_ptr()) };
+    if !keep {
+        // SAFETY: same string, still valid; unlinking a name that is already gone is harmless.
+        unsafe { libc::shm_unlink(name.as_ptr()) };
+    }
     read_result
 }
 
@@ -741,6 +761,7 @@ fn read_shared_memory_object(
     _name: &str,
     _command: &KittyCommand,
     echo: &EchoFields,
+    _keep: bool,
 ) -> Result<Vec<u8>, KittyError> {
     Err(echo.error(
         KittyErrorCode::Enotsupported,
@@ -757,6 +778,7 @@ pub(crate) fn decode_base64(unpadded: &[u8]) -> Result<Vec<u8>, base64_simd::Err
 fn run_payload_pipeline(
     mut command: KittyCommand,
     payload_b64: &[u8],
+    keeps_files: bool,
 ) -> Result<KittyCommand, KittyError> {
     let echo = EchoFields::from_command(&command);
     let trimmed_len = payload_b64
@@ -772,7 +794,7 @@ fn run_payload_pipeline(
             let name = String::from_utf8(decoded).map_err(|_| {
                 echo.error(KittyErrorCode::Ebadf, "invalid shared memory object name")
             })?;
-            read_shared_memory_object(&name, &command, &echo)?
+            read_shared_memory_object(&name, &command, &echo, keeps_files)?
         },
         KittyMedium::File | KittyMedium::TempFile => {
             let path_string = String::from_utf8(decoded)
@@ -788,7 +810,10 @@ fn run_payload_pipeline(
                 .and_then(|file| {
                     read_range(file, metadata.len(), &command, &echo, "could not read file")
                 });
-            if command.medium == KittyMedium::TempFile && should_delete_temp_file(&path) {
+            if command.medium == KittyMedium::TempFile
+                && !keeps_files
+                && should_delete_temp_file(&path)
+            {
                 let _ = std::fs::remove_file(&path);
             }
             read_result?

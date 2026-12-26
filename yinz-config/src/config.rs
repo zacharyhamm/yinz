@@ -419,16 +419,24 @@ impl ConfigError {
 
 /// Merge `fragment`'s top-level nodes into `managed`: a node replaces the one of the same
 /// name, unless both have children, in which case the children are merged one level deep. A
-/// child replaces the one with the same name - `agent_exit ""` replaces `agent_exit
-/// "file:a/plugin.kdl"` - except under `keybinds`, where the positional arguments are part of a
-/// block's identity: `shared_except "locked"` and `shared_except "normal" "locked"` are
-/// different blocks, and one `keybinds` holds several of each, while `normal
-/// clear-defaults=true` replaces `normal`. The loaders read children in document
-/// order, so a replaced child moves to the end: the newest write always wins. A node declaring
-/// `clear-defaults=true` is complete by its own account and replaces its namesake whole, so
-/// stale blocks from an earlier fragment do not survive under it. See
-/// `Config::write_managed_fragment`.
-/// Shared blocks and global unbinds split by resets retain their source identity for replacements.
+/// child replaces the ones with the same name - `agent_exit ""` replaces `agent_exit
+/// "file:a/plugin.kdl"` - and a name that the fragment repeats keeps every line of the fragment,
+/// because `web` adds up its `allowed_hosts` lines. The loaders read children in document order,
+/// so a replaced child moves to the end: the newest write wins.
+///
+/// Under `keybinds` a child replaces only the keys it names. The positional arguments are part of
+/// a block's identity: `shared_except "locked"` and `shared_except "normal" "locked"` are
+/// different blocks, and one `keybinds` holds several of each. Blocks of one identity share a key's
+/// newest line, and the other saved lines stay, as they do in the running session. A saved
+/// `clear-defaults=true` stays as well. A global `unbind` replaces the one with the same keys. The
+/// loader applies global unbinds last, so a saved one gives up the keys that a later save binds, in
+/// the modes of that block (`lift_global_unbinds`). Shared blocks still apply before mode blocks,
+/// whatever the order of the saves.
+///
+/// A `keybinds` or mode block declaring `clear-defaults=true` is complete by its own account and
+/// replaces its namesake whole, so stale blocks from an earlier fragment do not survive under it.
+/// See `Config::write_managed_fragment`.
+/// Shared blocks and global unbinds that were split retain their source identity for replacements.
 pub fn merge_kdl_fragment(managed: &mut kdl::KdlDocument, fragment: &kdl::KdlDocument) {
     if let Some(block) = managed.get_mut(crate::editor::EDITS_BLOCK)
         && let Ok(patches) = crate::editor::patches_from_kdl(block)
@@ -460,6 +468,57 @@ pub fn merge_kdl_fragment(managed: &mut kdl::KdlDocument, fragment: &kdl::KdlDoc
                 .map(kdl::KdlEntry::value)
         }
         a.name().value() == b.name().value() && arguments(a).eq(arguments(b))
+    }
+    /// Whether a new child of `keybinds` replaces its namesakes whole, not only the keys it names.
+    fn replaces_keybind_block(block: &kdl::KdlNode) -> bool {
+        block.name().value() == "unbind" || clears_defaults(block)
+    }
+    /// The saved block that can take the lines of `block` without changing what they do in a new
+    /// block at the end. The loader applies the blocks in order, each one's unbinds after its
+    /// binds, so nothing from there on may name the same keys.
+    fn keybind_block_to_join(saved: &[kdl::KdlNode], block: &kdl::KdlNode) -> Option<usize> {
+        // A piece of a split block covers fewer modes than its identity says.
+        let is_piece =
+            |block: &kdl::KdlNode| block.get(crate::editor::KEYBIND_BLOCK_SOURCE).is_some();
+        if replaces_keybind_block(block) || is_piece(block) {
+            return None;
+        }
+        let keys = crate::editor::keybind_block_keys(block)?;
+        let index = saved
+            .iter()
+            .rposition(|old| same_keybind_identity(old, block) && !is_piece(old))?;
+        let names_a_key = |old: &kdl::KdlNode| {
+            crate::editor::keybind_block_keys(old).is_none_or(|named| !named.is_disjoint(&keys))
+        };
+        // `Normal clear-defaults=true` can follow a `normal` block.
+        let is_cleared = saved[index + 1..].iter().any(clears_defaults);
+        (!is_cleared && !saved[index..].iter().any(names_a_key)).then_some(index)
+    }
+    fn merge_keybinds(saved: &mut Vec<kdl::KdlNode>, fragment: &[kdl::KdlNode]) {
+        for block in fragment {
+            crate::editor::lift_global_unbinds(saved, block);
+            if replaces_keybind_block(block) {
+                saved.retain(|old| !same_keybind_identity(old, block));
+                continue;
+            }
+            // An invalid block goes to the end whole, for the loader to reject before writing.
+            let Some(keys) = crate::editor::keybind_block_keys(block) else {
+                continue;
+            };
+            saved.retain_mut(|old| {
+                !same_keybind_identity(old, block) || crate::editor::keep_other_keys(old, &keys)
+            });
+        }
+        // The lines of one fragment add to each other, so they come after all the removals.
+        for block in fragment {
+            match (keybind_block_to_join(saved, block), block.children()) {
+                (Some(index), Some(lines)) => saved[index]
+                    .ensure_children()
+                    .nodes_mut()
+                    .extend_from_slice(lines.nodes()),
+                _ => saved.push(block.clone()),
+            }
+        }
     }
     fn child_identity<'a>(root: &str, child: &'a str) -> &'a str {
         match (root, child) {
@@ -604,7 +663,6 @@ pub fn merge_kdl_fragment(managed: &mut kdl::KdlDocument, fragment: &kdl::KdlDoc
                 });
             }
         }
-        let arguments_are_identity = name == "keybinds";
         let existing = managed
             .nodes_mut()
             .iter_mut()
@@ -616,17 +674,18 @@ pub fn merge_kdl_fragment(managed: &mut kdl::KdlDocument, fragment: &kdl::KdlDoc
                     && !clears_defaults(node)
                     && !matches!(name, "context_menu" | "overlay_tab_plugins") =>
             {
-                let target_children = target.ensure_children().nodes_mut();
-                for child in node.children().map(|c| c.nodes()).unwrap_or_default() {
-                    target_children.retain(|candidate| {
-                        if arguments_are_identity {
-                            !same_keybind_identity(candidate, child)
-                        } else {
-                            child_identity(name, candidate.name().value())
+                let saved = target.ensure_children().nodes_mut();
+                let children = node.children().map(|c| c.nodes()).unwrap_or_default();
+                if name == "keybinds" {
+                    merge_keybinds(saved, children);
+                } else {
+                    saved.retain(|old| {
+                        children.iter().all(|child| {
+                            child_identity(name, old.name().value())
                                 != child_identity(name, child.name().value())
-                        }
+                        })
                     });
-                    target_children.push(child.clone());
+                    saved.extend_from_slice(children);
                 }
             },
             Some(target) => *target = node.clone(),
@@ -1344,8 +1403,9 @@ impl Config {
     /// replaces the one of the same name - `mouse_mode false` sets that one option - except
     /// that where both have children the children are merged by name, one level deep, so
     /// `hooks { agent_exit "" }` unbinds one point and leaves the others. A `keybinds` mode
-    /// block is a child, so it is replaced whole (a `shared_except` block by its name and
-    /// arguments); a `keybinds clear-defaults=true` block is a complete keymap and replaces
+    /// or shared block replaces only the keys it names, so saving one binding keeps the ones
+    /// saved before it; a mode block with `clear-defaults=true` replaces that mode, and a
+    /// `keybinds clear-defaults=true` block is a complete keymap and replaces
     /// the whole block. See `merge_kdl_fragment`. The merged file is parsed over the
     /// defaults before anything is written, and the write is atomic, so the file on disk is
     /// always one the loader accepts.

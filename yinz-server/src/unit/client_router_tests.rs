@@ -269,6 +269,7 @@ fn paused_session() -> (SessionMetaData, PausedThreads) {
             session_ownership: None,
             session_update_quiesced: Default::default(),
             initial_tabs_pending: Default::default(),
+            initial_layout_pending: Default::default(),
             agent_reports_sealed: Default::default(),
             render_pacing: Default::default(),
             context: Some(crate::test_context()),
@@ -2874,4 +2875,274 @@ fn handled_input_parked_behind_a_retry_is_counted_once() {
     let counts: Vec<_> = seen.iter().filter_map(|(_, handled)| *handled).collect();
     assert_eq!(counts, [(CLIENT_1, 1), (CLIENT_1, 2)]);
     assert_eq!(seen[0].0, "SetSixelSupport");
+}
+
+/// Leaves `session` for the router to publish, on its own thread, once it waits for startup.
+/// Returns where it is published.
+fn publish_when_waited_for(session: SessionMetaData) -> Arc<RwLock<Option<SessionMetaData>>> {
+    let published = Arc::new(RwLock::new(None));
+    ON_SESSION_WAIT.with(|hook| {
+        let published = published.clone();
+        *hook.borrow_mut() = Some(Box::new(move || {
+            *published.write().unwrap() = Some(session);
+        }));
+    });
+    published
+}
+
+/// The user can type before the session exists, because the client reads the terminal from the
+/// moment it starts. Those keys belong to the first shell, as they would in a plain terminal.
+#[test]
+fn input_typed_during_session_startup_reaches_the_screen_once_and_in_order() {
+    let (mut session, threads) = paused_session();
+    default_keys(&mut session, InputMode::Normal);
+    let to_screen = session.senders.clone();
+    let log = ScreenLog::start(threads.screen_receiver);
+    let published = publish_when_waited_for(session);
+    route_messages(
+        &published,
+        &Arc::new(RwLock::new(SessionState::new())),
+        &CapturingOs::default(),
+        &threads.to_server,
+        CLIENT_1,
+        vec![
+            typed("a", b"a"),
+            ClientToServerMsg::Text("b".into()),
+            ClientToServerMsg::Paste("c".into()),
+        ],
+    );
+    to_screen.send_to_screen(ScreenInstruction::Exit).unwrap();
+    let seen = log.0.join().unwrap();
+    let input: Vec<_> = seen
+        .iter()
+        .map(|(name, _)| *name)
+        .filter(|name| ["WriteCharacter", "TextFromClient", "PasteFromClient"].contains(name))
+        .collect();
+    assert_eq!(
+        input,
+        ["WriteCharacter", "TextFromClient", "PasteFromClient"],
+        "input typed before the session was published was lost or reordered"
+    );
+    let counts: Vec<_> = seen.iter().filter_map(|(_, handled)| *handled).collect();
+    assert_eq!(counts, [1, 2, 3].map(|count| (CLIENT_1, count)));
+}
+
+/// A session as startup publishes it: what is typed has no pane to go to yet.
+fn session_laying_out_tabs() -> (
+    SessionMetaData,
+    PausedThreads,
+    Arc<std::sync::atomic::AtomicBool>,
+) {
+    let (mut session, threads) = paused_session();
+    default_keys(&mut session, InputMode::Normal);
+    let pending = session.senders.initial_layout_pending.clone();
+    pending.store(true, std::sync::atomic::Ordering::Release);
+    (session, threads, pending)
+}
+
+/// Lays the initial tabs out when the router starts to wait for them for the `nth` time.
+fn lay_out_tabs_at_wait(nth: usize, pending: Arc<std::sync::atomic::AtomicBool>) {
+    ON_SESSION_WAIT.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move || {
+            if nth > 1 {
+                lay_out_tabs_at_wait(nth - 1, pending);
+            } else {
+                pending.store(false, std::sync::atomic::Ordering::Release);
+            }
+        }));
+    });
+}
+
+/// The session is published before its first pane exists, and the screen has nowhere to put what
+/// is typed until then.
+#[test]
+fn input_typed_before_the_initial_tabs_are_laid_out_waits_for_them() {
+    let (session, threads, pending) = session_laying_out_tabs();
+    let to_screen = session.senders.clone();
+    let log = ScreenLog::start(threads.screen_receiver);
+    ON_SESSION_WAIT.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move || {
+            // Stands for the layout landing: whatever was sent earlier had no pane.
+            to_screen.send_to_screen(ScreenInstruction::Render).unwrap();
+            pending.store(false, std::sync::atomic::Ordering::Release);
+        }));
+    });
+    let session = Arc::new(RwLock::new(Some(session)));
+    route_messages(
+        &session,
+        &Arc::new(RwLock::new(SessionState::new())),
+        &CapturingOs::default(),
+        &threads.to_server,
+        CLIENT_1,
+        vec![typed("a", b"a"), ClientToServerMsg::Text("b".into())],
+    );
+    let seen = log.finish(&session);
+    let order: Vec<_> = seen
+        .iter()
+        .map(|(name, _)| *name)
+        .filter(|name| ["Render", "WriteCharacter", "TextFromClient"].contains(name))
+        .collect();
+    assert_eq!(order, ["Render", "WriteCharacter", "TextFromClient"]);
+}
+
+/// A session whose opening fails shuts down. Its client must not hold that up.
+#[test]
+fn input_waiting_for_the_initial_tabs_is_dropped_when_the_server_shuts_down() {
+    let (session, threads, _pending) = session_laying_out_tabs();
+    let log = ScreenLog::start(threads.screen_receiver);
+    let shutdown = yinz_runtime::channels::Shutdown::default();
+    let (to_server, _server_receiver) = channels::unbounded();
+    let to_server = shutdown.sender(to_server);
+    ON_SESSION_WAIT.with(|hook| *hook.borrow_mut() = Some(Box::new(move || shutdown.begin())));
+    let session = Arc::new(RwLock::new(Some(session)));
+    let started = Instant::now();
+    route_messages(
+        &session,
+        &Arc::new(RwLock::new(SessionState::new())),
+        &CapturingOs::default(),
+        &to_server,
+        CLIENT_1,
+        vec![typed("a", b"a"), typed("b", b"b")],
+    );
+    assert!(started.elapsed() < SESSION_READY_WAIT);
+    let names: Vec<_> = log.finish(&session).iter().map(|(name, _)| *name).collect();
+    assert!(
+        !names.contains(&"WriteCharacter") && !names.contains(&"Notify"),
+        "{names:?}"
+    );
+}
+
+/// If no tab opens, the client is told once that its input is gone, and each key does not wait
+/// again. A tab that opens late takes what is typed from then on.
+#[test]
+fn input_that_outwaits_startup_is_discarded_with_one_notice() {
+    let (session, threads, pending) = session_laying_out_tabs();
+    let log = ScreenLog::start(threads.screen_receiver);
+    // The first key waits in full. The second one finds no time left, and the third one a tab.
+    lay_out_tabs_at_wait(3, pending);
+    let session = Arc::new(RwLock::new(Some(session)));
+    let started = Instant::now();
+    route_messages(
+        &session,
+        &Arc::new(RwLock::new(SessionState::new())),
+        &CapturingOs::default(),
+        &threads.to_server,
+        CLIENT_1,
+        vec![typed("a", b"a"), typed("b", b"b"), typed("c", b"c")],
+    );
+    let waited = started.elapsed();
+    assert!(
+        (SESSION_READY_WAIT..SESSION_READY_WAIT * 2).contains(&waited),
+        "one wait for all of the input, not one for each key: {waited:?}"
+    );
+    let seen = log.finish(&session);
+    let order: Vec<_> = seen
+        .iter()
+        .map(|(name, _)| *name)
+        .filter(|name| ["Notify", "WriteCharacter", "InputHandled"].contains(name))
+        .collect();
+    assert_eq!(
+        order,
+        [
+            "Notify",
+            "InputHandled",
+            "InputHandled",
+            "WriteCharacter",
+            "InputHandled"
+        ]
+    );
+    let counts: Vec<_> = seen.iter().filter_map(|(_, handled)| *handled).collect();
+    assert_eq!(counts, [1, 2, 3].map(|count| (CLIENT_1, count)));
+}
+
+/// A saved command asks before it runs, and Enter or Space is a yes. What the user typed before
+/// the question was on the screen is no answer to it. Once the pane is there, a key is one.
+#[test]
+fn input_typed_before_a_command_asks_to_run_is_discarded_with_one_notice() {
+    let (session, threads, pending) = session_laying_out_tabs();
+    let log = ScreenLog::start(threads.screen_receiver);
+    let mut state = SessionState::new();
+    state.opening_asks_to_run = true;
+    // The third key finds the tab laid out.
+    lay_out_tabs_at_wait(3, pending);
+    let session = Arc::new(RwLock::new(Some(session)));
+    let started = Instant::now();
+    route_messages(
+        &session,
+        &Arc::new(RwLock::new(state)),
+        &CapturingOs::default(),
+        &threads.to_server,
+        CLIENT_1,
+        vec![
+            typed("Space", b" "),
+            typed("Enter", b"\r"),
+            typed("Enter", b"\r"),
+        ],
+    );
+    assert!(started.elapsed() < SESSION_READY_WAIT);
+    let order: Vec<_> = log
+        .finish(&session)
+        .iter()
+        .map(|(name, _)| *name)
+        .filter(|name| ["Notify", "WriteCharacter", "InputHandled"].contains(name))
+        .collect();
+    assert_eq!(
+        order,
+        [
+            "Notify",
+            "InputHandled",
+            "InputHandled",
+            "WriteCharacter",
+            "InputHandled"
+        ]
+    );
+}
+
+/// A pane or plugin that hangs can keep the first tab from opening. The user can still leave.
+#[test]
+fn the_keys_that_detach_do_not_wait_for_the_initial_tabs() {
+    for (mode, key, raw_bytes, expected) in [
+        (InputMode::Normal, "Ctrl o", b"\x0f", "ChangeMode"),
+        (InputMode::Session, "d", b"d", "DetachSession"),
+    ] {
+        ON_SESSION_WAIT.with(|hook| *hook.borrow_mut() = Some(Box::new(|| panic!("a key waited"))));
+        let (mut session, threads, _pending) = session_laying_out_tabs();
+        default_keys(&mut session, mode);
+        let log = ScreenLog::start(threads.screen_receiver);
+        let session = Arc::new(RwLock::new(Some(session)));
+        route_messages(
+            &session,
+            &Arc::new(RwLock::new(SessionState::new())),
+            &CapturingOs::default(),
+            &threads.to_server,
+            CLIENT_1,
+            vec![typed(key, raw_bytes)],
+        );
+        ON_SESSION_WAIT.with(|hook| hook.borrow_mut().take());
+        log.finish(&session);
+        let to_server: Vec<&'static str> =
+            std::iter::from_fn(|| threads.server_receiver.try_recv().ok())
+                .map(|(instruction, _)| (&instruction).into())
+                .collect();
+        assert!(to_server.contains(&expected), "{key}: {to_server:?}");
+    }
+}
+
+/// A watcher types into no pane, so its keys, which let it leave, wait for none.
+#[test]
+fn a_watchers_input_does_not_wait_for_the_initial_tabs() {
+    ON_SESSION_WAIT.with(|hook| *hook.borrow_mut() = Some(Box::new(|| panic!("a watcher waited"))));
+    let mut watcher = None;
+    let (names, counts, _) = route_inputs(|session, state| {
+        session
+            .senders
+            .initial_layout_pending
+            .store(true, std::sync::atomic::Ordering::Release);
+        let client = *watcher.insert(state.new_client().unwrap());
+        state.convert_client_to_watcher(client);
+        vec![(client, vec![typed("a", b"a"), typed("Ctrl c", b"\x03")])]
+    });
+    // The second key ends the connection, so it is not counted.
+    assert_eq!(counts, [(watcher.unwrap(), 1)]);
+    assert_eq!(names, ["InputHandled", "RemoveWatcherClient"]);
 }

@@ -14,6 +14,9 @@ pub struct PaneResizer<'a, G: PaneGeometry + ?Sized> {
     panes: Rc<RefCell<HashMap<PaneId, &'a mut G>>>,
     vars: HashMap<PaneId, Variable>,
     solver: Solver,
+    /// Set if the panes leave some of the space to none of them: the space they were last laid out
+    /// in, along the direction to lay out.
+    space_with_gaps: Option<usize>,
 }
 
 /// One pane's (or one stack's) extent along the axis given by `direction`, detached from the pane
@@ -24,7 +27,8 @@ pub struct PaneResizer<'a, G: PaneGeometry + ?Sized> {
 /// `apply_spans` writes them back by id.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Span {
-    pub pid: PaneId,
+    /// `None` for a gap, see [`PaneResizer::keep_gaps`].
+    pub pid: Option<PaneId>,
     direction: SplitDirection,
     pub pos: usize,
     pub size: Dimension,
@@ -43,7 +47,15 @@ impl<'a, G: PaneGeometry + ?Sized> PaneResizer<'a, G> {
             panes,
             vars,
             solver: Solver::new(),
+            space_with_gaps: None,
         }
+    }
+
+    /// Lay out the panes around the space between them, as if a flexible pane filled it. Without
+    /// this, panes that leave a gap grow over it, or have no layout if all of them are fixed.
+    /// `space` is what they were last laid out in, along the direction to lay out.
+    pub(super) fn keep_gaps(&mut self, space: usize) {
+        self.space_with_gaps = Some(space);
     }
 
     pub fn layout(&mut self, direction: SplitDirection, space: usize) -> Result<()> {
@@ -85,9 +97,16 @@ impl<'a, G: PaneGeometry + ?Sized> PaneResizer<'a, G> {
             .into_iter()
             .map(|b| self.spans_in_boundary(direction, b))
             .collect();
+        if let Some(space) = self.space_with_gaps {
+            for spans in &mut grid {
+                add_gaps(direction, space, spans);
+            }
+        }
 
         for span in grid.iter_mut().flatten() {
-            resize(span.pid, &mut span.size);
+            if let Some(pid) = span.pid {
+                resize(pid, &mut span.size);
+            }
         }
 
         let mut constraints: HashSet<kasuari::Constraint> = HashSet::new();
@@ -121,7 +140,7 @@ impl<'a, G: PaneGeometry + ?Sized> PaneResizer<'a, G> {
             let mut error = space as isize - rounded_size;
             let mut flex_spans: Vec<_> = spans
                 .iter_mut()
-                .filter(|s| !s.size.is_fixed() && !finalised.contains(&s.pid))
+                .filter(|s| !s.size.is_fixed() && !finalised.contains(&s.size_var))
                 .collect();
             flex_spans.sort_by_key(|s| rounded_sizes[&s.size_var]);
             if error < 0 {
@@ -133,7 +152,7 @@ impl<'a, G: PaneGeometry + ?Sized> PaneResizer<'a, G> {
                     .and_modify(|s| *s += error.signum());
                 error -= error.signum();
             }
-            finalised.extend(spans.iter().map(|s| s.pid));
+            finalised.extend(spans.iter().map(|s| s.size_var));
         }
 
         // Rounding band by band can move an edge in one band and not in the next, or leave a band
@@ -151,7 +170,7 @@ impl<'a, G: PaneGeometry + ?Sized> PaneResizer<'a, G> {
             for span in spans {
                 span.pos = offset;
                 let sz = rounded_sizes[&span.size_var];
-                if sz < 1 {
+                if sz < isize::from(span.pid.is_some()) {
                     return Err("Ran out of room for spans".into());
                 }
                 span.size.set_inner(sz as usize);
@@ -188,17 +207,20 @@ impl<'a, G: PaneGeometry + ?Sized> PaneResizer<'a, G> {
         // If pane stacks are too tall to fit on the screen, abandon ship before the status bar gets caught up in
         // any erroneous resizing...
         for span in spans {
+            let Some(pid) = span.pid else {
+                continue;
+            };
             let Some(pane_is_stacked) = self
                 .panes
                 .borrow()
-                .get(&span.pid)
+                .get(&pid)
                 .map(|p| p.current_geom().is_stacked())
             else {
                 return false;
             };
             if pane_is_stacked && span.direction == SplitDirection::Vertical {
                 let Ok(min_stack_height) =
-                    StackedPanes::new(self.panes.clone()).min_stack_height(&span.pid)
+                    StackedPanes::new(self.panes.clone()).min_stack_height(&pid)
                 else {
                     return false;
                 };
@@ -214,17 +236,20 @@ impl<'a, G: PaneGeometry + ?Sized> PaneResizer<'a, G> {
         let err_context = || "Failed to apply spans".to_string();
         let mut geoms_changed = false;
         for span in spans {
+            let Some(pid) = span.pid else {
+                continue;
+            };
             let Some(pane_is_stacked) = self
                 .panes
                 .borrow()
-                .get(&span.pid)
+                .get(&pid)
                 .map(|p| p.current_geom().is_stacked())
             else {
                 continue;
             };
             if pane_is_stacked {
                 let Some(current_geom) =
-                    StackedPanes::new(self.panes.clone()).position_and_size_of_stack(&span.pid)
+                    StackedPanes::new(self.panes.clone()).position_and_size_of_stack(&pid)
                 else {
                     continue;
                 };
@@ -240,7 +265,7 @@ impl<'a, G: PaneGeometry + ?Sized> PaneResizer<'a, G> {
                         ..current_geom
                     },
                 };
-                StackedPanes::new(self.panes.clone()).resize_panes_in_stack(&span.pid, new_geom)?;
+                StackedPanes::new(self.panes.clone()).resize_panes_in_stack(&pid, new_geom)?;
                 if new_geom.rows.as_usize() != current_geom.rows.as_usize()
                     || new_geom.cols.as_usize() != current_geom.cols.as_usize()
                 {
@@ -248,7 +273,7 @@ impl<'a, G: PaneGeometry + ?Sized> PaneResizer<'a, G> {
                 }
             } else {
                 let mut panes = self.panes.borrow_mut();
-                let Some(pane) = panes.get_mut(&span.pid) else {
+                let Some(pane) = panes.get_mut(&pid) else {
                     continue;
                 };
                 let current_geom = pane.position_and_size();
@@ -348,20 +373,54 @@ impl<'a, G: PaneGeometry + ?Sized> PaneResizer<'a, G> {
         let size_var = *self.vars.get(&pane.pid())?;
         match direction {
             SplitDirection::Horizontal => Some(Span {
-                pid: pane.pid(),
+                pid: Some(pane.pid()),
                 direction,
                 pos: position_and_size.x,
                 size: position_and_size.cols,
                 size_var,
             }),
             SplitDirection::Vertical => Some(Span {
-                pid: pane.pid(),
+                pid: Some(pane.pid()),
                 direction,
                 pos: position_and_size.y,
                 size: position_and_size.rows,
                 size_var,
             }),
         }
+    }
+}
+
+/// Put a flexible span into each gap between `spans`, the panes of one band in order. The gaps get
+/// what the percentages of the panes leave.
+fn add_gaps(direction: SplitDirection, space: usize, spans: &mut Vec<Span>) {
+    let mut gaps = Vec::new();
+    let mut edge = 0;
+    for (index, span) in spans.iter().enumerate() {
+        if span.pos > edge {
+            gaps.push((index, edge));
+        }
+        edge = span.pos + span.size.as_usize();
+    }
+    let percent: f64 = spans.iter().filter_map(|span| span.size.as_percent()).sum();
+    let is_full = || {
+        // A display too small for the panes leaves them where they were on a larger one, or as
+        // large as it is. That they have no gap then does not mean that they fill the band.
+        let displaced = edge > space || spans.iter().all(|span| span.size.is_fixed());
+        !gaps.is_empty() || !displaced || percent >= 100.0
+    };
+    if edge < space || !is_full() {
+        gaps.push((spans.len(), edge));
+    }
+    let share = (100.0 - percent).max(0.0) / gaps.len() as f64;
+    for (index, pos) in gaps.into_iter().rev() {
+        let gap = Span {
+            pid: None,
+            direction,
+            pos,
+            size: Dimension::percent(share),
+            size_var: Variable::new(),
+        };
+        spans.insert(index, gap);
     }
 }
 
@@ -419,7 +478,7 @@ fn tiles_every_band(grid: &Grid, sizes: &HashMap<Variable, isize>, space: usize)
                 Constraint::Fixed(fixed) => size == fixed as isize,
                 Constraint::Percent(_) => true,
             };
-            keeps_size && *positions.entry(span.pid).or_insert(position) == position
+            keeps_size && *positions.entry(span.size_var).or_insert(position) == position
         });
         aligned && offset == space as isize
     })

@@ -117,7 +117,7 @@ echo '{endpoint}'"#,
     }
 }
 
-/// A broker that greets every connection and holds no panes.
+/// A broker that greets every connection, holds no panes and cannot start any.
 fn serve_empty_broker(listener: UnixListener) {
     std::thread::spawn(move || {
         for mut peer in listener.incoming().map_while(Result::ok) {
@@ -135,6 +135,10 @@ fn serve_empty_broker(listener: UnixListener) {
                         ServerToBrokerMsg::Resume { .. } => BrokerToServerMsg::ResumeRefused {
                             kind: ResumeRefusal::Unknown,
                             reason: "no panes here".to_owned(),
+                        },
+                        ServerToBrokerMsg::Spawn { .. } => BrokerToServerMsg::SpawnFailed {
+                            kind: SpawnFailureKind::Other,
+                            message: "its interpreter is gone".to_owned(),
                         },
                         other => panic!("unexpected request: {other:?}"),
                     };
@@ -275,5 +279,45 @@ fn a_pane_that_failed_on_an_old_forward_keeps_its_replacement() {
     let reused = hosts.connect(&target).unwrap();
     assert!(reused.reused);
     assert!(reused.forward.ptr_eq(&replacement.forward));
+    hosts.shutdown();
+}
+
+/// Every pane of the session on that host reads through the forward, so an answer about one
+/// command must not end it.
+#[test]
+fn a_command_that_cannot_start_leaves_the_hosts_forward_alone() {
+    if yinz_test_support::reexec_test() {
+        return;
+    }
+    let ssh = FakeSsh::install();
+    let hosts = ssh.hosts();
+    hosts.list_panes("host").unwrap();
+    assert_eq!(ssh.next_start().kind, "bootstrap");
+    let forward = ssh.next_start();
+    assert_eq!(forward.kind, "forward");
+
+    let command = RunCommand {
+        command: "/srv/report.py".into(),
+        ..Default::default()
+    };
+    let error = hosts
+        .open_pane_with_env("host", &command, None, TerminalId::new(1), vec![])
+        .map(drop)
+        .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("its interpreter is gone"),
+        "{error:#}"
+    );
+    // Reported by its own start, so everything the refused pane started has been reported before.
+    hosts.list_panes("after").unwrap();
+    assert_eq!(
+        ssh.bootstraps(),
+        ["after"],
+        "the refused command cost the host a new ssh connection"
+    );
+    assert!(
+        is_running(forward.pid),
+        "the refused command ended the forward that other panes use"
+    );
     hosts.shutdown();
 }

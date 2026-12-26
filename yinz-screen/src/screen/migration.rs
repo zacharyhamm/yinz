@@ -1086,18 +1086,29 @@ impl Screen {
                             .as_ref()
                             .and_then(std::sync::Weak::upgrade)
                             .context("missing migration session ownership")?;
-                        let destination = self
-                            .core
-                            .bus
-                            .senders
-                            .context()?
-                            .paths
-                            .socket_dir()
-                            .join(&name);
-                        if ownership.socket_path() != destination {
+                        let paths = self.core.bus.senders.context()?.paths.clone();
+                        let destination = paths.socket_dir().join(&name);
+                        let endpoint = ownership.socket_path();
+                        if endpoint != destination {
+                            let private = endpoint
+                                .file_name()
+                                .context("private session endpoint has no name")?
+                                .to_string_lossy()
+                                .into_owned()
+                                .into();
                             ownership
                                 .relocate(&destination)
                                 .context("publish migrated session endpoint")?;
+                            // This server noted its run under the private name. The session is
+                            // public by now, so a failure is not one of the update: if the run
+                            // is not moved, a crash is just not followed by an offer to recover
+                            // the session.
+                            yinz_runtime::session_recovery::relocate(
+                                &paths.session_info_folder(&private),
+                                &paths.session_info_folder(&name),
+                            )
+                            .context("publish the recovery run of a migrated session")
+                            .non_fatal();
                             self.save_session(None)
                                 .context("save published migration checkpoint")?;
                         }
@@ -1260,11 +1271,14 @@ impl Screen {
                     // Agent reports are kept too: the hook was acknowledged, and carried
                     // lifecycle tracking would otherwise miss the transition it reported.
                     // So are plugin reports, which are still here when Finish failed at once.
+                    // So is what a client said of its terminal or its request to repaint it, which
+                    // it does not repeat.
                     self.transfer.migration_deferred.retain_mut(|event| {
                         if event.profile().migration.at_commit == AtCommit::Apply {
                             return true;
                         }
                         let id = match event {
+                            event if terminal_report(event).is_some() => return true,
                             ScreenInstruction::HoldPane(id, ..)
                             | ScreenInstruction::ClosePane(id, ..)
                             | ScreenInstruction::GiveUpSlot(id) => id,
@@ -1496,6 +1510,11 @@ impl Screen {
         {
             self.switch_active_tab(position, None, true, destination)
                 .context("restore migrated client tab")?;
+            // Switching only logs that the client had no tab to leave.
+            anyhow::ensure!(
+                self.tab_serving_client(&destination) == Some(tab_id),
+                "client {destination} could not be placed in migrated tab {tab_id}"
+            );
             if let Some(pane_id) = focus.pane_id.and_then(pane)
                 && self
                     .core
@@ -1556,6 +1575,84 @@ impl Screen {
         Ok(())
     }
 
+    /// The tab `client` sees and types into, if that tab also counts the client: a client whose
+    /// tab does not receives no frames and reaches nothing.
+    fn tab_serving_client(&self, client: &ClientId) -> Option<TabId> {
+        self.core.active_tab_ids.get(client).copied().filter(|id| {
+            self.core
+                .tabs
+                .get(id)
+                .is_some_and(|tab| tab.has_connected_client(client))
+        })
+    }
+
+    /// Puts every attached client that has no tab in the restored tab it was in, or in the
+    /// default one. Releasing the last tab leaves all of the source's clients without a tab.
+    ///
+    /// All of them are placed before the state of any is restored: in a mirrored session a
+    /// switch moves every client, and moves only those that the tab it leaves counts.
+    fn return_clients_to_restored_tabs(
+        &mut self,
+        inventory: &SessionMigrationInventory,
+        restored_tab: impl Fn(TabId) -> Option<TabId>,
+    ) -> Result<()> {
+        let stranded: Vec<ClientId> = self
+            .core
+            .connected_clients
+            .borrow()
+            .iter()
+            .copied()
+            .filter(|client| self.tab_serving_client(client).is_none())
+            .collect();
+        let mut destinations = HashSet::new();
+        for client in &stranded {
+            let captured = inventory
+                .clients
+                .iter()
+                .find(|focus| focus.source_attachment() == *client)
+                .and_then(|focus| focus.tab_id);
+            let tab_id = captured
+                .into_iter()
+                .chain([inventory.global_last_active_tab])
+                .filter_map(&restored_tab)
+                .find(|id| self.core.tabs.contains_key(id))
+                .or_else(|| self.core.tabs.keys().next().copied())
+                .with_context(|| format!("no restored tab for client {client}"))?;
+            let mode = self.core.mode_info.get(client).cloned();
+            let tab = self
+                .core
+                .tabs
+                .get_mut(&tab_id)
+                .context("missing restored tab")?;
+            let was_unviewed = tab.has_no_connected_clients();
+            tab.add_client(*client, mode)
+                .with_context(|| format!("return client {client} to restored tab {tab_id}"))?;
+            if was_unviewed {
+                tab.visible(true)
+                    .with_context(|| format!("show restored tab {tab_id}"))?;
+            }
+            self.update_client_tab_focus(*client, tab_id);
+            destinations.insert(tab_id);
+        }
+        if stranded.is_empty() {
+            return Ok(());
+        }
+        self.active_tabs_changed();
+        for tab_id in destinations {
+            // An incomplete reflow retries on the next frame.
+            self.recompute_tab_size(tab_id)
+                .context("size a restored tab for its clients")
+                .non_fatal();
+            self.ready_tab_for_viewers(tab_id);
+            self.await_first_plugin_frames(tab_id);
+        }
+        // Their terminals still show what the released tabs drew.
+        for client in stranded {
+            self.force_client_repaint(client);
+        }
+        self.render().context("render the returned clients")
+    }
+
     fn finish_migration_replay(&mut self) {
         let Some(mut state) = self.transfer.take_replayed_adoption() else {
             return;
@@ -1582,19 +1679,6 @@ impl Screen {
         mapping: &SessionMigrationMap,
     ) -> Result<()> {
         let restoring_source = inventory.instance_id == self.core.instance_id.to_string();
-        for focus in &inventory.clients {
-            // Numeric client IDs belong to a server incarnation. A replacement
-            // bootstrap connection can happen to reuse an original user's ID.
-            if restoring_source
-                && self
-                    .core
-                    .connected_clients
-                    .borrow()
-                    .contains(&focus.source_attachment())
-            {
-                self.restore_migration_client(focus, focus.source_attachment(), mapping)?;
-            }
-        }
         let mapped_tab = |id: TabId| {
             mapping
                 .tabs
@@ -1602,6 +1686,10 @@ impl Screen {
                 .find(|(from, _)| *from == id)
                 .map(|(_, to)| *to)
         };
+        if restoring_source {
+            self.return_clients_to_restored_tabs(inventory, mapped_tab)
+                .context("return attached clients to the restored session")?;
+        }
         if let Some(tab) = mapped_tab(inventory.global_last_active_tab) {
             // Placing tabs focuses the bootstrap coordinator on each new tab.
             // Its eventual disconnect must not replace the restored default
@@ -1631,6 +1719,20 @@ impl Screen {
                     .context("restore migration bootstrap focus")?;
             }
             self.core.global_last_active_tab_id = tab;
+        }
+        // After the bootstrap clients: in a mirrored session their switch took every client along.
+        for focus in &inventory.clients {
+            // Numeric client IDs belong to a server incarnation. A replacement
+            // bootstrap connection can happen to reuse an original user's ID.
+            if restoring_source
+                && self
+                    .core
+                    .connected_clients
+                    .borrow()
+                    .contains(&focus.source_attachment())
+            {
+                self.restore_migration_client(focus, focus.source_attachment(), mapping)?;
+            }
         }
         for (id, preferred) in &inventory.tab_group_preferences {
             if let Some(group) = self.core.tab_groups.get_mut(id) {
@@ -1803,40 +1905,34 @@ impl super::MigrationController {
         // before the readiness acknowledgement; old deferred source events
         // remain separate and are discarded when commit completes, except the
         // plugin reports that `next_deferred_plugin_report` applies first.
-        if matches!(state.stage, Stage::Finishing | Stage::Repairing) {
-            // Deferred agent reports replay only after plugins resume. A newer report for the
-            // same pane must queue behind them, or the older transition would overwrite it.
-            // A replayed report is already in order; requeueing it would invert or cycle them.
-            if !replayed
-                && let ScreenInstruction::AgentReport(report, _) = &event
-                && self.migration_deferred.iter().any(|deferred| {
-                    matches!(deferred, ScreenInstruction::AgentReport(queued, _)
-                        if queued.pane_id == report.pane_id)
-                })
-            {
-                self.migration_deferred.push_back(event);
-                return None;
-            }
-            return Some(event);
-        }
-        let allowed = match event.profile().migration.migrating {
-            Migrating::Always => true,
-            Migrating::Adopted => matches!(state.stage, Stage::Adopted | Stage::Finishing),
-            Migrating::Adopting => matches!(state.stage, Stage::Adopting | Stage::Finishing),
-            Migrating::Never => false,
-        };
+        let finishing = matches!(state.stage, Stage::Finishing | Stage::Repairing);
+        let admitted = finishing
+            || match event.profile().migration.migrating {
+                Migrating::Always => true,
+                Migrating::Adopted => state.stage == Stage::Adopted,
+                Migrating::Adopting => state.stage == Stage::Adopting,
+                Migrating::Never => false,
+            };
         // A plugin's pane ends the wait for its repository, or its run without a pane. If a
         // report of either is held back, the pane must stay behind it, or the commit would begin
         // the wait again, take the pane away or send the plugin its events twice.
-        let allowed = allowed
-            && !matches!(&event, ScreenInstruction::AddPlugin(request)
+        let precedes_plugin_report = !finishing
+            && matches!(&event, ScreenInstruction::AddPlugin(request)
             if self.migration_deferred.iter().any(|deferred| {
                 matches!(deferred, ScreenInstruction::PluginResolving { plugin_id, .. }
                     | ScreenInstruction::PluginPaneless { plugin_id, .. }
                     | ScreenInstruction::UpdateBackgroundPluginSubscriptions(plugin_id, ..)
                     if *plugin_id == request.plugin_id)
             }));
-        if allowed {
+        // Deferred reports replay only after plugins resume. A newer report about the same agent
+        // or terminal must queue behind them, or the older state would overwrite it.
+        // A replayed report is already in order; requeueing it would invert or cycle them.
+        let overtakes = !replayed
+            && self
+                .migration_deferred
+                .iter()
+                .any(|deferred| report_updates(&event, deferred));
+        if admitted && !precedes_plugin_report && !overtakes {
             Some(event)
         } else {
             self.migration_deferred.push_back(event);
@@ -1898,6 +1994,57 @@ impl super::MigrationController {
             forward_agent_reports: false,
             destination_pane_metadata: false,
         });
+    }
+}
+
+/// The client whose terminal `event` describes or asks to repaint. A client reports the state of
+/// its terminal when it attaches and then only when it changes. It asks for a repaint once and
+/// waits for the answer.
+fn terminal_report(event: &ScreenInstruction) -> Option<ClientId> {
+    use ScreenInstruction as I;
+    match event {
+        I::RecomputeTabSize(client, _)
+        | I::TerminalPixelDimensions(client, _)
+        | I::PaneMetrics(client, _)
+        | I::TopRowCutout(client, _)
+        | I::TerminalBackgroundColor(client, _)
+        | I::TerminalForegroundColor(client, _)
+        | I::TerminalColorRegisters(client, _)
+        | I::HostTerminalThemeChanged(client, _)
+        | I::HostTerminalFocusChanged(client, _)
+        | I::HostTerminalParked(client, _)
+        | I::NativeRenderRequest(client, _)
+        | I::RequestRepaint(client)
+        | I::SetStructuredRenderSupport {
+            client_id: client, ..
+        }
+        | I::SetKittyGraphicsSupport {
+            client_id: client, ..
+        }
+        | I::SetKeyboardCapability {
+            client_id: client, ..
+        }
+        | I::SetSixelSupport {
+            client_id: client, ..
+        }
+        | I::SetSynchronizedOutputSupport {
+            client_id: client, ..
+        } => Some(*client),
+        _ => None,
+    }
+}
+
+/// Whether `newer` reports the state that `older` reported, of the same agent or terminal.
+fn report_updates(newer: &ScreenInstruction, older: &ScreenInstruction) -> bool {
+    match (newer, older) {
+        (ScreenInstruction::AgentReport(newer, _), ScreenInstruction::AgentReport(older, _)) => {
+            newer.pane_id == older.pane_id
+        },
+        _ => {
+            std::mem::discriminant(newer) == std::mem::discriminant(older)
+                && terminal_report(newer).is_some()
+                && terminal_report(newer) == terminal_report(older)
+        },
     }
 }
 

@@ -1044,3 +1044,66 @@ async fn an_error_in_a_notice_cannot_control_the_terminal() {
         "\r\n\x1b[31m── a ]0;title  b ──\x1b[0m\r\n"
     );
 }
+
+/// A move stops the reader wherever it is. With a pane that prints without a pause, that is
+/// usually in the middle of a frame.
+#[tokio::test]
+async fn a_pane_can_be_released_while_a_frame_is_half_read() {
+    let (mut reader, conn, mut peer) = reader_pair();
+    let mut framed = Vec::new();
+    write_output(&mut framed, b"shown").expect("frame failed");
+    let shown = framed.len();
+    write_output(&mut framed, &[b'y'; 64]).expect("frame failed");
+    // One write on a socket pair arrives in one read.
+    let (first, rest) = framed.split_at(shown + 20);
+    send(&mut peer, first);
+    assert_eq!(read_to_string(&mut reader, 5).await, "shown");
+    // What stopping the reader task does.
+    drop(reader);
+
+    let rest = rest.to_vec();
+    let broker = std::thread::spawn(move || {
+        send(&mut peer, &rest);
+        loop {
+            let frame = protocol::read_frame(&mut peer)
+                .expect("read the session's request")
+                .expect("the session hung up");
+            if frame.decode_control::<ServerToBrokerMsg>().unwrap() == ServerToBrokerMsg::Release {
+                break;
+            }
+        }
+        // More of the same, then the answer.
+        let mut reply = Vec::new();
+        write_output(&mut reply, &[b'y'; 64]).expect("frame failed");
+        write_control(&mut reply, &BrokerToServerMsg::Released).expect("frame failed");
+        send(&mut peer, &reply);
+        peer
+    });
+    let released =
+        tokio::task::spawn_blocking(move || (conn.release_for_warp(Duration::from_secs(10)), conn));
+    let (released, conn) = released.await.expect("release task failed");
+    let _peer = broker.join().expect("the broker never saw the release");
+    released.expect("the broker let the pane go");
+    // The broker replays from here, so nothing that was dropped is lost.
+    assert_eq!(conn.received(), 5);
+}
+
+/// The rest of a frame that a lost connection cut off never comes.
+#[tokio::test]
+async fn a_release_after_a_reconnect_does_not_read_what_the_old_connection_left() {
+    let (mut reader, conn, mut peer, peer_rx, _rc) = reconnecting_pair(0, 0);
+    let mut framed = Vec::new();
+    write_output(&mut framed, b"shown").unwrap();
+    let shown = framed.len();
+    write_output(&mut framed, &[b'y'; 64]).unwrap();
+    send(&mut peer, &framed[..shown + 20]);
+    assert_eq!(read_to_string(&mut reader, 5).await, "shown");
+    drop(reader);
+
+    conn.reconnect().unwrap();
+    let mut peer = peer_rx.recv().unwrap();
+    write_control(&mut peer, &BrokerToServerMsg::Released).unwrap();
+    conn.release_for_warp(yinz_test_support::default_timeout())
+        .unwrap();
+    assert_eq!(conn.received(), 5);
+}

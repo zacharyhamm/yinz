@@ -9,7 +9,7 @@ enum State {
     CapturingEsc,
 }
 
-#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct KittyApcInterceptor {
     state: State,
     buffer: Vec<u8>,

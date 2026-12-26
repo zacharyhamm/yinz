@@ -282,6 +282,39 @@ fn a_release_with_no_time_left_is_refused_before_the_socket_is_touched() {
     );
 }
 
+/// A reader stops anywhere in the stream, and what it took from the socket by then can hold whole
+/// messages as well as a part of one.
+#[test]
+fn a_release_goes_on_where_the_reader_stopped() {
+    use crate::pty_host::remote::protocol::{write_control, write_output};
+    let mut stream = Vec::new();
+    write_output(&mut stream, b"not shown").unwrap();
+    write_control(&mut stream, &BrokerToServerMsg::OutputGap { dropped: 3 }).unwrap();
+    write_control(&mut stream, &BrokerToServerMsg::Released).unwrap();
+    for stopped_at in 0..=stream.len() {
+        let (conn, mut peer) = conn_pair();
+        let (taken, rest) = stream.split_at(stopped_at);
+        conn.return_unread(taken.to_vec());
+        peer.write_all(rest).unwrap();
+        conn.release_for_warp(yinz_test_support::default_timeout())
+            .unwrap_or_else(|e| panic!("stopped after {stopped_at} bytes: {e:#}"));
+        assert_eq!(conn.received(), 0, "the broker replays what was not shown");
+    }
+
+    let (conn, _peer) = conn_pair();
+    let mut exited = Vec::new();
+    write_control(
+        &mut exited,
+        &BrokerToServerMsg::ChildExited { status: Some(1) },
+    )
+    .unwrap();
+    conn.return_unread(exited);
+    let error = conn
+        .release_for_warp(yinz_test_support::default_timeout())
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("exited"), "{error:#}");
+}
+
 #[test]
 fn termination_is_sent_without_waiting_for_an_acknowledgement() {
     let (conn, mut peer) = conn_pair();

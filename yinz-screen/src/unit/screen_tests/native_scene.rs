@@ -716,6 +716,30 @@ fn native_scene_toasts_are_popups_at_their_revealed_cells_until_reaped() {
     viewer.assert_cursor_in_focused_pane();
 }
 
+/// A window has no system notification to hand a pane's request to, so the session shows it.
+#[test]
+fn native_scene_shows_the_desktop_notifications_of_a_session_with_only_a_window() {
+    let (mut screen, receiver) = screen_with_layout(SIZE, side_by_side(), 2);
+    negotiate(&mut screen, NATIVE);
+    let mut viewer = Viewer::new(NATIVE);
+    render(&mut screen, &receiver, &mut [&mut viewer], None);
+
+    screen.forward_desktop_notifications(
+        vec![crate::panes::grid::PendingNotification::Osc9 {
+            body: "build finished".to_owned(),
+        }],
+        crate::TerminalId::new(1),
+    );
+    // Past the slide of a toast, and before its timeout.
+    screen.core.pinned_now = Some(Instant::now() + Duration::from_secs(1));
+    render(&mut screen, &receiver, &mut [&mut viewer], None);
+    assert!(
+        viewer.text().contains("build finished"),
+        "nothing in the window tells of the notification:\n{}",
+        viewer.text()
+    );
+}
+
 #[test]
 fn native_scene_permission_modal_is_a_focused_popup_over_a_hidden_cursor() {
     let (mut screen, receiver, mut viewer, mut ansi) = two_pane_scene();

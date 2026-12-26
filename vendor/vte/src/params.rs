@@ -4,7 +4,7 @@ use core::fmt::{self, Debug, Formatter};
 
 pub(crate) const MAX_PARAMS: usize = 32;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 #[cfg_attr(
     all(feature = "std", feature = "serde"),
     derive(serde::Serialize, serde::Deserialize)

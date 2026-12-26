@@ -429,8 +429,7 @@ pub fn assert_session_ne(paths: &RuntimePaths, name: &str) {
 
     match session_status(paths, &SessionName::new(name)) {
         Ok(SessionProbe::Absent) => {
-            let resurrectable_sessions = get_resurrectable_session_names(paths);
-            if resurrectable_sessions.iter().find(|s| s.as_str() == name).is_some() {
+            if is_resurrectable(paths, &SessionName::new(name)) {
                 println!("Session with name {:?} already exists, but is dead. Use the attach command to resurrect it or, the delete-session command to kill it or specify a different name.", name);
             } else {
                 return

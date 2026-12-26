@@ -1200,6 +1200,35 @@ fn agent_read_returns_the_latest_lines_even_when_scrolled_up() {
     }
 }
 
+/// A scrolled pane parses nothing. An agent that supervises it still has to see what it asks.
+#[test]
+fn agent_read_returns_output_that_a_scrolled_pane_holds_back() {
+    let (mut screen, messages, _writes) = setup("codex");
+    let lines: Vec<_> = (1..=60).map(|n| n.to_string()).collect();
+    let tab = screen.tab_containing_pane_mut(PANE).unwrap();
+    let mut print = |output: String| {
+        tab.handle_pty_bytes(TerminalId::new(7), output.into_bytes())
+            .unwrap();
+        tab.get_terminal_mut(PANE).unwrap().scroll_up(20);
+    };
+    print(lines.join("\r\n"));
+    print("\r\nworking".to_owned());
+    print("\r\x1b[2KAllow this command?".to_owned());
+    assert!(tab.terminal_output_paused(PANE));
+    screen.agent_control(
+        AgentRequest::Read {
+            pane_id: PANE,
+            expected_session_id: None,
+            lines: 2,
+        },
+        CLIENT,
+    );
+    let result = replies(&messages, CLIENT).pop().unwrap();
+    assert_eq!(result.output.as_deref(), Some("60\nAllow this command?"));
+    let tab = screen.tab_containing_pane(PANE).unwrap();
+    assert!(tab.terminal_output_paused(PANE));
+}
+
 #[test]
 fn status_only_provider_idle_waits_observe_lifecycle_without_prompt_support() {
     use yinz_types::agent::provider::{register, unregister_owner, AgentProvider};

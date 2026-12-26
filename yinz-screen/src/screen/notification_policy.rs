@@ -6,7 +6,7 @@ use crate::{
     panes::PaneId,
     plugins::{PluginInstanceId, PluginInstruction},
     route::NotificationEnd,
-    ServerInstruction,
+    ClientId, ServerInstruction,
 };
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -49,6 +49,16 @@ struct Assembly {
     bytes: usize,
     sequence: u64,
     bypass: Option<String>,
+}
+
+/// A notification committed before any client was ever connected.
+pub(super) struct Held {
+    id: NotificationId,
+    /// When the session stops holding it. `None` for one with toast delivery, which waits for as
+    /// long as it takes. Desktop delivery is the default for all that programs and agents send,
+    /// and a session can run for hours before its first client, so that client is shown only
+    /// what would still be on screen if it had been there.
+    until: Option<Instant>,
 }
 
 struct Pending {
@@ -529,7 +539,7 @@ impl Screen {
         }
     }
 
-    pub(super) fn activate_policy_desktop(&mut self, raw: &[u8], client: crate::ClientId) -> bool {
+    pub(super) fn activate_policy_desktop(&mut self, raw: &[u8], client: ClientId) -> bool {
         let Ok(raw) = std::str::from_utf8(raw) else {
             return false;
         };
@@ -630,19 +640,22 @@ impl Screen {
             };
             let text = outcome.message();
             let now = Instant::now();
-            let wants_toast = !outcome.suppressed
-                && matches!(
-                    outcome.delivery,
-                    NotificationDelivery::Toast | NotificationDelivery::Both
-                );
-            // No client to show it to. Before the first one ever connects the toast waits for
-            // it; once the session has had a client, a detached session only records it.
-            let show_toast = wants_toast && !self.core.connected_clients.borrow().is_empty();
-            if wants_toast
-                && !show_toast
+            // No client to show it to. Before the first one ever connects the notification waits
+            // for it; once the session has had a client, a detached session only records it.
+            let attended = !self.core.connected_clients.borrow().is_empty();
+            let show_toast =
+                !outcome.suppressed && attended && self.shows_as_toast(outcome.delivery);
+            if !outcome.suppressed
+                && !attended
                 && let Some(held) = self.notices.toasts_before_first_client.as_mut()
             {
-                held.push(id);
+                let timeout = Duration::from_secs(self.notices.notification_timeout_secs.get());
+                held.push(Held {
+                    id,
+                    until: (outcome.delivery == NotificationDelivery::Desktop)
+                        .then(|| now.checked_add(timeout))
+                        .flatten(),
+                });
             }
             self.with_notification_stack_change(now, |screen| {
                 screen
@@ -713,21 +726,73 @@ impl Screen {
 }
 
 impl Screen {
+    /// Whether the session draws a notification of this `delivery` itself, for the clients it
+    /// has now. A native window has no system notification to give a desktop request to, so the
+    /// session draws that one too, and then every client sees it. It does not for a window that
+    /// shows another session, nor where the user wants no desktop notifications.
+    fn shows_as_toast(&self, delivery: NotificationDelivery) -> bool {
+        match delivery {
+            NotificationDelivery::Toast | NotificationDelivery::Both => true,
+            NotificationDelivery::Desktop => {
+                self.core.connected_clients.borrow().iter().any(|client| {
+                    self.core.native_render_clients.contains_key(client)
+                        && !self.core.parked_clients.contains(client)
+                        && self.notification_protocol_for_client(client)
+                            != NotificationProtocol::Off
+                })
+            },
+        }
+    }
+
     /// A client has just been registered. If it is the session's first, it is shown the toasts
-    /// committed before it, unless something consumed them meanwhile, each with its full
-    /// timeout since nobody has seen it yet. Later clients find nothing held.
-    pub(super) fn show_toasts_held_for_the_first_client(&mut self) -> Result<()> {
+    /// committed before it, unless something consumed them or they expired meanwhile, each with
+    /// its full timeout since nobody has seen it yet. Later clients find nothing held.
+    pub(super) fn show_toasts_held_for_the_first_client(
+        &mut self,
+        client_id: ClientId,
+    ) -> Result<()> {
         let Some(held) = self.notices.toasts_before_first_client.take() else {
             return Ok(());
         };
+        let (toasts, desktop) = held.into_iter().partition(|held| {
+            self.held_notification(held)
+                .and_then(|record| record.info.outcome.as_ref())
+                .is_some_and(|outcome| self.shows_as_toast(outcome.delivery))
+        });
+        // A window that attaches to a running session says what it is only after this.
+        self.notices.desktop_held_for_a_window = Some((client_id, desktop));
+        self.show_held_toasts(toasts)
+    }
+
+    /// The client has turned out to be a native window. If it is the session's first client, it
+    /// is shown the desktop notifications from before it, which only a window gets as toasts.
+    pub(super) fn show_desktop_held_for_a_window(&mut self, client_id: ClientId) -> Result<()> {
+        match self
+            .notices
+            .desktop_held_for_a_window
+            .take_if(|(first, _)| *first == client_id)
+        {
+            Some((_, held)) if self.shows_as_toast(NotificationDelivery::Desktop) => {
+                self.show_held_toasts(held)
+            },
+            _ => Ok(()),
+        }
+    }
+
+    fn held_notification(&self, held: &Held) -> Option<&NotificationRecord> {
+        if held.until.is_some_and(|until| self.frame_now() >= until) {
+            return None;
+        }
+        self.notices
+            .notification_history
+            .iter()
+            .find(|record| record.info.id == held.id && record.pending)
+    }
+
+    fn show_held_toasts(&mut self, held: Vec<Held>) -> Result<()> {
         let toasts: Vec<Notification> = held
             .iter()
-            .filter_map(|id| {
-                self.notices
-                    .notification_history
-                    .iter()
-                    .find(|record| record.info.id == *id && record.pending)
-            })
+            .filter_map(|held| self.held_notification(held))
             .map(|record| {
                 Notification::new(
                     record.info.id,

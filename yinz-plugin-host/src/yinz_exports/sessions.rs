@@ -357,7 +357,7 @@ pub(super) fn warp_tab_to_session(
     tab_id: TabId,
     to_session: SessionName,
 ) -> Result<TypedReply> {
-    let result = yinz_bus::warp::warp_tab_to_session(
+    let (result, _hold) = yinz_bus::warp::warp_tab_to_session(
         &env.senders,
         env.client_id,
         // Explicit for the same reason the pane version is: a plugin acts on a

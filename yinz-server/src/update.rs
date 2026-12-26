@@ -92,6 +92,14 @@ pub(crate) fn route_client_request(
             return;
         }
         requests.insert(key.clone(), (reply, Instant::now()));
+        if let update_client::ClientRequest::Restart {
+            operation,
+            source_client,
+            ..
+        } = &request.request
+        {
+            state.restore_original_again(&(operation.clone(), *source_client));
+        }
     }
     if let Err(error) = os_input.send_to_client(client, ServerToClientMsg::UpdateRequest(request)) {
         let failed = state

@@ -166,6 +166,15 @@ impl CliArgs {
         Some(raw.clone().into())
     }
 
+    /// Drop the layout that this command names. It is for the session that the command starts,
+    /// not for those the same client opens later. Returns whether there was one.
+    pub fn forget_start_layout(&mut self) -> bool {
+        let file = self.layout.take();
+        let text = self.layout_string.take();
+        let new_session = self.new_session_with_layout.take();
+        file.is_some() || text.is_some() || new_session.is_some()
+    }
+
     /// Parse process arguments, preserving the positional session named `options`.
     pub fn try_parse_invocation(
         argv: impl IntoIterator<Item = impl Into<OsString>>,
@@ -1509,11 +1518,14 @@ pub enum Sessions {
         modal: Option<bool>,
         #[clap(long, conflicts_with("floating"), conflicts_with("direction"))]
         stacked: bool,
-        /// Block until the command has finished and its pane has been closed
+        /// Block until the command has finished and its pane has been closed. Exits with the
+        /// command's status, or with 2 if there is none because the pane or the session was closed
+        /// first, the pane moved to another session or a signal ended the command
         #[clap(long)]
         blocking: bool,
 
-        /// Block until the command exits successfully (exit status 0) OR its pane has been closed
+        /// Block until the command exits successfully (exit status 0) OR its pane has been closed.
+        /// Exits with the same status as --blocking
         #[clap(
             long,
             conflicts_with("blocking"),
@@ -1522,8 +1534,8 @@ pub enum Sessions {
         )]
         block_until_exit_success: bool,
 
-        /// Block until the command exits with failure (non-zero exit status) OR its pane has been
-        /// closed
+        /// Block until the command exits with failure (non-zero exit status, or ended by a signal)
+        /// OR its pane has been closed. Exits with the same status as --blocking
         #[clap(
             long,
             conflicts_with("blocking"),
@@ -1532,7 +1544,8 @@ pub enum Sessions {
         )]
         block_until_exit_failure: bool,
 
-        /// Block until the command exits (regardless of exit status) OR its pane has been closed
+        /// Block until the command exits (regardless of exit status) OR its pane has been closed.
+        /// Exits with the same status as --blocking
         #[clap(
             long,
             conflicts_with("blocking"),
@@ -1908,7 +1921,7 @@ pub enum CliAction {
         #[clap(long, value_parser)]
         path: Option<PathBuf>,
 
-        /// Dump the pane with full scrollback
+        /// Dump the pane with full scrollback and the latest output, even if the pane is scrolled up
         #[clap(short, long)]
         full: bool,
 
@@ -2102,11 +2115,14 @@ pub enum CliAction {
         modal: Option<bool>,
         #[clap(long, conflicts_with("floating"), conflicts_with("direction"))]
         stacked: bool,
-        /// Block until the command has finished and its pane has been closed
+        /// Block until the command has finished and its pane has been closed. Exits with the
+        /// command's status, or with 2 if there is none because the pane or the session was closed
+        /// first, the pane moved to another session or a signal ended the command
         #[clap(short, long)]
         blocking: bool,
 
-        /// Block until the command exits successfully (exit status 0) OR its pane has been closed
+        /// Block until the command exits successfully (exit status 0) OR its pane has been closed.
+        /// Exits with the same status as --blocking
         #[clap(
             long,
             conflicts_with("blocking"),
@@ -2115,8 +2131,8 @@ pub enum CliAction {
         )]
         block_until_exit_success: bool,
 
-        /// Block until the command exits with failure (non-zero exit status) OR its pane has been
-        /// closed
+        /// Block until the command exits with failure (non-zero exit status, or ended by a signal)
+        /// OR its pane has been closed. Exits with the same status as --blocking
         #[clap(
             long,
             conflicts_with("blocking"),
@@ -2125,7 +2141,8 @@ pub enum CliAction {
         )]
         block_until_exit_failure: bool,
 
-        /// Block until the command exits (regardless of exit status) OR its pane has been closed
+        /// Block until the command exits (regardless of exit status) OR its pane has been closed.
+        /// Exits with the same status as --blocking
         #[clap(
             long,
             conflicts_with("blocking"),
@@ -2445,7 +2462,8 @@ pub enum CliAction {
         )]
         block_until_exit_success: bool,
 
-        /// Block until the command exits with failure (non-zero exit status) OR its pane has been closed
+        /// Block until the command exits with failure (non-zero exit status, or ended by a signal)
+        /// OR its pane has been closed
         #[clap(
             long,
             requires("initial_command"),
@@ -2639,7 +2657,10 @@ pub enum CliAction {
         /// _weight, _italic and _size), ligatures/font_ligatures, font_features, padding (padding,
         /// padding_top, padding_right, padding_bottom, padding_left), padding_balance,
         /// padding_color, notch_mode, notch_width, notch_height, tall_tabs, minimum_contrast,
-        /// opacity, opacity_mode or blur changes. Writes the session's managed drop-in.
+        /// opacity, opacity_mode or blur changes. Writes the session's managed drop-in. Settings
+        /// and keybindings saved there before stay, except those that the fragment names. A saved
+        /// binding of a mode also stays when a shared block names its key. A keybinds or mode
+        /// block with clear-defaults=true replaces the saved one whole.
         /// Native windows apply the live change when file reload succeeds and the edited layer
         /// wins. Startup dimensions apply to new windows.
         #[clap(long)]
@@ -2882,7 +2903,8 @@ tail -f /tmp/my-live-logfile | yinz action pipe --name logs --plugin file:/path/
         /// Optional pane ID to focus (eg. "terminal_1" for terminal pane with id 1, or "plugin_2" for plugin pane with id 2)
         #[clap(long)]
         pane_id: Option<String>,
-        /// Layout to apply when switching to the session (relative paths start at layout-dir)
+        /// Layout to apply when switching to the session (relative paths start at layout-dir).
+        /// Without one, a new session gets the default layout
         #[clap(short, long, value_parser, conflicts_with = "layout_string")]
         layout: Option<PathBuf>,
         /// Raw KDL layout string to use directly

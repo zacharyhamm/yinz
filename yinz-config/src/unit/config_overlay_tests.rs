@@ -54,8 +54,8 @@ fn a_child_with_new_arguments_replaces_its_namesake() {
 }
 
 /// Under `keybinds` the positional arguments are the block's identity: `shared_except`
-/// blocks with different mode lists coexist, and only one with the same list replaces it.
-/// A property is not identity: `normal clear-defaults=true` replaces `normal`.
+/// blocks with different mode lists coexist, and only one with the same list takes the lines of
+/// a later save. A property is not identity: `normal clear-defaults=true` replaces `normal`.
 #[test]
 fn keybinds_blocks_are_keyed_by_name_and_arguments() {
     let mut managed =
@@ -81,8 +81,40 @@ fn keybinds_blocks_are_keyed_by_name_and_arguments() {
         );
     let text = managed.to_string();
     assert_eq!(text.matches("shared_except").count(), 2, "{text}");
-    assert!(!text.contains("Ctrl y"), "{text}");
-    assert!(text.contains("Ctrl u") && text.contains("Ctrl i"), "{text}");
+    for key in ["Ctrl y", "Ctrl u", "Ctrl i"] {
+        assert_eq!(text.matches(key).count(), 1, "{key} in {text}");
+    }
+}
+
+/// A saved line gives up only the keys that a later save of its block names.
+#[test]
+fn a_saved_key_moves_out_of_the_lines_that_held_it() {
+    let mut managed = doc(r#"keybinds {
+            normal { bind "Ctrl y" "Ctrl u" { NewPane; }; unbind "Ctrl i"; }
+            shared { bind "Ctrl y" { NewTab; }; }
+        }"#);
+    let save = |managed: &mut KdlDocument, line: &str| {
+        merge_kdl_fragment(
+            managed,
+            &doc(&format!("keybinds {{ normal {{ {line}; }}; }}")),
+        );
+        managed.to_string()
+    };
+    let text = save(&mut managed, r#"bind "Ctrl i" { NewPane; }"#);
+    assert_eq!(text.matches("Ctrl i").count(), 1, "{text}");
+    assert!(!text.contains("unbind"), "{text}");
+    assert_eq!(text.matches("normal").count(), 1, "{text}");
+    // Another block after this one names the key, so its new line goes after that block. Saving
+    // it again does not add a third one.
+    for actions in ["CloseFocus", "NoOp"] {
+        let text = save(&mut managed, &format!(r#"bind "Ctrl y" {{ {actions}; }}"#));
+        assert_eq!(text.matches("normal").count(), 2, "{text}");
+        assert_eq!(text.matches("Ctrl y").count(), 2, "{text}");
+        assert!(
+            text.contains(actions) && text.contains(r#"bind "Ctrl u" {"#),
+            "{text}"
+        );
+    }
 }
 
 /// The loaders read children in order, so a replaced block moves to the end and the most

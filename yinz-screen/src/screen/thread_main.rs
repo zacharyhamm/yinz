@@ -356,6 +356,7 @@ pub(super) fn process_instruction(
         .settle_tabs()
         .context("failed to settle tabs after instruction")
         .non_fatal();
+    screen.settle_initial_layout();
     screen.reconcile_web_focus_after_settlement();
     // Before placements are confirmed, which report the size a new process starts with.
     screen

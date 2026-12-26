@@ -15,9 +15,13 @@ const CELLS_PER_LINE: usize = 512;
 ///
 /// It counts its cells, because the number of lines says little about memory when a program prints
 /// long ones. Reading goes through `Deref`; every change to the rows has to keep the count.
+#[derive(Clone)]
 pub struct LinesAbove {
     rows: VecDeque<Row>,
     cells: usize,
+    /// How many lines went from its top, oldest first or all at once. A line that is several rows
+    /// goes with the last one.
+    lines_gone: usize,
     /// How many rows it holds.
     max_rows: usize,
     /// How many cells it holds for each of them.
@@ -31,6 +35,7 @@ impl LinesAbove {
         let mut lines_above = LinesAbove {
             rows: VecDeque::new(),
             cells: 0,
+            lines_gone: 0,
             max_rows,
             cells_per_line: 0,
             max_cells: 0,
@@ -41,7 +46,8 @@ impl LinesAbove {
 
     /// Takes all rows out and leaves the limits as they are.
     pub(super) fn take(&mut self) -> Self {
-        let empty = self.with_rows(VecDeque::new());
+        let mut empty = self.with_rows(VecDeque::new());
+        empty.lines_gone += self.lines();
         std::mem::replace(self, empty)
     }
 
@@ -83,6 +89,7 @@ impl LinesAbove {
         LinesAbove {
             cells: rows.iter().map(|row| row.columns.len()).sum(),
             rows,
+            lines_gone: self.lines_gone,
             max_rows: self.max_rows,
             cells_per_line: self.cells_per_line,
             max_cells: self.max_cells,
@@ -119,6 +126,9 @@ impl LinesAbove {
     pub(super) fn pop_front(&mut self) -> Option<Row> {
         let row = self.rows.pop_front()?;
         self.cells -= row.columns.len();
+        if self.rows.front().is_none_or(Row::starts_line) {
+            self.lines_gone += 1;
+        }
         Some(row)
     }
 
@@ -157,7 +167,16 @@ impl LinesAbove {
         }
     }
 
+    fn lines(&self) -> usize {
+        self.rows.iter().filter(|row| row.starts_line()).count()
+    }
+
+    pub(super) fn lines_gone(&self) -> usize {
+        self.lines_gone
+    }
+
     pub(super) fn clear(&mut self) {
+        self.lines_gone += self.lines();
         self.rows.clear();
         self.cells = 0;
     }

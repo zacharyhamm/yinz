@@ -1489,7 +1489,7 @@ fn a_stack_layout_is_refused_when_something_in_it_is_not_stacked() {
 #[test]
 fn an_approximated_arrangement_keeps_every_pane() {
     let arrangement = a_tab_that_is_not_a_rectangle();
-    let layout = tiled_layout_from_panegeoms_lossy(&arrangement);
+    let layout = tiled_layout_from_panegeoms_lossy(&arrangement, None);
     assert_eq!(layout.pane_count(), arrangement.len());
 }
 
@@ -1502,7 +1502,7 @@ fn an_approximation_keeps_a_stack_together() {
         stacked(manifest_at(20, 2, 80, 1), 1),
         stacked(manifest_at(20, 3, 80, 36), 1),
     ];
-    let layout = tiled_layout_from_panegeoms_lossy(&arrangement);
+    let layout = tiled_layout_from_panegeoms_lossy(&arrangement, None);
     assert_eq!(layout.pane_count(), 4);
 
     fn stack_sizes(layout: &TiledPaneLayout, sizes: &mut Vec<usize>) {
@@ -1583,6 +1583,224 @@ fn an_approximation_preserves_positions_after_rounding() {
                 );
             }
         }
+    }
+}
+
+/// The rectangles of `layout`'s panes in a tab of `size`, by pane name.
+fn rectangles(
+    layout: &TiledPaneLayout,
+    size: yinz_types::pane_size::Size,
+) -> Vec<(String, PaneGeom)> {
+    let mut panes: Vec<_> = layout
+        .position_panes_in_space(&PaneGeom::from(&size), None, false, false)
+        .unwrap_or_else(|error| panic!("{error}: {layout:#?}"))
+        .into_iter()
+        .map(|(pane, geom)| (pane.name.unwrap(), geom))
+        .collect();
+    panes.sort_by(|(a, _), (b, _)| a.cmp(b));
+    panes
+}
+
+/// Save a tab that has `panes`, as a session does, and read its layout back.
+fn save_and_reload_tab(panes: &[(String, PaneGeom)]) -> (String, TiledPaneLayout) {
+    let (saved, _) = serialize_session_layout(GlobalLayoutManifest {
+        tabs: vec![(
+            "tab".into(),
+            TabLayoutManifest {
+                tiled_panes: panes
+                    .iter()
+                    .map(|(name, geom)| PaneLayoutManifest {
+                        geom: *geom,
+                        title: Some(name.clone()),
+                        ..Default::default()
+                    })
+                    .collect(),
+                ..Default::default()
+            },
+        )],
+        ..Default::default()
+    })
+    .unwrap();
+    let layout = yinz_config::kdl::layout::from_kdl(&saved, None, None, None)
+        .unwrap_or_else(|error| panic!("{saved}: {error}"));
+    let tiled = layout.tabs().remove(0).1;
+    (saved, tiled)
+}
+
+fn tab_from_kdl(panes: &str) -> TiledPaneLayout {
+    let raw = format!("layout {{ {panes} }}");
+    yinz_config::kdl::layout::from_kdl(&raw, None, None, None)
+        .unwrap_or_else(|error| panic!("{raw}: {error}"))
+        .new_tab()
+        .0
+}
+
+/// Assert the rectangles `(x, y, columns, rows)` of a tab with the panes of `split`, before it is
+/// saved and after it is restored.
+#[track_caller]
+fn assert_restored_as_saved(
+    split: &str,
+    (cols, rows): (usize, usize),
+    expected: &[(usize, usize, usize, usize)],
+) {
+    let size = yinz_types::pane_size::Size { cols, rows };
+    let as_rectangles = |panes: &[(String, PaneGeom)]| {
+        panes
+            .iter()
+            .map(|(_, geom)| (geom.x, geom.y, geom.cols.as_usize(), geom.rows.as_usize()))
+            .collect::<Vec<_>>()
+    };
+    let live = rectangles(&tab_from_kdl(split), size);
+    assert_eq!(as_rectangles(&live), expected, "before saving {split}");
+
+    let (saved, restored) = save_and_reload_tab(&live);
+    let restored = rectangles(&restored, size);
+    assert_eq!(as_rectangles(&restored), expected, "restored from\n{saved}");
+    // The shares stay as they were saved, so they do not drift from one restart to the next.
+    assert_eq!(save_and_reload_tab(&restored).0, saved);
+}
+
+#[test]
+fn a_restored_tab_with_nested_splits_has_the_sizes_it_was_saved_with() {
+    // Each pane is a half of the one it was split from, so whole percentages are exact.
+    for (split, size, expected) in [
+        (
+            r#"pane split_direction="vertical" { pane name="a"; pane {
+                pane name="b"; pane split_direction="vertical" { pane name="c"; pane name="d"; };
+            }; };"#,
+            (200, 50),
+            vec![
+                (0, 0, 100, 50),
+                (100, 0, 100, 25),
+                (100, 25, 50, 25),
+                (150, 25, 50, 25),
+            ],
+        ),
+        (
+            r#"pane name="a"; pane split_direction="vertical" { pane name="b"; pane {
+                pane name="c"; pane name="d";
+            }; };"#,
+            (200, 80),
+            vec![
+                (0, 0, 200, 40),
+                (0, 40, 100, 40),
+                (100, 40, 100, 20),
+                (100, 60, 100, 20),
+            ],
+        ),
+        (
+            r#"pane split_direction="vertical" { pane name="a"; pane {
+                pane name="b"; pane split_direction="vertical" { pane name="c"; pane {
+                    pane name="d"; pane split_direction="vertical" { pane name="e"; pane name="f"; };
+                }; };
+            }; };"#,
+            (200, 80),
+            vec![
+                (0, 0, 100, 80),
+                (100, 0, 100, 40),
+                (100, 40, 50, 40),
+                (150, 40, 50, 20),
+                (150, 60, 25, 20),
+                (175, 60, 25, 20),
+            ],
+        ),
+    ] {
+        assert_restored_as_saved(split, size, &expected);
+    }
+}
+
+/// A share of the smallest panes is under the minimum once it is a whole percentage.
+#[test]
+fn a_restored_tab_keeps_its_panes_near_the_minimum_size() {
+    for (split, size, expected) in [
+        (
+            r#"pane name="a"; pane { pane name="b"; pane { pane name="c"; pane name="d"; }; };"#,
+            (120, 38),
+            vec![
+                (0, 0, 120, 19),
+                (0, 19, 120, 9),
+                (0, 28, 120, 5),
+                (0, 33, 120, 5),
+            ],
+        ),
+        (
+            // `d` and `e` side by side need all of the 10 columns that `c` has above them.
+            r#"pane split_direction="vertical" { pane name="a"; pane split_direction="vertical" {
+                pane name="b"; pane split_direction="vertical" {
+                    pane { pane name="c"; pane split_direction="vertical" {
+                        pane name="d"; pane name="e";
+                    }; };
+                    pane name="f";
+                };
+            }; };"#,
+            (80, 24),
+            vec![
+                (0, 0, 40, 24),
+                (40, 0, 20, 24),
+                (60, 0, 10, 12),
+                (60, 12, 5, 12),
+                (65, 12, 5, 12),
+                (70, 0, 10, 24),
+            ],
+        ),
+    ] {
+        assert_restored_as_saved(split, size, &expected);
+    }
+}
+
+/// Any tab made by splitting panes in half comes back as it was, down to the smallest panes that
+/// can be split, but for the whole percentages of the file. For each pane before it, they and
+/// rounding move an edge by up to a hundredth of the tab and one cell.
+#[hegel::test]
+fn a_restored_tab_has_the_sizes_it_was_saved_with(tc: hegel::TestCase) {
+    use hegel::generators;
+
+    const MINIMUM: usize = yinz_types::pane_size::MIN_TERMINAL_WIDTH;
+
+    fn split(
+        tc: &hegel::TestCase,
+        (cols, rows): (usize, usize),
+        depth: usize,
+        panes: &mut usize,
+    ) -> TiledPaneLayout {
+        let mut pane = TiledPaneLayout::default();
+        let vertical = tc.draw(generators::booleans());
+        let extent = if vertical { cols } else { rows };
+        if depth == 0 || extent < 2 * MINIMUM || !tc.draw(generators::booleans()) {
+            pane.name = Some(format!("{panes:02}"));
+            *panes += 1;
+            return pane;
+        }
+        let half = if vertical {
+            pane.children_split_direction = SplitDirection::Vertical;
+            (cols / 2, rows)
+        } else {
+            (cols, rows / 2)
+        };
+        pane.children = vec![
+            split(tc, half, depth - 1, panes),
+            split(tc, half, depth - 1, panes),
+        ];
+        pane
+    }
+    let extent = || tc.draw(generators::integers::<usize>().min_value(20).max_value(200));
+    let (cols, rows) = (extent(), extent());
+    let layout = split(&tc, (cols, rows), 4, &mut 0);
+    let size = yinz_types::pane_size::Size { cols, rows };
+    let live = rectangles(&layout, size);
+    let (saved, restored) = save_and_reload_tab(&live);
+    let restored = rectangles(&restored, size);
+    let is_close = |before: usize, after: usize, extent: usize| {
+        before.abs_diff(after) * 100 <= live.len() * (extent + 100)
+    };
+    for ((name, before), (_, after)) in live.iter().zip(&restored) {
+        assert!(
+            is_close(before.x, after.x, cols)
+                && is_close(before.y, after.y, rows)
+                && is_close(before.cols.as_usize(), after.cols.as_usize(), cols)
+                && is_close(before.rows.as_usize(), after.rows.as_usize(), rows),
+            "pane {name} was {before:?} and is {after:?}, restored from\n{saved}"
+        );
     }
 }
 

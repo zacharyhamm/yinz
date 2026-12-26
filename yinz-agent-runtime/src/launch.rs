@@ -832,27 +832,8 @@ pub fn resume_command(
     };
 
     let cwd = cwd
-        .map(str::trim)
-        .filter(|cwd| !cwd.is_empty())
+        .filter(|cwd| !cwd.trim().is_empty())
         .map(std::path::PathBuf::from);
-    // The mounts a plugin's own paths are read through. The host rewrites the cwd of a local
-    // command that starts with one of them (`translate_plugin_path`, in
-    // yinz-plugin-host/src/yinz_exports.rs), and a run's cwd is a real host path taken
-    // from the agent's hook rather than a plugin path: a run recorded in `/tmp/scratch` would
-    // resume in `$YINZ_TMP_DIR/plugin-tmp/scratch`, which is the wrong folder rather than a
-    // refusal. A remote cwd is the far machine's and is passed through as it stands, so this is
-    // the local case only - and the list has to stay in step with the one over there.
-    if !target.is_remote()
-        && let Some(mount) = cwd.as_ref().and_then(|cwd| {
-            ["/host", "/data", "/cache", "/tmp"]
-                .into_iter()
-                .find(|mount| cwd.starts_with(mount))
-        })
-    {
-        return Err(format!(
-            "agent cannot open a pane under {mount}: the plugin mounts claim it"
-        ));
-    }
     let spec = Spec {
         kind: Some(kind.to_owned()),
         resume: Some(session_id.to_owned()),

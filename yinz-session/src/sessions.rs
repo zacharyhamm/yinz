@@ -5,7 +5,7 @@ use std::time::{Duration, Instant, SystemTime};
 use std::{fs, io};
 use yinz_ipc::probe::SessionProbe;
 use yinz_ipc::probe::{classify_probe_connect_error, classify_probe_reply};
-use yinz_runtime::session_checkpoint::SessionCheckpoint;
+use yinz_runtime::session_checkpoint::{saved_layout, saved_metadata, SessionCheckpoint};
 use yinz_types::internal_ids::SessionName;
 use {
     yinz_ipc::consts::is_ipc_socket, yinz_ipc::consts::is_session_socket_name,
@@ -192,6 +192,22 @@ pub fn get_sessions_with_status(
     )
 }
 
+/// Whether a session by this name has a saved layout to resurrect it from.
+pub fn is_resurrectable(paths: &RuntimePaths, name: &SessionName) -> bool {
+    layout_to_resurrect(&paths.session_info_folder(name)).is_some()
+}
+
+/// The saved layout in a session's folder. Finding it does not wait for a checkpoint that is
+/// being written, or one session on a slow disk would keep every other one from starting. A
+/// folder that cannot be read is logged and has none.
+fn layout_to_resurrect(folder: &Path) -> Option<fs::Metadata> {
+    saved_layout(folder)
+        .with_context(|| format!("inspect saved session {}", folder.display()))
+        .to_log()
+        .ok()
+        .flatten()
+}
+
 pub fn get_resurrectable_sessions(paths: &RuntimePaths) -> Vec<(SessionName, Duration)> {
     match fs::read_dir(paths.session_info_dir()) {
         Ok(files_in_session_info_folder) => {
@@ -200,27 +216,16 @@ pub fn get_resurrectable_sessions(paths: &RuntimePaths) -> Vec<(SessionName, Dur
                 .filter(|f| f.is_dir());
             files_that_are_folders
                 .filter_map(|folder_name| {
-                    let checkpoint = SessionCheckpoint::read(&folder_name).to_log().ok()?;
-                    let layout_file_name = checkpoint.layout_path();
+                    let layout = layout_to_resurrect(&folder_name)?;
                     // Try to get creation time, fall back to modification time on platforms where it's not supported (e.g., musl)
-                    let ctime = std::fs::metadata(&layout_file_name)
-                        .ok()
-                        .and_then(|metadata| {
-                            metadata.created().ok().or_else(|| metadata.modified().ok())
-                        });
+                    let ctime = layout.created().or_else(|_| layout.modified()).ok();
                     let elapsed_duration = ctime
                         .map(|ctime| {
                             Duration::from_secs(ctime.elapsed().ok().unwrap_or_default().as_secs())
                         })
                         .unwrap_or_default();
-                    let session_name = folder_name
-                        .file_name()
-                        .map(|f| std::path::PathBuf::from(f).display().to_string())?;
-                    if std::path::Path::new(&layout_file_name).exists() {
-                        Some((SessionName::new(session_name), elapsed_duration))
-                    } else {
-                        None
-                    }
+                    let session_name = SessionName::new(folder_name.file_name()?.to_string_lossy());
+                    Some((session_name, elapsed_duration))
                 })
                 .collect()
         },
@@ -236,34 +241,10 @@ pub fn get_resurrectable_sessions(paths: &RuntimePaths) -> Vec<(SessionName, Dur
 }
 
 pub fn get_resurrectable_session_names(paths: &RuntimePaths) -> Vec<SessionName> {
-    match fs::read_dir(paths.session_info_dir()) {
-        Ok(files_in_session_info_folder) => {
-            let files_that_are_folders = files_in_session_info_folder
-                .filter_map(|f| f.ok().map(|f| f.path()))
-                .filter(|f| f.is_dir());
-            files_that_are_folders
-                .filter_map(|folder_name| {
-                    let checkpoint = SessionCheckpoint::read(&folder_name).to_log().ok()?;
-                    let resurrection_layout_file = checkpoint.layout_path();
-                    if std::path::Path::new(&resurrection_layout_file).exists() {
-                        folder_name
-                            .file_name()
-                            .map(|f| SessionName::new(f.to_string_lossy()))
-                    } else {
-                        None
-                    }
-                })
-                .collect()
-        },
-        Err(e) => {
-            log::error!(
-                "Failed to read session_info cache folder: \"{:?}\": {:?}",
-                paths.session_info_dir(),
-                e
-            );
-            vec![]
-        },
-    }
+    get_resurrectable_sessions(paths)
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect()
 }
 
 pub fn get_sessions_sorted_by_mtime(paths: &RuntimePaths) -> anyhow::Result<Vec<SessionName>> {
@@ -745,9 +726,8 @@ pub fn read_session_state(
     session_name: &SessionName,
     session_info_cache_dir: &Path,
 ) -> anyhow::Result<SessionInfo> {
-    let checkpoint = SessionCheckpoint::read(&session_info_cache_dir.join(session_name))?;
-    let raw_session_info = fs::read_to_string(checkpoint.metadata_path())
-        .context("failed to read session checkpoint metadata")?;
+    let raw_session_info = saved_metadata(&session_info_cache_dir.join(session_name))?
+        .context("the session has saved nothing about itself")?;
     crate::metadata::session_info::from_string(&raw_session_info, current_session_name)
         .map_err(|error| anyhow::anyhow!("failed to parse session checkpoint metadata: {error}"))
 }

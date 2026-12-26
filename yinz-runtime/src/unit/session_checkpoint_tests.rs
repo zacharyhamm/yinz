@@ -261,3 +261,121 @@ fn external_file_paths_cannot_escape_the_checkpoint() {
         assert!(!root.path().join(CURRENT).exists());
     }
 }
+
+/// The writer holds its lock during every phase after "file lock". The test runner ends a
+/// reader that waits for it.
+#[test]
+fn one_saved_file_can_be_read_while_a_checkpoint_is_being_written() {
+    let root = tempfile::tempdir_in(yinz_test_support::synced_fixture_parent()).unwrap();
+    write_checkpoint(root.path(), "old", &layout("old")).unwrap();
+    let mut seen = BTreeMap::new();
+    write_checkpoint_with_progress(root.path(), "new", &layout("new"), |phase| {
+        assert!(saved_layout(root.path()).unwrap().unwrap().is_file());
+        seen.insert(phase, saved_metadata(root.path()).unwrap().unwrap());
+    })
+    .unwrap();
+    for (phase, expected) in [
+        ("collect files", "old"),
+        ("publication", "old"),
+        ("published directory sync", "new"),
+        ("cleanup", "new"),
+    ] {
+        assert_eq!(
+            seen.get(phase).map(String::as_str),
+            Some(expected),
+            "{phase}"
+        );
+    }
+}
+
+#[test]
+fn a_reader_without_the_lock_follows_publications_that_remove_what_it_was_reading() {
+    let root = tempfile::tempdir_in(yinz_test_support::synced_fixture_parent()).unwrap();
+    write_checkpoint(root.path(), "one", &layout("contents")).unwrap();
+    let first = current_directory(root.path()).unwrap().unwrap();
+    let read = std::cell::RefCell::new(Vec::new());
+    let metadata = published(root.path(), |directory| {
+        if read.borrow().is_empty() {
+            for value in ["two", "three"] {
+                write_checkpoint(root.path(), value, &layout("contents")).unwrap();
+            }
+        }
+        read.borrow_mut().push(directory.to_owned());
+        fs::read_to_string(directory.join(METADATA))
+    })
+    .unwrap();
+    assert_eq!(metadata.as_deref(), Some("three"));
+    let latest = current_directory(root.path()).unwrap().unwrap();
+    assert_eq!(*read.borrow(), [first, latest]);
+}
+
+/// Listings and name checks must agree with what restoring the session would find.
+#[test]
+fn a_saved_layout_is_found_where_restoring_would_read_it() {
+    let empty = (String::new(), BTreeMap::new());
+    let folder = |prepare: &dyn Fn(&Path)| {
+        let root = tempfile::tempdir_in(yinz_test_support::synced_fixture_parent()).unwrap();
+        prepare(root.path());
+        root
+    };
+    let point_at = |root: &Path, target: &str| {
+        fs::remove_file(root.join(CURRENT)).unwrap();
+        std::os::unix::fs::symlink(target, root.join(CURRENT)).unwrap();
+    };
+    for (case, root, expected) in [
+        ("empty", folder(&|_| {}), Some(false)),
+        (
+            "legacy flat files",
+            folder(&|root| fs::write(root.join(LAYOUT), "layout {}").unwrap()),
+            Some(true),
+        ),
+        (
+            "metadata only",
+            folder(&|root| write_checkpoint(root, "startup", &empty).unwrap()),
+            Some(false),
+        ),
+        (
+            "published",
+            folder(&|root| write_checkpoint(root, "saved", &layout("saved")).unwrap()),
+            Some(true),
+        ),
+        (
+            "missing checkpoint",
+            folder(&|root| {
+                write_checkpoint(root, "saved", &layout("saved")).unwrap();
+                fs::write(root.join(LAYOUT), "stale").unwrap();
+                point_at(root, ".checkpoint-missing");
+            }),
+            None,
+        ),
+        (
+            "target outside the folder",
+            folder(&|root| {
+                write_checkpoint(root, "saved", &layout("saved")).unwrap();
+                point_at(root, "..");
+            }),
+            None,
+        ),
+        (
+            "no lock file",
+            folder(&|root| {
+                write_checkpoint(root, "saved", &layout("saved")).unwrap();
+                fs::remove_file(root.join(LOCK)).unwrap();
+            }),
+            None,
+        ),
+    ] {
+        let found = saved_layout(root.path())
+            .ok()
+            .map(|layout| layout.is_some());
+        assert_eq!(found, expected, "{case}");
+        let restored = SessionCheckpoint::read(root.path())
+            .ok()
+            .map(|checkpoint| checkpoint.layout_path().exists());
+        assert_eq!(restored, expected, "{case}");
+    }
+    let root = tempfile::tempdir().unwrap();
+    assert!(saved_layout(&root.path().join("never saved"))
+        .unwrap()
+        .is_none());
+}

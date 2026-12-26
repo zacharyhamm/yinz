@@ -1072,9 +1072,8 @@ impl Tab {
             && let Some(prepared) = self.prepare_tiled_swap(Some(&incoming), None, true, false)
         {
             TiledPlacement::Swap(prepared)
-        } else if self.tiled_panes.has_no_content_in_viewport() {
-            let viewport = self.get_viewport();
-            if viewport.rows < MIN_TERMINAL_HEIGHT || viewport.cols < MIN_TERMINAL_WIDTH {
+        } else if let Some(area) = self.tiled_panes.free_area() {
+            if area.rows < MIN_TERMINAL_HEIGHT || area.cols < MIN_TERMINAL_WIDTH {
                 return Err(LaunchReason::InsufficientRoom);
             }
             TiledPlacement::Grid { auto_layout: false }
@@ -1165,6 +1164,18 @@ impl Tab {
             return self
                 .worker_split(1)
                 .map(|(anchor, direction)| TiledPlacement::Split(anchor, direction));
+        }
+        if auto_layout
+            && !self.is_pending
+            && !is_ui
+            && self.tiled_panes.has_only_bars()
+            && self.tiled_panes.free_area().is_none()
+            && let Some(prepared) =
+                self.prepare_tiled_swap(Some(incoming), None, preserve_focus, false)
+        {
+            // Older versions let a bar grow over the area of the last content pane, and save it like
+            // that. The swap layouts know the places of the bars.
+            return Some(TiledPlacement::Swap(prepared));
         }
         Some(TiledPlacement::Grid { auto_layout })
     }
@@ -1347,11 +1358,10 @@ impl Tab {
         {
             return Some(TiledPlacement::Swap(swap));
         }
-        if self.tiled_panes.has_no_content_in_viewport() {
-            let viewport = self.get_viewport();
-            return (viewport.rows
+        if let Some(area) = self.tiled_panes.free_area() {
+            return (area.rows
                 >= yinz_panes::pane::MIN_TERMINAL_HEIGHT + members.saturating_sub(1)
-                && viewport.cols >= yinz_panes::pane::MIN_TERMINAL_WIDTH)
+                && area.cols >= yinz_panes::pane::MIN_TERMINAL_WIDTH)
                 .then_some(TiledPlacement::Grid { auto_layout: false });
         }
         self.worker_split(members)

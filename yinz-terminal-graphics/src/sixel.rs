@@ -13,7 +13,7 @@ use yinz_core::pane_size::SizeInPixels;
 const MAX_SIXEL_PIXELS: usize = 64 * 1024 * 1024;
 const MAX_SIXEL_DIMENSION: usize = 16_384;
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct SixelBounds {
     width: usize,
     height: usize,
@@ -94,7 +94,7 @@ impl SixelBounds {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct BoundedSixelDecoder {
     decoder: SixelDeserializer,
     bounds: SixelBounds,
@@ -208,6 +208,15 @@ impl SixelGrid {
             images_to_check_for_emptiness: HashSet::new(),
             sixel_parser: None,
         }
+    }
+    /// A copy for output that this grid is yet to be given as well, with cells of the size in
+    /// `cell` and a store of its own. It goes on with an image that this grid has the start of,
+    /// but has none of the complete ones: nothing in the output can refer to those.
+    pub fn read_ahead(&self, cell: Rc<RefCell<Option<SizeInPixels>>>) -> Self {
+        let mut copy = SixelGrid::new(cell, Default::default());
+        copy.currently_parsing = self.currently_parsing.clone();
+        copy.sixel_parser = self.sixel_parser.clone();
+        copy
     }
     /// For a new grid whose cells can differ from those of the frame that draws its images.
     pub fn with_frame_cell_size(mut self, handle: Rc<RefCell<Option<SizeInPixels>>>) -> Self {

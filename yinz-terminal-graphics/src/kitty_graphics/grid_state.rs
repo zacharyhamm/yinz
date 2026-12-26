@@ -372,6 +372,24 @@ impl KittyGrid {
             rows_below_the_viewport: None,
         }
     }
+    /// A copy for commands that this grid is yet to be given as well, with cells of the size in
+    /// `cell`. It has this grid's images and placements, but the images are blank ones in `store`.
+    pub fn read_ahead(
+        &self,
+        cell: Rc<RefCell<Option<SizeInPixels>>>,
+        store: Rc<RefCell<KittyImageStore>>,
+    ) -> Self {
+        store
+            .borrow_mut()
+            .add_blank_images(&self.kitty_image_store.borrow(), self.own_images());
+        KittyGrid {
+            character_cell_size: cell.clone(),
+            frame_cell_size: cell,
+            kitty_image_store: store,
+            completed_frame_keys: HashSet::new(),
+            ..self.clone()
+        }
+    }
     /// For a new grid whose cells can differ from those of the frame that draws its images.
     pub fn with_frame_cell_size(mut self, handle: Rc<RefCell<Option<SizeInPixels>>>) -> Self {
         self.previous_frame_cell_size = *handle.borrow();

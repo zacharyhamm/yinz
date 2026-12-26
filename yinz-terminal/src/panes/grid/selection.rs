@@ -63,6 +63,12 @@ impl SelectedText {
     }
 }
 
+/// How many lines of a dump `rows` are.
+fn lines_in<'a>(rows: impl Iterator<Item = &'a Row>) -> usize {
+    // The first row begins the first line even if the start of its own line is gone.
+    1 + rows.skip(1).filter(|row| row.starts_line()).count()
+}
+
 impl Grid {
     pub fn start_selection(&mut self, start: &Position) {
         let old_selection = self.selection;
@@ -376,9 +382,12 @@ impl Grid {
     /// in the same line, whether the terminal wrapped it or the scrollback split it.
     pub fn cursor_line_in_dump(&self) -> usize {
         let up_to_cursor = self.viewport.iter().take(self.cursor.y + 1);
-        let rows = self.lines_above.iter().chain(up_to_cursor);
-        // The first row begins the first line even if the start of its own line is gone.
-        1 + rows.skip(1).filter(|row| row.starts_line()).count()
+        lines_in(self.lines_above.iter().chain(up_to_cursor))
+    }
+    /// How many lines a full [`Grid::dump_screen`] has.
+    pub(super) fn lines_in_dump(&self) -> usize {
+        let on_screen_and_below = self.viewport.iter().chain(&self.lines_below);
+        lines_in(self.lines_above.iter().chain(on_screen_and_below))
     }
     pub fn last_index_in_line(&self, position: &Position) -> Option<usize> {
         let position_row = self.viewport.get(position.line.get() as usize)?;

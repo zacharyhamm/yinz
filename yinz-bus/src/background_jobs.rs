@@ -307,7 +307,14 @@ fn background_jobs_with_runtime(
                 }
                 let info = current_session_info.lock().unwrap().clone();
                 let layout = current_session_layout.lock().unwrap().clone();
-                let written = session_checkpoint.write(name, info, &layout);
+                // The write waits for a file lock and syncs every file it changed. The worker
+                // that runs this task is usually the one that has just served the runtime's
+                // timers and sockets, and nothing wakes another to take over. So it hands its
+                // place to a new thread first, or renders, time limits and web requests would
+                // stand still until the disk answers. The write still ends inside this task,
+                // which shutdown relies on when it joins the task.
+                let written =
+                    tokio::task::block_in_place(|| session_checkpoint.write(name, info, &layout));
                 if session_checkpoint.is_closed() {
                     break;
                 }
@@ -1644,6 +1651,22 @@ impl SessionCheckpointWriter {
         yinz_runtime::session_recovery::acknowledge(&self.session_dir(name)?, run)
     }
 
+    /// Close the writer and delete the session's checkpoint. A write that has begun finishes
+    /// first, and one that waits is refused, so none can bring the checkpoint back.
+    pub fn discard(&self, session_name: SessionName) -> Result<()> {
+        self.close();
+        let mut name = self
+            .name
+            .lock()
+            .map_err(|_| anyhow!("checkpoint lock poisoned"))?;
+        match fs::remove_dir_all(self.session_dir(name.get_or_insert(session_name))?) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                Err(error).context("delete session checkpoint")
+            },
+            _ => Ok(()),
+        }
+    }
+
     /// Moves the session's checkpoint to `new` and runs `publish`, which makes the new name
     /// public. If that fails, the checkpoint moves back before any write can begin.
     ///
@@ -1751,28 +1774,15 @@ fn find_resurrectable_sessions(
                         // this is not a dead session...
                         return None;
                     }
-                    let checkpoint =
-                        yinz_runtime::session_checkpoint::SessionCheckpoint::read(&folder_name)
-                            .to_log()
-                            .ok()?;
-                    let layout_file_name = checkpoint.layout_path();
-                    let ctime = match std::fs::metadata(&layout_file_name)
-                        .and_then(|metadata| metadata.created())
-                    {
-                        Ok(created) => Some(created),
-                        Err(e) => {
-                            if e.kind() == std::io::ErrorKind::NotFound {
-                                return None; // no layout file, cannot resurrect session, let's not
-                                             // list it
-                            } else {
-                                log::error!(
-                                    "Failed to read created stamp of resurrection file: {:?}",
-                                    e
-                                );
-                            }
-                            None
-                        },
-                    };
+                    // No layout file: the session cannot be resurrected, so it is not listed.
+                    let layout = yinz_runtime::session_checkpoint::saved_layout(&folder_name)
+                        .to_log()
+                        .ok()??;
+                    let ctime = layout
+                        .created()
+                        .context("read created stamp of resurrection file")
+                        .to_log()
+                        .ok();
                     // A layout whose creation stamp cannot be read (a filesystem without
                     // birth times, or a clock that has gone backwards) is listed as dead "0s
                     // ago" rather than dropped. Neither failure can be produced portably in a

@@ -7543,6 +7543,7 @@ dependencies = [
  "png",
  "serde",
  "serde_json",
+ "tokio",
  "unicode-width 0.2.2",
  "vte 0.15.0",
  "yinz-agent-runtime",

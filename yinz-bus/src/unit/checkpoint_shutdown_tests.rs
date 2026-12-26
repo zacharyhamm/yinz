@@ -194,3 +194,90 @@ fn a_checkpoint_that_outlasts_the_interval_is_followed_by_a_pause() {
     jobs.send(BackgroundJob::Exit).unwrap();
     worker.join().unwrap().unwrap();
 }
+
+/// Render passes, time limits and sockets of a session all run on this runtime, and any of its
+/// workers can be the one that serves them. With a single worker that is certain.
+#[test]
+fn a_checkpoint_that_is_being_written_holds_up_neither_rendering_nor_time_limits() {
+    // Far more than a pass takes, and short enough that a failure is reported before the test
+    // runner gives up.
+    let ample = Duration::from_secs(30);
+    let root = tempfile::tempdir().unwrap();
+    let runtime = Arc::new(
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap(),
+    );
+    let (started, writing) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let released = Mutex::new(released);
+    let (jobs, receiver) = unbounded();
+    let jobs = SenderWithContext::new(jobs);
+    let (screen, screen_receiver) = unbounded();
+    let mut bus = Bus::new(
+        vec![receiver],
+        Some(&SenderWithContext::new(screen)),
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+    );
+    bus.senders.sink_missing();
+    bus.senders.session_checkpoint = Arc::new(SessionCheckpointWriter {
+        cache_dir: Some(root.path().to_owned()),
+        name: Mutex::new(None),
+        closed: AtomicBool::new(false),
+        progress: Mutex::default(),
+        // A disk that does not answer until the test has looked.
+        before_write: Some(Box::new(move || {
+            let _ = started.send(());
+            let _ = released.lock().unwrap().recv();
+        })),
+        after_abort: None,
+    });
+    let worker = std::thread::spawn({
+        let runtime = runtime.clone();
+        move || background_jobs_with_runtime(bus, None, false, &runtime)
+    });
+    jobs.send(BackgroundJob::ReportSessionInfo(
+        "slow-disk".into(),
+        SessionInfo::default(),
+    ))
+    .unwrap();
+    writing
+        .recv_timeout(yinz_test_support::default_timeout())
+        .unwrap();
+
+    jobs.send(BackgroundJob::RenderToClients).unwrap();
+    let rendered = matches!(
+        screen_receiver.recv_timeout(ample),
+        Ok((ScreenInstruction::RenderToClients, _))
+    );
+    let (expired, limit) = std::sync::mpsc::channel();
+    let waiter = std::thread::spawn(move || {
+        runtime.block_on(async {
+            let forever = std::future::pending::<()>();
+            let _ = tokio::time::timeout(Duration::from_millis(10), forever).await;
+        });
+        let _ = expired.send(());
+    });
+    // One full wait is enough to show the defect.
+    let limited = rendered && limit.recv_timeout(ample).is_ok();
+
+    drop(release);
+    waiter.join().unwrap();
+    jobs.send(BackgroundJob::Exit).unwrap();
+    worker.join().unwrap().unwrap();
+    assert!(
+        rendered,
+        "no render pass while a checkpoint was being written"
+    );
+    assert!(
+        limited,
+        "a time limit did not end while a checkpoint was being written"
+    );
+}

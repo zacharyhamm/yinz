@@ -56,17 +56,28 @@ use yinz_types::input::actions::Action;
 use yinz_types::input::command::{OpenFilePayload, RunCommand, RunCommandAction, TerminalAction};
 use yinz_types::internal_ids::TerminalId;
 
+/// Where a path in a plugin's command is on this machine. A relative one is in the plugin's folder.
+///
+/// An external plugin names its own folders as `/host`, `/data`, `/cache` and `/tmp`. A builtin
+/// sends paths that it read from the host, such as a pane's folder, a clicked file or a project's
+/// root, so for a builtin only `/host` is its own folder and the other names are the host's. Some
+/// builtins do use `/host`, so they cannot name a real folder that is called that.
+///
+/// The `Fs*` commands resolve all four names for every plugin: builtins keep files in `/cache` and
+/// `/tmp`. See `filesystem::resolve_plugin_fs_path`.
 pub(super) fn translate_plugin_path(env: &PluginEnv, path: PathBuf) -> PathBuf {
     if let Ok(stripped) = path.strip_prefix("/host") {
         env.plugin_cwd.join(stripped)
+    } else if path.is_relative() {
+        env.plugin_cwd.join(path)
+    } else if env.builtin_sdk {
+        path
     } else if let Ok(stripped) = path.strip_prefix("/data") {
         env.plugin_own_data_dir.join(stripped)
     } else if let Ok(stripped) = path.strip_prefix("/cache") {
         env.plugin_own_cache_dir.join(stripped)
     } else if let Ok(stripped) = path.strip_prefix("/tmp") {
         env.paths.plugin_tmp_dir().join(stripped)
-    } else if path.is_relative() {
-        env.plugin_cwd.join(path)
     } else {
         // Absolute path not in any plugin special folder — pass through
         path
@@ -135,10 +146,14 @@ fn command_cwd(
     default_to_plugin_cwd: bool,
 ) -> Option<PathBuf> {
     if command.target.is_remote() {
+        // See `translate_plugin_path` for a builtin's `/data` and `/cache`.
+        let mounts: &[&str] = if env.builtin_sdk {
+            &["/host"]
+        } else {
+            &["/host", "/data", "/cache"]
+        };
         if let Some(cwd) = command.cwd.as_deref()
-            && ["/host", "/data", "/cache"]
-                .iter()
-                .any(|mount| cwd.starts_with(mount))
+            && mounts.iter().any(|mount| cwd.starts_with(mount))
         {
             Err::<(), _>(anyhow!(
                 "plugin {} sent the plugin-mount path {} as the cwd of a remote command; \

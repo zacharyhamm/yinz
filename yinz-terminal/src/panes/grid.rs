@@ -7,6 +7,7 @@ mod links;
 mod migration;
 mod mouse;
 mod osc;
+mod read_ahead;
 mod row;
 mod selection;
 mod vt;
@@ -18,6 +19,7 @@ use kitty::KittyState;
 use lines_above::LinesAbove;
 
 pub use highlights::CompiledHighlight;
+pub use read_ahead::FullDump;
 #[cfg(test)]
 use row::Osc133Marker;
 use row::Osc133MarkerKind;
@@ -675,59 +677,90 @@ macro_rules! dump_screen {
         let mut is_first = true;
         let lines = $lines;
         let mut buf = String::with_capacity(lines.clone().map(|l| l.len()).sum());
+        let mut line_start = 0;
 
         for line in lines {
             if line.starts_line() && !is_first {
+                trim_line_end(&mut buf, line_start);
                 buf.push_str("\n");
+                line_start = buf.len();
             }
-            let s: String = row_text(&line.columns);
-            // Replace the spaces at the end of the line. Sometimes, the lines are
-            // collected with spaces until the end of the panel.
-            buf.push_str(&s.trim_end_matches(' '));
+            buf.push_str(&row_text(&line.columns));
             is_first = false;
         }
+        trim_line_end(&mut buf, line_start);
         buf
     }};
 }
 
-macro_rules! dump_screen_with_ansi {
-    ($lines:expr_2021) => {{
+/// Removes the spaces at the end of the last line in `text`, which begins at `line_start`. Rows can
+/// have spaces up to the edge of the pane. They are text only if the line goes on in the next row,
+/// so this has to wait for the end of the line.
+fn trim_line_end(text: &mut String, line_start: usize) {
+    let end = line_start + text[line_start..].trim_end_matches(' ').len();
+    text.truncate(end);
+}
+
+/// The text of rows with their styles, as SGR sequences.
+#[derive(Default)]
+struct StyledText<'a> {
+    text: String,
+    last_styles: Option<&'a RcCharacterStyles>,
+    /// Blanks at the end of the last row. They are text only if the line goes on in the next row.
+    held_blanks: Vec<&'a TerminalCharacter>,
+}
+
+impl<'a> StyledText<'a> {
+    /// Adds a row that is in the same line as the one before it.
+    fn push_row(&mut self, row: &'a Row) {
         use std::fmt::Write;
-        let mut is_first = true;
-        let mut buf = String::new();
-        let mut last_styles: Option<RcCharacterStyles> = None;
 
-        for line in $lines {
-            if line.starts_line() && !is_first {
-                buf.push_str("\n");
-                last_styles = None;
+        for character in &row.columns {
+            // A space carrying marks is text, as the plain variants keep it.
+            let space = character.character == ' ' && !character.has_attached();
+            let styled = !matches!(character.styles.background, Some(AnsiCode::Reset) | None);
+            if space && !styled {
+                self.held_blanks.push(character);
+                continue;
             }
-
-            let last_non_space = line
-                .columns
-                .iter()
-                .rposition(|tc| {
-                    // A space carrying marks is text, as the plain variants keep it.
-                    let space = tc.character == ' ' && !tc.has_attached();
-                    let styled = !matches!(tc.styles.background, Some(AnsiCode::Reset) | None);
-                    !space || styled // it's, something drawable
-                })
-                .map(|i| i + 1)
-                .unwrap_or(0);
-
-            for tc in line.columns.iter().take(last_non_space) {
+            for character in self.held_blanks.drain(..).chain([character]) {
                 // Only output style codes if style changed
-                if last_styles.as_ref() != Some(&tc.styles) {
-                    write!(buf, "{}", tc.styles).unwrap();
-                    last_styles = Some(tc.styles.clone());
+                if self.last_styles != Some(&character.styles) {
+                    write!(self.text, "{}", character.styles).unwrap();
+                    self.last_styles = Some(&character.styles);
                 }
-                tc.push_text_to(&mut buf);
+                character.push_text_to(&mut self.text);
             }
-            is_first = false;
         }
-        buf.push_str("\u{1b}[m");
-        buf
-    }};
+    }
+    /// Ends the line without the blanks after its text. The next one begins with its styles.
+    fn end_line(&mut self) {
+        self.held_blanks.clear();
+        self.last_styles = None;
+    }
+}
+
+/// The line that `rows` are parts of.
+fn line_with_ansi<'a>(rows: impl IntoIterator<Item = &'a Row>) -> String {
+    let mut line = StyledText::default();
+    rows.into_iter().for_each(|row| line.push_row(row));
+    if line.last_styles.is_some() {
+        line.text.push_str("\u{1b}[m");
+    }
+    line.text
+}
+
+fn dump_screen_with_ansi<'a>(rows: impl Iterator<Item = &'a Row>) -> String {
+    let mut dump = StyledText::default();
+    for (index, row) in rows.enumerate() {
+        if row.starts_line() && index > 0 {
+            dump.end_line();
+            dump.text.push('\n');
+        }
+        dump.push_row(row);
+    }
+    dump.text.push_str("\u{1b}[m");
+    dump.text
 }
 
 /// How the cursor came to the row it is in, which tells whether text printed at the start of the
@@ -2946,13 +2979,14 @@ impl Grid {
     /// Dumps the viewport or all retained lines, with ANSI styling.
     pub fn dump_screen_with_ansi(&self, full: bool) -> String {
         if !full {
-            return dump_screen_with_ansi!(self.viewport.iter());
+            return dump_screen_with_ansi(self.viewport.iter());
         }
-        dump_screen_with_ansi!(self
-            .lines_above
-            .iter()
-            .chain(&self.viewport)
-            .chain(&self.lines_below))
+        dump_screen_with_ansi(
+            self.lines_above
+                .iter()
+                .chain(&self.viewport)
+                .chain(&self.lines_below),
+        )
     }
     pub fn move_viewport_up(&mut self, count: usize) {
         self.scroll_up_rows(count, false);
@@ -2973,8 +3007,19 @@ impl Grid {
             self.output_buffer.update_all_lines();
         }
     }
+    /// `count`, up to the number of rows from `top` to the bottom of the scroll region. A larger
+    /// one, which a program may send, has no more rows to move. It would only take long and push
+    /// the history out with blank lines.
+    fn rows_to_move(&self, count: usize, top: usize) -> usize {
+        count.min((self.scroll_region.1 + 1).saturating_sub(top))
+    }
+    /// `count`, up to the number of columns from the cursor to the right margin.
+    fn columns_to_change(&self, count: usize) -> usize {
+        count.min(self.width.saturating_sub(self.cursor.x))
+    }
     pub fn rotate_scroll_region_up(&mut self, count: usize) {
         let (scroll_region_top, scroll_region_bottom) = self.scroll_region;
+        let count = self.rows_to_move(count, scroll_region_top);
         self.pad_lines_until(scroll_region_bottom, EMPTY_TERMINAL_CHARACTER);
         for _ in 0..count {
             let mut pad_character = EMPTY_TERMINAL_CHARACTER;
@@ -2993,6 +3038,7 @@ impl Grid {
     }
     pub fn rotate_scroll_region_down(&mut self, count: usize) {
         let (scroll_region_top, scroll_region_bottom) = self.scroll_region;
+        let count = self.rows_to_move(count, scroll_region_top);
         self.pad_lines_until(scroll_region_bottom, EMPTY_TERMINAL_CHARACTER);
         let mut pad_character = EMPTY_TERMINAL_CHARACTER;
         pad_character.styles = self.cursor.pending_styles.clone();
@@ -4070,7 +4116,7 @@ impl Grid {
             // same size (and that other lines below it aren't shifted inside it)
             // so we delete the current line(s) and add an empty line at the end of the scroll
             // region
-            for _ in 0..count {
+            for _ in 0..self.rows_to_move(count, current_line_index) {
                 let columns = VecDeque::from(vec![pad_character.clone(); self.width]);
                 self.scroll_region_content_up(
                     current_line_index,
@@ -4099,7 +4145,7 @@ impl Grid {
             // of the scroll region
             // A resize can leave the cursor below the last row that exists.
             self.pad_lines_until(current_line_index, EMPTY_TERMINAL_CHARACTER);
-            for _ in 0..count {
+            for _ in 0..self.rows_to_move(count, current_line_index) {
                 let columns = VecDeque::from(vec![pad_character.clone(); self.width]);
                 self.scroll_region_content_down(
                     current_line_index,
@@ -4132,7 +4178,8 @@ impl Grid {
     pub fn replace_with_empty_chars(&mut self, count: usize, empty_char_style: RcCharacterStyles) {
         let mut empty_character = EMPTY_TERMINAL_CHARACTER;
         empty_character.styles = empty_char_style;
-        let pad_until = std::cmp::min(self.width, self.cursor.x + count);
+        let count = self.columns_to_change(count);
+        let pad_until = self.cursor.x + count;
         self.pad_current_line_until(pad_until, empty_character.clone());
         if let Some(current_row) = self.viewport.get_mut(self.cursor.y) {
             current_row.writing(&self.agent_theme.active);
@@ -4146,6 +4193,7 @@ impl Grid {
         }
     }
     fn erase_characters(&mut self, count: usize, empty_char_style: RcCharacterStyles) {
+        let count = self.columns_to_change(count);
         let mut empty_character = EMPTY_TERMINAL_CHARACTER;
         empty_character.styles = empty_char_style;
         if let Some(current_row) = self.viewport.get_mut(self.cursor.y) {
@@ -4858,46 +4906,17 @@ impl Grid {
         get_full_scrollback: bool,
         max_scrollback_lines: Option<usize>,
     ) -> PaneContents {
-        use std::fmt::Write;
-
-        let extract_row_with_ansi = |row: &Row| -> String {
-            let mut buf = String::new();
-            let mut last_styles: Option<RcCharacterStyles> = None;
-
-            let last_non_space = row
-                .columns
-                .iter()
-                .rposition(|tc| {
-                    // A space carrying marks is text, as the plain variants keep it.
-                    let space = tc.character == ' ' && !tc.has_attached();
-                    let styled = !matches!(tc.styles.background, Some(AnsiCode::Reset) | None);
-                    !space || styled
-                })
-                .map(|i| i + 1)
-                .unwrap_or(0);
-
-            for tc in row.columns.iter().take(last_non_space) {
-                if last_styles.as_ref() != Some(&tc.styles) {
-                    write!(buf, "{}", tc.styles).unwrap();
-                    last_styles = Some(tc.styles.clone());
-                }
-                tc.push_text_to(&mut buf);
-            }
-            if last_styles.is_some() {
-                buf.push_str("\u{1b}[m");
-            }
-            buf
-        };
-
         let mut viewport: Vec<String> = Vec::with_capacity(self.viewport.len());
         for row in &self.viewport {
-            viewport.push(extract_row_with_ansi(row));
+            viewport.push(line_with_ansi([row]));
         }
 
         let mut contents = if get_full_scrollback {
             let mut lines_above_viewport: Vec<String> = Vec::with_capacity(self.lines_above.len());
-            for row in &self.lines_above {
-                push_line_text(&mut lines_above_viewport, row, extract_row_with_ansi(row));
+            // The scrollback keeps a line in one row, or in several if it is too long for that.
+            let rows: Vec<&Row> = self.lines_above.iter().collect();
+            for line in rows.chunk_by(|_, next| !next.starts_line()) {
+                lines_above_viewport.push(line_with_ansi(line.iter().copied()));
             }
             if let Some(max) = max_scrollback_lines
                 && max > 0
@@ -4908,7 +4927,7 @@ impl Grid {
             }
             let mut lines_below_viewport: Vec<String> = Vec::with_capacity(self.lines_below.len());
             for row in &self.lines_below {
-                lines_below_viewport.push(extract_row_with_ansi(row));
+                lines_below_viewport.push(line_with_ansi([row]));
             }
             PaneContents::new_with_scrollback(
                 viewport,

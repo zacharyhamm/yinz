@@ -2723,6 +2723,10 @@ impl Tab {
     pub fn get_tiled_panes(&self) -> impl Iterator<Item = (&PaneId, &Box<dyn Pane>)> {
         self.tiled_panes.get_panes()
     }
+    /// The area that the bars leave free in a tab without tiled content.
+    pub fn free_tiled_area(&self) -> Option<Viewport> {
+        self.tiled_panes.free_area()
+    }
     pub fn get_floating_panes(&self) -> impl Iterator<Item = (&PaneId, &Box<dyn Pane>)> {
         self.floating_panes.get_panes()
     }

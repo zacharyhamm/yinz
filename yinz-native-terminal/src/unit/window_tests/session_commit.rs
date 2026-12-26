@@ -1687,6 +1687,44 @@ fn a_live_bookmark_stays_in_the_background_until_commit() {
     source.finish();
 }
 
+/// The session shows no toast for a window that hides it, so its notification must not be lost.
+#[test]
+fn a_notification_asks_for_attention_for_hidden_and_visible_sessions() {
+    let (mut source, mut old) = parked_local();
+    let notification = |content: &str| ServerToClientMsg::DesktopNotification {
+        content: content.into(),
+    };
+    for (prepared, asked) in [(false, 1), (true, 2)] {
+        if prepared {
+            prepare_return(&mut source);
+        }
+        old.send(notification("\x1b]99;i=p1.1:p=?;\x07"));
+        old.send(notification("\x1b]9;agent finished\x07"));
+        old.send(ServerToClientMsg::SetMouseMode { enabled: prepared });
+        source.pump("the message after the notification", |app| {
+            let hidden = match &app.pending_switch {
+                Some(pending) => pending,
+                None => &app.parked[0].pending,
+            };
+            hidden.mouse_mode == prepared
+        });
+        assert_eq!(source.app.requests.hooks.attention, asked);
+    }
+    source.assert_live();
+    // Read on the way back to the session, before the server hears that it is shown.
+    old.send(ServerToClientMsg::SetMouseMode { enabled: true });
+    old.send(notification("\x1b]9;agent finished\x07"));
+    assert_eq!(commit_before_wakes(&mut source), Ok(ClientReply::Complete));
+    assert_eq!(source.app.session_label(), "source");
+    assert_eq!(source.app.requests.hooks.attention, 3);
+    // Now it is the session that the window shows.
+    old.send(notification("\x1b]9;agent finished\x07"));
+    source.pump("the visible session's notification", |app| {
+        app.requests.hooks.attention == 4
+    });
+    source.finish();
+}
+
 #[test]
 fn a_hidden_bookmark_detaches_instead_of_refusing_update_inventory() {
     for prepared in [false, true] {

@@ -349,6 +349,14 @@ impl ServerConnection for FakeClientOsApi {
     ) -> Result<(), crate::os_input_output::ConnectToServerError> {
         Ok(())
     }
+    /// The queue stands in for every connection, so the real one of a prepared switch is closed.
+    fn install_session_connection(
+        &self,
+        _sender: yinz_ipc::ipc::IpcSenderWithContext<ClientToServerMsg>,
+        _receiver: yinz_ipc::ipc::IpcReceiverWithContext<ServerToClientMsg>,
+    ) -> io::Result<()> {
+        Ok(())
+    }
     fn update_session_name(&mut self, _new_session_name: yinz_types::internal_ids::SessionName) {}
 }
 

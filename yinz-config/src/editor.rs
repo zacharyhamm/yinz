@@ -1,18 +1,19 @@
 //! Configuration palette catalog and targeted overlays. The normal KDL parser validates edits.
 use crate::config::{Config, ConfigError, ConfigRead, WriteFailure};
 use crate::kdl::OverlayResolution;
-use kdl::{KdlDocument, KdlNode, KdlValue};
+use kdl::{KdlDocument, KdlEntry, KdlNode, KdlValue};
 use serde::Serialize;
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
+use strum::IntoEnumIterator;
 use yinz_types::configuration::{ActionPropertyValue, ConfigurationSetting, Node, Patch};
+use yinz_types::data::InputMode;
+use yinz_types::keys::KeyWithModifier;
 
 pub const EDITS_BLOCK: &str = "configuration_edits";
 pub(crate) const KEYBIND_BLOCK_SOURCE: &str = "configuration-editor-source";
 
 pub(crate) fn keybind_block_source(node: &KdlNode) -> Result<Option<KdlNode>, String> {
-    use yinz_types::{data::InputMode, keys::KeyWithModifier};
-
     let Some(entry) = node.get(KEYBIND_BLOCK_SOURCE) else {
         return Ok(None);
     };
@@ -1101,10 +1102,132 @@ pub(crate) fn reconcile_legacy_keybinds(
     patches_to_kdl(&edits)
 }
 
-fn expanded_keybind_blocks(root: &Node) -> Result<Vec<Node>, String> {
-    use strum::IntoEnumIterator;
-    use yinz_types::data::InputMode;
+/// The keys that the lines of a mode or shared block bind or unbind. `None` if the loader rejects
+/// one of the lines that name keys.
+pub(crate) fn keybind_block_keys(block: &KdlNode) -> Option<HashSet<KeyWithModifier>> {
+    block
+        .children()
+        .into_iter()
+        .flat_map(|children| children.nodes())
+        .flat_map(|line| {
+            let is_binding = matches!(line.name().value(), "bind" | "unbind");
+            let keys = line.entries().iter().map(binding_key);
+            keys.map(move |key| key.filter(|_| is_binding))
+        })
+        .collect()
+}
 
+/// Take `keys` out of the lines of a mode or shared block. A line keeps its other keys, and one
+/// without any left goes. A block that the loader rejects stays as it is. Returns whether the block
+/// still does anything.
+pub(crate) fn keep_other_keys(block: &mut KdlNode, keys: &HashSet<KeyWithModifier>) -> bool {
+    if keybind_block_keys(block).is_some_and(|named| !named.is_disjoint(keys))
+        && let Some(lines) = block.children_mut()
+    {
+        lines.nodes_mut().retain_mut(|line| {
+            let named_keys = !line.entries().is_empty();
+            line.entries_mut()
+                .retain(|entry| binding_key(entry).is_none_or(|key| !keys.contains(&key)));
+            !named_keys || !line.entries().is_empty()
+        });
+    }
+    let clears_defaults = block.get("clear-defaults").map(KdlEntry::value);
+    clears_defaults == Some(&KdlValue::Bool(true))
+        || block.children().is_some_and(|c| !c.nodes().is_empty())
+}
+
+fn binding_key(entry: &KdlEntry) -> Option<KeyWithModifier> {
+    entry.value().as_string()?.parse().ok()
+}
+
+/// Whether a mode or shared block applies to `mode`. A global unbind is neither.
+fn keybind_block_covers(block: &KdlNode, mode: InputMode) -> bool {
+    let is_mode = |name: &str| name.parse::<InputMode>().ok() == Some(mode);
+    let is_listed = || {
+        block
+            .entries()
+            .iter()
+            .filter(|entry| entry.name().is_none())
+            .any(|entry| entry.value().as_string().is_some_and(is_mode))
+    };
+    match block.name().value() {
+        "shared_among" => is_listed(),
+        "shared" | "shared_except" => !is_listed(),
+        name => is_mode(name),
+    }
+}
+
+/// A global unbind as one block for each mode, so that a change can reach some of the modes. The
+/// blocks also apply after all others. They keep the identity of the line, so that saving it again
+/// replaces them.
+fn split_global_unbind(unbind: &KdlNode) -> Result<Vec<(InputMode, KdlNode)>, String> {
+    let arguments: Vec<_> = unbind
+        .entries()
+        .iter()
+        .filter(|entry| entry.name().is_none())
+        .filter_map(|entry| entry.value().as_string())
+        .collect();
+    let source = serde_json::to_string(&("unbind", arguments)).map_err(|e| e.to_string())?;
+    Ok(InputMode::iter()
+        .map(|mode| {
+            let mut block = KdlNode::new(format!("{mode:?}").to_lowercase());
+            block.insert(KEYBIND_BLOCK_SOURCE, source.clone());
+            block.ensure_children().nodes_mut().push(unbind.clone());
+            (mode, block)
+        })
+        .collect())
+}
+
+/// Take the keys that `block` binds out of the `saved` global unbinds, in the modes it applies to.
+/// The loader applies global unbinds last, so `block` could not bind these keys otherwise. The
+/// older bindings that such an unbind ended go as well, because they would return without it.
+pub(crate) fn lift_global_unbinds(saved: &mut Vec<KdlNode>, block: &KdlNode) {
+    // The loader rejects an invalid block before writing.
+    if keybind_block_keys(block).is_none() {
+        return;
+    }
+    let bound: HashSet<_> = block
+        .children()
+        .into_iter()
+        .flat_map(|lines| lines.nodes())
+        .filter(|line| line.name().value() == "bind")
+        .flat_map(|line| line.entries())
+        .filter_map(binding_key)
+        .collect();
+    let names_a_bound_key = |line: &KdlNode| {
+        let mut keys = line.entries().iter().filter_map(binding_key);
+        keys.any(|key| bound.contains(&key))
+    };
+    *saved = std::mem::take(saved)
+        .into_iter()
+        .flat_map(|old| {
+            let is_split = old.name().value() == "unbind" && names_a_bound_key(&old);
+            match is_split.then(|| split_global_unbind(&old)) {
+                Some(Ok(blocks)) => blocks.into_iter().map(|(_, block)| block).collect(),
+                _ => vec![old],
+            }
+        })
+        .collect();
+    for mode in InputMode::iter().filter(|mode| keybind_block_covers(block, *mode)) {
+        let is_of_mode = |old: &KdlNode| old.name().value().parse::<InputMode>().ok() == Some(mode);
+        let lifted: HashSet<_> = saved
+            .iter()
+            .filter(|old| is_of_mode(old) && is_split_global_unbind(old))
+            .filter_map(keybind_block_keys)
+            .flatten()
+            .filter(|key| bound.contains(key))
+            .collect();
+        if !lifted.is_empty() {
+            saved.retain_mut(|old| !is_of_mode(old) || keep_other_keys(old, &lifted));
+        }
+    }
+}
+
+fn is_split_global_unbind(block: &KdlNode) -> bool {
+    matches!(keybind_block_source(block), Ok(Some(source)) if source.name().value() == "unbind")
+}
+
+fn expanded_keybind_blocks(root: &Node) -> Result<Vec<Node>, String> {
     let mut blocks = vec![];
     // Generated global unbinds retain their precedence over ordinary mode blocks.
     for phase in 0..3 {
@@ -1158,7 +1281,7 @@ fn expanded_keybind_blocks(root: &Node) -> Result<Vec<Node>, String> {
             }
         }
     }
-    if let Some(unbind) = root.children.iter().find(|child| child.name == "unbind") {
+    for unbind in root.children.iter().filter(|child| child.name == "unbind") {
         for mode in InputMode::iter() {
             blocks.push(Node {
                 name: format!("{mode:?}").to_lowercase(),
@@ -1859,50 +1982,28 @@ fn split_reset_binding(binding: &KdlNode, key: &str) -> Result<Vec<KdlNode>, Str
 }
 
 fn reset_keybind_blocks(root: &KdlNode, path: &[String]) -> Result<Vec<KdlNode>, String> {
-    use strum::IntoEnumIterator;
-    use yinz_types::data::InputMode;
-
     let mode = path[0].parse::<InputMode>().map_err(|e| e.to_string())?;
     let children = root.children().ok_or("Keybinds have no children")?;
-    let global_unbind = children.get("unbind");
-    let reset_global = match global_unbind {
-        Some(unbind) => {
-            path.len() == 1
-                || single_key_bindings(&from_kdl(unbind))?
-                    .iter()
-                    .any(|binding| node_key(binding) == path[1])
-        },
-        None => false,
-    };
     let mut blocks = vec![];
+    let mut reset_unbinds = vec![];
     for block in children.nodes() {
         let shared = matches!(
             block.name().value(),
             "shared" | "shared_among" | "shared_except"
         );
-        let listed = block
-            .entries()
-            .iter()
-            .filter(|entry| entry.name().is_none())
-            .any(|entry| {
-                entry
-                    .value()
-                    .as_string()
-                    .and_then(|name| name.parse::<InputMode>().ok())
-                    == Some(mode)
-            });
-        let applies = match block.name().value() {
-            "shared_among" => listed,
-            "shared" | "shared_except" => !listed,
-            _ => block.name().value().parse::<InputMode>().ok() == Some(mode),
-        };
         if block.name().value() == "unbind" {
-            if !reset_global {
+            let is_reset = path.len() == 1
+                || single_key_bindings(&from_kdl(block))?
+                    .iter()
+                    .any(|binding| node_key(binding) == path[1]);
+            if is_reset {
+                reset_unbinds.push(block);
+            } else {
                 blocks.push(block.clone());
             }
             continue;
         }
-        if !applies {
+        if !keybind_block_covers(block, mode) {
             blocks.push(block.clone());
             continue;
         }
@@ -1990,29 +2091,15 @@ fn reset_keybind_blocks(root: &KdlNode, path: &[String]) -> Result<Vec<KdlNode>,
             blocks.push(target);
         }
     }
-    // Only the first global unbind is effective, after all shared and explicit blocks.
-    if let Some(unbind) = global_unbind.filter(|_| reset_global) {
-        let arguments: Vec<_> = unbind
-            .entries()
-            .iter()
-            .filter(|entry| entry.name().is_none())
-            .filter_map(|entry| entry.value().as_string())
-            .collect();
-        let source = serde_json::to_string(&("unbind", arguments)).map_err(|e| e.to_string())?;
-        for unbind_mode in InputMode::iter() {
-            if unbind_mode == mode && path.len() == 1 {
-                continue;
-            }
-            let mut block = KdlNode::new(format!("{unbind_mode:?}").to_lowercase());
-            block.insert(KEYBIND_BLOCK_SOURCE, source.clone());
-            let bindings = if unbind_mode == mode && path.len() > 1 {
-                split_reset_binding(unbind, &path[1])?
-            } else {
-                vec![unbind.clone()]
-            };
-            *block.ensure_children().nodes_mut() = bindings;
+    for unbind in reset_unbinds {
+        for (unbind_mode, mut block) in split_global_unbind(unbind)? {
             if unbind_mode == mode {
-                reset_managed_path(block.ensure_children(), &path[1..]);
+                if path.len() == 1 {
+                    continue;
+                }
+                let lines = block.ensure_children();
+                *lines.nodes_mut() = split_reset_binding(unbind, &path[1])?;
+                reset_managed_path(lines, &path[1..]);
             }
             blocks.push(block);
         }
@@ -2021,8 +2108,6 @@ fn reset_keybind_blocks(root: &KdlNode, path: &[String]) -> Result<Vec<KdlNode>,
 }
 
 fn valid_keybind_structure(root: &KdlNode) -> bool {
-    use yinz_types::{data::InputMode, keys::KeyWithModifier};
-
     fn valid_binding(binding: &KdlNode) -> bool {
         matches!(binding.name().value(), "bind" | "unbind")
             && (binding.name().value() != "bind" || binding.children().is_some())

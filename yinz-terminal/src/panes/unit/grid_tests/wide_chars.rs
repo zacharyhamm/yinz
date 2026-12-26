@@ -811,3 +811,25 @@ fn ech_over_wide_character_preserves_background_on_padding_cell() {
         "the padding cell left behind by the erased wide character keeps the ECH background"
     );
 }
+
+/// A read from the terminal can end anywhere, also inside a character. The rest of that character
+/// arrives with others behind it.
+#[test]
+fn output_cut_inside_a_character_loses_nothing() {
+    let text = "\u{e9}t\u{e9} a\u{ef}n\u{e9} \u{20ac}5\u{e9} \u{1f389}x\u{e9}";
+    let bytes = text.as_bytes();
+    for first in 1..bytes.len() {
+        for second in first..bytes.len() {
+            let mut grid = create_grid_with_size_and_raw(2, 40, b"");
+            let mut parser = vte::Parser::new();
+            for read in [&bytes[..first], &bytes[first..second], &bytes[second..]] {
+                parser.advance(&mut grid, read);
+            }
+            assert_eq!(
+                viewport_texts(&grid)[0],
+                text,
+                "cut at {first} and {second}"
+            );
+        }
+    }
+}

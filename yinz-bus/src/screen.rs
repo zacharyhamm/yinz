@@ -605,6 +605,9 @@ pub enum ScreenInstruction {
     SetTabBellFlash(TabId, bool), // tab_id, is_flashing
     /// The host terminal of `ClientId` gained (`true`) or lost (`false`) keyboard focus.
     HostTerminalFocusChanged(ClientId, bool),
+    /// The native window of `ClientId` shows another session (`true`) and keeps this one attached
+    /// in the background, or shows this one again (`false`).
+    HostTerminalParked(ClientId, bool),
     /// The whitelisted environment of a client's host terminal (`HOST_TERMINAL_ENV_VARS`), from
     /// which the notification protocol the host speaks is resolved.
     SetClientTimezone(ClientId, Option<String>),
@@ -721,8 +724,12 @@ pub enum ScreenInstruction {
         /// When the caller stops waiting. See [`WarpTab`](Self::WarpTab).
         deadline: Instant,
     },
-    /// The last [`PaneWarpHold`](crate::warp::PaneWarpHold) for a pane warp dropped.
-    PaneWarpFinished(u64),
+    /// The last [`PaneWarpHold`](crate::warp::PaneWarpHold) for a pane or tab warp dropped.
+    PaneWarpFinished {
+        id: u64,
+        /// The other session confirmed that it has what this one released.
+        delivered: bool,
+    },
     /// Queued behind the instructions that place an adopted pane. Checks that the
     /// pane exists, and releases the warp hold only after placement has run.
     AdoptedPaneFinished(crate::warp::AdoptedPaneFinish),

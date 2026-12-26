@@ -188,6 +188,49 @@ fn route_update(
     rx
 }
 
+/// `--resume-client` restarts an attached client in the place of an original. If another client
+/// had confirmed for that original before it left, the original's state is given out once more.
+#[test]
+fn restarting_a_client_as_a_confirmed_original_restores_that_original_again() {
+    let operation = uuid::Uuid::new_v4().to_string();
+    let originals = [7, 8].map(|id| (operation.clone(), ClientId::new(id)));
+    let state = Arc::new(RwLock::new(SessionState::new()));
+    let current = {
+        let mut state = state.write().unwrap();
+        let departed = participant(&mut state, 1);
+        for original in &originals {
+            state
+                .pending_update_clients
+                .insert(original.clone(), (Config::default(), InputMode::Locked));
+            state.observe_resumed(departed, original.clone());
+            assert!(state.take_update_restore(original, false).is_none());
+        }
+        state.remove_client(departed);
+        participant(&mut state, 2)
+    };
+    let (reply, _rx) = channel();
+    update::route_client_request(
+        current,
+        uc::Request {
+            token: "restart".into(),
+            request: uc::ClientRequest::Restart {
+                operation,
+                source_client: originals[0].1,
+                executable: "/usr/bin/true".into(),
+                target: Default::default(),
+                native: None,
+            },
+        },
+        reply,
+        &mut (Box::new(CapturingOs::default()) as Box<dyn ServerOsApi>),
+        &state,
+        &Arc::new(RwLock::new(None)),
+    );
+    let mut state = state.write().unwrap();
+    assert!(state.take_update_restore(&originals[0], false).is_some());
+    assert!(state.take_update_restore(&originals[1], false).is_none());
+}
+
 #[test]
 fn parked_update_restart_settles_on_source_exit() {
     let state = Arc::new(RwLock::new(SessionState::new()));

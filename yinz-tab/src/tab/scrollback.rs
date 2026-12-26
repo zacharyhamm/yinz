@@ -34,22 +34,54 @@ impl Tab {
             term.clear_screen();
         }
     }
+    /// The text of `pane`, with ANSI styles if `ansi`: what it shows `client_id`, or with `full`
+    /// everything it keeps of what its program has printed.
+    fn dump_of(
+        &self,
+        pane: &dyn Pane,
+        client_id: Option<ClientId>,
+        full: bool,
+        ansi: bool,
+    ) -> String {
+        if full {
+            return self.full_dump_of(pane, client_id, ansi).0;
+        }
+        match pane.terminal() {
+            Some(term) if ansi => term.dump_screen_with_ansi(false, client_id),
+            None if ansi => String::new(),
+            _ => pane.dump_screen(false, client_id),
+        }
+    }
+    /// A full dump of `pane` and, for a terminal, the line of it to open an editor at.
+    ///
+    /// Output that is queued because somebody scrolled the pane is part of the dump. It stays
+    /// queued for the pane, so that they keep their place.
+    fn full_dump_of(
+        &self,
+        pane: &dyn Pane,
+        client_id: Option<ClientId>,
+        ansi: bool,
+    ) -> (String, Option<usize>) {
+        if let Some(term) = pane.terminal() {
+            let queued = match pane.pid() {
+                PaneId::Terminal(pid) => self.pending_vte_events.get(&pid),
+                PaneId::Plugin(_) => None,
+            };
+            let dump = term.full_dump(queued.map_or(&[], Vec::as_slice), ansi);
+            (dump.text, Some(dump.line))
+        } else if ansi {
+            (String::new(), None)
+        } else {
+            (pane.dump_screen(true, client_id), None)
+        }
+    }
     pub fn dump_active_terminal_screen(
         &mut self,
         file: Option<String>,
         client_id: ClientId,
         full: bool,
     ) -> Result<()> {
-        let err_context =
-            || format!("failed to dump active terminal screen for client {client_id}");
-
-        if let Some(active_pane) = self.get_active_pane_or_floating_pane_mut(client_id) {
-            let dump = active_pane.dump_screen(full, Some(client_id));
-            self.os_api
-                .write_to_file(dump, file)
-                .with_context(err_context)?;
-        }
-        Ok(())
+        self.write_dump_of_active_pane(file, client_id, full, false)
     }
     pub fn dump_with_ansi_active_terminal_screen(
         &mut self,
@@ -57,17 +89,20 @@ impl Tab {
         client_id: ClientId,
         full: bool,
     ) -> Result<()> {
-        let err_context =
-            || format!("failed to dump active terminal screen for client {client_id}");
-
-        if let Some(active_pane) = self.get_active_pane_or_floating_pane_mut(client_id) {
-            let dump = active_pane
-                .terminal()
-                .map(|term| term.dump_screen_with_ansi(full, Some(client_id)))
-                .unwrap_or_default();
-            self.os_api
-                .write_to_file(dump, file)
-                .with_context(err_context)?;
+        self.write_dump_of_active_pane(file, client_id, full, true)
+    }
+    fn write_dump_of_active_pane(
+        &mut self,
+        file: Option<String>,
+        client_id: ClientId,
+        full: bool,
+        ansi: bool,
+    ) -> Result<()> {
+        if let Some(active_pane) = self.get_active_pane(client_id) {
+            let dump = self.dump_of(active_pane, Some(client_id), full, ansi);
+            self.os_api.write_to_file(dump, file).with_context(|| {
+                format!("failed to dump active terminal screen for client {client_id}")
+            })?;
         }
         Ok(())
     }
@@ -77,8 +112,7 @@ impl Tab {
         pane_id: PaneId,
         full: bool,
     ) -> Result<()> {
-        if let Some(pane) = self.get_pane_with_id(pane_id) {
-            let dump = pane.dump_screen(full, None);
+        if let Some(dump) = self.get_dump_terminal_screen(pane_id, full) {
             self.os_api.write_to_file(dump, file).non_fatal()
         }
         Ok(())
@@ -89,50 +123,36 @@ impl Tab {
         pane_id: PaneId,
         full: bool,
     ) -> Result<()> {
-        if let Some(pane) = self.get_pane_with_id(pane_id) {
-            let dump = pane
-                .terminal()
-                .map(|term| term.dump_screen_with_ansi(full, None))
-                .unwrap_or_default();
+        if let Some(dump) = self.get_dump_with_ansi_terminal_screen(pane_id, full) {
             self.os_api.write_to_file(dump, file).non_fatal()
         }
         Ok(())
     }
     pub fn get_dump_active_terminal_screen(&mut self, client_id: ClientId, full: bool) -> String {
-        if let Some(active_pane) = self.get_active_pane_or_floating_pane_mut(client_id) {
-            active_pane.dump_screen(full, Some(client_id))
-        } else {
-            String::new()
-        }
+        self.get_active_pane(client_id)
+            .map(|pane| self.dump_of(pane, Some(client_id), full, false))
+            .unwrap_or_default()
     }
     pub fn get_dump_with_ansi_active_terminal_screen(
         &mut self,
         client_id: ClientId,
         full: bool,
     ) -> String {
-        if let Some(active_pane) = self.get_active_pane_or_floating_pane_mut(client_id) {
-            active_pane
-                .terminal()
-                .map(|term| term.dump_screen_with_ansi(full, Some(client_id)))
-                .unwrap_or_default()
-        } else {
-            String::new()
-        }
+        self.get_active_pane(client_id)
+            .map(|pane| self.dump_of(pane, Some(client_id), full, true))
+            .unwrap_or_default()
     }
     pub fn get_dump_terminal_screen(&mut self, pane_id: PaneId, full: bool) -> Option<String> {
         self.get_pane_with_id(pane_id)
-            .map(|pane| pane.dump_screen(full, None))
+            .map(|pane| self.dump_of(pane, None, full, false))
     }
     pub fn get_dump_with_ansi_terminal_screen(
         &mut self,
         pane_id: PaneId,
         full: bool,
     ) -> Option<String> {
-        self.get_pane_with_id(pane_id).map(|pane| {
-            pane.terminal()
-                .map(|term| term.dump_screen_with_ansi(full, None))
-                .unwrap_or_default()
-        })
+        self.get_pane_with_id(pane_id)
+            .map(|pane| self.dump_of(pane, None, full, true))
     }
     pub fn edit_scrollback(
         &mut self,
@@ -154,14 +174,10 @@ impl Tab {
         ansi: bool,
         completion_tx: Option<NotificationEnd>,
     ) -> Result<()> {
-        let dump = if ansi {
-            self.get_dump_with_ansi_active_terminal_screen(client_id, true)
-        } else {
-            self.get_dump_active_terminal_screen(client_id, true)
-        };
-        let line_number = self
+        let (dump, line_number) = self
             .get_active_pane(client_id)
-            .and_then(|a_t| a_t.terminal()?.get_line_number());
+            .map(|pane| self.full_dump_of(pane, Some(client_id), ansi))
+            .unwrap_or_default();
         self.open_scrollback_in_editor(
             dump,
             line_number,
@@ -195,15 +211,10 @@ impl Tab {
             return Ok(());
         }
         self.make_hidden_stack_list_member_visible(pane_id);
-        let dump = if ansi {
-            self.get_dump_with_ansi_terminal_screen(pane_id, true)
-        } else {
-            self.get_dump_terminal_screen(pane_id, true)
-        }
-        .unwrap_or_default();
-        let line_number = self
-            .get_terminal(pane_id)
-            .and_then(|a_t| a_t.get_line_number());
+        let (dump, line_number) = self
+            .get_pane_with_id(pane_id)
+            .map(|pane| self.full_dump_of(pane, None, ansi))
+            .unwrap_or_default();
         self.open_scrollback_in_editor(
             dump,
             line_number,

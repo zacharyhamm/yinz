@@ -917,8 +917,9 @@ The number alone never starts a new session.
 Once you visit a bookmarked session, the window keeps its client connected
 when you switch away. Returning can show its latest screen immediately, including
 output received in the background. Each live bookmark counts as an attached
-client and uses memory and, over SSH, a forward and bandwidth. Only the visible
-session receives keyboard and mouse input. Closing the window releases its
+client and uses memory and, over SSH, a forward and bandwidth. While its window
+shows another session, it does not limit the size of a tab for others. Only the
+visible session receives keyboard and mouse input. Closing the window releases its
 connections. If a background connection ends, the next shortcut tries a fresh
 attachment. Clearing a number in another window releases the hidden client
 when this window next reads the shared list successfully. After system sleep,
@@ -2172,9 +2173,13 @@ client that opened it, while toasts reach every client. A viewer larger than
 its tab centers it. Cells, geometry, the cursor and image anchors then share
 one offset.
 
-The tab follows the smallest attached client. A recipient is smaller than its
-tab only while a reflow is pending or refused, for example for a stack that
-cannot fit. The frame clips cells and pane rectangles to the recipient's grid
+The tab follows the smallest attached client that views it. A window that shows
+another session and keeps this one as a live bookmark does not count until it
+returns, except that the display cutout of its notch mode still sets the height
+of the tab bar. If nobody else views the tab, the tab keeps its size meanwhile. A
+recipient is smaller than its tab only in such a window, or while a reflow is
+pending or refused, for example for a stack that cannot fit. The frame clips
+cells and pane rectangles to the recipient's grid
 and hides the cursor until it is back inside. The pane rectangles identify
 which pane owns each image anchor.
 
@@ -2777,7 +2782,10 @@ window by itself. So can one for a pane that scrolls down, or that scrolls with 
 Sixel on screen, for which ordinary deltas also carry every row. Skipped frames
 lose no controls. A bell rings once with the repaint, which also carries the
 current title and directory. Clipboard writes and desktop notifications are
-separate messages and are sent while the viewer is held.
+separate messages and are sent while the viewer is held. A window answers a desktop
+notification only by asking for attention while it has no focus, also for a live
+bookmark that it does not show. The text of the visible session's notifications reaches
+it in frames, as the [toast](NOTIFICATIONS.md) the session shows.
 
 A portable viewer, which agreed chunked media and has no shared directory, also has
 a media allowance: the inline images and chunk bytes one frame may carry. It is what

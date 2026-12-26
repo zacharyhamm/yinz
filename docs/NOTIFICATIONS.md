@@ -87,8 +87,19 @@ desktop and suppressed notifications; `message` joins final title and body with
 History activation preserves the originating pane and plugin callback. Suppressed
 notifications remain suppressed when activated.
 
-Desktop delivery respects each client's host notification protocol. Rewritten
-text is sanitized before rendering or escape encoding. OSC 99 display chunks
+Desktop delivery respects each client's host notification protocol. A native
+window shows no system notifications. While one is attached, a notification with
+desktop delivery is also shown as a toast, and a window without focus asks the
+desktop for attention. Neither happens with `host_notification_protocol "off"`.
+Toasts belong to the session, so a terminal attached beside the window shows the
+toast in addition to its host notification, as with `both`. The recorded delivery
+stays `desktop`. A window cannot answer OSC 99 requests and is not sent them.
+
+A window that shows another session and keeps this one as a live bookmark brings
+up no toast. It only asks for attention, and only without focus. If no other client
+is attached, the text is then only in the history.
+
+Rewritten text is sanitized before rendering or escape encoding. OSC 99 display chunks
 are held until completion and decision so suppression hides every chunk. Pass
 preserves the retained escapes and existing pane ID namespace. Rewriting keeps
 application IDs, activation-report intent, and protocol metadata. Query, alive,
@@ -111,5 +122,10 @@ the host's unfinished title. Claude's other notifications,
 such as permission requests, are unchanged.
 
 Detached sessions record and publish outcomes without replaying visible delivery
-on reattachment. Agent-state detection uses original content. Plain BEL events
-and editing click targets are outside this policy.
+on reattachment. A session that has had no client since its server started holds
+notifications for the first one. That client is shown all toasts from before it. A
+native window is also shown the notifications with desktop delivery that arrived
+within the last `notification_timeout` seconds. In an update, the update's own
+connection is the first client of the new server, so what arrives before the others
+return is only recorded. Agent-state detection uses original content. Plain BEL
+events and editing click targets are outside this policy.

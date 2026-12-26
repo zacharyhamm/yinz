@@ -589,6 +589,67 @@ fn watcher_size_does_not_constrain_session_bounds() {
     );
 }
 
+/// A native window that shows another session keeps this one attached in the background.
+#[test]
+fn a_client_whose_window_shows_another_session_does_not_limit_other_viewers() {
+    use crate::screen::thread_main::{process_instruction, EventLoopState};
+    use ScreenInstruction::{HostTerminalFocusChanged, HostTerminalParked};
+    let (small_client, large_client) = (ClientId::new(1), ClientId::new(2));
+    let small = Size { cols: 80, rows: 24 };
+    let large = Size {
+        cols: 160,
+        rows: 50,
+    };
+    let mut screen = create_non_mirrored_screen(small);
+    let mut state = EventLoopState::default();
+    new_tab(&mut screen, 1, TabId::new(0));
+    let attach = |screen: &mut Screen, client, size| {
+        screen.set_client_size(client, size).unwrap();
+        screen.add_client(client).unwrap();
+        screen.resize_to_clients().unwrap();
+    };
+    attach(&mut screen, large_client, large);
+    let sizes = |screen: &Screen| {
+        (
+            screen.core.tabs[&TabId::new(0)].size(),
+            screen.surface_size(),
+        )
+    };
+    let mut report = |screen: &mut Screen, instruction| {
+        assert!(process_instruction(screen, &mut state, instruction)
+            .unwrap()
+            .is_continue());
+        sizes(screen)
+    };
+    assert_eq!(sizes(&screen), (small, small));
+
+    // Keyboard focus says nothing about whether the window can be seen.
+    let unfocused = HostTerminalFocusChanged(small_client, false);
+    assert_eq!(report(&mut screen, unfocused), (small, small));
+    let parked = |client| HostTerminalParked(client, true);
+    assert_eq!(report(&mut screen, parked(small_client)), (large, large));
+    let focused = HostTerminalFocusChanged(small_client, true);
+    assert_eq!(report(&mut screen, focused), (large, large));
+    let shown = HostTerminalParked(small_client, false);
+    assert_eq!(report(&mut screen, shown), (small, small));
+
+    // With nobody left who sees the tab, its programs are not resized until somebody returns.
+    report(&mut screen, parked(small_client));
+    assert_eq!(report(&mut screen, parked(large_client)), (large, large));
+    screen.remove_client(large_client).unwrap();
+    screen.resize_to_clients().unwrap();
+    assert_eq!(sizes(&screen), (large, large));
+    let shown = HostTerminalParked(small_client, false);
+    assert_eq!(report(&mut screen, shown), (small, small));
+
+    // A departed client leaves no mark behind.
+    attach(&mut screen, large_client, large);
+    assert_eq!(report(&mut screen, parked(small_client)), (large, large));
+    screen.remove_client(small_client).unwrap();
+    attach(&mut screen, small_client, small);
+    assert_eq!(sizes(&screen), (small, small));
+}
+
 #[test]
 fn switching_tabs_recomputes_source_and_destination_from_viewers() {
     let initial_size = Size {

@@ -61,7 +61,8 @@ pub(super) fn open_initial_tabs(
             && screen.core.tabs.is_empty()
             && !screen.core.opening_layout_landed
         {
-            let reported = screen
+            // The server ignores the report if the client has left, and the session goes on.
+            return screen
                 .core
                 .bus
                 .senders
@@ -70,9 +71,6 @@ pub(super) fn open_initial_tabs(
                     cause: err.to_string(),
                 })
                 .context("report rejected opening layout");
-            // The server ignores the report if the client has left, and the session goes on.
-            initial_tabs_settled(screen);
-            return reported;
         }
         for tab in &mut tabs {
             if let Some(completion) = tab.completion.as_mut() {
@@ -80,11 +78,8 @@ pub(super) fn open_initial_tabs(
                 completion.set_error_message(err.to_string());
             }
         }
+        // The session goes on with the tabs it has.
         screen.report_layout_error(err.to_string(), client_id, &mut None);
-        if origin == InitialTabOrigin::Startup {
-            // The session goes on with the tabs it has, and no others are coming.
-            initial_tabs_settled(screen);
-        }
         return Ok(());
     }
     if origin == InitialTabOrigin::Startup {
@@ -112,15 +107,12 @@ pub(super) fn open_initial_tabs(
             tab.completion,
         )?;
     }
-    if origin == InitialTabOrigin::Startup {
-        // The plugin queue now holds the tabs, so a plugin request sent from here on follows them.
-        initial_tabs_settled(screen);
-    }
     Ok(())
 }
 
-/// Lets plugin requests through: startup will not open any more tabs.
-fn initial_tabs_settled(screen: &Screen) {
+/// Lets plugin requests through: startup will not open any more tabs. The plugin queue holds those
+/// it opened, so a request sent from here on follows them.
+pub(super) fn initial_tabs_settled(screen: &Screen) {
     screen
         .core
         .bus

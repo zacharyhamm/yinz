@@ -297,7 +297,7 @@ fn every_pane_lands_in_the_place_it_came_from(tc: hegel::TestCase) {
     let tiled = tc.draw(tab_arrangement(viewport, true));
     tc.assume(tiled.iter().any(|pane| !is_plugin_manifest(pane)));
 
-    let Ok(arrangement) = layout_for_warped_tab(&tiled, &[], viewport) else {
+    let Ok(arrangement) = layout_for_warped_tab(&tiled, &[], None, viewport) else {
         // A tiling this code cannot express is refused rather than mangled, and
         // refusing is a documented outcome. Nothing to check.
         return;
@@ -332,7 +332,7 @@ fn every_pane_with_a_process_travels_exactly_once(tc: hegel::TestCase) {
     };
     let tiled = tc.draw(tab_arrangement(viewport, true));
 
-    let Ok(arrangement) = layout_for_warped_tab(&tiled, &[], viewport) else {
+    let Ok(arrangement) = layout_for_warped_tab(&tiled, &[], None, viewport) else {
         return;
     };
 
@@ -361,7 +361,7 @@ fn the_queue_is_never_shorter_than_the_slots_waiting_for_it(tc: hegel::TestCase)
     };
     let tiled = tc.draw(tab_arrangement(viewport, true));
 
-    let Ok(arrangement) = layout_for_warped_tab(&tiled, &[], viewport) else {
+    let Ok(arrangement) = layout_for_warped_tab(&tiled, &[], None, viewport) else {
         return;
     };
 
@@ -390,7 +390,7 @@ fn floating_panes_travel_in_the_order_their_slots_are_filled(tc: hegel::TestCase
     let tiled = tc.draw(tab_arrangement(viewport, false));
     let floating = tc.draw(tab_arrangement(viewport, true));
 
-    let Ok(arrangement) = layout_for_warped_tab(&tiled, &floating, viewport) else {
+    let Ok(arrangement) = layout_for_warped_tab(&tiled, &floating, None, viewport) else {
         return;
     };
 
@@ -416,7 +416,7 @@ fn a_floating_pane_is_placed_as_a_fraction_of_the_viewport_it_left(tc: hegel::Te
     let tiled = tc.draw(tab_arrangement(viewport, false));
     let floating = tc.draw(tab_arrangement(viewport, false));
 
-    let Ok(arrangement) = layout_for_warped_tab(&tiled, &floating, viewport) else {
+    let Ok(arrangement) = layout_for_warped_tab(&tiled, &floating, None, viewport) else {
         return;
     };
 
@@ -470,7 +470,7 @@ fn panes_running_the_same_command_are_still_told_apart() {
         })
         .collect();
 
-    let arrangement = layout_for_warped_tab(&tiled, &[], viewport).unwrap();
+    let arrangement = layout_for_warped_tab(&tiled, &[], None, viewport).unwrap();
     let by_x: HashMap<usize, usize> = tiled
         .iter()
         .enumerate()
@@ -508,7 +508,7 @@ fn every_member_of_a_stack_travels_exactly_once(tc: hegel::TestCase) {
     };
     let tiled = tc.draw(tab_arrangement_maybe_stacked(viewport, true, true));
 
-    let Ok(arrangement) = layout_for_warped_tab(&tiled, &[], viewport) else {
+    let Ok(arrangement) = layout_for_warped_tab(&tiled, &[], None, viewport) else {
         return;
     };
 
@@ -534,7 +534,7 @@ fn a_stack_arrives_with_as_many_slots_as_it_had_members(tc: hegel::TestCase) {
     };
     let tiled = tc.draw(tab_arrangement_maybe_stacked(viewport, true, true));
 
-    let Ok(arrangement) = layout_for_warped_tab(&tiled, &[], viewport) else {
+    let Ok(arrangement) = layout_for_warped_tab(&tiled, &[], None, viewport) else {
         return;
     };
 
@@ -584,7 +584,7 @@ fn a_stacks_members_travel_top_to_bottom_and_keep_which_one_was_open() {
         .collect();
     assert_eq!(tiled.len(), 3);
 
-    let arrangement = layout_for_warped_tab(&tiled, &[], viewport).unwrap();
+    let arrangement = layout_for_warped_tab(&tiled, &[], None, viewport).unwrap();
     assert_eq!(
         arrangement.tiled_order,
         vec![0, 1, 2],
@@ -684,7 +684,7 @@ fn a_stack_arrives_with_the_same_member_open(tc: hegel::TestCase) {
         "a stack should arrange itself with member {expanded} open, not {open_before:?}",
     );
 
-    let Ok(arrangement) = layout_for_warped_tab(&tiled, &[], viewport) else {
+    let Ok(arrangement) = layout_for_warped_tab(&tiled, &[], None, viewport) else {
         return;
     };
     let Some(filled) =
@@ -720,7 +720,7 @@ fn a_stacks_members_arrive_in_the_order_they_were_stacked(tc: hegel::TestCase) {
     let tiled = tc.draw(tab_arrangement_with_stack(viewport, true));
     assert!(tiled.iter().any(|pane| pane.geom.stacked.is_some()));
 
-    let Ok(arrangement) = layout_for_warped_tab(&tiled, &[], viewport) else {
+    let Ok(arrangement) = layout_for_warped_tab(&tiled, &[], None, viewport) else {
         return;
     };
     let Some(filled) =
@@ -777,7 +777,7 @@ fn a_tab_with_stacks_keeps_its_shape_at_a_size_it_was_never_arranged_for(tc: heg
     let tiled = tc.draw(tab_arrangement_with_stack(viewport, false));
     assert!(tiled.iter().any(|pane| pane.geom.stacked.is_some()));
 
-    let Ok(arrangement) = layout_for_warped_tab(&tiled, &[], viewport) else {
+    let Ok(arrangement) = layout_for_warped_tab(&tiled, &[], None, viewport) else {
         return;
     };
 
@@ -803,7 +803,7 @@ fn a_tab_keeps_its_shape_at_a_size_it_was_never_arranged_for(tc: hegel::TestCase
     let tiled = tc.draw(tab_arrangement(viewport, false));
     tc.assume(tiled.len() > 1);
 
-    let Ok(arrangement) = layout_for_warped_tab(&tiled, &[], viewport) else {
+    let Ok(arrangement) = layout_for_warped_tab(&tiled, &[], None, viewport) else {
         return;
     };
 
@@ -896,7 +896,7 @@ fn a_tab_that_is_not_a_tree_of_splits_travels_anyway() {
         "a tab whose strips reach past its panes is expected to be inexpressible as a layout",
     );
 
-    let arrangement = layout_for_warped_tab(&tiled, &[], viewport)
+    let arrangement = layout_for_warped_tab(&tiled, &[], None, viewport)
         .expect("every tab can be warped, expressible as a layout or not");
     assert_eq!(
         arrangement.tiled_order.len(),
@@ -924,7 +924,7 @@ fn an_approximated_tab_keeps_the_shape_it_can() {
     // quadrant rather than in a neighbour's.
     let viewport = Size { cols: 80, rows: 40 };
     let tiled = a_tab_whose_ui_strips_reach_past_its_panes();
-    let arrangement = layout_for_warped_tab(&tiled, &[], viewport).unwrap();
+    let arrangement = layout_for_warped_tab(&tiled, &[], None, viewport).unwrap();
 
     let filled = slots_as_the_receiver_fills_them(&arrangement, &arrangement.tiled_order, viewport)
         .expect("an 80x40 terminal has room for six panes");
@@ -971,7 +971,7 @@ fn any_arrangement_at_all_can_be_warped(tc: hegel::TestCase) {
         })
         .collect();
 
-    let arrangement = layout_for_warped_tab(&tiled, &[], viewport)
+    let arrangement = layout_for_warped_tab(&tiled, &[], None, viewport)
         .expect("no arrangement is a reason to refuse a warp");
     let mut seen = arrangement.tiled_order.clone();
     seen.sort_unstable();
@@ -1014,7 +1014,7 @@ fn widening_a_tabs_ui_strips_does_not_strand_a_pane(tc: hegel::TestCase) {
         }
     }
 
-    let arrangement = layout_for_warped_tab(&tiled, &[], viewport)
+    let arrangement = layout_for_warped_tab(&tiled, &[], None, viewport)
         .expect("a widened ui strip is not a reason to refuse a warp");
     let expected: Vec<usize> = tiled
         .iter()
@@ -1035,7 +1035,7 @@ fn a_tab_with_nothing_tiled_in_it_is_refused() {
     // something that was never there.
     let viewport = Size { cols: 80, rows: 24 };
     assert_eq!(
-        layout_for_warped_tab(&[], &[], viewport),
+        layout_for_warped_tab(&[], &[], None, viewport),
         Err("this tab has no tiled panes, so there is no arrangement to move".to_owned())
     );
 }
@@ -1051,7 +1051,7 @@ fn a_tab_of_one_pane_is_a_queue_of_one() {
         })),
         ..Default::default()
     }];
-    let arrangement = layout_for_warped_tab(&tiled, &[], viewport).unwrap();
+    let arrangement = layout_for_warped_tab(&tiled, &[], None, viewport).unwrap();
     assert_eq!(arrangement.tiled_order, vec![0]);
 }
 
@@ -1070,7 +1070,7 @@ fn a_tab_of_nothing_but_plugins_sends_no_panes() {
         }))),
         ..Default::default()
     }];
-    let arrangement = layout_for_warped_tab(&tiled, &[], viewport).unwrap();
+    let arrangement = layout_for_warped_tab(&tiled, &[], None, viewport).unwrap();
     assert!(arrangement.tiled_order.is_empty());
     assert!(matches!(arrangement.tiled_layout.run, Some(Run::Plugin(_))));
 }

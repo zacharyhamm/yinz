@@ -472,6 +472,44 @@ fn an_arranged_tab_survives_a_saved_layout() {
     assert_eq!(structure(&save(&restored)), structure(&saved));
 }
 
+/// Terminal 1 on the left half. On the right half, 2 is above 3, 4 and 5 side by side, with 3 as
+/// wide as the other two.
+#[test]
+fn a_split_inside_another_one_survives_a_saved_layout() {
+    let mut screen = screen_with_bar(1);
+    open(&mut screen, 4);
+    open(&mut screen, 5);
+    let side_by_side = |left: PaneTree, right: PaneTree| PaneTree::Row(vec![(1, left), (1, right)]);
+    let tree = side_by_side(
+        pane(1),
+        PaneTree::Column(vec![
+            (1, pane(2)),
+            (1, side_by_side(pane(3), side_by_side(pane(4), pane(5)))),
+        ]),
+    );
+    assert_eq!(arrange(&mut screen, tree).0.error_message, None);
+    let live = rects(&screen);
+    assert_eq!(
+        live,
+        [
+            (terminal(1), (0, 1, 60, 40)),
+            (terminal(2), (60, 1, 60, 20)),
+            (terminal(3), (60, 21, 30, 20)),
+            (terminal(4), (90, 21, 15, 20)),
+            (terminal(5), (105, 21, 15, 20)),
+            (BAR, (0, 0, 120, 1)),
+        ]
+    );
+
+    let saved = save(&screen);
+    let restored = load(&saved, &[1, 2, 3, 4, 5], false);
+    for ((id, actual), (expected_id, expected)) in rects(&restored).into_iter().zip(live) {
+        assert_eq!(id, expected_id);
+        assert_close(actual, expected);
+    }
+    assert_eq!(structure(&save(&restored)), structure(&saved));
+}
+
 /// The members of the stack holding `id` in order, its open member and its whole rectangle.
 fn stack_of(screen: &Screen, id: u32) -> (Vec<PaneId>, PaneId, Rect) {
     let tab = &screen.core.tabs[&TAB];

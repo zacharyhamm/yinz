@@ -103,9 +103,10 @@ pub(super) fn resolve_fs_ancestors(path: &Path) -> Result<PathBuf> {
 ///
 /// This is deliberately *not* [`super::pane_creation::translate_plugin_path`], which the pane-opening commands use.
 /// That one maps the four prefixes and stops: `/host/../../etc/passwd` resolves straight out of
-/// `/host`, and any genuine absolute path beginning `/tmp` is silently rewritten into the
-/// plugins' temp dir. Both are tolerable when the result is handed to an editor the user is
-/// watching, and neither is tolerable when the result is read or written on the plugin's say-so.
+/// `/host`. That is tolerable when the result is handed to an editor the user is watching, and not
+/// when the result is read or written on the plugin's say-so. It also leaves a builtin's `/data`,
+/// `/cache` and `/tmp` alone, which are the host's there. Here they are the plugin's own folders
+/// for a builtin too, which reaches the host's through `/host`.
 ///
 /// So this follows [`scan_host_folder`] instead: canonicalize the root and the target (or its
 /// parent for operations on the directory entry), and refuse anything that does not land inside.

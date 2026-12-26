@@ -884,6 +884,54 @@ fn the_sessions_last_pane_warps_and_the_source_session_closes() {
     });
 }
 
+/// The save still names the conversation that moved. Attaching to the old name would start it
+/// a second time, beside the process that runs on in the other session.
+#[test]
+fn a_session_emptied_by_a_tab_warp_leaves_no_save_to_restore() {
+    let (receiver, _receiver_shell) = start_with_a_shell();
+    let mut sender = TestRunner::new(TERMINAL_SIZE)
+        .with_config(NO_BACKGROUND_PLUGINS)
+        .with_config("session_serialization true")
+        .with_layout(LayoutInfo::Stringified(
+            r#"layout {
+                pane command="claude" {
+                    agent "{\"kind\":\"claude\",\"state\":\"Idle\",\"session_id\":\"moved-conversation\",\"cwd\":\"/tmp\"}"
+                }
+            }"#
+            .into(),
+        ))
+        .skip_concurrency_slot()
+        .start();
+    let agent = sender.expect_pty_spawn();
+    agent.output(b"the only pane\r\n");
+    sender.wait_until("the agent's output", |grid| grid.contains("the only pane"));
+    sender.save_session();
+    sender.wait_for_serialized_layout("the agent's conversation", |layout| {
+        layout.contains("moved-conversation")
+    });
+
+    let (code, reported) = sender.run_cli_action_reporting(CliAction::WarpTab {
+        to_session: Some(receiver.session_name().to_owned()),
+        from_session: None,
+        tab_id: None,
+    });
+    assert_eq!(code, 0, "{reported}");
+    let moved = receiver.expect_adopted_pty();
+    let source = yinz_types::internal_ids::SessionName::new(sender.session_name());
+    sender.wait_for_exit();
+    assert!(!moved.is_exited(), "source shutdown killed the moved agent");
+
+    let paths = yinz_integration_tests::test_env::paths();
+    let saved = yinz_runtime::session_checkpoint::SessionCheckpoint::read(
+        &paths.session_info_folder(&source),
+    )
+    .and_then(|checkpoint| Ok(std::fs::read_to_string(checkpoint.layout_path())?));
+    assert!(
+        !yinz_session::sessions::get_resurrectable_session_names(&paths).contains(&source),
+        "the emptied session can still be restored from its save: {saved:#?}"
+    );
+}
+
 #[test]
 fn a_pane_that_cannot_be_warped_is_still_a_working_pane() {
     // The bug this pins: a refused warp used to leave the pane on screen with
@@ -2048,6 +2096,27 @@ fn warp_adoption_failure_restores_the_sessions_only_live_pane() {
     });
     type_and_confirm(&sender, &restored, b"rollback-input");
     assert!(!restored.is_exited());
+}
+
+#[test]
+fn warp_adoption_failure_restores_the_sessions_only_tab() {
+    let ((sender, subject), (receiver, _)) = sender_and_receiver();
+    focus_and_confirm(&sender, &keys::alt('h'), &subject);
+    subject.fail_warp(WarpFailure::UnadoptableOnce);
+    let (code, output) = sender.run_cli_action_reporting(CliAction::WarpTab {
+        to_session: Some(receiver.session_name().to_owned()),
+        from_session: None,
+        tab_id: None,
+    });
+    assert_ne!(code, 0, "the refused tab warp reported success: {output:?}");
+    assert!(
+        output.contains("back in this session"),
+        "the refused tab did not come back: {output:?}"
+    );
+    let restored = sender.expect_adopted_pty();
+    restored.output(b"SOLE TAB RESTORED\r\n");
+    sender.wait_until("rollback output", |grid| grid.contains("SOLE TAB RESTORED"));
+    type_and_confirm(&sender, &restored, b"rollback-input");
 }
 
 #[test]

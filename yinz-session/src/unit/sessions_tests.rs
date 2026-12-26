@@ -571,3 +571,81 @@ fn named_socket_preserves_original_connect_failure_and_occupied_entries() {
     assert_eq!(session_status(&paths, &name), Ok(SessionProbe::Absent));
     assert!(socket.exists());
 }
+
+/// A server keeps the lock of its checkpoint while it writes to a disk that can be slow or stuck.
+#[test]
+fn starting_a_session_does_not_wait_for_a_checkpoint_that_is_being_written() {
+    use std::sync::mpsc::{channel, RecvTimeoutError};
+    let root = tempfile::tempdir_in("/tmp").unwrap();
+    let paths = RuntimePaths::resolve(&yinz_runtime::PathInputs::for_root(root.path())).unwrap();
+    let busy = SessionName::new("busy");
+    fs::create_dir_all(paths.socket_dir()).unwrap();
+    let _running = UnixListener::bind(paths.socket_dir().join(&busy)).unwrap();
+    let folder = paths.session_info_folder(&busy);
+    yinz_runtime::session_checkpoint::write_checkpoint(
+        &folder,
+        "metadata",
+        &("layout {}".into(), Default::default()),
+    )
+    .unwrap();
+    let writer = fs::File::open(folder.join(".checkpoint.lock")).unwrap();
+    writer.lock().unwrap();
+
+    // What `yinz`, `yinz attach --create NAME` and `yinz list-sessions --exited` ask about every
+    // saved session, and the answers they need about this one.
+    type Question = (&'static str, fn(&RuntimePaths) -> bool);
+    let questions: [Question; 5] = [
+        ("one name can be looked up", |paths| {
+            is_resurrectable(paths, &SessionName::new("busy"))
+                && !is_resurrectable(paths, &SessionName::new("other"))
+        }),
+        ("a name can be compared with saved sessions", |paths| {
+            get_resurrectable_session_names(paths) == [SessionName::new("busy")]
+        }),
+        ("saved sessions can be listed", |paths| {
+            let sessions = get_resurrectable_sessions(paths);
+            matches!(&sessions[..], [(name, _)] if name.as_str() == "busy")
+        }),
+        ("a new name can be generated", |paths| {
+            generate_unique_session_name(paths)
+                .is_ok_and(|name| name.is_some_and(|name| name.as_str() != "busy"))
+        }),
+        ("interrupted sessions can be offered", |paths| {
+            recovery_candidates(paths).is_ok_and(|candidates| candidates.is_empty())
+        }),
+    ];
+    let mut waiting: Vec<_> = questions.iter().map(|(question, _)| *question).collect();
+    let (answer, answers) = channel();
+    let workers: Vec<_> = questions
+        .into_iter()
+        .map(|(question, ask)| {
+            let (paths, answer) = (paths.clone(), answer.clone());
+            std::thread::spawn(move || {
+                let _ = answer.send((question, ask(&paths)));
+            })
+        })
+        .collect();
+    // Short enough that a failure is reported before the test runner gives up.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !waiting.is_empty() {
+        match answers.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())) {
+            Ok((question, answered)) => {
+                assert!(
+                    answered,
+                    "wrong answer while a checkpoint is written: {question}"
+                );
+                waiting.retain(|other| *other != question);
+            },
+            Err(RecvTimeoutError::Timeout) => break,
+            Err(RecvTimeoutError::Disconnected) => unreachable!("the test holds a sender"),
+        }
+    }
+    drop(writer);
+    for worker in workers {
+        worker.join().unwrap();
+    }
+    assert!(
+        waiting.is_empty(),
+        "waited for the checkpoint of another session until: {waiting:?}"
+    );
+}

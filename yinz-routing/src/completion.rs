@@ -99,6 +99,7 @@ pub(super) fn report_action_completion(
     action_name: &str,
     creates_pane: bool,
     creates_group: bool,
+    is_blocking_pane: bool,
     cli_client_id: Option<ClientId>,
     os_input: Option<&dyn ClientTransport>,
 ) {
@@ -135,20 +136,27 @@ pub(super) fn report_action_completion(
     }
     // A blocking pane's exit status, last: the client stops reading at `Exit`, so the ids above
     // have to be on the wire before it. Not sent alongside an error or a stdout message, which
-    // already ended the client's wait.
+    // already ended the client's wait. The client of a blocking pane reads until `Exit`, so it is
+    // sent one without a status too, and never one that says the command succeeded. The client of a
+    // blocking new tab reads only up to the ID. It would take that `Exit` for the answer to the next
+    // tab of its layout, and stop there.
+    let exit_reason = match result.exit_status {
+        Some(exit_status) => Some(ExitReason::CustomExitStatus(exit_status)),
+        None => is_blocking_pane.then(|| {
+            ExitReason::Error(
+                "The pane was closed or moved to another session, or a signal ended its command"
+                    .into(),
+            )
+        }),
+    };
     if result.error_message.is_none()
         && result.stdout_message.is_none()
-        && let Some(exit_status) = result.exit_status
+        && let Some(exit_reason) = exit_reason
         && let Some(cli_client_id) = cli_client_id
         && let Some(os_input) = os_input
     {
         os_input
-            .send_to_client(
-                cli_client_id,
-                ServerToClientMsg::Exit {
-                    exit_reason: ExitReason::CustomExitStatus(exit_status),
-                },
-            )
+            .send_to_client(cli_client_id, ServerToClientMsg::Exit { exit_reason })
             .with_context(|| format!("sending action exit status to client {cli_client_id}"))
             .non_fatal();
     }

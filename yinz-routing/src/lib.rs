@@ -177,6 +177,7 @@ pub fn route_action_with_key_origin(
             | Action::NewFloatingPluginPane { .. }
             | Action::NewInPlacePluginPane { .. }
     );
+    let is_blocking_pane = matches!(action, Action::NewBlockingPane { .. });
     // Wait for the operation's completion however long startup takes. A plugin launch
     // can report its identity while resolving, through an overlay slot, or when headless.
     // Blocking panes retain their separate command-exit/unblock-condition wait.
@@ -1324,19 +1325,22 @@ pub fn route_action_with_key_origin(
         },
         Action::WarpTab { tab_id, to_session } => {
             drop(completion_tx);
-            match yinz_bus::warp::warp_tab_to_session(
+            let (result, hold) = yinz_bus::warp::warp_tab_to_session(
                 &senders,
                 client_id,
                 tab_id,
                 &senders.session.current(),
                 &to_session,
                 yinz_bus::warp::WARP_TIMEOUT,
-            ) {
+            );
+            match result {
                 Ok(message) => {
                     send_output_to_client(cli_client_id, os_input.as_deref(), vec![message])
                 },
                 Err(message) => send_error_to_client(cli_client_id, os_input.as_deref(), &message),
             }
+            // As for `WarpPane`: the answer goes out before a source this warp emptied ends.
+            drop(hold);
         },
         Action::AdoptTab { payload } => {
             drop(completion_tx);
@@ -2419,6 +2423,7 @@ pub fn route_action_with_key_origin(
         &action_name,
         creates_pane,
         creates_group,
+        is_blocking_pane,
         cli_client_id,
         os_input.as_deref(),
     );

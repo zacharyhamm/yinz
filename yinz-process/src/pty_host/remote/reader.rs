@@ -559,6 +559,13 @@ impl RemoteReader {
     }
 }
 
+impl Drop for RemoteReader {
+    /// Whoever hands the pane over reads the rest of the connection.
+    fn drop(&mut self) {
+        self.conn.return_unread(std::mem::take(&mut self.inbuf));
+    }
+}
+
 #[async_trait]
 impl AsyncReader for RemoteReader {
     fn migration_pause_safety(&self) -> Option<tokio::sync::watch::Receiver<bool>> {

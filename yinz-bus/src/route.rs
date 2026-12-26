@@ -287,6 +287,10 @@ impl NotificationEnd {
         self.exit_status = Some(exit_status);
     }
 
+    pub fn clear_exit_status(&mut self) {
+        self.exit_status = None;
+    }
+
     pub fn set_affected_pane_id(&mut self, pane_id: PaneId) {
         self.affected_pane_id = Some(pane_id);
     }

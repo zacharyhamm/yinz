@@ -314,6 +314,8 @@ pub(in crate::window) struct Hooks {
     pub(in crate::window) before_host: Option<Arc<dyn Fn(usize) -> io::Result<()> + Send + Sync>>,
     /// Replaces [`COMMIT_CHECK_LIMIT`], so a loaded machine cannot outlast it.
     pub(in crate::window) commit_check: Option<Duration>,
+    /// How often the window asked for attention, which a window without a surface cannot do.
+    pub(in crate::window) attention: usize,
 }
 
 struct Scan {

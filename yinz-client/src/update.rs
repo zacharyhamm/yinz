@@ -513,6 +513,7 @@ pub(crate) fn run_resume_with_os(
             None,
         )
     };
+    let mut is_a_reconnect = false;
     loop {
         let outcome = crate::start_client(
             paths.clone(),
@@ -523,8 +524,8 @@ pub(crate) fn run_resume_with_os(
             info,
             resume.target.tab_position,
             resume.target.pane_id,
-            false,
-            false,
+            is_a_reconnect,
+            false, // start_detached_and_exit
             cancellation.take(),
         );
         if outcome.exit_status != 0 {
@@ -534,6 +535,21 @@ pub(crate) fn run_resume_with_os(
             return Ok(0);
         };
         // Subsequent user-requested session switches retain their ordinary create behavior.
+        resume.cli_args.update_resume = None;
+        resume.cli_args.update_source_client = None;
+        resume.cli_args.forget_start_layout();
+        if resume.remote_host.is_none() {
+            // Switching between local sessions keeps the terminal. A new session gets the current
+            // configuration, or the captured one if the files cannot be read.
+            is_a_reconnect = true;
+            let mut local_config = crate::session_switch::LocalConfig {
+                config: resume.config,
+                options: resume.options,
+            };
+            local_config.reload(&resume.cli_args, &paths);
+            resume.config = local_config.config;
+            resume.options = local_config.options;
+        }
         let next = crate::session_switch::legacy_reconnect(
             &paths,
             target.clone(),
@@ -545,8 +561,6 @@ pub(crate) fn run_resume_with_os(
         .map_err(|outcome| anyhow!(outcome.exit_msg))?;
         (info, cancellation) = next;
         resume.target = target;
-        resume.cli_args.update_resume = None;
-        resume.cli_args.update_source_client = None;
     }
 }
 

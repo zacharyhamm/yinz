@@ -113,3 +113,10 @@ brokers replay from the original transfer offset.
 
 This preserves future transfers. It cannot recover rows already lost from a
 damaged pane, and fullscreen application transcripts remain application-owned.
+
+A session stays open while its last tab or pane moves, so a failed transfer returns
+to it. Once the destination has everything, the source session ends and leaves no
+saved session to restore: its programs now run in the destination. An existing save
+stays if a hidden terminal ends with the source session, or if
+`session_serialization` is off there. If a plugin guards the source session against
+quitting, it does not end. It opens a new tab and asks for confirmation instead.

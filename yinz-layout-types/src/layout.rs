@@ -984,6 +984,14 @@ impl From<&TiledPaneLayout> for FloatingPaneLayout {
     }
 }
 
+/// The name of the split whose `children` node stands for an area that the bars of a saved or moved
+/// tab left free, see [`TiledPaneLayout::has_only_bars`]. Only the code that saves and moves tabs
+/// gives a split this name.
+///
+/// Older versions read the name of a split and do nothing with it. They put the bars next to each
+/// other. A property that they do not know would make them refuse the whole session.
+pub const FREE_AREA_NAME: &str = "yinz:free-area";
+
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq, Default)]
 pub struct TiledPaneLayout {
@@ -993,6 +1001,9 @@ pub struct TiledPaneLayout {
     pub children_split_direction: SplitDirection,
     pub name: Option<String>,
     pub children: Vec<TiledPaneLayout>,
+    // Along the parent's `children_split_direction`. A percentage is a share of what the parent's
+    // fixed-size children leave of the parent, not of the tab. Without a size, a pane shares
+    // equally with the others what the percentages leave.
     pub split_size: Option<SplitSize>,
     pub run: Option<Run>,
     pub borderless: Option<bool>,
@@ -1102,6 +1113,54 @@ impl TiledPaneLayout {
             pane_count
         }
     }
+    /// Whether this is how a tab that has only its bars and floating panes was saved or moved:
+    /// plugin panes of a given size around a [marked](FREE_AREA_NAME) `children` node.
+    /// [`Self::position_panes_in_space`] then leaves the area of the node free.
+    ///
+    /// The mark decides, not the shape. A template with a sidebar plugin beside its `children` node
+    /// has the same shape in a tab without panes, but there the sidebar is the content.
+    pub fn has_only_bars(&self) -> bool {
+        self.contains_free_area()
+            && self
+                .extract_run_instructions()
+                .iter()
+                .all(|run| matches!(run, Some(Run::Plugin(_))))
+    }
+    /// Which place among the panes of [`Self::position_panes_in_space`] the pane gets that takes the
+    /// free area. `None` unless the layout [has only bars](Self::has_only_bars).
+    pub fn place_of_free_area(&self) -> Option<usize> {
+        if !self.has_only_bars() {
+            return None;
+        }
+        let mut filled = self.clone();
+        filled.insert_children_layout(&mut TiledPaneLayout::default());
+        filled
+            .extract_run_instructions()
+            .iter()
+            .position(Option::is_none)
+    }
+    /// Take the [mark](FREE_AREA_NAME) off a layout whose panes have been placed. Laid out again for
+    /// another number of panes, its split can become a pane, which would show the mark as its title.
+    pub fn remove_free_area_mark(&mut self) {
+        if self.name.as_deref() == Some(FREE_AREA_NAME) {
+            self.name = None;
+        }
+        self.children
+            .iter_mut()
+            .for_each(Self::remove_free_area_mark);
+    }
+    fn contains_free_area(&self) -> bool {
+        self.free_area_index().is_some() || self.children.iter().any(Self::contains_free_area)
+    }
+    /// How many of `children` precede the area that they leave to the marked `children` node.
+    fn free_area_index(&self) -> Option<usize> {
+        let index = self.external_children_index?;
+        let leaves_an_area = self.name.as_deref() == Some(FREE_AREA_NAME)
+            && !self.children.is_empty()
+            && !self.children_are_stacked
+            && self.children.iter().all(|pane| pane.split_size.is_some());
+        leaves_an_area.then(|| index.min(self.children.len()))
+    }
     fn children_node_replaces_pane(&self) -> Option<bool> {
         if self.external_children_index.is_some() {
             Some(self.children.is_empty())
@@ -1150,8 +1209,8 @@ impl TiledPaneLayout {
                 split_space(
                     space,
                     &layout_to_split,
-                    space,
                     ignore_percent_split_sizes,
+                    false,
                     &mut stack_id,
                 )?
             },
@@ -1160,8 +1219,8 @@ impl TiledPaneLayout {
                 split_space(
                     space,
                     self,
-                    space,
                     ignore_percent_split_sizes,
+                    self.has_only_bars(),
                     &mut stack_id,
                 )?
             },
@@ -1548,83 +1607,41 @@ pub enum LayoutError {
 fn split_space(
     space_to_split: &PaneGeom,
     layout: &TiledPaneLayout,
-    total_space_to_split: &PaneGeom,
     ignore_percent_split_sizes: bool,
+    leave_free_area: bool,
     next_stack_id: &mut usize,
 ) -> Result<Vec<(TiledPaneLayout, PaneGeom)>, LayoutError> {
-    let sizes: Vec<Option<SplitSize>> = if layout.children_are_stacked {
-        let index_of_expanded_pane = layout.children.iter().position(|p| p.is_expanded_in_stack);
-        let mut sizes: Vec<Option<SplitSize>> = layout
-            .children
-            .iter()
-            .map(|_part| Some(SplitSize::Fixed(1)))
-            .collect();
-        if let Some(index_of_expanded_pane) = index_of_expanded_pane {
-            *sizes.get_mut(index_of_expanded_pane).unwrap() = None;
-        } else if let Some(last_size) = sizes.last_mut() {
-            *last_size = None;
-        }
+    let mut sizes = part_sizes(layout, ignore_percent_split_sizes);
+    if layout.children_are_stacked {
         // Every member but the expanded one is a single title row, and the expanded one needs
         // MIN_TERMINAL_HEIGHT rows: n members need n - 1 + MIN_TERMINAL_HEIGHT rows.
         let rows = space_to_split.rows.as_usize();
         if sizes.len() > rows.saturating_sub(MIN_TERMINAL_HEIGHT - 1) {
             return Err(LayoutError::InsufficientStackSpace);
         }
-        sizes
-    } else if ignore_percent_split_sizes {
-        layout
-            .children
-            .iter()
-            .map(|part| match part.split_size {
-                Some(SplitSize::Percent(_)) => None,
-                split_size => split_size,
-            })
-            .collect()
-    } else {
-        layout.children.iter().map(|part| part.split_size).collect()
-    };
+    }
 
     let mut split_geom = Vec::new();
-    let (
-        mut current_position,
-        split_dimension_space,
-        inherited_dimension,
-        total_split_dimension_space,
-    ) = match layout.children_split_direction {
-        SplitDirection::Vertical => (
-            space_to_split.x,
-            space_to_split.cols,
-            space_to_split.rows,
-            total_space_to_split.cols,
-        ),
-        SplitDirection::Horizontal => (
-            space_to_split.y,
-            space_to_split.rows,
-            space_to_split.cols,
-            total_space_to_split.rows,
-        ),
+    let (mut current_position, split_dimension_space, inherited_dimension) = match layout
+        .children_split_direction
+    {
+        SplitDirection::Vertical => (space_to_split.x, space_to_split.cols, space_to_split.rows),
+        SplitDirection::Horizontal => (space_to_split.y, space_to_split.rows, space_to_split.cols),
     };
 
-    let minimum = match layout.children_split_direction {
-        SplitDirection::Horizontal => MIN_TERMINAL_HEIGHT,
-        SplitDirection::Vertical => MIN_TERMINAL_WIDTH,
-    };
-    let min_size_for_panes = sizes.iter().fold(0, |acc, size| match size {
-        Some(SplitSize::Percent(_)) | None => acc + minimum,
-        Some(SplitSize::Fixed(fixed)) => acc + fixed,
-    });
-    if min_size_for_panes > split_dimension_space.as_usize() {
+    let mut minimums = part_minimums(layout, &sizes);
+    if minimums.iter().sum::<usize>() > split_dimension_space.as_usize() {
         return Err(LayoutError::InsufficientSplitSpace);
     }
 
-    let flex_parts = sizes.iter().filter(|s| s.is_none()).count();
-    let total_fixed_size = sizes.iter().fold(0, |acc, s| {
-        if let Some(SplitSize::Fixed(fixed)) = s {
-            acc + fixed
-        } else {
-            acc
-        }
-    });
+    // The free area is split off like a pane that takes what the bars leave, but it has no pane
+    // that needs a minimum size, and no place in the result.
+    let free_area = layout.free_area_index().filter(|_| leave_free_area);
+    if let Some(index) = free_area {
+        sizes.insert(index, None);
+        minimums.insert(index, 0);
+    }
+
     let stacked = if layout.children_are_stacked {
         let stack_id = *next_stack_id;
         *next_stack_id += 1;
@@ -1633,53 +1650,15 @@ fn split_space(
         None
     };
 
-    // Percentages resolve against the whole space less this split's fixed parts.
-    let percent_base = total_split_dimension_space
-        .as_usize()
-        .saturating_sub(total_fixed_size);
-    let mut fixed_parent_shares =
-        fixed_parent_flexible_shares(&sizes, split_dimension_space, percent_base, minimum)
-            .into_iter();
-
-    let resolved = |mut dimension: Dimension| {
-        dimension.adjust_inner(percent_base);
-        dimension
-    };
+    let split_dimensions = part_dimensions(
+        &sizes,
+        split_dimension_space,
+        layout.children_are_stacked,
+        &minimums,
+    );
 
     let mut total_pane_size = 0;
-    for (&size, _part) in sizes.iter().zip(&*layout.children) {
-        let split_dimension = match size {
-            Some(SplitSize::Percent(percent)) => resolved(Dimension::percent(percent as f64)),
-            Some(SplitSize::Fixed(size)) => Dimension::fixed(size),
-            None => match split_dimension_space.as_percent() {
-                Some(p) => {
-                    let free_percent = p - sizes
-                        .iter()
-                        .map(|&s| match s {
-                            Some(SplitSize::Percent(ip)) => ip as f64,
-                            _ => 0.0,
-                        })
-                        .sum::<f64>();
-                    resolved(Dimension::percent(free_percent / flex_parts as f64))
-                },
-                None => {
-                    let share = fixed_parent_shares
-                        .next()
-                        .ok_or(LayoutError::InsufficientSplitSpace)?;
-                    if layout.children_are_stacked {
-                        // The expanded member's constraint sizes the whole stack for the pane
-                        // resizer (`PaneGeom::is_expanded_in_stack`), so it holds the stack's
-                        // fixed height while the member fills the rows the title rows leave.
-                        let mut dimension = Dimension::fixed(split_dimension_space.as_usize());
-                        dimension.set_inner(share);
-                        dimension
-                    } else {
-                        Dimension::fixed(share)
-                    }
-                },
-            },
-        };
-
+    for split_dimension in split_dimensions {
         total_pane_size += split_dimension.as_usize();
 
         let geom = match layout.children_split_direction {
@@ -1710,7 +1689,17 @@ fn split_space(
         &mut split_geom,
         split_dimension_space,
         layout.children_split_direction,
+        &minimums,
     );
+    raise_undersized_constraints(
+        &mut split_geom,
+        split_dimension_space,
+        layout.children_split_direction,
+        &minimums,
+    );
+    if let Some(index) = free_area {
+        split_geom.remove(index);
+    }
     let mut pane_positions = Vec::new();
     let mut pane_positions_with_children = Vec::new();
     for (i, part) in layout.children.iter().enumerate() {
@@ -1719,8 +1708,8 @@ fn split_space(
             let mut part_positions = split_space(
                 part_position_and_size,
                 part,
-                total_space_to_split,
                 ignore_percent_split_sizes,
+                leave_free_area,
                 next_stack_id,
             )?;
             // add the only first child to pane_positions only adding the others after all the
@@ -1742,51 +1731,214 @@ fn split_space(
     Ok(pane_positions)
 }
 
-/// Sizes for the flexible (`None`) parts of a split whose space is a fixed number of cells, in
-/// order.
-///
-/// A fixed space cannot be divided by percentage, so the flexible parts share what the fixed and
-/// percent parts leave: equally, with the remainder going to the last one so the shares add up
-/// exactly. Each share is at least `minimum`; any overflow that causes is taken back from the
-/// percent parts by `adjust_geoms_for_rounding_errors`. A percent-sized space returns nothing.
-fn fixed_parent_flexible_shares(
-    sizes: &[Option<SplitSize>],
-    split_dimension_space: Dimension,
-    percent_base: usize,
-    minimum: usize,
-) -> Vec<usize> {
-    if !split_dimension_space.is_fixed() {
-        return Vec::new();
+/// The size that each part of `layout`'s split asks for, in order. In a stack, every member but the
+/// expanded one is a title row.
+fn part_sizes(
+    layout: &TiledPaneLayout,
+    ignore_percent_split_sizes: bool,
+) -> Vec<Option<SplitSize>> {
+    let parts = &layout.children;
+    if layout.children_are_stacked {
+        let expanded = parts
+            .iter()
+            .position(|part| part.is_expanded_in_stack)
+            .unwrap_or(parts.len().saturating_sub(1));
+        return (0..parts.len())
+            .map(|index| (index != expanded).then_some(SplitSize::Fixed(1)))
+            .collect();
     }
-    let flex_parts = sizes.iter().filter(|s| s.is_none()).count();
-    if flex_parts == 0 {
-        return Vec::new();
-    }
-    let taken: usize = sizes
+    parts
         .iter()
-        .map(|size| match size {
-            Some(SplitSize::Fixed(fixed)) => *fixed,
+        .map(|part| match part.split_size {
+            Some(SplitSize::Percent(_)) if ignore_percent_split_sizes => None,
+            split_size => split_size,
+        })
+        .collect()
+}
+
+/// The fewest cells that each part of `layout`'s split can have, in order: its fixed size, or the
+/// room for all the panes in it.
+fn part_minimums(layout: &TiledPaneLayout, sizes: &[Option<SplitSize>]) -> Vec<usize> {
+    layout
+        .children
+        .iter()
+        .zip(sizes)
+        .map(|(part, size)| match size {
+            Some(SplitSize::Fixed(cells)) => *cells,
+            _ => minimum_cells(part, layout.children_split_direction),
+        })
+        .collect()
+}
+
+/// The fewest cells along `direction` that hold all of `layout`'s panes.
+fn minimum_cells(layout: &TiledPaneLayout, direction: SplitDirection) -> usize {
+    if layout.children.is_empty() {
+        match direction {
+            SplitDirection::Horizontal => MIN_TERMINAL_HEIGHT,
+            SplitDirection::Vertical => MIN_TERMINAL_WIDTH,
+        }
+    } else if layout.children_split_direction == direction {
+        part_minimums(layout, &part_sizes(layout, false))
+            .iter()
+            .sum()
+    } else {
+        layout
+            .children
+            .iter()
+            .map(|part| minimum_cells(part, direction))
+            .max()
+            .unwrap_or_default()
+    }
+}
+
+/// The size of each part of a split along the split's direction, in order.
+///
+/// A percentage is a share of the split that directly holds the part, less the split's fixed
+/// parts. Saved sessions and `dump-layout` write it that way (`get_split_sizes` in
+/// `yinz-session`). The parts without a size share equally what the percentages leave. The
+/// constraint of a part is its share of the whole tab all the same, because the pane resizer lays
+/// a tab out by those.
+///
+/// Each part gets at least its minimum of `minimums`, for which `split_space` has checked that
+/// there is room. This and rounding leave some cells to `adjust_geoms_for_rounding_errors`.
+fn part_dimensions(
+    sizes: &[Option<SplitSize>],
+    split: Dimension,
+    stacked: bool,
+    minimums: &[usize],
+) -> Vec<Dimension> {
+    let Some(split_share) = split.as_percent() else {
+        return fixed_part_cells(sizes, split.as_usize(), minimums)
+            .into_iter()
+            .zip(sizes)
+            .map(|(cells, size)| {
+                if stacked && size.is_none() {
+                    // The expanded member's constraint sizes the whole stack for the pane
+                    // resizer (`PaneGeom::is_expanded_in_stack`), so it holds the stack's
+                    // fixed height while the member fills the rows the title rows leave.
+                    let mut dimension = split;
+                    dimension.set_inner(cells);
+                    dimension
+                } else {
+                    Dimension::fixed(cells)
+                }
+            })
+            .collect();
+    };
+    let flexible_cells = split.as_usize().saturating_sub(fixed_cells(sizes));
+    let percentages = total_percent(sizes);
+    let unsized_parts = sizes.iter().filter(|size| size.is_none()).count();
+    // Percentages alone fill a split inside another one in their ratio. The truncated ones of a
+    // saved layout can add up to less than 100, and a layout can also give shares of the tab,
+    // such as 25% twice in one half. In a split as large as the tab, the constraints keep the
+    // percentages as they were given and the last pane takes the cells they leave.
+    let whole = if unsized_parts == 0 && percentages > 0.0 && split_share < 100.0 {
+        percentages
+    } else {
+        100.0
+    };
+    let part = |percent: f64, parts: f64, minimum: usize| {
+        let mut dimension = Dimension::percent(split_share * percent / whole / parts);
+        let cells = share_of_cells(flexible_cells, percent, whole * parts);
+        dimension.set_inner(cells.max(minimum));
+        dimension
+    };
+    sizes
+        .iter()
+        .zip(minimums)
+        .map(|(size, &minimum)| match size {
+            Some(SplitSize::Fixed(cells)) => Dimension::fixed(*cells),
+            Some(SplitSize::Percent(percent)) => part(*percent as f64, 1.0, minimum),
+            None => part(
+                (100.0 - percentages).max(0.0),
+                unsized_parts as f64,
+                minimum,
+            ),
+        })
+        .collect()
+}
+
+/// Cells for each part of a split that has a fixed number of `cells`, in order.
+///
+/// Such a split has no share of the tab to divide, so its parts are fixed as well. The parts
+/// without a size share equally what the others leave, and percentages alone fill the split in
+/// their ratio. The remainder goes to the last part without a size, else to the last
+/// percentage. Each of them gets at least its minimum of `minimums`, for which `split_space` has
+/// checked that there is room, and larger ones give up the cells this takes.
+fn fixed_part_cells(sizes: &[Option<SplitSize>], cells: usize, minimums: &[usize]) -> Vec<usize> {
+    let flexible_cells = cells.saturating_sub(fixed_cells(sizes));
+    let unsized_parts = sizes.iter().filter(|size| size.is_none()).count();
+    let whole = if unsized_parts == 0 {
+        total_percent(sizes)
+    } else {
+        100.0
+    };
+    let mut parts: Vec<usize> = sizes
+        .iter()
+        .zip(minimums)
+        .map(|(size, &minimum)| match size {
+            Some(SplitSize::Fixed(cells)) => *cells,
             Some(SplitSize::Percent(percent)) => {
-                let mut dimension = Dimension::percent(*percent as f64);
-                dimension.adjust_inner(percent_base);
-                dimension.as_usize()
+                share_of_cells(flexible_cells, *percent as f64, whole).max(minimum)
             },
             None => 0,
         })
-        .sum();
-    let free = split_dimension_space.as_usize().saturating_sub(taken);
-    let share = free / flex_parts;
-    let remainder = free % flex_parts;
-    (0..flex_parts)
-        .map(|index| {
-            let extra = if index + 1 == flex_parts {
-                remainder
-            } else {
-                0
-            };
-            (share + extra).max(minimum)
+        .collect();
+    let free = cells.saturating_sub(parts.iter().sum());
+    if let Some(share) = free.checked_div(unsized_parts) {
+        for ((part, _), &minimum) in parts
+            .iter_mut()
+            .zip(sizes)
+            .zip(minimums)
+            .filter(|((_, size), _)| size.is_none())
+        {
+            *part = share.max(minimum);
+        }
+    }
+
+    let taken: usize = parts.iter().sum();
+    let is_flexible = |size: &Option<SplitSize>| !matches!(size, Some(SplitSize::Fixed(_)));
+    if let Some(last) = sizes
+        .iter()
+        .rposition(Option::is_none)
+        .or_else(|| sizes.iter().rposition(is_flexible))
+    {
+        parts[last] += cells.saturating_sub(taken);
+    }
+    let mut excess = taken.saturating_sub(cells);
+    // A fixed part is at its minimum already.
+    for (part, &minimum) in parts.iter_mut().zip(minimums).rev() {
+        let given_up = excess.min(part.saturating_sub(minimum));
+        *part -= given_up;
+        excess -= given_up;
+    }
+    parts
+}
+
+fn fixed_cells(sizes: &[Option<SplitSize>]) -> usize {
+    sizes
+        .iter()
+        .map(|size| match size {
+            Some(SplitSize::Fixed(cells)) => *cells,
+            _ => 0,
         })
-        .collect()
+        .sum()
+}
+
+fn total_percent(sizes: &[Option<SplitSize>]) -> f64 {
+    sizes
+        .iter()
+        .map(|size| match size {
+            Some(SplitSize::Percent(percent)) => *percent as f64,
+            _ => 0.0,
+        })
+        .sum()
+}
+
+/// `part` of `whole` of the cells, rounded down.
+fn share_of_cells(cells: usize, part: f64, whole: f64) -> usize {
+    // Multiplied first, so that whole results are exact: 19.0 / 99.0 * 297.0 is below 57.
+    (cells as f64 * part / whole) as usize
 }
 
 fn adjust_geoms_for_rounding_errors(
@@ -1794,6 +1946,7 @@ fn adjust_geoms_for_rounding_errors(
     split_geoms: &mut [PaneGeom],
     split_dimension_space: Dimension,
     children_split_direction: SplitDirection,
+    minimums: &[usize],
 ) {
     if total_pane_size < split_dimension_space.as_usize() {
         // add extra space from rounding errors to the last pane
@@ -1827,10 +1980,10 @@ fn adjust_geoms_for_rounding_errors(
     } else if total_pane_size > split_dimension_space.as_usize() {
         // Fixed UI rows can leave more rounding excess than the last pane can absorb.
         let mut remaining = total_pane_size - split_dimension_space.as_usize();
-        for index in (0..split_geoms.len()).rev() {
-            let (dimension, minimum) = match children_split_direction {
-                SplitDirection::Vertical => (&mut split_geoms[index].cols, MIN_TERMINAL_WIDTH),
-                SplitDirection::Horizontal => (&mut split_geoms[index].rows, MIN_TERMINAL_HEIGHT),
+        for (index, &minimum) in minimums.iter().enumerate().rev() {
+            let dimension = match children_split_direction {
+                SplitDirection::Vertical => &mut split_geoms[index].cols,
+                SplitDirection::Horizontal => &mut split_geoms[index].rows,
             };
             if !dimension.is_percent() {
                 continue;
@@ -1851,6 +2004,44 @@ fn adjust_geoms_for_rounding_errors(
             if remaining == 0 {
                 break;
             }
+        }
+    }
+}
+
+/// Make the constraints of a split's parts agree with their cells, if a part would otherwise lose
+/// its minimum.
+///
+/// The pane resizer lays the tab out again by the constraints alone and rounds to whole cells. A
+/// share that still rounds to the minimum stays as it was given, so that a tab that is saved and
+/// restored again and again keeps its shares.
+fn raise_undersized_constraints(
+    split_geoms: &mut [PaneGeom],
+    split: Dimension,
+    direction: SplitDirection,
+    minimums: &[usize],
+) {
+    let Some(split_share) = split.as_percent() else {
+        return;
+    };
+    let mut parts: Vec<(&mut Dimension, f64, usize)> = split_geoms
+        .iter_mut()
+        .zip(minimums)
+        .filter_map(|(geom, &minimum)| {
+            let part = match direction {
+                SplitDirection::Vertical => &mut geom.cols,
+                SplitDirection::Horizontal => &mut geom.rows,
+            };
+            let share = part.as_percent()?;
+            Some((part, share, minimum))
+        })
+        .collect();
+    let cells: usize = parts.iter().map(|(part, ..)| part.as_usize()).sum();
+    let keeps_minimum = |(_, share, minimum): &(_, f64, usize)| {
+        (cells as f64 * share / split_share).round() >= *minimum as f64
+    };
+    if !parts.iter().all(keeps_minimum) {
+        for (part, ..) in &mut parts {
+            part.set_percent(split_share * part.as_usize() as f64 / cells as f64);
         }
     }
 }

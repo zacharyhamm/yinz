@@ -6,11 +6,11 @@
 //! and so is deliberately synchronous and non-blocking.
 
 use std::collections::VecDeque;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
-    Arc, Mutex,
+    Arc, Mutex, MutexGuard,
 };
 use std::time::{Duration, Instant};
 
@@ -109,6 +109,9 @@ pub trait Reconnector: Send + Sync {
 pub struct RemoteConn {
     outbound: Mutex<Outbound>,
     pub(super) outbound_ready: tokio::sync::Notify,
+    /// What a reader that has stopped took from the socket and did not decode. See
+    /// [`Self::return_unread`].
+    unread: Mutex<Vec<u8>>,
     status: Mutex<RemoteStatus>,
     /// `Some(status)` once the broker has reported the child exiting. This is
     /// the *only* thing that means the pane is over — a transport failure must
@@ -167,6 +170,7 @@ impl RemoteConn {
                 broken: false,
             }),
             outbound_ready: tokio::sync::Notify::new(),
+            unread: Mutex::new(Vec::new()),
             status: Mutex::new(RemoteStatus::default()),
             child_exit: Mutex::new(None),
             git_probe: Mutex::new(None),
@@ -399,6 +403,8 @@ impl RemoteConn {
         out.socket = resumed.write_socket;
         out.broken = false;
         drop(out);
+        // From the old socket as well. The new one starts at the beginning of a frame.
+        self.unread().clear();
         self.restore_received(received, resumed.dropped);
         self.transport_lost.store(false, Ordering::SeqCst);
         if let Ok(target) = self.git_probe_target.lock()
@@ -437,6 +443,23 @@ impl RemoteConn {
         self.send_control(&ServerToBrokerMsg::Terminate)
     }
 
+    /// Give back what the reader took from the socket and did not decode, when it stops.
+    ///
+    /// It stops wherever it is, which for a pane that prints without a pause is usually in the
+    /// middle of a frame. Whoever reads the socket next has to start with these bytes, or it takes
+    /// the rest of that frame for the start of another. They do not count as `received`, because
+    /// nobody was shown them.
+    pub(super) fn return_unread(&self, bytes: Vec<u8>) {
+        *self.unread() = bytes;
+    }
+
+    fn unread(&self) -> MutexGuard<'_, Vec<u8>> {
+        // The bytes are only ever replaced as a whole, so a panic cannot leave half of them.
+        self.unread
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     /// Hand this pane to another session: tell the broker to let it go, and wait
     /// until it says it has.
     ///
@@ -450,7 +473,8 @@ impl RemoteConn {
     /// Called only after the reader task has been aborted, which is what makes
     /// reading the ack here safe: the read half was a `try_clone` of this same
     /// socket, so with the reader gone this is the only thing left looking at
-    /// the connection.
+    /// the connection. What the reader had already taken from the socket comes
+    /// first; see [`Self::return_unread`].
     ///
     /// Output frames arriving before the ack are discarded, and nothing is lost
     /// by that. The broker replays from the byte count *this side reports*, not
@@ -507,6 +531,8 @@ impl RemoteConn {
         })?;
 
         let deadline = Instant::now() + timeout;
+        let unread = std::mem::take(&mut *self.unread());
+        let mut inbound = unread.as_slice().chain(&out.socket);
         loop {
             if Instant::now() >= deadline {
                 return Err(anyhow!(
@@ -514,7 +540,7 @@ impl RemoteConn {
                     self.display_host()
                 ));
             }
-            let frame = protocol::read_frame(&mut out.socket)
+            let frame = protocol::read_frame(&mut inbound)
                 .with_context(|| {
                     format!(
                         "failed to read {}'s reply to a release",

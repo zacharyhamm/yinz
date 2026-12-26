@@ -1,6 +1,7 @@
 use super::*;
 use crate::test_support::FakeClientOsApi;
 use interprocess::local_socket::{GenericFilePath, ListenerOptions};
+use yinz_types::data::{LayoutInfo, SessionConnection};
 
 #[test]
 fn enclosing_local_session_is_rejected_before_preparation_even_from_a_remote_session() {
@@ -2454,4 +2455,228 @@ fn over_ssh_follows_the_destination_of_a_switch() {
         // This client has no QUIC tunnel.
         assert_eq!(assets.over_quic, over_ssh.then_some(false), "{case}");
     }
+}
+
+/// A configuration whose default layout is `dev` in its layout folder, and the layout that a
+/// session created from it opens with.
+fn default_layout_config(dir: &std::path::Path) -> (yinz_cli::args::CliArgs, LayoutInfo) {
+    // The client names the layout by its real path.
+    let dir = &dir.canonicalize().unwrap();
+    let layout = dir.join("layouts/dev.kdl");
+    std::fs::create_dir_all(layout.parent().unwrap()).unwrap();
+    std::fs::write(&layout, "layout { pane; }\n").unwrap();
+    std::fs::write(dir.join("config.kdl"), "default_layout \"dev\"\n").unwrap();
+    let args = yinz_cli::args::CliArgs {
+        config: Some(dir.join("config.kdl")),
+        config_dir: Some(dir.clone()),
+        ..Default::default()
+    };
+    let layout = LayoutInfo::File(layout.display().to_string(), Default::default());
+    (args, layout)
+}
+
+/// The layouts that the client opened new sessions with.
+fn opened_layouts(os: &FakeClientOsApi) -> Vec<Option<LayoutInfo>> {
+    os.sent_messages()
+        .into_iter()
+        .filter_map(|message| match message {
+            ClientToServerMsg::FirstClientConnected { cli_assets } => {
+                Some(cli_assets.layout.map(|layout| match layout {
+                    // The metadata describes the file, not which one it is.
+                    LayoutInfo::File(path, _) => LayoutInfo::File(path, Default::default()),
+                    layout => layout,
+                }))
+            },
+            _ => None,
+        })
+        .collect()
+}
+
+/// Show a frame, then switch to a session that does not exist, which shows one and ends.
+fn queue_switch_to_a_new_session(os: &FakeClientOsApi, layout: Option<LayoutInfo>) {
+    let exit = || ServerToClientMsg::Exit {
+        exit_reason: yinz_ipc::ipc::ExitReason::Normal,
+    };
+    let frame = || ServerToClientMsg::Render {
+        content: "frame".into(),
+    };
+    for message in [
+        frame(),
+        ServerToClientMsg::SwitchSession {
+            connect_to_session: SessionConnection {
+                name: Some("next".into()),
+                layout,
+                ..Default::default()
+            },
+        },
+        // The server ends the stream of a client that leaves.
+        exit(),
+        frame(),
+        exit(),
+    ] {
+        os.queue_from_server(message);
+    }
+}
+
+#[test]
+fn a_default_layout_of_a_relative_config_dir_is_sent_by_its_absolute_path() {
+    if yinz_test_support::reexec_test() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (mut args, default_layout) = default_layout_config(dir.path());
+    std::env::set_current_dir(dir.path()).unwrap();
+    args.config_dir = Some(".".into());
+    let paths = crate::test_support::test_paths();
+    let LocalConfig { config, options } = LocalConfig::load(&args, &paths).unwrap();
+    assert_eq!(options.layout_dir, None);
+
+    let mut os: Box<dyn ClientOsApi> = Box::new(FakeClientOsApi::new());
+    let info = crate::ClientInfo::Attach("target".into(), options.clone());
+    let (message, _) =
+        crate::startup::StartupContext::detached(&paths, &args, &options, &config.env)
+            .first_message(&mut os, info, Default::default());
+    let ClientToServerMsg::AttachClient { cli_assets, .. } = message else {
+        panic!("expected an attachment")
+    };
+    let Some(LayoutInfo::File(path, _)) = cli_assets.layout else {
+        panic!("expected a layout file, got {:?}", cli_assets.layout)
+    };
+    assert_eq!(LayoutInfo::File(path, Default::default()), default_layout);
+}
+
+#[test]
+fn a_session_created_after_a_client_update_does_not_get_the_start_layout() {
+    if yinz_test_support::reexec_test() {
+        return;
+    }
+    let compact = LayoutInfo::BuiltIn("compact".into());
+    // What the switch names, the configuration file as it is by then, and its default layout.
+    for (named, edited, default_layout) in [
+        (None, "default_layout \"other\"\n", "other"),
+        // Unreadable, so the client keeps the configuration that it was updated with.
+        (None, "default_layout {", "dev"),
+        (Some(compact), "default_layout \"other\"\n", "other"),
+    ] {
+        let fixture = SwitchFixture::new();
+        let (mut cli_args, _) = default_layout_config(fixture.dir.path());
+        let LocalConfig { config, options } = LocalConfig::load(&cli_args, &fixture.paths).unwrap();
+        cli_args.layout = Some("start.kdl".into());
+        let layouts = fixture.dir.path().canonicalize().unwrap().join("layouts");
+        std::fs::copy(layouts.join("dev.kdl"), layouts.join("other.kdl")).unwrap();
+        std::fs::write(fixture.dir.path().join("config.kdl"), edited).unwrap();
+        // Answers whether the updated session runs. The fake below is its connection.
+        let _probes = fixture.serve(false);
+        let os = FakeClientOsApi::new();
+        queue_switch_to_a_new_session(&os, named.clone());
+        let resume = crate::update::Resume {
+            operation: "operation-1".into(),
+            source_client: yinz_types::data::ClientId::new(1),
+            cli_args,
+            config,
+            options,
+            remote_host: None,
+            target: SessionConnection {
+                name: Some("target".into()),
+                ..Default::default()
+            },
+        };
+        let status = crate::update::run_resume_with_os(
+            fixture.paths.clone(),
+            resume,
+            false,
+            Box::new(os.clone()),
+        )
+        .unwrap();
+        assert_eq!(status, 0, "{edited}");
+        let default_layout = layouts.join(default_layout).with_extension("kdl");
+        let default_layout =
+            LayoutInfo::File(default_layout.display().to_string(), Default::default());
+        assert_eq!(
+            opened_layouts(&os),
+            [Some(named.unwrap_or(default_layout))],
+            "{edited}"
+        );
+    }
+}
+
+#[test]
+fn a_session_created_after_a_prepared_switch_does_not_get_the_start_layout() {
+    if yinz_test_support::reexec_test() {
+        return;
+    }
+    let fixture = SwitchFixture::new();
+    let (mut cli_args, default_layout) = default_layout_config(fixture.dir.path());
+    let LocalConfig { config, options } = LocalConfig::load(&cli_args, &fixture.paths).unwrap();
+    cli_args.layout = Some("start.kdl".into());
+    let destination = fixture.serve(false);
+    let os = FakeClientOsApi::new();
+    let (done, completion) = std::sync::mpsc::channel();
+    let client = std::thread::spawn({
+        let (paths, os) = (fixture.paths.clone(), os.clone());
+        move || {
+            let source = crate::ClientInfo::Attach("source".into(), options.clone());
+            done.send(crate::start_client(
+                paths,
+                Box::new(os),
+                cli_args,
+                config,
+                options,
+                source,
+                None,
+                None,
+                true,
+                false,
+                None, // startup cancellation
+            ))
+            .unwrap();
+        }
+    });
+    let request = |token: String, request| {
+        os.queue_from_server(ServerToClientMsg::SessionRequest(Request {
+            token: token.clone(),
+            request,
+        }));
+        os.sent_to_server.wait_until(
+            "the client's answer",
+            yinz_test_support::default_timeout(),
+            |sent| {
+                sent.iter().find_map(|message| match message {
+                    ClientToServerMsg::SessionReply(reply) if reply.token == token => {
+                        Some(reply.result.clone().unwrap())
+                    },
+                    _ => None,
+                })
+            },
+        )
+    };
+    request(
+        "prepare".into(),
+        prepare_request(Destination::Local, "target"),
+    );
+    let deadline = Instant::now() + yinz_test_support::default_timeout();
+    for attempt in 0.. {
+        let status = ClientRequest::Switch(SwitchRequest::Status("switch".into()));
+        if request(format!("status {attempt}"), status) == ClientReply::Ready {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the destination was never ready");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    request(
+        "commit".into(),
+        ClientRequest::Switch(SwitchRequest::Commit("switch".into())),
+    );
+    os.queue_from_server(ServerToClientMsg::Exit {
+        exit_reason: yinz_ipc::ipc::ExitReason::Normal,
+    });
+    queue_switch_to_a_new_session(&os, None);
+    let outcome = completion
+        .recv_timeout(yinz_test_support::default_timeout())
+        .expect("the client must end with its last session");
+    client.join().unwrap();
+    assert_eq!(outcome.exit_status, 0, "{}", outcome.exit_msg);
+    drop(outcome);
+    destination.join().unwrap();
+    assert_eq!(opened_layouts(&os), [Some(default_layout)]);
 }

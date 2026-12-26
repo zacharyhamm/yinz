@@ -505,6 +505,32 @@ pub(crate) fn resolve_default_shell(
     Some(arg0)
 }
 
+/// Tell the server why its pane cannot start, and fail with the same error.
+///
+/// Closing the connection without a word would look like a link that failed. The server then
+/// replaces the link, which disconnects every other pane it has on this machine.
+fn refuse_spawn<T>(wire: &Wire, e: anyhow::Error) -> Result<T> {
+    // `CommandNotFound` has to survive the trip: eight sites in pty.rs
+    // downcast for it, and the local pre-flight `command_exists` check
+    // that normally produces it is meaningless for a command that lives
+    // on *this* machine. Nothing is lost — the supervisor re-checks
+    // before forking and reports `SpawnFailureKind::CommandNotFound`,
+    // which `client::spawn` turns back into this error. The check simply
+    // happens on the machine that has the command.
+    let kind = match e.downcast_ref::<YinzError>() {
+        Some(YinzError::CommandNotFound { .. }) => SpawnFailureKind::CommandNotFound,
+        _ => SpawnFailureKind::Other,
+    };
+    send(
+        wire,
+        &BrokerToServerMsg::SpawnFailed {
+            kind,
+            message: format!("{e:#}"),
+        },
+    )?;
+    Err(e)
+}
+
 fn start_pane(
     host_bin: &std::path::Path,
     registry: &Arc<PaneRegistry>,
@@ -527,7 +553,8 @@ fn start_pane(
     // none, because only this machine can say what it should be.
     let mut cmd = cmd;
     let arg0 = resolve_default_shell(&mut cmd, &ShellSource::from_user(&user));
-    crate::command::resolve_agent_launcher(host_bin, &mut cmd.command, &mut cmd.args)?;
+    crate::command::resolve_agent_launcher(host_bin, &mut cmd.command, &mut cmd.args)
+        .or_else(|e| refuse_spawn(wire, e))?;
 
     // Recomputed here, per pane, from *this* machine's passwd entry. Nothing is
     // inherited from the broker: its environment is a frozen copy of whichever
@@ -562,27 +589,7 @@ fn start_pane(
         job_control: false,
     }) {
         Ok(pending) => pending,
-        Err(e) => {
-            // `CommandNotFound` has to survive the trip: eight sites in pty.rs
-            // downcast for it, and the local pre-flight `command_exists` check
-            // that normally produces it is meaningless for a command that lives
-            // on *this* machine. Nothing is lost — the supervisor re-checks
-            // before forking and reports `SpawnFailureKind::CommandNotFound`,
-            // which `client::spawn` turns back into this error. The check simply
-            // happens on the machine that has the command.
-            let kind = match e.downcast_ref::<YinzError>() {
-                Some(YinzError::CommandNotFound { .. }) => SpawnFailureKind::CommandNotFound,
-                _ => SpawnFailureKind::Other,
-            };
-            send(
-                wire,
-                &BrokerToServerMsg::SpawnFailed {
-                    kind,
-                    message: format!("{e:#}"),
-                },
-            )?;
-            return Err(e);
-        },
+        Err(e) => return refuse_spawn(wire, e),
     };
 
     // `finish` starts the thread that watches for the child, so the callback is

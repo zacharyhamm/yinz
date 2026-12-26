@@ -523,16 +523,23 @@ impl PluginBridge {
     ) -> Result<()> {
         let err_context = move || format!("failed to resize plugin {pid}");
 
-        if let Some(current_size) = self.cached_resizes_for_pending_plugins.get_mut(&pid) {
-            *current_size = (new_rows, new_columns);
-            return Ok(());
-        }
-        let plugins_to_resize = self
-            .plugin_map
-            .lock()
-            .map_err(|_| anyhow!("plugin map lock poisoned"))
-            .with_context(err_context)?
-            .resize_targets(pid);
+        let plugins_to_resize = {
+            let mut map = self
+                .plugin_map
+                .lock()
+                .map_err(|_| anyhow!("plugin map lock poisoned"))
+                .with_context(err_context)?;
+            // Kept even while the plugin is pending: the cached size below goes to the instances
+            // there are when a load ends, and another client's can still be starting then.
+            if self.cancel_tokens.contains_key(&pid) || map.cached_metadata(pid).is_some() {
+                map.set_pane_size(pid, new_rows, new_columns);
+            }
+            if let Some(current_size) = self.cached_resizes_for_pending_plugins.get_mut(&pid) {
+                *current_size = (new_rows, new_columns);
+                return Ok(());
+            }
+            map.resize_targets(pid)
+        };
         // Recorded here, on the plugin thread, before the executor gets to any queued job: it
         // is how a queued resize learns a newer size is wanted. See `ResizeSlot`.
         for (_, _, slot) in &plugins_to_resize {
@@ -2951,10 +2958,18 @@ impl PluginBridge {
         }
         // A headless plugin has no pane to size.
         let headless = self.panes.lock().unwrap().surface(plugin_id) == Some(Surface::Headless);
-        if let Some((rows, columns)) = self.cached_resizes_for_pending_plugins.remove(&plugin_id)
-            && !headless
-        {
-            self.resize_plugin(plugin_id, columns, rows, shutdown_sender.clone())?;
+        let resize = self.cached_resizes_for_pending_plugins.remove(&plugin_id);
+        match resize {
+            _ if headless => {},
+            Some((rows, columns)) => {
+                self.resize_plugin(plugin_id, columns, rows, shutdown_sender.clone())?;
+            },
+            // Another client's load ended first and its resize missed the instance this load
+            // registered since. That one started at the same size and still owes its first frame.
+            None => {
+                let targets = self.plugin_map.lock().unwrap().resize_targets(plugin_id);
+                self.queue_resizes(plugin_id, targets, Some(shutdown_sender.clone()));
+            },
         }
         self.apply_cached_worker_messages(plugin_id)?;
         Ok(())
@@ -3358,11 +3373,10 @@ impl PluginBridge {
             .non_fatal();
     }
     fn size_of_plugin_id(&self, plugin_id: PluginId) -> Option<(usize, usize)> {
-        self.plugin_map
-            .lock()
-            .unwrap()
-            .reload_metadata(plugin_id)
-            .map(|metadata| metadata.size)
+        let map = self.plugin_map.lock().unwrap();
+        // An instance has not been given a size that is still cached for a pending plugin.
+        let metadata = map.reload_metadata(plugin_id)?;
+        Some(map.pane_size(plugin_id).unwrap_or(metadata.size))
     }
     fn cwd_of_plugin_id(&self, plugin_id: PluginId) -> Option<PathBuf> {
         self.plugin_map

@@ -146,6 +146,11 @@ impl SwitchFrame {
                 pending.reload = true;
                 return Ok(None);
             },
+            // Nobody sees this session's toasts here, and it raises none for a hidden window.
+            ServerToClientMsg::DesktopNotification { content } => {
+                pending.attention |= tells_of_something(&content);
+                return Ok(None);
+            },
             ServerToClientMsg::ForwardQueryToHost {
                 token, query_bytes, ..
             } => {
@@ -456,6 +461,7 @@ impl App {
             prepare: None,
             bookmark: true,
             reload: false,
+            attention: false,
         };
         let frame = Box::new(SwitchFrame {
             state,
@@ -495,12 +501,14 @@ impl App {
             return false;
         };
         let Parked { pending, frame } = &mut self.parked[index];
-        match frame.receive_background(
+        let received = frame.receive_background(
             pending,
             &self.paints,
             self.paths.data_dir(),
             Instant::now() + session_requests::COMMIT_REPLY_LIMIT,
-        ) {
+        );
+        let attention = std::mem::take(&mut pending.attention);
+        match received {
             Ok(Some(list)) => self.retain_bookmarks(&list),
             Ok(None) => {},
             Err(error) => {
@@ -508,6 +516,9 @@ impl App {
                 let parked = self.parked.swap_remove(index);
                 self.release_parked(parked, Instant::now() + restart::DETACH_WRITE_LIMIT, 0);
             },
+        }
+        if attention {
+            self.request_attention();
         }
         true
     }

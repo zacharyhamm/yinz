@@ -490,7 +490,7 @@ fn a_pty_side_refusal_to_adopt_comes_back_verbatim() {
 fn warping_a_tab_to_the_current_session_is_refused_before_anything_is_asked_of_screen() {
     let harness = harness();
 
-    let result = warp_tab_to_session(
+    let (result, hold) = warp_tab_to_session(
         &harness.senders,
         crate::ClientId::new(1),
         Some(TabId::new(0)),
@@ -498,6 +498,7 @@ fn warping_a_tab_to_the_current_session_is_refused_before_anything_is_asked_of_s
         &yinz_types::internal_ids::SessionName::new("here"),
         TEST_TIMEOUT,
     );
+    assert!(hold.is_none(), "nothing was released");
 
     assert_eq!(
         result,
@@ -516,7 +517,7 @@ fn an_unreachable_target_releases_no_part_of_a_tab() {
     // a tab's worth of homeless processes.
     let harness = harness();
 
-    let result = warp_tab_to_session(
+    let (result, hold) = warp_tab_to_session(
         &harness.senders,
         crate::ClientId::new(1),
         Some(TabId::new(0)),
@@ -524,6 +525,7 @@ fn an_unreachable_target_releases_no_part_of_a_tab() {
         &yinz_types::internal_ids::SessionName::new(unreachable_session("tab-unreachable")),
         TEST_TIMEOUT,
     );
+    assert!(hold.is_none(), "nothing was released");
 
     let error = result.expect_err("a session that is not running cannot be warped to");
     assert!(
@@ -759,8 +761,10 @@ impl Drop for FakeSession {
     }
 }
 
-/// Answers the capability probe, then reads the handoff and closes it unanswered.
-fn refuse_handoff(listener: interprocess::local_socket::Listener) {
+/// Answers the capability probe and returns the connection the handoff comes on.
+fn answer_probe(
+    listener: interprocess::local_socket::Listener,
+) -> IpcSenderWithContext<ServerToClientMsg> {
     let mut probe: IpcSenderWithContext<ServerToClientMsg> =
         IpcSenderWithContext::new(listener.accept().unwrap());
     let mut request: IpcReceiverWithContext<ClientToServerMsg> = probe.get_receiver().unwrap();
@@ -782,9 +786,14 @@ fn refuse_handoff(listener: interprocess::local_socket::Listener) {
             server_host: String::new(),
         })
         .unwrap();
-    let mut adoption: IpcReceiverWithContext<ClientToServerMsg> =
-        IpcReceiverWithContext::new(listener.accept().unwrap());
-    let _ = adoption.recv_client_msg();
+    IpcSenderWithContext::new(listener.accept().unwrap())
+}
+
+/// Answers the capability probe, then reads the handoff and closes it unanswered.
+fn refuse_handoff(listener: interprocess::local_socket::Listener) {
+    let adoption = answer_probe(listener);
+    let mut request: IpcReceiverWithContext<ClientToServerMsg> = adoption.get_receiver().unwrap();
+    let _ = request.recv_client_msg();
 }
 
 fn start_pane_warp(
@@ -801,6 +810,24 @@ fn start_pane_warp(
             &SessionName::new("source"),
             &to_session,
             WarpPlacement::FocusedTab,
+            Duration::from_secs(5),
+        )
+    })
+}
+
+fn start_tab_warp(
+    harness: &Harness,
+    to_session: &SessionName,
+) -> std::thread::JoinHandle<(std::result::Result<String, String>, Option<PaneWarpHold>)> {
+    let senders = harness.senders.clone();
+    let to_session = to_session.clone();
+    std::thread::spawn(move || {
+        warp_tab_to_session(
+            &senders,
+            crate::ClientId::new(1),
+            None,
+            &SessionName::new("source"),
+            &to_session,
             Duration::from_secs(5),
         )
     })
@@ -886,8 +913,122 @@ fn a_rollback_keeps_the_warp_hold_until_the_adoption_is_done_with_it() {
             .recv_timeout(Duration::from_secs(5))
             .unwrap()
             .0,
-        ScreenInstruction::PaneWarpFinished(_)
+        ScreenInstruction::PaneWarpFinished {
+            delivered: false,
+            ..
+        }
     ));
+    destination.join().unwrap();
+}
+
+/// Answers the capability probe, then takes the handoff.
+fn accept_handoff(listener: interprocess::local_socket::Listener) {
+    let mut adoption = answer_probe(listener);
+    let mut request: IpcReceiverWithContext<ClientToServerMsg> = adoption.get_receiver().unwrap();
+    assert!(matches!(
+        request.recv_client_msg().msg(),
+        Some((ClientToServerMsg::Action { .. }, _))
+    ));
+    adoption
+        .send_server_msg(ServerToClientMsg::Log {
+            lines: vec!["Adopted".into()],
+        })
+        .unwrap();
+}
+
+fn assert_warp_finished(harness: &Harness, expected: bool) {
+    let (instruction, _) = harness.screen.recv_timeout(Duration::from_secs(5)).unwrap();
+    let ScreenInstruction::PaneWarpFinished { delivered, .. } = instruction else {
+        panic!("expected the warp to finish")
+    };
+    assert_eq!(delivered, expected);
+}
+
+fn answer_tab_warp(harness: &Harness) {
+    let (
+        ScreenInstruction::WarpTab {
+            response_channel, ..
+        },
+        _,
+    ) = harness.screen.recv_timeout(Duration::from_secs(5)).unwrap()
+    else {
+        panic!("expected warp")
+    };
+    response_channel
+        .send(Ok((
+            Box::default(),
+            PaneWarpHold::new(harness.senders.clone()),
+        )))
+        .unwrap();
+}
+
+/// The source may only end, and give up what it saved, after the caller has answered.
+#[test]
+fn a_warp_that_arrived_finishes_once_its_caller_has_answered() {
+    for warp_tab in [false, true] {
+        let harness = harness();
+        let mut session = FakeSession::bind(if warp_tab { "took-tab" } else { "took-pane" });
+        let destination = std::thread::spawn({
+            let listener = session.listener.take().unwrap();
+            move || accept_handoff(listener)
+        });
+        let caller = if warp_tab {
+            let caller = start_tab_warp(&harness, &session.name);
+            answer_tab_warp(&harness);
+            caller
+        } else {
+            let caller = start_pane_warp(&harness, &session.name);
+            assert!(screen_warp_reply(&harness)
+                .answer(Ok((
+                    Box::default(),
+                    PaneWarpHold::new(harness.senders.clone()),
+                )))
+                .is_none());
+            caller
+        };
+        let (result, hold) = caller.join().unwrap();
+        result.unwrap();
+        assert!(
+            harness.screen.try_recv().is_err(),
+            "the warp finished before its caller had answered"
+        );
+        drop(hold);
+        assert_warp_finished(&harness, true);
+        destination.join().unwrap();
+    }
+}
+
+#[test]
+fn a_tab_rollback_keeps_the_warp_hold_until_the_adoption_is_done_with_it() {
+    let harness = harness();
+    let mut session = FakeSession::bind("tab-rollback");
+    let destination = std::thread::spawn({
+        let listener = session.listener.take().unwrap();
+        move || refuse_handoff(listener)
+    });
+    let caller = start_tab_warp(&harness, &session.name);
+    answer_tab_warp(&harness);
+    let (instruction, _) = harness.pty.recv_timeout(Duration::from_secs(5)).unwrap();
+    let PtyInstruction::AdoptTab {
+        ref response_channel,
+        ref hold,
+        ..
+    } = instruction
+    else {
+        panic!("expected rollback")
+    };
+    assert!(hold.is_some(), "the rollback must carry the hold");
+    response_channel.send(Ok(())).unwrap();
+    let (result, reply_hold) = caller.join().unwrap();
+    let error = result.unwrap_err();
+    assert!(error.contains("back in this session"), "{error}");
+    drop(reply_hold);
+    assert!(
+        harness.screen.try_recv().is_err(),
+        "the caller giving up must not finish the warp"
+    );
+    drop(instruction);
+    assert_warp_finished(&harness, false);
     destination.join().unwrap();
 }
 

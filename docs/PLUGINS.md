@@ -798,6 +798,8 @@ Before leaving for a tab or pane in another session, Yinz asks that session whet
 If it has closed, or another tab has taken its ID, the palette stays open and asks you to select again.
 A running session from a Yinz build without this check cannot confirm a tab or pane. Use **Switch session…** for it.
 **New session…** accepts an optional name. **Configure…** adds layout selection and a directory field.
+Without a selected layout, the session gets your `default_layout`, even if you started Yinz with `--layout` or
+`--new-session-with-layout`.
 Kill, deletion, and disconnection commands require confirmation. Cancel has initial focus.
 Use Page Up and Page Down to read all confirmation details.
 

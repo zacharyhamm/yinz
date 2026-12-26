@@ -90,6 +90,10 @@ pub struct ThreadSenders {
     /// of the initial layout registered. It also clears it if it rejects the initial layout: the
     /// session can go on, and startup opens no more tabs.
     pub initial_tabs_pending: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Set with `initial_tabs_pending`, for longer: until the initial tabs are laid out. The router
+    /// holds what a client types meanwhile, since no pane can take it. The screen clears it once
+    /// no tab is loading any more, whether or not one opened.
+    pub initial_layout_pending: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Set once a released source hands its agent reports to the replacement. The router
     /// holds this lock while it checks the flag and enqueues a report, so every report it
     /// accepted is on the screen queue before the seal is observed set.
@@ -539,6 +543,7 @@ impl<T> Bus<T> {
                 session: Default::default(),
                 session_update_quiesced: Default::default(),
                 initial_tabs_pending: Default::default(),
+                initial_layout_pending: Default::default(),
                 agent_reports_sealed: Default::default(),
                 render_pacing: Default::default(),
                 to_screen: to_screen.cloned(),

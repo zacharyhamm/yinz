@@ -127,6 +127,8 @@ pub struct PluginPane {
     last_loading_indication: Option<String>,
     tooltip_owner: Option<ClientId>,
     invoked_with: Option<Run>,
+    /// See `PluginPaneControl::restore_as_bar`.
+    restored_as_bar: bool,
     loading_indication: LoadingIndication,
     /// Instances loading for one client while the plugin keeps running for the others - a client
     /// attaching to a session. Shown in that client's grid alone: the other clients' rendered
@@ -222,6 +224,7 @@ impl PluginPane {
             last_loading_indication: None,
             tooltip_owner: None,
             invoked_with,
+            restored_as_bar: false,
             loading_indication,
             client_loads: HashMap::new(),
             debug: environment.debug,
@@ -450,7 +453,13 @@ impl PluginPaneControl for PluginPane {
             plugin.location = location;
         }
     }
+    fn restore_as_bar(&mut self) {
+        self.restored_as_bar = true;
+    }
     fn update_loading_indication(&mut self, loading_indication: LoadingIndication) {
+        if loading_indication.ended || loading_indication.is_error() {
+            self.restored_as_bar = false;
+        }
         if self.loading_indication.ended && !loading_indication.is_error() {
             return;
         }
@@ -631,6 +640,9 @@ impl TiledGridPane for PluginPane {
     fn selectable(&self) -> bool {
         self.selectable
     }
+    fn is_bar(&self) -> bool {
+        !self.selectable || self.restored_as_bar
+    }
     fn active_at(&self) -> Instant {
         self.active_at
     }
@@ -806,6 +818,7 @@ impl Pane for PluginPane {
     }
     fn set_selectable(&mut self, selectable: bool) {
         self.selectable = selectable;
+        self.restored_as_bar = false;
     }
     fn render(
         &mut self,

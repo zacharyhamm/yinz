@@ -8,9 +8,9 @@ use yinz_types::agent::launch::LaunchReason;
 use yinz_types::input::layout::{Layout, Run, RunPluginOrAlias};
 use yinz_types::internal_ids::PluginId;
 
-const TAB_BAR: PaneId = PaneId::Plugin(PluginId::new(1));
-const STATUS_BAR: PaneId = PaneId::Plugin(PluginId::new(2));
-const SHELL: PaneId = PaneId::Terminal(TerminalId::new(1));
+pub(super) const TAB_BAR: PaneId = PaneId::Plugin(PluginId::new(1));
+pub(super) const STATUS_BAR: PaneId = PaneId::Plugin(PluginId::new(2));
+pub(super) const SHELL: PaneId = PaneId::Terminal(TerminalId::new(1));
 
 fn agent(id: u32) -> PaneId {
     PaneId::Terminal(TerminalId::new(id))
@@ -19,14 +19,17 @@ fn agent(id: u32) -> PaneId {
 /// The shipped default layout and swap layouts, with the plugin aliases resolved as the default
 /// config resolves them.
 fn shipped_default_layout() -> Layout {
-    let resolve = |kdl: &[u8]| {
-        String::from_utf8(kdl.to_vec())
-            .unwrap()
-            .replace(r#"location="tab-bar""#, r#"location="yinz:tab-bar""#)
+    shipped_layout(|kdl| {
+        kdl.replace(r#"location="tab-bar""#, r#"location="yinz:tab-bar""#)
             .replace(r#"location="status-bar""#, r#"location="yinz:status-bar""#)
-    };
-    let layout = resolve(yinz_config::assets::DEFAULT_LAYOUT);
-    let swap = resolve(yinz_config::assets::DEFAULT_SWAP_LAYOUT);
+    })
+}
+
+/// The shipped default layout and swap layouts, after `edit`.
+pub(super) fn shipped_layout(edit: impl Fn(String) -> String) -> Layout {
+    let read = |kdl: &[u8]| edit(String::from_utf8(kdl.to_vec()).unwrap());
+    let layout = read(yinz_config::assets::DEFAULT_LAYOUT);
+    let swap = read(yinz_config::assets::DEFAULT_SWAP_LAYOUT);
     yinz_config::kdl::layout::from_kdl(
         &layout,
         Some("default.kdl".into()),
@@ -59,8 +62,30 @@ fn agent_run() -> Option<Run> {
 }
 
 /// A tab with the shipped default layout holding one shell, its UI plugins loaded.
-fn default_tab() -> Tab {
+pub(super) fn default_tab() -> Tab {
     let layout = shipped_default_layout();
+    let (base_layout, floating_layout) = layout.template.clone().unwrap();
+    let mut tab = tab_with_swap_layouts_of(
+        &layout,
+        base_layout,
+        floating_layout,
+        &[TerminalId::new(1)],
+        &[],
+    );
+    tab.set_pane_selectable(TAB_BAR, false);
+    tab.set_pane_selectable(STATUS_BAR, false);
+    assert!(tab.get_pane_with_id(SHELL).is_some());
+    tab
+}
+
+/// A tab with the swap layouts of `layout`, its UI plugins not loaded yet.
+pub(super) fn tab_with_swap_layouts_of(
+    layout: &Layout,
+    base_layout: TiledPaneLayout,
+    floating_layout: Vec<FloatingPaneLayout>,
+    terminal_ids: &[TerminalId],
+    floating_terminal_ids: &[TerminalId],
+) -> Tab {
     let mut tab = create_new_tab_with_swap_layouts(
         Size {
             cols: 240,
@@ -81,20 +106,16 @@ fn default_tab() -> Tab {
         ),
         tab.display_area.clone(),
     );
-    let (base_layout, floating_layout) = layout.template.clone().unwrap();
     tab.apply_layout(
         base_layout,
         floating_layout,
-        vec![(TerminalId::new(1), None)],
-        vec![],
+        terminal_ids.iter().map(|id| (*id, None)).collect(),
+        floating_terminal_ids.iter().map(|id| (*id, None)).collect(),
         plugin_ids(),
         ClientId::new(1),
         None,
     )
     .unwrap();
-    tab.set_pane_selectable(TAB_BAR, false);
-    tab.set_pane_selectable(STATUS_BAR, false);
-    assert!(tab.get_pane_with_id(SHELL).is_some());
     tab
 }
 

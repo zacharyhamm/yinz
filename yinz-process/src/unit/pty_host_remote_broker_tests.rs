@@ -12,6 +12,7 @@ use serde_json::json;
 use yinz_types::internal_ids::ProcessId;
 
 use std::io::Cursor;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
@@ -400,6 +401,47 @@ fn a_handshake_not_followed_by_a_spawn_is_refused() {
         .expect_err("a missing spawn must be refused");
     assert!(format!("{err:#}").contains("expected a spawn"));
     drop(peer);
+}
+
+/// A server takes a connection that closes without an answer for a dead link. It then replaces the
+/// link that all of its panes on this machine share.
+#[test]
+fn a_command_that_the_broker_cannot_prepare_is_refused_with_an_answer() {
+    let (mut peer, theirs) = UnixStream::pair().expect("socketpair failed");
+    // An `env` wrapper names the launcher in an argument, which has to be UTF-8.
+    let host_bin = PathBuf::from(std::ffi::OsStr::from_bytes(b"/opt/\xff/yinz"));
+    let handle = std::thread::spawn(move || {
+        serve_connection(theirs, &host_bin, &Arc::new(PaneRegistry::new()), None)
+    });
+    say_hello(&mut peer, REMOTE_PROTOCOL_VERSION);
+    let _ = read_reply(&mut peer);
+    write_control(
+        &mut peer,
+        &ServerToBrokerMsg::Spawn {
+            cmd: RunCommand {
+                command: "env".into(),
+                args: ["A=1", "yinz", "agent", "claude"].map(str::to_owned).into(),
+                ..Default::default()
+            },
+            initial_size: None,
+            env: vec![],
+            terminal_id: 1,
+            owner: None,
+        },
+    )
+    .expect("write failed");
+
+    match read_reply(&mut peer) {
+        Some(BrokerToServerMsg::SpawnFailed {
+            kind: SpawnFailureKind::Other,
+            message,
+        }) => assert!(message.contains("not valid UTF-8"), "{message}"),
+        other => panic!("expected the reason, got {other:?}"),
+    }
+    handle
+        .join()
+        .expect("broker thread panicked")
+        .expect_err("the pane did not start");
 }
 
 // ---- what ends a supervisor, and what does not ----

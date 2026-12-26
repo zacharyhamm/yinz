@@ -788,12 +788,10 @@ pub(super) fn execute(
                 let mut command = yinz_agent_runtime::launch::resume_command(
                     kind,
                     &h.session_id,
-                    None,
+                    Some(cwd),
                     h.host.as_deref(),
                     h.bubblewrap.as_deref(),
                 )?;
-                // Native launches do not translate Wasm mount paths.
-                command.cwd = Some(cwd.into());
                 if !command.target.is_remote() {
                     if !Path::new(cwd).is_dir() {
                         return Err("Recorded directory no longer exists".into());

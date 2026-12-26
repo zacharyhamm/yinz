@@ -198,6 +198,7 @@ impl ScreenInstruction {
             | Self::ClearPaneFrameColorOverride(..)
             | Self::SetTabBellFlash(..)
             | Self::HostTerminalFocusChanged(..)
+            | Self::HostTerminalParked(..)
             | Self::SetClientTimezone(..)
             | Self::SetClientConnection { .. }
             | Self::SetClientHostTerminalEnv(..)
@@ -238,7 +239,7 @@ impl ScreenInstruction {
             | Self::BreakPaneRight(..)
             | Self::BreakPaneLeft(..)
             | Self::WarpPane { .. }
-            | Self::PaneWarpFinished(..)
+            | Self::PaneWarpFinished { .. }
             | Self::AdoptedPaneFinished(..)
             | Self::PaneReleasedForWarp { .. }
             | Self::RequestPaneRedraw(..)

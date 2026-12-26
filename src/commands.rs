@@ -40,8 +40,9 @@ use yinz_server_os::get_server_os_input_from_termios_arg;
 use {
     yinz_cli::args::CliArgs, yinz_cli::args::Command, yinz_cli::args::SessionCommand,
     yinz_cli::args::Sessions, yinz_cli::setup::Setup, yinz_config::config::Config,
-    yinz_config::config::ConfigError, yinz_types::data::SessionConnection,
-    yinz_types::input::actions::Action, yinz_types::input::options::Options,
+    yinz_config::config::ConfigError, yinz_types::data::LayoutInfo,
+    yinz_types::data::SessionConnection, yinz_types::input::actions::Action,
+    yinz_types::input::options::Options,
 };
 
 pub(crate) fn list_sessions(
@@ -1012,7 +1013,7 @@ fn handle_client_outcome(outcome: yinz_client::ClientOutcome) -> Option<SessionC
     outcome.reconnect_to_session
 }
 
-pub(crate) fn start_client(paths: &yinz_runtime::RuntimePaths, opts: CliArgs) {
+pub(crate) fn start_client(paths: &yinz_runtime::RuntimePaths, mut opts: CliArgs) {
     // Remote destinations must not depend on the local default layout.
     let mut picked_session = if matches!(
         &opts.command,
@@ -1036,7 +1037,7 @@ pub(crate) fn start_client(paths: &yinz_runtime::RuntimePaths, opts: CliArgs) {
     };
     let (
         config,
-        client_layout_info,
+        mut client_layout_info,
         config_options,
         mut config_without_layout,
         mut config_options_without_layout,
@@ -1057,6 +1058,21 @@ pub(crate) fn start_client(paths: &yinz_runtime::RuntimePaths, opts: CliArgs) {
     let mut reconnect_to_session: Option<SessionConnection> = None;
     let os_input = startup_stage("cli.open_terminal", || get_os_input(get_client_os_input));
     loop {
+        if reconnect_to_session.is_some() {
+            // The layout of this command was for the session that it started, and its commands
+            // must not run again. A session created by switching gets the default layout, unless
+            // the switch names one.
+            if opts.forget_start_layout() {
+                client_layout_info = None;
+            }
+            reload_config_from_disk(
+                paths,
+                &mut client_layout_info,
+                &mut config_without_layout,
+                &mut config_options_without_layout,
+                &opts,
+            );
+        }
         let os_input = os_input.clone();
         let mut config = config.clone();
         let mut config_options = config_options.clone();
@@ -1071,12 +1087,6 @@ pub(crate) fn start_client(paths: &yinz_runtime::RuntimePaths, opts: CliArgs) {
             // untested and pretty involved function
             //
             // ideally, we should write tests for this whole function and refctor it
-            reload_config_from_disk(
-                paths,
-                &mut config_without_layout,
-                &mut config_options_without_layout,
-                &opts,
-            );
             if reconnect_to_session.name.is_some() {
                 opts.command = Some(Command::Sessions(Sessions::Attach {
                     session_name: reconnect_to_session
@@ -1172,34 +1182,29 @@ pub(crate) fn start_client(paths: &yinz_runtime::RuntimePaths, opts: CliArgs) {
                     .as_ref()
                     .map(|session_name| attachable_session_exists(paths, session_name))
                     .unwrap_or(false);
-                let resurrection_layout =
-                    session_name
-                        .as_ref()
-                        .and_then(|s| match resurrection_layout(paths, s) {
-                            Ok(layout) => layout,
+                // Only a session that is not running is restored. The saved copy of a running one
+                // can be locked for as long as its server writes it, or be unreadable to this
+                // build, and neither may keep a client out.
+                let is_saved = !session_exists
+                    && session_name.as_ref().is_some_and(|name| {
+                        match resurrection_layout(paths, name) {
+                            Ok(layout) => layout.is_some(),
                             Err(e) => {
                                 eprintln!("{}", e);
                                 crate::remote_commands::exit(2);
                             },
-                        });
-                if (create || should_create_detached)
-                    && !session_exists
-                    && resurrection_layout.is_none()
-                {
+                        }
+                    });
+                if (create || should_create_detached) && !session_exists && !is_saved {
                     session_name.clone().map(start_client_plan);
                 }
-                match (session_name.as_ref(), resurrection_layout) {
-                    (Some(session_name), Some(mut resurrection_layout)) if !session_exists => {
-                        if force_run_commands {
-                            resurrection_layout.recursively_add_start_suspended(Some(false));
-                        }
-                        ClientInfo::Resurrect(
-                            session_name.clone(),
-                            paths.session_layout_cache_file(session_name),
-                            force_run_commands,
-                            new_session_cwd.clone(),
-                        )
-                    },
+                match session_name.as_ref() {
+                    Some(session_name) if is_saved => ClientInfo::Resurrect(
+                        session_name.clone(),
+                        paths.session_layout_cache_file(session_name),
+                        force_run_commands,
+                        new_session_cwd.clone(),
+                    ),
                     _ => attach_with_session_name(
                         paths,
                         session_name,
@@ -1472,12 +1477,20 @@ pub(crate) fn watch_session(
 
 fn reload_config_from_disk(
     paths: &yinz_runtime::RuntimePaths,
+    layout_info: &mut Option<LayoutInfo>,
     config_without_layout: &mut Config,
     config_options_without_layout: &mut Options,
     opts: &CliArgs,
 ) {
     match Setup::from_cli_args(opts, paths) {
-        Ok((_, _, _, reloaded_config_without_layout, reloaded_config_options_without_layout)) => {
+        Ok((
+            _,
+            reloaded_layout_info,
+            _,
+            reloaded_config_without_layout,
+            reloaded_config_options_without_layout,
+        )) => {
+            *layout_info = reloaded_layout_info;
             *config_without_layout = reloaded_config_without_layout;
             *config_options_without_layout = reloaded_config_options_without_layout;
         },

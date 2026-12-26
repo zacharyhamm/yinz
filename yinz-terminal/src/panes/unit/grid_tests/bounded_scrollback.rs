@@ -152,14 +152,9 @@ fn text_taken_from_an_endless_line_has_no_line_breaks() {
     let mut grid = grid_with(&format!("first\r\n{line}\r\nlast"));
     assert!(grid.lines_above.len() > 2, "the line is kept in parts");
     let expected = format!("first\n{line}\nlast");
-    // Spaces at the end of a row are not part of a dump.
-    let without_spaces = |text: &str| text.replace(' ', "");
-    assert_eq!(
-        without_spaces(&grid.dump_screen(true)),
-        without_spaces(&expected)
-    );
+    assert_eq!(grid.dump_screen(true), expected);
     let styled = grid.dump_screen_with_ansi(true).replace("\u{1b}[m", "");
-    assert_eq!(without_spaces(&styled), without_spaces(&expected));
+    assert_eq!(styled, expected);
     assert_eq!(
         grid.serialize(Some(0)).unwrap().matches("\n\r").count(),
         3,

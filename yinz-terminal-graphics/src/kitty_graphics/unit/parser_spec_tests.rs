@@ -579,6 +579,28 @@ fn a_temp_file_carrying_the_marker_inside_a_temp_directory_is_deleted() {
 }
 
 #[test]
+fn reading_ahead_leaves_a_temp_file_for_the_parser_that_is_yet_to_get_the_command() {
+    let raster = rgb_block(2, 2);
+    let file = marked_temp_file(&raster);
+    let command = command_bytes("a=T,f=24,s=2,v=2,i=1,t=t", &file.payload());
+    let mut parser = KittyCommandParser::new();
+    for (mut parser, exists) in [(parser.read_ahead(), true), (parser.clone(), false)] {
+        let command = parser.parse(&command).unwrap().unwrap();
+        assert_eq!(command.image.unwrap().bytes, raster);
+        assert_eq!(file.exists(), exists);
+    }
+
+    // It also goes on with an upload that has begun.
+    let (start, end) = raster.split_at(6);
+    let start = command_bytes("a=T,f=24,s=2,v=2,i=1,m=1", start);
+    assert!(parser.parse(&start).is_none());
+    for mut parser in [parser.read_ahead(), parser] {
+        let command = parser.parse(&command_bytes("m=0", end));
+        assert_eq!(command.unwrap().unwrap().image.unwrap().bytes, raster);
+    }
+}
+
+#[test]
 fn a_temp_file_marker_in_a_discarded_path_component_does_not_allow_deletion() {
     // The spec requires the file's path to contain `tty-graphics-protocol`; a directory removed
     // by `..` must not grant permission to delete an otherwise unmarked file.
@@ -764,6 +786,19 @@ mod shared_memory {
             !object.exists(),
             "the object must be unlinked after the read"
         );
+    }
+
+    #[test]
+    fn reading_ahead_leaves_the_object_for_the_parser_that_is_yet_to_get_the_command() {
+        let raster = rgb_block(4, 4);
+        let object = ShmObject::new(&raster);
+        let command = command_bytes("a=T,f=24,s=4,v=4,i=1,t=s", &object.payload());
+        let parser = KittyCommandParser::new();
+        for (mut parser, exists) in [(parser.read_ahead(), true), (parser, false)] {
+            let command = parser.parse(&command).unwrap().unwrap();
+            assert_eq!(command.image.unwrap().bytes, raster);
+            assert_eq!(object.exists(), exists);
+        }
     }
 
     #[test]

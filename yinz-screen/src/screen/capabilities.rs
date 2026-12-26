@@ -493,6 +493,9 @@ impl Screen {
         } else if let Some(state) = self.core.native_render_clients.remove(&client) {
             self.core.paused_legacy_sequences.insert(client, state.seq);
         }
+        if enabled {
+            self.show_desktop_held_for_a_window(client).non_fatal();
+        }
         self.repaint_render_profile(client);
     }
 
@@ -577,6 +580,9 @@ impl Screen {
                 )
             },
         };
+        if matches!(decision, Decision::Selected(_)) {
+            self.show_desktop_held_for_a_window(client).non_fatal();
+        }
         let repaint = !matches!(decision, Decision::Rejected(_));
         self.core
             .bus

@@ -205,7 +205,7 @@ impl Grid {
             },
             '@' => {
                 let count = next_param_or(&mut params_iter, 1);
-                for _ in 0..count {
+                for _ in 0..self.columns_to_change(count) {
                     let mut pad_character = EMPTY_TERMINAL_CHARACTER;
                     pad_character.styles = self.cursor.pending_styles.clone();
                     self.add_character_at_cursor_position(pad_character, true);
@@ -214,7 +214,9 @@ impl Grid {
             'b' => {
                 if let Some(c) = self.preceding_char.clone() {
                     self.repeated_character = true;
-                    for _ in 0..next_param_or(&mut params_iter, 1) {
+                    // A screen full of the character is the most that anyone could see of it.
+                    let count = next_param_or(&mut params_iter, 1).min(self.width * self.height);
+                    for _ in 0..count {
                         self.add_character(c.clone());
                     }
                 }
@@ -233,7 +235,8 @@ impl Grid {
                 self.move_cursor_up(count);
             },
             'I' => {
-                for _ in 0..next_param_or(&mut params_iter, 1) {
+                // Each stop is at least one column further.
+                for _ in 0..next_param_or(&mut params_iter, 1).min(self.width) {
                     self.advance_to_next_tabstop(self.cursor.pending_styles.clone());
                 }
             },
@@ -241,7 +244,7 @@ impl Grid {
                 self.csi_cursor_style_or_version(params, intermediates);
             },
             'Z' => {
-                for _ in 0..next_param_or(&mut params_iter, 1) {
+                for _ in 0..next_param_or(&mut params_iter, 1).min(self.width) {
                     self.move_to_previous_tabstop();
                 }
             },

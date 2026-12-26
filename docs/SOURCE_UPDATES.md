@@ -63,6 +63,8 @@ the session, and again right before it asks one to publish. One that does not, b
 machine is asleep or its link is dead, is detached and left out in the same way. Quitting the session ends the operation without publishing anything.
 A save of the session that is still being written, on a busy disk for example, holds the transfer
 up for as long as two minutes before the update is rolled back.
+A rollback returns the clients that stayed attached to their tabs, focused panes and modes, at the
+size their terminals have by then.
 Other structural changes are checked again when the coordinator pauses the session for
 the transfer. A remote pane whose connection is down stops the update until it is back or
 closed (see

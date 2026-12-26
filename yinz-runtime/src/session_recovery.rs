@@ -45,6 +45,25 @@ pub fn begin(directory: &Path) -> Result<String> {
     Ok(run)
 }
 
+/// Moves the run of a server that began privately to the folder of the session name it now has.
+/// The run keeps its identifier, which is what its server acknowledges.
+///
+/// The private folder goes even if its run could not be moved: while it exists, the server cannot
+/// take the private name back, which the rollback of an update needs.
+pub fn relocate(private: &Path, public: &Path) -> Result<()> {
+    let moved = pending(private).and_then(|run| match run {
+        Some(run) => publish(public, "recovery-run", &run),
+        None => Ok(()),
+    });
+    let removed = match fs::remove_dir_all(private) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            Err(e).context("remove private recovery directory")
+        },
+        _ => Ok(()),
+    };
+    moved.and(removed)
+}
+
 pub fn acknowledge(directory: &Path, run: &str) -> Result<()> {
     // Writing an old acknowledgement cannot hide a newer run.
     uuid::Uuid::parse_str(run).context("invalid recovery run identifier")?;

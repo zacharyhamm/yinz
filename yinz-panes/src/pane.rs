@@ -4,7 +4,7 @@
 
 use crate::output::{CharacterChunk, KittyImageChunk, SixelImageChunk};
 use crate::pane_tabs::PaneTabsTransfer;
-use crate::panes::grid::{PendingNotification, UnrenderedChanges};
+use crate::panes::grid::{FullDump, PendingNotification, UnrenderedChanges};
 use crate::panes::kitty_graphics::KittyHostSupport;
 use crate::panes::nested_session_modal::GuestModalShortcuts;
 use crate::panes::{FloatingPanes, PaneId, TiledPanes};
@@ -131,6 +131,9 @@ pub trait PluginPaneControl {
         pane_tabs: Option<yinz_types::pane_tabs::PaneTabsLayout>,
     ) -> Result<()>;
     fn update_plugin_location(&mut self, location: RunPluginLocation);
+    /// The pane is a bar of a saved or moved tab that has nothing but bars. It counts as one until
+    /// its plugin has loaded. Whether it can be selected is for the plugin to say, not for this.
+    fn restore_as_bar(&mut self);
     fn update_loading_indication(&mut self, loading_indication: LoadingIndication);
     fn start_loading_indication(&mut self, loading_indication: LoadingIndication);
     /// A load of the plugin's instance for `client_id` alone, while the plugin keeps running for
@@ -299,6 +302,10 @@ pub trait PaneGeometry {
 /// Presentation state used to navigate a tiled layout.
 pub trait TiledGridPane: PaneGeometry {
     fn selectable(&self) -> bool;
+    /// Whether this is a bar around the content of the tab, and not content itself.
+    fn is_bar(&self) -> bool {
+        !self.selectable()
+    }
     fn active_at(&self) -> Instant;
     fn borderless(&self) -> bool;
 }
@@ -456,8 +463,6 @@ pub trait TerminalPaneOps: TerminalPaneIo {
     fn set_notification_end(&mut self, notification_end: Option<NotificationEnd>);
 
     // Scrollback, search, and shell prompts
-    /// The line of a full dump that the cursor's row is in, counted from 1.
-    fn get_line_number(&self) -> Option<usize>;
     fn scroll_position(&self) -> (usize, usize);
     fn clear_screen(&mut self);
     fn clear_scroll(&mut self);
@@ -527,6 +532,11 @@ pub trait TerminalPaneOps: TerminalPaneIo {
     /// Reading has no side effects, so the screen can test parked readers every turn.
     fn web_terminal_has_update(&self, after: Option<&str>) -> bool;
     fn dump_screen_with_ansi(&self, full: bool, client_id: Option<ClientId>) -> String;
+    /// A full dump with all that the program has printed, as it will read once the pane is at the
+    /// bottom. That can be more than the pane has parsed: `queued` is output that is held back
+    /// while the pane is scrolled, and the pane itself holds some while it waits for the answer to
+    /// a query. The pane stays as it is, and is still to be given `queued`.
+    fn full_dump(&self, queued: &[VteBytes], ansi: bool) -> FullDump;
     fn update_agent_theme_mapping(&mut self, mapping: yinz_types::agent::theme::AgentThemeMapping);
     fn update_terminal_theme(&mut self, theme: Option<yinz_types::style::TerminalTheme>);
     /// The server-owned colors shared applications are told about (OSC 10/11/4).

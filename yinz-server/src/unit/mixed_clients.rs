@@ -563,3 +563,41 @@ fn handled_input_counts_stay_with_the_window_that_typed() {
     assert_eq!((left.input_ack, right.input_ack), (4, 2));
     session.finish();
 }
+
+/// A window keeps the sessions it has bookmarked attached while it shows another one. Nobody sees
+/// this session there, so the window's size must not hold back a viewer who does look at it.
+#[test]
+fn a_window_that_shows_another_session_does_not_limit_a_visible_viewer() {
+    let (session, mut native) = Session::with_plugin_pane(true);
+    native.wait("the plugin", |window| window.compact(0));
+    let small = native.normal_size(0);
+    let own = native.shown(0);
+    let mut terminal = Terminal::attach(&session);
+    let other = terminal.client;
+    terminal.wait_for_any(&[drawn(small, other, "none")]);
+    terminal.resize(Size {
+        cols: SIZE.cols + 30,
+        rows: SIZE.rows + 10,
+    });
+    let shared = drawn(small, other, "none");
+    terminal.wait_for_any(std::slice::from_ref(&shared));
+
+    native.peer.send(ClientToServerMsg::HostTerminalParked);
+    let whole = drawn((small.0 + 30, small.1 + 10), other, "none");
+    terminal.wait("the pane at the terminal's own size", |terminal| {
+        terminal.shows(&whole)
+    });
+    // The hidden window keeps up with the part of the larger tab that fits it.
+    native.wait("the larger tab", |window| window.shown(0) != own);
+
+    // As a window reports when it returns to the bookmark.
+    for message in [
+        ClientToServerMsg::HostTerminalFocusChanged { focused: true },
+        ClientToServerMsg::HostTerminalShown { focused: true },
+    ] {
+        native.peer.send(message);
+    }
+    terminal.wait_for_any(&[shared]);
+    native.wait("its own picture again", |window| window.shown(0) == own);
+    session.finish();
+}

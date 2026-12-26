@@ -10,7 +10,7 @@ use crate::panes::selection::Selection;
 use crate::panes::FrameColorOverride;
 use crate::panes::PaneEnvironment;
 use crate::panes::{
-    grid::{Grid, KittyApcEffect, PendingNotification},
+    grid::{FullDump, Grid, KittyApcEffect, PendingNotification},
     nested_session_modal::GuestModalShortcuts,
     terminal_character::{render_first_run_banner, TerminalCharacter, EMPTY_TERMINAL_CHARACTER},
 };
@@ -628,21 +628,11 @@ impl TerminalPaneOps for TerminalPane {
             agent.wait_reason = None;
             agent.detail = None;
         }
-        if let Some(notification_end) = self.notification_end.as_mut()
-            && let Some(exit_status) = exit_status
-        {
-            notification_end.set_exit_status(exit_status);
-
-            // Check if unblock condition is met
-            if let Some(condition) = notification_end.unblock_condition()
-                && condition.is_met(exit_status)
-            {
-                // Condition met - drop the NotificationEnd now to unblock
-                drop(self.notification_end.take());
-            }
-        }
         if is_first_run {
+            // Nothing has run yet, so whoever waits for the command keeps waiting.
             self.render_first_run_banner();
+        } else {
+            self.record_finished_run(exit_status);
         }
         self.set_should_render(true);
     }
@@ -671,16 +661,7 @@ impl TerminalPaneOps for TerminalPane {
             .and_then(|(exit_status, _, _)| *exit_status)
     }
     fn update_exit_status(&mut self, exit_status: i32) {
-        if let Some(notification_end) = self.notification_end.as_mut() {
-            notification_end.set_exit_status(exit_status);
-            // Check if unblock condition is met
-            if let Some(condition) = notification_end.unblock_condition()
-                && condition.is_met(exit_status)
-            {
-                // Condition met - drop the NotificationEnd now to unblock
-                drop(self.notification_end.take());
-            }
-        }
+        self.record_finished_run(Some(exit_status));
     }
     fn respawn(
         &mut self,
@@ -723,6 +704,10 @@ impl TerminalPaneOps for TerminalPane {
                 self.invoked_with = Some(Run::Command(run_command.clone()));
             }
             self.is_held = None;
+            // A pane closed during this run must not report how the previous one ended.
+            if let Some(notification_end) = self.notification_end.as_mut() {
+                notification_end.clear_exit_status();
+            }
             self.suspended = false;
             self.agent_input_revision = 0;
             self.agent_enter_revision = 0;
@@ -1352,9 +1337,6 @@ impl TerminalPaneOps for TerminalPane {
         self.notification_end = notification_end;
     }
 
-    fn get_line_number(&self) -> Option<usize> {
-        Some(self.grid.cursor_line_in_dump())
-    }
     fn scroll_position(&self) -> (usize, usize) {
         self.grid.scrollback_position_and_length()
     }
@@ -1665,6 +1647,19 @@ impl TerminalPaneOps for TerminalPane {
     }
     fn dump_screen_with_ansi(&self, full: bool, _client_id: Option<ClientId>) -> String {
         self.grid.dump_screen_with_ansi(full)
+    }
+    fn full_dump(&self, queued: &[VteBytes], ansi: bool) -> FullDump {
+        if queued.is_empty() && self.pending_pty_input.is_empty() {
+            return self.grid.full_dump(ansi);
+        }
+        let (first, second) = self.pending_pty_input.as_slices();
+        let queued = queued.iter().map(Vec::as_slice);
+        self.grid.full_dump_after(
+            self.vte_parser.clone(),
+            self.kitty_interceptor.clone(),
+            [first, second].into_iter().chain(queued),
+            ansi,
+        )
     }
     fn update_agent_theme_mapping(&mut self, mapping: yinz_types::agent::theme::AgentThemeMapping) {
         self.style.agent_theme_mapping = mapping;
@@ -2904,6 +2899,26 @@ impl TerminalPane {
             return None;
         }
         self.grid.cursor_coordinates()
+    }
+    /// Keep how the command's run ended for whoever waits for this pane, and let them go if that
+    /// is what they wait for. A run ended by a signal has no exit status: it has exited, and not
+    /// successfully.
+    fn record_finished_run(&mut self, exit_status: Option<i32>) {
+        let Some(notification_end) = self.notification_end.as_mut() else {
+            return;
+        };
+        match exit_status {
+            Some(exit_status) => notification_end.set_exit_status(exit_status),
+            // An earlier run in this pane may have left its own.
+            None => notification_end.clear_exit_status(),
+        }
+        if notification_end
+            .unblock_condition()
+            .is_some_and(|condition| condition.is_met(exit_status.unwrap_or(1)))
+        {
+            // Dropping it unblocks the waiter.
+            self.notification_end = None;
+        }
     }
     fn render_first_run_banner(&mut self) {
         let (columns, rows) = self.logical_size();

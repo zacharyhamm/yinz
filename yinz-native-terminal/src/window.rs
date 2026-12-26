@@ -115,6 +115,13 @@ impl ScrollAccumulator {
     }
 }
 
+/// Whether a desktop notification message is one the user is to be told of. OSC 99 comes only
+/// from a server that does not know this client to be a window, and it forwards every part of
+/// the protocol: queries, close requests and the start of notifications it then suppresses.
+fn tells_of_something(notification: &str) -> bool {
+    !notification.starts_with("\x1b]99;")
+}
+
 fn open_link(uri: &str) {
     links::open(uri)
         .map_err(|error| anyhow!("{error}"))
@@ -569,6 +576,8 @@ struct PendingSwitch {
     messages: ReaderMessages,
     mouse_mode: bool,
     reload: bool,
+    /// A notification of this session arrived in the background. The window passes it on.
+    attention: bool,
     /// Set for the reconnect after a failed native restart (#257): Esc cannot cancel it, its
     /// failure opens an error window, and adoption leaves a recovery notice.
     restart: Option<restart::FailedRestart>,
@@ -753,6 +762,7 @@ impl PendingSwitch {
             messages,
             mouse_mode: true,
             reload: false,
+            attention: false,
             restart: None,
             attempt: None,
             remote: None,
@@ -4576,6 +4586,12 @@ impl App {
                     self.write_clipboard(target, text);
                 }
             },
+            // The session shows the text as a toast. An older server shows a window nothing.
+            ServerToClientMsg::DesktopNotification { content } => {
+                if tells_of_something(&content) {
+                    self.request_attention();
+                }
+            },
             // Chosen from a menu, so `open_links`, which is about clicks on the link, does not apply.
             ServerToClientMsg::OpenUrl { url } => open_link(&url),
             ServerToClientMsg::ConfigFileUpdated => self.reload()?,
@@ -4807,17 +4823,26 @@ impl App {
                 .window
                 .set_title(title.as_deref().unwrap_or("Yinz"));
         }
-        if self.state.take_bells() > 0
-            && let Some(surfaces) = &self.surfaces
-        {
-            surfaces
-                .window
-                .request_user_attention(Some(winit::window::UserAttentionType::Informational));
+        if self.state.take_bells() > 0 {
+            self.request_attention();
         }
         for (target, text) in self.state.take_copied_text() {
             self.write_clipboard(target, text);
         }
         self.pacer.schedule();
+    }
+
+    /// Mark the window for whoever is looking at another one. It does nothing while focused.
+    fn request_attention(&mut self) {
+        #[cfg(test)]
+        {
+            self.requests.hooks.attention += 1;
+        }
+        if let Some(surfaces) = &self.surfaces {
+            surfaces
+                .window
+                .request_user_attention(Some(winit::window::UserAttentionType::Informational));
+        }
     }
 
     /// Open the session `target` asks for beside the current one: a local one through `stage`, or
@@ -4929,10 +4954,14 @@ impl App {
                 _ => Ok(None),
             };
             pending.prepare = Some(preparation);
+            let attention = std::mem::take(&mut pending.attention);
             match result {
                 Ok(Some(list)) => self.retain_bookmarks(&list),
                 Ok(None) => {},
                 Err(error) => self.pending_failed(error, now),
+            }
+            if attention {
+                self.request_attention();
             }
             return Ok(());
         }
@@ -5192,6 +5221,9 @@ impl App {
         self.sync_pane_metrics()?;
         if pending.reload {
             self.reload()?;
+        }
+        if pending.attention {
+            self.request_attention();
         }
         Ok(())
     }
