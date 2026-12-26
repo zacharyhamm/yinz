@@ -655,7 +655,13 @@ fn a_tunnels_reports_change_its_status_until_it_ends() {
         soon(),
     );
     assert_eq!(first, FirstLine::Line("ready".into()));
-    assert_eq!(forward.tunnel_status(), Some(TunnelStatus::InContact));
+    assert_eq!(
+        forward.tunnel_report(),
+        Some(TunnelReport {
+            status: TunnelStatus::InContact,
+            restored_at: None,
+        })
+    );
     for expected in [
         TunnelStatus::CheckingContact,
         TunnelStatus::InContact,
@@ -663,11 +669,18 @@ fn a_tunnels_reports_change_its_status_until_it_ends() {
         TunnelStatus::InContact,
         TunnelStatus::Ended,
     ] {
+        let before = Instant::now();
         writeln!(forward.ssh.stdin.as_mut().unwrap(), "go").unwrap();
         let deadline = soon();
         while forward.tunnel_status() != Some(expected) {
             assert!(Instant::now() < deadline, "timed out for {expected:?}");
             std::thread::sleep(Duration::from_millis(1));
+        }
+        let report = forward.tunnel_report().unwrap();
+        if expected == TunnelStatus::InContact {
+            assert!(report.restored_at.unwrap().1 >= before);
+        } else {
+            assert!(report.restored_at.is_none());
         }
     }
 }

@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Output, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use yinz_runtime::errors::prelude::*;
 
 const FORWARD_READY_TIMEOUT: Duration = Duration::from_secs(15);
@@ -49,7 +49,16 @@ pub struct HostForward {
     pub(crate) stderr: Option<SshOutputCapture>,
     pub(crate) teardown: Teardown,
     /// What the helper of a tunnel last reported. `None` for OpenSSH.
-    pub(crate) tunnel: Option<Arc<Mutex<TunnelStatus>>>,
+    pub(crate) tunnel: Option<Arc<Mutex<TunnelReport>>>,
+}
+
+/// One snapshot, so a poll can detect a restoration even if it missed the preceding check.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TunnelReport {
+    pub status: TunnelStatus,
+    /// Both clocks when the reader saw `contact-restored`, so a window can tell
+    /// whether the machine slept since. Initial readiness confirms no restoration.
+    pub restored_at: Option<(SystemTime, Instant)>,
 }
 
 /// The state of a tunnel, as its helper reports it.
@@ -407,9 +416,13 @@ impl HostForward {
 
     /// The last report of a tunnel's helper, or `None` if OpenSSH serves this forward.
     pub fn tunnel_status(&self) -> Option<TunnelStatus> {
+        self.tunnel_report().map(|report| report.status)
+    }
+
+    pub fn tunnel_report(&self) -> Option<TunnelReport> {
         self.tunnel
             .as_ref()
-            .map(|status| *status.lock().unwrap_or_else(|error| error.into_inner()))
+            .map(|report| *report.lock().unwrap_or_else(|error| error.into_inner()))
     }
 
     pub fn diagnostics(&mut self) -> Result<String> {
@@ -553,15 +566,19 @@ impl HostForward {
         let first = FirstLine::read(&mut stdout, cancelled, deadline)
             .context("read the tunnel's first status")?;
         let reads_on = matches!(first, FirstLine::Line(_));
-        let status = Arc::new(Mutex::new(if reads_on {
+        let status = if reads_on {
             TunnelStatus::InContact
         } else {
             // Nothing reads what it may still report, and the caller gives it up.
             TunnelStatus::Ended
+        };
+        let report = Arc::new(Mutex::new(TunnelReport {
+            status,
+            restored_at: None,
         }));
-        tunnel.tunnel = Some(status.clone());
+        tunnel.tunnel = Some(report.clone());
         if reads_on {
-            follow_tunnel_status(host.to_owned(), stdout, status)?;
+            follow_tunnel_status(host.to_owned(), stdout, report)?;
         }
         Ok((tunnel, first))
     }
@@ -670,13 +687,20 @@ impl HostForward {
 fn follow_tunnel_status(
     host: String,
     mut stdout: ChildStdout,
-    current: Arc<Mutex<TunnelStatus>>,
+    current: Arc<Mutex<TunnelReport>>,
 ) -> Result<()> {
     set_nonblocking(&mut stdout, false)?;
     std::thread::Builder::new()
         .name("tunnel-status".into())
         .spawn(move || {
-            let set = |status| *current.lock().unwrap_or_else(|error| error.into_inner()) = status;
+            let set = |status| {
+                let restored_at = (status == TunnelStatus::InContact)
+                    .then(|| (SystemTime::now(), Instant::now()));
+                *current.lock().unwrap_or_else(|error| error.into_inner()) = TunnelReport {
+                    status,
+                    restored_at,
+                };
+            };
             for status in BufReader::new(stdout).lines().map_while(Result::ok) {
                 match status.as_str() {
                     "checking-contact" => set(TunnelStatus::CheckingContact),

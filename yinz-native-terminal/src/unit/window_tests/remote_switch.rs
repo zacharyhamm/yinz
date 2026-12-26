@@ -909,6 +909,39 @@ fn an_adopted_switch_brings_its_own_forward_and_leaves_the_old_host() {
     }
 }
 
+#[test]
+fn quic_contact_restored_between_polls_allows_escape_to_cancel_the_switch() {
+    use yinz_client::remote_sessions::TunnelStatus;
+    const TEST: &str =
+        "window::tests::remote_switch::quic_contact_restored_between_polls_allows_escape_to_cancel_the_switch";
+    if stub_ssh() {
+        return;
+    }
+    let mut source = Source::remote(TEST, Mode::DefaultTunnel, &Replacements::default());
+    let held = Held::stage(&mut source, TEST);
+    let start = Clocks::before_sleep(595);
+    source.app.recovery_tick(start.now, start.wall);
+    let wake = start.asleep(Duration::from_secs(595));
+    source.app.recovery_tick(wake.now, wake.wall);
+    assert!(source.app.contact_overlay(wake.now).is_some());
+
+    // Let the reader process both reports without another window tick.
+    source.forward().unwrap().tell("checking-contact");
+    await_report(&source.app, TunnelStatus::CheckingContact);
+    source.forward().unwrap().tell("contact-restored");
+    await_report(&source.app, TunnelStatus::InContact);
+    let next = wake.awake(Duration::from_secs(1));
+    source.app.recovery_tick(next.now, next.wall);
+    assert_eq!(source.app.contact_overlay(next.now), None);
+    source.assert_notice("Esc cancels\nOpening: other / work\nInput: host / work");
+    source.escape();
+    source.assert_unswitched();
+    held.release();
+    source.app.teardowns.join();
+    held.assert_released();
+    source.finish();
+}
+
 /// The notice about a silent source replaces the opening one, because typing still goes there.
 #[test]
 fn lost_contact_with_the_source_outranks_the_switch() {

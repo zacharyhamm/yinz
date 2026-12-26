@@ -1874,10 +1874,10 @@ fn a_parked_tunnel_tracks_contact_and_sleep_until_return() {
             source.app.suspend_wake(now),
             Some(now + recovery::SUSPEND_POLL)
         );
-        source.app.sample_suspend(now, wall);
         source
             .app
-            .sample_suspend(now, wall + Duration::from_secs(30));
+            .sample_suspend(now, wall - Duration::from_secs(30));
+        source.app.sample_suspend(now, wall);
         if restored {
             source.forward().unwrap().tell("contact-restored");
             tick_until(&mut source.app, "hidden contact restored", |app| {
@@ -1886,7 +1886,7 @@ fn a_parked_tunnel_tracks_contact_and_sleep_until_return() {
                     .remote_opening()
                     .unwrap()
                     .tunnel_contact()
-                    .map(|(status, _)| status)
+                    .map(|(report, _)| report.status)
                     == Some(TunnelStatus::InContact)
             });
             source.app.recovery_tick(Instant::now(), SystemTime::now());
@@ -1908,7 +1908,7 @@ fn a_parked_tunnel_tracks_contact_and_sleep_until_return() {
                     .remote_opening()
                     .unwrap()
                     .tunnel_contact()
-                    .map(|(status, _)| status)
+                    .map(|(report, _)| report.status)
                     == Some(TunnelStatus::ContactLost)
             });
             source.app.recovery_tick(Instant::now(), SystemTime::now());

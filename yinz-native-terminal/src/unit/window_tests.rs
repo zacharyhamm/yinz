@@ -11321,6 +11321,13 @@ impl Clocks {
         }
     }
 
+    /// End the simulated sleep on the real clock used by the tunnel status reader.
+    fn before_sleep(seconds: u64) -> Self {
+        let mut clocks = Self::start();
+        clocks.wall -= Duration::from_secs(seconds);
+        clocks
+    }
+
     fn awake(self, time: Duration) -> Self {
         Self {
             now: self.now + time,
@@ -11448,7 +11455,7 @@ fn quic_contact_notice_counts_sleep_during_the_outage() {
         return;
     }
     let mut window = quic_window(TEST, &Replacements::default());
-    let lost = Clocks::start();
+    let lost = Clocks::before_sleep(540);
     lost.tick(&mut window);
     lost.lose_contact(&mut window);
     window.app.drawn_contact = window.app.contact_overlay(lost.now);
@@ -11670,7 +11677,7 @@ fn quic_contact_notice_waits_for_fresh_contact_after_wake() {
         return;
     }
     let mut window = quic_window(TEST, &Replacements::default());
-    let start = Clocks::start();
+    let start = Clocks::before_sleep(600);
     start.tick(&mut window);
     let wake = start.asleep(Duration::from_secs(600));
     window.fixture.tell("checking-contact");

@@ -29,7 +29,7 @@ use yinz_client::remote_failure::{
 };
 use yinz_client::remote_recovery::{Backoff, ATTEMPT_TIMEOUT, WRITE_TIMEOUT};
 use yinz_client::remote_sessions::{
-    relay_may_expire, PreparedRemote, RemoteTarget, TunnelStatus, CONNECT_BUDGET,
+    relay_may_expire, PreparedRemote, RemoteTarget, TunnelReport, TunnelStatus, CONNECT_BUDGET,
 };
 
 #[cfg(test)]
@@ -79,7 +79,14 @@ impl SuspendDetector {
     /// Record a sample; how long the machine slept since the previous one, if it did. A
     /// backwards wall clock step only starts a new interval.
     pub(super) fn sample(&mut self, wall: SystemTime, now: Instant) -> Option<Duration> {
-        let (last_wall, last_now) = self.last.replace((wall, now))?;
+        let last = self.last.replace((wall, now))?;
+        Self::sleep_between(last, (wall, now))
+    }
+
+    fn sleep_between(
+        (last_wall, last_now): (SystemTime, Instant),
+        (wall, now): (SystemTime, Instant),
+    ) -> Option<Duration> {
         let wall_elapsed = wall.duration_since(last_wall).ok()?;
         let slept = wall_elapsed.saturating_sub(now.saturating_duration_since(last_now));
         (slept >= SUSPEND_THRESHOLD).then_some(slept)
@@ -98,18 +105,18 @@ pub(super) struct Silence {
     checking: bool,
     slept: Duration,
     /// When the last sleep in `slept` was sampled.
-    slept_at: Option<Instant>,
+    slept_at: Option<(SystemTime, Instant)>,
 }
 
 impl Silence {
-    fn add_sleep(&mut self, slept: Duration, now: Instant) {
+    fn add_sleep(&mut self, slept: Duration, wall: SystemTime, now: Instant) {
         self.slept += slept;
-        self.slept_at = Some(now);
+        self.slept_at = Some((wall, now));
     }
 
     /// Take over what the tunnel reports at `now`.
-    fn read(&mut self, status: TunnelStatus, delay: Duration, now: Instant) {
-        match status {
+    fn read(&mut self, report: TunnelReport, delay: Duration, now: Instant) {
+        match report.status {
             TunnelStatus::CheckingContact => {
                 self.lost = None;
                 self.checking = true;
@@ -125,12 +132,15 @@ impl Silence {
             TunnelStatus::Ended => return,
             TunnelStatus::InContact => {},
         }
-        // InContact can still be the pre-sleep status until the helper gets
-        // its turn. A transition back from checking or lost confirms contact.
-        let may_be_silent = self.slept_at.is_some_and(|slept_at| {
-            now.saturating_duration_since(slept_at) <= delay + SUSPEND_POLL
+        // Checking and restoration can both fall between polls, even before the
+        // first wake poll. Reject a restoration read before the machine slept.
+        let may_be_silent = self.slept_at.is_some_and(|wake| {
+            let confirmed = report
+                .restored_at
+                .is_some_and(|restored| SuspendDetector::sleep_between(restored, wake).is_none());
+            !confirmed && now.saturating_duration_since(wake.1) <= delay + SUSPEND_POLL
         });
-        if self.checking || self.lost.is_some() || !may_be_silent {
+        if !may_be_silent {
             *self = Self::default();
         }
         self.last_contact = Some(now);
@@ -268,12 +278,12 @@ impl StagedRemote {
         let Some(ParkedTransport::Quic(silence)) = &mut self.parked_transport else {
             return;
         };
-        let status = self
+        let contact = self
             .opening
             .as_ref()
             .and_then(RemoteOpening::tunnel_contact);
-        if let Some((status, delay)) = status {
-            silence.read(status, delay, now);
+        if let Some((report, delay)) = contact {
+            silence.read(report, delay, now);
         }
     }
 }
@@ -563,7 +573,7 @@ impl RemoteOpening {
         self.cancelled.store(true, Ordering::Release);
     }
 
-    pub(super) fn tunnel_contact(&self) -> Option<(TunnelStatus, Duration)> {
+    pub(super) fn tunnel_contact(&self) -> Option<(TunnelReport, Duration)> {
         self.forward
             .lock()
             .unwrap_or_else(|error| error.into_inner())
@@ -1238,7 +1248,7 @@ impl App {
 
     /// What the helper of the owned forward last reported; `None` over SSH. This and not the
     /// configured transport tells them apart, because a QUIC window can fall back to SSH.
-    fn tunnel_contact(&self) -> Option<(TunnelStatus, Duration)> {
+    fn tunnel_contact(&self) -> Option<(TunnelReport, Duration)> {
         self.prepared.as_ref()?.tunnel_contact()
     }
 
@@ -1255,7 +1265,7 @@ impl App {
         {
             Some(ParkedTransport::Ssh) => false,
             Some(ParkedTransport::Quic(silence)) => {
-                silence.add_sleep(slept, now);
+                silence.add_sleep(slept, wall, now);
                 true
             },
             None => true,
@@ -1274,7 +1284,7 @@ impl App {
         let Some(recovery) = &mut self.recovery else {
             return;
         };
-        recovery.silence.add_sleep(slept, now);
+        recovery.silence.add_sleep(slept, wall, now);
         if self.tunnel_contact().is_none() && self.recoverable() {
             self.lose_connection(
                 "the machine was suspended; its SSH forward may be stale".into(),
@@ -1299,13 +1309,13 @@ impl App {
         if !self.recoverable() {
             return;
         }
-        let Some((status, delay)) = self.tunnel_contact() else {
+        let Some((report, delay)) = self.tunnel_contact() else {
             return;
         };
-        match status {
+        match report.status {
             TunnelStatus::InContact | TunnelStatus::CheckingContact | TunnelStatus::ContactLost => {
                 if let Some(recovery) = &mut self.recovery {
-                    recovery.silence.read(status, delay, now);
+                    recovery.silence.read(report, delay, now);
                 }
             },
             TunnelStatus::Ended => match self.server_end_in_stream() {

@@ -15,7 +15,7 @@ use std::{
 };
 use yinz_ipc::ipc::{ClientToServerMsg, IpcRecv, IpcSenderWithContext, ServerToClientMsg};
 use yinz_process::ssh::{self, Compression, HostForward, SshOptions};
-pub use yinz_process::ssh::{TunnelStatus, TUNNEL_CLOSE_LIMIT};
+pub use yinz_process::ssh::{TunnelReport, TunnelStatus, TUNNEL_CLOSE_LIMIT};
 use yinz_runtime::{
     consts::{CLIENT_SERVER_CONTRACT_VERSION, REMOTE_BOOTSTRAP_VERSION, VERSION},
     errors::prelude::*,
@@ -1037,17 +1037,21 @@ impl PreparedRemote {
     /// What the helper of a QUIC tunnel last reported. `None` means that `ssh -L` serves this
     /// forward, whichever transport was configured.
     pub fn tunnel_status(&self) -> Option<TunnelStatus> {
+        self.tunnel_report().map(|report| report.status)
+    }
+
+    fn tunnel_report(&self) -> Option<TunnelReport> {
         self.forward
             ._forward
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .as_ref()
-            .and_then(HostForward::tunnel_status)
+            .and_then(HostForward::tunnel_report)
     }
 
-    /// A status and the awake silence it takes this particular helper to report a loss.
-    pub fn tunnel_contact(&self) -> Option<(TunnelStatus, Duration)> {
-        Some((self.tunnel_status()?, self.contact_lost_after?))
+    /// The latest report and the awake silence it takes this particular helper to report a loss.
+    pub fn tunnel_contact(&self) -> Option<(TunnelReport, Duration)> {
+        Some((self.tunnel_report()?, self.contact_lost_after?))
     }
 
     /// Whether a QUIC tunnel serves this forward, and not `ssh -L`.

@@ -1,23 +1,69 @@
 use super::*;
 
+fn tunnel_report(status: TunnelStatus) -> TunnelReport {
+    TunnelReport {
+        status,
+        restored_at: None,
+    }
+}
+
 #[test]
 fn quic_keep_alive_contact_delay_counts_awake_and_asleep_time() {
     let mut silence = Silence::default();
     let start = Instant::now();
+    let wall = SystemTime::UNIX_EPOCH + Duration::from_secs(1000);
     let delay = Duration::from_millis(7500);
-    silence.read(TunnelStatus::InContact, delay, start);
-    silence.add_sleep(Duration::from_secs(60), start);
+    let ready = tunnel_report(TunnelStatus::InContact);
+    let lost = tunnel_report(TunnelStatus::ContactLost);
+    silence.read(ready, delay, start);
+    silence.add_sleep(Duration::from_secs(60), wall, start);
     let report = start + delay;
-    silence.read(TunnelStatus::InContact, delay, report);
+    silence.read(ready, delay, report);
     assert_eq!(silence.duration(report), None);
-    silence.read(TunnelStatus::ContactLost, delay, report);
+    silence.read(lost, delay, report);
     assert_eq!(silence.duration(report), Some(Duration::from_millis(67500)));
-    silence.add_sleep(Duration::from_secs(10), report);
+    let wake = wall + delay + Duration::from_secs(10);
+    silence.add_sleep(Duration::from_secs(10), wake, report);
     let later = report + Duration::from_millis(500);
     assert_eq!(silence.duration(later), Some(Duration::from_secs(78)));
-    silence.read(TunnelStatus::InContact, delay, later);
-    silence.read(TunnelStatus::ContactLost, delay, later);
+    let restored = TunnelReport {
+        restored_at: Some((wake + Duration::from_millis(500), later)),
+        ..ready
+    };
+    silence.read(restored, delay, later);
+    silence.read(lost, delay, later);
     assert_eq!(silence.duration(later), Some(delay));
+}
+
+#[test]
+fn quic_contact_restoration_must_be_from_after_the_latest_sleep() {
+    let mut silence = Silence::default();
+    let delay = Duration::from_millis(32500);
+    let sleep = Duration::from_secs(580);
+    let start = Instant::now();
+    let wall = SystemTime::UNIX_EPOCH + Duration::from_secs(1000);
+    let restored = |wall, now| TunnelReport {
+        status: TunnelStatus::InContact,
+        restored_at: Some((wall, now)),
+    };
+    // A restoration unseen until wake may already be stale.
+    silence.add_sleep(sleep, wall + sleep, start);
+    silence.read(restored(wall, start), delay, start);
+    assert_eq!(silence.slept, sleep);
+
+    // The next wake poll itself can run after both reports.
+    let second = Duration::from_secs(1);
+    let wake = wall + sleep + sleep;
+    silence.add_sleep(sleep, wake + second, start + second);
+    let reply = Duration::from_millis(750);
+    let fresh = restored(wake + reply, start + reply);
+    silence.read(fresh, delay, start + second);
+    assert_eq!(silence.slept, Duration::ZERO);
+
+    // Reading that same restoration after another sleep must not clear it.
+    silence.add_sleep(sleep, wake + second + sleep, start + second);
+    silence.read(fresh, delay, start + second);
+    assert_eq!(silence.slept, sleep);
 }
 
 #[test]
