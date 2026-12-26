@@ -641,64 +641,111 @@ fn configuration_pages_change_one_of_two_entries_for_a_background_plugin() {
     assert_eq!(after.clients, session.clients);
 }
 
-/// Such an entry has no path of its own, so the editor writes the whole section for it.
+/// Such an entry has no path of its own, so the editor writes the whole section for it. Each place
+/// takes many pages, so it has a test of its own.
 #[test]
-fn configuration_pages_bring_back_one_of_two_entries_for_a_background_plugin() {
-    let config = r#"load_plugins { "yinz:link" { example "x"; }; }"#;
+fn configuration_pages_bring_back_one_of_two_entries_for_a_background_plugin_in_the_session() {
+    check_background_restore(SESSION, "Undo session change");
+}
+
+#[test]
+fn configuration_pages_bring_back_one_of_two_saved_entries_for_a_background_plugin() {
+    check_background_restore(PERMANENT, "Forget saved change");
+}
+
+/// The rows for removed entries on the page of the background plugins.
+fn removed_background(pages: &mut Pages) -> Vec<String> {
+    pages.find("load_plugins", "load_plugins");
+    let rows = pages.search("removed").into_iter();
+    let rows = rows.filter(|row| row.id.starts_with("removed:"));
+    rows.map(|row| row.id).collect()
+}
+
+/// What each client and the saved configuration hold.
+fn layers(pages: &Pages) -> Vec<Vec<Node>> {
     // The order of these entries has no meaning.
-    let ordered = |nodes: &[Node]| {
+    let ordered = |nodes: &Vec<Node>| {
         let mut nodes = sorted(nodes);
         let list = nodes.iter_mut().find(|node| node.name == "load_plugins");
         let entries = &mut list.unwrap().children;
         entries.sort_by_key(|entry| json!(entry).to_string());
         nodes
     };
-    let layers = |pages: &Pages| {
-        let state = pages.host.borrow().inspect();
-        let layers = state.clients.values().chain([&state.saved]);
-        layers.map(|nodes| ordered(nodes)).collect::<Vec<_>>()
-    };
-    let removed = |pages: &mut Pages| -> Vec<String> {
-        pages.find("load_plugins", "load_plugins");
-        let rows = pages.search("removed").into_iter();
-        let rows = rows.filter(|row| row.id.starts_with("removed:"));
-        rows.map(|row| row.id).collect()
-    };
+    let state = pages.host.borrow().inspect();
+    state
+        .clients
+        .values()
+        .chain([&state.saved])
+        .map(ordered)
+        .collect()
+}
+
+fn check_background_restore(destination: &str, take_back: &str) {
+    let config = format!(r#"{NO_BINDINGS}; load_plugins {{ "yinz:link" {{ example "x"; }}; }}"#);
     let store = "removed:project-store";
     let link = "removed:yinz:link";
-    for (destination, take_back) in [
-        (SESSION, "Undo session change"),
-        (PERMANENT, "Forget saved change"),
-    ] {
-        let mut pages = Pages::new(Host::new(config, ""));
-        let before = layers(&pages);
-        for row in ["plugin:project-store", "plugin:2:yinz:link"] {
-            open_entry(&mut pages, "load_plugins", &[row]);
-            press_with(&mut pages, "Remove background plugin…", None);
-            press_with(&mut pages, destination, None);
-        }
-        let mut rows = removed(&mut pages);
-        rows.sort();
-        assert_eq!(rows, [store, link], "{destination}");
-        open_entry(&mut pages, "load_plugins", &[link]);
-        press_with(&mut pages, "Restore", None);
-        assert!(pages.notice.contains("link (example x) restored"));
-        assert_eq!(removed(&mut pages), [store], "{destination}");
-
-        open_entry(&mut pages, "load_plugins", &["plugin:2:yinz:link"]);
-        press_with(&mut pages, destination, Some(("options", "example y")));
-        assert_eq!(removed(&mut pages), [store], "{destination}");
-        open_entry(&mut pages, "load_plugins", &["plugin:2:yinz:link"]);
-        press_with(&mut pages, take_back, None);
-        assert_eq!(removed(&mut pages), [store], "{destination}");
-        open_entry(&mut pages, "load_plugins", &[store]);
-        press_with(&mut pages, "Restore", None);
-        assert_eq!(removed(&mut pages), [""; 0], "{destination}");
-        assert_eq!(layers(&pages), before, "{destination}");
-        let state = pages.host.borrow().inspect();
-        assert_eq!(state.overrides, [], "{destination}");
-        assert_eq!(state.managed, [[""; 0]; 0], "{destination}");
+    let mut pages = Pages::new(Host::new(&config, ""));
+    let before = layers(&pages);
+    for row in ["plugin:project-store", "plugin:2:yinz:link"] {
+        open_entry(&mut pages, "load_plugins", &[row]);
+        press_with(&mut pages, "Remove background plugin…", None);
+        press_with(&mut pages, destination, None);
     }
+    let mut rows = removed_background(&mut pages);
+    rows.sort();
+    assert_eq!(rows, [store, link]);
+    open_entry(&mut pages, "load_plugins", &[link]);
+    press_with(&mut pages, "Restore", None);
+    assert!(pages.notice.contains("link (example x) restored"));
+    assert_eq!(removed_background(&mut pages), [store]);
+
+    open_entry(&mut pages, "load_plugins", &["plugin:2:yinz:link"]);
+    press_with(&mut pages, destination, Some(("options", "example y")));
+    assert_eq!(removed_background(&mut pages), [store]);
+    open_entry(&mut pages, "load_plugins", &["plugin:2:yinz:link"]);
+    press_with(&mut pages, take_back, None);
+    assert_eq!(removed_background(&mut pages), [store]);
+    open_entry(&mut pages, "load_plugins", &[store]);
+    press_with(&mut pages, "Restore", None);
+    assert_eq!(removed_background(&mut pages), [""; 0]);
+    assert_eq!(layers(&pages), before);
+    let state = pages.host.borrow().inspect();
+    assert_eq!(state.overrides, []);
+    assert_eq!(state.managed, [[""; 0]; 0]);
+}
+
+/// The editor sorts the entries and their options, so their place does not tell what they were.
+#[test]
+fn configuration_pages_keep_an_added_background_entry_apart_from_a_removed_one() {
+    let file = "file:///x/plugin.kdl";
+    let config = format!(
+        r#"{NO_BINDINGS}; load_plugins {{ "{file}" {{ a "1"; b "1"; }}; "{file}" {{ a "2"; b "2"; }}; }}"#
+    );
+    let mut pages = Pages::new(Host::new(&config, ""));
+    let [first, second] = ["", "2:"].map(|place| format!("plugin:{place}{file}"));
+    let removed = format!("removed:{file}");
+    open_entry(&mut pages, "load_plugins", &[&first]);
+    press_with(&mut pages, "Remove background plugin…", None);
+    press_with(&mut pages, SESSION, None);
+    open_entry(&mut pages, "load_plugins", &["add", "file"]);
+    press_with(&mut pages, "Continue", Some(("file", "/x/plugin.kdl")));
+    press_with(&mut pages, SESSION, Some(("options", "b 3\na 3")));
+    assert_eq!(removed_background(&mut pages), [removed.as_str()]);
+
+    // The options of the entry that was added can change without a mix-up.
+    open_entry(&mut pages, "load_plugins", &[&second]);
+    let only = "Only this session has it. It is not saved.";
+    assert!(pages.form().description.contains(only));
+    press_with(&mut pages, SESSION, Some(("options", "b 4\na 4")));
+    assert_eq!(removed_background(&mut pages), [removed.as_str()]);
+    open_entry(&mut pages, "load_plugins", &[&second]);
+    press_with(&mut pages, "Undo session change", None);
+    let still = "Still removed: x (a 1; b 1)";
+    assert!(pages.notice.contains(still), "{}", pages.notice);
+    open_entry(&mut pages, "load_plugins", &[&removed]);
+    press_with(&mut pages, "Restore", None);
+    assert_eq!(removed_background(&mut pages), [""; 0]);
+    assert_eq!(pages.host.borrow().inspect().overrides, []);
 }
 
 /// `yinz options` and `yinz action reconfigure` change a client without a file or a record.

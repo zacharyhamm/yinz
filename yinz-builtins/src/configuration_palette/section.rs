@@ -15,8 +15,8 @@ use super::{
 };
 use crate::{
     configuration_drafts::{
-        entries_at, groups_entries, key, within, ChangeKind, Draft, DraftChange, DraftNode,
-        Inspection, Layer, NodeId,
+        groups_entries, key, within, ChangeKind, Draft, DraftChange, DraftNode, Inspection, Layer,
+        NodeId,
     },
     session_palette::single_line,
 };
@@ -27,8 +27,10 @@ use yinz_plugin_sdk::{
     Error, Host,
 };
 
+mod origins;
 mod removed;
 mod whole;
+use origins::Origins;
 pub(super) use removed::Removed;
 use removed::{find, still_removed};
 use whole::Whole;
@@ -44,9 +46,15 @@ pub(super) const KEEP: &str = "Save session changes…";
 const LINES: usize = 12;
 const LINE_CHARS: usize = 120;
 
-/// The drafts of the advanced editor by client and section. They outlast the pages that show
-/// them, so that Esc loses nothing.
-pub(super) type Kept = Rc<RefCell<HashMap<(String, &'static str), Rc<Advanced>>>>;
+/// What outlasts the pages that show it.
+#[derive(Default)]
+pub(super) struct Memory {
+    /// The drafts of the advanced editor by client and section, so that Esc loses nothing.
+    drafts: RefCell<HashMap<(String, &'static str), Rc<Advanced>>>,
+    origins: RefCell<Origins>,
+}
+
+pub(super) type Kept = Rc<Memory>;
 
 /// One section, as the client that opened the palette sees it.
 #[derive(Clone)]
@@ -174,6 +182,9 @@ impl Site {
     }
 
     pub fn at(&self, snapshot: Rc<ConfigurationSnapshot>, to: u64) -> Result<Opened, Error> {
+        if self.section.name == REPEATS {
+            self.kept.origins.borrow_mut().forget_old(&snapshot);
+        }
         let client = shown_for(&snapshot, &self.client, self.section.name);
         let draft = Draft::open(snapshot.clone(), client, self.section.name).map_err(message)?;
         Ok(Opened {
@@ -196,18 +207,26 @@ impl Site {
     }
 
     fn kept(&self) -> Option<Rc<Advanced>> {
-        let kept = self.kept.borrow();
+        let kept = self.kept.drafts.borrow();
         kept.get(&(self.client.clone(), self.section.name)).cloned()
     }
 
     pub fn keep(&self, draft: Rc<Advanced>) {
         let key = (self.client.clone(), self.section.name);
-        self.kept.borrow_mut().insert(key, draft);
+        self.kept.drafts.borrow_mut().insert(key, draft);
     }
 
     pub fn discard(&self) {
         let key = (self.client.clone(), self.section.name);
-        self.kept.borrow_mut().remove(&key);
+        self.kept.drafts.borrow_mut().remove(&key);
+    }
+
+    /// Keep what the entries that this draft changed were before.
+    pub fn remember(&self, draft: &Draft, written: &ConfigurationSnapshot) {
+        if self.section.name == REPEATS {
+            let mut origins = self.kept.origins.borrow_mut();
+            origins.add(draft, written);
+        }
     }
 
     /// The draft that the advanced editor continues, carried over to a newer configuration.
@@ -371,6 +390,8 @@ impl Opened {
         let changed_text = Rc::new(move |_: &ConfigurationSnapshot| text.clone());
         let mut write = Write::new(draft, destination, self.to, changed_text);
         write.first = changed.question.into_iter().collect();
+        let site = self.site.clone();
+        write.done = Rc::new(move |draft, written| site.remember(draft, written));
         self.finish_renames(host, &mut write)?;
         Ok(Some(write))
     }
@@ -414,13 +435,8 @@ impl Opened {
         }
         let only_here = || Some("Only this session has it. It is not saved.".into());
         let (snapshot, client) = (self.draft.snapshot(), &self.site.client);
-        let entries = |nodes: &[Node]| -> Vec<Node> {
-            let entries = nodes.iter().flat_map(|node| entries_at(Some(node), path));
-            entries.cloned().collect()
-        };
-        let saved = entries(&snapshot.saved);
-        if saved.len() > 1 || entries(themes::nodes(snapshot, client)).len() > 1 {
-            // Only the values tell which of the entries with this path is saved.
+        if path[0] == REPEATS {
+            // The path does not tell which entry it is.
             let entry = self.draft.entry(id).map_err(message)?.node();
             return Ok(match self.saved_form(&entry) {
                 Some(saved) if saved == entry => None,

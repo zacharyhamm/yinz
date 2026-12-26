@@ -869,9 +869,11 @@ back. If you gave a key binding, plugin or runner a new key or name, **Undo sess
 and always for environment variables, the message names what is still removed.
 
 A background plugin can be in its list several times with different options. Each of these entries has
-the same buttons and its own **Removed** row, which shows the options. If you changed several of them
-and it is not certain what an entry was before, taking back its change removes it, and the message
-names the earlier entries that you can restore.
+the same buttons and its own **Removed** row, which shows the options. An entry that you add does not
+take the place of one that you removed. The configuration does not say which entry a change was made
+to, so the palette remembers that until the session ends or the configuration plugin is reloaded.
+After that, the entry from before the change is in the list as **Removed**. Taking back the change
+then removes the changed entry, and the message names the earlier entries that you can restore.
 
 **Undo session changes…** and **Forget saved changes…** take back all changes to a section. The
 question before them names the entries that this deletes, what still uses them, and what comes back

@@ -759,7 +759,10 @@ pub(super) fn review(site: &Site, advanced: &Rc<Advanced>, to: u64) -> Result<Fo
         let changed = Rc::new(move |_: &ConfigurationSnapshot| changed.clone());
         let mut write = Write::new(draft.clone(), destination, to, changed);
         let site = shared.clone();
-        write.done = Rc::new(move || site.discard());
+        write.done = Rc::new(move |draft, written| {
+            site.remember(draft, written);
+            site.discard();
+        });
         Ok(Some(write))
     });
     let mut form = write_form(

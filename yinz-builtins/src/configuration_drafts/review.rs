@@ -62,6 +62,19 @@ impl Draft {
         found.extend(resets);
         found
     }
+
+    /// The entries of the section that the user changed in place, before and after. An entry that
+    /// was removed is not one of them, whatever was added.
+    pub(crate) fn changed_entries(&self) -> Vec<[Node; 2]> {
+        let first = self.first();
+        let new = first.root().map_or(&[][..], DraftNode::children).iter();
+        let pairs = new.filter_map(|new| {
+            let mut old = first.opening.children.iter();
+            let old = old.find(|old| old.id == new.id)?;
+            Some([old.node(), new.node()])
+        });
+        pairs.filter(|[old, new]| old != new).collect()
+    }
 }
 
 /// An entry, or one chord of a binding that has several.

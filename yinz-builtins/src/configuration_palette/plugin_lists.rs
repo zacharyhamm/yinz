@@ -212,9 +212,9 @@ fn change_background(
     settings: Settings,
     text: impl Fn(&Node, &Node) -> String + 'static,
 ) -> impl Fn(&mut Draft, &Values) -> Result<Changed, Error> + 'static {
-    let listed: Vec<_> = named(opened.entries(), &node.name)
-        .map(DraftNode::node)
-        .collect();
+    let listed = named(opened.entries(), &node.name).count();
+    // The saved entry that this one takes the place of, if that is certain.
+    let saved = id.and_then(|_| opened.saved_form(&node));
     let label = shown(opened, &node.name).label;
     move |draft, values| {
         let new = Node {
@@ -238,20 +238,19 @@ fn change_background(
             put(draft, root, None, new)?;
             return Ok(changed);
         }
-        let saved = |entry: &&Node| others.iter().any(|(_, other)| other == *entry);
-        let unsaved = listed.iter().filter(|entry| !saved(entry)).count();
-        let mut old = others.iter().filter(|(_, other)| !listed.contains(other));
-        match (old.next(), old.next()) {
-            // The session changed this one, and no other.
-            (Some((old, was)), None) if id.is_some() && unsaved == 1 => {
-                if listed.len() > 1 || others.len() > 1 {
+        let old = others
+            .iter()
+            .find(|(_, other)| Some(other) == saved.as_ref());
+        match old {
+            Some((old, was)) => {
+                if listed > 1 || others.len() > 1 {
                     let title = format!("{label} is saved with other options. Replace them?");
                     let was = format!("Saved: {}", options_text(was));
                     changed.question = Question::new(&title, vec![was])?;
                 }
                 replace(draft, *old, new)?;
             },
-            _ => drop(draft.insert_beside(root, new).map_err(message)?),
+            None => drop(draft.insert_beside(root, new).map_err(message)?),
         }
         Ok(changed)
     }

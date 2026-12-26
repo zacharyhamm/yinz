@@ -193,7 +193,7 @@ impl Opened {
     fn removed_from(&self, whole: &Whole) -> Vec<Removed> {
         let shared = Rc::new(whole.clone());
         let gone = whole.removed().into_iter();
-        let gone = gone.filter(|node| self.lacks(whole, node));
+        let gone = gone.filter(|node| self.lacks(node));
         let removed = gone.map(|node| {
             let path = vec![REPEATS.to_owned(), node.name.clone()];
             Removed {

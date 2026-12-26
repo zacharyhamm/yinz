@@ -39,6 +39,8 @@ const QUESTION_CHARS: usize = 40;
 pub(super) type Changed = Rc<dyn Fn(&ConfigurationSnapshot) -> String>;
 /// What else to say about the result, if there is anything.
 pub(super) type More = Rc<dyn Fn(&ConfigurationSnapshot) -> Option<String>>;
+/// What else to do once the change is written.
+pub(super) type Done = Rc<dyn Fn(&Draft, &ConfigurationSnapshot)>;
 /// Patches for other entries that the change needs, from the configuration that it applies to.
 pub(super) type Also =
     Rc<dyn Fn(&mut Host<'_>, &ConfigurationSnapshot) -> Result<Vec<Patch>, Error>>;
@@ -62,8 +64,8 @@ pub(super) struct Write {
     pub first: Vec<Question>,
     /// Entries that the page named. Saving them replaces their saved values without a question.
     pub named: Vec<Vec<String>>,
-    /// Runs when the host holds the draft.
-    pub done: Rc<dyn Fn()>,
+    /// Runs when the host holds the draft, with what it then holds.
+    pub done: Done,
     approved: Vec<Question>,
 }
 
@@ -143,7 +145,7 @@ impl Write {
             also: Rc::new(|_, _| Ok(vec![])),
             first: vec![],
             named: vec![],
-            done: Rc::new(|| {}),
+            done: Rc::new(|_, _| {}),
             approved: vec![],
         }
     }
@@ -191,14 +193,14 @@ impl Write {
             add_patch(&mut edit, patch);
         }
         if edit.patches.is_empty() && edit.reset.is_empty() {
-            (self.done)();
+            (self.done)(&self.draft, self.draft.snapshot());
             return Ok(back(self.to, NO_CHANGE));
         }
         if let Some(question) = warning(host, &self.draft, &edit)?.filter(open) {
             return show(self.ask(question, None));
         }
         let written = send(host, edit)?;
-        (self.done)();
+        (self.done)(&self.draft, &written);
         Ok(back(self.to, &self.report(&written, &overridden)))
     }
 

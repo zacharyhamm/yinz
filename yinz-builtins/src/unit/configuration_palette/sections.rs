@@ -608,12 +608,13 @@ fn saving_one_of_several_background_entries_keeps_the_others() {
         (editor, saved)
     };
     // One entry changed in the session, so it takes the place of the saved one after a question.
-    let (mut editor, line) = save(
-        state(&[&x, &z], &[&x, &y]),
-        "plugin:2:yinz:link",
-        "example z",
-    );
-    assert_eq!(line, "Saved: { example y }");
+    let mut editor = background(&[&x, &y]);
+    editor.choose("plugin:2:yinz:link");
+    editor.write(SESSION, json!({"folder": "", "options": "example z"}));
+    editor.writes.clear();
+    editor.choose("plugin:2:yinz:link");
+    assert!(editor.description().ends_with("\nSaved: { example y }"));
+    editor.write(PERMANENT, json!({"folder": "", "options": "example z"}));
     assert_eq!(
         editor.question(),
         "link is saved with other options. Replace them?"
@@ -623,6 +624,23 @@ fn saving_one_of_several_background_entries_keeps_the_others() {
     editor.approve();
     editor.written();
     assert_eq!(saved(&editor), [x.clone(), z.clone()]);
+
+    // Or one was removed and another one added, so the saved one stays.
+    let (mut editor, line) = save(
+        state(&[&x, &z], &[&x, &y]),
+        "plugin:2:yinz:link",
+        "example z",
+    );
+    assert_eq!(line, only);
+    // The session gets the saved list, so this asks too.
+    assert_eq!(
+        editor.question(),
+        "This change also replaces these values. Continue?"
+    );
+    assert!(editor.writes.is_empty());
+    editor.approve();
+    editor.written();
+    assert_eq!(saved(&editor), [x.clone(), y.clone(), z.clone()]);
 
     // The session has one more, and which entry it came from is not known.
     let (editor, line) = save(state(&[&x, &z], &[&x]), "plugin:2:yinz:link", "example z");
@@ -805,18 +823,32 @@ fn a_change_to_one_of_several_background_entries_is_taken_back() {
         assert_eq!(entries(&editor), [x.clone(), y.clone()]);
         assert_eq!(removed(&mut editor), ["mine"]);
     }
-    // Two changes: nothing says which entry was which.
+    // Two changes: each goes back to its own entry.
     let w = link(&[("example", "w")]);
-    let mut editor = background(&[&x, &y]);
-    for (row, options) in [
-        ("plugin:yinz:link", "example w"),
-        ("plugin:2:yinz:link", "example z"),
-    ] {
-        editor.choose(row);
-        editor.write(SESSION, json!({"folder": "", "options": options}));
-        editor.writes.clear();
-    }
-    assert_eq!(entries(&editor), [w.clone(), z]);
+    let changed = || {
+        let mut editor = background(&[&x, &y]);
+        for (row, options) in [
+            ("plugin:yinz:link", "example w"),
+            ("plugin:2:yinz:link", "example z"),
+        ] {
+            editor.choose(row);
+            editor.write(SESSION, json!({"folder": "", "options": options}));
+            editor.writes.clear();
+        }
+        assert_eq!(entries(&editor), [w.clone(), z.clone()]);
+        editor
+    };
+    let mut editor = changed();
+    assert_eq!(removed(&mut editor), [""; 0]);
+    editor.choose("plugin:2:yinz:link");
+    assert!(editor.description().ends_with("\nSaved: { example y }"));
+    editor.act("undo", json!({}));
+    assert_eq!(editor.notice(), "yinz:link (session change undone)");
+    editor.writes.clear();
+    assert_eq!(entries(&editor), [w.clone(), y.clone()]);
+
+    // Pages that did not make the changes cannot tell which entry was which.
+    let mut editor = reloaded(&changed());
     assert_eq!(
         removed(&mut editor),
         ["link (example x)", "link (example y)"]
@@ -829,17 +861,248 @@ fn a_change_to_one_of_several_background_entries_is_taken_back() {
     );
     editor.writes.clear();
     assert_eq!(entries(&editor), std::slice::from_ref(&w));
-    editor.choose("removed:yinz:link");
-    editor.submit(json!({}));
-    // The one that is left can only have been the other.
-    assert_eq!(removed(&mut editor), [""; 0]);
-    editor.writes.clear();
+    for left in [&["link (example y)"][..], &[]] {
+        editor.choose("removed:yinz:link");
+        editor.submit(json!({}));
+        editor.writes.clear();
+        assert_eq!(removed(&mut editor), left);
+    }
     editor.choose("plugin:yinz:link");
     editor.act("undo", json!({}));
-    let mut now = entries(&editor).to_vec();
-    now.sort_by_key(|node| json!(node).to_string());
-    assert_eq!(now, [x, y]);
+    assert_eq!(sorted(entries(&editor)), [x, y]);
     assert!(editor.state.overrides.is_empty());
+}
+
+/// The same configuration in a palette that has not seen how it came about.
+fn reloaded(editor: &Editor) -> Editor {
+    let mut fresh = Editor::open(editor.state.clone(), "load_plugins");
+    fresh.file.clone_from(&editor.file);
+    fresh
+}
+
+fn sorted(nodes: &[Node]) -> Vec<Node> {
+    let mut nodes = nodes.to_vec();
+    nodes.sort_by_key(|node| json!(node).to_string());
+    nodes
+}
+
+const FILE: &str = "file:///x/plugin.kdl";
+const FIRST: &str = "plugin:file:///x/plugin.kdl";
+const SECOND: &str = "plugin:2:file:///x/plugin.kdl";
+const GONE: &str = "removed:file:///x/plugin.kdl";
+
+/// Entries for the plugin in [`FILE`]. Such a plugin can be added again from the page.
+fn speeds<const COUNT: usize>(speeds: [&str; COUNT]) -> [Node; COUNT] {
+    speeds.map(|speed| node(FILE, vec![], vec![variable("speed", speed)]))
+}
+
+fn add_speed(editor: &mut Editor, options: &str, button: &str) {
+    editor.choose_all(&["add", "file"]);
+    editor.submit(json!({"file": "/x/plugin.kdl"}));
+    editor.write(button, json!({"folder": "", "options": options}));
+    editor.writes.clear();
+}
+
+/// A removed entry and an added one look like one changed entry in the configuration. This takes
+/// many pages, so it is split to run in parallel.
+mod an_added_background_entry_does_not_take_the_place_of_a_removed_one {
+    use super::*;
+
+    #[test]
+    fn in_the_session() {
+        check(SESSION, false);
+    }
+
+    #[test]
+    fn in_the_saved_configuration() {
+        check(PERMANENT, false);
+    }
+
+    #[test]
+    fn in_the_session_after_a_reload() {
+        check(SESSION, true);
+    }
+
+    #[test]
+    fn in_the_saved_configuration_after_a_reload() {
+        check(PERMANENT, true);
+    }
+
+    /// Change a list with these entries. The first one goes, and one with speed 3 comes.
+    fn made(file: &[&Node], add_first: bool, button: &str, reload: bool) -> Editor {
+        let mut editor = background(file);
+        if add_first {
+            add_speed(&mut editor, "speed 3", button);
+        }
+        remove_row(&mut editor, FIRST, button);
+        if !add_first {
+            add_speed(&mut editor, "speed 3", button);
+        }
+        match reload {
+            true => reloaded(&editor),
+            false => editor,
+        }
+    }
+
+    fn check(button: &str, reload: bool) {
+        let [x, y, z] = speeds(["1", "2", "3"]);
+        let (id, message) = match button {
+            SESSION => ("undo", "session change undone"),
+            _ => ("forget", "saved change forgotten"),
+        };
+        for (file, add_first) in [
+            (&[&x, &y][..], false),
+            (&[&x, &y], true),
+            // The file and the result have the plugin only once.
+            (&[&x], true),
+        ] {
+            let rest = &file[1..];
+            let mut editor = made(file, add_first, button, reload);
+            assert_eq!(removed(&mut editor), ["x (speed 1)"]);
+            assert_eq!(editor.search("removed"), [GONE]);
+            editor.search("");
+            editor.choose(if rest.is_empty() { FIRST } else { SECOND });
+            let only = "\nOnly this session has it. It is not saved.";
+            assert_eq!(editor.description().ends_with(only), button == SESSION);
+            assert!(!editor.description().contains("Saved:"));
+
+            // Taking back the new entry leaves the other one to be restored.
+            editor.act(id, json!({}));
+            let still = format!("{FILE} ({message}). Still removed: x (speed 1).");
+            assert_eq!(editor.notice(), still);
+            editor.writes.clear();
+            assert!(entries(&editor).iter().eq(rest.iter().copied()));
+            assert_eq!(removed(&mut editor).len(), 1);
+            editor.choose(GONE);
+            editor.submit(json!({}));
+            assert_eq!(sorted(entries(&editor)), sorted(&editor.file[0].children));
+            assert!(editor.state.overrides.is_empty() && editor.state.managed.is_empty());
+
+            // Or the removed one comes back beside it.
+            let mut editor = made(file, add_first, button, reload);
+            editor.choose(GONE);
+            editor.submit(json!({}));
+            editor.writes.clear();
+            let all = file.iter().copied().chain([&z]);
+            assert_eq!(sorted(entries(&editor)), all.cloned().collect::<Vec<_>>());
+            assert_eq!(removed(&mut editor), [""; 0]);
+        }
+    }
+}
+
+/// The page of a changed entry still knows what it was after others were added or changed.
+#[test]
+fn a_changed_background_entry_goes_back_beside_an_added_one() {
+    let [w, x, y, z] = speeds(["0", "1", "2", "3"]);
+    for (button, id, message) in [
+        (
+            SESSION,
+            "undo",
+            "file:///x/plugin.kdl (session change undone)",
+        ),
+        (
+            PERMANENT,
+            "forget",
+            "file:///x/plugin.kdl (saved change forgotten)",
+        ),
+    ] {
+        let made = || {
+            let mut editor = background(&[&x]);
+            // The last change counts from the entry in the file, not from the one in between.
+            for options in ["speed 0", "speed 2"] {
+                editor.choose(FIRST);
+                editor.write(button, json!({"folder": "", "options": options}));
+                editor.writes.clear();
+            }
+            add_speed(&mut editor, "speed 3", button);
+            assert_eq!(entries(&editor), [y.clone(), z.clone()]);
+            editor
+        };
+        let mut editor = made();
+        assert_eq!(removed(&mut editor), [""; 0]);
+        editor.choose(FIRST);
+        editor.act(id, json!({}));
+        assert_eq!(editor.notice(), message);
+        editor.writes.clear();
+        assert_eq!(entries(&editor), [x.clone(), z.clone()]);
+        assert_eq!(removed(&mut editor), [""; 0]);
+
+        // Without that knowledge, every entry that the message names can be restored.
+        let mut editor = reloaded(&made());
+        assert_eq!(removed(&mut editor), ["x (speed 1)"]);
+        editor.choose(SECOND);
+        editor.act(id, json!({}));
+        let still = format!("{message}. Still removed: x (speed 1).");
+        assert_eq!(editor.notice(), still);
+        editor.writes.clear();
+        assert_eq!(entries(&editor), std::slice::from_ref(&y));
+        assert_eq!(removed(&mut editor).len(), 1);
+
+        // An entry that was removed and is then added again is a new one.
+        let mut editor = background(&[&x, &w]);
+        editor.choose(FIRST);
+        editor.write(button, json!({"folder": "", "options": "speed 3"}));
+        editor.writes.clear();
+        remove_row(&mut editor, FIRST, button);
+        add_speed(&mut editor, "speed 3", button);
+        assert_eq!(removed(&mut editor), ["x (speed 1)"]);
+    }
+}
+
+/// The host stores the options of an entry in an order of its own.
+#[test]
+fn a_changed_background_entry_goes_back_if_the_host_spells_it_differently() {
+    let [x, y] = ["x", "y"].map(|value| link(&[("depth", "1"), ("example", value)]));
+    let mut editor = background(&[&x, &y]);
+    editor.respell = |section| {
+        for entry in &mut section.children {
+            entry.children.sort_by(|a, b| a.name.cmp(&b.name));
+        }
+    };
+    editor.choose("plugin:2:yinz:link");
+    editor.write(
+        SESSION,
+        json!({"folder": "", "options": "example z\ndepth 1"}),
+    );
+    editor.writes.clear();
+    let z = link(&[("depth", "1"), ("example", "z")]);
+    assert_eq!(entries(&editor), [x.clone(), z]);
+    assert_eq!(removed(&mut editor), [""; 0]);
+    editor.choose("plugin:2:yinz:link");
+    editor.act("undo", json!({}));
+    assert_eq!(editor.notice(), "yinz:link (session change undone)");
+    assert_eq!(entries(&editor), [x, y]);
+}
+
+/// The advanced editor holds the changes until its review, and each entry stays itself there.
+#[test]
+fn a_background_entry_goes_back_after_the_advanced_editor_changed_it() {
+    let [x, y] = ["x", "y"].map(|value| {
+        let both = node("example", vec![json!(value), json!("more")], vec![]);
+        node("yinz:link", vec![], vec![both])
+    });
+    let mut editor = background(&[&x, &y]);
+    editor.choose_all(&["plugin:2:yinz:link", "advanced", "entry:0", "edit"]);
+    let mut values = serde_json::Map::new();
+    for field in editor.view["fields"].as_array().unwrap() {
+        let value = match field["initialValue"].as_str() {
+            Some("y") => "z",
+            value => value.unwrap_or_default(),
+        };
+        values.insert(field["id"].as_str().unwrap().into(), json!(value));
+    }
+    editor.submit(Value::Object(values));
+    while editor.title() != "Background plugins" {
+        editor.esc();
+    }
+    editor.choose("review");
+    editor.apply(SESSION);
+    editor.writes.clear();
+    assert_eq!(removed(&mut editor), [""; 0]);
+    editor.choose("plugin:2:yinz:link");
+    assert!(editor.description().contains("\nSaved: "));
+    editor.act("undo", json!({}));
+    assert_eq!(entries(&editor), [x, y]);
 }
 
 #[test]

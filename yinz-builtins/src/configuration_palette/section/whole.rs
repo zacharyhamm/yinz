@@ -18,20 +18,32 @@ pub(in super::super) struct Whole {
     /// The entries that a reset of the section brings back.
     below: Vec<Node>,
     now: Vec<Node>,
+    /// The entries that were changed, before and after. Any others were removed or added, as far
+    /// as these pages know.
+    changed: Vec<[Node; 2]>,
 }
 
 impl Whole {
-    fn new(destination: Destination, below: &[Node], now: &[Node]) -> Self {
-        Self {
+    fn new(destination: Destination, below: &[Node], now: &[Node], origins: &Origins) -> Self {
+        let mut whole = Self {
             destination,
             below: below.to_vec(),
             now: now.to_vec(),
-        }
+            changed: vec![],
+        };
+        let [gone, new] = whole.changes();
+        let changed = new.into_iter().filter_map(|new| {
+            let mut origin = origins.of(new).iter();
+            let old = origin.find(|old| gone.contains(old))?;
+            Some([old.clone(), new.clone()])
+        });
+        whole.changed = changed.collect();
+        whole
     }
 
     /// The entries that are no longer there as they were, and those that are there instead or
-    /// were added. All of them, or those with this name.
-    fn changes(&self, name: Option<&str>) -> [Vec<&Node>; 2] {
+    /// were added.
+    fn changes(&self) -> [Vec<&Node>; 2] {
         [(&self.below, &self.now), (&self.now, &self.below)].map(|(nodes, others)| {
             let mut others: Vec<_> = others.iter().collect();
             let mut left: Vec<_> = nodes.iter().collect();
@@ -39,39 +51,26 @@ impl Whole {
                 let same = others.iter().position(|other| other == node);
                 same.map(|index| others.swap_remove(index)).is_none()
             });
-            left.retain(|node| name.is_none_or(|name| node.name == name));
             left
         })
     }
 
     /// What this entry was before its change, if that is certain.
     fn earlier(&self, entry: &Node) -> Option<&Node> {
-        let [gone, new] = self.changes(Some(&entry.name));
-        match (&gone[..], &new[..]) {
-            ([old], [new]) if *new == entry => Some(old),
-            _ => None,
-        }
+        let mut changed = self.changed.iter();
+        changed.find_map(|[old, new]| (new == entry).then_some(old))
     }
 
     /// The entries that are gone. One that only has other values now is not.
     pub(super) fn removed(&self) -> Vec<&Node> {
-        let [mut gone, _] = self.changes(None);
-        gone.retain(|node| {
-            let [gone, new] = self.changes(Some(&node.name));
-            (gone.len(), new.len()) != (1, 1)
-        });
+        let [mut gone, _] = self.changes();
+        gone.retain(|node| self.changed.iter().all(|[old, _]| old != *node));
         gone
-    }
-
-    fn repeats(&self, name: &str) -> bool {
-        let layers = [&self.below, &self.now].into_iter();
-        let mut counts = layers.map(|nodes| nodes.iter().filter(|node| node.name == name).count());
-        counts.any(|count| count > 1)
     }
 
     /// Whether nothing else differs once `now` gives way to `earlier`.
     fn ends_with(&self, now: Option<&Node>, earlier: Option<&Node>) -> bool {
-        let [gone, new] = self.changes(None);
+        let [gone, new] = self.changes();
         gone.into_iter().eq(earlier) && new.into_iter().eq(now)
     }
 }
@@ -85,7 +84,7 @@ impl Opened {
         if section != REPEATS || !written || self.draft.permanent_only() {
             return None;
         }
-        Some(self.against(Destination::Session))
+        Some(self.against_session())
     }
 
     /// Whether a saved edit wrote the whole section.
@@ -114,15 +113,17 @@ impl Opened {
         // Without an answer there is nothing to offer.
         let below = below.as_ref();
         let below = below.map_or(now, |below| listed(below, SAVED, REPEATS));
-        Some(Whole::new(Destination::Permanent, below, now))
+        let origins = self.site.kept.origins.borrow();
+        Some(Whole::new(Destination::Permanent, below, now, &origins))
     }
 
     /// How the session's entries differ from the saved ones, whatever the reason.
-    fn against(&self, destination: Destination) -> Whole {
-        let (snapshot, section) = (self.draft.snapshot(), self.site.section.name);
+    fn against_session(&self) -> Whole {
+        let snapshot = self.draft.snapshot();
         let [below, now] =
-            [SAVED, &self.site.client].map(|client| listed(snapshot, client, section));
-        Whole::new(destination, below, now)
+            [SAVED, &self.site.client].map(|client| listed(snapshot, client, REPEATS));
+        let origins = self.site.kept.origins.borrow();
+        Whole::new(Destination::Session, below, now, &origins)
     }
 
     /// For the page of an entry, whose buttons and texts depend on those edits.
@@ -136,20 +137,27 @@ impl Opened {
 
     /// The saved entry that this one of the session is, or was before a change. Nothing if there
     /// is none or if that is not certain.
-    pub(super) fn saved_form(&self, entry: &Node) -> Option<Node> {
-        let session = self.against(Destination::Session);
+    pub(in super::super) fn saved_form(&self, entry: &Node) -> Option<Node> {
+        let session = self.against_session();
         if session.below.contains(entry) {
             return Some(entry.clone());
+        }
+        if self.session_whole().is_none() {
+            // Edits of one entry follow its name, if no other entry has the same.
+            let named = |nodes: &[Node]| -> Vec<Node> {
+                let nodes = nodes.iter().filter(|node| node.name == entry.name);
+                nodes.cloned().collect()
+            };
+            if let ([saved], [_]) = (&named(&session.below)[..], &named(&session.now)[..]) {
+                return Some(saved.clone());
+            }
         }
         session.earlier(entry).cloned()
     }
 
-    /// Whether the list has no entry that is this one, or a change of it.
-    pub(super) fn lacks(&self, whole: &Whole, node: &Node) -> bool {
-        let entries = listed(self.draft.snapshot(), &self.site.client, REPEATS);
-        let mut same = entries.iter().filter(|entry| entry.name == node.name);
-        let count = same.clone().count();
-        count == 0 || (count > 1 || whole.repeats(&node.name)) && same.all(|entry| entry != node)
+    /// Whether the list does not have this entry.
+    pub(super) fn lacks(&self, node: &Node) -> bool {
+        !listed(self.draft.snapshot(), &self.site.client, REPEATS).contains(node)
     }
 
     /// A draft that puts `earlier` in the place of `now`, in the layer that the edit wrote.
@@ -197,7 +205,7 @@ impl Opened {
             Destination::Session => Some(entry.clone()),
             Destination::Permanent => self.saved_form(entry),
         };
-        let Some(now) = stands_for.filter(|now| whole.changes(None)[1].contains(&now)) else {
+        let Some(now) = stands_for.filter(|now| whole.changes()[1].contains(&now)) else {
             return Ok(None);
         };
         let earlier = whole.earlier(&now);
@@ -210,6 +218,8 @@ impl Opened {
             let changed = Rc::new(move |_: &ConfigurationSnapshot| label.clone());
             let mut write = Write::new(draft.clone(), destination.clone(), opened.to, changed);
             write.place = place;
+            let site = opened.site.clone();
+            write.done = Rc::new(move |draft, written| site.remember(draft, written));
             let mut others = vec![];
             if !certain {
                 others = opened.removed(host);
