@@ -1303,7 +1303,17 @@ pub(crate) fn route_thread_main(
                                     }
                                     let leaves_clipboard_message =
                                         actions_leave_clipboard_message(&actions);
+                                    // The rest of a binding is meant for the layout that did not
+                                    // open. Only its mode changes still apply.
+                                    let mut layout_refused = false;
                                     for action in actions {
+                                        if layout_refused
+                                            && !matches!(action, Action::SwitchToMode { .. })
+                                        {
+                                            continue;
+                                        }
+                                        let names_unresolved_layout =
+                                            action.unresolved_layout().is_some();
                                         // Send user input to plugin thread for logging
                                         senders.send_to_plugin(PluginInstruction::UserInput {
                                                 client_id,
@@ -1331,9 +1341,20 @@ pub(crate) fn route_thread_main(
                                             ActionCaller::Interactive,
                                             key_origin,
                                         ) {
-                                            Ok(route_action_should_break) => {
-                                                if route_action_should_break.0 {
+                                            Ok((route_action_should_break, completion)) => {
+                                                if route_action_should_break {
                                                     should_break = true;
+                                                }
+                                                if names_unresolved_layout {
+                                                    layout_refused = true;
+                                                    // Nothing else reads a key's completion.
+                                                    if let Some(reason) =
+                                                        completion.and_then(|c| c.error_message)
+                                                    {
+                                                        senders.send_to_screen(ScreenInstruction::Notify(
+                                                            reason, None, None, None,
+                                                        )).with_context(err_context).non_fatal();
+                                                    }
                                                 }
                                             },
                                             Err(e) => {

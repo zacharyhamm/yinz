@@ -1,5 +1,6 @@
+use super::action_layout::LayoutNotes;
 use super::*;
-use yinz_types::input::actions::ActionKind;
+use yinz_types::input::actions::{ActionKind, UnresolvedLayout};
 use yinz_types::internal_ids::TabId;
 use yinz_types::internal_ids::TabNumber;
 use yinz_types::internal_ids::TabPosition;
@@ -261,7 +262,7 @@ fn direction_name(direction: Direction) -> &'static str {
 }
 
 /// A child node with one argument: `name value`.
-fn child(name: &str, value: impl Into<KdlEntry>) -> KdlNode {
+pub(super) fn child(name: &str, value: impl Into<KdlEntry>) -> KdlNode {
     let mut node = KdlNode::new(name);
     node.push(value);
     node
@@ -390,7 +391,7 @@ fn plugin_initial_cwd(plugin: &RunPluginOrAlias) -> Option<&PathBuf> {
     }
 }
 
-fn push_plugin_flag(children: &mut KdlDocument, name: &str, set: bool) {
+fn push_flag(children: &mut KdlDocument, name: &str, set: bool) {
     if set {
         children.nodes_mut().push(child(name, true));
     }
@@ -442,12 +443,21 @@ fn round_trips(value: &Action, node: KdlNode) -> Result<KdlNode, NotWritable> {
 
 /// The KDL line for `value`, or why there is none. `Ok` means the line reads back as `value`.
 pub fn to_kdl(value: &Action) -> Result<KdlNode, NotWritable> {
-    let node = spell(value)?;
+    to_kdl_with(value, LayoutNotes::None)
+}
+
+pub(crate) fn to_kdl_with(value: &Action, notes: LayoutNotes<'_>) -> Result<KdlNode, NotWritable> {
+    let node = notes.annotate(value, spell(value)?);
     match value {
         // Reading these loads a layout - the default one, or the one they name - so what they
         // read back is a property of the disk, checked against the source when the config is
         // written (`Config::write_config_to_disk`) rather than here.
-        Action::NewTab { .. } | Action::SwitchSession { .. } => Ok(node),
+        Action::NewTab { .. }
+        | Action::SwitchSession { .. }
+        | Action::OverrideLayout {
+            unresolved_layout: Some(_),
+            ..
+        } => Ok(node),
         _ => round_trips(value, node),
     }
 }
@@ -890,11 +900,11 @@ fn spell(value: &Action) -> Result<KdlNode, NotWritable> {
             let mut node = KdlNode::new("LaunchOrFocusPlugin");
             let mut children = KdlDocument::new();
             node.push(run_plugin_or_alias.location_for_serialization());
-            push_plugin_flag(&mut children, "floating", *should_float);
-            push_plugin_flag(&mut children, "move_to_focused_tab", *move_to_focused_tab);
-            push_plugin_flag(&mut children, "in_place", *should_open_in_place);
-            push_plugin_flag(&mut children, "close_replaced_pane", *close_replaced_pane);
-            push_plugin_flag(&mut children, "skip_plugin_cache", *skip_plugin_cache);
+            push_flag(&mut children, "floating", *should_float);
+            push_flag(&mut children, "move_to_focused_tab", *move_to_focused_tab);
+            push_flag(&mut children, "in_place", *should_open_in_place);
+            push_flag(&mut children, "close_replaced_pane", *close_replaced_pane);
+            push_flag(&mut children, "skip_plugin_cache", *skip_plugin_cache);
             if let Some(cwd) = plugin_initial_cwd(run_plugin_or_alias) {
                 children
                     .nodes_mut()
@@ -932,10 +942,10 @@ fn spell(value: &Action) -> Result<KdlNode, NotWritable> {
             let mut node = KdlNode::new("LaunchPlugin");
             let mut children = KdlDocument::new();
             node.push(run_plugin_or_alias.location_for_serialization());
-            push_plugin_flag(&mut children, "floating", *should_float);
-            push_plugin_flag(&mut children, "in_place", *should_open_in_place);
-            push_plugin_flag(&mut children, "close_replaced_pane", *close_replaced_pane);
-            push_plugin_flag(&mut children, "skip_plugin_cache", *skip_plugin_cache);
+            push_flag(&mut children, "floating", *should_float);
+            push_flag(&mut children, "in_place", *should_open_in_place);
+            push_flag(&mut children, "close_replaced_pane", *close_replaced_pane);
+            push_flag(&mut children, "skip_plugin_cache", *skip_plugin_cache);
             push_plugin_configuration(&mut children, run_plugin_or_alias);
             Ok(with_children(node, children))
         },
@@ -972,7 +982,37 @@ fn spell(value: &Action) -> Result<KdlNode, NotWritable> {
             retain_existing_terminal_panes: false,
             retain_existing_plugin_panes: false,
             apply_only_to_active_tab: false,
+            unresolved_layout: None,
         } if tabs.is_empty() => Ok(KdlNode::new("OverrideLayout")),
+        Action::OverrideLayout {
+            tabs: _,
+            retain_existing_terminal_panes,
+            retain_existing_plugin_panes,
+            apply_only_to_active_tab,
+            unresolved_layout: Some(unresolved),
+        } => {
+            let mut children = KdlDocument::new();
+            children
+                .nodes_mut()
+                .push(child("layout", unresolved.layout.display().to_string()));
+            push_name(&mut children, &unresolved.name);
+            if let Some(cwd) = &unresolved.cwd {
+                children
+                    .nodes_mut()
+                    .push(child("cwd", cwd.display().to_string()));
+            }
+            for (flag, set) in [
+                (
+                    "retain_existing_terminal_panes",
+                    retain_existing_terminal_panes,
+                ),
+                ("retain_existing_plugin_panes", retain_existing_plugin_panes),
+                ("apply_only_to_active_tab", apply_only_to_active_tab),
+            ] {
+                push_flag(&mut children, flag, *set);
+            }
+            Ok(with_children(KdlNode::new("OverrideLayout"), children))
+        },
         Action::OverrideLayout { .. } => Err(shape(
             value,
             "the action keeps no reference to the layout it loaded, so only a bare `OverrideLayout` can be written",
@@ -1056,8 +1096,8 @@ fn spell(value: &Action) -> Result<KdlNode, NotWritable> {
             if let Some(payload) = payload {
                 children.nodes_mut().push(child("payload", payload.clone()));
             }
-            push_plugin_flag(&mut children, "launch_new", *launch_new);
-            push_plugin_flag(&mut children, "skip_cache", *skip_cache);
+            push_flag(&mut children, "launch_new", *launch_new);
+            push_flag(&mut children, "skip_cache", *skip_cache);
             children.nodes_mut().push(child("floating", *floating));
             if let Some(in_place) = in_place {
                 children.nodes_mut().push(child("in_place", *in_place));
@@ -1188,6 +1228,12 @@ pub fn from_kdl((kdl_action, config_options): (&KdlNode, &Options)) -> Result<Ac
     from_kdl_with(kdl_action, config_options, ConfigRead::Ordinary)
 }
 
+fn line_cwd(line: &KdlDocument) -> Option<PathBuf> {
+    let cwd = kdl_child_string_value_for_entry(line, "cwd")?;
+    let current_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    Some(current_dir.join(cwd))
+}
+
 pub(crate) fn from_kdl_with(
     kdl_action: &KdlNode,
     config_options: &Options,
@@ -1196,20 +1242,6 @@ pub(crate) fn from_kdl_with(
     let action_name = kdl_name!(kdl_action);
     let action_arguments: Vec<&KdlEntry> = kdl_argument_values!(kdl_action);
     let action_children: Vec<&KdlDocument> = kdl_children!(kdl_action);
-    let layout_error = |error: ConfigError| {
-        if mode != ConfigRead::Ordinary && matches!(error, ConfigError::IoPath(..)) {
-            return error;
-        }
-        let message = match mode {
-            ConfigRead::Ordinary => error.to_string(),
-            ConfigRead::Checked | ConfigRead::Saved => error.diagnostic_message(),
-        };
-        ConfigError::new_kdl_error(
-            format!("Failed to load layout: {message}"),
-            kdl_action.span().offset(),
-            kdl_action.span().len(),
-        )
-    };
     match action_name {
         // Expand the argument parser once; repeated expansions exhaust debug-build stacks.
         "Quit"
@@ -1430,8 +1462,7 @@ pub(crate) fn from_kdl_with(
             parse_kdl_action_u8_arguments!(action_name, action_arguments, kdl_action)
         },
         "NewTab" => {
-            let command_metadata = action_children.first();
-            if command_metadata.is_none() {
+            let Some(line) = action_children.first() else {
                 return Ok(Action::NewTab {
                     layout_source: None,
                     tiled_layout: None,
@@ -1444,209 +1475,107 @@ pub(crate) fn from_kdl_with(
                     initial_panes: None,
                     first_pane_unblock_condition: None,
                 });
-            }
-
-            let current_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+            };
 
             // The reference is kept as written so that saving the configuration
             // writes it back unchanged; only loading resolves a relative path.
-            let layout_source = command_metadata
-                .and_then(|c_m| kdl_child_string_value_for_entry(c_m, "layout"))
-                .map(PathBuf::from);
-            let layout = layout_source
-                .clone()
-                .map(|path| {
-                    if path.extension().is_some() || path.components().count() > 1 {
-                        current_dir.join(path)
-                    } else {
-                        path
-                    }
-                })
-                .or_else(|| config_options.default_layout.clone());
-            let focus_override = command_metadata.and_then(|c_m| {
-                kdl_child_bool_value_for_entry(c_m, "should_change_focus_to_new_tab")
-            });
-            let cwd = command_metadata
-                .and_then(|c_m| kdl_child_string_value_for_entry(c_m, "cwd"))
-                .map(PathBuf::from)
-                .map(|cwd| current_dir.join(cwd));
-            let name = command_metadata
-                .and_then(|c_m| kdl_child_string_value_for_entry(c_m, "name"))
-                .map(|name_string| name_string.to_string());
-
-            // The config loader fills in the discovered layout dir for parsing.
-            let layout_dir = config_options.layout_dir.clone();
-            let (path_to_raw_layout, raw_layout, swap_layouts) =
-                crate::layout::stringified_from_path_or_default_with(
-                    layout.as_ref(),
-                    layout_dir,
-                    mode,
-                )
-                .map_err(layout_error)?;
-
-            let layout = crate::kdl::layout::from_kdl_with(
-                &raw_layout,
-                Some(path_to_raw_layout),
-                swap_layouts.as_ref().map(|(f, p)| (f.as_str(), p.as_str())),
+            let layout_source = kdl_child_string_value_for_entry(line, "layout").map(PathBuf::from);
+            let focus_override =
+                kdl_child_bool_value_for_entry(line, "should_change_focus_to_new_tab");
+            let cwd = line_cwd(line);
+            let name = kdl_child_string_value_for_entry(line, "name").map(str::to_owned);
+            let layout = action_layout::load(
+                line,
+                layout_source.as_deref(),
                 cwd.clone(),
+                config_options,
                 mode,
-            )
-            .map_err(layout_error)?;
-
-            let swap_tiled_layouts = Some(layout.swap_tiled_layouts.clone());
-            let swap_floating_layouts = Some(layout.swap_floating_layouts.clone());
-
-            let mut tabs = layout.tabs();
-            if tabs.len() > 1 {
-                Err(ConfigError::new_kdl_error(
-                    "Tab layout cannot itself have tabs".to_string(),
-                    kdl_action.span().offset(),
-                    kdl_action.span().len(),
-                ))
-            } else if !tabs.is_empty() {
-                let (tab_name, mut layout, floating_panes_layout) = tabs.drain(..).next().unwrap();
-                // A name given with the action, filling in for a layout that gave none, is the
-                // user's.
-                layout.user_named |= tab_name.is_none() && name.is_some();
-                let name = tab_name.or(name);
-                let should_change_focus_to_new_tab =
-                    focus_override.or(layout.focus).unwrap_or(true);
-
-                Ok(Action::NewTab {
+            )?;
+            let Some(mut layout) = layout else {
+                // Without a layout of its own, this is the line that opens the session's default.
+                return Ok(Action::NewTab {
                     layout_source,
-                    tiled_layout: Some(layout),
-                    floating_layouts: floating_panes_layout,
-                    swap_tiled_layouts,
-                    swap_floating_layouts,
+                    tiled_layout: None,
+                    floating_layouts: vec![],
+                    swap_tiled_layouts: None,
+                    swap_floating_layouts: None,
                     tab_name: name,
-                    should_change_focus_to_new_tab,
+                    should_change_focus_to_new_tab: focus_override.unwrap_or(true),
                     cwd,
                     initial_panes: None,
                     first_pane_unblock_condition: None,
-                })
-            } else {
-                let (mut layout, floating_panes_layout) = layout.new_tab();
-                layout.user_named |= name.is_some();
-                let should_change_focus_to_new_tab =
-                    focus_override.or(layout.focus).unwrap_or(true);
-
-                Ok(Action::NewTab {
-                    layout_source,
-                    tiled_layout: Some(layout),
-                    floating_layouts: floating_panes_layout,
-                    swap_tiled_layouts,
-                    swap_floating_layouts,
-                    tab_name: name,
-                    should_change_focus_to_new_tab,
-                    cwd,
-                    initial_panes: None,
-                    first_pane_unblock_condition: None,
-                })
-            }
+                });
+            };
+            // A name given with the action, filling in for a layout that gave none, is the
+            // user's.
+            layout.tiled.user_named |= layout.tab_name.is_none() && name.is_some();
+            let should_change_focus_to_new_tab =
+                focus_override.or(layout.tiled.focus).unwrap_or(true);
+            Ok(Action::NewTab {
+                layout_source,
+                tiled_layout: Some(layout.tiled),
+                floating_layouts: layout.floating,
+                swap_tiled_layouts: Some(layout.swap_tiled),
+                swap_floating_layouts: Some(layout.swap_floating),
+                tab_name: layout.tab_name.or(name),
+                should_change_focus_to_new_tab,
+                cwd,
+                initial_panes: None,
+                first_pane_unblock_condition: None,
+            })
         },
         "OverrideLayout" => {
-            let command_metadata = action_children.first();
-            if command_metadata.is_none() {
+            let Some(line) = action_children.first() else {
                 return Ok(Action::OverrideLayout {
                     tabs: vec![],
                     retain_existing_terminal_panes: false,
                     retain_existing_plugin_panes: false,
                     apply_only_to_active_tab: false,
+                    unresolved_layout: None,
                 });
-            }
+            };
 
-            let current_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-
-            let layout = command_metadata
-                .and_then(|c_m| kdl_child_string_value_for_entry(c_m, "layout"))
-                .map(PathBuf::from)
-                .or_else(|| config_options.default_layout.clone());
-            let cwd = command_metadata
-                .and_then(|c_m| kdl_child_string_value_for_entry(c_m, "cwd"))
-                .map(PathBuf::from)
-                .map(|cwd| current_dir.join(cwd));
-            let name = command_metadata
-                .and_then(|c_m| kdl_child_string_value_for_entry(c_m, "name"))
-                .map(|name_string| name_string.to_string());
-            let retain_existing_terminal_panes = command_metadata
-                .and_then(|c_m| {
-                    kdl_child_bool_value_for_entry(c_m, "retain_existing_terminal_panes")
-                })
-                .unwrap_or(false);
-            let retain_existing_plugin_panes = command_metadata
-                .and_then(|c_m| kdl_child_bool_value_for_entry(c_m, "retain_existing_plugin_panes"))
-                .unwrap_or(false);
-            let apply_only_to_active_tab = command_metadata
-                .and_then(|c_m| kdl_child_bool_value_for_entry(c_m, "apply_only_to_active_tab"))
-                .unwrap_or(false);
-
-            // The config loader fills in the discovered layout dir for parsing.
-            let layout_dir = config_options.layout_dir.clone();
-            let (path_to_raw_layout, raw_layout, swap_layouts) =
-                crate::layout::stringified_from_path_or_default_with(
-                    layout.as_ref(),
-                    layout_dir,
-                    mode,
-                )
-                .map_err(layout_error)?;
-
-            let layout = crate::kdl::layout::from_kdl_with(
-                &raw_layout,
-                Some(path_to_raw_layout),
-                swap_layouts.as_ref().map(|(f, p)| (f.as_str(), p.as_str())),
+            let reference = kdl_child_string_value_for_entry(line, "layout").map(PathBuf::from);
+            let cwd = line_cwd(line);
+            let name = kdl_child_string_value_for_entry(line, "name").map(str::to_owned);
+            let flag = |name: &str| kdl_child_bool_value_for_entry(line, name).unwrap_or(false);
+            let layout = action_layout::load(
+                line,
+                reference.as_deref(),
                 cwd.clone(),
+                config_options,
                 mode,
-            )
-            .map_err(layout_error)?;
-
-            let swap_tiled_layouts = Some(layout.swap_tiled_layouts.clone());
-            let swap_floating_layouts = Some(layout.swap_floating_layouts.clone());
-
-            let mut tabs = layout.tabs();
-            if tabs.len() > 1 {
-                Err(ConfigError::new_kdl_error(
-                    "Tab layout cannot itself have tabs".to_string(),
-                    kdl_action.span().offset(),
-                    kdl_action.span().len(),
-                ))
-            } else if !tabs.is_empty() {
-                let (tab_name, layout, floating_panes_layout) = tabs.drain(..).next().unwrap();
-                let name = tab_name.or(name);
-
-                let tab_layout_info = TabLayoutInfo {
-                    tab_index: TabPosition::new(0),
-                    tab_name: name,
-                    tiled_layout: layout,
-                    floating_layouts: floating_panes_layout,
-                    swap_tiled_layouts,
-                    swap_floating_layouts,
-                };
-
-                Ok(Action::OverrideLayout {
-                    tabs: vec![tab_layout_info],
-                    retain_existing_terminal_panes,
-                    retain_existing_plugin_panes,
-                    apply_only_to_active_tab,
-                })
-            } else {
-                let (layout, floating_panes_layout) = layout.new_tab();
-
-                let tab_layout_info = TabLayoutInfo {
-                    tab_index: TabPosition::new(0),
-                    tab_name: name,
-                    tiled_layout: layout,
-                    floating_layouts: floating_panes_layout,
-                    swap_tiled_layouts,
-                    swap_floating_layouts,
-                };
-
-                Ok(Action::OverrideLayout {
-                    tabs: vec![tab_layout_info],
-                    retain_existing_terminal_panes,
-                    retain_existing_plugin_panes,
-                    apply_only_to_active_tab,
-                })
-            }
+            )?;
+            let (tabs, unresolved_layout) = match layout {
+                Some(layout) => {
+                    let tab = TabLayoutInfo {
+                        tab_index: TabPosition::new(0),
+                        tab_name: layout.tab_name.or(name),
+                        tiled_layout: layout.tiled,
+                        floating_layouts: layout.floating,
+                        swap_tiled_layouts: Some(layout.swap_tiled),
+                        swap_floating_layouts: Some(layout.swap_floating),
+                    };
+                    (vec![tab], None)
+                },
+                None => {
+                    let unresolved = UnresolvedLayout {
+                        layout: reference
+                            .or_else(|| config_options.default_layout.clone())
+                            .unwrap_or_else(|| PathBuf::from("default")),
+                        name,
+                        cwd,
+                    };
+                    (vec![], Some(unresolved))
+                },
+            };
+            Ok(Action::OverrideLayout {
+                tabs,
+                retain_existing_terminal_panes: flag("retain_existing_terminal_panes"),
+                retain_existing_plugin_panes: flag("retain_existing_plugin_panes"),
+                apply_only_to_active_tab: flag("apply_only_to_active_tab"),
+                unresolved_layout,
+            })
         },
         "GoToTab" | "GoToTabInGroup" => {
             // Read as a whole number rather than through the byte-list parser the input

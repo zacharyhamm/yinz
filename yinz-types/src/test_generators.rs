@@ -1035,11 +1035,25 @@ pub fn action_of_kind(tc: &hegel::TestCase, kind: ActionKind) -> Action {
         ActionKind::ToggleMouseMode => Action::ToggleMouseMode,
         ActionKind::PreviousSwapLayout => Action::PreviousSwapLayout,
         ActionKind::NextSwapLayout => Action::NextSwapLayout,
-        ActionKind::OverrideLayout => Action::OverrideLayout {
-            tabs: up_to(tc, 2, tab_layout_infos),
-            retain_existing_terminal_panes: booleans(tc),
-            retain_existing_plugin_panes: booleans(tc),
-            apply_only_to_active_tab: booleans(tc),
+        ActionKind::OverrideLayout => {
+            // An action has either its layout or the reference to one that did not load.
+            let unresolved = booleans(tc);
+            Action::OverrideLayout {
+                tabs: if unresolved {
+                    vec![]
+                } else {
+                    up_to(tc, 2, tab_layout_infos)
+                },
+                retain_existing_terminal_panes: booleans(tc),
+                retain_existing_plugin_panes: booleans(tc),
+                apply_only_to_active_tab: booleans(tc),
+                unresolved_layout: unresolved.then(|| crate::input::actions::UnresolvedLayout {
+                    layout: paths(tc),
+                    name: optional_strings(tc),
+                    // The loader makes the folder absolute.
+                    cwd: optional_paths(tc).map(|cwd| std::path::Path::new("/").join(cwd)),
+                }),
+            }
         },
         ActionKind::QueryTabNames => Action::QueryTabNames,
         ActionKind::NewTiledPluginPane => Action::NewTiledPluginPane {

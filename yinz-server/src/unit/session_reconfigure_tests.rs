@@ -465,7 +465,8 @@ fn runtime_fragment_naming_a_user_layout_resolves_in_the_session_layout_dir() {
         .reconfigure_runtime_config(&CLIENT, fragment.into(), None, None, &search)
         .unwrap();
     // No config dir at all: only builtin layouts are found by name.
-    assert!(SessionConfiguration::default()
+    let mut without_dir = SessionConfiguration::default();
+    without_dir
         .reconfigure_runtime_config(
             &CLIENT,
             fragment.into(),
@@ -473,7 +474,12 @@ fn runtime_fragment_naming_a_user_layout_resolves_in_the_session_layout_dir() {
             None,
             &yinz_runtime::ConfigSearch::empty(),
         )
-        .is_err());
+        .unwrap();
+    for (state, missing) in [(&configuration, 0), (&without_dir, 1)] {
+        let unresolved = state.get_client_configuration(&CLIENT).unresolved_layouts();
+        assert_eq!(unresolved.len(), missing, "{unresolved:?}");
+        assert!(unresolved.iter().all(|u| u.layout == Path::new("dev")));
+    }
 }
 
 #[test]
@@ -1380,6 +1386,10 @@ fn the_last_client_leaves_a_baseline_without_leaving_its_identity() {
 /// first-run bootstrap `config.kdl`, which is never rewritten.
 mod rebind_saves {
     use super::*;
+
+    #[path = "layout_bindings.rs"]
+    mod layout_bindings;
+
     use yinz_config::config::{FIRST_RUN_CONFIG, MANAGED_CONFIG_FILE_NAME};
 
     type PluginReconfigure = (ClientId, Option<Keybinds>, bool);
@@ -4789,6 +4799,56 @@ configuration_edits {{ set "plugins" "aux" "cwd" {{ cwd "/old"; }}; }}"#
         }
     }
 
+    /// The peer gets the whole save. Only its binding to the layout that it does not have is
+    /// refused there, and the user hears of it once.
+    #[test]
+    fn a_saved_binding_is_unresolved_only_on_a_peer_without_the_layout() {
+        for save_all in [false, true] {
+            let peer = ClientId::new(2);
+            let f = Fixture::new(&[CLIENT, peer]);
+            for dir in ["layouts", "private"] {
+                std::fs::create_dir_all(f.dir.path().join(dir)).unwrap();
+            }
+            let dev = "layout { tab name=\"dev\" { pane; }; }";
+            std::fs::write(f.dir.path().join("layouts/dev.kdl"), dev).unwrap();
+            let settings = r#"keybinds { normal {
+                bind "Alt d" { NewTab { layout "dev"; }; }
+                bind "Alt e" { Quit; }
+            }; }"#;
+            f.seed(&format!("{A}\n{settings}"));
+            // The save repeats what the files say, so it is replayed over the peer's settings.
+            let private = format!(
+                r#"layout_dir {:?}
+keybinds {{ normal {{ bind "Alt e" {{ Copy; }}; }}; }}"#,
+                f.dir.path().join("private")
+            );
+            f.apply(peer, &private, false, false).unwrap();
+            f.drain();
+            f.apply(CLIENT, &format!("{B}\n{settings}"), true, save_all)
+                .unwrap();
+            let notices: Vec<_> = f
+                .screen
+                .try_iter()
+                .filter_map(|(instruction, _)| match instruction {
+                    ScreenInstruction::Notify(text, ..) => Some(text),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(notices.len(), 1, "{notices:?}");
+            assert!(notices[0].contains("private/dev.kdl"), "{notices:?}");
+            for (client, missing) in [(CLIENT, false), (peer, true)] {
+                let keys = f.client_config(client).keybinds;
+                assert_eq!(
+                    bound(&keys, InputMode::Normal, "Alt e"),
+                    Some(vec![Action::Quit])
+                );
+                let dev = bound(&keys, InputMode::Normal, "Alt d").unwrap();
+                assert_eq!(dev[0].unresolved_layout().is_some(), missing, "{dev:?}");
+            }
+            assert_eq!(f.reload().unresolved_layouts(), []);
+        }
+    }
+
     #[test]
     fn plugin_runners_mixed_save_skips_stale_alias_after_failed_peer_replay() {
         check_failed_peer_replay(None);
@@ -6493,12 +6553,16 @@ overlay_tab_plugins {{ "yinz:configuration"; "yinz:strider"; }}
                 active.options.default_shell.as_deref(),
                 Some(Path::new("/bin/bash"))
             );
-            assert_eq!(
-                f.dirs()
-                    .replay_saved_settings(None, active, &settings)
-                    .is_err(),
-                !matches!(case, ShellReplay::MatchingWriter)
-            );
+            let replayed = f.dirs().replay_saved_settings(None, active, &settings);
+            assert_eq!(replayed.is_err(), matches!(case, ShellReplay::WebConflict));
+            if matches!(case, ShellReplay::LayoutConflict) {
+                let bound = bound(&replayed.unwrap().keybinds, InputMode::Normal, "Alt y");
+                assert!(matches!(
+                    bound.as_deref(),
+                    Some([action @ Action::NewTab { .. }])
+                        if action.unresolved_layout() == Some(Path::new("dev"))
+                ));
+            }
         });
         f.drain();
 
@@ -6524,7 +6588,7 @@ overlay_tab_plugins {{ "yinz:configuration"; "yinz:strider"; }}
             });
         }
         // Keep the departed client's omitted mirroring choice and tabs,
-        // including when its web address or layout directory prevents replay.
+        // including when its web address prevents replay or its layout directory lacks a layout.
         f.apply(CLIENT, &format!("{B}\n{settings}"), true, all)
             .unwrap();
         let shell = Path::new("/bin/sh");

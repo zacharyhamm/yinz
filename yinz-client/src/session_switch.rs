@@ -262,6 +262,10 @@ impl<'a> Sessions<'a> {
                 source_client,
                 cli_args: self.cli_args.clone(),
                 config: self.local_config.config.clone(),
+                layout_dir: yinz_config::config::session_layout_dir(
+                    self.cli_args.config_dir.as_deref(),
+                    self.paths.config(),
+                ),
                 options: self.local_config.options.clone(),
                 remote_host,
                 target,

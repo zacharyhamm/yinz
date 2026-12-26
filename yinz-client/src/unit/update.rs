@@ -122,6 +122,7 @@ fn resume_preserves_remote_destination_configuration_and_focus() {
             ..Default::default()
         },
         config: yinz_config::config::Config::from_default_assets().unwrap(),
+        layout_dir: None,
         options: Default::default(),
         remote_host: Some("user@host".into()),
         target: SessionConnection {
@@ -166,6 +167,7 @@ fn resume_resolves_named_user_layouts_in_the_session_layout_dir() {
             ..Default::default()
         },
         config: config.clone(),
+        layout_dir: Some(dir.path().join("layouts")),
         options: Default::default(),
         remote_host: None,
         target: SessionConnection {
@@ -177,11 +179,67 @@ fn resume_resolves_named_user_layouts_in_the_session_layout_dir() {
     let restored = Resume::decode(&bytes, &yinz_runtime::ConfigSearch::empty()).unwrap();
     assert_eq!(restored.config.keybinds, config.keybinds);
 
-    // With no config dir to find the layout in, decoding fails rather than inventing one.
+    // With no config dir to find the layout in, its binding stays without one.
     let mut without_dir = resume;
     without_dir.cli_args.config_dir = None;
     let bytes = serde_json::to_vec(&without_dir).unwrap();
-    assert!(Resume::decode(&bytes, &yinz_runtime::ConfigSearch::empty()).is_err());
+    let restored = Resume::decode(&bytes, &yinz_runtime::ConfigSearch::empty()).unwrap();
+    let [unresolved] = restored.config.unresolved_layouts().try_into().unwrap();
+    assert_eq!(unresolved.layout, std::path::Path::new("dev"));
+}
+
+/// What the client had loaded, or not, is what the resumed client has, whatever became of the
+/// files in between.
+#[test]
+fn resume_keeps_the_layouts_of_bindings_as_the_client_had_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let layouts = dir.path().join("layouts");
+    std::fs::create_dir(&layouts).unwrap();
+    let compact = layouts.join("compact.kdl");
+    std::fs::write(&compact, "layout {\n").unwrap();
+    std::fs::write(layouts.join("dev.kdl"), "layout { pane; }").unwrap();
+    let mut config = yinz_config::config::Config::from_kdl_in(
+        r#"keybinds { normal {
+            bind "Alt a" { OverrideLayout { layout "compact"; name "n"; cwd "/tmp"; }; }
+            bind "Alt b" { NewTab { layout "gone"; }; }
+            bind "Alt c" { NewTab { layout "dev"; }; }
+        }; }"#,
+        None,
+        Some(&layouts),
+    )
+    .unwrap();
+    assert_eq!(config.unresolved_layouts().len(), 2);
+    // An option of a later layer, which must not change where `dev` came from.
+    config.options.layout_dir = Some(dir.path().join("other"));
+    let mut resume = Resume {
+        operation: "operation-1".into(),
+        source_client: yinz_types::data::ClientId::new(1),
+        cli_args: yinz_cli::args::CliArgs {
+            config_dir: Some(dir.path().into()),
+            ..Default::default()
+        },
+        config: config.clone(),
+        layout_dir: Some(layouts.clone()),
+        options: Default::default(),
+        remote_host: None,
+        target: SessionConnection {
+            name: Some("session".into()),
+            ..Default::default()
+        },
+    };
+    let bytes = serde_json::to_vec(&resume).unwrap();
+    for name in ["compact.kdl", "gone.kdl"] {
+        std::fs::write(layouts.join(name), "layout { pane; }").unwrap();
+    }
+    let search = yinz_runtime::ConfigSearch::empty();
+    let restored = Resume::decode(&bytes, &search).unwrap();
+    assert_eq!(restored.config.keybinds, config.keybinds);
+
+    resume.config.options.layout_dir = None;
+    let bytes = serde_json::to_vec(&resume).unwrap();
+    std::fs::remove_file(layouts.join("dev.kdl")).unwrap();
+    let restored = Resume::decode(&bytes, &search).unwrap();
+    assert_eq!(restored.config.unresolved_layouts().len(), 3);
 }
 
 #[test]

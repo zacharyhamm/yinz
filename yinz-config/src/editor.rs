@@ -14,7 +14,10 @@ use yinz_types::input::options::{
 use yinz_types::keys::KeyWithModifier;
 
 mod catalog;
+mod parked;
 pub use catalog::{catalog, Setting};
+pub(crate) use parked::Lookup;
+use parked::Parked;
 
 pub const EDITS_BLOCK: &str = "configuration_edits";
 pub(crate) const KEYBIND_BLOCK_SOURCE: &str = "configuration-editor-source";
@@ -608,12 +611,57 @@ pub fn validation_error(error: ConfigError) -> String {
     }
 }
 
+/// Apply `patches` with no layout dir but a configured one. For a session, use [`apply_in`].
 pub fn apply(config: &Config, patches: &[Patch]) -> Result<Config, String> {
+    apply_in(config, patches, None)
+}
+
+/// Apply `patches`, whose actions find layouts in `layout_dir` when the options configure no
+/// other one. Entries that no patch changes keep the layouts they have.
+pub fn apply_in(
+    config: &Config,
+    patches: &[Patch],
+    layout_dir: Option<&std::path::Path>,
+) -> Result<Config, String> {
+    apply_looking_up(
+        config,
+        patches,
+        Lookup {
+            layout_dir,
+            source: None,
+        },
+    )
+}
+
+/// Like [`apply_in`], for patches that were already read into `source`: a binding or menu item
+/// that a patch sets as a whole takes its actions from there, so that its layouts are read once.
+pub fn apply_from(
+    config: &Config,
+    patches: &[Patch],
+    layout_dir: Option<&std::path::Path>,
+    source: &Config,
+) -> Result<Config, String> {
+    apply_looking_up(
+        config,
+        patches,
+        Lookup {
+            layout_dir,
+            source: Some(source),
+        },
+    )
+}
+
+fn apply_looking_up(
+    config: &Config,
+    patches: &[Patch],
+    lookup: Lookup<'_>,
+) -> Result<Config, String> {
     apply_with(
         config,
         patches,
         ConfigRead::Ordinary,
         OverlayResolution::Immediate,
+        lookup,
         |message| ConfigError::new_kdl_error(message, 0, 0),
     )
     .map_err(validation_error)
@@ -747,6 +795,7 @@ pub(crate) fn apply_with(
     patches: &[Patch],
     mode: ConfigRead,
     overlays: OverlayResolution,
+    lookup: Lookup<'_>,
     invalid: impl Fn(String) -> ConfigError,
 ) -> Result<Config, ConfigError> {
     let patches = normalize_patches(patches).map_err(&invalid)?;
@@ -762,7 +811,12 @@ pub(crate) fn apply_with(
         })
         .collect::<Result<_, _>>()?;
     let mut roots: Vec<_> = roots.into_iter().collect();
-    roots.sort_by_key(|root| root != "plugins");
+    // Actions name plugins, and find their layouts with the options.
+    roots.sort_by_key(|root| match root.as_str() {
+        "plugins" => 0,
+        "keybinds" | "context_menu" => 2,
+        _ => 1,
+    });
     for root in roots {
         let mut section = Config {
             options: result.options.clone(),
@@ -815,6 +869,7 @@ pub(crate) fn apply_with(
                 );
             }
         }
+        let parked = Parked::park(&mut section, &patches);
         let original = document(&section).map_err(&invalid)?;
         let mut nodes = original.clone();
         for patch in patches.iter().filter(|p| p.path.first() == Some(&root)) {
@@ -843,13 +898,11 @@ pub(crate) fn apply_with(
             overlay_tab_plugins: Some(vec![]),
             ..Default::default()
         });
-        // Named layouts in the patched sections resolve against the edited configuration's
-        // own layout dir; the patch carries no config dir of its own.
-        let (parsed, _) = Config::parse_config_layer(
+        let (mut parsed, _) = Config::parse_config_layer(
             &document.to_string(),
             base,
             mode,
-            config.options.layout_dir.as_deref(),
+            lookup.layout_dir,
             overlays,
         )
         .map_err(|error| {
@@ -859,6 +912,7 @@ pub(crate) fn apply_with(
                 invalid(validation_error(error))
             }
         })?;
+        parked.restore(&mut parsed, lookup.source);
         match kind {
             Root::Themes => {
                 if patches.iter().any(|p| p.path == [root.clone()]) {
@@ -1302,6 +1356,7 @@ pub fn keybinding_patches(changes: &[KeybindingChange]) -> Result<Vec<Patch>, St
                     let bindings = crate::kdl::keybinds::serialize_mode_keybinds(
                         &std::collections::BTreeSet::from([change.mode]),
                         &std::collections::BTreeMap::from([(change.key.clone(), actions.clone())]),
+                        crate::kdl::action_layout::LayoutNotes::None,
                     )
                     .map_err(|e| e.to_string())?;
                     let node = bindings

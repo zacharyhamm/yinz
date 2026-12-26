@@ -180,12 +180,13 @@ fn inventory(
         serde_json::to_string(&MigrationLayout::from(session.effective_layout.clone()))
             .context("encode effective session layout")?,
     );
+    let layout_dir = session.session_configuration.layout_dir();
     for client in &mut clients {
         let configuration = session
             .session_configuration
             .get_client_configuration(&client.id);
         client.configuration = configuration
-            .to_string(false)
+            .to_transfer_string(layout_dir.as_deref())
             .map_err(|error| anyhow!("{error}"))
             .context("encode client update configuration")?;
         client.themes = Some(yinz_config::cli_assets::file_themes_to_string(
@@ -211,7 +212,7 @@ fn inventory(
         clients,
         configuration: serde_json::Value::String(
             effective_configuration
-                .to_string(false)
+                .to_transfer_string(layout_dir.as_deref())
                 .map_err(|error| anyhow!("{error}"))
                 .context("encode effective session configuration")?,
         ),

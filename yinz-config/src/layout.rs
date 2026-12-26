@@ -329,9 +329,12 @@ pub(crate) fn checked_native_layout(
     Ok((identity, config))
 }
 
+/// Read again the layout that [`checked_native_layout`] selected, with the same `layout_dir` for
+/// the layouts that its key bindings name.
 pub(crate) fn reopen_checked_native_layout(
     layout: &LayoutInfo,
     config: Config,
+    layout_dir: Option<&Path>,
 ) -> Result<(Layout, Config), ConfigError> {
     let mode = ConfigRead::Checked;
     let raw = match layout {
@@ -351,9 +354,7 @@ pub(crate) fn reopen_checked_native_layout(
             checked_layout_text(path, raw, mode)?
         },
     };
-    // A reopened layout's actions resolve against the configured layout dir only.
-    let layout_dir = config.options.layout_dir.clone();
-    parse_layout_and_config(raw, config, mode, layout_dir.as_deref())
+    parse_layout_and_config(raw, config, mode, layout_dir)
 }
 pub fn from_stringified_layout(
     stringified_layout: &str,
@@ -599,7 +600,7 @@ pub fn stringified_from_default_assets(path: &Path) -> Result<StringifiedLayout,
             None,
         )),
         None | Some(_) => Err(ConfigError::IoPath(
-            std::io::Error::other("The layout was not found"),
+            std::io::Error::new(io::ErrorKind::NotFound, "The layout was not found"),
             path.into(),
         )),
     }

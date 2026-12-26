@@ -88,6 +88,8 @@ fn read_named_layout(
     crate::layout::reopen_checked_native_layout(
         &LayoutInfo::File(exact.into(), Default::default()),
         config,
+        // A checkpoint layout holds no key bindings.
+        None,
     )
     .map_err(|error| {
         anyhow!(
@@ -134,9 +136,16 @@ pub fn load_named_startup(
             assets.checked_native_layout,
             "expected fresh checked native opening"
         );
+        let layout_dir = crate::config::selected_layout_dir(
+            assets.configuration_options.as_ref(),
+            &config,
+            // The window looked in the config dir that it found, if there was one.
+            selection.config.layers.clone(),
+        );
         crate::layout::reopen_checked_native_layout(
             assets.layout.as_ref().context("missing native layout")?,
             config,
+            layout_dir.as_deref(),
         )
         .map_err(|error| anyhow!("{}", error.diagnostic_message()))?
     };
@@ -223,8 +232,12 @@ pub fn load_config_and_layout(
                 .layout
                 .as_ref()
                 .map(|identity| {
-                    crate::layout::reopen_checked_native_layout(identity, config.clone())
-                        .map_err(|error| anyhow::anyhow!("{}", error.diagnostic_message()))
+                    crate::layout::reopen_checked_native_layout(
+                        identity,
+                        config.clone(),
+                        layout_dir.as_deref(),
+                    )
+                    .map_err(|error| anyhow::anyhow!("{}", error.diagnostic_message()))
                 })
                 .transpose()?
         } else {

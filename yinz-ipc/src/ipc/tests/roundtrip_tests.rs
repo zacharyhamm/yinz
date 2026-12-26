@@ -3475,6 +3475,7 @@ fn test_client_messages() {
             retain_existing_terminal_panes: false,
             retain_existing_plugin_panes: false,
             apply_only_to_active_tab: false,
+            unresolved_layout: None,
         },
         terminal_id: Some(yinz_types::internal_ids::TerminalId::new(1)),
         client_id: Some(ClientId::new(100)),
@@ -5969,6 +5970,7 @@ fn override_layout_positions_survive_ipc_round_trip() {
         retain_existing_terminal_panes: true,
         retain_existing_plugin_panes: true,
         apply_only_to_active_tab: false,
+        unresolved_layout: None,
     };
     let ipc: IpcAction = action.try_into().unwrap();
     let ipc: Action = IpcAction::decode(ipc.encode_to_vec().as_slice())
@@ -5982,6 +5984,7 @@ fn override_layout_positions_survive_ipc_round_trip() {
             retain_existing_terminal_panes: true,
             retain_existing_plugin_panes: true,
             apply_only_to_active_tab: false,
+            unresolved_layout: None,
         } => assert_eq!(decoded_tabs, tabs),
         other => panic!("unexpected override action: {other:?}"),
     }
@@ -5991,6 +5994,42 @@ fn override_layout_positions_survive_ipc_round_trip() {
         serde_json::from_value::<Vec<TabLayoutInfo>>(json).unwrap(),
         tabs
     );
+}
+
+#[test]
+fn an_unresolved_override_layout_survives_ipc_and_reads_as_bare_without_the_field() {
+    use crate::client_server_contract::client_server_contract::{
+        action::ActionType, Action as IpcAction,
+    };
+    use yinz_types::input::actions::UnresolvedLayout;
+    let override_layout = |unresolved_layout| Action::OverrideLayout {
+        tabs: vec![],
+        retain_existing_terminal_panes: true,
+        retain_existing_plugin_panes: false,
+        apply_only_to_active_tab: true,
+        unresolved_layout,
+    };
+    let action = override_layout(Some(UnresolvedLayout {
+        layout: "dev".into(),
+        name: Some("n".into()),
+        cwd: Some("/tmp".into()),
+    }));
+    let mut ipc: IpcAction = action.clone().try_into().unwrap();
+    let bytes = ipc.encode_to_vec();
+    let decoded: Action = IpcAction::decode(bytes.as_slice())
+        .unwrap()
+        .try_into()
+        .unwrap();
+    assert_eq!(decoded, action);
+
+    // What a peer without the field sends, and what it makes of ours.
+    let Some(ActionType::OverrideLayout(message)) = &mut ipc.action_type else {
+        panic!("unexpected message: {ipc:?}");
+    };
+    message.unresolved_layout = None;
+    let decoded: Action = ipc.try_into().unwrap();
+    assert_eq!(decoded, override_layout(None));
+    assert_eq!(action.without_unresolved_layout(), Some(decoded));
 }
 
 #[test]

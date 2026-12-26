@@ -3403,3 +3403,105 @@ fn only_input_from_a_window_completes_once_it_is_queued() {
         );
     }
 }
+
+/// Press Alt d, bound to `actions`, in a session with or without `layouts/dev.kdl`. Returns the
+/// notices, the names of the screen and server instructions, and the actions plugins heard of.
+fn press_layout_binding(
+    actions: &str,
+    exists: bool,
+) -> (Vec<String>, Vec<&'static str>, Vec<Action>) {
+    let dir = tempfile::tempdir().unwrap();
+    if exists {
+        std::fs::write(dir.path().join("dev.kdl"), "layout { pane; }").unwrap();
+    }
+    let config = yinz_config::config::Config::from_kdl_in(
+        &format!(r#"keybinds {{ pane {{ bind "Alt d" {{ {actions}; }}; }}; }}"#),
+        None,
+        Some(dir.path()),
+    )
+    .unwrap();
+    let (mut session, threads) = paused_session();
+    session
+        .session_configuration
+        .set_client_runtime_configuration(CLIENT_1, config);
+    session
+        .current_input_modes
+        .insert(CLIENT_1, InputMode::Pane);
+    let session = Arc::new(RwLock::new(Some(session)));
+    let screen = threads.screen_receiver;
+    let log = thread::spawn(move || {
+        let (mut notices, mut names) = (vec![], vec![]);
+        loop {
+            let instruction = screen.recv_timeout(SESSION_READY_WAIT * 3).unwrap().0;
+            names.push((&instruction).into());
+            match instruction {
+                ScreenInstruction::Exit => return (notices, names),
+                ScreenInstruction::Notify(text, ..) => notices.push(text),
+                _ => {},
+            }
+        }
+    });
+    route_messages(
+        &session,
+        &Arc::new(RwLock::new(SessionState::new())),
+        &CapturingOs::default(),
+        &threads.to_server,
+        CLIENT_1,
+        vec![typed("Alt d", b"\x1bd")],
+    );
+    let senders = session.read().unwrap().as_ref().unwrap().senders.clone();
+    senders.send_to_screen(ScreenInstruction::Exit).unwrap();
+    let (notices, mut names) = log.join().unwrap();
+    names.extend(
+        threads
+            .server_receiver
+            .try_iter()
+            .map(|(i, _)| -> &'static str { (&i).into() }),
+    );
+    let heard = threads
+        .plugin_receiver
+        .try_iter()
+        .filter_map(|(instruction, _)| match instruction {
+            PluginInstruction::UserInput { action, .. } => Some(action),
+            _ => None,
+        })
+        .collect();
+    (notices, names, heard)
+}
+
+#[test]
+fn a_key_whose_layout_is_missing_opens_nothing_and_changes_only_the_mode() {
+    let chars = |text: &str| Action::WriteChars { chars: text.into() };
+    let normal = Action::SwitchToMode {
+        input_mode: InputMode::Normal,
+    };
+    for action in ["NewTab", "OverrideLayout"] {
+        let binding = format!(
+            r#"WriteChars "before"; {action} {{ layout "dev"; }}; WriteChars "x"; SwitchToMode "Normal""#
+        );
+        let (notices, names, heard) = press_layout_binding(&binding, false);
+        assert_eq!(
+            notices,
+            ["The layout \"dev\" could not be loaded. Run `yinz setup --check` for details."]
+        );
+        let count = |name: &str| names.iter().filter(|seen| **seen == name).count();
+        assert_eq!(count("WriteCharacter"), 1, "{names:?}");
+        assert_eq!(count("NewTab") + count("OverrideLayout"), 0, "{names:?}");
+        assert_eq!(count("ChangeMode"), 1, "{names:?}");
+        assert_eq!(heard.len(), 3, "{heard:?}");
+        assert_eq!(heard[0], chars("before"));
+        assert_eq!(
+            heard[1].unresolved_layout(),
+            Some(std::path::Path::new("dev"))
+        );
+        assert_eq!(heard[2], normal);
+
+        let (notices, names, heard) = press_layout_binding(&binding, true);
+        assert_eq!(notices, Vec::<String>::new());
+        let count = |name: &str| names.iter().filter(|seen| **seen == name).count();
+        assert_eq!(count("WriteCharacter"), 2, "{names:?}");
+        assert_eq!(count("NewTab") + count("OverrideLayout"), 1, "{names:?}");
+        assert_eq!(count("ChangeMode"), 1, "{names:?}");
+        assert_eq!(heard.len(), 4, "{heard:?}");
+    }
+}

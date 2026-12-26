@@ -52,7 +52,10 @@ fn effective_configuration_naming_a_user_layout_parses_again() {
     let reparsed = Config::from_kdl_in(&effective, None, layout_dir.as_deref()).unwrap();
     assert_eq!(reparsed.keybinds, loaded.keybinds);
     // Without the session's layout dir only builtin layouts are found by name.
-    assert!(Config::from_kdl(&effective, None).is_err());
+    let without_dir = Config::from_kdl(&effective, None).unwrap();
+    let [unresolved] = without_dir.unresolved_layouts().try_into().unwrap();
+    assert_eq!(unresolved.layout, Path::new("dev"));
+    assert_eq!(loaded.unresolved_layouts(), []);
 }
 
 #[test]

@@ -652,12 +652,22 @@ fn validate_input_layer(layer: &InputLayer) -> Result<()> {
 }
 
 pub(super) fn register_default_keybindings(env: &PluginEnv, keybindings: String) -> Result<()> {
-    let parsed = yinz_config::kdl::keybinds::from_string(
-        keybindings,
-        Keybinds::default(),
-        &Options::default(),
-    )
-    .map_err(|error| anyhow!("{error}"))?;
+    let options = Options {
+        layout_dir: env
+            .layout_dir
+            .clone()
+            .or_else(|| env.paths.config().default_layout_dir()),
+        ..Default::default()
+    };
+    let parsed =
+        yinz_config::kdl::keybinds::from_string(keybindings, Keybinds::default(), &options)
+            .map_err(|error| anyhow!("{error}"))?;
+    let actions = parsed.0.values().flat_map(|keys| keys.values()).flatten();
+    // A refused binding would only surprise the user. The plugin can correct it.
+    if let Some(layout) = actions.filter_map(Action::unresolved_layout).next() {
+        let error = yinz_config::layout_problems::message(layout, options.layout_dir.as_deref());
+        return Err(anyhow!("Failed to load layout: {error}"));
+    }
     let mut keys_to_rebind = vec![];
     for (mode, bindings) in parsed.0 {
         for (key, mut actions) in bindings {

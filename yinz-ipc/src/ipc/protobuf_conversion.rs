@@ -2449,6 +2449,7 @@ impl TryFrom<yinz_types::input::actions::Action>
             UndoRenameTabAction,
             // Tab-targeting
             UndoRenameTabByTabIdAction,
+            UnresolvedLayout,
             WarpPaneAction,
             WarpTabAction,
             WarpTabFromAction,
@@ -3127,6 +3128,7 @@ impl TryFrom<yinz_types::input::actions::Action>
                 retain_existing_terminal_panes,
                 retain_existing_plugin_panes,
                 apply_only_to_active_tab,
+                unresolved_layout,
             } => ActionType::OverrideLayout(OverrideLayoutAction {
                 tabs: tabs
                     .into_iter()
@@ -3135,6 +3137,11 @@ impl TryFrom<yinz_types::input::actions::Action>
                 retain_existing_terminal_panes,
                 retain_existing_plugin_panes,
                 apply_only_to_active_tab,
+                unresolved_layout: unresolved_layout.map(|unresolved| UnresolvedLayout {
+                    layout: unresolved.layout.to_string_lossy().to_string(),
+                    name: unresolved.name,
+                    cwd: unresolved.cwd.map(|cwd| cwd.to_string_lossy().to_string()),
+                }),
             }),
             yinz_types::input::actions::Action::QueryTabNames => {
                 ActionType::QueryTabNames(QueryTabNamesAction {})
@@ -4295,6 +4302,13 @@ impl TryFrom<crate::client_server_contract::client_server_contract::Action>
                     retain_existing_plugin_panes: override_layout_action
                         .retain_existing_plugin_panes,
                     apply_only_to_active_tab: override_layout_action.apply_only_to_active_tab,
+                    unresolved_layout: override_layout_action.unresolved_layout.map(|unresolved| {
+                        yinz_types::input::actions::UnresolvedLayout {
+                            layout: PathBuf::from(unresolved.layout),
+                            name: unresolved.name,
+                            cwd: unresolved.cwd.map(PathBuf::from),
+                        }
+                    }),
                 })
             },
             ActionType::QueryTabNames(_) => Ok(yinz_types::input::actions::Action::QueryTabNames),

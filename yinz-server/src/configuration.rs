@@ -449,6 +449,9 @@ pub(crate) struct SessionConfiguration {
     pending_editor_reload: Option<Config>,
     startup_axes_save: Option<ManagedConfigRevision>,
     editor_overrides: Vec<yinz_types::configuration::Patch>,
+    /// The first reading of `editor_overrides`. Applying them again must not look a second time
+    /// at the layouts that their actions name.
+    override_source: Option<Config>,
     editor_effective: HashMap<ClientId, Config>,
     runtime_config: HashMap<ClientId, Config>, // if present, overrides the saved_config
     detached_runtime_config: Option<Config>,
@@ -490,6 +493,40 @@ impl SessionConfiguration {
         self.set_disk_view(seed.as_ref().map(|view| view.resolved.clone()));
         self.disk_dirs = Some(dirs);
         seed
+    }
+
+    /// The bindings of each client that have no layout, with the folder for its layouts.
+    fn unresolved_layouts(
+        &self,
+    ) -> BTreeMap<
+        ClientId,
+        (
+            Vec<yinz_config::layout_problems::UnresolvedLayout>,
+            Option<PathBuf>,
+        ),
+    > {
+        let session_dir = self.layout_dir();
+        let of = |config: &Config| {
+            let layout_dir = config.options.layout_dir.clone();
+            (
+                config.unresolved_layouts(),
+                layout_dir.or_else(|| session_dir.clone()),
+            )
+        };
+        self.runtime_config
+            .keys()
+            .map(|client| match self.editor_effective.get(client) {
+                Some(config) => (*client, of(config)),
+                None => (*client, of(&self.get_client_configuration(client))),
+            })
+            .collect()
+    }
+
+    /// The folder in which the session's configuration finds layouts by name.
+    pub(crate) fn layout_dir(&self) -> Option<PathBuf> {
+        self.disk_dirs
+            .as_ref()
+            .and_then(ConfigWatchDirs::layout_dir)
     }
 
     fn set_disk_view(&mut self, view: Option<Config>) {
@@ -600,6 +637,10 @@ impl SessionConfiguration {
         let previous_saved_config =
             std::mem::replace(&mut self.saved_config, new_saved_config.clone());
         let had_detached_runtime = self.detached_runtime_config.take().is_some();
+        self.read_editor_overrides()
+            .map_err(|error| anyhow!("{error}"))
+            .context("reading the session's configuration overrides again")
+            .non_fatal();
 
         let mut config_changes = vec![];
         for (client_id, previous) in before {
@@ -859,7 +900,7 @@ impl SessionConfiguration {
             let effective = if self.editor_overrides.is_empty() {
                 base
             } else {
-                yinz_config::editor::apply(&base, &self.editor_overrides)
+                self.with_editor_overrides(&base)
                     .map_err(|error| anyhow!("{error}"))
                     .with_context(|| format!("checking overlay overrides for client {id}"))?
             };
@@ -928,15 +969,18 @@ impl SessionConfiguration {
             .flat_map(|(mode, keys)| keys.iter().map(move |(key, actions)| (mode, key, actions)));
         let mut incomplete: Vec<_> = slots
             .flat_map(|(mode, key, actions)| actions.iter().map(move |action| (mode, key, action)))
-            .filter_map(|(mode, key, action)| match action.for_plugin_event() {
-                // `NoOp` stands for any action that JSON refuses, so it does not tell which.
-                Cow::Borrowed(_) | Cow::Owned(Action::NoOp) => None,
-                Cow::Owned(received) => {
-                    let received = serde_json::to_value(received).ok()?;
-                    let edited = unbound.iter().any(|slot| (&slot.0, &slot.1) == (mode, key))
-                        || rebound.iter().any(|slot| (&slot.0, &slot.1) == (mode, key));
-                    Some((edited, received, action.clone()))
-                },
+            .filter_map(|(mode, key, action)| {
+                let received = match action.for_plugin_event() {
+                    // `NoOp` stands for any action that JSON refuses, so it does not tell which.
+                    Cow::Owned(Action::NoOp) => return None,
+                    Cow::Owned(received) => received,
+                    // An SDK that does not know the field drops it.
+                    Cow::Borrowed(_) => action.without_unresolved_layout()?,
+                };
+                let received = serde_json::to_value(received).ok()?;
+                let edited = unbound.iter().any(|slot| (&slot.0, &slot.1) == (mode, key))
+                    || rebound.iter().any(|slot| (&slot.0, &slot.1) == (mode, key));
+                Some((edited, received, action.clone()))
             })
             .collect();
         if incomplete.is_empty() {
@@ -1570,7 +1614,7 @@ impl DiskSource {
             if recover_children
                 && recovery.as_ref().is_none_or(|r| r.tabs_replayed)
                 && let Ok(effective) =
-                    yinz_config::editor::apply(&shared, &save.staged.editor_overrides)
+                    save.staged.with_editor_overrides(&shared)
                 // A URL-shaped name can resolve literally even when its alias
                 // and the settings that the save edited are still missing.
                 && recovery.as_ref().is_none_or(|r| {
@@ -2279,24 +2323,85 @@ fn restore_overlay_aliases(live: &mut Config, source: &Config) {
     }
 }
 
+/// Run a change of the configuration, then tell the user about the bindings that it left without
+/// a layout. The layouts are read outside the session lock, and a binding that had the problem
+/// before is not reported again.
+pub(super) fn reporting_new_layout_problems<T>(
+    session_data: &Arc<RwLock<Option<SessionMetaData>>>,
+    change: impl FnOnce() -> T,
+) -> T {
+    let unresolved = || {
+        with_session(session_data, |session| {
+            session.session_configuration.unresolved_layouts()
+        })
+        .to_log()
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+    };
+    let before = unresolved();
+    let result = change();
+    let mut reported = HashSet::new();
+    let mut lines = vec![];
+    for (client, (now, layout_dir)) in unresolved() {
+        let known = before.get(&client).map(|(known, _)| known.as_slice());
+        let new = now
+            .into_iter()
+            .filter(|unresolved| !known.unwrap_or_default().contains(unresolved))
+            .filter(|unresolved| reported.insert(unresolved.clone()))
+            .collect();
+        let problems = yinz_config::layout_problems::explain(new, layout_dir.as_deref());
+        lines.extend(problems.iter().map(ToString::to_string));
+    }
+    if !lines.is_empty() {
+        let text = format!("A layout could not be loaded. {}", lines.join("\n"));
+        log::error!("{text}");
+        with_session(session_data, |session| {
+            session
+                .senders
+                .send_to_screen(ScreenInstruction::Notify(text, None, None, None))
+        })
+        .and_then(|sent| sent.unwrap_or(Ok(())))
+        .context("reporting bindings without a layout")
+        .non_fatal();
+    }
+    result
+}
+
+/// Log the bindings whose layout did not load. `setup --check` reads only the files on disk, and
+/// this names the bindings of the session's layout too.
+pub(super) fn log_layout_problems(config: &Config, layout_dir: Option<&Path>) {
+    for problem in config.layout_problems(layout_dir) {
+        log::error!("A layout could not be loaded. {problem}");
+    }
+}
+
 /// The server serializes saves and deliveries. A queued read overtaken by a save
 /// may include an independent edit, so ask the watcher to settle the layers again.
 pub(super) fn handle_disk_change(
     session_data: &Arc<RwLock<Option<SessionMetaData>>>,
     change: DiskConfigChange,
 ) -> Result<DiskConfigDelivery> {
-    Ok(with_session_mut(session_data, |session| {
+    let config = change.config.clone();
+    let delivered = with_session_mut(session_data, |session| {
         if session
             .session_configuration
             .last_disk_check
             .is_some_and(|check| change.read_started <= check)
         {
-            return DiskConfigDelivery::Retry;
+            return (DiskConfigDelivery::Retry, None);
         }
         session.publish_disk_config(change);
-        DiskConfigDelivery::Accepted
-    })?
-    .unwrap_or(DiskConfigDelivery::Stop))
+        let layout_dir = session.session_configuration.layout_dir();
+        (DiskConfigDelivery::Accepted, layout_dir)
+    })?;
+    let Some((delivery, layout_dir)) = delivered else {
+        return Ok(DiskConfigDelivery::Stop);
+    };
+    if delivery == DiskConfigDelivery::Accepted {
+        log_layout_problems(&config, layout_dir.as_deref());
+    }
+    Ok(delivery)
 }
 
 impl SessionMetaData {
@@ -2335,8 +2440,11 @@ impl SessionMetaData {
         }
     }
 
-    fn account_editor_save(&self, staged: &mut SessionConfiguration) {
-        let (started, view) = self.disk_source().observe();
+    /// `read` is what the disk held after the save.
+    fn account_editor_save(
+        staged: &mut SessionConfiguration,
+        (started, view): (Instant, Option<DiskConfigObservation>),
+    ) {
         staged.last_disk_check = Some(started);
         if let Some(view) = view {
             staged.runner_main = Some(view.main_revision);
@@ -2551,28 +2659,30 @@ pub(super) fn reconfigure_client(
     session_state: &Arc<RwLock<SessionState>>,
     session_data: &Arc<RwLock<Option<SessionMetaData>>>,
 ) -> Result<bool> {
-    let Some(target) = configuration_target(
-        client_id,
-        write_config_to_disk,
-        "a reconfiguration",
-        session_state,
-    )?
-    else {
-        return Ok(false);
-    };
-    if inspect_reconfiguration(&config, write_config_to_disk)?.axes_only {
-        return save_startup_axes(&config, session_data).map(|()| true);
-    }
-    reconfigure_target(
-        target,
-        config,
-        write_config_to_disk
-            .then_some(|fragment: &str| write_managed_config_fragment(session_data, fragment)),
-        session_data,
-    )?;
-    // A session theme change can come without a per-client difference.
-    with_session_mut(session_data, |session| session.publish_application_theme())?;
-    Ok(false)
+    reporting_new_layout_problems(session_data, || {
+        let Some(target) = configuration_target(
+            client_id,
+            write_config_to_disk,
+            "a reconfiguration",
+            session_state,
+        )?
+        else {
+            return Ok(false);
+        };
+        if inspect_reconfiguration(&config, write_config_to_disk)?.axes_only {
+            return save_startup_axes(&config, session_data).map(|()| true);
+        }
+        reconfigure_target(
+            target,
+            config,
+            write_config_to_disk
+                .then_some(|fragment: &str| write_managed_config_fragment(session_data, fragment)),
+            session_data,
+        )?;
+        // A session theme change can come without a per-client difference.
+        with_session_mut(session_data, |session| session.publish_application_theme())?;
+        Ok(false)
+    })
 }
 
 fn reconfigure_target(
@@ -2690,113 +2800,119 @@ pub(super) fn reconfigure_all_clients(
     session_state: &Arc<RwLock<SessionState>>,
     session_data: &Arc<RwLock<Option<SessionMetaData>>>,
 ) -> bool {
-    let result = (|| -> Result<bool> {
-        let inspected = inspect_reconfiguration(&config, write_config_to_disk)?;
-        if inspected.axes_only {
-            return save_startup_axes(&config, session_data).map(|()| true);
-        }
-        let client_ids = session_state
-            .read()
-            .to_anyhow()
-            .context("read clients for reconfiguration")?
-            .interactive_client_ids();
-        // Validate the whole change before mutating live configuration. Background
-        // declarations are session-wide; notify the plugin thread once for the batch.
-        let client_ids = if client_ids.is_empty() {
-            vec![ClientId::NONE]
-        } else {
-            client_ids
-        };
-        if write_config_to_disk {
-            reconfigure_target(
-                ConfigurationTarget {
-                    client_id: client_ids[0],
-                    save_only: false,
-                },
-                config.clone(),
-                Some(|fragment: &str| write_managed_config_fragment(session_data, fragment)),
-                session_data,
-            )?
-            .context("session is unavailable")?;
-        } else {
-            let saved_terminal = SavedTerminalReconfigure::read(&config, session_data)?;
-            with_session_mut(session_data, |session| -> Result<()> {
-                let mut staged = session.session_configuration.clone();
-                // `yinz action reconfigure` is session-wide, so it is the session's theme too.
-                let source = staged.application_theme_source_with(
-                    &config,
-                    session.config_dir.as_deref(),
-                    &session.config_search()?,
-                )?;
-                staged.set_application_theme_source(source);
-                let mut changes = vec![];
-                for client_id in client_ids {
-                    let (new_config, _) = staged.reconfigure_runtime_config(
-                        &client_id,
-                        config.clone(),
-                        session.config_file_path.as_deref(),
+    reporting_new_layout_problems(session_data, || {
+        let result = (|| -> Result<bool> {
+            let inspected = inspect_reconfiguration(&config, write_config_to_disk)?;
+            if inspected.axes_only {
+                return save_startup_axes(&config, session_data).map(|()| true);
+            }
+            let client_ids = session_state
+                .read()
+                .to_anyhow()
+                .context("read clients for reconfiguration")?
+                .interactive_client_ids();
+            // Validate the whole change before mutating live configuration. Background
+            // declarations are session-wide; notify the plugin thread once for the batch.
+            let client_ids = if client_ids.is_empty() {
+                vec![ClientId::NONE]
+            } else {
+                client_ids
+            };
+            if write_config_to_disk {
+                reconfigure_target(
+                    ConfigurationTarget {
+                        client_id: client_ids[0],
+                        save_only: false,
+                    },
+                    config.clone(),
+                    Some(|fragment: &str| write_managed_config_fragment(session_data, fragment)),
+                    session_data,
+                )?
+                .context("session is unavailable")?;
+            } else {
+                let saved_terminal = SavedTerminalReconfigure::read(&config, session_data)?;
+                with_session_mut(session_data, |session| -> Result<()> {
+                    let mut staged = session.session_configuration.clone();
+                    // `yinz action reconfigure` is session-wide, so it is the session's theme too.
+                    let source = staged.application_theme_source_with(
+                        &config,
                         session.config_dir.as_deref(),
                         &session.config_search()?,
                     )?;
-                    validate_unsaved_native_settings(
-                        &session
-                            .session_configuration
-                            .get_client_configuration(&client_id),
-                        &staged.get_client_configuration(&client_id),
-                        saved_terminal
-                            .saved_changes
-                            .as_deref()
-                            .map_err(|error| anyhow!("{error:#}"))?,
-                    )?;
-                    if let Some(new_config) = new_config
-                        && session
-                            .session_configuration
-                            .get_client_configuration(&client_id)
-                            .client_settings_changed(&new_config)
-                    {
-                        changes.push((client_id, new_config));
+                    staged.set_application_theme_source(source);
+                    let mut changes = vec![];
+                    for client_id in client_ids {
+                        let (new_config, _) = staged.reconfigure_runtime_config(
+                            &client_id,
+                            config.clone(),
+                            session.config_file_path.as_deref(),
+                            session.config_dir.as_deref(),
+                            &session.config_search()?,
+                        )?;
+                        validate_unsaved_native_settings(
+                            &session
+                                .session_configuration
+                                .get_client_configuration(&client_id),
+                            &staged.get_client_configuration(&client_id),
+                            saved_terminal
+                                .saved_changes
+                                .as_deref()
+                                .map_err(|error| anyhow!("{error:#}"))?,
+                        )?;
+                        if let Some(new_config) = new_config
+                            && session
+                                .session_configuration
+                                .get_client_configuration(&client_id)
+                                .client_settings_changed(&new_config)
+                        {
+                            changes.push((client_id, new_config));
+                        }
                     }
-                }
-                session.session_configuration = staged;
-                session.try_propagate_configuration_changes(changes, false)
-            })?
-            .context("session is unavailable")??;
-        }
-        if inspected.has_load_plugins {
-            let senders = with_session(session_data, |session| session.senders.clone())?
-                .context("session is unavailable")?;
-            let (reply, receiver) = std::sync::mpsc::channel();
-            senders
-                .send_to_plugin(PluginInstruction::PluginRequest {
-                    request: yinz_types::cli::PluginRequest {
-                        operation: yinz_types::cli::PluginOperation::List,
-                        target: None,
-                        configuration: None,
-                        fallback: None,
-                        candidates: vec![],
-                        caller: None,
-                    },
-                    client_id: ClientId::NONE,
-                    reply,
-                })
-                .context("query scheduled background plugins")?;
-            complete_plugin_reconfiguration(receiver, completion.take(), Duration::from_secs(30));
-        }
-        // A session theme change can come without a per-client difference.
-        with_session_mut(session_data, |session| session.publish_application_theme())?;
-        Ok(false)
-    })();
-    match result {
-        Ok(notify_disk_write) => notify_disk_write,
-        Err(error) => {
-            if let Some(completion) = completion.as_mut() {
-                completion.set_exit_status(1);
-                completion.set_error_message(format!("{error:#}"));
+                    session.session_configuration = staged;
+                    session.try_propagate_configuration_changes(changes, false)
+                })?
+                .context("session is unavailable")??;
             }
-            log::error!("reconfigure: {error:#}");
-            false
-        },
-    }
+            if inspected.has_load_plugins {
+                let senders = with_session(session_data, |session| session.senders.clone())?
+                    .context("session is unavailable")?;
+                let (reply, receiver) = std::sync::mpsc::channel();
+                senders
+                    .send_to_plugin(PluginInstruction::PluginRequest {
+                        request: yinz_types::cli::PluginRequest {
+                            operation: yinz_types::cli::PluginOperation::List,
+                            target: None,
+                            configuration: None,
+                            fallback: None,
+                            candidates: vec![],
+                            caller: None,
+                        },
+                        client_id: ClientId::NONE,
+                        reply,
+                    })
+                    .context("query scheduled background plugins")?;
+                complete_plugin_reconfiguration(
+                    receiver,
+                    completion.take(),
+                    Duration::from_secs(30),
+                );
+            }
+            // A session theme change can come without a per-client difference.
+            with_session_mut(session_data, |session| session.publish_application_theme())?;
+            Ok(false)
+        })();
+        match result {
+            Ok(notify_disk_write) => notify_disk_write,
+            Err(error) => {
+                if let Some(completion) = completion.as_mut() {
+                    completion.set_exit_status(1);
+                    completion.set_error_message(format!("{error:#}"));
+                }
+                log::error!("reconfigure: {error:#}");
+                false
+            },
+        }
+    })
 }
 
 fn complete_plugin_reconfiguration(
@@ -2847,40 +2963,44 @@ pub(super) fn rebind_client_keys(
     session_state: &Arc<RwLock<SessionState>>,
     session_data: &Arc<RwLock<Option<SessionMetaData>>>,
 ) -> Result<()> {
-    let Some(target) = configuration_target(
-        client_id,
-        write_config_to_disk,
-        "a key rebinding",
-        session_state,
-    )?
-    else {
-        return Ok(());
-    };
-    with_session(session_data, |session| {
-        session.session_configuration.restore_received_actions(
-            &target.client_id,
-            &mut keys_to_rebind,
-            &keys_to_unbind,
-        )
-    })?;
-    if write_config_to_disk {
-        return save_rebound_keys(target, keys_to_rebind, keys_to_unbind, session_data);
-    }
-    // An unsaved change is never save-only: `configuration_target` drops those.
-    let Some((new_config, changed)) = with_session_mut(session_data, |session| {
-        session
-            .session_configuration
-            .rebind_keys(&target.client_id, keys_to_rebind, keys_to_unbind)
-    })?
-    else {
-        return Ok(());
-    };
-    if let (Some(config), true) = (new_config, changed) {
-        with_session_mut(session_data, |session| {
-            session.propagate_configuration_changes(vec![(target.client_id, config)], false)
+    reporting_new_layout_problems(session_data, || {
+        let Some(target) = configuration_target(
+            client_id,
+            write_config_to_disk,
+            "a key rebinding",
+            session_state,
+        )?
+        else {
+            return Ok(());
+        };
+        with_session(session_data, |session| {
+            session.session_configuration.restore_received_actions(
+                &target.client_id,
+                &mut keys_to_rebind,
+                &keys_to_unbind,
+            )
         })?;
-    }
-    Ok(())
+        if write_config_to_disk {
+            return save_rebound_keys(target, keys_to_rebind, keys_to_unbind, session_data);
+        }
+        // An unsaved change is never save-only: `configuration_target` drops those.
+        let Some((new_config, changed)) = with_session_mut(session_data, |session| {
+            session.session_configuration.rebind_keys(
+                &target.client_id,
+                keys_to_rebind,
+                keys_to_unbind,
+            )
+        })?
+        else {
+            return Ok(());
+        };
+        if let (Some(config), true) = (new_config, changed) {
+            with_session_mut(session_data, |session| {
+                session.propagate_configuration_changes(vec![(target.client_id, config)], false)
+            })?;
+        }
+        Ok(())
+    })
 }
 
 /// A saved `RebindKeys`. The rebinding is worked out on a copy of the session configuration,
@@ -2918,7 +3038,11 @@ fn save_rebound_keys(
         // Serialized first: a binding whose action has no config spelling refuses the save
         // here, with the mode, key and action in the reason, before anything changes.
         let patches = editor::keybinding_patches(&changes)?;
-        let saved = editor::apply(&configuration.saved_config, &patches)?;
+        let saved = editor::apply_in(
+            &configuration.saved_config,
+            &patches,
+            configuration.layout_dir().as_deref(),
+        )?;
         let fragment = yinz_config::editor::patches_to_kdl(&patches)?.to_string();
         Ok(Staged {
             configuration,
@@ -3012,15 +3136,59 @@ fn keybinds_by_slot(
 /// that differ only there are the same binding to a plugin.
 fn same_actions(ours: &[Action], theirs: &[Action]) -> bool {
     let wire = |action: &Action| serde_json::to_value(action.for_plugin_event());
+    let without_field = |action: &Action| action.without_unresolved_layout().map(|a| wire(&a));
     ours == theirs
         || (ours.len() == theirs.len()
             && ours
                 .iter()
                 .zip(theirs)
                 .all(|(ours, theirs)| match (wire(ours), wire(theirs)) {
-                    (Ok(ours), Ok(theirs)) => ours == theirs,
+                    (Ok(wired), Ok(theirs)) => {
+                        wired == theirs
+                            || without_field(ours)
+                                .is_some_and(|ours| ours.is_ok_and(|o| o == theirs))
+                    },
                     _ => false,
                 }))
+}
+
+/// The loader can find a layout in another folder than the save did: a later drop-in may
+/// configure one. Where the disk's binding names the same layouts, it is what every client gets.
+fn take_loaded_layouts(
+    saved: &mut Keybinds,
+    changes: &[yinz_config::editor::KeybindingChange],
+    disk: &Keybinds,
+) {
+    fn layout(action: &Action) -> Option<&Path> {
+        match action {
+            Action::NewTab { layout_source, .. } => layout_source.as_deref(),
+            _ => action.unresolved_layout(),
+        }
+    }
+    let same_line = |ours: &Action, theirs: &Action| match (ours, theirs) {
+        (Action::NewTab { .. }, Action::NewTab { .. }) => layout(ours) == layout(theirs),
+        // A loaded `OverrideLayout` does not say which layout it was.
+        (Action::OverrideLayout { .. }, Action::OverrideLayout { .. }) => {
+            match (layout(ours), layout(theirs)) {
+                (Some(ours), Some(theirs)) => ours == theirs,
+                _ => true,
+            }
+        },
+        _ => ours == theirs,
+    };
+    for change in changes {
+        let read = disk.get_actions_for_key_in_mode(&change.mode, &change.key);
+        let slot = saved
+            .0
+            .get_mut(&change.mode)
+            .and_then(|keys| keys.get_mut(&change.key));
+        if let (Some(ours), Some(theirs)) = (slot, read)
+            && ours.len() == theirs.len()
+            && ours.iter().zip(theirs).all(|(a, b)| same_line(a, b))
+        {
+            ours.clone_from(theirs);
+        }
+    }
 }
 
 struct GuardedSave {
@@ -3140,7 +3308,11 @@ impl SessionMetaData {
                 &staged.base_client_configuration(&client_id).keybinds,
             );
             let patches = editor::keybinding_patches(&changes)?;
-            let saved = editor::apply(&staged.saved_config, &patches)?;
+            let saved = editor::apply_in(
+                &staged.saved_config,
+                &patches,
+                staged.layout_dir().as_deref(),
+            )?;
             if !peers.is_empty() && !changes.is_empty() {
                 fn bindings(
                     keys: &Keybinds,
@@ -3193,10 +3365,14 @@ impl SessionMetaData {
     /// Mark the bindings a save wrote as saved and tell the threads.
     fn commit_saved_rebind(
         &mut self,
-        saved: Config,
+        mut saved: Config,
         saved_changes: &[yinz_config::editor::KeybindingChange],
         requester: Option<ClientId>,
     ) -> Result<()> {
+        let disk = self.disk_source().observe();
+        if let Some(view) = &disk.1 {
+            take_loaded_layouts(&mut saved.keybinds, saved_changes, &view.resolved.keybinds);
+        }
         let mut changes = self
             .session_configuration
             .commit_saved_keybinds(saved, saved_changes);
@@ -3212,7 +3388,7 @@ impl SessionMetaData {
             ));
         }
         let mut state = self.session_configuration.clone();
-        self.account_editor_save(&mut state);
+        Self::account_editor_save(&mut state, disk);
         self.session_configuration = state;
         self.try_propagate_configuration_changes(changes, true)
     }
@@ -3234,65 +3410,67 @@ pub(super) fn rebind_client_keys_guarded(
     session_state: &Arc<RwLock<SessionState>>,
     session_data: &Arc<RwLock<Option<SessionMetaData>>>,
 ) -> Result<yinz_types::data::RebindOutcome> {
-    use yinz_types::data::RebindOutcome;
+    reporting_new_layout_problems(session_data, || {
+        use yinz_types::data::RebindOutcome;
 
-    let conflict = |reason: String| Ok(RebindOutcome::Conflict { reason });
-    // Clients leave on this thread, so the answer holds for the rest of the request.
-    let peers = {
-        let state = session_state
-            .read()
-            .to_anyhow()
-            .context("failed to read which clients are attached")?;
-        if !state.is_interactive(&client_id) {
-            return conflict("the client is no longer attached".into());
+        let conflict = |reason: String| Ok(RebindOutcome::Conflict { reason });
+        // Clients leave on this thread, so the answer holds for the rest of the request.
+        let peers = {
+            let state = session_state
+                .read()
+                .to_anyhow()
+                .context("failed to read which clients are attached")?;
+            if !state.is_interactive(&client_id) {
+                return conflict("the client is no longer attached".into());
+            }
+            state
+                .interactive_client_ids()
+                .into_iter()
+                .filter(|id| *id != client_id && state.is_interactive(id))
+                .collect::<Vec<_>>()
+        };
+        let applied = with_session_mut(session_data, |session| {
+            session.apply_guarded_rebind(&peers, client_id, rebind)
+        })?
+        .context("session is unavailable")?;
+        let save = match applied {
+            Err(reason) => return conflict(reason),
+            Ok(None) => return Ok(RebindOutcome::Applied),
+            Ok(Some(save)) => save,
+        };
+        if save.changes.is_empty() {
+            return Ok(RebindOutcome::Saved);
         }
-        state
-            .interactive_client_ids()
-            .into_iter()
-            .filter(|id| *id != client_id && state.is_interactive(id))
-            .collect::<Vec<_>>()
-    };
-    let applied = with_session_mut(session_data, |session| {
-        session.apply_guarded_rebind(&peers, client_id, rebind)
-    })?
-    .context("session is unavailable")?;
-    let save = match applied {
-        Err(reason) => return conflict(reason),
-        Ok(None) => return Ok(RebindOutcome::Applied),
-        Ok(Some(save)) => save,
-    };
-    if save.changes.is_empty() {
-        return Ok(RebindOutcome::Saved);
-    }
-    let written = write_managed_config_fragment(session_data, &save.fragment)
-        .unwrap_or_else(|error| Err((None, format!("{error:#}"), WriteFailureKind::OutputIo)));
-    #[cfg(test)]
-    if let Some(hook) = AFTER_GUARDED_WRITE.take() {
-        hook();
-    }
-    match written {
-        Ok(_) => {
-            // The file is written whatever happens to the delivery.
-            with_session_mut(session_data, |session| {
-                session.commit_saved_rebind(save.saved, &save.changes, Some(client_id))
-            })
-            .and_then(|committed| committed.transpose())
-            .context("marking the saved key rebinding")
-            .map(drop)
-            .non_fatal();
-            Ok(RebindOutcome::Saved)
-        },
-        Err((file_path, reason, _)) => {
-            with_session(session_data, |session| {
-                session
-                    .report_config_write_failure(file_path.clone(), Some(reason.clone()))
-                    .non_fatal()
-            })
-            .map(drop)
-            .non_fatal();
-            Ok(RebindOutcome::AppliedNotSaved { file_path, reason })
-        },
-    }
+        let written = write_managed_config_fragment(session_data, &save.fragment)
+            .unwrap_or_else(|error| Err((None, format!("{error:#}"), WriteFailureKind::OutputIo)));
+        #[cfg(test)]
+        if let Some(hook) = AFTER_GUARDED_WRITE.take() {
+            hook();
+        }
+        match written {
+            Ok(_) => {
+                // The file is written whatever happens to the delivery.
+                with_session_mut(session_data, |session| {
+                    session.commit_saved_rebind(save.saved, &save.changes, Some(client_id))
+                })
+                .and_then(|committed| committed.transpose())
+                .context("marking the saved key rebinding")
+                .map(drop)
+                .non_fatal();
+                Ok(RebindOutcome::Saved)
+            },
+            Err((file_path, reason, _)) => {
+                with_session(session_data, |session| {
+                    session
+                        .report_config_write_failure(file_path.clone(), Some(reason.clone()))
+                        .non_fatal()
+                })
+                .map(drop)
+                .non_fatal();
+                Ok(RebindOutcome::AppliedNotSaved { file_path, reason })
+            },
+        }
+    })
 }
 
 pub(super) async fn report_changes_in_config_file(

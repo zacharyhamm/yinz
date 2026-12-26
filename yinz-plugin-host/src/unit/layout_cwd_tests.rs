@@ -527,3 +527,38 @@ fn plugin_import_returns_tab_ids_in_layout_order() {
         );
     }
 }
+
+/// Default keybindings find layouts where the layout commands do, and the plugin hears of one that
+/// does not load.
+#[test]
+fn default_keybindings_name_layouts_of_the_session() {
+    use super::plugins::register_default_keybindings;
+    let layouts = tempfile::tempdir().unwrap();
+    let (to_server, server) = channels::unbounded();
+    let mut env = crate::test_env::test_env();
+    env.layout_dir = Some(layouts.path().to_path_buf());
+    env.senders.to_server = Some(SenderWithContext::new(to_server));
+    for action in ["NewTab", "OverrideLayout"] {
+        let text = format!(
+            r#"keybinds {{ normal {{ bind "Alt d" {{ {action} {{ layout "dev"; }}; }}; }}; }}"#
+        );
+        let path = layouts.path().join("dev.kdl");
+        let error = register_default_keybindings(&env, text.clone()).unwrap_err();
+        assert!(
+            error.to_string().contains(path.to_str().unwrap()),
+            "{error}"
+        );
+        assert!(server.is_empty());
+        std::fs::write(&path, "layout { pane; }").unwrap();
+        register_default_keybindings(&env, text).unwrap();
+        let Ok((ServerInstruction::RebindKeys { keys_to_rebind, .. }, _)) = server.try_recv()
+        else {
+            panic!("expected the bindings");
+        };
+        let [action] = keys_to_rebind[0].2.as_slice() else {
+            panic!("{keys_to_rebind:?}");
+        };
+        assert_eq!(yinz_bus::route::validate_action_layout(action), Ok(()));
+        std::fs::remove_file(&path).unwrap();
+    }
+}

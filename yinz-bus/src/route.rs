@@ -507,7 +507,17 @@ mod tests;
 
 use yinz_types::input::actions::Action;
 
-pub fn validate_action_layout(
+/// Why an action's layout cannot be opened, if it cannot.
+pub fn validate_action_layout(action: &Action) -> Result<(), String> {
+    if let Some(layout) = action.unresolved_layout() {
+        return Err(format!(
+            "The layout {layout:?} could not be loaded. Run `yinz setup --check` for details."
+        ));
+    }
+    validate_layout_actions(action).map_err(|error| error.to_string())
+}
+
+fn validate_layout_actions(
     action: &Action,
 ) -> Result<(), yinz_types::input::plugins::PluginsConfigError> {
     use yinz_runtime::plugin_location::{

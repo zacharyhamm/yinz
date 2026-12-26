@@ -88,6 +88,10 @@ impl ContextMenu {
         &self.items
     }
 
+    pub fn items_mut(&mut self) -> &mut [ContextMenuItem] {
+        &mut self.items
+    }
+
     pub fn is_empty(&self) -> bool {
         self.items.is_empty()
     }

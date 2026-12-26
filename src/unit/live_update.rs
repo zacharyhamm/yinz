@@ -450,3 +450,14 @@ fn manual_source_commit_requires_pinned_digest_and_source_identity_capability() 
     attached.host = "unrelated".into();
     assert!(!coordinator::manual_commit_matches(&release, &expected, &attached, false).unwrap());
 }
+
+/// The coordinator reads only the environment from the configuration, so a layout that was
+/// removed since the source read it does not stop the update.
+#[test]
+fn an_update_configuration_may_name_a_removed_layout() {
+    let text = r#"env { MODE "kept"; }
+keybinds { normal { bind "Alt d" { NewTab { layout "gone"; }; }; }; }"#;
+    let config = decode_configuration(&yinz_runtime::ConfigSearch::empty(), &text.into()).unwrap();
+    assert_eq!(config.env.inner()["MODE"], "kept");
+    assert_eq!(config.unresolved_layouts().len(), 1);
+}

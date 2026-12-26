@@ -227,9 +227,15 @@ fn named_user_layouts_resolve_in_the_discovered_layout_dir() {
         Some(config),
     )
     .unwrap();
-    // Without the discovered dir the same actions find only builtin layouts.
+    // Without the discovered dir the same actions find only builtin layouts. The session looks up
+    // the layouts of a fragment itself, so only the other action is refused here.
+    yinz_cli::actions::actions_from_cli(action(&["reconfigure", "--kdl", fragment]), local(), None)
+        .unwrap();
+    let parsed = yinz_config::config::Config::from_kdl(fragment, None).unwrap();
+    let [unresolved] = parsed.unresolved_layouts().try_into().unwrap();
+    assert_eq!(unresolved.layout, std::path::Path::new("dev"));
     assert!(yinz_cli::actions::actions_from_cli(
-        action(&["reconfigure", "--kdl", fragment]),
+        action(&["new-tab", "--layout", "dev"]),
         local(),
         None,
     )

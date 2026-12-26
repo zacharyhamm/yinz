@@ -1,0 +1,527 @@
+use super::*;
+use crate::config::{session_layout_dir, ConfigWatchDirs};
+use crate::editor;
+use yinz_runtime::ConfigSearch;
+use yinz_types::configuration::Patch;
+use yinz_types::data::InputMode;
+use yinz_types::keys::KeyWithModifier;
+
+const TAB_LAYOUT: &str = "layout { tab name=\"from-dev\" { pane; }; }\n";
+const BROKEN: &str = "layout {\n    pane {\n";
+const NAMED: [&str; 2] = [
+    r#"NewTab { layout "dev"; name "n"; cwd "/tmp"; }"#,
+    r#"OverrideLayout { layout "dev"; name "n"; cwd "/tmp"; retain_existing_terminal_panes true; }"#,
+];
+
+/// A config dir with an empty `layouts` folder and an `other` folder for `layout_dir`.
+struct Dir(tempfile::TempDir);
+
+impl Dir {
+    fn new() -> Self {
+        let dir = Self(tempfile::tempdir().unwrap());
+        for folder in ["layouts", "other", "config.d"] {
+            std::fs::create_dir(dir.0.path().join(folder)).unwrap();
+        }
+        dir
+    }
+    fn path(&self, name: &str) -> PathBuf {
+        self.0.path().join(name)
+    }
+    fn write(&self, name: &str, text: &str) {
+        std::fs::write(self.path(name), text).unwrap();
+    }
+    fn remove(&self, name: &str) {
+        std::fs::remove_file(self.path(name)).unwrap();
+    }
+    fn layouts(&self) -> PathBuf {
+        self.path("layouts")
+    }
+    fn parse(&self, text: &str) -> Config {
+        Config::from_kdl_in(text, None, Some(&self.layouts())).unwrap()
+    }
+    fn load(&self) -> Config {
+        Config::load(
+            Some(&self.path("config.kdl")),
+            Some(self.0.path()),
+            false,
+            &ConfigSearch::empty(),
+        )
+        .unwrap()
+    }
+    /// `layout_dir "<other>"`, which the text of a transferred configuration holds too.
+    fn configured(&self) -> String {
+        format!("layout_dir {:?}\n", self.path("other"))
+    }
+}
+
+/// Alt d and a menu item run `action`, beside a binding and an option that must survive.
+fn bound_to(action: &str) -> String {
+    format!(
+        "pane_frames false\n\
+         keybinds {{ normal {{ bind \"Alt d\" {{ {action}; }}; bind \"Alt e\" {{ Copy; }}; }}; }}\n\
+         context_menu {{ \"Dev\" {{ {action}; }}; \"Copy\" {{ Copy; }}; }}\n"
+    )
+}
+
+fn alt(key: char) -> KeyWithModifier {
+    format!("Alt {key}").parse().unwrap()
+}
+
+fn key(config: &Config, key: char) -> Option<Vec<Action>> {
+    config.keybinds.0[&InputMode::Normal]
+        .get(&alt(key))
+        .cloned()
+}
+
+fn item(config: &Config) -> Vec<Action> {
+    let mut items = config.context_menu.items().iter();
+    items
+        .find(|item| item.label == "Dev")
+        .unwrap()
+        .actions
+        .clone()
+}
+
+fn is_unresolved(actions: &[Action]) -> bool {
+    matches!(actions, [action] if action.unresolved_layout() == Some(Path::new("dev")))
+}
+
+/// Whether the one action holds the layout of `TAB_LAYOUT`.
+fn is_loaded(actions: &[Action]) -> bool {
+    match actions {
+        [Action::NewTab { tiled_layout, .. }] => tiled_layout.is_some(),
+        [Action::OverrideLayout { tabs, .. }] => {
+            tabs.len() == 1 && tabs[0].tab_name.as_deref() == Some("from-dev")
+        },
+        _ => false,
+    }
+}
+
+fn no_marker(config: &Config) {
+    assert!(!format!("{config:?}").contains("yinz-parked"));
+}
+
+fn patches(fragment: &str) -> Vec<Patch> {
+    let document: kdl::KdlDocument = fragment.parse().unwrap();
+    editor::patches_from_kdl(&document.nodes()[0]).unwrap()
+}
+
+#[test]
+fn a_layout_that_does_not_load_leaves_only_its_actions_without_one() {
+    for action in NAMED {
+        for (text, reason) in [
+            (None, "layouts/dev.kdl: The layout was not found"),
+            (Some(BROKEN), "layouts/dev.kdl:"),
+            (
+                Some("layout {\n  tab { pane; }\n  tab { pane; }\n}\n"),
+                "Tab layout cannot itself have tabs",
+            ),
+        ] {
+            let dir = Dir::new();
+            if let Some(text) = text {
+                dir.write("layouts/dev.kdl", text);
+            }
+            let config = dir.parse(&bound_to(action));
+            assert_eq!(config.options.pane_frames, Some(false));
+            assert_eq!(key(&config, 'e'), Some(vec![Action::Copy]));
+            assert!(is_unresolved(&key(&config, 'd').unwrap()), "{action}");
+            assert!(is_unresolved(&item(&config)), "{action}");
+
+            let problems = config.layout_problems(Some(&dir.layouts()));
+            let places: Vec<_> = problems
+                .iter()
+                .map(|p| p.unresolved.binding.as_str())
+                .collect();
+            assert_eq!(
+                places,
+                ["Alt d in normal mode", "context menu item \"Dev\""]
+            );
+            for problem in &problems {
+                let text = problem.to_string();
+                assert!(text.contains(reason), "{text}");
+                assert!(text.contains(dir.layouts().to_str().unwrap()), "{text}");
+            }
+
+            let written = config.to_string(false).unwrap();
+            let again = dir.parse(&written);
+            assert_eq!(again.keybinds, config.keybinds, "{written}");
+            assert_eq!(again.context_menu, config.context_menu, "{written}");
+        }
+    }
+}
+
+#[test]
+fn an_error_in_the_action_itself_is_still_refused() {
+    let text = r#"keybinds { normal { bind "Alt d" { NewTab { layout "dev"; }; Nonsense; }; }; }"#;
+    assert!(Config::from_kdl(text, None).is_err());
+}
+
+#[test]
+fn a_default_layout_that_does_not_load_leaves_a_bare_new_tab() {
+    let config = Config::from_kdl(
+        &format!(
+            "default_layout \"gone\"\n{}",
+            bound_to(r#"NewTab { name "n"; }"#)
+        ),
+        None,
+    )
+    .unwrap();
+    assert!(matches!(
+        key(&config, 'd').unwrap().as_slice(),
+        [Action::NewTab { tiled_layout: None, layout_source: None, tab_name: Some(name), .. }]
+            if name == "n"
+    ));
+    assert_eq!(config.layout_problems(None), []);
+}
+
+/// The text of an override is written without a check that it reads back: such a check looks in
+/// no folder, and would find the builtin `compact` or a file that has returned.
+#[test]
+fn an_unresolved_override_is_written_with_every_field() {
+    let dir = Dir::new();
+    dir.write("layouts/compact.kdl", BROKEN);
+    let absolute = dir.path("absolute.kdl");
+    for layout in ["compact", absolute.to_str().unwrap()] {
+        let config = dir.parse(&bound_to(&format!(
+            "OverrideLayout {{ layout {layout:?}; name \"n\"; cwd \"/tmp\"; \
+             retain_existing_terminal_panes true; retain_existing_plugin_panes true; \
+             apply_only_to_active_tab true; }}"
+        )));
+        let bound = key(&config, 'd').unwrap();
+        let [Action::OverrideLayout {
+            tabs,
+            retain_existing_terminal_panes: true,
+            retain_existing_plugin_panes: true,
+            apply_only_to_active_tab: true,
+            unresolved_layout: Some(unresolved),
+        }] = bound.as_slice()
+        else {
+            panic!("{bound:?}");
+        };
+        assert!(tabs.is_empty());
+        assert_eq!(unresolved.layout, Path::new(layout));
+        assert_eq!(unresolved.name.as_deref(), Some("n"));
+        assert_eq!(unresolved.cwd.as_deref(), Some(Path::new("/tmp")));
+
+        std::fs::write(&absolute, TAB_LAYOUT).unwrap();
+        let written = config.to_string(false).unwrap();
+        std::fs::remove_file(&absolute).unwrap();
+        assert_eq!(dir.parse(&written).keybinds, config.keybinds, "{written}");
+        // A live update and a client resume keep it unresolved even while the file is there.
+        std::fs::write(&absolute, TAB_LAYOUT).unwrap();
+        let sent = config.to_transfer_string(Some(&dir.layouts())).unwrap();
+        std::fs::write(dir.path("layouts/compact.kdl"), TAB_LAYOUT).unwrap();
+        assert_eq!(dir.parse(&sent).keybinds, config.keybinds, "{sent}");
+        dir.write("layouts/compact.kdl", BROKEN);
+        std::fs::remove_file(&absolute).unwrap();
+    }
+}
+
+/// The edits that leave Alt d and the menu item alone.
+const UNRELATED: [&str; 5] = [
+    r#"configuration_edits { set "mouse_mode" { mouse_mode false; }; }"#,
+    r#"configuration_edits { set "keybinds" "normal" "bind:[\"Alt e\"]" { bind "Alt e" { Quit; }; }; }"#,
+    r#"configuration_edits { remove "keybinds" "normal" "bind:[\"Alt e\"]"; }"#,
+    r#"configuration_edits { reset "keybinds" "normal" "bind:[\"Alt d\"]"; }"#,
+    r#"configuration_edits { set "context_menu" "Copy" { "Copy" { Quit; }; }; }"#,
+];
+
+#[test]
+fn an_edit_keeps_every_other_layout_as_it_is() {
+    for action in NAMED {
+        // Loaded, with the file removed afterwards or not.
+        for removed in [false, true] {
+            let dir = Dir::new();
+            dir.write("layouts/dev.kdl", TAB_LAYOUT);
+            let config = dir.parse(&bound_to(action));
+            assert!(is_loaded(&key(&config, 'd').unwrap()), "{action}");
+            if removed {
+                dir.remove("layouts/dev.kdl");
+            }
+            for edit in UNRELATED {
+                let edited =
+                    editor::apply_in(&config, &patches(edit), Some(&dir.layouts())).unwrap();
+                assert_eq!(key(&edited, 'd'), key(&config, 'd'), "{action} {edit}");
+                assert_eq!(item(&edited), item(&config), "{action} {edit}");
+                no_marker(&edited);
+            }
+        }
+        // Not loaded, with the file restored afterwards, or present only in the config dir.
+        for configured in [false, true] {
+            let dir = Dir::new();
+            let mut text = bound_to(action);
+            if configured {
+                dir.write("layouts/dev.kdl", TAB_LAYOUT);
+                text.insert_str(0, &dir.configured());
+            }
+            let config = dir.parse(&text);
+            assert!(is_unresolved(&key(&config, 'd').unwrap()), "{action}");
+            dir.write("layouts/dev.kdl", TAB_LAYOUT);
+            for edit in UNRELATED {
+                let edited =
+                    editor::apply_in(&config, &patches(edit), Some(&dir.layouts())).unwrap();
+                assert_eq!(key(&edited, 'd'), key(&config, 'd'), "{action} {edit}");
+                assert_eq!(item(&edited), item(&config), "{action} {edit}");
+                no_marker(&edited);
+                edited.to_string(false).unwrap();
+            }
+        }
+    }
+}
+
+#[test]
+fn an_edit_of_the_layout_binding_itself_counts() {
+    let dir = Dir::new();
+    // A tab name in the layout would win over the one in the binding.
+    dir.write("layouts/dev.kdl", "layout { pane; }");
+    let layouts = dir.layouts();
+    let edit = |config: &Config, text: &str| {
+        let edited = editor::apply_in(config, &patches(text), Some(&layouts)).unwrap();
+        no_marker(&edited);
+        edited
+    };
+    for action in NAMED {
+        let config = dir.parse(&bound_to(action));
+        let bind = r#""keybinds" "normal" "bind:[\"Alt d\"]""#;
+        let set = format!(
+            r#"configuration_edits {{ set {bind} {{ bind "Alt d" {{ NewTab {{ layout "dev"; name "x"; }}; }}; }}; }}"#
+        );
+        let edited = edit(&config, &set);
+        assert!(matches!(
+            key(&edited, 'd').unwrap().as_slice(),
+            [Action::NewTab { tab_name: Some(name), tiled_layout: Some(_), .. }] if name == "x"
+        ));
+        let removed = edit(
+            &config,
+            &format!("configuration_edits {{ remove {bind}; }}"),
+        );
+        assert_eq!(key(&removed, 'd'), None);
+        let mode = r#"configuration_edits { set "keybinds" "normal" { normal { bind "Alt d" { Quit; }; }; }; }"#;
+        assert_eq!(key(&edit(&config, mode), 'd'), Some(vec![Action::Quit]));
+    }
+    // A patch that goes inside the binding reads the rest of it as text.
+    let config = dir.parse(&bound_to(r#"NewTab { layout "dev"; }"#));
+    let inside = r#"configuration_edits { set "keybinds" "normal" "bind:[\"Alt d\"]" "NewTab" "name" { name "x"; }; }"#;
+    assert!(matches!(
+        key(&edit(&config, inside), 'd').unwrap().as_slice(),
+        [Action::NewTab { tab_name: Some(name), tiled_layout: Some(_), .. }] if name == "x"
+    ));
+}
+
+/// What an earlier read found is carried along, also where the folder of the client differs.
+#[test]
+fn an_edit_that_was_read_once_is_not_read_again() {
+    let dir = Dir::new();
+    dir.write("layouts/dev.kdl", TAB_LAYOUT);
+    for action in NAMED {
+        let edit = patches(&format!(
+            r#"configuration_edits {{
+                set "keybinds" "normal" "bind:[\"Alt d\"]" {{ bind "Alt d" {{ {action}; }}; }}
+                set "context_menu" "Dev" {{ "Dev" {{ {action}; }}; }}
+            }}"#
+        ));
+        let base = dir.parse(&bound_to("Copy"));
+        let source = editor::apply_in(&base, &edit, Some(&dir.layouts())).unwrap();
+        assert!(is_loaded(&key(&source, 'd').unwrap()), "{action}");
+        let elsewhere = dir.parse(&format!("{}{}", dir.configured(), bound_to("Quit")));
+        let layouts = dir.layouts();
+        let read = editor::apply_in(&elsewhere, &edit, Some(&layouts)).unwrap();
+        assert!(is_unresolved(&key(&read, 'd').unwrap()));
+        let carried = editor::apply_from(&elsewhere, &edit, Some(&layouts), &source).unwrap();
+        assert_eq!(key(&carried, 'd'), key(&source, 'd'), "{action}");
+        assert_eq!(item(&carried), item(&source), "{action}");
+    }
+}
+
+#[test]
+fn a_drop_in_with_edits_loads_beside_a_layout_action() {
+    let edit = r#"configuration_edits {
+        set "keybinds" "normal" "bind:[\"Alt e\"]" { bind "Alt e" { Quit; }; }
+        set "context_menu" "Copy" { "Copy" { Quit; }; }
+    }
+    pane_frames false
+"#;
+    for action in NAMED {
+        for later_dir in [false, true] {
+            let dir = Dir::new();
+            dir.write(
+                "config.kdl",
+                &bound_to(action).replace("pane_frames false", ""),
+            );
+            dir.write("config.d/yinz-managed.kdl", edit);
+            if later_dir {
+                dir.write("config.d/zz.kdl", &dir.configured());
+            }
+            for (text, loaded) in [(TAB_LAYOUT, true), (BROKEN, false)] {
+                dir.write("layouts/dev.kdl", text);
+                let config = dir.load();
+                assert_eq!(config.options.pane_frames, Some(false), "{action}");
+                assert_eq!(key(&config, 'e'), Some(vec![Action::Quit]), "{action}");
+                for actions in [key(&config, 'd').unwrap(), item(&config)] {
+                    assert_eq!(is_loaded(&actions), loaded, "{action} {actions:?}");
+                    assert_eq!(is_unresolved(&actions), !loaded, "{action} {actions:?}");
+                }
+                no_marker(&config);
+            }
+        }
+    }
+}
+
+/// The binding is in the managed drop-in itself. It stays, and later saves still work.
+#[test]
+fn a_managed_binding_whose_layout_is_missing_keeps_the_drop_in() {
+    for action in NAMED {
+        let dir = Dir::new();
+        dir.write("config.kdl", "");
+        let drop_ins = dir.path("config.d");
+        let edit = format!(
+            r#"configuration_edits {{ set "keybinds" "normal" "bind:[\"Alt d\"]" {{ bind "Alt d" {{ {action}; }}; }}; }}
+pane_frames false"#
+        );
+        dir.write("config.d/yinz-managed.kdl", &edit);
+        let config = dir.load();
+        assert!(is_unresolved(&key(&config, 'd').unwrap()), "{action}");
+        assert_eq!(config.options.pane_frames, Some(false));
+        Config::write_managed_fragment(&drop_ins, "mouse_mode false").unwrap();
+        let config = dir.load();
+        assert!(is_unresolved(&key(&config, 'd').unwrap()), "{action}");
+        assert_eq!(config.options.mouse_mode, Some(false));
+        dir.write("layouts/dev.kdl", TAB_LAYOUT);
+        assert!(is_loaded(&key(&dir.load(), 'd').unwrap()), "{action}");
+    }
+}
+
+#[test]
+fn a_transfer_keeps_what_was_loaded_and_what_was_not() {
+    for action in NAMED {
+        // Unresolved in the configured folder, although both folders have the file by then.
+        let dir = Dir::new();
+        let config = dir.parse(&format!("{}{}", dir.configured(), bound_to(action)));
+        dir.write("layouts/dev.kdl", TAB_LAYOUT);
+        dir.write("other/dev.kdl", TAB_LAYOUT);
+        let sent = config.to_transfer_string(Some(&dir.layouts())).unwrap();
+        let received = dir.parse(&sent);
+        assert_eq!(received.keybinds, config.keybinds, "{sent}");
+        assert_eq!(received.context_menu, config.context_menu, "{sent}");
+        assert_eq!(
+            received.to_transfer_string(Some(&dir.layouts())).unwrap(),
+            sent
+        );
+    }
+    // Loaded from the session's folder before an option named another one. `compact` must not
+    // become the builtin layout.
+    for name in ["dev", "compact"] {
+        let dir = Dir::new();
+        dir.write(&format!("layouts/{name}.kdl"), TAB_LAYOUT);
+        let action = format!("NewTab {{ layout {name:?}; }}");
+        let mut config = dir.parse(&bound_to(&action));
+        config.options.layout_dir = Some(dir.path("other"));
+        assert!(is_loaded(&key(&config, 'd').unwrap()));
+        let sent = config.to_transfer_string(Some(&dir.layouts())).unwrap();
+        let received = dir.parse(&sent);
+        assert_eq!(received.keybinds, config.keybinds, "{sent}");
+        assert_eq!(received.context_menu, config.context_menu, "{sent}");
+    }
+}
+
+#[test]
+fn a_transfer_does_not_take_another_layout_of_the_same_name() {
+    let dir = Dir::new();
+    dir.write(
+        "layouts/dev.kdl",
+        "layout { tab name=\"wrong\" { pane; }; }",
+    );
+    dir.write("other/dev.kdl", TAB_LAYOUT);
+    let text = format!(
+        "{}{}",
+        dir.configured(),
+        bound_to(r#"NewTab { layout "dev"; }"#)
+    );
+    let config = dir.parse(&text);
+    assert!(is_loaded(&key(&config, 'd').unwrap()));
+    dir.remove("other/dev.kdl");
+    let sent = config.to_transfer_string(Some(&dir.layouts())).unwrap();
+    assert!(
+        is_unresolved(&key(&dir.parse(&sent), 'd').unwrap()),
+        "{sent}"
+    );
+}
+
+#[test]
+fn only_a_transfer_notes_how_a_layout_was_read() {
+    let dir = Dir::new();
+    dir.write("layouts/dev.kdl", TAB_LAYOUT);
+    let layouts = dir.layouts();
+    let loaded = dir.parse(&bound_to(r#"NewTab { layout "dev"; }"#));
+    // No option names another folder, so the reader finds the layout by itself.
+    assert_eq!(
+        loaded.to_transfer_string(Some(&layouts)).unwrap(),
+        loaded.to_string(false).unwrap()
+    );
+    let unresolved = dir.parse(&bound_to(r#"NewTab { layout "gone"; }"#));
+    assert!(unresolved
+        .to_transfer_string(Some(&layouts))
+        .unwrap()
+        .contains("layout_unresolved true"));
+    let written = unresolved.to_string(false).unwrap();
+    assert!(!written.contains("layout_unresolved"), "{written}");
+    let document = format!("{:?}", editor::document(&unresolved).unwrap());
+    assert!(!document.contains("layout_unresolved"), "{document}");
+}
+
+/// A layout given as text looks only in a configured folder, and a file can return between the
+/// read and the report. The binding is refused either way, so the report names it.
+#[test]
+fn a_layout_that_loads_now_is_still_reported() {
+    let dir = Dir::new();
+    let config = Config::from_kdl(&bound_to(NAMED[0]), None).unwrap();
+    dir.write("layouts/dev.kdl", TAB_LAYOUT);
+    let problems = config.layout_problems(Some(&dir.layouts()));
+    let text = problems[0].to_string();
+    for part in [
+        "Alt d in normal mode",
+        dir.path("layouts/dev.kdl").to_str().unwrap(),
+        "loads now",
+        "absolute path",
+    ] {
+        assert!(text.contains(part), "{text}");
+    }
+}
+
+#[test]
+fn a_saved_fragment_applies_where_its_layout_is_missing() {
+    let dir = Dir::new();
+    dir.write("layouts/dev.kdl", TAB_LAYOUT);
+    let dirs = ConfigWatchDirs::Session {
+        config_dir: Some(dir.0.path().into()),
+        search: ConfigSearch::empty(),
+    };
+    assert_eq!(
+        dirs.layout_dir(),
+        session_layout_dir(Some(dir.0.path()), &ConfigSearch::empty())
+    );
+    let peer = dir.parse(&dir.configured());
+    let replayed = dirs
+        .replay_saved_settings(None, &peer, &bound_to(NAMED[0]))
+        .unwrap();
+    assert!(is_unresolved(&key(&replayed, 'd').unwrap()));
+    assert_eq!(key(&replayed, 'e'), Some(vec![Action::Copy]));
+}
+
+#[test]
+fn awaited_layouts_heal_once_and_then_only_after_a_change() {
+    let dir = Dir::new();
+    let config = dir.parse(&bound_to(NAMED[0]));
+    let layouts = Some(dir.layouts());
+    let mut awaited = AwaitedLayouts::of(&config, layouts.clone(), &AwaitedLayouts::default());
+    assert!(!awaited.can_heal());
+    dir.write("layouts/dev.kdl", BROKEN);
+    assert!(!awaited.can_heal(), "a broken layout does not reload");
+    dir.write("layouts/dev.kdl", TAB_LAYOUT);
+    assert!(awaited.can_heal());
+    // Repaired between the parse and the record: one read, and no more without a change.
+    let mut awaited = AwaitedLayouts::of(&config, layouts.clone(), &AwaitedLayouts::default());
+    assert!(awaited.can_heal());
+    let mut again = AwaitedLayouts::of(&config, layouts, &awaited);
+    assert!(!again.can_heal());
+}

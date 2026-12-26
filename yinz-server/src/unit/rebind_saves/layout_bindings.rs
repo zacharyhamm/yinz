@@ -1,0 +1,409 @@
+//! What becomes of a layout action when something else in the configuration changes. One that was
+//! loaded stays loaded, and one that was not stays so until the configuration is read again.
+use super::*;
+use yinz_bus::route::validate_action_layout;
+use yinz_config::editor::{keybinding_patches, KeybindingChange};
+use yinz_types::configuration::{ConfigurationSnapshot, Destination, Edit, Node};
+
+const DEV: &str = "layout { tab name=\"from-dev\" { pane; }; }";
+const ACTIONS: [&str; 2] = [
+    r#"NewTab { layout "dev"; }"#,
+    r#"OverrideLayout { layout "dev"; retain_existing_terminal_panes true; }"#,
+];
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Layout {
+    /// In the config dir, which nothing overrides.
+    Loaded,
+    /// In the config dir, while the configuration names a folder without it.
+    Elsewhere,
+    /// Missing when the configuration was read, and there again before the edit.
+    Returned,
+}
+
+const LAYOUTS: [Layout; 3] = [Layout::Loaded, Layout::Elsewhere, Layout::Returned];
+
+impl Fixture {
+    fn folder(&self, name: &str) -> PathBuf {
+        self.dir.path().join(name)
+    }
+    fn write_dev(&self) {
+        std::fs::write(self.folder("layouts/dev.kdl"), DEV).unwrap();
+    }
+    fn remove_dev(&self) {
+        std::fs::remove_file(self.folder("layouts/dev.kdl")).unwrap();
+    }
+    /// A session of `clients` whose Alt d runs `action`.
+    fn binding(
+        clients: &[ClientId],
+        action: &str,
+        layout: Layout,
+    ) -> (Self, DiskConfigObservation) {
+        let f = Fixture::new(clients);
+        for name in ["layouts", "other", "config.d"] {
+            std::fs::create_dir(f.folder(name)).unwrap();
+        }
+        let mut text = format!(
+            r#"keybinds {{ normal {{ bind "Alt d" {{ {action}; }}; bind "Alt e" {{ Copy; }}; }}; }}"#
+        );
+        if layout == Layout::Elsewhere {
+            text = format!("layout_dir {:?}\n{text}", f.folder("other"));
+        }
+        if layout != Layout::Returned {
+            f.write_dev();
+        }
+        let seed = f.seed(&text);
+        f.write_dev();
+        let (screen, plugin) = (f.screen.len(), f.plugin.len());
+        assert_eq!((screen, plugin), (0, 0));
+        (f, seed)
+    }
+    fn action(&self, client: ClientId, chord: &str) -> Action {
+        let actions = bound(
+            &self.client_config(client).keybinds,
+            InputMode::Normal,
+            chord,
+        );
+        actions.unwrap()[0].clone()
+    }
+    fn edit(&self, destination: Destination, patches: Vec<Patch>) -> ConfigurationSnapshot {
+        reporting_new_layout_problems(&self.session, || {
+            self.with(|s| {
+                let revision = s.configuration_editor(None).unwrap().revision;
+                s.configuration_editor(Some(Edit {
+                    revision,
+                    destination,
+                    patches,
+                    reset: vec![],
+                    preview: false,
+                }))
+            })
+        })
+        .unwrap()
+    }
+    fn notices(&self) -> Vec<String> {
+        let notice = |(instruction, _)| match instruction {
+            ScreenInstruction::Notify(text, ..) => Some(text),
+            _ => None,
+        };
+        self.screen.try_iter().filter_map(notice).collect()
+    }
+    /// What the replacement server of a live update reads for the first client.
+    fn transferred(&self) -> Config {
+        use yinz_types::session_update::{Command, Inventory, Request};
+        self.state.write().unwrap().update_startup_assets = Some(CliAssets {
+            config_dir: Some(self.dir.path().into()),
+            ..Default::default()
+        });
+        let request = Request {
+            token: "test".into(),
+            operation: uuid::Uuid::new_v4().to_string(),
+            command: Command::Inventory,
+        };
+        let result = crate::update::handle(request, CLIENT, &self.state, &self.session).result;
+        let inventory: Inventory = serde_json::from_value(result.unwrap()).unwrap();
+        let layouts = self.folder("layouts");
+        let read = |text: &str| Config::from_kdl_in(text, None, Some(&layouts)).unwrap();
+        read(inventory.configuration.as_str().unwrap());
+        read(&inventory.clients[0].configuration)
+    }
+}
+
+fn mouse_off() -> Vec<Patch> {
+    vec![Patch {
+        reset: false,
+        path: vec!["mouse_mode".into()],
+        node: Some(Node {
+            name: "mouse_mode".into(),
+            arguments: vec![serde_json::json!(false)],
+            properties: Default::default(),
+            children: vec![],
+        }),
+    }]
+}
+
+fn bind(chord: &str, action: Action) -> Vec<Patch> {
+    keybinding_patches(&[KeybindingChange {
+        mode: InputMode::Normal,
+        key: key(chord),
+        actions: Some(vec![action]),
+    }])
+    .unwrap()
+}
+
+/// `action` as it is read where its layout is found.
+fn loaded(f: &Fixture, action: &str) -> Action {
+    let text = format!(r#"keybinds {{ normal {{ bind "Alt d" {{ {action}; }}; }}; }}"#);
+    let config = Config::from_kdl_in(&text, None, Some(&f.folder("layouts"))).unwrap();
+    let action = bound(&config.keybinds, InputMode::Normal, "Alt d").unwrap()[0].clone();
+    assert!(is_loaded(&action));
+    action
+}
+
+fn is_loaded(action: &Action) -> bool {
+    match action {
+        Action::NewTab { tiled_layout, .. } => tiled_layout.is_some(),
+        Action::OverrideLayout { tabs, .. } => tabs.len() == 1,
+        _ => false,
+    }
+}
+
+const CHANGES: [&str; 6] = [
+    "permanent option",
+    "session option",
+    "permanent binding",
+    "session binding",
+    "saved rebind",
+    "guarded rebind",
+];
+
+/// Make one of `CHANGES`, none of which concerns Alt d.
+fn change(f: &Fixture, name: &str) {
+    let rebind = vec![(InputMode::Normal, key("Alt e"), vec![Action::Quit])];
+    match name {
+        "permanent option" => drop(f.edit(Destination::Permanent, mouse_off())),
+        "session option" => drop(f.edit(Destination::Session, mouse_off())),
+        "permanent binding" => {
+            drop(f.edit(Destination::Permanent, bind("Alt e", Action::Quit)));
+        },
+        "session binding" => drop(f.edit(Destination::Session, bind("Alt e", Action::Quit))),
+        "saved rebind" => f.rebind(CLIENT, rebind, vec![], true).unwrap(),
+        "guarded rebind" => {
+            let expected = f.expected(CLIENT);
+            let outcome = f.guarded(CLIENT, (rebind, vec![]), true, expected);
+            assert!(matches!(outcome, RebindOutcome::Saved), "{outcome:?}");
+        },
+        _ => unreachable!(),
+    }
+    let config = f.client_config(CLIENT);
+    if name.ends_with("option") {
+        assert_eq!(config.options.mouse_mode, Some(false), "{name}");
+    } else {
+        assert_eq!(f.action(CLIENT, "Alt e"), Action::Quit, "{name}");
+    }
+}
+
+fn check_changes(action: &str, layout: Layout) {
+    for name in CHANGES {
+        let context = format!("{action} {layout:?} {name}");
+        let (f, seed) = Fixture::binding(&[CLIENT], action, layout);
+        let before = f.action(CLIENT, "Alt d");
+        assert_eq!(is_loaded(&before), layout == Layout::Loaded, "{context}");
+        // The settings editor cannot show a loaded override, and so refuses every edit, also when
+        // only the configuration on disk has it loaded.
+        let has_text = |action: &Action| {
+            !(is_loaded(action) && matches!(action, Action::OverrideLayout { .. }))
+        };
+        let on_disk = bound(&f.reload().keybinds, InputMode::Normal, "Alt d").unwrap();
+        let snapshot = || f.with(|s| s.configuration_editor(None));
+        assert_eq!(snapshot().is_ok(), has_text(&on_disk[0]), "{context}");
+        if !has_text(&on_disk[0]) {
+            let error = snapshot().unwrap_err();
+            assert!(error.contains("cannot be written here"), "{error}");
+            if !name.ends_with("rebind") {
+                continue;
+            }
+        }
+        change(&f, name);
+        assert_eq!(f.action(CLIENT, "Alt d"), before, "{context}");
+        assert_eq!(f.notices(), Vec::<String>::new(), "{context}");
+        let runs = validate_action_layout(&before);
+        assert_eq!(
+            runs.is_ok(),
+            layout == Layout::Loaded,
+            "{context}: {runs:?}"
+        );
+
+        if has_text(&before) {
+            let transferred = f.transferred();
+            let sent = bound(&transferred.keybinds, InputMode::Normal, "Alt d").unwrap();
+            assert_eq!(sent, std::slice::from_ref(&before), "{context}");
+        }
+
+        if !name.starts_with("session") {
+            let echo = f.observe_change(seed, |config| {
+                if name.ends_with("option") {
+                    config.options.mouse_mode == Some(false)
+                } else {
+                    bound(&config.keybinds, InputMode::Normal, "Alt e") == Some(vec![Action::Quit])
+                }
+            });
+            f.drain();
+            handle_disk_change(&f.session, echo).unwrap();
+            let echoes = f.with(|s| s.session_configuration.matched_echoes);
+            // A layout that has returned is news, and not the echo of the change.
+            assert_eq!(echoes, usize::from(layout != Layout::Returned), "{context}");
+            let after = f.action(CLIENT, "Alt d");
+            assert_eq!(is_loaded(&after), layout != Layout::Elsewhere, "{context}");
+        }
+        assert_eq!(snapshot().is_ok(), has_text(&on_disk[0]), "{context}");
+        let rebind = vec![(InputMode::Normal, key("Alt x"), vec![Action::Quit])];
+        f.rebind(CLIENT, rebind, vec![], true).unwrap();
+        assert_eq!(f.action(CLIENT, "Alt x"), Action::Quit, "{context}");
+    }
+}
+
+#[test]
+fn a_change_keeps_a_loaded_new_tab() {
+    check_changes(ACTIONS[0], LAYOUTS[0]);
+}
+#[test]
+fn a_change_keeps_a_new_tab_unresolved_in_the_configured_folder() {
+    check_changes(ACTIONS[0], LAYOUTS[1]);
+}
+#[test]
+fn a_change_leaves_a_returned_new_tab_to_the_reload() {
+    check_changes(ACTIONS[0], LAYOUTS[2]);
+}
+#[test]
+fn a_change_keeps_a_loaded_override() {
+    check_changes(ACTIONS[1], LAYOUTS[0]);
+}
+#[test]
+fn a_change_keeps_an_override_unresolved_in_the_configured_folder() {
+    check_changes(ACTIONS[1], LAYOUTS[1]);
+}
+#[test]
+fn a_change_leaves_a_returned_override_to_the_reload() {
+    check_changes(ACTIONS[1], LAYOUTS[2]);
+}
+
+/// The new binding is the one that the configuration on disk gives, also for a client that looks
+/// elsewhere and with a later drop-in that names another folder.
+#[test]
+fn an_edited_layout_binding_is_loaded_in_every_copy() {
+    let peer = ClientId::new(2);
+    for later_dir in [false, true] {
+        for rebind in [false, true] {
+            let context = format!("later_dir {later_dir}, rebind {rebind}");
+            let (f, _) = Fixture::binding(&[CLIENT, peer], "Quit", Layout::Loaded);
+            let drop_in = format!("layout_dir {:?}", f.folder("other"));
+            if later_dir {
+                std::fs::write(f.folder("config.d/zz.kdl"), &drop_in).unwrap();
+            }
+            let main = std::fs::read_to_string(f.folder("config.kdl")).unwrap();
+            let seed = f.seed(&main);
+            let unsaved = format!("{drop_in}\npane_frames false");
+            f.apply(peer, &unsaved, false, false).unwrap();
+            f.drain();
+            let action = loaded(&f, ACTIONS[0]);
+            let chord = if rebind { "Alt e" } else { "Alt d" };
+            if rebind {
+                let keys = vec![(InputMode::Normal, key(chord), vec![action.clone()])];
+                f.rebind(CLIENT, keys, vec![], true).unwrap();
+            } else {
+                f.edit(Destination::Permanent, bind(chord, action.clone()));
+            }
+            assert_eq!(f.action(CLIENT, chord), action, "{context}");
+            assert_eq!(f.action(peer, chord), action, "{context}");
+            f.with(|s| {
+                let state = &s.session_configuration;
+                for config in [&state.saved_config, state.disk_view.as_ref().unwrap()] {
+                    let copy = bound(&config.keybinds, InputMode::Normal, chord);
+                    assert_eq!(copy, Some(vec![action.clone()]), "{context}");
+                }
+            });
+            let echo = f.observe_change(seed, |config| {
+                bound(&config.keybinds, InputMode::Normal, chord) == Some(vec![action.clone()])
+            });
+            f.drain();
+            handle_disk_change(&f.session, echo).unwrap();
+            let echoes = f.with(|s| s.session_configuration.matched_echoes);
+            assert_eq!(echoes, 1, "{context}");
+            assert!(f.screen_reconfigures().is_empty(), "{context}");
+            let unsaved = f.client_config(peer).options.pane_frames;
+            assert_eq!(unsaved, Some(false), "{context}");
+        }
+    }
+}
+
+/// A session-only binding is read when it is submitted and at a reload, and not in between.
+#[test]
+fn a_session_override_keeps_the_layout_that_it_was_read_with() {
+    let later = ClientId::new(2);
+    for present in [false, true] {
+        let (f, _) = Fixture::binding(&[CLIENT], "Quit", Layout::Loaded);
+        let action = loaded(&f, ACTIONS[0]);
+        if !present {
+            f.remove_dev();
+        }
+        f.edit(Destination::Session, bind("Alt d", action.clone()));
+        let read = f.action(CLIENT, "Alt d");
+        assert_eq!(is_loaded(&read), present);
+        assert_eq!(f.notices().len(), usize::from(!present));
+        if present {
+            f.remove_dev();
+        } else {
+            f.write_dev();
+        }
+        f.edit(Destination::Session, bind("Alt e", Action::Quit));
+        f.edit(Destination::Permanent, mouse_off());
+        assert_eq!(f.action(CLIENT, "Alt d"), read);
+        assert_eq!(f.action(CLIENT, "Alt e"), Action::Quit);
+        f.with(|s| {
+            let state = &mut s.session_configuration;
+            state.set_client_runtime_configuration(later, state.saved_config.clone());
+        });
+        assert_eq!(f.action(later, "Alt d"), read);
+        f.write_dev();
+        let main = f.folder("config.kdl");
+        let text = std::fs::read_to_string(&main).unwrap();
+        std::fs::write(&main, format!("{text}\npane_frames false")).unwrap();
+        handle_disk_change(&f.session, disk(f.reload())).unwrap();
+        for client in [CLIENT, later] {
+            assert_eq!(f.action(client, "Alt d"), action);
+            assert_eq!(f.action(client, "Alt e"), Action::Quit);
+        }
+    }
+}
+
+#[test]
+fn a_mistyped_layout_is_saved_and_reported_once() {
+    for edited in [false, true] {
+        let (f, _) = Fixture::binding(&[CLIENT, ClientId::new(2)], ACTIONS[0], Layout::Loaded);
+        let fragment = r#"keybinds { normal { bind "Alt m" { NewTab { layout "dve"; }; }; }; }"#;
+        if edited {
+            let config = Config::from_kdl(fragment, None).unwrap();
+            let action = bound(&config.keybinds, InputMode::Normal, "Alt m").unwrap()[0].clone();
+            f.edit(Destination::Permanent, bind("Alt m", action));
+        } else {
+            f.apply(CLIENT, fragment, true, false).unwrap();
+        }
+        let notices = f.notices();
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        for part in ["Alt m in normal mode", "layouts/dve.kdl", "not found"] {
+            assert!(notices[0].contains(part), "{notices:?}");
+        }
+        change(&f, "permanent option");
+        assert_eq!(f.notices(), Vec::<String>::new());
+        assert_eq!(f.reload().unresolved_layouts().len(), 1);
+    }
+}
+
+/// An older plugin does not know the field that names the layout, and sends the bare action back.
+#[test]
+fn a_binding_sent_back_by_an_older_plugin_keeps_its_layout() {
+    let (f, _) = Fixture::binding(&[CLIENT], ACTIONS[1], Layout::Returned);
+    let before = f.action(CLIENT, "Alt d");
+    let received = before.without_unresolved_layout().unwrap();
+    assert_eq!(received.unresolved_layout(), None);
+    let mut expected = f.expected(CLIENT);
+    let replace = |actions: &mut Vec<Action>| {
+        for action in actions {
+            if *action == before {
+                action.clone_from(&received);
+            }
+        }
+    };
+    for (_, keys) in &mut expected.keybinds {
+        keys.iter_mut().for_each(|(_, actions)| replace(actions));
+    }
+    let rebind = vec![
+        (InputMode::Normal, key("Alt d"), vec![received.clone()]),
+        (InputMode::Normal, key("Alt e"), vec![Action::Quit]),
+    ];
+    let outcome = f.guarded(CLIENT, (rebind, vec![]), true, expected);
+    assert!(matches!(outcome, RebindOutcome::Saved), "{outcome:?}");
+    assert_eq!(f.action(CLIENT, "Alt d"), before);
+    assert_eq!(f.action(CLIENT, "Alt e"), Action::Quit);
+}

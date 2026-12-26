@@ -820,6 +820,18 @@ pub struct OverrideLayoutAction {
     pub retain_existing_plugin_panes: bool,
     #[prost(bool, tag="4")]
     pub apply_only_to_active_tab: bool,
+    #[prost(message, optional, tag="5")]
+    pub unresolved_layout: ::core::option::Option<UnresolvedLayout>,
+}
+#[allow(clippy::derive_partial_eq_without_eq)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct UnresolvedLayout {
+    #[prost(string, tag="1")]
+    pub layout: ::prost::alloc::string::String,
+    #[prost(string, optional, tag="2")]
+    pub name: ::core::option::Option<::prost::alloc::string::String>,
+    #[prost(string, optional, tag="3")]
+    pub cwd: ::core::option::Option<::prost::alloc::string::String>,
 }
 #[allow(clippy::derive_partial_eq_without_eq)]
 #[derive(Clone, PartialEq, ::prost::Message)]

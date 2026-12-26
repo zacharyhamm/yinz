@@ -768,6 +768,7 @@ pub(super) fn override_layout(
         retain_existing_terminal_panes,
         retain_existing_plugin_panes,
         apply_only_to_active_tab,
+        unresolved_layout: None,
     };
     run_action(env, action, context);
     Ok(())

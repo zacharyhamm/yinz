@@ -497,8 +497,11 @@ fn remote_configuration_resolves_named_layouts_in_the_local_layout_dir() {
     std::fs::write(dir.path().join("layouts/dev.kdl"), "layout { pane; }\n").unwrap();
     let kdl = r#"keybinds { normal { bind "Alt y" { NewTab { layout "dev"; }; }; }; }"#;
     let stdout = serde_json::to_vec(kdl).unwrap();
-    parse_remote_config(&stdout, Some(&dir.path().join("layouts"))).unwrap();
-    assert!(parse_remote_config(&stdout, None).is_err());
+    let found = parse_remote_config(&stdout, Some(&dir.path().join("layouts"))).unwrap();
+    assert_eq!(found.unresolved_layouts(), []);
+    let missing = parse_remote_config(&stdout, None).unwrap();
+    let [unresolved] = missing.unresolved_layouts().try_into().unwrap();
+    assert_eq!(unresolved.layout, std::path::Path::new("dev"));
 }
 
 #[test]

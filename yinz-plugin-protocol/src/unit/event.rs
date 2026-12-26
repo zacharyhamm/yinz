@@ -353,6 +353,7 @@ fn override_layout(tabs: Vec<Swaps>) -> Action {
         retain_existing_terminal_panes: true,
         retain_existing_plugin_panes: false,
         apply_only_to_active_tab: true,
+        unresolved_layout: None,
     }
 }
 

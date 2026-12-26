@@ -228,7 +228,8 @@ fn restored_clients_resolve_named_user_layouts_in_the_session_layout_dir() {
     )
     .unwrap();
     let configuration = source.to_string(false).unwrap();
-    assert!(Config::from_kdl(&configuration, None).is_err());
+    let without_dir = Config::from_kdl(&configuration, None).unwrap();
+    assert_eq!(without_dir.unresolved_layouts().len(), 1);
     let operation = uuid::Uuid::new_v4().to_string();
     let (state, data) = replacement(&operation, dir.path());
     let client = ClientId::from(7);
@@ -258,6 +259,39 @@ fn restored_clients_resolve_named_user_layouts_in_the_session_layout_dir() {
         .get(&(operation, client))
         .expect("client restoration is recorded");
     assert_eq!(restored.keybinds, source.keybinds);
+}
+
+/// The replacement server and its restored clients keep a binding without a layout as it was,
+/// although the file is back, and one whose file has gone does not stop the update.
+#[test]
+fn a_replacement_keeps_the_layouts_of_bindings_as_the_source_had_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let layouts = dir.path().join("layouts");
+    std::fs::create_dir(&layouts).unwrap();
+    std::fs::write(layouts.join("compact.kdl"), "layout {\n").unwrap();
+    std::fs::write(layouts.join("dev.kdl"), "layout { pane; }").unwrap();
+    let source = Config::from_kdl_in(
+        r#"keybinds { normal {
+            bind "Alt a" { OverrideLayout { layout "compact"; name "n"; cwd "/tmp"; }; }
+            bind "Alt b" { NewTab { layout "dev"; }; }
+        }; }"#,
+        None,
+        Some(&layouts),
+    )
+    .unwrap();
+    assert_eq!(source.unresolved_layouts().len(), 1);
+    let assets = CliAssets {
+        config_dir: Some(dir.path().into()),
+        update_configuration: Some(source.to_transfer_string(Some(&layouts)).unwrap()),
+        ..Default::default()
+    };
+    let search = yinz_runtime::ConfigSearch::empty();
+    std::fs::write(layouts.join("compact.kdl"), "layout { pane; }").unwrap();
+    let restored = restore_configuration(&assets, &search).unwrap();
+    assert_eq!(restored.keybinds, source.keybinds);
+    std::fs::remove_file(layouts.join("dev.kdl")).unwrap();
+    let restored = restore_configuration(&assets, &search).unwrap();
+    assert_eq!(restored.unresolved_layouts().len(), 2);
 }
 
 #[test]

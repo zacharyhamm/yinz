@@ -4,6 +4,7 @@ mod overlay_tab_plugins;
 pub mod plugin_text_sizes;
 pub(crate) mod runners;
 mod web;
+use action_layout::LayoutNotes;
 use kdl_layout_parser::KdlLayoutParser;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use strum::IntoEnumIterator;
@@ -34,9 +35,11 @@ use {
 };
 use {yinz_types::input::hooks::HookPoint, yinz_types::input::hooks::Hooks};
 use {
-    yinz_types::input::layout::Layout, yinz_types::input::layout::PluginUserConfiguration,
-    yinz_types::input::layout::RunPlugin, yinz_types::input::layout::RunPluginOrAlias,
-    yinz_types::input::layout::TabLayoutInfo,
+    yinz_types::input::layout::FloatingPaneLayout, yinz_types::input::layout::Layout,
+    yinz_types::input::layout::PluginUserConfiguration, yinz_types::input::layout::RunPlugin,
+    yinz_types::input::layout::RunPluginOrAlias, yinz_types::input::layout::SwapFloatingLayout,
+    yinz_types::input::layout::SwapTiledLayout, yinz_types::input::layout::TabLayoutInfo,
+    yinz_types::input::layout::TiledPaneLayout,
 };
 use {
     yinz_types::input::options::Clipboard, yinz_types::input::options::NotificationPosition,
@@ -1294,8 +1297,12 @@ impl Config {
             };
             layout.default_layout |= edits_select("default_layout");
             layout.layout_dir |= edits_select("layout_dir");
-            config = crate::editor::apply_with(&config, &patches, mode, overlays, |error| {
-                ConfigError::new_kdl_error(error, edits.span().offset(), edits.span().len())
+            let lookup = crate::editor::Lookup {
+                layout_dir,
+                source: None,
+            };
+            config = crate::editor::apply_with(&config, &patches, mode, overlays, lookup, |e| {
+                ConfigError::new_kdl_error(e, edits.span().offset(), edits.span().len())
             })?;
         } else if matches!(overlays, OverlayResolution::Immediate) {
             config.resolved_overlay_tab_plugins().map_err(|error| {
@@ -1322,6 +1329,19 @@ impl Config {
             .to_string())
     }
 
+    /// The configuration for a process that replaces this one. Like `to_string(false)`, and it
+    /// also records what the reader cannot see: that the layout of an action was not loaded, and
+    /// that it was found in the session's `layout_dir` although the options name another one.
+    pub fn to_transfer_string(&self, layout_dir: Option<&Path>) -> Result<String, ConfigError> {
+        let snapshot = self.attachment_snapshot()?;
+        let config = snapshot.as_ref().unwrap_or(self);
+        let notes = LayoutNotes::Transfer {
+            options: &config.options,
+            layout_dir,
+        };
+        Ok(config.to_kdl_with(false, notes)?.to_string())
+    }
+
     /// Only the requested definition crosses into a disposable integration session.
     pub fn test_runner_fragment(name: &str, runner: &crate::config::PluginRunner) -> String {
         let mut doc = KdlDocument::new();
@@ -1333,10 +1353,18 @@ impl Config {
     }
 
     pub(crate) fn to_kdl(&self, add_comments: bool) -> Result<KdlDocument, ConfigError> {
+        self.to_kdl_with(add_comments, LayoutNotes::None)
+    }
+
+    fn to_kdl_with(
+        &self,
+        add_comments: bool,
+        notes: LayoutNotes<'_>,
+    ) -> Result<KdlDocument, ConfigError> {
         let mut document = KdlDocument::new();
 
         let clear_defaults = true;
-        let keybinds = keybinds::to_kdl(&self.keybinds, clear_defaults)?;
+        let keybinds = keybinds::to_kdl_with(&self.keybinds, clear_defaults, notes)?;
         document.nodes_mut().push(keybinds);
 
         if let Some(themes) = self.themes.to_kdl() {
@@ -1367,7 +1395,7 @@ impl Config {
         document.nodes_mut().push(hooks_to_kdl(&self.hooks));
         document
             .nodes_mut()
-            .push(context_menu_to_kdl(&self.context_menu)?);
+            .push(context_menu_to_kdl_with(&self.context_menu, notes)?);
 
         if let Some(ui_config) = self.ui.to_kdl() {
             document.nodes_mut().push(ui_config);
@@ -1588,6 +1616,13 @@ fn context_menu_from_kdl(
 }
 
 pub fn context_menu_to_kdl(context_menu: &ContextMenu) -> Result<KdlNode, NotWritableIn> {
+    context_menu_to_kdl_with(context_menu, LayoutNotes::None)
+}
+
+fn context_menu_to_kdl_with(
+    context_menu: &ContextMenu,
+    notes: LayoutNotes<'_>,
+) -> Result<KdlNode, NotWritableIn> {
     let mut menu_node = KdlNode::new("context_menu");
     let mut children = KdlDocument::new();
     for item in context_menu.items() {
@@ -1603,12 +1638,13 @@ pub fn context_menu_to_kdl(context_menu: &ContextMenu) -> Result<KdlNode, NotWri
         for (index, action) in item.actions.iter().enumerate() {
             // An action with no KDL spelling is an error naming the item, never a line left
             // out - the same rule keybinding serialization follows.
-            let action_node =
-                action::to_kdl(action).map_err(|source| NotWritableIn::ContextMenu {
+            let action_node = action::to_kdl_with(action, notes).map_err(|source| {
+                NotWritableIn::ContextMenu {
                     label: item.label.clone(),
                     index,
                     source,
-                })?;
+                }
+            })?;
             actions.nodes_mut().push(action_node);
         }
         item_node.set_children(actions);
@@ -2230,6 +2266,8 @@ pub fn parse_plugin_user_configuration(
 mod kdl_tests;
 
 pub mod action;
+
+pub(crate) mod action_layout;
 
 pub mod options;
 

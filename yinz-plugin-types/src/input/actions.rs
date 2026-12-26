@@ -25,7 +25,7 @@ use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use crate::position::Position;
@@ -111,6 +111,19 @@ impl FromStr for SearchOption {
 // They might need to be adjusted in the default config
 // as well `../../assets/config/default.yaml`
 /// Actions that can be bound to keys.
+/// The layout reference of an [`Action::OverrideLayout`] whose layout could not be loaded, with
+/// the settings that a loaded layout takes into its tabs.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, Default)]
+pub struct UnresolvedLayout {
+    /// The reference as the configuration names it.
+    pub layout: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<PathBuf>,
+}
+
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(
     Clone,
@@ -383,7 +396,8 @@ pub enum Action {
     UndoRenamePane,
     /// Create a new tab, optionally with a specified tab layout.
     NewTab {
-        /// Explicit KDL layout reference, retained when saving keybindings.
+        /// Explicit KDL layout reference, retained when saving keybindings. With no
+        /// `tiled_layout`, the layout could not be loaded and the action is refused when it runs.
         #[serde(default)]
         layout_source: Option<PathBuf>,
         tiled_layout: Option<TiledPaneLayout>,
@@ -603,6 +617,9 @@ pub enum Action {
         retain_existing_terminal_panes: bool,
         retain_existing_plugin_panes: bool,
         apply_only_to_active_tab: bool,
+        /// Set only when the layout could not be loaded. The action is refused when it runs.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        unresolved_layout: Option<UnresolvedLayout>,
     },
     /// Query all tab names
     QueryTabNames,
@@ -933,6 +950,48 @@ impl Action {
             Action::Copy | Action::CopyLastCommandOutput => true,
             Action::SkipConfirm { action } => action.leaves_clipboard_message(),
             _ => false,
+        }
+    }
+
+    /// The layout that this action names and that could not be loaded. Such an action keeps its
+    /// place in the configuration, and is refused when it runs.
+    pub fn unresolved_layout(&self) -> Option<&Path> {
+        match self {
+            Action::SkipConfirm { action } => action.unresolved_layout(),
+            Action::NewTab {
+                layout_source: Some(layout),
+                tiled_layout: None,
+                ..
+            } => Some(layout),
+            Action::OverrideLayout {
+                unresolved_layout: Some(unresolved),
+                ..
+            } => Some(&unresolved.layout),
+            _ => None,
+        }
+    }
+
+    /// An unresolved `OverrideLayout` as a plugin built before `unresolved_layout` sends it back.
+    /// `None` for every other action.
+    pub fn without_unresolved_layout(&self) -> Option<Action> {
+        match self {
+            Action::SkipConfirm { action } => Some(Action::SkipConfirm {
+                action: Box::new(action.without_unresolved_layout()?),
+            }),
+            Action::OverrideLayout {
+                unresolved_layout: Some(_),
+                ..
+            } => {
+                let mut action = self.clone();
+                if let Action::OverrideLayout {
+                    unresolved_layout, ..
+                } = &mut action
+                {
+                    *unresolved_layout = None;
+                }
+                Some(action)
+            },
+            _ => None,
         }
     }
 

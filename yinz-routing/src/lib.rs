@@ -139,9 +139,7 @@ pub fn route_action_with_key_origin(
     {
         Some("This session is updating Yinz; retry the action after reconnecting.".to_owned())
     } else {
-        yinz_bus::route::validate_action_layout(&action)
-            .err()
-            .map(|error| error.to_string())
+        yinz_bus::route::validate_action_layout(&action).err()
     };
     if let Some(reason) = refusal {
         send_error_to_client(cli_client_id, os_input.as_deref(), &reason);
@@ -1546,6 +1544,8 @@ pub fn route_action_with_key_origin(
             retain_existing_terminal_panes,
             retain_existing_plugin_panes,
             apply_only_to_active_tab,
+            // `validate_action_layout` refused an unresolved layout above.
+            unresolved_layout: _,
         } => {
             let cwd = None;
             let shell = default_shell.clone();

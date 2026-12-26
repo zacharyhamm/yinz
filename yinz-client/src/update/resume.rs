@@ -52,29 +52,41 @@ impl std::fmt::Display for RecordTooLarge {
 }
 impl std::error::Error for RecordTooLarge {}
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone)]
 pub(crate) struct Resume {
     pub operation: String,
     pub source_client: yinz_types::data::ClientId,
     pub cli_args: yinz_cli::args::CliArgs,
-    #[serde(serialize_with = "config_kdl")]
     pub config: yinz_config::config::Config,
+    /// The session's layout dir, which decides how `config` is written. It is not in the record.
+    pub layout_dir: Option<PathBuf>,
     pub options: yinz_types::input::options::Options,
     pub remote_host: Option<String>,
     pub target: SessionConnection,
 }
 
-fn config_kdl<S: serde::Serializer>(
-    config: &yinz_config::config::Config,
-    serializer: S,
-) -> Result<S::Ok, S::Error> {
-    let text = config.to_string(false).map_err(serde::ser::Error::custom)?;
-    serializer.serialize_str(&text)
+impl Serialize for Resume {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let config = self
+            .config
+            .to_transfer_string(self.layout_dir.as_deref())
+            .map_err(serde::ser::Error::custom)?;
+        ResumeFile {
+            operation: self.operation.clone(),
+            source_client: self.source_client,
+            cli_args: self.cli_args.clone(),
+            config,
+            options: self.options.clone(),
+            remote_host: self.remote_host.clone(),
+            target: self.target.clone(),
+        }
+        .serialize(serializer)
+    }
 }
 
 /// A [`Resume`] as written, its configuration still KDL text: layouts its actions name resolve
 /// against the session's layout dir, which only the resumed process can find.
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 struct ResumeFile {
     operation: String,
     source_client: yinz_types::data::ClientId,
@@ -100,6 +112,7 @@ impl Resume {
             source_client: file.source_client,
             cli_args: file.cli_args,
             config,
+            layout_dir,
             options: file.options,
             remote_host: file.remote_host,
             target: file.target,

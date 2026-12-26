@@ -331,3 +331,70 @@ fn named_loader_rejects_changed_conventional_selection_before_bootstrap() {
         .contains("selection changed"));
     assert!(!home.exists());
 }
+
+/// The window and the server read a binding of the layout file with the same folder.
+#[test]
+fn a_native_layout_finds_the_layouts_that_its_own_bindings_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let layouts = dir.path().join("layouts");
+    std::fs::create_dir(&layouts).unwrap();
+    std::fs::write(layouts.join("dev.kdl"), "layout { pane; }").unwrap();
+    let selected = dir.path().join("selected.kdl");
+    std::fs::write(
+        &selected,
+        r#"layout { pane; }
+keybinds { normal { bind "Alt d" { NewTab { layout "dev"; }; }; }; }"#,
+    )
+    .unwrap();
+    let search = yinz_runtime::ConfigSearch::empty();
+    let (layout, window) = crate::config::load_checked_layout_and_config(
+        None,
+        Config::default(),
+        Some(dir.path().into()),
+        None,
+        None,
+        Some(&selected),
+        dir.path().into(),
+        &search,
+    )
+    .unwrap();
+    let assets = CliAssets {
+        layout,
+        config_dir: Some(dir.path().into()),
+        checked_native_layout: true,
+        ..Default::default()
+    };
+    let (server, _) = load_config_and_layout(&assets, &search).unwrap();
+    let (_, choice) = Config::select_named_config(None, Some(dir.path()), &search).unwrap();
+    let selection = yinz_runtime::session_checkpoint::NamedStartup {
+        config: choice.clone(),
+        name: "name".into(),
+        session_info_dir: dir.path().join("checkpoints"),
+        checkpoint: None,
+        force: false,
+    };
+    let assets = CliAssets {
+        config_file_path: choice.main.clone(),
+        config_dir: choice.layer_destination().map(Into::into),
+        ..assets
+    };
+    let (named, _, _) = load_named_startup(&assets, &selection).unwrap();
+    for config in [&window, &server, &named] {
+        let bound = config.keybinds.0[&yinz_types::data::InputMode::Normal].values();
+        let named: Vec<_> = bound
+            .flatten()
+            .filter(|action| {
+                matches!(
+                    action,
+                    yinz_types::input::actions::Action::NewTab {
+                        layout_source: Some(_),
+                        tiled_layout: Some(_),
+                        ..
+                    }
+                )
+            })
+            .collect();
+        assert_eq!(named.len(), 1);
+        assert_eq!(config.unresolved_layouts(), []);
+    }
+}

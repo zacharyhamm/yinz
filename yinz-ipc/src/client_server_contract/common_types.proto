@@ -458,6 +458,13 @@ message OverrideLayoutAction {
   bool retain_existing_terminal_panes = 2;
   bool retain_existing_plugin_panes = 3;
   bool apply_only_to_active_tab = 4;
+  optional UnresolvedLayout unresolved_layout = 5;
+}
+
+message UnresolvedLayout {
+  string layout = 1;
+  optional string name = 2;
+  optional string cwd = 3;
 }
 message QueryTabNamesAction {}
 message BreakPaneAction {}

@@ -13,6 +13,7 @@ use thiserror::Error;
 
 use super::theme::{Themes, UiConfig};
 use crate::kdl::action::NotWritable;
+use crate::layout_problems::AwaitedLayouts;
 use yinz_runtime::home;
 use yinz_runtime::ConfigSearch;
 use yinz_types::envs::EnvironmentVariables;
@@ -2420,7 +2421,7 @@ impl ConfigWatchDirs {
         fragment: &str,
     ) -> Result<Config, ConfigError> {
         let layers = self.layers();
-        let layout_dir = home::get_layout_dir(layers.clone());
+        let layout_dir = self.layout_dir();
         let (settings, _) = Config::parse_config_layer(
             fragment,
             Some(resolved.clone()),
@@ -2442,6 +2443,11 @@ impl ConfigWatchDirs {
     {
         watch_config_file_changes_inner(path, self, Some(previous), callback, || {}, || {}, |_| {})
             .await;
+    }
+
+    /// The `layouts` folder of the session's config dir. See [`session_layout_dir`].
+    pub fn layout_dir(&self) -> Option<PathBuf> {
+        home::get_layout_dir(self.layers())
     }
 
     fn layers(&self) -> Option<PathBuf> {
@@ -2577,6 +2583,9 @@ async fn watch_config_file_changes_inner<F, Fut>(
     let mut dependency_retry_pending = false;
     let mut last_retry_diagnostic = None;
     let mut recover_on_registration = false;
+    let mut awaited_layouts = AwaitedLayouts::default();
+    // Whether something else than a returned layout asked for the pending read.
+    let mut other_reload = false;
     loop {
         // Wait on the main path alone when it is missing. An unusable path still
         // gets a probe and directory watches so an in-place repair is observed.
@@ -2617,6 +2626,11 @@ async fn watch_config_file_changes_inner<F, Fut>(
         let watched_theme_dir = initial_main.as_ref().ok().and_then(|main| {
             match load_config_and_theme_dir(&config_file_path, &dirs, &main.text) {
                 Ok((observation, theme_dir)) => {
+                    awaited_layouts = AwaitedLayouts::of(
+                        &observation.resolved,
+                        dirs.layout_dir(),
+                        &awaited_layouts,
+                    );
                     if seeded || disk_history.previous.is_some() {
                         // Main text alone (e.g. a comment) isn't a change to the seed.
                         recover_on_registration |=
@@ -2663,6 +2677,7 @@ async fn watch_config_file_changes_inner<F, Fut>(
         let main_lost = loop {
             // After a missing main returns, load the full configuration after the
             // directories are registered, so their initial snapshots cannot hide a write.
+            let mut layout_returned = false;
             let reload_layers = if std::mem::take(&mut recover_on_registration) {
                 true
             } else {
@@ -2713,6 +2728,7 @@ async fn watch_config_file_changes_inner<F, Fut>(
                             .is_some_and(|dir| added.contains(&dir));
                         let changed = removed || !added.is_empty();
                         watched_overlay_dirs.extend(added);
+                        layout_returned = awaited_layouts.can_heal();
                         changed || dependency_retry_pending
                     },
                     _ = tokio::time::sleep_until(settle_at.unwrap_or_else(Instant::now)),
@@ -2740,7 +2756,8 @@ async fn watch_config_file_changes_inner<F, Fut>(
                     continue;
                 },
             };
-            if changed || reload_layers {
+            other_reload |= changed || reload_layers;
+            if changed || reload_layers || layout_returned {
                 settle_at = Some(Instant::now() + SETTLE);
                 continue;
             }
@@ -2767,6 +2784,17 @@ async fn watch_config_file_changes_inner<F, Fut>(
                 };
             dependency_retry_pending = false;
             last_retry_diagnostic = None;
+            awaited_layouts =
+                AwaitedLayouts::of(&config.resolved, dirs.layout_dir(), &awaited_layouts);
+            // A reload replaces the unsaved settings of every client, so publish the return of a
+            // layout only if a binding has it now.
+            let unchanged = disk_history.previous.as_ref().is_some_and(|previous| {
+                previous.host_axes == config.host_axes
+                    && previous.resolved.same_settings(&config.resolved)
+            });
+            if !std::mem::take(&mut other_reload) && unchanged {
+                continue;
+            }
             let change = disk_history.classify(read_started, &config, managed_event);
             let startup_axes_only = !change.requires_live_reload;
             match on_config_change(change).await {
@@ -2778,6 +2806,7 @@ async fn watch_config_file_changes_inner<F, Fut>(
                 DiskConfigDelivery::Retry => {
                     // A save overtook this read. Even an identical write may produce
                     // no filesystem event. Settle again against the accepted history.
+                    other_reload = true;
                     settle_at = Some(Instant::now() + SETTLE);
                     continue;
                 },
@@ -2790,6 +2819,7 @@ async fn watch_config_file_changes_inner<F, Fut>(
         // If the directory watcher had to restart mid-settle, the next
         // registration must still publish the pending snapshot.
         recover_on_registration |= settle_at.is_some();
+        other_reload = false;
         if main_lost {
             drop(watcher);
             on_main_lost();
@@ -2879,7 +2909,7 @@ pub(crate) fn configured_layout_dir(
         .map(|d| d.canonicalize().unwrap_or(d))
 }
 
-fn selected_layout_dir(
+pub(crate) fn selected_layout_dir(
     cli_config_options: Option<&Options>,
     config: &Config,
     config_dir: Option<PathBuf>,

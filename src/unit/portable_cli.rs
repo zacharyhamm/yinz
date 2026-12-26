@@ -5296,3 +5296,37 @@ fn legacy_scheme_remote_plugin_start() {
         1
     );
 }
+
+#[test]
+fn a_check_names_each_binding_whose_layout_does_not_load() {
+    let dir = tempfile::tempdir().unwrap();
+    let layouts = dir.path().join("layouts");
+    std::fs::create_dir(&layouts).unwrap();
+    std::fs::write(layouts.join("broken.kdl"), "layout {\n    pane {\n").unwrap();
+    std::fs::write(
+        dir.path().join("config.kdl"),
+        r#"keybinds { normal {
+            bind "Alt a" { NewTab { layout "gone"; }; }
+            bind "Alt b" { OverrideLayout { layout "broken"; }; }
+            bind "Alt c" { NewTab { layout "compact"; }; }
+        }; }"#,
+    )
+    .unwrap();
+    let output = command(dir.path())
+        .arg("--config-dir")
+        .arg(dir.path())
+        .args(["setup", "--check"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{output:?}");
+    assert!(stdout.contains("[CONFIG FILE]: Well defined."), "{stdout}");
+    assert_eq!(stdout.matches("[LAYOUT ERROR]").count(), 2, "{stdout}");
+    for (key, file) in [("Alt a", "gone.kdl"), ("Alt b", "broken.kdl:")] {
+        let line = format!(
+            "[LAYOUT ERROR]: {key} in normal mode: {}",
+            layouts.join(file).display()
+        );
+        assert!(stdout.contains(&line), "{line}\n{stdout}");
+    }
+}

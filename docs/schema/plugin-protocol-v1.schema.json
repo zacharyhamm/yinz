@@ -2244,6 +2244,16 @@
                     "$ref": "#/definitions/TabLayoutInfo"
                   },
                   "type": "array"
+                },
+                "unresolved_layout": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/definitions/UnresolvedLayout"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
                 }
               },
               "required": [
@@ -25230,6 +25240,16 @@
                     "$ref": "#/definitions/TabLayoutInfo"
                   },
                   "type": "array"
+                },
+                "unresolved_layout": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/definitions/UnresolvedLayout"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
                 }
               },
               "required": [
@@ -28746,6 +28766,30 @@
       "maximum": 18446744073709551615,
       "minimum": 0,
       "type": "integer"
+    },
+    "UnresolvedLayout": {
+      "additionalProperties": false,
+      "properties": {
+        "cwd": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "layout": {
+          "type": "string"
+        },
+        "name": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "layout"
+      ],
+      "type": "object"
     },
     "UpdateComparisonValue": {
       "oneOf": [

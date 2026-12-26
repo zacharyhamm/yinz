@@ -393,6 +393,7 @@ pub(super) fn override_layout(later: TabLayoutInfo) -> Action {
         retain_existing_terminal_panes: true,
         retain_existing_plugin_panes: true,
         apply_only_to_active_tab: false,
+        unresolved_layout: None,
     }
 }
 

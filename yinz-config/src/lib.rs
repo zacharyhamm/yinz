@@ -6,6 +6,7 @@ pub mod consts;
 pub mod kdl;
 pub mod layout;
 pub mod layout_diagnostics;
+pub mod layout_problems;
 pub mod permission;
 pub mod plugin_manifest;
 pub mod plugins;

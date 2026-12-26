@@ -1596,3 +1596,57 @@ fn a_broken_selected_theme_is_named_and_its_repair_reloads() {
                 .then_some(())
         });
 }
+
+/// Only the return of the layout reads the configuration again, and an idle session with a broken
+/// binding publishes nothing.
+#[test]
+fn a_binding_heals_when_its_layout_returns() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let main = root.join("config.kdl");
+    let layout = root.join("layouts/dev.kdl");
+    std::fs::create_dir_all(layout.parent().unwrap()).unwrap();
+    std::fs::create_dir(root.join("config.d")).unwrap();
+    let binding = |action: &str| {
+        format!(
+            r#"keybinds {{ normal {{ bind "Alt d" {{ {action} {{ layout "dev"; }}; }}; }}; }}
+terminal {{ padding 1; }}"#
+        )
+    };
+    let edits = r#"configuration_edits { set "mouse_mode" { mouse_mode false; }; }"#;
+    std::fs::write(root.join("config.d/yinz-managed.kdl"), edits).unwrap();
+    let reads = Watched::new(0);
+    for action in ["NewTab", "OverrideLayout"] {
+        std::fs::write(&main, binding(action)).unwrap();
+        let counted = reads.clone();
+        let watching = Watching::start_with_main_read(main.clone(), root.clone(), move |_| {
+            *counted.lock() += 1
+        });
+        let before = *reads.lock();
+        std::fs::write(&layout, "layout {\n    pane {\n").unwrap();
+        // The file that ends the wait is looked at on the same tick as the layout, or later.
+        std::fs::write(root.join("config.d/zz.kdl"), "terminal { padding 2; }").unwrap();
+        watching.expect(None, 2.0, None);
+        let publications = watching.changes.lock().len();
+        assert_eq!(
+            watching.changes.lock()[publications - 1]
+                .config
+                .unresolved_layouts()
+                .len(),
+            1
+        );
+        assert!(*reads.lock() > before);
+        std::fs::write(&layout, "layout { pane; }").unwrap();
+        watching
+            .changes
+            .wait_until("the binding with its layout", WAIT, |changes| {
+                let config = &changes.last()?.config;
+                (config.unresolved_layouts().is_empty() && config.options.mouse_mode == Some(false))
+                    .then_some(())
+            });
+        assert_eq!(watching.changes.lock().len(), publications + 1);
+        drop(watching);
+        std::fs::remove_file(&layout).unwrap();
+        std::fs::remove_file(root.join("config.d/zz.kdl")).unwrap();
+    }
+}

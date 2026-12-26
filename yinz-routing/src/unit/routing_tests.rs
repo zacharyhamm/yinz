@@ -980,6 +980,7 @@ fn only_the_cli_waits_longer_for_a_slow_action() {
                 retain_existing_terminal_panes: false,
                 retain_existing_plugin_panes: false,
                 apply_only_to_active_tab: false,
+                unresolved_layout: None,
             },
             Action::StartOrReloadPlugin {
                 plugin: Default::default(),

@@ -267,3 +267,30 @@ fn a_request_that_panics_does_not_report_success() {
     assert!(panicked.is_err());
     assert_eq!(rx.try_recv().unwrap().exit_status, Some(1));
 }
+
+#[test]
+fn an_action_whose_layout_did_not_load_is_refused() {
+    use yinz_types::input::actions::UnresolvedLayout;
+    let unresolved = Action::OverrideLayout {
+        tabs: vec![],
+        retain_existing_terminal_panes: false,
+        retain_existing_plugin_panes: false,
+        apply_only_to_active_tab: false,
+        unresolved_layout: Some(UnresolvedLayout {
+            layout: "dev".into(),
+            name: None,
+            cwd: None,
+        }),
+    };
+    let confirmed = Action::SkipConfirm {
+        action: Box::new(unresolved.clone()),
+    };
+    for action in [&unresolved, &confirmed] {
+        assert_eq!(
+            validate_action_layout(action).unwrap_err(),
+            "The layout \"dev\" could not be loaded. Run `yinz setup --check` for details."
+        );
+    }
+    let bare = unresolved.without_unresolved_layout().unwrap();
+    assert_eq!(validate_action_layout(&bare), Ok(()));
+}

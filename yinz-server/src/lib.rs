@@ -1233,12 +1233,14 @@ fn edit_configuration(
     let windows = edit
         .as_ref()
         .is_some_and(configuration::saves_window_settings);
-    let result = with_session_mut(session_data, |session| {
-        if edit.is_none() {
-            session.inspect_configuration(theme)
-        } else {
-            session.configuration_editor(edit)
-        }
+    let result = configuration::reporting_new_layout_problems(session_data, || {
+        with_session_mut(session_data, |session| {
+            if edit.is_none() {
+                session.inspect_configuration(theme)
+            } else {
+                session.configuration_editor(edit)
+            }
+        })
     })?
     .unwrap_or_else(|| Err("Session is unavailable".into()));
     let saved = result.is_ok();
@@ -2462,6 +2464,7 @@ fn run_server(
                     info!("FirstClientConnected: client={client_id} session initialized after {:?}, spawning tabs", startup_started.elapsed());
                     let mut runtime_configuration = config.clone();
                     runtime_configuration.options = runtime_config_options.clone();
+                    configuration::log_layout_problems(&config, dirs.layout_dir().as_deref());
                     let seed = session.session_configuration.initialize_config(
                         config.clone(),
                         dirs.clone(),

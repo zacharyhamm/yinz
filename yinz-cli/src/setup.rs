@@ -489,6 +489,11 @@ impl Setup {
         for file in &config.skipped_themes {
             writeln!(&mut message, "[THEME ERROR]: {}", file.message).unwrap();
         }
+        let session_layout_dir =
+            yinz_config::config::session_layout_dir(opts.config_dir.as_deref(), search);
+        for problem in config.layout_problems(session_layout_dir.as_deref()) {
+            writeln!(&mut message, "[LAYOUT ERROR]: {problem}").unwrap();
+        }
         writeln!(&mut message, "[CACHE DIR]: {}", paths.cache_dir().display()).unwrap();
         writeln!(&mut message, "[DATA DIR]: \"{}\"", data_dir.display()).unwrap();
         message.push_str("[BUILTIN PLUGINS]: Rust SDK builtins\n");

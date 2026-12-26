@@ -2620,6 +2620,7 @@ fn a_session_created_after_a_client_update_does_not_get_the_start_layout() {
             source_client: yinz_types::data::ClientId::new(1),
             cli_args,
             config,
+            layout_dir: None,
             options,
             remote_host: None,
             target: SessionConnection {

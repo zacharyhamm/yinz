@@ -114,7 +114,11 @@ pub(crate) fn saves_window_settings(edit: &Edit) -> bool {
 ///
 /// Only what `patches` set is checked, so a bad value that is already there does not block
 /// other edits. `config` is the configuration that they are applied to.
-fn check_usable_values(config: &Config, patches: &[Patch]) -> Result<(), String> {
+fn check_usable_values(
+    config: &Config,
+    patches: &[Patch],
+    layout_dir: Option<&Path>,
+) -> Result<(), String> {
     let sets = |name: &str| {
         patches
             .iter()
@@ -134,7 +138,7 @@ fn check_usable_values(config: &Config, patches: &[Patch]) -> Result<(), String>
         return Ok(());
     }
     let [shell, editor, copy, folder, layouts, plugins, session_name] = checked;
-    let options = editor::apply(config, patches)?.options;
+    let options = editor::apply_in(config, patches, layout_dir)?.options;
     if shell
         && let Some(TerminalAction::RunCommand(command)) =
             thread_bus::default_shell_action(&options)
@@ -260,8 +264,13 @@ fn nodes_at(config: &Config, paths: &[Vec<String>]) -> Result<Vec<Node>, String>
     }
 }
 
-/// `config` with the values that `saved` has at the edited paths.
-fn take_saved(config: &Config, saved: &Config, patches: &[Patch]) -> Result<Config, String> {
+/// `config` with the values that `saved` has at the edited paths, and the layouts it read there.
+fn take_saved(
+    config: &Config,
+    saved: &Config,
+    patches: &[Patch],
+    layout_dir: Option<&Path>,
+) -> Result<Config, String> {
     let mut config = config.clone();
     // Part of a runner is not valid alone, so a table without that runner takes all of it.
     for patch in patches {
@@ -273,7 +282,7 @@ fn take_saved(config: &Config, saved: &Config, patches: &[Patch]) -> Result<Conf
             config.plugin_runners.insert(name.clone(), runner.clone());
         }
     }
-    editor::apply(&config, patches)
+    editor::apply_from(&config, patches, layout_dir, saved)
 }
 
 /// [`Disk::managed`] as it will be once `fragment` has been written.
@@ -398,7 +407,7 @@ impl SessionConfiguration {
                 plugin_runners: runners.clone(),
                 ..Default::default()
             };
-            Ok::<_, String>(take_saved(&table, saved, &patches)?.plugin_runners)
+            Ok::<_, String>(take_saved(&table, saved, &patches, None)?.plugin_runners)
         };
         if let Some(baseline) = &mut self.runner_only_baseline {
             *baseline = take(baseline)?;
@@ -407,8 +416,31 @@ impl SessionConfiguration {
         Ok(())
     }
 
+    /// `config` with the session's overrides, whose layouts are the ones that were read when the
+    /// overrides were made.
+    pub(super) fn with_editor_overrides(&self, config: &Config) -> Result<Config, String> {
+        let patches = &self.editor_overrides;
+        if patches.is_empty() {
+            return editor::apply_in(config, patches, None);
+        }
+        let layout_dir = self.layout_dir();
+        match &self.override_source {
+            Some(source) => editor::apply_from(config, patches, layout_dir.as_deref(), source),
+            None => editor::apply_in(config, patches, layout_dir.as_deref()),
+        }
+    }
+
+    /// Read the layouts of all overrides again, for a reload of the configuration.
+    pub(super) fn read_editor_overrides(&mut self) -> Result<(), String> {
+        self.override_source = None;
+        if !self.editor_overrides.is_empty() {
+            self.override_source = Some(self.with_editor_overrides(&self.saved_config)?);
+        }
+        Ok(())
+    }
+
     pub(super) fn apply_editor_overrides(&self, config: Config) -> Config {
-        match editor::apply(&config, &self.editor_overrides) {
+        match self.with_editor_overrides(&config) {
             Ok(config) => config,
             Err(error) => {
                 log::error!("Cannot apply configuration overrides: {error}");
@@ -634,8 +666,11 @@ impl SessionMetaData {
                 ));
             }
         }
-        check_usable_values(&self.session_configuration.saved_config, &edit.patches)?;
-        let now = editor::apply(&staged.saved_config, &staged.editor_overrides)?;
+        let layout_dir = staged.layout_dir();
+        let layout_dir = layout_dir.as_deref();
+        let saved_config = &self.session_configuration.saved_config;
+        check_usable_values(saved_config, &edit.patches, layout_dir)?;
+        let now = staged.with_editor_overrides(saved_config)?;
         let misses_plugin = adds_missing_plugin(&nodes_at(&now, &touched)?, &edit.patches);
         staged
             .editor_overrides
@@ -659,6 +694,15 @@ impl SessionMetaData {
         let mut notice = "Applied to this session, including future clients".to_owned();
         if edit.destination == Destination::Session {
             editor::refuse_held_edits(&self.session_configuration.saved_config, &edit.patches)?;
+            let source = staged
+                .override_source
+                .as_ref()
+                .unwrap_or(&staged.saved_config);
+            let source = editor::apply_in(source, &edit.patches, layout_dir)?;
+            staged.override_source = Some(source);
+        }
+        if staged.editor_overrides.is_empty() {
+            staged.override_source = None;
         }
         let write = if edit.destination == Destination::Permanent {
             let disk = disk.ok_or("Permanent edits require the saved configuration")?;
@@ -687,7 +731,7 @@ impl SessionMetaData {
                     background.plugins.merge(current.aliases.clone());
                 }
                 staged.background_plugins = Some(BackgroundPluginConfiguration::from_config(
-                    &editor::apply(&background, &saved_patches)?,
+                    &editor::apply_from(&background, &saved_patches, layout_dir, &saved)?,
                 ));
             }
             staged.materialize_application_theme_source();
@@ -701,13 +745,13 @@ impl SessionMetaData {
                 .chain(staged.application_theme_source.iter_mut())
                 .chain(staged.disk_view.iter_mut())
             {
-                *config = take_saved(config, &saved, &saved_patches)?;
+                *config = take_saved(config, &saved, &saved_patches, layout_dir)?;
             }
             staged.take_saved_runners(&saved, saved_patches)?;
             notice = "Saved permanently".into();
             if !theme_picker {
                 let (_, previous_saved, _) = disk.preview(&[], &[])?;
-                let expected = editor::apply(&previous_saved, &edit.patches)?;
+                let expected = editor::apply_in(&previous_saved, &edit.patches, layout_dir)?;
                 let expected_nodes = nodes_at(&expected, &touched)?;
                 if edit.patches.iter().any(|p| {
                     find_node(&saved_nodes, &p.path) != find_node(&expected_nodes, &p.path)
@@ -750,7 +794,7 @@ impl SessionMetaData {
                 .map(|_| &ClientId::NONE),
         ) {
             let base = staged.base_client_configuration(client);
-            let effective = editor::apply(&base, &staged.editor_overrides)?;
+            let effective = staged.with_editor_overrides(&base)?;
             if staged.runtime_config.contains_key(client) {
                 staged.editor_effective.insert(*client, effective.clone());
             }
@@ -768,11 +812,8 @@ impl SessionMetaData {
                 changes.push((*client, effective));
             }
         }
-        validate_background_plugins(&editor::apply(
-            &staged.saved_config,
-            &staged.editor_overrides,
-        )?)
-        .map_err(|e| format!("{e:#}"))?;
+        validate_background_plugins(&staged.with_editor_overrides(&staged.saved_config)?)
+            .map_err(|e| format!("{e:#}"))?;
         if misses_plugin {
             notice.push_str("; ");
             notice.push_str(MISSING_PLUGIN);
@@ -829,7 +870,7 @@ impl SessionMetaData {
                         }
                     },
                 )?;
-                self.account_editor_save(&mut staged);
+                Self::account_editor_save(&mut staged, self.disk_source().observe());
                 for (_, config) in &mut changes {
                     config.plugin_runners.clone_from(&staged.runners);
                 }
