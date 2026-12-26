@@ -34,7 +34,11 @@ for the resulting workflows.
   grouped tool activity, and doesn't count unread messages.
 - Reader find operates on the retained source of one event. It can match
   Markdown syntax and cannot recover omitted or redacted content.
-- Drafts belong to the open view. A successful send can replace the agent's
+- Drafts belong to the open view. Focus offers to copy the most recent
+  draft before leaving. Worker views require returning to the parent to
+  send. Stopping the wait cannot guarantee cancellation. Input queued during
+  a send is limited to 64 items and 4096 pasted bytes. Overflow discards the
+  queued follow-up with a warning. A successful send can replace the agent's
   own composer contents. A waiting state alone doesn't establish that sending
   a prompt can answer a provider dialog.
 - The review exercises terminal grids, including narrow widths and Unicode.

@@ -119,6 +119,7 @@ pub struct CommandPalette {
     matcher: Matcher,
     /// Input that arrived while an action was running.
     typed_ahead: VecDeque<TypedAhead>,
+    interrupted_prompt_input: bool,
 }
 
 /// Tells the pages of an open palette apart.
@@ -143,6 +144,7 @@ const LABEL_CELLS: usize = 40;
 /// Limits of the input kept while an action runs.
 const TYPED_AHEAD_ITEMS: usize = 64;
 const TYPED_AHEAD_BYTES: usize = 4096;
+const NO_WAITING: &str = "No matching agents need input";
 
 /// Pages with a table, a document or an agent use this width, and other pages the narrow one.
 const WIDE_COLS: usize = 110;
@@ -638,13 +640,13 @@ impl CommandPalette {
         actions: Vec<Entry>,
         status: String,
     ) {
-        let searching = !self.frame.input.get_text().is_empty();
+        let searching = header.searching;
         let opening = header.clone();
         self.frame.open_agent(
             || opening,
             |agent| {
                 agent.search_mode(searching);
-                agent.newest = !searching && !actions.iter().any(|a| a.id.ends_with(":newer"));
+                agent.newest = !searching && !header.pinned;
                 agent.update(header, events, actions, status);
             },
         );
@@ -709,6 +711,29 @@ impl CommandPalette {
         self.frame
             .agent()
             .and_then(|agent| agent.prompt_text().map(str::to_owned))
+    }
+    /// Focus closes the whole stack, including drafts under a worker or tool view.
+    pub fn unsent_agent_prompt(&self) -> Option<&str> {
+        self.frames
+            .iter()
+            .chain([&self.frame])
+            .rev()
+            .filter_map(PaletteFrame::agent)
+            .filter_map(agent::AgentView::prompt_text)
+            .find(|text| !text.is_empty())
+    }
+
+    pub fn agent_search_pending(&mut self) {
+        let searching = !self.query().is_empty();
+        if let Some(agent) = self.frame.agent_mut() {
+            agent.search_pending(searching);
+        }
+    }
+
+    pub fn agent_history_failed(&mut self) {
+        if let Some(agent) = self.frame.agent_mut() {
+            agent.history_failed();
+        }
     }
     pub fn set_agent_prompt(&mut self, text: &str) {
         if let Some(agent) = self.frame.agent_mut() {
@@ -900,13 +925,6 @@ impl CommandPalette {
         self.frame.selection_explicit = false;
         self.frame.selected = 0;
         self.set_sections(vec![section]);
-    }
-
-    pub fn set_section_status(&mut self, status: Option<String>) {
-        if let Some(section) = self.frame.sections.first_mut() {
-            section.status = status;
-            self.rebuild_entries();
-        }
     }
 
     /// Show the rows of a provider that replaces them while they are on screen. `status_ids`
@@ -1275,6 +1293,7 @@ impl CommandPalette {
         presentations: std::collections::BTreeMap<String, AgentPresentation>,
     ) {
         self.frame.agent_presentations = presentations;
+        self.refresh_waiting_notice();
     }
 
     pub fn description(&self) -> &str {
@@ -1559,6 +1578,7 @@ impl CommandPalette {
         } else {
             None
         };
+        self.refresh_waiting_notice();
     }
 
     fn agent_exact_location_match(&self, entry: &Entry, query: &str) -> bool {
@@ -1652,6 +1672,9 @@ impl CommandPalette {
     }
 
     fn type_ahead(&mut self, input: TypedAhead) {
+        if self.interrupted_prompt_input {
+            return;
+        }
         let bytes = |input: &TypedAhead| match input {
             TypedAhead::Key(_) => 0,
             TypedAhead::Text(text) => text.len(),
@@ -1659,6 +1682,26 @@ impl CommandPalette {
         let held: usize = self.typed_ahead.iter().map(bytes).sum();
         if self.typed_ahead.len() < TYPED_AHEAD_ITEMS && held + bytes(&input) <= TYPED_AHEAD_BYTES {
             self.typed_ahead.push_back(input);
+        } else if self
+            .frame
+            .agent()
+            .is_some_and(|agent| agent.prompt_text().is_some())
+        {
+            // A later Enter must never send a partial instruction. Discard the
+            // entire interrupted edit, including any keys until the reply.
+            self.typed_ahead.clear();
+            self.interrupted_prompt_input = true;
+        }
+    }
+
+    pub fn finish_prompt_wait(&mut self) {
+        if std::mem::take(&mut self.interrupted_prompt_input) {
+            let warning =
+                "Queued input too long. Re-enter the follow-up and review before sending.";
+            let message = self
+                .error_text()
+                .map_or_else(|| warning.to_owned(), |error| format!("{error} {warning}"));
+            self.set_error(message);
         }
     }
 
@@ -2438,7 +2481,18 @@ impl CommandPalette {
         if let Some(index) = next {
             self.select_row(&ResultRow::Entry(index, 0));
         } else if self.frame.error.is_none() {
-            self.set_notice("No matching agents need input".into());
+            self.set_notice(NO_WAITING.into());
+        }
+    }
+
+    fn refresh_waiting_notice(&mut self) {
+        if self.frame.notice.as_deref() == Some(NO_WAITING)
+            && (0..self.frame.matches.len()).any(|i| {
+                self.agent_presentation(i)
+                    .is_some_and(|agent| agent.state == yinz_types::agent::AgentState::Waiting)
+            })
+        {
+            self.frame.notice = None;
         }
     }
 

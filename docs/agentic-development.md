@@ -47,14 +47,17 @@ the current question. On short cards the question takes priority.
 available, and action buttons. Outside the text fields, press `?` for keys,
 `d` for Details, `p` to compose, or `Ctrl+Enter` to focus a live pane.
 Details includes the tracking source. Idle alone does not prove success.
+Worker conversations and their tool views are read-only. Return to the parent
+agent to send a prompt. On an action button, arrows move between actions and
+`Enter` or `Space` runs the selected action, including **Resume**.
 
 | Goal | Keys |
 | --- | --- |
 | Select an event | `↑` / `↓` or `k` / `j` from the collapsed search or messages |
 | Move between loaded prompts | `[` for previous, `]` for next |
 | Review earlier work | `PgUp` / `PgDn` scroll. `Home` selects the first loaded event. Use **Load earlier messages** for more. |
-| Catch up | `End` selects the last loaded event and resumes following on the latest live page. The counter shows the selection and total loaded events. |
-| Search this run | `/`, type the query, then `Enter` to move to results. `Enter` on a hit opens its context. `Esc` clears search in the parent view. |
+| Catch up | In Messages, `End` selects the last loaded event and follows on the latest live page. From an older search hit, choose **Latest / Refresh** to leave the pinned context. A failed live read retries automatically. |
+| Search this run | `/`, type the query, then `Enter` to move to results. Wait for **Searching history…** to finish. `Enter` on a hit opens its context. `Esc` clears search in the parent view. |
 | Read a message or inspect a tool group | `Enter` on the event. In a folded prompt, `j` / `k` move between sections, `Enter` toggles a fold and `v` switches to raw text. |
 | Find inside an open reader | `/` searches the retained source, including folded sections and tool output. Matching is literal and case insensitive. `Enter` or `↓` advances, `↑` goes back. `Esc` restores the prior view and another `Esc` closes the reader. |
 
@@ -63,8 +66,15 @@ if your terminal sends those modifiers. `↵` marks a hard break. `↑` and `↓
 move within the wrapped draft. `Ctrl+r` recalls a past prompt for editing.
 **Plain Enter sends the prompt and can replace a draft in the agent’s own
 composer.** The palette checks the conversation ID before sending. When
-there is no ID, you can draft but cannot send. Focus the pane to check setup.
-A failed submission leaves the draft in the open palette for review.
+there is no ID, you can draft but cannot send. A failed submission leaves
+the draft in the open palette. **Focus** warns before discarding drafts.
+Choose **Copy draft and stay** to copy the full draft. Check the clipboard
+before choosing **Discard and focus** to inspect the pane.
+
+During a send, `Esc` stops waiting. The prompt may already have arrived.
+Check the pane before retrying. An unchanged retry uses the same submission
+ID. Editing the text starts a new submission. If queued input exceeds the
+limit, the palette discards that follow-up and warns you to re-enter it.
 
 ### Archived agents
 

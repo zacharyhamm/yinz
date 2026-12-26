@@ -1228,7 +1228,7 @@ pub(crate) fn read_event(
             .limit(1),
     )
     .map_err(RetainedEventError::Failed)?;
-    let mut entry = agent_proto::agents::rows::entries_from_rows(&fetched)
+    let entry = agent_proto::agents::rows::entries_from_rows(&fetched)
         .remove(id)
         .and_then(|mut entries| entries.pop())
         .ok_or(RetainedEventError::NotFound)?;
@@ -1237,13 +1237,8 @@ pub(crate) fn read_event(
             "Retained event exceeds the store read limit".into(),
         ));
     }
-    if let Some(tool) = &mut entry.tool {
-        tool.bound_payloads(4000);
-        if entry.text.len() > 8000 {
-            entry.text = entry.text.chars().take(2000).collect::<String>()
-                + "\n[incomplete tool preview: use raw archive for retained payload]";
-        }
-    }
+    // Reader find searches the sanitized retained event, including structured
+    // output. Only multi-event pages need the additional preview limits.
     let tool = entry
         .tool
         .as_ref()

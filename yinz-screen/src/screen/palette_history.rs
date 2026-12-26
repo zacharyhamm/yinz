@@ -1,6 +1,7 @@
 use super::{Builtin, Screen};
 use crate::ui::command_palette::{
-    escape_literal, Entry, EntryKind, Field, Form, Outcome, PluginSection, PROMPT_LIBRARY_ACTION,
+    escape_literal, Entry, EntryKind, Field, Form, FormAction, Outcome, PluginSection,
+    PROMPT_LIBRARY_ACTION,
 };
 use crate::ui::prompt_picker;
 use std::collections::{BTreeMap, HashMap};
@@ -224,6 +225,14 @@ fn history_button(id: impl Into<String>, label: impl Into<String>) -> Entry {
     }
 }
 
+fn worker_for(action: &HistoryAction) -> Option<&str> {
+    match action {
+        HistoryAction::Conversation { worker, .. } => worker.as_deref(),
+        HistoryAction::Tools { range, .. } => range.worker.as_deref(),
+        _ => None,
+    }
+}
+
 pub(super) struct Browser {
     live: Option<LiveAgent>,
     action: HistoryAction,
@@ -237,6 +246,7 @@ pub(super) struct Browser {
     usage: Option<yinz_types::agent::control::ProviderUsage>,
     prompt: Option<PromptSubmission>,
     search_return: Option<HistoryAction>,
+    pub(super) read_error: Option<String>,
 }
 
 #[derive(Default)]
@@ -270,7 +280,14 @@ struct PromptSubmission {
 }
 
 impl Browser {
+    fn worker(&self) -> Option<&str> {
+        worker_for(self.search_return.as_ref().unwrap_or(&self.action))
+    }
+
     fn prompt_action(&mut self, session: &SessionName, values: &[String]) -> Option<AgentAction> {
+        if self.worker().is_some() {
+            return None;
+        }
         let live = self.live.as_ref()?;
         if let Some(prompt) = &self.prompt
             && prompt.live.same(live)
@@ -516,12 +533,14 @@ impl Screen {
             entries.push(history_button("history-focus", "Focus"));
             // The target comes from the live pane. Composing needn't wait
             // for the initial archive read.
-            if matches!(
-                action,
-                HistoryAction::Run { .. }
-                    | HistoryAction::Conversation { .. }
-                    | HistoryAction::Tools { .. }
-            ) {
+            if worker_for(&action).is_none()
+                && matches!(
+                    action,
+                    HistoryAction::Run { .. }
+                        | HistoryAction::Conversation { .. }
+                        | HistoryAction::Tools { .. }
+                )
+            {
                 entries.push(history_button("history-prompt", "Send prompt…"));
             }
         }
@@ -538,6 +557,7 @@ impl Screen {
         } else {
             state.widget.set_agent_history(
                 HistoryHeader {
+                    worker: worker_for(&action).map(str::to_owned),
                     peer_session: live
                         .as_ref()
                         .filter(|agent| !agent.current_session)
@@ -576,6 +596,7 @@ impl Screen {
                 usage: None,
                 prompt: None,
                 search_return: None,
+                read_error: None,
             },
         );
         if missing {
@@ -626,6 +647,9 @@ impl Screen {
         let Some(browser) = state.agents.browsers.get_mut(&state.widget.view()) else {
             return;
         };
+        if let Some(error) = browser.read_error.take() {
+            state.widget.resolve_error(&error, None);
+        }
         let mut continuation = None;
         match reply {
             HistoryReply::Reader {
@@ -647,6 +671,8 @@ impl Screen {
                 status,
             } => {
                 let mut rows = rows;
+                header.searching =
+                    matches!(&request, Some(HistoryAction::Run { query, .. }) if !query.is_empty());
                 // Its agent is still there, so resuming would start a second one.
                 if browser.live.is_some() {
                     rows.retain(|row| !matches!(row.action, HistoryAction::Resume { .. }));
@@ -718,13 +744,12 @@ impl Screen {
                     events.sort_by_key(|e| (e.created_at_ms, e.revision));
                     browser.continuation = continuation.clone();
                     rows.retain(|r| !r.id.starts_with("event:"));
-                    let searching = matches!(request,Some(HistoryAction::Run {ref query,..}) if !query.is_empty());
                     for event in &events {
                         rows.push(HistoryRow {
                             id: format!("event:{}", event.revision),
                             label: String::new(),
                             description: String::new(),
-                            action: if searching {
+                            action: if header.searching {
                                 HistoryAction::Hit {
                                     id: id.into(),
                                     revision: event.revision,
@@ -744,6 +769,27 @@ impl Screen {
                         });
                     }
                 }
+                let hit = if let HistoryAction::Hit { revision, .. } = browser.action {
+                    if let Some(action) = &request {
+                        browser.action = action.clone();
+                    }
+                    Some(revision)
+                } else {
+                    None
+                };
+                // Backfill reads have a cursor too. Only the action repeated
+                // by the next tick determines whether End can follow the tail.
+                header.pinned = matches!(
+                    &browser.action,
+                    HistoryAction::Conversation {
+                        before: Some(_),
+                        ..
+                    } | HistoryAction::Tools {
+                        before: Some(_),
+                        ..
+                    }
+                ) || matches!(&browser.action, HistoryAction::Tools { range, .. } if range.end.is_some());
+                header.worker = browser.worker().map(str::to_owned);
                 if let Some(live) = &browser.live {
                     live.header_overlay(&mut header, state.agents.labels.get(&live.id()));
                     header.usage = browser.usage.clone();
@@ -751,7 +797,9 @@ impl Screen {
                 let mut actions = Vec::new();
                 if browser.live.is_some() {
                     actions.push(history_button("history-focus", "Focus"));
-                    actions.push(history_button("history-prompt", "Send prompt…"));
+                    if header.worker.is_none() {
+                        actions.push(history_button("history-prompt", "Send prompt…"));
+                    }
                 }
                 browser.rows.clear();
                 for row in rows {
@@ -778,10 +826,13 @@ impl Screen {
                 state
                     .widget
                     .set_agent_history(header, events, actions, status);
-                if let HistoryAction::Hit { revision, .. } = &browser.action {
-                    state.widget.select_agent_revision(*revision);
-                    if let Some(action) = request.clone() {
-                        browser.action = action;
+                if let Some(revision) = hit {
+                    state.widget.select_agent_revision(revision);
+                    // The context determines where clearing a query should return.
+                    // Apply any edits made during the opening read only now.
+                    if !state.widget.query().is_empty() {
+                        self.refresh_palette_history(client, true);
+                        return;
                     }
                 }
             },
@@ -1001,7 +1052,7 @@ impl Screen {
         }
         browser.continuation = None;
         let action = browser.action.clone();
-        browser.rows.clear();
+        state.widget.agent_search_pending();
         state.widget.set_sections(vec![PluginSection {
             title: "Agents".into(),
             entries: vec![],
@@ -1122,7 +1173,7 @@ impl Screen {
         })
     }
 
-    fn focus_palette_agent(&mut self, client: ClientId, target: LiveAgent) {
+    fn focus_palette_agent(&mut self, client: ClientId, target: LiveAgent, discard: bool) {
         let action = match self.live_agent_focus_action(&target) {
             Ok(action) => action,
             Err(message) => {
@@ -1132,9 +1183,30 @@ impl Screen {
                 return;
             },
         };
-        let Some(state) = self.palette.command_palettes.get(&client) else {
+        let Some(state) = self.palette.command_palettes.get_mut(&client) else {
             return;
         };
+        if !discard && state.widget.unsent_agent_prompt().is_some() {
+            state.agents.cancel();
+            state.agents.step += 1;
+            state
+                .widget
+                .push_view((1 << 63) + state.agents.step, "Unsent draft".into());
+            let mut form = Form::new(
+                "history-copy-draft".into(),
+                "Focus closes the palette and discards unsent drafts. Copy the most recent draft first?".into(),
+                vec![],
+                "Copy draft and stay",
+                true,
+            );
+            form.actions.push(FormAction {
+                id: "history-discard-focus".into(),
+                label: "Discard and focus".into(),
+                description: String::new(),
+            });
+            state.widget.open_form(form);
+            return;
+        }
         let (pane, tab) = (state.context.pane_id, state.context.tab_id);
         self.close_command_palette(client);
         self.dispatch_command_palette_action(pane, tab, action, client, "Focus agent".into());
@@ -1169,7 +1241,8 @@ impl Screen {
             .is_none_or(str::is_empty)
         {
             state.widget.set_error(
-                "Agent has no conversation ID. Draft kept. Focus the pane to check setup.".into(),
+                "Agent has no conversation ID. Draft kept. Choose Focus to copy before leaving."
+                    .into(),
             );
             return;
         }
@@ -1217,10 +1290,47 @@ impl Screen {
             self.refresh_plugin_palette(client, false);
             return true;
         }
+        if let Outcome::Submit { id, .. } = outcome
+            && matches!(id.as_str(), "history-copy-draft" | "history-discard-focus")
+            && matches!(state.widget.form_values(), Some(("history-copy-draft", _)))
+        {
+            state.widget.back();
+            if id == "history-copy-draft" {
+                let result = self
+                    .core
+                    .tabs
+                    .get(&state.context.tab_id)
+                    .context("Original tab unavailable")
+                    .and_then(|tab| {
+                        tab.copy_text_to_clipboard(
+                            state
+                                .widget
+                                .unsent_agent_prompt()
+                                .context("Draft unavailable")?,
+                        )
+                        .context("Copying palette draft")
+                    });
+                match result {
+                    Ok(()) => state.widget.set_notice(
+                        "Draft copy requested. Check the clipboard before leaving.".into(),
+                    ),
+                    Err(error) => state.widget.set_error(format!("Draft kept. {error:#}")),
+                }
+                self.refresh_palette_history(client, false);
+            } else if let Some(live) = state
+                .agents
+                .browsers
+                .get(&state.widget.view())
+                .and_then(|browser| browser.live.clone())
+            {
+                self.focus_palette_agent(client, live, true);
+            }
+            return true;
+        }
         if let Outcome::FocusAgent(id) = outcome {
             if let Some(Builtin::Inspect(agent)) = state.actions.get(id) {
                 let agent = agent.clone();
-                self.focus_palette_agent(client, agent);
+                self.focus_palette_agent(client, agent, false);
             }
             return true;
         }
@@ -1247,7 +1357,7 @@ impl Screen {
         };
         if id == "history-focus" {
             if let Some(live) = browser.live.clone() {
-                self.focus_palette_agent(client, live);
+                self.focus_palette_agent(client, live, false);
             }
             return true;
         }
@@ -1265,6 +1375,8 @@ impl Screen {
                     .widget
                     .agent_page_request(matches!(action, HistoryAction::Run { from: None, .. }));
                 browser.action = action.clone();
+                // Latest from run-wide results leaves the worker or tool scope.
+                browser.search_return = None;
                 state.widget.set_query(String::new());
                 state.widget.clear_error();
                 state.agents.cancel();

@@ -431,11 +431,10 @@ impl Screen {
         let Some(prompts) = picker.prompts.clone() else {
             return;
         };
-        // Enter is disabled until the current ranking arrives. Keep the
-        // previous rows visible but make that delay apparent.
+        // Remove stale choices so progress stays visible even in a long library.
         state
             .widget
-            .set_section_status(Some("Searching prompts…".into()));
+            .set_ranked_section(prompt_picker::section(&[], &[], "Searching prompts…"));
         picker.cancel();
         picker.generation += 1;
         picker.active = Arc::new(AtomicBool::new(true));
@@ -468,8 +467,7 @@ impl Screen {
         let Some(picker) = &state.agents.prompt_picker else {
             return false;
         };
-        // The rows still rank an older query until its results arrive, so a quick Enter after
-        // typing would otherwise overwrite the draft with a prompt nobody searched for.
+        // A delayed activation must still belong to this ranking.
         if picker.shown != picker.generation {
             return true;
         }
@@ -608,6 +606,10 @@ impl Screen {
                 state.widget.set_error(message.into());
             }
             if prompt {
+                state
+                    .widget
+                    .set_error("Prompt may have been sent. Check the pane before retrying.".into());
+                state.widget.finish_prompt_wait();
                 self.schedule_palette_history_tick(client);
             }
             return true;
@@ -692,9 +694,21 @@ impl Screen {
                 }) {
                     state.show_failure(label, &error);
                 } else {
+                    state.widget.agent_history_failed();
+                    if let Some(browser) = state.agents.browsers.get_mut(&state.widget.view()) {
+                        browser.read_error = Some(error.clone());
+                    }
                     state.widget.set_error(error);
                 }
-                if prompt {
+                if prompt
+                    || history_action.is_some_and(|action| {
+                        !matches!(
+                            action,
+                            yinz_bus::command_palette::HistoryAction::Resume { .. }
+                                | yinz_bus::command_palette::HistoryAction::Event { .. }
+                        )
+                    })
+                {
                     self.schedule_palette_history_tick(client);
                 }
             },
@@ -820,6 +834,9 @@ impl Screen {
                     state.show_failure(label, &message);
                 }
             },
+        }
+        if prompt && let Some(state) = self.palette.command_palettes.get_mut(&client) {
+            state.widget.finish_prompt_wait();
         }
     }
 }

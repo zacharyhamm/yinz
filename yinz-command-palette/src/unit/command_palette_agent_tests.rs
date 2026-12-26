@@ -2200,6 +2200,115 @@ fn a_recalled_prompt_shows_each_line_and_remains_editable() {
 }
 
 #[test]
+fn paging_then_shrinking_selects_and_opens_the_visible_revision() {
+    let mut view = view(0);
+    let mut short = events(100);
+    for event in &mut short {
+        event.markdown = format!("Event {}", event.revision);
+    }
+    view.update(header(), short, vec![], String::new());
+    layout(&mut view, 70, 30);
+    key(&mut view, BareKey::PageUp);
+    let (revision, _) = view.anchor.unwrap();
+    assert!(view.events[view.selected].data.revision > revision);
+    let shown = layout(&mut view, 28, 2);
+    assert_eq!(view.events[view.selected].data.revision, revision);
+    assert!(shown
+        .hits
+        .iter()
+        .zip(&shown.selected)
+        .any(|(hit, selected)| *selected
+            && matches!(hit, Some(Hit::Event(i)) if *i == view.selected)));
+    assert_eq!(
+        key(&mut view, BareKey::Enter),
+        Outcome::Activate(format!("history:42:event:{revision}"))
+    );
+}
+
+#[test]
+fn find_restores_the_passage_after_tool_reflow() {
+    let mut view = view(0);
+    view.reader(
+        "tool_result".into(),
+        format!("{}HERE{}needle", "x".repeat(600), "界".repeat(4500)),
+        String::new(),
+    );
+    layout(&mut view, 62, 12);
+    view.scroll(true, 10);
+    assert!(layout(&mut view, 62, 12)
+        .lines
+        .iter()
+        .any(|line| line.text.starts_with("HERE")));
+    key(&mut view, BareKey::Char('/'));
+    view.insert_text(&mut TextInput::default(), "needle");
+    assert!(layout(&mut view, 32, 12)
+        .lines
+        .last()
+        .unwrap()
+        .text
+        .starts_with("1/1"));
+    assert!(view.back(&mut TextInput::default()));
+    let restored = layout(&mut view, 32, 12);
+    assert_eq!(view.reader.as_ref().unwrap().offset, 20);
+    assert!(restored
+        .lines
+        .iter()
+        .any(|line| line.text.starts_with("HERE")));
+}
+
+#[test]
+fn button_help_explains_activation_and_respects_draft_only_mode() {
+    let mut palette = controls_palette(true);
+    let view = palette.frame.agent_mut().unwrap();
+    view.header.live = Some(Default::default());
+    view.focus = Focus::Action(0);
+    key(view, BareKey::Char('?'));
+    let sheet = &view.reader.as_ref().unwrap().source;
+    assert!(sheet.contains("Enter or Space runs the selected action"));
+    assert!(sheet.contains("Collapsed Search or Messages"));
+    assert!(sheet.contains("Draft only"));
+    assert!(!sheet.contains("Enter sends"));
+    assert!(view.back(&mut TextInput::default()));
+    assert_eq!(view.focus, Focus::Action(0));
+}
+
+#[test]
+fn search_before_first_render_restores_the_hit_in_view() {
+    let mut view = view(50);
+    view.select_revision(48);
+    view.search_pending(true);
+    view.search_pending(false);
+    view.newest = true;
+    view.update(header(), events(50), vec![], String::new());
+    let shown = layout(&mut view, 50, 15);
+    assert_eq!(view.selected, 47);
+    assert!(shown
+        .hits
+        .iter()
+        .any(|hit| matches!(hit, Some(Hit::Event(47)))));
+}
+
+#[test]
+fn pending_run_search_has_no_stale_activation_or_hint() {
+    let mut palette = controls_palette(true);
+    press(&mut palette, BareKey::Char('/'));
+    palette.insert_text("needle");
+    palette.agent_search_pending();
+    press(&mut palette, BareKey::Enter);
+    let view = palette.frame.agent_mut().unwrap();
+    let shown = layout(view, 70, 24);
+    assert!(shown
+        .lines
+        .iter()
+        .any(|l| l.text.contains("Searching history")));
+    assert!(!shown
+        .lines
+        .iter()
+        .any(|l| l.text.contains("Enter Context") || l.text.contains("Event 1")));
+    assert_eq!(key(view, BareKey::Enter), Outcome::None);
+}
+
+#[test]
 fn reader_find_includes_tool_output_and_highlights_across_wraps_and_resizes() {
     let mut view = view(0);
     view.reader(

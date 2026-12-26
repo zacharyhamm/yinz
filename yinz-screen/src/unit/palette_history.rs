@@ -74,6 +74,7 @@ fn retained_prompt_identity_changes_with_target_but_survives_metadata_and_run_di
         usage: None,
         prompt: None,
         search_return: None,
+        read_error: None,
     };
     let session = "one".into();
     let values = vec!["continue".into()];
@@ -84,6 +85,15 @@ fn retained_prompt_identity_changes_with_target_but_survives_metadata_and_run_di
         submission_id
     };
     let original = id(browser.prompt_action(&session, &values).unwrap());
+    // A search from a worker must not reuse the parent's submission.
+    browser.search_return = Some(HistoryAction::Conversation {
+        id: "codex:provider-session".into(),
+        worker: Some("bravo".into()),
+        before: None,
+        after_revision: None,
+    });
+    assert!(browser.prompt_action(&session, &values).is_none());
+    browser.search_return = None;
     let live = browser.live.as_mut().unwrap();
     let agent = live.pane.process.agent.as_mut().unwrap();
     agent.state = AgentState::Busy;

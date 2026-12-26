@@ -77,10 +77,11 @@ impl AgentView {
         let mut sections = vec![
             "**Tab / Shift+Tab**  Move between controls. Shortcuts below apply outside text fields.",
             "**/**  Search this run. Enter moves to results. Esc clears the search.",
-            "**↑ ↓ or k j**  Select an event. Enter opens it. Use / inside a reader to find text.",
+            "**Buttons**  Arrows move between actions. Enter or Space runs the selected action, including Resume.",
+            "**Collapsed Search or Messages**  ↑ ↓ or k j select an event. Enter on collapsed Search opens search. In Messages, Enter opens the selection. Use / inside a reader to find text.",
             "**[ and ]**  Jump to the previous or next prompt among loaded events.",
-            "**Home / End**  First or last loaded event. End follows new events on the latest page.",
-            "**PgUp / PgDn**  Scroll a page. Use the buttons below the timeline to load more history.",
+            "**Home / End**  From collapsed Search or Messages, select the first or last event. End follows on the latest live page. On buttons, select the first or last action.",
+            "**PgUp / PgDn**  Scroll from collapsed Search or Messages. Use the buttons below the timeline to load more history.",
         ];
         if self.actions.iter().any(|a| a.id == "history-details") {
             sections.push("**d**  Inspect session details.");
@@ -89,22 +90,29 @@ impl AgentView {
             sections.push("**Ctrl+Enter**  Leave the palette and focus the live pane.");
         }
         if self.prompt_available {
-            sections.push("**p**  Compose a prompt. Ctrl+r recalls a past prompt. Shift+Enter or Alt+Enter inserts a new line. Enter sends and replaces the agent’s draft.");
+            sections.push("**p**  Compose a prompt. Ctrl+r recalls a past prompt. Shift+Enter or Alt+Enter inserts a new line.");
+            sections.push(if self.draft_only() {
+                "Draft only. No conversation ID is available."
+            } else {
+                "Plain Enter sends and can replace the agent’s draft."
+            });
         }
         sections.join("\n\n")
     }
 
+    fn draft_only(&self) -> bool {
+        self.header.live.as_ref().is_some_and(|pane| {
+            pane.process
+                .agent
+                .as_ref()
+                .and_then(|agent| agent.session_id.as_deref())
+                .is_none_or(str::is_empty)
+        })
+    }
+
     pub(super) fn timeline_footer(&self, width: usize) -> MdLine {
         let mut hints = match self.focus {
-            Focus::Prompt
-                if self.header.live.as_ref().is_some_and(|pane| {
-                    pane.process
-                        .agent
-                        .as_ref()
-                        .and_then(|agent| agent.session_id.as_deref())
-                        .is_none_or(str::is_empty)
-                }) =>
-            {
+            Focus::Prompt if self.draft_only() => {
                 vec!["Draft only", "No conversation ID", "Tab Next"]
             },
             Focus::Prompt => vec![
@@ -163,6 +171,15 @@ impl AgentView {
         let mut parts = vec![];
         if self.searching {
             parts.push("Results");
+        } else if self.header.live.is_some() && self.header.pinned {
+            parts.push("Paused");
+            if self
+                .actions
+                .iter()
+                .any(|action| action.id.ends_with(":latest"))
+            {
+                parts.push("Use Latest");
+            }
         } else if self.header.live.is_some() && self.newest {
             parts.push(if self.following {
                 "Following"

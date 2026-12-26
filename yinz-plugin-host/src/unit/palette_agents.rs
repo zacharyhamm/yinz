@@ -3114,6 +3114,11 @@ fn palette_history_keeps_panel_tool_entries_and_opens_full_retained_tools() {
         event_id: None,
     })
     .collect();
+    let result = &mut recorded.entries[2];
+    result.text = format!("retained {}late-marker", "x".repeat(9_000));
+    let output = result.tool.as_mut().unwrap().output.as_mut().unwrap();
+    output.text = format!("{}payload-marker", "y".repeat(9_000));
+    output.original_bytes = output.text.len();
     data.plugin_data()
         .apply(
             project_data::store::SHARED,
@@ -3158,6 +3163,27 @@ fn palette_history_keeps_panel_tool_entries_and_opens_full_retained_tools() {
     assert_eq!(details.len(), 3);
     assert!(details[0].markdown.contains("captured output 1"));
     assert!(details[0].markdown.contains("original_bytes"));
+    let AgentReply::History(HistoryReply::Run { events: hits, .. }) = execute(HistoryAction::Run {
+        id: recorded.id.clone(),
+        from: None,
+        query: "late-marker".into(),
+    }) else {
+        panic!("expected search hits")
+    };
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].revision, 3);
+    assert!(hits[0].truncated);
+    assert!(hits[0].markdown.chars().count() <= agent_proto::run_history::SNIPPET_CHARS + 2);
+    let AgentReply::History(HistoryReply::Reader { markdown, tool, .. }) =
+        execute(HistoryAction::Event {
+            id: recorded.id.clone(),
+            revision: hits[0].revision,
+        })
+    else {
+        panic!("expected exact tool event")
+    };
+    assert!(markdown.ends_with("late-marker"));
+    assert!(tool.contains("payload-marker"));
     let AgentReply::History(HistoryReply::Run {
         events: matches, ..
     }) = execute(HistoryAction::Run {

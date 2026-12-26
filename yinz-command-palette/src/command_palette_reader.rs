@@ -199,6 +199,53 @@ impl Find {
     }
 }
 
+// Find renders its own rows. The original document and section caches still
+// describe the pre-find width when Esc restores the old top row. Count content
+// within that section so soft wraps (which can drop spaces) don't move the reader.
+struct Passage {
+    section: usize,
+    characters: usize,
+}
+
+impl Passage {
+    fn length(line: &MdLine) -> usize {
+        line.text
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .count()
+            .max(1)
+    }
+
+    fn at(lines: &[MdLine], starts: &[usize], offset: usize) -> Self {
+        let section = starts
+            .partition_point(|start| *start <= offset)
+            .saturating_sub(1);
+        let first = starts.get(section).copied().unwrap_or(0);
+        Self {
+            section,
+            characters: lines
+                .iter()
+                .take(offset)
+                .skip(first)
+                .map(Self::length)
+                .sum(),
+        }
+    }
+
+    fn row(mut self, lines: &[MdLine], starts: &[usize]) -> usize {
+        let start = starts.get(self.section).copied().unwrap_or(0);
+        let end = starts.get(self.section + 1).copied().unwrap_or(lines.len());
+        for (row, line) in lines.iter().enumerate().take(end).skip(start) {
+            let len = Self::length(line);
+            if self.characters < len {
+                return row;
+            }
+            self.characters -= len;
+        }
+        end.saturating_sub(1)
+    }
+}
+
 impl Reader {
     pub(super) fn key(&mut self, key: &KeyWithModifier, page: usize, total: usize) {
         let bare = match key.bare_key {
@@ -250,6 +297,9 @@ impl Reader {
         let sections = !self.raw && !self.sections.is_empty();
         let wrapped = if sections {
             if self.width != Some(width) {
+                let passage = self
+                    .width
+                    .map(|_| Passage::at(&self.lines, &self.starts, self.offset));
                 let folded = agent_proto::envelope::wrap_sections(
                     self.section_blocks.iter().map(Vec::as_slice),
                     width,
@@ -257,10 +307,22 @@ impl Reader {
                 self.starts = folded.starts;
                 self.lines = folded.lines;
                 self.width = Some(width);
+                if let Some(passage) = passage {
+                    self.offset = passage.row(&self.lines, &self.starts);
+                }
             }
             &self.lines
         } else {
-            self.document.lines(width)
+            let passage = self
+                .document
+                .width
+                .filter(|old| *old != width)
+                .map(|_| Passage::at(&self.document.lines, &[], self.offset));
+            let lines = self.document.lines(width);
+            if let Some(passage) = passage {
+                self.offset = passage.row(lines, &[]);
+            }
+            lines
         };
         self.offset = self.offset.min(wrapped.len().saturating_sub(page));
         for (row, line) in wrapped.iter().enumerate().skip(self.offset).take(page) {

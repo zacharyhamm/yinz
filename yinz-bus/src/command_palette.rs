@@ -337,6 +337,11 @@ pub struct HistoryRow {
 
 #[derive(Clone, Debug, Default)]
 pub struct HistoryHeader {
+    /// The active refresh cursor stops before the live tail.
+    pub pinned: bool,
+    /// Whether the returned rows are run search hits.
+    pub searching: bool,
+    pub worker: Option<String>,
     /// The Yinz session owning a live peer pane, distinct from a provider conversation ID.
     pub peer_session: Option<String>,
     pub live: Option<yinz_types::data::PaneInfo>,

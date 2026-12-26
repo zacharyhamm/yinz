@@ -1316,3 +1316,17 @@ fn waiting_navigation_wraps_within_matches_and_counts_only_agent_cards() {
     assert_eq!(picker.agents_title(70).text, "Agents · No matches");
     assert_eq!(picker.selected_entry().unwrap().id, "agent-filters");
 }
+
+#[test]
+fn waiting_notice_tracks_refreshed_matches_only() {
+    let mut picker = grouped_palette(true, &[AgentState::Idle]);
+    picker.handle_key(KeyWithModifier::new(BareKey::Tab));
+    assert_eq!(picker.frame.notice.as_deref(), Some(NO_WAITING));
+    let mut presentations = picker.agent_presentations().clone();
+    presentations.get_mut("agent:0").unwrap().state = AgentState::Waiting;
+    picker.set_agent_presentations(presentations.clone());
+    assert!(picker.frame.notice.is_none());
+    picker.set_notice("Other notice".into());
+    picker.set_agent_presentations(presentations);
+    assert_eq!(picker.frame.notice.as_deref(), Some("Other notice"));
+}

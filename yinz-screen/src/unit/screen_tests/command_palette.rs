@@ -5505,6 +5505,9 @@ fn history_typing_preserves_pending_hit_and_event_replies() {
                 break *request;
             }
         };
+        if matches!(action, HistoryAction::Hit { .. }) {
+            palette_key(&mut screen, BareKey::Char('/'));
+        }
         palette_key(&mut screen, BareKey::Char('n'));
         assert!(request.active.load(Ordering::Acquire));
         screen.command_palette_handles_input(&None, b"eedle", false, CLIENT);
@@ -5534,6 +5537,42 @@ fn history_typing_preserves_pending_hit_and_event_replies() {
             reply: Ok(AgentReply::History(reply)),
         });
         let loaded = render_frame_into(&mut screen, &receiver, CLIENT, &mut grid);
+        if matches!(action, HistoryAction::Hit { .. }) {
+            use yinz_bus::command_palette::AgentAction;
+            assert!(
+                loaded.contains("Searching history") && !loaded.contains("Loaded history content"),
+                "{loaded}"
+            );
+            palette_key(&mut screen, BareKey::Enter);
+            palette_key(&mut screen, BareKey::Enter);
+            let query = next();
+            assert!(
+                matches!(&query.action, AgentAction::History(HistoryAction::Run { id, query, .. })
+                if id == "recorded" && query == "needle")
+            );
+            assert!(query.active.load(Ordering::Acquire));
+            screen.plugin_palette_instruction(Instruction::AgentReply {
+                client: CLIENT,
+                opening: query.opening,
+                step: query.step,
+                reply: Ok(AgentReply::History(history_run(history_page_rows(
+                    11..=11,
+                    false,
+                    None,
+                )))),
+            });
+            let results = render_frame_into(&mut screen, &receiver, CLIENT, &mut grid);
+            assert!(
+                results.contains("Enter Context") && results.contains("Event 11"),
+                "{results}"
+            );
+            palette_key(&mut screen, BareKey::Enter);
+            assert!(matches!(
+                next().action,
+                AgentAction::History(HistoryAction::Hit { revision: 11, .. })
+            ));
+            continue;
+        }
         assert!(loaded.contains("Loaded history content"), "{loaded}");
         assert!(!loaded.contains("Loading"), "{loaded}");
     }
@@ -6447,6 +6486,11 @@ fn history_workers_picker_case(live: bool) {
     palette_key(&mut screen, BareKey::Down);
     palette_key(&mut screen, BareKey::Enter);
     let conversation = next();
+    palette_key(&mut screen, BareKey::Char('p'));
+    assert!(screen.palette.command_palettes[&CLIENT]
+        .widget()
+        .agent_prompt_text()
+        .is_none());
     assert!(matches!(
         &conversation.action,
         AgentAction::History(HistoryAction::Conversation {
@@ -6470,6 +6514,15 @@ fn history_workers_picker_case(live: bool) {
     ));
     let frame = render_frame_into(&mut screen, &receiver, CLIENT, &mut grid);
     assert!(frame.contains("Worker message"), "{frame}");
+    assert!(
+        frame.contains("Worker bravo") && frame.contains("Read only"),
+        "{frame}"
+    );
+    palette_key(&mut screen, BareKey::Char('p'));
+    assert!(screen.palette.command_palettes[&CLIENT]
+        .widget()
+        .agent_prompt_text()
+        .is_none());
     if live {
         let worker_view = screen.palette.command_palettes[&CLIENT].widget().view();
         loop {
@@ -7000,6 +7053,15 @@ fn history_latest_polling_case(tools: bool, worker: Option<&str>) {
         }),
     );
     screen.plugin_palette_instruction(reply(&next(), 50));
+    palette_key(&mut screen, BareKey::End);
+    let pinned = render_frame_into(&mut screen, &receiver, CLIENT, &mut grid);
+    assert!(
+        pinned.contains("Paused") && pinned.contains("Use Latest"),
+        "{pinned}"
+    );
+    assert!(!screen.palette.command_palettes[&CLIENT]
+        .widget()
+        .agent_following());
     let delivery = |next| HistoryAction::Conversation {
         id: "run".into(),
         worker: worker.map(str::to_owned),
@@ -7050,6 +7112,9 @@ fn history_latest_polling_case(tools: bool, worker: Option<&str>) {
         if label == "Latest / Refresh" {
             let frame = render_frame_into(&mut screen, &receiver, CLIENT, &mut grid);
             assert!(frame.contains("Event 91"), "{frame}");
+            if !tools {
+                assert!(frame.contains("Following"), "{frame}");
+            }
         }
     }
 }
@@ -7238,8 +7303,26 @@ fn history_opens_at_tail_and_polls_before_explicit_backfill_preserving_manual_sc
         latest.action,
         AgentAction::History(HistoryAction::Run { from: Some(80), .. })
     ));
+    screen.plugin_palette_instruction(Instruction::AgentReply {
+        client: CLIENT,
+        opening: latest.opening,
+        step: latest.step,
+        reply: Err("Temporary read failure".into()),
+    });
+    let failed = render_frame_into(&mut screen, &receiver, CLIENT, &mut grid);
+    assert!(failed.contains("Temporary read failure"), "{failed}");
+    screen.plugin_palette_instruction(next_tick());
+    let latest = next();
+    assert!(matches!(
+        latest.action,
+        AgentAction::History(HistoryAction::Run { from: Some(80), .. })
+    ));
     screen.plugin_palette_instruction(reply(&latest, 80));
     let frame = render_frame_into(&mut screen, &receiver, CLIENT, &mut grid);
+    assert!(
+        frame.contains("Following") && !frame.contains("Temporary read failure"),
+        "{frame}"
+    );
     assert!(frame.contains("Event 109"), "{frame}");
     assert!(frame.contains("Load earlier messages"), "{frame}");
 
@@ -8924,6 +9007,38 @@ fn agent_info_usage_and_prompt_are_scoped_to_the_selected_agent() {
             );
             assert!(!rx.try_iter().any(|(instruction, _)| matches!(instruction,
                 PluginInstruction::PaletteAgent(request) if matches!(request.action, AgentAction::Prompt { .. }))));
+            palette_key(&mut screen, BareKey::Tab);
+            palette_key(&mut screen, BareKey::Enter);
+            let warning = render_frame_into(&mut screen, &receiver, CLIENT, &mut grid);
+            assert!(
+                warning.contains("discards unsent drafts")
+                    && warning.contains("Copy draft and stay"),
+                "{warning}"
+            );
+            palette_key(&mut screen, BareKey::Enter); // Cancel is the default.
+            assert_eq!(
+                screen.palette.command_palettes[&CLIENT]
+                    .widget()
+                    .agent_prompt_text()
+                    .as_deref(),
+                Some("continue\nwith tests")
+            );
+            palette_key(&mut screen, BareKey::Enter);
+            palette_key(&mut screen, BareKey::Down);
+            palette_key(&mut screen, BareKey::Enter);
+            let kept = render_frame_into(&mut screen, &receiver, CLIENT, &mut grid);
+            assert!(kept.contains("Draft copy requested"), "{kept}");
+            assert_eq!(
+                screen.palette.command_palettes[&CLIENT]
+                    .widget()
+                    .agent_prompt_text()
+                    .as_deref(),
+                Some("continue\nwith tests")
+            );
+            palette_key(&mut screen, BareKey::Enter);
+            palette_key(&mut screen, BareKey::Up);
+            palette_key(&mut screen, BareKey::Enter);
+            assert!(!screen.palette.command_palettes.contains_key(&CLIENT));
             continue;
         }
         let prompt_request = loop {
@@ -8936,6 +9051,15 @@ fn agent_info_usage_and_prompt_are_scoped_to_the_selected_agent() {
             matches!(&prompt_request.action, AgentAction::Prompt { pane_id, session_id, submission_id, target_session: None } if *pane_id == pane && session_id.as_deref() == conversation && !submission_id.is_empty())
         );
         assert_eq!(prompt_request.values, vec!["continue\nwith tests"]);
+        // The oversized paste would drop the constraints and replay "Proceed" + Enter.
+        screen.command_palette_handles_input(&None, b"Proceed", false, CLIENT);
+        screen.command_palette_handles_input(
+            &None,
+            "limit scope\n".repeat(500).as_bytes(),
+            false,
+            CLIENT,
+        );
+        palette_key(&mut screen, BareKey::Enter);
         screen.plugin_palette_instruction(Instruction::AgentReply {
             client: CLIENT,
             opening: prompt_request.opening,
@@ -8949,6 +9073,12 @@ fn agent_info_usage_and_prompt_are_scoped_to_the_selected_agent() {
             },
         });
         let frame = render_frame_into(&mut screen, &receiver, CLIENT, &mut grid);
+        assert!(
+            frame.contains("Queued input too long") && !frame.contains("Proceed"),
+            "{frame}"
+        );
+        assert!(!rx.try_iter().any(|(instruction, _)| matches!(instruction,
+            PluginInstruction::PaletteAgent(request) if matches!(request.action, AgentAction::Prompt { .. }))));
         if conversation != Some("rejected") {
             assert!(!frame.contains("continue"), "{frame}");
             assert!(frame.contains("Agent info"), "{frame}");
@@ -9084,11 +9214,13 @@ fn prompt_picker_searches_off_thread_and_fills_the_draft_without_sending() {
     assert_eq!(draft(&screen).as_deref(), Some("my draft"));
     let oversized = "a".repeat(2_600);
     let prompts: Arc<[PromptRecord]> = ["newest", "fix\nthe build", "fix the tests", &oversized]
+        .into_iter()
+        .chain(std::iter::repeat_n("another prompt", 96))
         .map(|text| PromptRecord {
             text: Arc::from(text),
             description: "codex · 1h".into(),
         })
-        .into();
+        .collect();
     // A load finishing after its view closed is ignored.
     screen.plugin_palette_instruction(Instruction::PromptLibraryLoaded {
         client: CLIENT,
@@ -9134,7 +9266,16 @@ fn prompt_picker_searches_off_thread_and_fills_the_draft_without_sending() {
         CLIENT,
     );
     screen.plugin_palette_instruction(next_matches());
+    let receiver = screen_wired_to_server(&mut screen);
+    let mut grid = grid_for_render_snapshot(SIZE);
+    assert!(widget(&screen).selected_entry().is_some());
     screen.command_palette_handles_input(&None, b"fix", false, CLIENT);
+    let pending = render_frame_into(&mut screen, &receiver, CLIENT, &mut grid);
+    assert!(
+        pending.contains("Searching prompts") && !pending.contains("Enter Choose"),
+        "{pending}"
+    );
+    assert!(widget(&screen).selected_entry().is_none());
     // A normal query after an oversized one can still search and accept a prompt.
     let first = next_matches();
     let Instruction::PromptLibraryMatches {
@@ -9296,6 +9437,10 @@ fn agent_prompt_retries_keep_identity_and_unsuccessful_submissions_restart_polli
             palette_key(&mut screen, BareKey::Enter);
             let request = next();
             if failure == "cancelled" {
+                let receiver = screen_wired_to_server(&mut screen);
+                let mut grid = grid_for_render_snapshot(SIZE);
+                let busy = render_frame_into(&mut screen, &receiver, CLIENT, &mut grid);
+                assert!(busy.contains("Esc stops waiting"), "{busy}");
                 palette_key(&mut screen, BareKey::Esc);
                 assert!(!request.active.load(Ordering::Acquire));
                 // A late success after cancelling the wait must not clear the draft.
@@ -9327,6 +9472,7 @@ fn agent_prompt_retries_keep_identity_and_unsuccessful_submissions_restart_polli
             "error" => "Uncertain peer reply",
             "rejected" => "Rejected",
             "dispatch" => "Send prompt:",
+            "cancelled" => "Prompt may have been sent. Check the pane before retrying.",
             _ => "",
         };
         assert!(before.contains(error), "{failure}: {before}");

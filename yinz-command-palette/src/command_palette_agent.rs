@@ -120,6 +120,7 @@ struct BrowsePosition {
     anchor: Option<(u64, usize)>,
     offset: usize,
     following: bool,
+    reveal: bool,
 }
 
 /// `Ctrl r` on the prompt field: asks the screen to open the past-prompt picker.
@@ -276,15 +277,42 @@ impl AgentView {
         }
     }
     pub fn search_mode(&mut self, searching: bool) {
-        if searching && !self.searching {
+        if searching && !self.searching && self.saved_position.is_none() {
             self.saved_position = Some(BrowsePosition {
                 revision: self.events.get(self.selected).map(|e| e.data.revision),
                 anchor: self.anchor,
                 offset: self.offset,
                 following: self.following,
+                reveal: self.reveal,
             });
         }
         self.searching = searching;
+    }
+    pub fn search_pending(&mut self, searching: bool) {
+        self.search_mode(searching);
+        self.events.clear();
+        self.spans.clear();
+        self.selected = 0;
+        self.anchor = None;
+        self.offset = 0;
+        self.newest = false;
+        self.following = false;
+        self.actions
+            .retain(|a| matches!(a.id.as_str(), "history-focus" | "history-details"));
+        if matches!(self.focus, Focus::Action(_)) {
+            self.focus = Focus::Messages;
+        }
+        self.status = if searching {
+            "Searching history…"
+        } else {
+            "Loading history…"
+        }
+        .into();
+    }
+    pub fn history_failed(&mut self) {
+        if self.events.is_empty() {
+            self.status = "History unavailable".into();
+        }
     }
     pub fn update(
         &mut self,
@@ -329,7 +357,8 @@ impl AgentView {
             self.following = saved.following;
             self.anchor = saved.anchor;
             self.offset = saved.offset;
-            self.reveal = false;
+            // The query may have arrived before a newly opened hit was drawn.
+            self.reveal = saved.reveal;
             self.selected = if self.following {
                 self.events.len().saturating_sub(1)
             } else {
@@ -345,6 +374,7 @@ impl AgentView {
                     })
             };
         }
+        self.following &= self.newest;
         self.header = header;
         self.prompt_available = actions.iter().any(|a| a.id == "history-prompt");
         let actions: Vec<_> = actions
@@ -517,6 +547,17 @@ impl AgentView {
                     .map(|e| (e.data.revision, self.offset - self.spans[i].start))
             });
     }
+    fn keep_selection_visible(&mut self) {
+        // A partially visible event remains selectable.
+        let first = self.spans.partition_point(|s| s.end <= self.offset);
+        let past = self
+            .spans
+            .partition_point(|s| s.start < self.offset + self.page)
+            .min(self.events.len());
+        if first < past {
+            self.selected = self.selected.clamp(first, past - 1);
+        }
+    }
     pub fn scroll(&mut self, down: bool, amount: usize) {
         let end = self.total.saturating_sub(self.page);
         if let Some(reader) = &mut self.reader {
@@ -531,16 +572,7 @@ impl AgentView {
             if self.following {
                 self.selected = self.events.len().saturating_sub(1);
             } else {
-                // Keep partial selections. Even when a poll has just added an
-                // event, Enter after paging must target a row on the displayed page.
-                let first = self.spans.partition_point(|s| s.end <= self.offset);
-                let past = self
-                    .spans
-                    .partition_point(|s| s.start < self.offset + self.page)
-                    .min(self.events.len());
-                if first < past {
-                    self.selected = self.selected.clamp(first, past - 1);
-                }
+                self.keep_selection_visible();
             }
             self.reveal = false;
             self.remember_anchor();
@@ -824,11 +856,15 @@ impl AgentView {
             quota: None,
             graphical_header: None,
             title: if self.reader.is_some() {
-                " Agent info · Reader "
+                " Agent info · Reader ".into()
+            } else if let Some(worker) = &self.header.worker {
+                format!(
+                    " Worker {} · Read only ",
+                    worker.replace(char::is_control, " ")
+                )
             } else {
-                " Agent info "
-            }
-            .into(),
+                " Agent info ".into()
+            },
         };
         if plan.height == 0 || plan.width == 0 {
             return layout;
@@ -928,12 +964,7 @@ impl AgentView {
             add(&mut layout, line, None, false);
         }
         if separator > 0 {
-            let line = if reader {
-                dim("─".repeat(width))
-            } else {
-                self.timeline_rule(width)
-            };
-            add(&mut layout, line, None, false);
+            add(&mut layout, dim("─".repeat(width)), None, false);
         }
         let page = height.saturating_sub(layout.lines.len() + bottom_rows);
         self.page = page;
@@ -946,7 +977,6 @@ impl AgentView {
             let now = agent_proto::agents::now_ms();
             for (i, event) in self.events.iter_mut().enumerate() {
                 let start = lines.len();
-                let selected = i == self.selected && self.focus == Focus::Messages;
                 let hit = Some(Hit::Event(i));
                 let preview = if event.data.kind == "tools" {
                     let count = event.data.tool_calls;
@@ -965,13 +995,7 @@ impl AgentView {
                         &agent_proto::agents::age_gutter(now, event.data.created_at_ms),
                     )
                 };
-                lines.extend(preview.into_iter().map(|line| {
-                    (
-                        line.prepend(if selected { "┃" } else { " " }, MdStyle::default()),
-                        hit,
-                        selected,
-                    )
-                }));
+                lines.extend(preview.into_iter().map(|line| (line, hit)));
                 self.spans.push(start..lines.len());
             }
             self.total = lines.len();
@@ -1001,6 +1025,12 @@ impl AgentView {
                 self.total.saturating_sub(page)
             };
             self.offset = self.offset.min(end);
+            self.keep_selection_visible();
+            if separator > 0
+                && let Some(rule) = layout.lines.last_mut()
+            {
+                *rule = self.timeline_rule(width);
+            }
             self.reveal = false;
             self.remember_anchor();
             if lines.is_empty() {
@@ -1015,11 +1045,14 @@ impl AgentView {
                         },
                     ),
                     None,
-                    false,
                 ));
             }
         }
-        for (line, hit, selected) in lines.into_iter().skip(self.offset).take(page) {
+        for (mut line, hit) in lines.into_iter().skip(self.offset).take(page) {
+            let selected = matches!(hit, Some(Hit::Event(i)) if i == self.selected && self.focus == Focus::Messages);
+            if hit.is_some() {
+                line = line.prepend(if selected { "┃" } else { " " }, MdStyle::default());
+            }
             layout.lines.push(line);
             layout.hits.push(hit);
             layout.selected.push(selected);
@@ -1052,7 +1085,16 @@ impl AgentView {
                 add(&mut layout, draft.line(index, &visible), None, false);
             }
         } else if prompt_rows > 0 {
-            add(&mut layout, dim("Prompt unavailable"), None, false);
+            add(
+                &mut layout,
+                dim(if self.header.worker.is_some() {
+                    "Read only · Return to the parent agent to send"
+                } else {
+                    "Prompt unavailable"
+                }),
+                None,
+                false,
+            );
         }
         let focused_row = if let Focus::Action(index) = self.focus {
             buttons
@@ -1081,7 +1123,7 @@ impl AgentView {
         }
         if footer > 0 {
             layout.lines.push(if busy {
-                dim("Loading… · Esc Cancel")
+                dim("Esc stops waiting")
             } else if let Some(reader) = &self.reader {
                 reader.footer(width, page, self.total)
             } else {
