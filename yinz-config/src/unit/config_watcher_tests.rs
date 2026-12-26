@@ -1645,6 +1645,9 @@ fn a_session_with_its_own_theme_reloads_beside_a_broken_selection() {
         let dirs = dirs(Some(opened_with(name, theme_dir)));
         let seed = dirs.observe(Some(&main)).unwrap();
         let watching = Watching::start_seeded(main.clone(), dirs, Some(Some(seed)), |_| {});
+        let logs = captured_config_logs();
+        logs.lock()
+            .retain(|line| !line.contains(theme.to_str().unwrap()));
         select("theme \"mine\"\npane_frames false");
         watching
             .changes
@@ -1655,6 +1658,10 @@ fn a_session_with_its_own_theme_reloads_beside_a_broken_selection() {
                     assert!(config.themes.get_theme(name).is_some());
                 })
             });
+        assert!(logs.lock().iter().any(|line| {
+            line.starts_with("The selected theme was not used")
+                && line.contains(&format!("{}:", theme.display()))
+        }));
         std::fs::write(&theme, named("mine")).unwrap();
         watching
             .changes

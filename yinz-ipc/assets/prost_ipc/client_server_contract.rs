@@ -1670,6 +1670,10 @@ pub struct CliAssets {
     /// NewRemote, ListBookmarks and RemoveBookmark on the session request channel.
     #[prost(bool, tag="36")]
     pub supports_session_management: bool,
+    /// Only the options of the client's command line; 4 merges them with the files and the layout.
+    /// Older clients omit it.
+    #[prost(message, optional, tag="37")]
+    pub command_line_options: ::core::option::Option<Options>,
 }
 #[allow(clippy::derive_partial_eq_without_eq)]
 #[derive(Clone, PartialEq, ::prost::Message)]

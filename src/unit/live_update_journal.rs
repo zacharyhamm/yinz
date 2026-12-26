@@ -664,10 +664,16 @@ fn replacement_assets_start_at_the_frozen_session_size() {
         rows: 86,
         cols: 317,
     };
+    let command_line = yinz_types::input::options::Options {
+        theme: Some("nord".into()),
+        ..Default::default()
+    };
     store.journal.source = Some(source_inventory(yinz_types::input::cli_assets::CliAssets {
         terminal_window_size: startup,
         supports_in_place_update: true,
         update_themes: Some("stale".into()),
+        configuration_options: Some(Default::default()),
+        command_line_options: Some(command_line.clone()),
         ..Default::default()
     }));
     let frozen = |display_size| SessionMigrationInventory {
@@ -693,6 +699,10 @@ fn replacement_assets_start_at_the_frozen_session_size() {
     assert_eq!(assets.update_target.as_deref(), Some(operation.as_str()));
     assert!(!assets.supports_in_place_update);
     assert_eq!(assets.update_themes.as_deref(), Some("carried"));
+    // The effective configuration replaces the merged options. The reloads of the replacement
+    // still have to know which options the command line gave.
+    assert!(assets.configuration_options.is_none());
+    assert_eq!(assets.command_line_options, Some(command_line));
 
     // A source from before the size was recorded keeps its startup size.
     store.journal.migration = Some(frozen(None));

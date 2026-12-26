@@ -1484,6 +1484,7 @@ impl From<yinz_types::input::cli_assets::CliAssets>
                 .map(|p| p.to_string_lossy().to_string()),
             should_ignore_config: cli_assets.should_ignore_config,
             configuration_options: cli_assets.configuration_options.map(|o| o.into()),
+            command_line_options: cli_assets.command_line_options.map(|o| o.into()),
             layout: cli_assets.layout.map(|l| l.into()),
             terminal_window_size: Some(cli_assets.terminal_window_size.into()),
             data_dir: cli_assets.data_dir.map(|p| p.to_string_lossy().to_string()),
@@ -1543,6 +1544,10 @@ impl TryFrom<crate::client_server_contract::client_server_contract::CliAssets>
             should_ignore_config: cli_assets.should_ignore_config,
             configuration_options: cli_assets
                 .configuration_options
+                .map(|o| o.try_into())
+                .transpose()?,
+            command_line_options: cli_assets
+                .command_line_options
                 .map(|o| o.try_into())
                 .transpose()?,
             layout: cli_assets.layout.map(|l| l.try_into()).transpose()?,

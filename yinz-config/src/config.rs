@@ -2336,11 +2336,17 @@ fn load_config_and_theme_dir(
         .resolve_repositories_in(Some(config_file_path), layout_repository_dir)
         .map_err(ReloadError::Config)?;
     if let Err(error) = apply_themes_with(&mut config, None, config_dir.clone(), mode) {
-        dirs.opening_options()
-            .and_then(|options| {
-                keep_opening_themes(&mut config, options, config_dir.clone(), mode).ok()
-            })
-            .ok_or(ReloadError::Themes(error))?;
+        let kept = dirs.opening_options().is_some_and(|options| {
+            keep_opening_themes(&mut config, options, config_dir.clone(), mode).is_ok()
+        });
+        if !kept {
+            return Err(ReloadError::Themes(error));
+        }
+        log::error!(
+            "The selected theme was not used, and the session keeps the theme from its command \
+             line: {}",
+            error.diagnostic_message_for_file(config_file_path)
+        );
     }
     // The directory that the files name, also while the session uses another: a repair there
     // must be seen.
@@ -2479,6 +2485,63 @@ impl ConfigWatchDirs {
             crate::kdl::OverlayResolution::AfterReplay,
         )?;
         settings.resolve_repositories_in(main, self.repository_dir(layers.as_deref()))
+    }
+
+    /// The part of `fragment` that a running session with the settings `current` can apply, if
+    /// that is not all of it: a theme is left out, and logged, when its file does not load. The
+    /// session then keeps the theme in use, as it does when the files select such a theme.
+    pub fn without_broken_themes(&self, current: &Config, fragment: &str) -> Option<String> {
+        let mut document = fragment.parse::<kdl::KdlDocument>().ok()?;
+        let options = crate::kdl::options::from_kdl(&document).ok()?;
+        let defined = |name: &str| {
+            name == "default"
+                || current.themes.get_theme(name).is_some()
+                || document
+                    .get("themes")
+                    .and_then(|themes| themes.children())
+                    .is_some_and(|themes| themes.get(name).is_some())
+        };
+        let mut missing: Vec<_> = [
+            ("theme", options.theme),
+            ("theme_dark", options.theme_dark),
+            ("theme_light", options.theme_light),
+        ]
+        .into_iter()
+        .filter_map(|(option, name)| Some((option, name?)))
+        .filter(|(_, name)| !defined(name))
+        .collect();
+        if missing.is_empty() {
+            return None;
+        }
+        let theme_dir = options
+            .theme_dir
+            .or_else(|| current.options.theme_dir.clone())
+            .or_else(|| home::get_theme_dir(self.layers()))?;
+        // The reload reports a directory that cannot be read.
+        let (themes, skipped) = Themes::from_dir_with(theme_dir, ConfigRead::Checked).ok()?;
+        missing.retain(|(option, name)| {
+            let paths = skipped.iter().map(|(path, _)| path.as_path());
+            let Some(index) =
+                skipped_theme_file(paths, name).filter(|_| themes.get_theme(name).is_none())
+            else {
+                return false;
+            };
+            let (path, error) = &skipped[index];
+            log::error!(
+                "`{option} \"{name}\"` was not used, and the session keeps the theme in use: {}",
+                error.diagnostic_message_for_file(path)
+            );
+            true
+        });
+        if missing.is_empty() {
+            return None;
+        }
+        document.nodes_mut().retain(|node| {
+            !missing
+                .iter()
+                .any(|(option, _)| *option == node.name().value())
+        });
+        Some(document.to_string())
     }
 
     pub async fn watch_seeded<F, Fut>(

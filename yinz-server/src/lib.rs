@@ -2449,16 +2449,11 @@ fn run_server(
                             .context("report refusal to the opening client")
                             .non_fatal();
                     })?;
-                    let dirs = match &named {
-                        Some(selection) => {
-                            yinz_config::config::ConfigWatchDirs::Named(selection.config.clone())
-                        },
-                        None => yinz_config::config::ConfigWatchDirs::Session {
-                            config_dir: cli_assets.config_dir.clone(),
-                            search: paths.config().clone(),
-                        },
-                    }
-                    .opened_with(cli_assets.configuration_options.clone());
+                    let dirs = session_config_dirs(
+                        &cli_assets,
+                        named.as_ref().map(|selection| &selection.config),
+                        paths.config(),
+                    );
                     let session = starting_session
                         .as_mut()
                         .context("session workers were initialized")?;
@@ -4769,6 +4764,25 @@ fn create_first_run_config_dir(cli_assets: &CliAssets, search: &yinz_runtime::Co
     }
 }
 
+/// Where the session that `cli_assets` opens reads its configuration again. Only options of the
+/// command line stand in for a theme of the files that does not load: `configuration_options`
+/// also holds what the files and the layout named at the start.
+fn session_config_dirs(
+    cli_assets: &CliAssets,
+    named: Option<&yinz_runtime::session_checkpoint::NamedConfig>,
+    search: &yinz_runtime::ConfigSearch,
+) -> yinz_config::config::ConfigWatchDirs {
+    use yinz_config::config::ConfigWatchDirs;
+    match named {
+        Some(config) => ConfigWatchDirs::Named(config.clone()),
+        None => ConfigWatchDirs::Session {
+            config_dir: cli_assets.config_dir.clone(),
+            search: search.clone(),
+        },
+    }
+    .opened_with(cli_assets.command_line_options.clone())
+}
+
 /// Create the comment-only bootstrap config ([`FIRST_RUN_CONFIG`]) if `config.kdl` does not
 /// exist yet, and return whether this call created it, which marks a first start.
 ///
@@ -4890,6 +4904,10 @@ mod capturing_os;
 #[cfg(test)]
 #[path = "unit/first_run_config_tests.rs"]
 mod first_run_config_tests;
+
+#[cfg(test)]
+#[path = "unit/session_config_dirs.rs"]
+mod session_config_dirs_tests;
 
 #[cfg(test)]
 #[path = "unit/session_context_tests.rs"]

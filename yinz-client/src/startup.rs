@@ -161,6 +161,7 @@ impl<'a> StartupContext<'a> {
             config_dir,
             should_ignore_config: self.cli_args.is_setup_clean(),
             configuration_options: Some(options.clone()),
+            command_line_options: self.cli_args.options(),
             layout,
             terminal_window_size: self.terminal_window_size,
             data_dir: self.cli_args.data_dir.clone(),

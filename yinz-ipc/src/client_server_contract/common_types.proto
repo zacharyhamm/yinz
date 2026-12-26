@@ -1023,6 +1023,9 @@ message CliAssets {
   optional string update_incarnation_json = 35;
   // NewRemote, ListBookmarks and RemoveBookmark on the session request channel.
   bool supports_session_management = 36;
+  // Only the options of the client's command line; 4 merges them with the files and the layout.
+  // Older clients omit it.
+  optional Options command_line_options = 37;
 }
 
 message LayoutInfo {

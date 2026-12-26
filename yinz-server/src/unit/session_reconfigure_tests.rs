@@ -11473,6 +11473,49 @@ mod application_theme {
         fixture.assert_published_once_ahead_of_reconfigure(&theme(&saved, "theme \"dracula\""));
     }
 
+    /// The rest of the fragment applies and all of it is saved, so that the theme takes effect
+    /// once its file is repaired.
+    #[test]
+    fn a_reconfigure_that_selects_a_broken_theme_keeps_the_theme_in_use() {
+        let other = ClientId::new(2);
+        for (write, clients) in [
+            (false, &[CLIENT, other][..]),
+            (true, &[CLIENT, other]),
+            (false, &[]),
+            (true, &[]),
+        ] {
+            let fixture = Fixture::new(clients);
+            let themes = fixture.dir.path().join("themes");
+            std::fs::create_dir(&themes).unwrap();
+            std::fs::write(themes.join("mine.kdl"), "themes {\n    mine {\n").unwrap();
+            let client = clients.first().copied().unwrap_or(ClientId::NONE);
+            let options = || {
+                fixture.with(|session| {
+                    let state = &session.session_configuration;
+                    state.get_client_configuration(&client).options
+                })
+            };
+            let (before, in_use) = (fixture.source(), options().theme);
+            let fragment = "theme \"mine\"\ntheme_dark \"mine\"\nmouse_mode false";
+            assert_eq!(fixture.all(fragment, write).exit_status, None);
+            assert_eq!(options().theme, in_use, "write={write} {clients:?}");
+            assert_eq!(options().theme_dark, None);
+            assert_eq!(options().mouse_mode, Some(false));
+            assert_eq!(fixture.source(), before);
+            assert!(fixture.published().is_empty());
+            let managed = fixture.dir.path().join("config.d/yinz-managed.kdl");
+            assert_eq!(managed.exists(), write);
+            if write {
+                let text = std::fs::read_to_string(managed).unwrap();
+                assert!(text.contains("theme \"mine\""), "{text}");
+            }
+
+            // A good theme still applies beside the broken file.
+            fixture.all("theme \"dracula\"", false);
+            assert_eq!(options().theme.as_deref(), Some("dracula"));
+        }
+    }
+
     #[test]
     fn application_theme_takes_only_saved_fragments_and_disk_reloads() {
         let fixture = Fixture::new(&[CLIENT, ClientId::new(2)]);

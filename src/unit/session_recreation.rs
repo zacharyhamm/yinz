@@ -1186,17 +1186,25 @@ fn local_bootstrap_preserves_selected_paths_options_and_checkpoint_layout() {
 
 #[test]
 fn bootstrap_rejects_malformed_configuration_options_before_startup() {
-    for json in ["{", r#"{"scroll_buffer_size":"invalid"}"#, "null"] {
+    let options = [
+        ("--configuration-options", "decode configuration options"),
+        ("--command-line-options", "decode command-line options"),
+    ];
+    let malformed = ["{", r#"{"scroll_buffer_size":"invalid"}"#, "null"];
+    for ((flag, message), json) in options
+        .into_iter()
+        .flat_map(|option| malformed.map(|json| (option, json)))
+    {
         let session = Session::new();
         fs::remove_dir(session.socket().parent().unwrap()).unwrap();
         let out = session
             .remote_bootstrap(true)
-            .args(["--configuration-options", json])
+            .args([flag, json])
             .output()
             .unwrap();
         assert!(!out.status.success(), "{out:?}");
         assert!(
-            String::from_utf8_lossy(&out.stderr).contains("decode configuration options"),
+            String::from_utf8_lossy(&out.stderr).contains(message),
             "{out:?}"
         );
         assert!(!session.socket().parent().unwrap().exists());

@@ -644,6 +644,9 @@ pub enum Command {
         new: bool,
         #[clap(long, hide = true)]
         configuration_options: Option<String>,
+        /// The part of `configuration_options` that the client's command line gave.
+        #[clap(long, hide = true)]
+        command_line_options: Option<String>,
         #[clap(long, hide = true)]
         client_termios: Option<String>,
         #[clap(long, hide = true)]

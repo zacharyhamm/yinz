@@ -890,9 +890,14 @@ All other themes and settings load. Yinz refuses to start only when `theme`,
 `theme_dark` or `theme_light` selects a theme that is missing because its file was
 skipped. If a builtin theme has the same name, Yinz uses that one. The native
 window does the same: it logs an unreadable theme file that is not selected and
-opens. A session that was opened with a good theme on the command line, such as
-`yinz options --theme nord`, keeps that theme when the configuration is reloaded
-while the theme in the files is broken. The other edits apply. Saved edits inside
+opens. When the configuration of a running session is changed to select a broken
+theme, the session keeps its working configuration, with the theme in use, until
+the theme file is repaired or another theme is selected. The log names the file.
+`yinz action reconfigure` keeps the theme in use too, applies the rest of its
+fragment and, with `--write`, saves all of it.
+A session that was opened with a good theme on the command line, such as
+`yinz options --theme nord`, uses that theme instead and applies the other edits,
+and the log says that the selected theme was not used. Saved edits inside
 a theme whose file was skipped stay in their file and take effect once the theme
 file is repaired. Until then a new edit of that theme is refused. A managed save
 is still refused while a theme file cannot be read at

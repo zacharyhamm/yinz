@@ -49,6 +49,7 @@ pub(crate) fn bootstrap(
     contract: usize,
     bootstrap: usize,
     configuration_options: Option<&str>,
+    command_line_options: Option<&str>,
     client_termios: Option<&str>,
     terminal_window_size: Option<&str>,
     opts: &CliArgs,
@@ -64,6 +65,10 @@ pub(crate) fn bootstrap(
         .map(serde_json::from_str::<Options>)
         .transpose()
         .context("decode configuration options")?;
+    let command_line_options = command_line_options
+        .map(serde_json::from_str::<Options>)
+        .transpose()
+        .context("decode command-line options")?;
     let client_termios = client_termios
         .map(serde_json::from_str::<Option<WireTermios>>)
         .transpose()
@@ -145,6 +150,7 @@ pub(crate) fn bootstrap(
             resurrectable,
             opts,
             configuration_options,
+            command_line_options,
             client_termios,
             terminal_window_size,
         )?,
@@ -269,6 +275,7 @@ fn create_session(
     resurrect: bool,
     opts: &CliArgs,
     configuration_options: Option<Options>,
+    command_line_options: Option<Options>,
     client_termios: Option<Option<WireTermios>>,
     terminal_window_size: Size,
 ) -> Result<()> {
@@ -313,6 +320,7 @@ fn create_session(
                 config_dir: opts.config_dir.clone(),
                 data_dir: opts.data_dir.clone(),
                 configuration_options: Some(configuration_options.unwrap_or(options)),
+                command_line_options,
                 layout,
                 terminal_window_size,
                 max_panes: opts.max_panes,

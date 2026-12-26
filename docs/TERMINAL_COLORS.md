@@ -73,8 +73,9 @@ changes, and nothing for a configuration reload that leaves the mode alone.
 A theme file that cannot be read or parsed is skipped with a log line. If `theme`,
 `theme_dark` or `theme_light` selects a theme that is missing for that reason,
 Yinz does not start, and the error names the file. A reload keeps the working
-configuration instead, unless the session was opened with a theme on the command
-line that loads: it then keeps that theme and applies the other settings. See
+configuration instead, and the log names the file. Only a session that was opened
+with a theme on the command line that loads takes that theme, applies the other
+settings and logs that the selected theme was not used. See
 [Broken theme and layout files](native-terminal.md#broken-theme-and-layout-files).
 
 ## Rendering and chrome

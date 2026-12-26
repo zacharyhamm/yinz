@@ -993,6 +993,7 @@ fn test_client_messages() {
             config_file_path: Some(PathBuf::from("/path/to/config/file.kdl")),
             config_dir: Some(PathBuf::from("/path/to/config/dir")),
             should_ignore_config: true,
+            command_line_options: None,
             configuration_options: None,
             layout: None,
             terminal_window_size: Size { rows: 80, cols: 42 },
@@ -1035,6 +1036,7 @@ fn test_client_messages() {
             config_file_path: Some(PathBuf::from("/path/to/config/file.kdl")),
             config_dir: Some(PathBuf::from("/path/to/config/dir")),
             should_ignore_config: true,
+            command_line_options: None,
             configuration_options: Some(Options::default()),
             layout: None,
             terminal_window_size: Size { rows: 80, cols: 42 },
@@ -1077,6 +1079,7 @@ fn test_client_messages() {
             config_file_path: Some(PathBuf::from("/path/to/config/file.kdl")),
             config_dir: Some(PathBuf::from("/path/to/config/dir")),
             should_ignore_config: true,
+            command_line_options: None,
             configuration_options: Some(Options {
                 tab_groups: Some(false),
                 agent_theme_mapping: Some(yinz_types::agent::theme::AgentThemeMapping::Off),
@@ -6595,6 +6598,32 @@ fn legacy_completion_request_does_not_opt_into_progress() {
             report_progress: false
         }
     );
+}
+
+#[test]
+fn command_line_options_roundtrip_and_default_to_none() {
+    use crate::client_server_contract::client_server_contract::CliAssets as WireCliAssets;
+    let options = |theme: &str| Options {
+        theme: Some(theme.into()),
+        ..Default::default()
+    };
+    for command_line_options in [None, Some(options("command-line"))] {
+        let assets = CliAssets {
+            configuration_options: Some(options("merged")),
+            command_line_options,
+            ..Default::default()
+        };
+        let wire = WireCliAssets::from(assets.clone()).encode_to_vec();
+        let decoded = WireCliAssets::decode(wire.as_slice()).unwrap();
+        assert_eq!(CliAssets::try_from(decoded).unwrap(), assets);
+        // An older source's journal has no such field.
+        let json = serde_json::to_value(&assets).unwrap();
+        assert_eq!(
+            json.get("command_line_options").is_some(),
+            assets.command_line_options.is_some()
+        );
+        assert_eq!(serde_json::from_value::<CliAssets>(json).unwrap(), assets);
+    }
 }
 
 #[test]

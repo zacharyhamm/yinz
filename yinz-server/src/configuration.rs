@@ -2745,12 +2745,37 @@ pub(super) fn reconfigure_client(
     })
 }
 
+/// The part of a submitted `fragment` that the live session applies: all of it, except a theme
+/// whose file does not load. A save still writes the whole fragment.
+fn live_fragment(
+    fragment: &str,
+    client: ClientId,
+    session_data: &Arc<RwLock<Option<SessionMetaData>>>,
+) -> Result<String> {
+    if !fragment.contains("theme") {
+        return Ok(fragment.to_owned());
+    }
+    // Read the theme directory outside the session lock.
+    let source = with_session(session_data, |session| {
+        (
+            session.disk_source().dirs,
+            session
+                .session_configuration
+                .get_client_configuration(&client),
+        )
+    })?;
+    Ok(source
+        .and_then(|(dirs, current)| dirs.without_broken_themes(&current, fragment))
+        .unwrap_or_else(|| fragment.to_owned()))
+}
+
 fn reconfigure_target(
     target: ConfigurationTarget,
-    config: String,
+    fragment: String,
     write: Option<impl FnOnce(&str) -> Result<WriteResult>>,
     session_data: &Arc<RwLock<Option<SessionMetaData>>>,
 ) -> Result<Option<()>> {
+    let config = live_fragment(&fragment, target.client_id, session_data)?;
     let saved_terminal = SavedTerminalReconfigure::read(&config, session_data)?;
     let Some(result) = with_session_mut(session_data, |session| {
         // Unsaved changes must be validated before any live state (including editor and
@@ -2836,7 +2861,7 @@ fn reconfigure_target(
         // loop, but let client routers use the live session throughout the file lock wait,
         // managed validation, persistence and checked reread.
         let (definitions, only) = Config::runner_fragment(&config).map_err(|e| anyhow!("{e}"))?;
-        let written = writer(&config)?.map(|_| disk.observe());
+        let written = writer(&fragment)?.map(|_| disk.observe());
         // Parsing actions can read layouts. Keep this check outside the session lock too.
         let scope = match &written {
             _ if only => SaveScope::Runners,
@@ -2890,6 +2915,7 @@ pub(super) fn reconfigure_all_clients(
             )?
             .context("session is unavailable")?;
         } else {
+            let config = live_fragment(&config, client_ids[0], session_data)?;
             let saved_terminal = SavedTerminalReconfigure::read(&config, session_data)?;
             with_session_mut(session_data, |session| -> Result<()> {
                 let mut staged = session.session_configuration.clone();

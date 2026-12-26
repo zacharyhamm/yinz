@@ -679,6 +679,12 @@ fn resurrection_command(
             .arg("--configuration-options")
             .arg(serde_json::to_string(options).context("encode local resurrection options")?);
     }
+    if let Some(options) = &assets.command_line_options {
+        command.arg("--command-line-options").arg(
+            serde_json::to_string(options)
+                .context("encode the command-line options of a local resurrection")?,
+        );
+    }
     command.arg("--client-termios").arg(
         serde_json::to_string(termios).context("encode local resurrection terminal settings")?,
     );

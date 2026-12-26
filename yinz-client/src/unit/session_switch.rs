@@ -176,6 +176,10 @@ fn resurrection_forwards_retained_paths_and_options_as_separate_arguments() {
             default_shell: Some("/local shell".into()),
             ..Default::default()
         }),
+        command_line_options: Some(yinz_types::input::options::Options {
+            scroll_buffer_size: Some(42),
+            ..Default::default()
+        }),
         terminal_window_size: yinz_types::pane_size::Size {
             rows: 60,
             cols: 120,
@@ -211,15 +215,17 @@ fn resurrection_forwards_retained_paths_and_options_as_separate_arguments() {
             "remote-session"
         ]
     );
-    let options = args
-        .windows(2)
-        .find(|pair| pair[0] == "--configuration-options")
-        .unwrap()[1];
-    assert_eq!(
-        serde_json::from_str::<yinz_types::input::options::Options>(options.to_str().unwrap())
-            .unwrap(),
-        assets.configuration_options.unwrap()
-    );
+    for (flag, expected) in [
+        ("--configuration-options", assets.configuration_options),
+        ("--command-line-options", assets.command_line_options),
+    ] {
+        let options = args.windows(2).find(|pair| pair[0] == flag).unwrap()[1];
+        assert_eq!(
+            serde_json::from_str::<yinz_types::input::options::Options>(options.to_str().unwrap())
+                .unwrap(),
+            expected.unwrap()
+        );
+    }
     assert_eq!(&args[args.len() - 2..], ["--", "saved session"]);
     let snapshot = args
         .windows(2)
@@ -292,6 +298,49 @@ fn resurrection_preserves_optional_and_explicit_missing_config() {
                 .is_ok(),
             !explicit
         );
+    }
+}
+
+/// A session must be able to tell a theme of the command line from one of the files.
+#[test]
+fn an_opening_sends_the_command_line_options_apart_from_the_merged_ones() {
+    // Debug builds of the command-line parser need more stack than a test thread has.
+    std::thread::Builder::new()
+        .stack_size(32 * 1024 * 1024)
+        .spawn(check_the_command_line_options_of_an_opening)
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+fn check_the_command_line_options_of_an_opening() {
+    use yinz_types::input::options::Options;
+    let merged = Options {
+        theme: Some("from-the-files".into()),
+        ..Default::default()
+    };
+    let open = |argv: &[&str]| {
+        let args = yinz_cli::args::CliArgs::try_parse_invocation(argv.iter().copied()).unwrap();
+        crate::startup::StartupContext::detached(
+            &crate::test_support::test_paths(),
+            &args,
+            &merged,
+            &Default::default(),
+        )
+        .build_cli_assets(&merged, None, false, None)
+    };
+    let assets = open(&["yinz", "attach", "--create-background", "s"]);
+    assert_eq!(assets.configuration_options, Some(merged.clone()));
+    assert_eq!(assets.command_line_options, None);
+    for argv in [
+        &["yinz", "options", "--theme", "nord"][..],
+        &[
+            "yinz", "attach", "--create", "s", "options", "--theme", "nord",
+        ],
+        &["yinz", "terminal", "options", "--theme", "nord"],
+    ] {
+        let options = open(argv).command_line_options.unwrap();
+        assert_eq!(options.theme.as_deref(), Some("nord"), "{argv:?}");
     }
 }
 
