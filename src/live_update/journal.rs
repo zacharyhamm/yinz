@@ -115,6 +115,10 @@ pub struct Journal {
     /// release: its rollback is due. The next update of the installation settles both.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub left_behind: Vec<Participant>,
+    /// Client and SSH host installations that have the release of this committed update, and that
+    /// could not be asked to accept it. Their next update commits them, or their user does.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub commit_pending: Vec<Participant>,
     #[serde(default)]
     pub remote_helpers: Vec<RemoteHelper>,
     pub snapshot: PathBuf,
@@ -135,6 +139,43 @@ pub struct Journal {
 }
 
 impl Journal {
+    /// The host whose installations this process can change itself.
+    pub(super) fn server_host(&self) -> Option<&str> {
+        self.participants
+            .iter()
+            .find(|participant| matches!(participant.route, Route::Server))
+            .map(|participant| participant.installation.host.as_str())
+    }
+
+    /// What is due in `installation` since this update finished without it.
+    pub(super) fn due(&self, installation: &Installation) -> Option<ParticipantRequest> {
+        let has = |participants: &[Participant]| {
+            participants
+                .iter()
+                .any(|participant| same_installation(&participant.installation, installation))
+        };
+        let operation = self.operation.clone();
+        if !matches!(self.phase, Phase::Complete | Phase::Failed) {
+            None
+        } else if self.commits_pending() && has(&self.commit_pending) {
+            Some(ParticipantRequest::Commit { operation })
+        } else if has(&self.left_behind) {
+            Some(ParticipantRequest::Rollback {
+                operation,
+                // Another operation can own the installation only once this one has ended there,
+                // so another owner means nothing is left.
+                prepare_unconfirmed: true,
+            })
+        } else {
+            None
+        }
+    }
+
+    /// Whether [`Self::commit_pending`] is decided. Until then the update can still change it.
+    pub(super) fn commits_pending(&self) -> bool {
+        self.phase == Phase::Complete && self.handoff_committed
+    }
+
     pub fn native_record(&self, original: yinz_types::data::ClientId) -> Option<PathBuf> {
         self.native_records
             .iter()
@@ -201,11 +242,11 @@ impl Journal {
     }
 }
 
-/// Finished updates that left `installation` behind, with the paths of their journals.
-pub(super) fn updates_that_left_behind(
+/// Finished updates that something is due from in `installation`, with the paths of their journals.
+pub(super) fn updates_due(
     updates: &Path,
     installation: &Installation,
-) -> Result<Vec<(PathBuf, Journal)>> {
+) -> Result<Vec<(PathBuf, Journal, ParticipantRequest)>> {
     let mut found = Vec::new();
     for entry in fs::read_dir(updates).context("read recorded updates")? {
         let path = entry
@@ -220,13 +261,8 @@ pub(super) fn updates_that_left_behind(
         else {
             continue;
         };
-        if matches!(journal.phase, Phase::Complete | Phase::Failed)
-            && journal
-                .left_behind
-                .iter()
-                .any(|participant| same_installation(&participant.installation, installation))
-        {
-            found.push((path, journal));
+        if let Some(request) = journal.due(installation) {
+            found.push((path, journal, request));
         }
     }
     Ok(found)
@@ -438,6 +474,7 @@ impl Store {
                 release: None,
                 participants: Vec::new(),
                 left_behind: Vec::new(),
+                commit_pending: Vec::new(),
                 remote_helpers: Vec::new(),
                 snapshot: directory.join("snapshot.json"),
                 mapping: None,

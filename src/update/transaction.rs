@@ -309,6 +309,27 @@ impl Transaction {
             .context("no installation update journal for this operation")
     }
 
+    /// The transaction that `operation` recorded here last, for a user who names it.
+    pub(crate) fn recorded(executable: &Path, data_dir: &Path, operation: &str) -> Result<Self> {
+        let location = Location::lock(executable, data_dir)?;
+        let journal = location.read_journal()?.with_context(|| {
+            format!(
+                "{} has no record of update {operation}",
+                location.executable.display()
+            )
+        })?;
+        anyhow::ensure!(
+            journal.operation == operation,
+            "{} has moved on to update {}. Nothing of update {operation} is left to settle here",
+            location.executable.display(),
+            journal.operation
+        );
+        if !journal.status.terminal() {
+            location.claim(operation)?;
+        }
+        Ok(Self { location, journal })
+    }
+
     /// Absence means this operation currently has no matching journal. A different
     /// active operation is an error, never permission to roll its files back.
     pub(crate) fn lookup(
@@ -843,6 +864,23 @@ pub(crate) fn recover_standalone(
     Ok(RecoveryOutcome::Recovered(operation))
 }
 
+/// Whether `operation` updates a session of this data directory, and its coordinator still decides.
+pub(crate) fn unfinished_on_this_host(data_dir: &Path, operation: &str) -> Result<bool> {
+    let session = data_dir.join("updates").join(operation);
+    if !session
+        .join("journal.json")
+        .try_exists()
+        .context("inspect interrupted session update")?
+    {
+        return Ok(false);
+    }
+    let journal = yinz_runtime::session_update::read_journal(&session)?;
+    Ok(!matches!(
+        journal["phase"].as_str(),
+        Some("Complete" | "Failed")
+    ))
+}
+
 fn recover_journal(
     paths: &yinz_runtime::RuntimePaths,
     location: Location,
@@ -866,6 +904,17 @@ fn recover_journal(
         {
             return Ok(());
         }
+        anyhow::ensure!(
+            unfinished_on_this_host(data_dir, &operation)?,
+            "{} has the release of session update {operation}, whose session is not on this \
+             host, or whose record here has ended. \
+             Nothing was changed, because only the session's host knows whether the update was committed. \
+             Run `yinz update --recover --session SESSION` there. It finishes the update, or \
+             prints the command to run here. Do not guess: accepting an update that was not \
+             committed would block its rollback, and undoing one that was committed would leave \
+             this client on the old release",
+            transaction.location.executable.display()
+        );
         // The coordinator invokes participant helpers which acquire these locks.
         drop(transaction);
         crate::live_update::recover_operation(paths, data_dir, &operation)

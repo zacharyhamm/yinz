@@ -179,7 +179,7 @@ fn retired_update_source_cleanup_failure_is_retryable() {
 fn recover_retired_source_update(automatic: bool, fail_cleanup: bool) {
     use std::fs;
     use update::transaction::Transaction;
-    let root = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir_in(yinz_test_support::synced_fixture_parent()).unwrap();
     let data = root.path().join("data");
     let binary = root.path().join("yinz");
     let release = root.path().join("release");
@@ -685,7 +685,7 @@ struct Interrupted {
 impl Interrupted {
     /// The release is published here, and `snapshot` is what the source left.
     fn new(snapshot: impl FnOnce(&str) -> SessionMigrationSnapshot) -> Self {
-        let root = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir_in(yinz_test_support::synced_fixture_parent()).unwrap();
         let paths = preparation_tests::isolated_paths(root.path());
         yinz_runtime::shared::ensure_secure_dir(paths.socket_dir()).unwrap();
         std::fs::create_dir_all(paths.session_info_dir()).unwrap();
@@ -759,16 +759,22 @@ impl Interrupted {
         self.staged.status(&self.operation()).unwrap()
     }
 
+    /// Leaves a store of nothing, so that the update is free for another coordinator.
+    fn take_store(&mut self) -> Store {
+        let unrelated = uuid::Uuid::new_v4().to_string();
+        let placeholder = Store::open(
+            &self.root.path().join(&unrelated),
+            self.root.path(),
+            &unrelated,
+        )
+        .unwrap();
+        std::mem::replace(&mut self.store, placeholder)
+    }
+
     /// Recovers once. The store is opened again for what follows.
     fn recover(&mut self) -> Result<()> {
         let (socket, operation) = (self.socket("session"), self.operation());
-        let placeholder = Store::open(
-            &self.root.path().join("placeholder"),
-            self.root.path(),
-            &uuid::Uuid::new_v4().to_string(),
-        )
-        .unwrap();
-        let store = std::mem::replace(&mut self.store, placeholder);
+        let store = self.take_store();
         let result = run_store(&self.paths, store).map(|_| ());
         self.store = Store::open(&socket, self.paths.data_dir(), &operation).unwrap();
         result
@@ -1164,4 +1170,329 @@ fn advice_about_a_taken_name_keeps_the_user_from_ending_the_programs() {
         assert!(rename < recover && recover < warning && warning < adopt);
         assert!(!note.contains("quit"), "{note}");
     }
+}
+
+/// The replacement took the session over and died, so only its installations are left to commit.
+fn retired(script: &str) -> Interrupted {
+    let mut transfer = Interrupted::dead();
+    let log = transfer.root.path().join("asked");
+    let configuration = preparation_tests::stub_ssh(
+        transfer.root.path(),
+        &format!(
+            "case $command in *rm*) ;; *) echo \"${{command%% *}} $(cat)\" >> '{}';; esac\n{script}",
+            log.display()
+        ),
+    );
+    let journal = &mut transfer.store.journal;
+    journal.source.as_mut().unwrap().configuration = configuration;
+    journal.replacement_identity = Some(identity(exited_pid(), "replacement"));
+    journal.handoff_committed = true;
+    transfer.store.save().unwrap();
+    transfer
+}
+
+const ANSWERS: &str = "case $command in *rm*) ;; *) echo '{\"Ok\":\"committed\"}';; esac";
+const UNREACHABLE: &str = "echo unreachable >&2; exit 255";
+
+impl Interrupted {
+    /// An SSH host whose temporary helper is still there. Returns its directory.
+    fn add_ssh_host(&mut self, state: &str) -> PathBuf {
+        let remote = preparation_tests::ssh_participant(&self.operation(), state);
+        let journal::Route::Remote { directory, .. } = &remote.route else {
+            unreachable!()
+        };
+        let directory = directory.clone();
+        self.store.journal.participants.push(remote);
+        self.add_helper(&directory);
+        directory
+    }
+
+    fn add_helper(&mut self, directory: &Path) {
+        self.store
+            .journal
+            .remote_helpers
+            .push(journal::RemoteHelper {
+                host: preparation_tests::SSH_HOST.into(),
+                directory: directory.into(),
+                cleaned: false,
+            });
+        self.store.save().unwrap();
+    }
+
+    fn assert_committed(&self) {
+        assert_eq!(self.store.journal.phase, Phase::Complete);
+        assert_eq!(self.status(), update::transaction::Status::Committed);
+        assert!(self.store.journal.left_behind.is_empty());
+    }
+
+    fn errors_naming(&self, texts: &[&str]) -> usize {
+        let errors = self.store.journal.errors.iter();
+        errors
+            .filter(|error| texts.iter().all(|text| error.contains(text)))
+            .count()
+    }
+
+    fn due(&self) -> Vec<String> {
+        crate::live_update::installations_due(self.paths.data_dir(), &self.socket("session"))
+            .unwrap()
+    }
+}
+
+#[test]
+fn client_installation_on_this_host_is_committed_without_its_client() {
+    let mut transfer = retired(UNREACHABLE);
+    let operation = transfer.operation();
+    let root = transfer.root.path().join("client");
+    std::fs::create_dir(&root).unwrap();
+    let client = preparation_tests::StagedInstallation::new(&root, &operation);
+    update::transaction::Transaction::open(&client.executable, &client.data_dir, &operation)
+        .unwrap()
+        .publish()
+        .unwrap();
+    let mut participant = unreachable_client("published");
+    participant.installation.host = "host".into();
+    participant.installation.executable = client.executable.clone();
+    participant.installation.data_dir = client.data_dir.clone();
+    transfer.store.journal.participants.push(participant);
+    transfer.store.save().unwrap();
+
+    // What cannot be settled on this very host still keeps the update open.
+    let record = client.executable.with_file_name(".yinz.yinz-update.json");
+    let published = std::fs::read(&record).unwrap();
+    std::fs::write(&record, "invalid").unwrap();
+    transfer.recover().unwrap_err();
+    assert_ne!(transfer.store.journal.phase, Phase::Complete);
+    assert!(transfer.store.journal.commit_pending.is_empty());
+
+    std::fs::write(&record, published).unwrap();
+    transfer.recover().unwrap();
+    transfer.assert_committed();
+    assert_eq!(
+        client.status(&operation),
+        Some(update::transaction::Status::Committed)
+    );
+    assert!(transfer.due().is_empty());
+}
+
+#[test]
+fn ssh_host_that_answers_is_committed_without_the_session() {
+    let mut transfer = retired(ANSWERS);
+    transfer.add_ssh_host("published");
+    transfer.recover().unwrap();
+    transfer.assert_committed();
+    let journal = &transfer.store.journal;
+    assert!(journal.commit_pending.is_empty());
+    assert_eq!(journal.participants[1].state, "committed");
+    assert!(journal.remote_helpers[0].cleaned);
+    let asked = preparation_tests::asked_over_ssh(&transfer.root.path().join("asked"));
+    assert!(
+        matches!(&asked[..], [(_, ParticipantRequest::Commit { operation })]
+            if *operation == transfer.operation()),
+        "{asked:?}"
+    );
+    assert!(transfer.due().is_empty());
+}
+
+/// It answers, and has lost the helper with its temporary directory.
+#[test]
+fn ssh_host_that_lost_its_helper_accepts_the_update_later() {
+    let mut transfer = retired("echo 'not found' >&2; exit 127");
+    transfer.add_ssh_host("published");
+    transfer.store.journal.remote_helpers[0].cleaned = true;
+    transfer.store.save().unwrap();
+    transfer.recover().unwrap();
+    transfer.assert_committed();
+    assert_eq!(transfer.store.journal.commit_pending.len(), 1);
+    assert_eq!(transfer.due().len(), 2);
+}
+
+#[test]
+fn unreachable_hosts_do_not_keep_a_committed_update_open() {
+    let mut transfer = retired(UNREACHABLE);
+    let directory = transfer.add_ssh_host("published");
+    let directory = directory.to_str().unwrap();
+    transfer
+        .store
+        .journal
+        .participants
+        .push(unreachable_client("published"));
+    transfer.store.save().unwrap();
+    transfer.recover().unwrap();
+    transfer.assert_committed();
+    let operation = transfer.operation();
+    let journal = &transfer.store.journal;
+    assert_eq!(journal.participants.len(), 1);
+    assert_eq!(journal.commit_pending.len(), 2);
+    assert!(!journal.remote_helpers[0].cleaned);
+    let host = "SSH host elsewhere";
+    assert_eq!(transfer.errors_naming(&["/client/yinz", host]), 1);
+    assert_eq!(transfer.errors_naming(&[directory, host]), 1);
+    assert_eq!(transfer.errors_naming(&["/client/yinz on client-host"]), 1);
+
+    // What is left to do is told on every later run, in full.
+    let command = format!(
+        "'/client/yinz' --data-dir '/client/data' update --recover --committed {operation}"
+    );
+    let due = transfer.due();
+    assert_eq!(due.len(), 3, "{due:?}");
+    assert!(
+        due[0].contains(&command) && due[0].contains(host),
+        "{due:?}"
+    );
+    assert!(
+        due[1].contains(&command) && due[1].contains("client-host in /client/data/.update-host-id"),
+        "{due:?}"
+    );
+    let recover_again = |transfer: &mut Interrupted| {
+        let socket = transfer.socket("session");
+        drop(transfer.take_store());
+        crate::live_update::recover_session(&transfer.paths, "session", None).unwrap();
+        transfer.store = Store::open(&socket, transfer.paths.data_dir(), &operation).unwrap();
+        assert_eq!(transfer.store.journal.operation, operation);
+        transfer.assert_committed();
+    };
+    let errors = transfer.store.journal.errors.clone();
+    recover_again(&mut transfer);
+    assert_eq!(transfer.store.journal.errors, errors);
+    assert!(!transfer.store.journal.remote_helpers[0].cleaned);
+    // The host is back.
+    preparation_tests::stub_ssh(transfer.root.path(), ANSWERS);
+    recover_again(&mut transfer);
+    assert!(transfer.store.journal.remote_helpers[0].cleaned);
+    assert_eq!(transfer.due(), due);
+}
+
+#[test]
+fn committed_ssh_host_can_be_offline_for_the_rest_of_the_update() {
+    let mut transfer = retired(UNREACHABLE);
+    let directory = transfer.add_ssh_host("committed");
+    transfer.recover().unwrap();
+    transfer.assert_committed();
+    assert!(transfer.store.journal.commit_pending.is_empty());
+    assert_eq!(transfer.errors_naming(&[directory.to_str().unwrap()]), 1);
+    assert!(transfer.due().is_empty());
+}
+
+#[test]
+fn helper_that_cannot_be_removed_does_not_keep_the_next_one() {
+    let mut transfer = retired("case $command in *.1*) echo no >&2; exit 1;; esac");
+    let first = transfer.add_ssh_host("committed");
+    let second = first.with_extension("2");
+    transfer.add_helper(&second);
+    transfer.recover().unwrap();
+    transfer.assert_committed();
+    let helpers = &transfer.store.journal.remote_helpers;
+    assert_eq!(
+        helpers
+            .iter()
+            .map(|helper| helper.cleaned)
+            .collect::<Vec<_>>(),
+        [false, true]
+    );
+}
+
+#[test]
+fn live_replacement_still_blocks_a_retired_update() {
+    let mut transfer = retired(ANSWERS);
+    transfer.add_ssh_host("published");
+    transfer.store.journal.replacement_identity = Some(identity(std::process::id(), "replacement"));
+    transfer.store.save().unwrap();
+    transfer.recover().unwrap_err();
+    assert_ne!(transfer.store.journal.phase, Phase::Complete);
+    assert_eq!(transfer.status(), update::transaction::Status::Published);
+    assert!(transfer.store.journal.commit_pending.is_empty());
+}
+
+/// Later updates of the session are the ones that recovery opens.
+#[test]
+fn later_update_does_not_hide_what_an_earlier_one_is_owed() {
+    let mut transfer = retired(UNREACHABLE);
+    transfer.add_ssh_host("published");
+    transfer.recover().unwrap();
+    let socket = transfer.socket("session");
+    let data = transfer.paths.data_dir().to_owned();
+    let accept = format!("--committed {}", transfer.operation());
+    drop(transfer.take_store());
+    // It runs, unlike the content that the fixture publishes.
+    std::fs::remove_file(&transfer.staged.executable).unwrap();
+    yinz_test_support::write_warm_script(
+        &transfer.staged.executable,
+        "#!/bin/sh\necho 'yinz 1.0.0'\n",
+    );
+    let due = || crate::live_update::installations_due(&data, &socket).unwrap();
+    let recover = || crate::live_update::recover_session(&transfer.paths, "session", None);
+    let next = || Store::open(&socket, &data, &uuid::Uuid::new_v4().to_string()).unwrap();
+
+    // The server already has this release, so nobody is staged.
+    let mut store = next();
+    let source = transfer.staged.inventory();
+    let server = preparation_tests::Server::new(
+        socket.clone(),
+        source.clone(),
+        preparation_tests::UPDATABLE,
+    );
+    let mut connection = Connection::connect(&socket).unwrap();
+    let release = update::Release {
+        channel: Default::default(),
+        tag_name: "1.0.0".into(),
+        assets: vec![],
+        source: None,
+    };
+    execute_release(
+        &transfer.paths,
+        &mut store,
+        &mut connection,
+        source,
+        release,
+    )
+    .unwrap();
+    assert_eq!(store.journal.phase, Phase::Complete);
+    assert!(!store.journal.handoff_committed);
+    drop((store, connection, server));
+    recover().unwrap();
+    assert!(due()[0].contains(&accept), "{:?}", due());
+
+    // This one stopped before it knew the session, and its recovery fails too.
+    drop(next());
+    recover().unwrap_err();
+    assert!(due()[0].contains(&accept), "{:?}", due());
+
+    // Failed updates are owed something as well, unless their release never arrived.
+    let mut store = next();
+    let undo = format!("--rolled-back {}", store.journal.operation);
+    store.journal.left_behind = vec![unreachable_client("published")];
+    store.phase(Phase::Failed).unwrap();
+    drop(store);
+    let mut store = next();
+    let unpublished = store.journal.operation.clone();
+    store.journal.left_behind = vec![unreachable_client("prepared")];
+    store.phase(Phase::Failed).unwrap();
+    drop(store);
+    let due = due();
+    assert_eq!(due.len(), 3, "{due:?}");
+    assert!(due.iter().any(|line| line.contains(&accept)));
+    assert!(due.iter().any(|line| line.contains(&undo)));
+    assert!(!due.iter().any(|line| line.contains(&unpublished)));
+}
+
+#[test]
+fn pending_commits_are_absent_from_old_journals_and_survive_a_save() {
+    let root = tempfile::tempdir().unwrap();
+    let operation = uuid::Uuid::new_v4().to_string();
+    let mut store = Store::open(&root.path().join("session"), root.path(), &operation).unwrap();
+    let mut old = serde_json::to_value(&store.journal).unwrap();
+    assert!(old
+        .as_object_mut()
+        .unwrap()
+        .remove("commit_pending")
+        .is_none());
+    let old: Journal = serde_json::from_value(old).unwrap();
+    assert!(old.commit_pending.is_empty());
+    store
+        .journal
+        .commit_pending
+        .push(preparation_tests::ssh_participant(&operation, "published"));
+    let saved = serde_json::to_value(&store.journal).unwrap();
+    let saved: Journal = serde_json::from_value(saved).unwrap();
+    assert_eq!(saved.commit_pending.len(), 1);
 }

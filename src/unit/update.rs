@@ -16,7 +16,9 @@ fn update_cli_recovery_requires_all_explicit_targets() {
             client: None,
             prerelease: false,
             session: None,
-            recover: false
+            recover: false,
+            committed: None,
+            rolled_back: None,
         })
     ));
     let recovered = CliArgs::try_parse_from(["yinz", "update", "--recover"]).unwrap();
@@ -27,6 +29,22 @@ fn update_cli_recovery_requires_all_explicit_targets() {
     let opted_in = CliArgs::try_parse_from(["yinz", "update", "--prerelease"]).unwrap();
     assert!(matches!(opted_in.command, Some(Command::Update { prerelease: true, .. })));
     assert!(CliArgs::try_parse_from(["yinz", "update", "--prerelease", "--resume-client", "3", "--client", "9", "--session", "work"]).is_err());
+    for (option, accepts) in [("--committed", true), ("--rolled-back", false)] {
+        let settled = CliArgs::try_parse_from(["yinz", "update", "--recover", option, "operation"]).unwrap();
+        let Some(Command::Update { recover: true, committed, rolled_back, session: None, .. }) = settled.command else {
+            panic!("{option}")
+        };
+        assert_eq!((committed.is_some(), rolled_back.is_some()), (accepts, !accepts));
+        for arguments in [
+            vec![option, "operation"],
+            vec!["--recover", option],
+            vec!["--recover", option, "operation", "--session", "work"],
+            vec!["--recover", option, "operation", "--prerelease"],
+            vec!["--recover", "--committed", "operation", "--rolled-back", "operation"],
+        ] {
+            assert!(CliArgs::try_parse_from(["yinz", "update"].into_iter().chain(arguments.clone())).is_err(), "{arguments:?}");
+        }
+    }
     let recovery = CliArgs::try_parse_from([
         "yinz",
         "--data-dir",
@@ -41,7 +59,7 @@ fn update_cli_recovery_requires_all_explicit_targets() {
     ])
     .unwrap();
     assert!(
-        matches!(recovery.command, Some(Command::Update { resume_client: Some(3), client: Some(9), session: Some(ref name), prerelease: false, recover: false }) if name == "work")
+        matches!(recovery.command, Some(Command::Update { resume_client: Some(3), client: Some(9), session: Some(ref name), prerelease: false, recover: false, committed: None, rolled_back: None }) if name == "work")
     );
     for arguments in [
         vec!["yinz", "update", "--session", "work"],

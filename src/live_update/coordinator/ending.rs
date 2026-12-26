@@ -673,11 +673,7 @@ fn return_saved_layout(
 /// Nothing is left that could ask an installation on another host to roll back. Leave that to its
 /// next update, or to its user.
 pub(super) fn leave_other_hosts(journal: &mut Journal) {
-    let server_host = journal
-        .participants
-        .iter()
-        .find(|participant| matches!(participant.route, Route::Server))
-        .map(|participant| participant.installation.host.clone());
+    let server_host = journal.server_host().map(str::to_owned);
     let due: Vec<Participant> = journal
         .participants
         .iter()

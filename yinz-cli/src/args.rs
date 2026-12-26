@@ -604,6 +604,21 @@ pub enum Command {
         /// Current attached client to replace, from `yinz action list-clients`.
         #[clap(long, requires_all = ["resume_client", "session"], value_parser = clap::value_parser!(u32).range(1..))]
         client: Option<u32>,
+        /// Accept session update OPERATION in this installation. Only for a command that
+        /// `update --recover --session` printed on the server host.
+        #[clap(long, value_name = "OPERATION", requires = "recover", conflicts_with_all = ["rolled_back", "session"])]
+        #[serde(default)]
+        committed: Option<String>,
+        /// Undo session update OPERATION in this installation. Only for a command that
+        /// `update --recover --session` printed on the server host.
+        #[clap(
+            long,
+            value_name = "OPERATION",
+            requires = "recover",
+            conflicts_with = "session"
+        )]
+        #[serde(default)]
+        rolled_back: Option<String>,
         /// Session whose update is being recovered; run this on its server host.
         #[clap(long, requires = "update_recovery")]
         session: Option<String>,

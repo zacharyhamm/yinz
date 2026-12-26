@@ -680,3 +680,71 @@ fn participant_recovery_order_preflight_refusal_and_rollback_during_preflight() 
         });
     }
 }
+
+/// The server host prints a command, and the user runs it as it is on the other host.
+#[test]
+fn participant_recovery_order_printed_command_settles_the_other_installation() {
+    use crate::live_update::journal::{Journal, Participant, Phase, Route, Store};
+    for committed in [true, false] {
+        let (server, client) = (Fixture::new(), Fixture::new());
+        let op = operation();
+        let before = fs::metadata(&client.binary).unwrap().ino();
+        client.prepare(&op);
+        Transaction::open(&client.binary, &client.data, &op)
+            .unwrap()
+            .publish()
+            .unwrap();
+        let mut installation: Installation = serde_json::from_value(
+            crate::live_update::participate(
+                &yinz_runtime::RuntimePaths::from_process().unwrap(),
+                invocation(&client, &client.binary, ParticipantRequest::Inventory),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        installation.host = "other-host".into();
+        let socket = server.socket();
+        yinz_runtime::shared::ensure_secure_dir(socket.parent().unwrap()).unwrap();
+        let mut store = Store::open(&socket, &server.data, &op).unwrap();
+        let owed = Participant {
+            installation,
+            route: Route::Client(yinz_types::data::ClientId::new(7)),
+            state: "published".into(),
+        };
+        let journal: &mut Journal = &mut store.journal;
+        if committed {
+            journal.handoff_committed = true;
+            journal.commit_pending.push(owed);
+        } else {
+            journal.left_behind.push(owed);
+        }
+        let phase = if committed {
+            Phase::Complete
+        } else {
+            Phase::Failed
+        };
+        store.phase(phase).unwrap();
+        drop(store);
+
+        let output = server.success(&["update", "--recover", "--session", SESSION]);
+        let output = String::from_utf8(output).unwrap();
+        let command = output
+            .lines()
+            .find_map(|line| line.split_once(".update-host-id: "))
+            .unwrap_or_else(|| panic!("{output}"))
+            .1;
+        for _ in 0..2 {
+            let result = client
+                .isolated_command(Path::new("/bin/sh"))
+                .args(["-c", command])
+                .output()
+                .unwrap();
+            assert!(result.status.success(), "{command}: {result:?}");
+        }
+        let kept = fs::metadata(&client.binary).unwrap().ino() != before;
+        assert_eq!(kept, committed);
+        // Another update can have the installation now.
+        fs::remove_dir_all(client.release()).unwrap();
+        client.prepare(&operation());
+    }
+}

@@ -70,6 +70,12 @@ pub(super) const UNSETTLED: Terminals = Terminals {
     rename: || {},
 };
 
+/// Such a session, which could nevertheless be updated once that work is done.
+pub(super) const UPDATABLE: Terminals = Terminals {
+    preflight: || Ok(transferable()),
+    ..UNSETTLED
+};
+
 fn transferable() -> SessionMigrationInventory {
     SessionMigrationInventory {
         format: SESSION_MIGRATION_FORMAT,
@@ -571,7 +577,7 @@ impl StagedInstallation {
         }
     }
 
-    fn inventory(&self) -> Inventory {
+    pub(super) fn inventory(&self) -> Inventory {
         let mut inventory = source_inventory(self.executable.clone());
         inventory.assets.data_dir = Some(self.data_dir.clone());
         inventory
@@ -918,7 +924,7 @@ fn stage_with(
     prepare: impl Fn(ClientId) -> Result<ClientReply, String> + Send + Sync + 'static,
     earlier: impl FnOnce(&Path),
 ) -> (Journal, Vec<Command>) {
-    let root = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir_in(yinz_test_support::synced_fixture_parent()).unwrap();
     earlier(root.path());
     let socket = root.path().join("session");
     let operation = uuid::Uuid::new_v4().to_string();
@@ -950,6 +956,9 @@ fn stage_with(
                     serde_json::to_value(Separate::installation()).unwrap(),
                 )),
                 ParticipantRequest::Prepare { .. } => prepare(client),
+                ParticipantRequest::Commit { .. } => {
+                    Ok(ClientReply::Participant(serde_json::json!("committed")))
+                },
                 ParticipantRequest::Rollback { .. } => {
                     Ok(ClientReply::Participant(serde_json::json!("rolled_back")))
                 },
@@ -2475,7 +2484,7 @@ struct StagedWithSshHost {
 
 impl StagedWithSshHost {
     fn new(script: &str, state: &str) -> Self {
-        let root = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir_in(yinz_test_support::synced_fixture_parent()).unwrap();
         let operation = uuid::Uuid::new_v4().to_string();
         let staged = StagedInstallation::new(root.path(), &operation);
         let mut store = Store::open(&root.path().join("session"), root.path(), &operation).unwrap();
@@ -2633,7 +2642,7 @@ fn restored_session_does_not_wait_for_an_ssh_host_that_was_only_staged() {
 }
 
 /// What the helper of an SSH host was asked, one request for each line.
-fn asked_over_ssh(log: &Path) -> Vec<(String, ParticipantRequest)> {
+pub(super) fn asked_over_ssh(log: &Path) -> Vec<(String, ParticipantRequest)> {
     std::fs::read_to_string(log)
         .unwrap_or_default()
         .lines()
@@ -2657,7 +2666,7 @@ fn stage_ssh_host_again(
     String,
     Journal,
 ) {
-    let root = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir_in(yinz_test_support::synced_fixture_parent()).unwrap();
     let log = root.path().join("asked");
     let earlier = uuid::Uuid::new_v4().to_string();
     let mut store = Store::open(&root.path().join("quit"), root.path(), &earlier).unwrap();
@@ -2775,4 +2784,100 @@ fn next_update_first_rolls_back_what_a_dead_transfer_published_to_a_client() {
     });
     let staged = commands.iter().position(|command| is_prepare(command, 1));
     assert!(rollback.is_some() && rollback < staged, "{commands:?}");
+}
+
+/// The handoff of an earlier update was committed when nobody could ask `participant`.
+fn commit_pending(journal: &mut Journal, participant: Participant) {
+    journal.phase = Phase::Complete;
+    journal.handoff_committed = true;
+    journal.commit_pending = vec![participant];
+}
+
+#[test]
+fn next_update_first_commits_what_an_ssh_host_could_not_be_asked() {
+    let (result, asked, earlier, journal) = stage_ssh_host_again(commit_pending, OK);
+    result.unwrap();
+    let [(_, ParticipantRequest::Commit { operation }), (_, ParticipantRequest::Prepare { .. })] =
+        &asked[..]
+    else {
+        panic!("{asked:?}")
+    };
+    assert_eq!(*operation, earlier);
+    assert!(journal.commit_pending.is_empty());
+}
+
+#[test]
+fn installation_that_can_be_staged_again_has_accepted_the_earlier_update() {
+    let refuses_commit =
+        "case $request in *Commit*) echo '{\"Err\":\"no\"}';; *) echo '{\"Ok\":null}';; esac";
+    let (result, asked, _, journal) = stage_ssh_host_again(commit_pending, refuses_commit);
+    result.unwrap();
+    assert_eq!(asked.len(), 2);
+    assert!(journal.commit_pending.is_empty());
+
+    let (result, asked, _, journal) =
+        stage_ssh_host_again(commit_pending, "echo '{\"Err\":\"no\"}'");
+    result.unwrap_err();
+    assert_eq!(asked.len(), 2);
+    assert!(!asked
+        .iter()
+        .any(|(_, request)| matches!(request, ParticipantRequest::Rollback { .. })));
+    assert_eq!(journal.commit_pending.len(), 1);
+}
+
+/// Until its handoff is decided, an update can still take its installations back.
+#[test]
+fn next_update_commits_nothing_for_an_update_that_was_not() {
+    for phase in [Phase::Failed, Phase::RecoveryRequired] {
+        let undecided = |journal: &mut Journal, participant| {
+            commit_pending(journal, participant);
+            journal.phase = phase;
+        };
+        let (result, asked, _, journal) = stage_ssh_host_again(undecided, OK);
+        result.unwrap();
+        assert!(
+            matches!(&asked[..], [(_, ParticipantRequest::Prepare { .. })]),
+            "{asked:?}"
+        );
+        assert_eq!(journal.commit_pending.len(), 1);
+    }
+}
+
+#[test]
+fn next_update_commits_what_a_retired_one_published_to_a_client() {
+    let retired = uuid::Uuid::new_v4().to_string();
+    let earlier = |root: &Path| {
+        let mut store = Store::open(&root.join("retired"), root, &retired).unwrap();
+        let client = Participant {
+            installation: Separate::installation(),
+            route: Route::Client(ClientId::new(7)),
+            state: "published".into(),
+        };
+        commit_pending(&mut store.journal, client);
+        store.phase(Phase::Complete).unwrap();
+    };
+    let (journal, commands) = stage_separate(
+        &Separate::new(),
+        |_| Ok(ClientReply::Participant(serde_json::json!("prepared"))),
+        earlier,
+    );
+    // The second update fails, and only its own staging is undone.
+    assert_eq!(
+        client_rollbacks(&commands),
+        [(ClientId::new(1), journal.operation.clone())]
+    );
+    let committed = commands.iter().position(|command| {
+        matches!(
+            command,
+            Command::Client {
+                client,
+                request: Request {
+                    request: ClientRequest::Participant(ParticipantRequest::Commit { operation }),
+                    ..
+                },
+            } if *client == ClientId::new(1) && *operation == retired
+        )
+    });
+    let staged = commands.iter().position(|command| is_prepare(command, 1));
+    assert!(committed.is_some() && committed < staged, "{commands:?}");
 }

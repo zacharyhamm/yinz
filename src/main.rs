@@ -367,10 +367,28 @@ fn main() {
         recover,
         resume_client,
         client,
+        committed,
+        rolled_back,
         session,
     }) = &opts.command
     {
-        let result = if *recover {
+        use live_update::Decision;
+        let decided = committed
+            .as_deref()
+            .map(|operation| (operation, Decision::Commit))
+            .or_else(|| {
+                let operation = rolled_back.as_deref()?;
+                Some((operation, Decision::RollBack))
+            });
+        let result = if let Some((operation, decision)) = decided {
+            if opts.session.is_some() {
+                Err(anyhow::anyhow!(
+                    "--session cannot be used with --committed or --rolled-back"
+                ))
+            } else {
+                update::settle(paths, opts.data_dir.as_deref(), operation, decision)
+            }
+        } else if *recover {
             match (opts.session.as_deref(), session.as_deref()) {
                 (Some(before), Some(after)) if before != after => Err(anyhow::anyhow!(
                     "conflicting --session values {before} and {after}; specify one session to recover"

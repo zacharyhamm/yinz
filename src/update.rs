@@ -422,6 +422,24 @@ pub(crate) fn recover(paths: &yinz_runtime::RuntimePaths, data_dir: Option<&Path
     Ok(())
 }
 
+/// Accept or undo the session update that the user names, in this installation.
+pub(crate) fn settle(
+    paths: &yinz_runtime::RuntimePaths,
+    data_dir: Option<&Path>,
+    operation: &str,
+    decision: crate::live_update::Decision,
+) -> Result<()> {
+    let executable = std::env::current_exe().context("locate installed executable")?;
+    let data_dir = data_dir.unwrap_or(paths.data_dir());
+    crate::live_update::settle_installation(&executable, data_dir, operation, decision)?;
+    let outcome = match decision {
+        crate::live_update::Decision::Commit => "The updated installation was kept.",
+        crate::live_update::Decision::RollBack => "The previous installation was restored.",
+    };
+    println!("Session update {operation}: {outcome}");
+    Ok(())
+}
+
 fn run_with(
     paths: &yinz_runtime::RuntimePaths,
     data_dir: Option<&Path>,

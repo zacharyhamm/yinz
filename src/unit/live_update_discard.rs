@@ -200,3 +200,125 @@ fn rollback_of_an_ended_update_frees_an_installation_that_has_its_release() {
         installed.assert_holds("new");
     }
 }
+
+impl Installed {
+    fn settle(&self, operation: &str, decision: Decision) -> Result<()> {
+        settle_installation(&self.binary, &self.data, operation, decision)
+    }
+}
+
+/// Only the host of the session knows whether the update was committed.
+#[test]
+fn plain_recovery_leaves_a_published_update_of_another_host_alone() {
+    let installed = Installed::new();
+    installed.stage(OTHER_HOST).publish().unwrap();
+    let error = format!("{:#}", installed.recover().err().unwrap());
+    assert!(
+        error.contains("Nothing was changed") && error.contains("--recover --session SESSION"),
+        "{error}"
+    );
+    assert!(
+        !error.contains("--committed") && !error.contains("--rolled-back"),
+        "{error}"
+    );
+    installed.assert_holds("new");
+    assert_eq!(installed.status(OTHER_HOST), Status::Published);
+    installed
+        .request(ParticipantRequest::Rollback {
+            operation: OTHER_HOST.into(),
+            prepare_unconfirmed: false,
+        })
+        .unwrap();
+    installed.assert_holds("old");
+}
+
+#[test]
+fn user_accepts_exactly_the_update_that_was_committed() {
+    let installed = Installed::new();
+    let refused = |operation: &str, expected: &str| {
+        let error = installed.settle(operation, Decision::Commit).unwrap_err();
+        assert!(format!("{error:#}").contains(expected), "{error:#}");
+    };
+    refused(OTHER_HOST, "has no record of update");
+    installed.stage(OTHER_HOST).publish().unwrap();
+    refused(THIS_HOST, "has moved on to update");
+    refused("standalone-1", "is not a session update");
+    for status in [Status::Prepared, Status::Publishing, Status::RollingBack] {
+        installed.interrupt(status);
+        refused(OTHER_HOST, "cannot commit installation");
+        assert_eq!(installed.status(OTHER_HOST), status);
+    }
+    installed.interrupt(Status::Published);
+    for _ in 0..2 {
+        installed.settle(OTHER_HOST, Decision::Commit).unwrap();
+        installed.assert_holds("new");
+    }
+    let error = installed
+        .settle(OTHER_HOST, Decision::RollBack)
+        .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("already committed"),
+        "{error:#}"
+    );
+    installed.assert_holds("new");
+    // The rollback of a later update goes back to the release that was accepted.
+    fs::write(installed.release.join("yinz"), b"newer binary").unwrap();
+    installed.stage(THIS_HOST).publish().unwrap();
+    installed.settle(THIS_HOST, Decision::RollBack).unwrap();
+    installed.assert_holds("new");
+}
+
+#[test]
+fn user_undoes_exactly_the_update_that_failed() {
+    for status in [
+        Status::Prepared,
+        Status::Publishing,
+        Status::Published,
+        Status::RollingBack,
+    ] {
+        let installed = Installed::new();
+        let mut transaction = installed.stage(OTHER_HOST);
+        if status != Status::Prepared {
+            transaction.publish().unwrap();
+        }
+        drop(transaction);
+        installed.interrupt(status);
+        let error = installed.settle(THIS_HOST, Decision::RollBack).unwrap_err();
+        assert!(format!("{error:#}").contains("has moved on"), "{error:#}");
+        for _ in 0..2 {
+            installed.settle(OTHER_HOST, Decision::RollBack).unwrap();
+            installed.assert_holds("old");
+        }
+        // The update that failed can neither come back nor keep the next one out.
+        installed
+            .request(ParticipantRequest::Publish {
+                operation: OTHER_HOST.into(),
+            })
+            .unwrap_err();
+        installed.stage(THIS_HOST).publish().unwrap();
+        installed.assert_holds("new");
+    }
+}
+
+#[test]
+fn update_of_a_session_on_this_host_is_not_settled_by_hand() {
+    let installed = Installed::new();
+    installed.stage(OTHER_HOST).publish().unwrap();
+    let session = installed.data.join("updates").join(OTHER_HOST);
+    fs::create_dir_all(&session).unwrap();
+    fs::write(
+        session.join("journal.json"),
+        r#"{"phase":"RecoveryRequired"}"#,
+    )
+    .unwrap();
+    for decision in [Decision::Commit, Decision::RollBack] {
+        let error = installed.settle(OTHER_HOST, decision).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("has not finished"),
+            "{error:#}"
+        );
+        assert_eq!(installed.status(OTHER_HOST), Status::Published);
+    }
+    fs::write(session.join("journal.json"), r#"{"phase":"Complete"}"#).unwrap();
+    installed.settle(OTHER_HOST, Decision::Commit).unwrap();
+}

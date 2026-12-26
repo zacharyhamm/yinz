@@ -904,3 +904,41 @@ fn undeletable_terminal_contents_do_not_change_the_outcome() {
         assert!(!copy.exists());
     }
 }
+
+#[test]
+fn every_finished_update_of_a_session_is_found_once_under_either_name() {
+    use yinz_runtime::{PathInputs, RuntimePaths};
+    let root = tempfile::tempdir_in("/tmp").unwrap();
+    let paths = RuntimePaths::resolve(&PathInputs::for_root(root.path())).unwrap();
+    std::fs::create_dir_all(paths.socket_dir()).unwrap();
+    let found = |session: &str| {
+        let mut operations: Vec<_> = yinz_runtime::session_update::finished_updates(
+            paths.data_dir(),
+            &paths.socket_dir().join(session),
+        )
+        .unwrap()
+        .iter()
+        .map(|journal| journal["operation"].as_str().unwrap().to_owned())
+        .collect();
+        operations.sort();
+        operations
+    };
+    assert!(found("started").is_empty());
+    let sorted = |mut operations: Vec<String>| {
+        operations.sort();
+        operations
+    };
+    let moved = completed_update(&paths, "started", "renamed", 7, 300);
+    let stayed = completed_update(&paths, "started", "started", 8, 200);
+    completed_update(&paths, "other", "other", 9, 100);
+    let mut unfinished = Store::open(
+        &paths.socket_dir().join("started"),
+        paths.data_dir(),
+        &uuid::Uuid::new_v4().to_string(),
+    )
+    .unwrap();
+    unfinished.phase(Phase::RecoveryRequired).unwrap();
+    std::fs::create_dir_all(paths.data_dir().join("updates/unreadable")).unwrap();
+    assert_eq!(found("started"), sorted(vec![moved.clone(), stayed]));
+    assert_eq!(found("renamed"), [moved]);
+}

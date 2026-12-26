@@ -60,6 +60,77 @@ pub(crate) fn recover_session(
     yinz_runtime::shared::ensure_secure_dir(paths.socket_dir())
         .context("restore session update socket directory")?;
     let data_dir = data_dir.unwrap_or(paths.data_dir());
+    let recovered = recover_latest(paths, session, data_dir);
+    // A later update of the session does not settle what an earlier one is owed.
+    match installations_due(data_dir, &paths.socket_dir().join(session)) {
+        Ok(lines) => {
+            for line in lines {
+                println!("{line}");
+            }
+        },
+        Err(error) => log::error!("list installations of other hosts: {error:#}"),
+    }
+    recovered
+}
+
+/// What the user can do on other hosts for the finished updates of the session at `socket`.
+fn installations_due(data_dir: &Path, socket: &Path) -> Result<Vec<String>> {
+    let mut lines = Vec::new();
+    for journal in yinz_runtime::session_update::finished_updates(data_dir, socket)? {
+        // One that this release cannot read is skipped, as it is when the updates are searched.
+        let Ok(journal) = serde_json::from_value::<journal::Journal>(journal) else {
+            continue;
+        };
+        let accept = journal
+            .commit_pending
+            .iter()
+            .filter(|_| journal.commits_pending())
+            .map(|participant| (participant, "--committed", "still has to accept"));
+        let undo = journal
+            .left_behind
+            .iter()
+            .filter(|participant| !participant.unpublished())
+            .map(|participant| (participant, "--rolled-back", "still has to undo"));
+        for (participant, option, due) in accept.chain(undo) {
+            let installation = &participant.installation;
+            let place = match &participant.route {
+                journal::Route::Remote { host, .. } => format!("SSH host {host}"),
+                journal::Route::Client(_) | journal::Route::Server => format!(
+                    "the client host that has {} in {}",
+                    installation.host,
+                    installation.data_dir.join(".update-host-id").display()
+                ),
+            };
+            let line = format!(
+                "The installation {} {due} update {}. Run this on {place}: {} --data-dir {} \
+                 update --recover {option} {}",
+                installation.executable.display(),
+                journal.operation,
+                crate::agent_hooks::shell_quote(&installation.executable),
+                crate::agent_hooks::shell_quote(&installation.data_dir),
+                journal.operation,
+            );
+            let line = printable(&line);
+            if !lines.contains(&line) {
+                lines.push(line);
+            }
+        }
+    }
+    if !lines.is_empty() {
+        lines.push(
+            "Where that command has already run, nothing more is needed. This host learns of it \
+             only from the next update of that installation."
+                .into(),
+        );
+    }
+    Ok(lines)
+}
+
+fn recover_latest(
+    paths: &yinz_runtime::RuntimePaths,
+    session: &str,
+    data_dir: &Path,
+) -> Result<()> {
     let (socket, recorded) =
         yinz_runtime::session_update::latest_update(data_dir, &paths.socket_dir().join(session))?
             .context("this session has no recorded update to recover")?;
@@ -75,7 +146,11 @@ pub(crate) fn recover_session(
     );
     let operation = &store.journal.operation;
     let journal = match store.journal.phase {
-        journal::Phase::Complete | journal::Phase::Failed => store.journal,
+        journal::Phase::Complete | journal::Phase::Failed => {
+            // The outcome stands, whatever becomes of a temporary directory.
+            coordinator::cleanup_remote_helpers(paths, &mut store).non_fatal();
+            store.journal
+        },
         journal::Phase::Discover if store.journal.source.is_none() => {
             // Discovery saves the source inventory before starting any update work.
             // A different server may already own the original socket name.
@@ -143,6 +218,18 @@ fn outcome_lines(session: &str, journal: &journal::Journal, outcome: &str) -> Ve
             lines.push(format!("Note: {}", printable(ending)));
         }
         lines.push("Start a new update in the intended session to try again.".into());
+    }
+    for helper in journal
+        .remote_helpers
+        .iter()
+        .filter(|helper| !helper.cleaned)
+    {
+        lines.push(printable(&format!(
+            "The temporary directory {} is still on SSH host {}. Run this command again once that \
+             host answers, or remove the directory there.",
+            helper.directory.display(),
+            helper.host
+        )));
     }
     lines
 }
@@ -406,6 +493,22 @@ impl ParticipantReceipt {
             .is_ok_and(|receipt| receipt.is_some_and(|receipt| receipt == DISCARDED_RECEIPT))
     }
 
+    /// The caller holds the installation locks and the lock of this receipt.
+    fn roll_back(
+        &self,
+        mut transaction: Option<update::transaction::Transaction>,
+        prepare_unconfirmed: bool,
+        discarded: bool,
+    ) -> Result<()> {
+        if let Some(transaction) = &mut transaction {
+            transaction.rollback_participant(prepare_unconfirmed)?;
+        }
+        if discarded {
+            return Ok(());
+        }
+        self.record(ROLLED_BACK_RECEIPT)
+    }
+
     fn record(&self, decision: &str) -> Result<()> {
         journal::atomic_json(&self.path, &decision)?;
         // atomic_json synced the participants directory. Its own entry and
@@ -468,16 +571,8 @@ pub(crate) fn discard_foreign_staging(
     discard: impl FnOnce() -> Result<()>,
 ) -> Result<bool> {
     let receipt = ParticipantReceipt::new(executable, data_dir, operation)?;
-    let session = data_dir.join("updates").join(operation);
-    if session
-        .join("journal.json")
-        .try_exists()
-        .context("inspect interrupted session update")?
-    {
-        let journal = yinz_runtime::session_update::read_journal(&session)?;
-        if !matches!(journal["phase"].as_str(), Some("Complete" | "Failed")) {
-            return Ok(false);
-        }
+    if update::transaction::unfinished_on_this_host(data_dir, operation)? {
+        return Ok(false);
     }
     // A helper that still works for the operation holds this lock.
     let _guard = receipt.lock(operation)?;
@@ -486,6 +581,45 @@ pub(crate) fn discard_foreign_staging(
     receipt.record(DISCARDED_RECEIPT)?;
     discard().context("discard an update that never took effect here")?;
     Ok(true)
+}
+
+/// What the user decided for a session update whose coordinator cannot reach this installation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Decision {
+    Commit,
+    RollBack,
+}
+
+/// Carry out what the server host said is due here for `operation`, and nothing else.
+pub(crate) fn settle_installation(
+    executable: &Path,
+    data_dir: &Path,
+    operation: &str,
+    decision: Decision,
+) -> Result<()> {
+    anyhow::ensure!(
+        uuid::Uuid::parse_str(operation).is_ok(),
+        "{operation} is not a session update. Copy the command that `yinz update --recover \
+         --session SESSION` prints on the server host"
+    );
+    anyhow::ensure!(
+        !update::transaction::unfinished_on_this_host(data_dir, operation)?,
+        "the session of update {operation} is on this host, and the update has not finished. Run \
+         `yinz update --recover --session SESSION` here"
+    );
+    let mut transaction =
+        update::transaction::Transaction::recorded(executable, data_dir, operation)?;
+    let receipt = ParticipantReceipt::new(executable, data_dir, operation)?;
+    let _guard = receipt.lock(operation)?;
+    match decision {
+        Decision::Commit => transaction
+            .commit()
+            .context("only an installation that has the release can accept it"),
+        Decision::RollBack => {
+            let discarded = receipt.discarded();
+            receipt.roll_back(Some(transaction), discarded, discarded)
+        },
+    }
 }
 
 pub(crate) fn participate(
@@ -606,14 +740,8 @@ pub(crate) fn participate(
                 &data_dir,
                 &operation,
                 prepare_unconfirmed || discarded,
-                |mut transaction| {
-                    if let Some(transaction) = &mut transaction {
-                        transaction.rollback_participant(prepare_unconfirmed || discarded)?;
-                    }
-                    if discarded {
-                        return Ok(());
-                    }
-                    receipt.record(ROLLED_BACK_RECEIPT)
+                |transaction| {
+                    receipt.roll_back(transaction, prepare_unconfirmed || discarded, discarded)
                 },
             )
             .context("roll back participant installation")?;

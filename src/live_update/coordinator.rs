@@ -1295,9 +1295,10 @@ fn stage_participant(
 }
 
 /// An earlier update of this data directory may have ended without an installation that it had
-/// staged, or that has its release and is due to be rolled back. The installation refuses every
-/// later update until that operation is settled, and only its own host can do it. A helper of an
-/// SSH host is the one that this update has just put there: the recorded one can be gone.
+/// staged, or that has its release and is due to be rolled back or committed. The installation
+/// refuses every later update until that operation is settled, and only its own host can do it. A
+/// helper of an SSH host is the one that this update has just put there: the recorded one can be
+/// gone.
 fn settle_earlier_updates(
     paths: &yinz_runtime::RuntimePaths,
     store: &Store,
@@ -1305,13 +1306,7 @@ fn settle_earlier_updates(
     index: usize,
 ) -> Result<()> {
     let installation = &store.journal.participants[index].installation;
-    for (path, journal) in journal::updates_that_left_behind(updates(store)?, installation)? {
-        let request = ParticipantRequest::Rollback {
-            operation: journal.operation.clone(),
-            // Another operation can own the installation only once this one has ended there, so
-            // another owner means nothing is left.
-            prepare_unconfirmed: true,
-        };
+    for (path, journal, request) in journal::updates_due(updates(store)?, installation)? {
         participant(paths, source, &store.journal, index, request)
             .and_then(|_| forget_installation(&path, journal, installation))
             .with_context(|| format!("settle update {}", path.display()))
@@ -1328,7 +1323,7 @@ fn updates(store: &Store) -> Result<&Path> {
 }
 
 fn forget_earlier_updates(store: &Store, installation: &Installation) -> Result<()> {
-    for (path, journal) in journal::updates_that_left_behind(updates(store)?, installation)? {
+    for (path, journal, _) in journal::updates_due(updates(store)?, installation)? {
         forget_installation(&path, journal, installation)?;
     }
     Ok(())
@@ -1339,9 +1334,9 @@ fn forget_installation(
     mut journal: Journal,
     installation: &Installation,
 ) -> Result<()> {
-    journal
-        .left_behind
-        .retain(|left| !same_installation(&left.installation, installation));
+    for owed in [&mut journal.left_behind, &mut journal.commit_pending] {
+        owed.retain(|owed| !same_installation(&owed.installation, installation));
+    }
     // The write below changes the file time.
     journal.finished_at = journal
         .finished_at
@@ -1798,7 +1793,10 @@ pub(super) fn require_renamed_native_support(
 
 /// Remove the temporary directories of the helpers on SSH hosts. The outcome of the update is
 /// decided, and nothing uses them again, so one that cannot be removed is only recorded.
-fn cleanup_remote_helpers(paths: &yinz_runtime::RuntimePaths, store: &mut Store) -> Result<()> {
+pub(super) fn cleanup_remote_helpers(
+    paths: &yinz_runtime::RuntimePaths,
+    store: &mut Store,
+) -> Result<()> {
     if store
         .journal
         .remote_helpers
@@ -2753,12 +2751,7 @@ fn leave_behind(journal: &mut Journal, index: usize, error: &anyhow::Error) -> b
 /// Roll back what can be reached without the source session, and record the rest as errors.
 fn roll_back_without_source(paths: &yinz_runtime::RuntimePaths, store: &mut Store) -> Result<()> {
     let operation = store.journal.operation.clone();
-    let server_host = store
-        .journal
-        .participants
-        .iter()
-        .find(|participant| matches!(participant.route, Route::Server))
-        .map(|participant| participant.installation.host.clone());
+    let server_host = store.journal.server_host().map(str::to_owned);
     let config = decode_configuration(
         paths.config(),
         &store
@@ -3555,35 +3548,72 @@ fn finish_retired(
         ensure_process_dead(&source_server(store)?)?;
     }
     ensure_process_dead(&replacement_server(store).context("missing replacement incarnation")?)?;
-    for index in unique_participants(&store.journal) {
-        let participant = &store.journal.participants[index];
-        if participant.state == "committed" {
-            continue;
-        }
-        // Only the server route proves an installation is on this host. A
-        // disconnected client may have an identical path on another machine.
-        anyhow::ensure!(matches!(participant.route, Route::Server),
-            "retired session has an uncommitted remote installation {}; recover that participant on its host; backups retained",
-            participant.installation.executable.display());
-        participate(
-            paths,
-            ParticipantInvocation {
-                executable: participant.installation.executable.clone(),
-                data_dir: Some(participant.installation.data_dir.clone()),
-                request: ParticipantRequest::Commit {
-                    operation: store.journal.operation.clone(),
-                },
-            },
-        )?;
-        set_installation_state(&mut store.journal, index, "committed");
-        store.save()?;
-    }
+    commit_without_replacement(paths, store)?;
     cleanup_remote_helpers(paths, store)?;
     if let Some(source) = source {
         source.kill()?;
     }
     cleanup_source_build(store)?;
     store.phase(Phase::Complete)
+}
+
+/// The handoff is decided, so an installation that cannot be asked keeps its release until its next
+/// update or its user commits it. Only an installation on this host must be committed now.
+fn commit_without_replacement(paths: &yinz_runtime::RuntimePaths, store: &mut Store) -> Result<()> {
+    let server_host = store.journal.server_host().map(str::to_owned);
+    while let Some(index) = unique_participants(&store.journal)
+        .into_iter()
+        .find(|index| store.journal.participants[*index].state != "committed")
+    {
+        let participant = &store.journal.participants[index];
+        let invocation = ParticipantInvocation {
+            executable: participant.installation.executable.clone(),
+            data_dir: Some(participant.installation.data_dir.clone()),
+            request: ParticipantRequest::Commit {
+                operation: store.journal.operation.clone(),
+            },
+        };
+        let committed = match &participant.route {
+            Route::Remote { host, helper, .. } => store
+                .journal
+                .source
+                .as_ref()
+                .context("missing source configuration")
+                .and_then(|source| decode_configuration(paths.config(), &source.configuration))
+                .and_then(|config| {
+                    transport::remote_participant(host, helper, &invocation, &config.env)
+                }),
+            Route::Client(_)
+                if server_host.as_deref() != Some(participant.installation.host.as_str()) =>
+            {
+                Err(anyhow!("its client is disconnected"))
+            },
+            Route::Client(_) | Route::Server => {
+                participate(paths, invocation)?;
+                Ok(serde_json::Value::Null)
+            },
+        };
+        match committed {
+            Ok(_) => set_installation_state(&mut store.journal, index, "committed"),
+            Err(error) => commit_later(&mut store.journal, index, &error),
+        }
+        store.save()?;
+    }
+    Ok(())
+}
+
+fn commit_later(journal: &mut Journal, index: usize, error: &anyhow::Error) {
+    let participant = journal.participants[index].clone();
+    journal
+        .participants
+        .retain(|other| !same_installation(&other.installation, &participant.installation));
+    journal.errors.push(format!(
+        "The installation {} on {} has the release of this update, but still has to accept it, \
+         which its next update does: {error:#}",
+        participant.installation.executable.display(),
+        participant.place(),
+    ));
+    journal.commit_pending.push(participant);
 }
 
 fn finish_forward(

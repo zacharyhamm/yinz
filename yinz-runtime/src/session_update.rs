@@ -101,6 +101,18 @@ pub fn latest_update(
     }))
 }
 
+/// Every finished update of the session at `socket`, under the name that it started with or the one
+/// that it had last. [`latest_update`] is only one of them, and an earlier one can still be owed
+/// something.
+pub fn finished_updates(data_dir: &Path, socket: &Path) -> Result<Vec<serde_json::Value>> {
+    let socket = canonical_socket(socket)?;
+    let mut updates = recorded_updates(data_dir, |started_as, last_at| {
+        started_as == socket || last_at == Some(&socket)
+    })?;
+    updates.retain(|(_, journal)| finished(journal));
+    Ok(updates.into_iter().map(|(_, journal)| journal).collect())
+}
+
 /// `time` as a journal records it, in milliseconds since the Unix epoch.
 pub fn epoch_millis(time: std::time::SystemTime) -> Option<u64> {
     let since = time.duration_since(std::time::UNIX_EPOCH).ok()?;
@@ -119,6 +131,15 @@ fn finished(journal: &serde_json::Value) -> bool {
 /// Every recorded update whose session was last known at `socket`, with the endpoint that it
 /// started at.
 fn updates_moved_to(data_dir: &Path, socket: &Path) -> Result<Vec<(PathBuf, serde_json::Value)>> {
+    recorded_updates(data_dir, |_, last_at| last_at == Some(socket))
+}
+
+/// Every recorded update that `wanted` selects by the endpoint that it started at and the one
+/// where its session was last known, with the former.
+fn recorded_updates(
+    data_dir: &Path,
+    wanted: impl Fn(&Path, Option<&Path>) -> bool,
+) -> Result<Vec<(PathBuf, serde_json::Value)>> {
     let entries = match std::fs::read_dir(data_dir.join("updates")) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -130,10 +151,13 @@ fn updates_moved_to(data_dir: &Path, socket: &Path) -> Result<Vec<(PathBuf, serd
         let Ok(journal) = read_journal(&entry.context("read recorded update")?.path()) else {
             continue;
         };
-        if let Some(started_as) = journal["source_socket"].as_str().map(PathBuf::from)
-            && let Some(session) = journal["source"]["session"].as_str()
-            && started_as.with_file_name(session) == socket
-        {
+        let Some(started_as) = journal["source_socket"].as_str().map(PathBuf::from) else {
+            continue;
+        };
+        let last_at = journal["source"]["session"]
+            .as_str()
+            .map(|session| started_as.with_file_name(session));
+        if wanted(&started_as, last_at.as_deref()) {
             updates.push((started_as, journal));
         }
     }
