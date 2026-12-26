@@ -217,6 +217,23 @@ fn project_root(
     }
 }
 
+fn project_path(path: &str) -> Result<PathBuf, String> {
+    if path.trim().is_empty() {
+        return Err("Project path is required".into());
+    }
+    yinz_runtime::shared::expand_path(path.trim())
+}
+
+fn project_name<'a>(name: &'a str, path: &'a Path) -> Result<&'a str, String> {
+    match name.trim() {
+        "" => path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| "Project path must end in a folder name".into()),
+        name => Ok(name),
+    }
+}
+
 pub(crate) fn execute(
     request: &AgentRequest,
     senders: &ThreadSenders,
@@ -280,68 +297,68 @@ pub(crate) fn execute(
             unreachable!("handled above")
         },
         OpenTerminal { .. } => Err("Terminals open from the screen thread".into()),
-        CreateProject => {
+        CreateProject | AdoptProject { .. } => {
+            let adopt = matches!(request.action, AdoptProject { .. });
+            let here = request
+                .source
+                .process
+                .cwd
+                .as_deref()
+                .filter(|_| adopt && !source.process.target.is_remote());
             if request.values.is_empty() {
                 return Ok(AgentReply::Form {
-                    title: "Create new project".into(),
+                    title: if adopt {
+                        "Adopt existing project"
+                    } else {
+                        "Create new project"
+                    }
+                    .into(),
                     labels: vec![
-                        "Project path".into(),
+                        if here.is_some() {
+                            "Project path (blank: current directory)"
+                        } else {
+                            "Project path"
+                        }
+                        .into(),
                         "Project name (default: folder name)".into(),
                     ],
-                    submit: "Create".into(),
+                    submit: if adopt { "Adopt" } else { "Create" }.into(),
                     action: request.action.clone(),
                 });
             }
-            let path = request.values.first().map_or("", |path| path.trim());
-            if path.is_empty() {
+            let [path, name] = request.values.as_slice() else {
                 return Err("Project path is required".into());
-            }
-            let destination = yinz_runtime::shared::expand_path(path)?;
+            };
+            let destination = if let Some(cwd) = here
+                && path.trim().is_empty()
+            {
+                PathBuf::from(cwd)
+            } else {
+                project_path(path)?
+            };
             if !destination.is_absolute() {
                 return Err("Project path must be absolute".into());
             }
-            let name = match request.values.get(1).map(|name| name.trim()) {
-                Some(name) if !name.is_empty() => name.to_owned(),
-                _ => destination
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .ok_or("Project path must end in a folder name")?
-                    .to_owned(),
-            };
             still_wanted(request)?;
-            let (name, root) =
-                agent_control::create_project(&name, &destination, None, senders, data)?;
-            let mut entries: Vec<_> = yinz_agent_runtime::launch::offered()
-                .into_iter()
-                .map(|kind| {
-                    choice(
-                        format!("Spawn {kind} agent"),
-                        String::new(),
-                        Launch {
-                            kind,
-                            project: AgentProject::Registered(name.clone()),
-                            path: Some(root.clone()),
-                            branch: None,
-                        },
-                    )
-                })
-                .collect();
-            entries.push(choice(
-                "Open terminal".into(),
-                String::new(),
-                OpenTerminal { cwd: root },
-            ));
-            Ok(AgentReply::ProjectCreated {
-                name,
-                choices: entries,
-            })
+            let (name, root) = if adopt {
+                agent_control::adopt_project(name, &destination, senders, data)?
+            } else {
+                agent_control::create_project(
+                    project_name(name, &destination)?,
+                    &destination,
+                    None,
+                    senders,
+                    data,
+                )?
+            };
+            Ok(AgentReply::ProjectSaved { name, root })
         },
         NewProject { kind } => {
             if request.values.is_empty() {
                 return Ok(AgentReply::Form {
                     title: format!("Spawn {kind} agent in new project"),
                     labels: vec![
-                        "Project name".into(),
+                        "Project name (default: folder name)".into(),
                         "Destination directory (absolute local path)".into(),
                     ],
                     submit: "Create and launch".into(),
@@ -349,19 +366,18 @@ pub(crate) fn execute(
                 });
             }
             let [name, destination] = request.values.as_slice() else {
-                return Err("Project name and destination directory are required".into());
+                return Err("Destination directory is required".into());
             };
-            if name.trim().is_empty() || destination.trim().is_empty() {
-                return Err("Project name and destination directory are required".into());
-            }
+            let destination = project_path(destination)?;
+            let name = project_name(name, &destination)?.to_owned();
             current_source(request, senders)?;
             Ok(AgentReply::Launched(super::agent_launch::selected_control(
                 kind,
                 || {
                     agent_control::control_agent(
                         yinz_types::agent::control::AgentRequest::SpawnNewProject {
-                            name: name.clone(),
-                            destination: destination.into(),
+                            name,
+                            destination,
                             spec: AgentSpawnSpec {
                                 kind: Some(kind.clone()),
                                 ..Default::default()
@@ -401,6 +417,13 @@ pub(crate) fn execute(
                 String::new(),
                 NewProject { kind: kind.clone() },
             )];
+            entries.push(choice(
+                "Adopt existing project…".into(),
+                "Remember an existing folder".into(),
+                AdoptProject {
+                    kind: Some(kind.clone()),
+                },
+            ));
             entries.extend(registry.values().map(|p| {
                 choice(
                     p.name.clone(),
@@ -429,6 +452,35 @@ pub(crate) fn execute(
         },
         Worktrees { kind, project } => {
             let (root, registered) = project_root(project, data)?;
+            if let Some(saved) = &registered
+                && !saved.is_checkout()
+                && root.is_dir()
+                && !root.join(".git").exists()
+                && !primary_worktree(&root).is_ok_and(|primary| primary == root)
+            {
+                return choices(
+                    format!("{} · Project folder", saved.name),
+                    vec![
+                        choice(
+                            format!("Spawn {kind} agent"),
+                            saved.root.clone(),
+                            ProjectFolder {
+                                kind: kind.clone(),
+                                name: saved.name.clone(),
+                                root: root
+                                    .canonicalize()
+                                    .map_err(|error| format!("Resolve project folder: {error}"))?,
+                                placement: AgentPlacement::Automatic,
+                            },
+                        ),
+                        choice(
+                            "Change project…".into(),
+                            String::new(),
+                            Projects { kind: kind.clone() },
+                        ),
+                    ],
+                );
+            }
             let name = registered
                 .map(|p| p.name)
                 .unwrap_or_else(|| root.display().to_string());
@@ -483,31 +535,7 @@ pub(crate) fn execute(
             } else {
                 None
             };
-            let action = Launch {
-                kind: kind.clone(),
-
-                project: project.clone(),
-                path: path.clone(),
-                branch,
-            };
-            execute(
-                &AgentRequest {
-                    action,
-                    values: vec![],
-                    ..request.clone()
-                },
-                senders,
-                data,
-            )
-        },
-        Launch {
-            kind,
-
-            project,
-            path,
-            branch,
-        } => {
-            let (spec, cwd) = project_launch(kind, project, path.as_deref(), branch.clone(), data)?;
+            let (spec, cwd) = project_launch(kind, project, path.as_deref(), branch, data)?;
             launch(request, senders, data, spec, |spec, p| {
                 prepare_agent_with_plan(
                     &*agent_control::session_paths(senders)?,
@@ -520,14 +548,27 @@ pub(crate) fn execute(
                 )
             })
         },
-        Current { kind } => {
-            let cwd = request
-                .source
-                .process
-                .cwd
-                .as_ref()
-                .ok_or("Opening pane has no working directory")?;
-            let target = request.source.process.target.clone();
+        Current { kind, .. } | ProjectFolder { kind, .. } => {
+            let (cwd, target) = if let ProjectFolder { name, root, .. } = &request.action {
+                let (saved, _) = project_root(&AgentProject::Registered(name.clone()), data)?;
+                if saved.canonicalize().as_ref().ok() != Some(root) {
+                    return Err("Project folder changed. Select it again.".into());
+                }
+                (
+                    root.to_str().ok_or("Project path must be UTF-8")?,
+                    PaneTarget::Local,
+                )
+            } else {
+                (
+                    request
+                        .source
+                        .process
+                        .cwd
+                        .as_deref()
+                        .ok_or("Opening pane has no working directory")?,
+                    request.source.process.target.clone(),
+                )
+            };
             let spec = AgentSpawnSpec {
                 kind: Some(kind.clone()),
                 allow_outside_worktree: Some(true),
@@ -693,8 +734,14 @@ fn launch(
         mark_agent_command(&mut prepared.command);
         Ok(prepared)
     };
+    let placement = match &request.action {
+        AgentAction::Current { placement, .. } | AgentAction::ProjectFolder { placement, .. } => {
+            placement.clone()
+        },
+        _ => AgentPlacement::Automatic,
+    };
     let response = match spawn_agent_prepared(
-        AgentPlacement::Automatic,
+        placement,
         source_pane,
         spec,
         request.client,

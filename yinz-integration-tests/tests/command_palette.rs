@@ -1131,6 +1131,62 @@ fn command_palette_launches_agent_in_selected_worktree_and_focuses_it() {
 }
 
 #[test]
+fn command_palette_launches_agents_in_new_tabs_and_tab_groups() {
+    let cwd = tempfile::tempdir().unwrap();
+    let root = cwd.path().canonicalize().unwrap();
+    let mut yinz = TestRunner::new(TERMINAL_SIZE)
+        .with_config("load_plugins clear-defaults=true {}\npane_animations false")
+        .with_layout(LayoutInfo::Stringified(format!(
+            "layout {{ pane cwd={root:?}; }}"
+        )))
+        .start();
+    let shell = yinz.expect_pty_spawn();
+    shell.output(b"ORIGINAL SHELL\r\n");
+    yinz.wait_until("shell ready", |s| s.contains("ORIGINAL SHELL"));
+
+    for (destination, marker, groups) in [
+        ("new tab", "FIRST AGENT", 1),
+        ("new tab group", "SECOND AGENT", 2),
+    ] {
+        palette_query(&yinz, &format!("Spawn claude agent in {destination}"));
+        let agent = yinz.expect_pty_spawn();
+        let command = agent.run_command();
+        assert_eq!(command.cwd.as_ref(), Some(&root));
+        assert_eq!(
+            yinz_types::agent::agent_kind_of(&command.command, &command.args).as_deref(),
+            Some("claude")
+        );
+        agent.output(marker.as_bytes());
+        yinz.wait_until("agent in its own tab", |s| {
+            s.contains(marker) && !s.contains("ORIGINAL SHELL") && palette_closed(s)
+        });
+        yinz.send_stdin(b"agent-input");
+        agent.wait_for_stdin("new agent has focus", |bytes| {
+            bytes.ends_with(b"agent-input")
+        });
+        let (status, output) =
+            yinz.run_cli_action_reporting(CliAction::ListTabGroups { json: true });
+        assert_eq!(status, 0, "{output}");
+        let listed: Vec<serde_json::Value> = serde_json::from_str(&output).unwrap();
+        assert_eq!(listed.len(), groups, "{output}");
+        assert_eq!(
+            listed[0]["tab_ids"].as_array().unwrap().len(),
+            2,
+            "{output}"
+        );
+        assert_eq!(listed[groups - 1]["active"], true, "{output}");
+        if groups == 2 {
+            assert_eq!(
+                listed[1]["tab_ids"].as_array().unwrap().len(),
+                1,
+                "{output}"
+            );
+        }
+    }
+    yinz.quit();
+}
+
+#[test]
 fn command_palette_duplicates_and_forks_into_the_source_tab() {
     let cwd = tempfile::tempdir().unwrap();
     for (action, kind) in [
@@ -1316,6 +1372,108 @@ fn create_project_from_palette(
     let projects = agent_proto::projects::from_rows(&rows);
     assert_eq!(projects["new-app"].root, destination.to_str().unwrap());
     (yinz, shell)
+}
+
+#[test]
+fn command_palette_adopts_folders_from_the_root_and_both_project_pickers() {
+    use agent_proto::store;
+    use yinz_storage::data_access::DataAccess;
+    let test_root = yinz_integration_tests::test_env::init();
+    let data = DataAccess::sqlite(&test_root.join("data"));
+    for definition in store::shared_defs() {
+        data.plugin_data()
+            .define_entity(store::SHARED, "test", &definition, false)
+            .unwrap();
+    }
+    let parent = tempfile::tempdir().unwrap();
+    let parent = parent.path().canonicalize().unwrap();
+    for (route, name, launch) in [
+        (
+            "Adopt existing project…",
+            "here",
+            "Spawn codex agent in new tab group",
+        ),
+        ("Switch current project…", "elsewhere", "Open terminal"),
+        (
+            "Spawn claude agent in project…",
+            "repo",
+            "Spawn claude agent in new tab",
+        ),
+    ] {
+        let folder = parent.join(name);
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(folder.join("notes"), "original").unwrap();
+        if name == "repo" {
+            assert!(std::process::Command::new("git")
+                .args(["init", "--initial-branch=keep", "--template="])
+                .arg(&folder)
+                .output()
+                .unwrap()
+                .status
+                .success());
+        }
+        let cwd = if name == "here" { &folder } else { &parent };
+        let mut yinz = TestRunner::new(TERMINAL_SIZE)
+            .with_config("load_plugins clear-defaults=true {}\npane_animations false")
+            .with_layout(LayoutInfo::Stringified(format!(
+                "layout {{ pane cwd={cwd:?}; }}"
+            )))
+            .start();
+        let shell = yinz.expect_pty_spawn();
+        shell.output(PROMPT);
+        yinz.wait_until("shell ready", |s| s.contains("$"));
+        palette_query(&yinz, route);
+        if name != "here" {
+            yinz.wait_until("adopt action in project picker", |s| {
+                s.contains("Adopt existing project…")
+            });
+            yinz.send_stdin(b"Adopt existing project");
+            yinz.wait_until("adopt selected", |s| s.contains("› Adopt existing project"));
+            yinz.send_stdin(&keys::ENTER);
+        }
+        yinz.wait_until("existing folder form", |s| {
+            s.contains("Project path") && s.contains("Project name")
+        });
+        if name != "here" {
+            yinz.send_stdin(folder.to_str().unwrap().as_bytes());
+        }
+        yinz.send_stdin(b"\r\r\r");
+        yinz.wait_until("adopted folder launch choices", |s| {
+            s.contains(&format!("Adopted {name}")) && s.contains("Open terminal")
+        });
+        let rows = data
+            .plugin_data()
+            .fetch(store::SHARED, &store::project_list_request())
+            .unwrap();
+        assert_eq!(
+            agent_proto::projects::from_rows(&rows)[name].root,
+            folder.to_str().unwrap()
+        );
+        assert_eq!(
+            std::fs::read_to_string(folder.join("notes")).unwrap(),
+            "original"
+        );
+        if name == "repo" {
+            assert_eq!(
+                std::fs::read_to_string(folder.join(".git/HEAD"))
+                    .unwrap()
+                    .trim(),
+                "ref: refs/heads/keep"
+            );
+        } else {
+            assert!(!folder.join(".git").exists());
+        }
+        yinz.send_stdin(launch.as_bytes());
+        yinz.wait_until("launch selected", |s| s.contains(&format!("› {launch}")));
+        yinz.send_stdin(&keys::ENTER);
+        let pane = yinz.expect_pty_spawn();
+        assert_eq!(pane.run_command().cwd.as_ref(), Some(&folder));
+        pane.output(b"PROJECT READY\r\n");
+        yinz.wait_until("the project opened", |s| {
+            s.contains("PROJECT READY") && palette_closed(s)
+        });
+        yinz.quit();
+    }
 }
 
 #[test]
@@ -2300,6 +2458,67 @@ fn session_palette_refuses_a_replaced_destination(command: &str) {
     // The source reaps every child of this process, so the destination ends first.
     destination.quit();
     source.quit();
+}
+
+#[test]
+fn session_palette_creates_on_an_empty_host_from_either_picker() {
+    use yinz_runtime::consts::{CLIENT_SERVER_CONTRACT_VERSION, REMOTE_BOOTSTRAP_VERSION, VERSION};
+    yinz_integration_tests::test_env::init();
+    let paths = yinz_integration_tests::test_env::paths();
+    yinz_runtime::remote_hosts::remember(paths.cache_dir(), "build-box").unwrap();
+    let bin = tempfile::tempdir().unwrap();
+    let attempts = bin.path().join("attempts");
+    let empty = serde_json::json!({
+        "yinz_version": VERSION,
+        "contract_version": CLIENT_SERVER_CONTRACT_VERSION,
+        "bootstrap_version": REMOTE_BOOTSTRAP_VERSION,
+        "sessions": [],
+    });
+    yinz_test_support::write_warm_script(
+        &bin.path().join("ssh"),
+        &format!(
+            r#"
+case "$*" in
+    *remote-sessions*) echo '{empty}' ;;
+    *remote-session*) echo "$*" >> '{}'; exit 255 ;;
+esac
+"#,
+            attempts.display()
+        ),
+    );
+    let mut yinz = TestRunner::new(TERMINAL_SIZE)
+        .with_config(&format!(
+            "load_plugins clear-defaults=true {{ \"yinz:session-palette\" {{ shared true; }}; }}\nenv {{ PATH \"{}:/usr/bin:/bin\"; }}", bin.path().display()
+        ))
+        .with_layout(LayoutInfo::Stringified("layout { pane; }".into()))
+        .start_with_plugin_server(SHELL);
+    yinz.wait_until("shell ready", |s| s.contains("$"));
+    for command in ["Switch session…", "New remote session…"] {
+        highlight_destination(&yinz, command, "build-box", "build-box");
+        yinz.wait_until("creation offered on the remote host", |s| {
+            s.contains("Create a new session")
+                && (command != "Switch session…" || s.contains("no live sessions"))
+        });
+        yinz.send_stdin(&keys::ENTER);
+        yinz.wait_until("the host is fixed in the name form", |s| {
+            s.contains("New session on build-box") && s.contains("Name (optional):")
+        });
+        yinz.send_stdin(b"project\r\r");
+        yinz.wait_until("bootstrap errors leave the form open", |s| {
+            s.contains("SSH bootstrap on build-box failed") && s.contains("project")
+        });
+        yinz.send_stdin(DO);
+        yinz.wait_until("palette closed", palette_closed);
+    }
+    let calls = std::fs::read_to_string(attempts).unwrap();
+    assert_eq!(calls.lines().count(), 2);
+    for line in calls.lines() {
+        assert!(
+            line.contains("build-box") && line.contains("--new") && line.contains("project"),
+            "{line}"
+        );
+    }
+    yinz.quit();
 }
 
 /// Hosts whose aliases differ only where a row would clip them still show which is which.

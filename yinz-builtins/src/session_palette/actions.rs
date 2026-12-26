@@ -23,6 +23,7 @@ use yinz_plugin_sdk::{
             PaneInfo, Pred, SessionInfo, SessionListSnapshot,
         },
         internal_ids::SessionName,
+        session_destination::{ClientReply, Destination, SwitchRequest},
     },
     Capabilities, Error, Host, Plugin, PluginCommand, TypedReply,
 };
@@ -85,6 +86,16 @@ fn root_actions(pickers: &Model) -> Vec<Choice> {
     find_tab.aliases = vec!["switch tab".into()];
     let mut find_pane = picker("find-pane", "Find pane…", Kind::Panes);
     find_pane.aliases = vec!["focus pane".into()];
+    let mut new_remote = picker(
+        "new-remote-session",
+        "New remote session…",
+        Kind::RemoteHosts,
+    );
+    new_remote.aliases = vec!["create remote session".into()];
+    let mut remove_bookmark = action("remove-bookmark", "Remove bookmark…", |_, _| {
+        Ok(list("Remove bookmark", Rc::new(bookmarks)))
+    });
+    remove_bookmark.aliases = vec!["drop bookmark".into()];
     let updates = [
         (
             "update-yinz",
@@ -110,6 +121,8 @@ fn root_actions(pickers: &Model) -> Vec<Choice> {
         find_tab,
         find_pane,
         action("new-session", "New session…", |_, _| new_session()),
+        new_remote,
+        remove_bookmark,
         picker("resurrect", "Resurrect session…", Kind::Saved),
         action("rename", "Rename current session…", |host, _| {
             rename_form(host)
@@ -198,6 +211,13 @@ fn open_picker(host: &mut Host<'_>, request: &Request, pickers: &Model, kind: Ki
 
 fn destinations(pickers: &Model, picker: PickerSource, query: &str) -> ActionList {
     let title = picker.picker.kind.title().into();
+    let description = match picker.picker.kind {
+        Kind::RemoteHosts => {
+            "Choose a remembered SSH host. To add one, connect with `yinz attach --remote HOST`."
+                .into()
+        },
+        _ => String::new(),
+    };
     let owner = picker.owns_picker().then(|| picker.clone());
     let model = pickers.clone();
     let mut source = source(move |host, request| discover(host, &request, &model, &picker));
@@ -211,6 +231,7 @@ fn destinations(pickers: &Model, picker: PickerSource, query: &str) -> ActionLis
     }
     ActionList {
         title,
+        description,
         initial_query: query.into(),
         source: Some(source),
         ..Default::default()
@@ -335,8 +356,11 @@ fn activate(
         },
         Intent::ServerSwitch(destination) => server_switch(host, destination),
         Intent::PrepareCandidate(target) => {
-            switch::start(host, request, pickers, selection, target)
+            switch::start(host, request, pickers, selection, |id| {
+                SwitchRequest::Prepare { id, target }
+            })
         },
+        Intent::NewRemote(alias) => new_remote_session(alias, pickers.clone(), selection.clone()),
         Intent::DiscoverAgain(message) => {
             discover_again(host, pickers, selection);
             Err(Error::Message(message))
@@ -461,6 +485,42 @@ fn name_id(name: &SessionName) -> String {
     id
 }
 
+fn bookmarks(host: &mut Host<'_>) -> Result<Vec<Entry>, Error> {
+    let ClientReply::Inventory(mut inventory) = switch::send(host, SwitchRequest::ListBookmarks)?
+    else {
+        return Err(message("Unexpected bookmark list result"));
+    };
+    if inventory.bookmarks.is_empty() {
+        return Err(message("No session bookmarks to remove"));
+    }
+    inventory.bookmarks.sort_by_key(|bookmark| bookmark.slot);
+    Ok(inventory
+        .bookmarks
+        .into_iter()
+        .map(|bookmark| {
+            let machine = match &bookmark.destination {
+                Destination::Remote(alias) => super::ssh_display_alias(alias),
+                other => other.label(),
+            };
+            let slot = bookmark.slot;
+            let label = format!("{slot} · {machine} / {}", bookmark.name);
+            let title = format!("Remove bookmark {}?", display(&label, LABEL_CHARS));
+            entry(&slot.to_string(), &label, move |_| {
+                let expected = bookmark.clone();
+                let mut form = form(&title, vec![], "Remove bookmark", move |host, _| {
+                    let request = SwitchRequest::RemoveBookmark(expected.clone());
+                    match switch::send(host, request)? {
+                        ClientReply::Complete => complete("Bookmark removed"),
+                        _ => Err(message("Unexpected bookmark removal result")),
+                    }
+                });
+                form.confirmation = true;
+                Ok(Outcome::View(Page::Form(form)))
+            })
+        })
+        .collect())
+}
+
 fn killable(host: &mut Host<'_>) -> Result<Vec<Entry>, Error> {
     let entries = live_names(&sessions(host)?, |_| true)
         .iter()
@@ -579,6 +639,32 @@ fn age(received_ms: u64) -> String {
 
 // New and renamed sessions.
 
+fn new_remote_session(alias: String, pickers: Model, selection: Selection) -> Response {
+    let title = format!(
+        "New session on {}",
+        display(super::ssh_display_alias(&alias), LABEL_CHARS)
+    );
+    let form = form(
+        &title,
+        vec![name_field("Name (optional)", "")?],
+        "Create and switch",
+        move |host, request| {
+            let name = value(&request, "name");
+            if !name.is_empty() {
+                validate_name_syntax(name)?;
+            }
+            switch::start(host, &request, &pickers, &selection, |id| {
+                SwitchRequest::NewRemote {
+                    id,
+                    host: alias.clone(),
+                    name: (!name.is_empty()).then(|| name.into()),
+                }
+            })
+        },
+    );
+    Ok(Outcome::View(Page::Form(form)))
+}
+
 fn new_session() -> Response {
     let mut form = form(
         "New session",
@@ -676,7 +762,7 @@ fn rename_form(host: &mut Host<'_>) -> Response {
     Ok(Outcome::View(Page::Form(form)))
 }
 
-fn validate_name(host: &mut Host<'_>, name: &str) -> Result<(), Error> {
+fn validate_name_syntax(name: &str) -> Result<(), Error> {
     if name.trim().is_empty()
         || matches!(
             name,
@@ -690,6 +776,11 @@ fn validate_name(host: &mut Host<'_>, name: &str) -> Result<(), Error> {
             "Enter a valid session name without slashes or controls",
         ));
     }
+    Ok(())
+}
+
+fn validate_name(host: &mut Host<'_>, name: &str) -> Result<(), Error> {
+    validate_name_syntax(name)?;
     match host.get_plugin_ids()?.max_session_name_bytes {
         Some(maximum) if name.len() > maximum => Err(Error::Message(format!(
             "Session name must be at most {maximum} bytes"

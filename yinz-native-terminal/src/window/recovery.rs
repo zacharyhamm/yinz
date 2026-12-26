@@ -678,6 +678,42 @@ impl PendingSwitch {
                 )
             })?
             .into_string();
+        Self::stage_bootstrap(
+            app,
+            id,
+            host,
+            target,
+            RemoteTarget::Create(name.clone()),
+            name,
+        )
+    }
+
+    pub(super) fn stage_new_remote(
+        app: &App,
+        id: u64,
+        host: String,
+        name: Option<String>,
+    ) -> Result<Self> {
+        // The opening replaces this label with the name returned by the host.
+        let label = name.clone().unwrap_or_else(|| "New session".into());
+        Self::stage_bootstrap(
+            app,
+            id,
+            host,
+            Default::default(),
+            RemoteTarget::New(name),
+            label,
+        )
+    }
+
+    fn stage_bootstrap(
+        app: &App,
+        id: u64,
+        host: String,
+        target: SessionConnection,
+        session: RemoteTarget,
+        name: String,
+    ) -> Result<Self> {
         let hooks = app
             .hooks
             .context("this window was opened without a way to reach SSH hosts")?;
@@ -685,13 +721,17 @@ impl PendingSwitch {
         let settings = app.settings_for(&host);
         let paths = app.paths.clone();
         let alias = host.clone();
-        let session = RemoteTarget::Create(name.clone());
+        // A newly created session can change hosts. Recovery must only reattach to it.
+        let connection = matches!(session, RemoteTarget::New(_)).then(|| HostConnection {
+            reattach: (hooks.reattach)(&paths, host.clone(), settings.clone()),
+            settings: settings.clone(),
+        });
         let prepare = move |cancelled: &AtomicBool, deadline| {
             (hooks.prepare)(&paths, &alias, session, &settings, deadline, cancelled)
                 .map_err(|error| with_host_key_hint(error, &alias))
         };
         let started = RemoteOpening::start(app, prepare, host, target, id, deadline)?;
-        Ok(Self::over_ssh(app, id, deadline, name, started, None))
+        Ok(Self::over_ssh(app, id, deadline, name, started, connection))
     }
 
     /// The switch to the session `name` whose SSH opening has `started`, over `connection` if the

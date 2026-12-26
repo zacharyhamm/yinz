@@ -28069,6 +28069,54 @@
         {
           "additionalProperties": false,
           "properties": {
+            "NewRemote": {
+              "additionalProperties": false,
+              "properties": {
+                "host": {
+                  "type": "string"
+                },
+                "id": {
+                  "type": "string"
+                },
+                "name": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "id",
+                "host",
+                "name"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "NewRemote"
+          ],
+          "type": "object"
+        },
+        {
+          "const": "ListBookmarks",
+          "type": "string"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "RemoveBookmark": {
+              "$ref": "#/definitions/SessionBookmark"
+            }
+          },
+          "required": [
+            "RemoveBookmark"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
             "Status": {
               "type": "string"
             }

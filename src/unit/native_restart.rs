@@ -174,6 +174,12 @@ impl Proc {
         self.input(&format!("type:{text}"));
     }
 
+    /// A single-line field would turn the newline from `type_text` into a trailing space.
+    pub(super) fn type_field(&mut self, text: &str) {
+        assert!(!text.contains('\n'), "one line: {text:?}");
+        self.input(&format!("field:{text}"));
+    }
+
     /// Press `key`, `enter` or `escape`, in an unheld window through the production key path.
     pub(super) fn press(&mut self, key: &str) {
         self.input(&format!("key:{key}"));

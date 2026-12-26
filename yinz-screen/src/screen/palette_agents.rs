@@ -9,22 +9,61 @@ use std::sync::{
     Arc,
 };
 use yinz_bus::command_palette::{
-    AgentAction, AgentLabelSource, AgentLabels, AgentLabelsRequest, AgentReply, AgentRequest,
-    Instruction, PromptRecord,
+    AgentAction, AgentChoice, AgentLabelSource, AgentLabels, AgentLabelsRequest, AgentReply,
+    AgentRequest, Instruction, PromptRecord,
 };
 use yinz_bus::os_input_output::TerminalSource;
 use yinz_bus::plugins::PluginInstruction;
 use yinz_runtime::errors::prelude::*;
-use yinz_types::{agent::control::AgentOutcome, data::PaneInfo, internal_ids::ClientId};
+use yinz_types::{
+    agent::control::{AgentOutcome, AgentPlacement},
+    data::PaneInfo,
+    internal_ids::ClientId,
+};
 
 static OPENING: AtomicU64 = AtomicU64::new(1);
 const FIRST_VIEW: u64 = 1 << 63;
+
+fn project_choices(
+    name: &str,
+    root: std::path::PathBuf,
+    kind: Option<String>,
+    groups: bool,
+) -> Vec<AgentChoice> {
+    let providers = kind.map_or_else(yinz_agent_runtime::launch::offered, |kind| vec![kind]);
+    let agents = |placement: AgentPlacement, suffix: &str| {
+        providers
+            .iter()
+            .map(|kind| AgentChoice {
+                label: format!("Spawn {kind} agent{suffix}"),
+                description: String::new(),
+                action: AgentAction::ProjectFolder {
+                    kind: kind.clone(),
+                    name: name.into(),
+                    root: root.clone(),
+                    placement: placement.clone(),
+                },
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut choices = agents(AgentPlacement::Automatic, "");
+    choices.push(AgentChoice {
+        label: "Open terminal".into(),
+        description: root.display().to_string(),
+        action: AgentAction::OpenTerminal { cwd: root.clone() },
+    });
+    choices.extend(agents(AgentPlacement::NewTab(None), " in new tab"));
+    if groups {
+        choices.extend(agents(AgentPlacement::NewTabGroup, " in new tab group"));
+    }
+    choices
+}
 
 fn show_choices(
     state: &mut super::CommandPaletteState,
     step: u64,
     title: String,
-    choices: Vec<yinz_bus::command_palette::AgentChoice>,
+    choices: Vec<AgentChoice>,
 ) {
     state.widget.push_view(FIRST_VIEW + step, title.clone());
     let mut creation = None;
@@ -216,6 +255,7 @@ fn agent_action_label(action: &AgentAction) -> &'static str {
         AgentAction::Fork => "Fork agent",
         AgentAction::Prompt { .. } => "Send prompt",
         AgentAction::CreateProject => "Create project",
+        AgentAction::AdoptProject { .. } => "Adopt project",
         _ => LAUNCH_AGENT,
     }
 }
@@ -453,10 +493,10 @@ impl Screen {
             &action,
             AgentAction::Current { .. }
                 | AgentAction::Duplicate { .. }
-                | AgentAction::Launch { .. }
+                | AgentAction::ProjectFolder { .. }
                 | AgentAction::History(yinz_bus::command_palette::HistoryAction::Resume { .. })
         ) || matches!(&action, AgentAction::Checkout { path, .. } if path.is_some() || !values.is_empty())
-            || matches!(&action, AgentAction::NewProject { .. } | AgentAction::CreateProject if !values.is_empty());
+            || matches!(&action, AgentAction::NewProject { .. } | AgentAction::CreateProject | AgentAction::AdoptProject { .. } if !values.is_empty());
         state.agents.step += 1;
         let active = Arc::new(AtomicBool::new(true));
         state.agents.pending = Some((state.widget.view(), active.clone(), action.clone()));
@@ -567,6 +607,7 @@ impl Screen {
         step: u64,
         reply: Result<AgentReply, String>,
     ) {
+        let groups = self.tab_groups_enabled();
         let Some(state) = self.palette.command_palettes.get_mut(&client) else {
             return;
         };
@@ -582,20 +623,16 @@ impl Screen {
         {
             return;
         }
-        let history_action = state.agents.pending.as_ref().and_then(|(_, _, action)| {
-            if let AgentAction::History(action) = action {
-                Some(action.clone())
-            } else {
-                None
-            }
-        });
-        let label = state
-            .agents
-            .pending
-            .as_ref()
-            .map_or(LAUNCH_AGENT, |(_, _, action)| agent_action_label(action));
-        let prompt = state.agents.prompt_pending();
-        state.agents.cancel();
+        let Some((_, active, action)) = state.agents.pending.take() else {
+            return;
+        };
+        active.store(false, Ordering::Release);
+        let label = agent_action_label(&action);
+        let prompt = matches!(action, AgentAction::Prompt { .. });
+        let history_action = match &action {
+            AgentAction::History(action) => Some(action.clone()),
+            _ => None,
+        };
         state.widget.set_busy(false);
         match reply {
             Ok(AgentReply::Prompted(response)) => {
@@ -644,17 +681,29 @@ impl Screen {
                 state.agents.submitted = false;
                 show_choices(state, step, title, choices);
             },
-            Ok(AgentReply::ProjectCreated { name, choices }) => {
+            Ok(AgentReply::ProjectSaved { name, root }) => {
                 state.agents.submitted = false;
-                state
-                    .agents
-                    .values
-                    .remove(&format!("{:?}", AgentAction::CreateProject));
-                super::notify(&self.core.bus.senders, format!("Created project {name}"));
-                // Resubmitting the form could only fail: its destination now exists.
+                state.agents.values.remove(&format!("{action:?}"));
+                let (verb, kind) = match action {
+                    AgentAction::AdoptProject { kind } => ("Adopted", kind),
+                    _ => ("Created", None),
+                };
+                super::notify(&self.core.bus.senders, format!("{verb} project {name}"));
+                self.core.projects.insert(name.clone());
+                self.core.last_project.remember(&name);
+                self.palette
+                    .client_projects
+                    .entry(client)
+                    .or_default()
+                    .current = Some(name.clone());
                 state.widget.reset_to_root();
                 state.widget.clear_searches();
-                show_choices(state, step, format!("Created {name} · Open in"), choices);
+                show_choices(
+                    state,
+                    step,
+                    format!("{verb} {name} · Open in"),
+                    project_choices(&name, root, kind, groups),
+                );
             },
             Ok(AgentReply::Form {
                 title,

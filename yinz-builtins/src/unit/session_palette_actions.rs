@@ -23,11 +23,13 @@ use yinz_plugin_sdk::{
 const UNAVAILABLE: &str = "Palette callback is no longer available";
 const SHELL: PaneId = PaneId::Terminal(TerminalId::new(4));
 const PLUGIN: PaneId = PaneId::Plugin(PluginId::new(4));
-const ROOTS: [(&str, &str); 17] = [
+const ROOTS: [(&str, &str); 19] = [
     ("switch-session", "Switch session…"),
     ("find-tab", "Find tab…"),
     ("find-pane", "Find pane…"),
     ("new-session", "New session…"),
+    ("new-remote-session", "New remote session…"),
+    ("remove-bookmark", "Remove bookmark…"),
     ("resurrect", "Resurrect session…"),
     ("rename", "Rename current session…"),
     ("save", "Save current session"),
@@ -189,6 +191,8 @@ fn roots(source_update: bool) -> Vec<Row> {
             aliases: match *id {
                 "find-tab" => vec!["switch tab".into()],
                 "find-pane" => vec!["focus pane".into()],
+                "new-remote-session" => vec!["create remote session".into()],
+                "remove-bookmark" => vec!["drop bookmark".into()],
                 _ => vec![],
             },
             ..item(id, label, "")
@@ -211,7 +215,10 @@ fn view(view: View) -> Reply {
 fn listing(title: &str, query: &str) -> Reply {
     view(View::Actions {
         title: title.into(),
-        description: String::new(),
+        description: match title {
+            "New remote session" => "Choose a remembered SSH host. To add one, connect with `yinz attach --remote HOST`.".into(),
+            _ => String::new(),
+        },
         actions: vec![],
         columns: vec![],
         source: Some(String::new()),
@@ -690,6 +697,103 @@ fn every_root_action_is_listed_and_running_sessions_are_separate_from_saved_ones
         &[],
         done("Already attached to this session"),
     );
+}
+
+#[test]
+fn both_remote_creation_paths_prepare_a_fresh_session_on_the_chosen_host() {
+    for (action, title, name, description) in [
+        (
+            "new-remote-session",
+            "New remote session",
+            "current",
+            "Create a new session…",
+        ),
+        (
+            "switch-session",
+            "Switch session",
+            "",
+            "no live sessions · Create a new session…",
+        ),
+    ] {
+        let mut t = Test::start();
+        let view = t.open(action, title);
+        let mut inventory = places(&SessionListSnapshot::default());
+        inventory.entries.push(Place {
+            destination: Destination::Remote("box".into()),
+            name: None,
+            saved: false,
+            current: false,
+            status: super::super::NO_SESSIONS.into(),
+        });
+        t.inventory = Some(inventory);
+        t.poll(1);
+        let rows = t.find(&view, "box", vec![item("row:1", "box", description)]);
+        t.poll(1);
+        let form = t.run(
+            &rows,
+            "row:1",
+            &[],
+            form_view(
+                "New session on box",
+                "Create and switch",
+                vec![name_input("Name (optional)", "")],
+                vec![],
+            ),
+        );
+        t.fails(
+            &form,
+            "",
+            &[("name", "a/b")],
+            "Enter a valid session name without slashes or controls",
+        );
+        t.change(
+            SwitchRequest::NewRemote {
+                id: inventory_id(2),
+                host: "box".into(),
+                name: (!name.is_empty()).then(|| name.into()),
+            },
+            ClientReply::Ready,
+        );
+        t.change(
+            SwitchRequest::Commit(inventory_id(2)),
+            ClientReply::Complete,
+        );
+        t.run(
+            &form,
+            "",
+            &[("name", name)],
+            done("Session switch requested"),
+        );
+    }
+}
+
+#[test]
+fn removing_an_offline_bookmark_confirms_its_slot_machine_and_name() {
+    let mut t = Test::start();
+    let view = t.open("remove-bookmark", "Remove bookmark");
+    let bookmark = yinz_plugin_sdk::types::session_destination::Bookmark {
+        destination: Destination::Remote("box".into()),
+        name: "old".into(),
+        slot: 3,
+    };
+    let mut inventory = places(&SessionListSnapshot::default());
+    inventory.bookmarks.push(bookmark.clone());
+    t.change(
+        SwitchRequest::ListBookmarks,
+        ClientReply::Inventory(inventory),
+    );
+    let rows = t.find(&view, "old", vec![item("3", "3 · box / old", "")]);
+    let confirm = t.run(
+        &rows,
+        "3",
+        &[],
+        confirmation(r"Remove bookmark 3 · box \/ old?", "Remove bookmark"),
+    );
+    t.change(
+        SwitchRequest::RemoveBookmark(bookmark),
+        ClientReply::Complete,
+    );
+    t.run(&confirm, "", &[], done("Bookmark removed"));
 }
 
 #[test]

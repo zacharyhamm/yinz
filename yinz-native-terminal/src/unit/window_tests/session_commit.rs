@@ -179,6 +179,49 @@ fn commit(source: &mut Source, id: &str) -> Answer {
     )
 }
 
+#[test]
+fn a_new_remote_session_adopts_the_host_chosen_name_only_on_commit() {
+    const TEST: &str = "window::tests::session_commit::a_new_remote_session_adopts_the_host_chosen_name_only_on_commit";
+    if stub_ssh() {
+        return;
+    }
+    let mut source = Source::local();
+    let request = ClientRequest::Switch(SwitchRequest::NewRemote {
+        id: "new".into(),
+        host: "other".into(),
+        name: None,
+    });
+    assert!(ask(&mut source, request.clone())
+        .unwrap_err()
+        .contains("not remembered"));
+    remember_other(&source);
+    let (forward, prepared) = Fixture::start(TEST, Mode::Relay);
+    route::prepare_with(&source.app, move |target, _, _, _| {
+        assert_eq!(
+            target,
+            yinz_client::remote_sessions::RemoteTarget::New(None)
+        );
+        Ok(prepared)
+    });
+    assert_eq!(ask(&mut source, request), Ok(ClientReply::Pending));
+    let mut peer = RemotePeer::new(forward.accept_peer());
+    assert!(
+        peer.opened_assets(&source.app.paints)
+            .supports_session_management
+    );
+    source.pump("the new remote session to open", |app| {
+        app.pending_switch.as_ref().unwrap().opening.is_none()
+    });
+    negotiate(&mut source.app, &source.wakes, &mut peer);
+    draw(&mut source, &mut peer);
+    assert_eq!(status(&mut source, "new"), Ok(ClientReply::Ready));
+    assert_eq!(source.app.session_label(), "source");
+    assert_eq!(commit(&mut source, "new"), Ok(ClientReply::Complete));
+    assert_eq!(source.app.session_label(), "work");
+    assert_eq!(source.app.recovery.as_ref().unwrap().host, "other");
+    source.finish();
+}
+
 /// Commit "a" and have `source` follow the window. Returns the end of the session it left, which
 /// has read the answer and nothing after it yet.
 fn moved(source: &mut Source, next: Next) -> (RemotePeer, Next) {
@@ -1290,6 +1333,30 @@ fn poll_picker(source: &mut Source) -> yinz_types::session_destination::Inventor
         panic!("expected session inventory");
     };
     list
+}
+
+#[test]
+fn palette_removal_releases_a_parked_session_and_protects_a_reused_slot() {
+    let (mut source, mut old) = parked_local();
+    let list = ClientRequest::Switch(SwitchRequest::ListBookmarks);
+    let Ok(ClientReply::Inventory(inventory)) = ask(&mut source, list.clone()) else {
+        panic!("expected bookmark inventory");
+    };
+    let remove = ClientRequest::Switch(SwitchRequest::RemoveBookmark(
+        inventory.bookmarks[0].clone(),
+    ));
+    assert_eq!(ask(&mut source, remove.clone()), Ok(ClientReply::Complete));
+    assert!(source.app.parked.is_empty());
+    assert_eq!(old.recv(), ClientToServerMsg::ClientExited);
+    bookmark_key(&mut source, "b");
+    assert!(ask(&mut source, remove).unwrap_err().contains("changed"));
+    let Ok(ClientReply::Inventory(current)) = ask(&mut source, list) else {
+        panic!("expected bookmark inventory");
+    };
+    assert_eq!(current.bookmarks[0].slot, inventory.bookmarks[0].slot);
+    assert_eq!(current.bookmarks[0].name, "next");
+    source.assert_live();
+    source.finish();
 }
 
 #[test]

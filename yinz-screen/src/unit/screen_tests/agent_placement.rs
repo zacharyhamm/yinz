@@ -241,6 +241,40 @@ fn web_agent_tabs_use_the_requested_group_or_the_acting_clients_group() {
 }
 
 #[test]
+fn new_agent_group_is_reserved_with_its_tab_and_removed_if_launch_fails() {
+    use yinz_bus::agent_launch::LaunchGate;
+    use yinz_types::agent::{control::AgentPlacement, launch::LaunchReason};
+
+    let mut screen = small_screen();
+    tab_with_panes(&mut screen, TabId::new(0), 1, 1);
+    let plugins = plugin_capture(&mut screen);
+    let focus = screen.core.active_tab_ids.clone();
+    let group = screen.next_group_id().unwrap();
+    let gate = LaunchGate::new("palette".into(), false);
+    let target = screen
+        .resolve_launch_tab(AgentPlacement::NewTabGroup, None, CLIENT, None, &gate)
+        .unwrap();
+    assert_eq!(screen.group_tabs(group), [target.tab_id]);
+    assert_eq!(screen.core.active_tab_ids, focus);
+    screen
+        .core
+        .tabs
+        .get_mut(&target.tab_id)
+        .unwrap()
+        .finish_pending_layout();
+    assert!(screen.cleanup_agent_tab(&target));
+    assert!(!screen.core.tab_groups.contains_key(&group));
+
+    screen.core.default_mode_info.tab_groups = Some(false);
+    let gate = LaunchGate::new("disabled".into(), false);
+    assert!(screen
+        .resolve_launch_tab(AgentPlacement::NewTabGroup, None, CLIENT, None, &gate)
+        .is_err());
+    assert_eq!(gate.snapshot().revoked, Some(LaunchReason::InvalidRequest));
+    assert_eq!(new_tabs_asked_for(&plugins).len(), 1);
+}
+
+#[test]
 fn web_agent_layout_does_not_register_client_before_initial_layout_lands() {
     use yinz_bus::agent_launch::LaunchGate;
     use yinz_types::agent::control::AgentPlacement;

@@ -288,10 +288,6 @@ impl<'a> Sessions<'a> {
         self.name = name;
     }
 
-    fn hosts(&self) -> Vec<String> {
-        crate::session_discovery::remembered_hosts(&self.paths, &self.machine)
-    }
-
     fn inventory(&mut self, id: String) -> Result<ClientReply> {
         if self
             .inventory
@@ -369,11 +365,44 @@ impl<'a> Sessions<'a> {
                 }
                 Ok(ClientReply::Complete)
             },
+            ClientRequest::Switch(
+                SwitchRequest::ListBookmarks | SwitchRequest::RemoveBookmark(_),
+            ) => {
+                bail!("Session bookmarks are available in native Yinz windows")
+            },
+            ClientRequest::Switch(
+                SwitchRequest::Prepare { .. } | SwitchRequest::NewRemote { .. },
+            ) if self.preparation.is_some() => bail!("A session switch is already pending"),
+            ClientRequest::Switch(SwitchRequest::NewRemote { id, host, name }) => {
+                crate::session_discovery::check_remote(&self.paths, &self.machine, &host)?;
+                if let Some(name) = &name {
+                    remote_sessions::validate_name(name)?;
+                }
+                let machine = Destination::Remote(host.clone());
+                let assets = self.destination_assets(&machine, os);
+                let paths = self.paths.clone();
+                let env = self.local_config.config.env.clone();
+                self.start_preparation(id, move |stop| {
+                    let (forward, name) = remote_sessions::connect_new(
+                        paths.socket_dir(),
+                        &host,
+                        name.as_deref(),
+                        stop,
+                        &env,
+                    )?;
+                    let socket = forward.socket().to_owned();
+                    attach_socket(
+                        machine,
+                        name,
+                        Some(remote_sessions::own_forward(forward)),
+                        &socket,
+                        assets,
+                        stop,
+                        Instant::now() + Duration::from_secs(25),
+                    )
+                })
+            },
             ClientRequest::Switch(SwitchRequest::Prepare { id, target }) => {
-                ensure!(
-                    self.preparation.is_none(),
-                    "A session switch is already pending"
-                );
                 remote_sessions::validate_name(&target.name)?;
                 ensure!(
                     !target.saved || target.destination == Destination::CurrentServer,
@@ -382,10 +411,7 @@ impl<'a> Sessions<'a> {
                 let machine = match target.destination {
                     Destination::CurrentServer => self.machine.clone(),
                     Destination::Remote(host) => {
-                        ensure!(
-                            self.hosts().contains(&host),
-                            "SSH host is not remembered by this client"
-                        );
+                        crate::session_discovery::check_remote(&self.paths, &self.machine, &host)?;
                         Destination::Remote(host)
                     },
                     Destination::Local => Destination::Local,
@@ -397,39 +423,24 @@ impl<'a> Sessions<'a> {
                 if machine == Destination::Local {
                     check_local_parent(&self.paths, &target.name)?;
                 }
-                let cancelled = Arc::new(AtomicBool::new(false));
-                let stop = cancelled.clone();
                 let assets = self.destination_assets(&machine, os);
                 let config = self.cli_args.config.clone();
                 let termios = os.original_termios();
                 let env = self.local_config.config.env.clone();
                 let paths = self.paths.clone();
-                let (sender, receiver) = mpsc::channel();
-                let worker = std::thread::Builder::new()
-                    .name("session-prepare".into())
-                    .spawn(move || {
-                        let result = prepare(
-                            &paths,
-                            machine,
-                            target.name,
-                            target.saved,
-                            assets,
-                            config.as_deref(),
-                            termios,
-                            &stop,
-                            &env,
-                        );
-                        let _ = sender.send(result);
-                    })
-                    .context("start destination preparation")?;
-                self.workers.push(worker);
-                self.preparation = Some(Preparation {
-                    id,
-                    cancelled,
-                    receiver,
-                    result: None,
-                });
-                Ok(ClientReply::Pending)
+                self.start_preparation(id, move |stop| {
+                    prepare(
+                        &paths,
+                        machine,
+                        target.name,
+                        target.saved,
+                        assets,
+                        config.as_deref(),
+                        termios,
+                        stop,
+                        &env,
+                    )
+                })
             },
             ClientRequest::Switch(SwitchRequest::Status(id) | SwitchRequest::Commit(id)) => {
                 let pending = self
@@ -448,6 +459,30 @@ impl<'a> Sessions<'a> {
         (result, None)
     }
 
+    fn start_preparation(
+        &mut self,
+        id: String,
+        open: impl FnOnce(&AtomicBool) -> Result<PreparedConnection> + Send + 'static,
+    ) -> Result<ClientReply> {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let stop = cancelled.clone();
+        let (sender, receiver) = mpsc::channel();
+        let worker = std::thread::Builder::new()
+            .name("session-prepare".into())
+            .spawn(move || {
+                let _ = sender.send(open(&stop));
+            })
+            .context("start destination preparation")?;
+        self.workers.push(worker);
+        self.preparation = Some(Preparation {
+            id,
+            cancelled,
+            receiver,
+            result: None,
+        });
+        Ok(ClientReply::Pending)
+    }
+
     /// What the opening of a switch to `machine` tells the destination. Its connection is the
     /// new one, so whether it is over SSH does not depend on the session being left.
     fn destination_assets(&mut self, machine: &Destination, os: &dyn ClientOsApi) -> CliAssets {
@@ -463,6 +498,7 @@ impl<'a> Sessions<'a> {
         } else {
             CliAssets {
                 supports_session_requests: true,
+                supports_session_management: true,
                 supports_open_url: true,
                 supports_in_place_update: true,
                 supports_source_update: true,

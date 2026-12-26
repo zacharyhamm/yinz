@@ -1295,6 +1295,19 @@ fn route_session_request(
             ));
             return;
         }
+        if let yinz_types::session_destination::ClientRequest::Switch(operation) = &request.request
+            && operation.requires_session_management()
+            && !state
+                .update_client_assets
+                .get(&client)
+                .is_some_and(|assets| assets.supports_session_management)
+        {
+            let _ = reply.send(Err(
+                "Reattach with a current Yinz client to manage remote sessions and bookmarks"
+                    .into(),
+            ));
+            return;
+        }
         state
             .session_requests
             .retain(|_, (_, at)| at.elapsed() < SESSION_REQUEST_RETENTION);

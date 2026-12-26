@@ -39,7 +39,9 @@ fn enqueue(
 }
 
 fn request(env: &mut PluginEnv, request: ClientRequest) -> Result<ClientReply> {
-    let new_preparation = if let ClientRequest::Switch(SwitchRequest::Prepare { id, .. }) = &request
+    let new_preparation = if let ClientRequest::Switch(
+        SwitchRequest::Prepare { id, .. } | SwitchRequest::NewRemote { id, .. },
+    ) = &request
     {
         let key = (env.client_id, id.clone());
         env.session_preparations.insert(key.clone()).then_some(key)
@@ -154,6 +156,10 @@ fn merge(snapshot: yinz_types::data::SessionListSnapshot, mut inventory: Invento
 }
 
 pub(crate) fn switch(env: &mut PluginEnv, mut operation: SwitchRequest) -> Result<TypedReply> {
+    ensure!(
+        !operation.requires_session_management() || env.builtin_sdk,
+        "Only bundled plugins can create remote sessions or manage bookmarks"
+    );
     let id = match &mut operation {
         SwitchRequest::Prepare { id, target } => {
             if target.saved {
@@ -172,7 +178,13 @@ pub(crate) fn switch(env: &mut PluginEnv, mut operation: SwitchRequest) -> Resul
             }
             id
         },
-        SwitchRequest::Status(id) | SwitchRequest::Commit(id) | SwitchRequest::Cancel(id) => id,
+        SwitchRequest::ListBookmarks | SwitchRequest::RemoveBookmark(_) => {
+            return request(env, ClientRequest::Switch(operation)).map(TypedReply::SessionSwitch);
+        },
+        SwitchRequest::NewRemote { id, .. }
+        | SwitchRequest::Status(id)
+        | SwitchRequest::Commit(id)
+        | SwitchRequest::Cancel(id) => id,
     };
     *id = scoped_id(env, id)?;
     let cancel = matches!(operation, SwitchRequest::Cancel(_));

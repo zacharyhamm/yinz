@@ -82,6 +82,9 @@ impl Screen {
                 return Some(LaunchReason::InvalidRequest);
             }
             let tab_id = match &placement {
+                AgentPlacement::NewTabGroup if !self.tab_groups_enabled() => {
+                    return Some(LaunchReason::InvalidRequest);
+                },
                 AgentPlacement::NewTabInGroup(group) => {
                     let open = self.core.tabs.keys().any(|tab| {
                         self.core.tab_group_ids.get(tab) == Some(group)
@@ -211,6 +214,12 @@ impl Screen {
                 self.reserve_new_agent_tab(invoked_with, client_id, None, Some(group))?,
                 true,
             ),
+            AgentPlacement::NewTabGroup => {
+                let group = self.next_group_id().map_err(|error| error.to_string())?;
+                let tab = self.reserve_new_agent_tab(invoked_with, client_id, None, None)?;
+                self.start_tab_group(group, tab, None);
+                (tab, true)
+            },
             AgentPlacement::ControllerRef { .. } => {
                 return Err("unresolved controller reference".into())
             },

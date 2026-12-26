@@ -608,11 +608,21 @@ fn materialize_new_project(
                 .into(),
         );
     }
-    let outcome = data
-        .plugin_data()
-        .apply(project_data::store::SHARED, &plan.mutations)
+    save_project(&plan.mutations, senders, data)
         .map_err(|error| format!("register new project: {error}"))?;
     progress.registered = true;
+    Ok(())
+}
+
+fn save_project(
+    mutations: &[yinz_types::plugin_data::Mutation],
+    senders: &ThreadSenders,
+    data: &DataAccess,
+) -> Result<(), String> {
+    let outcome = data
+        .plugin_data()
+        .apply(project_data::store::SHARED, mutations)
+        .map_err(|error| error.to_string())?;
     senders
         .send_to_plugin(PluginInstruction::RefreshDataWatches {
             namespace: project_data::store::SHARED.into(),
@@ -620,6 +630,78 @@ fn materialize_new_project(
         })
         .non_fatal();
     Ok(())
+}
+
+/// Keep the registry identity and checkout defaults when making a discovered project permanent.
+pub(super) fn adopt_project(
+    name: &str,
+    path: &std::path::Path,
+    senders: &ThreadSenders,
+    data: &DataAccess,
+) -> Result<(String, PathBuf), String> {
+    use project_data::projects::{from_rows, plan_adopt, validate};
+
+    let root = path
+        .canonicalize()
+        .map_err(|error| format!("Resolve project folder: {error}"))?;
+    let directory =
+        Directory::open(root).map_err(|error| format!("Open project folder: {error}"))?;
+    let root = directory
+        .path
+        .to_str()
+        .ok_or("Project path must be UTF-8")?;
+    let rows = projects(data)?;
+    let registry = from_rows(&rows);
+    let mut matching = registry.values().filter(|project| {
+        project.root == root
+            || std::fs::canonicalize(&project.root).is_ok_and(|path| path == directory.path)
+    });
+    let existing = matching.next();
+    if matching.next().is_some() {
+        return Err(
+            "Multiple projects already use this folder. Select one from the project list.".into(),
+        );
+    }
+    let name = match (name.trim(), existing) {
+        ("", Some(saved)) => &saved.name,
+        ("", None) => directory
+            .path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or("Enter a project name for this folder")?
+            .trim(),
+        (name, _) => name,
+    };
+    if let Some(other) = registry.get(name)
+        && existing.is_none_or(|saved| saved.name != name)
+    {
+        return Err(format!(
+            "Project {name} is already registered at {}",
+            other.root
+        ));
+    }
+    let project = match existing {
+        Some(saved) if saved.name == name => {
+            let mut project = saved.clone();
+            project.discovered = false;
+            project
+        },
+        Some(saved) if !saved.discovered => {
+            return Err(format!(
+                "This folder is already registered as {}",
+                saved.name
+            ));
+        },
+        Some(saved) => validate(name, &saved.root)?,
+        None => validate(name, root)?,
+    };
+    let (adopted, mutations) = plan_adopt(&rows, project)?;
+    if !directory.is_current() {
+        return Err("The project folder changed. Select it again.".into());
+    }
+    save_project(&mutations, senders, data)
+        .map_err(|error| format!("Register project: {error}"))?;
+    Ok((adopted.project.name, directory.path))
 }
 
 /// Creates a registered project without launching anything in it.

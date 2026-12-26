@@ -570,6 +570,7 @@ fn assert_forwarded_opening(opening: &Client, size: Size, window: bool) {
         retains_source_on_switch: window,
         defer_cli_switch: !window,
         supports_session_requests: window,
+        supports_session_management: window,
         ..Default::default()
     };
     assert_eq!(*cli_assets, expected);

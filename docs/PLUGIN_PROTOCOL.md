@@ -1182,7 +1182,10 @@ type SessionDestination = "CurrentServer" | "Local" | {Remote: string};
 interface SessionInventoryEntry {destination: SessionDestination; name: string | null; status: string; current: boolean; saved: boolean;}
 interface SessionInventory {current_machine: SessionDestination; entries: SessionInventoryEntry[]; bookmarks?: {destination: SessionDestination; name: string; slot: number}[]; current_server_only: boolean;}
 interface SessionSwitchTarget {destination: SessionDestination; name: string; saved: boolean;}
-type SessionSwitchRequest = {Prepare: {id: string; target: SessionSwitchTarget}} | {Status: string} | {Commit: string} | {Cancel: string};
+type SessionSwitchRequest = {Prepare: {id: string; target: SessionSwitchTarget}} | {Status: string} | {Commit: string} | {Cancel: string}
+  // Bundled plugins only
+  | {NewRemote: {id: string; host: string; name: string | null}}
+  | "ListBookmarks" | {RemoveBookmark: {destination: SessionDestination; name: string; slot: number}};
 type SessionSwitchReply = "Pending" | "Ready" | "Complete" | {Inventory: SessionInventory};
 
 type DataValue = 'Null' | {Int: Integer} | {Real: number} | {Text: string} | {Bool: boolean} | {Blob: Bytes};
@@ -1521,6 +1524,15 @@ replies to external v1 plugins for compatibility with older typed readers.
 its tag. Stock clients use `"Pending"`, `"Ready"` and `"Complete"` for switches.
 A successful client reply carrying an inventory keeps the `{"Inventory": ...}`
 tag.
+
+The host reserves three operations for bundled plugins and sends them only
+to clients advertising `supports_session_management`. `NewRemote` prepares
+a new session on a remembered SSH host and uses the usual status, commit and
+cancel requests. A null name lets the host choose. In a native window,
+`ListBookmarks` returns a tagged inventory with no session entries and all
+bookmarks, including those for offline machines. `RemoveBookmark` returns
+`"Complete"` only when the slot still holds the specified machine and name
+and the window has saved the change.
 
 #### Confirmed session switches
 

@@ -1006,6 +1006,7 @@ fn test_client_messages() {
                 .collect(),
             timezone: Some("America/Chicago".into()),
             supports_session_requests: true,
+            supports_session_management: true,
             supports_open_url: true,
             supports_in_place_update: true,
             supports_source_update: true,
@@ -1047,6 +1048,7 @@ fn test_client_messages() {
                 .collect(),
             timezone: Some("America/Chicago".into()),
             supports_session_requests: true,
+            supports_session_management: true,
             supports_open_url: true,
             supports_in_place_update: true,
             supports_source_update: true,
@@ -1162,6 +1164,7 @@ fn test_client_messages() {
                 .collect(),
             timezone: Some("America/Chicago".into()),
             supports_session_requests: true,
+            supports_session_management: true,
             supports_open_url: true,
             supports_in_place_update: true,
             supports_source_update: true,
@@ -5298,6 +5301,17 @@ fn test_server_messages() {
                 saved: false,
             },
         }),
+        ClientRequest::Switch(SwitchRequest::NewRemote {
+            id: "new".into(),
+            host: "host-b".into(),
+            name: None,
+        }),
+        ClientRequest::Switch(SwitchRequest::ListBookmarks),
+        ClientRequest::Switch(SwitchRequest::RemoveBookmark(Bookmark {
+            destination: Destination::Local,
+            name: "work".into(),
+            slot: 4,
+        })),
         ClientRequest::Switch(SwitchRequest::Status("switch".into())),
         ClientRequest::Switch(SwitchRequest::Cancel("switch".into())),
         ClientRequest::Switch(SwitchRequest::Commit("switch".into())),
@@ -6394,6 +6408,7 @@ fn agent_spawn_placement_and_failure_resources_roundtrip() {
         AgentPlacement::Tab(TabId::new(7)),
         AgentPlacement::NewTab(None),
         AgentPlacement::NewTab(Some("review".into())),
+        AgentPlacement::NewTabGroup,
         AgentPlacement::ControllerStack(PaneId::Terminal(TerminalId::new(1))),
         AgentPlacement::Suppressed(None),
         AgentPlacement::Suppressed(Some(TabId::new(0))),
@@ -6567,6 +6582,7 @@ fn attach_without_session_request_capability_decodes_as_unsupported() {
         cli_assets: CliAssets {
             terminal_window_size: Size { rows: 24, cols: 80 },
             supports_session_requests,
+            supports_session_management: supports_session_requests,
             supports_open_url: supports_session_requests,
             ..Default::default()
         },
@@ -6590,12 +6606,14 @@ fn attach_without_session_request_capability_decodes_as_unsupported() {
     let decoded = WireCliAssets::decode(older.encode_to_vec().as_slice()).unwrap();
     let older = CliAssets::try_from(decoded).unwrap();
     assert!(!older.supports_session_requests);
+    assert!(!older.supports_session_management);
     assert!(!older.supports_open_url);
     assert!(!older.supports_source_update);
     assert!(older.native_update.is_none() && older.native_resume.is_none());
     let first = ProtoClientToServerMsg::try_from(ClientToServerMsg::FirstClientConnected {
         cli_assets: CliAssets {
             supports_session_requests: true,
+            supports_session_management: true,
             supports_in_place_update: true,
             supports_source_update: true,
             update_target: None,
@@ -6625,6 +6643,7 @@ fn attach_without_session_request_capability_decodes_as_unsupported() {
     )
     .unwrap();
     assert!(!json.supports_session_requests);
+    assert!(!json.supports_session_management);
     assert!(!json.supports_open_url);
     assert!(!json.supports_in_place_update);
     assert!(!json.supports_source_update);

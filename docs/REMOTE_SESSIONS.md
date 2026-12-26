@@ -34,6 +34,15 @@ Yinz remembers HOST once a native window shows the session's first frame, or onc
 neither do runs with `--headless` or `--duration-secs`. If the host cannot be saved, the error
 goes to the client log and the window carries on.
 
+In the command palette of a terminal client or native window, choose
+**New remote session…** and select a remembered SSH host. You can also
+search for a host in **Switch session…** and press Enter on its **no live
+sessions** row. Give the session a name or leave the field blank for the
+host to choose, then select **Create and switch**. As with `yinz --remote HOST`,
+the host refuses a name that belongs to a running or saved session.
+Cancelling the switch keeps you attached to the original session. If the
+host already created the new session, you can find it in **Switch session…**.
+
 With any host remembered, bare `yinz attach` on a terminal also opens a picker and queries the
 remembered hosts over SSH, instead of attaching directly to the only local session.
 
@@ -486,7 +495,16 @@ The remote host resolves session configuration, layouts, plugins, working direct
 
 Remote attach rejects `--index`, `--create-background`, `--force-run-commands`, layout overrides, data-directory overrides, and the `options` subcommand. Configure session behavior on the remote host before attaching.
 
-A named `SwitchSession` request, from a keybinding or `yinz action switch-session`, stays on the same SSH host, in the terminal client and in a native window opened with `--remote`. The command palette can also [switch to another machine](#local-sessions-from-other-builds). A native window can resume a live bookmark immediately with the settings of its existing forward. A fresh same-host opening uses the current connection's settings and can create or restore the named session. The palette prepares a choice and commits it separately. See [native switching](native-terminal.md#session-bookmarks-and-switching). Unnamed switch/create requests and switch requests with layout or directory overrides fail with an error.
+A `SwitchSession` request from a keybinding or `yinz action switch-session` stays
+on the same SSH host in the terminal client and in a native window opened
+with `--remote`. It requires a name and rejects layout or directory overrides.
+A native window can resume a live bookmark immediately with the settings of
+its existing forward. A fresh same-host opening uses the current connection's
+settings and can create or restore the named session.
+
+The command palette can also [switch to another machine](#local-sessions-from-other-builds)
+or create a new session there with an optional name. The palette prepares a
+choice and commits it separately. See [native switching](native-terminal.md#session-bookmarks-and-switching).
 
 ## The SSH mark
 

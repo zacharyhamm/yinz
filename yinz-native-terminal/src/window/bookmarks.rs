@@ -39,12 +39,13 @@ pub(super) fn load(dir: &Path) -> Result<Vec<Bookmark>> {
     Ok(list)
 }
 
-fn edit(
-    dir: &Path,
-    machine: Destination,
-    name: &str,
-    clear: Option<u8>,
-) -> Result<(Vec<Bookmark>, String)> {
+enum Edit<'a> {
+    Toggle(Destination, &'a str),
+    Clear(u8),
+    Remove(&'a Bookmark),
+}
+
+fn edit(dir: &Path, edit: Edit<'_>) -> Result<(Vec<Bookmark>, String)> {
     std::fs::create_dir_all(dir).context("create session bookmark directory")?;
     let lock = std::fs::OpenOptions::new()
         .write(true)
@@ -54,9 +55,11 @@ fn edit(
         .context("open session bookmark lock")?;
     lock.try_lock().context("lock session bookmarks")?;
     let mut list = load(dir)?;
-    let notice = if let Some(index) = list.iter().position(|b| match clear {
-        Some(slot) => b.slot == slot,
-        None => b.destination == machine && b.name == name,
+    let notice = if let Some(index) = list.iter().position(|b| match &edit {
+        Edit::Clear(slot) => b.slot == *slot,
+        Edit::Toggle(machine, name) => b.destination == *machine && b.name == *name,
+        // Another window may have reused this slot since the palette listed it.
+        Edit::Remove(expected) => b == *expected,
     }) {
         let old = list.remove(index);
         format!(
@@ -66,7 +69,11 @@ fn edit(
             old.name
         )
     } else {
-        ensure!(clear.is_none(), "That bookmark is empty");
+        let (machine, name) = match edit {
+            Edit::Toggle(machine, name) => (machine, name),
+            Edit::Clear(_) => bail!("That bookmark is empty"),
+            Edit::Remove(_) => bail!("Bookmark changed. Select it again."),
+        };
         ensure!(
             machine != Destination::CurrentServer,
             "The SSH host of this session is unknown"
@@ -324,6 +331,16 @@ impl App {
         Ok(list)
     }
 
+    pub(super) fn remove_bookmark(&mut self, bookmark: &Bookmark) -> Result<()> {
+        ensure!(
+            self.pending_switch.is_none() && self.restart.is_none(),
+            "Wait for the session switch or restart to finish"
+        );
+        let (list, _) = edit(self.paths.data_dir(), Edit::Remove(bookmark))?;
+        self.retain_bookmarks(&list);
+        Ok(())
+    }
+
     pub(super) fn bookmark_key(&mut self, press: &keyboard::Press, repeat: bool) -> Result<bool> {
         let chord = ModifiersState::CONTROL | ModifiersState::SHIFT;
         let clear = press.modifiers == (chord | ModifiersState::ALT);
@@ -371,13 +388,11 @@ impl App {
                 })
                 .map(Some)
         } else {
-            edit(
-                self.paths.data_dir(),
-                machine.clone(),
-                self.session_label(),
-                slot,
-            )
-            .map(|(list, notice)| {
+            let change = match slot {
+                Some(slot) => Edit::Clear(slot),
+                None => Edit::Toggle(machine.clone(), self.session_label()),
+            };
+            edit(self.paths.data_dir(), change).map(|(list, notice)| {
                 self.retain_bookmarks(&list);
                 self.switch_notice = Some(format!("{notice}{DISMISS_HINT}"));
                 None

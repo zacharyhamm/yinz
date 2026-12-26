@@ -171,6 +171,7 @@ impl<'a> StartupContext<'a> {
             host_terminal_env: host_terminal_env_with_overrides(self.env),
             timezone: yinz_runtime::client_time::capture_timezone(),
             supports_session_requests: true,
+            supports_session_management: true,
             supports_open_url: true,
             supports_in_place_update: true,
             supports_source_update: true,
@@ -234,6 +235,7 @@ impl<'a> StartupContext<'a> {
                             host_terminal_env: host_terminal_env_with_overrides(self.env),
                             timezone: yinz_runtime::client_time::capture_timezone(),
                             supports_session_requests: true,
+                            supports_session_management: true,
                             supports_open_url: true,
                             supports_in_place_update: true,
                             supports_source_update: true,
@@ -386,6 +388,7 @@ pub fn native_first_message(
     // The terminal client answers session requests by itself. A caller whose window answers them
     // sets this on the returned message.
     cli_assets.supports_session_requests = false;
+    cli_assets.supports_session_management = false;
     cli_assets.native_participant =
         participant.then_some(yinz_types::update_client::NATIVE_PARTICIPANT_REVISION);
     cli_assets.checked_native_layout = checked_native_layout;

@@ -44,6 +44,7 @@ pub enum AgentPlacement {
         reference: yinz_core::internal_ids::SupervisorId,
         stack: bool,
     },
+    NewTabGroup,
 }
 
 impl AgentPlacement {

@@ -182,6 +182,10 @@ pub enum AgentAction {
     },
     /// Create a project, then offer what to open in it.
     CreateProject,
+    /// Remember an existing folder without initializing or changing its contents.
+    AdoptProject {
+        kind: Option<String>,
+    },
     /// Screen-handled: open a shell in a folder, without a worker round trip.
     OpenTerminal {
         cwd: std::path::PathBuf,
@@ -202,14 +206,15 @@ pub enum AgentAction {
         project: AgentProject,
         path: Option<std::path::PathBuf>,
     },
-    Launch {
+    ProjectFolder {
         kind: String,
-        project: AgentProject,
-        path: Option<std::path::PathBuf>,
-        branch: Option<String>,
+        name: String,
+        root: std::path::PathBuf,
+        placement: yinz_types::agent::control::AgentPlacement,
     },
     Current {
         kind: String,
+        placement: yinz_types::agent::control::AgentPlacement,
     },
     Duplicate {
         kind: Option<String>,
@@ -245,10 +250,10 @@ pub enum AgentReply {
         action: AgentAction,
     },
     Launched(yinz_types::agent::control::AgentResponse),
-    /// Unlike `Choices`, also drops the creation form from the back stack.
-    ProjectCreated {
+    /// A successful registration replaces the form with launch choices.
+    ProjectSaved {
         name: String,
-        choices: Vec<AgentChoice>,
+        root: std::path::PathBuf,
     },
 }
 

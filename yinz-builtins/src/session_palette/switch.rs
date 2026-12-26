@@ -11,7 +11,7 @@ use yinz_plugin_sdk::{
     types::{
         data::ConnectToSession,
         internal_ids::SessionName,
-        session_destination::{ClientReply, SwitchRequest, SwitchTarget, UNSUPPORTED_CLIENT},
+        session_destination::{ClientReply, SwitchRequest, UNSUPPORTED_CLIENT},
     },
     Error, Host, PluginCommand, TypedReply,
 };
@@ -28,14 +28,14 @@ struct Switch {
     selection: Selection,
 }
 
-/// Prepare `target`. If the client cannot prepare a saved session, the server resurrects it,
+/// If the client cannot prepare a saved session, the server resurrects it,
 /// whichever list it was chosen from.
 pub(super) fn start(
     host: &mut Host<'_>,
     request: &Request,
     pickers: &Model,
     selection: &Selection,
-    target: SwitchTarget,
+    prepare: impl FnOnce(String) -> SwitchRequest,
 ) -> Response {
     let id = pickers.borrow_mut().next_request();
     let cancelled = id.clone();
@@ -49,9 +49,17 @@ pub(super) fn start(
         pickers: pickers.clone(),
         selection: selection.clone(),
     });
-    let (name, saved) = (SessionName::new(&target.name), target.saved);
-    let reply = send(host, SwitchRequest::Prepare { id, target });
-    if saved && matches!(&reply, Err(Error::Host(reason)) if reason.contains(UNSUPPORTED_CLIENT)) {
+    let operation = prepare(id);
+    let saved = match &operation {
+        SwitchRequest::Prepare { target, .. } if target.saved => {
+            Some(SessionName::new(&target.name))
+        },
+        _ => None,
+    };
+    let reply = send(host, operation);
+    if let Some(name) = saved
+        && matches!(&reply, Err(Error::Host(reason)) if reason.contains(UNSUPPORTED_CLIENT))
+    {
         switch.forget(host);
         return server_switch(
             host,
@@ -119,7 +127,7 @@ impl Switch {
     }
 }
 
-fn send(host: &mut Host<'_>, request: SwitchRequest) -> Result<ClientReply, Error> {
+pub(super) fn send(host: &mut Host<'_>, request: SwitchRequest) -> Result<ClientReply, Error> {
     let command = PluginCommand::SwitchSessionDestination(request);
     host.call(command, |reply| match reply {
         TypedReply::SessionSwitch(reply) => Some(reply),

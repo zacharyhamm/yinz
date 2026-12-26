@@ -1014,6 +1014,8 @@ message CliAssets {
   optional bool over_quic = 34;
   // The session incarnation that a replacement server continues. Older sources omit it.
   optional string update_incarnation_json = 35;
+  // NewRemote, ListBookmarks and RemoveBookmark on the session request channel.
+  bool supports_session_management = 36;
 }
 
 message LayoutInfo {

@@ -902,6 +902,11 @@ Bookmark a second session the same way, then press **Ctrl+Shift+1** or
 **Ctrl+Shift+2** to jump between them. **Switch session** puts available
 bookmarks first in number order. Type `bookmark` to filter the list.
 
+To clear a shortcut from the command palette, choose **Remove bookmark…**.
+The list shows each bookmark’s number, machine and session, including stopped
+sessions and offline hosts. Select the bookmark and confirm. This releases any
+background attachment in this window and leaves running sessions alone.
+
 | Shortcut | Action |
 |---|---|
 | Ctrl+Shift+B | Add or remove the current session |
@@ -967,10 +972,16 @@ machine and of every remembered SSH host, and the saved sessions of the server
 that the window is on. Choose one to move the window there, also from one
 machine to another. A host is remembered once a native window or
 `yinz attach --remote HOST` has shown a session there, so open the first window
-on a new host with `yinz terminal --remote HOST`. Another machine offers only
-its running sessions. A saved session is restored on the machine that the window
-is on. To restore one on another machine, first switch to a running session
-there, or use `yinz terminal --remote HOST NAME --create`.
+on a new host with `yinz terminal --remote HOST`. The picker shows saved
+sessions on the current machine. To restore one on another machine, first
+switch to a running session there, or use `yinz terminal --remote HOST NAME --create`.
+
+Choose **New remote session…** to start a session on a remembered SSH host.
+In **Switch session**, type the host name and select its **no live sessions**
+row to open the same form. Enter an unused name or leave it blank for the
+host to choose. Select **Create and switch** to move this window to the
+new session. If you cancel during connection, the host may have already
+started the session.
 
 A live bookmark is ready immediately. If the palette needs to open a connection,
 the current session stays visible while you wait. Esc in the palette cancels
@@ -1972,8 +1983,8 @@ library cannot make such an opening.
   The host creates or restores the session if needed. Unnamed requests and
   layout or directory overrides are refused. The window switches on the first
   frame unless you cancel with Esc.
-- The palette prepares a running session on this machine or a remembered
-  host, or restores a saved session on the current server. It switches only
+- The palette can attach to a running session, create a new session on a
+  remembered SSH host or restore a saved session on the current server. It switches only
   when the palette commits the preparation. Numbered shortcuts attach only
   to running sessions.
 

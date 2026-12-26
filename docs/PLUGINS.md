@@ -793,6 +793,8 @@ windows, the list also has the running sessions of remembered SSH hosts. See
 [Native terminal](native-terminal.md#configuration-and-input). Selecting a saved session resurrects it.
 In `yinz terminal`, **Ctrl+Shift+B** toggles a bookmark for the current session. The list shows
 [available bookmarks](native-terminal.md#session-bookmarks-and-switching) first in number order.
+**Remove bookmark…** lists every saved shortcut, even for offline hosts.
+Choose a bookmark and confirm to free its number. The session keeps running.
 **Find tab…** and **Find pane…** search all running sessions on the current server.
 Before leaving for a tab or pane in another session, Yinz asks that session whether it is still open.
 If it has closed, or another tab has taken its ID, the palette stays open and asks you to select again.
@@ -800,6 +802,9 @@ A running session from a Yinz build without this check cannot confirm a tab or p
 **New session…** accepts an optional name. **Configure…** adds layout selection and a directory field.
 Without a selected layout, the session gets your `default_layout`, even if you started Yinz with `--layout` or
 `--new-session-with-layout`.
+**New remote session…** lets you select a remembered SSH host and enter an optional name.
+In **Switch session…**, you can also select a host that reports **no live sessions** to open
+the same form. [Remote creation](REMOTE_SESSIONS.md) requires an unused name on that host.
 Kill, deletion, and disconnection commands require confirmation. Cancel has initial focus.
 Use Page Up and Page Down to read all confirmation details.
 

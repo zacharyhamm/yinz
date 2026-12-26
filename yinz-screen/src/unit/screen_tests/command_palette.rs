@@ -4092,6 +4092,7 @@ fn native_agent_palette_search_context_cancellation_and_stale_replies() {
         AgentAction, AgentChoice, AgentProject, AgentReply, Instruction,
     };
     use yinz_runtime::channels::{unbounded, SenderWithContext};
+    use yinz_types::agent::control::AgentPlacement;
     use yinz_types::agent::provider::{self, AgentProvider};
     let registered = AgentProvider {
         kind: "_custom_".into(),
@@ -4134,24 +4135,31 @@ fn native_agent_palette_search_context_cancellation_and_stale_replies() {
             matches!(&request.action, AgentAction::Projects { kind: selected } if selected == kind)
         );
         screen.close_command_palette(CLIENT);
-        screen.toggle_command_palette(CLIENT);
-        screen.command_palette_handles_input(
-            &None,
-            format!("{kind} current directory").as_bytes(),
-            false,
-            CLIENT,
-        );
-        let snapshot = render_frame_into(&mut screen, &receiver, CLIENT, &mut grid);
-        assert!(
-            snapshot.contains(&format!("Spawn {kind} agent in current directory")),
-            "{snapshot}"
-        );
-        screen.command_palette_handles_input(&enter, b"", false, CLIENT);
-        let request = next();
-        assert!(
-            matches!(&request.action, AgentAction::Current { kind: selected } if selected == kind)
-        );
-        screen.close_command_palette(CLIENT);
+        for (destination, expected) in [
+            ("current directory", AgentPlacement::Automatic),
+            ("new tab", AgentPlacement::NewTab(None)),
+            ("new tab group", AgentPlacement::NewTabGroup),
+        ] {
+            screen.toggle_command_palette(CLIENT);
+            screen.command_palette_handles_input(
+                &None,
+                format!("{kind} {destination}").as_bytes(),
+                false,
+                CLIENT,
+            );
+            let snapshot = render_frame_into(&mut screen, &receiver, CLIENT, &mut grid);
+            assert!(
+                snapshot.contains(&format!("Spawn {kind} agent in {destination}")),
+                "{snapshot}"
+            );
+            screen.command_palette_handles_input(&enter, b"", false, CLIENT);
+            assert!(
+                matches!(next().action, AgentAction::Current { kind: selected, placement }
+                if selected == kind && placement == expected),
+                "{snapshot}"
+            );
+            screen.close_command_palette(CLIENT);
+        }
         screen.toggle_command_palette(CLIENT);
         screen.command_palette_handles_input(
             &None,
@@ -8658,6 +8666,8 @@ fn project_picker_shows_literal_sources_and_current_marker() {
     palette_key(&mut screen, BareKey::Enter);
     let frame = render_frame_into(&mut screen, &receiver, CLIENT, &mut grid);
     assert!(frame.contains("Current · git@host:雪/[a].git"), "{frame}");
+    assert!(frame.contains("Create new project…"), "{frame}");
+    assert!(frame.contains("Adopt existing project…"), "{frame}");
     assert!(frame.contains("/home/*notes*"), "{frame}");
     assert!(frame.contains("gamma"), "{frame}");
     screen.core.project_sources.clear();
@@ -10150,7 +10160,7 @@ fn plugin_table_refresh_validates_shape_and_preserves_original_handle() {
 #[test]
 fn created_project_choices_replace_the_form_and_open_a_local_terminal() {
     use std::path::PathBuf;
-    use yinz_bus::command_palette::{AgentAction, AgentChoice, AgentReply, Instruction};
+    use yinz_bus::command_palette::{AgentAction, AgentReply, Instruction};
     use yinz_runtime::channels::{unbounded, SenderWithContext};
     use yinz_types::command::PaneTarget;
     use yinz_types::input::command::{RunCommand, TerminalAction};
@@ -10202,27 +10212,26 @@ fn created_project_choices_replace_the_form_and_open_a_local_terminal() {
             client: CLIENT,
             opening: request.opening,
             step: request.step,
-            reply: Ok(AgentReply::ProjectCreated {
+            reply: Ok(AgentReply::ProjectSaved {
                 name: "new-app".into(),
-                choices: vec![AgentChoice {
-                    label: "Open terminal".into(),
-                    description: String::new(),
-                    action: AgentAction::OpenTerminal {
-                        cwd: PathBuf::from("/projects/new-app"),
-                    },
-                }],
+                root: root.clone(),
             }),
         });
     };
 
     create(&mut screen, &next);
     palette_key(&mut screen, BareKey::Esc);
+    assert_eq!(
+        screen.palette.client_projects[&CLIENT].current.as_deref(),
+        Some("new-app")
+    );
     let palette = screen.palette.command_palettes[&CLIENT].widget();
     assert!(palette.is_root(), "Esc must skip the submitted form");
     assert!(palette.form_values().is_none());
     screen.close_command_palette(CLIENT);
 
     create(&mut screen, &next);
+    screen.command_palette_handles_input(&None, b"Open terminal", false, CLIENT);
     palette_key(&mut screen, BareKey::Enter);
     assert!(screen.palette.command_palettes.is_empty());
     let activation = actions

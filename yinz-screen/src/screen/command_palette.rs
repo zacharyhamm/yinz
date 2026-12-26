@@ -856,6 +856,8 @@ impl Screen {
         client: ClientId,
         state: &mut CommandPaletteState,
     ) -> Vec<(Entry, Builtin)> {
+        use yinz_bus::command_palette::AgentAction;
+        use yinz_types::agent::control::AgentPlacement;
         use Action::*;
         let mut entries = Vec::new();
         let mut command = |id: &str, label: &str, aliases: &[&str], activation: Builtin| {
@@ -897,12 +899,23 @@ impl Screen {
             &["project context"],
             Builtin::Picker(EntryKind::Project),
         );
-        command(
-            "create-project",
-            "Create new project…",
-            &["new init git repository folder"],
-            Builtin::Agent(yinz_bus::command_palette::AgentAction::CreateProject),
-        );
+        let project_actions = [
+            (
+                "create-project",
+                "Create new project…",
+                "new init git repository folder",
+                AgentAction::CreateProject,
+            ),
+            (
+                "adopt-project",
+                "Adopt existing project…",
+                "remember project add existing folder directory repository",
+                AgentAction::AdoptProject { kind: None },
+            ),
+        ];
+        for (id, label, alias, action) in &project_actions {
+            command(id, label, &[alias], Builtin::Agent(action.clone()));
+        }
         command(
             "agents",
             "Agents…",
@@ -1022,18 +1035,22 @@ impl Screen {
         }
         let offered_agents = yinz_agent_runtime::launch::offered();
         for kind in &offered_agents {
+            let current = |placement| AgentAction::Current {
+                kind: kind.clone(),
+                placement,
+            };
             for (suffix, label, aliases, action) in [
                 (
                     "project",
                     format!("Spawn {kind} agent in project…"),
                     format!("{kind} project"),
-                    yinz_bus::command_palette::AgentAction::Projects { kind: kind.clone() },
+                    AgentAction::Projects { kind: kind.clone() },
                 ),
                 (
                     "worktree",
                     format!("Spawn {kind} agent in worktree…"),
                     format!("{kind} worktree"),
-                    yinz_bus::command_palette::AgentAction::Start {
+                    AgentAction::Start {
                         kind: kind.clone(),
                         project: state.context.current_project.clone(),
                     },
@@ -1042,7 +1059,13 @@ impl Screen {
                     "directory",
                     format!("Spawn {kind} agent in current directory"),
                     format!("{kind} current directory cwd"),
-                    yinz_bus::command_palette::AgentAction::Current { kind: kind.clone() },
+                    current(AgentPlacement::Automatic),
+                ),
+                (
+                    "new-tab",
+                    format!("Spawn {kind} agent in new tab"),
+                    format!("{kind} new tab"),
+                    current(AgentPlacement::NewTab(None)),
                 ),
             ] {
                 command(
@@ -1052,18 +1075,26 @@ impl Screen {
                     Builtin::Agent(action),
                 );
             }
+            if self.tab_groups_enabled() {
+                command(
+                    &format!("agent:{kind}:new-tab-group"),
+                    &escape_literal(&format!("Spawn {kind} agent in new tab group")),
+                    &[&format!("{kind} new tab group")],
+                    Builtin::Agent(current(AgentPlacement::NewTabGroup)),
+                );
+            }
         }
         command(
             "agent:duplicate",
             "Duplicate focused agent",
             &["duplicate agent"],
-            Builtin::Agent(yinz_bus::command_palette::AgentAction::Duplicate { kind: None }),
+            Builtin::Agent(AgentAction::Duplicate { kind: None }),
         );
         command(
             "agent:fork",
             "Fork focused agent…",
             &["fork agent"],
-            Builtin::Agent(yinz_bus::command_palette::AgentAction::Fork),
+            Builtin::Agent(AgentAction::Fork),
         );
         command(
             "change-theme",
@@ -1136,6 +1167,19 @@ impl Screen {
                     kind: EntryKind::Project,
                 },
                 Builtin::Project(name.clone()),
+            ));
+        }
+        for (id, label, alias, action) in project_actions {
+            entries.push((
+                Entry {
+                    id: format!("picker:{id}"),
+                    label: label.into(),
+                    description: String::new(),
+                    shortcut: String::new(),
+                    aliases: vec![alias.into()],
+                    kind: EntryKind::Project,
+                },
+                Builtin::Agent(action),
             ));
         }
         let mut live = self.live_palette_agents();
@@ -1895,7 +1939,7 @@ impl Screen {
         command
     }
 
-    /// Opens a local shell in a new project, whatever the palette was opened from.
+    /// Opens a local shell in a registered project, whatever the palette was opened from.
     pub(super) fn open_palette_terminal(&mut self, client: ClientId, cwd: std::path::PathBuf) {
         let Some(state) = self.palette.command_palettes.get(&client) else {
             return;

@@ -1655,6 +1655,9 @@ pub struct CliAssets {
     /// The session incarnation that a replacement server continues. Older sources omit it.
     #[prost(string, optional, tag="35")]
     pub update_incarnation_json: ::core::option::Option<::prost::alloc::string::String>,
+    /// NewRemote, ListBookmarks and RemoveBookmark on the session request channel.
+    #[prost(bool, tag="36")]
+    pub supports_session_management: bool,
 }
 #[allow(clippy::derive_partial_eq_without_eq)]
 #[derive(Clone, PartialEq, ::prost::Message)]

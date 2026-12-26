@@ -593,6 +593,27 @@ impl App {
             ClientRequest::Switch(SwitchRequest::Prepare { id, target }) => self
                 .prepare_switch(id, target)
                 .map_err(|error| format!("{error:#}")),
+            ClientRequest::Switch(SwitchRequest::NewRemote { id, host, name }) => self
+                .prepare_new_remote(id, host, name)
+                .map_err(|error| format!("{error:#}")),
+            ClientRequest::Switch(SwitchRequest::ListBookmarks) => self
+                .load_bookmarks()
+                .map_err(|error| format!("{error:#}"))
+                .and_then(|bookmarks| {
+                    let inventory = Inventory {
+                        current_machine: self.endpoint.machine(),
+                        entries: Vec::new(),
+                        bookmarks,
+                        current_server_only: false,
+                    };
+                    serde_json::to_writer(Budget(LIMIT), &inventory)
+                        .map_err(|_| TOO_LARGE.to_owned())?;
+                    Ok(ClientReply::Inventory(inventory))
+                }),
+            ClientRequest::Switch(SwitchRequest::RemoveBookmark(bookmark)) => self
+                .remove_bookmark(&bookmark)
+                .map(|()| ClientReply::Complete)
+                .map_err(|error| format!("{error:#}")),
             ClientRequest::Switch(SwitchRequest::Status(id)) => self.preparation_status(&id),
             ClientRequest::Switch(SwitchRequest::Commit(id)) => {
                 match self.commit_switch(&id, token)? {
@@ -603,16 +624,43 @@ impl App {
         }))
     }
 
+    fn check_preparation(&self) -> Result<()> {
+        ensure!(
+            self.pending_switch.is_none(),
+            "A session switch is already pending"
+        );
+        ensure!(
+            !self.awaiting_transition(),
+            "{}",
+            bookmarks::RESTART_PENDING
+        );
+        Ok(())
+    }
+
+    fn prepare_new_remote(
+        &mut self,
+        id: String,
+        host: String,
+        name: Option<String>,
+    ) -> Result<ClientReply> {
+        self.check_preparation()?;
+        session_discovery::check_remote(&self.paths, &self.endpoint.machine(), &host)?;
+        if let Some(name) = &name {
+            yinz_client::remote_sessions::validate_name(name)?;
+        }
+        let connection = self.next_connection_id;
+        self.next_connection_id += 1;
+        let pending = PendingSwitch::stage_new_remote(self, connection, host, name)?;
+        Ok(self.hold_preparation(id, pending, None))
+    }
+
     /// Stage a switch to the session `target` for the request `id`. It only attaches to a running
     /// session. A saved one is restored on the window's own machine, as by a `SwitchSession`. The
     /// window does not leave that to the server with a refusal: the palette of a server up to
     /// v0.1.2 asks for the server's switch only from its list of saved sessions, and shows the
     /// refusal in the list of all sessions.
     fn prepare_switch(&mut self, id: String, target: SwitchTarget) -> Result<ClientReply> {
-        ensure!(
-            self.pending_switch.is_none(),
-            "A session switch is already pending"
-        );
+        self.check_preparation()?;
         yinz_client::remote_sessions::validate_name(&target.name)?;
         let saved = target.saved;
         ensure!(
@@ -624,10 +672,7 @@ impl App {
             Destination::CurrentServer => current.clone(),
             Destination::Local => Destination::Local,
             Destination::Remote(host) => {
-                ensure!(
-                    session_discovery::remembered_hosts(&self.paths, &current).contains(&host),
-                    "SSH host {host:?} is not remembered by this window"
-                );
+                session_discovery::check_remote(&self.paths, &current, &host)?;
                 Destination::Remote(host)
             },
         };
@@ -640,12 +685,7 @@ impl App {
             machine != current || self.args.session_name.as_ref() != Some(&target.name),
             "Already attached to this session"
         );
-        ensure!(
-            !self.awaiting_transition(),
-            "{}",
-            bookmarks::RESTART_PENDING
-        );
-        let (mut pending, first) =
+        let (pending, first) =
             if !saved && let Some(parked) = self.take_parked(&machine, &target.name) {
                 (parked.pending, Some(parked.frame))
             } else {
@@ -656,6 +696,15 @@ impl App {
                     (pending, None)
                 }
             };
+        Ok(self.hold_preparation(id, pending, first))
+    }
+
+    fn hold_preparation(
+        &mut self,
+        id: String,
+        mut pending: PendingSwitch,
+        first: Option<Box<SwitchFrame>>,
+    ) -> ClientReply {
         let status = if first.is_some() {
             ClientReply::Ready
         } else {
@@ -668,7 +717,7 @@ impl App {
         self.capture_pending = None;
         self.dismiss_switch_notice();
         self.pending_switch = Some(pending);
-        Ok(status)
+        status
     }
 
     fn open_destination(

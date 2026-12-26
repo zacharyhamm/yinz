@@ -17,6 +17,13 @@ Use the shipped keybindings to open **New agent** with `Ctrl e`, then `n`.
 Open the agent panel with `Ctrl e`, then `a`.
 Custom configurations can bind the `new-agent` and `agents` aliases to other keys.
 
+To give an agent its own tab, open the command palette with `Ctrl Alt p` and
+search for the provider and destination. For example, `codex new tab` launches
+Codex in a new tab in the current group. `codex new tab group` starts it in
+the first tab of a new group when tab groups are enabled. Both actions use
+the focused pane's working directory and execution environment and move
+keyboard focus to the new agent.
+
 The panel is the agent list on the left and the agent conversation on the right.
 The panel contains the **Agents** list.
 Its own tab bar is the keyboard route between them: `Shift+Tab` from a tab's list reaches the bar, `←` and `→` switch tabs, and `Enter`, `↓`, `Tab`, or `Esc` return to the tab's list.
@@ -94,6 +101,30 @@ Files that Git ignores do not make a worktree unclean, but they are deleted with
 The confirmation counts them and names up to three of the first ones, for example `Also deletes 2 ignored entries: .env, target/`. Long names are shortened, and names for which a small pane has no room are left out. A folder that is ignored as a whole counts as one entry.
 If Git cannot list them, the confirmation says so.
 If the entries change after the confirmation, or can no longer be checked, Yinz keeps the worktree and branch. Press `Delete` again to review the current entries. Changes inside a folder that counts as one entry are not noticed.
+
+## Projects in the command palette
+
+Open the palette with `Ctrl Alt p`. You can also find both actions under
+**Switch current project…**.
+
+- **Create new project…** takes a path for a new folder under an existing
+  parent. Yinz initializes a Git repository on `main` and registers it.
+- **Adopt existing project…** registers an existing folder, including a
+  folder without Git. It leaves files, branches and Git settings alone.
+  Leave the path blank to use the focused pane's directory when the form
+  offers that option.
+
+Paths are absolute on the machine running the session. You can use `~` for
+your home directory. For an SSH pane, enter a path on the session host.
+The name defaults to the folder name or the name already registered for it.
+You can give a discovered project a permanent name and keep its worktree
+settings and history. A name already used for another folder is rejected.
+
+Yinz selects the saved project. Choose **Open terminal** or launch an agent
+in the project folder, a new tab, or a new tab group. Press Esc to keep the
+project without opening anything. From **Spawn … agent in project…**, you
+can also create and launch in one step or adopt a folder and choose where
+to open the selected provider.
 
 ## Launching agents
 

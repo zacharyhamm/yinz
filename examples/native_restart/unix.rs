@@ -414,7 +414,7 @@ fn desktop_source(
 }
 
 /// Give the window the input that each stdin line names, until end of input: `type:<text>` types
-/// `<text>` and a newline through the production typed-text path, and `key:enter` and `key:escape`
+/// `<text>` and a newline, `field:<text>` omits the newline, and `key:enter` and `key:escape`
 /// press that key. Reads are unbuffered, as for held points, so what is written after an exec is
 /// the successor's.
 fn read_input() {
@@ -425,8 +425,9 @@ fn read_input() {
             Ok(1) if byte[0] == b'\n' => {
                 let line = String::from_utf8_lossy(&std::mem::take(&mut line)).into_owned();
                 match line.split_once(':') {
-                    Some(("type", text)) => {
-                        fx::queue_input(Input::Text(format!("{text}\n")));
+                    Some((kind @ ("type" | "field"), text)) => {
+                        let suffix = if kind == "type" { "\n" } else { "" };
+                        fx::queue_input(Input::Text(format!("{text}{suffix}")));
                         report(serde_json::json!({ "event": "typed", "text": text }));
                     },
                     Some(("key", key @ ("enter" | "escape"))) => {

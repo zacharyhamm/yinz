@@ -2250,15 +2250,18 @@ fn ansi_prepare_rechecks_remembered_alias_at_action_time() {
     std::fs::write(paths.cache_dir().join("remote-hosts.json"), "[]").unwrap();
     std::fs::write(dir.path().join("launched"), "").unwrap();
     for host in ["removed", "never-remembered"] {
-        let err = sessions
-            .dispatch(
-                prepare_request(Destination::Remote(host.into()), "other"),
-                &os,
-            )
-            .0
-            .unwrap_err();
-        assert!(err.to_string().contains("not remembered"));
-        assert!(sessions.preparation.is_none());
+        for request in [
+            prepare_request(Destination::Remote(host.into()), "other"),
+            ClientRequest::Switch(SwitchRequest::NewRemote {
+                id: "new".into(),
+                host: host.into(),
+                name: None,
+            }),
+        ] {
+            let err = sessions.dispatch(request, &os).0.unwrap_err();
+            assert!(err.to_string().contains("not remembered"));
+            assert!(sessions.preparation.is_none());
+        }
     }
     assert_eq!(
         std::fs::read_to_string(dir.path().join("launched")).unwrap(),
@@ -2316,6 +2319,7 @@ impl SwitchFixture {
             &dir.path().join("ssh"),
             r#"
 [ -n "$FIXTURE" ] || exit 0
+echo "$*" >> "$FIXTURE/commands"
 while [ "$#" -gt 0 ]; do
     if [ "$1" = -L ]; then
         /bin/ln -s "$FIXTURE/remote" "${2%%:*}"
@@ -2391,6 +2395,46 @@ exec /bin/cat "$FIXTURE/endpoint"
             }
         })
     }
+}
+
+#[test]
+fn new_remote_prepares_once_and_commits_the_name_returned_by_ssh() {
+    let fixture = SwitchFixture::new();
+    let args = Default::default();
+    let os = FakeClientOsApi::new();
+    let mut config = fixture.config();
+    yinz_runtime::remote_hosts::remember(fixture.paths.cache_dir(), "box").unwrap();
+    let mut sessions = Sessions::new(
+        fixture.paths.clone(),
+        None,
+        "source".into(),
+        &args,
+        &mut config,
+    );
+    let server = fixture.serve(true);
+    let start = ClientRequest::Switch(SwitchRequest::NewRemote {
+        id: "new".into(),
+        host: "box".into(),
+        name: None,
+    });
+    assert_eq!(
+        sessions.dispatch(start, &os).0.unwrap(),
+        ClientReply::Pending
+    );
+    let deadline = Instant::now() + yinz_test_support::default_timeout();
+    let status = ClientRequest::Switch(SwitchRequest::Status("new".into()));
+    while sessions.dispatch(status.clone(), &os).0.unwrap() == ClientReply::Pending {
+        assert!(Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+    let prepared = sessions.commit("new").unwrap();
+    assert_eq!(prepared.machine, Destination::Remote("box".into()));
+    assert_eq!(prepared.name, "target");
+    drop(prepared);
+    assert!(server.join().unwrap().supports_session_management);
+    let commands = std::fs::read_to_string(fixture.dir.path().join("commands")).unwrap();
+    assert_eq!(commands.matches("--new").count(), 1, "{commands}");
+    assert!(!commands.contains("--create"));
 }
 
 /// The value describes the connection that the switch opens, whichever session it leaves.

@@ -36,6 +36,21 @@ fn session_requests_reach_only_attached_clients_that_advertise_them() {
     }
     assert!(state.read().unwrap().session_requests.is_empty());
 
+    // A previous build can answer an inventory but cannot decode management requests.
+    let (reply, replies) = std::sync::mpsc::channel();
+    let management = Request {
+        token: "bookmarks".into(),
+        request: ClientRequest::Switch(
+            yinz_types::session_destination::SwitchRequest::ListBookmarks,
+        ),
+    };
+    route_session_request(current, management, reply, &mut os, &state, &data);
+    assert!(replies
+        .try_recv()
+        .unwrap()
+        .unwrap_err()
+        .contains("Reattach"));
+
     let (reply, replies) = std::sync::mpsc::channel();
     route_session_request(current, request("forwarded"), reply, &mut os, &state, &data);
     assert!(replies.try_recv().is_err());

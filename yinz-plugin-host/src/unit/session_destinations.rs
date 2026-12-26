@@ -332,6 +332,30 @@ fn requests_use_the_acting_client_and_unique_reply_tokens() {
 }
 
 #[test]
+fn only_bundled_plugins_can_manage_client_sessions_and_bookmarks() {
+    let mut env = crate::test_env::test_env();
+    env.builtin_sdk = false;
+    for operation in [
+        SwitchRequest::ListBookmarks,
+        SwitchRequest::RemoveBookmark(Bookmark {
+            destination: Destination::Local,
+            name: "work".into(),
+            slot: 1,
+        }),
+        SwitchRequest::NewRemote {
+            id: "id".into(),
+            host: "box".into(),
+            name: None,
+        },
+    ] {
+        assert!(switch(&mut env, operation)
+            .unwrap_err()
+            .to_string()
+            .contains("Only bundled plugins"));
+    }
+}
+
+#[test]
 fn preparation_ownership_requires_a_confirmed_rejection_or_completion() {
     use yinz_runtime::channels::{self, SenderWithContext};
     let (server, requests) =
@@ -368,7 +392,15 @@ fn preparation_ownership_requires_a_confirmed_rejection_or_completion() {
         },
     };
     for (operation, succeeds, owned) in [
-        (prepare("pending"), true, true),
+        (
+            SwitchRequest::NewRemote {
+                id: "pending".into(),
+                host: "box".into(),
+                name: None,
+            },
+            true,
+            true,
+        ),
         (prepare("pending"), false, true),
         (prepare("rejected"), false, true),
         (SwitchRequest::Cancel("pending".into()), false, true),

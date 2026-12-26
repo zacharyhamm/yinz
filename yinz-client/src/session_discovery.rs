@@ -27,6 +27,17 @@ pub fn remembered_hosts(paths: &RuntimePaths, machine: &Destination) -> Vec<Stri
     hosts
 }
 
+/// Recheck the client's own host list when acting on a choice sent by a server.
+pub fn check_remote(paths: &RuntimePaths, current: &Destination, host: &str) -> Result<()> {
+    anyhow::ensure!(
+        remembered_hosts(paths, current)
+            .iter()
+            .any(|known| known == host),
+        "SSH host {host:?} is not remembered by this client"
+    );
+    Ok(())
+}
+
 pub fn local_rows(paths: &RuntimePaths) -> Result<Vec<PickerRow>> {
     Ok(yinz_cli::sessions::collect_sessions(paths, false)
         .map_err(|kind| {

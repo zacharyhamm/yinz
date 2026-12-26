@@ -23,6 +23,9 @@ pub struct CliAssets {
     /// it, which share the same client/server contract version.
     #[serde(default)]
     pub supports_session_requests: bool,
+    /// The client understands remote creation and bookmark requests in the session palette.
+    #[serde(default)]
+    pub supports_session_management: bool,
     /// The client handles `ServerToClientMsg::OpenUrl`. An older native window would end its
     /// attachment on that message.
     #[serde(default)]

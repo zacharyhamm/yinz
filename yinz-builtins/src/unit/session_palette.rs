@@ -1798,6 +1798,40 @@ fn a_machine_that_has_not_answered_keeps_its_sessions_until_it_does() {
 }
 
 #[test]
+fn remote_creation_distinguishes_an_empty_host_from_a_failed_or_unfinished_scan() {
+    let snapshot = SessionListSnapshot::default();
+    let host = Destination::Remote("box".into());
+    let empty = inventory(vec![entry(host.clone(), None, NO_SESSIONS)]);
+    let mut picker = PickerTest::new(Kind::Sessions);
+    let create = picker
+        .page("box", observation(&snapshot, Some(&empty)))
+        .remove(0);
+    assert!(!create.status);
+    for status in [LOADING, "discovery failed"] {
+        let changed = inventory(vec![entry(host.clone(), None, status)]);
+        assert!(picker.page("box", observation(&snapshot, Some(&changed)))[0].status);
+        assert_eq!(
+            picker.resolve(&create, observation(&snapshot, Some(&changed))),
+            Err(STALE_SESSION.into())
+        );
+    }
+    let running = inventory(vec![
+        entry(host.clone(), Some("one"), "Running"),
+        entry(host, Some("two"), "Running"),
+        entry(Destination::Local, None, NO_SESSIONS),
+    ]);
+    assert_eq!(
+        picker.resolve(&create, observation(&snapshot, Some(&running))),
+        Err(STALE_SESSION.into())
+    );
+    let mut hosts = PickerTest::new(Kind::RemoteHosts);
+    let rows = hosts.page("", observation(&snapshot, Some(&running)));
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].label, escape_literal("attached-host"));
+    assert_eq!(rows[1].label, "box");
+}
+
+#[test]
 fn host_status_rows_are_marked_and_sessions_are_not() {
     let snapshot = SessionListSnapshot {
         resurrectable_sessions: vec![(SessionName::new("old"), Duration::ZERO)],

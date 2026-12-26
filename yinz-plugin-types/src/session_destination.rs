@@ -86,10 +86,31 @@ pub struct SwitchTarget {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum SwitchRequest {
-    Prepare { id: String, target: SwitchTarget },
+    Prepare {
+        id: String,
+        target: SwitchTarget,
+    },
+    /// Prepare a fresh session on a remembered SSH host. The host may choose the name.
+    NewRemote {
+        id: String,
+        host: String,
+        name: Option<String>,
+    },
+    /// Include shortcuts even when the corresponding session cannot be discovered.
+    ListBookmarks,
+    RemoveBookmark(Bookmark),
     Status(String),
     Commit(String),
     Cancel(String),
+}
+
+impl SwitchRequest {
+    pub fn requires_session_management(&self) -> bool {
+        matches!(
+            self,
+            Self::NewRemote { .. } | Self::ListBookmarks | Self::RemoveBookmark(_)
+        )
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

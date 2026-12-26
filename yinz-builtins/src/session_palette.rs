@@ -9,7 +9,7 @@ pub use actions::SessionPalette;
 use std::{
     borrow::Cow,
     cell::RefCell,
-    collections::{hash_map::Entry as MapEntry, HashMap, HashSet},
+    collections::{hash_map::Entry as MapEntry, BTreeSet, HashMap, HashSet},
     ops::Range,
     rc::Rc,
 };
@@ -45,6 +45,7 @@ const AMBIGUOUS_TAB: &str = "This tab cannot be identified uniquely";
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     Sessions,
+    RemoteHosts,
     Saved,
     Tabs,
     Panes,
@@ -54,6 +55,7 @@ impl Kind {
     pub fn title(self) -> &'static str {
         match self {
             Self::Sessions => "Switch session",
+            Self::RemoteHosts => "New remote session",
             Self::Saved => "Resurrect session",
             Self::Tabs => "Find tab",
             Self::Panes => "Find pane",
@@ -61,7 +63,7 @@ impl Kind {
     }
 
     fn uses_inventory(self) -> bool {
-        self == Self::Sessions
+        matches!(self, Self::Sessions | Self::RemoteHosts)
     }
 }
 
@@ -172,6 +174,7 @@ pub enum Intent {
     /// Dispatch Prepare before handing off. For a saved session, activation may fall
     /// back to a server switch after an explicit unsupported-client reply.
     PrepareCandidate(SwitchTarget),
+    NewRemote(String),
     /// The machine could not be asked. Call [Pickers::restart_discovery] and show this message.
     DiscoverAgain(String),
 }
@@ -424,6 +427,10 @@ impl Pickers {
                 });
                 inventory_rows(&active.keep_unanswered(inventory), observation.sessions)
             },
+            Kind::RemoteHosts => remote_hosts(observation.inventory()?)
+                .into_iter()
+                .map(|host| new_remote_row(host, false))
+                .collect(),
             Kind::Saved => saved_rows(observation.sessions),
             Kind::Tabs | Kind::Panes => {
                 let runs = active.server_runs(observation.sessions);
@@ -436,7 +443,8 @@ impl Pickers {
         let query_lower = query.to_lowercase();
         let mut matches = Vec::new();
         for (index, row) in rows.into_iter().enumerate() {
-            let status = matches!(row.key, RowKey::Host(_));
+            let status =
+                matches!(row.key, RowKey::Host(_)) && matches!(row.target, Target::Status(_));
             let MapEntry::Vacant(slot) = active.ids.entry(row.key) else {
                 continue;
             };
@@ -586,6 +594,22 @@ impl Pickers {
                 }
                 .map(|message| (target.destination.clone(), message.clone()));
                 intent
+            },
+            Target::NewRemote(host) => {
+                let inventory = observation.inventory()?;
+                let available = if selection.picker.kind == Kind::RemoteHosts {
+                    remote_hosts(inventory).contains(host.as_str())
+                } else {
+                    inventory.entries.iter().any(|entry| {
+                        matches!(&entry.destination, Destination::Remote(alias) if alias == host)
+                            && entry.name.is_none()
+                            && entry.status == NO_SESSIONS
+                    })
+                };
+                if !available || inventory.current_server_only {
+                    return Err(STALE_SESSION.into());
+                }
+                Ok(Intent::NewRemote(host.clone()))
             },
             Target::Saved(target) => resolve_server_session(observation.sessions, target, false),
             Target::Local {
@@ -740,6 +764,7 @@ enum RowKey {
 
 #[derive(Clone, Debug)]
 enum Target {
+    NewRemote(String),
     Named {
         target: SwitchTarget,
         machine: Destination,
@@ -853,6 +878,32 @@ fn eligible_panes<'a>(
         .filter(|pane| pane.focus.is_selectable && !pane.focus.is_suppressed)
 }
 
+fn remote_hosts(inventory: &Inventory) -> BTreeSet<&str> {
+    std::iter::once(&inventory.current_machine)
+        .chain(inventory.entries.iter().map(|entry| &entry.destination))
+        .filter_map(|machine| match machine {
+            Destination::Remote(alias) => Some(alias.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn new_remote_row(host: &str, empty: bool) -> Row {
+    Row {
+        key: RowKey::Host(Destination::Remote(host.into())),
+        label: ssh_display_alias(host).into(),
+        tab_number: None,
+        description: if empty {
+            format!("{NO_SESSIONS} · Create a new session…")
+        } else {
+            "Create a new session…".into()
+        },
+        search: None,
+        pane_status: None,
+        target: Target::NewRemote(host.into()),
+    }
+}
+
 fn inventory_rows(inventory: &Inventory, snapshot: &SessionListSnapshot) -> Vec<Row> {
     let running: HashSet<_> = inventory
         .entries
@@ -899,6 +950,12 @@ fn inventory_rows(inventory: &Inventory, snapshot: &SessionListSnapshot) -> Vec<
                 _ => machine.label(),
             };
             let Some(name) = &entry.name else {
+                if !inventory.current_server_only
+                    && entry.status == NO_SESSIONS
+                    && let Destination::Remote(alias) = &entry.destination
+                {
+                    return Some(new_remote_row(alias, true));
+                }
                 return Some(Row {
                     key: RowKey::Host(machine.clone()),
                     label: host.into(),

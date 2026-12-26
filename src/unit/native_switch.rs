@@ -180,6 +180,12 @@ struct Machines {
 impl Machines {
     /// Every machine runs [`WORK`].
     fn start() -> Self {
+        let machines = Self::with_empty_a();
+        machines.a.start(WORK);
+        machines
+    }
+
+    fn with_empty_a() -> Self {
         let (a, b) = (Machine::new("box-a", ""), Machine::new("box-b", ""));
         let [host_a, host_b] = [&a, &b].map(|host| StubHost::new(&host.command(), "127.0.0.1"));
         let bin = host_a.root().join("bin");
@@ -204,7 +210,7 @@ impl Machines {
         for host in ["box-a", "box-b"] {
             yinz_runtime::remote_hosts::remember(&local.cache(), host).unwrap();
         }
-        for machine in [&local, &a, &b] {
+        for machine in [&local, &b] {
             machine.start(WORK);
         }
         Self {
@@ -345,6 +351,36 @@ fn native_switch_lists_other_machines_and_moves_between_them() {
     assert_eq!(machines.local.typed(WORK), ["first", "fourth"]);
     assert_eq!(machines.a.typed(WORK), ["second"]);
     assert_eq!(machines.b.typed(WORK), ["third"]);
+}
+
+#[test]
+fn native_switch_creates_a_session_on_an_empty_remote_machine() {
+    let mut machines = Machines::with_empty_a();
+    machines.open(None);
+    machines.list(&machines.local);
+    let window = machines.window();
+    window.screen_until("a host without a running session", |screen| {
+        screen.contains("box-a") && screen.contains("no live sessions")
+    });
+    choose(window, &["box-a", ON_LOCAL, ON_B]);
+    window.screen_until("the remote name form", |screen| {
+        screen.contains("New session on box-a") && screen.contains("Name (optional)")
+    });
+    // The name is already taken on the source machine.
+    window.type_field(WORK);
+    window.press("enter");
+    window.press("enter");
+    window.screen_until("the new session", |screen| {
+        screen.contains(WORK)
+            && !screen.contains("New session on box-a")
+            && !screen.contains("READY local work")
+    });
+    machines.local.clients_until(WORK, 0);
+    assert_eq!(machines.a.clients(WORK).len(), 1);
+    assert!(machines.b.clients(WORK).is_empty());
+    machines.list(&machines.a);
+    choose(machines.window(), &[ON_LOCAL, ON_A, ON_B]);
+    shows(machines.window(), "READY local work");
 }
 
 /// Choose the saved session of `row` in **Switch session** and run the command it holds back.
