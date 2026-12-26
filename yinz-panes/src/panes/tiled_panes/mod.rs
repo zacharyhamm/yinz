@@ -149,13 +149,16 @@ pub enum NewPaneFocus {
     /// Nobody asked to see the pane, as with `--no-focus`. A stack that takes it stays open on
     /// the pane that is focused there.
     LeftAlone,
+    /// The pane only moves, to make room for this new one, which a client is taken to. A stack that
+    /// takes both opens on the new one, whichever joins first. Any other stack is left alone.
+    MakesRoomFor(PaneId),
 }
 
 impl NewPaneFocus {
     pub fn client(self) -> Option<ClientId> {
         match self {
             NewPaneFocus::Client(client_id) => Some(client_id),
-            NewPaneFocus::Shown | NewPaneFocus::LeftAlone => None,
+            NewPaneFocus::Shown | NewPaneFocus::LeftAlone | NewPaneFocus::MakesRoomFor(_) => None,
         }
     }
 }
@@ -755,6 +758,11 @@ impl TiledPanes {
                         let stays_open = match focus {
                             NewPaneFocus::Client(_) | NewPaneFocus::Shown => None,
                             NewPaneFocus::LeftAlone => self.focused_pane_in_stack_of(&pane_id),
+                            NewPaneFocus::MakesRoomFor(new_pane) => Some(new_pane)
+                                .filter(|id| {
+                                    self.pane_ids_in_stack_of_pane_id(&pane_id).contains(id)
+                                })
+                                .or_else(|| self.focused_pane_in_stack_of(&pane_id)),
                         };
                         let members = self.expand_pane_in_stack(stays_open.unwrap_or(pane_id));
                         if focus == NewPaneFocus::Shown {

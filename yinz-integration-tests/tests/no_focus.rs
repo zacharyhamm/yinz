@@ -3,12 +3,12 @@
 use std::time::Instant;
 use yinz_cli::args::CliAction;
 use yinz_integration_tests::{
-    claim_first_terminal_and_wait_for_prompt, default_timeout, start_yinz, FakePtyHandle,
-    LayoutInfo, TestRunner, TestSession, PROMPT, TERMINAL_SIZE,
+    claim_first_terminal_and_wait_for_prompt, default_timeout, keys, start_yinz, FakePtyHandle,
+    GridSnapshot, LayoutInfo, TestRunner, TestSession, PROMPT, TERMINAL_SIZE,
 };
 use yinz_types::data::PaneId;
 use yinz_types::input::command::TerminalAction;
-use yinz_types::internal_ids::TabId;
+use yinz_types::internal_ids::{TabId, TerminalId};
 
 /// The panes on the left are too short to divide, and their width is fixed. A new pane can only
 /// join the stack.
@@ -268,6 +268,109 @@ fn embedding_the_focused_floating_pane_by_id_keeps_the_input_in_it() {
         yinz.send_stdin(b"second-part");
         wait_until_stdin_contains(&floating_pane, b"second-part");
         assert!(!stdin_contains(&typed_into, b"second-part"));
+        yinz.quit();
+    }
+}
+
+/// Two panes, and a swap layout that stacks every pane but has places for only two.
+const TWO_PANES_BEFORE_A_STACK: &str = r#"
+layout {
+    pane size=1 borderless=true { plugin location="tab-bar"; }
+    pane command="first-command" focus=true
+    pane command="second-command"
+    pane size=1 borderless=true { plugin location="status-bar"; }
+    swap_tiled_layout name="stack" {
+        tab {
+            pane size=1 borderless=true { plugin location="tab-bar"; }
+            pane stacked=true { pane; pane; }
+            pane size=1 borderless=true { plugin location="status-bar"; }
+        }
+    }
+}
+"#;
+
+/// Two users type in panes of their own. One opens a pane with Alt n, or embeds a floating one with
+/// Ctrl p e, and goes on typing. The stack opens on that pane, not on the one of the other user.
+#[test]
+fn a_new_pane_of_one_of_two_users_takes_what_that_user_types() {
+    for (stacked_pane_list, second_user_opens, embeds) in [
+        (true, false, false),
+        (true, true, true),
+        (false, true, false),
+        (false, false, true),
+    ] {
+        let mut yinz = TestRunner::new(TERMINAL_SIZE)
+            .with_config(&format!(
+                "mirror_session false\nstacked_pane_list {stacked_pane_list}"
+            ))
+            .with_layout(LayoutInfo::Stringified(
+                TWO_PANES_BEFORE_A_STACK.to_string(),
+            ))
+            .start();
+        let first_pane = yinz.expect_pty_spawn_for(TerminalId::new(0));
+        let second_pane = yinz.expect_pty_spawn_for(TerminalId::new(1));
+        first_pane.output(b"first output");
+        second_pane.output(b"second output");
+        let both_are_open = |grid_snapshot: &GridSnapshot| {
+            grid_snapshot.status_bar_appears()
+                && grid_snapshot.contains("first output")
+                && grid_snapshot.contains("second output")
+        };
+        yinz.wait_until("the first user sees both panes", both_are_open);
+        let second_user = yinz.attach_client_with_focus(
+            TERMINAL_SIZE,
+            Some(PaneId::Terminal(second_pane.terminal_id())),
+        );
+        second_user.wait_until("the second user sees both panes", both_are_open);
+        let type_as = |second: bool, bytes: &[u8]| {
+            if second {
+                second_user.send_stdin(bytes);
+            } else {
+                yinz.send_stdin(bytes);
+            }
+        };
+        type_as(false, b"from-the-first");
+        wait_until_stdin_contains(&first_pane, b"from-the-first");
+        type_as(true, b"from-the-second");
+        wait_until_stdin_contains(&second_pane, b"from-the-second");
+
+        type_as(
+            second_user_opens,
+            &keys::alt(if embeds { 'f' } else { 'n' }),
+        );
+        let new_pane = yinz.expect_pty_spawn();
+        if embeds {
+            // The next keys have to come after the pane is there to be embedded.
+            type_as(second_user_opens, b"while-floating");
+            wait_until_stdin_contains(&new_pane, b"while-floating");
+            type_as(second_user_opens, &keys::ctrl('p'));
+            type_as(second_user_opens, &keys::key('e'));
+        }
+        new_pane.output(b"output of the new pane");
+        let only_the_new_one_is_open = |grid_snapshot: &GridSnapshot| {
+            grid_snapshot.contains("output of the new pane")
+                && !grid_snapshot.contains("first output")
+                && !grid_snapshot.contains("second output")
+        };
+        yinz.wait_until(
+            "the stack is open on the new pane for the first user",
+            only_the_new_one_is_open,
+        );
+        second_user.wait_until(
+            "the stack is open on the new pane for the second user",
+            only_the_new_one_is_open,
+        );
+
+        let probe = b"after-opening";
+        type_as(second_user_opens, probe);
+        wait_until_stdin_contains(&new_pane, probe);
+        for other_pane in [&first_pane, &second_pane] {
+            assert!(
+                !stdin_contains(other_pane, probe),
+                "input went to a pane that the new one covers"
+            );
+        }
+        second_user.quit();
         yinz.quit();
     }
 }

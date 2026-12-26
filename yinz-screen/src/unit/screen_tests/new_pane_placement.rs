@@ -606,3 +606,99 @@ fn a_pane_moved_to_a_tab_with_only_a_stack_is_open_there() {
         }
     }
 }
+
+/// Alt n and `Ctrl p e` of one of two users who are in panes of their own. The swap layout has too
+/// few places, and puts all panes in one stack.
+#[test]
+fn a_pane_opened_by_one_of_two_users_takes_the_place_that_both_are_in() {
+    const OTHER_CLIENT: ClientId = ClientId::new(2);
+    let clients = [CLIENT, OTHER_CLIENT];
+    let layout = r#"layout {
+        pane
+        pane
+        pane
+        swap_tiled_layout name="stack" { tab { pane stacked=true { pane; pane; }; }; }
+    }"#;
+    let size = Size { cols: 80, rows: 30 };
+    // The clients of a tab are in no particular order, so one round could pass by chance.
+    for round in 0..8 {
+        for (opener, other) in [(CLIENT, OTHER_CLIENT), (OTHER_CLIENT, CLIENT)] {
+            for (floating, lists) in [(false, false), (false, true), (true, false), (true, true)] {
+                let context = format!(
+                    "round {round}, opened by {opener}, floating={floating}, lists={lists}"
+                );
+                let session_is_mirrored = false;
+                let (mut screen, _stdin, _server_receiver) =
+                    create_new_screen_with_capture(size, false, false, true, session_is_mirrored);
+                screen.core.auto_layout = true;
+                screen.core.stacked_pane_list.set(lists);
+                let layout =
+                    yinz_config::layout::from_str(layout, "layout".into(), None, None).unwrap();
+                let swap_layouts = (
+                    layout.swap_tiled_layouts.clone(),
+                    layout.swap_floating_layouts.clone(),
+                );
+                screen
+                    .new_tab(STACK_TAB, swap_layouts, None, Some(CLIENT))
+                    .unwrap();
+                screen
+                    .apply_layout(
+                        layout.new_tab().0,
+                        vec![],
+                        (1..=3).map(|id| (TerminalId::new(id), None)).collect(),
+                        vec![],
+                        HashMap::new(),
+                        STACK_TAB,
+                        true,
+                        CLIENT,
+                        None,
+                    )
+                    .unwrap();
+                screen.set_client_size(OTHER_CLIENT, size).unwrap();
+                screen.add_client(OTHER_CLIENT).unwrap();
+                let tab = screen.core.tabs.get_mut(&STACK_TAB).unwrap();
+                for (client, id) in [(opener, 1), (other, 3)] {
+                    let id = PaneId::Terminal(TerminalId::new(id));
+                    tab.focus_pane_with_id(id, false, false, client).unwrap();
+                    assert_eq!(tab.get_active_pane_id(client), Some(id), "{context}");
+                }
+
+                let placement = if floating {
+                    NewPanePlacement::Floating(None)
+                } else {
+                    NewPanePlacement::default()
+                };
+                screen
+                    .place_new_pane(
+                        NEW,
+                        None,
+                        None,
+                        None,
+                        placement,
+                        false,
+                        ClientTabIndexOrPaneId::ClientId(opener),
+                        None,
+                        false,
+                        &mut crate::screen::thread_main::PendingEvents::default(),
+                    )
+                    .unwrap();
+                let tab = screen.core.tabs.get_mut(&STACK_TAB).unwrap();
+                if floating {
+                    assert!(tab.pane_id_is_floating(&NEW), "{context}");
+                    tab.toggle_pane_embed_or_floating(opener).unwrap();
+                }
+                tab.sync_stacked_pane_list_mode();
+                assert_eq!(
+                    clients.map(|client| tab.get_active_pane_id(client)),
+                    [Some(NEW); 2],
+                    "{context}"
+                );
+                assert!(is_open(&screen, NEW), "{context}");
+                for id in 1..=3 {
+                    let id = PaneId::Terminal(TerminalId::new(id));
+                    assert!(!is_open(&screen, id), "{context}: {id} is open too");
+                }
+            }
+        }
+    }
+}

@@ -67,14 +67,14 @@ pub struct PreparedTiledLayout {
     preserve_focus: bool,
     placements: Vec<(PaneId, PaneGeom, TiledPaneLayout)>,
     remaining: Vec<PaneId>,
-    shown: Option<PaneId>,
+    new_pane: Option<(PaneId, NewPaneFocus)>,
 }
 
 impl PreparedTiledLayout {
-    /// The layout makes room for this pane, which was just opened to be seen. If the layout has no
-    /// place for it, a stack that takes it opens on it.
-    pub fn show(&mut self, pane_id: PaneId) {
-        self.shown = Some(pane_id);
+    /// The layout makes room for this pane, which was just put in the grid. If the layout has no
+    /// place for it, `focus` decides whether a stack that takes it opens on it.
+    pub fn make_room_for(&mut self, pane_id: PaneId, focus: NewPaneFocus) {
+        self.new_pane = Some((pane_id, focus));
     }
 
     fn place_worker_stacks(
@@ -827,7 +827,7 @@ impl<'a> LayoutApplier<'a> {
             preserve_focus,
             placements: vec![],
             remaining: remaining_pane_ids,
-            shown: None,
+            new_pane: None,
         };
         let mut positioned = BTreeMap::new();
         for (mut pane, geom, layout) in placements {
@@ -904,18 +904,16 @@ impl<'a> LayoutApplier<'a> {
                 pane_applier.apply_position_and_size_to_tiled_pane(pane, geom, layout);
             }
         }
-        let shown = prepared.shown;
+        let new_pane = prepared.new_pane;
         pane_applier.handle_remaining_tiled_pane_ids(
             prepared.remaining,
             existing_tab_state,
             None,
             // Nobody asked for the other panes, which only moved.
-            |id| {
-                if shown == Some(id) {
-                    NewPaneFocus::Shown
-                } else {
-                    NewPaneFocus::LeftAlone
-                }
+            |id| match new_pane {
+                Some((new_pane, focus)) if new_pane == id => focus,
+                Some((new_pane, NewPaneFocus::Client(_))) => NewPaneFocus::MakesRoomFor(new_pane),
+                _ => NewPaneFocus::LeftAlone,
             },
         );
         if let Some(focus) = original_focus {

@@ -848,11 +848,10 @@ impl Tab {
         let id = pane.pid();
         pane.set_active_at(std::time::Instant::now());
         self.tiled_panes.add_pane_with_existing_geom(id, pane);
-        match focus {
-            NewPaneFocus::Client(client) => self.tiled_panes.focus_pane(id, client),
-            NewPaneFocus::Shown => prepared.layout.show(id),
-            NewPaneFocus::LeftAlone => {},
+        if let Some(client) = focus.client() {
+            self.tiled_panes.focus_pane(id, client);
         }
+        prepared.layout.make_room_for(id, focus);
         self.apply_prepared_swap(prepared);
         self.finish_tiled_relayout()
     }
@@ -867,8 +866,7 @@ impl Tab {
         pane_id: PaneId,
         focus: NewPaneFocus,
     ) -> Result<()> {
-        let shown = (focus == NewPaneFocus::Shown).then_some(pane_id);
-        self.relayout_tiled_panes_showing(false, false, shown)
+        self.relayout_tiled_panes_making_room(false, false, Some((pane_id, focus)))
     }
 
     /// `preserve_focus` keeps every client on its pane, whatever focus hint the layout has. If
@@ -878,14 +876,14 @@ impl Tab {
         search_backwards: bool,
         preserve_focus: bool,
     ) -> Result<()> {
-        self.relayout_tiled_panes_showing(search_backwards, preserve_focus, None)
+        self.relayout_tiled_panes_making_room(search_backwards, preserve_focus, None)
     }
 
-    fn relayout_tiled_panes_showing(
+    fn relayout_tiled_panes_making_room(
         &mut self,
         search_backwards: bool,
         preserve_focus: bool,
-        shown: Option<PaneId>,
+        new_pane: Option<(PaneId, NewPaneFocus)>,
     ) -> Result<()> {
         if self.tiled_panes.has_only_bars() {
             // Every layout has a place for content, which it would give to one of the bars. They
@@ -909,8 +907,8 @@ impl Tab {
             self.tiled_panes.unset_fullscreen();
         }
         if let Some(mut prepared) = prepared {
-            if let Some(shown) = shown {
-                prepared.layout.show(shown);
+            if let Some((pane_id, focus)) = new_pane {
+                prepared.layout.make_room_for(pane_id, focus);
             }
             self.apply_prepared_swap(prepared);
         } else {

@@ -678,29 +678,35 @@ fn the_check_for_room_agrees_with_the_insertion() {
     assert_eq!(answers.len(), 8, "a kind of tab is missing: {answers:?}");
 }
 
-/// A swap layout with fewer places than panes puts the rest in its stack. The new pane is one of
-/// them, although the grid had room beside the active pane before.
-#[test]
-fn a_swap_layout_without_a_place_for_the_new_pane_opens_its_stack_on_it_only_if_it_is_to_be_seen() {
-    let layout = r#"layout {
+/// A tab with this many tiled panes, numbered from 0, and a swap layout that puts all of them in one
+/// stack. It has places for two.
+fn tab_before_a_stack_of_two_places(panes: usize, lists: bool) -> Tab {
+    let swap_layout = r#"layout {
         pane stacked=true { pane; pane; }
         swap_tiled_layout name="stack" { tab { pane stacked=true { pane; pane; }; }; }
     }"#;
-    let display = Size { cols: 80, rows: 24 };
+    let parsed = yinz_config::layout::from_str(swap_layout, "layout".into(), None, None).unwrap();
+    let layout = format!("layout {{ {} }}", "pane; ".repeat(panes));
+    let mut tab = tab_with(&layout, Size { cols: 80, rows: 30 }, 0);
+    tab.swap_layouts = crate::tab::swap_layouts::SwapLayouts::new(
+        (
+            parsed.swap_tiled_layouts.clone(),
+            parsed.swap_floating_layouts.clone(),
+        ),
+        tab.display_area.clone(),
+    );
+    tab.auto_layout = true;
+    tab.stacked_pane_list.set(lists);
+    tab
+}
+
+/// The new pane is the one without a place, although the grid had room beside the active pane
+/// before.
+#[test]
+fn a_swap_layout_without_a_place_for_the_new_pane_opens_its_stack_on_it_only_if_it_is_to_be_seen() {
     for (leaves_focus_alone, expected) in [(false, NEW), (true, terminal(0))] {
         for lists in [false, true] {
-            let parsed =
-                yinz_config::layout::from_str(layout, "layout".into(), None, None).unwrap();
-            let mut tab = tab_with("layout { pane; pane; }", display, 0);
-            tab.swap_layouts = crate::tab::swap_layouts::SwapLayouts::new(
-                (
-                    parsed.swap_tiled_layouts.clone(),
-                    parsed.swap_floating_layouts.clone(),
-                ),
-                tab.display_area.clone(),
-            );
-            tab.auto_layout = true;
-            tab.stacked_pane_list.set(lists);
+            let mut tab = tab_before_a_stack_of_two_places(2, lists);
             tab.new_pane_with_focus(
                 NEW,
                 None,
@@ -720,6 +726,59 @@ fn a_swap_layout_without_a_place_for_the_new_pane_opens_its_stack_on_it_only_if_
             assert_eq!(open_pane, expected, "{context}");
             assert_eq!(tab.get_active_pane_id(CLIENT), Some(expected), "{context}");
             tab.assert_invariants();
+        }
+    }
+}
+
+/// Two users are in panes of their own when one of them opens or embeds a pane. The swap layout
+/// brings all panes into one stack, which can be open on one pane only: the new one.
+#[test]
+fn a_pane_that_one_of_two_users_opens_is_open_in_the_stack_that_a_swap_layout_puts_it_in() {
+    const OTHER_CLIENT: ClientId = ClientId::new(2);
+    let clients = [CLIENT, OTHER_CLIENT];
+    // The clients of a tab are in no particular order, so one round could pass by chance.
+    for round in 0..8 {
+        for (opener, other) in [(CLIENT, OTHER_CLIENT), (OTHER_CLIENT, CLIENT)] {
+            for (panes, opener_in, other_in) in [(2, 0, 1), (2, 1, 0), (3, 0, 2), (3, 2, 1)] {
+                for (embeds, lists) in [(false, false), (false, true), (true, false), (true, true)]
+                {
+                    let context = format!(
+                        "round {round}, {panes} panes, client {opener} in {opener_in} opens, \
+                         client {other} in {other_in}, embeds={embeds}, lists={lists}"
+                    );
+                    let mut tab = tab_before_a_stack_of_two_places(panes, lists);
+                    tab.update_session_is_mirrored(false);
+                    tab.add_client(OTHER_CLIENT, None).unwrap();
+                    for (client, pane) in [(opener, opener_in), (other, other_in)] {
+                        tab.focus_pane_with_id(terminal(pane), false, false, client)
+                            .unwrap();
+                    }
+                    assert_eq!(tab.get_active_pane_id(opener), Some(terminal(opener_in)));
+                    assert_eq!(tab.get_active_pane_id(other), Some(terminal(other_in)));
+
+                    if embeds {
+                        let pane = tab.build_pane(NEW, None, None, None).unwrap();
+                        tab.show_floating_panes();
+                        tab.add_floating_pane(pane, NEW, None, true, Some(opener))
+                            .unwrap();
+                        tab.toggle_pane_embed_or_floating(opener).unwrap();
+                        tab.hide_floating_panes();
+                    } else {
+                        open(&mut tab, Some(opener));
+                    }
+                    tab.sync_stacked_pane_list_mode();
+
+                    let (open_pane, members) = stack_of(&mut tab, NEW);
+                    assert_eq!(members.len(), panes + 1, "{context}");
+                    assert_eq!(open_pane, NEW, "{context}");
+                    assert_eq!(
+                        clients.map(|client| tab.get_active_pane_id(client)),
+                        [Some(NEW); 2],
+                        "{context}"
+                    );
+                    tab.assert_invariants();
+                }
+            }
         }
     }
 }
