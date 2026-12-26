@@ -5,18 +5,18 @@ fn quic_keep_alive_contact_delay_counts_awake_and_asleep_time() {
     let mut silence = Silence::default();
     let start = Instant::now();
     let delay = Duration::from_millis(7500);
-    silence.read(true, delay, start);
+    silence.read(TunnelStatus::InContact, delay, start);
     silence.add_sleep(Duration::from_secs(60), start);
     let report = start + delay;
-    silence.read(true, delay, report);
+    silence.read(TunnelStatus::InContact, delay, report);
     assert_eq!(silence.duration(report), None);
-    silence.read(false, delay, report);
+    silence.read(TunnelStatus::ContactLost, delay, report);
     assert_eq!(silence.duration(report), Some(Duration::from_millis(67500)));
     silence.add_sleep(Duration::from_secs(10), report);
     let later = report + Duration::from_millis(500);
     assert_eq!(silence.duration(later), Some(Duration::from_secs(78)));
-    silence.read(true, delay, later);
-    silence.read(false, delay, later);
+    silence.read(TunnelStatus::InContact, delay, later);
+    silence.read(TunnelStatus::ContactLost, delay, later);
     assert_eq!(silence.duration(later), Some(delay));
 }
 
@@ -78,9 +78,22 @@ fn contact_text(host: &str, seconds: u64, columns: u32, rows: u32) -> String {
 fn contact_notice(host: &str, seconds: u64, switching: bool) -> ContactNotice {
     ContactNotice {
         host: host.to_owned(),
-        seconds,
+        seconds: Some(seconds),
         switching,
     }
+}
+
+#[test]
+fn contact_notice_warns_about_typing_while_checking_in_small_windows() {
+    let notice = ContactNotice {
+        host: "box".into(),
+        seconds: None,
+        switching: false,
+    };
+    assert_eq!(notice.text(18, 1), "Typing may be lost");
+    assert_eq!(notice.text(12, 1), "Wait to type");
+    assert_eq!(notice.text(4, 1), "Wait");
+    assert_eq!(notice.text(2, 1), "…");
 }
 
 #[test]

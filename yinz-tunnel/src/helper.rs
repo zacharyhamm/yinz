@@ -80,9 +80,11 @@ const NO_CODE: VarInt = VarInt::from_u32(0);
 pub enum HelperStatus {
     /// The relay has accepted this client and the socket accepts connections. Reported once, first.
     Ready,
+    /// A long sleep may have outlasted the relay. Wait for fresh contact or timeout.
+    CheckingContact,
     /// Nothing has arrived from the relay for [`contact_lost_after`]. Connections stay open and their input waits.
     ContactLost,
-    /// Datagrams arrive again after [`ContactLost`](Self::ContactLost).
+    /// Datagrams arrive again after a loss or a wake check.
     ContactRestored,
     /// No connection was completed within 3 s, or the attempt failed without either side judging the
     /// other's certificate. The caller can fall back to SSH. Reported once, last.
@@ -97,6 +99,7 @@ impl HelperStatus {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Ready => "ready",
+            Self::CheckingContact => "checking-contact",
             Self::ContactLost => "contact-lost",
             Self::ContactRestored => "contact-restored",
             Self::Unreachable => "unreachable",
@@ -332,7 +335,7 @@ async fn accept_connections(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Checked {
     Unchanged,
-    /// [`HelperStatus::ContactLost`] or [`HelperStatus::ContactRestored`].
+    /// A change in contact with the relay.
     Report(HelperStatus),
     /// The relay has not heard this client for its idle timeout either, so it has exited.
     RelayGone,
@@ -352,6 +355,8 @@ struct Contact {
     /// Checks in a row without a new one.
     silent: u32,
     lost_after: u32,
+    /// Waiting for evidence that the relay survived a long sleep.
+    checking: bool,
     /// The wall-clock times of the last two checks, the older one first.
     checks: [SystemTime; 2],
     /// The last datagram arrived at this wall-clock time or later.
@@ -364,6 +369,7 @@ impl Contact {
             seen: received,
             silent: 0,
             lost_after: silent_ticks(keep_alive_ms),
+            checking: false,
             checks: [wall; 2],
             heard: wall,
         }
@@ -374,30 +380,40 @@ impl Contact {
     fn check(&mut self, wall: SystemTime, received: u64) -> Checked {
         let [before_previous, previous] = self.checks;
         self.checks = [previous, wall];
+        let was_lost = self.silent >= self.lost_after;
         if received != self.seen {
             // The time of this check would hide a sleep between the arrival and now. The previous
             // one can too: the first check after a sleep may run before the task that reads the
             // socket, and the datagram is then counted by the second.
             self.heard = before_previous;
             self.seen = received;
-            let restored = self.silent >= self.lost_after;
             self.silent = 0;
-            return if restored {
-                Checked::Report(HelperStatus::ContactRestored)
+        } else {
+            self.silent = self.silent.saturating_add(1);
+        }
+        // It fails if the clock was set back. Quinn's own timer then decides alone.
+        let unheard = wall.duration_since(self.heard).unwrap_or_default();
+        if self.silent >= self.lost_after {
+            self.checking = false;
+            return if unheard >= IDLE_TIMEOUT {
+                Checked::RelayGone
+            } else if !was_lost {
+                Checked::Report(HelperStatus::ContactLost)
             } else {
                 Checked::Unchanged
             };
         }
-        self.silent = self.silent.saturating_add(1);
-        if self.silent < self.lost_after {
-            return Checked::Unchanged;
-        }
-        // It fails if the clock was set back. Quinn's own timer then decides alone.
-        let unheard = wall.duration_since(self.heard).unwrap_or_default();
-        if unheard >= IDLE_TIMEOUT {
-            Checked::RelayGone
-        } else if self.silent == self.lost_after {
-            Checked::Report(HelperStatus::ContactLost)
+
+        // A long sleep can lead straight to RelayGone. Warn while checking,
+        // even if a datagram queued before sleep just reset the silent count.
+        let remaining = CONTACT_TICK * (self.lost_after - self.silent);
+        let at_risk = relay_may_expire(unheard, remaining);
+        if at_risk && !self.checking {
+            self.checking = true;
+            Checked::Report(HelperStatus::CheckingContact)
+        } else if self.silent == 0 && (was_lost || self.checking) && !at_risk {
+            self.checking = false;
+            Checked::Report(HelperStatus::ContactRestored)
         } else {
             Checked::Unchanged
         }
@@ -424,6 +440,11 @@ async fn watch_contact(
             Checked::RelayGone => return ConnectionError::TimedOut,
         }
     }
+}
+
+/// Whether the relay can reach its idle timeout before the next silence report.
+pub fn relay_may_expire(unheard: Duration, delay: Duration) -> bool {
+    unheard >= IDLE_TIMEOUT.saturating_sub(delay)
 }
 
 /// The stream cannot continue: the relay reset it, the connection is lost or the local socket

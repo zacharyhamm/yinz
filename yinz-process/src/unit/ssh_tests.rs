@@ -649,13 +649,16 @@ fn a_tunnels_reports_change_its_status_until_it_ends() {
     let tunnel = Tunnel::new();
     // Each line on stdin, after the identity, lets it go on.
     let (mut forward, first) = tunnel.start(
-        "read -r line; echo ready; read -r go; echo contact-lost; read -r go; echo other; \
+        "read -r line; echo ready; read -r go; echo checking-contact; read -r go; \
+         echo contact-restored; read -r go; echo contact-lost; read -r go; echo other; \
          echo contact-restored; read -r go; echo contact-lost; exit 1",
         soon(),
     );
     assert_eq!(first, FirstLine::Line("ready".into()));
     assert_eq!(forward.tunnel_status(), Some(TunnelStatus::InContact));
     for expected in [
+        TunnelStatus::CheckingContact,
+        TunnelStatus::InContact,
         TunnelStatus::ContactLost,
         TunnelStatus::InContact,
         TunnelStatus::Ended,

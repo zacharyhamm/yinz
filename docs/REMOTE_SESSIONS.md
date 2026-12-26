@@ -444,17 +444,23 @@ SSH takes about 60 seconds to detect a silent connection.
 A window attached through `ssh -L` reconnects as soon as its machine wakes. That includes a window
 with `remote_transport "quic"` that fell back to SSH.
 
-A window on a QUIC tunnel keeps its attachment, because the tunnel resumes. How long the machine
-slept decides what happens next:
+A QUIC window stays attached while the tunnel tries to resume. The relay waits up to
+10 minutes for its client. If that limit could pass before the helper reports silence,
+the window warns you on waking.
 
-- **Under 10 minutes.** The window stays attached. The relay waits that long for its client, and the
-  tunnel resumes once the network is back.
-- **10 minutes or more.** The relay has exited. The local end of the tunnel notices once it has been
-  awake without an answer for the contact warning delay, and the window then reconnects. Input typed between
-  waking and that reconnect is lost.
+```text
+Checking connection…
+Typing may be lost.
+```
 
-If silence lasts through the warning delay after waking, the window shows the
-[notice](#when-the-tunnel-goes-silent) until it does. Its number includes the time asleep, unless
+Wait for the warning to clear before typing. The window still accepts input. If the
+relay answers, the tunnel resumes. If the relay has timed out, the window reconnects
+after the contact warning delay without an answer. It never replays keystrokes on the
+new connection. When space allows, the reconnecting overlay says
+`Any unsent typing was lost.`
+
+If the helper reports silence before the timeout, the window shows the usual
+[notice](#when-the-tunnel-goes-silent). Its number includes the time asleep, unless
 the machine slept for less than 5 seconds. The number is also too high if the network was back for a
 moment after waking, or if the window was hidden or throttled and read the tunnel's status late.
 If the session ended, or dropped the window, during the sleep, the window closes on waking, as it

@@ -11,6 +11,7 @@ use std::{
 use yinz_client::remote_sessions::PreparedRemote;
 use yinz_ipc::ipc::{ClientToServerMsg, IpcReceiverWithContext, IpcRecv};
 use yinz_test_support::{default_timeout, write_warm_script, Watched};
+use yinz_types::input::native_terminal::QuicKeepAlive;
 
 const ROLE: &str = "YINZ_TEST_PREPARED_ROLE";
 const SOCKET: &str = "YINZ_TEST_PREPARED_SOCKET";
@@ -30,6 +31,8 @@ pub(crate) enum Mode {
     /// The same as a tunnel's helper: it reports `ready`, then each line that
     /// [`Fixture::tell`] gives it, until that is `exit` or its stdin ends.
     Tunnel,
+    /// Like `Tunnel`, with the native window's default keep-alive.
+    DefaultTunnel,
 }
 
 impl Mode {
@@ -38,7 +41,7 @@ impl Mode {
             Mode::Serve => "serve",
             Mode::Unlink => "unlink",
             Mode::Relay => "relay",
-            Mode::Tunnel => "tunnel",
+            Mode::Tunnel | Mode::DefaultTunnel => "tunnel",
         }
     }
 }
@@ -180,6 +183,11 @@ pub(crate) struct Fixture {
 
 impl Fixture {
     pub(crate) fn start(test: &str, mode: Mode) -> (Self, PreparedRemote) {
+        let interval = match mode {
+            Mode::Tunnel => Some(QuicKeepAlive::LEGACY),
+            Mode::DefaultTunnel => Some(QuicKeepAlive::default()),
+            _ => None,
+        };
         // In memory where the host allows it: the owner unlinks the socket within the signal grace,
         // and a busy disk can hold up an unlink for hundreds of milliseconds.
         let dir = tempfile::tempdir_in(yinz_test_support::synced_fixture_parent()).unwrap();
@@ -188,7 +196,7 @@ impl Fixture {
             &root.join("ssh"),
             &format!(
                 "{}exec '{}' --exact {test} --nocapture\n",
-                if matches!(mode, Mode::Tunnel) {
+                if interval.is_some() {
                     "exec 3>&1 >/dev/null\n"
                 } else {
                     ""
@@ -224,10 +232,17 @@ impl Fixture {
             .into(),
         );
         let deadline = Instant::now() + default_timeout();
-        let prepared = if matches!(mode, Mode::Tunnel) {
+        let prepared = if let Some(interval) = interval {
             let mut helper = std::process::Command::new(root.join("ssh"));
             helper.envs(env.inner());
-            PreparedRemote::tunnel_for_test(&socket, "host", "work".into(), helper, deadline)
+            PreparedRemote::tunnel_for_test(
+                &socket,
+                "host",
+                "work".into(),
+                helper,
+                interval,
+                deadline,
+            )
         } else {
             PreparedRemote::forward_for_test(&socket, "host", "work".into(), &env, deadline)
         }

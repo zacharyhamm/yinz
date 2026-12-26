@@ -28,7 +28,9 @@ use yinz_client::remote_failure::{
     with_host_key_hint, BootstrapCategory, BootstrapError, ConnectionFailure, FailureKind,
 };
 use yinz_client::remote_recovery::{Backoff, ATTEMPT_TIMEOUT, WRITE_TIMEOUT};
-use yinz_client::remote_sessions::{PreparedRemote, RemoteTarget, TunnelStatus, CONNECT_BUDGET};
+use yinz_client::remote_sessions::{
+    relay_may_expire, PreparedRemote, RemoteTarget, TunnelStatus, CONNECT_BUDGET,
+};
 
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -92,6 +94,8 @@ pub(super) struct Silence {
     last_contact: Option<Instant>,
     /// Awake silence already counted by the helper when it reported the loss.
     lost: Option<Duration>,
+    /// The helper is checking for a fresh datagram after a long sleep.
+    checking: bool,
     slept: Duration,
     /// When the last sleep in `slept` was sampled.
     slept_at: Option<Instant>,
@@ -104,18 +108,29 @@ impl Silence {
     }
 
     /// Take over what the tunnel reports at `now`.
-    fn read(&mut self, in_contact: bool, delay: Duration, now: Instant) {
-        if !in_contact {
-            self.lost = Some(delay);
-            self.last_contact.get_or_insert(now);
-            return;
+    fn read(&mut self, status: TunnelStatus, delay: Duration, now: Instant) {
+        match status {
+            TunnelStatus::CheckingContact => {
+                self.lost = None;
+                self.checking = true;
+                self.last_contact = Some(now);
+                return;
+            },
+            TunnelStatus::ContactLost => {
+                self.checking = false;
+                self.lost = Some(delay);
+                self.last_contact.get_or_insert(now);
+                return;
+            },
+            TunnelStatus::Ended => return,
+            TunnelStatus::InContact => {},
         }
-        // After waking without a network the tunnel still reads as in contact until its helper has
-        // been awake long enough. A sleep older than that was followed by contact.
+        // InContact can still be the pre-sleep status until the helper gets
+        // its turn. A transition back from checking or lost confirms contact.
         let may_be_silent = self.slept_at.is_some_and(|slept_at| {
             now.saturating_duration_since(slept_at) <= delay + SUSPEND_POLL
         });
-        if self.lost.is_some() || !may_be_silent {
+        if self.checking || self.lost.is_some() || !may_be_silent {
             *self = Self::default();
         }
         self.last_contact = Some(now);
@@ -257,10 +272,8 @@ impl StagedRemote {
             .opening
             .as_ref()
             .and_then(RemoteOpening::tunnel_contact);
-        if let Some((status @ (TunnelStatus::ContactLost | TunnelStatus::InContact), delay)) =
-            status
-        {
-            silence.read(status == TunnelStatus::InContact, delay, now);
+        if let Some((status, delay)) = status {
+            silence.read(status, delay, now);
         }
     }
 }
@@ -1290,11 +1303,9 @@ impl App {
             return;
         };
         match status {
-            TunnelStatus::InContact | TunnelStatus::ContactLost => {
+            TunnelStatus::InContact | TunnelStatus::CheckingContact | TunnelStatus::ContactLost => {
                 if let Some(recovery) = &mut self.recovery {
-                    recovery
-                        .silence
-                        .read(status == TunnelStatus::InContact, delay, now);
+                    recovery.silence.read(status, delay, now);
                 }
             },
             TunnelStatus::Ended => match self.server_end_in_stream() {
@@ -1723,7 +1734,7 @@ impl App {
         Some(wake)
     }
 
-    /// The notice over an attached window whose tunnel has lost contact. A failed restart's
+    /// The notice over a tunnel checking or missing contact. A failed restart's
     /// reconnect, staged beside its source, has a notice of its own that Esc cannot dismiss. A
     /// plain switch gives way to this one until contact returns, because the window still types
     /// into the silent session, but this notice says that one is opening. It says so for a prepared
@@ -1736,9 +1747,22 @@ impl App {
             return None;
         }
         let recovery = self.recovery.as_ref()?;
+        let silence = &recovery.silence;
+        let seconds = silence.duration(now).map(|elapsed| elapsed.as_secs());
+        // The window can wake before the helper, or see its exit before the
+        // first status poll. Warn immediately on this tunnel's sleep sample.
+        let waking = || {
+            !silence.slept.is_zero()
+                && self
+                    .tunnel_contact()
+                    .is_some_and(|(_, delay)| relay_may_expire(silence.slept, delay))
+        };
+        if seconds.is_none() && !silence.checking && !waking() {
+            return None;
+        }
         Some(ContactNotice {
             host: recovery.host.clone(),
-            seconds: recovery.silence.duration(now)?.as_secs(),
+            seconds,
             switching,
         })
     }

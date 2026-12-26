@@ -57,6 +57,8 @@ pub struct HostForward {
 pub enum TunnelStatus {
     /// The remote end answers.
     InContact,
+    /// The relay may have expired during sleep. Await a fresh datagram.
+    CheckingContact,
     /// Nothing arrives from the remote end. The tunnel stays open and may recover.
     ContactLost,
     /// The helper has closed its stdout, which it does only by exiting.
@@ -677,6 +679,7 @@ fn follow_tunnel_status(
             let set = |status| *current.lock().unwrap_or_else(|error| error.into_inner()) = status;
             for status in BufReader::new(stdout).lines().map_while(Result::ok) {
                 match status.as_str() {
+                    "checking-contact" => set(TunnelStatus::CheckingContact),
                     "contact-lost" => {
                         log::warn!("the tunnel to {host} lost contact");
                         set(TunnelStatus::ContactLost);

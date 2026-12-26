@@ -383,7 +383,8 @@ impl RecoveryNotice {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ContactNotice {
     pub(crate) host: String,
-    pub(crate) seconds: u64,
+    /// No elapsed time while checking whether the relay survived a sleep.
+    pub(crate) seconds: Option<u64>,
     /// Whether a switch is opening beside the silent session. If the window adopts it first, the
     /// input typed meanwhile is lost, so the notice does not promise to send it.
     pub(crate) switching: bool,
@@ -397,7 +398,23 @@ impl ContactNotice {
     /// time stays longest.
     pub(crate) fn text(&self, columns: u32, rows: u32) -> String {
         let rows = rows.min(Self::ROWS) as usize;
-        let seconds = self.seconds;
+        let fits = |(status, hint): (&str, &str)| {
+            let mut lines = progress_lines(status, columns, rows)?;
+            lines.extend(progress_lines(hint, columns, rows - lines.len())?);
+            Some(lines.join("\n").replace('\u{a0}', " "))
+        };
+        let Some(seconds) = self.seconds else {
+            return [
+                ("Checking connection…", "Typing may be lost."),
+                ("Checking…", "Typing may be lost."),
+                ("Typing may be lost", ""),
+                ("Wait to type", ""),
+                ("Wait", ""),
+            ]
+            .into_iter()
+            .find_map(fits)
+            .unwrap_or_else(|| "…".into());
+        };
         let host: String = self
             .host
             .chars()
@@ -421,18 +438,14 @@ impl ContactNotice {
             )
         };
         [
-            (&full, hint),
+            (full.as_str(), hint),
             (&full, short_hint),
             (&short, short_hint),
             (&short, ""),
             (&format!("{seconds}s"), ""),
         ]
         .into_iter()
-        .find_map(|(status, hint)| {
-            let mut lines = progress_lines(status, columns, rows)?;
-            lines.extend(progress_lines(hint, columns, rows - lines.len())?);
-            Some(lines.join("\n").replace('\u{a0}', " "))
-        })
+        .find_map(fits)
         .unwrap_or_else(|| "…".into())
     }
 }

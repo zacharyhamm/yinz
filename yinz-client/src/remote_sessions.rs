@@ -21,6 +21,7 @@ use yinz_runtime::{
     errors::prelude::*,
 };
 use yinz_session::sessions::validate_session_name;
+pub use yinz_tunnel::relay_may_expire;
 use yinz_types::envs::EnvironmentVariables;
 use yinz_types::input::native_terminal::QuicKeepAlive;
 use yinz_types::internal_ids::SessionName;
@@ -1110,6 +1111,7 @@ impl PreparedRemote {
         host: &str,
         session: SessionName,
         command: std::process::Command,
+        keep_alive: QuicKeepAlive,
         deadline: Instant,
     ) -> Result<Self> {
         let (mut tunnel, first) =
@@ -1124,7 +1126,7 @@ impl PreparedRemote {
             host,
             session,
             tunnel,
-            Some(yinz_tunnel::contact_lost_after(500)),
+            Some(yinz_tunnel::contact_lost_after(keep_alive.millis())),
         ))
     }
 }

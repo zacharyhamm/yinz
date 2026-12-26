@@ -42,7 +42,8 @@
 //! - Stdout has one line for each [`HelperStatus`]. The parent must read it. The first line is
 //!   `ready`, `unreachable` if the relay did not answer, or `refused` if either side rejected the
 //!   other's certificate. `ready` is followed by `contact-lost` after [`contact_lost_after`] without a datagram, and by
-//!   `contact-restored`.
+//!   `contact-restored`. If a long sleep could time out the relay first, the helper reports
+//!   `checking-contact` until it confirms contact, reports a loss or exits.
 //! - Any other end is a failure: exit code 1 and one error on stderr. That includes `unreachable` and
 //!   `refused`. The parent may fall back to SSH after `unreachable`, but not after `refused`. Without
 //!   any status line, the helper itself failed.
@@ -54,7 +55,7 @@
 //! A relay that closes the connection, as it does when it is stopped, ends the helper at once. One
 //! that was killed by SIGKILL, crashed or ran out of memory cannot do that, and a close can be lost on
 //! the way. That is noticed only after 10 minutes, by the idle timeout or, if the machine slept, by
-//! the wall clock (see Sleep). `contact-lost` is reported long before, but an outage looks the same.
+//! the wall clock (see Sleep). A long sleep can lead directly to timeout without `contact-lost`.
 //!
 //! # Outages
 //!
@@ -220,6 +221,6 @@ pub use endpoint::{
     client, listen, server, server_on, Listener, MAX_BIDIRECTIONAL_STREAMS,
     MAX_UNIDIRECTIONAL_STREAMS, SERVER_NAME,
 };
-pub use helper::{contact_lost_after, run_helper, HelperStatus};
+pub use helper::{contact_lost_after, relay_may_expire, run_helper, HelperStatus};
 pub use identity::{Fingerprint, Identity};
 pub use relay::{bind, serve, Exit, SESSION_UNAVAILABLE};

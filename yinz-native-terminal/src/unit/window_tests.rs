@@ -11362,7 +11362,7 @@ impl Clocks {
     fn shown(self, window: &RemoteWindow) -> Option<u64> {
         let notice = window.app.contact_overlay(self.now)?;
         assert_eq!(notice.host, "host");
-        Some(notice.seconds)
+        Some(notice.seconds.expect("lost contact"))
     }
 }
 
@@ -11377,7 +11377,7 @@ fn assert_contact_notice_drawn(window: &mut RemoteWindow) {
         text,
         format!(
             "No contact with host for {} s\nTyping will be sent when the link returns.",
-            drawn.seconds
+            drawn.seconds.unwrap()
         )
     );
     assert_eq!(scene, Some(window.notice(&text)));
@@ -11422,14 +11422,17 @@ fn quic_contact_notice_appears_and_counts() {
         assert_eq!(window.app.next_wake(at, Decision::Idle), Some(wake));
         window.app.schedule_due_redraws(wake - nanosecond);
         assert_eq!(window.app.pacer.decide(wake - nanosecond), Decision::Idle);
-        let before = window.app.drawn_contact.clone().unwrap().seconds;
+        let before = window.app.drawn_contact.clone().unwrap().seconds.unwrap();
         window.app.blink_tick(wake);
         assert_eq!(window.app.next_blink, None, "nothing blinks");
         window.app.schedule_due_redraws(wake);
         let redraw = window.app.pacer.decide(wake) != Decision::Idle;
         assert_eq!(redraw, before != seconds, "at {wake_ms} ms");
         window.app.drawn_contact = window.app.contact_overlay(wake);
-        assert_eq!(window.app.drawn_contact.as_ref().unwrap().seconds, seconds);
+        assert_eq!(
+            window.app.drawn_contact.as_ref().unwrap().seconds,
+            Some(seconds)
+        );
         window.app.pacer.drawn(wake);
         at = wake;
     }
@@ -11585,6 +11588,110 @@ fn quic_contact_notice_clears_when_contact_returns() {
 
 #[cfg(unix)]
 #[test]
+fn quic_contact_notice_warns_before_a_direct_timeout_after_wake() {
+    use crate::prepared_tests::{stub_ssh, Fixture, Mode};
+    use yinz_client::remote_sessions::TunnelStatus;
+    use yinz_types::data::BareKey;
+    const TEST: &str =
+        "window::tests::quic_contact_notice_warns_before_a_direct_timeout_after_wake";
+    if stub_ssh() {
+        return;
+    }
+    let replacements = Replacements::default();
+    let (mut window, _) =
+        RemoteWindow::attach_over(Mode::DefaultTunnel, TEST, true, &replacements, |_| {});
+    assert!(!window.app.settings.predictive_echo_enabled());
+    let start = Clocks::start();
+    start.tick(&mut window);
+    let idle = start.awake(Duration::from_secs(660));
+    idle.tick(&mut window);
+    assert_eq!(window.overlay(), None, "throttling is not sleep");
+
+    let wake = idle.asleep(Duration::from_secs(660));
+    wake.tick(&mut window);
+    let warning = "Checking connection…\nTyping may be lost.";
+    assert_eq!(window.overlay(), Some(window.notice(warning)));
+    // The last report can still be Ready at five seconds with the default cadence.
+    wake.awake(Duration::from_secs(5)).tick(&mut window);
+    assert_eq!(window.overlay(), Some(window.notice(warning)));
+    window.press(Key::Character("a".into()), ModifiersState::empty(), false);
+    assert!(!window.app.has_prediction());
+    assert!(matches!(
+        window.peer.as_mut().unwrap().recv(),
+        ClientToServerMsg::Key { key, .. } if key.bare_key == BareKey::Char('a')
+    ));
+
+    // No ContactLost report. Even if the helper exits before we see a status
+    // change, the window must remember that typing may have been lost.
+    let (replacement, prepared) = Fixture::start(TEST, Mode::Tunnel);
+    replacements.push(Ok(prepared));
+    window.fixture.tell("exit");
+    await_report(&window.app, TunnelStatus::Ended);
+    wake.awake(Duration::from_millis(7500)).tick(&mut window);
+    assert!(window.app.recovering());
+    let scene = window.overlay();
+    assert_eq!(window.app.drawn_contact, None);
+    let text = window.app.drawn_recovery.as_ref().unwrap().text(100, 12);
+    assert!(text.contains("Any unsent typing was lost."), "{text}");
+    assert_eq!(scene, Some(window.notice(&text)));
+
+    let mut peer = RemotePeer::new(replacement.accept_peer());
+    peer.opened(&window.app.paints);
+    remote_switch::negotiate(&mut window.app, &window.wakes, &mut peer);
+    peer.send(destination_frame());
+    window.pump("replacement adoption", |app| !app.recovering());
+    window.app.recovery_frame_presented(Instant::now());
+    assert_eq!(window.overlay(), None);
+    window.press(Key::Character("b".into()), ModifiersState::empty(), false);
+    // The first key on the replacement is the new one.
+    loop {
+        match peer.recv() {
+            ClientToServerMsg::HostTerminalFocusChanged { .. }
+            | ClientToServerMsg::RenderFrameAck { .. }
+            | ClientToServerMsg::TerminalPixelDimensions { .. }
+            | ClientToServerMsg::TerminalResize { .. } => {},
+            ClientToServerMsg::Key { key, .. } => {
+                assert_eq!(key.bare_key, BareKey::Char('b'));
+                break;
+            },
+            other => panic!("unexpected message {other:?}"),
+        }
+    }
+    window.finish();
+}
+
+#[cfg(unix)]
+#[test]
+fn quic_contact_notice_waits_for_fresh_contact_after_wake() {
+    use crate::prepared_tests::stub_ssh;
+    use yinz_client::remote_sessions::TunnelStatus;
+    const TEST: &str = "window::tests::quic_contact_notice_waits_for_fresh_contact_after_wake";
+    if stub_ssh() {
+        return;
+    }
+    let mut window = quic_window(TEST, &Replacements::default());
+    let start = Clocks::start();
+    start.tick(&mut window);
+    let wake = start.asleep(Duration::from_secs(600));
+    window.fixture.tell("checking-contact");
+    await_report(&window.app, TunnelStatus::CheckingContact);
+    wake.tick(&mut window);
+    let late = wake.awake(Duration::from_secs(6));
+    late.tick(&mut window);
+    assert_eq!(out_of_contact_since(&window.app), None);
+    assert_eq!(
+        window.app.contact_overlay(late.now).unwrap().text(20, 2),
+        "Checking connection…\nTyping may be lost."
+    );
+    late.restore_contact(&mut window);
+    assert_eq!(window.overlay(), None);
+    window.app.lose_connection("later loss".into(), late.now);
+    assert!(!window.app.recovery_overlay(late.now).unwrap().typing_lost);
+    window.finish();
+}
+
+#[cfg(unix)]
+#[test]
 fn quic_contact_notice_hands_over_to_recovery() {
     use crate::prepared_tests::{stub_ssh, Fixture, Mode};
     const TEST: &str = "window::tests::quic_contact_notice_hands_over_to_recovery";
@@ -11684,7 +11791,10 @@ fn quic_contact_notice_fits_a_small_window() {
         let scene = window.app.switch_overlay(target, (0, 0)).unwrap();
         let drawn = window.app.drawn_contact.clone().unwrap();
         let text = drawn.text(columns, rows);
-        assert!(text.contains(&drawn.seconds.to_string()), "{text:?}");
+        assert!(
+            text.contains(&drawn.seconds.unwrap().to_string()),
+            "{text:?}"
+        );
         let expected = notice_scene(
             Notice::Text(&text),
             &mut window.app.cache,

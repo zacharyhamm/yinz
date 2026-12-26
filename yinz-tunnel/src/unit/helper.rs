@@ -944,7 +944,15 @@ async fn a_sleep_of_eleven_minutes_ends_the_helper_only_if_the_relay_is_silent()
         (Duration::from_millis(2500)..Duration::from_millis(3500)).contains(&took),
         "{took:?}"
     );
-    assert_eq!(*statuses.borrow(), [HelperStatus::Ready]);
+    assert_eq!(
+        *statuses.borrow(),
+        [
+            HelperStatus::Ready,
+            HelperStatus::CheckingContact,
+            HelperStatus::ContactRestored,
+            HelperStatus::CheckingContact,
+        ]
+    );
     assert!(!socket.exists());
     close(&endpoint, &closing, CLOSE_LIMIT).await;
 }
@@ -991,6 +999,19 @@ impl Checks {
 
 const LOST: Checked = Checked::Report(HelperStatus::ContactLost);
 const RESTORED: Checked = Checked::Report(HelperStatus::ContactRestored);
+const CHECKING: Checked = Checked::Report(HelperStatus::CheckingContact);
+
+#[test]
+fn keep_alive_checks_contact_until_a_long_sleep_times_out() {
+    for ms in [500, 5000, 30000] {
+        let mut checks = Checks::new();
+        checks.contact = Contact::new(checks.wall, checks.received, ms);
+        checks.wall += IDLE_TIMEOUT - contact_lost_after(ms);
+        assert_eq!(checks.check(0), CHECKING);
+        checks.silent(silent_ticks(ms) - 2);
+        assert_eq!(checks.check(0), Checked::RelayGone);
+    }
+}
 
 #[test]
 fn keep_alive_contact_reports_wait_for_the_interval_and_allow_for_an_ack() {
@@ -1017,8 +1038,13 @@ fn a_datagram_from_before_a_sleep_does_not_hide_it() {
         for late in [0, 1] {
             let mut checks = Checks::new();
             checks.wall += minutes * MINUTE;
-            checks.silent(late);
-            checks.live(1);
+            let first = if minutes == 11 {
+                CHECKING
+            } else {
+                Checked::Unchanged
+            };
+            assert_eq!(checks.check(u64::from(late == 0)), first);
+            checks.live(late);
             checks.silent(silent_ticks(500) - 1);
             assert_eq!(checks.check(0), expected, "{minutes} min, {late} late");
         }
@@ -1029,7 +1055,9 @@ fn a_datagram_from_before_a_sleep_does_not_hide_it() {
 fn a_sleep_that_the_relay_survived_leaves_no_trace() {
     let mut checks = Checks::new();
     checks.wall += 11 * MINUTE;
-    checks.live(3);
+    assert_eq!(checks.check(1), CHECKING);
+    checks.live(1);
+    assert_eq!(checks.check(1), RESTORED);
     checks.silent(silent_ticks(500) - 1);
     assert_eq!(checks.check(0), LOST);
     checks.silent(100);

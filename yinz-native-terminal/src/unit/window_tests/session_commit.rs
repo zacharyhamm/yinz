@@ -1915,7 +1915,7 @@ fn a_parked_tunnel_tracks_contact_and_sleep_until_return() {
             assert_eq!(commit(&mut source, "back"), Ok(ClientReply::Complete));
             let again = out_of_contact_since(&source.app).unwrap();
             assert!(again >= now);
-            assert_eq!(source.app.contact_overlay(again).unwrap().seconds, 3);
+            assert_eq!(source.app.contact_overlay(again).unwrap().seconds, Some(3));
         } else {
             bookmark_key(&mut source, "1");
             assert_eq!(out_of_contact_since(&source.app), Some(since));
@@ -1925,7 +1925,7 @@ fn a_parked_tunnel_tracks_contact_and_sleep_until_return() {
                     .contact_overlay(since + Duration::from_secs(57))
                     .unwrap()
                     .seconds,
-                90
+                Some(90)
             );
         }
         source.finish();
