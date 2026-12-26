@@ -5,7 +5,7 @@ use std::{
     io::{BufRead, BufReader, Write},
     os::unix::net::{UnixListener, UnixStream},
     path::{Path, PathBuf},
-    sync::mpsc::{channel, Sender},
+    sync::mpsc::{channel, Receiver, Sender},
     time::{Duration, Instant},
 };
 use yinz_client::remote_sessions::PreparedRemote;
@@ -46,6 +46,21 @@ impl Mode {
     }
 }
 
+/// The connection to the test, and the lines that it sends. This process ends with the connection,
+/// which outlives every fixture. Without it a test that is killed would leave this process behind.
+fn control() -> (UnixStream, Receiver<String>) {
+    let control = UnixStream::connect(std::env::var_os(CONTROL).unwrap()).unwrap();
+    let received = control.try_clone().unwrap();
+    let (send, lines) = channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(received).lines().map_while(Result::ok) {
+            let _ = send.send(line);
+        }
+        std::process::exit(0);
+    });
+    (control, lines)
+}
+
 /// Pass one attachment on to the test's peer socket. `relayed` is dropped once the window has closed
 /// its end and all that it wrote has been passed on.
 fn relay_attachment(listener: &UnixListener, control: &mut UnixStream, relayed: Sender<()>) {
@@ -70,7 +85,7 @@ fn relay_attachment(listener: &UnixListener, control: &mut UnixStream, relayed: 
 /// Serve as a tunnel's helper. The harness prints to stdout itself, so the script that started
 /// this process made the owner's pipe descriptor 3.
 fn stub_helper(listener: &UnixListener) -> ! {
-    let mut control = UnixStream::connect(std::env::var_os(CONTROL).unwrap()).unwrap();
+    let (mut control, lines) = control();
     let mut statuses = std::fs::OpenOptions::new()
         .write(true)
         .open("/dev/fd/3")
@@ -98,8 +113,7 @@ fn stub_helper(listener: &UnixListener) -> ! {
     });
     writeln!(statuses, "ready").unwrap();
     relay_attachment(listener, &mut control, relayed);
-    for line in BufReader::new(control).lines() {
-        let line = line.unwrap();
+    for line in lines {
         if line == "stall" {
             stall.store(true, Ordering::Release);
             writeln!(ack, "stalled").unwrap();
@@ -123,7 +137,7 @@ fn stub_helper(listener: &UnixListener) -> ! {
         };
         writeln!(statuses, "{line}").unwrap();
     }
-    // The test is over, and stdin ends with it.
+    // The test is over, and this process ends with it.
     loop {
         std::thread::park();
     }
@@ -140,9 +154,9 @@ pub(crate) fn stub_ssh() -> bool {
     if role == Mode::Tunnel.as_str() {
         stub_helper(&listener);
     }
+    let (mut control, lines) = control();
     // `HostForward::start_until`'s readiness check.
     drop(listener.accept().unwrap());
-    let mut control = UnixStream::connect(std::env::var_os(CONTROL).unwrap()).unwrap();
     if role == Mode::Unlink.as_str() {
         std::fs::remove_file(&socket).unwrap();
         drop(listener);
@@ -161,12 +175,10 @@ pub(crate) fn stub_ssh() -> bool {
         let size = cli_assets.terminal_window_size;
         writeln!(control, "opened {}x{}", size.cols, size.rows).unwrap();
         writeln!(control, "attached").unwrap();
-        let mut line = String::new();
-        BufReader::new(&control).read_line(&mut line).unwrap();
-        assert_eq!(line.trim(), "close");
+        assert_eq!(lines.recv().unwrap(), "close");
         drop(receiver);
     }
-    // Held until the owner kills it.
+    // Held until the owner kills it, or is gone itself.
     loop {
         std::thread::park();
     }
@@ -436,4 +448,57 @@ fn run_prepared_releases_the_forward_when_attach_fails() {
         "{error:#}"
     );
     assert!(fixture.reaped(), "the forward outlived the failed attach");
+}
+
+/// Nextest kills a test that takes too long, and the forward is in a process group of its own.
+#[test]
+fn stub_forward_ends_with_a_test_that_is_killed() {
+    const OWNER: &str = "YINZ_TEST_PREPARED_KILLED_OWNER";
+    const NAME: &str = "prepared_tests::stub_forward_ends_with_a_test_that_is_killed";
+    if stub_ssh() {
+        return;
+    }
+    if let Some(report) = std::env::var_os(OWNER) {
+        let report = PathBuf::from(report);
+        let mode = if report.ends_with("tunnel") {
+            Mode::Tunnel
+        } else {
+            Mode::Unlink
+        };
+        let (fixture, _prepared) = Fixture::start(NAME, mode);
+        let written = report.with_extension("new");
+        std::fs::write(&written, fixture.pid.to_string()).unwrap();
+        std::fs::rename(written, report).unwrap();
+        loop {
+            std::thread::park();
+        }
+    }
+    let directory = tempfile::tempdir().unwrap();
+    for name in ["forward", "tunnel"] {
+        let report = directory.path().join(name);
+        let mut owner = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", NAME, "--nocapture"])
+            .env(OWNER, &report)
+            .spawn()
+            .unwrap();
+        let observed = |what: &str, probe: &mut dyn FnMut() -> bool| {
+            let deadline = Instant::now() + default_timeout();
+            while !probe() {
+                assert!(Instant::now() < deadline, "timed out waiting for {what}");
+                std::thread::park_timeout(Duration::from_millis(10));
+            }
+        };
+        observed("the stub to start", &mut || {
+            assert!(owner.try_wait().unwrap().is_none(), "the owner ended");
+            report.exists()
+        });
+        let stub: i32 = std::fs::read_to_string(&report).unwrap().parse().unwrap();
+        let stub = nix::unistd::Pid::from_raw(stub);
+        nix::sys::signal::kill(stub, None).unwrap();
+        owner.kill().unwrap();
+        owner.wait().unwrap();
+        observed("the stub to exit", &mut || {
+            nix::sys::signal::kill(stub, None) == Err(nix::errno::Errno::ESRCH)
+        });
+    }
 }

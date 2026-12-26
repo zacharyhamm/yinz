@@ -12,6 +12,9 @@ use {
     yinz_types::agent::report::AgentReportState,
 };
 
+#[path = "../unit/real_fixture.rs"]
+mod real_fixture;
+
 fn command(dir: &std::path::Path) -> Command {
     reporter(dir, &[])
 }
@@ -623,7 +626,7 @@ fn standalone_codex_hooks_reject_reference_less_panes() {
 
     // The real server owns the PTY. Re-exec this test inside it so the hook and the
     // detached process start with exactly the environment an ordinary pane inherits.
-    struct Session(tempfile::TempDir);
+    struct Session(real_fixture::RealFixture);
     impl Session {
         fn command(&self) -> Command {
             let mut command = Command::new(env!("CARGO_BIN_EXE_yinz"));
@@ -633,10 +636,11 @@ fn standalone_codex_hooks_reject_reference_less_panes() {
                 "XDG_DATA_HOME",
                 "XDG_CACHE_HOME",
                 "TMPDIR",
-                "YINZ_SOCKET_DIR",
             ] {
                 command.env(key, self.0.path());
             }
+            self.0.inherit(&mut command);
+            command.env("YINZ_SOCKET_DIR", self.0.socket_dir());
             for key in [
                 "YINZ",
                 "YINZ_PANE_ID",
@@ -666,15 +670,16 @@ fn standalone_codex_hooks_reject_reference_less_panes() {
         }
     }
     warm_binary();
-    let session = Session(tempfile::tempdir().unwrap());
+    let session = Session(real_fixture::RealFixture::new("yar-"));
     let root = session.0.path();
-    std::os::unix::fs::symlink(root, root.join("socket-alias")).unwrap();
+    let sockets = session.0.socket_dir();
+    std::os::unix::fs::symlink(sockets, root.join("socket-alias")).unwrap();
     // XDG_DATA_HOME, XDG_CONFIG_HOME and XDG_CACHE_HOME each append `yinz`.
     // Keep the executable alias out of that directory so plugin-host startup can
     // create its generation lock even when no builtin plugins are loaded.
     std::fs::create_dir(root.join("bin")).unwrap();
     std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_yinz"), root.join("bin/yinz")).unwrap();
-    let socket_dir = root.join(&*yinz_runtime::consts::CLIENT_SERVER_CONTRACT_DIR);
+    let socket_dir = sockets.join(&*yinz_runtime::consts::CLIENT_SERVER_CONTRACT_DIR);
     std::fs::create_dir_all(&socket_dir).unwrap();
     let _other_session =
         std::os::unix::net::UnixListener::bind(socket_dir.join("other-session")).unwrap();

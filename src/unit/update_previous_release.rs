@@ -236,7 +236,17 @@ fn previous_release_live_server_refuses_builtin_publication_without_disrupting_s
 fn previous_release_supervisor_adopts_without_restarting_command_and_refuses_wrong_contract() {
     use yinz_process::pty_host::{client, protocol};
     use yinz_types::{input::command::RunCommand, internal_ids::TerminalId};
-    let older = previous();
+    // The supervisor goes on without this process, so its sockets belong to a guarded fixture.
+    let fixture = real_fixture::RealFixture::new("ypr-");
+    let older = fixture.path().join("supervisor");
+    yinz_test_support::write_warm_script(
+        &older,
+        &format!(
+            "#!/bin/sh\nYINZ_SOCKET_DIR='{}' exec '{}' \"$@\"\n",
+            fixture.socket_dir().display(),
+            previous().display()
+        ),
+    );
     let command = RunCommand {
         command: "/bin/sh".into(),
         args: vec!["-c".into(), "printf 'OLD-SUPERVISOR-READY\\n'; while IFS= read -r line; do printf 'OLD-CHILD:%s\\n' \"$line\"; done".into()],

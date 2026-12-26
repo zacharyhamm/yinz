@@ -6,6 +6,14 @@ use std::{
     process::{Command, Output, Stdio},
 };
 
+#[path = "../unit/real_fixture.rs"]
+mod real_fixture;
+
+/// The short socket directory of a guarded fixture, or `dir` itself for a test without servers.
+fn socket_dir(dir: &Path) -> std::path::PathBuf {
+    std::fs::read_link(dir.join("sockets")).unwrap_or_else(|_| dir.to_owned())
+}
+
 fn command(dir: &Path) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_yinz"));
     cmd.arg("--data-dir")
@@ -14,7 +22,7 @@ fn command(dir: &Path) -> Command {
         .env("XDG_CONFIG_HOME", dir)
         .env("XDG_DATA_HOME", dir)
         .env("XDG_CACHE_HOME", dir)
-        .env("YINZ_SOCKET_DIR", dir)
+        .env("YINZ_SOCKET_DIR", socket_dir(dir))
         .env("TMPDIR", dir)
         // Keep plugin caches and grants in one place across server restarts.
         .env("YINZ_TEST_CACHE_DIR", dir.join("cache"))
@@ -58,8 +66,11 @@ const SESSION: &str = "projects-test";
 const OTHER_SESSION: &str = "projects-other";
 const STORE: &str = "project-store location=\"yinz:project-store\" { shared true; }";
 
-struct Session(tempfile::TempDir);
+struct Session(real_fixture::RealFixture);
 impl Session {
+    fn empty() -> Self {
+        Self(real_fixture::RealFixture::new("ypj-"))
+    }
     fn new() -> Self {
         let session = Self::installed();
         session.start(SESSION, &format!("{STORE};"), "\"project-store\";");
@@ -67,7 +78,7 @@ impl Session {
     }
     /// An installation without a running session.
     fn installed() -> Self {
-        let session = Self(tempfile::tempdir().unwrap());
+        let session = Self::empty();
         let data = session.0.path().join("yinz");
         yinz_runtime::builtin_generation::install(&data).unwrap();
         assert!(!session.entrypoint().try_exists().unwrap());
@@ -89,7 +100,9 @@ impl Session {
         let layout = dir.join("layout.kdl");
         std::fs::write(&config, format!("plugins {{ {plugins} }}\nload_plugins clear-defaults=true {{ {loaded} }}\ndetachable_panes false\n")).unwrap();
         std::fs::write(&layout, "layout { pane command=\"/bin/sh\"; }\n").unwrap();
-        let started = command(dir)
+        let mut start = command(dir);
+        self.0.inherit(&mut start);
+        let started = start
             .arg("--config")
             .arg(&config)
             .arg("--layout")
@@ -202,7 +215,7 @@ fn projects_ignore_a_scheme_entrypoint_left_by_an_older_installation() {
 
 #[test]
 fn projects_requests_from_plugins_get_no_reply_and_write_nothing() {
-    let session = Session(tempfile::tempdir().unwrap());
+    let session = Session::empty();
     let caller = yinz_test_support::stage_sdk_peer(
         session.0.path(),
         "caller",

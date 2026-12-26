@@ -269,11 +269,20 @@ fn memory_dir() -> Option<&'static Path> {
     None
 }
 
+/// The worktree's `target/`. Packages of the workspace share this module.
+fn target_dir() -> Result<PathBuf> {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .map(|directory| directory.join("target"))
+        .find(|target| target.is_dir())
+        .context("find the worktree's target directory")
+}
+
 /// A private disk-backed directory under this worktree's own `target/` for large executable
 /// copies. The caller owns its removal.
 pub(super) fn storage_dir(prefix: &str) -> Result<tempfile::TempDir> {
-    let parent = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
-        "target/yz-fixture-storage-{}",
+    let parent = target_dir()?.join(format!(
+        "yz-fixture-storage-{}",
         nix::unistd::Uid::current()
     ));
     yinz_runtime::shared::ensure_secure_dir(&parent).context("secure fixture storage registry")?;
@@ -818,10 +827,7 @@ fn storage_lives_under_target_and_is_removed_without_following_its_link() {
     let fixture = RealFixture::with_storage("yst-");
     let root = fixture.path().to_owned();
     let storage = fixture.storage().unwrap().to_owned();
-    let target = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("target")
-        .canonicalize()
-        .unwrap();
+    let target = target_dir().unwrap().canonicalize().unwrap();
     assert!(storage.starts_with(&target), "{}", storage.display());
     assert_eq!(fs::read_link(root.join("storage")).unwrap(), storage);
     fs::write(storage.join("yinz"), "staged executable").unwrap();

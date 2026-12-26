@@ -123,6 +123,9 @@ impl TestRunner {
     pub fn start_with_plugin_server_and_shell(self, shell: &std::path::Path) -> TestSession {
         let binary = yinz_server::plugin_testing::binary().unwrap();
         let mut server = std::process::Command::new(binary);
+        // Nextest kills the process group of a test that takes too long. The server has to survive
+        // that: the end of its input tells it to stop its panes, which nothing else would.
+        std::os::unix::process::CommandExt::process_group(&mut server, 0);
         server
             .arg("--plugin-test-server")
             .env_remove("YINZ_TEST_WORKER_BINARY")

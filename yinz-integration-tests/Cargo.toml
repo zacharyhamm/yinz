@@ -30,7 +30,7 @@ crossbeam = { version = "0.8", default-features = false, features = ["crossbeam-
 interprocess = { workspace = true }
 insta = "1.48"
 log = { workspace = true }
-nix = { workspace = true, features = ["process"] }
+nix = { workspace = true, features = ["process", "signal"] }
 regex = { workspace = true }
 tokio = { workspace = true, features = ["sync"] }
 vte = { workspace = true }

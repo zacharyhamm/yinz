@@ -140,3 +140,70 @@ fn selecting_a_pty_spawn_by_identity_preserves_other_registrations() {
     assert!(shared.read(|registry| registry.spawn_queue.is_empty()));
     session.quit();
 }
+
+/// Nextest ends a test that takes too long with these signals to its process group.
+#[test]
+fn killed_test_leaves_no_pane_of_its_plugin_server() {
+    use nix::{
+        errno::Errno,
+        sys::signal::{kill, killpg, Signal},
+        unistd::Pid,
+    };
+    use std::os::unix::process::CommandExt;
+    const PROBE_ENV: &str = "YINZ_TEST_KILLED_PLUGIN_SERVER_PROBE";
+    if let Some(report) = std::env::var_os(PROBE_ENV) {
+        let report = PathBuf::from(report);
+        let mut session = TestRunner::new(crate::TERMINAL_SIZE)
+            .with_config("detachable_panes true\nload_plugins clear-defaults=true {}")
+            .with_layout(LayoutInfo::Stringified("layout { pane; }".into()))
+            // The parent of the shell is the pane's supervisor.
+            .start_with_plugin_server(&format!(
+                "#!/bin/sh\necho $PPID > '{0}.new'\nmv '{0}.new' '{0}'\necho ready\nexec cat\n",
+                report.display()
+            ));
+        session.wait_until("probe session loaded", |grid| grid.contains("ready"));
+        loop {
+            std::thread::park();
+        }
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let report = directory.path().join("supervisor");
+    let mut owner = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "runner::tests::killed_test_leaves_no_pane_of_its_plugin_server",
+            "--nocapture",
+        ])
+        .env(PROBE_ENV, &report)
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let group = Pid::from_raw(owner.id().try_into().unwrap());
+    let started = observed("the probe's pane", || {
+        assert!(owner.try_wait().unwrap().is_none(), "the probe ended");
+        std::fs::read_to_string(&report).ok()
+    });
+    let supervisor = Pid::from_raw(started.trim().parse().unwrap());
+    kill(supervisor, None).unwrap();
+    for signal in [Signal::SIGTERM, Signal::SIGKILL] {
+        // The first one can already have ended the whole group.
+        let _ = killpg(group, signal);
+    }
+    owner.wait().unwrap();
+    observed("the pane's supervisor to exit", || {
+        (kill(supervisor, None) == Err(Errno::ESRCH)).then_some(())
+    });
+}
+
+/// Another process's progress, which nothing announces to this one.
+fn observed<T>(what: &str, mut probe: impl FnMut() -> Option<T>) -> T {
+    let deadline = Instant::now() + yinz_test_support::default_timeout();
+    loop {
+        if let Some(seen) = probe() {
+            return seen;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        std::thread::park_timeout(Duration::from_millis(10));
+    }
+}

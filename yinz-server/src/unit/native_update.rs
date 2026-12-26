@@ -25,6 +25,9 @@ use yinz_types::{
     },
 };
 
+#[path = "../../../src/unit/real_fixture.rs"]
+mod real_fixture;
+
 const WAIT: Duration = Duration::from_secs(45);
 const SIZE: Size = Size { cols: 80, rows: 24 };
 const MARKER: &str = "MIGRATED-BASELINE";
@@ -404,6 +407,101 @@ fn trigger_pane(path: &Path) {
     }
 }
 
+const ABANDONED_ENV: &str = "YINZ_TEST_ABANDONED_NATIVE_UPDATE";
+
+/// What an abandoned scenario had started: its directories and processes.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Abandoned {
+    directories: Vec<PathBuf>,
+    server: u32,
+    supervisors: Vec<u32>,
+}
+
+fn report_and_wait(
+    report: &Path,
+    fixture: &real_fixture::RealFixture,
+    paths: &RuntimePaths,
+    server: u32,
+) -> ! {
+    let sockets = fs::read_dir(paths.socket_dir().join("pty")).unwrap();
+    let supervisors = sockets
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|extension| extension == "sock")
+        })
+        .map(|path| {
+            yinz_process::pty_host::client::query(&path)
+                .unwrap()
+                .host_pid
+        })
+        .map(|pid| serde_json::from_value(serde_json::to_value(pid).unwrap()).unwrap())
+        .collect();
+    let abandoned = Abandoned {
+        directories: vec![fixture.path().to_owned(), fixture.socket_dir().to_owned()],
+        server,
+        supervisors,
+    };
+    let written = report.with_extension("new");
+    fs::write(&written, serde_json::to_vec(&abandoned).unwrap()).unwrap();
+    fs::rename(written, report).unwrap();
+    loop {
+        thread::park();
+    }
+}
+
+/// Nextest ends a test that takes too long with these signals to its process group.
+#[test]
+fn killed_native_update_test_leaves_no_process_or_directory() {
+    use nix::sys::signal::{killpg, Signal};
+    use std::os::unix::process::CommandExt;
+    if std::env::var_os(ABANDONED_ENV).is_some() {
+        verify_native_admission(Scenario::Forward);
+        unreachable!("the scenario waits to be killed");
+    }
+    let directory = tempfile::tempdir().unwrap();
+    let report = directory.path().join("abandoned");
+    let mut owner = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "native_update_tests::killed_native_update_test_leaves_no_process_or_directory",
+            "--nocapture",
+        ])
+        .env(ABANDONED_ENV, &report)
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let observed = |what: &str, probe: &mut dyn FnMut() -> bool| {
+        let deadline = Instant::now() + WAIT;
+        while !probe() {
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            thread::park_timeout(Duration::from_millis(10));
+        }
+    };
+    observed("the scenario to start", &mut || {
+        assert!(owner.try_wait().unwrap().is_none(), "the scenario ended");
+        report.exists()
+    });
+    let abandoned: Abandoned = serde_json::from_slice(&fs::read(&report).unwrap()).unwrap();
+    assert!(!abandoned.supervisors.is_empty());
+    let group = nix::unistd::Pid::from_raw(owner.id().try_into().unwrap());
+    for signal in [Signal::SIGTERM, Signal::SIGKILL] {
+        // The first one can already have ended the whole group.
+        let _ = killpg(group, signal);
+    }
+    owner.wait().unwrap();
+    let mut processes = abandoned.supervisors;
+    processes.push(abandoned.server);
+    observed("the scenario's processes to exit", &mut || {
+        processes
+            .iter()
+            .all(|pid| yinz_process::liveness::has_exited(*pid).unwrap())
+    });
+    observed("the scenario's directories to be removed", &mut || {
+        !abandoned.directories.iter().any(|path| path.exists())
+    });
+}
+
 /// Run scenarios with a server log that is printed when one fails.
 fn with_failure_log(scenarios: &[Scenario]) {
     let log_root = tempfile::tempdir().unwrap();
@@ -506,15 +604,17 @@ fn verify_native_admission(scenario: Scenario) {
     use yinz_bus::thread_bus::native_update_test_observer::{observe, Sent};
     use yinz_types::structured_render::{decode, WireCell};
 
-    // Both servers sync every checkpoint of their session. That makes about a hundred syncs in one
-    // scenario, and its steps wait for most of them.
-    let root = tempfile::Builder::new()
-        .prefix("y332-")
-        .tempdir_in(yinz_test_support::synced_fixture_parent())
-        .unwrap();
-    let root = root.path().canonicalize().unwrap();
-    let paths =
-        Arc::new(RuntimePaths::resolve(&yinz_runtime::PathInputs::for_root(&root)).unwrap());
+    // Keep the checkpoint syncs off disk and the guard's trees outside the test run,
+    // which can be removed while the guard is still stopping a killed test's daemon.
+    let fixture = real_fixture::RealFixture::in_memory("y332-");
+    let root = fixture.path().to_owned();
+    let paths = Arc::new(
+        RuntimePaths::resolve(&yinz_runtime::PathInputs {
+            socket_dir: Some(fixture.socket_dir().to_owned()),
+            ..yinz_runtime::PathInputs::for_root(&root)
+        })
+        .unwrap(),
+    );
     for path in [
         paths.socket_dir(),
         paths.data_dir(),
@@ -577,7 +677,9 @@ done
 "#,
     );
     let worker = std::env::var_os("YINZ_TEST_WORKER_GENERATION").expect("run through cargo x test");
-    let status = std::process::Command::new(worker)
+    let mut server = std::process::Command::new(worker);
+    fixture.inherit(&mut server);
+    let status = server
         .arg("--server")
         .arg(&endpoint)
         .env_clear()
@@ -586,7 +688,7 @@ done
         .env("TMPDIR", root.join("tmp"))
         .env("SHELL", "/bin/sh")
         .env("TERM", "xterm-256color")
-        .env("YINZ_SOCKET_DIR", root.join("run"))
+        .env("YINZ_SOCKET_DIR", fixture.socket_dir())
         .env("XDG_DATA_HOME", root.join("xdg-data"))
         .env("XDG_CACHE_HOME", root.join("xdg-cache"))
         .current_dir(&root)
@@ -648,6 +750,9 @@ done
     });
     let source_inv: Inventory =
         serde_json::from_value(original.request(&operation, Command::Inventory)).unwrap();
+    if let Some(report) = std::env::var_os(ABANDONED_ENV) {
+        report_and_wait(Path::new(&report), &fixture, &paths, source_inv.server_pid);
+    }
     let prepare_deadline = Instant::now() + WAIT;
     loop {
         let preparation: MigrationPreparation =

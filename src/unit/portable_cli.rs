@@ -9,6 +9,9 @@ use std::{
 use yinz_test_support::Watched;
 use yinz_types::plugin_data::{DataRows, DataValue, FetchRequest, Mutation, Pred};
 
+#[path = "real_fixture.rs"]
+mod real_fixture;
+
 fn integer(value: Option<&DataValue>) -> i64 {
     match value {
         Some(DataValue::Int(value)) => *value,
@@ -19,6 +22,11 @@ fn command(dir: &Path) -> Command {
     let mut cmd = isolated_command(dir);
     cmd.arg("--data-dir").arg(dir.join("yinz"));
     cmd
+}
+
+/// The short socket directory of a guarded fixture, or `dir` itself for a test without servers.
+fn socket_dir(dir: &Path) -> std::path::PathBuf {
+    std::fs::read_link(dir.join("sockets")).unwrap_or_else(|_| dir.to_owned())
 }
 
 fn isolated_command(dir: &Path) -> Command {
@@ -32,11 +40,11 @@ fn isolated_command_at(dir: &Path, binary: &Path) -> Command {
         "XDG_CONFIG_HOME",
         "XDG_DATA_HOME",
         "XDG_CACHE_HOME",
-        "YINZ_SOCKET_DIR",
         "TMPDIR",
     ] {
         cmd.env(key, dir);
     }
+    cmd.env("YINZ_SOCKET_DIR", socket_dir(dir));
     for key in ["YINZ", "YINZ_SESSION_NAME", "YINZ_PANE_ID", "YINZ_PANE_REF"] {
         cmd.env_remove(key);
     }
@@ -523,14 +531,16 @@ fn a_check_and_a_start_keep_a_platform_configuration_in_use() {
     use std::fs;
 
     // Keep shutdown syncs off a busy disk, including the cache that cargo x test overrides.
-    let root = tempfile::tempdir_in(yinz_test_support::synced_fixture_parent()).unwrap();
+    let root = real_fixture::RealFixture::in_memory("ypc-");
     let home = root.path().join("home");
     let platform = root.path().join("xdg/yinz");
     fs::create_dir(&home).unwrap();
     fs::create_dir_all(&platform).unwrap();
     fs::write(platform.join("config.kdl"), "session_name \"mine\"\n").unwrap();
     let yinz = |args: &[&str]| {
-        let output = isolated_command(root.path())
+        let mut command = isolated_command(root.path());
+        root.inherit(&mut command);
+        let output = command
             .env("HOME", &home)
             .env("XDG_CONFIG_HOME", root.path().join("xdg"))
             .env("XDG_DATA_HOME", root.path().join("data"))
@@ -764,7 +774,7 @@ fn underline_metrics_reconfigure_reaches_session_lookup_with_a_fifo_main() {
 
 /// A background session: its directory, its second pane, an attached client, and its server's cache.
 struct Session(
-    tempfile::TempDir,
+    real_fixture::RealFixture,
     String,
     Option<AttachedClient>,
     tempfile::TempDir,
@@ -887,7 +897,8 @@ impl Session {
         // The server saves its session in the cache about once a second, with several syncs each
         // time, and once more before it exits. On a busy disk those took most of a test's time.
         let cache = tempfile::tempdir_in(yinz_test_support::synced_fixture_parent()).unwrap();
-        let mut session = Self(tempfile::tempdir().unwrap(), String::new(), None, cache);
+        let fixture = real_fixture::RealFixture::new("ypc-");
+        let mut session = Self(fixture, String::new(), None, cache);
         let dir = session.0.path();
         yinz_runtime::builtin_generation::install(&dir.join("yinz")).unwrap();
         assert!(Command::new("git")
@@ -906,6 +917,7 @@ impl Session {
             .env_remove("YINZ_TEST_WORKER_GENERATION")
             .env("YINZ_TEST_CACHE_DIR", session.3.path());
         setup(dir, &mut start);
+        session.0.inherit(&mut start);
         let out = start
             .args([
                 "--config-dir",
@@ -3300,10 +3312,11 @@ fn plugin_status_session_discovery() {
         "--create-background",
         "another-session",
     ]);
+    session.0.inherit(&mut second);
     output_text(second.output().unwrap());
     let root = session.0.path();
     let paths = yinz_runtime::RuntimePaths::resolve(&yinz_runtime::PathInputs {
-        socket_dir: Some(root.to_path_buf()),
+        socket_dir: Some(socket_dir(root)),
         ..yinz_runtime::PathInputs::for_root(root)
     })
     .unwrap();
@@ -4237,7 +4250,7 @@ plugins {{ {ALIAS} location="yinz:%74est-fixture" {{ test-control {control:?}; }
     let gate = fs::OpenOptions::new().write(true).open(&control).unwrap();
     gate.lock().unwrap();
     reload(&pane, "fail-reload");
-    let socket = root
+    let socket = socket_dir(&root)
         .join(yinz_runtime::consts::CLIENT_SERVER_CONTRACT_DIR.as_str())
         .join("portable-test");
     let stream = yinz_ipc::consts::ipc_connect(&socket).unwrap();
@@ -5013,7 +5026,7 @@ fn refuse_nested_plugin(git: bool) {
     });
     let socket = session
         .0
-        .path()
+        .socket_dir()
         .join(yinz_runtime::consts::CLIENT_SERVER_CONTRACT_DIR.as_str())
         .join("portable-test");
     let mut sender = IpcSenderWithContext::<ClientToServerMsg>::new(
