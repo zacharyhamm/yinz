@@ -20,6 +20,9 @@ text and step IDs unchanged. Use `findings: []` unless a correctness problem
 needs a decision. Give each blocker a unique ID, severity (medium, high or
 critical), affected requirement, failure mechanism, consequence and source
 evidence. Omit `resolution`. The controller records dispositions separately.
+In a repeated pass, reuse the ID of a concern an earlier review raised. Raise one
+the controller already disposed of only with `reopening: {rationale, evidence}`
+that cites new evidence.
 
 Both workers submit the assigned template with `submit_evidence.py` and confirm
 the receipt. Use `--status` if interrupted. Correct rejected submissions in

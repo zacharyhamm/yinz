@@ -40,6 +40,7 @@ import {
 import { nextStep } from "../_lib/handoff_next.ts";
 import { closeout } from "../_lib/issue_closeout.ts";
 import { resolveDecisionArgs } from "../_lib/decisions.ts";
+import { CHECK_POLICY_SUMMARY } from "../_lib/check_policy.ts";
 import { RECOVERY_DEADLINE_MS } from "../_lib/worker_recovery.ts";
 import {
   blockingPlanFindings,
@@ -2866,6 +2867,11 @@ Deno.test("the planner drafts only the outcome, constraints and steps, and the r
   assert(planner.prompt.includes("desired outcome in one sentence"));
   assert(reviewer.prompt.includes("one correctness pass"));
   assert(reviewer.prompt.includes("Omit resolution"));
+  assert(reviewer.prompt.includes("reuse its finding ID"));
+  assert(reviewer.prompt.includes("only with reopening"));
+  // Only the reviewer submits checks, so only it needs the policy they must pass.
+  assert(!planner.prompt.includes(CHECK_POLICY_SUMMARY));
+  assert(reviewer.prompt.includes(CHECK_POLICY_SUMMARY));
   for (const task of [planner, reviewer]) {
     equal(task.config.cwd, "/repo/issue");
     equal(task.evidencePolicy, "brief-plan");
@@ -3205,6 +3211,7 @@ Deno.test("legacy detailed plan automatically revises once then stops at a stabl
     const template = JSON.parse(assignmentText(h, task, "template")).evidence;
     if (task.role === "review_plan") {
       assert(task.prompt.includes("Return only planVersion and findings"));
+      assert(task.prompt.includes("a proposed fix is not a resolution"));
       equal(Object.keys(template).sort(), ["findings", "planVersion"]);
     } else {
       assert(task.prompt.includes("revision.responses"));
@@ -7086,6 +7093,11 @@ Deno.test("a user decision that the plan is sufficient defers its findings and d
   equal(dispatchedRoles(h), ["plan", "review_plan"]);
   assert(proposal.presentation.includes("--ignore-remaining"));
   assert(proposal.presentation.includes("review_plan/gap"));
+  assert(
+    proposal.presentation.includes(
+      `rollback --request '<their direction>' --input-file <{"step": "review_plan"}>`,
+    ),
+  );
   assert(!proposal.presentation.includes("authorize_plan_revision"));
   const original = await loadState(h.context);
   const read = () => HandoffSchema.parse(h.resources.get("handoff"));

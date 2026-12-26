@@ -621,8 +621,8 @@ export function taskPrompt(
       ? "Check relevant source for feasibility. Return only the desired outcome in one sentence (summary), required constraints (constraints, empty if none), and a few simple implementation steps (steps, each with a unique id and a short description). Leave implementation details and verification to later stages."
       : "Revise the saved detailed plan only where findings or user instructions require it. Include files for each step, testingStrategy and focused checks. Include revision.summary, revision.acceptedDecisions and revision.responses with status, rationale and evidence for each blocking finding.",
     review_plan: brief
-      ? "Make one correctness pass against the issue and relevant source. Correct the pre-filled revisedPlan directly, preserving sound text and step IDs. Keep the outcome, constraints and steps brief. Separately supply focused checks with id, command (argv without a shell) and covers naming final step IDs. Use empty findings unless a correctness blocker remains. Give each blocker a unique id, severity (medium, high or critical), description of the consequence, requirement, failure mechanism and source evidence. Omit resolution. Do not approve or implement."
-      : "Check the saved detailed plan and its verification commands against the issue and relevant source. Return only planVersion and findings. Support correctness findings with the affected requirement, failure mechanism, consequence and source evidence.",
+      ? "Make one correctness pass against the issue and relevant source. Correct the pre-filled revisedPlan directly, preserving sound text and step IDs. Keep the outcome, constraints and steps brief. Separately supply focused checks with id, command (argv without a shell) and covers naming final step IDs. Use empty findings unless a correctness blocker remains. Give each blocker a unique id, severity (medium, high or critical), description of the consequence, requirement, failure mechanism and source evidence. If an earlier plan review in the packet raised the same concern, reuse its finding ID. Raise a concern the controller already disposed of only with reopening: a rationale and new source evidence. Omit resolution. Do not approve or implement."
+      : "Check the saved detailed plan and its verification commands against the issue and relevant source. Return only planVersion and findings. Support correctness findings with the affected requirement, failure mechanism, consequence and source evidence. Leave resolution unset for a newly reported defect: a proposed fix is not a resolution. Use resolution only for an earlier concern verified fixed in this plan. Do not approve the plan.",
     implement:
       "Implement the approved plan in this existing issue worktree. Run focused checks following AGENTS.md, investigate failures, and commit the intended changes on the existing feature branch. Return a summary and the full resulting commit hash. Do not merge into main, push, or run the full CI gate here. Do not rebase, except when lastFailure records conflicts with local main, or a failed baseline check that local main (refs/heads/main) already fixes: then rebase this branch onto local main and resolve each conflict deliberately, never discarding either side's intent to make it apply. Baseline checks run at this un-rebased branch, so before fixing a baseline failure in code this branch did not change, check whether it comes from the branch's older base; prefer that rebase over re-fixing main's lines here. If lastFailure records a failed merge gate, read its log first and fix the cause, selecting focused tests that reproduce it; treat a flake or timeout as a defect, not something a rerun resolves.",
     review_code:
@@ -716,10 +716,15 @@ export function taskPrompt(
     ...(!brief && ["plan", "review_plan", "plan_review_fixes"].includes(role)
       ? [
         "Preserve unaffected steps, accepted decisions and tradeoffs. Reuse finding IDs for persistent concerns.",
-        CHECK_POLICY_SUMMARY,
       ]
       : []),
-    ...(role === "implement_review_fixes" ? [CHECK_POLICY_SUMMARY] : []),
+    // Every role that submits checks needs the policy its submission must pass.
+    // A brief draft has none: its reviewer selects them.
+    ...((role === "plan" && !brief) ||
+        ["review_plan", "plan_review_fixes", "implement_review_fixes"]
+          .includes(role)
+      ? [CHECK_POLICY_SUMMARY]
+      : []),
     ...deferredPlanFindingInstructions(
       state,
       role,

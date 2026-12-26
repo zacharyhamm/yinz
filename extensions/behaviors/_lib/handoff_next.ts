@@ -78,7 +78,7 @@ export function nextStep(
       const blockers = blockingPlanFindings(effectivePlanFindings(state));
       if (blockers.length) {
         const ids = blockers.map((f) => `review_plan/${f.id}`).join(", ");
-        return `Next: ${run} adjudicate-plan --handoff ${h.id} --input-file <{"dispositions": [...]}> for supported resolutions. Only if the user explicitly defers ${ids}, run ${run} approve --handoff ${h.id} --request '<their approval and deferral>' --ignore-remaining`;
+        return `Next: ${run} adjudicate-plan --handoff ${h.id} --input-file <{"dispositions": [...]}> for supported resolutions. Only if the user explicitly defers ${ids}, run ${run} approve --handoff ${h.id} --request '<their approval and deferral>' --ignore-remaining. If the user wants the plan corrected instead, run ${run} rollback --request '<their direction>' --input-file <{"step": "review_plan"}>, then ${run} drive`;
       }
       return `Next: ${run} approve --handoff ${h.id} --request '<the explicit user approval of plan version ${h.planVersion} and its checks>' (records the approval; drive then continues to the next handoff)`;
     }

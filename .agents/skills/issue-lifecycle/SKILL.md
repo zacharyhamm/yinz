@@ -216,6 +216,10 @@ remaining blockers. Bare approval refuses outstanding blockers. Implementation
 and both full reviews revisit deferred findings. This decision never waives
 operational prerequisites, verification, merge authorization or merge CI.
 
+If the user wants the plan corrected instead, run `rollback` to `review_plan`
+with their direction, then `drive`. The reviewer repeats the correctness pass
+with that request.
+
 For a legacy `authorize_plan_revision` handoff, the same disposition and deferral
 rules apply. Only the user's explicit request authorizes one further targeted
 revision with `drive --handoff <id> --request '<authorization>'`. Resume reuses
