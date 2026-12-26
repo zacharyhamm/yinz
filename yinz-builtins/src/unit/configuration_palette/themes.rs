@@ -391,6 +391,57 @@ fn a_theme_that_these_pages_added_is_removed_and_not_reset() {
 }
 
 #[test]
+fn session_theme_reset_previews_the_live_base_and_retries_refusals() {
+    let mut editor = session_theme("new");
+    editor.session_base = Some(editor.state.saved.clone());
+    let disk = theme("new", [7, 7, 7]);
+    editor.state.saved[1].children.push(disk.clone());
+    editor.state.revision.push('+');
+    editor.refusals = ["Missing plugin".into(), "Missing plugin".into()].into();
+    editor.search("");
+    assert_eq!(editor.label("undo"), "Retry theme preview…");
+    let undo = editor.handle("undo");
+    assert!(editor.execute(&undo, None).is_err());
+    assert!(editor.writes.is_empty());
+    editor.search("");
+    assert_eq!(editor.label("undo"), "Remove theme…");
+    editor.choose("undo");
+    assert_eq!(editor.question(), "Remove the theme new?");
+    assert!(editor.description().contains("saved theme stays on disk"));
+    editor.refusals.push_back("Missing plugin".into());
+    assert!(editor.try_submit(json!({})).is_err());
+    assert!(editor.writes.is_empty());
+    editor.approve();
+    assert_eq!(editor.written().destination, Destination::Session);
+    assert_eq!(saved_theme(&editor, "new"), Some(disk));
+    assert_eq!(editor.title(), "Theme colors");
+    assert!(!editor.offers("theme:new"));
+}
+
+#[test]
+fn session_theme_reset_renews_consent_when_only_one_client_loses_the_theme() {
+    let mut editor = session_theme("new");
+    let mut preview = editor.state.clone();
+    preview.clients.get_mut("2").unwrap()[1]
+        .children
+        .retain(|node| node.name != "new");
+    editor.look();
+    editor.preview = Some(preview);
+    editor.choose("undo");
+    assert!(editor.description().contains("some clients"));
+    editor.approve();
+    assert!(editor.writes.is_empty());
+    assert_eq!(editor.question(), "Remove the theme new?");
+    assert_eq!(
+        editor.description(),
+        "Deletes this theme and all its colors."
+    );
+    editor.esc();
+    assert_eq!(editor.title(), "Theme colors / new");
+    assert!(editor.writes.is_empty());
+}
+
+#[test]
 fn the_themes_of_the_session_are_saved_with_every_color() {
     // The inspection of the list has only the names of the themes.
     let mut editor = session_theme("new");
@@ -765,6 +816,34 @@ fn a_base_is_chosen_by_name_only() {
 }
 
 #[test]
+fn a_vanished_copy_base_is_checked_before_naming_and_again_on_submit() {
+    for before_selection in [true, false] {
+        let mut editor = Editor::open(two(), "themes");
+        editor.choose("add");
+        let base = editor.handle("theme:other");
+        if !before_selection {
+            editor.execute(&base, None).unwrap();
+        }
+        editor.state.clients.get_mut("1").unwrap()[1]
+            .children
+            .remove(0);
+        editor.state.revision.push('+');
+        let error = if before_selection {
+            let error = editor.execute(&base, None).unwrap_err();
+            assert_eq!(
+                editor.title(),
+                "Theme colors / choose a theme to start from"
+            );
+            error
+        } else {
+            editor.try_submit(json!({"name": "copy"})).unwrap_err()
+        };
+        assert!(error.contains("other is gone"), "{error}");
+        assert!(editor.writes.is_empty());
+    }
+}
+
+#[test]
 fn a_vanished_theme_cannot_open_a_setting_or_color_form() {
     let mut state = two();
     state.catalog = vec![ConfigurationSetting {
@@ -832,6 +911,11 @@ fn changed_theme_removal_and_usage_require_new_confirmation() {
     editor.state.revision.push('+');
     editor.approve();
     assert!(editor.writes.is_empty());
+    assert!(editor.description().contains("falls back"));
+    editor.esc();
+    assert_eq!(editor.title(), "Theme colors / other");
+    assert!(editor.writes.is_empty());
+    editor.choose("forget");
     assert!(editor.description().contains("falls back"));
     editor.approve();
     assert_eq!(editor.written().reset, [["themes", "other"]]);

@@ -289,6 +289,164 @@ fn check_tab_rename(session: &mut SessionMetaData, layout: &Path) {
 }
 
 #[test]
+fn revision_tracks_switch_session_layout_in_bindings_and_menus() {
+    for (source, path) in [
+        (
+            r#"keybinds clear-defaults=true {
+                normal { bind "Ctrl a" { SwitchSession name="other" layout="strider"; }; }
+            }"#,
+            vec!["keybinds", "normal", r#"bind:["Ctrl a"]"#],
+        ),
+        (
+            r#"context_menu { "Other" { SwitchSession name="other" layout="strider"; }; }"#,
+            vec!["context_menu", "Other"],
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut session, _screen) = session(dir.path());
+        let layouts = dir.path().join("layouts");
+        std::fs::create_dir(&layouts).unwrap();
+        std::fs::write(layouts.join("default.kdl"), "layout { pane; }").unwrap();
+        std::fs::write(dir.path().join("config.kdl"), source).unwrap();
+        let file = layouts.join("strider.kdl");
+        let path: Vec<_> = path.into_iter().map(str::to_owned).collect();
+        let mut previous = None;
+        for present in [false, true, false] {
+            if present {
+                std::fs::write(&file, "layout { pane; }").unwrap();
+            } else if previous.is_some() {
+                std::fs::remove_file(&file).unwrap();
+            }
+            let snapshot = session.inspect_configuration(None).unwrap();
+            let action = &find_node(&snapshot.saved, &path).unwrap().children[0];
+            assert_eq!(action.name, "SwitchSession");
+            assert_eq!(
+                action.properties["layout"],
+                if present {
+                    json!(file)
+                } else {
+                    json!("strider")
+                }
+            );
+            assert_eq!(snapshot.revision, session.configuration_revision().unwrap());
+            if let Some(old) = previous.replace(snapshot.revision) {
+                assert_stale_revision(&mut session, old);
+            }
+        }
+    }
+}
+
+#[test]
+fn revision_tracks_relative_plugin_locations_on_disk_and_in_live_clients() {
+    for live in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut session, _screen) = session(dir.path());
+        // Relative plugin paths resolve from the server's working directory.
+        let plugin = tempfile::tempdir_in(".").unwrap();
+        let file = plugin.path().join("plugin.kdl");
+        let relative = Path::new(plugin.path().file_name().unwrap()).join("plugin.kdl");
+        let location = format!("file:{}", relative.display());
+        let source = format!(r#"plugins {{ demo location={location:?}; }}"#);
+        if live {
+            let config = Config::from_kdl(&source, None).unwrap();
+            session
+                .session_configuration
+                .set_client_runtime_configuration(ClientId::new(1), config);
+        } else {
+            std::fs::write(dir.path().join("config.kdl"), source).unwrap();
+        }
+        let mut previous = None;
+        for present in [false, true, false] {
+            if present {
+                std::fs::write(&file, "").unwrap();
+            } else if previous.is_some() {
+                std::fs::remove_file(&file).unwrap();
+            }
+            let snapshot = session.inspect_configuration(None).unwrap();
+            let layer = if live {
+                &snapshot.clients["1"]
+            } else {
+                &snapshot.saved
+            };
+            let alias = find_node(layer, &["plugins".into(), "demo".into()]).unwrap();
+            let shown = alias.properties["location"].as_str().unwrap();
+            if present {
+                assert!(
+                    shown.starts_with("file:///") && shown.ends_with(relative.to_str().unwrap()),
+                    "{shown}"
+                );
+            } else {
+                assert_eq!(shown, location);
+            }
+            assert_eq!(snapshot.revision, session.configuration_revision().unwrap());
+            if let Some(old) = previous.replace(snapshot.revision) {
+                assert_stale_revision(&mut session, old);
+            }
+        }
+    }
+}
+
+#[test]
+fn missing_layout_theme_directory_refuses_session_edit_before_applying() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut session, _screen) = session(dir.path());
+    let client = ClientId::new(1);
+    let base = Config::from_kdl("mouse_mode true", None).unwrap();
+    session
+        .session_configuration
+        .set_client_runtime_configuration(client, base);
+    let layouts = dir.path().join("layouts");
+    let themes = dir.path().join("external");
+    std::fs::create_dir(&layouts).unwrap();
+    std::fs::create_dir(&themes).unwrap();
+    std::fs::write(
+        layouts.join("default.kdl"),
+        format!("layout {{ pane; }}\ntheme_dir {themes:?}\n"),
+    )
+    .unwrap();
+    let before = session.inspect_configuration(None).unwrap();
+    let edit = Edit {
+        revision: before.revision.clone(),
+        destination: Destination::Session,
+        patches: vec![mouse(false)],
+        reset: vec![],
+        preview: false,
+    };
+    std::fs::remove_dir(&themes).unwrap();
+    let error = session.configuration_revision().unwrap_err();
+    assert!(
+        error.contains("Cannot read theme directory") && error.contains("external"),
+        "{error}"
+    );
+    assert_eq!(
+        session
+            .configuration_editor(Some(edit.clone()))
+            .unwrap_err(),
+        error
+    );
+    assert!(session.session_configuration.editor_overrides.is_empty());
+    assert_eq!(
+        session
+            .session_configuration
+            .get_client_configuration(&client)
+            .options
+            .mouse_mode,
+        Some(true)
+    );
+    std::fs::create_dir(&themes).unwrap();
+    assert_eq!(session.configuration_revision().unwrap(), before.revision);
+    session.configuration_editor(Some(edit)).unwrap();
+    assert_eq!(
+        session
+            .session_configuration
+            .get_client_configuration(&client)
+            .options
+            .mouse_mode,
+        Some(false)
+    );
+}
+
+#[test]
 fn revision_checks_match_inspections_and_notice_color_changes() {
     let dir = tempfile::tempdir().unwrap();
     let (mut session, _screen_rx) = session(dir.path());
@@ -2575,6 +2733,62 @@ fn with_clients(
 
 fn saved_value(snapshot: &ConfigurationSnapshot, name: &str) -> Option<serde_json::Value> {
     find_node(&snapshot.saved, &[name.into()]).map(|node| node.arguments[0].clone())
+}
+
+#[test]
+fn session_theme_reset_preview_uses_live_clients_despite_a_new_saved_theme() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut session, _screen) = with_clients(dir.path());
+    let colors = session.inspect_configuration(Some("dracula")).unwrap();
+    let mut mine = find_node(&colors.saved, &["themes".into(), "dracula".into()])
+        .unwrap()
+        .clone();
+    mine.name = "mine".into();
+    let path = vec!["themes".into(), "mine".into()];
+    let copy = Patch {
+        path: path.clone(),
+        node: Some(mine),
+        reset: false,
+    };
+    submit(&mut session, Destination::Session, vec![copy], vec![]).unwrap();
+
+    // The default layout changes without a reload of either client's base.
+    write_theme(dir.path(), "mine", 7);
+    let definition = std::fs::read_to_string(dir.path().join("theme.kdl")).unwrap();
+    std::fs::create_dir(dir.path().join("layouts")).unwrap();
+    std::fs::write(
+        dir.path().join("layouts/default.kdl"),
+        format!("layout {{ pane; }}\n{definition}"),
+    )
+    .unwrap();
+    let before = session.configuration_editor(None).unwrap();
+    assert!(find_node(&before.saved, &path).is_some());
+    assert!(before
+        .clients
+        .values()
+        .all(|layer| find_node(layer, &path).is_some()));
+    let edit = Edit {
+        revision: before.revision.clone(),
+        destination: Destination::Session,
+        patches: vec![],
+        reset: vec![path.clone()],
+        preview: true,
+    };
+    let preview = session.configuration_editor(Some(edit.clone())).unwrap();
+    assert!(find_node(&preview.saved, &path).is_some());
+    assert!(preview
+        .clients
+        .values()
+        .all(|layer| find_node(layer, &path).is_none()));
+    assert_eq!(session.configuration_editor(None).unwrap(), before);
+    let result = session
+        .configuration_editor(Some(Edit {
+            preview: false,
+            ..edit
+        }))
+        .unwrap();
+    assert_eq!(result.clients, preview.clients);
+    assert_eq!(result.saved, before.saved);
 }
 
 #[test]

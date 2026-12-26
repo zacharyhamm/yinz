@@ -270,7 +270,11 @@ fn pick_base(host: &mut Host<'_>, site: &Site, to: u64) -> Response {
             let opened = opened.listing(host)?;
             Ok(theme_rows(&opened, 1, |site, base| {
                 let site = site.clone();
-                Box::new(move |_, _| new_form(&site, &base, to))
+                Box::new(move |host, _| {
+                    let snapshot = site.kept.inspection.read(host)?;
+                    selected_theme(&snapshot, &site.client, &base)?;
+                    new_form(&site, &base, to)
+                })
             }))
         },
     )
@@ -471,9 +475,9 @@ pub(super) fn theme_page(host: &mut Host<'_>, site: &Site, theme: &str, list: u6
             }
             for (id, label, destination) in resets(&snapshot, &path) {
                 let (site, theme) = (opened.clone(), name.clone());
-                let (label, help) = match removes(host, &snapshot, &name, &destination) {
-                    Ok(true) => ("Remove theme…".to_owned(), REMOVE_HELP),
-                    Ok(false) => (
+                let (label, help) = match removal(host, &snapshot, &name, &destination) {
+                    Ok(Some(removal)) => ("Remove theme…".to_owned(), removal.help),
+                    Ok(None) => (
                         format!("{}…", label.replace("change", "changes")),
                         "Every part of this theme goes back to its earlier colors.",
                     ),
@@ -701,17 +705,20 @@ fn read_part(part: &Named, old: Option<&Node>, values: &Values) -> Result<Option
 
 const REMOVE_HELP: &str = "Deletes this theme and all its colors.";
 
-/// Whether the theme is gone once these pages take back every change to it.
-fn removes(
+#[derive(PartialEq)]
+struct Removal {
+    help: &'static str,
+    clients: Vec<String>,
+    usage: String,
+}
+
+/// A session reset exposes each live base, which can differ from the files on disk.
+fn removal(
     host: &mut Host<'_>,
     snapshot: &ConfigurationSnapshot,
     theme: &str,
     destination: &Destination,
-) -> Result<bool, Error> {
-    if *destination == Destination::Session {
-        return Ok(in_layer(&snapshot.saved, theme).is_none());
-    }
-    // The change can also have replaced a theme of another file.
+) -> Result<Option<Removal>, Error> {
     let edit = Edit {
         revision: snapshot.revision.clone(),
         destination: destination.clone(),
@@ -720,7 +727,46 @@ fn removes(
         preview: true,
     };
     let below = send(host, edit)?;
-    Ok(in_layer(&below.saved, theme).is_none())
+    let mut clients = Vec::new();
+    let mut usage = BTreeSet::new();
+    let help = match destination {
+        Destination::Session => {
+            for (id, layer) in &snapshot.clients {
+                let after = below
+                    .clients
+                    .get(id)
+                    .ok_or_else(|| message("The session changed. Try the theme preview again."))?;
+                if in_layer(layer, theme).is_some() && in_layer(after, theme).is_none() {
+                    clients.push(id.clone());
+                    usage.extend(used(layer, theme));
+                }
+            }
+            if clients.is_empty() {
+                return Ok(None);
+            }
+            if clients.len() != snapshot.clients.len() {
+                "Removes this theme and all its colors from some clients. Other clients return to their earlier colors."
+            } else if in_layer(&below.saved, theme).is_some() {
+                "Removes this theme and all its colors from this session. The saved theme stays on disk."
+            } else {
+                REMOVE_HELP
+            }
+        },
+        Destination::Permanent => {
+            if in_layer(&below.saved, theme).is_some() {
+                return Ok(None);
+            }
+            for layer in snapshot.clients.values().chain([&snapshot.saved]) {
+                usage.extend(used(layer, theme));
+            }
+            REMOVE_HELP
+        },
+    };
+    Ok(Some(Removal {
+        help,
+        clients,
+        usage: usage.into_iter().collect::<Vec<_>>().join(", "),
+    }))
 }
 
 /// Offers to save the session's changes to every theme, or to the one called `only`.
@@ -980,7 +1026,11 @@ impl Write {
 
     /// A refused preview cannot authorize a write. Preview again on activation and
     /// confirmation, then submit only the revision whose effect the user approved.
-    fn reset_theme(&self, host: &mut Host<'_>, approved: Option<(&str, bool, &str)>) -> Response {
+    fn reset_theme(
+        &self,
+        host: &mut Host<'_>,
+        approved: Option<(&str, Option<&Removal>)>,
+    ) -> Response {
         let snapshot = inspect(host, &self.theme)?;
         selected_theme(&snapshot, &self.site.client, &self.theme)?;
         if !resets(&snapshot, &self.path())
@@ -991,18 +1041,9 @@ impl Write {
                 "These theme changes are gone. Go back to the theme list.",
             ));
         }
-        let remove = removes(host, &snapshot, &self.theme, &self.destination)?;
-        let usage = snapshot
-            .clients
-            .values()
-            .chain([&snapshot.saved])
-            .flat_map(|layer| used(layer, &self.theme))
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect::<Vec<_>>()
-            .join(", ");
+        let effect = removal(host, &snapshot, &self.theme, &self.destination)?;
         let revision = snapshot.revision;
-        if approved == Some((&revision, remove, &usage)) {
+        if approved == Some((&revision, effect.as_ref())) {
             send(
                 host,
                 Edit {
@@ -1015,14 +1056,16 @@ impl Write {
             )?;
             return self.report(host, &self.text, None);
         }
+        let remove = effect.is_some();
         let question = if remove {
             format!("Remove the theme {}?", self.theme)
         } else {
             format!("{} to {}?", self.text, self.theme)
         };
         let mut help = String::new();
-        if remove {
-            help.push_str(REMOVE_HELP);
+        if let Some(removal) = &effect {
+            help.push_str(removal.help);
+            let usage = &removal.usage;
             if !usage.is_empty() {
                 help.push_str(&format!(
                     "\nIt is in use as {usage}. Yinz then falls back to another theme."
@@ -1031,11 +1074,19 @@ impl Write {
         }
         let write = self.clone();
         let mut form = confirm(&question, move |host| {
-            write.reset_theme(host, Some((&revision, remove, &usage)))
+            write.reset_theme(host, Some((&revision, effect.as_ref())))
         });
         if remove {
             form.description = escape_literal(&help);
             form.submit_label = "Remove theme".into();
+        }
+        if approved.is_some() {
+            // Replace the armed question so Cancel and Esc both return to the theme.
+            return Ok(Outcome::Return {
+                to: self.to,
+                notification: None,
+                view: Some(palette::Page::Form(form)),
+            });
         }
         show(form)
     }

@@ -315,6 +315,9 @@ impl SessionConfiguration {
         for (client, config) in clients {
             client.hash(&mut hash);
             hash_configuration(config, &mut hash);
+            // The inspected layer includes shared aliases and session overrides.
+            let effective = self.editor_effective.get(client).unwrap_or(config);
+            editor::relative_plugin_locations(effective).hash(&mut hash);
         }
         self.detached_runtime_config.is_some().hash(&mut hash);
         if let Some(config) = &self.detached_runtime_config {

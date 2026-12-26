@@ -60,6 +60,8 @@ struct Editor {
     refusals: VecDeque<String>,
     /// What the user's own files say. Forgetting a saved change brings it back.
     file: Vec<Node>,
+    /// The clients' base before session changes, when it differs from disk.
+    session_base: Option<Vec<Node>>,
     /// What a file after the one of these pages says. It decides these values.
     later: Vec<Patch>,
     /// How the host stores a node that it is given.
@@ -132,6 +134,7 @@ impl Editor {
             preview: None,
             refusals: VecDeque::new(),
             file,
+            session_base: None,
             later: vec![],
             respell: |_| {},
             moving: false,
@@ -251,7 +254,7 @@ impl Editor {
     /// The edit with each reset as the value that lies below the edits of these pages.
     fn uncovered(&self, edit: &Edit) -> Edit {
         let below = match edit.destination {
-            Destination::Session => &self.state.saved,
+            Destination::Session => self.session_base.as_ref().unwrap_or(&self.state.saved),
             Destination::Permanent => &self.file,
         };
         let mut edit = edit.clone();

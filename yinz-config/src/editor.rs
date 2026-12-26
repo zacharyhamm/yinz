@@ -1264,12 +1264,13 @@ pub struct Disk {
     /// [`Self::preview`] reports.
     layout: Option<crate::layout::StringifiedLayout>,
     theme_files: BTreeMap<std::path::PathBuf, String>,
-    tab_actions: Vec<String>,
+    layout_actions: Vec<String>,
+    plugin_locations: Vec<String>,
 }
 
-/// A NewTab action can inherit its name and focus from another layout. Keep the
-/// actual editor spelling, in stable binding and menu order, without building a snapshot.
-fn tab_actions(config: &Config) -> Vec<String> {
+/// NewTab can inherit its name and focus, and SwitchSession can resolve a
+/// builtin name to a file. Keep their editor spellings in binding and menu order.
+fn layout_actions(config: &Config) -> Vec<String> {
     use yinz_types::input::actions::Action;
     let bindings = config
         .keybinds
@@ -1285,12 +1286,59 @@ fn tab_actions(config: &Config) -> Vec<String> {
         .into_values()
         .chain(menus)
         .flatten()
-        .filter(|action| matches!(action, Action::NewTab { .. }))
+        .filter(|action| {
+            matches!(
+                action,
+                Action::NewTab { .. }
+                    | Action::SwitchSession {
+                        layout: Some(_),
+                        ..
+                    }
+            )
+        })
         .map(|action| match crate::kdl::action::to_kdl(action) {
             Ok(node) => node.to_string(),
             Err(_) => format!("{action:?}"),
         })
         .collect()
+}
+
+/// Relative file selectors switch between plugin-directory fallback and an
+/// absolute URL as files appear and disappear, even on an unchanged live Config.
+pub fn relative_plugin_locations(config: &Config) -> Vec<String> {
+    use yinz_types::input::{actions::Action, layout::RunPluginOrAlias};
+
+    let bindings = config.keybinds.0.values().flat_map(|keys| keys.values());
+    let menus = config.context_menu.items().iter().map(|item| &item.actions);
+    let launches = bindings
+        .chain(menus)
+        .flatten()
+        .filter_map(|action| match action {
+            Action::LaunchPlugin { plugin, .. } | Action::LaunchOrFocusPlugin { plugin, .. } => {
+                Some(plugin)
+            },
+            _ => None,
+        });
+    let direct = config
+        .background_plugins
+        .iter()
+        .chain(config.hooks.inner().values())
+        .chain(launches)
+        .filter_map(|entry| match entry {
+            RunPluginOrAlias::RunPlugin(plugin) => Some(plugin),
+            RunPluginOrAlias::Alias(_) => None,
+        });
+    let mut locations: Vec<_> = config
+        .plugins
+        .aliases
+        .values()
+        .chain(direct)
+        .filter(|plugin| plugin.relative_path.is_some())
+        .map(|plugin| plugin.location_for_serialization())
+        .collect();
+    // Key bindings live in hash maps.
+    locations.sort_unstable();
+    locations
 }
 
 fn disk_failure(
@@ -1375,7 +1423,8 @@ impl Disk {
             primary,
             layout: None,
             theme_files: BTreeMap::new(),
-            tab_actions: Vec::new(),
+            layout_actions: Vec::new(),
+            plugin_locations: Vec::new(),
         };
         // A drop-in can depend on a theme from the primary directory even after a
         // previous drop-in switched directories. Replay the same captured layers as
@@ -1408,12 +1457,17 @@ impl Disk {
             None => configured,
         };
         disk.layout = layout;
-        disk.tab_actions = tab_actions(&configured);
+        disk.layout_actions = layout_actions(&configured);
+        disk.plugin_locations = relative_plugin_locations(&configured);
         // Preview merges external themes before the overlays and again after the layout.
-        let directories = [primary_themes, configured.options.theme_dir]
-            .map(|path| path.unwrap_or_else(|| dir.join("themes")));
+        let default_dir = dir.join("themes");
+        let directories = [
+            primary_themes.as_ref(),
+            configured.options.theme_dir.as_ref(),
+        ];
         for theme_dir in directories
-            .iter()
+            .into_iter()
+            .map(|path| path.unwrap_or(&default_dir))
             .collect::<std::collections::BTreeSet<_>>()
         {
             match std::fs::read_dir(theme_dir) {
@@ -1429,8 +1483,18 @@ impl Disk {
                         }
                     }
                 },
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {},
-                Err(e) => return Err(WriteFailure::input("read", theme_dir, e)),
+                // An explicit directory is required even if its path
+                // coincides with the optional default directory.
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::NotFound
+                        && !directories.contains(&Some(theme_dir)) => {},
+                Err(e) => {
+                    return Err(WriteFailure::config(
+                        "themes",
+                        theme_dir,
+                        ConfigError::ThemeDirectory(e, theme_dir.clone()),
+                    ))
+                },
             }
         }
         Ok(disk)

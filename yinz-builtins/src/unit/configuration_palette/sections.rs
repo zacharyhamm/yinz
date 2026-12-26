@@ -455,6 +455,32 @@ fn saved(editor: &Editor) -> &[Node] {
 }
 
 #[test]
+fn background_plugin_ordinals_cannot_hide_a_numeric_alias() {
+    let foo = |value| section("foo", vec![variable("example", value)]);
+    let mut state = with("load_plugins", vec![leaf("2:foo"), foo("x"), foo("y")]);
+    for layer in state.clients.values_mut().chain([&mut state.saved]) {
+        layer[0].children.extend([
+            location("foo", "yinz:link"),
+            location("2:foo", "yinz:status-bar"),
+        ]);
+    }
+    let mut editor = Editor::open(state, "load_plugins");
+    let initial = editor.view["actions"].as_array().unwrap().clone();
+    for (id, name, options) in [
+        ("plugin:1:2:foo", "2:foo", ""),
+        ("plugin:foo", "foo", "example x"),
+        ("plugin:2:foo", "foo", "example y"),
+    ] {
+        assert!(initial.iter().any(|row| row["id"] == id));
+        assert!(editor.search("foo").iter().any(|found| found == id));
+        editor.choose(id);
+        assert_eq!(editor.title(), format!("Background plugins / {name}"));
+        assert_eq!(editor.field("options")["initialValue"], options);
+        editor.esc();
+    }
+}
+
+#[test]
 fn background_entries_for_one_plugin_have_rows_of_their_own() {
     let long = "x".repeat(200);
     let state = with(
@@ -1455,6 +1481,27 @@ fn overlay_tabs_have_a_name_and_a_place() {
         entries(&editor),
         [tab("yinz:web", "Phone"), tab("yinz:link", "Links")]
     );
+}
+
+#[test]
+fn plugin_picker_prefers_an_alias_named_like_a_builtin() {
+    let mut state = with("plugin_text_sizes", vec![]);
+    let name = "yinz:multiple-select";
+    for layer in state.clients.values_mut().chain([&mut state.saved]) {
+        layer[0].children.push(location(name, "yinz:status-bar"));
+    }
+    let mut editor = Editor::open(state, "plugin_text_sizes");
+    editor.choose("add");
+    let initial = editor.view["actions"].as_array().unwrap();
+    assert!(initial.iter().any(|row| row["id"] == "file"));
+    let id = format!("plugin:{name}");
+    let rows: Vec<_> = initial.iter().filter(|row| row["id"] == id).collect();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["cells"][1], "yinz:status-bar");
+    editor.choose(&id);
+    assert!(editor.description().contains("A bar with one row"));
+    editor.submit(json!({"size": "80% (compact)"}));
+    assert_eq!(entries(&editor), [variable(name, "compact")]);
 }
 
 #[test]

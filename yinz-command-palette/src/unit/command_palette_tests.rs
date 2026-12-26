@@ -852,6 +852,37 @@ fn confirmation_defaults_to_cancel_and_requires_explicit_selection() {
 }
 
 #[test]
+fn renewed_configuration_confirmation_cancels_to_the_theme_page() {
+    for cancel in [BareKey::Enter, BareKey::Esc] {
+        let mut palette = palette();
+        palette.push_view(1, "Theme colors / mine".into());
+        for id in [2, 3] {
+            let title = "Remove the theme mine?";
+            palette.push_view(id, title.into());
+            palette.open_form(Form::new(
+                "remove".into(),
+                title.into(),
+                vec![],
+                "Remove theme",
+                true,
+            ));
+            if id == 2 {
+                key(&mut palette, BareKey::Down);
+                assert!(matches!(
+                    palette.handle_key(KeyWithModifier::new(BareKey::Enter)),
+                    Outcome::Submit { .. }
+                ));
+                // Reply::Return with a replacement confirmation.
+                assert!(palette.return_to(1));
+            }
+        }
+        key(&mut palette, cancel);
+        assert_eq!(palette.view(), 1);
+        assert!(palette.frame.form().is_none());
+    }
+}
+
+#[test]
 fn clicking_uses_scrolled_geometry() {
     let mut palette = palette();
     palette.set_query(" ".into());

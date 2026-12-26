@@ -260,11 +260,11 @@ pub(super) fn pick(
         let shown = |name: &str| Shown::new(snapshot, &site.client, name);
         let entries = opened.entries().iter().map(|entry| entry.node().name);
         let listed: Vec<_> = names.iter().cloned().chain(entries).collect();
-        let listed: Vec<_> = listed.iter().map(|name| shown(name).location).collect();
+        let locations: Vec<_> = listed.iter().map(|name| shown(name).location).collect();
         let built_in = text::PLUGINS_BUILT_IN.iter().map(|plugin| plugin.name);
         let built_in = built_in.filter(|name| *name != DEVELOPER_TEST);
         let built_in = built_in.map(|name| format!("{BUILT_IN}{name}"));
-        names.extend(built_in.filter(|location| !listed.contains(location)));
+        names.extend(built_in.filter(|name| !listed.contains(name) && !locations.contains(name)));
         for name in names {
             if opened.entry(&name).is_some() {
                 continue;

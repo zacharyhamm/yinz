@@ -87,8 +87,12 @@ pub(super) fn background(host: &mut Host<'_>, site: &Site) -> Response {
                     None => shown.label.clone(),
                 };
                 let earlier = entries[..index].iter().filter(|other| other.name == *name);
+                // A selector like "2:foo" would otherwise name the second "foo".
+                // Include the first ordinal too when a selector starts with a digit.
                 let id = match earlier.count() {
-                    0 => format!("plugin:{name}"),
+                    0 if !name.starts_with(|c: char| c.is_ascii_digit()) => {
+                        format!("plugin:{name}")
+                    },
                     earlier => format!("plugin:{}:{name}", earlier + 1),
                 };
                 let (site, entry) = (site.clone(), entry.clone());
