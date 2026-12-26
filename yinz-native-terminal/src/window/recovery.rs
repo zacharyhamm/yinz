@@ -28,9 +28,7 @@ use yinz_client::remote_failure::{
     with_host_key_hint, BootstrapCategory, BootstrapError, ConnectionFailure, FailureKind,
 };
 use yinz_client::remote_recovery::{Backoff, ATTEMPT_TIMEOUT, WRITE_TIMEOUT};
-use yinz_client::remote_sessions::{
-    PreparedRemote, RemoteTarget, TunnelStatus, CONNECT_BUDGET, CONTACT_LOST_AFTER,
-};
+use yinz_client::remote_sessions::{PreparedRemote, RemoteTarget, TunnelStatus, CONNECT_BUDGET};
 
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -87,13 +85,13 @@ impl SuspendDetector {
 }
 
 /// How long the current attachment's tunnel has heard nothing from its relay, time asleep
-/// included. The helper reports only that contact is lost, after [`CONTACT_LOST_AFTER`] awake, so
-/// this counts from the last tick that still read contact.
+/// included. Add the live helper's detection delay to time since the last poll
+/// that still read contact. A legacy relay can shorten that delay.
 #[derive(Default)]
 pub(super) struct Silence {
     last_contact: Option<Instant>,
-    /// Whether the tunnel has reported lost contact since.
-    lost: bool,
+    /// Awake silence already counted by the helper when it reported the loss.
+    lost: Option<Duration>,
     slept: Duration,
     /// When the last sleep in `slept` was sampled.
     slept_at: Option<Instant>,
@@ -106,18 +104,18 @@ impl Silence {
     }
 
     /// Take over what the tunnel reports at `now`.
-    fn read(&mut self, in_contact: bool, now: Instant) {
+    fn read(&mut self, in_contact: bool, delay: Duration, now: Instant) {
         if !in_contact {
-            self.lost = true;
+            self.lost = Some(delay);
             self.last_contact.get_or_insert(now);
             return;
         }
         // After waking without a network the tunnel still reads as in contact until its helper has
         // been awake long enough. A sleep older than that was followed by contact.
         let may_be_silent = self.slept_at.is_some_and(|slept_at| {
-            now.saturating_duration_since(slept_at) <= CONTACT_LOST_AFTER + SUSPEND_POLL
+            now.saturating_duration_since(slept_at) <= delay + SUSPEND_POLL
         });
-        if self.lost || !may_be_silent {
+        if self.lost.is_some() || !may_be_silent {
             *self = Self::default();
         }
         self.last_contact = Some(now);
@@ -125,13 +123,13 @@ impl Silence {
 
     /// The last tick that read contact, or the first that did not; `None` while in contact.
     pub(super) fn since(&self) -> Option<Instant> {
-        self.last_contact.filter(|_| self.lost)
+        self.last_contact.filter(|_| self.lost.is_some())
     }
 
     /// `None` while in contact.
     fn duration(&self, now: Instant) -> Option<Duration> {
         let awake = now.saturating_duration_since(self.since()?);
-        Some(CONTACT_LOST_AFTER + awake + self.slept)
+        Some(self.lost? + awake + self.slept)
     }
 }
 
@@ -255,9 +253,14 @@ impl StagedRemote {
         let Some(ParkedTransport::Quic(silence)) = &mut self.parked_transport else {
             return;
         };
-        let status = self.opening.as_ref().and_then(RemoteOpening::tunnel_status);
-        if let Some(status @ (TunnelStatus::ContactLost | TunnelStatus::InContact)) = status {
-            silence.read(status == TunnelStatus::InContact, now);
+        let status = self
+            .opening
+            .as_ref()
+            .and_then(RemoteOpening::tunnel_contact);
+        if let Some((status @ (TunnelStatus::ContactLost | TunnelStatus::InContact), delay)) =
+            status
+        {
+            silence.read(status == TunnelStatus::InContact, delay, now);
         }
     }
 }
@@ -547,12 +550,12 @@ impl RemoteOpening {
         self.cancelled.store(true, Ordering::Release);
     }
 
-    pub(super) fn tunnel_status(&self) -> Option<TunnelStatus> {
+    pub(super) fn tunnel_contact(&self) -> Option<(TunnelStatus, Duration)> {
         self.forward
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .as_ref()
-            .and_then(PreparedRemote::tunnel_status)
+            .and_then(PreparedRemote::tunnel_contact)
     }
 
     /// Move the forward out, for the window to own once it adopts the attachment.
@@ -936,7 +939,7 @@ impl App {
             reattach: self.recovery.as_ref()?.reattach.clone(),
             settings: self.settings_for(&host),
         };
-        let transport = if self.tunnel_status().is_some() {
+        let transport = if self.tunnel_contact().is_some() {
             ParkedTransport::Quic(std::mem::take(&mut self.recovery.as_mut()?.silence))
         } else {
             ParkedTransport::Ssh
@@ -1222,8 +1225,8 @@ impl App {
 
     /// What the helper of the owned forward last reported; `None` over SSH. This and not the
     /// configured transport tells them apart, because a QUIC window can fall back to SSH.
-    fn tunnel_status(&self) -> Option<TunnelStatus> {
-        self.prepared.as_ref()?.tunnel_status()
+    fn tunnel_contact(&self) -> Option<(TunnelStatus, Duration)> {
+        self.prepared.as_ref()?.tunnel_contact()
     }
 
     /// Sample the suspend detector; a sleep loses a recoverable attachment over SSH. A QUIC
@@ -1259,7 +1262,7 @@ impl App {
             return;
         };
         recovery.silence.add_sleep(slept, now);
-        if self.tunnel_status().is_none() && self.recoverable() {
+        if self.tunnel_contact().is_none() && self.recoverable() {
             self.lose_connection(
                 "the machine was suspended; its SSH forward may be stale".into(),
                 now,
@@ -1283,7 +1286,7 @@ impl App {
         if !self.recoverable() {
             return;
         }
-        let Some(status) = self.tunnel_status() else {
+        let Some((status, delay)) = self.tunnel_contact() else {
             return;
         };
         match status {
@@ -1291,7 +1294,7 @@ impl App {
                 if let Some(recovery) = &mut self.recovery {
                     recovery
                         .silence
-                        .read(status == TunnelStatus::InContact, now);
+                        .read(status == TunnelStatus::InContact, delay, now);
                 }
             },
             TunnelStatus::Ended => match self.server_end_in_stream() {

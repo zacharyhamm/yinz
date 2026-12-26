@@ -6,7 +6,7 @@ use yinz_config::config::Config;
 use yinz_runtime::errors::prelude::*;
 use yinz_types::{
     data::{ClientId, SessionConnection},
-    input::native_terminal::{RemoteTransport, TerminalConfig},
+    input::native_terminal::{QuicKeepAlive, RemoteTransport, TerminalConfig},
     update_client::{NativeGrant, NATIVE_REMOTE_TARGET_REVISION, NATIVE_RESUME_REVISION},
 };
 
@@ -61,6 +61,14 @@ pub(crate) struct RemoteResumeTarget {
     /// exact support report, so raising it would stop running windows from updating here.
     #[serde(default, skip_serializing_if = "is_ssh")]
     pub transport: RemoteTransport,
+    /// Independent of the potentially reloaded terminal settings. Leave out the
+    /// default so existing records still round-trip without another field.
+    #[serde(default, skip_serializing_if = "is_default_keep_alive")]
+    pub quic_keep_alive_ms: QuicKeepAlive,
+}
+
+fn is_default_keep_alive(interval: &QuicKeepAlive) -> bool {
+    *interval == QuicKeepAlive::default()
 }
 
 fn is_ssh(transport: &RemoteTransport) -> bool {
@@ -69,12 +77,17 @@ fn is_ssh(transport: &RemoteTransport) -> bool {
 
 impl RemoteResumeTarget {
     pub(crate) fn new(host: String, settings: crate::remote::RemoteSettings) -> Self {
-        let crate::remote::RemoteSettings { env, transport } = settings;
+        let crate::remote::RemoteSettings {
+            env,
+            transport,
+            quic_keep_alive_ms,
+        } = settings;
         Self {
             revision: NATIVE_REMOTE_TARGET_REVISION,
             host,
             env,
             transport,
+            quic_keep_alive_ms,
         }
     }
 }

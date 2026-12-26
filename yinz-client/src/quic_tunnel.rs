@@ -27,6 +27,7 @@ use yinz_runtime::{
 };
 use yinz_tunnel::{Fingerprint, HelperStatus, Identity};
 use yinz_types::envs::EnvironmentVariables;
+use yinz_types::input::native_terminal::QuicKeepAlive;
 
 /// `ssh -G` only reads configuration, but that can run commands.
 const CONFIGURATION_LIMIT: Duration = Duration::from_secs(10);
@@ -45,6 +46,8 @@ pub(crate) struct Tunnel<'a> {
     pub session: &'a str,
     /// The `yinz` executable that runs the local end.
     pub helper: &'a Path,
+    /// None when the host cannot take the flag.
+    pub keep_alive: Option<QuicKeepAlive>,
     pub env: &'a EnvironmentVariables,
     pub cancelled: &'a AtomicBool,
     pub deadline: Instant,
@@ -69,9 +72,12 @@ macro_rules! done {
 impl Tunnel<'_> {
     /// A probed forward to the session, or `None` if the caller has to use `ssh -L`. By then the
     /// reason is logged, and no relay and no helper of this attempt is left.
-    pub(crate) fn open(&self) -> Result<Option<HostForward>> {
+    pub(crate) fn open(&self) -> Result<Option<(HostForward, Duration)>> {
         match self.attempt()? {
-            Stage::Done(forward) => Ok(Some(forward)),
+            Stage::Done(forward) => Ok(Some((
+                forward,
+                yinz_tunnel::contact_lost_after(self.effective_keep_alive().millis()),
+            ))),
             Stage::Fallback(reason) => {
                 self.check()?;
                 log::warn!(
@@ -81,6 +87,10 @@ impl Tunnel<'_> {
                 Ok(None)
             },
         }
+    }
+
+    fn effective_keep_alive(&self) -> QuicKeepAlive {
+        self.keep_alive.unwrap_or(QuicKeepAlive::LEGACY)
     }
 
     fn attempt(&self) -> Result<Stage<HostForward>> {
@@ -199,9 +209,14 @@ impl Tunnel<'_> {
             &REMOTE_BOOTSTRAP_VERSION.to_string(),
             "--client-fingerprint",
             &client.to_string(),
-            "--",
-            self.session,
         ];
+        let mut args = args.to_vec();
+        let interval;
+        if let Some(keep_alive) = self.keep_alive {
+            interval = keep_alive.millis().to_string();
+            args.extend(["--keep-alive-ms", &interval]);
+        }
+        args.extend(["--", self.session]);
         // Otherwise a user's `StdinNull yes` would abandon every relay.
         let command = ssh_command_with(&["-o", "StdinNull=no"], self.host, &args, self.env)?;
         let started = HeldSsh::start(command, Some(self.cancelled), self.within(RELAY_LIMIT))
@@ -256,6 +271,10 @@ impl Tunnel<'_> {
         command
             .args(["remote-tunnel", "--relay", &relay.to_string()])
             .args(["--relay-fingerprint", &fingerprint.to_string()])
+            .args([
+                "--keep-alive-ms",
+                &self.effective_keep_alive().millis().to_string(),
+            ])
             .arg("--socket")
             .arg(&socket);
         let (mut helper, first) = HostForward::start_tunnel(

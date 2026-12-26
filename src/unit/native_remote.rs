@@ -237,6 +237,7 @@ fn reattach_reuses_the_launch_environment_and_attaches_by_name() {
             [("PATH".into(), "/captured/bin".into())].into(),
         ),
         transport: RemoteTransport::Quic,
+        quic_keep_alive_ms: "1555".parse().unwrap(),
     };
     assert!(settings.set(captured.clone()).is_ok());
     for name in ["demo", "renamed"] {
@@ -294,10 +295,15 @@ fn remote_transport_is_read_from_the_windows_own_configuration() {
             RemoteSettings {
                 env: env.clone(),
                 transport,
+                quic_keep_alive_ms: Default::default(),
             },
             "{setting:?}"
         );
     }
+    let custom = read("terminal { remote_transport \"quic\"; quic_keep_alive_ms 1555; }").unwrap();
+    assert_eq!(custom.quic_keep_alive_ms.millis(), 1555);
+    let error = read("terminal { quic_keep_alive_ms 499; }").unwrap_err();
+    assert!(format!("{error:#}").contains("500 to 30000"), "{error:#}");
     // An unknown value reaches the launch's startup error, naming both values.
     let error = read("terminal { remote_transport \"tcp\"; }").unwrap_err();
     assert!(
@@ -392,6 +398,7 @@ fn every_native_route_connects_with_the_captured_transport() {
         build_version: None,
         contract_version: CLIENT_SERVER_CONTRACT_VERSION,
         bootstrap_version: REMOTE_BOOTSTRAP_VERSION,
+        supports_quic_keep_alive: true,
     })
     .unwrap();
     yinz_test_support::write_warm_script(
@@ -501,6 +508,7 @@ fn interrupted_probe_classifies_ssh_diagnostics_without_the_session_label() {
         build_version: None,
         contract_version: CLIENT_SERVER_CONTRACT_VERSION,
         bootstrap_version: REMOTE_BOOTSTRAP_VERSION,
+        supports_quic_keep_alive: true,
     };
     std::fs::write(
         root.join("endpoint"),

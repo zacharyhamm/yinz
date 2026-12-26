@@ -298,6 +298,7 @@ pub(super) fn launch_settings() -> crate::RemoteSettings {
             [("SSH_AUTH_SOCK".into(), "/launch/agent.sock".into())].into(),
         ),
         transport: RemoteTransport::Ssh,
+        quic_keep_alive_ms: Default::default(),
     }
 }
 
@@ -516,6 +517,7 @@ fn a_switch_asks_the_launcher_for_its_host_with_the_current_settings() {
     let settings = crate::RemoteSettings {
         env,
         transport: RemoteTransport::Quic,
+        quic_keep_alive_ms: Default::default(),
     };
     assert_eq!(route::asked(), [("other".to_owned(), settings)]);
     let budget = yinz_client::remote_sessions::CONNECT_BUDGET;

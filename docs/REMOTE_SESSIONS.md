@@ -96,11 +96,9 @@ The directory is usually `~/.cache/yinz` on Linux and
   from a held key, release it and press it again after the repaint. Each replacement releases
   the forward it replaces. Hiding, minimizing
   or throttling a window is not mistaken for a loss, and a hidden window whose forward drops still
-  reconnects. Retries reuse the host argument, and the environment settings and
-  [`remote_transport`](native-terminal.md#remote-transport) from this machine's Yinz
-  configuration, that the connection on screen was opened with: those read at launch, or, after
-  the window has moved to another host, those read for that
-  switch. Recovery always follows the host of the session on screen, and does not run once the
+  reconnects. Retries reuse the host argument, environment, [`remote_transport`](native-terminal.md#remote-transport)
+  and `quic_keep_alive_ms` captured locally at launch or when the window switched hosts.
+  Recovery always follows the host of the session on screen, and does not run once the
   window has switched to a session on this machine. With `remote_transport "quic"`, each retry prepares a new
   [tunnel](#quic-tunnel). A tunnel that loses contact is given up to 10 minutes to resume, and
   until then the window [shows a notice](#when-the-tunnel-goes-silent) instead of this overlay. Each new SSH process reads the current OpenSSH configuration, so changes to a host alias or
@@ -253,10 +251,32 @@ panes stay on SSH.
 ```kdl
 terminal {
     remote_transport "quic"
+    quic_keep_alive_ms 5000
 }
 ```
 
-Set it in the Yinz configuration of the machine the window runs on. A window reads it when it opens.
+Set these on the machine displaying the window. Yinz captures them when you launch the
+window or pick a host and reuses them on reconnect and update restart.
+
+**Idle traffic and recovery.** `quic_keep_alive_ms` sets the idle ping interval for both
+ends. It accepts a plain integer from 500 to 30000 milliseconds and defaults to **5000**.
+A longer interval saves data but delays detection of a silent path. Recovery can take
+several ping intervals, especially when the host has output waiting and needs to learn
+your new address. For the previous fast recovery, set `quic_keep_alive_ms 500`.
+
+One Linux loopback test with simulated 10 and 100 ms round trips and no random loss
+measured the following. Idle figures are UDP payloads **per direction** over 20 seconds.
+Recovery times start when the path returns after a simulated five-minute cut.
+
+| Interval | Idle datagrams | Idle bytes | First queued bytes, either way | Host writes first after address change |
+|---|---|---|---|---|
+| 500 ms | 35–38 | 1143–1251 | 0.19–0.56 s | 0.28–0.56 s |
+| 5000 ms | 4 | 134 | 1.18–9.34 s | 1.23–2.80 s |
+
+These are sample times. Loss and the timing of the next probe can change them.
+During SSH bootstrap the host advertises whether its relay accepts the interval.
+If either end predates this setting but supports the tunnel, both use 500 ms.
+A host without a relay still uses SSH forwarding.
 
 SSH is still required. It authenticates you, bootstraps the session as for any other window, and
 starts the tunnel's remote end with the hidden command `yinz remote-relay`. The window then starts
@@ -380,11 +400,13 @@ yinz --config FILE terminal --remote HOST
 #### When the tunnel goes silent
 
 If the network goes away, or the relay or its host stops without closing the connection, the window
-keeps its last screen and stays attached for up to 10 minutes. After 3 seconds without contact, a
-small notice at the top left says:
+keeps its last screen and stays attached for up to 10 minutes. The helper reports silence
+after one keep-alive interval plus 2.5 seconds, rounded up to a 250 ms check. That is
+7.5 seconds by default or 3 seconds at 500 ms. The window shows a notice at the top left
+with the elapsed time in whole seconds. Here is how it looks after eight seconds.
 
 ```text
-No contact with HOST for 3 s
+No contact with HOST for 8 s
 Typing will be sent when the link returns.
 ```
 
@@ -428,10 +450,10 @@ slept decides what happens next:
 - **Under 10 minutes.** The window stays attached. The relay waits that long for its client, and the
   tunnel resumes once the network is back.
 - **10 minutes or more.** The relay has exited. The local end of the tunnel notices once it has been
-  awake for a few seconds without an answer, and the window then reconnects. Input typed between
+  awake without an answer for the contact warning delay, and the window then reconnects. Input typed between
   waking and that reconnect is lost.
 
-If the tunnel has not resumed about 3 seconds after waking, the window shows the
+If silence lasts through the warning delay after waking, the window shows the
 [notice](#when-the-tunnel-goes-silent) until it does. Its number includes the time asleep, unless
 the machine slept for less than 5 seconds. The number is also too high if the network was back for a
 moment after waking, or if the window was hidden or throttled and read the tunnel's status late.

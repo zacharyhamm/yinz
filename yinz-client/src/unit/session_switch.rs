@@ -541,6 +541,7 @@ fn blocked_ssh(root: &std::path::Path, phase: &str) -> std::fs::File {
         build_version: Some(yinz_runtime::consts::VERSION.into()),
         contract_version: yinz_runtime::consts::CLIENT_SERVER_CONTRACT_VERSION,
         bootstrap_version: yinz_runtime::consts::REMOTE_BOOTSTRAP_VERSION,
+        supports_quic_keep_alive: true,
     })
     .unwrap();
     yinz_test_support::write_warm_script(
@@ -2309,6 +2310,7 @@ impl SwitchFixture {
             build_version: None,
             contract_version: yinz_runtime::consts::CLIENT_SERVER_CONTRACT_VERSION,
             bootstrap_version: yinz_runtime::consts::REMOTE_BOOTSTRAP_VERSION,
+            supports_quic_keep_alive: true,
         };
         std::fs::write(
             dir.path().join("endpoint"),

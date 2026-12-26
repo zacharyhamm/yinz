@@ -683,6 +683,29 @@ fn native_resume_remote_transport_is_recorded_and_defaults_to_ssh() {
     let decoded = decode(&value).unwrap();
     decoded.validate().unwrap();
     assert_eq!(decoded.remote.unwrap().transport, RemoteTransport::Quic);
+    assert!(value["remote"].get("quic_keep_alive_ms").is_none());
+    assert_eq!(
+        decode(&value)
+            .unwrap()
+            .remote
+            .unwrap()
+            .quic_keep_alive_ms
+            .millis(),
+        5000
+    );
+    quic.remote.as_mut().unwrap().quic_keep_alive_ms = "1500".parse().unwrap();
+    let mut custom = serde_json::to_value(&quic).unwrap();
+    assert_eq!(
+        decode(&custom)
+            .unwrap()
+            .remote
+            .unwrap()
+            .quic_keep_alive_ms
+            .millis(),
+        1500
+    );
+    custom["remote"]["quic_keep_alive_ms"] = 0.into();
+    assert!(decode(&custom).is_err());
     value["remote"]["transport"] = "tcp".into();
     assert!(decode(&value).is_err());
 

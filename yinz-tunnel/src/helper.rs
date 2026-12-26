@@ -58,13 +58,16 @@ const CHUNK: usize = 16 * 1024;
 /// How often to check whether datagrams still arrive.
 const CONTACT_TICK: Duration = Duration::from_millis(250);
 
-/// How many checks in a row without a datagram mean that contact is lost: 3 s. An idle relay sends a
-/// keep-alive or an ACK at least every 500 ms.
-const SILENT_TICKS: u32 = 12;
+/// Allow the full ping interval and the same 2.5 s of slack as at 500 ms.
+/// Round up because only whole checks count toward a report.
+fn silent_ticks(keep_alive_ms: u16) -> u32 {
+    (u32::from(keep_alive_ms) + 2500).div_ceil(CONTACT_TICK.as_millis() as u32)
+}
 
-/// How long nothing has arrived from the relay when [`HelperStatus::ContactLost`] is reported. Time
-/// that the machine slept meanwhile is not included.
-pub const CONTACT_LOST_AFTER: Duration = CONTACT_TICK.saturating_mul(SILENT_TICKS);
+/// Awake time without datagrams when the helper first reports lost contact.
+pub fn contact_lost_after(keep_alive_ms: u16) -> Duration {
+    CONTACT_TICK * silent_ticks(keep_alive_ms)
+}
 
 /// How long to wait after a failed accept, for example when the process has no descriptors left.
 const ACCEPT_RETRY: Duration = Duration::from_millis(100);
@@ -77,7 +80,7 @@ const NO_CODE: VarInt = VarInt::from_u32(0);
 pub enum HelperStatus {
     /// The relay has accepted this client and the socket accepts connections. Reported once, first.
     Ready,
-    /// Nothing has arrived from the relay for 3 s. Connections stay open and their input waits.
+    /// Nothing has arrived from the relay for [`contact_lost_after`]. Connections stay open and their input waits.
     ContactLost,
     /// Datagrams arrive again after [`ContactLost`](Self::ContactLost).
     ContactRestored,
@@ -136,6 +139,7 @@ pub async fn run_helper(
     relay_fingerprint: Fingerprint,
     identity: Identity,
     socket: &Path,
+    keep_alive_ms: u16,
     stop: impl Future<Output = ()>,
     mut report: impl FnMut(HelperStatus),
 ) -> anyhow::Result<()> {
@@ -143,8 +147,12 @@ pub async fn run_helper(
         SocketAddr::V4(_) => Ipv4Addr::UNSPECIFIED.into(),
         SocketAddr::V6(_) => Ipv6Addr::UNSPECIFIED.into(),
     };
-    let (endpoint, closing) =
-        closable_client(SocketAddr::new(wildcard, 0), identity, relay_fingerprint)?;
+    let (endpoint, closing) = closable_client(
+        SocketAddr::new(wildcard, 0),
+        identity,
+        relay_fingerprint,
+        keep_alive_ms,
+    )?;
     let mut stop = pin!(stop);
 
     let connected = tokio::select! {
@@ -170,6 +178,7 @@ pub async fn run_helper(
         &connection,
         &mut forwards,
         socket,
+        keep_alive_ms,
         stop,
         SystemTime::now,
         &mut report,
@@ -185,6 +194,7 @@ async fn serve(
     connection: &Connection,
     forwards: &mut JoinSet<()>,
     socket: &Path,
+    keep_alive_ms: u16,
     stop: impl Future<Output = ()>,
     wall: impl Fn() -> SystemTime,
     report: &mut impl FnMut(HelperStatus),
@@ -196,7 +206,7 @@ async fn serve(
         () = stop => return Ok(()),
         error = connection.closed() => error,
         error = accept_connections(&local.listener, connection, forwards) => error,
-        error = watch_contact(connection, wall, report) => error,
+        error = watch_contact(connection, keep_alive_ms, wall, report) => error,
     };
     Err(anyhow!(lost).context("Lost the connection"))
 }
@@ -341,6 +351,7 @@ struct Contact {
     seen: u64,
     /// Checks in a row without a new one.
     silent: u32,
+    lost_after: u32,
     /// The wall-clock times of the last two checks, the older one first.
     checks: [SystemTime; 2],
     /// The last datagram arrived at this wall-clock time or later.
@@ -348,10 +359,11 @@ struct Contact {
 }
 
 impl Contact {
-    fn new(wall: SystemTime, received: u64) -> Self {
+    fn new(wall: SystemTime, received: u64, keep_alive_ms: u16) -> Self {
         Self {
             seen: received,
             silent: 0,
+            lost_after: silent_ticks(keep_alive_ms),
             checks: [wall; 2],
             heard: wall,
         }
@@ -368,7 +380,7 @@ impl Contact {
             // socket, and the datagram is then counted by the second.
             self.heard = before_previous;
             self.seen = received;
-            let restored = self.silent >= SILENT_TICKS;
+            let restored = self.silent >= self.lost_after;
             self.silent = 0;
             return if restored {
                 Checked::Report(HelperStatus::ContactRestored)
@@ -377,14 +389,14 @@ impl Contact {
             };
         }
         self.silent = self.silent.saturating_add(1);
-        if self.silent < SILENT_TICKS {
+        if self.silent < self.lost_after {
             return Checked::Unchanged;
         }
         // It fails if the clock was set back. Quinn's own timer then decides alone.
         let unheard = wall.duration_since(self.heard).unwrap_or_default();
         if unheard >= IDLE_TIMEOUT {
             Checked::RelayGone
-        } else if self.silent == SILENT_TICKS {
+        } else if self.silent == self.lost_after {
             Checked::Report(HelperStatus::ContactLost)
         } else {
             Checked::Unchanged
@@ -395,13 +407,14 @@ impl Contact {
 /// Returns once the relay must have given up, see [`Contact`].
 async fn watch_contact(
     connection: &Connection,
+    keep_alive_ms: u16,
     wall: impl Fn() -> SystemTime,
     report: &mut impl FnMut(HelperStatus),
 ) -> ConnectionError {
     let received = || connection.stats().udp_rx.datagrams;
     let mut ticks = interval_at(Instant::now() + CONTACT_TICK, CONTACT_TICK);
     ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
-    let mut contact = Contact::new(wall(), received());
+    let mut contact = Contact::new(wall(), received(), keep_alive_ms);
     loop {
         ticks.tick().await;
         let now = wall();

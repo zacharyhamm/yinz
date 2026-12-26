@@ -1,6 +1,26 @@
 use super::*;
 
 #[test]
+fn quic_keep_alive_contact_delay_counts_awake_and_asleep_time() {
+    let mut silence = Silence::default();
+    let start = Instant::now();
+    let delay = Duration::from_millis(7500);
+    silence.read(true, delay, start);
+    silence.add_sleep(Duration::from_secs(60), start);
+    let report = start + delay;
+    silence.read(true, delay, report);
+    assert_eq!(silence.duration(report), None);
+    silence.read(false, delay, report);
+    assert_eq!(silence.duration(report), Some(Duration::from_millis(67500)));
+    silence.add_sleep(Duration::from_secs(10), report);
+    let later = report + Duration::from_millis(500);
+    assert_eq!(silence.duration(later), Some(Duration::from_secs(78)));
+    silence.read(true, delay, later);
+    silence.read(false, delay, later);
+    assert_eq!(silence.duration(later), Some(delay));
+}
+
+#[test]
 fn suspend_detection_compares_clocks_and_ignores_throttling() {
     let wall = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000);
     let now = Instant::now();

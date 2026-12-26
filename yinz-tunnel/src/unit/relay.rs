@@ -44,7 +44,7 @@ impl Relay {
         let pin = server_id.fingerprint();
         let socket = bind(Some(LOOPBACK.ip()), 0..=0).unwrap();
         let address = socket.local_addr().unwrap();
-        let listener = listen(socket, server_id, client_id.fingerprint()).unwrap();
+        let listener = listen(socket, server_id, client_id.fingerprint(), 500).unwrap();
         let (connected, sessions) = mpsc::unbounded_channel();
         let connect = wrap(Box::new(move || {
             let (session, socket) = UnixStream::pair()?;

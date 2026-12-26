@@ -91,6 +91,7 @@ fn endpoint() -> Endpoint {
         build_version: Some(VERSION.to_owned()),
         contract_version: CLIENT_SERVER_CONTRACT_VERSION,
         bootstrap_version: REMOTE_BOOTSTRAP_VERSION,
+        supports_quic_keep_alive: true,
     }
 }
 

@@ -73,6 +73,10 @@ struct Helper {
 
 impl Helper {
     fn start(relay: SocketAddr, pins: &mut Pins) -> Self {
+        Self::with_keep_alive(relay, pins, 500)
+    }
+
+    fn with_keep_alive(relay: SocketAddr, pins: &mut Pins, keep_alive_ms: u16) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let socket = dir.path().join("tunnel.sock");
         let (reports, statuses) = watch::channel(Vec::new());
@@ -86,7 +90,7 @@ impl Helper {
                 assert_eq!(path.exists(), !failed, "{status:?}");
                 reports.send_modify(|all: &mut Statuses| all.push((Instant::now(), status)));
             };
-            run_helper(relay, pin, identity, &path, stop, report).await
+            run_helper(relay, pin, identity, &path, keep_alive_ms, stop, report).await
         });
         Self {
             _dir: dir,
@@ -294,6 +298,7 @@ async fn an_existing_path_is_neither_replaced_nor_removed() {
             pins.relay_pin,
             pins.helper.take().unwrap(),
             &path,
+            500,
             pending(),
             |status| reported.push(status),
         ),
@@ -318,6 +323,59 @@ async fn a_relay_that_closes_ends_the_helper_with_its_reason() {
     let error = format!("{error:#}");
     assert!(error.contains("Lost the connection"), "{error}");
     assert!(error.contains("session ended"), "{error}");
+}
+
+/// Exercise the production endpoint constructors. A 500 ms ping from either end
+/// would mask a premature contact warning from the helper.
+#[tokio::test(start_paused = true)]
+async fn keep_alive_idle_tunnel_stays_in_contact_until_the_path_is_cut() {
+    let _ticker = ticker();
+    let mut pins = Pins::new();
+    let listener = crate::listen(
+        std::net::UdpSocket::bind(LOOPBACK).unwrap(),
+        pins.relay.take().unwrap(),
+        pins.helper_pin,
+        5000,
+    )
+    .unwrap();
+    let proxy = Proxy::new(
+        listener.endpoint.local_addr().unwrap(),
+        Shape::lossless(10),
+        0,
+    );
+    let mut helper = Helper::with_keep_alive(proxy.address(), &mut pins, 5000);
+    let relay = accept(&listener.endpoint).await;
+    assert_eq!(helper.status(1).await.1, HelperStatus::Ready);
+    // Let handshake ACKs settle, then stay idle through two real ping cycles.
+    sleep(Duration::from_secs(1)).await;
+    let before = relay.stats();
+    sleep(Duration::from_secs(10)).await;
+    let after = relay.stats();
+    for count in [
+        after.udp_tx.datagrams - before.udp_tx.datagrams,
+        after.udp_rx.datagrams - before.udp_rx.datagrams,
+    ] {
+        assert!((1..=4).contains(&count), "{count} datagrams");
+    }
+    assert_eq!(helper.reported(), [HelperStatus::Ready]);
+    // Start the cut immediately after a known response, independent of ping phase.
+    let (mut local, mut send, _recv) = helper.open(&relay, b"?").await;
+    send.write_all(b"!").await.unwrap();
+    within("the reply", local.read_exact(&mut [0]))
+        .await
+        .unwrap();
+    proxy.cut();
+    let cut = Instant::now();
+    let (lost, status) = helper.status(2).await;
+    assert_eq!(status, HelperStatus::ContactLost);
+    assert!(
+        (Duration::from_millis(7498)..Duration::from_secs(8)).contains(&(lost - cut)),
+        "{:?}",
+        lost - cut
+    );
+    proxy.restore(0);
+    assert_eq!(helper.status(3).await.1, HelperStatus::ContactRestored);
+    helper.stop().await;
 }
 
 /// No ticker after the start: nothing here is timed closely, and ten minutes of it would be slow.
@@ -726,7 +784,7 @@ async fn cut_for(rtt_ms: u64, cut: Duration, slept: Duration) -> (Instant, Insta
     let proxy = Proxy::new(relay.local_addr().unwrap(), Shape::lossless(rtt_ms), 0);
     let _ticker = ticker();
     let identity = pins.helper.take().unwrap();
-    let (endpoint, closing) = closable_client(LOOPBACK, identity, pins.relay_pin).unwrap();
+    let (endpoint, closing) = closable_client(LOOPBACK, identity, pins.relay_pin, 500).unwrap();
     let (connection, accepted) = tokio::join!(connect(&endpoint, proxy.address()), accept(&relay));
     let connection = connection.unwrap();
 
@@ -745,6 +803,7 @@ async fn cut_for(rtt_ms: u64, cut: Duration, slept: Duration) -> (Instant, Insta
         &connection,
         &mut forwards,
         &socket,
+        500,
         async { drop(stopped.await) },
         || wall.now(),
         &mut report,
@@ -769,7 +828,7 @@ async fn cut_for(rtt_ms: u64, cut: Duration, slept: Duration) -> (Instant, Insta
         local.shutdown().await.unwrap();
         assert_eq!(read_all(&mut recv).await.unwrap(), b"before during after");
         // Not a wait for a condition: a report that must not come would have come by then.
-        sleep(2 * SILENT_TICKS * CONTACT_TICK).await;
+        sleep(2 * silent_ticks(500) * CONTACT_TICK).await;
         stop.send(()).unwrap();
         (last, returned)
     };
@@ -848,7 +907,7 @@ async fn a_sleep_of_eleven_minutes_ends_the_helper_only_if_the_relay_is_silent()
     let proxy = Proxy::new(relay.local_addr().unwrap(), Shape::lossless(10), 0);
     let _ticker = ticker();
     let identity = pins.helper.take().unwrap();
-    let (endpoint, closing) = closable_client(LOOPBACK, identity, pins.relay_pin).unwrap();
+    let (endpoint, closing) = closable_client(LOOPBACK, identity, pins.relay_pin, 500).unwrap();
     let (connection, _accepted) = tokio::join!(connect(&endpoint, proxy.address()), accept(&relay));
     let connection = connection.unwrap();
     let dir = tempfile::tempdir().unwrap();
@@ -862,12 +921,13 @@ async fn a_sleep_of_eleven_minutes_ends_the_helper_only_if_the_relay_is_silent()
         &connection,
         &mut forwards,
         &socket,
+        500,
         pending(),
         || wall.now(),
         &mut report,
     ));
     // Not a wait for a condition: the end that must not come would have come by then.
-    let live = 2 * SILENT_TICKS * CONTACT_TICK;
+    let live = 2 * silent_ticks(500) * CONTACT_TICK;
     assert!(timeout(live, &mut serving).await.is_err());
     wall.sleep(11 * MINUTE);
     let ended = timeout(live, &mut serving).await;
@@ -901,7 +961,7 @@ impl Checks {
     fn new() -> Self {
         let wall = SystemTime::UNIX_EPOCH + 1000 * MINUTE;
         let mut checks = Self {
-            contact: Contact::new(wall, 0),
+            contact: Contact::new(wall, 0, 500),
             wall,
             received: 0,
         };
@@ -932,6 +992,23 @@ impl Checks {
 const LOST: Checked = Checked::Report(HelperStatus::ContactLost);
 const RESTORED: Checked = Checked::Report(HelperStatus::ContactRestored);
 
+#[test]
+fn keep_alive_contact_reports_wait_for_the_interval_and_allow_for_an_ack() {
+    for (ms, delay) in [(500, 3000), (501, 3250), (5000, 7500), (30000, 32500)] {
+        assert_eq!(contact_lost_after(ms), Duration::from_millis(delay));
+        let mut checks = Checks::new();
+        checks.contact = Contact::new(checks.wall, checks.received, ms);
+        for _ in 0..3 {
+            checks.silent(u32::from(ms).div_ceil(250));
+            checks.live(1);
+        }
+        checks.silent(silent_ticks(ms) - 1);
+        assert_eq!(checks.check(0), LOST);
+        checks.silent(10);
+        assert_eq!(checks.check(1), RESTORED);
+    }
+}
+
 /// A datagram that arrived just before the sleep says nothing about the time after it. The first
 /// check after waking can run before the task that reads the socket.
 #[test]
@@ -942,7 +1019,7 @@ fn a_datagram_from_before_a_sleep_does_not_hide_it() {
             checks.wall += minutes * MINUTE;
             checks.silent(late);
             checks.live(1);
-            checks.silent(SILENT_TICKS - 1);
+            checks.silent(silent_ticks(500) - 1);
             assert_eq!(checks.check(0), expected, "{minutes} min, {late} late");
         }
     }
@@ -953,7 +1030,7 @@ fn a_sleep_that_the_relay_survived_leaves_no_trace() {
     let mut checks = Checks::new();
     checks.wall += 11 * MINUTE;
     checks.live(3);
-    checks.silent(SILENT_TICKS - 1);
+    checks.silent(silent_ticks(500) - 1);
     assert_eq!(checks.check(0), LOST);
     checks.silent(100);
     assert_eq!(checks.check(1), RESTORED);
@@ -963,7 +1040,7 @@ fn a_sleep_that_the_relay_survived_leaves_no_trace() {
 fn sleeps_without_a_datagram_between_them_add_up() {
     let mut checks = Checks::new();
     checks.wall += 6 * MINUTE;
-    checks.silent(SILENT_TICKS - 1);
+    checks.silent(silent_ticks(500) - 1);
     assert_eq!(checks.check(0), LOST);
     checks.silent(4);
     checks.wall += 6 * MINUTE;
@@ -974,7 +1051,7 @@ fn sleeps_without_a_datagram_between_them_add_up() {
 fn a_clock_that_is_set_back_ends_nothing() {
     let mut checks = Checks::new();
     checks.wall -= 60 * MINUTE;
-    checks.silent(SILENT_TICKS - 1);
+    checks.silent(silent_ticks(500) - 1);
     assert_eq!(checks.check(0), LOST);
     checks.silent(100);
     assert_eq!(checks.check(1), RESTORED);

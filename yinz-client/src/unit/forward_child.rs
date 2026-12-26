@@ -111,7 +111,7 @@ fn own_children(root: &Path) -> ! {
     };
     let prepare = |name: &str| {
         let (forward, pid, socket) = start(name);
-        let prepared = PreparedRemote::owning("host", SessionName::new(name), forward);
+        let prepared = PreparedRemote::owning("host", SessionName::new(name), forward, None);
         assert_eq!(prepared.socket(), socket);
         drop(prepared.connect().unwrap());
         (prepared, pid, socket)
@@ -149,7 +149,12 @@ fn own_children(root: &Path) -> ! {
     let (forward, _) =
         HostForward::start_tunnel("host", command, &socket, "identity", None, deadline).unwrap();
     ready(&socket);
-    let _tunnel = PreparedRemote::owning("host", SessionName::new("tunnel"), forward);
+    let _tunnel = PreparedRemote::owning(
+        "host",
+        SessionName::new("tunnel"),
+        forward,
+        Some(yinz_tunnel::contact_lost_after(500)),
+    );
 
     // Exiting skips destructors, so only the exit cleanup can release these three.
     let (forward, slot_pid, slot_socket) = start("slot-live");

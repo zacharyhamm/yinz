@@ -158,7 +158,10 @@ fn prepare_through(
         &root.join("sessions"),
         "box",
         RemoteTarget::Attach(name.into()),
-        Some(Path::new(env!("CARGO_BIN_EXE_yinz"))),
+        Some(yinz_client::remote_sessions::QuicTunnel {
+            helper: Path::new(env!("CARGO_BIN_EXE_yinz")),
+            keep_alive: Default::default(),
+        }),
         &env,
         deadline,
         cancelled,
@@ -175,6 +178,10 @@ fn a_session_is_reached_through_the_tunnel_without_an_ssh_forward() {
     let prepared = host.prepare(&never()).unwrap();
     assert_eq!(host.kinds(), ["bootstrap", "configuration", "relay"]);
     assert_eq!(prepared.session().as_str(), NAME);
+    assert_eq!(
+        prepared.tunnel_contact().unwrap().1,
+        Duration::from_millis(7500)
+    );
     assert_eq!(host.helpers().len(), 1);
     assert_eq!(relays(&host.fingerprint()).len(), 1);
     // Both are open before either is used.
@@ -404,8 +411,7 @@ while data := os.read(0, 1024):
     os.write(record, data)
 "#;
 
-/// The window, the helper, the relay and the session are the real ones. Takes over 3 s, because the
-/// helper reports lost contact only after 3 s of silence.
+/// The real window and both tunnel processes use the default 5 s keep-alive.
 #[test]
 fn a_window_delivers_input_typed_during_a_cut_once_and_in_order() {
     let session = Session::new();

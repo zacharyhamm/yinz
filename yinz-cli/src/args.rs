@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::ffi::OsString;
 use std::path::PathBuf;
 use yinz_types::geometry::{Direction, Resize};
+use yinz_types::input::native_terminal::QuicKeepAlive;
 use yinz_types::input::options::Options;
 use yinz_types::internal_ids::TabId;
 use yinz_types::internal_ids::TabNumber;
@@ -666,6 +667,9 @@ pub enum Command {
         /// future format is reported as a mismatch.
         #[clap(long)]
         client_fingerprint: String,
+        /// Older clients omit this and expect the original cadence.
+        #[clap(long, default_value = "500")]
+        keep_alive_ms: QuicKeepAlive,
         /// Set by the command when it starts itself again as the relay process.
         #[clap(long, hide = true)]
         detached: bool,
@@ -682,6 +686,9 @@ pub enum Command {
         /// SHA-256 digest of the relay's certificate, as 64 hex digits.
         #[clap(long, value_name = "HEX")]
         relay_fingerprint: String,
+        /// Match the relay even when launched by an older client.
+        #[clap(long, default_value = "500")]
+        keep_alive_ms: QuicKeepAlive,
         /// Absolute path of the Unix socket to create. It must not exist yet.
         #[clap(long, value_name = "PATH")]
         socket: PathBuf,

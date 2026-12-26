@@ -162,6 +162,7 @@ pub(crate) fn bootstrap(
         build_version: Some(VERSION.to_owned()),
         contract_version: CLIENT_SERVER_CONTRACT_VERSION,
         bootstrap_version: REMOTE_BOOTSTRAP_VERSION,
+        supports_quic_keep_alive: true,
     };
     let json = serde_json::to_string(&endpoint).context("encode remote endpoint")?;
     anyhow::ensure!(

@@ -21,7 +21,12 @@ use zeroize::Zeroizing;
 /// Several times what an identity takes.
 const IDENTITY_LINE_LIMIT: u64 = 16 * 1024;
 
-pub(crate) fn run(relay: SocketAddr, relay_fingerprint: &str, socket: &Path) -> Result<()> {
+pub(crate) fn run(
+    relay: SocketAddr,
+    relay_fingerprint: &str,
+    socket: &Path,
+    keep_alive_ms: u16,
+) -> Result<()> {
     let relay_fingerprint: Fingerprint = relay_fingerprint
         .parse()
         .context("invalid --relay-fingerprint")?;
@@ -36,7 +41,7 @@ pub(crate) fn run(relay: SocketAddr, relay_fingerprint: &str, socket: &Path) -> 
         .enable_all()
         .build()
         .context("start the tunnel's runtime")?
-        .block_on(serve(relay, relay_fingerprint, socket))
+        .block_on(serve(relay, relay_fingerprint, socket, keep_alive_ms))
 }
 
 /// Take SIGTERM, SIGINT and SIGHUP from here on. The future resolves at the first of them. Must be
@@ -55,7 +60,12 @@ pub(crate) fn termination() -> Result<impl Future<Output = ()>> {
     })
 }
 
-async fn serve(relay: SocketAddr, relay_fingerprint: Fingerprint, socket: &Path) -> Result<()> {
+async fn serve(
+    relay: SocketAddr,
+    relay_fingerprint: Fingerprint,
+    socket: &Path,
+    keep_alive_ms: u16,
+) -> Result<()> {
     let signalled = termination()?;
     tokio::pin!(signalled);
 
@@ -72,7 +82,16 @@ async fn serve(relay: SocketAddr, relay_fingerprint: Fingerprint, socket: &Path)
             _ = parent_gone => {},
         }
     };
-    run_helper(relay, relay_fingerprint, identity, socket, stop, report).await
+    run_helper(
+        relay,
+        relay_fingerprint,
+        identity,
+        socket,
+        keep_alive_ms,
+        stop,
+        report,
+    )
+    .await
 }
 
 /// Reads the identity, and then until stdin ends. This is a plain thread, because Tokio's stdin

@@ -305,12 +305,14 @@ const QUIC_HOOKS: crate::RemoteHooks = crate::RemoteHooks {
     reattach: |_, host, settings| {
         assert_eq!(host, "box");
         assert_eq!(settings.transport, RemoteTransport::Quic);
+        assert_eq!(settings.quic_keep_alive_ms.millis(), 1250);
         assert_ne!(settings.env, Default::default());
         Arc::new(|_, _, _| panic!("unexpected retry"))
     },
     prepare: |paths, host, target, settings, deadline, cancelled| {
         assert_eq!(host, "box");
         assert_eq!(settings.transport, RemoteTransport::Quic);
+        assert_eq!(settings.quic_keep_alive_ms.millis(), 1250);
         yinz_client::remote_sessions::prepare_remote(
             paths.socket_dir(),
             host,
@@ -340,6 +342,7 @@ fn explicit_host_discovers_once_and_bootstraps_only_the_chosen_target() {
         app.hooks = Some(QUIC_HOOKS);
         app.inventory_env = Arc::new(path_env(root.path()));
         app.settings.remote_transport = Some(RemoteTransport::Quic);
+        app.settings.quic_keep_alive_ms = Some("1250".parse().unwrap());
         let (tx, rx) = mpsc::channel();
         app.wake_reader = Arc::new(move |id| tx.send(id).is_ok());
         app.start_picker(vec![]).unwrap();
@@ -358,6 +361,7 @@ fn explicit_host_discovers_once_and_bootstraps_only_the_chosen_target() {
             crate::RemoteSettings {
                 env: path_env(root.path()),
                 transport: RemoteTransport::Quic,
+                quic_keep_alive_ms: "1250".parse().unwrap(),
             }
         );
         assert_eq!(rx.recv_timeout(default_timeout()), Ok(REMOTE_WAKE));
@@ -377,11 +381,11 @@ fn remote_transport_reload_keeps_the_attached_windows_capture() {
     let root = tempfile::tempdir().unwrap();
     listing_ssh(root.path(), &["one"]);
     let config = root.path().join("config.kdl");
-    let write = |path: &std::path::Path, transport: &str| {
+    let write = |path: &std::path::Path, transport: &str, ms: u16| {
         std::fs::write(
             &config,
             format!(
-                "env {{ PATH {:?}; }}\nterminal {{ system_fonts false; remote_transport {transport:?}; }}",
+                "env {{ PATH {:?}; }}\nterminal {{ system_fonts false; remote_transport {transport:?}; quic_keep_alive_ms {ms}; }}",
                 path.to_str().unwrap()
             ),
         )
@@ -399,7 +403,7 @@ fn remote_transport_reload_keeps_the_attached_windows_capture() {
         app.handle_message(ServerToClientMsg::ConfigFileUpdated, || panic!())
             .unwrap();
     };
-    write(root.path(), "quic");
+    write(root.path(), "quic", 1250);
     reload(&mut app);
     let (tx, rx) = mpsc::channel();
     app.wake_reader = Arc::new(move |id| tx.send(id).is_ok());
@@ -409,11 +413,12 @@ fn remote_transport_reload_keeps_the_attached_windows_capture() {
     let launched = crate::RemoteSettings {
         env: path_env(root.path()),
         transport: RemoteTransport::Quic,
+        quic_keep_alive_ms: "1250".parse().unwrap(),
     };
     assert_eq!(captured(&app), launched);
 
     let edited = root.path().join("edited");
-    write(&edited, "ssh");
+    write(&edited, "ssh", 5000);
     reload(&mut app);
     // The window read the edited file, and still keeps what it connected with.
     assert_eq!(app.settings.remote_transport, Some(RemoteTransport::Ssh));
@@ -423,6 +428,7 @@ fn remote_transport_reload_keeps_the_attached_windows_capture() {
     let target = app.remote_target().unwrap().unwrap();
     assert_eq!(target.transport, RemoteTransport::Quic);
     assert_eq!(target.env, launched.env);
+    assert_eq!(target.quic_keep_alive_ms, launched.quic_keep_alive_ms);
 
     let worker = app.picker_worker.take();
     app.finish_remote(&app.attachment.clone().unwrap(), worker);

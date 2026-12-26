@@ -123,6 +123,7 @@ fn editor_catalog_offers_every_native_terminal_field() {
         middle_click_paste,
         clipboard_publisher,
         remote_transport,
+        quic_keep_alive_ms,
         predictive_echo,
         button_pressed_depth,
         button_edge,
@@ -549,6 +550,14 @@ fn editor_catalog_defaults_match_the_terminal_and_web_models() {
     ] {
         assert_eq!(json!(default(name)), value, "{name}");
     }
+    assert_eq!(
+        default("terminal.quic_keep_alive_ms"),
+        terminal
+            .quic_keep_alive_ms
+            .unwrap_or_default()
+            .millis()
+            .to_string()
+    );
     assert_eq!(default("web.address"), web::DEFAULT_WEB_ADDRESS.to_string());
     assert_eq!(default("web.port"), web::DEFAULT_WEB_PORT.to_string());
     assert_eq!(default("web.plugin"), web::DEFAULT_WEB_PLUGIN);

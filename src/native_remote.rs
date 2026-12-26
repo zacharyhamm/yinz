@@ -115,6 +115,7 @@ pub(crate) fn read_settings(
         crate::remote_session::read_local_config(paths, opts).context("read SSH configuration")?;
     Ok(RemoteSettings {
         transport: config.terminal.remote_transport_or_default(),
+        quic_keep_alive_ms: config.terminal.quic_keep_alive_ms.unwrap_or_default(),
         env: config.env,
     })
 }
@@ -142,7 +143,10 @@ pub(crate) fn connect(
         sockets,
         host,
         target,
-        helper.as_deref(),
+        helper.as_deref().map(|helper| remote_sessions::QuicTunnel {
+            helper,
+            keep_alive: settings.quic_keep_alive_ms,
+        }),
         &settings.env,
         deadline,
         cancelled,

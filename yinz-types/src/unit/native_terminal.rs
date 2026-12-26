@@ -695,3 +695,25 @@ fn button_settings_are_left_out_when_unset() {
         );
     }
 }
+
+#[test]
+fn quic_keep_alive_omits_unset_and_validates_serialized_values() {
+    let unset = TerminalConfig::default();
+    assert_eq!(unset.quic_keep_alive_ms.unwrap_or_default().millis(), 5000);
+    assert!(serde_json::to_value(unset)
+        .unwrap()
+        .get("quic_keep_alive_ms")
+        .is_none());
+    for ms in [499, 500, 5000, 30000, 30001] {
+        let config =
+            serde_json::from_value::<TerminalConfig>(serde_json::json!({"quic_keep_alive_ms": ms}));
+        if (500..=30000).contains(&ms) {
+            assert_eq!(
+                serde_json::to_value(config.unwrap()).unwrap()["quic_keep_alive_ms"],
+                ms
+            );
+        } else {
+            assert!(config.is_err());
+        }
+    }
+}

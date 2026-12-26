@@ -455,6 +455,7 @@ fn main() {
         contract_version,
         bootstrap_version,
         client_fingerprint,
+        keep_alive_ms,
         detached,
         session_name,
     }) = &opts.command
@@ -464,6 +465,7 @@ fn main() {
             contract_version: *contract_version,
             bootstrap_version: *bootstrap_version,
             client_fingerprint,
+            keep_alive_ms: keep_alive_ms.millis(),
             session_name,
         };
         let result = if *detached {
@@ -480,10 +482,13 @@ fn main() {
     if let Some(Command::RemoteTunnel {
         relay,
         relay_fingerprint,
+        keep_alive_ms,
         socket,
     }) = &opts.command
     {
-        if let Err(error) = remote_tunnel::run(*relay, relay_fingerprint, socket) {
+        if let Err(error) =
+            remote_tunnel::run(*relay, relay_fingerprint, socket, keep_alive_ms.millis())
+        {
             // Unlike `eprintln!`, this does not panic if the parent and its pipe are gone.
             let _ = writeln!(std::io::stderr(), "Error: {error:#}");
             remote_commands::exit(1);

@@ -388,6 +388,7 @@ fn admit_remote(
     let settings = remote::RemoteSettings {
         env: remote.env,
         transport: remote.transport,
+        quic_keep_alive_ms: remote.quic_keep_alive_ms,
     };
     let reattach = (hooks.reattach)(&paths, remote.host.clone(), settings.clone());
     let deadline = started + window::reopen::BOUND_ADMIT_LIMIT;

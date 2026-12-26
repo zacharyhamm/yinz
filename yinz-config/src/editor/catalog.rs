@@ -613,6 +613,10 @@ const CATALOG: &[(&str, &[Entry])] = &[
             entry("terminal.remote_transport", "Remote connection", Choice(&["ssh", "quic"]), "ssh",
                 "QUIC recovers faster after a network break. Set this on the computer that shows the window.")
                 .when(timing::NEW_WINDOWS),
+            entry("terminal.quic_keep_alive_ms", "QUIC keep-alive (milliseconds)",
+                Number(Some(500), Some(30000)), "5000",
+                "Longer intervals save idle data but can delay recovery. Set this on the window’s computer.")
+                .when(timing::NEW_WINDOWS),
             off("terminal.predictive_echo", "Instant remote typing",
                 "Show typed text in remote windows at once. Set this on the computer that shows the window.")
                 .when(timing::NEW_WINDOWS),

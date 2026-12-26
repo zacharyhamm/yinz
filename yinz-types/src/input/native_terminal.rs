@@ -59,6 +59,51 @@ pub enum RemoteTransport {
     Quic,
 }
 
+/// Fixed interval between idle QUIC probes, in milliseconds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "u16")]
+pub struct QuicKeepAlive(u16);
+
+impl QuicKeepAlive {
+    /// Peers without interval support probe every 500 ms.
+    pub const LEGACY: Self = Self(500);
+    pub const RANGE_ERROR: &'static str = "must be a plain integer from 500 to 30000 milliseconds";
+
+    pub fn millis(self) -> u16 {
+        self.0
+    }
+}
+
+impl Default for QuicKeepAlive {
+    fn default() -> Self {
+        Self(5000)
+    }
+}
+
+impl TryFrom<u16> for QuicKeepAlive {
+    type Error = &'static str;
+
+    fn try_from(value: u16) -> Result<Self, Self::Error> {
+        // Keep the shortest interval at the stall threshold and the longest well
+        // inside the ten-minute idle timeout.
+        match value {
+            500..=30000 => Ok(Self(value)),
+            _ => Err(Self::RANGE_ERROR),
+        }
+    }
+}
+
+impl std::str::FromStr for QuicKeepAlive {
+    type Err = &'static str;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        value
+            .parse::<u16>()
+            .map_err(|_| Self::RANGE_ERROR)?
+            .try_into()
+    }
+}
+
 /// How far a button stands out of the window or sinks into it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
@@ -235,6 +280,9 @@ pub struct TerminalConfig {
     /// image that predates the setting still reads it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_transport: Option<RemoteTransport>,
+    /// Read on the window's machine with the transport. Unset means 5000 ms.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quic_keep_alive_ms: Option<QuicKeepAlive>,
     /// Draws typed text in native remote windows before the server answers, read on the
     /// window's machine; unset means `false`, see [`TerminalConfig::predictive_echo_enabled`].
     /// Skipped when unset for the same reason as `remote_transport`.

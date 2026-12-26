@@ -37,14 +37,11 @@ use quinn::{
 };
 use quinn_proto::RttEstimator;
 
-/// How often a connection that hears and sends nothing sends a ping.
-pub(crate) const KEEP_ALIVE_INTERVAL: Duration = Duration::from_millis(500);
-
 /// How long ACKs must be missing before the window opens.
 ///
 /// It must not exceed the keep-alive interval. Otherwise the window could still be closed when the
 /// keep-alive timer fires. The ping would be blocked, and the timer would never start again.
-const STALLED: Duration = KEEP_ALIVE_INTERVAL;
+pub(crate) const STALLED: Duration = Duration::from_millis(500);
 
 /// How long the window stays closed after each datagram sent during a stall.
 ///

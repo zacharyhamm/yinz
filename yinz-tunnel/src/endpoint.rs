@@ -20,8 +20,11 @@ use rustls::{
 
 use crate::{
     identity::{Fingerprint, Identity, PinnedPeer},
-    recovery::{Closing, ProbingCubicConfig, KEEP_ALIVE_INTERVAL},
+    recovery::{Closing, ProbingCubicConfig, STALLED},
 };
+
+/// Standalone endpoints keep their original cadence. Native windows supply their own.
+const STANDALONE_KEEP_ALIVE_MS: u16 = 500;
 
 /// The server name to pass to [`Endpoint::connect`]. TLS needs one, but neither side checks it:
 /// the pinned fingerprint alone identifies the server.
@@ -83,10 +86,16 @@ pub fn listen(
     socket: UdpSocket,
     identity: Identity,
     client_fingerprint: Fingerprint,
+    keep_alive_ms: u16,
 ) -> anyhow::Result<Listener> {
     let closing = Closing::default();
     let tls = server_tls(identity, client_fingerprint)?;
-    let endpoint = server_endpoint_with(socket, tls, ProbingCubicConfig::new(closing.clone()))?;
+    let endpoint = server_endpoint_with(
+        socket,
+        tls,
+        ProbingCubicConfig::new(closing.clone()),
+        keep_alive_ms,
+    )?;
     Ok(Listener { endpoint, closing })
 }
 
@@ -121,10 +130,16 @@ pub(crate) fn closable_client(
     bind: SocketAddr,
     identity: Identity,
     server_fingerprint: Fingerprint,
+    keep_alive_ms: u16,
 ) -> anyhow::Result<(Endpoint, Closing)> {
     let closing = Closing::default();
     let tls = client_tls(identity, server_fingerprint)?;
-    let endpoint = client_endpoint_with(bind, tls, ProbingCubicConfig::new(closing.clone()))?;
+    let endpoint = client_endpoint_with(
+        bind,
+        tls,
+        ProbingCubicConfig::new(closing.clone()),
+        keep_alive_ms,
+    )?;
     Ok((endpoint, closing))
 }
 
@@ -177,15 +192,21 @@ fn bind_server(bind: SocketAddr) -> anyhow::Result<UdpSocket> {
 }
 
 fn server_endpoint(socket: UdpSocket, tls: rustls::ServerConfig) -> anyhow::Result<Endpoint> {
-    server_endpoint_with(socket, tls, ProbingCubicConfig::default())
+    server_endpoint_with(
+        socket,
+        tls,
+        ProbingCubicConfig::default(),
+        STANDALONE_KEEP_ALIVE_MS,
+    )
 }
 
 fn server_endpoint_with(
     socket: UdpSocket,
     tls: rustls::ServerConfig,
     controller: ProbingCubicConfig,
+    keep_alive_ms: u16,
 ) -> anyhow::Result<Endpoint> {
-    let mut transport = transport()?;
+    let mut transport = transport(keep_alive_ms)?;
     transport.congestion_controller_factory(Arc::new(controller));
     Endpoint::new(
         EndpointConfig::default(),
@@ -197,15 +218,21 @@ fn server_endpoint_with(
 }
 
 fn client_endpoint(bind: SocketAddr, tls: rustls::ClientConfig) -> anyhow::Result<Endpoint> {
-    client_endpoint_with(bind, tls, ProbingCubicConfig::default())
+    client_endpoint_with(
+        bind,
+        tls,
+        ProbingCubicConfig::default(),
+        STANDALONE_KEEP_ALIVE_MS,
+    )
 }
 
 fn client_endpoint_with(
     bind: SocketAddr,
     tls: rustls::ClientConfig,
     controller: ProbingCubicConfig,
+    keep_alive_ms: u16,
 ) -> anyhow::Result<Endpoint> {
-    let mut transport = transport()?;
+    let mut transport = transport(keep_alive_ms)?;
     transport.congestion_controller_factory(Arc::new(controller));
     let config = client_config(tls, transport)?;
     let mut endpoint = Endpoint::client(bind)
@@ -238,7 +265,12 @@ pub(crate) fn client_config(
 
 /// Both endpoints use the same settings, because an outage stalls both senders. The crate docs
 /// explain how they work together and what they cost.
-pub(crate) fn transport() -> anyhow::Result<TransportConfig> {
+pub(crate) fn transport(keep_alive_ms: u16) -> anyhow::Result<TransportConfig> {
+    let keep_alive = Duration::from_millis(keep_alive_ms.into());
+    anyhow::ensure!(
+        keep_alive >= STALLED,
+        "Keep-alive interval below the stall threshold"
+    );
     let idle_timeout = IDLE_TIMEOUT
         .try_into()
         .context("The tunnel's idle timeout does not fit QUIC's encoding")?;
@@ -249,7 +281,7 @@ pub(crate) fn transport() -> anyhow::Result<TransportConfig> {
         // Long enough to outlast an outage of several minutes.
         .max_idle_timeout(Some(idle_timeout))
         // Finds out that the path is back, and shows the server the client's new address.
-        .keep_alive_interval(Some(KEEP_ALIVE_INTERVAL))
+        .keep_alive_interval(Some(keep_alive))
         // Lets the keep-alive out while the congestion window is full of lost packets.
         .congestion_controller_factory(Arc::new(ProbingCubicConfig::default()))
         // Keeps datagrams at 1200 bytes. Larger ones would be lost if the path that returns has a

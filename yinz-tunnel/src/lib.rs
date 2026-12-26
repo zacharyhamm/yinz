@@ -41,7 +41,7 @@
 //!   first and give the helper a moment. It needs up to 1 s.
 //! - Stdout has one line for each [`HelperStatus`]. The parent must read it. The first line is
 //!   `ready`, `unreachable` if the relay did not answer, or `refused` if either side rejected the
-//!   other's certificate. `ready` is followed by `contact-lost` after 3 s without a datagram, and by
+//!   other's certificate. `ready` is followed by `contact-lost` after [`contact_lost_after`] without a datagram, and by
 //!   `contact-restored`.
 //! - Any other end is a failure: exit code 1 and one error on stderr. That includes `unreachable` and
 //!   `refused`. The parent may fall back to SSH after `unreachable`, but not after `refused`. Without
@@ -59,8 +59,8 @@
 //! # Outages
 //!
 //! A connection survives 10 minutes without a path, including any time that a machine slept (see
-//! Sleep), and resumes when the path returns, even if the client then has another address. On a
-//! path without sustained random loss, new bytes arrive in both directions within 2 s. That was
+//! Sleep), and resumes when the path returns, even if the client then has another address. With
+//! 500 ms keep-alives, new bytes arrived in both directions within 2 s on lossless paths. That was
 //! measured for round trips up to 300 ms and rates from 128 kbit/s to 2 MB/s (prototype, see
 //! Limits). The committed tests cover 10 and 100 ms at 2 MB/s.
 //!
@@ -74,13 +74,18 @@
 //! Both endpoints therefore use these settings:
 //!
 //! - an idle timeout of 600 s
-//! - a keep-alive ping after 500 ms of silence
+//! - a fixed idle ping interval chosen by the native window (5000 ms by default). A peer without
+//!   interval support uses 500 ms and the other end matches it.
 //! - a congestion controller that is Quinn's CUBIC, except that it lets one datagram out when ACKs
 //!   have been missing for 500 ms
 //! - no MTU discovery, so that datagrams still fit if the new path has a smaller MTU
 //! - no segmentation offload, so that the controller releases one datagram and not a batch
 //!
 //! ## Measured recovery
+//!
+//! The following measurements used 500 ms keep-alives. For a comparison with 5000 ms see
+//! docs/REMOTE_SESSIONS.md, `keep_alive_queued_recovery` and
+//! `idle_connection_recovers_when_the_server_writes_first`.
 //!
 //! Times run from the return of the path to the first new byte, with data queued both ways. They
 //! come from a UDP proxy on loopback on Linux x86_64. The test
@@ -126,7 +131,7 @@
 //!   trip under load doubled to more than 3 s, at the same throughput (prototype).
 //! - Without segmentation offload and MTU discovery, one-way loopback throughput was 146 MB/s
 //!   instead of 593 MB/s (prototype).
-//! - An idle client sends 17 or 18 datagrams in 10 s, about 0.6 KB in all.
+//! - At 500 ms an idle client sends 17 or 18 datagrams in 10 s, about 0.6 KB in all.
 //! - The idle timeout also covers handshakes, so one that is never answered lasts 10 minutes unless
 //!   the caller limits it. See [`client`] and [`server`].
 //! - A client bound to one interface's address cannot follow the host to another network. Bind it to
@@ -147,7 +152,7 @@
 //!
 //! The helper therefore also ends, with the error `timed out`, when both of these hold:
 //!
-//! - no datagram has arrived for 3 s during which the helper ran
+//! - no datagram has arrived for [`contact_lost_after`] during which the helper ran
 //! - at least 600 s have passed on the wall clock since the relay was last heard
 //!
 //! The first keeps a step of the wall clock from ending a live tunnel. The second counts from a time
@@ -215,6 +220,6 @@ pub use endpoint::{
     client, listen, server, server_on, Listener, MAX_BIDIRECTIONAL_STREAMS,
     MAX_UNIDIRECTIONAL_STREAMS, SERVER_NAME,
 };
-pub use helper::{run_helper, HelperStatus, CONTACT_LOST_AFTER};
+pub use helper::{contact_lost_after, run_helper, HelperStatus};
 pub use identity::{Fingerprint, Identity};
 pub use relay::{bind, serve, Exit, SESSION_UNAVAILABLE};

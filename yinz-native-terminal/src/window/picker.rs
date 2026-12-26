@@ -287,6 +287,7 @@ impl App {
         crate::RemoteSettings {
             env: (*self.inventory_env).clone(),
             transport: self.settings.remote_transport_or_default(),
+            quic_keep_alive_ms: self.settings.quic_keep_alive_ms.unwrap_or_default(),
         }
     }
 

@@ -260,6 +260,7 @@ fn remote_settings(transport: RemoteTransport) -> RemoteSettings {
             ("PATH".into(), std::env::var("PATH").unwrap_or_default()),
         ])),
         transport,
+        quic_keep_alive_ms: Default::default(),
     }
 }
 
@@ -281,7 +282,10 @@ fn connect(
         sockets,
         host,
         target,
-        helper.as_deref(),
+        helper.as_deref().map(|helper| remote_sessions::QuicTunnel {
+            helper,
+            keep_alive: settings.quic_keep_alive_ms,
+        }),
         &settings.env,
         deadline,
         cancelled,

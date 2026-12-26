@@ -913,6 +913,7 @@ fn remote_relay_requires_every_version_the_fingerprint_and_a_name() {
         contract_version,
         bootstrap_version,
         client_fingerprint,
+        keep_alive_ms,
         detached,
         session_name,
     }) = try_parse_cli(complete).unwrap().command
@@ -922,6 +923,19 @@ fn remote_relay_requires_every_version_the_fingerprint_and_a_name() {
     assert_eq!(client_version, "test");
     assert_eq!((contract_version, bootstrap_version), (1, 3));
     assert_eq!(client_fingerprint, "not checked here");
+    assert_eq!(keep_alive_ms.millis(), 500);
+    for interval in ["499", "500", "5000", "30000", "30001", "bad"] {
+        let mut args = complete.to_vec();
+        args.splice(10..10, ["--keep-alive-ms", interval]);
+        let parsed = try_parse_cli(&args);
+        if matches!(interval, "500" | "5000" | "30000") {
+            assert!(
+                matches!(parsed.unwrap().command, Some(Command::RemoteRelay { keep_alive_ms, .. }) if keep_alive_ms.millis().to_string() == interval)
+            );
+        } else {
+            assert!(parsed.unwrap_err().to_string().contains("500 to 30000"));
+        }
+    }
     assert!(!detached);
     assert_eq!(session_name, "saved session");
 
@@ -951,6 +965,7 @@ fn a_remote_tunnel_takes_a_numeric_relay_address_a_fingerprint_and_a_socket() {
         let Some(Command::RemoteTunnel {
             relay,
             relay_fingerprint,
+            keep_alive_ms,
             socket,
         }) = parse(address).unwrap().command
         else {
@@ -958,6 +973,7 @@ fn a_remote_tunnel_takes_a_numeric_relay_address_a_fingerprint_and_a_socket() {
         };
         assert_eq!(relay.to_string(), address);
         assert_eq!(relay_fingerprint, "abcd");
+        assert_eq!(keep_alive_ms.millis(), 500);
         assert_eq!(socket, std::path::Path::new("/run/tunnel.sock"));
     }
     for address in ["example.com:4433", "192.0.2.1", "2001:db8::1"] {

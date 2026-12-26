@@ -103,6 +103,7 @@ exit 99"#,
             build_version: Some(VERSION.into()),
             contract_version: CLIENT_SERVER_CONTRACT_VERSION,
             bootstrap_version: REMOTE_BOOTSTRAP_VERSION,
+            supports_quic_keep_alive: true,
         };
         std::fs::write(
             self.root().join("endpoint.json"),

@@ -21,8 +21,8 @@ use yinz_runtime::{
     errors::prelude::*,
 };
 use yinz_session::sessions::validate_session_name;
-pub use yinz_tunnel::CONTACT_LOST_AFTER;
 use yinz_types::envs::EnvironmentVariables;
+use yinz_types::input::native_terminal::QuicKeepAlive;
 use yinz_types::internal_ids::SessionName;
 pub struct StartupCancellation {
     pub cancelled: Arc<AtomicBool>,
@@ -71,6 +71,9 @@ pub struct Endpoint {
     /// Absent, and so 0, from remotes that predate bootstrap versioning.
     #[serde(default)]
     pub bootstrap_version: usize,
+    /// Older hosts cannot parse the relay flag and always use 500 ms.
+    #[serde(default)]
+    pub supports_quic_keep_alive: bool,
 }
 
 /// The JSON reply of `yinz remote-relay`: where the relay for a session listens, on the host that
@@ -294,6 +297,7 @@ pub fn connect_new(
         Instant::now() + CONNECT_BUDGET,
         env,
     )
+    .map(|opened| (opened.forward, opened.session))
 }
 
 /// One budget covers bootstrap, forwarding and probing during recovery.
@@ -312,7 +316,7 @@ pub(crate) fn connect_until(
         Request::Attach(name)
     };
     bootstrap_until(sockets, host, request, None, cancelled, deadline, env)
-        .map(|(forward, _)| forward)
+        .map(|opened| opened.forward)
 }
 
 /// What the remote bootstrap is asked to do with the session.
@@ -504,17 +508,30 @@ fn legacy_build_identity(bytes: &[u8]) -> Result<&str> {
     Ok(version)
 }
 
-/// Bootstrap the session once, then forward to it: through a QUIC tunnel whose local end the
-/// executable `tunnel` runs, if there is one and nothing rules it out, and otherwise through SSH.
+/// The local executable and requested interval for a native window's tunnel.
+#[derive(Clone, Copy)]
+pub struct QuicTunnel<'a> {
+    pub helper: &'a Path,
+    pub keep_alive: QuicKeepAlive,
+}
+
+struct Bootstrapped {
+    forward: HostForward,
+    session: String,
+    /// The effective delay after accounting for older hosts. Absent on SSH.
+    contact_lost_after: Option<Duration>,
+}
+
+/// Bootstrap the session once, then forward through QUIC if requested and available.
 fn bootstrap_until(
     sockets: &Path,
     host: &str,
     request: Request,
-    tunnel: Option<&Path>,
+    tunnel: Option<QuicTunnel<'_>>,
     cancelled: &AtomicBool,
     deadline: Instant,
     env: &EnvironmentVariables,
-) -> Result<(HostForward, String)> {
+) -> Result<Bootstrapped> {
     ssh::validate_ssh_host(host)?;
     let name = request.name();
     if let Some(name) = name {
@@ -558,7 +575,8 @@ fn bootstrap_until(
         .with_context(|| format!("read endpoint from {host}"))?;
     ssh::check_cancelled(Some(cancelled))?;
     let tunnelled = match tunnel {
-        Some(helper) => Tunnel {
+        Some(QuicTunnel { helper, keep_alive }) => Tunnel {
+            keep_alive: endpoint.supports_quic_keep_alive.then_some(keep_alive),
             sockets,
             host,
             session: &endpoint.session_name,
@@ -570,11 +588,18 @@ fn bootstrap_until(
         .open()?,
         None => None,
     };
-    let forward = match tunnelled {
-        Some(forward) => forward,
-        None => ssh_forward(sockets, host, &endpoint, cancelled, deadline, env)?,
+    let (forward, contact_lost_after) = match tunnelled {
+        Some((forward, delay)) => (forward, Some(delay)),
+        None => (
+            ssh_forward(sockets, host, &endpoint, cancelled, deadline, env)?,
+            None,
+        ),
     };
-    Ok((forward, endpoint.session_name))
+    Ok(Bootstrapped {
+        forward,
+        session: endpoint.session_name,
+        contact_lost_after,
+    })
 }
 
 /// A probed `ssh -L` forward to a bootstrapped session.
@@ -888,7 +913,7 @@ pub enum RemoteTarget {
 /// and during them, and whatever an error interrupts is released before it returns. A session
 /// the remote created for `Create` or `New` stays on the remote.
 ///
-/// `tunnel` is the `yinz` executable that runs the local end of a QUIC tunnel, and `None` means
+/// `tunnel` gives the helper executable and keep-alive interval. `None` means
 /// SSH forwarding only. It is explicit because this process need not be `yinz`. With a tunnel, SSH
 /// still bootstraps the session, and it forwards the same session, without a second bootstrap, if
 /// UDP does not connect, or the host has no relay command or no free port. The log says why.
@@ -896,7 +921,7 @@ pub fn prepare_remote(
     sockets: &Path,
     host: &str,
     target: RemoteTarget,
-    tunnel: Option<&Path>,
+    tunnel: Option<QuicTunnel<'_>>,
     env: &EnvironmentVariables,
     deadline: Instant,
     cancelled: &AtomicBool,
@@ -934,12 +959,16 @@ pub fn prepare_remote(
             Request::Attach(discovered.as_str())
         },
     };
-    let (forward, session) =
-        bootstrap_until(sockets, host, request, tunnel, cancelled, deadline, env)?;
+    let Bootstrapped {
+        forward,
+        session,
+        contact_lost_after,
+    } = bootstrap_until(sockets, host, request, tunnel, cancelled, deadline, env)?;
     Ok(PreparedRemote::owning(
         host,
         SessionName::new(session),
         forward,
+        contact_lost_after,
     ))
 }
 
@@ -951,6 +980,7 @@ pub struct PreparedRemote {
     host: String,
     session: SessionName,
     forward: ClientForward,
+    contact_lost_after: Option<Duration>,
 }
 
 impl std::fmt::Debug for PreparedRemote {
@@ -964,11 +994,17 @@ impl std::fmt::Debug for PreparedRemote {
 }
 
 impl PreparedRemote {
-    fn owning(host: &str, session: SessionName, forward: HostForward) -> Self {
+    fn owning(
+        host: &str,
+        session: SessionName,
+        forward: HostForward,
+        contact_lost_after: Option<Duration>,
+    ) -> Self {
         Self {
             host: host.to_owned(),
             session,
             forward: own_forward(forward),
+            contact_lost_after,
         }
     }
 
@@ -1006,6 +1042,11 @@ impl PreparedRemote {
             .unwrap_or_else(|error| error.into_inner())
             .as_ref()
             .and_then(HostForward::tunnel_status)
+    }
+
+    /// A status and the awake silence it takes this particular helper to report a loss.
+    pub fn tunnel_contact(&self) -> Option<(TunnelStatus, Duration)> {
+        Some((self.tunnel_status()?, self.contact_lost_after?))
     }
 
     /// Whether a QUIC tunnel serves this forward, and not `ssh -L`.
@@ -1058,7 +1099,7 @@ impl PreparedRemote {
             Compression::On,
         )
         .context("start test forward")?;
-        Ok(Self::owning(host, session, forward))
+        Ok(Self::owning(host, session, forward, None))
     }
 
     /// The same over a tunnel whose helper is `command`. It must report `ready` once it serves
@@ -1079,7 +1120,12 @@ impl PreparedRemote {
             "the test tunnel reported {first:?}: {}",
             tunnel.diagnostics()?
         );
-        Ok(Self::owning(host, session, tunnel))
+        Ok(Self::owning(
+            host,
+            session,
+            tunnel,
+            Some(yinz_tunnel::contact_lost_after(500)),
+        ))
     }
 }
 

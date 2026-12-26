@@ -475,6 +475,7 @@ fn recorded_settings() -> crate::remote::RemoteSettings {
             [("SSH_AUTH_SOCK".into(), "/recorded/agent.sock".into())].into(),
         ),
         transport: yinz_types::input::native_terminal::RemoteTransport::Quic,
+        quic_keep_alive_ms: "2000".parse().unwrap(),
     }
 }
 
@@ -551,6 +552,10 @@ fn native_successor_remote_promotes_over_its_forward_and_stays_remote() {
             assert_eq!(app.settings.remote_transport, None);
             assert_eq!(target.env, recorded_settings().env);
             assert_eq!(target.transport, recorded_settings().transport);
+            assert_eq!(
+                target.quic_keep_alive_ms,
+                recorded_settings().quic_keep_alive_ms
+            );
             assert!(names.lock().unwrap().is_empty());
             app.release_attachment();
             assert!(stub.reaped());

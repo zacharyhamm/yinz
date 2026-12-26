@@ -3,7 +3,7 @@
 use super::*;
 use crate::remote_failure::{ConnectionFailure, FailureKind};
 use crate::remote_sessions::{
-    prepare_remote, Endpoint, PreparedRemote, RemoteTarget, TunnelStatus,
+    prepare_remote, Endpoint, PreparedRemote, QuicTunnel, RemoteTarget, TunnelStatus,
 };
 use nix::{
     errno::Errno,
@@ -99,6 +99,7 @@ socket=$2
             build_version: None,
             contract_version: CLIENT_SERVER_CONTRACT_VERSION,
             bootstrap_version: REMOTE_BOOTSTRAP_VERSION,
+            supports_quic_keep_alive: true,
         };
         let endpoint = serde_json::to_string(&endpoint).unwrap();
         stub.script("bootstrap", &format!("echo '{endpoint}'"));
@@ -191,7 +192,10 @@ socket=$2
                 &self.root().join("sessions"),
                 HOST,
                 RemoteTarget::Attach("work".into()),
-                tunnel.then_some(helper.as_path()),
+                tunnel.then_some(QuicTunnel {
+                    helper: &helper,
+                    keep_alive: "1251".parse().unwrap(),
+                }),
                 &self.env,
                 deadline,
                 cancelled,
@@ -285,7 +289,7 @@ fn a_tunnel_takes_the_place_of_the_ssh_forward() {
             " -o StdinNull=no -T -- alias 'yinz' 'remote-relay' '--client-version' '{VERSION}' \
              '--contract-version' '{CLIENT_SERVER_CONTRACT_VERSION}' \
              '--bootstrap-version' '{REMOTE_BOOTSTRAP_VERSION}' \
-             '--client-fingerprint' '{}' '--' 'work'",
+             '--client-fingerprint' '{}' '--keep-alive-ms' '1251' '--' 'work'",
             identity.fingerprint()
         )),
         "{relay}"
@@ -293,7 +297,7 @@ fn a_tunnel_takes_the_place_of_the_ssh_forward() {
     assert_eq!(
         *helper,
         format!(
-            "remote-tunnel --relay 127.0.0.1:60001 --relay-fingerprint {FINGERPRINT} --socket {}",
+            "remote-tunnel --relay 127.0.0.1:60001 --relay-fingerprint {FINGERPRINT} --keep-alive-ms 1251 --socket {}",
             prepared.socket().display()
         )
     );
@@ -307,9 +311,31 @@ fn a_tunnel_takes_the_place_of_the_ssh_forward() {
     assert!(stub.read("closed").is_none());
     assert_eq!(prepared.tunnel_status(), Some(TunnelStatus::InContact));
     assert!(prepared.over_quic());
+    assert_eq!(
+        prepared.tunnel_contact().unwrap().1,
+        Duration::from_millis(4000)
+    );
 
     drop(prepared);
     assert!(stub.read("closed").is_some(), "the helper was killed");
+    stub.assert_released();
+}
+
+#[test]
+fn a_host_without_keep_alive_support_uses_legacy_quic_on_both_ends() {
+    let stub = Stub::new();
+    let bootstrap = stub.read("bootstrap").unwrap();
+    stub.script(
+        "bootstrap",
+        &bootstrap.replace(",\"supports_quic_keep_alive\":true", ""),
+    );
+    let prepared = stub.prepare(Session::Answers).unwrap();
+    assert_eq!(stub.kinds(), ["bootstrap", "config", "relay", "helper"]);
+    let calls = stub.calls();
+    assert!(!calls[2].1.contains("--keep-alive-ms"));
+    assert!(calls[3].1.contains("--keep-alive-ms 500 "));
+    assert_eq!(prepared.tunnel_contact().unwrap().1, Duration::from_secs(3));
+    drop(prepared);
     stub.assert_released();
 }
 
@@ -366,6 +392,7 @@ fn each_listed_reason_falls_back_to_ssh_for_the_same_session() {
                     host: HOST,
                     session: "work",
                     helper: &helper,
+                    keep_alive: Some(QuicKeepAlive::default()),
                     env: &stub.env,
                     cancelled: &cancelled,
                     deadline: later(),

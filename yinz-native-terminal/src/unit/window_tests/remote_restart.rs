@@ -26,6 +26,7 @@ fn launch_settings() -> crate::remote::RemoteSettings {
             [("SSH_AUTH_SOCK".into(), "/launch/agent.sock".into())].into(),
         ),
         transport: yinz_types::input::native_terminal::RemoteTransport::Quic,
+        quic_keep_alive_ms: "2000".parse().unwrap(),
     }
 }
 

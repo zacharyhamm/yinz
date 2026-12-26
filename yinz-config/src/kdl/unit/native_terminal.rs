@@ -1911,3 +1911,51 @@ fn notch_settings_parse_validate_merge_and_roundtrip() {
         );
     }
 }
+
+#[test]
+fn quic_keep_alive_roundtrips_and_overlays() {
+    let mut config = Config::from_kdl("terminal {}", None).unwrap();
+    assert_eq!(config.terminal.quic_keep_alive_ms, None);
+    assert!(!config
+        .to_string(false)
+        .unwrap()
+        .contains("quic_keep_alive_ms"));
+    for ms in [500, 5000, 1251, 30000] {
+        config = Config::from_kdl(
+            &format!("terminal {{ quic_keep_alive_ms {ms}; }}"),
+            Some(config),
+        )
+        .unwrap();
+        config = Config::from_kdl("terminal { padding 2; }", Some(config)).unwrap();
+        assert_eq!(config.terminal.quic_keep_alive_ms.unwrap().millis(), ms);
+        let text = config.to_string(false).unwrap();
+        assert_eq!(
+            Config::from_kdl(&text, None).unwrap().terminal,
+            config.terminal
+        );
+    }
+}
+
+#[test]
+fn quic_keep_alive_requires_one_plain_integer_in_range() {
+    for bad in [
+        "", "0", "-1", "499", "30001", "65536", "500.0", "\"500\"", "true", "null", "500 500",
+        "ms=500", "(ms)500", "500 {}",
+    ] {
+        let input = format!("terminal {{ quic_keep_alive_ms {bad}; }}");
+        let ConfigError::KdlError(error) = Config::from_kdl(&input, None).unwrap_err() else {
+            panic!("{input}");
+        };
+        assert!(
+            error
+                .error_message
+                .contains("terminal quic_keep_alive_ms must be a plain integer from 500 to 30000"),
+            "{error:?}"
+        );
+    }
+    assert!(Config::from_kdl(
+        "terminal { quic_keep_alive_ms 500; quic_keep_alive_ms 500; }",
+        None
+    )
+    .is_err());
+}

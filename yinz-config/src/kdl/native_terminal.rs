@@ -1,8 +1,8 @@
 use super::*;
 use crate::kdl_parsing_error;
 use yinz_types::input::native_terminal::{
-    TerminalConfig, MAX_BUTTON_DEPTH, MAX_CONTRAST, MAX_SCROLL_ANIMATION_MS, MIN_CONTRAST,
-    MIN_SCROLL_ANIMATION_MS,
+    QuicKeepAlive, TerminalConfig, MAX_BUTTON_DEPTH, MAX_CONTRAST, MAX_SCROLL_ANIMATION_MS,
+    MIN_CONTRAST, MIN_SCROLL_ANIMATION_MS,
 };
 
 pub(crate) fn from_kdl(block: &KdlNode) -> Result<TerminalConfig, ConfigError> {
@@ -126,6 +126,22 @@ pub(crate) fn from_kdl(block: &KdlNode) -> Result<TerminalConfig, ConfigError> {
             // a repeated node.
             return Err(kdl_parsing_error!(
                 format!("terminal {name} must be a plain boolean true or false"),
+                node
+            ));
+        }
+        if name == "quic_keep_alive_ms"
+            && (!plain_positional
+                || node.ty().is_some()
+                || node.entries()[0].ty().is_some()
+                || node.entries()[0]
+                    .value()
+                    .as_i64()
+                    .and_then(|ms| u16::try_from(ms).ok())
+                    .and_then(|ms| QuicKeepAlive::try_from(ms).ok())
+                    .is_none())
+        {
+            return Err(kdl_parsing_error!(
+                format!("terminal {name} {}", QuicKeepAlive::RANGE_ERROR),
                 node
             ));
         }

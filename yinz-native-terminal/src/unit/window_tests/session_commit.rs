@@ -1885,7 +1885,8 @@ fn a_parked_tunnel_tracks_contact_and_sleep_until_return() {
                     .pending
                     .remote_opening()
                     .unwrap()
-                    .tunnel_status()
+                    .tunnel_contact()
+                    .map(|(status, _)| status)
                     == Some(TunnelStatus::InContact)
             });
             source.app.recovery_tick(Instant::now(), SystemTime::now());
@@ -1906,7 +1907,8 @@ fn a_parked_tunnel_tracks_contact_and_sleep_until_return() {
                     .unwrap()
                     .remote_opening()
                     .unwrap()
-                    .tunnel_status()
+                    .tunnel_contact()
+                    .map(|(status, _)| status)
                     == Some(TunnelStatus::ContactLost)
             });
             source.app.recovery_tick(Instant::now(), SystemTime::now());

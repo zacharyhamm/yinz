@@ -46,6 +46,8 @@ pub struct RemoteSettings {
     pub env: yinz_types::envs::EnvironmentVariables,
     /// The configured transport. The launcher that prepares the connection acts on it.
     pub transport: yinz_types::input::native_terminal::RemoteTransport,
+    /// Requested cadence, retained even on a host that only supports the legacy interval.
+    pub quic_keep_alive_ms: yinz_types::input::native_terminal::QuicKeepAlive,
 }
 
 /// A remote CLI window's update participation (#260). Only the `yinz terminal --remote`

@@ -49,6 +49,7 @@ pub(crate) struct Request<'a> {
     pub contract_version: usize,
     pub bootstrap_version: usize,
     pub client_fingerprint: &'a str,
+    pub keep_alive_ms: u16,
     pub session_name: &'a str,
 }
 
@@ -131,7 +132,7 @@ pub(crate) fn serve(paths: &RuntimePaths, request: &Request) -> Result<()> {
     let (listener, stop) = {
         let _context = runtime.enter();
         (
-            yinz_tunnel::listen(udp, identity, client)?,
+            yinz_tunnel::listen(udp, identity, client, request.keep_alive_ms)?,
             crate::remote_tunnel::termination()?,
         )
     };
@@ -262,6 +263,7 @@ fn spawn_detached(request: &Request) -> Result<Child> {
             &request.bootstrap_version.to_string(),
         ])
         .args(["--client-fingerprint", request.client_fingerprint])
+        .args(["--keep-alive-ms", &request.keep_alive_ms.to_string()])
         .args(["--", request.session_name])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

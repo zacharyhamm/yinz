@@ -238,6 +238,7 @@ terminal {
     middle_click_paste true
     clipboard_publisher false
     remote_transport "ssh"
+    quic_keep_alive_ms 5000
     predictive_echo false
 }
 ```
@@ -1622,6 +1623,20 @@ reconfiguring to `"ssh"` keeps it explicit. End the session to drop it. You can 
 the session host's configuration file by hand and change another setting: the reload
 replaces every unsaved session setting. An edit that changes only `initial_columns`,
 `initial_rows` or `plugin_runners` does not, so change some other setting, such as `theme`.
+
+#### QUIC keep-alive
+
+With `remote_transport "quic"`, `quic_keep_alive_ms` sets how long both ends wait before
+pinging an idle tunnel. Use a plain integer from 500 to 30000 milliseconds in the local
+`terminal` block. The default is **5000** (5 seconds). Longer intervals save data on
+metered connections but can delay the contact warning and recovery after an outage or
+network change. Set `quic_keep_alive_ms 500` for the previous, faster cadence.
+
+The window captures the interval with the transport at launch or host selection and
+reuses it on reconnect and restart. An older relay uses 500 ms at both ends. SSH
+forwarding is unaffected. See [the traffic and recovery measurements](REMOTE_SESSIONS.md#quic-tunnel).
+Before rolling back to a build without this key, remove any explicit value and follow
+the same restart precautions as for `remote_transport` above.
 
 ### Predictive echo
 

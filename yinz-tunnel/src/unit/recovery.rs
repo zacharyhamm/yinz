@@ -223,6 +223,7 @@ impl SenderState {
 #[derive(Clone, Copy, Debug)]
 struct Setup {
     shape: Shape,
+    keep_alive_ms: u16,
     /// Use Quinn's CUBIC directly, to show that a test can fail.
     stock_controller: bool,
     server_migration: bool,
@@ -232,9 +233,10 @@ struct Setup {
 }
 
 impl Setup {
-    fn shipped(shape: Shape) -> Self {
+    fn fast(shape: Shape) -> Self {
         Self {
             shape,
+            keep_alive_ms: 500,
             stock_controller: false,
             server_migration: true,
             seed: None,
@@ -256,7 +258,7 @@ impl Setup {
     }
 
     fn transport(&self) -> quinn::TransportConfig {
-        let mut transport = transport().unwrap();
+        let mut transport = transport(self.keep_alive_ms).unwrap();
         if self.stock_controller {
             transport.congestion_controller_factory(Arc::new(CubicConfig::default()));
         }
@@ -650,7 +652,7 @@ const RTTS_MS: [u64; 2] = [10, 100];
 async fn full_cuts_recover(address: Address) {
     for rtt in RTTS_MS {
         for phase in [0, 100, 200, 300, 400] {
-            let setup = Setup::shipped(Shape::lossless(rtt));
+            let setup = Setup::fast(Shape::lossless(rtt));
             Outage::new(setup, address, CUT + Duration::from_millis(phase))
                 .recovers_within(LIMIT)
                 .await;
@@ -682,7 +684,7 @@ async fn five_minute_cut_recovers_at_a_new_ip_address() {
 async fn five_minute_cut_recovers_when_the_writers_have_no_credit_left() {
     for rtt in RTTS_MS {
         for &address in ADDRESSES {
-            let setup = Setup::shipped(Shape::lossless(rtt));
+            let setup = Setup::fast(Shape::lossless(rtt));
             Outage {
                 backlog: 2 * STREAM_WINDOW,
                 ..Outage::new(setup, address, CUT)
@@ -702,7 +704,7 @@ async fn five_minute_cut_stalls_quinns_own_controller() {
     for rtt in RTTS_MS {
         for &address in ADDRESSES {
             for backlog in [BACKLOG, 2 * STREAM_WINDOW] {
-                let setup = Setup::shipped(Shape::lossless(rtt)).stock_controller();
+                let setup = Setup::fast(Shape::lossless(rtt)).stock_controller();
                 let mut missed = false;
                 for extra in (0..80).step_by(10) {
                     let cut = CUT + Duration::from_secs(extra);
@@ -730,7 +732,7 @@ async fn five_minute_cut_recovers_on_a_path_with_a_smaller_mtu() {
     for rtt in RTTS_MS {
         for &address in ADDRESSES {
             if address != Address::Same {
-                let setup = Setup::shipped(Shape::lossless(rtt));
+                let setup = Setup::fast(Shape::lossless(rtt));
                 Outage {
                     max_payload: 1300,
                     ..Outage::new(setup, address, CUT)
@@ -768,7 +770,7 @@ async fn address_change_alone_does_not_interrupt_either_direction() {
     for rtt in RTTS_MS {
         for &address in ADDRESSES {
             if address != Address::Same {
-                let setup = Setup::shipped(Shape::lossless(rtt));
+                let setup = Setup::fast(Shape::lossless(rtt));
                 let (pair, times) = change_address_while_busy(setup, address, OBSERVED).await;
                 println!("{times:?} at {rtt} ms, {address:?}");
                 assert!(
@@ -789,7 +791,7 @@ async fn address_change_without_migration_stops_both_directions() {
             if address != Address::Same {
                 let setup = Setup {
                     server_migration: false,
-                    ..Setup::shipped(Shape::lossless(rtt))
+                    ..Setup::fast(Shape::lossless(rtt))
                 };
                 let (pair, times) = change_address_while_busy(setup, address, LIMIT).await;
                 assert!(times.neither(), "{times:?} at {rtt} ms, {address:?}");
@@ -799,49 +801,96 @@ async fn address_change_without_migration_stops_both_directions() {
     }
 }
 
+/// Compare identical five-minute cuts with both senders blocked by congestion.
+/// Completing the streams also checks ordering and delivery after migration.
+#[tokio::test(start_paused = true)]
+async fn keep_alive_queued_recovery() {
+    for rtt in RTTS_MS {
+        for &address in ADDRESSES {
+            for (keep_alive_ms, limit) in [(500, LIMIT), (5000, OBSERVED)] {
+                let setup = Setup {
+                    keep_alive_ms,
+                    ..Setup::fast(Shape::lossless(rtt))
+                };
+                let (pair, times, _) = Outage::new(setup, address, CUT).run(OBSERVED, false).await;
+                println!("queued {keep_alive_ms} ms, RTT {rtt} ms, {address:?}: {times:?}");
+                assert!(times.both_within(limit), "{times:?} at {setup:?}");
+                pair.complete().await;
+            }
+        }
+    }
+}
+
+/// Measure UDP payload and datagrams sent in each direction after handshake traffic settles.
+async fn idle_traffic(pair: &Pair) -> [(u64, u64); 2] {
+    let _ticker = ticker();
+    let sent = || [&pair.connected, &pair.accepted].map(|c| c.stats().udp_tx);
+    // Exclude ACKs for the initial stream opening, then sample four full 5 s intervals.
+    sleep(Duration::from_secs(1)).await;
+    let before = sent();
+    sleep(Duration::from_secs(20)).await;
+    let after = sent();
+    [0, 1].map(|i| {
+        (
+            after[i].datagrams - before[i].datagrams,
+            after[i].bytes - before[i].bytes,
+        )
+    })
+}
+
 /// The server cannot reach the client's new address until the client has sent something from it.
 /// Here only the keep-alive does.
+async fn server_first(setup: Setup, address: Address, limit: Duration) -> [(u64, u64); 2] {
+    let mut pair = setup.connect().await;
+    let traffic = idle_traffic(&pair).await;
+    pair.proxy.cut();
+    sleep(CUT).await;
+    pair.restore(address);
+    let ticker = ticker();
+    let start = time::Instant::now();
+    let Single { client, server } = &mut pair.single;
+    let output = elapsed(start, OBSERVED, async {
+        server.0.write_all(&[1]).await.unwrap();
+        receive(&mut client.1).await;
+    })
+    .await;
+    assert!(output.is_some(), "no server output at {setup:?}");
+    let round_trip = elapsed(start, OBSERVED, async {
+        client.0.write_all(&[1]).await.unwrap();
+        receive(&mut server.1).await;
+    })
+    .await;
+    println!("idle 20 s (datagrams, bytes) [client, server] {traffic:?}, server-first {output:?}, round trip {round_trip:?}, {setup:?}, {address:?}");
+    assert!(
+        round_trip.is_some_and(|time| time <= limit),
+        "{round_trip:?} at {setup:?}"
+    );
+    drop(ticker);
+    pair.close().await;
+    traffic
+}
+
 #[tokio::test(start_paused = true)]
 async fn idle_connection_recovers_when_the_server_writes_first() {
     for rtt in RTTS_MS {
         for &address in ADDRESSES {
             if address != Address::Same {
-                let mut pair = Setup::shipped(Shape::lossless(rtt)).connect().await;
-
-                // Recorded in the crate docs. The ticker keeps the keep-alives on time.
-                let idle = Duration::from_secs(10);
-                let before = pair.connected.stats().udp_tx;
-                {
-                    let _ticker = ticker();
-                    sleep(idle).await;
-                }
-                let after = pair.connected.stats().udp_tx;
-                println!(
-                    "idle client, {rtt} ms: {} datagrams, {} bytes in {idle:?}",
-                    after.datagrams - before.datagrams,
-                    after.bytes - before.bytes,
-                );
-
-                pair.proxy.cut();
-                sleep(CUT).await;
-                pair.restore(address);
-                let ticker = ticker();
-                let start = time::Instant::now();
-                let Single { client, server } = &mut pair.single;
-                let recovered = elapsed(start, OBSERVED, async {
-                    server.0.write_all(&[1]).await.unwrap();
-                    receive(&mut client.1).await;
-                    client.0.write_all(&[1]).await.unwrap();
-                    receive(&mut server.1).await;
-                })
+                let setup = Setup::fast(Shape::lossless(rtt));
+                let fast = server_first(setup, address, LIMIT).await;
+                let slow = server_first(
+                    Setup {
+                        keep_alive_ms: 5000,
+                        ..setup
+                    },
+                    address,
+                    OBSERVED,
+                )
                 .await;
-                println!("{recovered:?} at {rtt} ms, {address:?}");
-                assert!(
-                    recovered.is_some_and(|time| time <= LIMIT),
-                    "{recovered:?} at {rtt} ms, {address:?}"
-                );
-                drop(ticker);
-                pair.close().await;
+                for ((datagrams, bytes), (fast_datagrams, fast_bytes)) in slow.into_iter().zip(fast)
+                {
+                    assert!(datagrams > 0 && datagrams * 4 < fast_datagrams);
+                    assert!(bytes > 0 && bytes * 4 < fast_bytes);
+                }
             }
         }
     }
@@ -859,7 +908,7 @@ const SEEDS: std::ops::RangeInclusive<u64> = 1..=8;
 async fn lossy_cuts_recover(shape: Shape, bound: Duration) {
     for &address in ADDRESSES {
         for seed in SEEDS {
-            Outage::lossy(Setup::shipped(shape), address, seed)
+            Outage::lossy(Setup::fast(shape), address, seed)
                 .recovers_within(bound)
                 .await;
         }
@@ -871,7 +920,7 @@ async fn lossy_cuts_stall_quinns_own_controller(shape: Shape, bound: Duration) {
     for &address in ADDRESSES {
         let mut missed = 0;
         for seed in SEEDS {
-            let setup = Setup::shipped(shape).stock_controller();
+            let setup = Setup::fast(shape).stock_controller();
             missed += usize::from(Outage::lossy(setup, address, seed).misses(bound).await);
         }
         assert!(missed > 0, "every cut recovered: {address:?}");
@@ -928,7 +977,7 @@ async fn lossy_profile_recovery_times() {
         let (mut bulk, mut single) = (Vec::new(), Vec::new());
         for &address in ADDRESSES {
             for seed in 1..=100 {
-                let outage = Outage::lossy(Setup::shipped(shape), address, seed);
+                let outage = Outage::lossy(Setup::fast(shape), address, seed);
                 let (pair, first, written) = outage.run(observed, true).await;
                 bulk.push(first.slower().unwrap());
                 single.push(written.unwrap().slower().unwrap());
@@ -954,7 +1003,7 @@ async fn real_five_minute_cut_resumes_within_two_seconds() {
     let mut pairs = Vec::new();
     for rtt in RTTS_MS {
         for &address in ADDRESSES {
-            let pair = Setup::shipped(Shape::lossless(rtt)).connect().await;
+            let pair = Setup::fast(Shape::lossless(rtt)).connect().await;
             pairs.push((rtt, address, pair));
         }
     }
@@ -1001,6 +1050,7 @@ fn cubic_window() -> u64 {
 
 #[tokio::test(start_paused = true)]
 async fn window_opens_only_after_acks_have_been_missing() {
+    assert_eq!(STALLED, Duration::from_millis(500));
     let mut controller = controller();
     for packet in 0..10 {
         time::advance(STALLED - Duration::from_millis(1)).await;

@@ -11138,6 +11138,7 @@ Config {
         middle_click_paste: None,
         clipboard_publisher: None,
         remote_transport: None,
+        quic_keep_alive_ms: None,
         predictive_echo: None,
         button_pressed_depth: None,
         button_edge: None,
