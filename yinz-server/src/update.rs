@@ -570,6 +570,90 @@ fn dispatch(
     }
 }
 
+fn coordinator_lock(record: &std::path::Path) -> Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .mode(0o600)
+        .open(record.with_extension("lock"))
+        .context("open update coordinator lock")
+}
+
+/// An update whose session died before anything was staged would restrict the next one to its own
+/// kind, and only a coordinator can prove that nothing of it is left. The caller holds the launch
+/// lock, and decides by what is recorded afterwards.
+fn settle_abandoned(
+    executable: &std::path::Path,
+    data_dir: &std::path::Path,
+    socket: &std::path::Path,
+) -> Result<()> {
+    use std::os::unix::process::CommandExt;
+    let unsettled = || -> Result<Option<String>> {
+        Ok(yinz_runtime::session_update::read_active(data_dir, socket)?
+            // This server is alive to say that its own update is not abandoned.
+            .filter(|active| {
+                active["phase"] == "Discover"
+                    && active["source"]["server_instance"] != identity().server_instance.as_str()
+            })
+            .and_then(|active| active["operation"].as_str().map(str::to_owned)))
+    };
+    let Some(operation) = unsettled()? else {
+        return Ok(());
+    };
+    let record = yinz_runtime::session_update::record(data_dir, socket)?;
+    let coordinated = || -> Result<bool> {
+        match coordinator_lock(&record)?.try_lock() {
+            Ok(()) => Ok(false),
+            Err(std::fs::TryLockError::WouldBlock) => Ok(true),
+            Err(std::fs::TryLockError::Error(error)) => {
+                Err(error).context("inspect update coordinator lock")
+            },
+        }
+    };
+    if coordinated()? {
+        return Ok(());
+    }
+    let mut child = std::process::Command::new(executable)
+        .arg(session_update::COORDINATOR_ARG)
+        .arg(socket)
+        .arg(data_dir)
+        .arg(&operation)
+        .arg(session_update::SETTLE_ARG)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .process_group(0)
+        .spawn()
+        .context("settle an abandoned session update")?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    // One that takes longer keeps the coordinator lock, so nothing is started beside it.
+    while child
+        .try_wait()
+        .context("inspect the end of an abandoned session update")?
+        .is_none()
+    {
+        // It tidies up after it has ended the update, which nobody needs to wait for.
+        let settled = unsettled()?.as_ref() != Some(&operation) && !coordinated()?;
+        if settled || Instant::now() >= deadline {
+            thread::Builder::new()
+                .name("update-settle-wait".into())
+                .spawn(move || {
+                    child
+                        .wait()
+                        .context("reap a settled update coordinator")
+                        .non_fatal();
+                })
+                .context("watch the end of an abandoned session update")?;
+            break;
+        }
+        std::thread::park_timeout(Duration::from_millis(10));
+    }
+    Ok(())
+}
+
 fn start(
     request: &session_update::Request,
     client: ClientId,
@@ -609,6 +693,7 @@ fn start(
             return Err(error).context("lock update coordinator startup")
         },
     }
+    settle_abandoned(&inventory.executable, &data_dir, &socket)?;
     let active = yinz_runtime::session_update::read_active(&data_dir, &socket)?;
     let mut operation = request.operation.clone();
     let (source_build, channel) = requested_mode(&request.command);
@@ -622,14 +707,7 @@ fn start(
                 .as_str()
                 .context("update journal has no operation")?
                 .to_owned();
-            let running = std::fs::OpenOptions::new()
-                .create(true)
-                .truncate(false)
-                .read(true)
-                .write(true)
-                .mode(0o600)
-                .open(record.with_extension("lock"))
-                .context("open update coordinator lock")?;
+            let running = coordinator_lock(&record)?;
             match running.try_lock() {
                 Ok(()) => {},
                 Err(std::fs::TryLockError::WouldBlock) => return Ok(active),

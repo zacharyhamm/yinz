@@ -330,3 +330,29 @@ fn active_stable_update_rejects_prerelease_and_source_starts_even_during_launch(
     }
     assert_alive(&pids);
 }
+
+/// The session that started the update is gone, and one with the same name asks for another kind.
+#[test]
+fn update_of_a_dead_source_in_discovery_gives_way_to_one_of_another_kind() {
+    let (session, pids) = setup();
+    let mut source = Peer::connect(&session.socket());
+    let data = session.0.path().join("data/yinz");
+    let abandoned = record_interrupted_update(&session.socket(), &mut source, &data, "Discover");
+    let mut child = Command::new("/usr/bin/true").spawn().unwrap();
+    let pid = child.id();
+    child.wait().unwrap();
+    let path = data.join("updates").join(&abandoned).join("journal.json");
+    let mut journal: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    journal["source"]["server_pid"] = pid.into();
+    journal["source"]["server_instance"] = "gone".into();
+    fs::write(&path, serde_json::to_vec(&journal).unwrap()).unwrap();
+    let operation = uuid::Uuid::new_v4().to_string();
+    let started = source
+        .request(&operation, UpdateCommand::StartSource)
+        .unwrap();
+    assert_eq!(started["operation"], operation);
+    assert_eq!(started["source_build"], true);
+    let settled: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(settled["phase"], "Failed");
+    assert_alive(&pids);
+}

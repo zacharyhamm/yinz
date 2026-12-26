@@ -218,3 +218,80 @@ fn renamed_session_keeps_the_update_it_started() {
         assert_eq!(&current(), expected, "{phase}");
     }
 }
+
+/// A build of a source update, whose session is gone, and a session that asks for a release. The
+/// coordinator settles the first with `phase`.
+fn start_release_after_abandoned_build(phase: &str) -> (String, Result<serde_json::Value, String>) {
+    let root = tempfile::tempdir().unwrap();
+    let data_dir = root.path().join("data");
+    let mut session = crate::session_shutdown_tests::empty_session();
+    session.senders.context = Some(crate::test_context());
+    let context = session.senders.context().unwrap();
+    std::fs::create_dir_all(context.paths.socket_dir()).unwrap();
+    let socket = context
+        .paths
+        .socket_dir()
+        .join(session.senders.session.current().as_str());
+    let record = yinz_runtime::session_update::record(&data_dir, &socket).unwrap();
+    let abandoned = uuid::Uuid::new_v4().to_string();
+    let directory = data_dir.join("updates").join(&abandoned);
+    std::fs::create_dir_all(&directory).unwrap();
+    std::fs::write(&record, serde_json::to_vec(&abandoned).unwrap()).unwrap();
+    std::fs::write(
+        directory.join("journal.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "operation": abandoned, "phase": "Discover", "source_build": true,
+            "source": {"server_instance": "gone"},
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let coordinator = root.path().join("coordinator");
+    yinz_test_support::write_warm_script(
+        &coordinator,
+        &format!(
+            "#!/bin/sh\n[ \"$1\" = {} ] || exit 0\n\
+             if [ \"$5\" = {} ]; then phase={phase}; else phase=Failed; fi\n\
+             mkdir -p \"$3/updates/$4\"\ncd \"$3/updates/$4\"\n\
+             printf '{{\"operation\":\"%s\",\"phase\":\"%s\",\"source_build\":%s}}' \\\n\
+             \"$4\" \"$phase\" \"$([ \"$5\" = {} ] && echo true || echo false)\" > journal.new\n\
+             mv journal.new journal.json\n\
+             printf '\"%s\"' \"$4\" > '{}.new'\nmv '{}.new' '{}'\n",
+            session_update::COORDINATOR_ARG,
+            session_update::SETTLE_ARG,
+            session_update::SETTLE_ARG,
+            record.display(),
+            record.display(),
+            record.display(),
+        ),
+    );
+    let mut state = SessionState::new();
+    state.update_startup_assets = Some(CliAssets {
+        data_dir: Some(data_dir),
+        ..Default::default()
+    });
+    state.update_executable = Some(coordinator);
+    let requested = uuid::Uuid::new_v4().to_string();
+    let reply = handle(
+        session_update::Request {
+            token: "token".into(),
+            operation: requested.clone(),
+            command: session_update::Command::Start,
+        },
+        ClientId::new(1),
+        &Arc::new(RwLock::new(state)),
+        &Arc::new(RwLock::new(Some(session))),
+    );
+    (requested, reply.result)
+}
+
+#[test]
+fn an_abandoned_source_build_is_settled_before_a_release_update_is_refused() {
+    let (requested, started) = start_release_after_abandoned_build("Failed");
+    assert_eq!(started.unwrap()["operation"], requested);
+
+    // The build may still run, so its update goes on refusing.
+    let (_, refused) = start_release_after_abandoned_build("Discover");
+    let error = refused.unwrap_err();
+    assert!(error.contains("already in progress"), "{error}");
+}

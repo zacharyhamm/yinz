@@ -498,6 +498,218 @@ fn stop(directory: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Whether anything of a source build still runs.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Worker {
+    Dead,
+    Alive(u32),
+}
+
+/// Keeps a worker that starts late from building. It waits for this lock and then finds what
+/// [`Self::abandon`] left.
+#[derive(Debug)]
+pub(super) struct StoppedBuild {
+    directory: PathBuf,
+    _lock: fs::File,
+}
+
+impl StoppedBuild {
+    pub(super) fn abandon(&self) -> Result<()> {
+        journal::atomic_json(&self.directory.join("abandoned"), &true)
+    }
+}
+
+/// Prove that the build of `operation` in `directory` has ended, for a session that died with it.
+/// `Err` if it still runs, or if that cannot be told.
+pub(super) fn prove_stopped(directory: &Path, operation: &str) -> Result<StoppedBuild> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let still_running = |pid: Option<u32>| {
+        anyhow!(
+            "the source build of update {operation} is still running{}; its log is at {}. The \
+             update ends once the build has",
+            pid.map(|pid| format!(" as process {pid}"))
+                .unwrap_or_default(),
+            directory.join("build.log").display()
+        )
+    };
+    let lock = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .mode(0o600)
+        .open(directory.join("worker.lock"))
+        .context("open the lock of the source build worker")?;
+    match lock.try_lock() {
+        Ok(()) => {},
+        Err(fs::TryLockError::WouldBlock) => {
+            let worker = recorded_process(&directory.join("worker.json"))
+                .to_log()
+                .unwrap_or_default();
+            return Err(still_running(worker.map(|(pid, _)| pid)));
+        },
+        Err(fs::TryLockError::Error(error)) => {
+            return Err(error).context("lock the source build worker")
+        },
+    }
+    let uncertain = || {
+        format!(
+            "could not tell whether the source build of update {operation} still runs; its log is \
+             at {}",
+            directory.join("build.log").display()
+        )
+    };
+    // The compiler outlives a worker that is killed.
+    if let Some((pid, incarnation)) =
+        recorded_process(&directory.join("process.json")).with_context(uncertain)?
+        && !yinz_process::liveness::incarnation_has_exited(pid, Some(&incarnation))
+            .with_context(uncertain)?
+    {
+        return Err(still_running(Some(pid)));
+    }
+    match find_worker(&ProcFs, directory).with_context(uncertain)? {
+        Worker::Alive(pid) => Err(still_running(Some(pid))),
+        Worker::Dead => Ok(StoppedBuild {
+            directory: directory.to_owned(),
+            _lock: lock,
+        }),
+    }
+}
+
+/// A process that the worker recorded, or `None` if it recorded none.
+fn recorded_process(
+    path: &Path,
+) -> Result<Option<(u32, yinz_types::session_migration::ProcessIncarnation)>> {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).context("read a process of the source build"),
+    };
+    #[derive(Deserialize)]
+    struct Process {
+        pid: u32,
+        /// The worker saves null for a process that was already gone.
+        start: Option<String>,
+    }
+    let process: Process =
+        serde_json::from_slice(&bytes).context("decode a process of the source build")?;
+    let Some(start) = process.start else {
+        return Ok(None);
+    };
+    let started = start
+        .parse()
+        .context("decode when a process of the source build started")?;
+    Ok(Some((
+        process.pid,
+        yinz_types::session_migration::ProcessIncarnation {
+            started,
+            boot: None,
+        },
+    )))
+}
+
+/// What the scan for a build asks of `/proc`.
+trait Processes {
+    fn list(&self) -> std::io::Result<Vec<u32>>;
+    fn status(&self, pid: u32) -> std::io::Result<String>;
+    fn arguments(&self, pid: u32) -> std::io::Result<Vec<u8>>;
+    fn directory(&self, pid: u32) -> std::io::Result<PathBuf>;
+}
+
+struct ProcFs;
+
+impl Processes for ProcFs {
+    fn list(&self) -> std::io::Result<Vec<u32>> {
+        fs::read_dir("/proc")?
+            .filter_map(|entry| match entry {
+                Ok(entry) => entry.file_name().to_str()?.parse().ok().map(Ok),
+                Err(error) => Some(Err(error)),
+            })
+            .collect()
+    }
+    fn status(&self, pid: u32) -> std::io::Result<String> {
+        // A process names itself, in any bytes.
+        fs::read(format!("/proc/{pid}/status"))
+            .map(|status| String::from_utf8_lossy(&status).into_owned())
+    }
+    fn arguments(&self, pid: u32) -> std::io::Result<Vec<u8>> {
+        fs::read(format!("/proc/{pid}/cmdline"))
+    }
+    fn directory(&self, pid: u32) -> std::io::Result<PathBuf> {
+        fs::read_link(format!("/proc/{pid}/cwd"))
+    }
+}
+
+/// Look for the worker or the compiler of the build in `directory` among all processes. The
+/// workers of v0.1.3 and earlier take no lock.
+///
+/// Both run as the user of the session, so the processes of others are not looked at. An error
+/// means that a process which could be one of them cannot be judged.
+fn find_worker(processes: &impl Processes, directory: &Path) -> Result<Worker> {
+    let user = nix::unistd::getuid().as_raw();
+    let record = directory.join("build.json");
+    let checkout = directory.join("checkout");
+    // `None` for a process that has vanished.
+    fn present<T>(result: std::io::Result<T>) -> std::io::Result<Option<T>> {
+        match result {
+            Ok(value) => Ok(Some(value)),
+            Err(error)
+                if error.kind() == std::io::ErrorKind::NotFound
+                    || error.raw_os_error() == Some(nix::libc::ESRCH) =>
+            {
+                Ok(None)
+            },
+            Err(error) => Err(error),
+        }
+    }
+    for pid in processes.list().context("list processes")? {
+        if pid == std::process::id() {
+            continue;
+        }
+        let Some(status) = present(processes.status(pid))
+            .with_context(|| format!("read the status of process {pid}"))?
+        else {
+            continue;
+        };
+        let field = |name: &str| {
+            status
+                .lines()
+                .find_map(|line| line.strip_prefix(name)?.split_whitespace().next())
+        };
+        let owner: u32 = field("Uid:")
+            .and_then(|uid| uid.parse().ok())
+            .with_context(|| format!("read the user of process {pid}"))?;
+        if owner != user || matches!(field("State:"), Some("Z" | "X")) {
+            continue;
+        }
+        let Some(arguments) = present(processes.arguments(pid))
+            .with_context(|| format!("read the arguments of process {pid}"))?
+        else {
+            continue;
+        };
+        if arguments
+            .split(|byte| *byte == 0)
+            .any(|argument| argument == record.as_os_str().as_encoded_bytes())
+        {
+            return Ok(Worker::Alive(pid));
+        }
+        match present(processes.directory(pid)) {
+            Ok(Some(current)) if current.starts_with(&checkout) => {
+                return Ok(Worker::Alive(pid));
+            },
+            Ok(_) => {},
+            // Linux refuses this only for a process that cannot be dumped or that has other
+            // credentials. Python, cargo and rustc are neither.
+            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {},
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("read the working directory of process {pid}"))
+            },
+        }
+    }
+    Ok(Worker::Dead)
+}
+
 #[cfg(test)]
 #[path = "../unit/source_build.rs"]
 mod tests;

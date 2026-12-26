@@ -18,7 +18,7 @@ mod coordinator;
 mod journal;
 mod source_build;
 mod transport;
-pub(crate) use coordinator::run_with_channel as coordinator_main;
+pub(crate) use coordinator::{run_with_channel as coordinator_main, settle};
 
 pub(crate) fn recover_operation(
     paths: &yinz_runtime::RuntimePaths,

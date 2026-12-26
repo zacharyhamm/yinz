@@ -222,6 +222,17 @@ fn build_in_real_pane(mode: &str) {
         "--json",
     ]))
     .unwrap();
+    if matches!(mode, "success" | "killed") {
+        // Whoever ends this update later can tell that nothing builds any more.
+        let lock = File::open(directory.join("worker.lock")).unwrap();
+        lock.try_lock().unwrap();
+        let worker: serde_json::Value =
+            serde_json::from_slice(&fs::read(directory.join("worker.json")).unwrap()).unwrap();
+        assert!(
+            worker["pid"].is_u64() && worker["start"].is_string(),
+            "{worker}"
+        );
+    }
     if mode == "success" {
         let record = result.unwrap();
         assert_eq!(record["pane_closed"], true);

@@ -162,3 +162,227 @@ fn source_retry_keeps_pinned_targets_after_a_client_disconnects() {
         .to_string()
         .contains("unbuilt source target"));
 }
+
+/// `/proc` with a few processes of this user and one that belongs to root.
+#[derive(Clone, Default)]
+struct FakeProcesses {
+    unlisted: bool,
+    processes: BTreeMap<u32, FakeProcess>,
+}
+
+#[derive(Clone)]
+struct FakeProcess {
+    status: Result<String, i32>,
+    arguments: Result<&'static [u8], i32>,
+    directory: Result<PathBuf, i32>,
+}
+
+impl FakeProcess {
+    fn idle(uid: u32) -> Self {
+        Self {
+            status: Ok(format!(
+                "Name:\tprocess\nState:\tS (sleeping)\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n"
+            )),
+            arguments: Ok(b"process\0argument\0"),
+            directory: Ok("/elsewhere".into()),
+        }
+    }
+}
+
+impl FakeProcesses {
+    fn ask<T: Clone>(
+        &self,
+        pid: u32,
+        field: impl Fn(&FakeProcess) -> &Result<T, i32>,
+    ) -> std::io::Result<T> {
+        let process = self.processes.get(&pid).ok_or(nix::libc::ENOENT);
+        process
+            .and_then(|process| field(process).clone())
+            .map_err(std::io::Error::from_raw_os_error)
+    }
+}
+
+impl Processes for FakeProcesses {
+    fn list(&self) -> std::io::Result<Vec<u32>> {
+        if self.unlisted {
+            return Err(std::io::Error::from_raw_os_error(nix::libc::EACCES));
+        }
+        // The last one is gone before it can be looked at.
+        Ok(self.processes.keys().copied().chain([999_999]).collect())
+    }
+    fn status(&self, pid: u32) -> std::io::Result<String> {
+        self.ask(pid, |process| &process.status)
+    }
+    fn arguments(&self, pid: u32) -> std::io::Result<Vec<u8>> {
+        self.ask(pid, |process| &process.arguments)
+            .map(<[u8]>::to_vec)
+    }
+    fn directory(&self, pid: u32) -> std::io::Result<PathBuf> {
+        self.ask(pid, |process| &process.directory)
+    }
+}
+
+/// `None` stands for a scan that cannot tell.
+#[test]
+fn the_scan_for_a_build_judges_only_processes_of_this_user() {
+    use nix::libc::{EACCES, EIO, ENOENT, ESRCH};
+    let build = Path::new("/data/updates/operation/source");
+    let user = nix::unistd::getuid().as_raw();
+    let own = || FakeProcess::idle(user);
+    let worker: &[u8] = b"python3\0build.py\0/data/updates/operation/source/build.json\0";
+    let zombie = Ok(format!("State:\tZ (zombie)\nUid:\t{user}\t0\t0\t0\n"));
+    let cases: Vec<(&str, FakeProcess, Option<Worker>)> = vec![
+        ("unrelated", own(), Some(Worker::Dead)),
+        (
+            "the process of another user",
+            FakeProcess {
+                arguments: Err(EIO),
+                directory: Err(EIO),
+                ..FakeProcess::idle(user + 1)
+            },
+            Some(Worker::Dead),
+        ),
+        (
+            "one whose directory is refused",
+            FakeProcess {
+                directory: Err(EACCES),
+                ..own()
+            },
+            Some(Worker::Dead),
+        ),
+        (
+            "the worker, though its directory is refused",
+            FakeProcess {
+                arguments: Ok(worker),
+                directory: Err(EACCES),
+                ..own()
+            },
+            Some(Worker::Alive(7)),
+        ),
+        (
+            "the compiler",
+            FakeProcess {
+                directory: Ok(build.join("checkout/yinz-core")),
+                ..own()
+            },
+            Some(Worker::Alive(7)),
+        ),
+        (
+            "a zombie",
+            FakeProcess {
+                status: zombie,
+                arguments: Err(EIO),
+                ..own()
+            },
+            Some(Worker::Dead),
+        ),
+        (
+            "one that vanishes",
+            FakeProcess {
+                arguments: Err(ESRCH),
+                ..own()
+            },
+            Some(Worker::Dead),
+        ),
+        (
+            "one that vanishes later",
+            FakeProcess {
+                directory: Err(ENOENT),
+                ..own()
+            },
+            Some(Worker::Dead),
+        ),
+        (
+            "unreadable arguments",
+            FakeProcess {
+                arguments: Err(EACCES),
+                ..own()
+            },
+            None,
+        ),
+        (
+            "an unreadable status",
+            FakeProcess {
+                status: Err(EACCES),
+                ..own()
+            },
+            None,
+        ),
+        (
+            "a directory that fails to be read",
+            FakeProcess {
+                directory: Err(EIO),
+                ..own()
+            },
+            None,
+        ),
+    ];
+    for (name, process, expected) in cases {
+        let processes = FakeProcesses {
+            unlisted: false,
+            processes: BTreeMap::from([(7, process)]),
+        };
+        assert_eq!(find_worker(&processes, build).ok(), expected, "{name}");
+    }
+    let unlisted = FakeProcesses {
+        unlisted: true,
+        ..Default::default()
+    };
+    find_worker(&unlisted, build).unwrap_err();
+}
+
+/// The host runs processes of other users, and own ones that refuse to name their directory.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_scan_of_this_host_finds_a_build_only_while_it_runs() {
+    let build = tempfile::tempdir().unwrap();
+    let directory = build.path().canonicalize().unwrap();
+    fs::create_dir(directory.join("checkout")).unwrap();
+    assert_eq!(find_worker(&ProcFs, &directory).unwrap(), Worker::Dead);
+    let mut compiler = Command::new("/bin/cat")
+        .current_dir(directory.join("checkout"))
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    assert_eq!(
+        find_worker(&ProcFs, &directory).unwrap(),
+        Worker::Alive(compiler.id())
+    );
+    drop(compiler.stdin.take());
+    compiler.wait().unwrap();
+    assert_eq!(find_worker(&ProcFs, &directory).unwrap(), Worker::Dead);
+}
+
+/// The pane of a dead session can start its worker after the update has ended.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_worker_that_starts_after_its_build_was_given_up_builds_nothing() {
+    let build = tempfile::tempdir().unwrap();
+    let directory = build.path();
+    fs::write(
+        directory.join("build.py"),
+        include_str!("../live_update/source_build.py"),
+    )
+    .unwrap();
+    fs::write(directory.join("build.json"), "{}").unwrap();
+    let stopped = prove_stopped(directory, "operation").unwrap();
+    let worker = Command::new("python3")
+        .arg(directory.join("build.py"))
+        .arg(directory.join("build.json"))
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    // It waits for the lock, or takes it once the marker is there.
+    stopped.abandon().unwrap();
+    drop(stopped);
+    let output = worker.wait_with_output().unwrap();
+    assert!(!output.status.success());
+    let message = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        message.contains("This source update has ended"),
+        "{message}"
+    );
+    assert!(!directory.join("result.json").exists());
+    assert!(!directory.join("worker.json").exists());
+}

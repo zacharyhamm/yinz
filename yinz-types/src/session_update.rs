@@ -5,6 +5,9 @@ use std::path::PathBuf;
 
 pub const PROTOCOL_VERSION: u32 = 1;
 pub const COORDINATOR_ARG: &str = "--session-update";
+/// The last argument of a coordinator that only ends an update whose session died before
+/// anything was staged. One that does not know it refuses the invocation.
+pub const SETTLE_ARG: &str = "--settle";
 pub const CAPABILITIES_ARG: &str = "--update-capabilities";
 
 /// The private name of the server that replaces a session's own during `operation`. It takes the

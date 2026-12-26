@@ -1,4 +1,5 @@
 """Visible build worker; all paths and commands come from a pinned operation record."""
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -34,6 +35,20 @@ def stop(path):
             os.killpg(process["pid"], signal.SIGKILL)
         except ProcessLookupError:
             pass
+
+
+def own(directory):
+    """Keep the operation's build for as long as this process lives.
+
+    A coordinator that gives the build up takes the lock and leaves a marker, so a worker that
+    starts after that builds nothing. Returns None then.
+    """
+    lock = open(directory / "worker.lock", "a")
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    if (directory / "abandoned").exists():
+        return None
+    save(directory / "worker.json", {"pid": os.getpid(), "start": incarnation(os.getpid())})
+    return lock
 
 
 def build(record_path):
@@ -123,4 +138,7 @@ if __name__ == "__main__":
         process_path = Path(sys.argv[2])
         stop(process_path)
     else:
+        worker_lock = own(Path(sys.argv[1]).parent)
+        if worker_lock is None:
+            sys.exit("This source update has ended; nothing is built.")
         sys.exit(build(Path(sys.argv[1])))

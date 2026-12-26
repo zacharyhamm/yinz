@@ -62,6 +62,15 @@ fn main() {
         yinz_runtime::logging::configure_logger(paths);
         let result = (|| {
             let args: Vec<_> = std::env::args_os().skip(2).collect();
+            if let [socket, data_dir, operation, settle] = &args[..]
+                && settle == yinz_types::session_update::SETTLE_ARG
+            {
+                return live_update::settle(
+                    std::path::Path::new(socket),
+                    std::path::Path::new(data_dir),
+                    operation.to_str().context("invalid update operation id")?,
+                );
+            }
             let source_build = args.last().is_some_and(|arg| arg == "--source-build");
             let prerelease = args.last().is_some_and(|arg| arg == "--prerelease");
             let args = if source_build || prerelease {
