@@ -71,7 +71,11 @@ fn measure(peer: &mut Peer) {
 
 #[test]
 fn shell_density_reaches_the_kernel_window_size_and_is_restored() {
-    let root = tempfile::Builder::new().prefix("y922-").tempdir().unwrap();
+    // A server syncs every checkpoint of its session.
+    let root = tempfile::Builder::new()
+        .prefix("y922-")
+        .tempdir_in(yinz_test_support::synced_fixture_parent())
+        .unwrap();
     let root = root.path().canonicalize().unwrap();
     let paths =
         Arc::new(RuntimePaths::resolve(&yinz_runtime::PathInputs::for_root(&root)).unwrap());

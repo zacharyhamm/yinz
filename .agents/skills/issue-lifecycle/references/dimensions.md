@@ -116,15 +116,19 @@ Source: [Platform constraints](../../../../AGENTS.md#platform-constraints).
 ## plugin-data-ownership
 
 Applies to shared plugin-data queries, writes and migrations. Servers sharing a
-data directory share one SQLite database. Scope server rows by both `host_id`
-and `yinz_session_name` using `agent_proto::agents::rows::Owner`; carry
-`PluginIds.host_id` from startup. Do not call `get_plugin_ids()` in library code
-because it reads real stdin in native tests.
+data directory share one SQLite database. Scope rows about a session's own panes
+and tabs, such as registered kinds and project assignments, by `host_id` and
+session incarnation using `store::SessionRows`. Scope rows that outlive the
+session, such as runs, by both `host_id` and `yinz_session_name` using
+`agent_proto::agents::rows::Owner`. Carry the values of `PluginIds` from startup.
+Do not call `get_plugin_ids()` in library code because it reads real stdin in
+native tests.
 
 An empty host marks legacy data. Preserve legacy runs and import markers when
-adding host-specific claims (`store::import_recorded`); delete legacy latches
-and summaries, and leave legacy jobs alone. Use `store::host_or_legacy` only for
-readers that accept legacy rows (`rows::owned_or_unclaimed`, or
+adding host-specific claims (`store::import_recorded`); delete legacy summaries,
+and leave legacy jobs alone. Never change `agent_latch` or `agent_assignment`
+rows: only the import into `SessionRows` reads them. Use `store::host_or_legacy`
+only for readers that accept legacy rows (`rows::owned_or_unclaimed`, or
 `run_history::Filter::pred` with a session). `rows::owned_by` and jobs require
 strict host equality.
 

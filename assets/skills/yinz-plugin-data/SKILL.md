@@ -31,7 +31,13 @@ values, such as `{"Text":"work"}` and `{"Int":1}`. Select IDs and revisions when
 preparing edits. With default ID ordering, pass `next_cursor` back as `after_id`.
 Honor `truncated`; sorted queries use offsets instead of keyset cursors. Filters
 are not silently scoped to the selected host/session. Include both `host_id` and
-`yinz_session_name` when querying session-owned operational rows.
+`yinz_session_name` when querying rows that outlive a session, such as agent runs.
+
+The registered agent kinds and tab projects of a session (`session_agent_kind`,
+`session_tab_project`) have no session name. They carry `host_id` and `incarnation`,
+an opaque id that stays the same when the session is renamed or updated. No command
+tells which one a live session has, so use `yinz action context` and `yinz agent list`
+for its projects and agents instead of querying these rows.
 
 `data apply --namespace N --file PATH` (or `-` for stdin) accepts a Mutation JSON
 array. A replacement requires the revision read with the original value. For a

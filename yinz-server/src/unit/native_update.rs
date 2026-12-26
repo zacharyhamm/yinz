@@ -506,7 +506,12 @@ fn verify_native_admission(scenario: Scenario) {
     use yinz_bus::thread_bus::native_update_test_observer::{observe, Sent};
     use yinz_types::structured_render::{decode, WireCell};
 
-    let root = tempfile::Builder::new().prefix("y332-").tempdir().unwrap();
+    // Both servers sync every checkpoint of their session. That makes about a hundred syncs in one
+    // scenario, and its steps wait for most of them.
+    let root = tempfile::Builder::new()
+        .prefix("y332-")
+        .tempdir_in(yinz_test_support::synced_fixture_parent())
+        .unwrap();
     let root = root.path().canonicalize().unwrap();
     let paths =
         Arc::new(RuntimePaths::resolve(&yinz_runtime::PathInputs::for_root(&root)).unwrap());

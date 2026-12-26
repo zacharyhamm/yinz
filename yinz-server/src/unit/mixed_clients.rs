@@ -569,7 +569,11 @@ fn handled_input_counts_stay_with_the_window_that_typed() {
 #[test]
 fn a_window_that_shows_another_session_does_not_limit_a_visible_viewer() {
     let (session, mut native) = Session::with_plugin_pane(true);
-    native.wait("the plugin", |window| window.compact(0));
+    // The pane has its compact grid before the plugin has drawn in it.
+    let client = native.client;
+    native.wait("the plugin", |window| {
+        window.compact(0) && window.shown(0) == drawn(window.compact_size(0), client, "none")
+    });
     let small = native.normal_size(0);
     let own = native.shown(0);
     let mut terminal = Terminal::attach(&session);

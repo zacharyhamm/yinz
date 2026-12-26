@@ -43,9 +43,12 @@ fn drawn((cols, rows): (u16, u16), client: ClientId, hit: &str) -> Vec<String> {
         .collect()
 }
 
-/// An empty directory for a session and the files its layout names.
+/// An empty directory for a session, whose checkpoints are synced, and the files its layout names.
 fn session_dir() -> tempfile::TempDir {
-    tempfile::Builder::new().prefix("y925-").tempdir().unwrap()
+    tempfile::Builder::new()
+        .prefix("y925-")
+        .tempdir_in(yinz_test_support::synced_fixture_parent())
+        .unwrap()
 }
 
 struct Session {
