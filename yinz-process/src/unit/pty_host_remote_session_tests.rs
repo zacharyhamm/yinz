@@ -373,7 +373,7 @@ mod attaching {
             .expect("claim failed");
 
         // What a resume would send first.
-        let (replay, _) = session.replay_from(0);
+        let (replay, _, _) = session.begin_replay(0);
         assert!(replay.is_empty());
 
         // The pane says something while that is in flight. The pumps cannot send
@@ -430,7 +430,7 @@ mod attaching {
         let (live, live_generation) = session.append_output(b"live").unwrap();
         assert!(Arc::ptr_eq(&live, &recipient));
         assert_eq!(live_generation, generation);
-        assert_eq!(session.replay_from(8), (b"live".to_vec(), 0));
+        assert_eq!(session.begin_replay(8), (b"live".to_vec(), 0, false));
     }
 
     /// The write that fails may detach the connection before what its session had sent is read.

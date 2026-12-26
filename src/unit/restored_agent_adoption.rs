@@ -171,6 +171,7 @@ fn supervisor_theme_retained_after_readoption() {
         ),
     );
     let mut spawned = spawn(SpawnParams {
+        broker_pane: None,
         host_bin: &host_bin,
         terminal_id: TerminalId::new(1),
         session_name: Some(yinz_types::internal_ids::SessionName::new(

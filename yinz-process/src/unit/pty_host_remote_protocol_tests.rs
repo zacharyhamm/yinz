@@ -39,6 +39,7 @@ fn sample_run_command() -> RunCommand {
 fn server_messages() -> Vec<ServerToBrokerMsg> {
     vec![
         ServerToBrokerMsg::Hello {
+            windows_input: false,
             protocol_version: REMOTE_PROTOCOL_VERSION,
             yinz_version: yinz_runtime::consts::VERSION.to_owned(),
         },
@@ -86,6 +87,7 @@ fn server_messages() -> Vec<ServerToBrokerMsg> {
 fn broker_messages() -> Vec<BrokerToServerMsg> {
     vec![
         BrokerToServerMsg::HelloAck {
+            windows_input: false,
             protocol_version: REMOTE_PROTOCOL_VERSION,
             yinz_version: yinz_runtime::consts::VERSION.to_owned(),
             checks_holders: true,
@@ -97,8 +99,14 @@ fn broker_messages() -> Vec<BrokerToServerMsg> {
         BrokerToServerMsg::Spawned {
             pane_token: "abc123".to_owned(),
         },
-        BrokerToServerMsg::Resumed { dropped: 0 },
-        BrokerToServerMsg::Resumed { dropped: 4096 },
+        BrokerToServerMsg::Resumed {
+            at_least: false,
+            dropped: 0,
+        },
+        BrokerToServerMsg::Resumed {
+            at_least: false,
+            dropped: 4096,
+        },
         BrokerToServerMsg::OutputGap { dropped: 4096 },
         BrokerToServerMsg::ResumeRefused {
             kind: ResumeRefusal::Unknown,
@@ -632,12 +640,14 @@ mod first_v9_release {
         assert_eq!(
             cross::<BrokerToServerMsg>(&old),
             BrokerToServerMsg::HelloAck {
+                windows_input: false,
                 protocol_version: 9,
                 yinz_version: "old".to_owned(),
                 checks_holders: false,
             }
         );
         let new = BrokerToServerMsg::HelloAck {
+            windows_input: false,
             protocol_version: 9,
             yinz_version: "old".to_owned(),
             checks_holders: true,
@@ -648,4 +658,39 @@ mod first_v9_release {
             json!(true)
         );
     }
+}
+
+/// v0.1.2 and v0.1.3 speak the same protocol version. They end a pane at a message they do not
+/// know, and ignore a field.
+#[test]
+fn what_is_new_is_left_out_unless_it_says_something() {
+    let hello = |windows_input| {
+        serde_json::to_value(ServerToBrokerMsg::Hello {
+            protocol_version: REMOTE_PROTOCOL_VERSION,
+            yinz_version: "0.1.3".to_owned(),
+            windows_input,
+        })
+        .unwrap()
+    };
+    assert_eq!(hello(true)["Hello"]["windows_input"], true);
+    let old = hello(false);
+    assert!(old["Hello"].get("windows_input").is_none(), "{old}");
+    assert!(matches!(
+        serde_json::from_value(old).unwrap(),
+        ServerToBrokerMsg::Hello {
+            windows_input: false,
+            ..
+        }
+    ));
+
+    let old = serde_json::json!({"Resumed": {"dropped": 7}});
+    let resumed = BrokerToServerMsg::Resumed {
+        dropped: 7,
+        at_least: false,
+    };
+    assert_eq!(serde_json::to_value(&resumed).unwrap(), old);
+    assert_eq!(
+        serde_json::from_value::<BrokerToServerMsg>(old).unwrap(),
+        resumed
+    );
 }

@@ -2,6 +2,7 @@ use super::*;
 
 fn status() -> protocol::HostStatus {
     protocol::HostStatus {
+        broker_pane: None,
         supports_relabel: true,
         previous_sessions: Some(vec![]),
         child_group_terminated: false,

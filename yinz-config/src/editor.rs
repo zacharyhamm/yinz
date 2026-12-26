@@ -1686,13 +1686,15 @@ impl Disk {
             )
             .map(|(_, config)| config)
             .map_err(|e| disk_failure(mode, "layout", &self.overlay, e)),
-            ConfigRead::Checked | ConfigRead::Saved | ConfigRead::Transfer => crate::config::load_default_layout_config(
-                config,
-                config_dir.clone(),
-                self.primary.as_deref(),
-                mode,
-            )
-            .map_err(|e| WriteFailure::config("layout", &self.overlay, e)),
+            ConfigRead::Checked | ConfigRead::Saved | ConfigRead::Transfer => {
+                crate::config::load_default_layout_config(
+                    config,
+                    config_dir.clone(),
+                    self.primary.as_deref(),
+                    mode,
+                )
+                .map_err(|e| WriteFailure::config("layout", &self.overlay, e))
+            },
         }?;
         crate::config::preload_themes_with(&mut config, None, config_dir, mode)
             .map_err(|e| disk_failure(mode, "themes", &self.overlay, e))?;

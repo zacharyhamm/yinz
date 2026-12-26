@@ -31,10 +31,12 @@ use yinz_runtime::consts::VERSION;
 use yinz_runtime::errors::prelude::*;
 use yinz_runtime::shared::ensure_secure_dir;
 
+use super::input::{InputWriter, Queued, FAREWELL};
 use super::protocol::{
     self, BrokerToServerMsg, ChildSignal, Frame, HolderCheck, ResumeRefusal, ServerToBrokerMsg,
     MAX_STREAM_PAYLOAD, REMOTE_PROTOCOL_VERSION,
 };
+use super::recovery::{Missing, Recovery};
 use super::session::{orphan_timeout, PaneRegistry, PaneSession, ResumeStep};
 use crate::pty_host::client::{self as pty_host_client, SpawnParams};
 use crate::pty_host::protocol::{check_socket_path_length, SpawnFailureKind, WireWinsize};
@@ -154,7 +156,7 @@ fn write_wire(wire: &Wire, write: impl FnOnce(&mut WireWriter<'_>) -> Result<()>
 }
 
 /// A `File` view of a descriptor owned by someone else. Never closes it.
-fn borrow_fd(fd: std::os::unix::io::RawFd) -> std::mem::ManuallyDrop<std::fs::File> {
+pub(super) fn borrow_fd(fd: std::os::unix::io::RawFd) -> std::mem::ManuallyDrop<std::fs::File> {
     use std::os::unix::io::FromRawFd;
     std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(fd) })
 }
@@ -175,18 +177,19 @@ enum Outcome {
     /// waiting for whoever was given its token to `Resume` it.
     ///
     /// Distinct from `Disconnected` in exactly one way that matters — the
-    /// detach has already happened by the time this is returned, rather than
-    /// being this function's caller's job. See `release_pane`.
+    /// detach has already happened by the time `pump_control` returns this,
+    /// rather than being its caller's job. See `release_pane`.
     Released,
     /// The connection went away without saying why.
     Disconnected,
 }
 
 /// Serve one connection: either a new pane, or a reconnect to an existing one.
-pub fn serve_connection(
+pub(super) fn serve_connection(
     socket: UnixStream,
     host_bin: &std::path::Path,
     registry: &Arc<PaneRegistry>,
+    recovery: Option<&Recovery>,
     report_log: Option<&ReportLog>,
 ) -> Result<()> {
     socket
@@ -197,7 +200,7 @@ pub fn serve_connection(
         .context("failed to clone a broker connection")?;
     let wire: Wire = Arc::new(Mutex::new(socket));
 
-    handshake(&mut reader, &wire)?;
+    let windowed = handshake(&mut reader, &wire)?;
 
     let request = read_control(&mut reader)?
         .ok_or_else(|| anyhow!("peer closed before asking for a pane"))?;
@@ -225,7 +228,7 @@ pub fn serve_connection(
             owner,
         } => {
             resumed_from = Some(received);
-            claim_pane(registry, &wire, &pane_token, owner)?
+            claim_pane(registry, recovery, &wire, &pane_token, owner)?
         },
         ServerToBrokerMsg::CheckHolder { pane_token } => {
             let holder = registry
@@ -281,7 +284,7 @@ pub fn serve_connection(
                 .inspect_err(|_| session.detach_if(generation))
                 .context("failed to start a remote pane's replay")?;
         }
-        serve_pane(&mut reader, &session, generation, &wire, registry)
+        serve_pane(&mut reader, &session, generation, &wire, registry, windowed)
     })
 }
 
@@ -292,8 +295,9 @@ fn serve_pane(
     generation: u64,
     wire: &Wire,
     registry: &Arc<PaneRegistry>,
+    windowed: bool,
 ) -> Result<()> {
-    let outcome = pump_control(reader, session, generation, wire, registry);
+    let outcome = pump_control(reader, session, generation, wire, registry, windowed);
     match &outcome {
         // An explicit terminate is the *only* thing that ends a pane — dropping
         // the supervisor handle deliberately does not. Without this every closed
@@ -362,11 +366,13 @@ fn terminate_session_with_drain_timeout(
     )
 }
 
-fn handshake(reader: &mut UnixStream, wire: &Wire) -> Result<()> {
+/// Returns whether the server keeps to a window for its input.
+fn handshake(reader: &mut UnixStream, wire: &Wire) -> Result<bool> {
     let hello = read_control(reader)?.ok_or_else(|| anyhow!("peer closed before saying hello"))?;
     let ServerToBrokerMsg::Hello {
         protocol_version,
         yinz_version,
+        windows_input,
     } = hello
     else {
         return Err(anyhow!("expected a hello, got {hello:?}"));
@@ -383,6 +389,7 @@ fn handshake(reader: &mut UnixStream, wire: &Wire) -> Result<()> {
             protocol_version: REMOTE_PROTOCOL_VERSION,
             yinz_version: VERSION.to_owned(),
             checks_holders: true,
+            windows_input: true,
         },
     )?;
 
@@ -396,7 +403,7 @@ fn handshake(reader: &mut UnixStream, wire: &Wire) -> Result<()> {
              {yinz_version}). Install matching yinz versions on both machines."
         ));
     }
-    Ok(())
+    Ok(windows_input)
 }
 
 /// What the quit callback talks to, before and after the session exists.
@@ -404,10 +411,63 @@ fn handshake(reader: &mut UnixStream, wire: &Wire) -> Result<()> {
 /// One lock rather than two slots. With the exit and the session behind separate
 /// locks the callback can find no session, the registration can find no exit,
 /// and each concludes the other will deal with it.
+#[derive(Clone, Default)]
+pub(super) struct ExitSlot(Arc<Mutex<PaneSlot>>);
+
+impl ExitSlot {
+    /// What the supervisor's messages are read with. It can fire before there is a session.
+    pub(super) fn quit_cb(&self) -> pty_host_client::QuitCb {
+        let slot = self.clone();
+        Box::new(move |_pane_id, status, _cmd| {
+            let session = match slot.0.lock() {
+                Ok(mut slot) => match &mut *slot {
+                    PaneSlot::Live(session) => session.clone(),
+                    PaneSlot::Pending(early) => {
+                        *early = Some(status);
+                        return;
+                    },
+                },
+                Err(_) => return,
+            };
+            session.set_child_exit(status);
+            // Not sent from here. The child being gone is only half of it; the pty
+            // may still have its last words in flight.
+            report_exit_if_complete(&session);
+        })
+    }
+
+    /// Hand the session to the callback, with `attach` done under the same lock. Otherwise the
+    /// callback could find a live session that has no wire to use yet.
+    pub(super) fn go_live<T>(&self, session: &Arc<PaneSession>, attach: impl FnOnce() -> T) -> T {
+        let (early, attached) = match self.0.lock() {
+            Ok(mut slot) => {
+                let early = match &*slot {
+                    PaneSlot::Pending(early) => *early,
+                    PaneSlot::Live(_) => None,
+                };
+                let attached = attach();
+                *slot = PaneSlot::Live(session.clone());
+                (early, attached)
+            },
+            Err(_) => (None, attach()),
+        };
+        if let Some(status) = early {
+            session.set_child_exit(status);
+        }
+        attached
+    }
+}
+
 enum PaneSlot {
     /// No session yet. `Some(status)` if the child got here first.
     Pending(Option<Option<i32>>),
     Live(Arc<PaneSession>),
+}
+
+impl Default for PaneSlot {
+    fn default() -> Self {
+        Self::Pending(None)
+    }
 }
 
 /// Tell the server the child exited, if that can be said yet, and only once.
@@ -587,6 +647,7 @@ fn start_pane(
         // a pane nobody could wake. Without job control the signal is discarded,
         // which is what remote panes have always done.
         job_control: false,
+        broker_pane: Some(token.clone()),
     }) {
         Ok(pending) => pending,
         Err(e) => return refuse_spawn(wire, e),
@@ -596,41 +657,26 @@ fn start_pane(
     // live from here on — before there is a session to record against. A child
     // that exits in that window leaves its status in `Pending`, and the
     // registration below picks it up.
-    let session_slot = Arc::new(Mutex::new(PaneSlot::Pending(None)));
-    let cb_slot = session_slot.clone();
-    let spawned = pending.finish(
-        Box::new(move |_pane_id, status, _cmd| {
-            let session = match cb_slot.lock() {
-                Ok(mut slot) => match &mut *slot {
-                    PaneSlot::Live(session) => session.clone(),
-                    PaneSlot::Pending(early) => {
-                        *early = Some(status);
-                        return;
-                    },
-                },
-                Err(_) => return,
-            };
-            session.set_child_exit(status);
-            // Not sent from here. The child being gone is only half of it; the pty
-            // may still have its last words in flight.
-            report_exit_if_complete(&session);
-        }),
+    let exit = ExitSlot::default();
+    let mut spawned = pending.finish(
+        exit.quit_cb(),
         // Remote panes do not report suspension: the asking server is on another
         // machine and has no way to resume the child, so there would be nothing to
         // do with the news. See `docs/` and the plan for what covering them entails.
         None,
     );
+    if !spawned.handle.is_watched() {
+        // Nobody would ever hear that the command has exited.
+        spawned.handle.terminate();
+        return refuse_spawn(
+            wire,
+            anyhow!("this machine has no thread left to watch the pane's process"),
+        );
+    }
 
-    // Built from the resolved command rather than `cmd.to_string()`: a
-    // default-shell pane still carries the flag that makes `Display` answer
-    // "login shell on <host>", and the whole point of listing panes on a host is
-    // to say which shell that turned out to be.
-    let argv = std::iter::once(cmd.command.to_string_lossy().into_owned())
-        .chain(cmd.args.iter().cloned())
-        .collect();
     let session = Arc::new(PaneSession::new(
         token.clone(),
-        argv,
+        argv_of(&cmd),
         spawned.handle,
         spawned.master,
         spawned.child_pid,
@@ -652,23 +698,7 @@ fn start_pane(
         return Err(e);
     }
 
-    // Attaching under the slot lock, rather than after releasing it, closes the
-    // window where the callback sees a `Live` session with no wire to use.
-    let (early_exit, generation) = match session_slot.lock() {
-        Ok(mut slot) => {
-            let early = match &*slot {
-                PaneSlot::Pending(early) => *early,
-                PaneSlot::Live(_) => None,
-            };
-            let generation = session.attach(wire.clone(), owner);
-            *slot = PaneSlot::Live(session.clone());
-            (early, generation)
-        },
-        Err(_) => (None, session.attach(wire.clone(), owner)),
-    };
-    if let Some(status) = early_exit {
-        session.set_child_exit(status);
-    }
+    let generation = exit.go_live(&session, || session.attach(wire.clone(), owner));
 
     if let Err(e) =
         start_output_pump(session.clone()).and_then(|()| start_status_pump(session.clone()))
@@ -685,6 +715,17 @@ fn start_pane(
     Ok((session, generation))
 }
 
+/// The command of a pane as `ListPanes` describes it.
+///
+/// Built from the resolved command rather than `cmd.to_string()`: a default-shell pane still
+/// carries the flag that makes `Display` answer "login shell on <host>", and the whole point of
+/// listing panes on a host is to say which shell that turned out to be.
+pub(super) fn argv_of(cmd: &yinz_types::input::command::RunCommand) -> Vec<String> {
+    std::iter::once(cmd.command.to_string_lossy().into_owned())
+        .chain(cmd.args.iter().cloned())
+        .collect()
+}
+
 /// Give a pane to a resuming connection, which [`catch_up_and_attach`] then has to bring up to date.
 ///
 /// Claimed before anything is sent, so a second resume is refused from here on — but not yet
@@ -695,12 +736,32 @@ fn start_pane(
 /// having had its orphan clock cleared, never be reclaimed either.
 fn claim_pane(
     registry: &Arc<PaneRegistry>,
+    recovery: Option<&Recovery>,
     wire: &Wire,
     token: &str,
     owner: Option<String>,
 ) -> Result<(Arc<PaneSession>, u64)> {
-    let session = match registry.get(token) {
+    let known = registry.get(token);
+    // Not known may only mean not found yet: the broker that had the pane can have died a moment
+    // ago, or its supervisor was too busy to answer when this one looked.
+    let missing = match (&known, recovery) {
+        (None, Some(recovery)) => recovery.look_for(registry, token),
+        _ => Missing::Gone,
+    };
+    let session = match known.or_else(|| registry.get(token)) {
         Some(session) if !session.is_terminated() => session,
+        _ if matches!(missing, Missing::Unclear) => {
+            let reason = format!(
+                "it is not known yet whether pane {token} is still running here, because not \
+                 every pane's supervisor on this machine has answered"
+            );
+            // The refusal that means `ask again`, to every version. Without an answer the peer
+            // would take the link for broken and rebuild it under its other panes.
+            let kind = ResumeRefusal::AlreadyAttached;
+            log::warn!("{reason}");
+            send(wire, &BrokerToServerMsg::ResumeRefused { kind, reason })?;
+            return Err(anyhow!("could not account for pane {token}"));
+        },
         _ => {
             // Refused rather than silently starting a fresh pane: the server
             // believes it still has this one on screen, and giving it a
@@ -772,8 +833,8 @@ fn catch_up_and_attach(
     received: u64,
     generation: u64,
 ) -> Result<()> {
-    let (replay, dropped) = session.replay_from(received);
-    send(wire, &BrokerToServerMsg::Resumed { dropped })?;
+    let (replay, dropped, at_least) = session.begin_replay(received);
+    send(wire, &BrokerToServerMsg::Resumed { dropped, at_least })?;
     // Ahead of the replay: until the answer is in, the session before could still get the pane.
     if session.owner_is_unsettled(generation) {
         send(wire, &BrokerToServerMsg::Ping)?;
@@ -979,7 +1040,7 @@ pub struct Probed {
 /// `update_and_report_cwds` on the pty thread, over a link that may be dead.
 /// Pushing means a disconnected pane reports stale-but-plausible data instead of
 /// stalling the thread that drives every other pane.
-fn start_status_pump(session: Arc<PaneSession>) -> Result<()> {
+pub(super) fn start_status_pump(session: Arc<PaneSession>) -> Result<()> {
     thread::Builder::new()
         .name("remote-pane-status".to_owned())
         .spawn(move || {
@@ -1073,7 +1134,7 @@ fn start_status_pump(session: Arc<PaneSession>) -> Result<()> {
 
 /// Read the pty and fan it out: always into the replay buffer, and onto the
 /// wire when a server is attached.
-fn start_output_pump(session: Arc<PaneSession>) -> Result<()> {
+pub(super) fn start_output_pump(session: Arc<PaneSession>) -> Result<()> {
     thread::Builder::new()
         .name("remote-pane-output".to_owned())
         .spawn(move || {
@@ -1096,6 +1157,10 @@ fn start_output_pump(session: Arc<PaneSession>) -> Result<()> {
                         }
                     },
                     Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    // The master does not block: see `PaneSession::make_master_nonblocking`.
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        wait_for_output(session.master_fd());
+                    },
                     // `EIO` rather than EOF is what a master gives once the last
                     // slave is closed, so this is the ordinary end, not a fault.
                     Err(_) => break,
@@ -1111,16 +1176,52 @@ fn start_output_pump(session: Arc<PaneSession>) -> Result<()> {
     Ok(())
 }
 
+/// Return once a pty has something to read, or has come to its end.
+fn wait_for_output(master_fd: std::os::fd::RawFd) {
+    use nix::poll::{poll, PollFd, PollFlags, PollTimeout};
+    // SAFETY: the caller's session keeps the descriptor open.
+    let master = unsafe { std::os::fd::BorrowedFd::borrow_raw(master_fd) };
+    let mut ready = [PollFd::new(master, PollFlags::POLLIN)];
+    match poll(&mut ready, PollTimeout::NONE) {
+        Ok(_) | Err(nix::errno::Errno::EINTR) => {},
+        Err(e) => {
+            log::warn!("failed to wait for a remote pane's output: {e}");
+            thread::sleep(ERROR_PAUSE);
+        },
+    }
+}
+
 fn pump_control(
     reader: &mut UnixStream,
     session: &Arc<PaneSession>,
     generation: u64,
     wire: &Wire,
     registry: &Arc<PaneRegistry>,
+    windowed: bool,
+) -> Result<Outcome> {
+    let input = InputWriter::start(session, generation, wire, windowed)?;
+    let outcome = pump_frames(reader, session, generation, wire, registry, &input);
+    // Before the pane is free, so that nothing typed here follows the next owner's input.
+    input.stop(match &outcome {
+        Ok(Outcome::Terminated) => std::time::Duration::ZERO,
+        Ok(Outcome::Released | Outcome::Disconnected) | Err(_) => FAREWELL,
+    });
+    if let Ok(Outcome::Released) = &outcome {
+        release_pane(session, generation, wire)?;
+    }
+    outcome
+}
+
+fn pump_frames(
+    reader: &mut UnixStream,
+    session: &Arc<PaneSession>,
+    generation: u64,
+    wire: &Wire,
+    registry: &Arc<PaneRegistry>,
+    input: &InputWriter,
 ) -> Result<Outcome> {
     let master_fd = session.master_fd();
     let child_pid = session.child_pid;
-    let mut master_write = borrow_fd(master_fd);
     let mut settled = false;
     loop {
         let frame = match protocol::read_frame(reader)? {
@@ -1135,12 +1236,9 @@ fn pump_control(
         session.note_heard(generation);
         match frame {
             Frame::Input(bytes) => {
-                // Blocking on purpose: if the pty is full, not reading the
-                // socket is precisely the backpressure the far side needs. ssh's
-                // window closes, and its outbound queue starts short-counting.
-                master_write
-                    .write_all(&bytes)
-                    .context("failed to write input to a remote pane")?;
+                if input.push(bytes)? == Queued::Superseded {
+                    return Ok(Outcome::Disconnected);
+                }
             },
             Frame::Output(_) => {
                 return Err(anyhow!("a server sent an output frame to a broker"));
@@ -1182,10 +1280,7 @@ fn pump_control(
                         signal_child(child_pid, signal);
                     },
                     ServerToBrokerMsg::Terminate => return Ok(Outcome::Terminated),
-                    ServerToBrokerMsg::Release => {
-                        release_pane(session, generation, wire)?;
-                        return Ok(Outcome::Released);
-                    },
+                    ServerToBrokerMsg::Release => return Ok(Outcome::Released),
                     ServerToBrokerMsg::ListPanes => {
                         send(
                             wire,
@@ -1405,6 +1500,7 @@ fn report_agent_hook_to_traced(
         &ServerToBrokerMsg::Hello {
             protocol_version: REMOTE_PROTOCOL_VERSION,
             yinz_version: VERSION.to_owned(),
+            windows_input: false,
         },
     )?;
     let mut reader = stream
@@ -1565,7 +1661,8 @@ pub fn serve_forever(paths: &yinz_runtime::RuntimePaths) -> Result<()> {
     };
     let host_bin = std::env::current_exe().context("could not resolve our own binary")?;
     let log = crate::claude_turn::ObserverPaths::new(paths).report_log();
-    serve(listener, host_bin, Some(log))
+    let recovery = Recovery::new(paths.socket_dir().to_path_buf());
+    serve(listener, host_bin, Some(recovery), Some(log))
 }
 
 fn bind_broker(socket: &std::path::Path) -> Result<Option<(SessionOwnership, UnixListener)>> {
@@ -1587,13 +1684,35 @@ fn bind_broker(socket: &std::path::Path) -> Result<Option<(SessionOwnership, Uni
     Ok(Some((ownership, listener.into())))
 }
 
+/// How long to pause after a failure that would only repeat at once.
+const ERROR_PAUSE: std::time::Duration = std::time::Duration::from_millis(100);
+
+type ConnectionWork = Box<dyn FnOnce() + Send>;
+
 /// Accept panes until the listener dies.
 ///
-/// `report_log` receives relayed hook reports' diagnostics; in-process tests pass `None`.
-pub fn serve(
+/// `recovery` finds the panes of a broker that died before this one; in-process tests can pass
+/// `None`. `report_log` receives relayed hook reports' diagnostics.
+pub(super) fn serve(
     listener: UnixListener,
     host_bin: std::path::PathBuf,
+    recovery: Option<Recovery>,
     report_log: Option<ReportLog>,
+) -> Result<()> {
+    serve_with(listener, host_bin, recovery, report_log, |work| {
+        thread::Builder::new()
+            .name("remote-pane".to_owned())
+            .spawn(work)
+            .map(|_| ())
+    })
+}
+
+fn serve_with(
+    listener: UnixListener,
+    host_bin: std::path::PathBuf,
+    recovery: Option<Recovery>,
+    report_log: Option<ReportLog>,
+    start_thread: impl Fn(ConnectionWork) -> std::io::Result<()>,
 ) -> Result<()> {
     let registry = Arc::new(PaneRegistry::new());
 
@@ -1612,26 +1731,44 @@ pub fn serve(
         })
         .context("failed to start the remote pane reaper")?;
 
+    // Before anybody is answered, or the first to ask would be told that its pane is gone.
+    // Connections wait in the backlog meanwhile.
+    if let Some(recovery) = &recovery {
+        recovery.pick_up_panes(&registry);
+    }
+    let recovery = Arc::new(recovery);
+
+    // Every pane of every session on this machine hangs on this loop, so nothing that goes wrong
+    // with one connection may end it.
     for stream in listener.incoming() {
         let stream = match stream {
             Ok(stream) => stream,
             Err(e) => {
                 log::warn!("broker accept failed: {e}");
+                thread::sleep(ERROR_PAUSE);
                 continue;
             },
         };
         let host_bin = host_bin.clone();
         let registry = registry.clone();
+        let recovery = recovery.clone();
         let report_log = report_log.clone();
-        thread::Builder::new()
-            .name("remote-pane".to_owned())
-            .spawn(move || {
-                if let Err(e) = serve_connection(stream, &host_bin, &registry, report_log.as_ref())
-                {
-                    log::warn!("remote pane connection ended: {e:#}");
-                }
-            })
-            .context("failed to start a remote pane thread")?;
+        let started = start_thread(Box::new(move || {
+            if let Err(e) = serve_connection(
+                stream,
+                &host_bin,
+                &registry,
+                Option::as_ref(&recovery),
+                report_log.as_ref(),
+            ) {
+                log::warn!("remote pane connection ended: {e:#}");
+            }
+        }));
+        if let Err(e) = started {
+            // The stream went with the work, so the peer sees its connection close and tries again.
+            log::warn!("dropped a broker connection, because no thread could be started: {e}");
+            thread::sleep(ERROR_PAUSE);
+        }
     }
     Ok(())
 }

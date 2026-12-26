@@ -36,6 +36,7 @@ fn framed_messages_round_trip() {
         },
         ServerToHostMsg::ProjectDirectory,
         ServerToHostMsg::Spawn {
+            broker_pane: None,
             job_control: true,
             terminal_id: 7,
             session_name: Some("warp-test".to_owned().into()),
@@ -90,6 +91,7 @@ fn spawn_json_is_compatible_with_legacy_editor_fallback() {
     }
 
     let message = ServerToHostMsg::Spawn {
+        broker_pane: None,
         terminal_id: 7,
         session_name: None,
         cmd: sample_run_command(),
@@ -305,6 +307,7 @@ fn wire_winsizes(tc: &hegel::TestCase) -> WireWinsize {
 #[hegel::composite]
 fn host_statuses(tc: &hegel::TestCase) -> HostStatus {
     HostStatus {
+        broker_pane: None,
         supports_relabel: true,
         previous_sessions: Some(vec![]),
         child_group_terminated: false,
@@ -344,6 +347,7 @@ fn server_to_host_msgs(tc: &hegel::TestCase) -> ServerToHostMsg {
             yinz_version: tc.draw(generators::text()),
         },
         1 => ServerToHostMsg::Spawn {
+            broker_pane: None,
             job_control: tc.draw(generators::booleans()),
             terminal_id: tc.draw(generators::integers::<u32>()),
             session_name: tc
@@ -360,6 +364,7 @@ fn server_to_host_msgs(tc: &hegel::TestCase) -> ServerToHostMsg {
         3 => ServerToHostMsg::Release,
         4 => ServerToHostMsg::Attach {
             theme_replies: true,
+            broker_pane: None,
             protocol_version: tc.draw(generators::integers::<u32>()),
             yinz_version: tc.draw(generators::text()),
             terminal_id: tc.draw(generators::integers::<u32>()),
@@ -596,6 +601,7 @@ fn write_msg_refuses_a_body_over_the_frame_limit() {
     let mut cmd = sample_run_command();
     cmd.args = vec!["x".repeat(MAX_FRAME_LEN as usize + 1)];
     let msg = ServerToHostMsg::Spawn {
+        broker_pane: None,
         job_control: true,
         terminal_id: 0,
         session_name: None,
@@ -761,6 +767,7 @@ fn a_full_ring_fits_in_one_frame() {
             project_directory: None,
         },
         status: HostStatus {
+            broker_pane: None,
             supports_relabel: true,
             previous_sessions: Some(vec![]),
             child_group_terminated: false,

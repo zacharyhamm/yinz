@@ -815,6 +815,8 @@ async fn remote_source_reference_survives_reconnect_and_changes_on_replacement()
     assert!(backend.terminal_source_ref(id).is_none());
     let (reconnected, _reconnected_peer) = UnixStream::pair().unwrap();
     let reconnector = Arc::new(ReconnectOnce(Mutex::new(Some(Reconnected {
+        at_least: false,
+        windows_input: false,
         write_socket: reconnected.try_clone().unwrap(),
         read_socket: reconnected,
         dropped: 0,

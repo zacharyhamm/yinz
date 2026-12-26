@@ -148,8 +148,42 @@ impl Pty {
             .and_then(|os_input| os_input.release_terminal_for_warp(terminal_id, budget))
             .with_context(err_context)?;
 
+        self.report_discarded_input(terminal_id, &released);
         self.forget_released_terminal(terminal_id);
         Ok(released)
+    }
+
+    /// Say it if something typed into a pane was dropped because the pane did not read it before
+    /// this session let it go. The pane is leaving, so it cannot carry the message itself.
+    pub(super) fn report_discarded_input(&self, terminal_id: TerminalId, released: &ReleasedPane) {
+        let ReleasedPane::Remote(remote) = released else {
+            return;
+        };
+        let bytes = remote.discarded_input;
+        if bytes == 0 {
+            return;
+        }
+        let unit = if bytes == 1 { "byte" } else { "bytes" };
+        log::warn!(
+            "{bytes} {unit} of input to terminal_{terminal_id} on {} were discarded when it was \
+             handed over",
+            remote.host
+        );
+        self.bus
+            .senders
+            .send_to_screen(ScreenInstruction::Notify(
+                format!(
+                    "{bytes} {unit} of input may not have reached {} on {}, which was not reading \
+                     when its pane was handed over",
+                    remote.cmd.command.display(),
+                    remote.host
+                ),
+                None,
+                None,
+                None,
+            ))
+            .context("failed to report discarded input")
+            .non_fatal();
     }
 
     /// Cancel these panes' readers and wait until they are actually gone.
@@ -722,7 +756,8 @@ pub(super) fn release_tab_for_warp(
     };
 
     for (terminal_id, _, result) in &released {
-        if result.is_ok() {
+        if let Ok(released) = result {
+            pty.report_discarded_input(*terminal_id, released);
             pty.forget_released_terminal(*terminal_id);
         }
     }

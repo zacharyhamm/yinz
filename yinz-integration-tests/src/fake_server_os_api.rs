@@ -410,6 +410,7 @@ impl TerminalSupervision for FakeServerOsApi {
                 .release_remote_for_warp(terminal_id)
                 .with_context(|| format!("no fake pty for remote terminal id {terminal_id}"))?;
             return Ok(ReleasedPane::Remote(ReleasedRemotePane {
+                discarded_input: 0,
                 host,
                 pane_token,
                 // The fake's output goes down a channel that travels with the

@@ -61,6 +61,16 @@ pub struct OutputRing {
     buf: VecDeque<u8>,
     capacity: usize,
     produced: u64,
+    /// Set for a pane that an earlier broker started. See [`Self::recovered`].
+    recovered: Option<Recovered>,
+}
+
+struct Recovered {
+    /// What the supervisor could not keep while no broker was there.
+    dropped: u64,
+    /// Where the output that this broker knows begins. `None` until a session has said how much
+    /// it had.
+    known_from: Option<u64>,
 }
 
 impl OutputRing {
@@ -69,7 +79,54 @@ impl OutputRing {
             buf: VecDeque::new(),
             capacity,
             produced: 0,
+            recovered: None,
         }
+    }
+
+    /// The ring of a pane whose broker died, with what the supervisor kept since.
+    ///
+    /// How much the pane had printed before is lost with the broker, and so is what that broker had
+    /// read and not delivered. The first session to come back is taken at its word about the
+    /// former, and told of a loss for the latter: without one it would continue a stream that may
+    /// have a hole in it.
+    pub(super) fn recovered(capacity: usize, buffered: &[u8], dropped: u64) -> Self {
+        let mut ring = Self::new(capacity);
+        ring.append(buffered);
+        ring.recovered = Some(Recovered {
+            dropped,
+            known_from: None,
+        });
+        ring
+    }
+
+    /// Give the bytes of a recovered pane their place behind what a peer has taken.
+    fn anchor(&mut self, received: u64) {
+        let Some(recovered) = &mut self.recovered else {
+            return;
+        };
+        // A session that has more than was ever counted here is another one than was asked before,
+        // and the count began in the wrong place.
+        if recovered.known_from.is_some() && received <= self.produced {
+            return;
+        }
+        let evicted = match recovered.known_from {
+            None => self.produced - self.buf.len() as u64,
+            Some(_) => 0,
+        };
+        let known_from = received
+            .saturating_add(1)
+            .saturating_add(recovered.dropped)
+            .saturating_add(evicted);
+        recovered.known_from = Some(known_from);
+        self.produced = known_from.saturating_add(self.buf.len() as u64);
+    }
+
+    /// Whether what a peer that has taken `received` lost cannot be counted.
+    fn loss_is_a_lower_bound(&self, received: u64) -> bool {
+        self.recovered
+            .as_ref()
+            .and_then(|recovered| recovered.known_from)
+            .is_some_and(|known_from| received < known_from)
     }
 
     pub fn append(&mut self, bytes: &[u8]) {
@@ -268,6 +325,8 @@ pub struct PaneSession {
     git_probe: Mutex<Option<(super::status::GitProbe, Option<String>)>>,
     git_probe_target: Mutex<Option<(String, Option<String>)>>,
     terminated: AtomicBool,
+    /// Held for every write to the pty, and while the pane changes hands.
+    input: Mutex<()>,
 }
 
 impl PaneSession {
@@ -285,6 +344,35 @@ impl PaneSession {
         master: OwnedFd,
         child_pid: ProcessId,
     ) -> Self {
+        let ring = OutputRing::new(REPLAY_CAPACITY);
+        Self::with_output(token, argv, handle, master, child_pid, ring, None)
+    }
+
+    /// A pane that an earlier broker started, taken over from its supervisor. Nobody is attached,
+    /// so the orphan timer runs from now.
+    pub fn recovered(
+        token: String,
+        argv: Vec<String>,
+        handle: PtyHostHandle,
+        master: OwnedFd,
+        child_pid: ProcessId,
+        buffered: &[u8],
+        dropped: u64,
+    ) -> Self {
+        let ring = OutputRing::recovered(REPLAY_CAPACITY, buffered, dropped);
+        let since = Some(Instant::now());
+        Self::with_output(token, argv, handle, master, child_pid, ring, since)
+    }
+
+    fn with_output(
+        token: String,
+        argv: Vec<String>,
+        handle: PtyHostHandle,
+        master: OwnedFd,
+        child_pid: ProcessId,
+        ring: OutputRing,
+        since: Option<Instant>,
+    ) -> Self {
         let master_fd = master.as_raw_fd();
         Self {
             token,
@@ -295,8 +383,8 @@ impl PaneSession {
             _master: master,
             master_fd,
             child_pid,
-            ring: Mutex::new(OutputRing::new(REPLAY_CAPACITY)),
-            wire: Mutex::new(WireState::Detached { since: None }),
+            ring: Mutex::new(ring),
+            wire: Mutex::new(WireState::Detached { since }),
             owners: Mutex::new(Owners::default()),
             generation: AtomicU64::new(0),
             heard: Mutex::new((0, 0)),
@@ -309,7 +397,28 @@ impl PaneSession {
             git_probe: Mutex::new(None),
             git_probe_target: Mutex::new(None),
             terminated: AtomicBool::new(false),
+            input: Mutex::new(()),
         }
+    }
+
+    pub(super) fn lock_input(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.input
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Have writes to the pty return instead of waiting for room.
+    ///
+    /// The flag belongs to the open file, which the supervisor shares. It sets the flag itself when
+    /// it reads the pty, which it does only while no broker is attached. The program in the pane
+    /// has the other end, which is a file of its own.
+    pub(super) fn make_master_nonblocking(&self) -> nix::Result<()> {
+        use nix::fcntl::{fcntl, FcntlArg, OFlag};
+        let flags = OFlag::from_bits_retain(fcntl(&self._master, FcntlArg::F_GETFL)?);
+        if !flags.contains(OFlag::O_NONBLOCK) {
+            fcntl(&self._master, FcntlArg::F_SETFL(flags | OFlag::O_NONBLOCK))?;
+        }
+        Ok(())
     }
 
     pub fn master_fd(&self) -> RawFd {
@@ -401,7 +510,12 @@ impl PaneSession {
                 holder.hang_up();
             },
         }
-        let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        let generation = {
+            // The last write for the connection before is over, and it finds itself superseded
+            // before the next.
+            let _input = self.lock_input();
+            self.generation.fetch_add(1, Ordering::SeqCst) + 1
+        };
         self.owners().claim(&owner);
         *slot = WireState::Attaching(Holder::new(generation, owner, wire));
         // Asking for the pane is a sign of life, also to a check of the connection it replaces.
@@ -585,11 +699,17 @@ impl PaneSession {
             .unwrap_or(false)
     }
 
-    pub fn replay_from(&self, received: u64) -> (Vec<u8>, u64) {
+    /// What a resuming peer that has taken `received` still needs, how many bytes are lost, and
+    /// whether that is only the least it can be.
+    pub fn begin_replay(&self, received: u64) -> (Vec<u8>, u64, bool) {
         self.ring
             .lock()
-            .map(|ring| ring.replay_from(received))
-            .unwrap_or_else(|_| (Vec::new(), 0))
+            .map(|mut ring| {
+                ring.anchor(received);
+                let (replay, dropped) = ring.replay_from(received);
+                (replay, dropped, ring.loss_is_a_lower_bound(received))
+            })
+            .unwrap_or_else(|_| (Vec::new(), 0, false))
     }
 
     pub fn set_child_exit(&self, status: Option<i32>) {
@@ -693,6 +813,16 @@ impl PaneSession {
         }
     }
 
+    /// Give the pane back to its supervisor, for a broker that cannot serve it after all.
+    pub(super) fn abandon(&self) {
+        if self.terminated.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        if let Ok(mut handle) = self.handle.lock() {
+            handle.let_go();
+        }
+    }
+
     pub fn is_terminated(&self) -> bool {
         self.terminated.load(Ordering::SeqCst)
     }
@@ -728,6 +858,20 @@ pub struct PaneRegistry {
 impl PaneRegistry {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Add a pane unless one with its token is there.
+    pub(super) fn insert_new(&self, session: &Arc<PaneSession>) -> bool {
+        let Ok(mut panes) = self.panes.lock() else {
+            return false;
+        };
+        match panes.entry(session.token.clone()) {
+            std::collections::hash_map::Entry::Occupied(_) => false,
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert(session.clone());
+                true
+            },
+        }
     }
 
     pub fn insert(&self, session: Arc<PaneSession>) {

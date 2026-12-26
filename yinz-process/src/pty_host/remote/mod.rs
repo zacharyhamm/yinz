@@ -30,8 +30,10 @@
 pub mod broker;
 pub mod conn;
 pub mod env;
+mod input;
 pub mod protocol;
 pub mod reader;
+mod recovery;
 pub mod session;
 pub mod ssh;
 pub mod status;

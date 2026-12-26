@@ -356,7 +356,7 @@ impl RemoteHosts {
             .context("failed to clone a remote pane's socket")?;
 
         let reconnector = SshReconnector::new(self.clone(), target.clone());
-        let pane_token = handshake_and_spawn(
+        let (pane_token, windows_input) = handshake_and_spawn(
             &socket,
             &target.host,
             cmd,
@@ -366,13 +366,15 @@ impl RemoteHosts {
             &reconnector.owner,
         )?;
 
-        let conn = Arc::new(RemoteConn::new(
+        let conn = RemoteConn::new(
             socket,
             target.host.clone(),
             pane_token,
             cmd.clone(),
             Some(Arc::new(reconnector) as Arc<dyn Reconnector>),
-        )?);
+        )?;
+        conn.set_input_window(windows_input);
+        let conn = Arc::new(conn);
         Ok((conn, reader_socket))
     }
 
@@ -766,7 +768,8 @@ impl std::fmt::Display for SpawnRefusedError {
 
 impl std::error::Error for SpawnRefusedError {}
 
-/// Say hello, ask for the pane, and wait for the far side to confirm it started.
+/// Say hello, ask for the pane, and wait for the far side to confirm it started. Returns the pane's
+/// token, and whether the broker reports written input.
 fn handshake_and_spawn(
     socket: &UnixStream,
     host: &str,
@@ -775,7 +778,7 @@ fn handshake_and_spawn(
     terminal_id: TerminalId,
     env: &[(String, String)],
     owner: &str,
-) -> Result<String> {
+) -> Result<(String, bool)> {
     let mut write_half = socket
         .try_clone()
         .context("failed to clone a remote pane's socket")?;
@@ -783,7 +786,7 @@ fn handshake_and_spawn(
         .try_clone()
         .context("failed to clone a remote pane's socket")?;
 
-    say_hello(&mut write_half, &mut read_half, host)?;
+    let broker = say_hello(&mut write_half, &mut read_half, host)?;
 
     protocol::write_control(
         &mut write_half,
@@ -796,7 +799,7 @@ fn handshake_and_spawn(
         },
     )?;
     match read_broker_msg(&mut read_half)? {
-        BrokerToServerMsg::Spawned { pane_token } => Ok(pane_token),
+        BrokerToServerMsg::Spawned { pane_token } => Ok((pane_token, broker.windows_input)),
         BrokerToServerMsg::SpawnFailed { kind, message } => match kind {
             // Rebuilt on this side so a remote pane behaves exactly as a local
             // one — a mistyped command is a mistyped command either way. The id
@@ -818,22 +821,38 @@ fn handshake_and_spawn(
     }
 }
 
-/// The version handshake, shared by opening a pane and picking one back up. Returns whether the
-/// broker knows `CheckHolder`.
-fn say_hello(write_half: &mut UnixStream, read_half: &mut UnixStream, host: &str) -> Result<bool> {
+/// What a broker said that it can do beyond its protocol version.
+struct BrokerFeatures {
+    /// It knows `CheckHolder`.
+    checks_holders: bool,
+    /// It reports `InputWritten`.
+    windows_input: bool,
+}
+
+/// The version handshake, shared by opening a pane and picking one back up.
+fn say_hello(
+    write_half: &mut UnixStream,
+    read_half: &mut UnixStream,
+    host: &str,
+) -> Result<BrokerFeatures> {
     protocol::write_control(
         write_half,
         &ServerToBrokerMsg::Hello {
             protocol_version: REMOTE_PROTOCOL_VERSION,
             yinz_version: yinz_runtime::consts::VERSION.to_owned(),
+            windows_input: true,
         },
     )?;
     match read_broker_msg(read_half)? {
         BrokerToServerMsg::HelloAck {
             protocol_version,
             checks_holders,
+            windows_input,
             ..
-        } if protocol_version == REMOTE_PROTOCOL_VERSION => Ok(checks_holders),
+        } if protocol_version == REMOTE_PROTOCOL_VERSION => Ok(BrokerFeatures {
+            checks_holders,
+            windows_input,
+        }),
         BrokerToServerMsg::HelloAck {
             protocol_version,
             yinz_version,
@@ -870,15 +889,23 @@ fn resume_over(
     let read_socket = socket
         .try_clone()
         .context("failed to clone a reconnected pane's socket")?;
-    let dropped = handshake_and_resume(&socket, host, pane_token, received, owner)?;
+    let resumed = handshake_and_resume(&socket, host, pane_token, received, owner)?;
     socket
         .set_read_timeout(None)
         .context("failed to unbound a resumed pane's socket")?;
     Ok(Reconnected {
         write_socket: socket,
         read_socket,
-        dropped,
+        dropped: resumed.dropped,
+        at_least: resumed.at_least,
+        windows_input: resumed.windows_input,
     })
+}
+
+struct Resumed {
+    dropped: u64,
+    at_least: bool,
+    windows_input: bool,
 }
 
 /// Pick a pane back up on a fresh connection.
@@ -888,7 +915,7 @@ fn handshake_and_resume(
     pane_token: &str,
     received: u64,
     owner: &str,
-) -> Result<u64> {
+) -> Result<Resumed> {
     let mut write_half = socket
         .try_clone()
         .context("failed to clone a remote pane's socket")?;
@@ -896,7 +923,7 @@ fn handshake_and_resume(
         .try_clone()
         .context("failed to clone a remote pane's socket")?;
 
-    say_hello(&mut write_half, &mut read_half, host)?;
+    let broker = say_hello(&mut write_half, &mut read_half, host)?;
     protocol::write_control(
         &mut write_half,
         &ServerToBrokerMsg::Resume {
@@ -906,7 +933,11 @@ fn handshake_and_resume(
         },
     )?;
     match read_broker_msg(&mut read_half)? {
-        BrokerToServerMsg::Resumed { dropped } => Ok(dropped),
+        BrokerToServerMsg::Resumed { dropped, at_least } => Ok(Resumed {
+            dropped,
+            at_least,
+            windows_input: broker.windows_input,
+        }),
         BrokerToServerMsg::ResumeRefused { kind, reason } => Err(ResumeRefusedError {
             kind,
             message: format!("{host} would not give this pane back: {reason}"),
@@ -927,7 +958,7 @@ fn check_holder_over(socket: UnixStream, host: &str, pane_token: &str) -> Result
         .try_clone()
         .context("failed to clone a broker socket")?;
     let mut read_half = socket;
-    if !say_hello(&mut write_half, &mut read_half, host)? {
+    if !say_hello(&mut write_half, &mut read_half, host)?.checks_holders {
         return Ok(HolderCheck::CannotAsk);
     }
     protocol::write_control(

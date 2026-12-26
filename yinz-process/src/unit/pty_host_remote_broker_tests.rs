@@ -236,7 +236,13 @@ fn broker_on_a_pair() -> (UnixStream, std::thread::JoinHandle<Result<()>>) {
     let handle = std::thread::spawn(move || {
         // No pane is ever spawned in these tests, so the path is never used.
         let registry = Arc::new(PaneRegistry::new());
-        serve_connection(theirs, &PathBuf::from("/nonexistent"), &registry, None)
+        serve_connection(
+            theirs,
+            &PathBuf::from("/nonexistent"),
+            &registry,
+            None,
+            None,
+        )
     });
     (ours, handle)
 }
@@ -270,6 +276,7 @@ fn say_hello(peer: &mut UnixStream, version: u32) {
     write_control(
         peer,
         &ServerToBrokerMsg::Hello {
+            windows_input: false,
             protocol_version: version,
             yinz_version: "0.0.0-test".to_owned(),
         },
@@ -411,7 +418,13 @@ fn a_command_that_the_broker_cannot_prepare_is_refused_with_an_answer() {
     // An `env` wrapper names the launcher in an argument, which has to be UTF-8.
     let host_bin = PathBuf::from(std::ffi::OsStr::from_bytes(b"/opt/\xff/yinz"));
     let handle = std::thread::spawn(move || {
-        serve_connection(theirs, &host_bin, &Arc::new(PaneRegistry::new()), None)
+        serve_connection(
+            theirs,
+            &host_bin,
+            &Arc::new(PaneRegistry::new()),
+            None,
+            None,
+        )
     });
     say_hello(&mut peer, REMOTE_PROTOCOL_VERSION);
     let _ = read_reply(&mut peer);
@@ -493,7 +506,7 @@ fn pump_over_session(
         // for the pump's lifetime; dropping either would end the pty early.
         let _keep = (pty.slave, control_peer);
         let mut theirs = theirs;
-        pump_control(&mut theirs, &session, generation, &wire, &registry)
+        pump_control(&mut theirs, &session, generation, &wire, &registry, false)
     });
     (ours, pump)
 }
@@ -674,6 +687,7 @@ fn an_agent_report_is_relayed_on_the_named_panes_channel() {
                 stream,
                 std::path::Path::new("/bin/false"),
                 &broker_registry,
+                None,
                 None,
             );
         }
@@ -1161,14 +1175,14 @@ fn stalled_remote_output_detaches_keeps_draining_and_replays_on_resume() {
     producing.join().unwrap();
     assert!(drained, "a stalled peer stopped the PTY from draining");
     assert!(!session.is_attached());
-    assert_eq!(session.replay_from(0), (bytes.clone(), 0));
+    assert_eq!(session.begin_replay(0), (bytes.clone(), 0, false));
 
     let (mut peer, socket) = UnixStream::pair().unwrap();
     peer.set_read_timeout(Some(yinz_test_support::default_timeout()))
         .unwrap();
     let resuming = thread::spawn(move || {
         let wire = Arc::new(Mutex::new(socket));
-        let (session, generation) = claim_pane(&registry, &wire, "token", None)?;
+        let (session, generation) = claim_pane(&registry, None, &wire, "token", None)?;
         catch_up_and_attach(&session, &wire, 0, generation)?;
         anyhow::Ok((session, generation))
     });
@@ -1178,7 +1192,10 @@ fn stalled_remote_output_detaches_keeps_draining_and_replays_on_resume() {
             .unwrap()
             .decode_control::<BrokerToServerMsg>()
             .unwrap(),
-        BrokerToServerMsg::Resumed { dropped: 0 }
+        BrokerToServerMsg::Resumed {
+            at_least: false,
+            dropped: 0
+        }
     );
     let mut replay = Vec::new();
     while replay.len() < bytes.len() {
@@ -1229,7 +1246,10 @@ fn an_overrun_during_catch_up_reports_the_gap_before_the_surviving_output() {
     let resumed = protocol::read_frame(&mut ours).unwrap().unwrap();
     assert_eq!(
         resumed.decode_control::<BrokerToServerMsg>().unwrap(),
-        BrokerToServerMsg::Resumed { dropped: 0 }
+        BrokerToServerMsg::Resumed {
+            at_least: false,
+            dropped: 0
+        }
     );
     // The initial replay cannot fit in the socket. Before draining it, overrun the ring so
     // the next catch-up round must report a loss that was absent from the Resumed message.
@@ -1344,7 +1364,7 @@ fn a_resume_says_whether_waiting_could_help() {
     let (ours, theirs) = UnixStream::pair().expect("socketpair failed");
     let wire: Wire = Arc::new(Mutex::new(theirs));
 
-    let refused = claim_pane(&registry, &wire, "never-heard-of-it", None);
+    let refused = claim_pane(&registry, None, &wire, "never-heard-of-it", None);
     assert!(refused.is_err());
     let mut ours = ours;
     match read_reply(&mut ours).expect("no refusal was sent") {
@@ -1380,7 +1400,7 @@ fn a_resume_for_a_pane_someone_still_holds_is_worth_waiting_for() {
     // A second server asking for the pane the pump is still speaking for.
     let (mut asker, asker_peer) = UnixStream::pair().expect("socketpair failed");
     let wire: Wire = Arc::new(Mutex::new(asker_peer));
-    let refused = claim_pane(&registry, &wire, "token", None);
+    let refused = claim_pane(&registry, None, &wire, "token", None);
     assert!(refused.is_err());
     match read_reply(&mut asker).expect("no refusal was sent") {
         BrokerToServerMsg::ResumeRefused { kind, .. } => assert_eq!(
@@ -1828,6 +1848,7 @@ mod silent_link_loss {
                     std::path::Path::new("/nonexistent"),
                     &registry,
                     None,
+                    None,
                 )
             });
             let mut peer = Peer {
@@ -2020,6 +2041,7 @@ mod silent_link_loss {
             old_generation,
             &old,
             &broker.registry,
+            false,
         )
         .unwrap();
         assert!(matches!(outcome, Outcome::Disconnected));
@@ -2284,7 +2306,7 @@ mod silent_link_loss {
         assert_eq!(answer, json!({"Resumed": {"dropped": 0}}));
     }
 
-    /// Input that the pane does not read holds up the thread that would notice the lost link.
+    /// Input that the pane does not read must not hold up the thread that notices the lost link.
     #[test]
     fn a_failed_replay_frees_a_pane_that_does_not_read_its_input() {
         use nix::sys::termios::{cfmakeraw, tcgetattr, tcsetattr, SetArg};
@@ -2305,9 +2327,92 @@ mod silent_link_loss {
             assert!(std::time::Instant::now() < deadline, "the pane is stuck");
             thread::sleep(Duration::from_millis(5));
         }
-        assert!(!stuck.served.is_finished(), "the input was not held up");
+        while !stuck.served.is_finished() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the unread input holds up the connection"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
         let (_adopted, answer) = broker.ask(resume_request(Some("desktop")));
         assert_eq!(answer, json!({"Resumed": {"dropped": 0}}));
+    }
+
+    /// More input than a terminal holds, for a program that reads none.
+    fn pane_with_unread_input() -> (Broker, Peer) {
+        use nix::sys::termios::{cfmakeraw, tcgetattr, tcsetattr, SetArg};
+
+        let broker = Broker::holding_one_pane();
+        let mut raw = tcgetattr(&broker.slave).unwrap();
+        cfmakeraw(&mut raw);
+        tcsetattr(&broker.slave, SetArg::TCSANOW, &raw).unwrap();
+        let (mut peer, _) = broker.resume(None);
+        for _ in 0..4 {
+            protocol::write_input(&mut peer.socket, &[b'o'; MAX_STREAM_PAYLOAD]).unwrap();
+        }
+        (broker, peer)
+    }
+
+    #[test]
+    fn a_pane_that_does_not_read_its_input_can_be_ended() {
+        let (broker, mut peer) = pane_with_unread_input();
+        broker.session.mark_output_drained();
+        peer.send(json!("Terminate"));
+        // Whatever else it says, the broker has to get to the end of the pane.
+        peer.served.join().unwrap().unwrap();
+        assert!(broker.session.is_terminated());
+        assert_eq!(broker.registry.len(), 0);
+    }
+
+    #[test]
+    fn a_pane_that_does_not_read_its_input_can_be_handed_over() {
+        let (mut broker, mut peer) = pane_with_unread_input();
+        peer.send(json!("Release"));
+        // An older session does not know the message that counts its input.
+        assert_eq!(peer.receive(), json!("Released"));
+        let (mut next, _) = broker.resume(None);
+        protocol::write_input(&mut next.socket, b"new").unwrap();
+        let mut typed = String::new();
+        while !typed.ends_with("new") {
+            typed.push_str(&broker.read_line());
+        }
+        let left = typed.trim_end_matches("new");
+        assert!(left.chars().all(|c| c == 'o'), "{typed}");
+        assert!(left.len() < 4 * MAX_STREAM_PAYLOAD);
+    }
+
+    #[test]
+    fn a_pane_that_does_not_read_its_input_is_free_when_its_link_is_lost() {
+        let (broker, peer) = pane_with_unread_input();
+        peer.hang_up();
+        assert!(!broker.session.is_attached());
+        let (_next, answer) = broker.resume(None);
+        assert!(answer["Resumed"].is_object());
+    }
+
+    #[test]
+    fn a_pane_that_does_not_read_its_input_can_be_resized() {
+        let (broker, mut peer) = pane_with_unread_input();
+        peer.send(json!({"Resize": {
+            "cols": 123, "rows": 45, "width_in_pixels": 0, "height_in_pixels": 0,
+        }}));
+        peer.send(json!("ListPanes"));
+        assert!(peer.receive()["PaneList"].is_object());
+        let size = window_size(&broker.slave);
+        assert_eq!((size.ws_col, size.ws_row), (123, 45));
+    }
+
+    fn window_size(terminal: &std::fs::File) -> libc::winsize {
+        use std::os::fd::AsRawFd;
+        // SAFETY: the call only fills in `size`, for which all zeroes are a valid value.
+        unsafe {
+            let mut size: libc::winsize = std::mem::zeroed();
+            assert_eq!(
+                libc::ioctl(terminal.as_raw_fd(), libc::TIOCGWINSZ, &raw mut size),
+                0
+            );
+            size
+        }
     }
 
     /// A session that reconnects while it is being asked has answered.
@@ -2366,4 +2471,46 @@ mod silent_link_loss {
         );
         assert!(broker.session.is_attached());
     }
+}
+
+/// Every pane of every session on the machine hangs on the accept loop.
+#[test]
+fn a_connection_that_gets_no_thread_costs_the_others_nothing() {
+    use crate::pty_host::remote::recovery::pty_host_remote_recovery_tests::{
+        Machine, Peer, StartedBy, ECHO,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let machine = Machine::new();
+    machine.abandoned(StartedBy::Broker("0123456789ab"), ECHO);
+    let (listener, socket) = machine.listen("broker");
+    let (host_bin, recovery) = (machine.host_bin.clone(), machine.recovery());
+    let started = Arc::new(AtomicUsize::new(0));
+    let count = started.clone();
+    thread::spawn(move || {
+        serve_with(listener, host_bin, Some(recovery), None, |work| {
+            if count.fetch_add(1, Ordering::SeqCst) == 1 {
+                return Err(std::io::Error::from(std::io::ErrorKind::WouldBlock));
+            }
+            thread::Builder::new().spawn(work).map(|_| ())
+        })
+    });
+    let mut attached = Peer::connect(&socket);
+    let answer = attached.resume("0123456789ab", 0);
+    assert!(
+        matches!(answer, BrokerToServerMsg::Resumed { .. }),
+        "{answer:?}"
+    );
+
+    let mut refused = UnixStream::connect(&socket).unwrap();
+    refused
+        .set_read_timeout(Some(yinz_test_support::default_timeout()))
+        .unwrap();
+    assert_eq!(refused.read(&mut [0]).unwrap(), 0, "it was not hung up on");
+
+    // Completes a handshake.
+    Peer::connect(&socket);
+    attached.type_line("still here");
+    attached.read_until("got:still here");
+    assert_eq!(started.load(Ordering::SeqCst), 3);
 }

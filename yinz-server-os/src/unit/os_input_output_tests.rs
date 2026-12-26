@@ -613,6 +613,8 @@ async fn asking_to_move_a_pane_that_stopped_reconnecting_starts_it_again() {
             let (ours, theirs) = UnixStream::pair()?;
             self.0.lock().unwrap().push(theirs);
             Ok(Reconnected {
+                at_least: false,
+                windows_input: false,
                 write_socket: ours.try_clone()?,
                 read_socket: ours,
                 dropped: 0,

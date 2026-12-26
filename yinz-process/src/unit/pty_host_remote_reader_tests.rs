@@ -433,6 +433,7 @@ use std::time::Duration;
 struct TestReconnector {
     peers: mpsc::Sender<UnixStream>,
     dropped: u64,
+    at_least: std::sync::atomic::AtomicBool,
     /// The `received` value each reconnect was asked to resume from — the number
     /// a real broker would replay from.
     seen: Mutex<Vec<u64>>,
@@ -467,6 +468,8 @@ impl Reconnector for TestReconnector {
         let read_socket = ours.try_clone().expect("clone failed");
         self.peers.send(theirs).expect("peer send failed");
         Ok(Reconnected {
+            at_least: self.at_least.load(std::sync::atomic::Ordering::SeqCst),
+            windows_input: false,
             write_socket: ours,
             read_socket,
             dropped: self.dropped,
@@ -489,6 +492,7 @@ fn reconnecting_pair(dropped: u64, fail_first: u32) -> ReconnectingPair {
     let reconnector = Arc::new(TestReconnector {
         peers: peer_tx,
         dropped,
+        at_least: Default::default(),
         seen: Mutex::new(Vec::new()),
         fail_first: Mutex::new(fail_first),
         refusal: Mutex::new(None),
@@ -1216,4 +1220,40 @@ async fn queued_managed_theme_reply_cannot_mask_new_foreground() {
     }
     assert_eq!(conn.take_theme_change(), None);
     assert_eq!(conn.status().detected_theme, Some(next));
+}
+
+/// What was typed just before a link was lost may never have reached the pane, and nothing on its
+/// screen says so.
+#[tokio::test]
+async fn a_reconnect_names_the_input_that_was_lost() {
+    let (mut reader, conn, mut peer, peer_rx, _rc) = reconnecting_pair(0, 0);
+    conn.set_input_window(true);
+    assert_eq!(conn.write_input(b"typed blindly").unwrap(), 13);
+    let mut written = Vec::new();
+    write_control(&mut written, &BrokerToServerMsg::InputWritten { bytes: 5 }).unwrap();
+    write_output(&mut written, b"before").unwrap();
+    send(&mut peer, &written);
+    assert_eq!(read_to_string(&mut reader, 6).await, "before");
+
+    answer_next_reconnect(peer_rx, b"after");
+    drop(peer);
+    let shown = read_until(&mut reader, "after").await;
+    assert!(
+        shown.contains("reconnected; 8 bytes of input may not have arrived"),
+        "{shown}"
+    );
+}
+
+/// A broker that has picked the pane up from a dead one cannot count what went down with it.
+#[tokio::test]
+async fn a_loss_that_cannot_be_counted_is_not_called_exact() {
+    let (mut reader, _conn, peer, peer_rx, rc) = reconnecting_pair(1, 0);
+    rc.at_least.store(true, std::sync::atomic::Ordering::SeqCst);
+    answer_next_reconnect(peer_rx, b"after");
+    drop(peer);
+    let shown = read_until(&mut reader, "after").await;
+    assert!(
+        shown.contains("reconnected; at least 1 byte of output was lost"),
+        "{shown}"
+    );
 }

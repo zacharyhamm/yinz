@@ -20,7 +20,7 @@ use yinz_types::input::command::RunCommand;
 
 use super::protocol::{
     self, BrokerToServerMsg, ChildSignal, Frame, ResumeRefusal, ServerToBrokerMsg,
-    FRAME_HEADER_LEN, MAX_STREAM_PAYLOAD,
+    FRAME_HEADER_LEN, INPUT_WINDOW, MAX_STREAM_PAYLOAD,
 };
 use crate::pty_host::protocol::WireWinsize;
 
@@ -59,10 +59,53 @@ struct Outbound {
     /// Whether `offset` refers to the front of `input` rather than `control`.
     writing_input: bool,
     queued_input_bytes: usize,
+    /// Set if the broker reports written input. Input frames then wait here while more than
+    /// [`INPUT_WINDOW`] would be on its way, and control frames pass them.
+    windowed: bool,
+    /// Input bytes that have been sent, at least in part, and not been reported as written.
+    unwritten: usize,
+    /// Input that went down with a connection. See [`RemoteConn::take_lost_input`].
+    lost_input: u64,
     socket: UnixStream,
     /// Set once the socket has failed; further writes are dropped rather than
     /// retried forever.
     broken: bool,
+}
+
+fn input_payload(frame: &[u8]) -> usize {
+    frame.len().saturating_sub(FRAME_HEADER_LEN)
+}
+
+impl Outbound {
+    /// Whether there is a frame that only the socket can hold up.
+    fn has_sendable(&self) -> bool {
+        self.offset > 0 || !self.control.is_empty() || self.next_input_fits()
+    }
+
+    fn next_input_fits(&self) -> bool {
+        self.input.front().is_some_and(|frame| {
+            !self.windowed || self.unwritten + input_payload(frame) <= INPUT_WINDOW
+        })
+    }
+
+    /// Forget what was queued for a connection that is over, and remember how much input that was.
+    fn clear(&mut self) {
+        // The frame that was being written counts as unwritten already, if anything does.
+        let begun = self.windowed && self.offset > 0 && self.writing_input;
+        let queued = self
+            .input
+            .iter()
+            .skip(usize::from(begun))
+            .map(|frame| input_payload(frame))
+            .sum::<usize>();
+        self.lost_input += (queued + self.unwritten) as u64;
+        self.unwritten = 0;
+        self.control.clear();
+        self.input.clear();
+        self.queued_input_bytes = 0;
+        self.offset = 0;
+        self.writing_input = false;
+    }
 }
 
 /// What a reconnect produced.
@@ -72,6 +115,19 @@ pub struct Reconnected {
     /// Output bytes lost before the broker's buffer could hold them. Non-zero
     /// means the replay has a hole in it.
     pub dropped: u64,
+    /// `dropped` is a lower bound.
+    pub at_least: bool,
+    /// Whether the broker reports written input.
+    pub windows_input: bool,
+}
+
+/// How a pane came back.
+#[derive(Debug)]
+pub struct Resumption {
+    pub socket: UnixStream,
+    /// See [`Reconnected::dropped`].
+    pub dropped: u64,
+    pub at_least: bool,
 }
 
 /// The broker answered a resume, and said no. The kind says whether it could ever say yes.
@@ -172,6 +228,9 @@ impl RemoteConn {
                 offset: 0,
                 writing_input: false,
                 queued_input_bytes: 0,
+                windowed: false,
+                unwritten: 0,
+                lost_input: 0,
                 socket,
                 broken: false,
             }),
@@ -195,6 +254,40 @@ impl RemoteConn {
             last_size: Mutex::new(None),
             reconnector,
         })
+    }
+
+    /// Say whether the broker reports written input, before any is sent.
+    pub fn set_input_window(&self, windowed: bool) {
+        if let Ok(mut out) = self.outbound.lock() {
+            out.windowed = windowed;
+        }
+    }
+
+    /// The broker has written input to the pane's terminal, so more can be sent.
+    pub(super) fn note_input_written(&self, bytes: u64) -> Result<()> {
+        let mut out = self
+            .outbound
+            .lock()
+            .to_anyhow()
+            .context("failed to lock a remote pane's outbound queue")?;
+        out.unwritten = out
+            .unwritten
+            .saturating_sub(usize::try_from(bytes).unwrap_or(usize::MAX));
+        if out.broken {
+            return Ok(());
+        }
+        Self::flush_locked(&mut out)?;
+        self.outbound_ready.notify_one();
+        Ok(())
+    }
+
+    /// How much input the connections that were lost since the last call had accepted without
+    /// anybody having heard that it reached the pane. An older broker does not say, so there only
+    /// what was never sent counts.
+    pub(super) fn take_lost_input(&self) -> u64 {
+        self.outbound
+            .lock()
+            .map_or(0, |mut out| std::mem::take(&mut out.lost_input))
     }
 
     pub fn host(&self) -> &str {
@@ -280,7 +373,7 @@ impl RemoteConn {
     pub(super) fn has_pending_writes(&self) -> bool {
         self.outbound
             .lock()
-            .is_ok_and(|out| !out.broken && (!out.control.is_empty() || !out.input.is_empty()))
+            .is_ok_and(|out| !out.broken && out.has_sendable())
     }
 
     /// The reader drives socket readiness after the writer has accepted the last
@@ -292,7 +385,7 @@ impl RemoteConn {
             .to_anyhow()
             .context("failed to lock a remote pane's outbound queue")?;
         Self::flush_locked(&mut out)?;
-        Ok(!out.control.is_empty() || !out.input.is_empty())
+        Ok(out.has_sendable())
     }
 
     pub fn resize(&self, size: WireWinsize) -> Result<()> {
@@ -385,7 +478,7 @@ impl RemoteConn {
     ///
     /// Blocking: it runs ssh. Callers on an async task must push it to a
     /// blocking pool rather than stalling the runtime.
-    pub fn reconnect(&self) -> Result<(UnixStream, u64)> {
+    pub fn reconnect(&self) -> Result<Resumption> {
         let reconnector = self
             .reconnector
             .as_ref()
@@ -404,11 +497,8 @@ impl RemoteConn {
         // Anything queued belonged to a socket that no longer exists. Input the
         // user typed into a disconnected pane was never accepted by the far
         // side, and re-sending a half-written frame would corrupt the stream.
-        out.control.clear();
-        out.input.clear();
-        out.queued_input_bytes = 0;
-        out.offset = 0;
-        out.writing_input = false;
+        out.clear();
+        out.windowed = resumed.windows_input;
         out.socket = resumed.write_socket;
         out.broken = false;
         drop(out);
@@ -428,7 +518,11 @@ impl RemoteConn {
             self.send_control(&ServerToBrokerMsg::AgentTheme(event.clone()))
                 .context("restore remote palette request")?;
         }
-        Ok((resumed.read_socket, resumed.dropped))
+        Ok(Resumption {
+            socket: resumed.read_socket,
+            dropped: resumed.dropped,
+            at_least: resumed.at_least,
+        })
     }
 
     /// Signal the pane's child.
@@ -508,7 +602,11 @@ impl RemoteConn {
     /// from what it believes it has sent, so anything dropped here comes again
     /// on the resume — which is precisely why `received` is sampled before this
     /// is called and not after.
-    pub fn release_for_warp(&self, timeout: Duration) -> Result<()> {
+    ///
+    /// Returns how many bytes of accepted input the pane did not get, as far as the broker says.
+    /// Input that waits for the window is dropped instead of waited for: a program that does not
+    /// read would hold the handover up for good. The caller has to tell the user.
+    pub fn release_for_warp(&self, timeout: Duration) -> Result<u64> {
         let mut out = self
             .outbound
             .lock()
@@ -543,6 +641,15 @@ impl RemoteConn {
         out.socket
             .set_read_timeout(Some(timeout))
             .context("failed to bound a remote pane's release reply")?;
+        let mut discarded = 0;
+        if out.windowed {
+            // All but a frame that is already on its way, which has to be finished.
+            let begun = usize::from(out.offset > 0 && out.writing_input);
+            for frame in out.input.drain(begun..) {
+                discarded += input_payload(&frame);
+            }
+            out.queued_input_bytes = out.input.iter().map(|frame| input_payload(frame)).sum();
+        }
         Self::flush_locked(&mut out)?;
         if !out.control.is_empty() || !out.input.is_empty() {
             return Err(anyhow!(
@@ -559,6 +666,8 @@ impl RemoteConn {
 
         let deadline = Instant::now() + timeout;
         let unread = std::mem::take(&mut *self.unread());
+        // Borrowed whole, so that the count can change while the socket is read.
+        let out = &mut *out;
         let mut inbound = unread.as_slice().chain(&out.socket);
         loop {
             if Instant::now() >= deadline {
@@ -586,7 +695,13 @@ impl RemoteConn {
                 continue;
             };
             match frame.decode_control::<BrokerToServerMsg>() {
-                Ok(BrokerToServerMsg::Released) => return Ok(()),
+                Ok(BrokerToServerMsg::Released) => {
+                    return Ok((discarded + std::mem::take(&mut out.unwritten)) as u64);
+                },
+                Ok(BrokerToServerMsg::InputWritten { bytes }) => {
+                    let bytes = usize::try_from(bytes).unwrap_or(usize::MAX);
+                    out.unwritten = out.unwritten.saturating_sub(bytes);
+                },
                 // The child ending is not a refusal, but it does mean there is
                 // nothing left to hand over. Reported as an error so the warp
                 // rolls back rather than moving a dead pane.
@@ -615,6 +730,9 @@ impl RemoteConn {
             // already writing; at a boundary, control wins.
             if out.offset == 0 {
                 out.writing_input = out.control.is_empty();
+                if out.writing_input && !out.next_input_fits() {
+                    break;
+                }
             }
             let frame = match if out.writing_input {
                 out.input.front()
@@ -637,13 +755,18 @@ impl RemoteConn {
             });
             match written {
                 Ok(n) => {
+                    // The broker may get to write some of it before all of it has been sent.
+                    if out.offset == 0 && out.writing_input && out.windowed {
+                        out.unwritten += input_payload(frame);
+                    }
+                    let frame_len = frame.len();
                     out.offset += n;
-                    if out.offset >= frame.len() {
+                    if out.offset >= frame_len {
                         out.offset = 0;
                         if out.writing_input {
                             if let Some(done) = out.input.pop_front() {
                                 // The cap counts payload, so discount the header.
-                                let payload = done.len().saturating_sub(FRAME_HEADER_LEN);
+                                let payload = input_payload(&done);
                                 out.queued_input_bytes =
                                     out.queued_input_bytes.saturating_sub(payload);
                             }
@@ -656,10 +779,7 @@ impl RemoteConn {
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(e) => {
                     out.broken = true;
-                    out.control.clear();
-                    out.input.clear();
-                    out.queued_input_bytes = 0;
-                    out.offset = 0;
+                    out.clear();
                     return Err(e).context("failed to write a remote pane frame");
                 },
             }
@@ -821,10 +941,7 @@ impl RemoteConn {
         self.transport_lost.store(true, Ordering::SeqCst);
         if let Ok(mut out) = self.outbound.lock() {
             out.broken = true;
-            out.control.clear();
-            out.input.clear();
-            out.queued_input_bytes = 0;
-            out.offset = 0;
+            out.clear();
         }
     }
 

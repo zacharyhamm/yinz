@@ -87,6 +87,7 @@ fn finished_child() -> Child {
 
 fn params<'a>(host_bin: &'a Path, cmd: &RunCommand) -> SpawnParams<'a> {
     SpawnParams {
+        broker_pane: None,
         host_bin,
         terminal_id: TerminalId::new(7),
         session_name: Some("client-tests".to_owned().into()),
@@ -547,6 +548,7 @@ fn a_supervisor_that_will_not_take_a_message_is_killed() {
 
     let mut handle = PtyHostHandle {
         resolved_theme: Default::default(),
+        watched: true,
         child_pid: host_pid,
         host_id: SupervisorId::new("abcdef012345".to_owned()),
         host_pid,
@@ -675,6 +677,7 @@ fn fake_supervisor_socket(
 
 fn a_status() -> HostStatus {
     HostStatus {
+        broker_pane: None,
         supports_relabel: true,
         previous_sessions: Some(vec![]),
         child_group_terminated: false,
@@ -724,19 +727,25 @@ fn attach_reports_replay_loss_in_the_pane_and_keeps_retained_output() {
             send_fd(&stream, pty.master.as_raw_fd()).unwrap();
         });
         let pending = attach(AttachParams {
+            broker_pane: None,
             control_socket: &socket,
             terminal_id: TerminalId::new(7),
             session_name: Some("replay-test".into()),
         })
         .unwrap();
         peer.join().unwrap();
-        assert!(pending.buffered.ends_with(retained));
+        // A broker that takes a pane over sends these on apart, so that its count of the output
+        // stays right.
+        assert_eq!(pending.buffered, retained);
+        assert_eq!(pending.dropped_bytes, dropped_bytes);
+        let mut attached = pending.finish(Box::new(|_, _, _| {}), None);
+        let replay = attached.take_replay();
+        assert!(replay.ends_with(retained));
         if dropped_bytes == 0 {
-            assert_eq!(pending.buffered, retained);
+            assert_eq!(replay, retained);
         } else {
-            assert!(String::from_utf8_lossy(&pending.buffered)
-                .contains("42000 bytes of output were lost"));
-            assert_eq!(pending.buffered[0], 0x18);
+            assert!(String::from_utf8_lossy(&replay).contains("42000 bytes of output were lost"));
+            assert_eq!(replay[0], 0x18);
         }
     }
 }
@@ -1005,7 +1014,10 @@ fn write_host_wrapper(dir: &Path) -> PathBuf {
 /// `YINZ_SOCKET_DIR` is resolved once per process, so the only way to keep a
 /// test's supervisors out of the developer's real socket directory is to set the
 /// variable in the supervisor's own environment, which the wrapper can do.
-fn write_host_wrapper_with_socket_dir(dir: &Path, socket_dir: &Path) -> PathBuf {
+pub(in crate::pty_host) fn write_host_wrapper_with_socket_dir(
+    dir: &Path,
+    socket_dir: &Path,
+) -> PathBuf {
     let test_bin = std::env::current_exe().expect("failed to find the test binary");
     let path = dir.join("host.sh");
     yinz_test_support::write_warm_script(
@@ -1061,6 +1073,7 @@ fn spawn_real_host(dir: &Path, cmd: RunCommand) -> Result<PendingHost> {
 
 fn spawn_real_host_via(wrapper: &Path, session_name: &str, cmd: RunCommand) -> Result<PendingHost> {
     let params = |cmd: RunCommand| SpawnParams {
+        broker_pane: None,
         job_control: true,
         host_bin: wrapper,
         terminal_id: TerminalId::new(7),
@@ -1345,6 +1358,7 @@ fn an_orphan_counts_for_its_session_only_while_its_command_runs() {
     assert_eq!(sessions().current, [SessionName::new("crashed")].into());
 
     let adopted = attach(AttachParams {
+        broker_pane: None,
         control_socket: &control_socket,
         terminal_id: TerminalId::new(9),
         session_name: Some("adopter".into()),
@@ -1483,6 +1497,7 @@ fn relabeling_preserves_attached_and_detached_panes_across_repeated_renames() {
     }
     // Adoption must receive exactly what was buffered before the relabels.
     let attached = attach(AttachParams {
+        broker_pane: None,
         control_socket: &socket,
         terminal_id: TerminalId::new(7),
         session_name: Some(old.clone()),
@@ -1533,6 +1548,7 @@ fn renaming_leaves_other_servers_and_adopted_panes_untouched() {
     let (adopted, adopted_socket, adopted_guard) = hosts.pop().unwrap();
     adopted.handle.release();
     let adopted = attach(AttachParams {
+        broker_pane: None,
         control_socket: &adopted_socket,
         terminal_id: TerminalId::new(9),
         session_name: Some("adopter".into()),
@@ -1758,6 +1774,7 @@ fn a_released_pane_can_be_attached_by_another_server() {
     // A second server takes the pane over under a new id, as another session
     // would: ids are per-server, so 7 there and 42 here are the same pane.
     let pending = attach(AttachParams {
+        broker_pane: None,
         control_socket: &control_socket,
         terminal_id: TerminalId::new(42),
         session_name: Some("the-other-session".to_owned().into()),
@@ -1831,6 +1848,7 @@ fn attaching_to_a_pane_someone_else_holds_is_refused() {
     let mut spawned = pending.finish(recording_quit_cb(&reports), None);
 
     let err = match attach(AttachParams {
+        broker_pane: None,
         control_socket: &control_socket,
         terminal_id: TerminalId::new(42),
         session_name: Some("the-other-session".to_owned().into()),

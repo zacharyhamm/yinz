@@ -2518,6 +2518,7 @@ fn a_resume_for_an_unknown_token_is_refused() {
     protocol::write_control(
         &mut write,
         &ServerToBrokerMsg::Hello {
+            windows_input: false,
             protocol_version: REMOTE_PROTOCOL_VERSION,
             yinz_version: yinz_runtime::consts::VERSION.to_owned(),
         },

@@ -94,6 +94,8 @@ struct MockOsApi {
     /// remote broker that will not confirm a handoff, and the only case where a
     /// pane really is cut loose.
     unreleasable: Arc<Mutex<std::collections::HashSet<TerminalId>>>,
+    /// Remote panes that give up input on their release, and how much.
+    discarded_input: Arc<Mutex<HashMap<TerminalId, u64>>>,
     /// Every id the release was actually attempted for, so a test can assert it
     /// was never attempted at all.
     release_attempts: Arc<Mutex<Vec<TerminalId>>>,
@@ -159,6 +161,7 @@ impl MockOsApi {
             warp_refusals: Arc::new(Mutex::new(HashMap::new())),
             warp_checks: Arc::new(Mutex::new(Vec::new())),
             unreleasable: Arc::new(Mutex::new(std::collections::HashSet::new())),
+            discarded_input: Default::default(),
             release_attempts: Arc::new(Mutex::new(Vec::new())),
             release_budgets: Arc::new(Mutex::new(Vec::new())),
             release_delay: Arc::new(Mutex::new(std::time::Duration::ZERO)),
@@ -567,6 +570,17 @@ impl TerminalSupervision for MockOsApi {
             ));
         }
         self.migration_owned.lock().unwrap().remove(&terminal_id);
+        if let Some(bytes) = self.discarded_input.lock().unwrap().get(&terminal_id) {
+            return Ok(ReleasedPane::Remote(
+                crate::os_input_output::ReleasedRemotePane {
+                    host: "build-box".to_owned(),
+                    pane_token: "token".to_owned(),
+                    received: 0,
+                    discarded_input: *bytes,
+                    cmd: RunCommand::new(PathBuf::from("vim")),
+                },
+            ));
+        }
         Ok(ReleasedPane::Local(
             crate::os_input_output::ReleasedPtyHost {
                 host_id: SupervisorId::new(format!("host-{terminal_id}")),
@@ -3408,6 +3422,44 @@ fn a_pane_that_cannot_be_warped_is_refused_before_its_reader_is_touched() {
         pty.terminal_cmds.contains_key(&TerminalId::new(3)),
         "a refused pane keeps its bookkeeping"
     );
+}
+
+/// The pane is gone from the session, so nothing on its screen can say that some of what was typed
+/// into it was dropped.
+#[test]
+fn a_release_that_discarded_input_notifies_the_session() {
+    for whole_tab in [false, true] {
+        let mock = MockOsApi::new();
+        let (mut pty, _plugin_rx, screen_rx) = make_pty_with_screen_receiver(mock.clone());
+        let (busy, idle) = (crate::TerminalId::new(3), crate::TerminalId::new(4));
+        mock.discarded_input
+            .lock()
+            .unwrap()
+            .extend([(busy, 4096), (idle, 0)]);
+        for id in [busy, idle] {
+            set_warpable_terminal(&mut pty, id);
+        }
+        if whole_tab {
+            let released = release_tab_for_warp(&mut pty, vec![busy, idle], test_warp_deadline());
+            assert!(released.iter().all(|(_, result)| result.is_ok()));
+        } else {
+            for id in [busy, idle] {
+                pty.release_terminal_for_warp(id, test_warp_deadline())
+                    .unwrap();
+            }
+        }
+        let notices: Vec<_> = screen_rx
+            .try_iter()
+            .filter_map(|(instruction, _)| match instruction {
+                ScreenInstruction::Notify(text, ..) => Some(text),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        for part in ["4096 bytes of input", "vim", "build-box"] {
+            assert!(notices[0].contains(part), "{notices:?}");
+        }
+    }
 }
 
 #[test]

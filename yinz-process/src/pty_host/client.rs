@@ -63,6 +63,8 @@ pub struct SpawnParams<'a> {
     /// See `ServerToHostMsg::Spawn::job_control`. Set by the local server, which
     /// listens for the resulting stops; never by the broker, which does not.
     pub job_control: bool,
+    /// See `ServerToHostMsg::Spawn::broker_pane`. `None` everywhere but the remote broker.
+    pub broker_pane: Option<String>,
 }
 
 /// A supervisor that is up and has handed over its pty, but whose lifecycle
@@ -103,7 +105,7 @@ impl PendingHost {
         let reported = Arc::new(AtomicBool::new(false));
         let released = Arc::new(AtomicBool::new(false));
         let resolved_theme = ResolvedTheme::default();
-        spawn_reader_thread(
+        let watched = spawn_reader_thread(
             resolved_theme.clone(),
             self.reader_stream
                 .take()
@@ -128,6 +130,7 @@ impl PendingHost {
                 control: self.control.take().expect("control taken twice"),
                 reported,
                 released,
+                watched,
             },
             master: self.master.take().expect("master taken twice"),
             child_pid: self.child_pid,
@@ -166,6 +169,9 @@ pub struct PtyHostHandle {
     /// Set when the pane is being handed to someone else rather than closed, so
     /// the reader thread winds itself down instead of reaping the supervisor.
     released: Arc<AtomicBool>,
+    /// Whether a thread is reading the supervisor's messages. Without one, nobody hears of the
+    /// child's exit.
+    watched: bool,
 }
 
 #[cfg(test)]
@@ -187,6 +193,7 @@ impl PtyHostHandle {
             control,
             reported: Arc::new(AtomicBool::new(false)),
             released: Arc::new(AtomicBool::new(false)),
+            watched: true,
         }
     }
 }
@@ -198,6 +205,10 @@ impl PtyHostHandle {
 
     pub(super) fn take_resolved_launch(&self) -> Option<AgentThemeLaunch> {
         self.resolved_theme.lock().ok()?.take_launch()
+    }
+
+    pub fn is_watched(&self) -> bool {
+        self.watched
     }
 
     /// Enrich the active launch without starting or ending a launch. The
@@ -272,6 +283,16 @@ impl PtyHostHandle {
     ///   Without it a warp would work, and four seconds later the pane would die
     ///   in the session that just adopted it.
     pub fn release(mut self) -> ReleasedPtyHost {
+        self.let_go();
+        ReleasedPtyHost {
+            host_id: std::mem::take(&mut self.host_id),
+            host_pid: self.host_pid,
+            control_socket: self.control_socket.take(),
+        }
+    }
+
+    /// What [`Self::release`] does to the supervisor, for an owner that cannot give the handle up.
+    pub(super) fn let_go(&mut self) {
         self.reported.store(true, Ordering::SeqCst);
         self.released.store(true, Ordering::SeqCst);
         let _ = self.control.set_write_timeout(Some(HANDSHAKE_TIMEOUT));
@@ -288,11 +309,6 @@ impl PtyHostHandle {
         // `try_clone` sees EOF too. Without this the supervisor keeps one live
         // dup, never leaves `Attached`, and refuses every attempt to attach.
         let _ = self.control.shutdown(Shutdown::Both);
-        ReleasedPtyHost {
-            host_id: std::mem::take(&mut self.host_id),
-            host_pid: self.host_pid,
-            control_socket: self.control_socket.take(),
-        }
     }
 }
 
@@ -445,6 +461,7 @@ fn handshake_and_spawn(
             env: params.env.clone(),
             login_session: params.login_session,
             job_control: params.job_control,
+            broker_pane: params.broker_pane.clone(),
         },
     )
     .context("failed to send Spawn")?;
@@ -492,6 +509,8 @@ pub struct AttachParams<'a> {
     /// per-server, so the one it had before means nothing here.
     pub terminal_id: TerminalId,
     pub session_name: Option<SessionName>,
+    /// See `ServerToHostMsg::Attach::broker_pane`. `None` everywhere but the remote broker.
+    pub broker_pane: Option<String>,
 }
 
 /// A supervisor that has handed its pty over to us, but whose lifecycle messages
@@ -507,6 +526,7 @@ pub struct PendingAttach {
     terminal_id: TerminalId,
     cmd: RunCommand,
     buffered: Vec<u8>,
+    dropped_bytes: u64,
     status: HostStatus,
 }
 
@@ -525,7 +545,7 @@ impl PendingAttach {
         let reported = Arc::new(AtomicBool::new(false));
         let released = Arc::new(AtomicBool::new(false));
         let resolved_theme = ResolvedTheme::default();
-        spawn_reader_thread(
+        let watched = spawn_reader_thread(
             resolved_theme.clone(),
             self.reader_stream
                 .take()
@@ -550,11 +570,13 @@ impl PendingAttach {
                 control: self.control.take().expect("control taken twice"),
                 reported,
                 released,
+                watched,
             },
             master: self.master.take().expect("master taken twice"),
             child_pid: self.child_pid,
             cmd: std::mem::take(&mut self.cmd),
             buffered: std::mem::take(&mut self.buffered),
+            dropped_bytes: self.dropped_bytes,
             status: self.status.clone(),
         }
     }
@@ -578,10 +600,32 @@ pub struct AttachedHost {
     pub master: OwnedFd,
     pub child_pid: ProcessId,
     pub cmd: RunCommand,
-    /// Everything the child wrote while nobody was attached. Replayed into the
-    /// new pane before any live output, so the hand-off costs no bytes.
+    /// What the child wrote while nobody was attached, as far as the supervisor kept it.
     pub buffered: Vec<u8>,
+    /// How much of it, before `buffered`, the supervisor could not keep.
+    pub dropped_bytes: u64,
     pub status: HostStatus,
+}
+
+impl AttachedHost {
+    /// What to show in the new pane before any live output, so that the hand-off costs no bytes.
+    /// If some were lost, it says so first.
+    pub fn take_replay(&mut self) -> Vec<u8> {
+        let mut buffered = std::mem::take(&mut self.buffered);
+        if self.dropped_bytes == 0 {
+            return buffered;
+        }
+        // Retain the loss notice with the replay itself, so migration journals
+        // and rollback carry it too. CAN leaves an interrupted escape sequence
+        // before printing the warning; preserve every byte the ring retained.
+        let mut replay = format!(
+            "\x18\x1b[0m\r\n\x1b[33m── {} bytes of output were lost while this pane was detached ──\x1b[0m\r\n",
+            self.dropped_bytes
+        )
+        .into_bytes();
+        replay.append(&mut buffered);
+        replay
+    }
 }
 
 /// Take over a detached supervisor and get its pty master.
@@ -658,6 +702,7 @@ fn try_attach(params: &AttachParams<'_>) -> Result<PendingAttach> {
             yinz_version: VERSION.to_owned(),
             terminal_id: params.terminal_id.get(),
             session_name: params.session_name.clone(),
+            broker_pane: params.broker_pane.clone(),
         },
     )
     .context("failed to send Attach")?;
@@ -699,21 +744,12 @@ fn try_attach(params: &AttachParams<'_>) -> Result<PendingAttach> {
     };
 
     let master = recv_fd(&control).context("failed to take the pty master")?;
-    let mut buffered = protocol::decode_buffered(&buffered_base64)?;
+    let buffered = protocol::decode_buffered(&buffered_base64)?;
     if dropped_bytes > 0 {
         log::warn!(
             "pty-host {host_id} dropped {dropped_bytes} bytes while it was detached; \
              this pane is missing part of its output"
         );
-        // Retain the loss notice with the replay itself, so migration journals
-        // and rollback carry it too. CAN leaves an interrupted escape sequence
-        // before printing the warning; preserve every byte the ring retained.
-        let mut notice = format!(
-            "\x18\x1b[0m\r\n\x1b[33m── {dropped_bytes} bytes of output were lost while this pane was detached ──\x1b[0m\r\n"
-        )
-        .into_bytes();
-        notice.append(&mut buffered);
-        buffered = notice;
     }
 
     // Back to blocking reads now the handshake is done; the reader thread should
@@ -735,6 +771,7 @@ fn try_attach(params: &AttachParams<'_>) -> Result<PendingAttach> {
         terminal_id: params.terminal_id,
         cmd,
         buffered,
+        dropped_bytes,
         status,
     })
 }
@@ -769,7 +806,7 @@ fn spawn_reader_thread(
     child_state_cb: Option<ChildStateCb>,
     reported: Arc<AtomicBool>,
     released: Arc<AtomicBool>,
-) {
+) -> bool {
     std::thread::Builder::new()
         .name(format!("pty-host-{host_id}"))
         .spawn(move || {
@@ -829,8 +866,8 @@ fn spawn_reader_thread(
             }
             reap_host(host_process, host_pid, &host_id);
         })
-        .map(|_| ())
-        .unwrap_or_else(|e| log::error!("could not start the pty-host reader thread: {e}"));
+        .inspect_err(|e| log::error!("could not start the pty-host reader thread: {e}"))
+        .is_ok()
 }
 
 /// Reap the supervisor so it does not become a zombie. A supervisor we spawned is
@@ -895,14 +932,22 @@ pub fn socket_is_dead(socket: &Path) -> bool {
 /// Ask a supervisor for its status over its named socket. Used by
 /// `yinz pty-host list`.
 pub fn query(socket: &Path) -> Result<super::protocol::HostStatus> {
+    query_within(socket, HANDSHAKE_TIMEOUT)
+}
+
+/// [`query`], for a caller that cannot wait as long. `timeout` bounds each step of it.
+pub(super) fn query_within(
+    socket: &Path,
+    timeout: Duration,
+) -> Result<super::protocol::HostStatus> {
     use interprocess::local_socket::traits::Stream;
     let mut stream = yinz_ipc::consts::ipc_connect(socket)
         .with_context(|| format!("failed to connect to {}", socket.display()))?;
     stream
-        .set_recv_timeout(Some(HANDSHAKE_TIMEOUT))
+        .set_recv_timeout(Some(timeout))
         .context("bound supervisor query read")?;
     stream
-        .set_send_timeout(Some(HANDSHAKE_TIMEOUT))
+        .set_send_timeout(Some(timeout))
         .context("bound supervisor query write")?;
     write_msg(&mut stream, &ServerToHostMsg::Query).context("failed to send Query")?;
     match read_msg::<HostToServerMsg, _>(&mut stream).context("failed to read Status")? {
@@ -965,4 +1010,4 @@ pub fn terminate_via_socket(socket: &Path) -> Result<super::protocol::HostStatus
 
 #[cfg(test)]
 #[path = "../unit/pty_host_client_tests.rs"]
-mod pty_host_client_tests;
+pub(in crate::pty_host) mod pty_host_client_tests;

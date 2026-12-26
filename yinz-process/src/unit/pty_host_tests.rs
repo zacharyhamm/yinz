@@ -50,11 +50,19 @@ impl TestHost {
     }
 
     fn start_in(sockets: PathBuf) -> (Self, SupervisorId, Option<PathBuf>) {
+        Self::start_with(sockets, std::time::Duration::from_secs(3600))
+    }
+
+    fn start_with(
+        sockets: PathBuf,
+        orphan_timeout: std::time::Duration,
+    ) -> (Self, SupervisorId, Option<PathBuf>) {
         let (server_end, host_end) = UnixStream::pair().expect("socketpair failed");
         let handle = std::thread::spawn(move || {
             serve(
                 host_end,
                 ServeConfig {
+                    orphan_timeout,
                     label: "test/0".to_owned(),
                     // Never in tests: signal_hook registration is process-wide and
                     // would hijack the test harness's SIGINT.
@@ -143,7 +151,8 @@ impl TestHost {
         env: Vec<(String, String)>,
         login_session: bool,
     ) -> (ProcessId, std::fs::File) {
-        self.send(&ServerToHostMsg::Spawn {
+        self.spawn_as(&ServerToHostMsg::Spawn {
+            broker_pane: None,
             job_control: true,
             terminal_id: 0,
             session_name: Some("pty-host-tests".to_owned().into()),
@@ -153,7 +162,31 @@ impl TestHost {
             arg0,
             env,
             login_session,
-        });
+        })
+    }
+
+    /// Start a pane the way a remote broker does.
+    fn spawn_for_broker(
+        &mut self,
+        cmd: RunCommand,
+        token: Option<&str>,
+    ) -> (ProcessId, std::fs::File) {
+        self.spawn_as(&ServerToHostMsg::Spawn {
+            broker_pane: token.map(str::to_owned),
+            job_control: false,
+            terminal_id: 0,
+            session_name: None,
+            cmd,
+            termios: None,
+            initial_size: None,
+            arg0: None,
+            env: vec![],
+            login_session: false,
+        })
+    }
+
+    fn spawn_as(&mut self, spawn: &ServerToHostMsg) -> (ProcessId, std::fs::File) {
+        self.send(spawn);
         let child_pid = match self.recv() {
             HostToServerMsg::Spawned { child_pid } => child_pid,
             other => panic!("expected Spawned, got {other:?}"),
@@ -580,6 +613,9 @@ fn host_with_process_group(member_script: &str) -> (TestHost, PathBuf, GroupProc
         completed_themes: Default::default(),
         early_colors: VecDeque::new(),
         requested_themes: Default::default(),
+        broker_pane: None,
+        detached_at: None,
+        orphan_timeout: std::time::Duration::from_secs(3600),
         previous_sessions: Some(vec![]),
         sockets: yinz_runtime::RuntimePaths::from_process()
             .unwrap()
@@ -833,6 +869,7 @@ fn losing_the_server_detaches_rather_than_killing_the_child() {
         serve(
             host_end,
             ServeConfig {
+                orphan_timeout: std::time::Duration::from_secs(3600),
                 label: "test/detach".to_owned(),
                 handle_signals: false,
                 sockets: yinz_runtime::RuntimePaths::from_process()
@@ -973,6 +1010,7 @@ fn a_detached_supervisor_does_not_spin_after_its_child_exits() {
         serve(
             host_end,
             ServeConfig {
+                orphan_timeout: std::time::Duration::from_secs(3600),
                 label: "test/spin".to_owned(),
                 handle_signals: false,
                 sockets: yinz_runtime::RuntimePaths::from_process()
@@ -1044,6 +1082,7 @@ fn a_detached_supervisor_does_not_spin_after_its_child_exits() {
 fn a_missing_command_is_reported_rather_than_panicking() {
     let (mut host, _host_id, _sock) = TestHost::start();
     host.send(&ServerToHostMsg::Spawn {
+        broker_pane: None,
         job_control: true,
         terminal_id: 0,
         session_name: None,
@@ -1091,6 +1130,7 @@ fn an_exec_failure_is_reported_instead_of_announcing_a_spawned_child() {
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(mode)).unwrap();
         let (mut host, _, _) = TestHost::start();
         host.send(&ServerToHostMsg::Spawn {
+            broker_pane: None,
             job_control: true,
             terminal_id: 0,
             session_name: None,
@@ -1123,6 +1163,7 @@ fn a_protocol_mismatch_is_refused_cleanly() {
         serve(
             host_end,
             ServeConfig {
+                orphan_timeout: std::time::Duration::from_secs(3600),
                 label: "test/skew".to_owned(),
                 handle_signals: false,
                 sockets: yinz_runtime::RuntimePaths::from_process()
@@ -1512,6 +1553,9 @@ fn failed_attach_preserves_owner_output_and_loss_count_for_retry() {
         completed_themes: Default::default(),
         early_colors: VecDeque::new(),
         requested_themes: Default::default(),
+        broker_pane: None,
+        detached_at: None,
+        orphan_timeout: std::time::Duration::from_secs(3600),
         previous_sessions: Some(vec![]),
         sockets: yinz_runtime::RuntimePaths::from_process()
             .unwrap()
@@ -1550,6 +1594,7 @@ fn failed_attach_preserves_owner_output_and_loss_count_for_retry() {
             true,
             TerminalId::new(42),
             Some("failed-owner".into()),
+            None,
         ),
         CliOutcome::Done
     ));
@@ -1581,6 +1626,7 @@ fn failed_attach_preserves_owner_output_and_loss_count_for_retry() {
             true,
             TerminalId::new(43),
             Some("retry-owner".into()),
+            None,
         ),
         CliOutcome::Attached(_)
     ));
@@ -1618,6 +1664,17 @@ fn attach_over_socket(
     terminal_id: yinz_types::internal_ids::TerminalId,
     session_name: Option<&str>,
 ) -> (HostToServerMsg, Option<std::fs::File>) {
+    let (reply, master, _) = attach_for(socket, terminal_id, session_name, None);
+    (reply, master)
+}
+
+/// As `attach_over_socket`, with the token of the pane if a broker asks, and the connection it keeps.
+fn attach_for(
+    socket: &std::path::Path,
+    terminal_id: yinz_types::internal_ids::TerminalId,
+    session_name: Option<&str>,
+    broker_pane: Option<&str>,
+) -> (HostToServerMsg, Option<std::fs::File>, UnixStream) {
     let mut stream = UnixStream::connect(socket).expect("failed to connect to the named socket");
     stream
         .set_read_timeout(Some(TEST_TIMEOUT))
@@ -1626,6 +1683,7 @@ fn attach_over_socket(
         &mut stream,
         &ServerToHostMsg::Attach {
             theme_replies: true,
+            broker_pane: broker_pane.map(str::to_owned),
             protocol_version: PROTOCOL_VERSION,
             yinz_version: VERSION.to_owned(),
             terminal_id: terminal_id.get(),
@@ -1643,7 +1701,7 @@ fn attach_over_socket(
         },
         _ => None,
     };
-    (reply, master)
+    (reply, master, stream)
 }
 
 fn query_status(socket: &std::path::Path) -> HostStatus {
@@ -2090,6 +2148,7 @@ fn an_attach_with_a_mismatched_protocol_version_is_refused() {
         &mut stream,
         &ServerToHostMsg::Attach {
             theme_replies: true,
+            broker_pane: None,
             protocol_version: PROTOCOL_VERSION + 1,
             yinz_version: VERSION.to_owned(),
             terminal_id: 42,
@@ -2139,6 +2198,7 @@ fn attaching_after_the_child_exited_reports_the_exit() {
         &mut stream,
         &ServerToHostMsg::Attach {
             theme_replies: true,
+            broker_pane: None,
             protocol_version: PROTOCOL_VERSION,
             yinz_version: VERSION.to_owned(),
             terminal_id: 42,
@@ -2714,6 +2774,7 @@ fn adoption_before_conditional_termination_keeps_the_pane_alive() {
         &mut adopted,
         &ServerToHostMsg::Attach {
             theme_replies: true,
+            broker_pane: None,
             protocol_version: PROTOCOL_VERSION,
             yinz_version: VERSION.to_owned(),
             terminal_id: 3,
@@ -3952,6 +4013,93 @@ fn managed_theme_subscribed_after_end_replies_without_reactivating() {
     host.join();
 }
 
+/// How long a broker's pane may stay detached in the tests that wait for its end.
+const SHORT_ORPHAN_TIMEOUT: Duration = Duration::from_millis(300);
+
+/// Several times [`SHORT_ORPHAN_TIMEOUT`], for the tests that expect a pane to stay.
+const PAST_THE_ORPHAN_TIMEOUT: Duration = Duration::from_millis(1200);
+
+/// The broker that would have ended an abandoned pane can be gone itself.
+#[test]
+fn a_brokers_detached_pane_ends_by_itself() {
+    let sockets = tempfile::tempdir().unwrap();
+    let (mut host, _, socket) =
+        TestHost::start_with(sockets.path().to_owned(), SHORT_ORPHAN_TIMEOUT);
+    // Output all the time, which must not put the end off.
+    let printing = sh("while :; do echo printing; sleep 0.01; done");
+    let (child, master) = host.spawn_for_broker(printing, Some("0123456789ab"));
+    let status = query_status(socket.as_deref().unwrap());
+    assert_eq!(status.broker_pane.as_deref(), Some("0123456789ab"));
+    std::thread::sleep(PAST_THE_ORPHAN_TIMEOUT);
+    assert!(process_alive(child), "it ended while its broker was there");
+
+    drop(master);
+    host.control.shutdown(std::net::Shutdown::Both).unwrap();
+    host.join();
+    assert!(!process_alive(child));
+}
+
+#[test]
+fn a_broker_that_picks_its_pane_up_in_time_keeps_it() {
+    let sockets = tempfile::tempdir().unwrap();
+    let (mut host, _, socket) =
+        TestHost::start_with(sockets.path().to_owned(), Duration::from_millis(1000));
+    let socket = socket.unwrap();
+    let (child, master) = host.spawn_for_broker(sh("sleep 60"), Some("0123456789ab"));
+    drop(master);
+    host.send(&ServerToHostMsg::Release);
+    wait_until(|| !query_status(&socket).attached, "the detachment");
+    let (reply, _master, connection) = attach_for(
+        &socket,
+        yinz_types::internal_ids::TerminalId::new(0),
+        None,
+        Some("0123456789ab"),
+    );
+    assert!(
+        matches!(reply, HostToServerMsg::AttachAck { .. }),
+        "{reply:?}"
+    );
+    std::thread::sleep(Duration::from_millis(1500));
+    assert!(process_alive(child), "it ended although it was picked up");
+    assert_eq!(
+        query_status(&socket).broker_pane.as_deref(),
+        Some("0123456789ab")
+    );
+    // The clock starts again with the next detachment.
+    drop(connection);
+    host.join();
+    assert!(!process_alive(child));
+}
+
+/// A person can adopt a broker's pane into a session on this machine. Then it is that session's,
+/// for good, and no broker may claim it.
+#[test]
+fn a_local_session_that_adopts_a_brokers_pane_takes_it_out_of_the_brokers_reach() {
+    let sockets = tempfile::tempdir().unwrap();
+    let (mut host, _, socket) =
+        TestHost::start_with(sockets.path().to_owned(), Duration::from_millis(1000));
+    let socket = socket.unwrap();
+    let (child, master) = host.spawn_for_broker(sh("sleep 60"), Some("0123456789ab"));
+    drop(master);
+    host.send(&ServerToHostMsg::Release);
+    wait_until(|| !query_status(&socket).attached, "the detachment");
+    let (reply, _) = attach_over_socket(
+        &socket,
+        yinz_types::internal_ids::TerminalId::new(3),
+        Some("local"),
+    );
+    let HostToServerMsg::AttachAck { status, .. } = reply else {
+        panic!("{reply:?}");
+    };
+    assert_eq!(status.broker_pane, None);
+    wait_until(|| !query_status(&socket).attached, "the second detachment");
+    std::thread::sleep(Duration::from_millis(1500));
+    assert!(process_alive(child), "a local session's pane has no limit");
+    assert_eq!(query_status(&socket).broker_pane, None);
+    let _ = crate::pty_host::client::terminate_via_socket(&socket);
+    host.join();
+}
+
 #[test]
 fn paused_theme_subscription_survives_another_job_without_resume() {
     use yinz_types::agent::theme::*;
@@ -4010,4 +4158,50 @@ fn paused_theme_subscription_survives_another_job_without_resume() {
         host.send(&ServerToHostMsg::Terminate);
         host.join();
     }
+}
+
+#[test]
+fn a_detached_pane_without_a_broker_stays() {
+    let sockets = tempfile::tempdir().unwrap();
+    let (mut host, _, socket) =
+        TestHost::start_with(sockets.path().to_owned(), SHORT_ORPHAN_TIMEOUT);
+    let socket = socket.unwrap();
+    let (child, master) = host.spawn_for_broker(sh("sleep 60"), None);
+    drop(master);
+    host.send(&ServerToHostMsg::Release);
+    wait_until(|| !query_status(&socket).attached, "the detachment");
+    std::thread::sleep(PAST_THE_ORPHAN_TIMEOUT);
+    assert!(process_alive(child));
+    let status = json_without_token(&query_status(&socket));
+    let status: HostStatus = serde_json::from_value(status).unwrap();
+    assert_eq!(status.broker_pane, None);
+    let _ = crate::pty_host::client::terminate_via_socket(&socket);
+    host.join();
+}
+
+/// v0.1.2 and v0.1.3 speak the same protocol version without the token.
+#[test]
+fn messages_without_a_brokers_token_are_understood_and_sent() {
+    let attach = json_without_token(&ServerToHostMsg::Attach {
+        theme_replies: true,
+        broker_pane: None,
+        protocol_version: PROTOCOL_VERSION,
+        yinz_version: VERSION.to_owned(),
+        terminal_id: 1,
+        session_name: None,
+    });
+    assert!(matches!(
+        serde_json::from_value(attach).unwrap(),
+        ServerToHostMsg::Attach {
+            broker_pane: None,
+            ..
+        }
+    ));
+}
+
+/// What is sent for a pane that is not a broker's, which must not name the field at all.
+fn json_without_token(message: &impl serde::Serialize) -> serde_json::Value {
+    let value = serde_json::to_value(message).unwrap();
+    assert!(!value.to_string().contains("broker_pane"), "{value}");
+    value
 }

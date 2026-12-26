@@ -196,6 +196,9 @@ impl Pty {
                 .as_ref()
                 .context("missing migration backend")?
                 .release_terminal_for_warp(id, std::time::Duration::from_secs(10));
+            if let Ok(released) = &release {
+                self.report_discarded_input(id, released);
+            }
             let retained = self
                 .bus
                 .os_input
@@ -471,6 +474,9 @@ impl Pty {
                             self.stop_readers_for_warp(&[id]);
                             let result = self.bus.os_input.as_ref().context("missing source recovery backend")?
                                 .release_terminal_for_warp(id, std::time::Duration::from_secs(10));
+                            if let Ok(released) = &result {
+                                self.report_discarded_input(id, released);
+                            }
                             let retained = self.bus.os_input.as_ref().context("missing source recovery backend")?
                                 .owns_terminal_for_migration(id).context("verify source release ownership")?;
                             if retained {

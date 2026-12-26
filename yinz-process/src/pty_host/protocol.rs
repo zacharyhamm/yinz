@@ -98,6 +98,15 @@ pub enum ServerToHostMsg {
         /// exactly what it got before, rather than a feature it cannot finish.
         #[serde(default)]
         job_control: bool,
+        /// The token under which a remote broker keeps this pane.
+        ///
+        /// A later broker finds the pane by it if this one dies, and a supervisor that has one
+        /// ends by itself once nobody has been attached for `remote::session::orphan_timeout`.
+        /// Local panes have none and wait without a limit.
+        ///
+        /// `serde(default)`: v0.1.3 and older neither send nor read it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        broker_pane: Option<String>,
     },
     // Note: there is deliberately no `Respawn`. `re_run_command_in_terminal`
     // terminates the supervisor and spawns a fresh one, which matches today's
@@ -141,6 +150,10 @@ pub enum ServerToHostMsg {
         yinz_version: String,
         terminal_id: u32,
         session_name: Option<SessionName>,
+        /// See `Spawn::broker_pane`. Replaces the one the supervisor had, so a pane that a local
+        /// session adopts is no broker's any more.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        broker_pane: Option<String>,
     },
 }
 
@@ -270,6 +283,9 @@ pub struct HostStatus {
     #[serde(default)]
     pub child_group_terminated: bool,
     pub buffered_bytes: usize,
+    /// See `ServerToHostMsg::Spawn::broker_pane`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub broker_pane: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

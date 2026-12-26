@@ -40,7 +40,7 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use yinz_types::agent::theme::{AgentThemeLaunch, AgentThemeSnapshot};
 use yinz_types::internal_ids::ProcessId;
 use yinz_types::internal_ids::SessionName;
@@ -254,6 +254,7 @@ pub fn run_pty_host(label: String) -> ! {
             label,
             handle_signals: true,
             sockets: paths.socket_dir().to_path_buf(),
+            orphan_timeout: super::remote::session::orphan_timeout(),
         },
     ) {
         Ok(()) => 0,
@@ -301,6 +302,8 @@ pub struct ServeConfig {
     pub handle_signals: bool,
     /// The local socket dir, under which the supervisor binds its control socket.
     pub sockets: PathBuf,
+    /// How long a remote broker's pane may stay detached before the supervisor ends it.
+    pub orphan_timeout: Duration,
 }
 
 /// Run one supervisor to completion over an already-connected control socket.
@@ -309,6 +312,7 @@ pub fn serve(mut control: UnixStream, config: ServeConfig) -> Result<()> {
         label,
         handle_signals,
         sockets,
+        orphan_timeout,
     } = config;
     let host_pid = ProcessId::new(std::process::id());
 
@@ -384,6 +388,7 @@ pub fn serve(mut control: UnixStream, config: ServeConfig) -> Result<()> {
         env,
         login_session,
         job_control,
+        broker_pane,
     } = spawn
     else {
         cleanup_socket(&sockets, &host_id);
@@ -408,6 +413,9 @@ pub fn serve(mut control: UnixStream, config: ServeConfig) -> Result<()> {
         ring: RingBuffer::new(),
         session: None,
         sockets: sockets.clone(),
+        broker_pane,
+        orphan_timeout,
+        detached_at: None,
     };
 
     let (event_tx, event_rx) = mpsc::channel();
@@ -506,6 +514,11 @@ struct HostContext {
     ring: RingBuffer,
     session: Option<Session>,
     sockets: PathBuf,
+    /// See `ServerToHostMsg::Spawn::broker_pane`.
+    broker_pane: Option<String>,
+    orphan_timeout: Duration,
+    /// `None` while a server is attached.
+    detached_at: Option<Instant>,
 }
 
 fn merge_theme_samples(target: &mut AgentThemeSnapshot, observed: &AgentThemeSnapshot) {
@@ -578,6 +591,13 @@ impl HostContext {
         Ok(())
     }
 
+    /// When to end a pane that its broker lost and nobody has picked up. A local session's pane
+    /// has no such limit: it stays until somebody adopts or kills it.
+    fn orphan_deadline(&self) -> Option<Instant> {
+        self.broker_pane.as_ref()?;
+        self.detached_at?.checked_add(self.orphan_timeout)
+    }
+
     fn relabel(
         &mut self,
         expected_session: SessionName,
@@ -615,6 +635,7 @@ impl HostContext {
                 .as_ref()
                 .is_some_and(|s| super::process_group_terminated(s.child_pid)),
             buffered_bytes: self.ring.len(),
+            broker_pane: self.broker_pane.clone(),
         }
     }
 }
@@ -673,7 +694,14 @@ fn event_loop(
             })
             .collect();
 
-        match poll(&mut poll_fds, PollTimeout::NONE) {
+        let orphan_deadline = ctx.orphan_deadline();
+        let timeout = orphan_deadline.map_or(PollTimeout::NONE, |deadline| {
+            // Rounded up, or the last millisecond would be spent spinning.
+            let left =
+                deadline.saturating_duration_since(Instant::now()) + Duration::from_millis(1);
+            PollTimeout::try_from(left).unwrap_or(PollTimeout::MAX)
+        });
+        match poll(&mut poll_fds, timeout) {
             Ok(_) => {},
             Err(Errno::EINTR) => continue,
             Err(e) => return Err(e).context("pty-host poll failed"),
@@ -691,6 +719,21 @@ fn event_loop(
             })
             .map(|(source, _)| *source)
             .collect();
+
+        // Whoever is connecting gets served first and may be about to attach. Anything else that
+        // is ready does not count: a pane that never stops printing must expire as well.
+        if orphan_deadline.is_some_and(|deadline| Instant::now() >= deadline)
+            && !ready.contains(&PollSource::Listener)
+        {
+            log::info!(
+                "pty-host {} ({}) ending: nobody has picked its pane up in {:?}",
+                ctx.host_id,
+                ctx.label,
+                ctx.orphan_timeout
+            );
+            terminate(ctx, &event_rx).non_fatal();
+            return Ok(());
+        }
 
         for source in ready {
             match source {
@@ -1000,6 +1043,7 @@ fn enter_detached(ctx: &mut HostContext) -> Result<()> {
     }
     ctx.requested_themes.clear();
     ctx.state = State::Detached;
+    ctx.detached_at = Some(Instant::now());
     if let Some(session) = ctx.session.as_ref() {
         // The server's RawFdAsyncReader may already have set O_NONBLOCK — that
         // flag lives on the shared open file description — but say so explicitly
@@ -1189,6 +1233,7 @@ fn serve_cli_connection(
             theme_replies,
             terminal_id,
             session_name,
+            broker_pane,
             ..
         })) => attach(
             ctx,
@@ -1197,6 +1242,7 @@ fn serve_cli_connection(
             theme_replies,
             TerminalId::new(terminal_id),
             session_name,
+            broker_pane,
         ),
         Ok(Some(_)) => CliOutcome::Done,
         Ok(None) => CliOutcome::Done,
@@ -1230,6 +1276,7 @@ fn attach(
     theme_replies: bool,
     terminal_id: TerminalId,
     session_name: Option<SessionName>,
+    broker_pane: Option<String>,
 ) -> CliOutcome {
     if protocol_version != PROTOCOL_VERSION {
         return refuse_attach(
@@ -1282,6 +1329,7 @@ fn attach(
     status.session_name = session_name.clone();
     status.attached = true;
     status.buffered_bytes = 0;
+    status.broker_pane.clone_from(&broker_pane);
     let dropped_bytes = ctx.ring.dropped;
 
     // `cmd` travels for `hold_on_close`; its `originating_plugin` names a plugin
@@ -1324,6 +1372,8 @@ fn attach(
         None => terminal_id.to_string(),
     };
     ctx.state = State::Attached;
+    ctx.broker_pane = broker_pane;
+    ctx.detached_at = None;
     ctx.ring.take();
     if dropped_bytes > 0 {
         log::warn!(

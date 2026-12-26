@@ -644,6 +644,7 @@ impl UnixPtyBackend {
             // This server listens for the stops job control makes possible and
             // can send `SIGCONT` back, so a pane that suspends is recoverable.
             job_control: true,
+            broker_pane: None,
         })
     }
 
@@ -1384,6 +1385,7 @@ impl UnixPtyBackend {
                 host: conn.host().to_owned(),
                 pane_token: conn.pane_token().to_owned(),
                 received: conn.received(),
+                discarded_input: 0,
                 cmd: conn.cmd().clone(),
             }));
         }
@@ -1449,12 +1451,14 @@ impl UnixPtyBackend {
         // to a broker should ever need; the budget is what the caller is still
         // prepared to wait. Spending longer than the second would answer a
         // question nobody is listening for any more.
-        conn.release_for_warp(budget.min(REMOTE_RELEASE_TIMEOUT))
+        let discarded_input = conn
+            .release_for_warp(budget.min(REMOTE_RELEASE_TIMEOUT))
             .with_context(|| format!("failed to hand remote pane {terminal_id} over"))?;
         Ok(ReleasedPane::Remote(ReleasedRemotePane {
             host: conn.host().to_owned(),
             pane_token: conn.pane_token().to_owned(),
             received,
+            discarded_input,
             cmd: conn.cmd().clone(),
         }))
     }
@@ -1510,8 +1514,10 @@ impl UnixPtyBackend {
             control_socket,
             terminal_id,
             session_name: Some(self.session_name()),
+            broker_pane: None,
         })?;
-        let attached = pending.finish(terminal_exit_callback(quit_cb), self.child_state_cb());
+        let mut attached = pending.finish(terminal_exit_callback(quit_cb), self.child_state_cb());
+        let buffered = attached.take_replay();
         let master_fd = Arc::new(attached.master);
         let reader = Box::new(
             RawFdAsyncReader::new(master_fd.clone())
@@ -1531,7 +1537,7 @@ impl UnixPtyBackend {
             reader,
             child_pid: Some(attached.child_pid),
             cmd: attached.cmd,
-            buffered: attached.buffered,
+            buffered,
             child_exit_status: attached.status.child_exit_status,
         })
     }

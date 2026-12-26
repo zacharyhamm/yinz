@@ -1667,6 +1667,7 @@ fn released_remote_pane(
             terminal_id,
             Ok(released_for_warp(ReleasedPane::Remote(
                 ReleasedRemotePane {
+                    discarded_input: 0,
                     host: "build-box".to_owned(),
                     pane_token: format!("token-{terminal_id}"),
                     received: 4096,

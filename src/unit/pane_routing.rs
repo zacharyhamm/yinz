@@ -46,6 +46,7 @@ impl Supervisor {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
         let status = Arc::new(Mutex::new(HostStatus {
+            broker_pane: None,
             host_id: SupervisorId::new("abcdef012345"),
             session_name: Some(session.into()),
             terminal_id: terminal,

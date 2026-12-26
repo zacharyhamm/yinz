@@ -412,3 +412,176 @@ fn git_probe_refresh_requires_its_own_reply_even_at_the_same_directory() {
         );
     }
 }
+
+/// A connection to a broker that reports written input, with `bytes` of it accepted.
+fn windowed_conn_with_input(bytes: usize) -> (RemoteConn, UnixStream) {
+    let (conn, peer) = conn_pair();
+    conn.set_input_window(true);
+    let input = vec![b'i'; bytes];
+    let mut accepted = 0;
+    while accepted < bytes {
+        let written = conn.write_input(&input[accepted..]).unwrap();
+        assert!(written > 0, "only {accepted} bytes were accepted");
+        accepted += written;
+    }
+    (conn, peer)
+}
+
+fn input_in(frames: &[Frame]) -> usize {
+    frames
+        .iter()
+        .map(|frame| match frame {
+            Frame::Input(bytes) => bytes.len(),
+            _ => 0,
+        })
+        .sum()
+}
+
+/// Read whatever comes until there is nothing for a moment.
+fn drain_until_quiet(conn: &RemoteConn, peer: &mut UnixStream, rest: &mut Vec<u8>) -> Vec<Frame> {
+    let mut frames = Vec::new();
+    loop {
+        let more = drain_frames(peer, rest);
+        conn.flush_pending().unwrap();
+        if more.is_empty() && rest.is_empty() {
+            return frames;
+        }
+        frames.extend(more);
+    }
+}
+
+#[test]
+fn no_more_input_than_the_window_is_on_its_way_and_control_frames_pass_it() {
+    let (conn, mut peer) = windowed_conn_with_input(INPUT_WINDOW + 100_000);
+    let mut rest = Vec::new();
+    let sent = input_in(&drain_until_quiet(&conn, &mut peer, &mut rest));
+    assert!(sent <= INPUT_WINDOW, "{sent}");
+    assert!(sent > INPUT_WINDOW - MAX_STREAM_PAYLOAD, "{sent}");
+    assert!(
+        !conn.has_pending_writes(),
+        "waiting for the broker would keep a core busy"
+    );
+
+    conn.terminate().unwrap();
+    let frames = drain_until_quiet(&conn, &mut peer, &mut rest);
+    assert_eq!(frames.len(), 1, "a control frame waited for the window");
+
+    conn.note_input_written(sent as u64).unwrap();
+    let after = input_in(&drain_until_quiet(&conn, &mut peer, &mut rest));
+    assert_eq!(sent + after, INPUT_WINDOW + 100_000);
+}
+
+/// Answer a release once it arrives, after `reported` more bytes were written. Returns the frames
+/// up to it.
+fn release_with(
+    conn: &RemoteConn,
+    mut peer: UnixStream,
+    reported: &[u64],
+) -> (Result<u64>, Vec<Frame>) {
+    use crate::pty_host::remote::protocol::{read_frame, write_control};
+    std::thread::scope(|scope| {
+        let broker = scope.spawn(move || {
+            peer.set_nonblocking(false).unwrap();
+            peer.set_read_timeout(Some(yinz_test_support::default_timeout()))
+                .unwrap();
+            let mut frames = Vec::new();
+            loop {
+                let frame = read_frame(&mut peer).unwrap().unwrap();
+                let released = matches!(frame, Frame::Control(_))
+                    && frame.decode_control::<ServerToBrokerMsg>().unwrap()
+                        == ServerToBrokerMsg::Release;
+                frames.push(frame);
+                if released {
+                    break;
+                }
+            }
+            for bytes in reported {
+                let written = BrokerToServerMsg::InputWritten { bytes: *bytes };
+                write_control(&mut peer, &written).unwrap();
+            }
+            write_control(&mut peer, &BrokerToServerMsg::Released).unwrap();
+            (frames, peer)
+        });
+        let result = conn.release_for_warp(yinz_test_support::default_timeout());
+        (result, broker.join().unwrap().0)
+    })
+}
+
+/// The reader, which would hear of written input, has stopped by then. Waiting for the window would
+/// be waiting for ever.
+#[test]
+fn a_release_leaves_input_behind_that_the_pane_does_not_read_and_counts_it() {
+    let accepted = INPUT_WINDOW + 100_000;
+    let (conn, mut peer) = windowed_conn_with_input(accepted);
+    drain_until_quiet(&conn, &mut peer, &mut Vec::new());
+    let (discarded, frames) = release_with(&conn, peer, &[]);
+    assert_eq!(discarded.unwrap(), accepted as u64);
+    assert_eq!(input_in(&frames), 0, "input was sent past the window");
+}
+
+#[test]
+fn a_release_counts_the_input_that_is_reported_while_it_waits() {
+    use crate::pty_host::remote::protocol::write_control;
+    let accepted = INPUT_WINDOW + 100_000;
+    let (conn, mut peer) = windowed_conn_with_input(accepted);
+    drain_until_quiet(&conn, &mut peer, &mut Vec::new());
+    // The reader stopped in the middle of a frame.
+    let mut report = Vec::new();
+    write_control(&mut report, &BrokerToServerMsg::InputWritten { bytes: 500 }).unwrap();
+    let rest = report.split_off(7);
+    conn.return_unread(report);
+    peer.write_all(&rest).unwrap();
+    let (discarded, _) = release_with(&conn, peer, &[1000, 70]);
+    assert_eq!(discarded.unwrap(), (accepted - 1570) as u64);
+
+    let (conn, peer) = windowed_conn_with_input(300);
+    let (discarded, frames) = release_with(&conn, peer, &[300]);
+    assert_eq!(discarded.unwrap(), 0);
+    assert_eq!(input_in(&frames), 300);
+}
+
+/// Half a frame would be the start of the next message on the connection.
+#[test]
+fn a_release_completes_the_frame_that_is_partly_sent() {
+    let (conn, peer) = conn_pair();
+    conn.set_input_window(true);
+    // A socket that holds less than a frame.
+    nix::sys::socket::setsockopt(
+        &conn.outbound.lock().unwrap().socket,
+        nix::sys::socket::sockopt::SndBuf,
+        &8192,
+    )
+    .unwrap();
+    let mut accepted = conn.write_input(&[b'i'; 60_000]).unwrap();
+    assert!(conn.outbound.lock().unwrap().offset > 0);
+    accepted += conn.write_input(&[b'i'; 10_000]).unwrap();
+    let (discarded, frames) = release_with(&conn, peer, &[]);
+    assert_eq!(discarded.unwrap(), accepted as u64);
+    let sent = input_in(&frames);
+    assert_eq!(sent, accepted - 10_000, "all but the frame not yet begun");
+}
+
+/// An older broker says nothing about its input, so all of it has to be on its way first.
+#[test]
+fn a_release_from_an_older_broker_still_waits_for_queued_input() {
+    let (conn, _peer) = conn_pair();
+    while !conn.has_pending_writes() {
+        assert!(conn.write_input(&[b'i'; 10_000]).unwrap() > 0);
+    }
+    let error = conn
+        .release_for_warp(std::time::Duration::from_millis(200))
+        .unwrap_err();
+    assert!(!format!("{error:#}").is_empty());
+}
+
+#[test]
+fn input_that_goes_down_with_a_connection_is_counted_once() {
+    let accepted = INPUT_WINDOW + 5_000;
+    let (conn, mut peer) = windowed_conn_with_input(accepted);
+    drain_until_quiet(&conn, &mut peer, &mut Vec::new());
+    conn.note_input_written(1_000).unwrap();
+    conn.mark_transport_lost();
+    conn.mark_transport_lost();
+    assert_eq!(conn.take_lost_input(), (accepted - 1_000) as u64);
+    assert_eq!(conn.take_lost_input(), 0);
+}

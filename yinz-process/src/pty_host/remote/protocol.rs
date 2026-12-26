@@ -67,6 +67,9 @@ use crate::pty_host::protocol::{SpawnFailureKind, WireWinsize};
 ///     refuses with [`ResumeRefusal::AdoptedElsewhere`] only an owner that it knows by name.
 ///   * [`ServerToBrokerMsg::CheckHolder`] may be sent only after a `HelloAck` that says
 ///     `checks_holders`.
+///   * A `Resumed` can say that its loss is a lower bound. An older server ignores that.
+///   * Both ends say in the handshake whether they know [`INPUT_WINDOW`]. Only if both do, the
+///     broker reports [`BrokerToServerMsg::InputWritten`] and the server keeps to the window.
 pub const REMOTE_PROTOCOL_VERSION: u32 = 9;
 
 /// Frame kind tags. The tag is what lets pty bytes stay raw while everything
@@ -88,6 +91,13 @@ pub const FRAME_HEADER_LEN: usize = 5;
 /// means one noisy pane cannot monopolise the ssh channel for as long as it
 /// takes to push 4 MiB.
 pub const MAX_STREAM_PAYLOAD: usize = 64 * 1024;
+
+/// How many bytes of input a server sends to a pane before the broker has reported any of them as
+/// written to its terminal.
+///
+/// The broker holds that much for a program that does not read, and so never has to stop reading
+/// frames: a close or a resize behind the input still arrives.
+pub const INPUT_WINDOW: usize = 256 * 1024;
 
 pub use yinz_process_api::ChildSignal;
 
@@ -143,6 +153,9 @@ pub enum ServerToBrokerMsg {
     Hello {
         protocol_version: u32,
         yinz_version: String,
+        /// Whether this server keeps to [`INPUT_WINDOW`] and knows `InputWritten`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        windows_input: bool,
     },
     /// Start the pane's process.
     ///
@@ -269,6 +282,9 @@ pub enum BrokerToServerMsg {
         /// Whether this broker knows `CheckHolder`.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         checks_holders: bool,
+        /// Whether this broker reports `InputWritten` to a server that asked for it.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        windows_input: bool,
     },
     /// The child is running.
     ///
@@ -285,11 +301,20 @@ pub enum BrokerToServerMsg {
     /// simply be continued.
     Resumed {
         dropped: u64,
+        /// The loss is only known to be no smaller. The broker that held the pane before has died,
+        /// and with it the count of what it had read. Older servers show the number as it is.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        at_least: bool,
     },
     /// Additional output lost while the initial replay was in flight. Sent before the
     /// surviving bytes; these missing bytes still advance the peer's resume offset.
     OutputGap {
         dropped: u64,
+    },
+    /// Input bytes that have left the broker for the pane's terminal since the last report. See
+    /// [`INPUT_WINDOW`].
+    InputWritten {
+        bytes: u64,
     },
     /// The named pane is not one this broker still holds: it was never known, or
     /// it was reclaimed while nobody was connected.

@@ -1187,6 +1187,7 @@ fn commands_in_an_adopted_pane_reach_the_adopting_session() {
         write_msg(
             &mut stream,
             &HostToServerMsg::Status(HostStatus {
+                broker_pane: None,
                 host_id: yinz_types::internal_ids::SupervisorId::new("abcdef012345"),
                 session_name: Some("report-test".to_owned().into()),
                 terminal_id: 2,

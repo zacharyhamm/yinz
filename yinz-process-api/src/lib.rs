@@ -79,6 +79,9 @@ pub struct ReleasedRemotePane {
     /// pane's serialized screen and the replay from overlapping or leaving a
     /// gap between them.
     pub received: u64,
+    /// How many bytes of input this session had accepted for the pane that did not reach it, as
+    /// far as its broker said. Nobody else will tell the user.
+    pub discarded_input: u64,
     /// What the pane runs.
     ///
     /// Filled in by the pty thread, which is where the command is recorded. The

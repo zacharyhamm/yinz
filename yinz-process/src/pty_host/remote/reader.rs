@@ -306,20 +306,21 @@ impl RemoteReader {
         // `reconnect` runs ssh, so it must not run on the async runtime.
         let conn = self.conn.clone();
         let result = tokio::task::spawn_blocking(move || {
-            let (socket, dropped) = conn.reconnect()?;
-            socket
+            let resumed = conn.reconnect()?;
+            resumed
+                .socket
                 .set_nonblocking(true)
                 .context("failed to make a reconnected socket non-blocking")?;
-            anyhow::Ok((socket, dropped))
+            anyhow::Ok(resumed)
         })
         .await
         .context("a reconnect task failed")
         .and_then(|result| result);
         match result {
-            Ok((socket, dropped)) => {
+            Ok(resumed) => {
                 self.outage = None;
-                self.pending = Some(socket);
-                self.on_reconnected(dropped);
+                self.pending = Some(resumed.socket);
+                self.on_reconnected(resumed.dropped, resumed.at_least);
             },
             Err(e) => self.reconnect_failed(e),
         }
@@ -412,9 +413,14 @@ impl RemoteReader {
         self.inject(format!("\r\n\x1b[{color}m── {text} ──\x1b[0m\r\n").as_bytes());
     }
 
-    fn on_reconnected(&mut self, dropped: u64) {
+    fn on_reconnected(&mut self, dropped: u64, at_least: bool) {
+        let input = match self.conn.take_lost_input() {
+            0 => String::new(),
+            bytes => format!("; {} of input may not have arrived", count_bytes(bytes)),
+        };
         if dropped == 0 {
-            let notice = "\x1b[32m── reconnected ──\x1b[0m\r\n";
+            let color = if input.is_empty() { 32 } else { 33 };
+            let notice = format!("\x1b[{color}m── reconnected{input} ──\x1b[0m\r\n");
             self.inject(notice.as_bytes());
             // A resize during the outage never reached the broker — the send
             // failed on a broken connection and the queues were cleared behind
@@ -427,8 +433,11 @@ impl RemoteReader {
         // A replay with a hole cannot simply be continued: splicing a torn
         // middle into the grid produces a corrupt screen that looks like real
         // output. Clear it, say so, and make the application repaint.
+        let bound = if at_least { "at least " } else { "" };
+        let output = count_bytes(dropped);
+        let were = if dropped == 1 { "was" } else { "were" };
         let notice = format!(
-            "\x1b[2J\x1b[H\x1b[33m── reconnected; {dropped} bytes of output were lost ──\x1b[0m\r\n"
+            "\x1b[2J\x1b[H\x1b[33m── reconnected; {bound}{output} of output {were} lost{input} ──\x1b[0m\r\n"
         );
         self.inject(notice.as_bytes());
         self.conn.nudge_for_redraw();
@@ -485,7 +494,7 @@ impl RemoteReader {
             BrokerToServerMsg::OutputGap { dropped } => {
                 if dropped > 0 {
                     self.conn.restore_received(self.conn.received(), dropped);
-                    self.on_reconnected(dropped);
+                    self.on_reconnected(dropped, false);
                 }
                 false
             },
@@ -545,6 +554,13 @@ impl RemoteReader {
                 }
                 false
             },
+            BrokerToServerMsg::InputWritten { bytes } => {
+                self.conn
+                    .note_input_written(bytes)
+                    .context("failed to send more input to a remote pane")
+                    .non_fatal();
+                false
+            },
             BrokerToServerMsg::Ping => {
                 self.conn
                     .answer_ping()
@@ -587,6 +603,13 @@ impl AsyncReader for RemoteReader {
             self.report_exit(self.conn.child_exit().flatten());
         }
         result
+    }
+}
+
+fn count_bytes(bytes: u64) -> String {
+    match bytes {
+        1 => "1 byte".to_owned(),
+        bytes => format!("{bytes} bytes"),
     }
 }
 

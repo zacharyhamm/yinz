@@ -1,0 +1,291 @@
+//! What becomes of the panes on a remote machine when its broker dies, with the shipped binary.
+
+#![cfg(unix)]
+
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+use nix::sys::signal::kill;
+use nix::unistd::Pid;
+use yinz_server::pty_host::client;
+use yinz_server::pty_host::remote::broker::broker_socket_path;
+use yinz_server::pty_host::remote::protocol::{
+    read_frame, write_control, write_input, BrokerToServerMsg, Frame, ServerToBrokerMsg,
+    REMOTE_PROTOCOL_VERSION,
+};
+use yinz_server::pty_host::remote::session::ORPHAN_TIMEOUT_ENV;
+use yinz_types::input::command::RunCommand;
+
+/// Says who it is, and repeats what it is told.
+const ECHO: &str = "stty -echo; echo pid=$$.; while read -r line; do echo \"got:$line.\"; done";
+
+/// A remote machine. Everything on it ends with the test.
+struct Machine {
+    root: tempfile::TempDir,
+    broker: Option<Child>,
+    orphan_timeout: &'static str,
+}
+
+impl Machine {
+    fn new(orphan_timeout: &'static str) -> Self {
+        let mut machine = Self {
+            // Short enough for a socket's path.
+            root: tempfile::Builder::new().prefix("rb").tempdir().unwrap(),
+            broker: None,
+            orphan_timeout,
+        };
+        machine.start_broker();
+        machine
+    }
+
+    fn sockets(&self) -> PathBuf {
+        self.root
+            .path()
+            .join(&*yinz_runtime::consts::CLIENT_SERVER_CONTRACT_DIR)
+    }
+
+    fn start_broker(&mut self) {
+        let home = self.root.path();
+        let broker = Command::new(std::env::var_os("YINZ_TEST_WORKER_BINARY").unwrap())
+            .args(["--pty-broker", "serve"])
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap())
+            .env("SHELL", "/bin/sh")
+            .env("HOME", home)
+            .env("TMPDIR", home)
+            .env("YINZ_SOCKET_DIR", home)
+            .env(ORPHAN_TIMEOUT_ENV, self.orphan_timeout)
+            .stdin(Stdio::null())
+            .spawn()
+            .unwrap();
+        self.broker = Some(broker);
+        wait_for("the broker", || {
+            UnixStream::connect(self.broker_socket()).is_ok()
+        });
+    }
+
+    fn broker_socket(&self) -> PathBuf {
+        broker_socket_path(&self.sockets())
+    }
+
+    /// End the broker with no chance to say goodbye.
+    fn kill_broker(&mut self) {
+        let mut broker = self.broker.take().unwrap();
+        broker.kill().unwrap();
+        broker.wait().unwrap();
+    }
+
+    fn supervisors(&self) -> Vec<PathBuf> {
+        std::fs::read_dir(self.sockets().join("pty"))
+            .into_iter()
+            .flatten()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| {
+                path.extension()
+                    .is_some_and(|extension| extension == "sock")
+            })
+            .collect()
+    }
+}
+
+impl Drop for Machine {
+    fn drop(&mut self) {
+        if let Some(mut broker) = self.broker.take() {
+            let _ = broker.kill();
+            let _ = broker.wait();
+        }
+        for socket in self.supervisors() {
+            let _ = client::terminate_via_socket(&socket);
+        }
+    }
+}
+
+fn wait_for(what: &str, mut condition: impl FnMut() -> bool) {
+    let deadline = Instant::now() + yinz_test_support::default_timeout();
+    while !condition() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn is_alive(pid: i32) -> bool {
+    kill(Pid::from_raw(pid), None).is_ok()
+}
+
+/// A session's connection to a pane.
+struct Pane {
+    socket: UnixStream,
+    token: String,
+    output: String,
+    /// The output that the session has, or knows to be lost.
+    received: u64,
+}
+
+impl Pane {
+    fn connect(broker: &Path) -> Self {
+        let mut socket = UnixStream::connect(broker).unwrap();
+        socket
+            .set_read_timeout(Some(yinz_test_support::default_timeout()))
+            .unwrap();
+        let hello = ServerToBrokerMsg::Hello {
+            protocol_version: REMOTE_PROTOCOL_VERSION,
+            yinz_version: "0.0.0-test".to_owned(),
+            windows_input: true,
+        };
+        write_control(&mut socket, &hello).unwrap();
+        let mut pane = Self {
+            socket,
+            token: String::new(),
+            output: String::new(),
+            received: 0,
+        };
+        assert!(matches!(
+            pane.message(),
+            BrokerToServerMsg::HelloAck {
+                windows_input: true,
+                ..
+            }
+        ));
+        pane
+    }
+
+    fn open(machine: &Machine, script: &str) -> Self {
+        let mut pane = Self::connect(&machine.broker_socket());
+        let spawn = ServerToBrokerMsg::Spawn {
+            cmd: RunCommand {
+                command: "/bin/sh".into(),
+                args: vec!["-c".to_owned(), script.to_owned()],
+                ..RunCommand::default()
+            },
+            initial_size: None,
+            env: vec![],
+            terminal_id: 1,
+            owner: Some("test".to_owned()),
+        };
+        write_control(&mut pane.socket, &spawn).unwrap();
+        match pane.message() {
+            BrokerToServerMsg::Spawned { pane_token } => pane.token = pane_token,
+            other => panic!("{other:?}"),
+        }
+        pane
+    }
+
+    /// Come back to the pane as the client does. Returns how much output is lost.
+    fn resume(&self, machine: &Machine) -> (Self, u64) {
+        let mut pane = Self::connect(&machine.broker_socket());
+        pane.token.clone_from(&self.token);
+        let resume = ServerToBrokerMsg::Resume {
+            pane_token: self.token.clone(),
+            received: self.received,
+            owner: Some("test".to_owned()),
+        };
+        write_control(&mut pane.socket, &resume).unwrap();
+        match pane.message() {
+            BrokerToServerMsg::Resumed { dropped, .. } => {
+                pane.received = self.received + dropped;
+                (pane, dropped)
+            },
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn frame(&mut self) -> Option<Frame> {
+        let frame = read_frame(&mut self.socket).unwrap()?;
+        if let Frame::Output(bytes) = &frame {
+            self.received += bytes.len() as u64;
+            self.output.push_str(&String::from_utf8_lossy(bytes));
+        }
+        Some(frame)
+    }
+
+    fn message(&mut self) -> BrokerToServerMsg {
+        loop {
+            let frame = self.frame().expect("the broker hung up");
+            if !matches!(frame, Frame::Output(_)) {
+                return frame.decode_control().unwrap();
+            }
+        }
+    }
+
+    fn read_until(&mut self, wanted: &str) {
+        while !self.output.contains(wanted) {
+            assert!(self.frame().is_some(), "hung up at {:?}", self.output);
+        }
+    }
+
+    fn type_line(&mut self, line: &str) {
+        write_input(&mut self.socket, format!("{line}\n").as_bytes()).unwrap();
+    }
+
+    /// The process that says so in this pane.
+    fn pid(&mut self) -> i32 {
+        self.read_until(".");
+        let (_, pid) = self.output.split_once("pid=").unwrap();
+        pid.split_once('.').unwrap().0.parse().unwrap()
+    }
+}
+
+#[test]
+fn panes_go_on_under_a_new_broker_after_theirs_is_killed() {
+    let mut machine = Machine::new("600");
+    let mut panes: Vec<_> = (0..3).map(|_| Pane::open(&machine, ECHO)).collect();
+    let pids: Vec<_> = panes.iter_mut().map(Pane::pid).collect();
+    panes[0].type_line("before");
+    panes[0].read_until("got:before.");
+
+    machine.kill_broker();
+    assert!(pids.iter().all(|pid| is_alive(*pid)));
+    machine.start_broker();
+
+    for (number, (pane, pid)) in panes.iter().zip(&pids).enumerate() {
+        let (mut back, dropped) = pane.resume(&machine);
+        assert!(dropped > 0, "a loss that cannot be ruled out is not told");
+        back.type_line(&format!("after {number}"));
+        back.read_until(&format!("got:after {number}."));
+        assert!(is_alive(*pid), "pane {number} runs another process");
+        // The connection can fail again without another loss.
+        back.socket.shutdown(std::net::Shutdown::Both).unwrap();
+        let (mut again, dropped) = back.resume(&machine);
+        assert_eq!(dropped, 0);
+        again.type_line("again");
+        again.read_until("got:again.");
+        write_control(&mut again.socket, &ServerToBrokerMsg::Terminate).unwrap();
+        wait_for("the pane to end", || !is_alive(*pid));
+    }
+}
+
+/// No other broker may ever be started on the machine.
+#[test]
+fn panes_end_by_themselves_if_no_broker_comes_back() {
+    let mut machine = Machine::new("1");
+    let mut pane = Pane::open(&machine, ECHO);
+    let pid = pane.pid();
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(is_alive(pid), "a pane in use has ended");
+    machine.kill_broker();
+    wait_for("the pane to end", || !is_alive(pid));
+}
+
+#[test]
+fn a_pane_that_does_not_read_can_be_resized_and_closed() {
+    let machine = Machine::new("600");
+    let script = "stty raw -echo; trap 'stty size; echo .' WINCH; echo pid=$$.; \
+                  while :; do sleep 0.1; done";
+    let mut pane = Pane::open(&machine, script);
+    let pid = pane.pid();
+    // More than a terminal holds, and less than the window.
+    write_input(&mut pane.socket, &[b'x'; 60_000]).unwrap();
+    write_input(&mut pane.socket, &[b'x'; 60_000]).unwrap();
+    let size = yinz_server::pty_host::protocol::WireWinsize {
+        cols: 123,
+        rows: 45,
+        width_in_pixels: 0,
+        height_in_pixels: 0,
+    };
+    write_control(&mut pane.socket, &ServerToBrokerMsg::Resize(size)).unwrap();
+    pane.read_until("45 123");
+    write_control(&mut pane.socket, &ServerToBrokerMsg::Terminate).unwrap();
+    wait_for("the pane to end", || !is_alive(pid));
+}

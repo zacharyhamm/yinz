@@ -142,6 +142,7 @@ fn an_age_from_the_future_is_reported_as_zero_rather_than_underflowing() {
 #[hegel::composite]
 fn host_statuses(tc: &hegel::TestCase) -> HostStatus {
     HostStatus {
+        broker_pane: None,
         supports_relabel: true,
         previous_sessions: Some(vec![]),
         child_group_terminated: false,

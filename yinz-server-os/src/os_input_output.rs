@@ -1253,6 +1253,7 @@ impl ServerOsInputOutput {
         // would ask the broker to replay from the beginning, on top of a grid
         // that already shows it.
         conn.restore_received(handoff.received, resumed.dropped);
+        conn.set_input_window(resumed.windows_input);
 
         let reader = self
             .pty_backend
@@ -1276,7 +1277,7 @@ impl ServerOsInputOutput {
             // A replay with a hole cannot be spliced silently into the screen
             // the pane arrives with. Say so where the pane will show it, the way
             // `RemoteReader::on_reconnected` does for an outage.
-            buffered: warp_replay_notice(resumed.dropped),
+            buffered: warp_replay_notice(resumed.dropped, resumed.at_least),
             // The broker reports an exit that happened while nobody was attached
             // as part of the resume, so it arrives through the reader rather
             // than being known here.
@@ -1291,11 +1292,12 @@ impl ServerOsInputOutput {
 /// overrun a 4 MiB ring, and a pane that says nothing is the right amount to say
 /// about a move that worked.
 #[cfg(not(windows))]
-fn warp_replay_notice(dropped: u64) -> Vec<u8> {
+fn warp_replay_notice(dropped: u64, at_least: bool) -> Vec<u8> {
     if dropped == 0 {
         return Vec::new();
     }
-    format!("\x1b[33m── {dropped} bytes of output were lost moving this pane ──\x1b[0m\r\n")
+    let bound = if at_least { "at least " } else { "" };
+    format!("\x1b[33m── {bound}{dropped} bytes of output were lost moving this pane ──\x1b[0m\r\n")
         .into_bytes()
 }
 

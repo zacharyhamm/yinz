@@ -381,6 +381,7 @@ fn the_handshake_refuses_a_version_gap_and_names_both_sides() {
         protocol::write_control(
             &mut theirs,
             &BrokerToServerMsg::HelloAck {
+                windows_input: false,
                 protocol_version: REMOTE_PROTOCOL_VERSION + 7,
                 yinz_version: "9.9.9".to_owned(),
                 checks_holders: true,
@@ -431,6 +432,7 @@ fn a_missing_remote_command_arrives_as_command_not_found() {
         protocol::write_control(
             &mut theirs,
             &BrokerToServerMsg::HelloAck {
+                windows_input: false,
                 protocol_version: REMOTE_PROTOCOL_VERSION,
                 yinz_version: yinz_runtime::consts::VERSION.to_owned(),
                 checks_holders: true,
@@ -490,6 +492,7 @@ fn a_confirmed_spawn_completes_the_handshake() {
         protocol::write_control(
             &mut theirs,
             &BrokerToServerMsg::HelloAck {
+                windows_input: false,
                 protocol_version: REMOTE_PROTOCOL_VERSION,
                 yinz_version: yinz_runtime::consts::VERSION.to_owned(),
                 checks_holders: true,
@@ -546,6 +549,7 @@ fn a_default_shell_pane_ships_no_command_of_its_own() {
         protocol::write_control(
             &mut theirs,
             &BrokerToServerMsg::HelloAck {
+                windows_input: false,
                 protocol_version: REMOTE_PROTOCOL_VERSION,
                 yinz_version: yinz_runtime::consts::VERSION.to_owned(),
                 checks_holders: true,
@@ -791,6 +795,7 @@ fn a_pane_carries_this_sides_terminal_and_its_own_id() {
         protocol::write_control(
             &mut theirs,
             &BrokerToServerMsg::HelloAck {
+                windows_input: false,
                 protocol_version: REMOTE_PROTOCOL_VERSION,
                 yinz_version: yinz_runtime::consts::VERSION.to_owned(),
                 checks_holders: true,
@@ -901,6 +906,7 @@ fn broker_answering(
         protocol::write_control(
             &mut peer,
             &BrokerToServerMsg::HelloAck {
+                windows_input: false,
                 protocol_version: REMOTE_PROTOCOL_VERSION,
                 yinz_version: "0.0.0-test".to_owned(),
                 checks_holders,
@@ -980,6 +986,7 @@ fn every_attachment_of_a_pane_names_one_owner_of_its_own() {
             protocol::write_control(
                 &mut peer,
                 &BrokerToServerMsg::HelloAck {
+                    windows_input: false,
                     protocol_version: REMOTE_PROTOCOL_VERSION,
                     yinz_version: "0.0.0-test".to_owned(),
                     checks_holders: true,
@@ -991,7 +998,14 @@ fn every_attachment_of_a_pane_names_one_owner_of_its_own() {
                 panic!("expected a resume");
             };
             owners.push(owner.expect("a resume named no owner"));
-            protocol::write_control(&mut peer, &BrokerToServerMsg::Resumed { dropped: 0 }).unwrap();
+            protocol::write_control(
+                &mut peer,
+                &BrokerToServerMsg::Resumed {
+                    at_least: false,
+                    dropped: 0,
+                },
+            )
+            .unwrap();
         }
         owners
     });

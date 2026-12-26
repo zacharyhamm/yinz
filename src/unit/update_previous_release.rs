@@ -243,6 +243,7 @@ fn previous_release_supervisor_adopts_without_restarting_command_and_refuses_wro
         ..Default::default()
     };
     let spawned = client::spawn(client::SpawnParams {
+        broker_pane: None,
         host_bin: &older,
         terminal_id: TerminalId::new(1),
         session_name: Some("previous-release-source".into()),
@@ -280,6 +281,7 @@ fn previous_release_supervisor_adopts_without_restarting_command_and_refuses_wro
         &mut wrong,
         &protocol::ServerToHostMsg::Attach {
             theme_replies: false,
+            broker_pane: None,
             protocol_version: protocol::PROTOCOL_VERSION + 1,
             yinz_version: "0.1.1".into(),
             terminal_id: 2,
@@ -295,6 +297,7 @@ fn previous_release_supervisor_adopts_without_restarting_command_and_refuses_wro
         })
     ));
     let adopted = client::attach(client::AttachParams {
+        broker_pane: None,
         control_socket: &socket,
         terminal_id: TerminalId::new(3),
         session_name: Some("previous-release-destination".into()),
