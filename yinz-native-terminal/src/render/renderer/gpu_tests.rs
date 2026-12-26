@@ -255,6 +255,63 @@ fn read_framebuffer(renderer: &Renderer) -> Vec<u8> {
 }
 
 #[test]
+fn a_swipe_shows_both_frames_side_by_side_and_leaves_the_next_draw_alone() {
+    use crate::testing::painter::Painter;
+    use crate::text::font::FontOptions;
+
+    with_renderer(|renderer| {
+        let size = (768, 384);
+        let mut cache = fixture_cache(&FontOptions::default());
+        let states = ["old session", "new session"]
+            .map(|text| Painter::state(5, 48, |p| p.text(1, 0, text)));
+        let mut scenes = [RetainedScene::new(), RetainedScene::new()];
+        // Drawn into the window itself, for comparison.
+        let [old, new] =
+            std::array::from_fn(|i| font_pixels(renderer, &mut scenes[i], &states[i], &mut cache));
+        assert_ne!(old, new);
+
+        renderer.begin_swipe(size).unwrap();
+        assert!(renderer.swipe_fits(size) && !renderer.swipe_fits((size.0, size.1 + 1)));
+        for (scene, side) in scenes
+            .iter()
+            .zip([SwipeSide::Outgoing, SwipeSide::Incoming])
+        {
+            renderer.draw_into(Some(side));
+            renderer.draw_retained(scene, cache.atlases(), size, Frame::default());
+            renderer.draw_into(None);
+        }
+        for (outgoing, incoming) in [(0, 768), (-300, 468), (300, -468), (-768, 0)] {
+            renderer.draw_swipe(outgoing, incoming);
+            let shown = read_framebuffer(renderer);
+            for y in 0..384 {
+                for x in 0..768 {
+                    let within = |left: i32| (left..left + 768).contains(&(x as i32));
+                    let (frame, left) = if within(outgoing) {
+                        (&old, outgoing)
+                    } else {
+                        (&new, incoming)
+                    };
+                    let expected =
+                        baseline_offset_atlas_retry_pixel(frame, (x as i32 - left) as u32, y);
+                    assert_eq!(
+                        baseline_offset_atlas_retry_pixel(&shown, x, y),
+                        expected,
+                        "({x}, {y}) with the old frame at {outgoing}"
+                    );
+                }
+            }
+        }
+        renderer.end_swipe();
+        assert!(!renderer.swipe_fits(size));
+        assert_eq!(
+            draw_and_read(renderer, &scenes[1], cache.atlases(), size),
+            new
+        );
+        assert_eq!(unsafe { renderer.gl.get_error() }, glow::NO_ERROR);
+    });
+}
+
+#[test]
 fn native_switch_notice_draws_and_dismisses_over_source_content() {
     use crate::emulation::selection::Selection;
     use crate::render::scene::{notice_scene, Notice};

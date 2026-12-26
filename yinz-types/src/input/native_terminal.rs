@@ -212,6 +212,14 @@ pub struct TerminalConfig {
     /// [`MIN_SCROLL_ANIMATION_MS`]`..=`[`MAX_SCROLL_ANIMATION_MS`]. Unset means
     /// [`DEFAULT_SCROLL_ANIMATION_MS`], see [`TerminalConfig::scroll_animation_duration_ms`].
     pub scroll_animation_duration: Option<u16>,
+    /// Whether a bookmark shortcut slides a session that stayed connected into place; unset
+    /// means true, see [`TerminalConfig::bookmark_swipe_enabled`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bookmark_swipe: Option<bool>,
+    /// How long that slide runs, in milliseconds, in the range of `scroll_animation_duration`.
+    /// Unset means [`DEFAULT_BOOKMARK_SWIPE_MS`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bookmark_swipe_duration: Option<u16>,
     /// How far tabs, key hints, pane titles and other buttons stand out; unset means
     /// [`ButtonDepth::Lines`]`(true)`, see [`TerminalConfig::button_relief`].
     pub button_depth: Option<ButtonDepth>,
@@ -269,9 +277,11 @@ pub struct TerminalConfig {
 pub const DEFAULT_FONT_POINTS: f32 = 12.0;
 /// The scroll animation length when `scroll_animation_duration` is unset.
 pub const DEFAULT_SCROLL_ANIMATION_MS: u16 = 100;
-/// Shortest accepted `scroll_animation_duration`.
+/// The slide between bookmarked sessions when `bookmark_swipe_duration` is unset.
+pub const DEFAULT_BOOKMARK_SWIPE_MS: u16 = 200;
+/// Shortest accepted `scroll_animation_duration` and `bookmark_swipe_duration`.
 pub const MIN_SCROLL_ANIMATION_MS: u16 = 1;
-/// Longest accepted `scroll_animation_duration`.
+/// Longest accepted `scroll_animation_duration` and `bookmark_swipe_duration`.
 pub const MAX_SCROLL_ANIMATION_MS: u16 = 1000;
 
 /// Smallest accepted `minimum_contrast`; it leaves every colour unchanged.
@@ -410,6 +420,17 @@ impl TerminalConfig {
     pub fn scroll_animation_duration_ms(&self) -> u16 {
         self.scroll_animation_duration
             .unwrap_or(DEFAULT_SCROLL_ANIMATION_MS)
+    }
+
+    /// Whether bookmark shortcuts slide between connected sessions; unset means true.
+    pub fn bookmark_swipe_enabled(&self) -> bool {
+        self.bookmark_swipe.unwrap_or(true)
+    }
+
+    /// The length of that slide in milliseconds; unset means [`DEFAULT_BOOKMARK_SWIPE_MS`].
+    pub fn bookmark_swipe_duration_ms(&self) -> u16 {
+        self.bookmark_swipe_duration
+            .unwrap_or(DEFAULT_BOOKMARK_SWIPE_MS)
     }
 
     /// The effective window opacity; unset means 1.0 (opaque).

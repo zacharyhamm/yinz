@@ -12500,7 +12500,7 @@ mod button_depth_reconfigure {
     }
 
     #[test]
-    fn unsaved_button_settings_are_refused_by_name_and_accepted_once_saved() {
+    fn unsaved_button_and_swipe_settings_are_refused_by_name_and_accepted_once_saved() {
         for (name, value, equivalent) in [
             ("button_depth", "3", "button_depth true"),
             ("button_pressed_depth", "-2", "button_pressed_depth true"),
@@ -12513,6 +12513,12 @@ mod button_depth_reconfigure {
             ("title_font_weight", "300", ""),
             ("title_font_italic", "false", ""),
             ("title_font_size", "10", "title_font_size 12.0"),
+            ("bookmark_swipe", "false", "bookmark_swipe true"),
+            (
+                "bookmark_swipe_duration",
+                "350",
+                "bookmark_swipe_duration 200",
+            ),
         ] {
             let fixture = Fixture::new(&[CLIENT], None);
             let before = fixture.snapshot();

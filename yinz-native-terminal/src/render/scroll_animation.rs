@@ -79,7 +79,7 @@ fn with_clusters(
     cells
 }
 
-fn ease_out(progress: f64) -> f64 {
+pub(crate) fn ease_out(progress: f64) -> f64 {
     let remaining = 1.0 - progress.clamp(0.0, 1.0);
     1.0 - remaining * remaining * remaining
 }

@@ -262,6 +262,7 @@ pub(crate) fn from_kdl(block: &KdlNode) -> Result<TerminalConfig, ConfigError> {
             "cursor_trail"
                 | "cursor_unfocused_hollow"
                 | "smooth_scrolling"
+                | "bookmark_swipe"
                 | "button_font_italic"
                 | "title_font_italic"
         ) && (value.as_bool().is_none()
@@ -279,17 +280,19 @@ pub(crate) fn from_kdl(block: &KdlNode) -> Result<TerminalConfig, ConfigError> {
                 node
             ));
         }
-        if name == "scroll_animation_duration"
-            && (node.ty().is_some()
-                || node.entries()[0].ty().is_some()
-                || !value.as_i64().is_some_and(|value| {
-                    (i64::from(MIN_SCROLL_ANIMATION_MS)..=i64::from(MAX_SCROLL_ANIMATION_MS))
-                        .contains(&value)
-                }))
+        if matches!(
+            name,
+            "scroll_animation_duration" | "bookmark_swipe_duration"
+        ) && (node.ty().is_some()
+            || node.entries()[0].ty().is_some()
+            || !value.as_i64().is_some_and(|value| {
+                (i64::from(MIN_SCROLL_ANIMATION_MS)..=i64::from(MAX_SCROLL_ANIMATION_MS))
+                    .contains(&value)
+            }))
         {
             return Err(kdl_parsing_error!(
                 format!(
-                    "terminal scroll_animation_duration must be a plain integer between {MIN_SCROLL_ANIMATION_MS} and {MAX_SCROLL_ANIMATION_MS} milliseconds"
+                    "terminal {name} must be a plain integer between {MIN_SCROLL_ANIMATION_MS} and {MAX_SCROLL_ANIMATION_MS} milliseconds"
                 ),
                 node
             ));

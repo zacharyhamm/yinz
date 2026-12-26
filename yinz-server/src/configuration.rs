@@ -173,6 +173,14 @@ fn changed_saved_terminal_settings(
         .scroll_animation_duration
         .filter(|value| *value != current.scroll_animation_duration_ms())
         .map(|_| "scroll_animation_duration");
+    let bookmark_swipe = requested
+        .bookmark_swipe
+        .filter(|value| *value != current.bookmark_swipe_enabled())
+        .map(|_| "bookmark_swipe");
+    let bookmark_swipe_duration = requested
+        .bookmark_swipe_duration
+        .filter(|value| *value != current.bookmark_swipe_duration_ms())
+        .map(|_| "bookmark_swipe_duration");
     [
         (
             "underline_offset",
@@ -195,6 +203,8 @@ fn changed_saved_terminal_settings(
     .chain(cursor_unfocused_hollow)
     .chain(smooth_scrolling)
     .chain(scroll_animation_duration)
+    .chain(bookmark_swipe)
+    .chain(bookmark_swipe_duration)
     .chain(button_depth)
     .chain(button_pressed_depth)
     .chain(button_edge)
@@ -271,6 +281,10 @@ impl SavedTerminalReconfigure {
             requested
                 .scroll_animation_duration
                 .map(|_| "scroll_animation_duration"),
+            requested.bookmark_swipe.map(|_| "bookmark_swipe"),
+            requested
+                .bookmark_swipe_duration
+                .map(|_| "bookmark_swipe_duration"),
             requested.button_depth.map(|_| "button_depth"),
             requested
                 .button_pressed_depth
@@ -2099,7 +2113,8 @@ fn reconcile_shadowed_settings(live: &mut Config, replayed: &Config, disk: &Conf
         notch_height, tall_tabs, minimum_contrast, opacity,
         opacity_mode, blur, startup_mode, initial_columns, initial_rows, cursor_style,
         macos_option_as_alt, cursor_blink, cursor_trail, cursor_unfocused_hollow,
-        smooth_scrolling, scroll_animation_duration, button_depth, open_links,
+        smooth_scrolling, scroll_animation_duration, bookmark_swipe, bookmark_swipe_duration,
+        button_depth, open_links,
         middle_click_paste,
         clipboard_publisher, remote_transport, predictive_echo, button_pressed_depth, button_edge,
         button_font, button_font_weight, button_font_italic, button_font_size, title_font,

@@ -2197,30 +2197,23 @@ impl FloatingPanesStack {
 
         let z_index = z_index.unwrap_or(0);
         let mut visible_chunks = vec![];
-        'chunk_loop: loop {
-            match chunks_to_check.pop() {
-                Some(mut c_chunk) => {
-                    let panes_to_check = self.layers.iter().skip(z_index);
-                    for pane_geom in panes_to_check {
-                        let new_chunk_to_check = self
-                            .remove_covered_parts(pane_geom, &mut c_chunk, remaining.as_deref_mut())
-                            .with_context(err_context)?;
-                        if let Some(new_chunk_to_check) = new_chunk_to_check {
-                            // this happens when the pane covers the middle of the chunk, and so we
-                            // end up with an extra chunk we need to check (eg. against panes above
-                            // this one)
-                            chunks_to_check.push(new_chunk_to_check);
-                        }
-                        if c_chunk.terminal_characters.is_empty() {
-                            continue 'chunk_loop;
-                        }
-                    }
-                    visible_chunks.push(c_chunk);
-                },
-                None => {
-                    break 'chunk_loop;
-                },
+        'chunk_loop: while let Some(mut c_chunk) = chunks_to_check.pop() {
+            let panes_to_check = self.layers.iter().skip(z_index);
+            for pane_geom in panes_to_check {
+                let new_chunk_to_check = self
+                    .remove_covered_parts(pane_geom, &mut c_chunk, remaining.as_deref_mut())
+                    .with_context(err_context)?;
+                if let Some(new_chunk_to_check) = new_chunk_to_check {
+                    // this happens when the pane covers the middle of the chunk, and so we
+                    // end up with an extra chunk we need to check (eg. against panes above
+                    // this one)
+                    chunks_to_check.push(new_chunk_to_check);
+                }
+                if c_chunk.terminal_characters.is_empty() {
+                    continue 'chunk_loop;
+                }
             }
+            visible_chunks.push(c_chunk);
         }
         Ok(visible_chunks)
     }
