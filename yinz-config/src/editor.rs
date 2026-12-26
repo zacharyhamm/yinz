@@ -2,13 +2,19 @@
 use crate::config::{Config, ConfigError, ConfigRead, WriteFailure};
 use crate::kdl::OverlayResolution;
 use kdl::{KdlDocument, KdlEntry, KdlNode, KdlValue};
-use serde::Serialize;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
 use strum::IntoEnumIterator;
-use yinz_types::configuration::{ActionPropertyValue, ConfigurationSetting, Node, Patch};
+use yinz_types::configuration::{ActionPropertyValue, Node, Patch};
 use yinz_types::data::InputMode;
+use yinz_types::input::options::{
+    DEFAULT_DETACHABLE_PANES, DEFAULT_LOCKED_ESCAPE_TIMEOUT, DEFAULT_SCREENSAVER,
+    DEFAULT_SCREENSAVER_IDLE_TIMEOUT_SECS, DEFAULT_SERIALIZATION_INTERVAL,
+};
 use yinz_types::keys::KeyWithModifier;
+
+mod catalog;
+pub use catalog::{catalog, Setting};
 
 pub const EDITS_BLOCK: &str = "configuration_edits";
 pub(crate) const KEYBIND_BLOCK_SOURCE: &str = "configuration-editor-source";
@@ -54,327 +60,6 @@ pub(crate) fn keybind_block_source(node: &KdlNode) -> Result<Option<KdlNode>, St
         source.push(argument);
     }
     Ok(Some(source))
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct Setting {
-    pub name: String,
-    pub label: String,
-    pub kind: &'static str,
-    pub choices: Vec<&'static str>,
-    pub minimum: Option<u64>,
-    pub maximum: Option<u64>,
-    pub help: &'static str,
-    pub timing: &'static str,
-}
-
-impl From<Setting> for ConfigurationSetting {
-    fn from(setting: Setting) -> Self {
-        Self {
-            name: setting.name,
-            label: setting.label,
-            kind: setting.kind.into(),
-            choices: setting.choices.into_iter().map(String::from).collect(),
-            minimum: setting.minimum,
-            maximum: setting.maximum,
-            help: setting.help.into(),
-            timing: setting.timing.into(),
-        }
-    }
-}
-
-pub fn catalog() -> Vec<Setting> {
-    let options =
-        serde_json::to_value(yinz_types::input::options::Options::default()).unwrap_or(Value::Null);
-    let names = options
-        .as_object()
-        .map(|o| o.keys().cloned().collect::<Vec<_>>())
-        .unwrap_or_default();
-    names
-        .into_iter()
-        .map(|name| {
-            let (kind, choices, minimum, maximum, help) = match name.as_str() {
-                "background_opacity" => (
-                    "number",
-                    vec![],
-                    Some(0),
-                    Some(100),
-                    "Set background opacity for overlays that support transparency. 0 is transparent, 100 is opaque.",
-                ),
-                "serialization_interval" => (
-                    "number",
-                    vec![],
-                    Some(1),
-                    None,
-                    "Set the interval in seconds between saved session updates.",
-                ),
-                "screensaver_idle_timeout" => ("number", vec![], Some(1), Some(u64::from(u32::MAX)), "Set seconds without input before the client screensaver starts."),
-                "notification_timeout" => (
-                    "number",
-                    vec![],
-                    Some(0),
-                    None,
-                    "Set how many seconds notifications stay visible. Zero disables automatic dismissal.",
-                ),
-                "locked_escape_timeout_ms" => (
-                    "number",
-                    vec![],
-                    Some(0),
-                    None,
-                    "Set how long Ctrl+g waits for a plain g in locked mode, in milliseconds. Zero makes Ctrl+g unlock immediately.",
-                ),
-                "scrollback_lines_to_serialize" => (
-                    "number",
-                    vec![],
-                    Some(0),
-                    None,
-                    "Set how many scrollback lines to save with pane contents. Zero uses the scrollback buffer size.",
-                ),
-                "scroll_buffer_size" => (
-                    "number",
-                    vec![],
-                    Some(0),
-                    None,
-                    "Set how many scrollback lines each pane keeps. Zero keeps no lines.",
-                ),
-                "max_agent_width" => (
-                    "number",
-                    vec![],
-                    Some(0),
-                    None,
-                    "Limit the width of agent panes, in columns of normal text size. Values below 80 disable the limit.",
-                ),
-                "agent_pane_min_columns" | "agent_pane_min_rows" => (
-                    "number",
-                    vec![],
-                    Some(0),
-                    None,
-                    "Legacy setting accepted for compatibility. It no longer affects agent pane placement.",
-                ),
-                "default_mode" => (
-                    "choice",
-                    vec![
-                        "normal",
-                        "locked",
-                        "resize",
-                        "pane",
-                        "tab",
-                        "scroll",
-                        "search",
-                        "entersearch",
-                        "renametab",
-                        "renamepane",
-                        "session",
-                        "move",
-                        "prompt",
-                        "tmux",
-                        "agent",
-                        "select",
-                        "notifications",
-                    ],
-                    None,
-                    None,
-                    "Choose the input mode used when a session starts.",
-                ),
-                "pane_frame_style" => (
-                    "choice",
-                    vec!["full", "titles", "none"],
-                    None,
-                    None,
-                    "Choose full pane borders, title lines only, or no frames.",
-                ),
-                "copy_clipboard" => (
-                    "choice",
-                    vec!["system", "primary"],
-                    None,
-                    None,
-                    "Choose whether OSC 52 copies use the system clipboard or the primary selection.",
-                ),
-                "on_force_close" => (
-                    "choice",
-                    vec!["detach", "quit"],
-                    None,
-                    None,
-                    "Choose whether closing the host terminal detaches from or quits the session.",
-                ),
-                "notification_position" => (
-                    "choice",
-                    vec!["top-left", "top-right", "bottom-left", "bottom-right"],
-                    None,
-                    None,
-                    "Choose which corner of the screen shows notifications.",
-                ),
-                "explicit_theme_hue" => (
-                    "choice",
-                    vec!["dark", "light"],
-                    None,
-                    None,
-                    "Remove this setting to follow the host appearance.",
-                ),
-                "nested_session_handling" => (
-                    "choice",
-                    vec!["ask", "fullscreen", "descend", "never"],
-                    None,
-                    None,
-                    "Choose how to handle a Yinz session running inside a pane.",
-                ),
-                "host_notification_protocol" => (
-                    "choice",
-                    vec!["auto", "osc9", "osc99", "bell", "off"],
-                    None,
-                    None,
-                    "Choose how notifications from pane programs reach the host terminal.",
-                ),
-                "agent_theme_mapping" => (
-                    "choice",
-                    vec!["off", "semantic"],
-                    None,
-                    None,
-                    "Map managed agent colors to the session theme when set to semantic.",
-                ),
-                "theme" | "theme_dark" | "theme_light" => (
-                    "theme",
-                    vec![],
-                    None,
-                    None,
-                    "Dark and light themes must both be configured to follow host appearance.",
-                ),
-                "default_shell" | "scrollback_editor" => (
-                    "file",
-                    vec![],
-                    None,
-                    None,
-                    if name == "default_shell" {
-                        "Choose the shell executable for new panes."
-                    } else {
-                        "Choose the executable used to edit pane scrollback."
-                    },
-                ),
-                "default_layout" => (
-                    "file",
-                    vec![],
-                    None,
-                    None,
-                    "Choose the default layout by name or file path.",
-                ),
-                "default_cwd" | "layout_dir" | "theme_dir" | "user_plugin_dir" => (
-                    "directory",
-                    vec![],
-                    None,
-                    None,
-                    match name.as_str() {
-                        "default_cwd" => "Choose the working directory for new panes.",
-                        "layout_dir" => "Choose the directory used to find named layouts.",
-                        "theme_dir" => "Choose the directory used to find theme files.",
-                        _ => "Choose the directory used to find your plugins.",
-                    },
-                ),
-                "copy_command" | "post_command_discovery_hook" => (
-                    "multiline",
-                    vec![],
-                    None,
-                    None,
-                    if name == "copy_command" {
-                        "Set the command used to copy text instead of OSC 52. Saving does not execute this command."
-                    } else {
-                        "Set the command that modifies discovered pane commands before saving the session. Saving does not execute this command."
-                    },
-                ),
-                "word_separators" => (
-                    "text",
-                    vec![],
-                    None,
-                    None,
-                    "Set extra word boundaries for double-click selection. Whitespace always separates words and is preserved here.",
-                ),
-                "session_name" | "host_id" => (
-                    "text",
-                    vec![],
-                    None,
-                    None,
-                    if name == "session_name" {
-                        "Set the name to use when starting a session."
-                    } else {
-                        "Set this installation's identity in shared plugin data. Changing it leaves existing records under the old identity."
-                    },
-                ),
-                _ => (
-                    "boolean",
-                    vec!["Enabled", "Disabled"],
-                    None,
-                    None,
-                    match name.as_str() {
-                        "tab_groups" => "Group tabs and show a group bar. Disable to show all tabs in one row.",
-                        "simplified_ui" => "Use simpler plugin visuals that work with more fonts.",
-                        "screensaver" => "Show the splash animation while this client is idle.",
-                        "disable_splash_screen" => "Skip the startup splash and its minimum display time.",
-                        "mouse_mode" => "Let Yinz handle mouse input for pane selection and resizing. Hold Shift to bypass it.",
-                        "agent_double_escape" => "Require two plain Escape presses within one second in agent panes.",
-                        "detachable_panes" => "Keep pane processes running when the session server exits.",
-                        "pane_frames" => "Show frames around panes.",
-                        "pane_animations" => "Animate panes as they open.",
-                        "mirror_session" => "Keep the same focused tab and pane for all connected clients.",
-                        "copy_on_select" => "Copy selected text to the clipboard automatically.",
-                        "osc8_hyperlinks" => "Send clickable hyperlinks to terminals that support OSC 8.",
-                        "attach_to_session" => "Attach to the configured session name if that session already exists.",
-                        "auto_layout" => "Arrange panes using predefined layouts when possible.",
-                        "session_serialization" => "Save sessions to disk so they can be restored later.",
-                        "serialize_pane_viewport" => "Include visible pane contents when saving sessions.",
-                        "styled_underlines" => "Display styled underlines from pane programs.",
-                        "disable_session_metadata" => "Stop writing session metadata to disk.",
-                        "support_kitty_keyboard_protocol" => "Use the Kitty keyboard protocol when the host terminal supports it.",
-                        "report_modifier_keys" => "Ask the terminal to report modifier keys held alone. This can interfere with AltGr, dead keys, and input methods.",
-                        "support_kitty_graphics_protocol" => "Display Kitty graphics from pane programs when the host terminal supports them.",
-                        "stacked_resize" => "Stack panes when resizing leaves too little room for them side by side.",
-                        "stacked_pane_list" => "Display stacked panes as a list with the expanded pane pinned to the bottom.",
-                        "advanced_mouse_actions" => "Enable mouse hover effects and pane grouping.",
-                        "mouse_scroll_resize" => "Resize panes with Ctrl and the mouse scroll wheel.",
-                        "mouse_hover_effects" => "Set the default for individual mouse hover effects.",
-                        "mouse_hover_pane_highlight" => "Highlight pane frames and stack entries on hover. Inherits mouse_hover_effects.",
-                        "mouse_hover_tips" => "Show resize and grouping tips on hover. Inherits mouse_hover_effects.",
-                        "mouse_hover_bars" => "Enable hover interactions on the built-in tab and status bars. Inherits mouse_hover_effects.",
-                        "mouse_hover_plugins" => "Send hover events to other unfocused plugins. Inherits mouse_hover_effects.",
-                        "visual_bell" => "Show pane and tab indicators when a program rings the terminal bell.",
-                        "focus_follows_mouse" => "Focus a pane when the pointer moves over it.",
-                        "mouse_click_through" => "Send the click used to focus a pane to the program inside it.",
-                        "context_menu_on_right_click" => "Open the pane context menu on right-click, unless the program handles the mouse.",
-                        "context_menu_override_agent_mouse" => "Let right-click open the context menu for recognized agents even when they handle the mouse. Requires context menu on right click.",
-                        "osc133_command_selection" => "Select a command and its output on triple-click when the shell marks command boundaries with OSC 133.",
-                        "dangerously_enable_paste_buffer_read" => "Allow any pane program, including remote programs, to read the clipboard through OSC 52 without asking.",
-                        _ => "",
-                    },
-                ),
-            };
-            let timing = match name.as_str() {
-                "disable_splash_screen" | "screensaver" | "screensaver_idle_timeout" => "On next client start",
-                "session_name"
-                | "host_id"
-                | "attach_to_session"
-                | "theme_dir"
-                | "on_force_close"
-                | "report_modifier_keys"
-                | "scroll_buffer_size"
-                | "serialization_interval"
-                | "detachable_panes"
-                | "disable_session_metadata" => "On next session start",
-                "default_shell" | "default_cwd" | "default_layout" | "layout_dir" => {
-                    "Applies to new panes"
-                },
-                "user_plugin_dir" => "Applies to new plugin instances",
-                _ => "Applies to this session",
-            };
-            Setting {
-                label: name.replace('_', " "),
-                name,
-                kind,
-                choices,
-                minimum,
-                maximum,
-                help,
-                timing,
-            }
-        })
-        .collect()
 }
 
 pub fn document(config: &Config) -> Result<Vec<Node>, String> {
@@ -519,9 +204,6 @@ pub fn effective_document(config: &Config) -> Result<Vec<Node>, String> {
         .support_kitty_keyboard_protocol
         .get_or_insert(screen.support_kitty_keyboard_protocol);
     options
-        .support_kitty_graphics_protocol
-        .get_or_insert(screen.support_kitty_graphics_protocol);
-    options
         .dangerously_enable_paste_buffer_read
         .get_or_insert(screen.dangerously_enable_paste_buffer_read);
     options.visual_bell.get_or_insert(screen.visual_bell);
@@ -573,7 +255,54 @@ pub fn effective_document(config: &Config) -> Result<Vec<Node>, String> {
     options
         .scroll_buffer_size
         .get_or_insert(yinz_runtime::consts::DEFAULT_SCROLL_BUFFER_SIZE);
+    // These have no reader in the screen. The client and the server use the same constants, and
+    // take a flag without one as off.
+    options.screensaver.get_or_insert(DEFAULT_SCREENSAVER);
+    options
+        .screensaver_idle_timeout
+        .get_or_insert(DEFAULT_SCREENSAVER_IDLE_TIMEOUT_SECS);
+    options.disable_splash_screen.get_or_insert(false);
+    options
+        .detachable_panes
+        .get_or_insert(DEFAULT_DETACHABLE_PANES);
+    options.disable_session_metadata.get_or_insert(false);
+    options.attach_to_session.get_or_insert(false);
+    options
+        .locked_escape_timeout_ms
+        .get_or_insert(DEFAULT_LOCKED_ESCAPE_TIMEOUT);
+    options
+        .serialization_interval
+        .get_or_insert(DEFAULT_SERIALIZATION_INTERVAL);
+    options.on_force_close.get_or_insert_with(Default::default);
+    options.copy_clipboard.get_or_insert_with(Default::default);
+    options
+        .default_layout
+        .get_or_insert_with(|| crate::layout::DEFAULT_LAYOUT_NAME.into());
     document(&resolved)
+}
+
+/// Decimal settings are stored as `f32`. This is the one spelling of such a value: the shortest
+/// text that gives the same `f32`, and an integer when nothing follows the point.
+pub(crate) fn canonical_decimal(value: f64) -> Option<serde_json::Number> {
+    let value: f64 = (value as f32).to_string().parse().ok()?;
+    if value.fract() == 0.0 && value.abs() < i64::MAX as f64 {
+        Some((value as i64).into())
+    } else {
+        serde_json::Number::from_f64(value)
+    }
+}
+
+/// `value` as KDL, or `None` when it has no spelling that reads back.
+pub(crate) fn number_to_kdl(value: &serde_json::Number) -> Option<KdlValue> {
+    if let Some(value) = value.as_i64() {
+        return Some(value.into());
+    }
+    // An integer past i64 would lose digits as a decimal.
+    let value = canonical_decimal(value.as_f64().filter(|_| value.is_f64())?)?;
+    value
+        .as_i64()
+        .map(KdlValue::from)
+        .or_else(|| value.as_f64().map(KdlValue::from))
 }
 
 fn from_kdl(node: &KdlNode) -> Node {
@@ -585,7 +314,9 @@ fn from_kdl(node: &KdlNode) -> Node {
         } else if let Some(v) = v.as_i64() {
             Value::from(v)
         } else {
-            Value::Null
+            v.as_f64()
+                .and_then(canonical_decimal)
+                .map_or(Value::Null, Value::Number)
         }
     }
     Node {
@@ -608,55 +339,95 @@ fn from_kdl(node: &KdlNode) -> Node {
     }
 }
 
-fn to_kdl(node: &Node, depth: usize, parent: Option<&str>) -> Result<KdlNode, String> {
-    if depth > 32 || node.name.is_empty() {
+/// Blocks that the parser wants braces on even when they are empty. A runner's variables and a
+/// plugin's options may use the same names, so the position counts.
+fn takes_children(ancestors: &[&str], name: &str) -> bool {
+    match ancestors {
+        [] => matches!(
+            name,
+            "env"
+                | "ui"
+                | "web"
+                | "terminal"
+                | "themes"
+                | "plugins"
+                | "plugin_runners"
+                | "load_plugins"
+                | "overlay_tab_plugins"
+                | "plugin_text_sizes"
+                | "hooks"
+                | "keybinds"
+                | "context_menu"
+        ),
+        ["keybinds"] => name != "unbind",
+        ["keybinds", _] => name == "bind",
+        ["plugin_runners", _] => name == "env",
+        _ => false,
+    }
+}
+
+/// `ancestors` are the names of the nodes that `node` is written below.
+fn to_kdl(node: &Node, ancestors: &[&str]) -> Result<KdlNode, String> {
+    if ancestors.len() > 32 || node.name.is_empty() {
         return Err("Configuration nesting is too deep or a name is empty".into());
     }
     fn value(v: &Value) -> Result<KdlValue, String> {
         match v {
             Value::String(v) => Ok(v.clone().into()),
             Value::Bool(v) => Ok((*v).into()),
-            Value::Number(v) => v
-                .as_i64()
-                .map(Into::into)
-                .ok_or_else(|| "Expected a whole number in range".into()),
-            _ => Err("Expected text, boolean or whole number".into()),
+            Value::Number(v) => number_to_kdl(v).ok_or_else(|| "Expected a number in range".into()),
+            _ => Err("Expected text, boolean or number".into()),
         }
     }
     let mut result = KdlNode::new(node.name.clone());
+    quote_name(&mut result);
     for v in &node.arguments {
         result.push(value(v)?);
     }
     for (k, v) in &node.properties {
         result.insert(k.as_str(), value(v)?);
     }
-    if !node.children.is_empty()
-        || (parent == Some("keybinds") && node.name != "unbind")
-        || matches!(
-            node.name.as_str(),
-            "env"
-                | "ui"
-                | "web"
-                | "themes"
-                | "plugins"
-                | "load_plugins"
-                | "overlay_tab_plugins"
-                | "plugin_text_sizes"
-                | "hooks"
-                | "keybinds"
-                | "bind"
-                | "context_menu"
-        )
-    {
+    if !node.children.is_empty() || takes_children(ancestors, &node.name) {
+        let mut below = ancestors.to_vec();
+        below.push(&node.name);
         let mut children = KdlDocument::new();
         for child in &node.children {
-            children
-                .nodes_mut()
-                .push(to_kdl(child, depth + 1, Some(&node.name))?);
+            children.nodes_mut().push(to_kdl(child, &below)?);
         }
         result.set_children(children);
     }
     Ok(result)
+}
+
+/// The kdl crate writes these names without the quotes that they need.
+fn quote_name(node: &mut KdlNode) {
+    let name = node.name().value();
+    let number = name
+        .strip_prefix(['-', '+'])
+        .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()));
+    if number || matches!(name, "true" | "false" | "null") {
+        let quoted = KdlValue::String(name.to_owned()).to_string();
+        node.name_mut().set_repr(quoted);
+    }
+}
+
+/// Restore the quotes that formatting a document drops from its names.
+pub(crate) fn quote_names(document: &mut KdlDocument) {
+    for node in document.nodes_mut() {
+        quote_name(node);
+        if let Some(children) = node.children_mut() {
+            quote_names(children);
+        }
+    }
+}
+
+/// `child` of the top-level block `root` under the name it is stored by.
+pub(crate) fn stored_name<'a>(root: &str, child: &'a str) -> &'a str {
+    match (root, child) {
+        ("terminal", "font_family") => "font",
+        ("terminal", "font_ligatures") => "ligatures",
+        _ => child,
+    }
 }
 
 pub fn node_key(node: &Node) -> String {
@@ -683,6 +454,9 @@ fn normalize_chords(arguments: &mut [Value]) -> Result<(), String> {
 }
 
 pub fn normalize_path(path: &mut [String]) -> Result<(), String> {
+    if let [root, child, ..] = path {
+        *child = stored_name(root, child).to_owned();
+    }
     if path.first().is_some_and(|root| root == "keybinds") {
         for part in path.iter_mut().skip(2) {
             if let Some((name @ ("bind" | "unbind"), arguments)) = part.split_once(':') {
@@ -710,6 +484,17 @@ pub fn normalize_patch(patch: &mut Patch) -> Result<(), String> {
         Ok(())
     }
     normalize_path(&mut patch.path)?;
+    if let Some(node) = &mut patch.node {
+        match patch.path.as_slice() {
+            [root] => {
+                for child in &mut node.children {
+                    child.name = stored_name(root, &child.name).to_owned();
+                }
+            },
+            [root, _] => node.name = stored_name(root, &node.name).to_owned(),
+            _ => {},
+        }
+    }
     if patch.path.first().is_some_and(|root| root == "keybinds")
         && let Some(node) = &mut patch.node
     {
@@ -810,9 +595,15 @@ pub fn patch_document(nodes: &mut Vec<Node>, patch: &Patch) -> Result<(), String
     Ok(())
 }
 
+/// What to tell the user about `error`. A mistake in a file is not in the edit they just made,
+/// so the text says where it is.
 pub fn validation_error(error: ConfigError) -> String {
     match error {
-        ConfigError::KdlError(error) => error.error_message,
+        ConfigError::KdlError(error) => match error.location() {
+            Some((file, Some(line))) => format!("{file}, line {line}: {}", error.error_message),
+            Some((file, None)) => format!("{file}: {}", error.error_message),
+            None => error.error_message,
+        },
         other => other.to_string(),
     }
 }
@@ -828,6 +619,47 @@ pub fn apply(config: &Config, patches: &[Patch]) -> Result<Config, String> {
     .map_err(validation_error)
 }
 
+/// The part of a configuration that an edit path starts in.
+#[derive(Clone, Copy, PartialEq)]
+enum Root {
+    Themes,
+    Keybinds,
+    Plugins,
+    PluginRunners,
+    LoadPlugins,
+    OverlayTabPlugins,
+    PluginTextSizes,
+    Hooks,
+    ContextMenu,
+    Env,
+    Ui,
+    Web,
+    Terminal,
+    Options,
+}
+
+impl Root {
+    fn named(name: &str) -> Option<Self> {
+        Some(match name {
+            "themes" => Self::Themes,
+            "keybinds" => Self::Keybinds,
+            "plugins" => Self::Plugins,
+            "plugin_runners" => Self::PluginRunners,
+            "load_plugins" => Self::LoadPlugins,
+            "overlay_tab_plugins" => Self::OverlayTabPlugins,
+            "plugin_text_sizes" => Self::PluginTextSizes,
+            "hooks" => Self::Hooks,
+            "context_menu" => Self::ContextMenu,
+            "env" => Self::Env,
+            "ui" => Self::Ui,
+            "web" => Self::Web,
+            "terminal" => Self::Terminal,
+            name if catalog::is_option(name) => Self::Options,
+            _ => return None,
+        })
+    }
+}
+
 pub(crate) fn apply_with(
     config: &Config,
     patches: &[Patch],
@@ -836,7 +668,6 @@ pub(crate) fn apply_with(
     invalid: impl Fn(String) -> ConfigError,
 ) -> Result<Config, ConfigError> {
     let patches = normalize_patches(patches).map_err(&invalid)?;
-    let catalog = catalog();
     let mut result = config.clone();
     let roots: std::collections::BTreeSet<_> = patches
         .iter()
@@ -855,25 +686,28 @@ pub(crate) fn apply_with(
             plugins: result.plugins.clone(),
             ..Default::default()
         };
-        match root.as_str() {
-            "themes" => section.themes = config.themes.clone(),
-            "keybinds" => section.keybinds = config.keybinds.clone(),
-            "plugins" => section.plugins = config.plugins.clone(),
-            "load_plugins" => {
+        let kind = Root::named(&root)
+            .ok_or_else(|| invalid(format!("Unknown configuration section: {root}")))?;
+        match kind {
+            Root::Themes => section.themes = config.themes.clone(),
+            Root::Keybinds => section.keybinds = config.keybinds.clone(),
+            Root::Plugins => section.plugins = config.plugins.clone(),
+            Root::PluginRunners => section.plugin_runners = config.plugin_runners.clone(),
+            Root::LoadPlugins => {
                 section.background_plugins = config.background_plugins.clone();
                 section.background_plugins_cleared = config.background_plugins_cleared;
             },
-            "overlay_tab_plugins" => {
+            Root::OverlayTabPlugins => {
                 section.overlay_tab_plugins = config.overlay_tab_plugins.clone()
             },
-            "plugin_text_sizes" => section.plugin_text_sizes = config.plugin_text_sizes.clone(),
-            "hooks" => section.hooks = config.hooks.clone(),
-            "context_menu" => section.context_menu = config.context_menu.clone(),
-            "env" => section.env = config.env.clone(),
-            "ui" => section.ui = config.ui,
-            "web" => section.web = config.web.clone(),
-            _ if catalog.iter().any(|s| s.name == root) => {},
-            _ => return Err(invalid(format!("Unknown configuration section: {root}"))),
+            Root::PluginTextSizes => section.plugin_text_sizes = config.plugin_text_sizes.clone(),
+            Root::Hooks => section.hooks = config.hooks.clone(),
+            Root::ContextMenu => section.context_menu = config.context_menu.clone(),
+            Root::Env => section.env = config.env.clone(),
+            Root::Ui => section.ui = config.ui,
+            Root::Web => section.web = config.web.clone(),
+            Root::Terminal => section.terminal = config.terminal.clone(),
+            Root::Options => {},
         }
         if root == "themes" {
             let all = patches.iter().any(|p| p.path == [root.clone()]);
@@ -919,7 +753,7 @@ pub(crate) fn apply_with(
             }
             document
                 .nodes_mut()
-                .push(to_kdl(node, 0, None).map_err(&invalid)?);
+                .push(to_kdl(node, &[]).map_err(&invalid)?);
         }
         // Validate overlay aliases against the completed batch, after all sections have applied.
         let base = (root != "overlay_tab_plugins").then(|| Config {
@@ -942,8 +776,8 @@ pub(crate) fn apply_with(
                 invalid(validation_error(error))
             }
         })?;
-        match root.as_str() {
-            "themes" => {
+        match kind {
+            Root::Themes => {
                 if patches.iter().any(|p| p.path == [root.clone()]) {
                     result.themes = parsed.themes;
                 } else {
@@ -959,20 +793,22 @@ pub(crate) fn apply_with(
                     result.themes = crate::theme::Themes::from_data(themes).merge(parsed.themes);
                 }
             },
-            "keybinds" => result.keybinds = parsed.keybinds,
-            "plugins" => result.plugins = parsed.plugins,
-            "load_plugins" => {
+            Root::Keybinds => result.keybinds = parsed.keybinds,
+            Root::Plugins => result.plugins = parsed.plugins,
+            Root::PluginRunners => result.plugin_runners = parsed.plugin_runners,
+            Root::LoadPlugins => {
                 result.background_plugins = parsed.background_plugins;
                 result.background_plugins_cleared = parsed.background_plugins_cleared;
             },
-            "overlay_tab_plugins" => result.overlay_tab_plugins = parsed.overlay_tab_plugins,
-            "plugin_text_sizes" => result.plugin_text_sizes = parsed.plugin_text_sizes,
-            "hooks" => result.hooks = parsed.hooks,
-            "context_menu" => result.context_menu = parsed.context_menu,
-            "env" => result.env = parsed.env,
-            "ui" => result.ui = parsed.ui,
-            "web" => result.web = parsed.web,
-            _ => result.options = parsed.options,
+            Root::OverlayTabPlugins => result.overlay_tab_plugins = parsed.overlay_tab_plugins,
+            Root::PluginTextSizes => result.plugin_text_sizes = parsed.plugin_text_sizes,
+            Root::Hooks => result.hooks = parsed.hooks,
+            Root::ContextMenu => result.context_menu = parsed.context_menu,
+            Root::Env => result.env = parsed.env,
+            Root::Ui => result.ui = parsed.ui,
+            Root::Web => result.web = parsed.web,
+            Root::Terminal => result.terminal = parsed.terminal,
+            Root::Options => result.options = parsed.options,
         }
     }
     if matches!(overlays, OverlayResolution::Immediate) {
@@ -1049,10 +885,15 @@ pub fn patches_to_kdl(patches: &[Patch]) -> Result<KdlNode, String> {
             edit.push(part.clone());
         }
         if let Some(node) = &patch.node {
-            let parent = patch.path.iter().rev().nth(1).map(String::as_str);
+            let ancestors: Vec<&str> = patch
+                .path
+                .iter()
+                .take(patch.path.len().saturating_sub(1))
+                .map(String::as_str)
+                .collect();
             edit.ensure_children()
                 .nodes_mut()
-                .push(to_kdl(node, 0, parent)?);
+                .push(to_kdl(node, &ancestors)?);
         }
         children.nodes_mut().push(edit);
     }
@@ -1236,7 +1077,7 @@ fn expanded_keybind_blocks(root: &Node) -> Result<Vec<Node>, String> {
                 block.name.as_str(),
                 "shared" | "shared_among" | "shared_except"
             );
-            let generated_global = keybind_block_source(&to_kdl(block, 0, Some("keybinds"))?)?
+            let generated_global = keybind_block_source(&to_kdl(block, &["keybinds"])?)?
                 .is_some_and(|source| source.name().value() == "unbind");
             let block_phase = if generated_global {
                 2
@@ -1526,6 +1367,17 @@ impl Disk {
         })
     }
 
+    /// [`managed_paths`] of the file that permanent edits are written to.
+    pub fn managed(&self) -> Result<Vec<Vec<String>>, String> {
+        let path = self.overlay.join(crate::config::MANAGED_CONFIG_FILE_NAME);
+        match self.files.get(&path) {
+            Some(Some(source)) => {
+                managed_paths(source).map_err(|e| format!("{}: {e}", path.display()))
+            },
+            _ => Ok(vec![]),
+        }
+    }
+
     pub fn preview(
         &self,
         patches: &[Patch],
@@ -1573,8 +1425,14 @@ impl Disk {
         if let Some(path) = &self.primary
             && let Some(Some(source)) = self.files.get(path)
         {
-            config = Config::from_kdl_with(source, Some(config), mode, layout_dir.as_deref())
-                .map_err(|error| disk_failure(mode, "primary", path, error))?;
+            config = Config::from_file_text(
+                path,
+                source.clone(),
+                Some(config),
+                mode,
+                layout_dir.as_deref(),
+            )
+            .map_err(|error| disk_failure(mode, "primary", path, error))?;
         }
         crate::config::apply_themes_with(&mut config, None, config_dir.clone(), mode)
             .map_err(|e| WriteFailure::config("themes", &self.overlay, e))?;
@@ -1583,18 +1441,32 @@ impl Disk {
             if self.primary.as_ref() == Some(path) {
                 continue;
             }
-            let replacement;
-            let source = if path == &managed_path {
+            let base = Some(config.clone());
+            let layer = if path == &managed_path {
                 underlay = config.clone();
-                replacement = managed.to_string();
-                Some(&replacement)
+                // These edits are not in the file yet, so a line of it would say nothing.
+                let edited = managed.to_string();
+                Config::from_kdl_with(&edited, base, mode, layout_dir.as_deref())
+            } else if let Some(source) = source {
+                Config::from_file_text(path, source.clone(), base, mode, layout_dir.as_deref())
             } else {
-                source.as_ref()
+                continue;
             };
-            if let Some(source) = source {
-                config = Config::from_kdl_with(source, Some(config), mode, layout_dir.as_deref())
-                    .map_err(|error| WriteFailure::config("layer", path, error))?;
-            }
+            // The name of a file that is fine without the new edits says nothing about them.
+            let before = || {
+                let source = source.as_deref().unwrap_or_default();
+                let base = Some(underlay.clone());
+                Config::from_kdl_with(source, base, mode, layout_dir.as_deref())
+            };
+            config = layer.map_err(|error| match &error {
+                ConfigError::KdlError(e) if mode == ConfigRead::Ordinary && e.src.is_some() => {
+                    disk_failure(mode, "layer", path, error)
+                },
+                _ if path == &managed_path && before().is_ok() => {
+                    disk_failure(mode, "layer", path, error)
+                },
+                _ => WriteFailure::config("layer", path, error),
+            })?;
         }
         let mut config = match mode {
             // The config dir is the overlay's parent, so the search is never consulted.
@@ -1622,6 +1494,23 @@ impl Disk {
             .map_err(|e| disk_failure(mode, "themes", &self.overlay, e))?;
         Ok((fragment.to_string(), config, underlay))
     }
+}
+
+/// The paths that the edits in a managed configuration file set or remove, in the form of
+/// [`Patch::path`]. A reset only gives an earlier edit up, so it is not one of them.
+pub fn managed_paths(source: &str) -> Result<Vec<Vec<String>>, String> {
+    let document: KdlDocument = source.parse().map_err(|e: kdl::KdlError| e.to_string())?;
+    let Some(block) = document.get(EDITS_BLOCK) else {
+        return Ok(vec![]);
+    };
+    let mut paths: Vec<Vec<String>> = vec![];
+    for patch in patches_from_kdl(block).map_err(validation_error)? {
+        paths.retain(|path| !path.starts_with(&patch.path));
+        if !patch.reset {
+            paths.push(patch.path);
+        }
+    }
+    Ok(paths)
 }
 
 /// Action spellings accepted by the configuration parser.
@@ -1776,7 +1665,7 @@ pub fn action_templates(config: &Config) -> Result<Vec<Node>, String> {
             ];
             for args in candidates {
                 node.arguments = args;
-                if let Ok(kdl) = to_kdl(&node, 0, None)
+                if let Ok(kdl) = to_kdl(&node, &[])
                     && crate::kdl::action::from_kdl((&kdl, &config.options)).is_ok()
                 {
                     return node;
@@ -1797,12 +1686,12 @@ pub const SECTIONS: &[&str] = &[
     "keybinds",
     "env",
     "plugins",
+    "plugin_runners",
     "load_plugins",
     "overlay_tab_plugins",
     "plugin_text_sizes",
     "hooks",
     "context_menu",
-    "ui",
 ];
 
 pub fn templates(config: &Config) -> Result<std::collections::BTreeMap<String, Vec<Node>>, String> {
@@ -1819,12 +1708,51 @@ pub fn templates(config: &Config) -> Result<std::collections::BTreeMap<String, V
         "env".into(),
         vec![node("NAME", vec![Value::from("")], vec![])],
     );
+    let with = |name: &str, properties: &[(&str, &str)]| Node {
+        properties: properties
+            .iter()
+            .map(|(key, value)| ((*key).into(), Value::from(*value)))
+            .collect(),
+        ..node(name, vec![], vec![])
+    };
+    // A plugin comes from a file or from one revision of a repository, so each is an entry.
     result.insert(
         "plugins".into(),
-        vec![Node {
-            properties: [("location".into(), Value::from("file:/path/to/plugin.kdl"))].into(),
-            ..node("new-plugin", vec![], vec![])
-        }],
+        std::iter::once(with(
+            "new-plugin",
+            &[("location", "file:/path/to/plugin.kdl")],
+        ))
+        .chain(
+            [
+                ("git-branch-plugin", "branch", "main"),
+                ("git-tag-plugin", "tag", "v1.0.0"),
+                (
+                    "git-commit-plugin",
+                    "commit",
+                    "0123456789abcdef0123456789abcdef01234567",
+                ),
+            ]
+            .map(|(name, revision, value)| {
+                with(
+                    name,
+                    &[
+                        ("repo", "https://example.com/plugin.git"),
+                        ("entrypoint", "plugin.kdl"),
+                        (revision, value),
+                    ],
+                )
+            }),
+        )
+        .collect(),
+    );
+    result.insert(
+        "plugin_runners".into(),
+        vec![node("new-runner", vec![Value::from("program")], vec![])],
+    );
+    result.insert("plugin_runners/*".into(), vec![node("env", vec![], vec![])]);
+    result.insert(
+        "plugin_runners/*/env".into(),
+        vec![node("NAME", vec![Value::from("")], vec![])],
     );
     result.insert(
         "load_plugins".into(),
@@ -1840,13 +1768,13 @@ pub fn templates(config: &Config) -> Result<std::collections::BTreeMap<String, V
     );
     result.insert(
         "overlay_tab_plugins".into(),
-        std::iter::once(node("file:/path/to/plugin.kdl", vec![], vec![]))
+        std::iter::once(with("file:/path/to/plugin.kdl", &[("label", "Plugin")]))
             .chain(
                 config
                     .plugins
                     .aliases
                     .keys()
-                    .map(|name| node(name, vec![], vec![])),
+                    .map(|name| with(name, &[("label", name)])),
             )
             .collect(),
     );
@@ -1873,15 +1801,6 @@ pub fn templates(config: &Config) -> Result<std::collections::BTreeMap<String, V
             ],
         );
     }
-    let frame_fields = vec![
-        node("rounded_corners", vec![Value::from(false)], vec![]),
-        node("hide_session_name", vec![Value::from(false)], vec![]),
-    ];
-    result.insert(
-        "ui".into(),
-        vec![node("pane_frames", vec![], frame_fields.clone())],
-    );
-    result.insert("ui/pane_frames".into(), frame_fields);
     result.insert(
         "keybinds".into(),
         catalog()
@@ -1905,7 +1824,10 @@ pub fn templates(config: &Config) -> Result<std::collections::BTreeMap<String, V
     result.insert(
         "context_menu".into(),
         vec![
-            node("New item", vec![], vec![node("Copy", vec![], vec![])]),
+            Node {
+                children: vec![node("Copy", vec![], vec![])],
+                ..with("New item", &[("shortcut", "")])
+            },
             node("separator", vec![], vec![]),
         ],
     );
@@ -2169,24 +2091,28 @@ pub fn reset_managed_path(document: &mut KdlDocument, path: &[String]) {
         }
         return;
     }
-    let Some((first, rest)) = path.split_first() else {
-        return;
-    };
-    if rest.is_empty() {
-        document
-            .nodes_mut()
-            .retain(|node| node_key(&from_kdl(node)) != *first);
-    } else {
-        for node in document
-            .nodes_mut()
-            .iter_mut()
-            .filter(|node| node_key(&from_kdl(node)) == *first)
-        {
+    fn reset(document: &mut KdlDocument, path: &[String], depth: usize) {
+        let Some(target) = path.get(depth) else {
+            return;
+        };
+        let is_target = |node: &KdlNode| {
+            let key = node_key(&from_kdl(node));
+            match path {
+                [root, ..] if depth == 1 => stored_name(root, &key) == stored_name(root, target),
+                _ => key == *target,
+            }
+        };
+        if depth + 1 == path.len() {
+            document.nodes_mut().retain(|node| !is_target(node));
+            return;
+        }
+        for node in document.nodes_mut().iter_mut().filter(|n| is_target(n)) {
             if let Some(children) = node.children_mut().as_mut() {
-                reset_managed_path(children, rest);
+                reset(children, path, depth + 1);
             }
         }
     }
+    reset(document, path, 0);
 }
 
 fn action_property_defaults(

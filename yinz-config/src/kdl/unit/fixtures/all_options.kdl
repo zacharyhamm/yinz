@@ -39,7 +39,7 @@ session_serialization true
 host_id "test-host_33"
 serialize_pane_viewport true
 scrollback_lines_to_serialize 201
-background_opacity "37%"
+background_opacity 37
 styled_underlines true
 serialization_interval 3
 disable_session_metadata true

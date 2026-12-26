@@ -192,6 +192,25 @@ impl AgentLayout {
                 .get(row)
                 .is_some_and(|line| line.text.starts_with(['▸', '▾']))
     }
+
+    /// Cover the last rows with an error or a result. What is under it cannot be used.
+    fn show_message(&mut self, message: &[MdLine]) {
+        if message.is_empty() {
+            return;
+        }
+        let first = self.lines.len().saturating_sub(message.len());
+        self.lines.truncate(first);
+        self.lines.extend_from_slice(message);
+        self.hits.truncate(first);
+        self.selected.truncate(first);
+        self.widgets.retain(|widget| widget.rect.y < first);
+        self.cursor = self.cursor.filter(|(_, row)| *row < first);
+        let header = self.graphical_header.as_ref().map_or(0, Vec::len);
+        if first < header {
+            self.graphical_header = None;
+            self.quota = None;
+        }
+    }
 }
 #[derive(Clone, Copy)]
 enum Hit {
@@ -670,7 +689,7 @@ impl AgentView {
     fn plan(&self, rect: CellRect, border: usize, arrow_fonts: bool) -> Plan {
         let height = rect.rows.saturating_sub(border * 2);
         let inner = rect.cols.saturating_sub(border * 2);
-        let padding = usize::from(inner >= 6);
+        let padding = padding(inner);
         let width = inner.saturating_sub(padding * 2);
         let reader = self.reader.is_some();
         let footer = usize::from(height >= 5);
@@ -737,7 +756,7 @@ impl AgentView {
         rect: CellRect,
         border: usize,
         input: &TextInput,
-        error: Option<&str>,
+        message: &[MdLine],
         busy: bool,
         arrow_fonts: bool,
     ) -> AgentLayout {
@@ -1016,7 +1035,7 @@ impl AgentView {
             add(&mut layout, line, None, false);
         }
         if footer > 0 {
-            layout.lines.push(dim(error.unwrap_or(if busy {
+            layout.lines.push(dim(if busy {
                 "Loading… · Esc Cancel"
             } else if reader {
                 "↑↓ Scroll · j/k Folds · Enter Toggle · v Raw · Esc Back"
@@ -1030,12 +1049,18 @@ impl AgentView {
                     _ if width >= 50 => "Tab Next · j/k Move · Enter Read · Esc Back",
                     _ => "Tab · j/k · Enter · Esc",
                 }
-            })));
+            }));
             layout.hits.push(None);
             layout.selected.push(false);
         }
+        layout.show_message(message);
         layout
     }
+}
+
+/// The blank columns beside the contents of an agent page with `inner` cells inside its border.
+pub(super) fn padding(inner: usize) -> usize {
+    usize::from(inner >= 6)
 }
 
 fn input_line(
@@ -1046,7 +1071,7 @@ fn input_line(
 ) -> (MdLine, Option<usize>) {
     let prefix = format!("{label}: [ ");
     // One char for one char, so the cursor's char index still holds.
-    let visible = input.get_text().replace('\n', "↵");
+    let visible = form::show_breaks(input.get_text());
     let (text, cursor) = viewport(
         &prefix,
         &visible,

@@ -7,19 +7,28 @@ use std::{
 };
 
 mod commit;
+mod inspection;
 mod rebase;
+mod review;
+mod settings;
 
-pub(crate) use commit::{entries_at, holds_bindings};
-use commit::{same, within};
+pub(crate) use commit::{add_patch, entries_at, holds_bindings, within};
+use commit::{part_identity, same, Identity};
 pub use commit::{Commit, Layer, Pending, Preview, Replacement};
+pub use inspection::{value_text, Inspection, Origin, State};
+pub use rebase::Newer;
+pub use review::{ChangeKind, DraftChange};
 use serde_json::Value;
+pub use settings::{theme_names, Scalar};
 use yinz_errors::prelude::*;
 use yinz_plugin_sdk::types::{
-    configuration::{ConfigurationSetting, ConfigurationSnapshot, Destination, Edit, Node, Patch},
+    configuration::{
+        timing, ConfigurationSetting, ConfigurationSnapshot, Destination, Edit, Node, Patch,
+    },
     data::{InputMode, KeyWithModifier},
 };
 
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct NodeId(u64);
 
 #[derive(Clone, Debug)]
@@ -138,48 +147,6 @@ impl PendingChange {
     }
 }
 
-pub enum Scalar<'a> {
-    Boolean,
-    Text,
-    Choice(&'a [String]),
-    Integer {
-        minimum: Option<u64>,
-        maximum: Option<u64>,
-    },
-}
-
-impl Scalar<'_> {
-    pub fn parse(&self, input: &str) -> Result<Value> {
-        match self {
-            Self::Boolean => match input {
-                "Enabled" | "true" => Ok(Value::Bool(true)),
-                "Disabled" | "false" => Ok(Value::Bool(false)),
-                _ => bail!("Expected a boolean choice"),
-            },
-            Self::Text => Ok(Value::from(input)),
-            Self::Choice(choices) if choices.iter().any(|choice| choice == input) => {
-                Ok(Value::from(input))
-            },
-            Self::Choice(_) => bail!("Choose a catalog value"),
-            Self::Integer { minimum, maximum } => {
-                const SAFE_INTEGER: i64 = 9_007_199_254_740_991;
-                let digits = input.strip_prefix('-').unwrap_or(input);
-                if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
-                    bail!("Enter a whole number in range");
-                }
-                let value: i64 = input.parse().context("Enter a whole number in range")?;
-                if !(-SAFE_INTEGER..=SAFE_INTEGER).contains(&value)
-                    || minimum.is_some_and(|min| i128::from(value) < i128::from(min))
-                    || maximum.is_some_and(|max| i128::from(value) > i128::from(max))
-                {
-                    bail!("Enter a whole number in range");
-                }
-                Ok(Value::from(value))
-            },
-        }
-    }
-}
-
 /// Clones keep their node IDs, so an ID stays valid in a copy.
 #[derive(Clone, Debug)]
 pub struct Draft {
@@ -187,14 +154,18 @@ pub struct Draft {
     /// The inspection the user opened. A rebase replaces only `snapshot`.
     shown: Rc<ConfigurationSnapshot>,
     client: String,
+    /// A catalog setting or a section.
     name: String,
+    /// Where the setting is stored. A section is stored below its name.
+    full_path: Vec<String>,
     original: Option<Node>,
     opening: DraftNode,
     live: DraftNode,
     explicit: BTreeSet<NodeId>,
     /// Entries put in place of another entry. Inserting over an entry keeps its ID.
     replaced: BTreeSet<NodeId>,
-    resets: BTreeSet<NodeId>,
+    /// The paths to reset. An entry that an edit removed is not in the opening.
+    resets: BTreeSet<Vec<String>>,
     unset: bool,
     /// This draft before its first rebase. It holds all of the user's edits, and tells them from
     /// newer values.
@@ -203,18 +174,25 @@ pub struct Draft {
 
 impl Draft {
     pub fn open(snapshot: Rc<ConfigurationSnapshot>, client: &str, name: &str) -> Result<Self> {
-        if !snapshot.catalog.iter().any(|setting| setting.name == name)
-            && !snapshot.sections.iter().any(|section| section == name)
-        {
-            bail!("Configuration section {name:?} is outside the palette's editing scope");
-        }
-        let original = root(effective(&snapshot, client), name)?.cloned();
-        let live = DraftNode::new(original.clone().unwrap_or_else(|| empty_node(name)));
+        let setting = snapshot.catalog.iter().find(|entry| entry.name == name);
+        let full_path = match setting {
+            Some(setting) => setting.full_path(),
+            None if snapshot.sections.iter().any(|section| section == name) => {
+                vec![name.to_owned()]
+            },
+            None => {
+                bail!("Configuration section {name:?} is outside the palette's editing scope")
+            },
+        };
+        let original = leaf(effective(&snapshot, client), &full_path)?.cloned();
+        let stored = full_path.last().map_or(name, String::as_str);
+        let live = DraftNode::new(original.clone().unwrap_or_else(|| empty_node(stored)));
         Ok(Self {
             shown: snapshot.clone(),
             snapshot,
             client: client.to_owned(),
             name: name.to_owned(),
+            full_path,
             original,
             opening: live.clone(),
             live,
@@ -232,6 +210,11 @@ impl Draft {
 
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    /// The path of the whole setting or section, as an edit spells it.
+    pub fn full_path(&self) -> &[String] {
+        &self.full_path
     }
 
     /// The catalog setting this draft edits, or `None` for a section.
@@ -263,7 +246,11 @@ impl Draft {
 
     /// The names that lead from the section to this entry, as an edit spells them.
     pub fn path(&self, id: NodeId) -> Result<Vec<String>> {
-        Ok(self.live.path(&self.position(id)?))
+        let mut path = self.full_path.clone();
+        // The setting's own node ends its path.
+        path.pop();
+        path.extend(self.live.path(&self.position(id)?));
+        Ok(path)
     }
 
     pub fn original(&self) -> Option<&Node> {
@@ -271,61 +258,7 @@ impl Draft {
     }
 
     pub fn saved(&self) -> Result<Option<&Node>> {
-        root(&self.snapshot.saved, &self.name)
-    }
-
-    pub fn resolve_opening_position(
-        &self,
-        snapshot: &ConfigurationSnapshot,
-        client: &str,
-        name: &str,
-        indices: &[usize],
-    ) -> Result<NodeId> {
-        if self.original.is_none()
-            || snapshot.revision != self.snapshot.revision
-            || client != self.client
-            || name != self.name
-            || root(effective(snapshot, client), name)? != self.original.as_ref()
-        {
-            bail!("The selection belongs to a different configuration inspection");
-        }
-        let id = self
-            .opening
-            .at(indices)
-            .context("Unknown opening position")?
-            .id;
-        self.position(id)?;
-        Ok(id)
-    }
-
-    pub fn set_scalar(&mut self, input: &str) -> Result<()> {
-        let setting = self.setting().context("Select a catalog setting")?;
-        let current = self.live.fields.arguments.first().and_then(Value::as_str);
-        let kind = match setting.kind.as_str() {
-            "boolean" => Scalar::Boolean,
-            "number" => Scalar::Integer {
-                minimum: setting.minimum,
-                maximum: setting.maximum,
-            },
-            // A configuration can hold a value that the catalog does not offer.
-            _ if current == Some(input) => Scalar::Text,
-            _ if !setting.choices.is_empty() => Scalar::Choice(&setting.choices),
-            _ => Scalar::Text,
-        };
-        let value = kind.parse(input)?;
-        if self.unset {
-            self.live = DraftNode::new(Node {
-                name: self.name.clone(),
-                arguments: vec![value],
-                properties: BTreeMap::new(),
-                children: vec![],
-            });
-            self.unset = false;
-        } else {
-            self.live.fields.arguments = vec![value];
-        }
-        self.explicit.insert(self.live.id);
-        Ok(())
+        leaf(&self.snapshot.saved, &self.full_path)
     }
 
     pub fn set_argument(
@@ -658,12 +591,16 @@ impl Draft {
     pub fn reset(&mut self, id: NodeId, enabled: bool) -> Result<()> {
         if enabled {
             self.position(id)?;
-            self.reset_path(id)?;
-            self.resets.insert(id);
-        } else {
-            self.resets.remove(&id);
+            self.resets.insert(self.reset_path(id)?);
+        } else if let Ok(path) = self.reset_path(id) {
+            self.resets.remove(&path);
         }
         Ok(())
+    }
+
+    /// Stage a reset of an entry that an edit removed, which brings it back.
+    pub(crate) fn restore(&mut self, path: Vec<String>) {
+        self.resets.insert(path);
     }
 
     pub(crate) fn has_edits(&self) -> bool {
@@ -709,6 +646,11 @@ impl Draft {
                 .is_some_and(|mode| concrete_mode(&mode.fields.name))
     }
 
+    /// The opening entry at a path as an edit spells it.
+    fn opened(&self, path: &[String]) -> Option<&DraftNode> {
+        self.opening.find(path.get(self.full_path.len() - 1..)?)
+    }
+
     fn reset_path(&self, id: NodeId) -> Result<Vec<String>> {
         let mut indices = vec![];
         if !self.opening.position(id, &mut indices)
@@ -716,7 +658,7 @@ impl Draft {
         {
             bail!("Reset needs an opening configuration entry");
         }
-        let mut path = vec![self.name.clone()];
+        let mut path = self.full_path.clone();
         let mut parent = &self.opening;
         for index in indices {
             let child = &parent.children[index];
@@ -753,8 +695,15 @@ fn effective<'a>(snapshot: &'a ConfigurationSnapshot, client: &str) -> &'a [Node
         .map_or(snapshot.saved.as_slice(), Vec::as_slice)
 }
 
-fn root<'a>(nodes: &'a [Node], name: &str) -> Result<Option<&'a Node>> {
-    unique(nodes, name)
+/// The node at a path below the top level of a document.
+fn leaf<'a>(nodes: &'a [Node], path: &[String]) -> Result<Option<&'a Node>> {
+    let Some((first, rest)) = path.split_first() else {
+        bail!("An edit must name a configuration entry");
+    };
+    match unique(nodes, first)? {
+        Some(node) if !rest.is_empty() => leaf(&node.children, rest),
+        found => Ok(found),
+    }
 }
 
 fn concrete_mode(name: &str) -> bool {
@@ -840,8 +789,9 @@ fn validate_payload(node: &Node, depth: usize) -> Result<()> {
         bail!("Configuration nesting is too deep or a name is empty");
     }
     for value in node.arguments.iter().chain(node.properties.values()) {
-        if !value.is_string() && !value.is_boolean() && value.as_i64().is_none() {
-            bail!("Expected text, boolean or whole number");
+        let number = value.as_i64().is_some() || value.is_f64();
+        if !value.is_string() && !value.is_boolean() && !number {
+            bail!("Expected text, boolean or number");
         }
     }
     for child in &node.children {
@@ -857,13 +807,27 @@ impl Draft {
         self.scoped_edit(destination, Scope::Narrow)
     }
 
-    /// Whether a session cannot take an edit, because it has its effect at startup.
-    fn only_permanent(&self) -> bool {
-        let timing = match self.setting() {
+    /// When a change takes effect, as one of the texts in [`timing`]. `None` if the host does
+    /// not say so for this section.
+    pub fn timing(&self) -> Option<&str> {
+        match self.setting() {
             Some(setting) => Some(&setting.timing),
             None => self.snapshot.section_timing.get(&self.name),
-        };
-        self.name == "env" || timing.is_some_and(|timing| startup_only(timing))
+        }
+        .map(String::as_str)
+    }
+
+    /// Whether a change can only be saved, because the running session does not read it.
+    pub fn permanent_only(&self) -> bool {
+        self.timing().map_or_else(
+            || matches!(self.name.as_str(), "env" | "plugin_runners"),
+            timing::permanent_only,
+        )
+    }
+
+    /// The part of a layer that this draft edits.
+    fn project(&self, document: &[Node]) -> Result<Option<Node>> {
+        projected(document, &self.full_path)
     }
 
     /// The section with this draft's changes, or `None` without one.
@@ -876,31 +840,26 @@ impl Draft {
     }
 
     fn scoped_edit(&self, destination: Destination, scope: Scope) -> Result<Option<Edit>> {
+        if self.setting().is_some() {
+            return self.setting_edit(destination);
+        }
         let current = self.current();
         let path = vec![self.name.clone()];
-        let scalar_set = self.setting().is_some() && self.explicit.contains(&self.live.id);
         let drafted = match &self.first {
             Some(first) => first.changes()?,
             None => vec![],
         };
-        if !self.unset
-            && self.resets.is_empty()
-            && !scalar_set
-            && drafted.is_empty()
-            && current == self.original
-        {
+        if !self.unset && self.resets.is_empty() && drafted.is_empty() && current == self.original {
             return Ok(None);
         }
 
         let permanent = destination == Destination::Permanent;
-        if !permanent && self.only_permanent() {
-            bail!("This configuration setting can only be saved permanently");
-        }
+        self.check_destination(&destination)?;
         let before = self.original.as_ref().map(diff_node);
         let after = current.as_ref().map(diff_node);
         let documents = std::iter::once(self.snapshot.saved.as_slice())
             .chain(self.snapshot.clients.values().map(Vec::as_slice))
-            .map(|document| projected(document, &self.name))
+            .map(|document| self.project(document))
             .collect::<Result<Vec<_>>>()?;
         let overrides = self
             .snapshot
@@ -911,7 +870,6 @@ impl Draft {
             .collect::<Result<Vec<_>>>()?;
         let mut diff = Diff {
             permanent,
-            scalar: self.setting().is_some(),
             scope,
             reapplied: false,
             opening: &self.opening,
@@ -921,17 +879,7 @@ impl Draft {
             whole: self.whole_paths()?,
             patches: vec![],
         };
-        if self.unset
-            || (scalar_set
-                && (before != after
-                    || permanent
-                        && (diff.documents[0].as_ref() != after.as_ref()
-                            || !diff.overrides.is_empty())
-                    || !permanent
-                        && diff.documents[1..]
-                            .iter()
-                            .any(|document| document.as_ref() != after.as_ref())))
-        {
+        if self.unset && (scope == Scope::Section || !groups_entries(&path)) {
             diff.emit(&path, before.as_ref(), after.as_ref(), true)?;
         } else if scope == Scope::Section {
             if after.is_some() && (before != after || !drafted.is_empty()) {
@@ -948,8 +896,8 @@ impl Draft {
         }
         diff.check_targets(after.as_ref())?;
         let mut resets = BTreeSet::new();
-        for &id in &self.resets {
-            for mut path in expanded_paths(&self.reset_path(id)?)? {
+        for path in &self.resets {
+            for mut path in expanded_paths(path)? {
                 if self.name == "keybinds"
                     && let Some(part) = path.get(2)
                     && let Some((_, args)) = chord_path(part)?
@@ -998,10 +946,6 @@ impl Draft {
         }
         Ok(whole)
     }
-}
-
-pub(crate) fn startup_only(timing: &str) -> bool {
-    matches!(timing, "On next session start" | "On next client start")
 }
 
 fn chord_path(part: &str) -> Result<Option<(&str, Vec<Value>)>> {
@@ -1081,17 +1025,38 @@ fn diff_node(root: &Node) -> Node {
     root
 }
 
-fn projected(document: &[Node], name: &str) -> Result<Option<Node>> {
-    Ok(root(document, name)?.map(diff_node))
+fn projected(document: &[Node], path: &[String]) -> Result<Option<Node>> {
+    let found = leaf(document, path)?;
+    // Only a whole section has entries to normalize.
+    Ok(found.map(|node| match path {
+        [_] => diff_node(node),
+        _ => node.clone(),
+    }))
 }
 
 // Host map sections have a canonical display order independent of edit-record order.
-fn ordered(parent: &[String]) -> bool {
+pub(crate) fn ordered(parent: &[String]) -> bool {
     match parent.first().map(String::as_str) {
-        None | Some("env" | "themes" | "plugins" | "plugin_text_sizes" | "ui" | "web") => false,
+        None
+        | Some(
+            "env" | "themes" | "plugins" | "plugin_runners" | "plugin_text_sizes" | "terminal"
+            | "ui" | "web",
+        ) => false,
         Some("load_plugins") if parent.len() == 1 => false,
         Some("hooks" | "keybinds") => parent.len() > 2,
         _ => true,
+    }
+}
+
+/// Whether the node at this path only groups named entries. The host leaves it out without them
+/// and adds it with the first one, so a missing one is the same as an empty one.
+pub(crate) fn groups_entries(path: &[String]) -> bool {
+    match path {
+        [section] => matches!(
+            section.as_str(),
+            "env" | "hooks" | "plugin_runners" | "plugin_text_sizes" | "plugins" | "themes"
+        ),
+        _ => holds_bindings(path),
     }
 }
 
@@ -1112,7 +1077,12 @@ fn lookup<'a>(
     }
     let mut node = document.filter(|node| key(node) == *name);
     for (index, part) in tail.iter().enumerate() {
-        let parent = node.with_context(|| format!("Missing configuration ancestor of {path:?}"))?;
+        let Some(parent) = node else {
+            if index + 1 == tail.len() && groups_entries(&path[..=index]) {
+                break;
+            }
+            bail!("Missing configuration ancestor of {path:?}");
+        };
         if name == "themes" && index == 1 && parent.children.is_empty() {
             bail!("Load the full theme before editing its contents");
         }
@@ -1134,7 +1104,8 @@ fn unbound(root: Option<&Node>, path: &[String]) -> bool {
 
 /// Whether a layer has the entry at `path`, so that it can take a value the draft puts there.
 fn can_hold(root: Option<&Node>, after: Option<&Node>, path: &[String]) -> bool {
-    !entries_at(root, path).is_empty() && (!unbound(root, path) || unbound(after, path))
+    (groups_entries(path) || !entries_at(root, path).is_empty())
+        && (!unbound(root, path) || unbound(after, path))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, PartialOrd)]
@@ -1159,7 +1130,6 @@ impl Scope {
 
 struct Diff<'a> {
     permanent: bool,
-    scalar: bool,
     scope: Scope,
     /// Accept layers that already hold the value to write.
     reapplied: bool,
@@ -1183,6 +1153,10 @@ impl Diff<'_> {
         before: Option<&Node>,
         after: Option<&Node>,
     ) -> Result<()> {
+        // Write each entry on its own. The user's own file still decides the others.
+        let empty = groups_entries(path).then(|| empty_node(&path[path.len() - 1]));
+        let added = before.is_none();
+        let [before, after] = [before, after].map(|node| node.or(empty.as_ref()));
         if before == after {
             return Ok(());
         }
@@ -1199,7 +1173,7 @@ impl Diff<'_> {
         {
             return Ok(());
         }
-        if self.whole.contains(path) {
+        if self.whole.contains(path) && !added {
             return self.emit(path, before, after, true);
         }
         if before_node.arguments != after_node.arguments
@@ -1529,11 +1503,9 @@ impl Diff<'_> {
             let observed = lookup(
                 root.as_ref(),
                 path,
-                after.is_none() || insertion || self.scalar || whole_binding,
+                after.is_none() || insertion || whole_binding,
             )?;
-            // Scalar settings have explicit reconciliation intent even if the selected
-            // client has no value. Insertion of a collection entry has no such intent.
-            if insertion && observed.is_some() && !self.scalar {
+            if insertion && observed.is_some() {
                 bail!("Insertion would replace an entry in a different layer at {path:?}");
             }
             if !whole

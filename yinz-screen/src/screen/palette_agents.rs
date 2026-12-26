@@ -204,6 +204,22 @@ impl State {
     }
 }
 
+const LAUNCH_AGENT: &str = "Launch agent";
+
+/// What messages call an agent action.
+fn agent_action_label(action: &AgentAction) -> &'static str {
+    match action {
+        AgentAction::History(yinz_bus::command_palette::HistoryAction::Resume { .. }) => {
+            "Resume agent"
+        },
+        AgentAction::Duplicate { .. } => "Duplicate agent",
+        AgentAction::Fork => "Fork agent",
+        AgentAction::Prompt { .. } => "Send prompt",
+        AgentAction::CreateProject => "Create project",
+        _ => LAUNCH_AGENT,
+    }
+}
+
 impl Screen {
     pub(super) fn schedule_palette_agent_labels_tick(&self, client: ClientId) {
         let Some(state) = self.palette.command_palettes.get(&client) else {
@@ -429,7 +445,6 @@ impl Screen {
         }
         if state.agents.submitted {
             let message = "Launch already submitted; inspect agents before reopening the palette";
-            super::notify(&self.core.bus.senders, message.into());
             state.widget.set_error(message.into());
             return;
         }
@@ -451,6 +466,7 @@ impl Screen {
             state.widget.clear_error();
         }
         let prompt = state.agents.prompt_pending();
+        let label = agent_action_label(&action);
         let request = AgentRequest {
             timezone: self
                 .core
@@ -502,13 +518,7 @@ impl Screen {
             state.agents.cancel();
             state.agents.submitted = false;
             state.widget.set_busy(false);
-            super::notify(
-                &self.core.bus.senders,
-                format!("Could not request agent action: {error}"),
-            );
-            state
-                .widget
-                .set_error(format!("Could not request agent action: {error}"));
+            state.show_failure(label, &error.to_string());
             if prompt {
                 self.schedule_palette_history_tick(client);
             }
@@ -579,16 +589,11 @@ impl Screen {
                 None
             }
         });
-        let label = match state.agents.pending.as_ref().map(|(_, _, action)| action) {
-            Some(AgentAction::History(yinz_bus::command_palette::HistoryAction::Resume {
-                ..
-            })) => "Resume agent",
-            Some(AgentAction::Duplicate { .. }) => "Duplicate agent",
-            Some(AgentAction::Fork) => "Fork agent",
-            Some(AgentAction::Prompt { .. }) => "Send prompt",
-            Some(AgentAction::CreateProject) => "Create project",
-            _ => "Launch agent",
-        };
+        let label = state
+            .agents
+            .pending
+            .as_ref()
+            .map_or(LAUNCH_AGENT, |(_, _, action)| agent_action_label(action));
         let prompt = state.agents.prompt_pending();
         state.agents.cancel();
         state.widget.set_busy(false);
@@ -616,19 +621,18 @@ impl Screen {
                 }
             },
             Err(error) => {
+                state.agents.submitted = false;
+                // The archive is read in the background, not by an action the user chose.
                 if history_action.as_ref().is_none_or(|action| {
                     matches!(
                         action,
                         yinz_bus::command_palette::HistoryAction::Resume { .. }
                     )
                 }) {
-                    super::notify(
-                        &self.core.bus.senders,
-                        format!("Could not {}: {error}", label.to_lowercase()),
-                    );
+                    state.show_failure(label, &error);
+                } else {
+                    state.widget.set_error(error);
                 }
-                state.agents.submitted = false;
-                state.widget.set_error(error);
                 if prompt {
                     self.schedule_palette_history_tick(client);
                 }
@@ -711,10 +715,6 @@ impl Screen {
                 let mut message = response
                     .message
                     .unwrap_or_else(|| "Agent launch did not complete".into());
-                super::notify(
-                    &self.core.bus.senders,
-                    format!("Could not {}: {message}", label.to_lowercase()),
-                );
                 let partial = response.launch_resources.is_some() || response.spawned.is_some();
                 if let Some(resources) = response.launch_resources {
                     if let Some(cwd) = resources.cwd {
@@ -736,7 +736,7 @@ impl Screen {
                         .push_view(FIRST_VIEW + step, "Agent launch failed".into());
                     state.widget.open_text(escape_literal(&message));
                 } else {
-                    state.widget.set_error(message);
+                    state.show_failure(label, &message);
                 }
             },
         }

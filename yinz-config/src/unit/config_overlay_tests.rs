@@ -913,7 +913,7 @@ fn underline_metrics_managed_save_preserves_required_layout_fallback() {
 
     let invalid_kdl = "layout {";
     fs::write(&first, invalid_kdl).unwrap();
-    assert_refused("Kdl Deserialization Error");
+    assert_refused("Expected closing '}'");
     assert_eq!(fs::read_to_string(&first).unwrap(), invalid_kdl);
 
     fs::remove_file(&first).unwrap();

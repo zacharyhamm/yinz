@@ -2027,7 +2027,7 @@ fn attachment_reports(client: ClientId) -> Vec<ScreenInstruction> {
         I::PaletteThemeSaved {
             client,
             request: uuid::Uuid::nil(),
-            result: Ok(()),
+            result: Ok(String::new()),
         },
         I::GoToTab {
             tab: TabTarget::Number(TabNumber::new(1)),

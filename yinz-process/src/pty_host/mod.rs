@@ -103,9 +103,6 @@ pub const PTY_HOST_FLAG: &str = "--pty-host";
 /// Session names and terminal ids change when a pane is warped; this one does not.
 pub const PANE_REF_ENV_KEY: &str = "YINZ_PANE_REF";
 
-/// Used when the config says nothing. Kept here so there is one place to flip.
-pub const DEFAULT_DETACHABLE_PANES: bool = true;
-
 /// Detect the supervisor invocation without going through clap, so `main()` can
 /// branch before the logger, the cache-folder setup and the clap builder — none
 /// of which a supervisor needs, and all of which it would pay for on every pane.

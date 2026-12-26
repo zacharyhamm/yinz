@@ -596,6 +596,10 @@ fn inspect_configuration_snapshot() {
             maximum: Some(100),
             help: "Set background opacity.".into(),
             timing: "Live".into(),
+            path: vec![],
+            default: String::new(),
+            category: String::new(),
+            range: None,
         }],
         saved: vec![node("background_opacity", vec![json!(82)])],
         clients: [("7".into(), vec![effective.clone()])].into(),
@@ -619,6 +623,7 @@ fn inspect_configuration_snapshot() {
         action_children: [("NewTab".into(), vec![node("name", vec![json!("work")])])].into(),
         sections: vec!["keybinds".into(), "env".into()],
         section_timing: [("env".into(), "On next session start".into())].into(),
+        managed: vec![],
         templates: [(
             "keybinds/*".into(),
             vec![Node {
@@ -640,7 +645,9 @@ fn edit_configuration_snapshot() {
         "catalog": [{
             "name": "pane_frame_style", "label": "Pane frame style", "kind": "choice",
             "choices": ["full", "titles", "none"], "minimum": null, "maximum": null,
-            "help": "Set the pane frame style.", "timing": "Live"
+            "help": "Set the pane frame style.", "timing": "Live",
+            "path": ["ui", "pane_frame_style"], "default": "titles", "category": "Appearance",
+            "range": [-0.5, 2.0]
         }],
         "saved": [{"name": "pane_frame_style", "arguments": ["full"], "properties": {}, "children": []}],
         "clients": {
@@ -660,7 +667,8 @@ fn edit_configuration_snapshot() {
         "section_timing": {"env": "On next session start"},
         "templates": {
             "ui/pane_frames": [{"name": "rounded_corners", "arguments": [true], "properties": {}, "children": []}]
-        }
+        },
+        "managed": [["ui", "pane_frame_style"], ["keybinds"]]
     });
     let effective = node("pane_frame_style", vec![json!("titles")]);
     let expected = ConfigurationSnapshot {
@@ -674,6 +682,10 @@ fn edit_configuration_snapshot() {
             maximum: None,
             help: "Set the pane frame style.".into(),
             timing: "Live".into(),
+            path: vec!["ui".into(), "pane_frame_style".into()],
+            default: "titles".into(),
+            category: "Appearance".into(),
+            range: Some([-0.5, 2.0]),
         }],
         saved: vec![node("pane_frame_style", vec![json!("full")])],
         clients: [("42".into(), vec![effective.clone()])].into(),
@@ -700,6 +712,10 @@ fn edit_configuration_snapshot() {
         action_children: [("Run".into(), vec![node("cwd", vec![json!("/work")])])].into(),
         sections: vec!["ui".into(), "env".into()],
         section_timing: [("env".into(), "On next session start".into())].into(),
+        managed: vec![
+            vec!["ui".into(), "pane_frame_style".into()],
+            vec!["keybinds".into()],
+        ],
         templates: [(
             "ui/pane_frames".into(),
             vec![node("rounded_corners", vec![json!(true)])],

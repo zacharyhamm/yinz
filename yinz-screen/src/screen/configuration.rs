@@ -247,9 +247,7 @@ impl Screen {
         {
             self.core.stacked_pane_list.set(stacked_pane_list);
         }
-        if let Some(copy_clipboard) = copy_clipboard {
-            self.core.copy_options.clipboard = copy_clipboard;
-        }
+        self.core.copy_options.clipboard = copy_clipboard.unwrap_or_default();
         // read when they are next needed: a layout dump, a toast, the next focus change
         self.core.session_serialization = session_serialization;
         self.core.serialize_pane_viewport = serialize_pane_viewport;

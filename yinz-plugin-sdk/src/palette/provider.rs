@@ -116,6 +116,13 @@ pub enum Outcome {
         notification: String,
         view: Option<Page>,
     },
+    /// Go back to the open view `to`, a `view` from an earlier [`Request::scope`], and refresh
+    /// it with its search and selection kept. `view` then opens on top of it.
+    Return {
+        to: u64,
+        notification: Option<String>,
+        view: Option<Page>,
+    },
     Fields(Values),
     Close,
     Pending(TaskId),
@@ -539,7 +546,7 @@ impl Stage<'_> {
                 confirmation,
                 submit,
             }) => {
-                actions.extend(fields.iter().filter_map(browse));
+                actions.extend(browse(&fields));
                 View::Form {
                     title,
                     description,
@@ -562,7 +569,23 @@ impl Stage<'_> {
                 notification,
                 view: view.filter(|_| !closed).map(|v| self.page(v)),
             },
+            Outcome::Return {
+                notification: Some(notification),
+                ..
+            } if closed => Reply::Complete {
+                notification,
+                view: None,
+            },
             _ if closed => Reply::Close,
+            Outcome::Return {
+                to,
+                notification,
+                view,
+            } => Reply::Return {
+                to,
+                notification: notification.unwrap_or_default(),
+                view: view.map(|v| self.page(v)),
+            },
             Outcome::Actions(choices) => Reply::Actions {
                 actions: self.actions(choices),
             },
@@ -576,58 +599,72 @@ impl Stage<'_> {
     }
 }
 
-fn browse(field: &Field) -> Option<Choice> {
-    let (kind, label) = match field {
-        Field::Directory { label, .. } => (PickKind::Directory, label),
-        Field::Input { label, options, .. } if options.kind == "directory" => {
-            (PickKind::Directory, label)
+/// A button for each field that takes a path. It names its field if there are others to type in.
+fn browse(fields: &[Field]) -> Vec<Choice> {
+    let paths = fields.iter().filter_map(|field| match field {
+        Field::Directory { label, .. } => Some((PickKind::Directory, label, field.id())),
+        Field::Input { label, options, .. } => match options.kind.as_str() {
+            "directory" => Some((PickKind::Directory, label, field.id())),
+            "file" => Some((PickKind::File, label, field.id())),
+            _ => None,
         },
-        Field::Input { label, options, .. } if options.kind == "file" => (PickKind::File, label),
-        _ => return None,
-    };
-    let id = field.id().to_owned();
-    Some(Choice::new(
-        &format!("browse:{id}"),
-        &format!("Browse… ({label})"),
-        move |h, mut request| {
-            let id = id.clone();
-            let mut values = request.values.take().unwrap_or_default();
-            let roots = values
-                .get(&id)
-                .and_then(|path| match kind {
-                    PickKind::Directory => Some(path.as_str()),
-                    PickKind::File => path.rfind('/').map(|end| &path[..=end]),
-                })
-                .filter(|s| !s.is_empty())
-                .map(|s| vec![s.into()]);
-            // Users see the picker's own words. Only the returned copy loses its prefix.
-            request.suspend(h, true).map_err(Error::into_user)?;
-            h.pick(
-                PickOptions {
-                    kind,
-                    roots,
-                    extensions: None,
-                    hidden: None,
-                    timeout_ms: None,
-                },
-                move |h, result| {
-                    request.finish(
-                        h,
-                        result
-                            .map(|path| {
-                                if let Some(path) = path {
-                                    values.insert(id, path);
-                                }
-                                Outcome::Fields(values)
-                            })
-                            .map_err(Error::Message),
-                    )
-                },
-            )
-            .map(Outcome::Pending)
-            .map_err(Error::into_user)
-        },
-    ))
+        _ => None,
+    });
+    let typed = fields
+        .iter()
+        .filter(|field| !matches!(field, Field::Choice { .. }));
+    let named = typed.count() > 1;
+    paths
+        .map(|(kind, label, id)| {
+            let button = if named {
+                format!("Browse… ({label})")
+            } else {
+                "Browse…".into()
+            };
+            browse_button(kind, &button, id.to_owned())
+        })
+        .collect()
+}
+
+fn browse_button(kind: PickKind, label: &str, id: String) -> Choice {
+    Choice::new(&format!("browse:{id}"), label, move |h, mut request| {
+        let id = id.clone();
+        let mut values = request.values.take().unwrap_or_default();
+        let roots = values
+            .get(&id)
+            .and_then(|path| match kind {
+                PickKind::Directory => Some(path.as_str()),
+                PickKind::File => path.rfind('/').map(|end| &path[..=end]),
+            })
+            .filter(|s| !s.is_empty())
+            .map(|s| vec![s.into()]);
+        // Users see the picker's own words. Only the returned copy loses its prefix.
+        request.suspend(h, true).map_err(Error::into_user)?;
+        h.pick(
+            PickOptions {
+                kind,
+                roots,
+                extensions: None,
+                hidden: None,
+                timeout_ms: None,
+            },
+            move |h, result| {
+                request.finish(
+                    h,
+                    result
+                        .map(|path| {
+                            if let Some(path) = path {
+                                values.insert(id, path);
+                            }
+                            Outcome::Fields(values)
+                        })
+                        .map_err(Error::Message),
+                )
+            },
+        )
+        .map(Outcome::Pending)
+        .map_err(Error::into_user)
+    })
 }
 
 type Hook = (Actor, Cleanup);

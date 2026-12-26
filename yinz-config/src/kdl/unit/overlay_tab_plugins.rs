@@ -58,6 +58,12 @@ fn invalid_entries_and_resolved_duplicates_have_diagnostics() {
     ] {
         assert!(Config::from_kdl(text, None).is_err(), "{text}");
     }
+    let missing = r#"overlay_tab_plugins { "file:/gone/plugin.kdl"; }"#;
+    let error = Config::from_kdl(missing, None).unwrap_err();
+    let error = crate::editor::validation_error(error);
+    let expected = "Cannot use the overlay tab file:/gone/plugin.kdl: \
+        failed to find the plugin '/gone/plugin.kdl'";
+    assert!(error.starts_with(expected), "{error}");
 }
 
 #[test]

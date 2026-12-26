@@ -655,7 +655,7 @@ context_menu {
 
 // Background opacity for Agent, the command palette and translucent overlays (default: 85%).
 // Text and controls remain opaque. 0 is clear; 100 is solid.
-background_opacity "85%"
+background_opacity 85
  
 // Enable or disable the rendering of styled and colored underlines (undercurl).
 // May need to be disabled for certain unsupported terminals

@@ -142,15 +142,15 @@ const ENV: Kind = Kind {
     nested_ordered: false,
 };
 
-const UI: Kind = Kind {
-    root: "ui",
-    names: &["pane_frames"],
-    fields: &[""],
+const PLUGIN_RUNNERS: Kind = Kind {
+    root: "plugin_runners",
+    names: &["a", "b", "c"],
+    fields: &["\"one\"", "\"two\"", "\"one\" \"run\""],
     nested: &[
-        "rounded_corners true",
-        "rounded_corners false",
-        "hide_session_name true",
-        "hide_session_name false",
+        "env { A \"1\"; }",
+        "env { A \"2\"; B \"1\"; }",
+        "env { A \"3\"; }",
+        "env { }",
     ],
     ordered: false,
     nested_ordered: false,
@@ -159,6 +159,11 @@ const UI: Kind = Kind {
 impl Kind {
     fn binds(&self) -> bool {
         self.root == "keybinds"
+    }
+
+    /// Whether a session refuses these edits.
+    fn permanent_only(&self) -> bool {
+        ["env", "plugin_runners"].contains(&self.root)
     }
 
     fn name(&self, random: &mut Random) -> String {
@@ -268,7 +273,9 @@ impl Kind {
             },
             5 | 6 if !self.nested.is_empty() => {
                 let child = self.nested(random);
-                let target = random.below(nested.len() + 1);
+                // A runner has one block of variables, so another one takes its place.
+                let single = self.root == "plugin_runners" && !nested.is_empty();
+                let target = random.below(nested.len() + usize::from(!single));
                 let staged = match nested.get(target) {
                     Some(old) => draft.stage_replace(old.id(), child),
                     None => draft.stage_insert(id, nested.len(), child),
@@ -479,11 +486,11 @@ fn check(
                 let respelled = kind.root == "load_plugins"
                     && fact.0[1] == "file:///a/plugin.kdl"
                     && old_facts.keys().any(|(path, _)| fact.0.starts_with(path));
-                // The host keeps this node only around a flag that is set.
-                let frames = fact.0 == ["ui", "pane_frames"];
+                // The host keeps this node only around a variable.
+                let empty = kind.root == "plugin_runners" && fact.0.len() == 3;
                 let new = new_facts.get(fact);
                 assert!(
-                    respelled || frames || new == edited,
+                    respelled || empty || new == edited,
                     "{fact:?} is lost: {}",
                     case()
                 );
@@ -562,7 +569,7 @@ fn interfere(kind: Kind, host: &mut Host, random: &mut Random) {
     for _ in 0..random.below(3) {
         let mut draft = host.draft(kind.root);
         kind.edit(&mut draft, random);
-        let session = kind.root != "env" && !random.one_in(3);
+        let session = !kind.permanent_only() && !random.one_in(3);
         let destination = BOTH[usize::from(!session)].clone();
         if let Ok(commit) = host.try_commit(&draft, destination) {
             host.write(&commit.into_edit());
@@ -611,7 +618,7 @@ fn check_drafts(kind: Kind, seeds: std::ops::Range<u64>) {
                 draft = draft.rebase(Rc::new(host.inspect())).unwrap();
             }
             for destination in BOTH {
-                if kind.root == "env" && destination == Destination::Session {
+                if kind.permanent_only() && destination == Destination::Session {
                     continue;
                 }
                 let case = format!("{} {seed} {reloaded} {destination:?}", kind.root);
@@ -685,5 +692,5 @@ seeded! {
     hooks: HOOKS,
     key_bindings: KEYBINDS,
     environment: ENV,
-    frames: UI,
+    plugin_runners: PLUGIN_RUNNERS,
 }

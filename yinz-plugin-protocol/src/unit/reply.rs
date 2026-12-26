@@ -1719,6 +1719,10 @@ fn sdk_configuration_snapshots_keep_typed_nodes_and_open_json() {
             maximum: Some(100),
             help: "value".into(),
             timing: "Live".into(),
+            path: vec![],
+            default: String::new(),
+            category: String::new(),
+            range: None,
         }],
         saved: vec![node("simple")],
         clients: [("7".into(), vec![node("client")])].into(),
@@ -1737,6 +1741,7 @@ fn sdk_configuration_snapshots_keep_typed_nodes_and_open_json() {
         action_children: [("Action".into(), vec![node("child")])].into(),
         sections: vec!["ui".into()],
         section_timing: [("ui".into(), "Live".into())].into(),
+        managed: vec![],
         templates: [(
             "ui/*".into(),
             vec![yinz_types::configuration::Node {
@@ -1795,6 +1800,19 @@ fn sdk_configuration_snapshots_keep_typed_nodes_and_open_json() {
         invalid(&command, wire);
         let mut wire = older.clone();
         wire["catalog"][0] = without(wire["catalog"][0].clone(), "minimum");
+        invalid(&command, wire);
+        for (key, value) in [
+            ("path", json!("opacity")),
+            ("default", json!(82)),
+            ("category", json!(["Appearance"])),
+            ("range", json!([0.5])),
+        ] {
+            let mut wire = older.clone();
+            wire["catalog"][0][key] = value;
+            invalid(&command, wire);
+        }
+        let mut wire = older.clone();
+        wire["managed"] = json!(["opacity"]);
         invalid(&command, wire);
     }
     canonical["overrides"] = json!([{"reset":true,"path":["opacity"],"node":null}]);

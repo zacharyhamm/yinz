@@ -220,6 +220,61 @@ fn palette_completion_validates_text_views_and_releases_handles() {
 }
 
 #[test]
+fn a_return_omits_what_it_does_not_have_and_validates_the_rest() {
+    let back = |notification: &str, view| Reply::Return {
+        to: 3,
+        notification: notification.into(),
+        view,
+    };
+    let text = |text: &str| View::Text {
+        title: "Result".into(),
+        text: text.into(),
+    };
+    let form: View = serde_json::from_value(serde_json::json!({
+        "type": "form", "title": "Next", "fields": [], "submitLabel": "Save", "handle": "submit",
+        "actions": [{"id": "reset", "label": "Reset", "handle": "secondary"}]
+    }))
+    .unwrap();
+    for (reply, wire, handles) in [
+        (
+            back("", None),
+            serde_json::json!({"type": "return", "to": 3}),
+            &[][..],
+        ),
+        (
+            back("Saved", None),
+            serde_json::json!({"type": "return", "to": 3, "notification": "Saved"}),
+            &[],
+        ),
+        (
+            back("", Some(form.clone())),
+            serde_json::json!({"type": "return", "to": 3, "view": form}),
+            &["submit", "secondary"],
+        ),
+    ] {
+        reply.validate().unwrap();
+        assert_eq!(serde_json::to_value(&reply).unwrap(), wire);
+        assert_eq!(serde_json::from_value::<Reply>(wire).unwrap(), reply);
+        assert_eq!(reply.handles(), handles);
+    }
+    for refused in [
+        back("  ", None),
+        back("bad\ntext", None),
+        back(&"x".repeat(MAX_DISPLAY_BYTES), None),
+        back("Saved", Some(text("\x1b"))),
+    ] {
+        assert!(refused.validate().is_err(), "{refused:?}");
+    }
+    for wire in [
+        serde_json::json!({"type": "return"}),
+        serde_json::json!({"type": "return", "to": -1}),
+        serde_json::json!({"type": "return", "to": 3, "notice": "Saved"}),
+    ] {
+        assert!(serde_json::from_value::<Reply>(wire).is_err());
+    }
+}
+
+#[test]
 fn form_secondary_callbacks_are_validated_and_released() {
     let mut reply: Reply = serde_json::from_value(serde_json::json!({
         "type": "view", "view": {"type": "form", "title": "Create", "submitLabel": "Create",
@@ -331,6 +386,7 @@ fn table_round_trip_defaults_shapes_and_limits() {
         header: "Subject".into(),
         width: None,
         max_lines: 3,
+        ..Default::default()
     };
     assert!(validate_table(&[flexible.clone(), flexible.clone()], &[]).is_err());
     assert!(validate_table(

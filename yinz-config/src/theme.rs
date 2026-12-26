@@ -26,14 +26,46 @@ impl UiConfig {
 pub struct FrameConfig {
     pub rounded_corners: bool,
     pub hide_session_name: bool,
+    /// The flags above that are off because a file says so, not because it leaves them out.
+    #[serde(default)]
+    pub(crate) turned_off: FrameFlags,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Deserialize, Serialize)]
+pub(crate) struct FrameFlags {
+    rounded_corners: bool,
+    hide_session_name: bool,
 }
 
 impl FrameConfig {
+    pub(crate) fn new(rounded_corners: Option<bool>, hide_session_name: Option<bool>) -> Self {
+        Self {
+            rounded_corners: rounded_corners == Some(true),
+            hide_session_name: hide_session_name == Some(true),
+            turned_off: FrameFlags {
+                rounded_corners: rounded_corners == Some(false),
+                hide_session_name: hide_session_name == Some(false),
+            },
+        }
+    }
+
+    /// `rounded_corners` and `hide_session_name` as configured, `None` where a flag is unset.
+    pub(crate) fn configured(&self) -> (Option<bool>, Option<bool>) {
+        let flag = |on: bool, off: bool| (on || off).then_some(on);
+        (
+            flag(self.rounded_corners, self.turned_off.rounded_corners),
+            flag(self.hide_session_name, self.turned_off.hide_session_name),
+        )
+    }
+
+    /// `other` changes only the flags it sets.
     pub fn merge(&self, other: FrameConfig) -> Self {
-        let mut merged = *self;
-        merged.rounded_corners = other.rounded_corners;
-        merged.hide_session_name = other.hide_session_name;
-        merged
+        let (rounded_corners, hide_session_name) = self.configured();
+        let (other_corners, other_name) = other.configured();
+        Self::new(
+            other_corners.or(rounded_corners),
+            other_name.or(hide_session_name),
+        )
     }
 }
 

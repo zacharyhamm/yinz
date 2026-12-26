@@ -6,6 +6,8 @@ use std::time::Duration;
 use yinz_types::internal_ids::{PluginId, SessionName};
 use yinz_types::keys::{BareKey, KeyWithModifier};
 
+mod replies;
+
 const CLIENT: ClientId = ClientId::new(1);
 const SIZE: Size = Size { cols: 80, rows: 24 };
 
@@ -1526,13 +1528,9 @@ fn palette_rejects_directional_splits_without_losing_input() {
                 }
                 palette_key(&mut screen, BareKey::Enter);
                 assert!(screen.palette.command_palettes.contains_key(&CLIENT));
-                assert!(matches!(
-                    receiver.try_recv().unwrap().0,
-                    ScreenInstruction::Notify(..)
-                ));
+                assert!(receiver.try_recv().is_err(), "the palette says it");
                 let mut grid = grid_for_render_snapshot(SIZE);
                 let rendered = render_frame_into(&mut screen, &renders, CLIENT, &mut grid);
-                // The footer clips the full error to the palette width.
                 assert!(
                     rendered.contains("splits require a tiled pane"),
                     "{rendered}"
@@ -1609,7 +1607,7 @@ fn palette_rechecks_directional_splits_before_dispatch() {
             assert!(matches!(
                 receiver.try_recv().unwrap().0,
                 ScreenInstruction::Notify(message, None, None, None)
-                    if message == "Directional splits require a tiled pane with floating panes hidden."
+                    if message == "Test action: Directional splits require a tiled pane with floating panes hidden."
             ));
             assert!(pty_receiver.try_recv().is_err());
         }
@@ -1767,11 +1765,14 @@ fn palette_never_retargets_a_vanished_origin_or_destination() {
     tab.close_pane(PaneId::Terminal(TerminalId::new(1)), false, None);
     palette_key(&mut screen, BareKey::Down);
     palette_key(&mut screen, BareKey::Enter);
-    assert!(matches!(
-        receiver.try_recv().unwrap().0,
-        ScreenInstruction::Notify(..)
-    ));
-    assert!(screen.palette.command_palettes.contains_key(&CLIENT));
+    let renders = screen_wired_to_server(&mut screen);
+    let mut grid = grid_for_render_snapshot(SIZE);
+    let frame = render_frame_into(&mut screen, &renders, CLIENT, &mut grid);
+    assert!(
+        frame.contains("Close pane: Target no longer exists"),
+        "{frame}"
+    );
+    assert!(receiver.try_recv().is_err(), "the palette says it");
     assert_eq!(screen.get_active_pane_id(&CLIENT), Some(other));
     screen.dispatch_command_palette_action(
         PaneId::Terminal(TerminalId::new(1)),
@@ -2897,7 +2898,8 @@ fn plugin_palette_rejects_obsolete_work_and_scopes_close_to_its_opening_with_sou
     screen.command_palette_handles_input(&None, b"paste", false, CLIENT);
     let snapshot = render_frame_into(&mut screen, &receiver, CLIENT, &mut grid);
     assert!(snapshot.contains("Semantic result"), "{snapshot}");
-    assert!(snapshot.contains("Loading"), "{snapshot}");
+    assert!(snapshot.contains("Searching…"), "{snapshot}");
+    assert!(!snapshot.contains("Loading"), "{snapshot}");
     assert!(!requests.try_iter().any(|(request, _)| matches!(
         request,
         PluginInstruction::PluginPalette(Delivery {
@@ -3091,7 +3093,13 @@ fn plugin_palette_sections_sort_by_title_then_owner_and_timeout_independently_wi
     );
     screen.command_palette_handles_input(&None, b"x", false, CLIENT);
     let snapshot = render_frame_into(&mut screen, &receiver, CLIENT, &mut grid);
-    assert!(snapshot.contains("Loading"), "{snapshot}");
+    // Static rows are filtered here, so none are left while the plugins answer.
+    let searching = if static_actions {
+        "Loading"
+    } else {
+        "Searching"
+    };
+    assert!(snapshot.contains(searching), "{snapshot}");
     screen.command_palette_handles_input(
         &Some(KeyWithModifier::new(BareKey::Esc)),
         &[],
@@ -3113,7 +3121,7 @@ fn plugin_palette_sections_sort_by_title_then_owner_and_timeout_independently_wi
     )));
     assert!(!screen.palette.command_palettes.contains_key(&CLIENT));
     let snapshot = render_frame_into(&mut screen, &receiver, CLIENT, &mut grid);
-    assert!(!snapshot.contains("Loading"), "{snapshot}");
+    assert!(!snapshot.contains(searching), "{snapshot}");
 }
 
 #[test]
@@ -4502,8 +4510,7 @@ fn live_agent_focus_marker_tracks_each_client_and_excludes_peer_sessions() {
                 let widget = screen.palette.command_palettes[&client].widget();
                 let selected = &widget.selected_entry().unwrap().id;
                 assert!(widget.agent_presentations()[selected].focused);
-                assert!(widget.agent_picker());
-                assert!(widget.metadata().is_none(), "keep the agent list open");
+                assert!(widget.agent_picker(), "keep the agent list open");
             }
         }
         // Refresh uses current focus, rather than the pane captured on opening.
@@ -4525,7 +4532,6 @@ fn live_agent_focus_marker_tracks_each_client_and_excludes_peer_sessions() {
             assert!(widget.query().is_empty());
             assert!(widget.agent_presentations()[selected].focused);
             assert!(widget.agent_picker());
-            assert!(widget.metadata().is_none());
         }
         screen
             .core
@@ -5849,11 +5855,40 @@ fn native_theme_form_preserves_literal_name_and_saves_raw_value() {
     let frame = render_frame_into(&mut screen, &receiver, CLIENT, &mut grid);
     assert!(frame.contains(&format!("Apply theme {name}")), "{frame}");
     palette_key(&mut screen, BareKey::Enter);
-    palette_key(&mut screen, BareKey::Enter);
     assert!(receiver.try_iter().any(|(instruction, _)| matches!(
         instruction,
-        ServerInstruction::SavePaletteTheme { name: saved, .. } if saved == name
+        ServerInstruction::SavePaletteTheme { name: saved, permanent: false, .. } if saved == name
     )));
+}
+
+#[test]
+fn a_theme_page_has_a_button_for_each_place_to_save_it() {
+    for (down, saved) in [(0, false), (1, true)] {
+        let mut screen = theme_screen();
+        let receiver = screen_wired_to_server(&mut screen);
+        let mut grid = grid_for_render_snapshot(SIZE);
+        open_themes(&mut screen);
+        let frame = render_frame_into(&mut screen, &receiver, CLIENT, &mut grid);
+        assert!(frame.contains("Enter Choose"), "{frame}");
+        palette_key(&mut screen, BareKey::Enter);
+        let frame = render_frame_into(&mut screen, &receiver, CLIENT, &mut grid);
+        for button in ["[ Apply to this session ]", "[ Save permanently ]"] {
+            assert!(frame.contains(button), "{frame}");
+        }
+        assert!(!frame.contains("Destination"), "{frame}");
+        for _ in 0..down {
+            palette_key(&mut screen, BareKey::Down);
+        }
+        palette_key(&mut screen, BareKey::Enter);
+        let permanent: Vec<_> = receiver
+            .try_iter()
+            .filter_map(|(instruction, _)| match instruction {
+                ServerInstruction::SavePaletteTheme { permanent, .. } => Some(permanent),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(permanent, [saved]);
+    }
 }
 
 #[test]
@@ -5948,7 +5983,7 @@ fn theme_preview_disconnect_reload_and_failed_save() {
             _ => None,
         })
         .unwrap();
-    screen.palette_theme_saved(CLIENT, uuid::Uuid::new_v4(), Ok(()));
+    screen.palette_theme_saved(CLIENT, uuid::Uuid::new_v4(), Ok("Theme: other".into()));
     assert!(screen.palette.theme_preview.is_some());
     screen.palette_theme_saved(CLIENT, request, Err("disk is read-only".into()));
     let mut grid = grid_for_render_snapshot(SIZE);
@@ -7731,6 +7766,7 @@ fn palette_completion_notifications_are_scoped_and_readable() {
         ] {
             let mut screen = screen();
             let notifications = palette_actions_receiver(&mut screen);
+            let renders = screen_wired_to_server(&mut screen);
             let (sender, requests) = channels::unbounded();
             screen.core.bus.senders.to_plugin = Some(SenderWithContext::new(sender));
             let owner = Owner {
@@ -7896,14 +7932,28 @@ fn palette_completion_notifications_are_scoped_and_readable() {
                 "view" if !early_close => None,
                 "custom" => Some("Report saved"),
                 "form" => Some("Completed: Edit report-file"),
-                "form-error" => Some("Could not edit report-file: Disk full"),
+                "form-error" => Some("Edit report-file: Disk full"),
                 "nested" => Some("Completed: Export report-file"),
-                "nested-error" => Some("Could not export report-file: Disk full"),
-                "invalid" => Some("Could not save report-file: Palette labels and IDs must be nonempty text without controls"),
-                "oversized" => Some("Could not save report-file: Palette display data exceeds 256 KiB"),
-                "error" => Some("Could not save report-file: Disk full"),
+                "nested-error" => Some("Export report-file: Disk full"),
+                "invalid" => Some("Save report-file: Palette labels and IDs must be nonempty text without controls"),
+                "oversized" => Some("Save report-file: Palette display data exceeds 256 KiB"),
+                "error" => Some("Save report-file: Disk full"),
                 _ => Some("Completed: Save report-file"),
             };
+            // An open palette is the only place that says why its action failed.
+            let failed = expected.filter(|text| !early_close && text.contains("report-file: "));
+            let expected = expected.filter(|_| failed.is_none());
+            if let Some(failed) = failed {
+                let mut grid = grid_for_render_snapshot(SIZE);
+                let frame = render_frame_into(&mut screen, &renders, CLIENT, &mut grid);
+                // An open form has its name at the top, so the message does not repeat it.
+                let shown = match kind {
+                    "form-error" => "Disk full",
+                    _ => failed,
+                };
+                assert!(shows_in_words(&frame, shown), "{kind}: {frame}");
+                assert!(kind != "form-error" || !shows_in_words(&frame, failed));
+            }
             assert_eq!(
                 messages,
                 expected.into_iter().map(str::to_owned).collect::<Vec<_>>(),
@@ -8086,7 +8136,7 @@ fn palette_nonzero_completion_without_message_does_not_focus_or_report_success()
     }
     assert!(
         matches!(receiver.recv_timeout(Duration::from_secs(5)).unwrap().0,
-        ScreenInstruction::Notify(message, ..) if message.starts_with("Could not float/embed pane:"))
+        ScreenInstruction::Notify(message, ..) if message.starts_with("Float/embed pane:"))
     );
     assert!(receiver.try_recv().is_err());
 }
@@ -9196,7 +9246,7 @@ fn agent_prompt_retries_keep_identity_and_unsuccessful_submissions_restart_polli
         let error = match failure {
             "error" => "Uncertain peer reply",
             "rejected" => "Rejected",
-            "dispatch" => "Could not request agent action",
+            "dispatch" => "Send prompt:",
             _ => "",
         };
         assert!(before.contains(error), "{failure}: {before}");
@@ -10026,6 +10076,7 @@ fn plugin_table_refresh_validates_shape_and_preserves_original_handle() {
                     header: "Subject".into(),
                     width: None,
                     max_lines: 3,
+                    ..Default::default()
                 }],
                 actions: vec![],
             },
@@ -10529,6 +10580,22 @@ impl SourceView {
             .selected_entry()
             .map(|entry| entry.label.clone())
     }
+}
+
+/// Whether the palette in `frame` shows `text`, which can wrap at a space.
+fn shows_in_words(frame: &str, text: &str) -> bool {
+    let words = |text: &str| {
+        text.split(|c: char| c.is_whitespace() || c == '│')
+            .filter(|word| !word.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let rows: Vec<_> = frame
+        .lines()
+        .filter_map(|line| line.split_once('│'))
+        .map(|(_, row)| row)
+        .collect();
+    words(&rows.join(" ")).contains(&words(text))
 }
 
 fn source_action(id: &str, number: usize) -> yinz_types::command_palette::Action {
@@ -11437,8 +11504,8 @@ fn open_sessions_searches_for_text_typed_while_loading() {
     view.paint();
     assert_eq!(view.enter(), None, "this row does not answer the search");
     let number = view.reply(&["work"]);
+    assert_eq!(view.executed().0, format!("work#{number}"));
     assert_palette_query(&view.paint(), "wor");
-    assert_eq!(view.enter(), Some(format!("work#{number}")));
 }
 
 #[test]

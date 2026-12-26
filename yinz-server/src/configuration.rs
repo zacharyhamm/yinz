@@ -12,11 +12,13 @@ use yinz_config::screen_config::ApplicationThemeConfig;
 use yinz_types::cli::{KeyBinding, KeyBindings};
 use yinz_types::configuration::{Node, Patch};
 use yinz_types::input::native_terminal::TerminalConfig;
+use yinz_types::input::options::DEFAULT_LOCKED_ESCAPE_TIMEOUT;
 use yinz_types::input::plugins::PluginAliases;
 use yinz_types::keys::KeyWithModifier;
 
 #[path = "configuration_editor.rs"]
 mod configuration_editor;
+pub(crate) use configuration_editor::saves_window_settings;
 
 fn validate_unsaved_native_settings(
     current: &Config,
@@ -24,16 +26,13 @@ fn validate_unsaved_native_settings(
     saved_terminal_changes: &[&str],
 ) -> Result<()> {
     let mut changed = saved_terminal_changes.to_vec();
-    if current.terminal.font_ligatures.unwrap_or(true)
-        != requested.terminal.font_ligatures.unwrap_or(true)
-    {
+    if current.terminal.ligatures_enabled() != requested.terminal.ligatures_enabled() {
         changed.push("ligatures/font_ligatures");
     }
-    if current.terminal.cell_width.unwrap_or(1.0) != requested.terminal.cell_width.unwrap_or(1.0) {
+    if current.terminal.cell_width_or_default() != requested.terminal.cell_width_or_default() {
         changed.push("cell_width");
     }
-    if current.terminal.line_height.unwrap_or(1.0) != requested.terminal.line_height.unwrap_or(1.0)
-    {
+    if current.terminal.line_height_or_default() != requested.terminal.line_height_or_default() {
         changed.push("line_height");
     }
     if current.terminal.baseline_offset.unwrap_or(0)
@@ -147,7 +146,7 @@ fn changed_saved_terminal_settings(
 ) -> impl Iterator<Item = &'static str> {
     let cursor_trail = requested
         .cursor_trail
-        .filter(|value| *value != current.cursor_trail.unwrap_or(true))
+        .filter(|value| *value != current.cursor_trail_enabled())
         .map(|_| "cursor_trail");
     let cursor_unfocused_hollow = requested
         .cursor_unfocused_hollow
@@ -808,10 +807,8 @@ impl SessionConfiguration {
                     .options
                     .locked_escape_timeout_ms
             })
-            .unwrap_or(yinz_types::units::ElapsedMillis::new(
-                locked_escape::DEFAULT_LOCKED_ESCAPE_TIMEOUT_MS,
-            ));
-        Duration::from_millis((millis).get())
+            .unwrap_or(DEFAULT_LOCKED_ESCAPE_TIMEOUT);
+        Duration::from_millis(millis.get())
     }
     pub fn get_client_configuration(&self, client_id: &ClientId) -> Config {
         if let Some(config) = self.editor_effective.get(client_id) {

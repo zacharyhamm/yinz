@@ -150,7 +150,7 @@ fn dragging_back_to_the_anchor_inside_a_wide_character_leaves_no_selection() {
 }
 
 #[test]
-fn form_labels_and_button_padding_are_selectable_but_controls_capture() {
+fn form_labels_and_buttons_are_selectable_but_fields_capture() {
     let mut palette = CommandPalette::default();
     palette.open_form(Form::new(
         "form".into(),
@@ -171,8 +171,8 @@ fn form_labels_and_button_padding_are_selectable_but_controls_capture() {
     let button = locate(&chunks, "Save");
     assert!(!palette.mouse_control(&layout, label));
     assert!(palette.mouse_control(&layout, input));
-    assert!(palette.mouse_control(&layout, button));
-    assert!(!palette.mouse_control(&layout, offset(button, 8)));
+    // A button acts on release, so its text can be selected.
+    assert!(!palette.mouse_control(&layout, button));
 }
 
 #[test]

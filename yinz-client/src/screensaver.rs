@@ -12,7 +12,9 @@ use std::time::{Duration, Instant};
 use yinz_config::config::Config;
 use yinz_key_codec::vendored::termwiz::input::InputEvent;
 use yinz_runtime::errors::prelude::*;
-use yinz_types::input::options::Options;
+use yinz_types::input::options::{
+    Options, DEFAULT_SCREENSAVER, DEFAULT_SCREENSAVER_IDLE_TIMEOUT_SECS,
+};
 use yinz_types::pane_size::Size;
 
 const LOOP_PAUSE: Duration = Duration::from_secs(3);
@@ -74,7 +76,7 @@ pub(crate) struct Screensaver {
 
 impl Screensaver {
     pub fn new(config: &Config, options: &Options) -> Option<Self> {
-        if !options.screensaver.unwrap_or(true) {
+        if !options.screensaver.unwrap_or(DEFAULT_SCREENSAVER) {
             return None;
         }
         let now = Instant::now();
@@ -84,7 +86,10 @@ impl Screensaver {
                 sleeping: false,
             })),
             timeout: Duration::from_secs(u64::from(
-                options.screensaver_idle_timeout.unwrap_or(60).max(1),
+                options
+                    .screensaver_idle_timeout
+                    .unwrap_or(DEFAULT_SCREENSAVER_IDLE_TIMEOUT_SECS)
+                    .max(1),
             )),
             config: config.clone(),
             options: options.clone(),

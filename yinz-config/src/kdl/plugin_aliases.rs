@@ -126,7 +126,25 @@ pub fn from_kdl(kdl_plugin_aliases: &KdlNode) -> Result<PluginAliases, ConfigErr
                 ))
                 .into());
             };
-            let configuration = KdlLayoutParser::parse_plugin_user_configuration(alias_definition)?;
+            let mut configuration =
+                KdlLayoutParser::parse_plugin_user_configuration(alias_definition)?;
+            // `title` is dropped because actions use it to name a pane. An alias opens no pane, so
+            // here it is an option of the plugin, such as the title of the web app.
+            let title = alias_definition
+                .children()
+                .and_then(|children| children.get("title")?.get(0))
+                .or_else(|| alias_definition.get("title"))
+                .and_then(|entry| match entry.value() {
+                    KdlValue::Null => None,
+                    KdlValue::Bool(value) => Some(value.to_string()),
+                    value => value
+                        .as_string()
+                        .map(str::to_owned)
+                        .or_else(|| value.as_i64().map(|number| number.to_string())),
+                });
+            if let Some(title) = title {
+                configuration.insert("title", title);
+            }
             let initial_cwd = property("cwd")?.map(PathBuf::from);
             aliases.insert(
                 alias_name.to_owned(),

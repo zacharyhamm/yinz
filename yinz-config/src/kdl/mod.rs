@@ -1042,7 +1042,9 @@ fn kdl_layout_error(kdl_error: kdl::KdlError, file_name: String, raw_layout: &st
             "- Missing an equal sign (=) between node arguments on a title line. eg. argument=\"value\"",
             "- Found an extraneous equal sign (=) between node child arguments and their values. eg. { argument=\"value\" }")
         },
-        _ => String::from(kdl_error.help.unwrap_or("Kdl Deserialization Error")),
+        _ => kdl_error
+            .help
+            .map_or_else(|| kdl_error.to_string(), String::from),
     };
     let kdl_error = KdlError {
         error_message,
@@ -1667,45 +1669,34 @@ impl UiConfig {
     pub fn from_kdl(kdl_ui_config: &KdlNode) -> Result<UiConfig, ConfigError> {
         let mut ui_config = UiConfig::default();
         if let Some(pane_frames) = kdl_get_child!(kdl_ui_config, "pane_frames") {
-            let rounded_corners =
-                kdl_children_property_first_arg_as_bool!(pane_frames, "rounded_corners")
-                    .unwrap_or(false);
-            let hide_session_name =
-                kdl_get_child_entry_bool_value!(pane_frames, "hide_session_name").unwrap_or(false);
-            let frame_config = FrameConfig {
-                rounded_corners,
-                hide_session_name,
-            };
-            ui_config.pane_frames = frame_config;
+            ui_config.pane_frames = FrameConfig::new(
+                kdl_children_property_first_arg_as_bool!(pane_frames, "rounded_corners"),
+                kdl_get_child_entry_bool_value!(pane_frames, "hide_session_name"),
+            );
         }
         Ok(ui_config)
     }
     pub fn to_kdl(&self) -> Option<KdlNode> {
+        let (rounded_corners, hide_session_name) = self.pane_frames.configured();
+        let mut frame_config = KdlDocument::new();
+        for (name, value) in [
+            ("rounded_corners", rounded_corners),
+            ("hide_session_name", hide_session_name),
+        ] {
+            if let Some(value) = value {
+                let mut flag = KdlNode::new(name);
+                flag.push(KdlValue::Bool(value));
+                frame_config.nodes_mut().push(flag);
+            }
+        }
+        if frame_config.nodes().is_empty() {
+            return None;
+        }
+        let mut pane_frames = KdlNode::new("pane_frames");
+        pane_frames.set_children(frame_config);
         let mut ui_config = KdlNode::new("ui");
-        let mut ui_config_children = KdlDocument::new();
-        let mut frame_config = KdlNode::new("pane_frames");
-        let mut frame_config_children = KdlDocument::new();
-        let mut has_ui_config = false;
-        if self.pane_frames.rounded_corners {
-            has_ui_config = true;
-            let mut rounded_corners = KdlNode::new("rounded_corners");
-            rounded_corners.push(KdlValue::Bool(true));
-            frame_config_children.nodes_mut().push(rounded_corners);
-        }
-        if self.pane_frames.hide_session_name {
-            has_ui_config = true;
-            let mut hide_session_name = KdlNode::new("hide_session_name");
-            hide_session_name.push(KdlValue::Bool(true));
-            frame_config_children.nodes_mut().push(hide_session_name);
-        }
-        if has_ui_config {
-            frame_config.set_children(frame_config_children);
-            ui_config_children.nodes_mut().push(frame_config);
-            ui_config.set_children(ui_config_children);
-            Some(ui_config)
-        } else {
-            None
-        }
+        ui_config.ensure_children().nodes_mut().push(pane_frames);
+        Some(ui_config)
     }
 }
 

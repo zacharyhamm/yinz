@@ -140,33 +140,6 @@ fn plugin_alias_replay_control() {
 }
 
 #[test]
-fn catalog_covers_and_validates_every_option() {
-    let fields = serde_json::to_value(yinz_types::input::options::Options::default()).unwrap();
-    let catalog = catalog();
-    assert_eq!(fields.as_object().unwrap().len(), catalog.len());
-    for setting in catalog {
-        if setting.name == "disable_splash_screen" {
-            assert_eq!(setting.timing, "On next client start");
-        }
-        assert!(
-            !setting.help.is_empty(),
-            "missing explanation for {}",
-            setting.name
-        );
-        let value = match setting.kind {
-            "number" => json!(setting.minimum.unwrap_or(0)),
-            "boolean" => json!(true),
-            "choice" => json!(setting.choices[0]),
-            "theme" => json!("default"),
-            _ if setting.name == "host_id" => json!("test-host"),
-            _ => json!("test"),
-        };
-        apply(&Config::default(), &[patch(&[&setting.name], value)])
-            .unwrap_or_else(|error| panic!("{}: {error}", setting.name));
-    }
-}
-
-#[test]
 fn numeric_boundaries_and_whitespace_are_validated_by_kdl() {
     for value in [-1, 101] {
         assert!(apply(
@@ -655,26 +628,6 @@ env { A "latest"; }
         config.env.inner().get("B").map(String::as_str),
         Some("keep")
     );
-}
-
-#[test]
-fn choice_catalog_accepts_every_value_and_covers_every_input_mode() {
-    use strum::IntoEnumIterator;
-    let catalog = catalog();
-    let modes = &catalog
-        .iter()
-        .find(|setting| setting.name == "default_mode")
-        .unwrap()
-        .choices;
-    for mode in yinz_types::data::InputMode::iter() {
-        assert!(modes.contains(&format!("{mode:?}").to_lowercase().as_str()));
-    }
-    for setting in catalog.iter().filter(|s| s.kind == "choice") {
-        for value in &setting.choices {
-            apply(&Config::default(), &[patch(&[&setting.name], json!(value))])
-                .unwrap_or_else(|error| panic!("{}={value}: {error}", setting.name));
-        }
-    }
 }
 
 #[test]
@@ -1322,7 +1275,7 @@ fn invalid_shared_source_metadata_is_rejected_before_writing() {
             properties: [(KEYBIND_BLOCK_SOURCE.into(), source)].into(),
             children: vec![],
         };
-        let block = to_kdl(&node, 0, Some("keybinds")).unwrap();
+        let block = to_kdl(&node, &["keybinds"]).unwrap();
         let fragment = format!("keybinds {{\n{block}\n}}\n");
         let error = Config::from_kdl(&fragment, None).unwrap_err();
         assert!(
@@ -2145,4 +2098,492 @@ fn hover_defaults_are_visible_without_saving_implicit_overrides() {
             .arguments,
         [json!(false)]
     );
+}
+
+fn block(path: &[&str], children: Vec<Node>) -> Patch {
+    let mut patch = patch(path, json!(null));
+    if let Some(node) = &mut patch.node {
+        node.arguments.clear();
+        node.children = children;
+    }
+    patch
+}
+
+fn path(parts: &[&str]) -> Vec<String> {
+    parts.iter().map(|part| (*part).into()).collect()
+}
+
+/// The managed file after `edits`, and the configuration it makes of `base`.
+fn save(managed: &str, edits: &[Patch], base: &Config) -> (String, Config) {
+    let mut managed: KdlDocument = managed.parse().unwrap();
+    let fragment = patches_to_kdl(edits).unwrap().to_string();
+    crate::config::merge_kdl_fragment(&mut managed, &fragment.parse().unwrap());
+    let managed = managed.to_string();
+    let config = Config::from_kdl(&managed, Some(base.clone()))
+        .unwrap_or_else(|error| panic!("{error}\n{managed}"));
+    (managed, config)
+}
+
+fn reset(parts: &[&str]) -> Patch {
+    Patch {
+        reset: true,
+        path: path(parts),
+        node: None,
+    }
+}
+
+#[test]
+fn decimals_have_one_spelling_and_do_not_block_other_terminal_edits() {
+    for (value, expected) in [
+        (13.3, json!(13.3)),
+        (f64::from(13.3_f32), json!(13.3)),
+        (14.0, json!(14)),
+        (-3.0, json!(-3)),
+        (-0.0, json!(0)),
+        (0.9, json!(0.9)),
+        (1.0 / 3.0, json!(0.33333334)),
+    ] {
+        assert_eq!(
+            canonical_decimal(value).map(Value::Number),
+            Some(expected),
+            "{value}"
+        );
+    }
+    assert_eq!(canonical_decimal(f64::NAN), None);
+    assert_eq!(canonical_decimal(f64::MAX), None);
+
+    let base = Config::from_kdl(
+        "terminal { opacity 0.9; font_size 13.3; padding 4.0; line_height 1.25; }",
+        None,
+    )
+    .unwrap();
+    let edits = [patch(&["terminal", "cursor_trail"], json!(false))];
+    let edited = apply(&base, &edits).unwrap();
+    assert_eq!(edited.terminal.cursor_trail, Some(false));
+    assert_eq!(edited.terminal.opacity, base.terminal.opacity);
+    assert_eq!(edited.terminal.font_size, base.terminal.font_size);
+    let (_, reloaded) = save("", &edits, &base);
+    assert_eq!(reloaded, edited);
+
+    let saved = document(&edited).unwrap();
+    let value = |name| {
+        find_node(&saved, &path(&["terminal", name]))
+            .unwrap()
+            .arguments[0]
+            .clone()
+    };
+    assert_eq!(value("opacity"), json!(0.9));
+    assert_eq!(value("font_size"), json!(13.3));
+    assert_eq!(value("padding"), json!(4));
+    assert_eq!(value("line_height"), json!(1.25));
+}
+
+#[test]
+fn unusable_numbers_are_refused_with_a_message_about_numbers() {
+    let refuse = |name: &str, value: Value| {
+        apply(&Config::default(), &[patch(&["terminal", name], value)]).unwrap_err()
+    };
+    assert_eq!(
+        refuse("font_size", json!(null)),
+        "Expected text, boolean or number"
+    );
+    assert_eq!(
+        refuse("font_size", json!(u64::MAX)),
+        "Expected a number in range"
+    );
+    assert_eq!(
+        refuse("font_size", json!(1e300)),
+        "Expected a number in range"
+    );
+    assert!(refuse("font_size", json!(2.9)).contains("between 3 and 384"));
+    assert!(refuse("opacity", json!(1.1)).contains("number from 0 to 1"));
+    assert!(refuse("baseline_offset", json!(0.5)).contains("integer between -64 and 64"));
+}
+
+/// The user never edits the managed file, so its name would only hide what is wrong.
+#[test]
+fn an_error_about_a_new_value_does_not_name_the_managed_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let overlay = dir.path().join("config.d");
+    std::fs::create_dir(&overlay).unwrap();
+    std::fs::write(overlay.join("yinz-managed.kdl"), "web { port 8000; }\n").unwrap();
+    let search = yinz_runtime::ConfigSearch::empty();
+    let refuse = |address: &str| {
+        let disk = Disk::read(None, Some(dir.path()), &search).unwrap();
+        let patches = [patch(&["web", "address"], json!(address))];
+        disk.preview(&patches, &[]).unwrap_err()
+    };
+    assert_eq!(refuse("abc"), "web address 'abc' is not an IP address");
+    assert_eq!(
+        refuse("192.168.1.5"),
+        "other computers can reach the web address '192.168.1.5'; turn on network access \
+         (`allow_non_loopback true`) first"
+    );
+    // A file that is broken already is where the user has to look.
+    std::fs::write(overlay.join("yinz-managed.kdl"), "web { port 0.5; }\n").unwrap();
+    let error = refuse("127.0.0.1");
+    assert!(error.contains("yinz-managed.kdl"), "{error}");
+}
+
+#[test]
+fn edits_name_a_known_section_or_option() {
+    for name in [
+        "unknown",
+        "terminal.font_size",
+        "configuration_edits",
+        "layout",
+    ] {
+        let error = apply(&Config::default(), &[patch(&[name], json!(1))]).unwrap_err();
+        assert!(
+            error.contains(&format!("Unknown configuration section: {name}")),
+            "{error}"
+        );
+    }
+    let edited = apply(
+        &Config::default(),
+        &[
+            patch(&["terminal", "font_size"], json!(15.5)),
+            patch(&["web", "port"], json!(8123)),
+            patch(&["pane_frames"], json!(false)),
+        ],
+    )
+    .unwrap();
+    assert_eq!(edited.terminal.font_size, Some(15.5));
+    assert_eq!(edited.web.port, Some(8123));
+    assert_eq!(edited.options.pane_frames, Some(false));
+    let removed = apply(
+        &edited,
+        &[Patch {
+            reset: false,
+            path: path(&["terminal"]),
+            node: None,
+        }],
+    )
+    .unwrap();
+    assert_eq!(removed.terminal, Default::default());
+    assert_eq!(removed.web, edited.web);
+}
+
+#[test]
+fn terminal_aliases_name_one_setting_in_every_layer() {
+    let base = Config::from_kdl(r#"terminal { font "Base"; ligatures true; }"#, None).unwrap();
+    let legacy = r#"terminal { font_family "Legacy"; font_ligatures false; padding 2; }"#;
+    for name in ["font", "font_family"] {
+        let (managed, config) = save(
+            legacy,
+            &[patch(&["terminal", name], json!("Edited"))],
+            &base,
+        );
+        assert_eq!(config.terminal.font_family.as_deref(), Some("Edited"));
+        assert_eq!(
+            managed_paths(&managed).unwrap(),
+            [path(&["terminal", "font"])]
+        );
+        let applied = apply(&base, &[patch(&["terminal", name], json!("Edited"))]).unwrap();
+        assert_eq!(applied.terminal.font_family.as_deref(), Some("Edited"));
+
+        for alias in ["font", "font_family"] {
+            let (managed, config) = save(&managed, &[reset(&["terminal", alias])], &base);
+            assert_eq!(config.terminal.font_family.as_deref(), Some("Base"));
+            assert_eq!(config.terminal.font_ligatures, Some(false));
+            assert_eq!(config.terminal.padding, Some(2.0));
+            assert_eq!(managed_paths(&managed).unwrap(), Vec::<Vec<String>>::new());
+        }
+    }
+    // An edit saved under the other name by an earlier version.
+    let stored =
+        r#"configuration_edits { set "terminal" "font_ligatures" { font_ligatures false; }; }"#;
+    let config = Config::from_kdl(stored, Some(base.clone())).unwrap();
+    assert_eq!(config.terminal.font_ligatures, Some(false));
+    let (managed, config) = save(stored, &[reset(&["terminal", "ligatures"])], &base);
+    assert_eq!(config.terminal.font_ligatures, Some(true), "{managed}");
+    let (managed, config) = save(
+        stored,
+        &[patch(&["terminal", "ligatures"], json!(true))],
+        &base,
+    );
+    assert_eq!(config.terminal.font_ligatures, Some(true));
+    assert_eq!(managed_paths(&managed).unwrap().len(), 1, "{managed}");
+    // The whole section, as the advanced editor sends it.
+    let section = block(
+        &["terminal"],
+        vec![patch(&["font_family"], json!("Whole")).node.unwrap()],
+    );
+    let config = apply(&base, &[section]).unwrap();
+    assert_eq!(config.terminal.font_family.as_deref(), Some("Whole"));
+    assert_eq!(config.terminal.font_ligatures, None);
+}
+
+#[test]
+fn runner_names_and_variables_may_repeat_other_block_names() {
+    let base = Config::from_kdl(r#"plugin_runners { kept "K" "arg"; }"#, None).unwrap();
+    let names = ["web", "ui", "env", "terminal", "true", "null", "-1", "a b"];
+    let variables: Vec<_> = names
+        .iter()
+        .map(|name| patch(&[name], json!("va\"lue # \\")).node.unwrap())
+        .collect();
+    for name in ["custom", "web", "true", "-1"] {
+        let mut runner = block(
+            &["plugin_runners", name],
+            vec![block(&["env"], variables.clone()).node.unwrap()],
+        );
+        runner.node.as_mut().unwrap().arguments = vec![json!("run it"), json!(""), json!("\"#")];
+        let applied = apply(&base, std::slice::from_ref(&runner)).unwrap();
+        assert_eq!(applied.plugin_runners["kept"].args, ["arg"]);
+        let stored = &applied.plugin_runners[name];
+        assert_eq!(stored.program, "run it");
+        assert_eq!(stored.args, ["", "\"#"]);
+        assert_eq!(stored.env.len(), names.len());
+        assert_eq!(stored.env["web"], "va\"lue # \\");
+
+        let (managed, reloaded) = save("", std::slice::from_ref(&runner), &base);
+        assert_eq!(reloaded, applied);
+        let saved = document(&reloaded).unwrap();
+        let mut expected = runner.node.clone().unwrap();
+        // The model sorts variables by name.
+        expected.children[0]
+            .children
+            .sort_by(|a, b| a.name.cmp(&b.name));
+        assert_eq!(find_node(&saved, &runner.path), Some(&expected));
+
+        // Later saves rewrite the file, and must keep it readable.
+        let variable = patch(&["plugin_runners", name, "env", "web"], json!("new"));
+        let (managed, config) = save(&managed, &[variable], &base);
+        assert_eq!(config.plugin_runners[name].env["web"], "new");
+        assert_eq!(config.plugin_runners[name].env["ui"], "va\"lue # \\");
+        let (_, config) = save(&managed, &[reset(&["plugin_runners", name])], &base);
+        assert_eq!(config, base);
+    }
+    let environment = patch(&["env", "true"], json!("yes"));
+    let (_, config) = save("", &[environment], &base);
+    assert_eq!(config.env.inner()["true"], "yes");
+
+    let error = apply(&base, &[patch(&["plugin_runners", "exec"], json!("x"))]).unwrap_err();
+    assert!(error.contains("reserved runner name"), "{error}");
+}
+
+#[test]
+fn frame_flags_change_one_at_a_time_and_keep_an_explicit_off() {
+    let corners = ["ui", "pane_frames", "rounded_corners"];
+    let name = ["ui", "pane_frames", "hide_session_name"];
+    let base = Config::from_kdl("ui { pane_frames { rounded_corners true; }; }", None).unwrap();
+    let layered = Config::from_kdl(
+        "ui { pane_frames { hide_session_name true; }; }",
+        Some(base.clone()),
+    )
+    .unwrap();
+    assert!(layered.ui.pane_frames.rounded_corners);
+    assert!(layered.ui.pane_frames.hide_session_name);
+
+    let edit = patch(&corners, json!(false));
+    let (_, config) = save("", std::slice::from_ref(&edit), &layered);
+    assert!(!config.ui.pane_frames.rounded_corners);
+    assert!(config.ui.pane_frames.hide_session_name);
+    let saved = document(&config).unwrap();
+    assert_eq!(find_node(&saved, &edit.path), edit.node.as_ref());
+    // An unset flag is not shown as off.
+    let saved = document(&base).unwrap();
+    assert_eq!(find_node(&saved, &path(&name)), None);
+
+    // Edits that an earlier version saved for the section and its block.
+    for stored in [
+        r#"set "ui" { ui { pane_frames { rounded_corners true; }; }; }"#,
+        r#"set "ui" "pane_frames" { pane_frames { rounded_corners true; }; }"#,
+        r#"set "ui" "pane_frames" "rounded_corners" { rounded_corners true; }"#,
+    ] {
+        let stored = format!("configuration_edits {{ {stored}; }}");
+        let config = Config::from_kdl(&stored, None).unwrap();
+        assert!(config.ui.pane_frames.rounded_corners, "{stored}");
+
+        // A plain write of the other flag, as `reconfigure --write` makes it, keeps this one.
+        for on in [true, false] {
+            let mut managed: KdlDocument = stored.parse().unwrap();
+            let plain = format!("ui {{ pane_frames {{ hide_session_name {on}; }}; }}");
+            crate::config::merge_kdl_fragment(&mut managed, &plain.parse().unwrap());
+            let config = Config::from_kdl(&managed.to_string(), None).unwrap();
+            assert!(config.ui.pane_frames.rounded_corners, "{managed}");
+            assert_eq!(config.ui.pane_frames.hide_session_name, on, "{managed}");
+        }
+        // A plain write of the same flag replaces the edit.
+        let mut managed: KdlDocument = stored.parse().unwrap();
+        let plain = "ui { pane_frames { rounded_corners false; }; }";
+        crate::config::merge_kdl_fragment(&mut managed, &plain.parse().unwrap());
+        let config = Config::from_kdl(&managed.to_string(), None).unwrap();
+        assert!(!config.ui.pane_frames.rounded_corners, "{managed}");
+    }
+
+    let mut managed: KdlDocument = "ui { pane_frames { rounded_corners true; }; }"
+        .parse()
+        .unwrap();
+    let plain = "ui { pane_frames { hide_session_name true; }; }";
+    crate::config::merge_kdl_fragment(&mut managed, &plain.parse().unwrap());
+    let config = Config::from_kdl(&managed.to_string(), None).unwrap();
+    assert!(config.ui.pane_frames.rounded_corners);
+    assert!(config.ui.pane_frames.hide_session_name);
+}
+
+#[test]
+fn managed_paths_list_what_saved_edits_set_or_remove() {
+    let dir = tempfile::tempdir().unwrap();
+    let overlay = dir.path().join("config.d");
+    std::fs::create_dir(&overlay).unwrap();
+    std::fs::write(dir.path().join("config.kdl"), "mouse_mode true\n").unwrap();
+    let search = yinz_runtime::ConfigSearch::empty();
+    let read = || Disk::read(None, Some(dir.path()), &search).unwrap();
+    assert_eq!(read().managed().unwrap(), Vec::<Vec<String>>::new());
+    std::fs::write(
+        overlay.join(crate::config::MANAGED_CONFIG_FILE_NAME),
+        r#"mouse_mode false
+configuration_edits {
+    set "pane_frames" { pane_frames false; }
+    remove "env" "OLD"
+    set "terminal" "font_family" { font_family "Mono"; }
+    set "keybinds" "normal" "bind:[\"Ctrl Shift a\",\"Alt b\"]" { bind "Ctrl Shift a" "Alt b" { Quit; }; }
+    reset "theme"
+    set "web" "port" { port 8123; }
+    reset "web"
+}
+"#,
+    )
+    .unwrap();
+    let binding = |key: &str| {
+        let mut path = path(&["keybinds", "normal", &format!("bind:[\"{key}\"]")]);
+        normalize_path(&mut path).unwrap();
+        path
+    };
+    assert_eq!(
+        read().managed().unwrap(),
+        [
+            path(&["pane_frames"]),
+            path(&["env", "OLD"]),
+            path(&["terminal", "font"]),
+            binding("Ctrl Shift a"),
+            binding("Alt b"),
+        ]
+    );
+    assert!(managed_paths(r#"configuration_edits { set 1 { pane_frames true; }; }"#).is_err());
+}
+
+#[test]
+fn templates_are_valid_edits() {
+    let base = Config::from_kdl(
+        r#"plugins { custom location="yinz:strider"; };
+context_menu { "Copy it" { Copy; }; }"#,
+        None,
+    )
+    .unwrap();
+    let templates = templates(&base).unwrap();
+    for (section, minimum) in [
+        ("plugins", 4),
+        ("plugin_runners", 1),
+        ("load_plugins", 2),
+        ("overlay_tab_plugins", 2),
+        ("plugin_text_sizes", 2),
+        ("context_menu", 2),
+        ("env", 1),
+        ("keybinds", 17),
+    ] {
+        let entries = &templates[section];
+        assert!(entries.len() >= minimum, "{section}");
+        for node in entries {
+            let mut patch = block(&[section, &node.name], vec![]);
+            patch.node = Some(node.clone());
+            // Without a file to open, only the alias of an overlay tab can be checked.
+            if node.name.starts_with("file:") {
+                continue;
+            }
+            let config = apply(&base, std::slice::from_ref(&patch))
+                .unwrap_or_else(|error| panic!("{section}/{}: {error}", node.name));
+            let saved = document(&config).unwrap();
+            // The host writes a file URL with an empty authority.
+            let mut node = node.clone();
+            if let Some(location) = node.properties.get_mut("location") {
+                *location = json!(location.as_str().unwrap().replace("file:/", "file:///"));
+            }
+            assert_eq!(
+                find_node(&saved, &patch.path),
+                Some(&node),
+                "{section}/{}",
+                node.name
+            );
+        }
+    }
+    let properties = |section: &str| -> std::collections::BTreeSet<_> {
+        templates[section]
+            .iter()
+            .flat_map(|node| node.properties.keys().map(String::as_str))
+            .collect()
+    };
+    assert_eq!(
+        properties("plugins"),
+        ["branch", "commit", "entrypoint", "location", "repo", "tag"].into()
+    );
+    assert_eq!(properties("overlay_tab_plugins"), ["label"].into());
+    assert_eq!(properties("context_menu"), ["shortcut"].into());
+
+    let mut runner = templates["plugin_runners"][0].clone();
+    let mut environment = templates["plugin_runners/*"][0].clone();
+    environment.children = templates["plugin_runners/*/env"].clone();
+    runner.children.push(environment);
+    let mut patch = block(&["plugin_runners", &runner.name], vec![]);
+    patch.node = Some(runner);
+    let config = apply(&base, &[patch]).unwrap();
+    assert_eq!(config.plugin_runners["new-runner"].env["NAME"], "");
+
+    let mut nodes = templates.values().flatten();
+    assert!(nodes.all(|node| node.name != "unbind"));
+    assert!(!templates.keys().any(|pattern| pattern.starts_with("ui")));
+}
+
+#[test]
+fn a_plugin_alias_keeps_its_title_option() {
+    for (value, expected) in [
+        (r#""Agents""#, "Agents"),
+        (r#""true""#, "true"),
+        (r#""7""#, "7"),
+        ("7", "7"),
+        ("true", "true"),
+    ] {
+        let source = format!(r#"plugins {{ web location="yinz:web" {{ title {value}; }}; }}"#);
+        let config = Config::from_kdl(&source, None).unwrap();
+        let read = |config: &Config| config.plugins.aliases["web"].configuration.inner().clone();
+        assert_eq!(read(&config)["title"], expected);
+        let written = config.to_string(false).unwrap();
+        let written = Config::from_kdl(&written, None).unwrap();
+        assert_eq!(read(&written), read(&config));
+    }
+}
+
+/// The user did not type these mistakes in the palette, so the message has to say where they are.
+#[test]
+fn a_mistake_in_a_configuration_file_is_reported_with_its_file_and_line() {
+    for (source, line, mistake) in [
+        (
+            "mouse_mode true\n\npane_frames {\n",
+            3,
+            "Expected closing '}'",
+        ),
+        (
+            "mouse_mode true\ncopy_on_select maybe\n",
+            2,
+            "Failed to deserialize KDL node",
+        ),
+        (
+            "mouse_mode true\r\ncopy_on_select \"maybe\"\r\n",
+            2,
+            "Property copy_on_select must be true or false",
+        ),
+    ] {
+        for name in ["config.kdl", "config.d/extra.kdl"] {
+            let dir = tempfile::tempdir().unwrap();
+            let file = dir.path().join(name);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(&file, source).unwrap();
+            let error = Disk::read(None, Some(dir.path()), &yinz_runtime::ConfigSearch::empty())
+                .and_then(|disk| disk.preview(&[], &[]))
+                .unwrap_err();
+            let expected = format!("{}, line {line}: {mistake}", file.display());
+            assert!(error.starts_with(&expected), "{error}");
+        }
+    }
 }

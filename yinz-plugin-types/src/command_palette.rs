@@ -78,7 +78,8 @@ pub struct ResolvedError {
 }
 
 /// Ordered table column. Width is a preferred terminal-cell width; omission fills
-/// remaining space. At most one column may omit width.
+/// remaining space. At most one column may omit width. A table with rows leaves out the
+/// columns that have no text in any of them.
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[cfg_attr(feature = "schema", schemars(rename = "PaletteColumn"))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -90,6 +91,21 @@ pub struct Column {
     pub width: Option<usize>,
     #[serde(default = "one")]
     pub max_lines: usize,
+    /// The column explains the row. A narrow palette can leave it out of the table and show
+    /// the highlighted row's text below the rows. Set it on the last column only.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub explains: bool,
+}
+
+impl Default for Column {
+    fn default() -> Self {
+        Self {
+            header: String::new(),
+            width: None,
+            max_lines: one(),
+            explains: false,
+        }
+    }
 }
 
 fn one() -> usize {
@@ -299,6 +315,18 @@ pub enum Reply {
         notification: String,
         view: Option<View>,
     },
+    /// Go back to the open view `to`, which keeps its search and selection and refreshes.
+    /// Pages above it close. `view` then opens on top of it. The palette closes if `to` is no
+    /// longer open and there is no `view`.
+    Return {
+        to: u64,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        #[cfg_attr(feature = "schema", schemars(extend("minLength" = 1)))]
+        notification: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "schema", schemars(required))]
+        view: Option<View>,
+    },
     Close,
 }
 
@@ -438,6 +466,17 @@ impl Reply {
                 }
                 Ok(())
             },
+            Self::Return {
+                notification, view, ..
+            } => {
+                if !notification.is_empty() {
+                    label(notification)?;
+                }
+                if let Some(view) = view {
+                    Self::View { view: view.clone() }.validate()?;
+                }
+                Ok(())
+            },
             Self::View { view } => match view {
                 View::Actions {
                     title,
@@ -495,6 +534,9 @@ impl Reply {
     pub fn handles(&self) -> Vec<String> {
         match self {
             Self::Complete {
+                view: Some(view), ..
+            }
+            | Self::Return {
                 view: Some(view), ..
             } => Self::View { view: view.clone() }.handles(),
             Self::Actions { actions } => actions.iter().map(|a| a.handle.clone()).collect(),

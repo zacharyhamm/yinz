@@ -62,7 +62,7 @@ fn layout(view: &mut AgentView, cols: usize, rows: usize) -> AgentLayout {
         },
         0,
         &TextInput::default(),
-        None,
+        &[],
         false,
         true,
     )
@@ -382,7 +382,7 @@ fn agent_search_shows_the_cursor_end_of_a_long_unicode_query() {
         },
         0,
         &input,
-        None,
+        &[],
         false,
         true,
     );
@@ -1279,6 +1279,57 @@ fn palette_agent_text_selection_respects_control_rectangles_and_reader_toggles()
 
 fn press(palette: &mut CommandPalette, key: BareKey) -> Outcome {
     palette.handle_key(KeyWithModifier::new(key))
+}
+
+#[test]
+fn an_agent_page_shows_a_whole_error_until_the_next_input() {
+    let error = "Send prompt: Agent has no conversation ID; refresh agent info before sending \
+                 a prompt to it, or start another one";
+    let words = |lines: &[MdLine]| -> String {
+        let text: Vec<_> = lines.iter().map(|line| line.text.trim()).collect();
+        text.join(" ")
+    };
+    for (cols, rows) in [(80, 24), (60, 20), (40, 12)] {
+        let surface = Viewport {
+            cols,
+            rows,
+            ..Default::default()
+        };
+        let mut palette = controls_palette(true);
+        let agent = |palette: &mut CommandPalette| {
+            let layout = palette.layout(surface);
+            let rect = layout.rect;
+            for chunk in palette.chunks(&layout, &Style::default()) {
+                assert_eq!(chunk.width(), rect.cols);
+            }
+            (rect, layout.agent.unwrap())
+        };
+        let (rect, before) = agent(&mut palette);
+        palette.set_error(error.into());
+        let (with_error, after) = agent(&mut palette);
+        assert_eq!(with_error, rect);
+        assert_eq!(after.lines.len(), before.lines.len());
+        assert!(words(&after.lines).contains(error), "{:?}", after.lines);
+        let line = after.lines.last().unwrap();
+        assert!(line.styles[0].error && !line.text.contains('…'));
+        assert_eq!(after.lines[0].text, before.lines[0].text);
+        // What the message covers cannot be clicked or typed in unseen.
+        let first = after.lines.len()
+            - after
+                .lines
+                .iter()
+                .filter(|l| l.styles.iter().any(|s| s.error))
+                .count();
+        assert!(after.widgets.iter().all(|widget| widget.rect.y < first));
+        assert!(after.hits[first..].iter().all(Option::is_none));
+
+        // The next input leaves one line of it, which says that there is more.
+        palette.scroll(true);
+        let (_, read) = agent(&mut palette);
+        let line = read.lines.last().unwrap();
+        assert!(line.text.ends_with('…') && error.starts_with(line.text.trim_end_matches('…')));
+        assert_eq!(read.widgets.len(), before.widgets.len());
+    }
 }
 
 #[test]

@@ -2,6 +2,7 @@ use super::*;
 use std::str::FromStr;
 use yinz_config::screen_config::ScreenConfig;
 use yinz_types::cli::{PluginOperation, PluginResponse, PluginState, PluginStatus};
+use yinz_types::input::command::RunCommand;
 
 const CLIENT: ClientId = ClientId::new(1);
 const RECONFIGURE_TEST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -1396,7 +1397,8 @@ mod rebind_saves {
     impl Fixture {
         /// A session over a first-run config directory, with `attached` clients attached.
         fn new(attached: &[ClientId]) -> Self {
-            let dir = tempfile::tempdir().unwrap();
+            // The saves of one test sync many files.
+            let dir = tempfile::tempdir_in(yinz_test_support::synced_fixture_parent()).unwrap();
             std::fs::write(dir.path().join("config.kdl"), FIRST_RUN_CONFIG).unwrap();
             let (to_screen, screen) = channels::unbounded();
             let (to_plugin, plugin) = channels::unbounded();
@@ -8377,18 +8379,18 @@ plugin_runners { sibling "R"; }"#,
         }
     }
 
-    // Each origin and failure has its own nextest process so the two real
+    // Each origin, failure and target has its own nextest process so the two real
     // watcher settlements per row stay within the per-test deadline.
     macro_rules! managed_cases {
         ($name:ident, $editor:literal, $fault:literal) => {
             mod $name {
                 #[test]
-                fn plugin_runners_mixed_save_validation() {
-                    super::managed_case($editor, $fault);
+                fn plugin_runners_for_one_client() {
+                    super::managed_case($editor, $fault, false);
                 }
                 #[test]
-                fn plugin_runners_storage_failure() {
-                    super::managed_case($editor, $fault);
+                fn plugin_runners_for_all_clients() {
+                    super::managed_case($editor, $fault, true);
                 }
             }
         };
@@ -8404,260 +8406,255 @@ plugin_runners { sibling "R"; }"#,
     managed_cases!(editor_layout_read, true, "default.swap.kdl");
     managed_cases!(editor_output_lock, true, ".yinz-managed.kdl.lock");
 
-    fn managed_case(editor: bool, fault: &str) {
+    fn managed_case(editor: bool, fault: &str, all: bool) {
         use std::fs;
         use yinz_config::editor::{keybinding_patches, KeybindingChange};
         use yinz_types::configuration::{Destination, Edit};
-        for all in [false, true] {
-            let validation = matches!(fault, "broken.kdl" | "default.kdl");
-            for mode in ["mixed", "pure", "defer", "departed"] {
-                if validation && mode != "mixed" || all && mode == "departed" {
-                    continue;
-                }
-                let f = Fixture::new(&[CLIENT]);
-                let overlay = f.dir.path().join("config.d");
-                let layouts = f.dir.path().join("layouts");
-                fs::create_dir(&layouts).unwrap();
-                let layout = layouts.join("default.kdl");
-                fs::write(&layout, "layout { pane; }").unwrap();
-                Config::write_managed_fragment(&overlay, A).unwrap();
-                let initial = f.seed("mouse_mode true\ndefault_layout \"default\"");
-                if editor {
-                    f.with(|s| {
-                        let snapshot = s.configuration_editor(None).unwrap();
-                        let patches = keybinding_patches(&[KeybindingChange {
-                            mode: InputMode::Normal,
-                            key: key("Ctrl Alt y"),
-                            actions: Some(vec![Action::Quit]),
-                        }])
-                        .unwrap();
-                        s.configuration_editor(Some(Edit {
-                            destination: Destination::Permanent,
-                            revision: snapshot.revision,
-                            patches,
-                            reset: vec![],
-                            preview: false,
-                        }))
-                        .unwrap();
-                    });
-                } else {
-                    f.rebind(
-                        CLIENT,
-                        vec![(InputMode::Normal, key("Ctrl Alt y"), vec![Action::Quit])],
-                        vec![],
-                        true,
-                    )
+        let validation = matches!(fault, "broken.kdl" | "default.kdl");
+        for mode in ["mixed", "pure", "defer", "departed"] {
+            if validation && mode != "mixed" || all && mode == "departed" {
+                continue;
+            }
+            let f = Fixture::new(&[CLIENT]);
+            let overlay = f.dir.path().join("config.d");
+            let layouts = f.dir.path().join("layouts");
+            fs::create_dir(&layouts).unwrap();
+            let layout = layouts.join("default.kdl");
+            fs::write(&layout, "layout { pane; }").unwrap();
+            Config::write_managed_fragment(&overlay, A).unwrap();
+            let initial = f.seed("mouse_mode true\ndefault_layout \"default\"");
+            if editor {
+                f.with(|s| {
+                    let snapshot = s.configuration_editor(None).unwrap();
+                    let patches = keybinding_patches(&[KeybindingChange {
+                        mode: InputMode::Normal,
+                        key: key("Ctrl Alt y"),
+                        actions: Some(vec![Action::Quit]),
+                    }])
                     .unwrap();
-                }
-                assert!(f.messages().iter().any(|m| matches!(
-                    m,
-                    PluginInstruction::Reconfigure {
-                        was_written_to_disk: true,
-                        ..
-                    }
-                )));
-                let echo = f.observe_save(initial);
-                let post = f.dirs().observe(None).unwrap();
-                assert_eq!(post.resolved, echo.config);
-                let theme = f.with(|s| {
-                    let state = &s.session_configuration;
-                    assert_eq!(state.pending_editor_reload.as_ref(), Some(&echo.config));
-                    assert!(state.startup_axes_save.is_none());
-                    state.application_theme_source.clone()
+                    s.configuration_editor(Some(Edit {
+                        destination: Destination::Permanent,
+                        revision: snapshot.revision,
+                        patches,
+                        reset: vec![],
+                        preview: false,
+                    }))
+                    .unwrap();
                 });
-                let before = fs::read_to_string(f.managed()).unwrap();
-                assert!(
-                    before.contains("configuration_edits")
-                        && before.contains("Ctrl Alt y")
-                        && before.contains("sibling")
-                );
-                f.drain();
-                let path = if fault.starts_with("default") {
-                    layouts.join(fault)
-                } else {
-                    overlay.join(fault)
-                };
-                if validation {
-                    fs::write(&path, "invalid {").unwrap();
-                } else {
-                    if path.is_file() {
-                        fs::remove_file(&path).unwrap();
-                    }
-                    fs::create_dir(&path).unwrap();
-                }
-                let fragment = match mode {
-                    "mixed" => format!("{B}\nmouse_mode false"),
-                    "defer" => format!("{B}\nterminal {{ underline_offset 2; }}"),
-                    _ => B.to_owned(),
-                };
-                let writer = if mode == "departed" {
-                    ClientId::new(9)
-                } else {
-                    CLIENT
-                };
-                let err = f.apply(writer, &fragment, true, all).unwrap_err();
-                assert!(format!("{err:#}").contains(fault), "{mode} {err:#}");
-                let live = !validation && matches!(mode, "mixed" | "pure");
-                let mut log = f.messages();
-                let mut batch = log.iter();
-                let Some(PluginInstruction::FailedToWriteConfigToDisk {
-                    file_path: Some(destination),
-                    reason: Some(reason),
-                }) = batch.next()
-                else {
-                    panic!("missing write failure for {mode} {fault}");
-                };
-                assert_eq!(destination, &f.managed());
-                assert!(reason.contains(fault));
-                assert_eq!(&format!("{err:#}"), reason);
-                assert!(
-                    reason.starts_with(if live && mode == "mixed" {
-                        "Changes not saved. Settings changed for client 1 (reconfiguration target). Session runners changed (demo)."
-                    } else if live {
-                        "Changes applied to the session but not saved."
-                    } else {
-                        "Changes refused. Session settings unchanged."
-                    }),
-                    "{reason}"
-                );
-                if live {
-                    assert!(
-                        matches!(batch.next(),Some(PluginInstruction::ReplacePluginRunners(r)) if r["demo"].program=="B")
-                    );
-                    if mode == "mixed" {
-                        assert!(matches!(
-                            batch.next(),
-                            Some(PluginInstruction::Reconfigure {
-                                was_written_to_disk: false,
-                                ..
-                            })
-                        ));
-                        assert!(matches!(
-                            batch.next(),
-                            Some(PluginInstruction::ReconcileBackgroundPlugins { .. })
-                        ));
-                    }
-                }
-                assert!(batch.next().is_none());
-                assert_eq!(
-                    f.screen_reconfigures().len(),
-                    usize::from(live && mode == "mixed")
-                );
-                assert_eq!(
-                    f.pty.try_iter().count(),
-                    usize::from(live && mode == "mixed")
-                );
-                let snapshots = |log: &[PluginInstruction]| {
-                    log.iter()
-                        .filter_map(|m| match m {
-                            PluginInstruction::ReplacePluginRunners(r) => {
-                                Some(r["demo"].program.clone())
-                            },
-                            _ => None,
-                        })
-                        .collect::<Vec<_>>()
-                };
-                let check = |log: &[PluginInstruction]| {
-                    assert_eq!(fs::read_to_string(f.managed()).unwrap(), before);
-                    assert_eq!(snapshots(log), if live { vec!["B"] } else { vec![] });
-                    let expected = if live { "B" } else { "A" };
-                    f.with(|s| {
-                        let state = &s.session_configuration;
-                        assert_eq!(
-                            state.saved_config.plugin_runners,
-                            echo.config.plugin_runners
-                        );
-                        assert_eq!(state.saved_config.keybinds, echo.config.keybinds);
-                        assert_eq!(state.disk_view.as_ref(), Some(&echo.config));
-                        assert_eq!(state.pending_editor_reload.as_ref(), Some(&echo.config));
-                        assert_eq!(state.application_theme_source, theme);
-                        assert_eq!(state.enqueued_runners, state.runners);
-                        assert_eq!(state.runners["demo"].program, expected);
-                        for (id, c) in &state.editor_effective {
-                            assert_eq!(c.plugin_runners, state.runners);
-                            assert_eq!(
-                                c.options.mouse_mode,
-                                Some(!(live && mode == "mixed" && *id == CLIENT))
-                            );
-                            assert_eq!(c.terminal, echo.config.terminal);
-                        }
-                    });
-                    assert_eq!(f.inventory().plugin_runners["demo"].program, expected);
-                };
-                check(&log);
+            } else {
                 f.rebind(
                     CLIENT,
-                    vec![(InputMode::Normal, key("Ctrl Alt u"), vec![Action::Copy])],
+                    vec![(InputMode::Normal, key("Ctrl Alt y"), vec![Action::Quit])],
                     vec![],
-                    false,
+                    true,
                 )
                 .unwrap();
-                log.extend(f.messages());
-                check(&log);
-                let other = ClientId::new(2);
-                f.with(|s| {
-                    let state = &mut s.session_configuration;
-                    state.set_client_runtime_configuration(other, state.saved_config.clone());
-                    let config = state.get_client_configuration(&other);
-                    s.propagate_configuration_changes(vec![(other, config)], false);
-                });
-                f.state.write().unwrap().interactive_clients.insert(other);
-                log.extend(f.messages());
-                check(&log);
-                f.drain();
-                let views = [f.client_config(CLIENT), f.client_config(other)];
-                for count in 1..=2 {
-                    handle_disk_change(&f.session, echo.clone()).unwrap();
-                    f.with(|s| {
-                        assert_eq!(s.session_configuration.matched_echoes, count);
-                    });
-                    f.silent();
-                    check(&log);
-                    assert_eq!([f.client_config(CLIENT), f.client_config(other)], views);
-                }
-                f.state.write().unwrap().interactive_clients.remove(&other);
-                f.with(|s| s.session_configuration.remove_client(other));
-                log.extend(f.messages());
-                check(&log);
-                if validation {
-                    fs::remove_file(&path).unwrap();
-                } else {
-                    fs::remove_dir(&path).unwrap();
-                }
-                if path == layout {
-                    fs::write(&path, "layout { pane; }").unwrap();
-                }
-                f.apply(writer, &fragment, true, all).unwrap();
-                log.extend(f.messages());
-                assert_eq!(snapshots(&log), ["B"]);
-                let bytes = fs::read_to_string(f.managed()).unwrap();
-                assert_ne!(before, bytes);
-                assert!(bytes.contains("Ctrl Alt y") && bytes.contains("sibling"));
-                let recovered = f.observe_save(post);
-                assert_eq!(recovered.config.plugin_runners["demo"].program, "B");
-                handle_disk_change(&f.session, recovered).unwrap();
-                log.extend(f.messages());
-                assert_eq!(snapshots(&log), ["B"]);
-                assert_eq!(
-                    log.iter()
-                        .filter(|m| matches!(
-                            m,
-                            PluginInstruction::FailedToWriteConfigToDisk { .. }
-                        ))
-                        .count(),
-                    1
-                );
-                assert_eq!(fs::read_to_string(f.managed()).unwrap(), bytes);
-                assert_eq!(f.client_config(CLIENT).plugin_runners["demo"].program, "B");
-                assert_eq!(
-                    f.with(
-                        |s| s.session_configuration.saved_config.plugin_runners["demo"]
-                            .program
-                            .clone()
-                    ),
-                    "B"
-                );
             }
+            assert!(f.messages().iter().any(|m| matches!(
+                m,
+                PluginInstruction::Reconfigure {
+                    was_written_to_disk: true,
+                    ..
+                }
+            )));
+            let echo = f.observe_save(initial);
+            let post = f.dirs().observe(None).unwrap();
+            assert_eq!(post.resolved, echo.config);
+            let theme = f.with(|s| {
+                let state = &s.session_configuration;
+                assert_eq!(state.pending_editor_reload.as_ref(), Some(&echo.config));
+                assert!(state.startup_axes_save.is_none());
+                state.application_theme_source.clone()
+            });
+            let before = fs::read_to_string(f.managed()).unwrap();
+            assert!(
+                before.contains("configuration_edits")
+                    && before.contains("Ctrl Alt y")
+                    && before.contains("sibling")
+            );
+            f.drain();
+            let path = if fault.starts_with("default") {
+                layouts.join(fault)
+            } else {
+                overlay.join(fault)
+            };
+            if validation {
+                fs::write(&path, "invalid {").unwrap();
+            } else {
+                if path.is_file() {
+                    fs::remove_file(&path).unwrap();
+                }
+                fs::create_dir(&path).unwrap();
+            }
+            let fragment = match mode {
+                "mixed" => format!("{B}\nmouse_mode false"),
+                "defer" => format!("{B}\nterminal {{ underline_offset 2; }}"),
+                _ => B.to_owned(),
+            };
+            let writer = if mode == "departed" {
+                ClientId::new(9)
+            } else {
+                CLIENT
+            };
+            let err = f.apply(writer, &fragment, true, all).unwrap_err();
+            assert!(format!("{err:#}").contains(fault), "{mode} {err:#}");
+            let live = !validation && matches!(mode, "mixed" | "pure");
+            let mut log = f.messages();
+            let mut batch = log.iter();
+            let Some(PluginInstruction::FailedToWriteConfigToDisk {
+                file_path: Some(destination),
+                reason: Some(reason),
+            }) = batch.next()
+            else {
+                panic!("missing write failure for {mode} {fault}");
+            };
+            assert_eq!(destination, &f.managed());
+            assert!(reason.contains(fault));
+            assert_eq!(&format!("{err:#}"), reason);
+            assert!(
+                reason.starts_with(if live && mode == "mixed" {
+                    "Changes not saved. Settings changed for client 1 (reconfiguration target). Session runners changed (demo)."
+                } else if live {
+                    "Changes applied to the session but not saved."
+                } else {
+                    "Changes refused. Session settings unchanged."
+                }),
+                "{reason}"
+            );
+            if live {
+                assert!(
+                    matches!(batch.next(),Some(PluginInstruction::ReplacePluginRunners(r)) if r["demo"].program=="B")
+                );
+                if mode == "mixed" {
+                    assert!(matches!(
+                        batch.next(),
+                        Some(PluginInstruction::Reconfigure {
+                            was_written_to_disk: false,
+                            ..
+                        })
+                    ));
+                    assert!(matches!(
+                        batch.next(),
+                        Some(PluginInstruction::ReconcileBackgroundPlugins { .. })
+                    ));
+                }
+            }
+            assert!(batch.next().is_none());
+            assert_eq!(
+                f.screen_reconfigures().len(),
+                usize::from(live && mode == "mixed")
+            );
+            assert_eq!(
+                f.pty.try_iter().count(),
+                usize::from(live && mode == "mixed")
+            );
+            let snapshots = |log: &[PluginInstruction]| {
+                log.iter()
+                    .filter_map(|m| match m {
+                        PluginInstruction::ReplacePluginRunners(r) => {
+                            Some(r["demo"].program.clone())
+                        },
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let check = |log: &[PluginInstruction]| {
+                assert_eq!(fs::read_to_string(f.managed()).unwrap(), before);
+                assert_eq!(snapshots(log), if live { vec!["B"] } else { vec![] });
+                let expected = if live { "B" } else { "A" };
+                f.with(|s| {
+                    let state = &s.session_configuration;
+                    assert_eq!(
+                        state.saved_config.plugin_runners,
+                        echo.config.plugin_runners
+                    );
+                    assert_eq!(state.saved_config.keybinds, echo.config.keybinds);
+                    assert_eq!(state.disk_view.as_ref(), Some(&echo.config));
+                    assert_eq!(state.pending_editor_reload.as_ref(), Some(&echo.config));
+                    assert_eq!(state.application_theme_source, theme);
+                    assert_eq!(state.enqueued_runners, state.runners);
+                    assert_eq!(state.runners["demo"].program, expected);
+                    for (id, c) in &state.editor_effective {
+                        assert_eq!(c.plugin_runners, state.runners);
+                        assert_eq!(
+                            c.options.mouse_mode,
+                            Some(!(live && mode == "mixed" && *id == CLIENT))
+                        );
+                        assert_eq!(c.terminal, echo.config.terminal);
+                    }
+                });
+                assert_eq!(f.inventory().plugin_runners["demo"].program, expected);
+            };
+            check(&log);
+            f.rebind(
+                CLIENT,
+                vec![(InputMode::Normal, key("Ctrl Alt u"), vec![Action::Copy])],
+                vec![],
+                false,
+            )
+            .unwrap();
+            log.extend(f.messages());
+            check(&log);
+            let other = ClientId::new(2);
+            f.with(|s| {
+                let state = &mut s.session_configuration;
+                state.set_client_runtime_configuration(other, state.saved_config.clone());
+                let config = state.get_client_configuration(&other);
+                s.propagate_configuration_changes(vec![(other, config)], false);
+            });
+            f.state.write().unwrap().interactive_clients.insert(other);
+            log.extend(f.messages());
+            check(&log);
+            f.drain();
+            let views = [f.client_config(CLIENT), f.client_config(other)];
+            for count in 1..=2 {
+                handle_disk_change(&f.session, echo.clone()).unwrap();
+                f.with(|s| {
+                    assert_eq!(s.session_configuration.matched_echoes, count);
+                });
+                f.silent();
+                check(&log);
+                assert_eq!([f.client_config(CLIENT), f.client_config(other)], views);
+            }
+            f.state.write().unwrap().interactive_clients.remove(&other);
+            f.with(|s| s.session_configuration.remove_client(other));
+            log.extend(f.messages());
+            check(&log);
+            if validation {
+                fs::remove_file(&path).unwrap();
+            } else {
+                fs::remove_dir(&path).unwrap();
+            }
+            if path == layout {
+                fs::write(&path, "layout { pane; }").unwrap();
+            }
+            f.apply(writer, &fragment, true, all).unwrap();
+            log.extend(f.messages());
+            assert_eq!(snapshots(&log), ["B"]);
+            let bytes = fs::read_to_string(f.managed()).unwrap();
+            assert_ne!(before, bytes);
+            assert!(bytes.contains("Ctrl Alt y") && bytes.contains("sibling"));
+            let recovered = f.observe_save(post);
+            assert_eq!(recovered.config.plugin_runners["demo"].program, "B");
+            handle_disk_change(&f.session, recovered).unwrap();
+            log.extend(f.messages());
+            assert_eq!(snapshots(&log), ["B"]);
+            assert_eq!(
+                log.iter()
+                    .filter(|m| matches!(m, PluginInstruction::FailedToWriteConfigToDisk { .. }))
+                    .count(),
+                1
+            );
+            assert_eq!(fs::read_to_string(f.managed()).unwrap(), bytes);
+            assert_eq!(f.client_config(CLIENT).plugin_runners["demo"].program, "B");
+            assert_eq!(
+                f.with(
+                    |s| s.session_configuration.saved_config.plugin_runners["demo"]
+                        .program
+                        .clone()
+                ),
+                "B"
+            );
         }
     }
 

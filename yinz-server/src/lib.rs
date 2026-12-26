@@ -156,17 +156,17 @@ use yinz_runtime::errors::prelude::*;
 use yinz_runtime::errors::FatalError;
 use yinz_runtime::{RuntimeContext, RuntimePaths};
 use yinz_screen::screen_thread_main;
+use yinz_types::configuration::{ConfigurationSnapshot, Edit};
 use yinz_types::diagnostics::ContextType;
 use yinz_types::style::Style;
 use {
     yinz_config::config::Config, yinz_ipc::ipc::ClientAttributes, yinz_ipc::ipc::ExitReason,
     yinz_ipc::ipc::ServerToClientMsg, yinz_runtime::consts::DEFAULT_SCROLL_BUFFER_SIZE,
     yinz_types::data::InputMode, yinz_types::input::actions::Action,
-    yinz_types::input::command::RunCommand, yinz_types::input::command::TerminalAction,
-    yinz_types::input::keybinds::Keybinds, yinz_types::input::layout::FloatingPaneLayout,
-    yinz_types::input::layout::Layout, yinz_types::input::layout::PluginAlias,
-    yinz_types::input::layout::Run, yinz_types::input::layout::RunPluginOrAlias,
-    yinz_types::input::options::Options,
+    yinz_types::input::command::TerminalAction, yinz_types::input::keybinds::Keybinds,
+    yinz_types::input::layout::FloatingPaneLayout, yinz_types::input::layout::Layout,
+    yinz_types::input::layout::PluginAlias, yinz_types::input::layout::Run,
+    yinz_types::input::layout::RunPluginOrAlias, yinz_types::input::options::Options,
 };
 
 pub use yinz_types::internal_ids::{ClientId, PluginId, TerminalId};
@@ -1217,6 +1217,35 @@ fn notify_config_file_updated(
             session_state,
             session_data
         );
+    }
+    Ok(())
+}
+
+/// Inspect the configuration, or apply `edit` to it.
+fn edit_configuration(
+    edit: Option<Edit>,
+    theme: Option<&str>,
+    reply: channels::Sender<Result<ConfigurationSnapshot, String>>,
+    os_input: &mut Box<dyn ServerOsApi>,
+    session_state: &Arc<RwLock<SessionState>>,
+    session_data: &Arc<RwLock<Option<SessionMetaData>>>,
+) -> Result<()> {
+    let windows = edit
+        .as_ref()
+        .is_some_and(configuration::saves_window_settings);
+    let result = with_session_mut(session_data, |session| {
+        if edit.is_none() {
+            session.inspect_configuration(theme)
+        } else {
+            session.configuration_editor(edit)
+        }
+    })?
+    .unwrap_or_else(|| Err("Session is unavailable".into()));
+    let saved = result.is_ok();
+    let _ = reply.send(result);
+    // The file watcher sees nothing while the main configuration file does not exist.
+    if windows && saved {
+        notify_config_file_updated(os_input, session_state, session_data)?;
     }
     Ok(())
 }
@@ -2496,14 +2525,7 @@ fn run_server(
                     })?;
 
                     let cwd = session_start_cwd(cli_assets.cwd.as_deref(), &runtime_config_options);
-                    let default_shell = runtime_config_options.default_shell.map(|shell| {
-                        TerminalAction::RunCommand(RunCommand {
-                            command: shell,
-                            cwd: config.options.default_cwd.clone(),
-                            use_terminal_title: true,
-                            ..Default::default()
-                        })
-                    });
+                    let default_shell = thread_bus::default_shell_action(&runtime_config_options);
 
                     if let Some(operation) = &cli_assets.update_target {
                         uuid::Uuid::parse_str(operation)
@@ -3644,15 +3666,14 @@ fn run_server(
                     })?;
                 },
                 ServerInstruction::ConfigurationEditor { edit, theme, reply } => {
-                    let result = with_session_mut(&session_data, |session| {
-                        if edit.is_none() {
-                            session.inspect_configuration(theme.as_deref())
-                        } else {
-                            session.configuration_editor(edit)
-                        }
-                    })?
-                    .unwrap_or_else(|| Err("Session is unavailable".into()));
-                    let _ = reply.send(result);
+                    edit_configuration(
+                        edit,
+                        theme.as_deref(),
+                        reply,
+                        &mut os_input,
+                        &session_state,
+                        &session_data,
+                    )?;
                 },
                 ServerInstruction::SavePaletteTheme {
                     cancelled,
@@ -4333,15 +4354,9 @@ fn init_session(
         config
             .options
             .detachable_panes
-            .unwrap_or(pty_host::DEFAULT_DETACHABLE_PANES),
+            .unwrap_or(yinz_types::input::options::DEFAULT_DETACHABLE_PANES),
     );
-    let default_shell = config_options.default_shell.clone().map(|command| {
-        TerminalAction::RunCommand(RunCommand {
-            command,
-            use_terminal_title: true,
-            ..Default::default()
-        })
-    });
+    let default_shell = thread_bus::default_shell_action(&config_options);
     let path_to_default_shell = config_options
         .default_shell
         .clone()

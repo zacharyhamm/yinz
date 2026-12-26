@@ -184,8 +184,17 @@ fn configuration_reply_snapshots_match_public_contract() {
         assert!(wire["sections"].as_array().unwrap().contains(&json!("env")));
         assert_eq!(
             wire["section_timing"],
-            json!({"env": "On next session start"})
+            json!({
+                "env": "On next session start",
+                "overlay_tab_plugins": "Applies when you open the overlay again",
+                "plugin_runners": "Applies to plugins started after saving",
+                "plugins": "Applies to new plugin instances"
+            })
         );
+        let size = named(&wire["catalog"], "terminal.font_size");
+        assert_eq!(size["path"], json!(["terminal", "font_size"]));
+        assert_eq!(size["range"], json!([3.0, 384.0]));
+        assert_eq!(size["timing"], "Open windows update after saving");
         assert_eq!(
             wire["templates"]["keybinds/*"],
             json!([{"name": "bind", "arguments": ["Ctrl x"], "properties": {}, "children": [
@@ -193,11 +202,8 @@ fn configuration_reply_snapshots_match_public_contract() {
             ]}])
         );
         assert_eq!(
-            wire["templates"]["ui/pane_frames"],
-            json!([
-                {"name": "rounded_corners", "arguments": [false], "properties": {}, "children": []},
-                {"name": "hide_session_name", "arguments": [false], "properties": {}, "children": []}
-            ])
+            wire["templates"]["plugin_runners/*/env"],
+            json!([{"name": "NAME", "arguments": [""], "properties": {}, "children": []}])
         );
         let typed: ConfigurationSnapshot = serde_json::from_value(wire.clone()).unwrap();
         assert_eq!(&typed, snapshot);
@@ -1039,7 +1045,7 @@ fn input_options_use_effective_cache_and_uncached_fallback() {
     );
     assert_eq!(
         state.get_client_locked_escape_timeout(&absent),
-        Duration::from_millis(locked_escape::DEFAULT_LOCKED_ESCAPE_TIMEOUT_MS)
+        Duration::from_millis(DEFAULT_LOCKED_ESCAPE_TIMEOUT.get())
     );
 }
 
@@ -1327,7 +1333,7 @@ fn palette_theme_transaction_preserves_overrides_variants_and_future_clients() {
                 "{instructions:?}"
             );
             assert!(
-                matches!(instructions.get(1), Some(ScreenInstruction::PaletteThemeSaved { client, request: actual, result: Ok(()) }) if *client == ClientId::new(1) && *actual == request)
+                matches!(instructions.get(1), Some(ScreenInstruction::PaletteThemeSaved { client, request: actual, result: Ok(_) }) if *client == ClientId::new(1) && *actual == request)
             );
             assert_eq!(
                 instructions
@@ -1523,7 +1529,69 @@ fn attachment_generation_queued_theme_save_checks_preview_owner() {
         Some("dracula")
     );
     assert!(screen.try_iter().any(|(msg, _)| matches!(msg,
-        ScreenInstruction::PaletteThemeSaved { client, request: saved, result: Ok(()) } if client == new && saved == request)));
+        ScreenInstruction::PaletteThemeSaved { client, request: saved, result: Ok(message) } if client == new && saved == request && message == "Theme: dracula (saved)")));
+}
+
+/// The next session would not find a theme that was never saved.
+#[test]
+fn palette_theme_save_includes_a_theme_that_only_the_session_has() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("config.kdl"), "theme \"default\"\n").unwrap();
+    let base = loaded_theme_config(dir.path());
+    let (mut session, screen) = session(dir.path());
+    let configuration = &mut session.session_configuration;
+    configuration.set_saved_configuration(base.clone());
+    configuration.set_client_runtime_configuration(ClientId::new(1), base.clone());
+    let path = |name: &str| vec!["themes".to_owned(), name.to_owned()];
+    let nodes = editor::inspection_document(&base, Some("dracula"), false).unwrap();
+    let mine = Node {
+        name: "mine".into(),
+        ..find_node(&nodes, &path("dracula")).unwrap().clone()
+    };
+    configuration.editor_overrides.push(Patch {
+        reset: false,
+        path: path("mine"),
+        node: Some(mine.clone()),
+    });
+    configuration.recompute_effective_keybinds();
+    let apply = |session: &mut SessionMetaData, name: &str, permanent| {
+        let request = uuid::Uuid::new_v4();
+        let client = ClientId::new(1);
+        session.apply_palette_theme(client, request, name, permanent, &Default::default())
+    };
+    let told = |screen: &channels::Receiver<(ScreenInstruction, _)>| -> Vec<String> {
+        let told = screen
+            .try_iter()
+            .filter_map(|(instruction, _)| match instruction {
+                ScreenInstruction::PaletteThemeSaved { result, .. } => result.ok(),
+                _ => None,
+            });
+        told.collect()
+    };
+    let managed = dir.path().join("config.d/yinz-managed.kdl");
+
+    apply(&mut session, "mine", false).unwrap();
+    assert!(!managed.exists());
+    apply(&mut session, "dracula", true).unwrap();
+    assert!(!std::fs::read_to_string(&managed)
+        .unwrap()
+        .contains("themes"));
+
+    assert_eq!(
+        told(&screen),
+        ["Theme: mine (this session)", "Theme: dracula (saved)"]
+    );
+    apply(&mut session, "mine", true).unwrap();
+    assert_eq!(
+        told(&screen),
+        ["Theme: mine (saved). The theme mine is saved too."]
+    );
+    let saved = loaded_theme_config(dir.path());
+    assert_eq!(saved.options.theme.as_deref(), Some("mine"));
+    let nodes = editor::inspection_document(&saved, Some("mine"), false).unwrap();
+    assert_eq!(find_node(&nodes, &path("mine")), Some(&mine));
+    assert_eq!(saved.themes.inner().len(), base.themes.inner().len() + 1);
+    assert!(session.session_configuration.editor_overrides.is_empty());
 }
 
 #[test]
@@ -1632,7 +1700,7 @@ fn configuration_transaction_rechecks_disk_before_writing_without_a_snapshot() {
                 preview: false,
             },
             None,
-            Some((ClientId::new(1), uuid::Uuid::new_v4())),
+            Some((ClientId::new(1), uuid::Uuid::new_v4(), "Theme".into())),
         )
         .unwrap_err();
     assert!(error.contains("changed on disk"), "{error}");
@@ -2116,18 +2184,26 @@ fn plugin_runners_editor_runtime_override() {
         runner_editor_case(replace, selected, site, None);
     }
 }
+fn changed_disk(replace: bool, selected: bool, site: bool) {
+    for change in ["B", ""] {
+        runner_editor_case(replace, selected, site, Some(change));
+    }
+}
 #[test]
 fn plugin_runners_editor_changed_disk() {
-    for (replace, selected, site) in [
-        (false, false, false),
-        (true, false, false),
-        (false, true, false),
-        (true, false, true),
-    ] {
-        for change in ["B", ""] {
-            runner_editor_case(replace, selected, site, Some(change));
-        }
-    }
+    changed_disk(false, false, false);
+}
+#[test]
+fn plugin_runners_editor_changed_disk_after_an_update() {
+    changed_disk(true, false, false);
+}
+#[test]
+fn plugin_runners_editor_changed_disk_with_a_selected_layout() {
+    changed_disk(false, true, false);
+}
+#[test]
+fn plugin_runners_editor_changed_disk_in_a_site_layer() {
+    changed_disk(true, false, true);
 }
 
 /// Every file below `dir`, with its contents.
@@ -2393,4 +2469,896 @@ fn plugin_text_sizes_are_saved_for_the_session_and_then_permanently() {
         ]
         .into()
     );
+}
+
+type Value = serde_json::Value;
+
+fn path(parts: &[&str]) -> Vec<String> {
+    parts.iter().map(|part| part.to_string()).collect()
+}
+
+fn node(name: &str, arguments: &[Value], children: Vec<Node>) -> Node {
+    Node {
+        name: name.into(),
+        arguments: arguments.to_vec(),
+        properties: Default::default(),
+        children,
+    }
+}
+
+/// Set the entry at `parts` to one value.
+fn set(parts: &[&str], value: Value) -> Patch {
+    Patch {
+        reset: false,
+        path: path(parts),
+        node: Some(node(parts.last().unwrap(), &[value], vec![])),
+    }
+}
+
+fn remove(parts: &[&str]) -> Patch {
+    Patch {
+        reset: false,
+        path: path(parts),
+        node: None,
+    }
+}
+
+/// Save `patches` and `reset`, after checking that a preview shows the same result.
+fn save(
+    session: &mut SessionMetaData,
+    patches: Vec<Patch>,
+    reset: Vec<Vec<String>>,
+) -> ConfigurationSnapshot {
+    let before = session.configuration_editor(None).unwrap();
+    let edit = |preview| Edit {
+        revision: before.revision.clone(),
+        destination: Destination::Permanent,
+        patches: patches.clone(),
+        reset: reset.clone(),
+        preview,
+    };
+    let preview = session.configuration_editor(Some(edit(true))).unwrap();
+    let written = session.configuration_editor(Some(edit(false))).unwrap();
+    assert_effective_configuration_matches_recompute(&session.session_configuration);
+    assert_eq!(
+        preview,
+        ConfigurationSnapshot {
+            revision: before.revision.clone(),
+            notice: String::new(),
+            ..written.clone()
+        }
+    );
+    written
+}
+
+fn load_saved(dir: &Path) -> Config {
+    Config::load(None, Some(dir), false, &yinz_runtime::ConfigSearch::empty()).unwrap()
+}
+
+fn reconfigured_clients(
+    screen: &channels::Receiver<(ScreenInstruction, yinz_types::diagnostics::ErrorContext)>,
+) -> Vec<ClientId> {
+    let mut clients: Vec<_> = screen
+        .try_iter()
+        .filter_map(|(instruction, _)| match instruction {
+            ScreenInstruction::Reconfigure { client_id, .. } => Some(client_id),
+            _ => None,
+        })
+        .collect();
+    clients.sort();
+    clients
+}
+
+fn deliver(session: &mut SessionMetaData, config: Config) {
+    session.publish_disk_config(DiskConfigChange {
+        read_started: Instant::now(),
+        main_revision: Default::default(),
+        config,
+        requires_live_reload: true,
+        unchanged_managed_revision: None,
+    });
+}
+
+#[test]
+fn every_permanent_only_timing_has_its_own_words() {
+    let timings = [
+        timing::SESSION,
+        timing::NEW_PANES,
+        timing::NEW_PLUGINS,
+        timing::NEXT_SESSION,
+        timing::NEXT_CLIENT,
+        timing::OPEN_WINDOWS,
+        timing::NEW_WINDOWS,
+        timing::COMMANDS,
+        timing::OPEN_OVERLAYS,
+        timing::RUNNERS,
+    ];
+    for timing in timings {
+        assert_eq!(
+            SAVED_ONLY.iter().any(|saved| saved.timing == timing),
+            timing::permanent_only(timing),
+            "{timing}"
+        );
+    }
+    for setting in editor::catalog() {
+        assert!(timings.contains(&setting.timing), "{}", setting.name);
+    }
+    for (section, timing) in SECTION_TIMING {
+        assert!(editor::SECTIONS.contains(&section), "{section}");
+        assert!(timings.contains(&timing), "{section}");
+    }
+}
+
+#[test]
+fn a_value_that_stops_the_next_start_is_refused_where_it_is_set() {
+    let dir = tempfile::tempdir().unwrap();
+    // This program is missing too. Only an edit that sets the shell is about it.
+    let source = "mouse_mode true\ndefault_shell \"/missing/before\"\n";
+    std::fs::write(dir.path().join("config.kdl"), source).unwrap();
+    let (mut session, screen) = with_clients(dir.path());
+    let before = session.configuration_editor(None).unwrap();
+    let shell = |program: &str| set(&["default_shell"], json!(program));
+    let name = |name: &str| set(&["session_name"], json!(name));
+    let missing = |program: &str| format!("Yinz cannot find the program {program}");
+    let (now, saved) = (Destination::Session, Destination::Permanent);
+    for (destination, patch, reason) in [
+        (&now, shell("/nonexistent"), missing("/nonexistent")),
+        (&saved, shell("/nonexistent"), missing("/nonexistent")),
+        (&saved, shell("/bin/sh -l"), missing("/bin/sh -l")),
+        (&saved, shell("no-such-shell"), missing("no-such-shell")),
+        (
+            &saved,
+            name("a/b"),
+            validate_session_name("a/b").unwrap_err(),
+        ),
+        (&saved, name(" "), validate_session_name(" ").unwrap_err()),
+    ] {
+        for preview in [true, false] {
+            let error = session
+                .configuration_editor(Some(Edit {
+                    revision: before.revision.clone(),
+                    destination: destination.clone(),
+                    patches: vec![mouse(false), patch.clone()],
+                    reset: vec![],
+                    preview,
+                }))
+                .unwrap_err();
+            assert_eq!(error, reason);
+        }
+    }
+    assert_eq!(session.configuration_editor(None).unwrap(), before);
+    assert!(!dir.path().join("config.d").exists());
+    assert!(screen.is_empty());
+
+    submit(&mut session, saved.clone(), vec![mouse(false)], vec![]).unwrap();
+    submit(&mut session, now, vec![shell("sh")], vec![]).unwrap();
+    save(
+        &mut session,
+        vec![shell("/bin/sh"), name("work")],
+        vec![vec!["mouse_mode".into()]],
+    );
+    save(&mut session, vec![remove(&["default_shell"])], vec![]);
+}
+
+#[test]
+fn a_session_takes_overlay_tabs_for_the_next_overlay() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("config.kdl"), "mouse_mode true\n").unwrap();
+    let (mut session, _screen) = with_clients(dir.path());
+    let snapshot = session.configuration_editor(None).unwrap();
+    assert_eq!(
+        snapshot.section_timing["overlay_tab_plugins"],
+        timing::OPEN_OVERLAYS
+    );
+    let mut tab = node("strider", &[], vec![]);
+    tab.properties.insert("label".into(), json!("Files"));
+    let patch = Patch {
+        reset: false,
+        path: path(&["overlay_tab_plugins"]),
+        node: Some(node("overlay_tab_plugins", &[], vec![tab])),
+    };
+    let snapshot = submit(&mut session, Destination::Session, vec![patch], vec![]).unwrap();
+    assert_eq!(
+        snapshot.notice,
+        "Applied to this session, including future clients"
+    );
+}
+
+#[test]
+fn values_a_session_cannot_apply_are_refused_at_every_depth() {
+    const WINDOWS: &str = "Yinz windows read saved settings only";
+    const NEXT_SESSION: &str = "it takes effect on next session start";
+    const RUNNER: &str = "it applies to plugins started after saving";
+    let dir = tempfile::tempdir().unwrap();
+    let source = "mouse_mode true\nterminal { font_size 12; }\nplugin_runners { x \"A\"; }\n";
+    std::fs::write(dir.path().join("config.kdl"), source).unwrap();
+    let (mut session, screen) = with_clients(dir.path());
+    let before = session.configuration_editor(None).unwrap();
+    let section = |name: &str, child: Node| Patch {
+        reset: false,
+        path: path(&[name]),
+        node: Some(node(name, &[], vec![child])),
+    };
+    for (patch, reason) in [
+        (
+            section("terminal", node("font_size", &[json!(14)], vec![])),
+            WINDOWS,
+        ),
+        // The refusal is about the block, so an edit that changes nothing is no exception.
+        (
+            section("terminal", node("font_size", &[json!(12)], vec![])),
+            WINDOWS,
+        ),
+        (set(&["terminal", "font_size"], json!(14)), WINDOWS),
+        (set(&["terminal", "font_family"], json!("Mono")), WINDOWS),
+        (set(&["terminal", "initial_columns"], json!(100)), WINDOWS),
+        (
+            section("web", node("port", &[json!(8000)], vec![])),
+            NEXT_SESSION,
+        ),
+        (set(&["web", "port"], json!(8000)), NEXT_SESSION),
+        (set(&["env", "NAME"], json!("value")), NEXT_SESSION),
+        (set(&["host_id"], json!("host")), NEXT_SESSION),
+        (
+            set(&["web", "https_port_hint"], json!(8443)),
+            "only commands outside a session read it",
+        ),
+        (
+            section("plugin_runners", node("x", &[json!("B")], vec![])),
+            RUNNER,
+        ),
+        (set(&["plugin_runners", "x"], json!("B")), RUNNER),
+        (
+            set(&["plugin_runners", "x", "env", "NAME"], json!("value")),
+            RUNNER,
+        ),
+    ] {
+        let expected = format!("This setting can only be saved permanently; {reason}");
+        let target = patch.path.clone();
+        let removal = Patch {
+            node: None,
+            ..patch.clone()
+        };
+        for (patches, reset) in [
+            (vec![patch.clone()], vec![]),
+            (vec![removal], vec![]),
+            (vec![], vec![target.clone()]),
+            (vec![mouse(false), patch], vec![]),
+            (vec![mouse(false)], vec![target.clone()]),
+        ] {
+            for preview in [true, false] {
+                let error = session
+                    .configuration_editor(Some(Edit {
+                        revision: before.revision.clone(),
+                        destination: Destination::Session,
+                        patches: patches.clone(),
+                        reset: reset.clone(),
+                        preview,
+                    }))
+                    .unwrap_err();
+                assert_eq!(error, expected, "{target:?}");
+            }
+        }
+        assert_eq!(session.configuration_editor(None).unwrap(), before);
+    }
+    assert!(session.session_configuration.editor_overrides.is_empty());
+    assert!(!dir.path().join("config.d").exists());
+    assert!(screen.is_empty());
+}
+
+#[test]
+fn a_session_takes_plugin_entries_but_not_the_web_app_title() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("config.kdl"),
+        "plugins { web location=\"yinz:web\" { title \"Desk\"; }; }\n",
+    )
+    .unwrap();
+    let (mut session, _screen) = with_clients(dir.path());
+    let snapshot = session.configuration_editor(None).unwrap();
+    let plugins = path(&["plugins"]);
+    let web = path(&["plugins", "web"]);
+    let current = |target: &[String]| find_node(&snapshot.saved, target).unwrap().clone();
+    let whole = |target: &[String], node: Node| Patch {
+        reset: false,
+        path: target.to_vec(),
+        node: Some(node),
+    };
+
+    let mut entry = current(&web);
+    entry.children.push(node("cwd", &[json!("/tmp")], vec![]));
+    let mut section = current(&plugins);
+    section
+        .children
+        .push(entry_named("mine", current(&web), "file:/mine/plugin.kdl"));
+    for (patches, reset) in [
+        (vec![whole(&web, entry.clone())], vec![]),
+        (vec![whole(&plugins, section)], vec![]),
+        (
+            vec![set(&["plugins", "status-bar", "classic"], json!("true"))],
+            vec![],
+        ),
+        (vec![], vec![web.clone()]),
+        (vec![], vec![plugins]),
+    ] {
+        submit(&mut session, Destination::Session, patches, reset).unwrap();
+    }
+
+    let title = ["plugins", "web", "title"];
+    entry
+        .children
+        .iter_mut()
+        .find(|child| child.name == "title")
+        .unwrap()
+        .arguments = vec![json!("Phone")];
+    let mut untitled = entry.clone();
+    untitled.children.retain(|child| child.name != "title");
+    for (patches, reset) in [
+        (vec![set(&title, json!("Phone"))], vec![]),
+        (vec![], vec![path(&title)]),
+        (vec![whole(&web, entry)], vec![]),
+        (vec![whole(&web, untitled)], vec![]),
+    ] {
+        let error = submit(&mut session, Destination::Session, patches, reset).unwrap_err();
+        assert_eq!(
+            error,
+            "This setting can only be saved permanently; it takes effect on next session start"
+        );
+    }
+
+    // The same edits are saved, and only the title waits for the next session.
+    let saved = save(
+        &mut session,
+        vec![set(&["plugins", "web", "cwd"], json!("/tmp"))],
+        vec![],
+    );
+    assert_eq!(saved.notice, "Saved permanently");
+    let saved = save(&mut session, vec![set(&title, json!("Phone"))], vec![]);
+    assert_eq!(
+        saved.notice,
+        "Saved permanently; startup settings take effect on next session start"
+    );
+    let saved = save(&mut session, vec![], vec![path(&["plugins", "web"])]);
+    assert_eq!(
+        saved.notice,
+        "Saved permanently; startup settings take effect on next session start"
+    );
+    assert_eq!(find_node(&saved.saved, &web), Some(&current(&web)));
+}
+
+#[test]
+fn a_plugin_file_that_is_not_there_yet_is_taken_with_a_notice() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut session, _screen) = with_clients(dir.path());
+    let there = dir.path().join("there").join("plugin.kdl");
+    std::fs::create_dir(there.parent().unwrap()).unwrap();
+    std::fs::write(&there, "").unwrap();
+    let missing = dir.path().join("missing").join("plugin.kdl");
+    let [there, missing] = [there, missing].map(|path| format!("file://{}", path.display()));
+    let whole = |parts: &[&str], node: Node| Patch {
+        reset: false,
+        path: path(parts),
+        node: Some(node),
+    };
+    let alias = |location: &str, options: Vec<Node>| {
+        let alias = entry_named("mine", node("", &[], options), location);
+        whole(&["plugins", "mine"], alias)
+    };
+    let hook = |plugin: &str| {
+        whole(
+            &["hooks", "agent_exit"],
+            node("agent_exit", &[json!(plugin)], vec![]),
+        )
+    };
+    let sizes = |plugins: &[&str]| {
+        let sizes = plugins
+            .iter()
+            .map(|plugin| node(plugin, &[json!("80%")], vec![]));
+        let sizes = node("plugin_text_sizes", &[], sizes.collect());
+        whole(&["plugin_text_sizes"], sizes)
+    };
+    let mut check = |patch: Patch, says: bool| {
+        let destination = Destination::Session;
+        let written = submit(&mut session, destination, vec![patch.clone()], vec![]).unwrap();
+        assert_eq!(written.notice.contains(MISSING_PLUGIN), says, "{patch:?}");
+    };
+    check(alias(&there, vec![]), false);
+    check(alias("yinz:strider", vec![]), false);
+    check(alias(&missing, vec![]), true);
+    // An edit of something else does not say it again.
+    check(
+        alias(&missing, vec![node("size", &[json!("2")], vec![])]),
+        false,
+    );
+    check(hook("mine"), false);
+    check(hook(&there), false);
+    check(hook(&missing), true);
+    check(sizes(&["mine", &there]), false);
+    check(sizes(&["mine", &missing]), true);
+    check(sizes(&[&missing]), false);
+
+    let mut other = alias(&missing, vec![]);
+    other.path = path(&["plugins", "other"]);
+    other.node.as_mut().unwrap().name = "other".into();
+    let written = save(&mut session, vec![other], vec![]);
+    assert_eq!(
+        written.notice,
+        format!("Saved permanently; {MISSING_PLUGIN}")
+    );
+}
+
+/// A plugin alias like `alias`, with another name and location.
+fn entry_named(name: &str, mut alias: Node, location: &str) -> Node {
+    alias.name = name.into();
+    alias.properties.insert("location".into(), json!(location));
+    alias
+}
+
+#[test]
+fn terminal_decimals_are_saved_removed_and_reset_as_submitted() {
+    const FIELD: [&str; 2] = ["terminal", "font_size"];
+    // The saves of this test sync many files.
+    let dir = tempfile::tempdir_in(yinz_test_support::synced_fixture_parent()).unwrap();
+    std::fs::write(
+        dir.path().join("config.kdl"),
+        "terminal { font_size 12; opacity 0.9; }\n",
+    )
+    .unwrap();
+    let (mut session, screen) = with_clients(dir.path());
+    let clients = [ClientId::new(1), ClientId::new(2)];
+    let size = |snapshot: &ConfigurationSnapshot| {
+        let layers: Vec<_> = [&snapshot.saved]
+            .into_iter()
+            .chain(snapshot.clients.values())
+            .map(|nodes| find_node(nodes, &path(&FIELD)).map(|node| node.arguments.clone()))
+            .collect();
+        assert_eq!(layers.len(), 3);
+        assert!(layers.iter().all(|layer| *layer == layers[0]), "{layers:?}");
+        layers[0].clone()
+    };
+    for (value, points) in [(json!(13.3), 13.3_f32), (json!(14), 14.0)] {
+        // The main file has 12, which a removal hides and a reset brings back.
+        for (patches, reset, shown, loaded, managed) in [
+            (
+                vec![set(&FIELD, value.clone())],
+                vec![],
+                Some(value),
+                Some(points),
+                true,
+            ),
+            (vec![remove(&FIELD)], vec![], None, None, true),
+            (
+                vec![],
+                vec![path(&FIELD)],
+                Some(json!(12)),
+                Some(12.0),
+                false,
+            ),
+        ] {
+            let saved = save(&mut session, patches, reset);
+            assert_eq!(size(&saved), shown.map(|value| vec![value]));
+            assert_eq!(saved.managed.contains(&path(&FIELD)), managed);
+            assert_eq!(
+                saved.notice,
+                "Saved permanently; open Yinz windows on the session's computer update now"
+            );
+            let terminal = load_saved(dir.path()).terminal;
+            assert_eq!(terminal.font_size, loaded);
+            assert_eq!(terminal.opacity, Some(0.9));
+            assert_eq!(reconfigured_clients(&screen), clients);
+        }
+    }
+}
+
+#[test]
+fn an_edited_group_names_each_timing_once_and_reconfigures_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let main = dir.path().join("config.kdl");
+    std::fs::write(&main, "mouse_mode true\n").unwrap();
+    let (mut session, screen) = with_clients(dir.path());
+    let dirs = ConfigWatchDirs::Session {
+        config_dir: Some(dir.path().into()),
+        search: Default::default(),
+    };
+    let view = || dirs.observe(Some(&main)).unwrap().resolved;
+    let state = &mut session.session_configuration;
+    state.initialize_config(view(), dirs.clone(), Some(&main));
+    let clients = [ClientId::new(1), ClientId::new(2)];
+    for client in clients {
+        state.set_client_runtime_configuration(client, view());
+    }
+    let terminal = Patch {
+        reset: false,
+        path: path(&["terminal"]),
+        node: Some(node(
+            "terminal",
+            &[],
+            vec![
+                node("cell_width", &[json!(1.1)], vec![]),
+                node("line_height", &[json!(1.2)], vec![]),
+                node("startup_mode", &[json!("maximized")], vec![]),
+            ],
+        )),
+    };
+    let web = set(&["web", "port"], json!(8000));
+    let saved = save(&mut session, vec![terminal, web], vec![]);
+    assert_eq!(
+        saved.notice,
+        "Saved permanently; startup settings take effect on next session start; \
+         open Yinz windows on the session's computer update now; \
+         window startup settings apply to windows opened later"
+    );
+    assert_eq!(reconfigured_clients(&screen), clients);
+    // The watcher then reports the same files, which no client has to hear about again.
+    deliver(&mut session, view());
+    assert_eq!(reconfigured_clients(&screen), []);
+
+    let runner = set(&["plugin_runners", "demo"], json!("program"));
+    let saved = save(&mut session, vec![runner], vec![]);
+    assert_eq!(
+        saved.notice,
+        "Saved permanently; plugins started from now on use the saved runners"
+    );
+    assert_eq!(reconfigured_clients(&screen), []);
+    deliver(&mut session, view());
+    assert_eq!(reconfigured_clients(&screen), []);
+}
+
+#[test]
+fn managed_paths_appear_with_a_save_and_disappear_with_a_reset() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("config.kdl"), "mouse_mode true\n").unwrap();
+    let (mut session, _screen) = with_clients(dir.path());
+    assert!(session
+        .inspect_configuration(None)
+        .unwrap()
+        .managed
+        .is_empty());
+
+    // A session edit saves nothing.
+    let edited = submit(
+        &mut session,
+        Destination::Session,
+        vec![frames(false)],
+        vec![],
+    )
+    .unwrap();
+    assert!(edited.managed.is_empty());
+
+    let port = path(&["web", "port"]);
+    let runner = path(&["plugin_runners", "demo"]);
+    let saved = save(
+        &mut session,
+        vec![
+            frames(false),
+            remove(&["mouse_mode"]),
+            set(&["web", "port"], json!(8000)),
+            set(&["plugin_runners", "demo"], json!("program")),
+        ],
+        vec![],
+    );
+    let mut managed = saved.managed.clone();
+    managed.sort();
+    let frames_path = path(&["pane_frames"]);
+    let mouse_path = path(&["mouse_mode"]);
+    assert_eq!(
+        managed,
+        [
+            mouse_path.clone(),
+            frames_path.clone(),
+            runner.clone(),
+            port.clone()
+        ]
+    );
+    let wire = serde_json::to_value(&saved).unwrap();
+    assert_eq!(wire["managed"], json!(saved.managed));
+    assert_eq!(
+        wire.as_object()
+            .unwrap()
+            .keys()
+            .next_back()
+            .map(String::as_str),
+        Some("managed")
+    );
+    let inspected = session.inspect_configuration(None).unwrap();
+    assert_eq!(inspected.managed, saved.managed);
+
+    let saved = save(&mut session, vec![], vec![mouse_path, port]);
+    let mut managed = saved.managed;
+    managed.sort();
+    assert_eq!(managed, [frames_path.clone(), runner.clone()]);
+    let saved = save(&mut session, vec![], vec![frames_path, runner]);
+    assert!(saved.managed.is_empty());
+}
+
+/// A session whose watcher baseline is known, with a runner that only a runtime edit defined.
+struct RunnerSession {
+    dir: tempfile::TempDir,
+    main: PathBuf,
+    dirs: ConfigWatchDirs,
+    session: SessionMetaData,
+    screen: channels::Receiver<(ScreenInstruction, yinz_types::diagnostics::ErrorContext)>,
+    plugin: channels::Receiver<(PluginInstruction, yinz_types::diagnostics::ErrorContext)>,
+}
+
+impl RunnerSession {
+    const CLIENT: ClientId = ClientId::new(1);
+
+    fn new(source: &str) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let main = dir.path().join("config.kdl");
+        std::fs::write(&main, source).unwrap();
+        let dirs = ConfigWatchDirs::Session {
+            config_dir: Some(dir.path().into()),
+            search: Default::default(),
+        };
+        let (mut session, screen) = session(dir.path());
+        let (sender, plugin) = channels::unbounded();
+        session.senders.to_plugin = Some(SenderWithContext::new(sender));
+        session.config_file_path = Some(main.clone());
+        let config = dirs.observe(Some(&main)).unwrap().resolved;
+        let state = &mut session.session_configuration;
+        state
+            .initialize_config(config.clone(), dirs.clone(), Some(&main))
+            .unwrap();
+        state.set_client_runtime_configuration(Self::CLIENT, config);
+        state
+            .reconfigure_runtime_config(
+                &Self::CLIENT,
+                "plugin_runners { runtime \"R\"; }".into(),
+                Some(&main),
+                Some(dir.path()),
+                &Default::default(),
+            )
+            .unwrap();
+        session.publish_runners().unwrap();
+        let this = Self {
+            dir,
+            main,
+            dirs,
+            session,
+            screen,
+            plugin,
+        };
+        assert_eq!(this.published().len(), 1);
+        this
+    }
+
+    fn view(&self) -> Config {
+        self.dirs.observe(Some(&self.main)).unwrap().resolved
+    }
+
+    /// The runner tables sent to the plugin host since the last call.
+    fn published(&self) -> Vec<PluginRunners> {
+        self.plugin
+            .try_iter()
+            .filter_map(|(instruction, _)| match instruction {
+                PluginInstruction::ReplacePluginRunners(runners) => Some(runners),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The live table as `name=program args env`, after checking that every view of it agrees.
+    fn live(&self) -> Vec<String> {
+        let state = &self.session.session_configuration;
+        assert_eq!(state.enqueued_runners, state.runners);
+        for client in [Self::CLIENT, ClientId::NONE] {
+            let config = state.get_client_configuration(&client);
+            assert_eq!(config.plugin_runners, state.runners);
+        }
+        assert_eq!(
+            state.saved_config.plugin_runners,
+            self.view().plugin_runners
+        );
+        state
+            .runners
+            .iter()
+            .map(|(name, runner)| {
+                let env: Vec<_> = runner.env.iter().map(|(k, v)| format!("{k}={v}")).collect();
+                let mut words = vec![format!("{name}={}", runner.program)];
+                words.extend(runner.args.clone());
+                words.extend(env);
+                words.join(" ")
+            })
+            .collect()
+    }
+}
+
+fn runner(name: &str, words: &[&str], env: &[(&str, &str)]) -> Patch {
+    let words: Vec<_> = words.iter().map(|word| json!(word)).collect();
+    let env = env
+        .iter()
+        .map(|(name, value)| node(name, &[json!(value)], vec![]))
+        .collect();
+    Patch {
+        reset: false,
+        path: path(&["plugin_runners", name]),
+        node: Some(node(name, &words, vec![node("env", &[], env)])),
+    }
+}
+
+/// Patches, resets and the live table they lead to.
+type RunnerEdit<'a> = (Vec<Patch>, Vec<Vec<String>>, &'a [&'a str]);
+
+/// Save each edit and compare the live table, `runtime=R` being the runtime definition.
+fn check_runner_saves(f: &mut RunnerSession, edits: Vec<RunnerEdit>, watched: bool) {
+    for (patches, reset, expected) in edits {
+        let saved = save(&mut f.session, patches, reset);
+        assert_eq!(f.live(), expected);
+        let runners = f.session.session_configuration.runners.clone();
+        assert_eq!(f.published(), [runners], "{expected:?}");
+        let shown = find_node(&saved.clients["1"], &path(&["plugin_runners"])).unwrap();
+        assert_eq!(shown.children.len(), expected.len(), "{expected:?}");
+        if watched {
+            let view = f.view();
+            deliver(&mut f.session, view);
+            assert_eq!(f.live(), expected, "after the watcher");
+            assert!(f.published().is_empty(), "{expected:?}");
+        }
+        assert_eq!(reconfigured_clients(&f.screen), [], "{expected:?}");
+    }
+}
+
+const RUNNERS_SOURCE: &str = "plugin_runners { demo \"A\"; other \"O\"; }";
+
+#[test]
+fn plugin_runners_editor_saves_reach_the_session_and_keep_runtime_definitions() {
+    let mut f = RunnerSession::new(RUNNERS_SOURCE);
+    assert_eq!(f.live(), ["demo=A", "other=O", "runtime=R"]);
+    let edits: Vec<RunnerEdit> = vec![
+        (
+            vec![runner("demo", &["B", "--flag"], &[("LEVEL", "1")])],
+            vec![],
+            &["demo=B --flag LEVEL=1", "other=O", "runtime=R"],
+        ),
+        (
+            vec![
+                set(&["plugin_runners", "demo", "env", "LEVEL"], json!("2")),
+                runner("web", &["W"], &[]),
+                remove(&["plugin_runners", "other"]),
+            ],
+            vec![],
+            &["demo=B --flag LEVEL=2", "runtime=R", "web=W"],
+        ),
+        (
+            vec![],
+            vec![
+                path(&["plugin_runners", "demo"]),
+                path(&["plugin_runners", "other"]),
+            ],
+            &["demo=A", "other=O", "runtime=R", "web=W"],
+        ),
+        // A saved definition replaces the runtime one of the same name.
+        (
+            vec![runner("runtime", &["S"], &[])],
+            vec![],
+            &["demo=A", "other=O", "runtime=S", "web=W"],
+        ),
+    ];
+    check_runner_saves(&mut f, edits, true);
+}
+
+#[test]
+fn plugin_runners_editor_saves_keep_runtime_definitions_without_a_settings_baseline() {
+    let mut f = RunnerSession::new(RUNNERS_SOURCE);
+    let state = &mut f.session.session_configuration;
+    let view = state.disk_view.take().unwrap();
+    state.runner_only_baseline = Some(view.plugin_runners);
+    let edits: Vec<RunnerEdit> = vec![
+        (
+            vec![runner("demo", &["B"], &[])],
+            vec![],
+            &["demo=B", "other=O", "runtime=R"],
+        ),
+        (
+            vec![],
+            vec![path(&["plugin_runners", "demo"])],
+            &["demo=A", "other=O", "runtime=R"],
+        ),
+    ];
+    check_runner_saves(&mut f, edits, false);
+}
+
+#[test]
+fn plugin_runners_editor_saves_part_of_a_runner_that_a_client_base_lacks() {
+    let mut f = RunnerSession::new("plugin_runners { demo \"A\"; }");
+    std::fs::write(&f.main, "plugin_runners { demo \"A\"; late \"L\"; }").unwrap();
+    let view = f.view();
+    deliver(&mut f.session, view);
+    assert_eq!(f.live(), ["demo=A", "late=L"]);
+    let state = &f.session.session_configuration;
+    let base = &state.runtime_config[&RunnerSession::CLIENT].plugin_runners;
+    assert!(!base.contains_key("late"), "{base:?}");
+
+    let level = set(&["plugin_runners", "late", "env", "LEVEL"], json!("1"));
+    save(&mut f.session, vec![level], vec![]);
+    assert_eq!(f.live(), ["demo=A", "late=L LEVEL=1"]);
+
+    // A runtime definition changes the revision, so an older draft cannot replace it unseen.
+    let revision = |f: &RunnerSession| f.session.inspect_configuration(None).unwrap().revision;
+    let before = revision(&f);
+    f.session
+        .session_configuration
+        .reconfigure_runtime_config(
+            &RunnerSession::CLIENT,
+            "plugin_runners { late \"R\"; }".into(),
+            Some(&f.main),
+            Some(f.dir.path()),
+            &Default::default(),
+        )
+        .unwrap();
+    assert_ne!(revision(&f), before);
+}
+
+#[test]
+fn a_saved_terminal_edit_makes_open_windows_read_their_settings_again() {
+    use yinz_ipc::ipc::ServerToClientMsg;
+    // There is no main configuration file, so the watcher is not looking at config.d yet.
+    let dir = tempfile::tempdir().unwrap();
+    let (session, _screen) = with_clients(dir.path());
+    let session = Arc::new(RwLock::new(Some(session)));
+    let mut state = SessionState::new();
+    for id in [1, 2] {
+        state.clients.insert(ClientId::new(id));
+        state.interactive_clients.insert(ClientId::new(id));
+    }
+    let state = Arc::new(RwLock::new(state));
+    let capture = crate::capturing_os::CapturingOs::default();
+    let mut os: Box<dyn crate::os_input_output::ServerOsApi> = Box::new(capture.clone());
+    let mut told = |destination, patches: Vec<Patch>, reset: Vec<Vec<String>>, preview| {
+        let mut request = |edit| {
+            let (reply, answer) = channels::bounded(1);
+            crate::edit_configuration(edit, None, reply, &mut os, &state, &session).unwrap();
+            answer.try_recv().unwrap()
+        };
+        let revision = request(None).unwrap().revision;
+        let result = request(Some(Edit {
+            revision,
+            destination,
+            patches,
+            reset,
+            preview,
+        }));
+        let messages = std::mem::take(&mut *capture.server_to_client_messages.lock());
+        let told = !messages.is_empty();
+        if told {
+            for id in [1, 2] {
+                assert_eq!(
+                    messages[&ClientId::new(id)],
+                    [ServerToClientMsg::ConfigFileUpdated]
+                );
+            }
+        }
+        (result.is_ok(), told)
+    };
+    let size = || set(&["terminal", "font_size"], json!(13.3));
+    let field = || path(&["terminal", "font_size"]);
+    use Destination::{Permanent, Session};
+    assert_eq!(told(Permanent, vec![size()], vec![], true), (true, false));
+    assert_eq!(told(Session, vec![size()], vec![], false), (false, false));
+    assert_eq!(
+        told(Session, vec![mouse(false)], vec![], false),
+        (true, false)
+    );
+    assert_eq!(
+        told(Permanent, vec![mouse(false)], vec![], false),
+        (true, false)
+    );
+    let wrong = set(&["terminal", "font_size"], json!("large"));
+    assert_eq!(told(Permanent, vec![wrong], vec![], false), (false, false));
+
+    let window = || {
+        let search = yinz_runtime::ConfigSearch::empty();
+        Config::load_checked(None, Some(dir.path()), false, &search)
+            .unwrap()
+            .terminal
+            .font_size
+    };
+    assert_eq!(window(), None);
+    assert_eq!(told(Permanent, vec![size()], vec![], false), (true, true));
+    assert_eq!(window(), Some(13.3));
+    assert_eq!(told(Permanent, vec![], vec![field()], false), (true, true));
+    assert_eq!(window(), None);
+    assert!(!dir.path().join("config.kdl").exists());
 }

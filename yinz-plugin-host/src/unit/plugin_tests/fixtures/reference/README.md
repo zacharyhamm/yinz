@@ -165,10 +165,11 @@ ownership. These are the only intended differences:
 
 The fixture files are not edited.
 
-The configuration-palette recording replays against the Rust plugin that replaced its Scheme port.
-It compares every command and reply. The replay maps the recorded callback numbers, because the Rust
-SDK numbers a form's actions before its submission, and escapes recorded labels and titles, because
-the Rust plugin sends them as Markdown. The fixture file is not edited.
+The configuration-palette test takes the steps of its recording in the Rust plugin: find a setting,
+open it, change it. The pages have been designed again since, so their texts and layout are not
+compared. The test compares the IDs of the rows, the value that the form opens with, when the plugin
+reads the configuration, and the one write. The recording ends by closing the palette. The Rust
+plugin goes back to the list instead, and the test requires both. The fixture file is not edited.
 
 The tab-bar recordings compare every cell with the Rust plugin, along with commands and update
 decisions, except in frames that the Rust plugin has to draw differently:

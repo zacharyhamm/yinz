@@ -3,6 +3,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::{Duration, Instant, SystemTime};
 use std::{fs, io};
+pub use yinz_ipc::consts::validate_session_name;
 use yinz_ipc::probe::SessionProbe;
 use yinz_ipc::probe::{classify_probe_connect_error, classify_probe_reply};
 use yinz_runtime::session_checkpoint::{saved_layout, saved_metadata, SessionCheckpoint};
@@ -634,31 +635,6 @@ pub fn resurrection_layout(
             ))
         },
     }
-}
-
-pub fn validate_session_name(name: &str) -> Result<(), String> {
-    if name.trim().is_empty() {
-        return Err(
-            "Session name cannot be empty. Please provide a specific session name.".to_string(),
-        );
-    }
-    if name == "."
-        || name == ".."
-        || name == yinz_ipc::consts::SESSION_OWNERSHIP_DIR
-        || name == yinz_ipc::consts::SESSION_CREATION_LOCK_DIR
-    {
-        return Err(format!("Invalid session name: \"{}\".", name));
-    }
-    if name.contains('/') {
-        return Err("Session name cannot contain '/'.".to_string());
-    }
-    if !is_session_socket_name(name) {
-        return Err(format!(
-            "\"{name}\" is the pty broker's socket, not a session. It keeps panes alive \
-             across server restarts; do not kill or delete it."
-        ));
-    }
-    Ok(())
 }
 
 pub fn read_live_session_states(

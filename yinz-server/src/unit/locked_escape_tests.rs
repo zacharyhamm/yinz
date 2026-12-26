@@ -11,10 +11,11 @@ use yinz_config::config::Config;
 use yinz_runtime::channels;
 use yinz_types::data::Event;
 use yinz_types::diagnostics::ErrorContext;
+use yinz_types::input::options::DEFAULT_LOCKED_ESCAPE_TIMEOUT;
 use yinz_types::internal_ids::{ClientId, TerminalId};
 
 /// The default window, as `SessionConfiguration` resolves it for an unconfigured session.
-const DEFAULT_TIMEOUT: Duration = Duration::from_millis(DEFAULT_LOCKED_ESCAPE_TIMEOUT_MS);
+const DEFAULT_TIMEOUT: Duration = Duration::from_millis(DEFAULT_LOCKED_ESCAPE_TIMEOUT.get());
 
 fn key(value: &str) -> KeyWithModifier {
     KeyWithModifier::from_str(value).unwrap()

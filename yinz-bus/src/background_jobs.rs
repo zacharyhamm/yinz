@@ -5,6 +5,7 @@ use yinz_ipc::ipc::MAX_IPC_FRAME_LEN;
 use yinz_runtime::errors::prelude::*;
 use yinz_types::diagnostics::ContextType;
 use yinz_types::input::layout::RunPlugin;
+use yinz_types::input::options::DEFAULT_SERIALIZATION_INTERVAL;
 use {
     yinz_types::data::Event, yinz_types::data::HttpVerb, yinz_types::data::LayoutInfo,
     yinz_types::data::SessionInfo,
@@ -165,7 +166,6 @@ static LONG_FLASH_DURATION_MS: u64 = 1000;
 static FLASH_DURATION_MS: u64 = 400; // Doherty threshold
 static SESSION_METADATA_WRITE_INTERVAL_MS: u64 = 1000;
 static UPDATE_AND_REPORT_CWDS_INTERVAL_MS: u64 = 1000;
-static DEFAULT_SERIALIZATION_INTERVAL: u64 = 60000;
 /// Successful streamed responses have no total cap - a long generation or a large download is
 /// legitimate - but a connection that stops producing bytes for this long is reaped. Responses
 /// buffered in host memory use `MAX_BUFFERED_WEB_RESPONSE_BYTES` instead.
@@ -262,9 +262,8 @@ fn background_jobs_with_runtime(
 
     let serialization_task = {
         let senders = bus.senders.clone();
-        let serialization_period = serialization_interval
-            .map(|seconds| Duration::from_secs(seconds.get()))
-            .unwrap_or(Duration::from_millis(DEFAULT_SERIALIZATION_INTERVAL));
+        let interval = serialization_interval.unwrap_or(DEFAULT_SERIALIZATION_INTERVAL);
+        let serialization_period = Duration::from_secs(interval.get());
         runtime.spawn(async move {
             let mut ticker = tokio::time::interval(serialization_period);
             ticker.tick().await;

@@ -206,6 +206,17 @@ pub const DEFAULT_BACKGROUND_OPACITY: u8 = 85;
 
 /// How long a notification stays on screen when `notification_timeout` is unset.
 pub const DEFAULT_NOTIFICATION_TIMEOUT_SECS: u64 = 10;
+/// Whether the client shows its screensaver when `screensaver` is unset.
+pub const DEFAULT_SCREENSAVER: bool = true;
+/// Seconds without input before the screensaver when `screensaver_idle_timeout` is unset.
+pub const DEFAULT_SCREENSAVER_IDLE_TIMEOUT_SECS: u32 = 60;
+/// Whether panes outlive the server when `detachable_panes` is unset.
+pub const DEFAULT_DETACHABLE_PANES: bool = true;
+/// The window used when `locked_escape_timeout_ms` is unset. 0 there disables the prefix
+/// entirely, so a locked-mode Ctrl+g unlocks immediately.
+pub const DEFAULT_LOCKED_ESCAPE_TIMEOUT: ElapsedMillis = ElapsedMillis::new(250);
+/// The time between automatic saves when `serialization_interval` is unset.
+pub const DEFAULT_SERIALIZATION_INTERVAL: ElapsedSeconds = ElapsedSeconds::new(60);
 /// Historical values shown in commented compatibility settings.
 pub const DEFAULT_AGENT_PANE_MIN_COLUMNS: usize = 80;
 pub const DEFAULT_AGENT_PANE_MIN_ROWS: usize = 24;

@@ -96,6 +96,16 @@ pub fn parse_listing(raw: &str) -> Result<Option<Listing>> {
         .context("listing_json")
 }
 
+/// Whether a finder could use this text as `listing_json`, and if not, why.
+pub(crate) fn check_listing(raw: &str) -> Result<()> {
+    parse_structured_listing(raw).map(drop)
+}
+
+/// The same for `openers_json`.
+pub(crate) fn check_openers(raw: &str) -> Result<()> {
+    parse_openers(raw).map(drop)
+}
+
 fn parse_structured_listing(raw: &str) -> Result<Listing> {
     let mut options: Map<String, Value> =
         serde_json::from_str(raw).context("expected an object")?;
@@ -130,6 +140,10 @@ fn setting<'a>(config: &'a BTreeMap<String, String>, key: &str) -> &'a str {
     config.get(key).map_or("", String::as_str)
 }
 
+pub const DEFAULT_TOP: &str = "15%";
+pub const DEFAULT_WIDTH: &str = "120";
+pub const DEFAULT_HEIGHT: &str = "70%";
+
 /// The overlay's placement. Blank settings use their default, and invalid ones the host's.
 fn geometry(config: &BTreeMap<String, String>) -> Option<FloatingPaneCoordinates> {
     let dimension = |key, default: &str| {
@@ -138,9 +152,9 @@ fn geometry(config: &BTreeMap<String, String>) -> Option<FloatingPaneCoordinates
     };
     FloatingPaneCoordinates::new(
         dimension("x", ""),
-        dimension("y", "15%"),
-        dimension("width", "120"),
-        dimension("height", "70%"),
+        dimension("y", DEFAULT_TOP),
+        dimension("width", DEFAULT_WIDTH),
+        dimension("height", DEFAULT_HEIGHT),
         None,
         None,
     )

@@ -18,7 +18,7 @@
 //! takes effect when a session starts; a password file is a serving condition, not a start
 //! condition.
 
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use serde::{Deserialize, Serialize};
 
@@ -57,6 +57,43 @@ pub struct WebConfig {
     pub https_port_hint: Option<u16>,
 }
 
+/// The IP address that a listen address names. An IPv6 address can have brackets, but only both.
+pub fn listen_address(text: &str) -> Option<IpAddr> {
+    let text = text.trim();
+    let inner = text.strip_prefix('[');
+    let inner = inner.and_then(|inner| inner.strip_suffix(']'));
+    inner.unwrap_or(text).parse().ok()
+}
+
+/// An origin as the web app compares it: `http` or `https`, a host and maybe a port. Nothing for
+/// any other text, such as an address with a path.
+pub fn origin(text: &str) -> Option<String> {
+    let (scheme, authority) = text.split_once("://")?;
+    let is_port =
+        |port: &str| port.bytes().all(|byte| byte.is_ascii_digit()) && port.parse::<u16>().is_ok();
+    let is_label = |label: &str| {
+        let mut bytes = label.bytes();
+        let ends = label.starts_with('-') || label.ends_with('-');
+        !label.is_empty() && !ends && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    };
+    let valid = match authority.strip_prefix('[') {
+        Some(rest) => {
+            let (host, end) = rest.split_once(']')?;
+            let port = end.strip_prefix(':');
+            host.parse::<Ipv6Addr>().is_ok() && (end.is_empty() || port.is_some_and(is_port))
+        },
+        None => {
+            let (host, port) = match authority.split_once(':') {
+                Some((host, port)) => (host, Some(port)),
+                None => (authority, None),
+            };
+            host.split('.').all(is_label) && port.is_none_or(is_port)
+        },
+    };
+    let authority = authority.to_ascii_lowercase();
+    (valid && ["http", "https"].contains(&scheme)).then(|| format!("{scheme}://{authority}"))
+}
+
 impl WebConfig {
     /// Field by field, `other`'s `Some` (or non-empty list) wins.
     pub fn merge(self, other: Self) -> Self {
@@ -90,21 +127,13 @@ impl WebConfig {
     pub fn bind_addr(&self) -> Result<SocketAddr, String> {
         let ip = match self.address.as_deref().map(str::trim) {
             None => DEFAULT_WEB_ADDRESS,
-            Some(text) => {
-                // `[::1]` is accepted for an IPv6 address, but only with both brackets.
-                let unbracketed = text
-                    .strip_prefix('[')
-                    .and_then(|inner| inner.strip_suffix(']'))
-                    .unwrap_or(text);
-                unbracketed
-                    .parse::<IpAddr>()
-                    .map_err(|_| format!("web address '{text}' is not an IP address"))?
-            },
+            Some(text) => listen_address(text)
+                .ok_or_else(|| format!("web address '{text}' is not an IP address"))?,
         };
         if !ip.is_loopback() && self.allow_non_loopback != Some(true) {
             return Err(format!(
-                "web address '{ip}' is not a loopback address; add `allow_non_loopback true` to \
-                 listen on it"
+                "other computers can reach the web address '{ip}'; turn on network access \
+                 (`allow_non_loopback true`) first"
             ));
         }
         Ok(SocketAddr::new(ip, self.port.unwrap_or(DEFAULT_WEB_PORT)))

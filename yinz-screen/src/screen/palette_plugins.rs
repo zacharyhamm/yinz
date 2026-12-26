@@ -14,7 +14,7 @@ use yinz_types::internal_ids::ClientId;
 
 use super::{CommandPaletteState, Screen};
 use crate::ui::command_palette::{
-    plain_text, Entry, EntryKind, Field, FieldValue, Form, Outcome, PluginSection,
+    no_matches, plain_text, Entry, EntryKind, Field, Form, FormAction, Outcome, PluginSection,
 };
 
 type ProviderKey = (Owner, String);
@@ -54,6 +54,10 @@ struct Nested {
     display: View,
     /// The query the displayed actions answer.
     answered: Option<String>,
+    /// The query the provider answered last, unless it was asked for another one since.
+    heard: Option<String>,
+    /// The query whose last answer was an error.
+    failed: Option<String>,
 }
 
 struct Execution {
@@ -143,6 +147,15 @@ fn deliver(
         }))
         .context("delivering private palette message")
         .non_fatal();
+}
+
+/// What an empty list of a plugin says.
+fn nothing_found(query: &str) -> String {
+    if query.trim().is_empty() {
+        "No actions".into()
+    } else {
+        no_matches(query)
+    }
 }
 
 fn is_confirmation(view: &View) -> bool {
@@ -261,11 +274,20 @@ impl CommandPaletteState {
                     title: title.clone(),
                     entries: entries(&nested.provider, actions),
                     semantic: source.is_some(),
-                    status: if self.widget.pending() {
-                        Some("Loading…".into())
-                    } else {
-                        actions.is_empty().then(|| "No actions".into())
-                    },
+                    // The view refreshes every second. An empty answer to this query stands
+                    // until the next one.
+                    status: actions.is_empty().then(|| {
+                        let query = self.widget.query();
+                        if nested.failed.as_deref() == Some(query) {
+                            // The error itself is below the list.
+                            "This list could not be loaded".into()
+                        } else if self.widget.pending() && nested.answered.as_deref() != Some(query)
+                        {
+                            "Loading…".into()
+                        } else {
+                            nothing_found(query)
+                        }
+                    }),
                 };
                 if source.is_some() {
                     let status_ids: BTreeSet<_> = actions
@@ -281,12 +303,18 @@ impl CommandPaletteState {
             }
             return;
         }
+        let searching = !self.widget.query().trim().is_empty();
         let mut sections: Vec<_> = self
             .plugins
             .results
             .iter()
             .filter_map(|(key, results)| {
                 let provider = registry.providers.get(key)?;
+                let status = results.status.clone().filter(|status| {
+                    // A search says once, for the whole list, that it runs or found nothing.
+                    let waits = matches!(status.as_str(), "Loading…" | "No actions");
+                    !waits || (!searching && results.actions.is_empty())
+                });
                 Some((
                     provider.title.clone(),
                     key,
@@ -294,7 +322,7 @@ impl CommandPaletteState {
                         title: provider.title.clone(),
                         entries: entries(key, &results.actions),
                         semantic: !provider.static_actions,
-                        status: results.status.clone(),
+                        status,
                     },
                 ))
             })
@@ -396,6 +424,12 @@ impl CommandPaletteState {
         let held = self.widget.held_id().map(str::to_owned);
         if is_execution {
             self.widget.clear_error();
+        }
+        if source.is_some()
+            && let Some(nested) = self.plugins.views.get_mut(&self.widget.view())
+            && nested.heard.as_deref() != Some(self.widget.query())
+        {
+            nested.heard = None;
         }
         let message = if let Some(Execution { handle, values, .. }) = execution {
             Message::Execute {
@@ -728,19 +762,10 @@ impl Screen {
                 View::Actions { actions, .. } => actions
                     .iter()
                     .find(|a| entry_id(&nested.provider, &a.id) == *id)
-                    .map(|a| {
-                        (
-                            nested.provider.clone(),
-                            a.handle.clone(),
-                            None,
-                            a.label.clone(),
-                            Some(a),
-                        )
-                    }),
+                    .map(|a| (nested.provider.clone(), a.handle.clone(), None, Some(a))),
                 View::Form {
                     fields,
                     handle,
-                    title,
                     actions,
                     ..
                 } => values.map(|values| {
@@ -757,7 +782,6 @@ impl Screen {
                                 .map(|(f, v)| (f.id().to_owned(), v.clone()))
                                 .collect(),
                         ),
-                        title.clone(),
                         action,
                     )
                 }),
@@ -773,18 +797,10 @@ impl Screen {
                         .actions
                         .iter()
                         .find(|a| entry_id(provider, &a.id) == *id)
-                        .map(|a| {
-                            (
-                                provider.clone(),
-                                a.handle.clone(),
-                                None,
-                                a.label.clone(),
-                                Some(a),
-                            )
-                        })
+                        .map(|a| (provider.clone(), a.handle.clone(), None, Some(a)))
                 })
         };
-        let Some((provider, handle, values, label, action)) = activation else {
+        let Some((provider, handle, values, action)) = activation else {
             return state.widget.view() != 0;
         };
         if let Some(action) = action.filter(|action| action.status) {
@@ -807,6 +823,7 @@ impl Screen {
         {
             return true;
         }
+        let label = state.widget.action_label(id);
         state.cancel_requests(&self.core.bus.senders, client);
         state.request(
             &self.core.bus.senders,
@@ -819,7 +836,7 @@ impl Screen {
             Some(Execution {
                 handle,
                 values,
-                label: plain_text(&label),
+                label,
             }),
             None,
         );
@@ -878,6 +895,7 @@ impl Screen {
                 reply,
             } => {
                 self.agent_palette_reply(client, opening, step, reply);
+                self.resume_palette_input(client);
                 true
             },
             Instruction::PromptLibraryLoaded {
@@ -1198,9 +1216,13 @@ impl Screen {
                         relaunched.push(*client);
                     }
                 } else {
-                    state.widget.set_busy(
-                        state.agents.pending() || state.plugins.pending.iter().any(|p| p.execution),
-                    );
+                    let busy =
+                        state.agents.pending() || state.plugins.pending.iter().any(|p| p.execution);
+                    state.widget.set_busy(busy);
+                    if !busy {
+                        // The page these keys were for never opens.
+                        state.widget.clear_typed_ahead();
+                    }
                     state.widget.set_pending(
                         state.plugins.pending.iter().any(|p| !p.execution)
                             || state
@@ -1253,16 +1275,15 @@ impl Screen {
             }
             let message = match result {
                 Ok(Reply::Complete { notification, .. }) => notification,
-                Ok(Reply::Actions { .. }) => {
-                    format!("Could not {}: invalid palette reply", label.to_lowercase())
-                },
+                Ok(Reply::Return { notification, .. }) if !notification.is_empty() => notification,
+                Ok(Reply::Actions { .. }) => format!("{label}: {INVALID_REPLY}"),
                 Ok(_) => format!("Completed: {label}"),
                 Err(error) => {
                     log::error!(
                         "[deno:{}] Palette callback failed: {error}",
                         owner.plugin_id
                     );
-                    format!("Could not {}: {error}", label.to_lowercase())
+                    format!("{label}: {error}")
                 },
             };
             self.core
@@ -1353,6 +1374,22 @@ impl Screen {
             .set_pending(state.plugins.pending.iter().any(|p| !p.execution));
         if !pending.execution
             && state.widget.view() == scope.view
+            && let Some(nested) = state.plugins.views.get_mut(&scope.view)
+            && let Ok(reply @ Reply::Actions { .. }) = &result
+        {
+            let query = state.widget.query();
+            let again = nested.heard.as_deref() == Some(query);
+            nested.heard = Some(query.to_owned());
+            if state.widget.outdated() && !again {
+                // A provider can answer a new query from what it read before the action. It reads
+                // again when it gets the same query again.
+                state.release(&self.core.bus.senders, client, &pending.provider, reply);
+                self.refresh_plugin_palette(client, false);
+                return true;
+            }
+        }
+        if !pending.execution
+            && state.widget.view() == scope.view
             && state.plugins.views.contains_key(&scope.view)
             && let Ok(reply @ Reply::Actions { actions }) = &result
             && let Some(held) = state.widget.held_id()
@@ -1376,21 +1413,60 @@ impl Screen {
                 state.release(&self.core.bus.senders, client, &pending.provider, reply);
                 result = Err(INVALID_REPLY.into());
             }
-            let notification = match &result {
+            let completed = format!("Completed: {}", pending.label);
+            let mut notification = match &result {
                 Ok(Reply::Complete { notification, .. }) => Some(notification.clone()),
-                Ok(Reply::Close) => Some(format!("Completed: {}", pending.label)),
+                Ok(Reply::Close) => Some(completed.clone()),
                 Err(error) => {
                     log::error!(
                         "[deno:{}] Palette callback failed: {error}",
                         owner.plugin_id
                     );
-                    Some(format!(
-                        "Could not {}: {error}",
-                        pending.label.to_lowercase()
-                    ))
+                    // The palette shows the failure itself, unless the plugin hid it.
+                    state
+                        .suspended
+                        .then(|| format!("{}: {error}", pending.label))
                 },
                 _ => None,
             };
+            let mut notice = None;
+            if let Ok(Reply::Return {
+                to,
+                notification: text,
+                view,
+            }) = result
+            {
+                // A provider can only name the root or a view of its own.
+                let known = to == 0
+                    || state
+                        .plugins
+                        .views
+                        .get(&to)
+                        .is_some_and(|nested| nested.provider == pending.provider);
+                let returned = known && state.widget.return_to(to);
+                if returned {
+                    state.discard_views_after(&self.core.bus.senders, client, to);
+                }
+                let text = (!text.is_empty()).then_some(text);
+                result = match view {
+                    Some(view) => {
+                        notice = text;
+                        Ok(Reply::View { view })
+                    },
+                    None if returned => {
+                        if let Some(text) = text {
+                            state.widget.set_notice(text);
+                        }
+                        self.refresh_plugin_palette(client, false);
+                        self.resume_palette_input(client);
+                        return true;
+                    },
+                    None => {
+                        notification = Some(text.unwrap_or(completed));
+                        Ok(Reply::Close)
+                    },
+                };
+            }
             if let Some(message) = notification {
                 self.core
                     .bus
@@ -1489,11 +1565,7 @@ impl Screen {
                                         initial_value,
                                         options,
                                         ..
-                                    } => {
-                                        let mut field = Field::text(label, initial_value);
-                                        field.input_options = Some(options.clone());
-                                        field
-                                    },
+                                    } => Field::input(label, initial_value, options.clone()),
                                     wire::Field::Directory {
                                         label,
                                         initial_value,
@@ -1509,18 +1581,7 @@ impl Screen {
                                         options,
                                         initial_value,
                                         ..
-                                    } => Field {
-                                        input_options: None,
-                                        capturing: false,
-                                        label: label.clone(),
-                                        value: FieldValue::Choice {
-                                            options: options.clone(),
-                                            selected: initial_value
-                                                .as_ref()
-                                                .and_then(|v| options.iter().position(|o| o == v))
-                                                .unwrap_or(0),
-                                        },
-                                    },
+                                    } => Field::choice_of(label, options, initial_value.as_deref()),
                                 })
                                 .collect();
                             let mut form = Form::new(
@@ -1532,11 +1593,12 @@ impl Screen {
                             );
                             form.actions = actions
                                 .iter()
-                                .map(|a| (a.handle.clone(), a.label.clone()))
+                                .map(|a| FormAction {
+                                    id: a.handle.clone(),
+                                    label: a.label.clone(),
+                                    description: a.description.clone(),
+                                })
                                 .collect();
-                            if *confirmation {
-                                state.widget.set_metadata(Some(form.title.clone()));
-                            }
                             state.widget.open_form(form);
                         },
                         View::Text { text, .. } => state.widget.open_text(text.clone()),
@@ -1556,13 +1618,23 @@ impl Screen {
                             provider: pending.provider,
                             display: view,
                             answered,
+                            heard: None,
+                            failed: None,
                         },
                     );
+                    if let Some(notice) = notice {
+                        state.widget.set_notice(notice);
+                    }
                     self.refresh_plugin_palette(client, false);
+                    self.resume_palette_input(client);
                     return true;
                 },
                 Err(error) if launching => state.fail_launch(error),
-                Err(error) => state.widget.set_execution_error(error, pending.active),
+                Err(error) => {
+                    state
+                        .widget
+                        .set_execution_error(&pending.label, error, pending.active)
+                },
                 Ok(reply) => {
                     state.release(&self.core.bus.senders, client, &pending.provider, &reply);
                     state.widget.set_error(INVALID_REPLY.into());
@@ -1621,11 +1693,24 @@ impl Screen {
                                 actions: current, ..
                             },
                         answered,
+                        failed,
                         ..
                     }) = state.plugins.views.get_mut(&scope.view)
                     {
+                        *failed = None;
                         *current = actions;
                         *answered = Some(state.widget.query().to_owned());
+                        if current.iter().all(|action| action.status)
+                            && state.widget.drop_stale_search()
+                        {
+                            state.widget.set_current();
+                            self.refresh_plugin_palette(client, false);
+                            return true;
+                        }
+                        if state.widget.outdated() {
+                            state.sections(&self.palette.palette_providers);
+                            state.widget.set_current();
+                        }
                     }
                 },
                 result => {
@@ -1646,6 +1731,9 @@ impl Screen {
                             .or_default()
                             .status = Some(error);
                     } else {
+                        if let Some(nested) = state.plugins.views.get_mut(&scope.view) {
+                            nested.failed = Some(state.widget.query().to_owned());
+                        }
                         state.widget.set_error(error);
                     }
                 },
@@ -1653,7 +1741,27 @@ impl Screen {
         }
         state.schedule_source_refresh(&self.core.bus.senders, client);
         state.sections(&self.palette.palette_providers);
+        self.resume_palette_input(client);
         true
+    }
+
+    /// Continue with the input that came before the rows or the page it was meant for.
+    pub(super) fn resume_palette_input(&mut self, client: ClientId) {
+        let Some(state) = self.palette.command_palettes.get_mut(&client) else {
+            return;
+        };
+        let enter = state.widget.take_waiting_enter();
+        if enter != Outcome::None {
+            self.handle_palette_outcome(client, enter);
+        }
+        while let Some(input) = self
+            .palette
+            .command_palettes
+            .get_mut(&client)
+            .and_then(|state| state.widget.next_typed_ahead())
+        {
+            self.apply_palette_input(client, |widget| widget.replay(input));
+        }
     }
 }
 

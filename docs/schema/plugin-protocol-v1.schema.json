@@ -6557,11 +6557,17 @@
     "ConfigurationSetting": {
       "additionalProperties": false,
       "properties": {
+        "category": {
+          "type": "string"
+        },
         "choices": {
           "items": {
             "type": "string"
           },
           "type": "array"
+        },
+        "default": {
+          "type": "string"
         },
         "help": {
           "type": "string"
@@ -6592,6 +6598,21 @@
         },
         "name": {
           "type": "string"
+        },
+        "path": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "range": {
+          "items": {
+            "format": "double",
+            "type": "number"
+          },
+          "maxItems": 2,
+          "minItems": 2,
+          "type": "array"
         },
         "timing": {
           "type": "string"
@@ -6650,6 +6671,15 @@
             "type": "array"
           },
           "type": "object"
+        },
+        "managed": {
+          "items": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "type": "array"
         },
         "notice": {
           "type": "string"
@@ -13197,6 +13227,9 @@
     "PaletteColumn": {
       "additionalProperties": false,
       "properties": {
+        "explains": {
+          "type": "boolean"
+        },
         "header": {
           "type": "string"
         },
@@ -13570,6 +13603,148 @@
             "type",
             "notification",
             "view"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "notification": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "to": {
+              "format": "uint64",
+              "maximum": 18446744073709551615,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": {
+              "const": "return",
+              "type": "string"
+            },
+            "view": {
+              "oneOf": [
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "actions": {
+                      "items": {
+                        "$ref": "#/definitions/PaletteAction"
+                      },
+                      "type": "array"
+                    },
+                    "columns": {
+                      "items": {
+                        "$ref": "#/definitions/PaletteColumn"
+                      },
+                      "minItems": 1,
+                      "type": "array"
+                    },
+                    "description": {
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "initialQuery": {
+                      "type": "string"
+                    },
+                    "source": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "title": {
+                      "type": "string"
+                    },
+                    "type": {
+                      "const": "actions",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "type",
+                    "title",
+                    "actions",
+                    "source",
+                    "initialQuery"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "actions": {
+                      "items": {
+                        "$ref": "#/definitions/PaletteAction"
+                      },
+                      "type": "array"
+                    },
+                    "confirmation": {
+                      "type": "boolean"
+                    },
+                    "description": {
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "fields": {
+                      "items": {
+                        "$ref": "#/definitions/PaletteField"
+                      },
+                      "type": "array"
+                    },
+                    "handle": {
+                      "type": "string"
+                    },
+                    "submitLabel": {
+                      "type": "string"
+                    },
+                    "title": {
+                      "type": "string"
+                    },
+                    "type": {
+                      "const": "form",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "type",
+                    "title",
+                    "fields",
+                    "submitLabel",
+                    "handle",
+                    "actions",
+                    "confirmation"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "text": {
+                      "type": "string"
+                    },
+                    "title": {
+                      "type": "string"
+                    },
+                    "type": {
+                      "const": "text",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "type",
+                    "title",
+                    "text"
+                  ],
+                  "type": "object"
+                }
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "to"
           ],
           "type": "object"
         },

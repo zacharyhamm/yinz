@@ -115,17 +115,11 @@ fn overflow_footer_counts_agents_without_counting_dividers() {
         };
         let layout = palette.layout(surface);
         assert_eq!(divider_count(&layout.result_rows), 1);
-        assert_eq!(
-            layout.result_overflow,
-            Some((0, if picker { 4 } else { 5 }))
-        );
+        assert_eq!(layout.list_position, Some((Some(1), 10)));
         palette.select_id("agent:9");
         let layout = palette.layout(surface);
         assert_eq!(divider_count(&layout.result_rows), 0);
-        assert_eq!(
-            layout.result_overflow,
-            Some((if picker { 3 } else { 4 }, 0))
-        );
+        assert_eq!(layout.list_position, Some((Some(10), 10)));
         palette.select_id("agent:0");
         let layout = palette.layout(Viewport {
             rows: if picker { 14 } else { 15 },
@@ -133,7 +127,7 @@ fn overflow_footer_counts_agents_without_counting_dividers() {
         });
         // Suppressing a trailing divider leaves exactly the two busy agents visible.
         assert_eq!(divider_count(&layout.result_rows), 0);
-        assert_eq!(layout.result_overflow, Some((0, 8)));
+        assert_eq!(layout.list_position, Some((Some(1), 10)));
     }
 }
 
@@ -202,10 +196,10 @@ fn agent_divider_does_not_cross_other_root_search_results() {
         1,
         Entry {
             id: "command".into(),
-            label: "alias".into(),
+            label: "Command".into(),
             description: String::new(),
             shortcut: String::new(),
-            aliases: vec![],
+            aliases: vec!["alias".into()],
             kind: EntryKind::Command,
         },
     );

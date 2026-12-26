@@ -606,10 +606,7 @@ impl Screen {
                         senders
                             .send_to_screen(ScreenInstruction::Notify(
                                 if palette_tab.is_some() {
-                                    format!(
-                                        "Could not {}: action failed (see logs)",
-                                        name.to_lowercase()
-                                    )
+                                    format!("{name}: action failed (see logs)")
                                 } else {
                                     format!("{name}: {error}")
                                 },

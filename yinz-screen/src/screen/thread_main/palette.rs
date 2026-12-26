@@ -17,7 +17,7 @@ pub(super) fn move_command_palette_pane(
             .bus
             .senders
             .send_to_screen(ScreenInstruction::Notify(
-                format!("Could not move pane: {error}"),
+                format!("Move pane: {error}"),
                 None,
                 None,
                 None,

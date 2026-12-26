@@ -69,42 +69,51 @@ pub(crate) fn configuration_palette(data: &Path) {
     let tag = "yinz:configuration-palette";
     let config = |s: &Session| {
         open(s, "Configuration");
-        s.wait("simplified ui…")
+        s.wait("What it does")
     };
     case(data, &[], |s| {
         start(s, tag);
         config(s);
-        choose(s, "pane frames", "pane frames…");
-        s.view(&["Apply change", "Apply to session"], &[]);
-        s.keys(&["Right", "Enter", "Enter", "Enter"]);
-        s.wait("Applied to this session")
+        choose(s, "Pane frames", "Pane frames");
+        s.view(&["Apply to this session", "Save permanently"], &[]);
+        s.wait("Default (Enabled)");
+        s.key("Right");
+        s.wait("‹ Disabled ›");
+        s.keys(&["Down", "Enter"]);
+        s.wait("Pane frames: Disabled (this session)")
     });
     case(data, &[], |s| {
         start(s, tag);
         let edit = |typed: &str| {
             config(s);
-            choose(s, "filepicker", "plugins: filepicker…");
-            s.wait("Edit nested entries");
-            choose(s, "nested", "Edit nested entries / actions…");
-            s.wait("1. cwd");
-            choose(s, "cwd", "1. cwd");
-            s.wait("Edit fields…");
-            choose(s, "fields", "Edit fields…");
-            s.wait("Keep in draft");
-            s.key("Down");
+            choose(s, "Plugin list", "Plugin list");
+            s.wait("Add plugin…");
+            choose(s, "Advanced editor", "Advanced editor…");
+            s.wait("Plugin list / advanced");
+            choose(s, "filepicker", "filepicker");
+            s.wait("Add option…");
+            choose(s, "Folder", "Folder");
+            s.wait("Edit values…");
+            s.key("Enter");
+            s.wait("[ Keep in draft ]");
             s.text(typed);
-            s.wait(typed)
+            s.wait(&format!("Folder: /{typed}"))
         };
         edit("dropped");
         dismiss(s, "Keep in draft");
         edit("kept");
         assert!(!s.screen().contains("dropped"));
         s.keys(&["Down", "Enter"]);
-        s.wait("Review and apply draft…");
-        choose(s, "review", "Review and apply draft…");
-        s.wait("Apply change");
-        s.keys(&["Down", "Enter"]);
-        s.wait("Applied to this session")
+        s.wait("Kept in the draft");
+        // The draft outlives this opening of the palette.
+        dismiss(s, "Kept in the draft");
+        config(s);
+        choose(s, "Plugin list", "Plugin list");
+        s.wait("Unsaved changes: 1");
+        choose(s, "Review", "Review changes…");
+        s.wait("/kept");
+        s.key("Enter");
+        s.wait("Plugin list: 1 change (this session)")
     });
 }
 

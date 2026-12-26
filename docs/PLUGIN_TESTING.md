@@ -415,8 +415,8 @@ Run a tag with `cargo x integration-test -- --test plugin_testing -j 16 -E 'test
 | `agent_policy` 1 | agent-policy receives the real session-start hook headlessly | - | Headless hook logs startup |
 | `agent_policy` 2 | agent-policy notifies once for a waiting agent and activation focuses its pane | H | History peer, ordered hooks yield one unsuppressed alert, activation restores focus |
 | `compact_bar` 1 | SDK compact bar follows the active tab and closes private help | - | Rename, transient and pinned help follows mode and tab by ID, no selectable bars |
-| `configuration_palette` 1 | configuration palette submits a scalar value and destination together | - | Change pane frames for session |
-| `configuration_palette` 2 | configuration palette drops a cancelled nested edit and applies the next one | - | Cancel cwd draft, previous text absent on re-edit, apply |
+| `configuration_palette` 1 | configuration palette applies a setting to the session and returns to its category | - | Turn pane frames off for the session, read the result in the list |
+| `configuration_palette` 2 | configuration palette drops text that was not kept and applies a kept draft | - | Dismiss an edited filepicker folder, keep the next one, close and reopen, review, apply |
 | `configuration` 1 | first-run default preset browses relative folders and opens the selected project | R | Marker project, cancel then reopen relative picker, focus new shell |
 | `configuration` 2 | first-run unlock-first preset browses relative folders and opens the selected project | R | Marker project, cancel then reopen relative picker, focus new shell |
 | `configuration` 3 | first-run creates a Git project and launches an agent in its main checkout | R | Codex stub receives input on unborn main in Unicode path |

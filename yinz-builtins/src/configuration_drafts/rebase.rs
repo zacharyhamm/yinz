@@ -5,40 +5,112 @@ use super::{commit::holds_bindings, *};
 /// Names no client. A draft opened for it shows the saved configuration.
 const SAVED: &str = "";
 
+/// A drafted value that someone else changed after the user opened it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Newer {
+    pub layer: Layer,
+    pub path: Vec<String>,
+    /// The layer's value when the user opened it, and its value now. Empty if it is not set,
+    /// longer than one if repeated.
+    pub opened: Vec<Node>,
+    pub now: Vec<Node>,
+}
+
 impl Draft {
     /// Apply this draft's own changes to a fresh inspection. Entries that other clients added
-    /// stay in place, unless the draft itself changed the order of their section. Finish the
-    /// draft first: another rebase starts again from the edits made before the first one.
+    /// stay in place, unless the draft itself changed the order of their section. Ask about
+    /// [`Self::newer`] values, then write the result or continue it with [`Self::accept`].
+    /// Without that, another rebase starts again from the edits made before the first one.
     pub fn rebase(&self, fresh: Rc<ConfigurationSnapshot>) -> Result<Self> {
         if self.setting().is_some() {
             let mut draft = Self {
                 shown: self.shown.clone(),
-                unset: self.unset,
                 ..Self::open(fresh, &self.client, &self.name)?
             };
             if !self.resets.is_empty() {
                 draft.reset(draft.live.id, true)?;
-            } else if self.sets_value() {
+            }
+            // A reset cannot go with another value. Keep both, so that the edit still says so.
+            let sets = self.resets.is_empty() || self.original != self.current();
+            if sets && self.sets_value() {
                 draft.live.fields = self.live.fields.clone();
                 draft.live.children = self.live.children.clone();
                 draft.explicit.insert(draft.live.id);
             }
+            // This hides the entry, which a reset has to find.
+            draft.unset = self.unset;
             return Ok(draft);
         }
         // An earlier reload can hide an edit that its client already had.
         let first = self.first.clone();
         let first = first.unwrap_or_else(|| Rc::new(self.clone()));
         let mut draft = first.replayed(fresh, &self.client)?;
-        for &id in &first.resets {
-            let target = draft
-                .opening
-                .find(&first.reset_path(id)?)
-                .context("The entry to reset no longer exists")?
-                .id;
-            draft.reset(target, true)?;
+        for path in &first.resets {
+            // One that an edit removed is still missing.
+            if first.opened(path).is_some() && draft.opened(path).is_none() {
+                bail!("The entry to reset no longer exists");
+            }
+            draft.resets.insert(path.clone());
         }
         draft.first = Some(first);
         Ok(draft)
+    }
+
+    /// The drafted values that a rebase found changed, in the layers that `destination` names
+    /// for this client. Empty if the edit can go ahead without a question. The session comes
+    /// first. [`Commit::replaces`] lists what the edit replaces for other clients.
+    pub fn newer(&self, destination: &Destination) -> Result<Vec<Newer>> {
+        let first = self.first();
+        let form = first.current().as_ref().map(diff_node);
+        let mut drafted = vec![];
+        for patch in first.changes()? {
+            let value = self.held(form.as_ref(), &patch.path);
+            drafted.push((patch.path, Some(value)));
+        }
+        drafted.extend(first.resets.iter().map(|path| (path.clone(), None)));
+        let saved = (*destination == Destination::Permanent).then_some(Layer::Saved);
+        let client = Layer::Client(self.client.clone());
+        let mut newer = vec![];
+        for layer in std::iter::once(client).chain(saved) {
+            let [opened, now] = [&self.shown, &self.snapshot].map(|snapshot| match &layer {
+                Layer::Saved => self.project(&snapshot.saved),
+                Layer::Client(id) => self.project(effective(snapshot, id)),
+            });
+            let (opened, now) = (opened?, now?);
+            for (path, value) in &drafted {
+                let opened = self.held(opened.as_ref(), path);
+                let now = self.held(now.as_ref(), path);
+                let taken = |value: &Vec<&Node>| same(path, &now, value);
+                if taken(&opened) || value.as_ref().is_some_and(taken) {
+                    continue;
+                }
+                newer.push(Newer {
+                    layer: layer.clone(),
+                    path: path.clone(),
+                    opened: opened.into_iter().cloned().collect(),
+                    now: now.into_iter().cloned().collect(),
+                });
+            }
+        }
+        Ok(newer)
+    }
+
+    /// Continue a rebased draft from the values it now shows. The user has seen them, so a later
+    /// commit does not list them as newer, and a later rebase keeps edits made from here on.
+    pub fn accept(self) -> Self {
+        Self {
+            shown: self.snapshot.clone(),
+            first: None,
+            ..self
+        }
+    }
+
+    /// The nodes at this path in a projected layer.
+    fn held<'a>(&self, root: Option<&'a Node>, path: &[String]) -> Vec<&'a Node> {
+        if self.setting().is_some() {
+            return root.into_iter().collect();
+        }
+        entries_at(root, path)
     }
 
     /// For a draft without edits: everything the editor showed, as a change to the saved
@@ -82,19 +154,26 @@ impl Draft {
 
     /// This draft's changes by entry, without regard to the other layers.
     pub(super) fn changes(&self) -> Result<Vec<Patch>> {
-        let path = vec![self.name.clone()];
-        if self.unset {
+        let path = self.full_path.clone();
+        if self.unset && !groups_entries(&path) {
             return Ok(vec![Patch {
                 path,
                 node: None,
                 reset: false,
             }]);
         }
+        if self.setting().is_some() {
+            let set = self.sets_value().then(|| Patch {
+                path,
+                node: Some(self.live.node()),
+                reset: false,
+            });
+            return Ok(set.into_iter().collect());
+        }
         let before = diff_node(&self.opening.node());
-        let after = diff_node(&self.live.node());
+        let after = (!self.unset).then(|| diff_node(&self.live.node()));
         let mut diff = Diff {
             permanent: true,
-            scalar: false,
             scope: Scope::Entry,
             reapplied: false,
             opening: &self.opening,
@@ -104,7 +183,7 @@ impl Draft {
             whole: self.whole_paths()?,
             patches: vec![],
         };
-        diff.compare(&path, Some(&before), Some(&after))?;
+        diff.compare(&path, Some(&before), after.as_ref())?;
         Ok(diff.patches)
     }
 
@@ -164,7 +243,7 @@ impl Draft {
         let saved = (*destination == Destination::Permanent).then_some(&self.snapshot.saved);
         let written = saved.into_iter().chain(self.snapshot.clients.values());
         let written = written
-            .map(|nodes| projected(nodes, &self.name))
+            .map(|nodes| self.project(nodes))
             .collect::<Result<Vec<_>>>()?;
         for Patch { path, node, .. } in first.changes()? {
             let held = |root: &Option<Node>| !entries_at(root.as_ref(), &path).is_empty();
@@ -211,10 +290,18 @@ impl Draft {
     fn replay_binding(&mut self, parent: &[String], part: &str, node: Option<&Node>) -> Result<()> {
         let (_, args) = chord_path(part)?.context("Invalid binding path")?;
         let chord = parse_chord(args.first().context("Invalid binding path")?)?;
-        let mode = self
-            .live
-            .find(parent)
-            .with_context(|| format!("The key mode {:?} no longer exists", parent[1]))?;
+        let Some(mode) = self.live.find(parent) else {
+            let Some(node) = node else {
+                return Ok(());
+            };
+            let mode = Node {
+                children: vec![node.clone()],
+                ..empty_node(&parent[1])
+            };
+            let end = self.live.children.len();
+            let change = self.stage_insert(self.live.id, end, mode)?;
+            return self.apply(change, true).map(drop);
+        };
         let (mode_id, end) = (mode.id, mode.children.len());
         let mut occupied = None;
         for entry in &mode.children {

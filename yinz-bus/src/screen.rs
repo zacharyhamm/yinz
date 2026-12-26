@@ -565,7 +565,8 @@ pub enum ScreenInstruction {
     PaletteThemeSaved {
         client: ClientId,
         request: uuid::Uuid,
-        result: Result<(), String>,
+        /// What to tell the user, or why it failed.
+        result: Result<String, String>,
     },
     /// Manual theme actions issued via the CLI (e.g. `yinz action set-dark-theme`)
     /// or a keybinding. They share the same convergence point as

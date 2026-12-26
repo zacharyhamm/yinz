@@ -376,6 +376,9 @@ impl<P: Plugin> Harness<P> {
             Reply::View { view }
             | Reply::Complete {
                 view: Some(view), ..
+            }
+            | Reply::Return {
+                view: Some(view), ..
             } => match view {
                 View::Form { handle, .. } if id.is_none() => return Ok(handle.clone()),
                 View::Form { actions, .. } | View::Actions { actions, .. } => actions,

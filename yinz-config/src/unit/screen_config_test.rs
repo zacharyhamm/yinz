@@ -92,6 +92,7 @@ fn every_option_set() -> Config {
             pane_frames: FrameConfig {
                 rounded_corners: true,
                 hide_session_name: true,
+                ..Default::default()
             },
         },
         context_menu: ContextMenu::from_items(vec![ContextMenuItem::new(

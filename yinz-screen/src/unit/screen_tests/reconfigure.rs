@@ -572,6 +572,25 @@ fn a_reload_applies_every_field_of_the_screen_config() {
 /// The option reaches a pane that is already open, and undoes what the app negotiated before
 /// the reload.
 #[test]
+fn a_reload_without_a_copy_destination_goes_back_to_the_default() {
+    let mut screen = screen_with_one_tab();
+    let client_id = crate::ClientId::new(1);
+    for (copy_clipboard, used) in [
+        (Some(Clipboard::Primary), Clipboard::Primary),
+        (None, Clipboard::System),
+    ] {
+        let config = ScreenConfig {
+            copy_clipboard,
+            ..test_screen_config()
+        };
+        screen
+            .reconfigure(config, Keybinds::default(), client_id)
+            .unwrap();
+        assert_eq!(screen.core.copy_options.clipboard, used);
+    }
+}
+
+#[test]
 fn a_reload_that_turns_the_kitty_keyboard_protocol_off_reaches_an_open_pane() {
     let mut screen = screen_with_one_tab();
     let client_id = crate::ClientId::new(1);

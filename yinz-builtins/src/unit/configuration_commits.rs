@@ -68,6 +68,15 @@ const PLUGINS: Kind = Kind {
     nested_ordered: false,
 };
 
+/// Only saved, so no session preview shows how the host spells it.
+const PLUGIN_RUNNERS: Kind = Kind {
+    root: "plugin_runners",
+    names: &["a", "b", "c"],
+    nested: &["p", "q"],
+    ordered: false,
+    nested_ordered: false,
+};
+
 const LOAD_PLUGINS: Kind = Kind {
     root: "load_plugins",
     names: &["a", "b", "c"],
@@ -500,7 +509,17 @@ fn check_drafts(kind: Kind) {
                 fresh.revision = "fresh".into();
                 draft = draft.rebase(Rc::new(fresh)).unwrap();
             }
-            for destination in [Destination::Session, Destination::Permanent] {
+            // The review page counts a draft as changed exactly when there is something to write.
+            let changes = draft.first().changes().unwrap();
+            let listed = draft.change_list();
+            assert_eq!(
+                listed.is_empty(),
+                changes.is_empty(),
+                "{} {seed} {reloaded}: {listed:#?}\n{changes:#?}",
+                kind.root
+            );
+            let destinations = [Destination::Session, Destination::Permanent];
+            for destination in &destinations[usize::from(draft.permanent_only())..] {
                 let case = format!("{} {seed} {reloaded} {destination:?}", kind.root);
                 let edited = edited.as_ref();
                 check(
@@ -508,7 +527,7 @@ fn check_drafts(kind: Kind) {
                     &draft,
                     &opened,
                     edited,
-                    destination,
+                    destination.clone(),
                     &mut counts,
                     &case,
                 );
@@ -535,6 +554,11 @@ fn context_menu_commits_list_every_undrafted_change() {
 #[test]
 fn plugin_alias_commits_list_every_undrafted_change() {
     check_drafts(PLUGINS);
+}
+
+#[test]
+fn plugin_runner_commits_list_every_undrafted_change() {
+    check_drafts(PLUGIN_RUNNERS);
 }
 
 #[test]

@@ -33,6 +33,7 @@ fn records() -> Outcome {
         header: header.into(),
         width,
         max_lines: if width.is_none() { 3 } else { 1 },
+        ..Default::default()
     })
     .collect();
     Outcome::View(Page::Actions(ActionList {

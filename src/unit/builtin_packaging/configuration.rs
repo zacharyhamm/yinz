@@ -3,7 +3,9 @@ use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
 use serde_json::{json, Value};
 use yinz_builtins::configuration_drafts::{Commit, Draft, Layer, NodeId, Pending, Scalar};
 use yinz_config::{config::Config, editor};
-use yinz_types::configuration::{ConfigurationSnapshot, Destination, Edit, Node, Patch};
+use yinz_types::configuration::{
+    timing, ConfigurationSetting, ConfigurationSnapshot, Destination, Edit, Node, Patch,
+};
 
 fn node(name: &str, arguments: Value, children: Vec<Value>) -> Value {
     json!({"name": name, "arguments": arguments, "properties": {}, "children": children})
@@ -31,8 +33,15 @@ fn draft_snapshot(
             .iter()
             .map(|&section| section.into())
             .collect(),
-        section_timing: BTreeMap::new(),
+        section_timing: [
+            ("env", timing::NEXT_SESSION),
+            ("plugin_runners", timing::RUNNERS),
+            ("plugins", timing::NEW_PLUGINS),
+        ]
+        .map(|(section, timing)| (section.into(), timing.into()))
+        .into(),
         templates: editor::templates(saved).unwrap(),
+        managed: vec![],
     }
 }
 
@@ -581,7 +590,8 @@ impl Host {
             )
             .unwrap();
             let (_, saved, _) = disk.preview(&[], &[]).unwrap();
-            let shown = draft_snapshot(&saved, &saved, vec![]);
+            let mut shown = draft_snapshot(&saved, &saved, vec![]);
+            shown.managed = disk.managed().unwrap();
             Rc::new((disk, saved, shown))
         });
         read.clone()
@@ -596,17 +606,22 @@ impl Host {
     }
 
     fn inspect(&self) -> ConfigurationSnapshot {
-        self.inspect_with(&self.saved())
+        self.inspect_theme(None)
     }
 
-    fn inspect_with(&self, saved: &Config) -> ConfigurationSnapshot {
-        self.try_inspect_with(saved).unwrap()
+    /// With the colors of this theme. The others have only a name.
+    fn inspect_theme(&self, theme: Option<&str>) -> ConfigurationSnapshot {
+        self.try_inspect(&self.saved(), theme).unwrap()
     }
 
-    fn try_inspect_with(&self, saved: &Config) -> Result<ConfigurationSnapshot, String> {
+    fn try_inspect(
+        &self,
+        saved: &Config,
+        theme: Option<&str>,
+    ) -> Result<ConfigurationSnapshot, String> {
         let mut state = self.read().2.clone();
         state.overrides.clone_from(&self.overrides);
-        state.saved = editor::inspection_document(saved, None, false)?;
+        state.saved = editor::inspection_document(saved, theme, false)?;
         state.clients = self
             .clients
             .iter()
@@ -614,7 +629,7 @@ impl Host {
                 let config = editor::apply(config, &self.overrides)?;
                 Ok((
                     id.clone(),
-                    editor::inspection_document(&config, None, true)?,
+                    editor::inspection_document(&config, theme, true)?,
                 ))
             })
             .collect::<Result<_, String>>()?;
@@ -652,15 +667,18 @@ impl Host {
         }
         if edit.destination == Destination::Session {
             staged.overrides.extend(patches);
-            let snapshot = staged.try_inspect_with(&self.saved())?;
+            let snapshot = staged.try_inspect(&self.saved(), None)?;
             return Ok((staged, snapshot, None));
         }
         let (fragment, saved, underlay) = self.read().0.preview(&patches, &reset)?;
-        // The server looks the paths up in the whole document. Writing out every bundled theme
-        // takes nine tenths of an edit here, and no test edits one, so list them by name.
+        // Writing out every bundled theme takes nine tenths of an edit here, so the server does it
+        // only for an edit of a theme.
         let edits_theme = |path: &Vec<String>| path.first().is_some_and(|root| root == "themes");
-        assert!(!touched.iter().any(edits_theme), "themes are not read here");
-        let nodes = editor::inspection_document(&saved, None, false)?;
+        let nodes = if touched.iter().any(edits_theme) {
+            editor::document(&saved)?
+        } else {
+            editor::inspection_document(&saved, None, false)?
+        };
         let saved_patches: Vec<_> = touched
             .iter()
             .map(|path| Patch {
@@ -672,7 +690,11 @@ impl Host {
         for config in staged.clients.values_mut() {
             *config = editor::apply(config, &saved_patches)?;
         }
-        let snapshot = staged.try_inspect_with(&saved)?;
+        let mut snapshot = staged.try_inspect(&saved, None)?;
+        snapshot.managed.retain(|path| !touched.contains(path));
+        snapshot
+            .managed
+            .extend(patches.into_iter().map(|patch| patch.path));
         Ok((staged, snapshot, Some((fragment, underlay))))
     }
 
@@ -1274,7 +1296,25 @@ fn configuration_settings_are_saved_as_submitted_or_refused() {
         let settings = state.catalog.iter();
         for setting in settings.filter(|setting| !setting.name.contains("theme")) {
             let input = match setting.kind.as_str() {
-                "number" => ["42", "7", "1"][round].to_owned(),
+                "number" => {
+                    let low = setting.minimum.unwrap_or(1);
+                    let high = setting.maximum.unwrap_or(1000).min(100_000);
+                    [low, high, (low + high) / 2][round].to_string()
+                },
+                "decimal" | "integer" | "depth" => {
+                    let [low, high] = setting.range.unwrap();
+                    [low, high, ((low + high) / 2.0).trunc()][round].to_string()
+                },
+                "list" if setting.name == "terminal.font_features" => {
+                    ["calt\n-ss01", "calt", ""][round].into()
+                },
+                "list" if setting.name == "web.allowed_origins" => {
+                    ["https://a:7443\nhttp://b", "http://b", ""][round].into()
+                },
+                "list" => ["localhost\nexample.com", "localhost", ""][round].into(),
+                _ if setting.name == "web.address" => {
+                    ["::1", "127.0.0.1", "127.0.0.2"][round].into()
+                },
                 "boolean" | "choice" => setting.choices[choice % setting.choices.len()].clone(),
                 // The host loads the layout.
                 _ if setting.name == "default_layout" => {
@@ -1287,7 +1327,10 @@ fn configuration_settings_are_saved_as_submitted_or_refused() {
                 "directory" | "file" => {
                     [format!("{directory}/"), "~".into(), String::new()][round].clone()
                 },
-                _ => ["text", "two  words ", ""][round].into(),
+                _ => match values::forms(&setting.name) {
+                    Some(forms) => forms[round % forms.len()].into(),
+                    None => ["text", "two  words ", ""][round].into(),
+                },
             };
             let mut draft = Draft::open(state.clone(), "1", &setting.name).unwrap();
             draft.set_scalar(&input).unwrap();
@@ -1382,7 +1425,7 @@ fn configuration_default_edits_and_resets_list_nothing() {
             reset: state
                 .catalog
                 .iter()
-                .map(|setting| vec![setting.name.clone()])
+                .map(ConfigurationSetting::full_path)
                 .collect(),
             preview: true,
         };
@@ -1394,11 +1437,11 @@ fn configuration_default_edits_and_resets_list_nothing() {
                 Ok(Pending::Preview(preview)) => preview,
                 Ok(Pending::Ready(commit)) => panic!("{commit:?} needs a preview"),
                 Err(error) => {
-                    assert!(setting.timing.starts_with("On next"), "{error}");
+                    assert!(setting.permanent_only(), "{error}");
                     continue;
                 },
             };
-            assert_eq!(pending.request().reset, [[setting.name.clone()]]);
+            assert_eq!(pending.request().reset, [setting.full_path()]);
             let commit = host.settle(pending.finish(&after).unwrap()).unwrap();
             assert_eq!(replaced(&commit), [], "{}", setting.name);
         }
@@ -1491,130 +1534,13 @@ fn configuration_resets_tell_managed_values_from_the_users_file() {
     }
 }
 
-#[test]
-fn configuration_palette_lists_the_full_default_configuration() {
-    use yinz_plugin_sdk::{
-        palette::{Command, Context, Reply, Scope},
-        testing::{parent, Harness},
-        Actor, PluginCommand, TypedReply,
-    };
-
-    let host = Host::new("", "");
-    let snapshot = host.inspect();
-    let sections = snapshot.clients["1"].iter();
-    let bindings: usize = sections
-        .filter(|node| node.name == "keybinds")
-        .flat_map(|node| &node.children)
-        .map(|mode| mode.children.len())
-        .sum();
-    assert!(bindings > 100, "expected the full default keybinding tree");
-    let actor = || Actor {
-        id: 1,
-        generation: None,
-    };
-    let context = || -> Context {
-        serde_json::from_value(
-            json!({"clientId": 1, "paneId": {"Terminal": 4}, "tabId": 7, "currentProject": null}),
-        )
-        .unwrap()
-    };
-    let scope = |revision| Scope {
-        registration: "palette:1".into(),
-        opening: 1,
-        view: 1,
-        revision,
-    };
-    // The strict harness ends the turn at the reply, which it still records and decodes.
-    let query = |query: &str, snapshot: &ConfigurationSnapshot| {
-        let mut harness = Harness::start(
-            yinz_builtins::configuration_palette::ConfigurationPalette,
-            parent(),
-        )
-        .unwrap();
-        let subscribe = PluginCommand::Subscribe([yinz_types::data::EventType::BeforeClose].into());
-        harness.expect(subscribe, TypedReply::Unit(())).unwrap();
-        let unit =
-            |command: Command| (PluginCommand::CommandPalette(command), TypedReply::Unit(()));
-        let (register, done) = unit(Command::Register {
-            id: "configuration".into(),
-            title: "Configuration".into(),
-            registration: "palette:1".into(),
-            static_actions: true,
-        });
-        harness.expect(register, done).unwrap();
-        harness.register_provider(actor(), "configuration").unwrap();
-        let replies: [Reply; 2] = [
-            serde_json::from_value(json!({"type": "actions", "actions": [{
-                "id": "configuration", "label": "Configuration…", "aliases": ["settings"],
-                "description": "", "handle": "palette:2"}]}))
-            .unwrap(),
-            serde_json::from_value(json!({"type": "view", "view": {
-                "type": "actions", "title": "Configuration", "actions": [],
-                "source": "palette:3"}}))
-            .unwrap(),
-        ];
-        for (revision, reply) in (1..).zip(replies) {
-            let (command, done) = unit(Command::Reply {
-                scope: scope(revision),
-                result: Ok(reply),
-            });
-            harness.expect(command, done).unwrap();
-        }
-        harness
-            .discover(actor(), scope(1), context(), "", None)
-            .unwrap();
-        harness
-            .execute(actor(), scope(2), context(), "palette:2".into(), None)
-            .unwrap();
-        harness.verify().unwrap();
-        harness
-            .expect(
-                PluginCommand::InspectConfiguration(None),
-                TypedReply::Configuration(snapshot.clone()),
-            )
-            .unwrap();
-        harness
-            .discover(
-                actor(),
-                scope(3),
-                context(),
-                query,
-                Some("palette:3".into()),
-            )
-            .unwrap_err();
-        let last = harness.commands().last().unwrap().decoded.clone();
-        let Some(PluginCommand::CommandPalette(Command::Reply {
-            result: Ok(Reply::Actions { actions }),
-            ..
-        })) = last
-        else {
-            panic!("{last:?}");
-        };
-        actions
-    };
-    let first = query("", &snapshot);
-    assert_eq!(first.len(), 100);
-    assert!(first.iter().any(|action| action.id == "simplified_ui"));
-    let bindings = query("keybinding", &snapshot);
-    assert_eq!(bindings.len(), 100);
-    let quit = query("keybinding quit", &snapshot);
-    assert!(!quit.is_empty() && quit.len() < 100);
-    // The last configured entries can be found, although the list stops at 100.
-    let modes = snapshot.clients["1"]
-        .iter()
-        .find(|node| node.name == "keybinds")
-        .unwrap();
-    let last = modes.children.last().unwrap();
-    assert!(!query(&format!("keybinding {}", last.name), &snapshot).is_empty());
-}
-
 /// The host respells each of these values or leaves it out, because it is the default.
 #[test]
 fn configuration_lone_edits_in_another_spelling_ask_nothing() {
     let host = Host::new("ui { pane_frames { rounded_corners true; }; }\n", "");
     let asks_nothing = |draft: &Draft, case: &str| {
         for destination in BOTH {
-            if destination == Destination::Session && draft.name() == "env" {
+            if destination == Destination::Session && draft.permanent_only() {
                 continue;
             }
             let commit = host.commit(draft, destination.clone());
@@ -1660,12 +1586,8 @@ fn configuration_lone_edits_in_another_spelling_ask_nothing() {
         asks_nothing(&item, argument);
     }
 
-    let mut draft = host.draft("ui");
-    let frames = draft.root().unwrap().children()[0].clone();
-    let corners = frames.children()[0].id();
-    draft
-        .set_argument(corners, 0, Scalar::Boolean, "Disabled")
-        .unwrap();
+    let mut draft = host.draft("ui.rounded_corners");
+    draft.set_scalar("Disabled").unwrap();
     asks_nothing(&draft, "corners");
 
     let mut draft = host.draft("background_opacity");
@@ -1850,3 +1772,12 @@ fn configuration_commits_write_around_an_action_that_the_files_repeat() {
 
 #[path = "configuration_commits.rs"]
 mod commits;
+
+#[path = "configuration_pages.rs"]
+mod pages;
+
+#[path = "configuration_tables.rs"]
+mod tables;
+
+#[path = "configuration_values.rs"]
+mod values;

@@ -1,4 +1,7 @@
-//! Replay the original configuration-palette recording against the Rust plugin.
+//! Go through the original configuration-palette recording with the Rust plugin.
+//!
+//! The pages were designed again, so their views and texts are its own. What has to stay is what
+//! the user can do: find a setting, change it, and get the same write to the configuration.
 use super::{builtin_reference::Reference, reference_trace::Scenario};
 use serde_json::{json, Value};
 use std::{
@@ -8,67 +11,56 @@ use std::{
 use yinz_builtins::configuration_palette::ConfigurationPalette;
 use yinz_plugin_sdk::{
     testing::{parent, Harness},
-    Actor, TypedReply,
+    Actor, PluginCommand,
 };
-use yinz_types::text::escape_literal;
 
 const CLIENT: Actor = Actor {
     id: 1,
     generation: None,
 };
 
-/// The registration and callback tokens of the recording, with those of the Rust plugin.
-#[derive(Default)]
-struct Tokens(BTreeMap<String, String>);
-
-impl Tokens {
-    /// The original numbered a view's own callback before its actions, and the Rust SDK
-    /// numbers it after them.
-    fn learn(&mut self, palette: &Value) {
-        let content = palette.pointer("/result/Ok").unwrap_or(&Value::Null);
-        let content = content.get("view").unwrap_or(content);
-        let actions = content["actions"].as_array().into_iter().flatten();
-        let own = [
-            &palette["registration"],
-            &content["source"],
-            &content["handle"],
-        ];
-        for token in actions.map(|action| &action["handle"]).chain(own) {
-            if let Some(token) = token.as_str() {
-                let next = format!("palette:{}", self.0.len() + 1);
-                self.0.entry(token.into()).or_insert(next);
-            }
-        }
-    }
-
-    /// The original sent display text as it is, and the Rust plugin sends it as Markdown.
-    fn translate(&self, value: &mut Value) {
-        match value {
-            Value::Object(fields) => {
-                for (name, value) in fields {
-                    match (name.as_str(), value.as_str()) {
-                        ("registration" | "handle" | "source", Some(token)) => {
-                            *value = json!(self.0[token]);
-                        },
-                        ("label" | "title" | "submitLabel", Some(text)) => {
-                            *value = json!(escape_literal(text));
-                        },
-                        _ => self.translate(value),
-                    }
-                }
-            },
-            Value::Array(values) => values.iter_mut().for_each(|value| self.translate(value)),
-            _ => {},
-        }
-    }
-}
-
 struct Replay {
     recording: Reference,
     plugin: Harness<ConfigurationPalette>,
-    snapshot: Value,
-    tokens: Tokens,
     revision: u64,
+}
+
+/// What one side did in a step.
+#[derive(Debug, PartialEq)]
+struct Step {
+    reply: Value,
+    /// Whether it read the configuration.
+    inspected: bool,
+    edits: Vec<Value>,
+}
+
+impl Step {
+    fn new(commands: impl IntoIterator<Item = Value>) -> Self {
+        let mut step = Self {
+            reply: Value::Null,
+            inspected: false,
+            edits: vec![],
+        };
+        for command in commands {
+            if let Some(palette) = command.get("CommandPalette") {
+                step.reply = palette["result"]["Ok"].clone();
+            } else if let Some(edit) = command.get("EditConfiguration") {
+                // Fills in the fields that the recording leaves out.
+                let edit: PluginCommand =
+                    serde_json::from_value(json!({ "EditConfiguration": edit })).unwrap();
+                step.edits.push(json!(edit));
+            } else {
+                step.inspected |= command.get("InspectConfiguration").is_some();
+            }
+        }
+        step
+    }
+
+    fn row(&self) -> &Value {
+        let actions = self.reply["actions"].as_array().unwrap();
+        assert_eq!(actions.len(), 1, "{}", self.reply);
+        &actions[0]
+    }
 }
 
 impl Replay {
@@ -88,60 +80,63 @@ impl Replay {
             Arc::new(Mutex::new(replies)),
         );
         recording.step(json!({"load":{}}), 0);
-        let mut replay = Self {
+        recording.commands.clear();
+        let mut plugin = Harness::start(ConfigurationPalette, parent()).unwrap();
+        plugin.respond_with(move |command| match command {
+            PluginCommand::InspectConfiguration(_) | PluginCommand::EditConfiguration(_) => {
+                Ok(snapshot.clone())
+            },
+            _ => Ok(Value::Null),
+        });
+        let loaded = plugin.load(CLIENT, BTreeMap::new(), false).unwrap();
+        loaded.value.unwrap();
+        Self {
             recording,
-            plugin: Harness::start(ConfigurationPalette, parent()).unwrap(),
-            snapshot,
-            tokens: Tokens::default(),
+            plugin,
             revision: 0,
-        };
-        replay.expect_recorded_commands();
-        replay.plugin.load(CLIENT, BTreeMap::new(), false).unwrap();
-        replay.plugin.verify().unwrap();
-        replay
-    }
-
-    /// Script the recorded commands, in order, as the only ones the plugin may send.
-    /// Returns the recorded palette reply.
-    fn expect_recorded_commands(&mut self) -> Value {
-        let mut result = Value::Null;
-        for (mut command, client) in std::mem::take(&mut self.recording.commands) {
-            assert_eq!(client, CLIENT.id);
-            if command.get("Subscribe").is_some() {
-                let command = serde_json::from_value(command).unwrap();
-                self.plugin.expect(command, TypedReply::Unit(())).unwrap();
-                continue;
-            }
-            let reply = if let Some(palette) = command.get_mut("CommandPalette") {
-                result = palette["result"]["Ok"].clone();
-                self.tokens.learn(palette);
-                self.tokens.translate(palette);
-                Value::Null
-            } else {
-                self.snapshot.clone()
-            };
-            // Decoding fills in the fields that the recording leaves out.
-            let command = serde_json::from_value(command).unwrap();
-            let command = yinz_plugin_sdk::protocol::encode_command(command).unwrap();
-            self.plugin.expect_raw(command, Ok(reply));
         }
-        result
     }
 
-    /// Send one palette message to both, and return the recorded reply.
-    fn send(&mut self, view: u64, mut message: Value) -> Value {
+    /// Send a message to both. The handles are those of the last replies, in the same order.
+    fn send(&mut self, view: u64, message: Value, handles: [&Value; 2]) -> [Step; 2] {
         self.revision += 1;
-        message["scope"] =
-            json!({"registration":"1","opening":1,"view":view,"revision":self.revision});
-        message["context"] =
-            json!({"clientId":1,"paneId":{"Terminal":4},"tabId":7,"currentProject":null});
-        self.recording.step(json!({"palette":message}), 0);
-        let reply = self.expect_recorded_commands();
-        self.tokens.translate(&mut message);
-        let message = serde_json::from_value(message).unwrap();
-        self.plugin.palette(CLIENT, message).unwrap();
-        self.plugin.verify().unwrap();
-        reply
+        let context = json!({"clientId":1,"paneId":{"Terminal":4},"tabId":7,"currentProject":null});
+        let [recorded, sent] =
+            [("1", handles[0]), ("palette:1", handles[1])].map(|(registration, handle)| {
+                let mut message = message.clone();
+                message["scope"] = json!({"registration":registration,"opening":1,"view":view,
+                    "revision":self.revision});
+                message["context"] = context.clone();
+                let field = match message["type"].as_str() {
+                    Some("discover") => "source",
+                    _ => "handle",
+                };
+                message[field] = handle.clone();
+                message
+            });
+        self.recording.step(json!({ "palette": recorded }), 0);
+        let recorded = std::mem::take(&mut self.recording.commands);
+        let recorded = recorded.into_iter().map(|(command, client)| {
+            assert_eq!(client, CLIENT.id);
+            command
+        });
+        let before = self.plugin.commands().len();
+        let sent = serde_json::from_value(sent).unwrap();
+        let finished = self.plugin.palette(CLIENT, sent).unwrap();
+        finished.value.unwrap();
+        let commands = self.plugin.commands()[before..].iter();
+        [
+            Step::new(recorded),
+            Step::new(commands.map(|command| command.call.command.clone())),
+        ]
+    }
+
+    fn discover(&mut self, view: u64, query: &str, sources: [&Value; 2]) -> [Step; 2] {
+        self.send(view, json!({"type":"discover","query":query}), sources)
+    }
+
+    fn execute(&mut self, view: u64, values: Value, handles: [&Value; 2]) -> [Step; 2] {
+        self.send(view, json!({"type":"execute","values":values}), handles)
     }
 }
 
@@ -156,20 +151,33 @@ fn configuration_palette_deno_rust_parity() {
         "catalog":[{"name":"mouse_mode","label":"mouse mode","kind":"boolean","choices":["Enabled","Disabled"],"minimum":null,"maximum":null,"help":"Mouse","timing":"Applies to this session"}],
         "saved":[setting],"clients":{"1":[setting]},
     }));
-    let root = replay.send(0, json!({"type":"discover","source":null,"query":""}));
-    let handle = &root["actions"][0]["handle"];
-    let submenu = replay.send(0, json!({"type":"execute","handle":handle,"values":null}));
-    let source = &submenu["view"]["source"];
-    let found = replay.send(
-        1,
-        json!({"type":"discover","source":source,"query":"mouse_mode"}),
-    );
-    let handle = &found["actions"][0]["handle"];
-    let form = replay.send(1, json!({"type":"execute","handle":handle,"values":null}));
-    let handle = &form["view"]["handle"];
-    let done = replay.send(
-        2,
-        json!({"type":"execute","handle":handle,"values":{"value":"Disabled","destination":"Apply to session"}}),
-    );
-    assert_eq!(done["type"], "complete");
+    let [old, new] = replay.discover(0, "", [&Value::Null; 2]);
+    assert_eq!(new.row()["id"], old.row()["id"]);
+    let handles = [&old.row()["handle"], &new.row()["handle"]];
+    let [old, new] = replay.execute(0, Value::Null, handles);
+    assert_eq!(new.reply["view"]["title"], old.reply["view"]["title"]);
+    let sources = [&old.reply["view"]["source"], &new.reply["view"]["source"]];
+    let [old, new] = replay.discover(1, "mouse_mode", sources);
+    assert!(old.inspected && new.inspected);
+    assert_eq!(new.row()["id"], old.row()["id"]);
+    let handles = [&old.row()["handle"], &new.row()["handle"]];
+    let [old, new] = replay.execute(1, Value::Null, handles);
+    assert!(old.inspected && new.inspected);
+    let current = |step: &Step| {
+        let field = &step.reply["view"]["fields"][0];
+        ["type", "id", "initialValue"].map(|part| field[part].clone())
+    };
+    assert_eq!(current(&new), current(&old));
+    // The original asked for the destination in the form. Now this is its first button.
+    assert_eq!(new.reply["view"]["submitLabel"], "Apply to this session");
+    let handles = [&old.reply["view"]["handle"], &new.reply["view"]["handle"]];
+    let values = json!({"value":"Disabled","destination":"Apply to session"});
+    let [old, new] = replay.execute(2, values, handles);
+    assert_eq!(old.edits.len(), 1);
+    assert_eq!(new.edits, old.edits);
+    assert_eq!(old.reply["type"], "complete");
+    // It goes back to the list now, and still says what it did.
+    assert_eq!(new.reply["type"], "return");
+    assert_eq!(new.reply["to"], 1);
+    assert!(!new.reply["notification"].as_str().unwrap().is_empty());
 }

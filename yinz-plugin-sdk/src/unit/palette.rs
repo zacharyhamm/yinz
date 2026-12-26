@@ -447,6 +447,7 @@ mod managed {
                         header: "Column".into(),
                         width: None,
                         max_lines: 1,
+                        ..Default::default()
                     }],
                     source: Some(
                         Source::new(|_, r| {
@@ -513,6 +514,7 @@ mod managed {
                         header: "Column".into(),
                         width: None,
                         max_lines: 1,
+                        ..Default::default()
                     }],
                     source: Some(token(5)),
                 }),
@@ -594,6 +596,40 @@ mod managed {
         );
         choose(&mut t, actor(1), scope());
         t
+    }
+    #[test]
+    fn a_browse_button_names_its_field_beside_others_to_type_in() {
+        let text = Field::Text {
+            id: "name".into(),
+            label: "Name".into(),
+            initial_value: String::new(),
+        };
+        let choice = choice("place", "Place", vec!["Here".into()], None).unwrap();
+        for (beside, button) in [(text, "Browse… (File)"), (choice, "Browse…")] {
+            let fields = vec![beside, file("f", "File", Input::default()).unwrap()];
+            let shown = fields.clone();
+            let mut t = opened(move |_, _| {
+                let form = Form::new("Form", fields.clone(), |_, _| Ok(Outcome::Close));
+                Ok(Outcome::View(Page::Form(form)))
+            });
+            reply(
+                &mut t,
+                scope(),
+                Ok(Reply::View {
+                    view: View::Form {
+                        title: "Form".into(),
+                        description: String::new(),
+                        fields: shown,
+                        actions: vec![action("browse:f", button, 3)],
+                        confirmation: false,
+                        submit_label: "Submit".into(),
+                        handle: token(4),
+                    },
+                }),
+            );
+            choose(&mut t, actor(1), scope());
+            t.verify().unwrap();
+        }
     }
     fn suspend(suspended: bool) -> Command {
         Command::Suspend {
@@ -968,6 +1004,86 @@ mod managed {
         t.update(actor(2), result(2)).unwrap();
         assert_eq!(t.commands()[6].call.actor, Some(Some(actor(1))));
         t.verify().unwrap();
+    }
+    #[test]
+    fn a_return_reaches_the_host_with_its_new_page() {
+        let mut t = opened(|_, _| {
+            Ok(Outcome::Return {
+                to: 4,
+                notification: None,
+                view: Some(Page::Actions(ActionList {
+                    title: "List".into(),
+                    actions: vec![Choice::new("row", "Row", |_, _| {
+                        Ok(Outcome::Return {
+                            to: 3,
+                            notification: Some("Saved".into()),
+                            view: None,
+                        })
+                    })],
+                    ..Default::default()
+                })),
+            })
+        });
+        reply(
+            &mut t,
+            scope(),
+            Ok(Reply::Return {
+                to: 4,
+                notification: String::new(),
+                view: Some(View::Actions {
+                    title: "List".into(),
+                    description: String::new(),
+                    actions: vec![action("row", "Row", 3)],
+                    initial_query: String::new(),
+                    columns: vec![],
+                    source: None,
+                }),
+            }),
+        );
+        choose(&mut t, actor(1), scope());
+        reply(
+            &mut t,
+            scope(),
+            Ok(Reply::Return {
+                to: 3,
+                notification: "Saved".into(),
+                view: None,
+            }),
+        );
+        let last = t.commands().len() - 1;
+        t.choose(actor(1), scope(), context(), last, "row", None)
+            .unwrap();
+        t.verify().unwrap();
+    }
+    /// The palette is gone, so there is no page to go back to or to open.
+    #[test]
+    fn a_return_after_a_close_keeps_only_its_notification() {
+        for (notification, expected) in [
+            (
+                Some("Saved"),
+                Reply::Complete {
+                    notification: "Saved".into(),
+                    view: None,
+                },
+            ),
+            (None, Reply::Close),
+        ] {
+            let mut t = opened(move |h, r| {
+                r.close(h)?;
+                Ok(Outcome::Return {
+                    to: 3,
+                    notification: notification.map(str::to_owned),
+                    view: Some(Page::Text {
+                        title: "hidden".into(),
+                        text: String::new(),
+                    }),
+                })
+            });
+            command(&mut t, Command::Close { scope: scope() });
+            reply(&mut t, scope(), Ok(expected));
+            choose(&mut t, actor(1), scope());
+            t.verify().unwrap();
+        }
     }
     #[test]
     fn early_close_survives_dismiss_only() {

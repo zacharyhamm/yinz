@@ -211,7 +211,7 @@ fn load_view(from_file: bool, location: &str, placement: &str) -> Reply {
     let mut actions = vec![item("configuration", "Edit configuration…", "")];
     actions.push(if from_file {
         Action {
-            label: "Browse… (Plugin file)".into(),
+            label: "Browse…".into(),
             ..item("browse:location", "", "")
         }
     } else {

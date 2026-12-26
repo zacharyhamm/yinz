@@ -685,6 +685,7 @@ runner that advertises `workers` supports both roles.
 | configured | Declared by name in a top-level `plugin_runners { ... }` block in config.kdl (Q10). Each entry names a command and its arguments. | **Decision** |
 
 Declare one named child per command in `config.kdl` or a drop-in.
+Or add it with **Configuration…** in the command palette, under **Plugins** and **Plugin runners**.
 
 ```kdl
 plugin_runners {

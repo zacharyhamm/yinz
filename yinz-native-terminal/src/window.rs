@@ -60,7 +60,10 @@ use yinz_ipc::ipc::{ClientToServerMsg, ExitReason, PixelDimensions, ServerToClie
 use yinz_runtime::errors::prelude::*;
 use yinz_types::data::SessionConnection;
 use yinz_types::input::actions::Action;
-use yinz_types::input::native_terminal::{ButtonFont, PaddingColor, StartupMode, TerminalConfig};
+use yinz_types::input::native_terminal::{
+    ButtonFont, PaddingColor, StartupMode, TerminalConfig, DEFAULT_INITIAL_COLUMNS,
+    DEFAULT_INITIAL_ROWS,
+};
 use yinz_types::input::options::Options;
 use yinz_types::mouse::{MouseEvent, MouseEventType};
 use yinz_types::pane_size::{Size, SizeInPixels};
@@ -1392,12 +1395,12 @@ pub(crate) fn font_options(settings: &TerminalConfig, zoom: f32) -> FontOptions 
         italic_family: named(&settings.font_italic),
         bold_italic_family: named(&settings.font_bold_italic),
         size: pixels(settings.font_size_points()),
-        weight: settings.font_weight.unwrap_or(400),
-        ligatures: settings.font_ligatures.unwrap_or(true),
-        system_fonts: settings.system_fonts.unwrap_or(true),
+        weight: settings.font_weight_or_default(),
+        ligatures: settings.ligatures_enabled(),
+        system_fonts: settings.system_fonts_enabled(),
         cell: crate::text::font::CellAdjust {
-            line_height: settings.line_height.unwrap_or(1.0),
-            cell_width: settings.cell_width.unwrap_or(1.0),
+            line_height: settings.line_height_or_default(),
+            cell_width: settings.cell_width_or_default(),
             baseline_offset: settings.baseline_offset.unwrap_or(0) as f32 * zoom,
             underline_offset: settings.underline_offset.unwrap_or(0) as f32 * zoom,
             underline_thickness: settings.underline_thickness.unwrap_or(0) as f32 * zoom,
@@ -1829,13 +1832,13 @@ impl StartupSize {
                 args.cols,
                 remembered.map(|size| size.0),
                 settings.initial_columns,
-                120,
+                DEFAULT_INITIAL_COLUMNS,
             ),
             height: StartupAxis::resolve(
                 args.rows,
                 remembered.map(|size| size.1),
                 settings.initial_rows,
-                40,
+                DEFAULT_INITIAL_ROWS,
             ),
         }
     }
@@ -4699,7 +4702,7 @@ impl App {
     }
 
     fn cursor_trail_enabled(&self) -> bool {
-        self.settings.cursor_trail.unwrap_or(true)
+        self.settings.cursor_trail_enabled()
     }
 
     fn scroll_settings(&self) -> ScrollSettings {
@@ -5720,7 +5723,7 @@ impl App {
                 if button == MouseButton::Left
                     && self.modifiers.control_key()
                     && pressed
-                    && self.settings.open_links.unwrap_or(true)
+                    && self.settings.open_links_enabled()
                     && let Some(link) = self.link_under_pointer()
                 {
                     self.local_left_press = true;
@@ -5740,7 +5743,7 @@ impl App {
                     }
                 } else if button == MouseButton::Middle
                     && pressed
-                    && self.settings.middle_click_paste.unwrap_or(true)
+                    && self.settings.middle_click_paste_enabled()
                 {
                     self.paste_from(self.middle_click_target)?;
                 } else if self.mouse_mode {

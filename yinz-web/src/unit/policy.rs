@@ -112,3 +112,44 @@ fn limiter_identity_is_single_bounded_loopback_only_and_never_xff() {
     h.insert("tailscale-user-login", "a".repeat(257).parse().unwrap());
     assert_eq!(client_key(&h, local), "peer:127.0.0.1");
 }
+
+/// The configuration pages refuse an origin that this policy would ignore.
+#[test]
+fn configured_origins_are_valid_as_here() {
+    for text in [
+        "https://my-host:7443",
+        "HTTPS://my-host",
+        "http://Box.Tail.ts.net",
+        "http://127.0.0.1:0",
+        "http://[::1]",
+        "http://[::1]:7419",
+        "http://[::1]x",
+        "http://[::1]:",
+        "http://[bad]",
+        "http://::1",
+        "https://a:",
+        "https://a:65536",
+        "https://a:+1",
+        "https://a:1:2",
+        "https://a/",
+        "https://a/path",
+        "https://user@a",
+        "https://a?b",
+        "https://a,b",
+        "https://a b",
+        "https://a%20b",
+        "https://a_b",
+        "https://-a",
+        "https://a-.b",
+        "https://.a",
+        "https://a.",
+        "https://a..b",
+        "https://münchen",
+        "https://",
+        "ftp://a",
+        "a",
+        "",
+    ] {
+        assert_eq!(origin(text), yinz_types::input::web::origin(text), "{text}");
+    }
+}

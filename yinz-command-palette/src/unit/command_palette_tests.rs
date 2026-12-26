@@ -36,11 +36,11 @@ fn wheel_moves_list_selection_and_clamps_without_editing_query() {
     assert!(palette.selected_entry().is_none());
 }
 
-fn key(palette: &mut CommandPalette, key: BareKey) {
+pub(super) fn key(palette: &mut CommandPalette, key: BareKey) {
     assert_eq!(palette.handle_key(KeyWithModifier::new(key)), Outcome::None);
 }
 
-fn entry(id: &str, label: &str, kind: EntryKind) -> Entry {
+pub(super) fn entry(id: &str, label: &str, kind: EntryKind) -> Entry {
     Entry {
         id: id.into(),
         label: label.into(),
@@ -72,7 +72,10 @@ fn ids(palette: &CommandPalette) -> Vec<&str> {
         .collect()
 }
 
-fn rendered_lines(palette: &CommandPalette, layout: &CommandPaletteLayout) -> Vec<String> {
+pub(super) fn rendered_lines(
+    palette: &CommandPalette,
+    layout: &CommandPaletteLayout,
+) -> Vec<String> {
     palette
         .chunks(layout, &Style::default())
         .iter()
@@ -91,7 +94,7 @@ fn render_at(palette: &mut CommandPalette, surface: Viewport) -> Vec<String> {
     rendered_lines(palette, &layout)
 }
 
-fn footer(palette: &CommandPalette, layout: &CommandPaletteLayout) -> String {
+pub(super) fn footer(palette: &CommandPalette, layout: &CommandPaletteLayout) -> String {
     rendered_lines(palette, layout)[layout.footer_y.unwrap() - layout.rect.y].clone()
 }
 
@@ -113,7 +116,7 @@ fn overflow_footer_tracks_navigation_in_root_picker_and_nested_lists() {
         rows: 20,
         ..Default::default()
     };
-    for (view, hidden) in [("root", 13), ("picker", 13), ("nested", 14)] {
+    for (view, page) in [("root", 8), ("picker", 8), ("nested", 7)] {
         let mut palette = overflow_palette(20);
         if view == "picker" {
             let mut entries = palette.frame.native_entries.clone();
@@ -137,19 +140,21 @@ fn overflow_footer_tracks_navigation_in_root_picker_and_nested_lists() {
         }
         let layout = palette.layout(surface);
         assert_eq!(layout.options_rows, 7);
-        assert!(footer(&palette, &layout).contains(&format!("↑ 0 above · ↓ {hidden} below · ↑↓")));
+        assert!(
+            footer(&palette, &layout).contains("│1/20  Enter Choose  ↑↓ Select  PgUp/PgDn Page")
+        );
         key(&mut palette, BareKey::PageDown);
         let layout = palette.layout(surface);
-        assert!(footer(&palette, &layout).contains(&format!("↑ 1 above · ↓ {} below", hidden - 1)));
+        assert!(footer(&palette, &layout).contains(&format!("│{page}/20  ")));
         palette.scroll(true);
         let layout = palette.layout(surface);
-        assert!(footer(&palette, &layout).contains(&format!("↑ 4 above · ↓ {} below", hidden - 4)));
+        assert!(footer(&palette, &layout).contains(&format!("│{}/20  ", page + 3)));
         palette.select_id("19");
         let layout = palette.layout(surface);
-        assert!(footer(&palette, &layout).contains(&format!("↑ {hidden} above · ↓ 0 below")));
+        assert!(footer(&palette, &layout).contains("│20/20  "));
         palette.select_id("0");
         let layout = palette.layout(surface);
-        assert!(footer(&palette, &layout).contains(&format!("↑ 0 above · ↓ {hidden} below")));
+        assert!(footer(&palette, &layout).contains("│1/20  "));
     }
 }
 
@@ -168,19 +173,20 @@ fn overflow_footer_refreshes_after_filter_updates_and_resize() {
     palette.set_entries(entries.clone());
     palette.set_query("keep".into());
     let layout = palette.layout(surface);
-    assert!(footer(&palette, &layout).contains("↑ 0 above · ↓ 3 below"));
+    assert!(footer(&palette, &layout).contains("│1/10  "));
     surface.rows = 40;
     let layout = palette.layout(surface);
-    assert_eq!(layout.result_overflow, None);
-    assert!(!footer(&palette, &layout).contains("above"));
+    assert_eq!(layout.list_position, None);
+    assert!(!footer(&palette, &layout).contains("/10"));
+    assert!(!footer(&palette, &layout).contains("PgUp"));
     surface.rows = 20;
     palette.set_entries(entries[..3].to_vec());
-    assert_eq!(palette.layout(surface).result_overflow, None);
+    assert_eq!(palette.layout(surface).list_position, None);
     palette.set_entries(entries);
     let layout = palette.layout(surface);
-    assert!(footer(&palette, &layout).contains("↑ 0 above · ↓ 3 below"));
+    assert!(footer(&palette, &layout).contains("│1/10  "));
     palette.set_query("missing".into());
-    assert_eq!(palette.layout(surface).result_overflow, None);
+    assert_eq!(palette.layout(surface).list_position, None);
 }
 
 #[test]
@@ -197,20 +203,20 @@ fn overflow_footer_counts_wrapped_and_partial_entries_once() {
         layout.result_rows.last(),
         Some(ResultRow::Entry(2, 0))
     ));
-    assert!(footer(&palette, &layout).contains("↑ 0 above · ↓ 3 below"));
+    assert!(footer(&palette, &layout).contains("│1/6  "));
     palette.select_id("5");
     let layout = palette.layout(surface);
     assert!(matches!(
         layout.result_rows.first(),
         Some(ResultRow::Heading(_))
     ));
-    assert!(footer(&palette, &layout).contains("↑ 4 above · ↓ 0 below"));
+    assert!(footer(&palette, &layout).contains("│6/6  "));
     palette.select_id("0");
     surface.cols = 80;
     let layout = palette.layout(surface);
-    assert!(footer(&palette, &layout).contains("↑ 0 above · ↓ 1 below"));
+    assert!(footer(&palette, &layout).contains("│1/6  "));
     surface.rows = 24;
-    assert_eq!(palette.layout(surface).result_overflow, None);
+    assert_eq!(palette.layout(surface).list_position, None);
 }
 
 #[test]
@@ -235,22 +241,22 @@ fn overflow_footer_excludes_headings_and_provider_statuses() {
     let layout = palette.layout(surface);
     // The trailing heading is suppressed; only two entries are visible.
     assert_eq!(layout.result_rows.len(), 6);
-    assert!(footer(&palette, &layout).contains("↑ 0 above · ↓ 6 below"));
+    assert!(footer(&palette, &layout).contains("│1/8  "));
     palette.frame.selected = 4;
     let layout = palette.layout(surface);
-    assert!(footer(&palette, &layout).contains("↑ 3 above · ↓ 3 below"));
+    assert!(footer(&palette, &layout).contains("│5/8  "));
     palette.frame.selected_status = Some(7);
     let layout = palette.layout(Viewport { rows: 9, ..surface });
     assert!(layout
         .result_rows
         .iter()
         .all(|row| !matches!(row, ResultRow::Entry(_, _))));
-    assert_eq!(layout.result_overflow, None);
-    assert!(!footer(&palette, &layout).contains("above"));
+    assert_eq!(layout.list_position, None);
+    assert!(!footer(&palette, &layout).contains("/8"));
 }
 
 #[test]
-fn overflow_footer_prioritizes_counts_then_description_and_keyboard_hints() {
+fn overflow_footer_drops_the_least_important_hints_first() {
     let mut palette = overflow_palette(20);
     palette.frame.description = "Detail  \n".repeat(20);
     let surface = Viewport {
@@ -259,28 +265,36 @@ fn overflow_footer_prioritizes_counts_then_description_and_keyboard_hints() {
         ..Default::default()
     };
     let layout = palette.layout(surface);
-    assert!(
-        footer(&palette, &layout).contains("↑ 0 above · ↓ 17 below · Alt+PgUp/Dn Desc 1–4/20 · ↑↓")
+    assert_eq!(
+        footer(&palette, &layout).trim_matches('│').trim_end(),
+        "1/20  Enter Choose  ↑↓ Select  PgUp/PgDn Page  Esc Close"
     );
     let narrow = palette.layout(Viewport {
-        cols: 24,
+        cols: 31,
         ..surface
     });
-    assert!(footer(&palette, &narrow).contains("↑ 0 above · ↓ 17 below"));
-    assert!(!footer(&palette, &narrow).contains("Alt+"));
+    assert_eq!(
+        footer(&palette, &narrow).trim_matches('│').trim_end(),
+        "1/20  Enter Choose  Esc Close"
+    );
     let narrower = palette.layout(Viewport {
-        cols: 12,
+        cols: 17,
         ..surface
     });
-    assert!(footer(&palette, &narrower).contains("↑ 0 above"));
+    assert_eq!(
+        footer(&palette, &narrower).trim_matches('│').trim_end(),
+        "1/20  Esc Close"
+    );
     palette.frame.busy = true;
     assert!(footer(&palette, &layout).contains("Working…  Esc stops waiting"));
-    assert!(!footer(&palette, &layout).contains("above"));
+    assert!(!footer(&palette, &layout).contains("/20"));
     palette.set_error("Validation error".into());
-    assert!(footer(&palette, &layout).contains("Validation error"));
-    assert!(footer(&palette, &narrow).contains("Validation error"));
-    assert!(!footer(&palette, &layout).contains("Working"));
-    assert!(!footer(&palette, &layout).contains("above"));
+    for cols in [110, 24] {
+        let layout = palette.layout(Viewport { cols, ..surface });
+        assert!(footer(&palette, &layout).contains("Validation error"));
+        assert!(!footer(&palette, &layout).contains("Working"));
+        assert!(!footer(&palette, &layout).contains("/20"));
+    }
 }
 
 #[test]
@@ -294,7 +308,7 @@ fn overflow_footer_is_absent_without_a_footer_and_in_forms_and_text_readers() {
     for rows in 0..9 {
         let layout = palette.layout(Viewport { rows, ..surface });
         assert_eq!(layout.footer_y, None);
-        assert_eq!(layout.result_overflow, None);
+        assert_eq!(layout.list_position, None);
     }
     palette.open_form(Form::new(
         "form".into(),
@@ -304,15 +318,15 @@ fn overflow_footer_is_absent_without_a_footer_and_in_forms_and_text_readers() {
         false,
     ));
     let layout = palette.layout(surface);
-    assert_eq!(layout.result_overflow, None);
-    assert!(!footer(&palette, &layout).contains("above"));
+    assert_eq!(layout.list_position, None);
+    assert!(!footer(&palette, &layout).contains("/20"));
     palette.frame.mode = PaletteMode::Text(TextView {
         text: "Text  \n".repeat(40),
         offset: 0,
     });
     let layout = palette.layout(surface);
-    assert_eq!(layout.result_overflow, None);
-    assert!(!footer(&palette, &layout).contains("above"));
+    assert_eq!(layout.list_position, None);
+    assert!(!footer(&palette, &layout).contains("/20"));
 }
 
 #[test]
@@ -332,14 +346,13 @@ fn picker_headings_remain_visible_with_no_matches() {
                 ..Default::default()
             });
             let lines = rendered_lines(&palette, &layout);
-            assert!(lines[layout.picker_heading_y.unwrap() - layout.rect.y].contains(label));
+            assert!(lines[layout.title_y.unwrap() - layout.rect.y].contains(label));
             if query == "missing" {
                 assert!(lines.iter().any(|line| line.contains("No matches")));
             }
             let chunks = palette.chunks(&layout, &Style::default());
             assert_eq!(
-                chunks[layout.picker_heading_y.unwrap() - layout.rect.y].terminal_characters
-                    [layout.border]
+                chunks[layout.title_y.unwrap() - layout.rect.y].terminal_characters[layout.border]
                     .styles
                     .dim,
                 Some(AnsiCode::On)
@@ -761,7 +774,6 @@ fn submitted_plugin_confirmation_offers_to_stop_waiting() {
     let mut palette = CommandPalette::default();
     palette.push_view(1, "Delete all saved sessions…".into());
     let title = "Delete saved sessions: first, second";
-    palette.set_metadata(Some(title.into()));
     palette.open_form(Form::new(
         "delete".into(),
         title.into(),
@@ -851,13 +863,15 @@ fn clicking_uses_scrolled_geometry() {
     key(&mut palette, BareKey::Down);
     key(&mut palette, BareKey::Down);
     let layout = palette.layout(surface);
-    assert_eq!(layout.first_option, 2);
-    palette.click(
-        &layout,
-        Position::new(layout.options_y as i32, layout.rect.x as u16 + 2),
-    );
+    assert!(matches!(
+        layout.result_rows.first(),
+        Some(ResultRow::Entry(2, 0))
+    ));
     assert_eq!(
-        palette.handle_key(KeyWithModifier::new(BareKey::Enter)),
+        palette.click(
+            &layout,
+            Position::new(layout.options_y as i32, layout.rect.x as u16 + 2),
+        ),
         Outcome::Activate("pane".into())
     );
 }
@@ -1102,7 +1116,7 @@ fn three_row_forms_keep_fields_and_submit_visible() {
     let lines = rendered_lines(&palette, &layout);
     assert_eq!(lines[0].trim_end(), "New pane");
     assert_eq!(lines[1].trim_end(), "Name: original");
-    assert_eq!(lines[2].trim_end(), "Create");
+    assert_eq!(lines[2].trim_end(), "[ Create ]");
     assert!(palette.cursor(&layout).is_some());
 }
 
@@ -1712,7 +1726,7 @@ fn plugin_form_history_busy_and_text_scroll() {
 }
 
 #[test]
-fn root_discovery_dismisses_but_nested_discovery_and_execution_cancel() {
+fn escape_cancels_an_action_and_leaves_a_page_that_is_loading() {
     let mut palette = palette();
     palette.frame.pending = true;
     assert_eq!(palette.back(), Outcome::Dismiss);
@@ -1720,9 +1734,10 @@ fn root_discovery_dismisses_but_nested_discovery_and_execution_cancel() {
     assert_eq!(palette.back(), Outcome::Cancel);
     palette.frame.busy = false;
     palette.push_view(1, "Nested".into());
-    palette.frame.pending = true;
+    palette.frame.busy = true;
     assert_eq!(palette.back(), Outcome::Cancel);
-    palette.frame.pending = false;
+    palette.frame.busy = false;
+    palette.frame.pending = true;
     assert_eq!(palette.back(), Outcome::None);
     assert!(palette.is_root());
 }
@@ -1803,7 +1818,7 @@ fn live_agent_filters_refresh_selection_and_control_enter() {
         Outcome::FocusAgent("one".into())
     );
     palette.push_view(99, "Agent info".into());
-    palette.frame.metadata = Some((0..100).map(|n| format!("日本語 {n}\n")).collect());
+    palette.open_text((0..100).map(|n| format!("日本語 {n}\n")).collect());
     for cols in 0..15 {
         for rows in 0..15 {
             let layout = palette.layout(Viewport {
@@ -1831,126 +1846,6 @@ fn live_agent_filters_refresh_selection_and_control_enter() {
         entry("two", "Other", EntryKind::Agent),
     ]);
     assert!(ids(&palette).is_empty());
-}
-
-#[test]
-fn agent_info_empty_timeline_cannot_activate_resume() {
-    let mut palette = CommandPalette {
-        frame: PaletteFrame {
-            metadata: Some("Archived run".into()),
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-    palette.set_entries(vec![entry("resume", "Resume", EntryKind::Command)]);
-    key(&mut palette, BareKey::Enter);
-    key(&mut palette, BareKey::Tab);
-    assert_eq!(palette.frame.metadata_focus, 1);
-    for key_code in [
-        BareKey::Up,
-        BareKey::Down,
-        BareKey::PageUp,
-        BareKey::PageDown,
-        BareKey::Home,
-        BareKey::End,
-    ] {
-        key(&mut palette, key_code);
-        assert!(palette.selected_entry().is_none());
-        assert_eq!(palette.frame.selected, palette.frame.matches.len());
-        assert!(!palette
-            .result_rows(10)
-            .iter()
-            .any(|row| palette.row_selected(row)));
-        key(&mut palette, BareKey::Enter);
-    }
-    // Even a stale programmatic selection cannot cross the focus boundary.
-    palette.select_id("resume");
-    key(&mut palette, BareKey::Enter);
-    assert!(palette.selected_entry().is_none());
-    key(&mut palette, BareKey::Tab);
-    assert_eq!(
-        palette.handle_key(KeyWithModifier::new(BareKey::Enter)),
-        Outcome::Activate("resume".into())
-    );
-    key(&mut palette, BareKey::Tab);
-    key(&mut palette, BareKey::Enter);
-    palette.handle_key(KeyWithModifier::new(BareKey::Tab).with_shift_modifier());
-    assert_eq!(palette.selected_entry().unwrap().id, "resume");
-}
-
-#[test]
-fn agent_info_refresh_and_mouse_selection_respect_regions() {
-    let mut palette = CommandPalette {
-        frame: PaletteFrame {
-            metadata: Some("Archived run".into()),
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-    let sections = |events: &[&str]| {
-        vec![PluginSection {
-            title: "Timeline".into(),
-            entries: std::iter::once(entry("resume", "Resume", EntryKind::Plugin))
-                .chain(events.iter().map(|id| entry(id, id, EntryKind::Plugin)))
-                .collect(),
-            semantic: true,
-            status: None,
-        }]
-    };
-    palette.set_sections(sections(&["event:1", "event:2"]));
-    key(&mut palette, BareKey::Tab);
-    assert_eq!(palette.selected_entry().unwrap().id, "event:1");
-    palette.select_id("event:2");
-    palette.set_query("search".into());
-    assert_eq!(palette.selected_entry().unwrap().id, "event:1");
-    palette.set_sections(sections(&["event:1"]));
-    assert_eq!(palette.selected_entry().unwrap().id, "event:1");
-    assert_eq!(
-        palette.handle_key(KeyWithModifier::new(BareKey::Enter)),
-        Outcome::Activate("event:1".into())
-    );
-    palette.set_sections(sections(&[]));
-    palette.set_query("another search".into());
-    assert_eq!(palette.frame.metadata_focus, 1);
-    assert!(palette.selected_entry().is_none());
-    key(&mut palette, BareKey::Enter);
-    palette.set_sections(sections(&["event:3"]));
-    assert_eq!(palette.selected_entry().unwrap().id, "event:3");
-    // Non-semantic search can also remove all events while retaining an action.
-    let mut filtered = sections(&["event:3"]);
-    filtered[0].semantic = false;
-    palette.set_sections(filtered);
-    palette.set_query("Resume".into());
-    assert!(palette.selected_entry().is_none());
-    key(&mut palette, BareKey::Enter);
-    palette.set_query(String::new());
-    assert_eq!(palette.selected_entry().unwrap().id, "event:3");
-    let layout = palette.layout(Viewport {
-        cols: 100,
-        rows: 36,
-        ..Default::default()
-    });
-    for (id, focus) in [("resume", 2), ("event:3", 1)] {
-        let row = layout
-            .result_rows
-            .iter()
-            .position(|row| match row {
-                ResultRow::Entry(index, _) => {
-                    palette.frame.entries[palette.frame.matches[*index]].id == id
-                },
-                _ => false,
-            })
-            .unwrap();
-        palette.click(
-            &layout,
-            Position::new((layout.options_y + row) as i32, layout.rect.x as u16 + 2),
-        );
-        assert_eq!(palette.frame.metadata_focus, focus);
-        assert_eq!(
-            palette.handle_key(KeyWithModifier::new(BareKey::Enter)),
-            Outcome::Activate(id.into())
-        );
-    }
 }
 
 #[test]
@@ -1993,6 +1888,48 @@ fn static_palette_aliases_use_native_matching_at_root_and_nested() {
             assert!(ids(&palette).is_empty(), "{query}");
             assert!(palette.result_rows(10).is_empty());
         }
+    }
+}
+
+#[test]
+fn an_entry_that_only_an_alias_finds_comes_after_the_one_with_that_name() {
+    let row = |label: &str, aliases: &[&str]| Entry {
+        aliases: aliases.iter().map(|alias| (*alias).into()).collect(),
+        ..entry(label, label, EntryKind::Plugin)
+    };
+    let section = |title: &str, entries| PluginSection {
+        title: title.into(),
+        entries,
+        semantic: false,
+        status: None,
+    };
+    let mut palette = CommandPalette::default();
+    palette.set_sections(vec![
+        section(
+            "Configuration",
+            vec![row(
+                "Configuration…",
+                &["plugins", "notifications", "font", "mouse settings"],
+            )],
+        ),
+        section(
+            "Tools",
+            vec![row("Plugins…", &[]), row("Notifications…", &[])],
+        ),
+        section("Panes", vec![row("My moused panes", &[])]),
+    ]);
+    for (query, expected) in [
+        ("plug", ["Plugins…", "Configuration…"].as_slice()),
+        ("plugins", &["Plugins…", "Configuration…"]),
+        ("notif", &["Notifications…", "Configuration…"]),
+        ("font", &["Configuration…"]),
+        ("config", &["Configuration…"]),
+        // An alias still comes first where it matches better than a name.
+        ("mouse set", &["Configuration…"]),
+        ("mses", &["Configuration…", "My moused panes"]),
+    ] {
+        palette.set_query(query.into());
+        assert_eq!(ids(&palette), expected, "{query}");
     }
 }
 
@@ -2228,7 +2165,7 @@ fn theme_picker_filters_selects_and_previews_with_mouse() {
     });
     assert!(rendered_lines(&palette, &layout)
         .iter()
-        .any(|line| line.contains("↑↓ Preview · Enter Save · Esc Back")));
+        .any(|line| line.contains("Enter Choose  ↑↓ Preview  Esc Back")));
     palette.click(
         &layout,
         Position::new((layout.options_y + 1) as i32, (layout.rect.x + 2) as u16),
@@ -2591,46 +2528,6 @@ fn page_navigation_moves_past_two_line_results_without_a_section_heading() {
 }
 
 #[test]
-fn wrapped_history_pages_stay_in_the_focused_region() {
-    let mut palette = CommandPalette {
-        frame: PaletteFrame {
-            metadata: Some("Run history".into()),
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-    palette.set_sections(vec![PluginSection {
-        title: "Timeline".into(),
-        semantic: true,
-        status: None,
-        entries: std::iter::once(entry("resume", "Resume", EntryKind::Plugin))
-            .chain((0..5).map(|i| {
-                entry(
-                    &format!("event:{i}"),
-                    "A long event title that wraps onto two rows",
-                    EntryKind::Plugin,
-                )
-            }))
-            .collect(),
-    }]);
-    key(&mut palette, BareKey::Tab);
-    palette.layout(Viewport {
-        cols: 24,
-        rows: 13,
-        ..Default::default()
-    });
-    key(&mut palette, BareKey::PageDown);
-    assert_eq!(palette.selected_entry().unwrap().id, "event:1");
-    key(&mut palette, BareKey::PageUp);
-    assert_eq!(palette.selected_entry().unwrap().id, "event:0");
-    key(&mut palette, BareKey::Tab);
-    for direction in [BareKey::PageDown, BareKey::PageUp] {
-        key(&mut palette, direction);
-        assert_eq!(palette.selected_entry().unwrap().id, "resume");
-    }
-}
-
-#[test]
 fn secondary_form_actions_receive_edited_values_and_choices_are_searchable() {
     let mut palette = CommandPalette::default();
     let mut form = Form::new(
@@ -2643,7 +2540,11 @@ fn secondary_form_actions_receive_edited_values_and_choices_are_searchable() {
         "Create",
         false,
     );
-    form.actions.push(("configure".into(), "Configure…".into()));
+    form.actions.push(FormAction {
+        id: "configure".into(),
+        label: "Configure…".into(),
+        description: "Choose its panes".into(),
+    });
     palette.open_form(form);
     palette.insert_text(" edited");
     palette.handle_key(KeyWithModifier::new(BareKey::Enter));
@@ -2777,14 +2678,34 @@ fn configuration_fields_preserve_multiline_capture_keys_and_validate_numbers() {
         "Apply",
         false,
     ));
+    for start in [BareKey::F(2), BareKey::Enter] {
+        key(&mut palette, start);
+        let layout = palette.layout(SURFACE);
+        let text = rendered_lines(&palette, &layout).join("\n");
+        assert!(text.contains("Key: Press the new key… "), "{text}");
+        assert_eq!(text.matches("Esc").count(), 1, "{text}");
+        assert!(palette.cursor(&layout).is_none());
+        // The wheel, a paste and the cancelling Esc leave the value and the page alone.
+        palette.scroll(true);
+        palette.insert_text("pasted");
+        assert_eq!(
+            palette.handle_key(KeyWithModifier::new(BareKey::Esc)),
+            Outcome::None
+        );
+        assert_eq!(palette.form_values().unwrap().1, [""]);
+        assert_eq!(palette.frame.form().unwrap().selected, 0);
+    }
+    key(&mut palette, BareKey::Enter);
+    let chord = KeyWithModifier::new(BareKey::Esc).with_ctrl_modifier();
+    palette.handle_key(chord.clone());
+    assert_eq!(palette.form_values().unwrap().1, [chord.to_string()]);
+    // The recorded key stands, so Enter goes on and F2 records another one.
     key(&mut palette, BareKey::F(2));
-    assert_eq!(
-        palette.handle_key(KeyWithModifier::new(BareKey::Esc)),
-        Outcome::None
-    );
-    assert!(!palette.frame.form().unwrap().fields[0]
-        .text_value()
-        .is_empty());
+    key(&mut palette, BareKey::Enter);
+    let enter = KeyWithModifier::new(BareKey::Enter);
+    assert_eq!(palette.form_values().unwrap().1, [enter.to_string()]);
+    key(&mut palette, BareKey::Enter);
+    assert_eq!(palette.frame.form().unwrap().selected, 1);
     for (value, minimum, maximum, expected) in [
         (
             "101",
@@ -2840,9 +2761,9 @@ fn configuration_fields_preserve_multiline_capture_keys_and_validate_numbers() {
         };
         assert_eq!(rendered(44), expected);
         if maximum == Some(100) {
-            assert_eq!(rendered(30), "0 to 100 · whole number · Op");
+            assert_eq!(rendered(30), "0 to 100 · whole number · O…");
             assert_eq!(rendered(10), "0 to 100");
-            assert_eq!(rendered(9), "Invalid");
+            assert_eq!(rendered(9), "Invali…");
             assert_eq!(rendered(44), expected);
         }
         let form = palette.frame.form().unwrap();
@@ -2873,12 +2794,9 @@ fn configuration_forms_keep_the_cursor_when_help_is_visible() {
             rows: 24,
             ..Default::default()
         };
-        assert!(palette.frame.metadata.is_some());
         let layout = palette.layout(surface);
+        assert_eq!(texts(&layout.help_lines), ["Edit this value"]);
         assert!(palette.cursor(&layout).is_some(), "{kind}");
-        palette.frame.mode = PaletteMode::default();
-        let layout = palette.layout(surface);
-        assert!(palette.cursor(&layout).is_none());
     }
 }
 
@@ -2915,10 +2833,6 @@ fn view_descriptions_wrap_without_changing_list_navigation_or_leaking_on_back() 
                 }]);
                 palette.insert_text("Edit");
             }
-            assert!(
-                palette.frame.metadata.is_none(),
-                "empty input help needs no details area"
-            );
             let layout = palette.layout(Viewport {
                 cols,
                 rows: 24,
@@ -2929,7 +2843,7 @@ fn view_descriptions_wrap_without_changing_list_navigation_or_leaking_on_back() 
                 .iter()
                 .any(|line| line.contains("Choose which corner")));
             assert!(lines.iter().any(|line| line.contains("notifications.")));
-            assert!(!lines.iter().any(|line| line.contains("Agent info")));
+            assert!(layout.help_lines.is_empty(), "no help needs no area");
             assert!(layout.options_rows > 0);
             if cols == 32 {
                 assert!(layout.description_lines.len() > 1);
@@ -2984,11 +2898,12 @@ fn overflowing_view_descriptions_scroll_without_changing_actions_or_forms() {
         let first = render_at(&mut palette, surface).join("\n");
         assert!(first.contains("Allow any pane program"));
         assert!(!first.contains("without asking."));
-        if form {
-            assert!(first.contains("Alt+PgUp/Dn Desc 1–3/4"));
+        // Rows this narrow only have room for the most important hints.
+        assert!(first.contains(if form {
+            "Enter Next"
         } else {
-            assert!(first.contains("↑ 0 above · ↓ 1 below · Alt+"));
-        }
+            "1/2  Enter Choose"
+        }));
 
         for _ in 0..3 {
             assert_eq!(
@@ -2998,12 +2913,7 @@ fn overflowing_view_descriptions_scroll_without_changing_actions_or_forms() {
             let layout = palette.layout(surface);
             let text = rendered_lines(&palette, &layout).join("\n");
             assert!(text.contains("without asking."));
-            if form {
-                assert!(text.contains("Alt+PgUp/Dn Desc 2–4/4"));
-            } else {
-                assert!(text.contains("↑ 0 above · ↓ 1 below · Alt+"));
-                assert_eq!(palette.frame.description_offset, 1);
-            }
+            assert_eq!(palette.frame.description_offset, 1);
             assert!(layout.options_rows > 0);
         }
         if form {
@@ -3088,7 +2998,7 @@ fn description_scrolling_clamps_on_resize_and_fits_short_surfaces() {
         let available = layout
             .footer_y
             .unwrap_or(layout.rect.y + layout.rect.rows - layout.border);
-        assert!(layout.description_lines.is_empty() || layout.metadata_y <= available);
+        assert!(layout.description_lines.is_empty() || layout.options_y <= available);
         assert_eq!(
             palette.chunks(&layout, &Style::default()).len(),
             layout.rect.rows
@@ -3142,50 +3052,49 @@ fn description_scrolling_clamps_on_resize_and_fits_short_surfaces() {
 }
 
 #[test]
-fn description_scrolling_preserves_metadata_navigation_and_message_priority() {
-    for form in [false, true] {
-        let mut palette = palette();
-        if form {
-            palette.open_form(Form::new(
-                "confirm".into(),
-                "Confirm".into(),
-                vec![],
-                "Apply",
-                true,
-            ));
-        }
-        palette.frame.description = (1..=12).map(|i| format!("Description {i}  \n")).collect();
-        palette.frame.metadata = Some((1..=12).map(|i| format!("Detail {i}  \n")).collect());
-        let surface = Viewport {
-            cols: 80,
-            rows: 24,
-            ..Default::default()
-        };
-        palette.layout(surface);
-        key(&mut palette, BareKey::PageDown);
-        let metadata_offset = palette.frame.metadata_offset;
-        assert!(metadata_offset > 0);
-        palette.handle_key(KeyWithModifier::new(BareKey::PageDown).with_alt_modifier());
-        let layout = palette.layout(surface);
-        assert_eq!(palette.frame.metadata_offset, metadata_offset);
-        assert!(palette.frame.description_offset > 0);
-        let description_offset = palette.frame.description_offset;
-        key(&mut palette, BareKey::PageUp);
-        assert_eq!(palette.frame.metadata_offset, 0);
-        assert_eq!(palette.frame.description_offset, description_offset);
+fn a_long_confirmation_scrolls_its_question_and_description_apart() {
+    let mut palette = palette();
+    palette.open_form(Form::new(
+        "confirm".into(),
+        (1..=60).map(|i| format!("reason-{i} ")).collect(),
+        vec![],
+        "Apply",
+        true,
+    ));
+    palette.frame.description = (1..=12).map(|i| format!("Description {i}  \n")).collect();
+    let surface = Viewport {
+        cols: 40,
+        rows: 24,
+        ..Default::default()
+    };
+    let layout = palette.layout(surface);
+    assert!(layout.help_total > layout.help_lines.len());
+    assert!(layout.description_total > layout.description_lines.len());
+    key(&mut palette, BareKey::PageDown);
+    let help_offset = palette.frame.help_offset;
+    assert!(help_offset > 0);
+    palette.handle_key(KeyWithModifier::new(BareKey::PageDown).with_alt_modifier());
+    let layout = palette.layout(surface);
+    assert_eq!(palette.frame.help_offset, help_offset);
+    assert!(palette.frame.description_offset > 0);
+    let description_offset = palette.frame.description_offset;
+    key(&mut palette, BareKey::PageUp);
+    assert_eq!(palette.frame.help_offset, 0);
+    assert_eq!(palette.frame.description_offset, description_offset);
+    assert_eq!(palette.frame.form().unwrap().selected, 0);
 
-        palette.frame.busy = true;
-        palette.handle_key(KeyWithModifier::new(BareKey::PageUp).with_alt_modifier());
-        assert_eq!(palette.frame.description_offset, description_offset);
-        let text = rendered_lines(&palette, &layout).join("\n");
-        assert!(text.contains("Working…"));
-        assert!(!text.contains("Alt+PgUp/Dn"));
-        palette.frame.busy = false;
-        palette.set_error("Validation error".into());
-        let text = rendered_lines(&palette, &layout).join("\n");
-        assert!(text.contains("Validation error"));
-        assert!(!text.contains("Alt+PgUp/Dn"));
-    }
+    palette.frame.busy = true;
+    palette.handle_key(KeyWithModifier::new(BareKey::PageUp).with_alt_modifier());
+    assert_eq!(palette.frame.description_offset, description_offset);
+    let text = rendered_lines(&palette, &layout).join("\n");
+    assert!(text.contains("Working…"));
+    assert!(!text.contains("PgUp"));
+    palette.frame.busy = false;
+    palette.set_error("Validation error".into());
+    let layout = palette.layout(surface);
+    let text = rendered_lines(&palette, &layout).join("\n");
+    assert!(text.contains("Validation error"));
+    assert!(!text.contains("PgUp"));
 }
 
 #[test]
@@ -3277,10 +3186,8 @@ fn result_height_counts_headings_wrapping_and_details() {
     assert_eq!(layout.result_rows.len(), 5);
     assert_eq!(layout.options_rows, 5);
     palette.frame.description = "Choose a **result**".into();
-    palette.frame.metadata = Some("**Details**".into());
     let layout = palette.layout(surface);
     assert_eq!(texts(&layout.description_lines), ["Choose a result"]);
-    assert_eq!(texts(&layout.metadata_lines), ["Details"]);
     assert_eq!(layout.result_rows.len(), 5);
     assert!(layout.rect.rows <= 36);
     assert_eq!(layout.options_rows, layout.result_rows.len());
@@ -3404,7 +3311,7 @@ fn markdown_form_labels_leave_values_literal_and_cursor_aligned() {
     });
     let lines = rendered_lines(&palette, &layout).join("\n");
     assert!(lines.contains("名前: **literal**"), "{lines}");
-    assert!(lines.contains("Use code Required"), "{lines}");
+    assert_eq!(texts(&layout.help_lines), ["Use code", "Required"]);
     assert!(lines.contains("Instructions"));
     let (x, _) = palette.cursor(&layout).unwrap();
     assert_eq!(x, layout.rect.x + layout.border + 6 + "**literal**".len());
@@ -3555,26 +3462,31 @@ fn table_palette() -> CommandPalette {
                     header: "Issue".into(),
                     width: Some(8),
                     max_lines: 1,
+                    ..Default::default()
                 },
                 Column {
                     header: "Type".into(),
                     width: Some(8),
                     max_lines: 1,
+                    ..Default::default()
                 },
                 Column {
                     header: "Subject".into(),
                     width: None,
                     max_lines: 3,
+                    ..Default::default()
                 },
                 Column {
                     header: "Submitter".into(),
                     width: Some(12),
                     max_lines: 1,
+                    ..Default::default()
                 },
                 Column {
                     header: "Updated (UTC)".into(),
                     width: Some(16),
                     max_lines: 1,
+                    ..Default::default()
                 },
             ],
             ..Default::default()
@@ -3595,6 +3507,7 @@ fn table_palette() -> CommandPalette {
             "日本語 e\u{301} 🦀 a very long subject that wraps across three lines and continues far beyond the available space with more words to truncate".repeat(3),
             "Zoë 雪".into(), "2026-10-29 12:00".into()]);
     }
+    palette.frame.note_cells();
     let mut entries = entries;
     entries.push(entry("jump", "Jump to number", EntryKind::Plugin));
     palette.set_sections(vec![PluginSection {
@@ -3648,11 +3561,13 @@ fn table_unicode_headers_and_cells_align_in_emitted_chunks() {
                                 header: text.into(),
                                 width: Some(width),
                                 max_lines,
+                                ..Default::default()
                             },
                             Column {
                                 header: "TAIL".into(),
                                 width: Some(4),
                                 max_lines: 1,
+                                ..Default::default()
                             },
                         ],
                         ..Default::default()
@@ -3755,26 +3670,21 @@ fn table_width_allocation_preserves_largest_first_shrinking() {
         vec![Some(512); 16],
     ] {
         for flexible in 0..=preferred.len() {
-            let columns = preferred
+            let columns: Vec<_> = preferred
                 .iter()
                 .enumerate()
                 .map(|(i, width)| Column {
                     header: String::new(),
                     width: if i == flexible { None } else { *width },
                     max_lines: 1,
+                    ..Default::default()
                 })
                 .collect();
-            let palette = CommandPalette {
-                frame: PaletteFrame {
-                    columns,
-                    ..Default::default()
-                },
-                ..Default::default()
-            };
+            let shown: Vec<_> = columns.iter().collect();
             for width in (0..65).chain([100, 512, 8192]) {
                 assert_eq!(
-                    palette.table_widths(width),
-                    original_widths(&palette.frame.columns, width),
+                    table_widths(&shown, width),
+                    original_widths(&columns, width),
                     "preferred {preferred:?}, flexible {flexible}, width {width}"
                 );
             }
@@ -3877,7 +3787,7 @@ fn table_selection_scrolls_only_past_the_viewport_edges() {
     palette.frame.columns[2].max_lines = 1;
     let surface = Viewport {
         cols: 92,
-        rows: 20,
+        rows: 12,
         ..Default::default()
     };
     let initial = ["row-0", "row-1", "row-2", "row-3", "row-4", "row-5"];
@@ -3919,6 +3829,35 @@ fn table_selection_scrolls_only_past_the_viewport_edges() {
     assert_eq!(palette.visible_entry_ids(), initial);
 }
 
+/// The first destination is highlighted, so nothing else would say that there is a row above it.
+#[test]
+fn a_status_above_the_first_destination_stays_in_view() {
+    let mut palette = table_palette();
+    palette.frame.columns[2].max_lines = 1;
+    let surface = Viewport {
+        cols: 92,
+        rows: 12,
+        ..Default::default()
+    };
+    let section = palette.frame.sections[0].clone();
+    let status = std::collections::BTreeSet::from(["row-0".to_owned()]);
+    // The last search left another row at the top.
+    let mut found = section.clone();
+    found.entries.drain(..11);
+    palette.set_source_section(found, status.clone(), Some("last".into()));
+    palette.layout(surface);
+    palette.set_source_section(section, status, Some(String::new()));
+    palette.select_id("row-1");
+    palette.layout(surface);
+    let first = ["row-0", "row-1", "row-2", "row-3", "row-4", "row-5"];
+    assert_eq!(palette.visible_entry_ids(), first);
+    for _ in 0..5 {
+        key(&mut palette, BareKey::Down);
+    }
+    palette.layout(surface);
+    assert_eq!(palette.visible_entry_ids()[0], "row-1");
+}
+
 #[test]
 fn growing_table_viewport_shows_preceding_actions_at_the_end() {
     let mut palette = table_palette();
@@ -3930,14 +3869,14 @@ fn growing_table_viewport_shows_preceding_actions_at_the_end() {
 
     let surface = Viewport {
         cols: 92,
-        rows: 14,
+        rows: 8,
         ..Default::default()
     };
     palette.layout(surface);
     assert_eq!(palette.visible_entry_ids(), ["row-6", "row-7"]);
 
     palette.layout(Viewport {
-        rows: 20,
+        rows: 12,
         ..surface
     });
     assert_eq!(
@@ -3952,7 +3891,7 @@ fn table_scroll_keeps_the_whole_selected_wrapped_row_visible() {
     let mut palette = table_palette();
     let surface = Viewport {
         cols: 92,
-        rows: 24,
+        rows: 14,
         ..Default::default()
     };
     let initial = ["row-0", "row-1", "row-2"];
@@ -3989,7 +3928,7 @@ fn table_scroll_preserves_the_anchor_across_source_updates_and_back_navigation()
     palette.frame.columns[2].max_lines = 1;
     let surface = Viewport {
         cols: 92,
-        rows: 20,
+        rows: 12,
         ..Default::default()
     };
     palette.layout(surface);
@@ -4084,7 +4023,7 @@ fn table_mouse_geometry_and_selection_survive_small_surfaces() {
 // the history and modes cannot change it. The helpers below are the only place that names the
 // palette's state directly.
 
-const SURFACE: Viewport = Viewport {
+pub(super) const SURFACE: Viewport = Viewport {
     x: 0,
     y: 0,
     cols: 80,
@@ -4218,8 +4157,6 @@ fn first_page_closes_unless_an_action_is_running() {
 
     palette.push_view(2, "Nested".into());
     palette.set_pending(true);
-    assert_eq!(palette.back(), Outcome::Cancel);
-    palette.set_pending(false);
     assert_eq!(palette.back(), Outcome::None);
     assert_eq!(palette.view(), 1);
 
@@ -4407,17 +4344,14 @@ fn back_unwinds_agent_reader_then_history_then_form_then_picker_then_dismisses()
 }
 
 #[test]
-fn busy_and_pending_views_cancel_instead_of_going_back() {
+fn busy_views_cancel_and_pending_views_go_back() {
     let mut palette = history_palette();
     palette.push_view(1, "One".into());
     set_busy_and_pending(&mut palette, true, false);
     assert_eq!(palette.back(), Outcome::Cancel);
     set_busy_and_pending(&mut palette, false, true);
-    assert_eq!(palette.back(), Outcome::Cancel);
-    set_busy_and_pending(&mut palette, false, false);
     assert_eq!(palette.back(), Outcome::None);
     assert_eq!(view_of(&palette), 0);
-    // A pending root still goes back, since there is nothing to cancel into.
     set_busy_and_pending(&mut palette, false, true);
     assert_eq!(palette.back(), Outcome::Dismiss);
 }
@@ -4467,6 +4401,7 @@ fn a_form_over_the_theme_picker_cancels_and_stays_until_dismissed_elsewhere() {
     );
     assert!(palette.theme_picker());
     let form = shown(&mut palette);
+    assert!(form.contains("Esc Close"), "{form}");
     assert!(form.contains("Apply"), "{form}");
     assert!(!form.contains("Dark theme"), "{form}");
 }

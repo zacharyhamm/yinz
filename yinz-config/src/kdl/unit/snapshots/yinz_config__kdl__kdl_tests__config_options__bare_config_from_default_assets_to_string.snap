@@ -399,4 +399,4 @@ context_menu {
         CloseFocus
     }
 }
-background_opacity "85%"
+background_opacity 85

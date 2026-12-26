@@ -565,7 +565,8 @@ fn application_baseline_theme_save_restores_render_to_baseline() {
     let request = preview_and_save_alpha(&mut f);
     f.set_theme(static_application_theme(Some(light())));
     assert_eq!(f.screen.core.style.terminal, Some(light()));
-    f.screen.palette_theme_saved(CLIENT, request, Ok(()));
+    f.screen
+        .palette_theme_saved(CLIENT, request, Ok("Theme: saved".into()));
     assert!(f.screen.palette.theme_preview.is_none());
     assert_eq!(f.screen.core.style.terminal, Some(light()));
     assert_eq!(f.screen.core.tabs[&TAB].style().terminal, Some(light()));
@@ -579,7 +580,8 @@ fn application_baseline_theme_save_restores_render_to_baseline() {
     let mut f = fixture();
     f.set_theme(static_application_theme(Some(dark())));
     let request = preview_and_save_alpha(&mut f);
-    f.screen.palette_theme_saved(CLIENT, request, Ok(()));
+    f.screen
+        .palette_theme_saved(CLIENT, request, Ok("Theme: saved".into()));
     assert!(f.screen.palette.theme_preview.is_none());
     assert_eq!(f.screen.core.style.terminal, Some(dark()));
     assert_eq!(f.screen.core.tabs[&TAB].style().terminal, Some(dark()));

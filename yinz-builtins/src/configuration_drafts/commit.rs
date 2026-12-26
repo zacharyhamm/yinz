@@ -8,12 +8,19 @@ use super::*;
 pub struct Commit {
     edit: Edit,
     replaces: Vec<Replacement>,
+    overridden: Vec<Vec<String>>,
 }
 
 impl Commit {
     /// Every value the edit changes in a written layer beyond what the user drafted.
     pub fn replaces(&self) -> &[Replacement] {
         &self.replaces
+    }
+
+    /// The drafted entries that a save leaves as they are, because another configuration file
+    /// sets them. A setting has none, because its commit is refused.
+    pub fn overridden(&self) -> &[Vec<String>] {
+        &self.overridden
     }
 
     pub fn into_edit(self) -> Edit {
@@ -63,13 +70,13 @@ impl Preview {
             let nodes = clients.get(&self.draft.client);
             let nodes = nodes.or_else(|| clients.values().next());
             let nodes = nodes.context("The preview is missing a client")?;
-            let form = projected(nodes, &self.draft.name)?;
+            let form = self.draft.project(nodes)?;
             let commit = self.draft.compare_layers(self.edit, Some(result), form)?;
             return Ok(Pending::Ready(commit));
         }
         // A respelled plugin URL cannot reconcile clients at the typed leaf path.
         if self.edit.destination == Destination::Permanent && self.draft.name == "load_plugins" {
-            let saved = projected(&reply.saved, &self.draft.name)?;
+            let saved = self.draft.project(&reply.saved)?;
             if self.edit.patches.iter().any(|patch| {
                 patch.path.len() == 2
                     && patch.node.is_some()
@@ -83,7 +90,8 @@ impl Preview {
         let commit = self.compare_typed(reply);
         // The host can respell a value or leave out a default, so what looks undrafted can be
         // the user's own edit.
-        if self.draft.has_other_form()? && !commit.as_ref().is_ok_and(|it| it.replaces.is_empty()) {
+        let plain = |it: &Commit| it.replaces.is_empty() && it.overridden.is_empty();
+        if self.draft.has_other_form()? && !commit.as_ref().is_ok_and(plain) {
             self.result = Some(reply.clone());
             return Ok(Pending::Preview(self));
         }
@@ -152,7 +160,7 @@ impl Draft {
         if edit.is_none()
             && destination == Destination::Permanent
             && self.setting().is_none()
-            && self.first().changes()?.is_empty()
+            && !self.first().has_edits()
         {
             source = self.shown_against_saved()?;
             (scope, edit) = source.smallest_edit(&destination)?;
@@ -209,13 +217,11 @@ impl Draft {
         if !self.first().changes().ok()?.is_empty() {
             return None;
         }
-        let mut indices = vec![];
-        self.opening.position(*self.resets.first()?, &mut indices);
-        let path = self.opening.path(&indices);
-        while indices.pop().is_some() {
-            let reset = self.reset_only(self.opening.at(&indices)?.id).ok()?;
+        let path = self.resets.first()?;
+        for end in (self.full_path.len()..path.len()).rev() {
+            let reset = self.reset_only(self.opened(&path[..end])?.id).ok()?;
             if reset.edit(destination.clone()).is_ok() {
-                let (parent, entry) = (&path[indices.len()], path.last()?);
+                let (parent, entry) = (&path[end - 1], path.last()?);
                 return Some(format!(
                     "Reset {parent} instead. {entry} cannot be reset on its own."
                 ));
@@ -224,14 +230,14 @@ impl Draft {
         None
     }
 
-    fn first(&self) -> &Self {
+    pub(super) fn first(&self) -> &Self {
         self.first.as_deref().unwrap_or(self)
     }
 
     /// Whether the host can store this draft in another form than the user entered it, and can
     /// show that form. Only a session edit does, because no other file overrides it.
     fn has_other_form(&self) -> Result<bool> {
-        Ok(!self.only_permanent()
+        Ok(!self.permanent_only()
             && !self.snapshot.clients.is_empty()
             && (self.sets_value() || !self.first().changes()?.is_empty()))
     }
@@ -242,7 +248,7 @@ impl Draft {
             revision: self.snapshot.revision.clone(),
             destination: Destination::Session,
             patches: vec![Patch {
-                path: vec![self.name.clone()],
+                path: self.full_path.clone(),
                 node: self.first().current(),
                 reset: false,
             }],
@@ -255,43 +261,37 @@ impl Draft {
     fn typed_form(&self, result: &ConfigurationSnapshot) -> Result<Option<Node>> {
         let first = self.first();
         let mut form = first.current().as_ref().map(diff_node);
-        if self.setting().is_some() || !self.only_permanent() {
+        if !self.permanent_only() {
             return Ok(form);
         }
-        // The session cannot show the host's form of this section. A file that overrides a
-        // drafted entry keeps its value, so an entry that changes there has the drafted one.
-        let path = std::slice::from_ref(&self.name);
+        // The session cannot show the host's form of these values. A file that overrides a
+        // drafted value keeps its own, so a value that changes there is the drafted one.
+        let before = self.project(&self.snapshot.saved)?;
+        let after = self.project(&result.saved)?;
+        if self.setting().is_some() {
+            let stored = self.sets_value() && after.is_some() && before != after;
+            return Ok(if stored { after } else { form });
+        }
         let opened = diff_node(&first.opening.node());
-        let before = projected(&self.snapshot.saved, &self.name)?;
-        let after = projected(&result.saved, &self.name)?;
-        for entry in form.iter_mut().flat_map(|form| &mut form.children) {
-            let path = [path, &[key(entry)]].concat();
-            let [opened, before, after] = [Some(&opened), before.as_ref(), after.as_ref()]
-                .map(|root| entries_at(root, &path));
-            if let [stored] = after[..]
-                && opened != [&*entry]
-                && before != after
-            {
-                *entry = stored.clone();
-            }
+        if let (Some(form), Some(after)) = (&mut form, &after) {
+            respell(form, Some(&opened), before.as_ref(), after);
         }
         // The host leaves out an empty section.
         Ok(form.filter(|form| !form.children.is_empty() || after.is_some()))
     }
 
     /// List exactly the values that the edit changes in each written layer and the user did not
-    /// draft. `result` is the host's preview. Without one, every layer takes the patches.
-    /// `edited` is the section with the user's edits.
+    /// draft. `result` is the host's preview. Without one, every layer takes the edited value.
+    /// `edited` is the setting or section with the user's edits.
     fn compare_layers(
         &self,
         edit: Edit,
         result: Option<&ConfigurationSnapshot>,
         edited: Option<Node>,
     ) -> Result<Commit> {
-        let project = |nodes: &[Node]| projected(nodes, &self.name);
+        let project = |nodes: &[Node]| self.project(nodes);
         let opened = project(effective(&self.shown, &self.client))?;
-        let path = [self.name.clone()];
-        let mut replaces = vec![];
+        let (mut replaces, mut overridden) = (vec![], vec![]);
         let saved = (edit.destination == Destination::Permanent).then_some(Layer::Saved);
         let clients = self.snapshot.clients.keys().cloned().map(Layer::Client);
         for layer in saved.into_iter().chain(clients) {
@@ -303,13 +303,22 @@ impl Draft {
                         .nodes(result)
                         .context("The preview is missing a client")?,
                 )?,
-                None => patched(observed.as_ref(), &edit.patches),
+                None => edited.clone(),
             };
-            if self.sets_value() && layer == Layer::Saved && after != edited {
+            let decided = self.sets_value() || self.unset && self.setting().is_some();
+            if decided && layer == Layer::Saved && after != edited {
                 bail!(
                     "Nothing was saved. Another configuration file sets {} and overrides the managed configuration file. Change the setting in that file.",
                     self.name
                 );
+            }
+            if layer == Layer::Saved && self.setting().is_none() {
+                let drafted = self.first().changes()?.into_iter().map(|patch| patch.path);
+                overridden.extend(drafted.filter(|path| {
+                    let [old, new, drafted] =
+                        [&observed, &after, &edited].map(|root| entries_at(root.as_ref(), path));
+                    same(path, &old, &new) && !same(path, &new, &drafted)
+                }));
             }
             let comparison = Comparison {
                 draft: self,
@@ -323,9 +332,13 @@ impl Draft {
                 edited: edited.iter().collect(),
                 earlier: earlier.iter().collect(),
             };
-            comparison.compare(&path, &values, &mut replaces);
+            comparison.compare(&self.full_path, &values, &mut replaces);
         }
-        Ok(Commit { edit, replaces })
+        Ok(Commit {
+            edit,
+            replaces,
+            overridden,
+        })
     }
 
     /// The values of this client that a permanent commit of this draft does not save. Empty for
@@ -345,7 +358,7 @@ impl Draft {
             .map(|edit| (edit.patches, edit.reset))
             .unwrap_or_default();
         let after = |nodes: &[Node]| -> Result<Option<Node>> {
-            Ok(patched(projected(nodes, &self.name)?.as_ref(), &patches))
+            Ok(patched(self.project(nodes)?.as_ref(), &patches))
         };
         let session = after(effective(&self.snapshot, &self.client))?;
         let saved = after(&self.snapshot.saved)?;
@@ -375,29 +388,78 @@ impl Draft {
     }
 }
 
+/// Give each value in `typed` that the user drafted, and that the edit changes, the form that the
+/// host stores. Other values stay, so that a lost one is still found.
+fn respell(typed: &mut Node, opened: Option<&Node>, before: Option<&Node>, after: &Node) {
+    let none = empty_node("");
+    let [was, old] = [opened, before].map(|node| node.unwrap_or(&none));
+    if typed.arguments != was.arguments && old.arguments != after.arguments {
+        typed.arguments.clone_from(&after.arguments);
+    }
+    for (name, value) in &mut typed.properties {
+        let [was, old, new] = [was, old, after].map(|node| node.properties.get(name));
+        if let Some(new) = new
+            && was != Some(value)
+            && old != Some(new)
+        {
+            value.clone_from(new);
+        }
+    }
+    typed.children.retain_mut(|child| {
+        let part = key(child);
+        let [was, old, new] = [was, old, after].map(|node| {
+            let mut found = node.children.iter().filter(|other| key(other) == part);
+            found.next().filter(|_| found.next().is_none())
+        });
+        match new {
+            Some(new) => respell(child, was, old, new),
+            // The host leaves out a block that the user emptied.
+            None if was != Some(child) => return *child != empty_node(&part),
+            None => {},
+        }
+        true
+    });
+}
+
+/// Give the entry at `path` this value. `nodes` are the entries at `depth` of that path.
+fn set_entry(nodes: &mut Vec<Node>, path: &[String], depth: usize, node: Option<&Node>) {
+    let wanted = part_identity(&path[..depth], &path[depth]);
+    let matches = |node: &Node| identity(&path[..depth], node) == wanted;
+    let found = nodes.iter().position(matches);
+    if depth + 1 < path.len() {
+        let index = found.unwrap_or_else(|| {
+            nodes.push(empty_node(&path[depth]));
+            nodes.len() - 1
+        });
+        return set_entry(&mut nodes[index].children, path, depth + 1, node);
+    }
+    nodes.retain(|node| !matches(node));
+    if let Some(node) = node {
+        nodes.insert(found.unwrap_or(nodes.len()), node.clone());
+    }
+}
+
 /// The projected section after the host applies these patches to it.
 fn patched(root: Option<&Node>, patches: &[Patch]) -> Option<Node> {
-    fn set(nodes: &mut Vec<Node>, path: &[String], depth: usize, node: Option<&Node>) {
-        let wanted = part_identity(&path[..depth], &path[depth]);
-        let matches = |node: &Node| identity(&path[..depth], node) == wanted;
-        let found = nodes.iter().position(matches);
-        if depth + 1 < path.len() {
-            let index = found.unwrap_or_else(|| {
-                nodes.push(empty_node(&path[depth]));
-                nodes.len() - 1
-            });
-            return set(&mut nodes[index].children, path, depth + 1, node);
-        }
-        nodes.retain(|node| !matches(node));
-        if let Some(node) = node {
-            nodes.insert(found.unwrap_or(nodes.len()), node.clone());
-        }
-    }
     let mut nodes: Vec<_> = root.cloned().into_iter().collect();
     for patch in patches.iter().filter(|patch| !patch.path.is_empty()) {
-        set(&mut nodes, &patch.path, 0, patch.node.as_ref());
+        set_entry(&mut nodes, &patch.path, 0, patch.node.as_ref());
     }
     nodes.first().map(diff_node)
+}
+
+/// Add a patch for one more entry to an edit. A patch around that entry takes the change in.
+pub(crate) fn add_patch(edit: &mut Edit, patch: Patch) {
+    let mut patches = edit.patches.iter_mut();
+    let Some(around) = patches.find(|around| within(&patch.path, &around.path)) else {
+        return edit.patches.push(patch);
+    };
+    let mut nodes: Vec<_> = around.node.take().into_iter().collect();
+    let depth = around.path.len() - 1;
+    if !nodes.is_empty() || patch.node.is_some() {
+        set_entry(&mut nodes, &patch.path, depth, patch.node.as_ref());
+    }
+    around.node = nodes.pop();
 }
 
 impl Layer {
@@ -512,7 +574,8 @@ impl Comparison<'_> {
             self.compare_children(path, values, found);
             let own = !self.fields_drafted(path, values) || self.reorders(path, values);
             // Nothing below names a section that only appears or disappears.
-            let presence = found.len() == start
+            let presence = !groups_entries(path)
+                && found.len() == start
                 && values.observed.len() != values.after.len()
                 && !self.whole_drafted(path, values);
             if own || presence {
@@ -551,7 +614,7 @@ impl Comparison<'_> {
         {
             return false;
         }
-        let Ok(saved) = projected(&self.draft.snapshot.saved, "keybinds") else {
+        let Ok(saved) = self.draft.project(&self.draft.snapshot.saved) else {
             return false;
         };
         if !entries_at(saved.as_ref(), path).is_empty() {
@@ -595,10 +658,12 @@ impl Comparison<'_> {
     }
 
     /// A submitted value is the whole setting, so only a newer value is unknown to the user. A
-    /// removed or reset setting gets whatever lies below it.
+    /// removed or reset setting gets whatever lies below it. Where the session has no say, the
+    /// value that the user saw is the layer's own.
     fn setting_drafted(&self, path: &[String], values: &Values<'_>) -> bool {
         same(path, &values.observed, &values.opened)
-            || self.draft.sets_value() && same(path, &values.observed, &values.earlier)
+            || (self.draft.sets_value() || self.draft.permanent_only())
+                && same(path, &values.observed, &values.earlier)
     }
 
     /// Whether the layer goes from what the editor showed to exactly what the user made of it.
@@ -694,8 +759,9 @@ pub(crate) fn holds_bindings(path: &[String]) -> bool {
     matches!(path, [root, mode] if root == "keybinds" && concrete_mode(mode))
 }
 
-#[derive(Eq, Hash, PartialEq)]
-enum Identity {
+/// What tells an entry from its siblings.
+#[derive(Clone, Eq, Hash, PartialEq)]
+pub(super) enum Identity {
     Chord(KeyWithModifier),
     Key(String),
 }
@@ -704,7 +770,7 @@ fn identity(parent: &[String], node: &Node) -> Identity {
     part_identity(parent, &key(node))
 }
 
-fn part_identity(parent: &[String], part: &str) -> Identity {
+pub(super) fn part_identity(parent: &[String], part: &str) -> Identity {
     if holds_bindings(parent)
         && let Ok(Some((_, args))) = chord_path(part)
         && let [arg] = &args[..]
@@ -716,7 +782,7 @@ fn part_identity(parent: &[String], part: &str) -> Identity {
 }
 
 /// Whether `path` names the entry at `outer` or one inside it.
-pub(super) fn within(path: &[String], outer: &[String]) -> bool {
+pub(crate) fn within(path: &[String], outer: &[String]) -> bool {
     outer.len() <= path.len()
         && (0..outer.len()).all(|index| {
             part_identity(&path[..index], &path[index])

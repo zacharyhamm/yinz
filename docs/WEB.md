@@ -67,10 +67,13 @@ and paths never appear in these pages. The terminal session remains usable.
 Frozen ready pages/assets support `HEAD`, strong ETags and conditional `304`.
 Open `http://127.0.0.1:7419/` in a desktop browser to sign in with the password.
 
-Every setting in `web { ... }` takes effect at the **next session start**, including
+Set these in `config.kdl`, or with **Configuration…** and then **Web access** in the command
+palette. Every setting in `web { ... }` takes effect at the **next session start**, including
 enabled/disabled, port, plugin and host/origin/identity allowlists. Reloading config
-in a live session does not replace its listener or plugin parameters. Password
-changes are live:
+in a live session does not replace its listener or plugin parameters. Only `yinz web status` reads
+`https_port_hint`, each time you run it. The palette refuses a **Listen address** that other
+computers can reach until **Network access** is on, and an allowed address without a scheme and
+host. Password changes are live:
 
 ```sh
 ./target/web-smoke/yinz --data-dir /tmp/yinz-web-smoke-data set-password --revoke-sessions

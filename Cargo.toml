@@ -94,6 +94,7 @@ name = "remote_tunnel"
 path = "src/tests/remote_tunnel.rs"
 
 [dev-dependencies]
+agent-proto = { path = "default-plugins/agent-proto" }
 yinz-plugin-sdk = { path = "yinz-plugin-sdk", default-features = false, features = ["test-support"] }
 kdl = { workspace = true }
 yinz-native-terminal = { path = "yinz-native-terminal", features = ["attachment-test-support"] }

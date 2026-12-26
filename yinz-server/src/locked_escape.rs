@@ -16,10 +16,6 @@ use crate::{
     global_async_runtime::get_tokio_runtime, ClientId, ServerInstruction, SessionMetaData,
 };
 
-/// The window used when `locked_escape_timeout_ms` is not set in the config. 0 there disables
-/// the prefix entirely, so a locked-mode Ctrl+g unlocks immediately.
-pub(crate) const DEFAULT_LOCKED_ESCAPE_TIMEOUT_MS: u64 = 250;
-
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct LockedEscape {
     pub token: Uuid,

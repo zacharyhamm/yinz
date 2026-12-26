@@ -245,6 +245,25 @@ impl PartialEq for KdlError {
 impl Eq for KdlError {}
 
 impl KdlError {
+    /// The file that the error is in, and its line there when that is known.
+    pub(crate) fn location(&self) -> Option<(&str, Option<usize>)> {
+        let source = self.src.as_ref()?;
+        let line = self
+            .offset
+            .and_then(|offset| source.inner().as_bytes().get(..offset))
+            .map(|prefix| {
+                1 + prefix
+                    .iter()
+                    .enumerate()
+                    .filter(|&(index, byte)| {
+                        *byte == b'\r'
+                            || (*byte == b'\n'
+                                && index.checked_sub(1).is_none_or(|i| prefix[i] != b'\r'))
+                    })
+                    .count()
+            });
+        Some((source.name(), line))
+    }
     pub fn add_src(mut self, src_name: String, src_input: String) -> Self {
         self.src = Some(NamedSource::new(src_name, src_input));
         self
@@ -356,29 +375,9 @@ impl ConfigError {
     /// A concise diagnostic for logs and stderr, where source-span rendering is unavailable.
     pub fn diagnostic_message(&self) -> String {
         match self {
-            Self::KdlError(error) => match &error.src {
-                Some(source) => {
-                    let line = error
-                        .offset
-                        .and_then(|offset| source.inner().as_bytes().get(..offset))
-                        .map(|prefix| {
-                            1 + prefix
-                                .iter()
-                                .enumerate()
-                                .filter(|&(index, byte)| {
-                                    *byte == b'\r'
-                                        || (*byte == b'\n'
-                                            && index
-                                                .checked_sub(1)
-                                                .is_none_or(|i| prefix[i] != b'\r'))
-                                })
-                                .count()
-                        });
-                    match line {
-                        Some(line) => format!("{}:{line}: {}", source.name(), error.error_message),
-                        None => format!("{}: {}", source.name(), error.error_message),
-                    }
-                },
+            Self::KdlError(error) => match error.location() {
+                Some((file, Some(line))) => format!("{file}:{line}: {}", error.error_message),
+                Some((file, None)) => format!("{file}: {}", error.error_message),
                 None => error.error_message.clone(),
             },
             _ => self.to_string(),
@@ -438,6 +437,8 @@ impl ConfigError {
 /// See `Config::write_managed_fragment`.
 /// Shared blocks and global unbinds that were split retain their source identity for replacements.
 pub fn merge_kdl_fragment(managed: &mut kdl::KdlDocument, fragment: &kdl::KdlDocument) {
+    use crate::editor::stored_name;
+
     if let Some(block) = managed.get_mut(crate::editor::EDITS_BLOCK)
         && let Ok(patches) = crate::editor::patches_from_kdl(block)
         && let Ok(normalized) = crate::editor::patches_to_kdl(&patches)
@@ -520,11 +521,34 @@ pub fn merge_kdl_fragment(managed: &mut kdl::KdlDocument, fragment: &kdl::KdlDoc
             }
         }
     }
-    fn child_identity<'a>(root: &str, child: &'a str) -> &'a str {
-        match (root, child) {
-            ("terminal", "font_family") => "font",
-            ("terminal", "font_ligatures") => "ligatures",
-            _ => child,
+    fn has_child(node: &kdl::KdlNode, name: &str) -> bool {
+        node.children()
+            .is_some_and(|children| children.get(name).is_some())
+    }
+    // `ui` holds its flags one level deeper than other blocks, so a write of one flag must keep
+    // the others. Returns false when either node is not a block.
+    fn merge_flags(target: &mut kdl::KdlNode, node: &kdl::KdlNode) -> bool {
+        let (Some(target), Some(flags)) = (target.children_mut().as_mut(), node.children()) else {
+            return false;
+        };
+        for flag in flags.nodes() {
+            target
+                .nodes_mut()
+                .retain(|old| old.name().value() != flag.name().value());
+            target.nodes_mut().push(flag.clone());
+        }
+        true
+    }
+    fn merge_frames(saved: &mut Vec<kdl::KdlNode>, fragment: &[kdl::KdlNode]) {
+        for frames in fragment {
+            let is_same = |old: &kdl::KdlNode| old.name().value() == frames.name().value();
+            if let Some(old) = saved.iter_mut().find(|old| is_same(old))
+                && merge_flags(old, frames)
+            {
+                continue;
+            }
+            saved.retain(|old| !is_same(old));
+            saved.push(frames.clone());
         }
     }
     // Validate the incoming terminal section before coalescing blocks or aliases.
@@ -635,7 +659,7 @@ pub fn merge_kdl_fragment(managed: &mut kdl::KdlDocument, fragment: &kdl::KdlDoc
                     .children()
                     .into_iter()
                     .flat_map(|d| d.nodes())
-                    .map(|n| child_identity(name, n.name().value()))
+                    .map(|n| (stored_name(name, n.name().value()), n))
                     .collect();
                 let edits = block.ensure_children().nodes_mut();
                 for old in edits.iter_mut() {
@@ -650,16 +674,34 @@ pub fn merge_kdl_fragment(managed: &mut kdl::KdlDocument, fragment: &kdl::KdlDoc
                         merge_kdl_fragment(old.ensure_children(), &update);
                     }
                 }
-                edits.retain(|old| {
-                    if old.get(0).and_then(|e| e.value().as_string()) != Some(name) {
+                edits.retain_mut(|old| {
+                    let path: Vec<_> = old
+                        .entries()
+                        .iter()
+                        .filter_map(|e| e.value().as_string().map(str::to_owned))
+                        .collect();
+                    if path.first().map(String::as_str) != Some(name) {
                         return true;
                     }
                     if replace_root {
                         return false;
                     }
-                    old.get(1)
-                        .and_then(|e| e.value().as_string())
-                        .is_none_or(|child| !entries.contains(&child_identity(name, child)))
+                    let Some(child) = path.get(1) else {
+                        return true;
+                    };
+                    let written = entries
+                        .iter()
+                        .find(|(entry, _)| *entry == stored_name(name, child));
+                    match (written, path.get(2)) {
+                        (None, _) => true,
+                        (Some((_, node)), Some(flag)) if name == "ui" => !has_child(node, flag),
+                        (Some((_, node)), None) if name == "ui" => old
+                            .children_mut()
+                            .as_mut()
+                            .and_then(|set| set.nodes_mut().first_mut())
+                            .is_some_and(|set| merge_flags(set, node)),
+                        _ => false,
+                    }
                 });
             }
         }
@@ -676,16 +718,18 @@ pub fn merge_kdl_fragment(managed: &mut kdl::KdlDocument, fragment: &kdl::KdlDoc
             {
                 let saved = target.ensure_children().nodes_mut();
                 let children = node.children().map(|c| c.nodes()).unwrap_or_default();
-                if name == "keybinds" {
-                    merge_keybinds(saved, children);
-                } else {
-                    saved.retain(|old| {
-                        children.iter().all(|child| {
-                            child_identity(name, old.name().value())
-                                != child_identity(name, child.name().value())
-                        })
-                    });
-                    saved.extend_from_slice(children);
+                match name {
+                    "keybinds" => merge_keybinds(saved, children),
+                    "ui" => merge_frames(saved, children),
+                    _ => {
+                        saved.retain(|old| {
+                            children.iter().all(|child| {
+                                stored_name(name, old.name().value())
+                                    != stored_name(name, child.name().value())
+                            })
+                        });
+                        saved.extend_from_slice(children);
+                    },
                 }
             },
             Some(target) => *target = node.clone(),
@@ -696,6 +740,12 @@ pub fn merge_kdl_fragment(managed: &mut kdl::KdlDocument, fragment: &kdl::KdlDoc
     managed.fmt();
     if let Some(root) = managed.get_mut("plugin_runners") {
         crate::kdl::runners::quote_strings(root);
+    }
+    if let Some(edits) = managed
+        .get_mut(crate::editor::EDITS_BLOCK)
+        .and_then(|block| block.children_mut().as_mut())
+    {
+        crate::editor::quote_names(edits);
     }
 }
 
@@ -1665,7 +1715,9 @@ impl Config {
                         "- Missing an equal sign (=) between node arguments on a title line. eg. argument=\"value\"",
                         "- Found an extraneous equal sign (=) between node child arguments and their values. eg. { argument=\"value\" }")
                     },
-                    _ => String::from(kdl_error.help.unwrap_or("Kdl Deserialization Error")),
+                    _ => kdl_error
+                        .help
+                        .map_or_else(|| kdl_error.to_string(), String::from),
                 };
                 let kdl_error = KdlError {
                     error_message,

@@ -173,7 +173,7 @@ impl Screen {
         &mut self,
         client: ClientId,
         request: uuid::Uuid,
-        result: Result<(), String>,
+        result: Result<String, String>,
     ) {
         if self
             .palette
@@ -184,8 +184,8 @@ impl Screen {
             return;
         }
         match result {
-            Ok(()) => {
-                super::notify(&self.core.bus.senders, "Completed: Apply theme".into());
+            Ok(message) => {
+                super::notify(&self.core.bus.senders, message);
                 // The server published the saved theme's baseline before this reply, so
                 // `original_terminal` already holds it. When another configuration layer
                 // overrode the save, it is the unchanged baseline, and panes must not keep
@@ -198,10 +198,6 @@ impl Screen {
                 self.close_command_palette(client);
             },
             Err(error) => {
-                super::notify(
-                    &self.core.bus.senders,
-                    format!("Could not save theme: {error}"),
-                );
                 if let Some(preview) = self.palette.theme_preview.as_mut() {
                     preview.saving = None;
                     let original = preview.original;
@@ -210,7 +206,7 @@ impl Screen {
                 }
                 if let Some(state) = self.palette.command_palettes.get_mut(&client) {
                     state.widget.set_busy(false);
-                    state.widget.set_error(error);
+                    state.show_failure("Apply theme", &error);
                 }
             },
         }

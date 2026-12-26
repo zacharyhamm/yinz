@@ -24,6 +24,9 @@ use std::{fs::File, io, io::prelude::*};
 
 use yinz_types::input::layout::*;
 
+/// The layout of a new session when nothing chooses another.
+pub(crate) const DEFAULT_LAYOUT_NAME: &str = "default";
+
 pub fn list_available_layouts(
     layout_dir: Option<PathBuf>,
     default_layout_name: &Option<String>,
@@ -84,7 +87,7 @@ pub fn list_available_layouts(
     let default_layout_name = default_layout_name
         .as_ref()
         .map(|d| d.as_str())
-        .unwrap_or("default");
+        .unwrap_or(DEFAULT_LAYOUT_NAME);
     available_layouts.push(LayoutInfo::BuiltIn("default".to_owned()));
     available_layouts.push(LayoutInfo::BuiltIn("strider".to_owned()));
     available_layouts.push(LayoutInfo::BuiltIn("disable-status-bar".to_owned()));
@@ -214,7 +217,7 @@ pub(crate) fn stringified_from_path_or_default_with(
             }
         },
         None => stringified_from_dir_with(
-            &std::path::PathBuf::from("default"),
+            &std::path::PathBuf::from(DEFAULT_LAYOUT_NAME),
             layout_dir.as_ref(),
             mode,
         ),
@@ -293,7 +296,7 @@ pub(crate) fn checked_native_layout(
     cwd: &Path,
     config: Config,
 ) -> Result<(LayoutInfo, Config), ConfigError> {
-    let name = layout.unwrap_or_else(|| Path::new("default"));
+    let name = layout.unwrap_or_else(|| Path::new(DEFAULT_LAYOUT_NAME));
     reject_remote_layout(name)?;
     let source = if is_layout_path(name) {
         LayoutSource::File(cwd.join(name))
@@ -768,7 +771,7 @@ pub(crate) fn layout_info_from_cli_with(
     // resolution below will correctly handle this.
     let layout_path = maybe_layout_path
         .clone()
-        .unwrap_or(PathBuf::from("default"));
+        .unwrap_or(PathBuf::from(DEFAULT_LAYOUT_NAME));
 
     if layout_path.extension().is_some() || layout_path.components().count() > 1 {
         let layout_dir = cwd;
@@ -821,7 +824,7 @@ pub(crate) fn layout_info_from_config_with(
     // resolution below will correctly handle this.
     let layout_path = maybe_layout_path
         .clone()
-        .unwrap_or(PathBuf::from("default"));
+        .unwrap_or(PathBuf::from(DEFAULT_LAYOUT_NAME));
 
     let file_info = |path: PathBuf| {
         // Saved validation needs the layout identity only. SwitchSession resolves it at use.

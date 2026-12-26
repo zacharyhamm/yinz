@@ -310,7 +310,7 @@ fn codex_composer_and_footer_repaint_on_theme_switch_preview_cancel_and_typing()
     // The overlay leaves the first pane column visible, so verify the actual editor fill.
     yinz.send_stdin(b"\x1b[112;7u");
     yinz.send_stdin(b"Change theme\r");
-    yinz.wait_until("theme picker opens", |grid| grid.contains("Enter Save"));
+    yinz.wait_until("theme picker opens", |grid| grid.contains("↑↓ Preview"));
     yinz.send_stdin(b"dracula");
     yinz.wait_until("preview repaints the retained editor", |grid| {
         grid.contains("> dracula")

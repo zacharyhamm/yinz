@@ -31,6 +31,32 @@ pub fn is_session_socket_name(name: &str) -> bool {
     !(name.starts_with(PTY_BROKER_SOCKET_PREFIX) && name.ends_with(".sock"))
 }
 
+/// Refuse a session name that no session can start with.
+pub fn validate_session_name(name: &str) -> Result<(), String> {
+    if name.trim().is_empty() {
+        return Err(
+            "Session name cannot be empty. Please provide a specific session name.".to_string(),
+        );
+    }
+    if name == "."
+        || name == ".."
+        || name == SESSION_OWNERSHIP_DIR
+        || name == SESSION_CREATION_LOCK_DIR
+    {
+        return Err(format!("Invalid session name: \"{}\".", name));
+    }
+    if name.contains('/') {
+        return Err("Session name cannot contain '/'.".to_string());
+    }
+    if !is_session_socket_name(name) {
+        return Err(format!(
+            "\"{name}\" is the pty broker's socket, not a session. It keeps panes alive \
+             across server restarts; do not kill or delete it."
+        ));
+    }
+    Ok(())
+}
+
 /// How long to keep trying to connect to a session socket.
 ///
 /// A server whose listen backlog is full accepts no new connection and refuses

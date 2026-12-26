@@ -533,6 +533,10 @@ fn ctrl_r_recalls_a_past_prompt_from_the_archive_into_the_draft() {
 }
 
 fn palette_query(yinz: &yinz_integration_tests::TestSession, query: &str) {
+    client_palette_query(yinz.main_client(), query);
+}
+
+fn client_palette_query(yinz: &yinz_integration_tests::TestClient, query: &str) {
     yinz.send_stdin(DO);
     // A repeated query must not match the previous opening's results before input is processed.
     yinz.wait_until("palette opened", |snapshot| {
@@ -1538,7 +1542,7 @@ fn theme_picker_can_cancel_while_config_file_is_locked() {
     yinz.send_stdin(b"Change theme");
     yinz.send_stdin(b"\r");
     yinz.wait_until("theme picker ready", |snapshot| {
-        snapshot.contains("Enter Save")
+        snapshot.contains("↑↓ Preview")
     });
     yinz.send_stdin(b"dracula");
     yinz.wait_until("theme selected", |snapshot| {
@@ -1546,16 +1550,16 @@ fn theme_picker_can_cancel_while_config_file_is_locked() {
     });
     yinz.send_stdin(b"\r");
     yinz.wait_until("theme destination", |snapshot| {
-        snapshot.contains("Apply to session")
+        snapshot.contains("Apply to this session")
     });
-    yinz.send_stdin(b"\x1b[C\r\r");
+    yinz.send_stdin(b"\x1b[B\r");
     yinz.wait_until("contended save reports an error", |snapshot| {
         snapshot.contains("Configuration is busy") && snapshot.contains("Apply theme dracula")
     });
     assert_terminal_background(&shell, (0x19, 0x23, 0x30));
     yinz.send_stdin(&keys::ESC);
     yinz.wait_until("palette closes while the lock is held", |snapshot| {
-        !snapshot.contains("Enter Save")
+        !snapshot.contains("↑↓ Preview")
             && !snapshot.contains("Esc Close")
             && snapshot.contains("$")
             && snapshot.cell_foreground(0, 0) == frame
@@ -1576,13 +1580,13 @@ fn theme_picker_can_cancel_while_config_file_is_locked() {
     yinz.send_stdin(DO);
     yinz.send_stdin(b"Change theme\r");
     yinz.wait_until("theme picker reopens", |snapshot| {
-        snapshot.contains("Enter Save")
+        snapshot.contains("↑↓ Preview")
     });
     yinz.send_stdin(b"dracula\r");
     yinz.wait_until("theme destination again", |snapshot| {
-        snapshot.contains("Apply to session")
+        snapshot.contains("Apply to this session")
     });
-    yinz.send_stdin(b"\x1b[C\r\r");
+    yinz.send_stdin(b"\x1b[B\r");
     yinz.wait_until("second contended save reports an error", |snapshot| {
         snapshot.contains("Configuration is busy") && snapshot.contains("Apply theme dracula")
     });
@@ -1590,8 +1594,8 @@ fn theme_picker_can_cancel_while_config_file_is_locked() {
     yinz.send_stdin(b"\r");
     yinz.wait_until("retry saves the theme and closes the picker", |snapshot| {
         !snapshot.contains("> dracula")
-            && snapshot.contains("Completed: Apply theme")
-            && !snapshot.contains("Enter Save")
+            && snapshot.contains("Theme: dracula (saved)")
+            && !snapshot.contains("↑↓ Preview")
             && !snapshot.contains("Esc Close")
             && snapshot.contains("RENDER WHILE LOCKED")
             && snapshot.cell_foreground(0, 0) != frame
@@ -1626,11 +1630,11 @@ fn theme_picker_preview_cancel_save_and_reload() {
     yinz.send_stdin(b"Change theme");
     yinz.send_stdin(b"\r");
     yinz.wait_until("theme picker ready", |snapshot| {
-        snapshot.contains("Enter Save")
+        snapshot.contains("↑↓ Preview")
     });
     yinz.send_stdin(b"dracula");
     let preview = yinz.wait_until("preview repaints existing pane frame", |snapshot| {
-        snapshot.contains("Enter Save")
+        snapshot.contains("↑↓ Preview")
             && snapshot.contains("> dracula")
             && snapshot.cell_foreground(0, 0) != frame
     });
@@ -1646,7 +1650,7 @@ fn theme_picker_preview_cancel_save_and_reload() {
     assert_terminal_background(&shell, (0x19, 0x23, 0x30));
     yinz.send_stdin(b"\r");
     yinz.wait_until("theme picker reopened", |snapshot| {
-        snapshot.contains("Enter Save")
+        snapshot.contains("↑↓ Preview")
     });
     yinz.send_stdin(b"dracula");
     yinz.wait_until("theme selected again", |snapshot| {
@@ -1655,15 +1659,15 @@ fn theme_picker_preview_cancel_save_and_reload() {
     });
     yinz.send_stdin(b"\r");
     yinz.wait_until("theme destination", |snapshot| {
-        snapshot.contains("Apply to session")
+        snapshot.contains("Apply to this session")
     });
-    yinz.send_stdin(b"\x1b[C\r\r");
+    yinz.send_stdin(b"\x1b[B\r");
     yinz.wait_until("saved picker closes", |snapshot| {
-        !snapshot.contains("Enter Save")
+        !snapshot.contains("↑↓ Preview")
             && !snapshot.contains("Esc Close")
             && snapshot.contains("$")
             && snapshot.cell_foreground(0, 0) == preview.cell_foreground(0, 0)
-            && snapshot.contains("Completed: Apply theme")
+            && snapshot.contains("Theme: dracula (saved)")
     });
     assert_terminal_background(&shell, (0x28, 0x2a, 0x36));
     let saved = std::fs::read_to_string(&managed).unwrap();
@@ -1715,7 +1719,7 @@ fn theme_picker_saving_active_light_theme_preserves_terminal_theme_queries() {
             yinz.send_stdin(DO);
             yinz.send_stdin(b"Change theme\r");
             yinz.wait_until("theme picker ready", |snapshot| {
-                snapshot.contains("Enter Save")
+                snapshot.contains("↑↓ Preview")
             });
             yinz.send_stdin(b"dayfox");
             yinz.wait_until("active light theme selected", |snapshot| {
@@ -1723,14 +1727,14 @@ fn theme_picker_saving_active_light_theme_preserves_terminal_theme_queries() {
             });
             yinz.send_stdin(b"\r");
             yinz.wait_until("theme destination", |snapshot| {
-                snapshot.contains("Apply to session")
+                snapshot.contains("Apply to this session")
             });
-            yinz.send_stdin(b"\x1b[C\r\r");
+            yinz.send_stdin(b"\x1b[B\r");
             yinz.wait_until("saved picker closes", |snapshot| {
-                !snapshot.contains("Enter Save")
+                !snapshot.contains("↑↓ Preview")
                     && !snapshot.contains("Esc Close")
                     && snapshot.contains("$")
-                    && snapshot.contains("Completed: Apply theme")
+                    && snapshot.contains("Theme: dayfox (saved)")
             });
         }
         shell.output(b"\x1b[?996n");
@@ -1770,7 +1774,7 @@ fn command_palette_rejected_float_reports_failure_and_keeps_the_pane_tiled() {
     yinz.wait_until("shell ready", |snapshot| snapshot.contains("$"));
     palette_query(&yinz, "Float/embed pane");
     yinz.wait_until("rejected float reports failure", |snapshot| {
-        snapshot.contains("Could not float/embed pane") && !snapshot.contains("Esc Close")
+        snapshot.contains("Float/embed pane: action failed") && !snapshot.contains("Esc Close")
     });
     let (status, panes) = yinz.run_cli_action_reporting(CliAction::ListPanes {
         tab: false,
@@ -2025,10 +2029,10 @@ fn session_palette_notifications_and_cancel_first_disconnect_confirmation() {
     });
     yinz.send_stdin(&keys::ENTER);
     yinz.wait_until("notification detail", |s| {
-        s.contains("Home/End") && s.contains("palette notification full message")
+        s.contains("Esc Back") && s.contains("palette notification full message")
     });
     yinz.send_stdin(DO);
-    yinz.wait_until("palette closed", |s| !s.contains("Home/End"));
+    yinz.wait_until("palette closed", palette_closed);
     let other = yinz.attach_client(TERMINAL_SIZE);
     other.wait_until("other client ready", |s| s.contains("$"));
     palette_query(&yinz, "Disconnect other clients");
@@ -2374,7 +2378,7 @@ fn session_palette_distinguishes_colliding_ssh_aliases() {
         }
     };
     rows("shared-work", "Running", 4);
-    rows("failed", "— discovery", 2);
+    rows("failed", "— discover", 2);
     yinz.quit();
 }
 
@@ -2457,7 +2461,6 @@ fn session_palette_keeps_the_highlight_after_a_failed_remote_switch() {
         attempted() > first && failed(s) && s.contains("Not confirmed")
     });
 
-    // Toasts repeat each message and cover the end of the palette's own line.
     let says = |s: &yinz_integration_tests::GridSnapshot, text: &str| {
         s.contains(&format!("│{text}")) && highlighted(s, "box / work")
     };
@@ -2466,7 +2469,7 @@ fn session_palette_keeps_the_highlight_after_a_failed_remote_switch() {
     };
     yinz.send_stdin(&keys::ENTER);
     yinz.wait_until("the machine is still being asked", |s| {
-        says(s, "Still checking this machine")
+        says(s, "box / work: Still checking this machine")
     });
     std::fs::remove_file(&hold).unwrap();
     yinz.wait_until("the failure replaces the first message", check_failed);
@@ -2474,7 +2477,7 @@ fn session_palette_keeps_the_highlight_after_a_failed_remote_switch() {
     std::fs::write(&hold, "").unwrap();
     yinz.send_stdin(&keys::ENTER);
     yinz.wait_until("the machine is asked again", |s| {
-        says(s, "Checking again: discovery failed")
+        says(s, "box / work: Checking again: discovery failed")
     });
     std::fs::remove_file(&hold).unwrap();
     yinz.wait_until("the failure replaces the second message", check_failed);
@@ -2484,7 +2487,7 @@ fn session_palette_keeps_the_highlight_after_a_failed_remote_switch() {
     yinz.wait_until("the session is listed again without a message", |s| {
         highlighted(s, "box / work")
             && !s.contains("Not confirmed")
-            && ["Checking again", "Select again"]
+            && ["box / work: ", "Select again"]
                 .iter()
                 .all(|text| !says(s, text))
     });
@@ -2625,16 +2628,22 @@ fn session_palette_disconnect_targets_preserve_watchers() {
     host.quit();
 }
 
-fn configuration_query(yinz: &yinz_integration_tests::TestSession, query: &str) {
-    palette_query(yinz, "Configuration");
-    yinz.wait_until("configuration submenu", |screen| {
-        screen.contains("simplified ui…")
+/// Search the configuration home page and open the page of a setting.
+fn open_setting(yinz: &yinz_integration_tests::TestClient, label: &str) {
+    client_palette_query(yinz, "Configuration");
+    yinz.wait_until("configuration home page", |screen| {
+        screen.contains("What it does") && screen.contains("Appearance")
     });
-    yinz.send_stdin(query.as_bytes());
-    yinz.wait_until("configuration entry", |screen| {
-        screen.contains(&format!("› {query}…"))
+    yinz.send_stdin(label.as_bytes());
+    yinz.wait_until("setting found", |screen| {
+        screen.contains(&format!("> {label}")) && screen.contains(&format!("› {label}"))
     });
     yinz.send_stdin(&keys::ENTER);
+    yinz.wait_until("setting page", setting_page);
+}
+
+fn setting_page(screen: &yinz_integration_tests::GridSnapshot) -> bool {
+    screen.contains("Value: ‹") && screen.contains("[ Save permanently ]")
 }
 
 #[test]
@@ -2652,20 +2661,26 @@ fn configuration_palette_session_draft_can_be_saved_unchanged_permanently() {
     second.wait_until("second client sees the framed pane", |screen| {
         screen.contains("$") && screen.contains("┌")
     });
-    configuration_query(&yinz, "pane frames");
-    yinz.wait_until("configuration value editor", |screen| {
-        screen.contains("Apply change")
+    open_setting(yinz.main_client(), "Pane frames");
+    yinz.wait_until("the value of the file", |screen| {
+        screen.contains("‹ Enabled ›") && screen.contains("Default: Enabled")
     });
     yinz.send_stdin(b"\x1b[C");
-    yinz.send_stdin(&keys::ENTER);
-    yinz.send_stdin(&keys::ENTER);
-    yinz.wait_until("explicit session destination", |screen| {
-        screen.contains("Apply to session") && screen.contains("Apply change")
+    yinz.wait_until("another value", |screen| screen.contains("‹ Disabled ›"));
+    let managed = config_dir.path().join("config.d/yinz-managed.kdl");
+    assert!(!managed.exists());
+    yinz.send_stdin(b"\x1b[B");
+    yinz.wait_until("session button selected", |screen| {
+        screen.contains("Enter Apply to this session")
     });
-    assert!(!config_dir.path().join("config.d/yinz-managed.kdl").exists());
     yinz.send_stdin(&keys::ENTER);
-    yinz.wait_until("server acknowledged configuration edit", |screen| {
-        screen.contains("Applied to this session")
+    yinz.wait_until("the list again, with the new value", |screen| {
+        screen.contains("Pane frames: Disabled (this session)")
+            && screen.lines().iter().any(|line| {
+                line.contains("› Pane frames")
+                    && line.contains("Disabled")
+                    && line.contains("Session")
+            })
     });
     second.wait_until("session edit reaches the second client", |screen| {
         screen.contains("$") && !screen.contains("┌")
@@ -2674,32 +2689,22 @@ fn configuration_palette_session_draft_can_be_saved_unchanged_permanently() {
     later.wait_until("later client inherits the session edit", |screen| {
         screen.contains("$") && !screen.contains("┌")
     });
-    assert!(!config_dir.path().join("config.d/yinz-managed.kdl").exists());
-    configuration_query(&yinz, "pane frames");
-    yinz.wait_until("effective value is disabled", |screen| {
-        screen.contains("Disabled") && screen.contains("Apply change")
+    assert!(!managed.exists());
+
+    yinz.send_stdin(&keys::ENTER);
+    yinz.wait_until("both values", |screen| {
+        setting_page(screen)
+            && screen.contains("‹ Disabled ›")
+            && screen.contains("Saved: Enabled · This session: Disabled")
+            && screen.contains("[ Undo session change ]")
     });
-    yinz.send_stdin(b"\x1b[B\x1b[B\x1b[B\x1b[B\r");
-    yinz.wait_until("session override details", |screen| {
-        screen.contains("Session override: Yes") && !screen.contains("Apply change")
-    });
-    yinz.send_stdin(DO);
-    yinz.wait_until("details closed", |screen| {
-        !screen.contains("Esc Back") && !screen.contains("Esc Close") && screen.contains("$")
-    });
-    configuration_query(&yinz, "pane frames");
-    yinz.wait_until("unchanged session value ready to save", |screen| {
-        screen.contains("Disabled") && screen.contains("Apply change")
+    yinz.send_stdin(b"\x1b[B\x1b[B");
+    yinz.wait_until("save button selected", |screen| {
+        screen.contains("Enter Save permanently")
     });
     yinz.send_stdin(&keys::ENTER);
-    yinz.wait_until("choose permanent destination", |screen| {
-        screen.contains("Apply change")
-    });
-    yinz.send_stdin(b"\x1b[C");
-    yinz.send_stdin(&keys::ENTER);
-    yinz.send_stdin(&keys::ENTER);
-    yinz.wait_until("unchanged override saved", |screen| {
-        screen.contains("Saved permanently")
+    yinz.wait_until("unchanged session value saved", |screen| {
+        screen.contains("Pane frames: Disabled (saved)")
     });
     let saved = yinz_config::config::Config::load(
         None,
@@ -2716,8 +2721,7 @@ fn configuration_palette_session_draft_can_be_saved_unchanged_permanently() {
             .options
             .pane_animations
     );
-    let managed =
-        std::fs::read_to_string(config_dir.path().join("config.d/yinz-managed.kdl")).unwrap();
+    let managed = std::fs::read_to_string(managed).unwrap();
     assert!(managed.contains("pane_frames"));
     assert!(!managed.contains("pane_animations"));
     later.quit();
@@ -2735,19 +2739,12 @@ fn configuration_palette_locked_default_routes_later_client_input_in_locked_mode
         // The raw terminal passes every key to `cat`, which shows Ctrl q as ^Q.
         .start_with_plugin_server("stty raw -echo; printf '$ '; exec cat -v");
     yinz.wait_until("shell ready", |screen| screen.contains("$"));
-    configuration_query(&yinz, "default mode");
-    yinz.wait_until("default mode editor", |screen| {
-        screen.contains("Apply change")
-    });
+    open_setting(yinz.main_client(), "Starting mode");
     yinz.send_stdin(b"\x1b[C");
-    yinz.send_stdin(&keys::ENTER);
-    yinz.send_stdin(&keys::ENTER);
-    yinz.wait_until("session destination", |screen| {
-        screen.contains("Apply change")
-    });
-    yinz.send_stdin(&keys::ENTER);
+    yinz.wait_until("locked mode chosen", |screen| screen.contains("‹ locked ›"));
+    yinz.send_stdin(b"\x1b[B\r");
     yinz.wait_until("locked default applied", |screen| {
-        screen.contains("Applied to this session")
+        screen.contains("Starting mode: locked (this session)")
     });
     let later = yinz.attach_client(TERMINAL_SIZE);
     later.wait_until("later client displays Locked", |screen| {
@@ -2764,7 +2761,7 @@ fn configuration_palette_locked_default_routes_later_client_input_in_locked_mode
 }
 
 #[test]
-fn configuration_palette_conflict_keeps_the_draft_until_it_is_reloaded_and_reapplied() {
+fn configuration_palette_asks_before_it_replaces_another_clients_change() {
     let config_dir = tempfile::tempdir().unwrap();
     let mut yinz = TestRunner::new(TERMINAL_SIZE)
         .with_config_dir(config_dir.path().into())
@@ -2774,62 +2771,69 @@ fn configuration_palette_conflict_keeps_the_draft_until_it_is_reloaded_and_reapp
     yinz.wait_until("shell ready", |screen| screen.contains("$"));
     let second = yinz.attach_client(TERMINAL_SIZE);
     second.wait_until("second client ready", |screen| screen.contains("$"));
-    configuration_query(&yinz, "pane frames");
-    yinz.wait_until("first editor", |screen| {
-        screen.contains("Apply change") && screen.contains("Enabled")
-    });
+    open_setting(yinz.main_client(), "Pane frames");
     yinz.send_stdin(b"\x1b[C");
-    yinz.wait_until("first draft", |screen| screen.contains("Disabled"));
+    yinz.wait_until("first draft", |screen| screen.contains("‹ Disabled ›"));
 
-    second.send_stdin(DO);
-    second.send_stdin(b"Configuration");
-    second.wait_until("second palette", |screen| {
-        screen.contains("› Configuration…")
-    });
-    second.send_stdin(&keys::ENTER);
-    second.wait_until("second submenu", |screen| screen.contains("simplified ui…"));
-    second.send_stdin(b"copy on select");
-    second.wait_until("second setting", |screen| {
-        screen.contains("› copy on select…")
-    });
-    second.send_stdin(&keys::ENTER);
-    second.wait_until("second editor", |screen| screen.contains("Apply change"));
+    // The other client changes another setting. That needs no question, and both changes stay.
+    open_setting(&second, "Copy on select");
     second.send_stdin(b"\x1b[C");
-    second.wait_until("second draft", |screen| screen.contains("Disabled"));
-    second.send_stdin(b"\r\r\r");
+    second.wait_until("second draft", |screen| screen.contains("‹ Disabled ›"));
+    second.send_stdin(b"\x1b[B\r");
     second.wait_until("second edit applied", |screen| {
-        screen.contains("Applied to this session")
+        screen.contains("Copy on select: Disabled (this session)")
+    });
+    yinz.send_stdin(b"\x1b[B\r");
+    yinz.wait_until("first edit applied", |screen| {
+        screen.contains("Pane frames: Disabled (this session)")
+    });
+    second.send_stdin(DO);
+    second.wait_until("the edit reaches both clients", |screen| {
+        palette_closed(screen) && screen.contains("$") && !screen.contains("┌")
     });
 
-    yinz.send_stdin(b"\r\r\r");
-    yinz.wait_until("conflict keeps the draft", |screen| {
-        screen.contains("Reload before applying your draft")
-            && screen.contains("Apply change")
-            && screen.contains("Disabled")
+    // Now both change the same setting.
+    yinz.send_stdin(&keys::ENTER);
+    yinz.wait_until("the page again", |screen| {
+        setting_page(screen) && screen.contains("‹ Disabled ›")
+    });
+    open_setting(&second, "Pane frames");
+    second.send_stdin(b"\x1b[D");
+    second.wait_until("the other value", |screen| screen.contains("‹ Enabled ›"));
+    second.send_stdin(b"\x1b[B\r");
+    second.wait_until("the other value applied", |screen| {
+        screen.contains("Pane frames: Enabled (this session)")
+    });
+    second.send_stdin(DO);
+    second.wait_until("frames are back", |screen| {
+        palette_closed(screen) && screen.contains("┌")
     });
     yinz.send_stdin(b"\x1b[B\r");
-    yinz.wait_until("reapply question", |screen| {
-        screen.contains("Reapply this draft")
+    let question = "Pane frames changed to Enabled meanwhile. Change it to Disabled?";
+    yinz.wait_until("nothing is replaced without an answer", |screen| {
+        screen.contains(question) && screen.contains("[ Cancel ]")
     });
+    assert!(second.snapshot().contains("┌"));
+    yinz.send_stdin(&keys::ENTER);
+    yinz.wait_until("the draft is still there", |screen| {
+        setting_page(screen) && screen.contains("‹ Disabled ›")
+    });
+    yinz.send_stdin(&keys::ENTER);
+    yinz.wait_until("the question again", |screen| screen.contains(question));
     yinz.send_stdin(b"\x1b[B\r");
-    yinz.wait_until("reapply form", |screen| {
-        // The form shows the drafted value again, not the current one.
-        screen.contains("Apply change")
-            && !screen.contains("Reapply this draft")
-            && screen.contains("Disabled")
+    yinz.wait_until("the draft applied", |screen| {
+        screen.contains("Pane frames: Disabled (this session)")
     });
-    yinz.send_stdin(b"\r\r\r");
-    // The second client's notice looks the same, so wait for this palette to close instead.
-    yinz.wait_until("first edit applied", |screen| {
-        screen.contains("$") && !screen.contains("┌") && !screen.contains("Apply change")
-    });
-    second.wait_until("the reapplied edit reaches both clients", |screen| {
+    second.wait_until("the answer reaches both clients", |screen| {
         screen.contains("$") && !screen.contains("┌")
     });
-    configuration_query(&yinz, "copy on select");
+    yinz.send_stdin(DO);
+    yinz.wait_until("palette closed", palette_closed);
+    open_setting(yinz.main_client(), "Copy on select");
     yinz.wait_until("the other client's edit remains", |screen| {
-        screen.contains("Apply change") && screen.contains("Disabled")
+        screen.contains("This session: Disabled")
     });
+    assert!(!config_dir.path().join("config.d/yinz-managed.kdl").exists());
     second.quit();
     yinz.quit();
 }

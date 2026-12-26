@@ -1395,9 +1395,9 @@ interface ConfigurationPatch {reset?: boolean; path: string[]; node: Configurati
 
 interface ConfigurationEdit {revision: string; destination: "session" | "permanent"; patches: ConfigurationPatch[]; reset: string[][]; preview?: boolean;}
 
-interface ConfigurationSetting {name: string; label: string; kind: string; choices: string[]; minimum: number | null; maximum: number | null; help: string; timing: string;}
+interface ConfigurationSetting {name: string; label: string; kind: string; choices: string[]; minimum: number | null; maximum: number | null; help: string; timing: string; path?: string[]; default?: string; category?: string; range?: [number, number];}
 
-interface ConfigurationSnapshot {action_children: Record<string, ConfigurationNode[]>; action_properties: Record<string, Record<string, string | number | boolean>>; section_timing: Record<string, string>; sections: string[]; templates: Record<string, ConfigurationNode[]>; actions: ConfigurationNode[]; revision: string; catalog: ConfigurationSetting[]; saved: ConfigurationNode[]; clients: Record<string, ConfigurationNode[]>; overrides: ConfigurationPatch[]; notice: string;}
+interface ConfigurationSnapshot {action_children: Record<string, ConfigurationNode[]>; action_properties: Record<string, Record<string, string | number | boolean>>; section_timing: Record<string, string>; sections: string[]; templates: Record<string, ConfigurationNode[]>; actions: ConfigurationNode[]; revision: string; catalog: ConfigurationSetting[]; saved: ConfigurationNode[]; clients: Record<string, ConfigurationNode[]>; overrides: ConfigurationPatch[]; notice: string; managed?: string[][];}
 ```
 
 The shared Rust types for these bare success values are available from both
@@ -1485,6 +1485,13 @@ rejects unknown fields on the node itself. Omitted arguments, properties and
 children decode as empty collections. For `EditConfiguration` patch input, the
 editor converts arguments and properties to KDL and accepts only strings,
 booleans and integer values representable as signed 64-bit numbers.
+
+Optional fields of a setting are left out when they say nothing. `path` is where the
+value is stored; without it the setting is the top-level entry `name`. `default` is what
+applies without a value, as text for users. `category` groups settings. `range` holds the
+inclusive limits of a `decimal` or `integer` setting. `minimum` and `maximum` limit a
+`number` setting. The snapshot's `managed` lists the paths that earlier permanent edits
+set or removed; a permanent `reset` gives up only these.
 
 Set `preview` to true in an `EditConfiguration` request to ask what the edit would
 do. The host checks the revision and the edit as for a write, then replies with

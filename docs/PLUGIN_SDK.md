@@ -101,10 +101,20 @@ Use `Source::on_close` to release resources. A choice can return a
 `Page::Actions` with columns, cells and a nested source, a `Page::Form`
 with a submit closure, or a `Page::Text` inside `Outcome::View`. Form actions
 and submissions receive `request.values`. Return `Outcome::Complete` for a
-notification with an optional page.
+notification with an optional page. Return `Outcome::Return` to go back to an open
+page after a form: `to` is the `view` of that page's `request.scope()`. The pages above
+it close, and it refreshes with its search and selection kept. Add a `notification`, or
+a `view` to open on top of it. A source can answer a new query from rows that it read
+earlier, but must read again when it gets the same query again. After `Outcome::Return`
+the palette asks twice for a new query and shows only the second answer.
+
+Set `explains` on the last `Column` of a table if it describes the rows. A narrow palette then
+leaves that column out and shows the highlighted row's text below the rows. Every table with rows
+leaves out the columns that have no text in any of them.
 
 A callback that returns `Err` shows the error in the palette and keeps the
-view open. Return `Error::Message(text)` for wording meant for the user. The
+view open. If the error of a form starts with the label of a field, typing goes on in that
+field. Return `Error::Message(text)` for wording meant for the user. The
 other variants add a prefix such as `SDK:` or `host:`. Use
 `map_err(Error::into_user)` to show refusals and host errors as written. The SDK
 removes terminal controls and limits every error to 2,048 characters.
@@ -128,7 +138,8 @@ revokes all work for that attachment. Keep the registration token to call
 local providers and work. A skipped lifecycle delivery discards matching
 state without running guest cleanup hooks.
 
-Managed forms add **Browse…** for file and directory fields. Grant
+Managed forms add **Browse…** for file and directory fields. In a form with other fields to type
+in, the button names its field, as in **Browse… (Folder)**. Grant
 `MessageAndLaunchOtherPlugins` for the picker. The SDK preserves drafts,
 including on cancellation, and shows picker errors as the host wrote them.
 See the managed example in the crate docs.
@@ -151,7 +162,8 @@ Answer `Discover` and `Execute` with `host.palette_reply(scope, Ok(reply))` or
 `host.palette_reply(scope, Err(reason))` using the delivered scope.
 Only a pending `Execute` supports `host.palette_suspend(scope, suspended)`
 and `host.palette_close(scope)`. During discovery these calls can succeed
-without affecting the palette. To close early, call `host.palette_close(scope.clone())`.
+without affecting the palette. `Reply::Return { to, notification, view }` closes the
+pages above the open view `to` and refreshes it. To close early, call `host.palette_close(scope.clone())`.
 When work finishes, send the final reply with the original scope. The host
 uses it for completion or failure feedback and ignores any returned view.
 

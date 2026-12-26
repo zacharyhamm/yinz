@@ -13,9 +13,9 @@ terminal in it.
 Yinz automatically rethemes agents launched via "Spawn". Type "theme" in the
 command palette to choose a theme.
 
-Type "config" in the command palette to access configuration options. One you
-might want to set: max_agent_width, which controls how wide an agent panel can
-be, so that agents stay readable.
+Type "config" in the command palette to change any setting while Yinz runs, for
+this session or permanently. One you might want to set: "Agent width (columns)"
+(max_agent_width), which keeps agents readable on wide screens.
 
 See running agents with "Ctrl+e+a".
 

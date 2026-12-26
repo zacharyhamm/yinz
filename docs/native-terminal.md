@@ -180,7 +180,9 @@ include force again only if you want its saved commands to run immediately.
 
 ## Configuration and input
 
-Add optional settings to `config.kdl`. Omitted settings retain their defaults;
+Change these settings with **Configuration…** in the command palette, under **Window text**,
+**Window look** and **Window behavior**, or add them to `config.kdl`. The palette saves them on the
+machine that runs the session. Omitted settings retain their defaults;
 configuration drop-ins override individual fields. The session's theme may supply
 terminal foreground, background, and ANSI colors through its existing terminal
 palette. Configuration reloads also reload native settings.

@@ -1088,8 +1088,7 @@ impl Screen {
             Ok(action) => action,
             Err(message) => {
                 if let Some(state) = self.palette.command_palettes.get_mut(&client) {
-                    super::notify(&self.core.bus.senders, message.into());
-                    state.widget.set_error(message.into());
+                    state.show_failure("Focus agent", message);
                 }
                 return;
             },

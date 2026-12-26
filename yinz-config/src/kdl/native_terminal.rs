@@ -491,13 +491,7 @@ pub(crate) fn to_kdl(config: &TerminalConfig) -> Option<KdlNode> {
         let value = match value {
             serde_json::Value::String(value) => KdlValue::String(value.clone()),
             serde_json::Value::Bool(value) => KdlValue::Bool(*value),
-            serde_json::Value::Number(value) => {
-                if let Some(value) = value.as_i64() {
-                    KdlValue::Base10(value)
-                } else {
-                    KdlValue::Base10Float(value.as_f64()?)
-                }
-            },
+            serde_json::Value::Number(value) => crate::editor::number_to_kdl(value)?,
             _ => continue,
         };
         let mut node = KdlNode::new(name.as_str());

@@ -275,6 +275,10 @@ pub struct TerminalConfig {
 
 /// The font size in points when `font_size` is unset.
 pub const DEFAULT_FONT_POINTS: f32 = 12.0;
+/// The width of a new window in cells when `initial_columns` is unset.
+pub const DEFAULT_INITIAL_COLUMNS: u16 = 120;
+/// The height of a new window in cells when `initial_rows` is unset.
+pub const DEFAULT_INITIAL_ROWS: u16 = 40;
 /// The scroll animation length when `scroll_animation_duration` is unset.
 pub const DEFAULT_SCROLL_ANIMATION_MS: u16 = 100;
 /// The slide between bookmarked sessions when `bookmark_swipe_duration` is unset.
@@ -356,6 +360,21 @@ impl TerminalConfig {
         self.minimum_contrast.unwrap_or(MIN_CONTRAST)
     }
 
+    /// Whether a jumping cursor draws a trail; unset means true.
+    pub fn cursor_trail_enabled(&self) -> bool {
+        self.cursor_trail.unwrap_or(true)
+    }
+
+    /// Whether Ctrl+click opens links; unset means true.
+    pub fn open_links_enabled(&self) -> bool {
+        self.open_links.unwrap_or(true)
+    }
+
+    /// Whether the middle mouse button pastes; unset means true.
+    pub fn middle_click_paste_enabled(&self) -> bool {
+        self.middle_click_paste.unwrap_or(true)
+    }
+
     /// Whether an unfocused window draws a hollow cursor; unset means true.
     pub fn cursor_unfocused_hollow_enabled(&self) -> bool {
         self.cursor_unfocused_hollow.unwrap_or(true)
@@ -388,6 +407,31 @@ impl TerminalConfig {
     /// The size of the terminal's font in points; unset means [`DEFAULT_FONT_POINTS`].
     pub fn font_size_points(&self) -> f32 {
         self.font_size.unwrap_or(DEFAULT_FONT_POINTS)
+    }
+
+    /// The weight of normal text; unset means 400 (regular).
+    pub fn font_weight_or_default(&self) -> u16 {
+        self.font_weight.unwrap_or(400)
+    }
+
+    /// Whether the font may join characters; unset means true.
+    pub fn ligatures_enabled(&self) -> bool {
+        self.font_ligatures.unwrap_or(true)
+    }
+
+    /// Whether installed fonts are searched; unset means true.
+    pub fn system_fonts_enabled(&self) -> bool {
+        self.system_fonts.unwrap_or(true)
+    }
+
+    /// The row height as a multiple of the font's own; unset means 1.0.
+    pub fn line_height_or_default(&self) -> f32 {
+        self.line_height.unwrap_or(1.0)
+    }
+
+    /// The column width as a multiple of the font's own; unset means 1.0.
+    pub fn cell_width_or_default(&self) -> f32 {
+        self.cell_width.unwrap_or(1.0)
     }
 
     /// The font of button labels.

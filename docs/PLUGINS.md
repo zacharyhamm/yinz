@@ -839,40 +839,49 @@ You can reload or close a plugin from its actions or the corresponding root comm
 Foreground opens a pane only for plugins that declare one.
 Use **Edit configuration…** to add, change, or remove configuration entries before loading.
 
-Use **Configuration…** to search and edit settings, configuration sections, and key bindings.
-The theme picker handles theme settings.
-**Apply to session** changes every client until the session ends. **Save permanently** writes
-the managed configuration file. Settings that take effect at startup offer only the latter.
-Changes to a section stay in a draft until you choose **Review and apply draft…**.
-Closing the palette discards the draft. Going back to an earlier page keeps what you already
-put in the draft.
-Saving a section permanently without changing it saves the values that the editor showed, so
-a change that you tried in the session can be kept. Once you edit the section, **Save
-permanently** writes only the edits in the draft unless you approve a wider save. The form
-names the session changes the draft leaves out. If saving requires the whole plugin list,
-the confirmation shows which plugins will also become permanent. If another file overrides
-a drafted shortcut and changes a client's binding, the confirmation shows the action that
-client will run.
-Clients and the saved configuration can hold different values. If applying a change would also
-add, replace, remove or reorder something that you did not edit, or overwrite a different value
-of something that you did, a confirmation names the entry, the client or saved configuration,
-and its current value. Nothing is written before you confirm. If the full list exceeds
-40,000 bytes before escaping, the editor refuses the write. Apply smaller changes instead.
-**Reset override…** applies only the named reset. Go back and save other draft edits first.
-A value that only differs in the
-field you edit is replaced without asking, unless it changed after you opened the editor.
-Setting a value that another file in the configuration directory overrides is refused.
-If the configuration changed after you opened the editor, the change is refused and the draft
-stays open. **Reload configuration (keep draft)** reapplies the draft to the current
-configuration and keeps entries that others added. A reloaded setting shows the value that will
-be written. Every edit still reaches the chosen destination, even if your client already has
-the value from someone else.
-Some edits can only be written as a whole entry or section. After a reload, that can copy a
-change that someone made only in the session to the saved configuration. The confirmation lists
-each such value, and an entry that the saved configuration does not have yet as not set.
-If the draft removes a nested value and someone else removed the entry around it from only some
-of the configurations being changed, applying the draft puts that entry back without the value.
-The confirmation then lists the entry as not set.
+Use **Configuration…** to change any setting while Yinz runs. The first page groups settings by
+topic, such as **Keyboard**, **Window text** and **Web access**. Type to search all of them by name
+or explanation, and key bindings also by their key. Each row shows the current value and who
+set it: **Default**, **Saved** (your files) or **Session**. On a narrow screen the explanation of the
+highlighted row is below the list.
+
+A setting's page explains it and shows its default, the saved value and the value in this session.
+
+- **Apply to this session** changes every client until the session ends. It writes no file.
+- **Save permanently** writes `config.d/yinz-managed.kdl` in the configuration directory and leaves
+  your own files alone. Settings that a running session does not read offer only this button. The page
+  says when they apply.
+- The first choice, **Default (…)**, or an empty field removes the value.
+- **Undo session change** goes back to the saved value. **Forget saved change** removes what the
+  palette saved, so that your own file decides again.
+
+Key bindings, environment variables, hooks, the context menu, plugin lists, plugin runners and theme
+colors have pages of their own with the same buttons. **Advanced editor…** in a section edits every
+value it can hold. Its changes stay in a draft, also when you close the palette, until you choose
+**Review changes…** or **Discard changes…**. Reloading the configuration plugin or ending the session
+drops the draft.
+
+An entry that you remove there, such as a key binding or a variable, stays below the others as
+**Removed**, and a search on the first page finds it too. Open it and choose **Restore** to bring it
+back. If you gave a key binding, plugin or runner a new key or name, **Undo session change** or
+**Forget saved change** also brings the old one back if it is certain which one that was. Otherwise,
+and always for environment variables, the message names what is still removed.
+
+**Undo session changes…** and **Forget saved changes…** take back all changes to a section. The
+question before them names the entries that this deletes, what still uses them, and what comes back
+or changes. Forgetting the saved changes to a section also drops the changes of the session there.
+The two buttons of one entry ask the same way before they delete a plugin that something still uses.
+
+An unchanged page writes nothing. **Save session changes…** in a section saves what you tried in the
+session. You can also save one entry from its page. If it got its key or name in the session, this
+removes the old one from the saved configuration too. Saving **Theme**, **Dark theme** or **Light
+theme** with a theme that only the session has saves that theme and its colors as well.
+
+If a change would also replace, remove or reorder something else, the palette names it and asks
+first. It also asks if someone else changed the same value after you opened the page. Other changes
+made meanwhile are kept. A setting that another file in the configuration directory overrides cannot
+be saved from the palette. For a section, the message after the save names what another file still
+decides.
 
 See [WEB.md](WEB.md) for the builtin web app and custom sites.
 

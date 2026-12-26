@@ -5,6 +5,10 @@ use yinz_tile_markdown::{self as md, MdLine, MdStyle, Options};
 
 #[path = "command_palette_agent.rs"]
 mod agent;
+#[path = "command_palette_footer.rs"]
+mod footer;
+#[path = "command_palette_form.rs"]
+mod form;
 #[path = "command_palette_live_agent.rs"]
 mod live_agent;
 #[path = "command_palette_quota.rs"]
@@ -12,6 +16,8 @@ mod quota;
 #[path = "command_palette_selection.rs"]
 mod selection;
 pub use agent::PROMPT_LIBRARY_ACTION;
+use form::{dim, FormEvent};
+pub use form::{Field, FieldValue, Form, FormAction};
 pub use live_agent::AgentPresentation;
 pub use quota::QuotaImage;
 pub use selection::PaletteSelection;
@@ -20,12 +26,14 @@ use nucleo_matcher::{
     pattern::{AtomKind, CaseMatching, Normalization, Pattern},
     Matcher, Utf32Str,
 };
+use std::collections::VecDeque;
 use std::sync::{atomic::AtomicBool, Arc};
+use yinz_types::command_palette::Column;
 use yinz_types::keys::{BareKey, KeyModifier, KeyWithModifier};
 use yinz_types::pane_size::Viewport;
 use yinz_types::position::Position;
 use yinz_types::style::Style;
-use yinz_types::text_input::viewport::{take_columns, viewport};
+use yinz_types::text_input::viewport::{column_to_cursor, take_columns, viewport};
 use yinz_types::text_input::TextInput;
 
 use yinz_terminal::output::CharacterChunk;
@@ -92,87 +100,6 @@ pub enum Outcome {
     Submit { id: String, values: Vec<String> },
 }
 
-pub enum FieldValue {
-    Text(TextInput),
-    Choice {
-        options: Vec<String>,
-        selected: usize,
-    },
-}
-
-pub struct Field {
-    pub input_options: Option<yinz_types::command_palette::InputOptions>,
-    pub capturing: bool,
-    pub label: String,
-    pub value: FieldValue,
-}
-
-impl Field {
-    pub fn text(label: &str, value: &str) -> Self {
-        Self {
-            input_options: None,
-            capturing: false,
-            label: label.into(),
-            value: FieldValue::Text(TextInput::new(value.into())),
-        }
-    }
-
-    pub fn choice(label: &str, options: &[&str]) -> Self {
-        Self {
-            input_options: None,
-            capturing: false,
-            label: label.into(),
-            value: FieldValue::Choice {
-                options: options.iter().map(|s| (*s).into()).collect(),
-                selected: 0,
-            },
-        }
-    }
-
-    fn text_value(&self) -> String {
-        match &self.value {
-            FieldValue::Text(input) => input.get_text().into(),
-            FieldValue::Choice { options, selected } => {
-                options.get(*selected).cloned().unwrap_or_default()
-            },
-        }
-    }
-}
-
-pub struct Form {
-    pub id: String,
-    pub title: String,
-    pub fields: Vec<Field>,
-    pub submit: String,
-    pub confirmation: bool,
-    pub actions: Vec<(String, String)>,
-    selected: usize,
-}
-
-impl Form {
-    pub fn new(
-        id: String,
-        title: String,
-        fields: Vec<Field>,
-        submit: &str,
-        confirmation: bool,
-    ) -> Self {
-        Self {
-            id,
-            title,
-            fields,
-            submit: submit.into(),
-            confirmation,
-            actions: vec![],
-            selected: 0,
-        }
-    }
-
-    fn rows(&self) -> usize {
-        self.fields.len() + 1 + usize::from(self.confirmation) + self.actions.len()
-    }
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PluginSection {
     pub title: String,
@@ -189,7 +116,51 @@ pub struct CommandPalette {
     frames: Vec<PaletteFrame>,
     current_project: Option<String>,
     matcher: Matcher,
+    /// Input that arrived while an action was running.
+    typed_ahead: VecDeque<TypedAhead>,
 }
+
+/// Tells the pages of an open palette apart.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PageId {
+    view: u64,
+    picker: Option<EntryKind>,
+    form: Option<String>,
+}
+
+/// Input for the page that opens when the running action ends.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TypedAhead {
+    Key(KeyWithModifier),
+    Text(String),
+}
+
+/// What precedes the query on the input line.
+const QUERY_PROMPT: &str = "> ";
+/// The most cells that the name of an action takes in a message about it.
+const LABEL_CELLS: usize = 40;
+/// Limits of the input kept while an action runs.
+const TYPED_AHEAD_ITEMS: usize = 64;
+const TYPED_AHEAD_BYTES: usize = 4096;
+
+/// Pages with a table, a document or an agent use this width, and other pages the narrow one.
+const WIDE_COLS: usize = 110;
+const NARROW_COLS: usize = 74;
+/// The most rows a form, a document or an agent covers.
+const PAGE_ROWS: usize = 36;
+/// The rows a long table can cover where four fifths of the terminal are fewer.
+const TABLE_ROWS: usize = 20;
+/// An explanation of a setting takes two lines of this width, or three at most. A narrower
+/// column that explains its rows can leave the table. The highlighted row's text for it shows
+/// below the rows instead.
+const EXPLAINING_CELLS: usize = 46;
+/// Lines of that text.
+const DETAIL_LINES: usize = 2;
+/// The most lines of a command between the rows of a table, with its description.
+const COMMAND_LINES: usize = 3;
+/// The other rows that must fit where that text shows: the header, a few entries and the blank
+/// line above the text.
+const DETAIL_ROOM: usize = 5;
 
 /// One palette view: its query, entries, selection and mode. Pushing a view saves the current
 /// frame whole, and going back restores it.
@@ -203,15 +174,15 @@ struct PaletteFrame {
     memo: LayoutMemo,
     agent_metadata: std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>,
     agent_presentations: std::collections::BTreeMap<String, AgentPresentation>,
-    metadata: Option<String>,
     description: String,
-    columns: Vec<yinz_types::command_palette::Column>,
+    columns: Vec<Column>,
     table_cells: std::collections::BTreeMap<String, Vec<String>>,
-    /// The table entry the last layout drew at the top, so scrolling keeps its rows still.
-    table_top_entry: Option<String>,
+    column_fit: ColumnFit,
+    /// The entry the last layout drew at the top, so that moving the highlight and clicking keep
+    /// the rows still.
+    top_entry: Option<String>,
     description_offset: usize,
-    metadata_offset: usize,
-    metadata_focus: u8,
+    help_offset: usize,
     native_entries: Vec<Entry>,
     sections: Vec<PluginSection>,
     title: Option<String>,
@@ -227,8 +198,27 @@ struct PaletteFrame {
     source: Option<SourceRows>,
     picker: Option<EntryKind>,
     saved_search: Vec<(Option<EntryKind>, TextInput, Option<String>)>,
-    choice_input: TextInput,
     error: Option<PaletteError>,
+    /// A result to report. It stays until the next key.
+    notice: Option<String>,
+    /// Nothing was typed since the message appeared, so all of it shows.
+    message_unread: bool,
+    /// Enter was pressed before the rows for the query arrived. It runs when they do.
+    waiting_enter: bool,
+    /// The view was returned to, so the row the user left may be gone.
+    returned: bool,
+}
+
+/// What decides the columns of a table. The texts of earlier rows count while the user searches,
+/// so the columns do not move with every key.
+#[derive(Default)]
+struct ColumnFit {
+    /// The widest text of each column so far, and zero while a column has shown none.
+    widest: Vec<usize>,
+    /// The width of the page that those texts were shown at.
+    cols: usize,
+    /// The rows between the description and the footer of the largest page.
+    room: usize,
 }
 
 /// What keeps Enter on the row the user saw while a provider replaces a view's rows.
@@ -245,6 +235,8 @@ struct SourceRows {
     selection_required: Option<String>,
     /// The highlight moved by itself from a status row to a destination that is not painted yet.
     await_draw: bool,
+    /// An action finished after the provider read these rows, so they can hold what it removed.
+    outdated: bool,
 }
 
 /// What a status row says when the user chooses it.
@@ -257,7 +249,11 @@ fn status_text(entry: &Entry) -> String {
 }
 
 enum PaletteError {
-    Message(String, Option<Arc<AtomicBool>>),
+    Message {
+        text: String,
+        /// The part of `text` that a plugin reported, and the request it answered.
+        reported: Option<(String, Option<Arc<AtomicBool>>)>,
+    },
     /// What the status row `id` said when the user chose it.
     Status {
         id: String,
@@ -267,28 +263,6 @@ enum PaletteError {
         bounds: String,
         label: String,
     },
-}
-
-impl PaletteError {
-    fn footer(&self, width: usize) -> String {
-        match self {
-            Self::Message(message, _) | Self::Status { text: message, .. } => message.clone(),
-            Self::Number { bounds, label } => {
-                // Never clip a bound into a different number when the palette shrinks.
-                if terminal_width(bounds) > width {
-                    return "Invalid number · widen to see limits".into();
-                }
-                if bounds.is_empty() {
-                    return format!("Enter a whole number · {label}");
-                }
-                let prompt = format!("{bounds} · whole number");
-                if terminal_width(&prompt) > width {
-                    return bounds.clone();
-                }
-                format!("{prompt} · {label}")
-            },
-        }
-    }
 }
 
 /// What a view shows under its input line. A view shows one mode at a time: opening text or an
@@ -338,12 +312,36 @@ struct LayoutMemo {
     description_offset: usize,
     description_rows: usize,
     description_total: usize,
-    metadata_rows: usize,
-    metadata_total: usize,
-    table_top_entry: Option<String>,
+    help_rows: usize,
+    help_total: usize,
+    top_entry: Option<String>,
 }
 
 impl PaletteFrame {
+    /// Take the texts of the current rows into account for the widths of the columns.
+    fn note_cells(&mut self) {
+        // The host takes a table away for a moment to build the next one.
+        if self.columns.is_empty() {
+            return;
+        }
+        let widest = &mut self.column_fit.widest;
+        widest.resize(self.columns.len(), 0);
+        for cells in self.table_cells.values() {
+            for (widest, text) in widest.iter_mut().zip(cells) {
+                *widest = (*widest).max(terminal_width(one_line(text).trim_end()));
+            }
+        }
+    }
+
+    /// The width that the page asks for.
+    fn cols(&self) -> usize {
+        match &self.mode {
+            PaletteMode::Text(_) | PaletteMode::Agent(_) => WIDE_COLS,
+            PaletteMode::List { form: None, .. } if !self.columns.is_empty() => WIDE_COLS,
+            PaletteMode::List { .. } => NARROW_COLS,
+        }
+    }
+
     fn form(&self) -> Option<&Form> {
         match &self.mode {
             PaletteMode::List { form, .. } => form.as_ref(),
@@ -416,20 +414,114 @@ pub struct CommandPaletteLayout {
     options_rows: usize,
     first_option: usize,
     footer_y: Option<usize>,
-    picker_heading_y: Option<usize>,
+    /// The error or notice, on the footer row and the rows above it.
+    message_lines: Vec<MdLine>,
+    title_y: Option<usize>,
     result_rows: Vec<ResultRow>,
-    result_overflow: Option<(usize, usize)>,
+    /// The highlighted entry's place and the number of entries, when some do not fit.
+    list_position: Option<(Option<usize>, usize)>,
     text_lines: Vec<MdLine>,
-    metadata_lines: Vec<MdLine>,
+    text_offset: usize,
+    text_total: usize,
+    /// A blank line separates the fields of a form from its buttons.
+    form_gap: bool,
+    help_lines: Vec<MdLine>,
+    help_y: usize,
+    help_total: usize,
+    detail_lines: Vec<MdLine>,
+    detail_y: usize,
     description_lines: Vec<MdLine>,
     description_y: usize,
-    metadata_y: usize,
     description_offset: usize,
     description_total: usize,
     agent: Option<agent::AgentLayout>,
 }
 
+/// The rows that each part of a page gets.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct PageFit {
+    rows: usize,
+    description: usize,
+    help: usize,
+    options: usize,
+    /// Everything fits, with blank lines between the parts.
+    spaced: bool,
+}
+
+/// Fit a form or a document with `description` and `help` lines, `options` rows and `gaps`
+/// blank lines between them into `cap` rows. Text that does not fit scrolls, so what is left
+/// goes to the rows first and is then shared by the text.
+fn fit_page(
+    cap: usize,
+    border: usize,
+    description: usize,
+    help: usize,
+    options: usize,
+    gaps: usize,
+) -> PageFit {
+    let text = description + help;
+    let rows = (text + options + gaps + 5).min(cap).max(cap.min(6));
+    let body = body_rows(rows, border);
+    if text + options <= body {
+        let spaced = text + options + gaps <= body;
+        return PageFit {
+            rows,
+            description,
+            help,
+            options: body - text - if spaced { gaps } else { 0 },
+            spaced,
+        };
+    }
+    let floor = options.min(body.div_ceil(2).max(1)).min(body);
+    let mut shown = text.min(body - floor);
+    if body >= 2 && text > 0 {
+        shown = shown.max(1);
+    }
+    let shared = help.min(shown - description.min(shown / 2));
+    let description = description.min(shown - shared);
+    let help = help.min(shown - description);
+    PageFit {
+        rows,
+        description,
+        help,
+        options: body - description - help,
+        spaced: false,
+    }
+}
+
+/// Rows below the input line and above the footer.
+fn body_rows(rows: usize, border: usize) -> usize {
+    rows.saturating_sub(2 * border + 1 + usize::from(rows >= 6) + usize::from(rows >= 5))
+}
+
 impl CommandPaletteLayout {
+    fn content_width(&self) -> usize {
+        self.rect.cols.saturating_sub(2 * self.border)
+    }
+
+    /// The column of `x` inside the border.
+    fn content_column(&self, x: usize) -> Option<usize> {
+        x.checked_sub(self.rect.x + self.border)
+            .filter(|column| *column < self.content_width())
+    }
+
+    /// Message lines cover the rows above the footer while they show.
+    fn message_line(&self, y: usize) -> Option<&MdLine> {
+        let first = (self.footer_y? + 1).checked_sub(self.message_lines.len())?;
+        self.message_lines.get(y.checked_sub(first)?)
+    }
+
+    /// The row of `form` drawn at terminal row `y`.
+    fn form_row_at(&self, form: &Form, y: usize) -> Option<usize> {
+        if self.message_line(y).is_some() {
+            return None;
+        }
+        let line = y
+            .checked_sub(self.options_y)
+            .filter(|line| *line < self.options_rows)?;
+        form.row_at(self.first_option + line, self.form_gap)
+    }
+
     pub fn quota_image(&self) -> Option<&QuotaPlacement> {
         self.agent.as_ref()?.quota.as_ref()
     }
@@ -459,7 +551,8 @@ impl ResultRow {
 }
 
 impl CommandPalette {
-    /// Controls own their press/drag/release. Text rows defer clicks so a drag can select text.
+    /// Controls own their press/drag/release. Other rows, buttons among them, act on release so
+    /// that a drag can select their text.
     pub fn mouse_control(&self, layout: &CommandPaletteLayout, position: Position) -> bool {
         let Ok(y) = usize::try_from(position.line()) else {
             return false;
@@ -476,41 +569,15 @@ impl CommandPalette {
                 .zip(y.checked_sub(origin_y))
                 .is_some_and(|(x, y)| agent.mouse_control(x, y));
         }
+        let Some(x) = layout.content_column(x) else {
+            return false;
+        };
         if let Some(form) = self.frame.form() {
-            if !(layout.options_y..layout.options_y + layout.options_rows).contains(&y) {
-                return false;
-            }
-            use unicode_width::UnicodeWidthStr;
-            let left = layout.rect.x + layout.border;
-            let right = layout.rect.x + layout.rect.cols.saturating_sub(layout.border);
-            let index = layout.first_option + y - layout.options_y;
-            if let Some(field) = form.fields.get(index) {
-                let prefix = inline(&field.label).text.width() + 2;
-                let end = match &field.value {
-                    FieldValue::Text(_) => right,
-                    FieldValue::Choice { .. } => {
-                        (left + prefix + field.text_value().width() + 4).min(right)
-                    },
-                };
-                return (left + prefix..end).contains(&x);
-            }
-            let label = if form.confirmation && index == form.fields.len() {
-                "Cancel"
-            } else if index == form.fields.len() + usize::from(form.confirmation) {
-                &form.submit
-            } else {
-                form.actions
-                    .get(index - form.fields.len() - 1 - usize::from(form.confirmation))
-                    .map(|action| action.1.as_str())
-                    .unwrap_or_default()
-            };
-            return (left..(left + inline(label).text.width()).min(right)).contains(&x);
+            return layout
+                .form_row_at(form, y)
+                .is_some_and(|row| form.mouse_control(row, x));
         }
-        self.frame.text().is_none()
-            && y == layout.input_y
-            && (layout.rect.x + layout.border + 2
-                ..layout.rect.x + layout.rect.cols.saturating_sub(layout.border))
-                .contains(&x)
+        self.frame.text().is_none() && y == layout.input_y && x >= QUERY_PROMPT.len()
     }
 
     /// Transient UI state, separate from the history reply and pane manifest.
@@ -566,7 +633,6 @@ impl CommandPalette {
         actions: Vec<Entry>,
         status: String,
     ) {
-        self.frame.metadata = None;
         let searching = !self.frame.input.get_text().is_empty();
         let opening = header.clone();
         self.frame.open_agent(
@@ -672,21 +738,38 @@ impl CommandPalette {
         }
     }
     pub fn scroll(&mut self, down: bool) {
-        if self.frame.busy {
+        if self.frame.busy || self.frame.form().is_some_and(|form| form.capturing) {
             return;
         }
+        self.note_input();
         if let Some(agent) = self.frame.agent_mut() {
             agent.scroll(down, 3);
             return;
         }
-        // Wheel input must not edit form fields or capture a key binding.
-        if self.frame.form().is_some() {
-            return;
+        let confirmation_scrolls = self
+            .frame
+            .form()
+            .is_some_and(|form| form.confirmation && self.help_overflows());
+        if confirmation_scrolls {
+            self.scroll_help(down, 3);
+        } else if let Some(form) = self.frame.form_mut() {
+            // The wheel must not edit a field.
+            form.scroll(down);
+            self.frame.help_offset = 0;
+        } else {
+            let key = KeyWithModifier::new(if down { BareKey::Down } else { BareKey::Up });
+            for _ in 0..3 {
+                self.handle_key(key.clone());
+            }
         }
-        let key = KeyWithModifier::new(if down { BareKey::Down } else { BareKey::Up });
-        for _ in 0..3 {
-            self.handle_key(key.clone());
-        }
+    }
+
+    /// The user did something, so messages that waited for it go.
+    fn note_input(&mut self) {
+        self.frame.notice = None;
+        self.frame.message_unread = false;
+        self.frame.waiting_enter = false;
+        self.frame.returned = false;
     }
 
     /// Recompute for the current selection using the last rendered dimensions.
@@ -705,39 +788,60 @@ impl CommandPalette {
         ids
     }
 
+    /// What messages call the action `id`: its button or entry, or the page it submits.
     pub fn action_label(&self, id: &str) -> String {
-        self.frame
-            .form()
-            .filter(|form| form.id == id)
-            .map(|form| form.title.clone())
+        let form = self.frame.form();
+        let label = form
+            .and_then(|form| form.button_label(id))
+            .or_else(|| {
+                form.filter(|form| form.id == id)
+                    .map(|form| form.title.as_str())
+            })
             .or_else(|| {
                 self.frame
                     .entries
                     .iter()
                     .find(|entry| entry.id == id)
-                    .map(|entry| entry.label.clone())
+                    .map(|entry| entry.label.as_str())
             })
-            .map(|label| plain_text(&label))
-            .unwrap_or_else(|| "Palette action".into())
+            .unwrap_or("Palette action");
+        let label = plain_text(label);
+        let label = MdLine::plain(label.trim_end_matches(['…', ' ']));
+        clip_line(label, LABEL_CELLS).text
     }
 
     pub fn update_form_values(&mut self, values: &[String]) {
-        if let Some(form) = self.frame.form_mut() {
+        self.with_form(|form, _| {
             for (field, value) in form.fields.iter_mut().zip(values) {
-                if let FieldValue::Text(input) = &mut field.value {
-                    *input = TextInput::new(value.clone());
-                }
+                field.set_value(value);
             }
+        });
+    }
+
+    /// Run `act` on the open form. A new value takes away the error about the last one.
+    fn with_form<T>(&mut self, act: impl FnOnce(&mut Form, &mut Matcher) -> T) -> Option<T> {
+        let form = self.frame.form_mut()?;
+        let before = form.values();
+        let result = act(form, &mut self.matcher);
+        if form.values() != before {
+            self.frame.error = None;
         }
+        Some(result)
     }
 
     pub fn form_values(&self) -> Option<(&str, Vec<String>)> {
-        self.frame.form().map(|form| {
-            (
-                form.id.as_str(),
-                form.fields.iter().map(Field::text_value).collect(),
-            )
-        })
+        self.frame
+            .form()
+            .map(|form| (form.id.as_str(), form.values()))
+    }
+
+    /// Whether closing the palette would lose what the user put in a form.
+    pub fn holds_edits(&self) -> bool {
+        self.frames
+            .iter()
+            .chain([&self.frame])
+            .filter_map(PaletteFrame::form)
+            .any(Form::edited)
     }
 
     pub fn query(&self) -> &str {
@@ -759,7 +863,6 @@ impl CommandPalette {
         self.is_root()
             && self.query().is_empty()
             && !self.frame.browsing
-            && self.frame.metadata.is_none()
             && self.frame.description.is_empty()
             && self.frame.text().is_none()
             && self.frame.agent().is_none()
@@ -767,7 +870,7 @@ impl CommandPalette {
 
     /// Only the input line shows. A message needs the footer, and so the full layout.
     fn is_compact(&self) -> bool {
-        self.is_unsearched_root() && self.frame.error.is_none()
+        self.is_unsearched_root() && self.frame.error.is_none() && self.frame.notice.is_none()
     }
 
     pub fn set_entries(&mut self, entries: Vec<Entry>) {
@@ -788,7 +891,7 @@ impl CommandPalette {
 
     /// Show freshly ranked results from the top, whatever row the last ranking had selected.
     pub fn set_ranked_section(&mut self, section: PluginSection) {
-        self.frame.table_top_entry.take();
+        self.frame.top_entry = None;
         self.frame.selection_explicit = false;
         self.frame.selected = 0;
         self.set_sections(vec![section]);
@@ -815,8 +918,18 @@ impl CommandPalette {
                 .selected_entry()
                 .is_some_and(|entry| self.is_status(&entry.id));
         let source = self.frame.source.get_or_insert_default();
+        let searches = |source: &SourceRows| {
+            let query = source.answered.as_deref();
+            query.is_some_and(|query| !query.trim().is_empty())
+        };
+        let searched = searches(source);
         source.status_ids = status_ids;
         source.answered = answered;
+        if searches(source) != searched {
+            // A page and its search results can have different columns.
+            self.frame.column_fit.widest.clear();
+            self.frame.note_cells();
+        }
         if let Some(PaletteError::Status { id, text }) = &self.frame.error
             && !(self.is_status(id)
                 && section
@@ -935,7 +1048,21 @@ impl CommandPalette {
         if let Some(index) = kept {
             self.frame.selected = index;
         } else {
-            self.frame.selection_explicit = false;
+            let chosen = std::mem::take(&mut self.frame.selection_explicit);
+            if held.is_some() && (self.frame.returned || (self.outdated() && !chosen)) {
+                // The action that the user came back from removed the row. Stay beside it.
+                self.frame.returned = false;
+                if let Some(source) = &mut self.frame.source {
+                    source.await_draw = true;
+                }
+                if self
+                    .selected_entry()
+                    .is_some_and(|entry| self.is_status(&entry.id))
+                {
+                    self.frame.selected = self.automatic_row();
+                }
+                return;
+            }
             if held.is_some()
                 && let Some(source) = &mut self.frame.source
             {
@@ -948,7 +1075,6 @@ impl CommandPalette {
                 self.frame.selected = self.automatic_row();
             }
         }
-        self.normalize_region_selection();
     }
 
     pub fn push_view(&mut self, id: u64, title: String) {
@@ -963,16 +1089,27 @@ impl CommandPalette {
         previous.busy = false;
         previous.pending = false;
         self.frames.push(previous);
+        self.drop_repeated_enter();
+    }
+
+    /// Forget an Enter that was pressed again before this page opened. It would choose something
+    /// that the user has not seen. One that follows a typed text was meant for this page.
+    fn drop_repeated_enter(&mut self) {
+        while matches!(self.typed_ahead.front(), Some(TypedAhead::Key(key)) if key.bare_key == BareKey::Enter)
+        {
+            self.typed_ahead.pop_front();
+        }
     }
 
     /// Show a view with nothing under it. Text typed into the view it replaces stays, and
-    /// searches the new one.
+    /// searches the new one. An Enter that followed it waits for the rows of the new one.
     pub fn open_first_page(&mut self, id: u64, title: String) {
         self.frames.clear();
         self.frame = PaletteFrame {
             view: id,
             title: Some(title),
             input: std::mem::take(&mut self.frame.input),
+            waiting_enter: self.frame.waiting_enter,
             ..PaletteFrame::default()
         };
     }
@@ -992,6 +1129,51 @@ impl CommandPalette {
         }
         self.frame.busy = false;
         self.frame.pending = false;
+    }
+
+    /// Close the views above `view`, which keeps its search and selection. Returns whether
+    /// `view` is open.
+    pub fn return_to(&mut self, view: u64) -> bool {
+        if self.frame.view != view {
+            let Some(index) = self.frames.iter().rposition(|frame| frame.view == view) else {
+                return false;
+            };
+            self.frames.truncate(index + 1);
+            self.frame = self.frames.pop().unwrap_or_default();
+        }
+        self.frame.busy = false;
+        self.frame.error = None;
+        self.frame.returned = true;
+        for frame in self.frames.iter_mut().chain([&mut self.frame]) {
+            if let Some(source) = &mut frame.source {
+                source.outdated = true;
+            }
+        }
+        self.drop_repeated_enter();
+        true
+    }
+
+    /// Whether an action finished since the provider read the rows of this view.
+    pub fn outdated(&self) -> bool {
+        let source = self.frame.source.as_ref();
+        source.is_some_and(|source| source.outdated)
+    }
+
+    /// The provider read the rows of this view again.
+    pub fn set_current(&mut self) {
+        if let Some(source) = &mut self.frame.source {
+            source.outdated = false;
+        }
+    }
+
+    /// Clear a search that finds nothing since the user came back to this view: the action that
+    /// they came back from took away the row that they had searched for.
+    pub fn drop_stale_search(&mut self) -> bool {
+        let stale = self.frame.returned && !self.query().is_empty();
+        if stale {
+            self.clear_view_search();
+        }
+        stale
     }
 
     pub fn select_id(&mut self, id: &str) {
@@ -1031,6 +1213,14 @@ impl CommandPalette {
     /// The view's id; 0 is the native root list.
     pub fn view(&self) -> u64 {
         self.frame.view
+    }
+
+    pub fn page(&self) -> PageId {
+        PageId {
+            view: self.frame.view,
+            picker: self.frame.picker,
+            form: self.frame.form().map(|form| form.id.clone()),
+        }
     }
 
     pub fn busy(&self) -> bool {
@@ -1073,15 +1263,6 @@ impl CommandPalette {
         self.frame.agent_presentations = presentations;
     }
 
-    /// Detail text shown between the description and the results, or a confirmation's title.
-    pub fn metadata(&self) -> Option<&str> {
-        self.frame.metadata.as_deref()
-    }
-
-    pub fn set_metadata(&mut self, metadata: Option<String>) {
-        self.frame.metadata = metadata;
-    }
-
     pub fn description(&self) -> &str {
         &self.frame.description
     }
@@ -1093,11 +1274,12 @@ impl CommandPalette {
     /// Table columns and each entry's cells; empty columns show a plain list.
     pub fn set_table(
         &mut self,
-        columns: Vec<yinz_types::command_palette::Column>,
+        columns: Vec<Column>,
         cells: std::collections::BTreeMap<String, Vec<String>>,
     ) {
         self.frame.columns = columns;
         self.frame.table_cells = cells;
+        self.frame.note_cells();
     }
 
     pub fn current_project(&self) -> Option<&str> {
@@ -1133,28 +1315,6 @@ impl CommandPalette {
             .matches
             .get(self.frame.selected)
             .map(|i| &self.frame.entries[*i])
-            .filter(|entry| self.in_focused_region(entry))
-    }
-
-    fn in_focused_region(&self, entry: &Entry) -> bool {
-        self.frame.metadata.is_none()
-            || (self.frame.metadata_focus != 0
-                && entry.id.contains("event:") == (self.frame.metadata_focus == 1))
-    }
-
-    fn normalize_region_selection(&mut self) {
-        if self.frame.metadata.is_none() || self.frame.metadata_focus == 0 {
-            return;
-        }
-        if self.selected_entry().is_none() {
-            self.frame.selected = self
-                .frame
-                .matches
-                .iter()
-                .position(|i| self.in_focused_region(&self.frame.entries[*i]))
-                .unwrap_or(self.frame.matches.len());
-        }
-        self.frame.selected_status = None;
     }
 
     fn ranked_root_search(&self) -> bool {
@@ -1225,6 +1385,9 @@ impl CommandPalette {
             self.set_error(error.clone());
         }
         let ranked_root_search = self.ranked_root_search();
+        // The score, and whether a name matches that well. An entry that only an alias finds
+        // comes after the one with that name.
+        const UNRANKED: (u32, bool) = (0, false);
         let mut buffer = Vec::new();
         let mut matches: Vec<_> = self
             .frame
@@ -1260,22 +1423,22 @@ impl CommandPalette {
                 {
                     if worktree_search {
                         if entry.id == *create {
-                            return Some((index, 0));
+                            return Some((index, UNRANKED));
                         }
                         if navigation.contains(&entry.id) {
                             return None;
                         }
                     } else {
-                        return Some((index, 0));
+                        return Some((index, UNRANKED));
                     }
                 }
                 if self.frame.picker == Some(EntryKind::Agent) && entry.id == "agent-filters" {
-                    return Some((index, u32::MAX));
+                    return Some((index, (u32::MAX, true)));
                 }
                 let section = self.frame.entry_sections[index].map(|i| &self.frame.sections[i]);
                 let semantic = section.is_some_and(|s| s.semantic);
                 if semantic && !ranked_root_search {
-                    return Some((index, 0));
+                    return Some((index, UNRANKED));
                 }
                 let pattern = if entry.kind == EntryKind::Agent {
                     let query = agent_query.as_ref().ok()?;
@@ -1291,8 +1454,11 @@ impl CommandPalette {
                 } else {
                     &pattern
                 };
-                std::iter::once(&inline(&entry.label).text)
-                    .chain(entry.aliases.iter())
+                let mut score = |text: &String| {
+                    pattern.score(Utf32Str::new(text, &mut buffer), &mut self.matcher)
+                };
+                let alias = entry.aliases.iter().filter_map(&mut score).max();
+                let name = std::iter::once(&inline(&entry.label).text)
                     .chain(
                         self.frame
                             .agent_presentations
@@ -1302,12 +1468,11 @@ impl CommandPalette {
                             .flat_map(|agent| [&agent.project, &agent.branch]),
                     )
                     .chain(section.filter(|_| ranked_root_search).map(|s| &s.title))
-                    .filter_map(|text| {
-                        pattern.score(Utf32Str::new(text, &mut buffer), &mut self.matcher)
-                    })
-                    .max()
-                    .or_else(|| semantic.then_some(0))
-                    .map(|score| (index, score))
+                    .filter_map(score)
+                    .max();
+                name.max(alias)
+                    .map(|score| (index, (score, name >= alias)))
+                    .or_else(|| semantic.then_some((index, UNRANKED)))
             })
             .collect();
         // Search agents by relevance, with exact project/worktree matches in a
@@ -1321,7 +1486,7 @@ impl CommandPalette {
         if let Ok(query) = &agent_query
             && !query.text.trim().is_empty()
         {
-            ordered_agents.sort_by_cached_key(|(index, score)| {
+            ordered_agents.sort_by_cached_key(|(index, (score, _))| {
                 std::cmp::Reverse((
                     self.agent_exact_location_match(&self.frame.entries[*index], &query.text),
                     *score,
@@ -1331,7 +1496,7 @@ impl CommandPalette {
         matches.sort_by_key(|(index, score)| {
             let section = self.frame.entry_sections[*index];
             let group = match self.frame.entries[*index].kind {
-                EntryKind::Plugin if ranked_root_search && *score > 0 => 0,
+                EntryKind::Plugin if ranked_root_search && score.0 > 0 => 0,
                 EntryKind::Plugin => 3 + section.unwrap_or(0),
                 EntryKind::Session => 1,
                 EntryKind::ExitedSession => 2,
@@ -1339,7 +1504,11 @@ impl CommandPalette {
             };
             (
                 group,
-                std::cmp::Reverse(if self.theme_picker() { 0 } else { *score }),
+                std::cmp::Reverse(if self.theme_picker() {
+                    UNRANKED
+                } else {
+                    *score
+                }),
             )
         });
         let mut ordered_agents = ordered_agents.into_iter();
@@ -1413,25 +1582,13 @@ impl CommandPalette {
         self.frame.picker = Some(kind);
         self.frame.selection_explicit = false;
         self.frame.selected = 0;
+        self.frame.top_entry = None;
         self.frame.error = None;
         self.rematch();
     }
 
     pub fn open_form(&mut self, form: Form) {
-        let help = form
-            .fields
-            .iter()
-            .filter_map(|f| {
-                f.input_options
-                    .as_ref()
-                    .filter(|o| !o.help.is_empty() || !o.error.is_empty())
-                    .map(|o| format!("{}: {} {}", f.label, o.help, o.error))
-            })
-            .collect::<Vec<_>>()
-            .join("\n\n");
-        if !help.trim().is_empty() {
-            self.frame.metadata = Some(help);
-        }
+        self.frame.help_offset = 0;
         match &mut self.frame.mode {
             PaletteMode::List { form: open, .. } => *open = Some(form),
             mode => {
@@ -1444,6 +1601,97 @@ impl CommandPalette {
         self.frame.error = None;
     }
 
+    /// The next input that arrived while an action ran, for `replay` on the page that is open
+    /// now. A confirmation is only answered by someone who can read it, and an error stops
+    /// what the user had in mind, so both drop the rest.
+    pub fn next_typed_ahead(&mut self) -> Option<TypedAhead> {
+        if self.frame.busy {
+            return None;
+        }
+        if self.frame.error.is_some() || self.frame.form().is_some_and(|form| form.confirmation) {
+            self.typed_ahead.clear();
+        }
+        self.typed_ahead.pop_front()
+    }
+
+    /// Handle input that was typed before the page opened. A result that the page reports stays
+    /// until the user presses a key that follows it.
+    pub fn replay(&mut self, input: TypedAhead) -> Outcome {
+        let (view, notice) = (self.frame.view, self.frame.notice.clone());
+        let outcome = match input {
+            TypedAhead::Key(key) => self.handle_key(key),
+            TypedAhead::Text(text) => {
+                self.insert_text(&text);
+                Outcome::None
+            },
+        };
+        if let Some(notice) = notice
+            && self.frame.view == view
+            && self.frame.error.is_none()
+        {
+            self.set_notice(notice);
+        }
+        outcome
+    }
+
+    pub fn clear_typed_ahead(&mut self) {
+        self.typed_ahead.clear();
+    }
+
+    fn type_ahead(&mut self, input: TypedAhead) {
+        let bytes = |input: &TypedAhead| match input {
+            TypedAhead::Key(_) => 0,
+            TypedAhead::Text(text) => text.len(),
+        };
+        let held: usize = self.typed_ahead.iter().map(bytes).sum();
+        if self.typed_ahead.len() < TYPED_AHEAD_ITEMS && held + bytes(&input) <= TYPED_AHEAD_BYTES {
+            self.typed_ahead.push_back(input);
+        }
+    }
+
+    /// The Enter that waited for the rows of the query, if they are here now.
+    pub fn take_waiting_enter(&mut self) -> Outcome {
+        if !self.frame.waiting_enter || self.frame.busy || self.awaiting_source_selection() {
+            return Outcome::None;
+        }
+        // A source has answered by now. Elsewhere, wait for every provider.
+        if self.frame.pending && self.frame.source.is_none() {
+            return Outcome::None;
+        }
+        let entry = self
+            .selected_entry()
+            .map(|entry| (entry.id.clone(), self.is_status(&entry.id)));
+        self.frame.waiting_enter = false;
+        match entry {
+            Some((id, false)) => Outcome::Activate(id),
+            _ => Outcome::None,
+        }
+    }
+
+    /// Report a result in the footer until the next key.
+    pub fn set_notice(&mut self, notice: String) {
+        self.frame.error = None;
+        self.frame.notice = Some(notice);
+        self.frame.message_unread = true;
+    }
+
+    fn show_error(&mut self, error: PaletteError) {
+        self.typed_ahead.clear();
+        self.frame.waiting_enter = false;
+        self.frame.notice = None;
+        // A background poll that fails the same way again must not unfold a message that the
+        // user has read.
+        let repeated = matches!(
+            (&self.frame.error, &error),
+            (
+                Some(PaletteError::Message { text: shown, .. }),
+                PaletteError::Message { text, .. },
+            ) if shown == text
+        );
+        self.frame.message_unread |= !repeated;
+        self.frame.error = Some(error);
+    }
+
     pub fn clear_error(&mut self) {
         self.frame.error = None;
     }
@@ -1451,30 +1699,69 @@ impl CommandPalette {
     /// Remove `message` if it is the error on screen, and show `replacement` instead. A different
     /// error stays.
     pub fn resolve_error(&mut self, message: &str, replacement: Option<String>) {
-        if matches!(&self.frame.error, Some(PaletteError::Message(shown, _)) if shown == message) {
-            self.frame.error = replacement.map(|text| PaletteError::Message(text, None));
+        if self
+            .reported_error()
+            .is_some_and(|(shown, _)| shown == message)
+        {
+            self.frame.error = replacement.map(PaletteError::reported);
         }
     }
 
     pub fn set_error(&mut self, error: String) {
-        self.frame.error = Some(PaletteError::Message(error, None));
+        self.show_error(PaletteError::reported(error));
     }
 
-    pub fn set_execution_error(&mut self, error: String, request: Arc<AtomicBool>) {
-        self.frame.error = Some(PaletteError::Message(error, Some(request)));
+    /// Show why the action `label` failed. `error` alone identifies the failure when it is
+    /// resolved later.
+    pub fn set_execution_error(&mut self, label: &str, error: String, request: Arc<AtomicBool>) {
+        // A form that was submitted already has its name at the top.
+        let titled = self
+            .frame
+            .form()
+            .is_some_and(|form| !form.confirmation && self.action_label(&form.id) == label);
+        let text = if titled {
+            error.clone()
+        } else {
+            format!("{label}: {error}")
+        };
+        self.show_error(PaletteError::Message {
+            text,
+            reported: Some((error, Some(request))),
+        });
     }
 
     pub fn resolve_execution_error(&mut self, message: &str, request: &Arc<AtomicBool>) {
-        if let Some(PaletteError::Message(shown, Some(origin))) = &self.frame.error
-            && shown == message
-            && Arc::ptr_eq(origin, request)
-        {
+        if self.reported_error().is_some_and(|(shown, origin)| {
+            shown == message
+                && origin
+                    .as_ref()
+                    .is_some_and(|origin| Arc::ptr_eq(origin, request))
+        }) {
             self.clear_error();
+        }
+    }
+
+    /// The error on screen, without the name of the action that it is about.
+    fn error_text(&self) -> Option<String> {
+        match self.frame.error.as_ref()? {
+            PaletteError::Message { text, reported } => {
+                Some(reported.as_ref().map_or(text, |(error, _)| error).clone())
+            },
+            PaletteError::Number { label, .. } => Some(label.clone()),
+            PaletteError::Status { .. } => None,
+        }
+    }
+
+    fn reported_error(&self) -> Option<&(String, Option<Arc<AtomicBool>>)> {
+        match &self.frame.error {
+            Some(PaletteError::Message { reported, .. }) => reported.as_ref(),
+            _ => None,
         }
     }
 
     pub fn back(&mut self) -> Outcome {
         self.frame.error = None;
+        self.typed_ahead.clear();
         if self.theme_picker() && self.frame.form().is_some() {
             return Outcome::Cancel;
         }
@@ -1483,9 +1770,6 @@ impl CommandPalette {
         }
         if self.is_first_page() {
             return Outcome::Dismiss;
-        }
-        if self.frame.pending && !self.is_root() {
-            return Outcome::Cancel;
         }
         let PaletteFrame { mode, input, .. } = &mut self.frame;
         if let PaletteMode::Agent(agent) = mode
@@ -1500,12 +1784,13 @@ impl CommandPalette {
         if let PaletteMode::List { form, .. } = &mut self.frame.mode
             && form.take().is_some()
         {
-            self.frame.metadata = None;
+            self.frame.help_offset = 0;
             return Outcome::None;
         }
         if let Some((picker, input, selected)) = self.frame.saved_search.pop() {
             self.frame.input = input;
             self.frame.picker = picker;
+            self.frame.top_entry = None;
             self.rematch();
             let selected = selected.and_then(|id| {
                 self.frame
@@ -1522,16 +1807,19 @@ impl CommandPalette {
     }
 
     pub fn handle_key(&mut self, key: KeyWithModifier) -> Outcome {
-        if !self.frame.busy
-            && let Some(outcome) = self.form_field_key(&key)
-        {
-            return outcome;
+        if self.frame.busy {
+            if key.bare_key == BareKey::Esc {
+                return self.back();
+            }
+            self.type_ahead(TypedAhead::Key(key));
+            return Outcome::None;
+        }
+        self.note_input();
+        if self.with_form(|form, _| form.capture(&key)) == Some(true) {
+            return Outcome::None;
         }
         if key.bare_key == BareKey::Esc {
             return self.back();
-        }
-        if self.frame.busy {
-            return Outcome::None;
         }
         let PaletteFrame {
             mode, view, input, ..
@@ -1548,7 +1836,7 @@ impl CommandPalette {
             },
             _ => key,
         };
-        if self.description_key(&key) || self.metadata_key(&key) {
+        if self.description_key(&key) {
             return Outcome::None;
         }
         if self.frame.text().is_some() {
@@ -1568,43 +1856,6 @@ impl CommandPalette {
         }
     }
 
-    /// Keys a form field takes before Esc: key capture and multiline line breaks.
-    fn form_field_key(&mut self, key: &KeyWithModifier) -> Option<Outcome> {
-        let field = self
-            .frame
-            .form_mut()
-            .and_then(|f| f.fields.get_mut(f.selected))?;
-        if field.capturing {
-            if let FieldValue::Text(input) = &mut field.value {
-                input.set_text(key.to_string());
-            }
-            field.capturing = false;
-            return Some(Outcome::None);
-        }
-        if field
-            .input_options
-            .as_ref()
-            .is_some_and(|o| o.kind == "key")
-            && key.bare_key == BareKey::F(2)
-        {
-            field.capturing = true;
-            return Some(Outcome::None);
-        }
-        if field
-            .input_options
-            .as_ref()
-            .is_some_and(|o| o.kind == "multiline")
-            && key.bare_key == BareKey::Enter
-            && key.has_only_modifiers(&[KeyModifier::Shift])
-        {
-            if let FieldValue::Text(input) = &mut field.value {
-                insert_multiline(input, "\n");
-            }
-            return Some(Outcome::None);
-        }
-        None
-    }
-
     /// Alt+PgUp/PgDn pages a long description in any non-agent mode.
     fn description_key(&mut self, key: &KeyWithModifier) -> bool {
         if self.frame.description.is_empty()
@@ -1613,89 +1864,25 @@ impl CommandPalette {
         {
             return false;
         }
-        let page = self.frame.memo.description_rows.max(1);
-        let end = self.frame.memo.description_total.saturating_sub(page);
-        let offset = self.frame.description_offset.min(end);
-        self.frame.description_offset = if key.bare_key == BareKey::PageDown {
-            offset.saturating_add(page).min(end)
-        } else {
-            offset.saturating_sub(page)
-        };
+        self.scroll_description(key.bare_key == BareKey::PageDown);
         true
     }
 
-    /// Agent info's metadata, timeline and actions regions, outside a form.
-    fn metadata_key(&mut self, key: &KeyWithModifier) -> bool {
-        if self.frame.form().is_some() || self.frame.metadata.is_none() {
-            return false;
-        }
-        if key.bare_key == BareKey::Tab {
-            self.frame.metadata_focus = (self.frame.metadata_focus
-                + if key.has_modifiers(&[KeyModifier::Shift]) {
-                    2
-                } else {
-                    1
-                })
-                % 3;
-            self.normalize_region_selection();
-            return true;
-        }
-        if self.frame.metadata_focus == 0 {
-            let page = self.frame.memo.metadata_rows.max(1);
-            let offset = &mut self.frame.metadata_offset;
-            *offset = (*offset).min(self.frame.memo.metadata_total.saturating_sub(page));
-            match key.bare_key {
-                BareKey::Up => *offset = offset.saturating_sub(1),
-                BareKey::Down => *offset = offset.saturating_add(1),
-                BareKey::PageUp => *offset = offset.saturating_sub(page),
-                BareKey::PageDown => *offset = offset.saturating_add(page),
-                BareKey::Home => *offset = 0,
-                BareKey::End => *offset = usize::MAX,
-                _ => {},
-            }
-            return true;
-        }
-        if !matches!(
-            key.bare_key,
-            BareKey::Up
-                | BareKey::Down
-                | BareKey::PageUp
-                | BareKey::PageDown
-                | BareKey::Home
-                | BareKey::End
-        ) {
-            return false;
-        }
-        self.normalize_region_selection();
-        if matches!(key.bare_key, BareKey::PageUp | BareKey::PageDown) {
-            self.page_selection(key.bare_key == BareKey::PageDown);
-            return true;
-        }
-        let region: Vec<_> = self
-            .frame
-            .matches
-            .iter()
-            .enumerate()
-            .filter(|(_, i)| self.in_focused_region(&self.frame.entries[**i]))
-            .map(|(position, _)| position)
-            .collect();
-        if !region.is_empty() {
-            let current = region
-                .iter()
-                .position(|i| *i == self.frame.selected)
-                .unwrap_or(0);
-            let next = match key.bare_key {
-                BareKey::Up => current.saturating_sub(1),
-                BareKey::Down => current.saturating_add(1),
-                BareKey::Home => 0,
-                BareKey::End => region.len() - 1,
-                _ => current,
-            };
-            self.frame.selection_explicit = true;
-            self.frame.selected = region[next.min(region.len() - 1)];
-            self.frame.selected_status = None;
-        }
-        true
+    fn scroll_description(&mut self, down: bool) {
+        let memo = &self.frame.memo;
+        let page = memo.description_rows.max(1);
+        let end = memo.description_total.saturating_sub(page);
+        self.frame.description_offset = moved(self.frame.description_offset, down, page, end);
+    }
+
+    fn scroll_help(&mut self, down: bool, lines: usize) {
+        let memo = &self.frame.memo;
+        let end = memo.help_total.saturating_sub(memo.help_rows);
+        self.frame.help_offset = moved(self.frame.help_offset, down, lines, end);
+    }
+
+    fn help_overflows(&self) -> bool {
+        self.frame.memo.help_total > self.frame.memo.help_rows
     }
 
     fn text_key(&mut self, key: &KeyWithModifier) {
@@ -1718,133 +1905,40 @@ impl CommandPalette {
     }
 
     fn form_key(&mut self, key: KeyWithModifier) -> Outcome {
-        let PaletteFrame {
-            mode: PaletteMode::List {
-                form: Some(form), ..
-            },
-            choice_input,
-            error,
-            metadata_offset,
-            memo,
-            ..
-        } = &mut self.frame
-        else {
-            return Outcome::None;
-        };
-        if form.confirmation && matches!(key.bare_key, BareKey::PageUp | BareKey::PageDown) {
-            let page = memo.metadata_rows.max(1);
-            *metadata_offset = (*metadata_offset).min(memo.metadata_total.saturating_sub(page));
-            *metadata_offset = if key.bare_key == BareKey::PageDown {
-                metadata_offset.saturating_add(page)
+        if matches!(key.bare_key, BareKey::PageUp | BareKey::PageDown) {
+            let down = key.bare_key == BareKey::PageDown;
+            if self.help_overflows() {
+                self.scroll_help(down, self.frame.memo.help_rows.max(1));
             } else {
-                metadata_offset.saturating_sub(page)
-            };
-            return Outcome::None;
-        }
-        if let Some(Field {
-            value: FieldValue::Choice { options, selected },
-            ..
-        }) = form.fields.get_mut(form.selected)
-            && matches!(key.bare_key, BareKey::Char(_) | BareKey::Backspace)
-        {
-            choice_input.handle_key(key);
-            let pattern = Pattern::new(
-                choice_input.get_text(),
-                CaseMatching::Ignore,
-                Normalization::Smart,
-                AtomKind::Fuzzy,
-            );
-            let mut buffer = Vec::new();
-            if let Some((index, _)) = options
-                .iter()
-                .enumerate()
-                .filter_map(|(i, value)| {
-                    pattern
-                        .score(Utf32Str::new(value, &mut buffer), &mut self.matcher)
-                        .map(|score| (i, score))
-                })
-                .max_by_key(|(_, score)| *score)
-            {
-                *selected = index;
+                self.scroll_description(down);
             }
             return Outcome::None;
         }
-        if matches!(
-            key.bare_key,
-            BareKey::Up | BareKey::Down | BareKey::Tab | BareKey::Enter
-        ) {
-            *choice_input = TextInput::default();
+        let error = self.error_text();
+        let done = self.with_form(|form, matcher| {
+            let focused = form.selected;
+            let event = form.key(key, error.as_deref(), matcher);
+            (event, form.selected != focused)
+        });
+        let Some((event, moved)) = done else {
+            return Outcome::None;
+        };
+        if moved {
+            self.frame.help_offset = 0;
         }
-        match key.bare_key {
-            BareKey::Up => form.selected = (form.selected + form.rows() - 1) % form.rows(),
-            BareKey::Tab if key.has_modifiers(&[KeyModifier::Shift]) => {
-                form.selected = (form.selected + form.rows() - 1) % form.rows();
-            },
-            BareKey::Down | BareKey::Tab => form.selected = (form.selected + 1) % form.rows(),
-            BareKey::Enter => {
-                if form.selected < form.fields.len() {
-                    form.selected += 1;
-                } else if form.confirmation && form.selected == form.fields.len() {
-                    return self.back();
-                } else {
-                    for (index, field) in form.fields.iter().enumerate() {
-                        if let Some(options) = &field.input_options
-                            && options.kind == "number"
-                            && field.text_value().parse::<i64>().ok().is_none_or(|v| {
-                                options.minimum.is_some_and(|min| v < min)
-                                    || options.maximum.is_some_and(|max| v > max)
-                            })
-                        {
-                            let bounds = match (options.minimum, options.maximum) {
-                                (Some(min), Some(max)) => format!("{min} to {max}"),
-                                (Some(min), None) => format!("At least {min}"),
-                                (None, Some(max)) => format!("At most {max}"),
-                                (None, None) => String::new(),
-                            };
-                            *error = Some(PaletteError::Number {
-                                bounds,
-                                label: field.label.clone(),
-                            });
-                            form.selected = index;
-                            return Outcome::None;
-                        }
-                    }
-                    return Outcome::Submit {
-                        id: form
-                            .actions
-                            .get(form.selected.saturating_sub(
-                                form.fields.len() + 1 + usize::from(form.confirmation),
-                            ))
-                            .filter(|_| {
-                                form.selected > form.fields.len() + usize::from(form.confirmation)
-                            })
-                            .map(|a| a.0.clone())
-                            .unwrap_or_else(|| form.id.clone()),
-                        values: form.fields.iter().map(Field::text_value).collect(),
-                    };
-                }
-            },
-            _ => {
-                if let Some(field) = form.fields.get_mut(form.selected) {
-                    match &mut field.value {
-                        FieldValue::Text(input) => {
-                            input.handle_key(key);
-                        },
-                        FieldValue::Choice { options, selected } if !options.is_empty() => {
-                            match key.bare_key {
-                                BareKey::Left => {
-                                    *selected = (*selected + options.len() - 1) % options.len()
-                                },
-                                BareKey::Right => *selected = (*selected + 1) % options.len(),
-                                _ => {},
-                            }
-                        },
-                        _ => {},
-                    }
-                }
+        self.form_outcome(event)
+    }
+
+    fn form_outcome(&mut self, event: FormEvent) -> Outcome {
+        match event {
+            FormEvent::None => Outcome::None,
+            FormEvent::Back => self.back(),
+            FormEvent::Submit { id, values } => Outcome::Submit { id, values },
+            FormEvent::Invalid(error) => {
+                self.show_error(error);
+                Outcome::None
             },
         }
-        Outcome::None
     }
 
     fn list_key(&mut self, key: KeyWithModifier) -> Outcome {
@@ -1898,27 +1992,7 @@ impl CommandPalette {
                     self.select_row(row);
                 }
             },
-            BareKey::Enter if key.has_no_modifiers() => {
-                if let Some(entry) = self.selected_entry() {
-                    if self.awaiting_source_selection()
-                        || self
-                            .frame
-                            .source
-                            .as_ref()
-                            .is_some_and(|source| source.await_draw)
-                    {
-                        return Outcome::None;
-                    }
-                    if self.is_status(&entry.id) {
-                        self.frame.error = Some(PaletteError::Status {
-                            id: entry.id.clone(),
-                            text: status_text(entry),
-                        });
-                        return Outcome::None;
-                    }
-                    return Outcome::Activate(entry.id.clone());
-                }
-            },
+            BareKey::Enter if key.has_no_modifiers() => return self.choose(),
             _ => {
                 let before = self.frame.input.get_text().to_owned();
                 self.frame.input.handle_key(key);
@@ -1930,52 +2004,67 @@ impl CommandPalette {
         Outcome::None
     }
 
-    pub fn insert_text(&mut self, text: &str) {
-        if self.frame.busy
-            || self.frame.text().is_some()
-            || self.frame.agent().is_some_and(|a| a.is_reader())
+    /// What Enter does in a list.
+    fn choose(&mut self) -> Outcome {
+        // Without a search, Enter would choose whatever comes first in rows nobody has seen.
+        let searched = !self.query().trim().is_empty();
+        if self.awaiting_source_selection() {
+            self.frame.waiting_enter = searched;
+            return Outcome::None;
+        }
+        let Some(entry) = self.selected_entry() else {
+            self.frame.waiting_enter =
+                searched && self.frame.pending && self.frame.matches.is_empty();
+            return Outcome::None;
+        };
+        if self
+            .frame
+            .source
+            .as_ref()
+            .is_some_and(|source| source.await_draw)
         {
+            return Outcome::None;
+        }
+        if self.is_status(&entry.id) {
+            let error = PaletteError::Status {
+                id: entry.id.clone(),
+                text: status_text(entry),
+            };
+            self.show_error(error);
+            return Outcome::None;
+        }
+        Outcome::Activate(entry.id.clone())
+    }
+
+    pub fn insert_text(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        if self.frame.busy {
+            self.type_ahead(TypedAhead::Text(text.into()));
+            return;
+        }
+        if self.frame.text().is_some() || self.frame.agent().is_some_and(|a| a.is_reader()) {
+            return;
+        }
+        self.note_input();
+        let error = self.error_text();
+        let inserted = self.with_form(|form, _| form.insert_text(text, error.as_deref()));
+        if inserted.is_some() {
             return;
         }
         let PaletteFrame { mode, input, .. } = &mut self.frame;
-        if let PaletteMode::Agent(agent) = mode {
-            agent.insert_text(input, text);
-            return;
-        }
-        if let Some(field) = self
-            .frame
-            .form_mut()
-            .and_then(|f| f.fields.get_mut(f.selected))
-            && field
-                .input_options
-                .as_ref()
-                .is_some_and(|o| o.kind == "multiline" || o.kind == "text")
-        {
-            if let FieldValue::Text(input) = &mut field.value {
-                insert_multiline(input, text);
-            }
-            return;
-        }
-        let text: String = text
-            .chars()
-            .map(|c| if c.is_whitespace() { ' ' } else { c })
-            .collect();
-        if let Some(form) = self.frame.form_mut() {
-            if let Some(Field {
-                value: FieldValue::Text(input),
-                ..
-            }) = form.fields.get_mut(form.selected)
-            {
-                input.insert_text(&text);
-            }
-        } else {
-            self.frame.input.insert_text(&text);
-            self.rematch_query();
+        match mode {
+            PaletteMode::Agent(agent) => agent.insert_text(input, text),
+            _ => {
+                input.insert_text(&one_line(text));
+                self.rematch_query();
+            },
         }
     }
 
     fn rematch_query(&mut self) {
-        self.frame.table_top_entry.take();
+        self.frame.top_entry = None;
         if self.is_root() {
             self.frame.browsing = false;
         }
@@ -1994,13 +2083,6 @@ impl CommandPalette {
         if !self.selection_required() {
             self.frame.selected = self.automatic_row();
         }
-        self.normalize_region_selection();
-    }
-
-    fn selection(&self) -> usize {
-        self.frame
-            .form()
-            .map_or(self.frame.selected, |form| form.selected)
     }
 
     fn row_selected(&self, row: &ResultRow) -> bool {
@@ -2011,6 +2093,11 @@ impl CommandPalette {
             ResultRow::Status(section, _) => self.frame.selected_status == Some(*section),
             ResultRow::Heading(_) | ResultRow::Divider => false,
         }
+    }
+
+    /// Whether `row` is drawn as the one Enter chooses.
+    fn row_highlighted(&self, row: &ResultRow) -> bool {
+        self.row_selected(row) && !self.awaiting_source_selection() && !self.is_unsearched_root()
     }
 
     /// The row that scrolling and arrow keys start from. A view that requires a selection keeps
@@ -2116,119 +2203,128 @@ impl CommandPalette {
         rows
     }
 
-    /// Allocate in terminal cells. Collapse gaps first, then shrink preferred
-    /// metadata widths so a flexible subject retains a useful share of the row.
-    fn table_widths(&self, width: usize) -> (Vec<usize>, usize) {
-        let count = self.frame.columns.len();
-        if count == 0 {
+    /// The last column, if it explains the rows.
+    fn explaining_column(&self) -> Option<usize> {
+        let last = self.frame.columns.len().checked_sub(1)?;
+        (last > 0 && self.frame.columns[last].explains).then_some(last)
+    }
+
+    /// The widest text that `column` has shown.
+    fn widest(&self, column: usize) -> usize {
+        let widest = &self.frame.column_fit.widest;
+        widest.get(column).copied().unwrap_or(0)
+    }
+
+    /// The columns that `width` cells show, each with its index and width, and the gap between
+    /// them. A table with rows leaves out the columns that have shown no text, and every table
+    /// the explanations of its rows where they do not fit.
+    fn table_columns(&self, width: usize) -> (Vec<(usize, usize)>, usize) {
+        let explaining = self.explaining_column();
+        let columns = 0..self.frame.columns.len();
+        let has_text = |column: &usize| self.widest(*column) > 0;
+        // Before the first rows arrive, nothing is known about the columns.
+        let unknown = self.frame.matches.is_empty() && !columns.clone().any(|c| has_text(&c));
+        let mut shown: Vec<usize> = columns.filter(|c| unknown || has_text(c)).collect();
+        let columns = self.fit_columns(&shown, width);
+        if let Some(&(last, cells)) = columns.0.last()
+            && explaining == Some(last)
+            && cells < EXPLAINING_CELLS
+            && cells < self.widest(last)
+            && self.detail_height(last, width) + DETAIL_ROOM <= self.frame.column_fit.room
+        {
+            shown.pop();
+            return self.fit_columns(&shown, width);
+        }
+        columns
+    }
+
+    /// Share `width` cells between the `shown` columns. Cells that are left go to columns whose
+    /// text is cut.
+    fn fit_columns(&self, shown: &[usize], width: usize) -> (Vec<(usize, usize)>, usize) {
+        let columns: Vec<&Column> = shown.iter().map(|i| &self.frame.columns[*i]).collect();
+        let (mut widths, gap) = table_widths(&columns, width);
+        if self.explaining_column().is_some() {
+            let used = widths.iter().sum::<usize>() + gap * widths.len().saturating_sub(1);
+            let mut spare = width.saturating_sub(used);
+            for ((index, column), width) in shown.iter().zip(columns).zip(&mut widths) {
+                let needed = self.widest(*index).max(terminal_width(&column.header));
+                let extra = needed.saturating_sub(*width).min(spare);
+                *width += extra;
+                spare -= extra;
+            }
+        }
+        (shown.iter().copied().zip(widths).collect(), gap)
+    }
+
+    /// The lines to keep below the rows for the texts of `column`.
+    fn detail_height(&self, column: usize, width: usize) -> usize {
+        if self.widest(column) <= width {
+            1
+        } else {
+            DETAIL_LINES
+        }
+    }
+
+    /// The highlighted row's text for the column that is left out for lack of room, and the
+    /// lines to keep for it.
+    fn table_detail(&self, width: usize) -> (Vec<MdLine>, usize) {
+        let (shown, _) = self.table_columns(width);
+        let left_out = |column: &usize| {
+            self.widest(*column) > 0 && shown.iter().all(|(index, _)| index != column)
+        };
+        let Some(column) = self.explaining_column().filter(left_out) else {
             return (vec![], 0);
-        }
-        let gap = usize::from(width >= count * 2 - 1);
-        let available = width.saturating_sub(gap * (count - 1));
-        if available == 0 {
-            return (vec![0; count], gap);
-        }
-        let mut widths: Vec<_> = self
-            .frame
-            .columns
-            .iter()
-            .map(|c| c.width.unwrap_or(1))
-            .collect();
-        let flexible = self.frame.columns.iter().position(|c| c.width.is_none());
-        if let Some(index) = flexible {
-            widths[index] = (available / 3).max(1);
-        }
-        if widths.iter().sum::<usize>() > available {
-            // Find the common ceiling in logarithmic time instead of removing
-            // thousands of cells individually on every measurement/render pass.
-            let capped = |index: usize, width: usize, ceiling: usize| {
-                width.min(ceiling).max(usize::from(Some(index) == flexible))
-            };
-            let mut low = 0;
-            let mut high = widths.iter().copied().max().unwrap_or(0);
-            while low < high {
-                let ceiling = low + (high - low).div_ceil(2);
-                let total: usize = widths
-                    .iter()
-                    .enumerate()
-                    .map(|(i, width)| capped(i, *width, ceiling))
-                    .sum();
-                if total <= available {
-                    low = ceiling;
-                } else {
-                    high = ceiling - 1;
-                }
-            }
-            let total: usize = widths
-                .iter()
-                .enumerate()
-                .map(|(i, width)| capped(i, *width, low))
-                .sum();
-            let mut remaining = available.saturating_sub(total);
-            for (i, width) in widths.iter_mut().enumerate() {
-                let reduced = capped(i, *width, low);
-                // The old largest-first loop shrank later columns first on ties.
-                let extra = usize::from(remaining > 0 && reduced == low && *width > reduced);
-                *width = reduced + extra;
-                remaining -= extra;
-            }
-        }
-        if let Some(index) = flexible {
-            widths[index] += available.saturating_sub(widths.iter().sum());
-        }
-        (widths, gap)
+        };
+        let height = self.detail_height(column, width);
+        let text = self
+            .selected_entry()
+            .filter(|_| !self.awaiting_source_selection())
+            .and_then(|entry| self.frame.table_cells.get(&entry.id)?.get(column));
+        let lines = text.map_or(vec![], |text| {
+            clipped_lines(&one_line(text), width, height)
+                .into_iter()
+                .map(|line| line.indent(2))
+                .collect()
+        });
+        (lines, height)
     }
 
     fn table_lines(&self, cells: &[String], width: usize, max_lines: usize) -> Vec<MdLine> {
-        let (widths, gap) = self.table_widths(width);
-        let columns: Vec<Vec<String>> = self
-            .frame
-            .columns
-            .iter()
-            .zip(&widths)
-            .enumerate()
-            .map(|(i, (column, width))| {
-                let width = *width;
-                if width == 0 {
-                    return vec![String::new()];
-                }
-                // Cells are plain text, never Markdown. Normalize permitted whitespace.
+        let (shown, gap) = self.table_columns(width);
+        // An explanation steps back behind the row that it explains.
+        let quiet = self.explaining_column();
+        let columns: Vec<(usize, usize, Vec<MdLine>)> = shown
+            .into_iter()
+            .map(|(index, width)| {
+                // Cells are plain text, never Markdown.
                 let text = cells
-                    .get(i)
-                    .cloned()
-                    .unwrap_or_default()
-                    .replace(['\n', '\t'], " ");
-                let limit = column.max_lines.min(max_lines).max(1);
-                let mut lines = if limit == 1 {
-                    vec![MdLine::plain(&text)]
-                } else {
-                    wrap_inline(&MdLine::plain(&text), width)
-                };
-                let truncated =
-                    lines.len() > limit || lines.iter().any(|l| terminal_width(&l.text) > width);
-                lines.truncate(limit);
-                if truncated && let Some(last) = lines.last_mut() {
-                    last.text = format!("{}…", take_columns(&last.text, width.saturating_sub(1)));
-                }
-                lines
-                    .into_iter()
-                    .map(|line| take_columns(&line.text, width))
-                    .collect()
+                    .get(index)
+                    .map(|text| one_line(text))
+                    .unwrap_or_default();
+                let limit = self.frame.columns[index].max_lines.min(max_lines).max(1);
+                (index, width, clipped_lines(&text, width, limit))
             })
             .collect();
-        let height = columns.iter().map(Vec::len).max().unwrap_or(1);
+        let height = columns.iter().map(|c| c.2.len()).max().unwrap_or(0).max(1);
         (0..height)
             .map(|line| {
-                let mut text = String::new();
-                for (i, (column, width)) in columns.iter().zip(&widths).enumerate() {
-                    if i > 0 {
-                        text.push_str(&" ".repeat(gap));
+                let mut row = MdLine::blank();
+                for (position, (index, width, lines)) in columns.iter().enumerate() {
+                    if position > 0 {
+                        append(&mut row, &MdLine::plain(" ".repeat(gap)));
                     }
-                    let cell = column.get(line).map(String::as_str).unwrap_or_default();
-                    text.push_str(cell);
-                    text.push_str(&" ".repeat(width.saturating_sub(terminal_width(cell))));
+                    let text = lines.get(line).map(|l| l.text.as_str()).unwrap_or_default();
+                    let cell = fit(text, *width, ' ');
+                    append(
+                        &mut row,
+                        &if quiet == Some(*index) {
+                            dim(&cell)
+                        } else {
+                            MdLine::plain(cell)
+                        },
+                    );
                 }
-                MdLine::plain(text)
+                row
             })
             .collect()
     }
@@ -2250,10 +2346,27 @@ impl CommandPalette {
         if let Some(agent) = self.agent_presentation(index) {
             return agent.lines(width, max_lines);
         }
-        let label = inline(&entry.label);
-        let mut lines = wrap_inline(&label, width);
+        let mut description = MdLine::blank();
+        if !entry.description.is_empty() {
+            description = inline(&entry.description).prepend(" — ", MdStyle::default());
+            for style in &mut description.styles {
+                style.dim = true;
+            }
+        }
+        // A command between the rows of a table wraps whole, as they do.
+        let table = !self.frame.columns.is_empty();
+        let mut label = inline(&entry.label);
+        let indent = 2.min(width.saturating_sub(1));
+        let mut wrap_at = width;
+        if table {
+            append(&mut label, &description);
+            if terminal_width(&label.text) > width {
+                wrap_at -= indent;
+            }
+        }
+        let mut lines = wrap_inline(&label, wrap_at);
         for line in lines.iter_mut().skip(1) {
-            *line = std::mem::take(line).indent(2.min(width.saturating_sub(1)));
+            *line = std::mem::take(line).indent(indent);
         }
         let truncated =
             lines.len() > max_lines || lines.iter().any(|line| line.text.width() > width);
@@ -2263,9 +2376,8 @@ impl CommandPalette {
                 last.text = take_columns(&last.text, width.saturating_sub(1));
                 last.styles.truncate(last.text.chars().count());
                 append(last, &MdLine::plain("…"));
-            } else if !entry.description.is_empty() {
-                append(last, &MdLine::plain(" — "));
-                append(last, &inline(&entry.description));
+            } else if !table {
+                append(last, &description);
             }
         }
         lines
@@ -2279,10 +2391,7 @@ impl CommandPalette {
     }
 
     fn has_visible_focus_marker(&self, layout: &CommandPaletteLayout) -> bool {
-        if self.frame.form().is_some()
-            || self.frame.text().is_some()
-            || self.frame.metadata.is_some()
-        {
+        if self.frame.form().is_some() || self.frame.text().is_some() {
             return false;
         }
         layout.result_rows.iter().enumerate().any(|(row, result)| {
@@ -2314,6 +2423,8 @@ impl CommandPalette {
                     .map(|c| c.max_lines)
                     .max()
                     .unwrap_or(1)
+            } else if !self.frame.columns.is_empty() {
+                COMMAND_LINES
             } else if self.agent_presentation(index).is_some() {
                 5
             } else {
@@ -2366,13 +2477,7 @@ impl CommandPalette {
             .page_rows
             .saturating_sub(usize::from(!self.frame.columns.is_empty()))
             .max(1);
-        let mut rows = self.wrapped_result_rows(capacity, self.frame.memo.result_width);
-        if self.frame.metadata.is_some() {
-            rows.retain(|row| {
-                matches!(row, ResultRow::Entry(index, _)
-                if self.in_focused_region(&self.frame.entries[self.frame.matches[*index]]))
-            });
-        }
+        let rows = self.wrapped_result_rows(capacity, self.frame.memo.result_width);
         if rows.is_empty() {
             return;
         }
@@ -2438,9 +2543,8 @@ impl CommandPalette {
             .unwrap_or(0);
         let first_fitting = (selected + 1).saturating_sub(capacity);
         let mut start = first_fitting;
-        if !self.frame.columns.is_empty()
-            && rows.len() > capacity
-            && let Some(anchor) = self.frame.table_top_entry.as_deref()
+        if rows.len() > capacity
+            && let Some(anchor) = self.frame.top_entry.as_deref()
             && let Some(top) = rows.iter().position(|row| {
                 matches!(row, ResultRow::Entry(index, 0)
                     if self.frame.entries[self.frame.matches[*index]].id == anchor)
@@ -2452,6 +2556,16 @@ impl CommandPalette {
             };
             // Keep the whole selection visible and fill the viewport near the end.
             start = top.clamp(first_fitting, selected_first.min(rows.len() - capacity));
+        }
+        // The highlight starts below the rows that only report something. Show those too.
+        let reports = |row: &ResultRow| match row {
+            ResultRow::Entry(index, _) => {
+                self.is_status(&self.frame.entries[self.frame.matches[*index]].id)
+            },
+            _ => true,
+        };
+        if first_fitting == 0 && rows[..start].iter().all(reports) {
+            start = 0;
         }
         let sticky_heading = |start: usize| {
             if !self.frame.columns.is_empty() {
@@ -2494,34 +2608,31 @@ impl CommandPalette {
         visible
     }
 
-    fn result_overflow(&self, visible: &[ResultRow]) -> Option<(usize, usize)> {
-        let visible_entries: std::collections::BTreeSet<_> = visible
-            .iter()
-            .filter_map(|row| match row {
-                ResultRow::Entry(index, _) => Some(*index),
-                _ => None,
-            })
-            .collect();
-        if visible_entries.is_empty() {
-            return None;
-        }
-        // Use display order, which can differ from match order for provider sections.
-        // Count each entry once, even if it wraps or appears in multiple sections.
+    /// The highlighted entry's place in the list and the number of entries, if `visible` leaves
+    /// some out.
+    fn list_position(&self, visible: &[ResultRow]) -> Option<(Option<usize>, usize)> {
+        let index = |row: &ResultRow| match row {
+            ResultRow::Entry(index, _) => Some(*index),
+            _ => None,
+        };
+        let visible: std::collections::BTreeSet<_> = visible.iter().filter_map(index).collect();
+        // Display order can differ from match order for provider sections. Count each entry
+        // once, even if it wraps or appears in several sections.
         let mut seen = std::collections::BTreeSet::new();
         let entries: Vec<_> = self
             .result_rows(1)
-            .into_iter()
-            .filter_map(|row| match row {
-                ResultRow::Entry(index, _) => Some(index),
-                _ => None,
-            })
+            .iter()
+            .filter_map(index)
             .filter(|index| seen.insert(*index))
             .collect();
-        let above = entries
+        if visible.is_empty() || visible.len() >= entries.len() {
+            return None;
+        }
+        let place = entries
             .iter()
-            .position(|index| visible_entries.contains(index))?;
-        let below = entries.len() - above - visible_entries.len();
-        (above > 0 || below > 0).then_some((above, below))
+            .position(|index| self.row_highlighted(&ResultRow::Entry(*index, 0)))
+            .map(|position| position + 1);
+        Some((place, entries.len()))
     }
 
     /// Lay the palette out for `surface` and keep what it measured, so paging keys and the
@@ -2535,15 +2646,15 @@ impl CommandPalette {
         surface: Viewport,
         arrow_fonts: bool,
     ) -> CommandPaletteLayout {
+        self.note_columns(surface);
         let (mut layout, memo) = self.measure(surface);
         self.frame.description_offset = memo.description_offset;
-        if let Some(top) = &memo.table_top_entry {
-            self.frame.table_top_entry = Some(top.clone());
+        if let Some(top) = &memo.top_entry {
+            self.frame.top_entry = Some(top.clone());
         }
         let PaletteFrame {
             mode,
             input,
-            error,
             busy,
             pending,
             ..
@@ -2553,10 +2664,7 @@ impl CommandPalette {
                 layout.rect,
                 layout.border,
                 input,
-                match error {
-                    Some(PaletteError::Message(message, _)) => Some(message),
-                    _ => None,
-                },
+                &layout.message_lines,
                 *busy || *pending,
                 arrow_fonts,
             ));
@@ -2565,181 +2673,282 @@ impl CommandPalette {
         layout
     }
 
+    fn cols(&self) -> usize {
+        // A page keeps the width of the pages under it, so the window does not jump.
+        self.frames
+            .iter()
+            .filter(|frame| frame.view != 0)
+            .chain([&self.frame])
+            .map(PaletteFrame::cols)
+            .max()
+            .unwrap_or(NARROW_COLS)
+    }
+
+    /// Fit a list into `max_rows`: as few rows as show everything.
+    fn fit_list(
+        &self,
+        max_rows: usize,
+        border: usize,
+        width: usize,
+        description: usize,
+        detail: usize,
+    ) -> PageFit {
+        let header = usize::from(!self.frame.columns.is_empty());
+        let fit = |rows: usize, description: usize| PageFit {
+            rows,
+            description,
+            options: body_rows(rows, border).saturating_sub(description),
+            ..PageFit::default()
+        };
+        // On a short surface the description scrolls and the rows keep most of the room.
+        let shared = |rows: usize| {
+            let shown = rows.saturating_sub(7).min(rows / 3).max(1);
+            fit(
+                rows,
+                shown
+                    .min(body_rows(rows, border).saturating_sub(1))
+                    .min(description),
+            )
+        };
+        let most = shared(max_rows);
+        let required = self
+            .wrapped_result_rows(most.options.saturating_sub(header), width)
+            .len()
+            .max(1)
+            + header
+            + detail;
+        let rows = (required + description + 5).max(max_rows.min(6));
+        if rows <= max_rows {
+            return fit(rows, description);
+        }
+        (max_rows.min(6)..=max_rows)
+            .map(shared)
+            .find(|fit| required <= fit.options && fit.description >= most.description)
+            .unwrap_or(most)
+    }
+
+    /// The columns and the most rows that the page can cover on `surface`, and its border.
+    fn bounds(&self, surface: Viewport) -> (usize, usize, usize) {
+        let cols = surface.cols.min(self.cols());
+        let compact = self.is_compact();
+        let most = if compact {
+            3
+        } else if !matches!(self.frame.mode, PaletteMode::List { form: None, .. }) {
+            PAGE_ROWS
+        } else if self.frame.columns.is_empty() {
+            (surface.rows * 3 / 5).max(1)
+        } else {
+            // A table is a page of its own, and needs more of a short terminal to be useful.
+            (surface.rows * 4 / 5).max(TABLE_ROWS)
+        };
+        let max_rows = most.min(surface.rows);
+        let border = usize::from(cols >= 3 && (max_rows >= 4 || (max_rows == 3 && compact)));
+        (cols, max_rows, border)
+    }
+
+    /// The lines of the description on a page with `width` cells inside its border.
+    fn description_lines(&self, width: usize) -> Vec<MdLine> {
+        if self.frame.description.is_empty() {
+            return vec![];
+        }
+        md::render(&self.frame.description, width, Options::compact())
+    }
+
+    /// Prepare the columns of a table for `surface`.
+    fn note_columns(&mut self, surface: Viewport) {
+        if self.frame.columns.is_empty() {
+            return;
+        }
+        let (cols, max_rows, border) = self.bounds(surface);
+        let description = self
+            .description_lines(cols.saturating_sub(2 * border))
+            .len();
+        let fit = &mut self.frame.column_fit;
+        fit.room = body_rows(max_rows, border).saturating_sub(description);
+        if fit.cols != cols {
+            // Every column moves now, so only the rows on screen count. A column that has shown
+            // a text still stays.
+            fit.cols = cols;
+            for widest in &mut fit.widest {
+                *widest = (*widest).min(1);
+            }
+            self.frame.note_cells();
+        }
+    }
+
     /// The layout for `surface` and what it measured, without changing the palette. `layout`
     /// adds an agent view's own layout, which can move the agent's scroll position.
     fn measure(&self, surface: Viewport) -> (CommandPaletteLayout, LayoutMemo) {
-        let expanded = !self.frame.columns.is_empty()
-            || self.frame.metadata.is_some()
-            || !self.frame.description.is_empty()
-            || self.frame.text().is_some()
-            || self.frame.agent().is_some();
-        let cols = surface.cols.min(if expanded { 110 } else { 74 });
-        let fit_results = !self.is_compact()
-            && self.frame.form().is_none()
-            && self.frame.text().is_none()
-            && self.frame.agent().is_none();
-        let max_rows = if fit_results {
-            (surface.rows * 3 / 5).max(1).min(surface.rows)
-        } else {
-            surface.rows.min(if expanded {
-                36
-            } else if self.is_compact() {
-                3
-            } else {
-                11
-            })
+        let (cols, max_rows, border) = self.bounds(surface);
+        let compact = self.is_compact();
+        let list = matches!(self.frame.mode, PaletteMode::List { form: None, .. });
+        let width = cols.saturating_sub(2 * border);
+        let description_lines = self.description_lines(width);
+        let description_total = description_lines.len();
+        let text_lines = match self.frame.text() {
+            Some(view) if !view.text.is_empty() => {
+                md::render(&view.text, width, Options::compact())
+            },
+            _ => vec![],
         };
-        let border =
-            usize::from(cols >= 3 && (max_rows >= 4 || (max_rows == 3 && self.is_compact())));
-        let description_lines = if self.frame.description.is_empty() {
-            vec![]
-        } else {
-            md::render(
-                &self.frame.description,
-                cols.saturating_sub(2 * border),
-                Options::compact(),
-            )
+        let form = self.frame.form();
+        let confirmation = form.is_some_and(|form| form.confirmation);
+        let (help_lines, help_height) = form.map_or((vec![], 0), |form| form.help(width));
+        let help_total = help_lines.len();
+        let (mut detail_lines, mut detail_rows) = (vec![], 0);
+        let has_description = usize::from(description_total > 0);
+        let has_help = usize::from(help_height > 0);
+        let fit = match &self.frame.mode {
+            PaletteMode::Agent(_) => PageFit {
+                rows: max_rows,
+                options: body_rows(max_rows, border),
+                ..PageFit::default()
+            },
+            PaletteMode::Text(_) => fit_page(
+                max_rows,
+                border,
+                description_total,
+                0,
+                text_lines.len().max(1),
+                has_description,
+            ),
+            PaletteMode::List {
+                form: Some(form), ..
+            } => fit_page(
+                max_rows,
+                border,
+                description_total,
+                help_height,
+                form.rows(),
+                has_description + has_help + usize::from(form.has_gap()),
+            ),
+            PaletteMode::List { form: None, .. } if compact => PageFit {
+                rows: max_rows,
+                options: body_rows(max_rows, border),
+                ..PageFit::default()
+            },
+            PaletteMode::List { form: None, .. } => {
+                let (lines, height) = self.table_detail(width.saturating_sub(2));
+                if height > 0 {
+                    detail_lines = lines;
+                    // A blank line keeps it apart from the rows.
+                    detail_rows = height + 1;
+                }
+                self.fit_list(max_rows, border, width, description_total, detail_rows)
+            },
         };
-        let mut metadata_lines = self
-            .frame
-            .metadata
-            .as_ref()
-            .map(|text| md::render(text, cols.saturating_sub(2 * border), Options::compact()))
-            .unwrap_or_default();
-        let content_heights = |rows: usize| {
-            let content_end = rows.saturating_sub(border + usize::from(rows >= 5));
-            let description_y = border + 1 + usize::from(rows >= 6);
-            let description_height = rows
-                .saturating_sub(7)
-                .min(rows / 3)
-                .max(1)
-                .min(content_end.saturating_sub(description_y).saturating_sub(1))
-                .min(description_lines.len());
-            let metadata_height = if self.frame.metadata.is_some() {
-                rows.saturating_sub(7 + description_height).min(rows / 3)
-            } else {
-                0
-            };
-            let options_rows =
-                content_end.saturating_sub(description_y + description_height + metadata_height);
-            (description_height, metadata_height, options_rows)
-        };
-        let rows = if fit_results {
-            // Measure at the cap so shrinking does not hide wrapped lines or detail text.
-            let (description_rows, metadata_rows, capacity) = content_heights(max_rows);
-            let required = self
-                .wrapped_result_rows(
-                    capacity.saturating_sub(usize::from(!self.frame.columns.is_empty())),
-                    cols.saturating_sub(2 * border),
-                )
-                .len()
-                .saturating_add(usize::from(!self.frame.columns.is_empty()))
-                .max(1);
-            let metadata_rows = metadata_rows.min(metadata_lines.len());
-            (max_rows.min(6)..=max_rows)
-                .find(|rows| {
-                    let (description_height, metadata_height, capacity) = content_heights(*rows);
-                    required <= capacity
-                        && description_height >= description_rows
-                        && metadata_height >= metadata_rows
-                })
-                .unwrap_or(max_rows)
-        } else {
-            max_rows
-        };
-        let (description_height, metadata_height, options_rows) = content_heights(rows);
-        let rect = CellRect {
+        let rows = fit.rows;
+        let top = (surface.rows / 10).min(surface.rows - rows);
+        let mut rect = CellRect {
             x: surface.x + (surface.cols - cols) / 2,
-            y: surface.y + (surface.rows / 10).min(surface.rows - rows),
+            y: surface.y + top,
             cols,
             rows,
         };
         let input_y = rect.y + border;
-        let footer_y = (rows >= 5).then_some(rect.y + rows.saturating_sub(border + 1));
-        let description_y = input_y + 1 + usize::from(rows >= 6);
-        let description_total = description_lines.len();
+        let has_footer = rows >= 5;
+        let last = (rect.y + rows).saturating_sub(border + 1);
+        // A list can be a single row, which must stay in view when its action fails. A long
+        // message gets rows of its own below it, and covers rows only where there are none.
+        let below = if list { surface.rows - top - rows } else { 0 };
+        let room = last.saturating_sub(input_y) + below;
+        // A page too small for a footer also says what happened, until the next key.
+        let message_lines = if room > 0 && (has_footer || self.frame.message_unread) {
+            let padding = match self.frame.mode {
+                PaletteMode::Agent(_) => agent::padding(width),
+                _ => 0,
+            };
+            self.message_lines(width - 2 * padding, room)
+        } else {
+            vec![]
+        };
+        let added = message_lines
+            .len()
+            .saturating_sub(usize::from(has_footer))
+            .min(below);
+        rect.rows += added;
+        let footer_y = (has_footer || !message_lines.is_empty()).then_some(last + added);
+        let gap = |present: usize| usize::from(fit.spaced && present > 0);
+        let form_gap = fit.spaced && form.is_some_and(Form::has_gap);
+        let options_rows = (fit.options + usize::from(form_gap)).saturating_sub(detail_rows);
+        let body_y = input_y + 1 + usize::from(rows >= 6);
+        let (description_y, help_y, options_y);
+        // The question of a confirmation comes first, and the help of a field last.
+        if confirmation {
+            help_y = body_y;
+            description_y = help_y + fit.help + gap(has_help.min(has_description));
+            options_y = description_y + fit.description + gap(has_help.max(has_description));
+        } else {
+            description_y = body_y;
+            options_y = description_y + fit.description + gap(has_description);
+            help_y = options_y + options_rows + gap(has_help);
+        }
         let description_offset = self
             .frame
             .description_offset
-            .min(description_lines.len().saturating_sub(description_height));
-        let description_lines = description_lines
-            .into_iter()
-            .skip(description_offset)
-            .take(description_height)
-            .collect::<Vec<_>>();
-        let metadata_y = description_y + description_lines.len();
-        let metadata_total = metadata_lines.len();
-        let offset = self
+            .min(description_total.saturating_sub(fit.description));
+        let help_offset = self
             .frame
-            .metadata_offset
-            .min(metadata_lines.len().saturating_sub(metadata_height));
-        metadata_lines = metadata_lines
-            .into_iter()
-            .skip(offset)
-            .take(metadata_height)
-            .collect();
-        let options_y = metadata_y + metadata_height;
-        let (text_lines, text_offset) = self.frame.text().map_or((vec![], 0), |view| {
-            let lines = md::render(
-                &view.text,
-                cols.saturating_sub(2 * border),
-                Options::compact(),
-            );
-            let offset = view.offset.min(lines.len().saturating_sub(options_rows));
-            (lines, offset)
+            .help_offset
+            .min(help_total.saturating_sub(fit.help));
+        let text_total = text_lines.len();
+        let text_offset = self.frame.text().map_or(0, |view| {
+            view.offset.min(text_total.saturating_sub(options_rows))
         });
-        let result_width = cols.saturating_sub(2 * border);
-        let result_rows = self.visible_result_rows(options_rows, result_width);
-        let table_top_entry = if self.frame.columns.is_empty() {
-            None
-        } else {
-            result_rows.iter().find_map(|row| match row {
-                ResultRow::Entry(index, 0) => {
-                    Some(self.frame.entries[self.frame.matches[*index]].id.clone())
-                },
-                _ => None,
-            })
+        let window = |lines: Vec<MdLine>, offset: usize, rows: usize| -> Vec<MdLine> {
+            lines.into_iter().skip(offset).take(rows).collect()
         };
+        let result_rows = self.visible_result_rows(options_rows, width);
+        let top_entry = result_rows.iter().find_map(|row| match row {
+            ResultRow::Entry(index, 0) => {
+                Some(self.frame.entries[self.frame.matches[*index]].id.clone())
+            },
+            _ => None,
+        });
         let memo = LayoutMemo {
-            result_width,
+            result_width: width,
             page_rows: options_rows,
-            text_rows: text_lines.len(),
+            text_rows: text_total,
             description_offset,
-            description_rows: description_height,
+            description_rows: fit.description,
             description_total,
-            metadata_rows: metadata_height,
-            metadata_total,
-            table_top_entry,
+            help_rows: fit.help,
+            help_total,
+            top_entry,
         };
-        let result_overflow = if footer_y.is_some() && self.frame.agent().is_none() {
-            self.result_overflow(&result_rows)
+        let list_position = if footer_y.is_some() && list {
+            self.list_position(&result_rows)
         } else {
             None
         };
+        let named_table = self.frame.view != 0 && !self.frame.columns.is_empty();
         let layout = CommandPaletteLayout {
             agent: None,
             rect,
-            metadata_lines,
-            metadata_y,
-            description_lines,
+            message_lines,
+            help_lines: window(help_lines, help_offset, fit.help),
+            help_y,
+            help_total,
+            detail_lines,
+            detail_y: options_y + options_rows + 1,
+            description_lines: window(description_lines, description_offset, fit.description),
             description_y,
             border,
             input_y,
             options_y,
             options_rows,
-            first_option: (self.selection() + 1).saturating_sub(options_rows),
+            first_option: form.map_or(0, |form| {
+                (form.line_of(form.selected, form_gap) + 1).saturating_sub(options_rows)
+            }),
+            form_gap,
             footer_y,
-            picker_heading_y: (self.frame.picker.is_some()
-                && self.frame.form().is_none()
-                && rows >= 6)
+            title_y: (list && rows >= 6 && (self.frame.picker.is_some() || named_table))
                 .then_some(input_y + 1),
             result_rows,
-            result_overflow,
-            text_lines: text_lines
-                .into_iter()
-                .skip(text_offset)
-                .take(options_rows)
-                .collect(),
+            list_position,
+            text_lines: window(text_lines, text_offset, options_rows),
+            text_offset,
+            text_total,
             description_offset,
             description_total,
         };
@@ -2753,6 +2962,7 @@ impl CommandPalette {
         if !layout.rect.contains(position.column(), y) {
             return Outcome::None;
         }
+        self.note_input();
         let PaletteFrame { mode, input, .. } = &mut self.frame;
         if let (PaletteMode::Agent(agent), Some(agent_layout)) = (mode, &layout.agent) {
             let content = CellRect {
@@ -2774,31 +2984,55 @@ impl CommandPalette {
                 input,
             );
         }
-        if (layout.options_y..layout.options_y + layout.options_rows).contains(&y) {
-            let index = layout.first_option + y - layout.options_y;
-            if let Some(form) = self.frame.form_mut() {
-                if index < form.rows() {
-                    form.selected = index;
-                }
-            } else if let Some(row) = layout.result_rows.get(y - layout.options_y) {
-                if self.is_unsearched_root() && row.selectable() {
-                    self.frame.browsing = true;
-                }
-                self.select_row(row);
-                if self.frame.metadata.is_some()
-                    && let ResultRow::Entry(index, _) = row
-                {
-                    self.frame.metadata_focus = if self.frame.entries[self.frame.matches[*index]]
-                        .id
-                        .contains("event:")
-                    {
-                        1
-                    } else {
-                        2
-                    };
-                }
-            }
+        let Some(x) = layout.content_column(position.column()) else {
+            return Outcome::None;
+        };
+        // The message leaves with this click, so the rows under it were not there to click.
+        if layout.message_line(y).is_some() {
+            return Outcome::None;
         }
+        let clicked = self.with_form(|form, _| {
+            let row = layout.form_row_at(form, y)?;
+            Some(form.click(row, x, layout.content_width()))
+        });
+        match clicked {
+            Some(Some(event)) => {
+                self.frame.help_offset = 0;
+                return self.form_outcome(event);
+            },
+            Some(None) => return Outcome::None,
+            None => {},
+        }
+        if self.frame.text().is_some() {
+            return Outcome::None;
+        }
+        if y == layout.input_y {
+            let input = &mut self.frame.input;
+            if x >= QUERY_PROMPT.len() {
+                let cursor = column_to_cursor(
+                    QUERY_PROMPT,
+                    input.get_text(),
+                    input.get_cursor_position(),
+                    layout.content_width(),
+                    x,
+                );
+                input.set_cursor_position(cursor);
+            }
+            return Outcome::None;
+        }
+        let Some(row) = y
+            .checked_sub(layout.options_y)
+            .and_then(|row| layout.result_rows.get(row))
+        else {
+            return Outcome::None;
+        };
+        if self.row_highlighted(row) {
+            return self.choose();
+        }
+        if self.is_unsearched_root() && row.selectable() {
+            self.frame.browsing = true;
+        }
+        self.select_row(row);
         Outcome::None
     }
 
@@ -2814,31 +3048,15 @@ impl CommandPalette {
                     )
                 });
         }
-        if layout.rect.is_empty()
-            || self.frame.text().is_some()
-            || self.frame.busy
-            || (self.frame.form().is_none()
-                && self.frame.metadata.is_some()
-                && self.frame.metadata_focus == 0)
-        {
+        if layout.rect.is_empty() || self.frame.text().is_some() || self.frame.busy {
             return None;
         }
         if let Some(form) = self.frame.form() {
-            let field = form.fields.get(form.selected)?;
-            let FieldValue::Text(input) = &field.value else {
-                return None;
-            };
-            let y = layout.options_y + form.selected.saturating_sub(layout.first_option);
-            if y >= layout.options_y + layout.options_rows {
-                return None;
-            }
-            let (_, column) = viewport(
-                &format!("{}: ", inline(&field.label).text),
-                input.get_text(),
-                input.get_cursor_position(),
-                layout.rect.cols.saturating_sub(2 * layout.border),
-            );
-            return Some((layout.rect.x + layout.border + column, y));
+            let column = form.cursor(layout.content_width())?;
+            let line = form.line_of(form.selected, layout.form_gap);
+            let y = layout.options_y + line.saturating_sub(layout.first_option);
+            return (layout.form_row_at(form, y) == Some(form.selected))
+                .then_some((layout.rect.x + layout.border + column, y));
         }
         let (_, column) = self.input_line(layout);
         Some((layout.rect.x + layout.border + column, layout.input_y))
@@ -2846,149 +3064,40 @@ impl CommandPalette {
 
     fn input_line(&self, layout: &CommandPaletteLayout) -> (String, usize) {
         viewport(
-            "> ",
+            QUERY_PROMPT,
             self.frame.input.get_text(),
             self.frame.input.get_cursor_position(),
-            layout.rect.cols.saturating_sub(2 * layout.border),
+            layout.content_width(),
         )
     }
 
-    /// The input row: the query, or a form's or text view's title.
-    fn input_text(&self, layout: &CommandPaletteLayout) -> String {
-        match &self.frame.mode {
+    /// The input row: the query, or the title of a form or a document.
+    fn input_text(&self, layout: &CommandPaletteLayout) -> MdLine {
+        let title = match &self.frame.mode {
+            // The question is the page. Without room for it, it takes the place of the title.
             PaletteMode::List {
                 form: Some(form), ..
-            } => form.title.clone(),
-            PaletteMode::Text(_) => self.frame.title.clone().unwrap_or_default(),
-            _ => self.input_line(layout).0,
+            } if form.confirmation && !layout.help_lines.is_empty() => "Confirm",
+            PaletteMode::List {
+                form: Some(form), ..
+            } => &form.title,
+            PaletteMode::Text(_) => self.frame.title.as_deref().unwrap_or_default(),
+            _ => return MdLine::plain(self.input_line(layout).0),
+        };
+        let mut title = inline(title);
+        title
+            .styles
+            .resize(title.text.chars().count(), MdStyle::default());
+        for style in &mut title.styles {
+            style.bold = true;
         }
-    }
-
-    fn footer_help(&self, layout: &CommandPaletteLayout, width: usize) -> String {
-        if self.frame.busy {
-            return [
-                "Working…  Esc stops waiting",
-                "Esc stops waiting",
-                "Working…",
-            ]
-            .into_iter()
-            .find(|hint| terminal_width(hint) <= width)
-            .unwrap_or("…")
-            .into();
-        }
-        let form = self.frame.form();
-        let help = if form.is_some_and(|f| f.confirmation) {
-            "↑↓ Select  Enter Choose  PgUp/PgDn Details  Esc Back"
-        } else if self.frame.metadata.is_some() && form.is_none() {
-            "Tab Metadata/Timeline/Actions · ↑↓ PgUp/PgDn · Enter Open · Esc Back"
-        } else if self.frame.text().is_some() {
-            "↑↓ Scroll  PgUp/PgDn Page  Home/End  Esc Back"
-        } else if form.is_some() && self.frame.metadata.is_some() {
-            "Tab/↑↓ Fields  Enter Submit  PgUp/PgDn Details  Esc Back"
-        } else if form.is_some() {
-            "Tab/↑↓/Ctrl+n/p Fields  Enter Submit  Esc Back"
-        } else if self
-            .selected_entry()
-            .is_some_and(|entry| entry.kind == EntryKind::Agent)
-        {
-            "↑↓ Select · Enter Info · Ctrl+Enter Focus · Esc Back"
-        } else if self.selection_required() && !self.frame.matches.is_empty() {
-            "Selection is gone · Select again  ↑↓/Ctrl+n/p Select  Esc Back"
-        } else if self.theme_picker() {
-            "↑↓ Preview · Enter Save · Esc Back"
-        } else if self.frame.picker.is_some() || self.frame.view != 0 {
-            "↑↓/Ctrl+n/p Select  Enter Choose  Esc Back"
-        } else {
-            "↑↓/Ctrl+n/p Select  Enter Choose  Esc Close"
-        };
-        let help = if self.is_first_page() {
-            help.replace("Esc Back", "Esc Close")
-        } else {
-            help.to_owned()
-        };
-        let help = if layout.description_total > layout.description_lines.len() {
-            format!(
-                "Alt+PgUp/Dn Desc {}–{}/{} · {help}",
-                layout.description_offset + 1,
-                layout.description_offset + layout.description_lines.len(),
-                layout.description_total
-            )
-        } else {
-            help
-        };
-        let help = if let Some((above, below)) = layout.result_overflow {
-            format!("↑ {above} above · ↓ {below} below · {help}")
-        } else {
-            help
-        };
-        let legend = " · ⌖ focused pane";
-        if self.has_visible_focus_marker(layout)
-            && terminal_width(&help) + terminal_width(legend) <= width
-        {
-            format!("{help}{legend}")
-        } else {
-            help
-        }
-    }
-
-    /// One row of an open form: a field, Cancel, the submit button or an extra action.
-    fn form_row(&self, form: &Form, index: usize, width: usize) -> RowContent {
-        let is_selected = index == form.selected;
-        let mut row = RowContent {
-            style: if is_selected {
-                RowStyle::Selected
-            } else {
-                RowStyle::Fill
-            },
-            ..RowContent::default()
-        };
-        row.text = if let Some(field) = form.fields.get(index) {
-            row.markdown = inline(&field.label);
-            match &field.value {
-                FieldValue::Text(input) => {
-                    viewport(
-                        &format!("{}: ", row.markdown.text),
-                        input.get_text(),
-                        input.get_cursor_position(),
-                        width,
-                    )
-                    .0
-                },
-                FieldValue::Choice { .. } => format!(
-                    "{}: ‹ {} ›{}",
-                    row.markdown.text,
-                    field.text_value(),
-                    if is_selected && !self.frame.choice_input.get_text().is_empty() {
-                        format!(" (search: {})", self.frame.choice_input.get_text())
-                    } else {
-                        String::new()
-                    }
-                ),
-            }
-        } else if form.confirmation && index == form.fields.len() {
-            "Cancel".into()
-        } else if index == form.fields.len() + usize::from(form.confirmation) {
-            row.markdown = inline(&form.submit);
-            row.markdown.text.clone()
-        } else {
-            row.markdown = inline(
-                form.actions
-                    .get(index - form.fields.len() - 1 - usize::from(form.confirmation))
-                    .map(|a| a.1.as_str())
-                    .unwrap_or_default(),
-            );
-            row.markdown.text.clone()
-        };
-        row
+        clip_line(title, layout.content_width())
     }
 
     /// One row of the result list at terminal row `y`.
     fn list_row(&self, layout: &CommandPaletteLayout, y: usize, width: usize) -> RowContent {
         let row = layout.result_rows.get(y - layout.options_y);
-        let is_selected = row.is_some_and(|row| self.row_selected(row))
-            && !self.awaiting_source_selection()
-            // Enter chooses nothing here.
-            && !self.is_unsearched_root();
+        let is_selected = row.is_some_and(|row| self.row_highlighted(row));
         let mut content = RowContent {
             style: if is_selected {
                 RowStyle::Selected
@@ -3037,8 +3146,8 @@ impl CommandPalette {
                     .cloned()
                     .unwrap_or_default()
                     .prepend(&prefix, MdStyle::default());
-                let label = take_columns(&content.markdown.text, label_width);
-                content.markdown.styles.truncate(label.chars().count());
+                content.markdown = clip_line(content.markdown, label_width);
+                let label = content.markdown.text.clone();
                 let indent = if *line == 0 {
                     prefix.chars().count()
                 } else {
@@ -3065,13 +3174,73 @@ impl CommandPalette {
                         .any(|e| e.kind == EntryKind::Project)
                 {
                     "No projects".into()
-                } else {
+                } else if self.frame.pending {
+                    "Loading…".into()
+                } else if self.query().trim().is_empty() {
                     "No matches".into()
+                } else {
+                    content.markdown = clip_line(MdLine::plain(no_matches(self.query())), width);
+                    content.markdown.text.clone()
                 }
             },
             None => String::new(),
         };
         content
+    }
+
+    /// What the terminal row `y` inside the border shows.
+    fn row_content(&self, layout: &CommandPaletteLayout, y: usize, width: usize) -> RowContent {
+        let line = |lines: &[MdLine], first: usize| {
+            y.checked_sub(first)
+                .and_then(|line| lines.get(line))
+                .cloned()
+        };
+        if y == layout.input_y {
+            return RowContent::markdown(self.input_text(layout));
+        }
+        if let Some(message) = layout.message_line(y) {
+            return RowContent::markdown(message.clone());
+        }
+        if Some(y) == layout.footer_y {
+            return RowContent::text(self.footer_help(layout, width)).heading();
+        }
+        if Some(y) == layout.title_y {
+            let title = match self.frame.picker {
+                Some(kind) => MdLine::plain(kind.parent_label().unwrap_or_default()),
+                None => inline(self.frame.title.as_deref().unwrap_or_default()),
+            };
+            return RowContent::markdown(clip_line(title, width)).heading();
+        }
+        if let Some(line) = line(&layout.description_lines, layout.description_y) {
+            return RowContent::markdown(line).heading();
+        }
+        if let Some(line) = line(&layout.help_lines, layout.help_y) {
+            let help = RowContent::markdown(line);
+            // The question of a confirmation is not a side note.
+            return if self.frame.form().is_some_and(|form| form.confirmation) {
+                help
+            } else {
+                help.heading()
+            };
+        }
+        if let Some(line) = line(&layout.detail_lines, layout.detail_y) {
+            return RowContent::markdown(line).heading();
+        }
+        if !(layout.options_y..layout.options_y + layout.options_rows).contains(&y) {
+            return RowContent::default();
+        }
+        match &self.frame.mode {
+            PaletteMode::Text(_) => {
+                RowContent::markdown(line(&layout.text_lines, layout.options_y).unwrap_or_default())
+            },
+            PaletteMode::List {
+                form: Some(form), ..
+            } => layout
+                .form_row_at(form, y)
+                .map(|row| form.row_content(row, width))
+                .unwrap_or_default(),
+            _ => self.list_row(layout, y, width),
+        }
     }
 
     pub fn chunks(&self, layout: &CommandPaletteLayout, style: &Style) -> Vec<CharacterChunk> {
@@ -3101,192 +3270,77 @@ impl CommandPalette {
         let width = rect.cols - 2 * layout.border;
         (rect.y..rect.y + rect.rows)
             .map(|y| {
-                let mut markdown = MdLine::blank();
-                let mut selected_agent = false;
-                let mut shortcut_start = usize::MAX;
-                let mut label_span = 0..usize::MAX;
-                let (text, styles) = if layout.border == 1 && y == rect.y {
-                    (
-                        format!(
-                            "╭{}╮",
-                            fit(
-                                &if self.frame.form().is_some_and(|f| f.confirmation) {
-                                    " Confirm · PgUp/PgDn scroll details ".into()
-                                } else if self.frame.metadata.is_some()
-                                    && self.frame.form().is_none()
-                                {
-                                    format!(
-                                        " Agent info · {} ",
-                                        ["Metadata", "Timeline", "Actions"]
-                                            [self.frame.metadata_focus as usize]
-                                    )
-                                } else {
-                                    format!(
-                                        " Do · Project: {} ",
-                                        self.current_project.as_deref().unwrap_or("None")
-                                    )
-                                },
-                                width,
-                                '─'
-                            )
-                        ),
-                        border.clone(),
-                    )
-                } else if layout.border == 1 && y == rect.y + rect.rows - 1 {
-                    (format!("╰{}╯", "─".repeat(width)), border.clone())
-                } else {
-                    let (text, styles) = if y == layout.input_y {
-                        (self.input_text(layout), fill.clone())
-                    } else if Some(y) == layout.picker_heading_y {
-                        (
-                            self.frame
-                                .picker
-                                .and_then(EntryKind::parent_label)
-                                .unwrap_or_default()
-                                .into(),
-                            heading.clone(),
-                        )
-                    } else if Some(y) == layout.footer_y {
-                        (
-                            self.frame
-                                .error
-                                .as_ref()
-                                .map(|error| error.footer(width))
-                                .unwrap_or_else(|| self.footer_help(layout, width)),
-                            if self.frame.error.is_some() {
-                                fill.clone()
-                            } else {
-                                heading.clone()
-                            },
-                        )
-                    } else if (layout.description_y..layout.metadata_y).contains(&y) {
-                        (
-                            {
-                                markdown = layout
-                                    .description_lines
-                                    .get(y - layout.description_y)
-                                    .cloned()
-                                    .unwrap_or_default();
-                                markdown.text.clone()
-                            },
-                            heading.clone(),
-                        )
-                    } else if (layout.metadata_y..layout.options_y).contains(&y) {
-                        (
-                            {
-                                markdown = layout
-                                    .metadata_lines
-                                    .get(y - layout.metadata_y)
-                                    .cloned()
-                                    .unwrap_or_default();
-                                markdown.text.clone()
-                            },
-                            if self.frame.metadata_focus == 0 {
-                                fill.clone()
-                            } else {
-                                heading.clone()
-                            },
-                        )
-                    } else if (layout.options_y..layout.options_y + layout.options_rows)
-                        .contains(&y)
-                    {
-                        let row = match &self.frame.mode {
-                            PaletteMode::Text(_) => RowContent::markdown(
-                                layout
-                                    .text_lines
-                                    .get(y - layout.options_y)
-                                    .cloned()
-                                    .unwrap_or_default(),
-                            ),
-                            PaletteMode::List {
-                                form: Some(form), ..
-                            } => self.form_row(
-                                form,
-                                layout.first_option + y - layout.options_y,
-                                width,
-                            ),
-                            _ => self.list_row(layout, y, width),
-                        };
-                        markdown = row.markdown;
-                        selected_agent = row.selected_agent;
-                        shortcut_start = row.shortcut_start;
-                        label_span = row.label_span;
-                        (
-                            row.text,
-                            match row.style {
-                                RowStyle::Selected => selected.clone(),
-                                RowStyle::Heading => heading.clone(),
-                                RowStyle::Fill => fill.clone(),
-                            },
-                        )
-                    } else {
-                        (String::new(), fill.clone())
-                    };
-                    let text = if (y == layout.input_y
-                        && matches!(
-                            self.frame.mode,
-                            PaletteMode::Text(_) | PaletteMode::List { form: Some(_), .. }
-                        ))
-                        || (Some(y) == layout.footer_y && self.frame.error.is_some())
-                    {
-                        markdown = inline(&text);
-                        markdown.text.clone()
-                    } else {
-                        text
-                    };
-                    let text_len = text.chars().count();
-                    label_span.end = label_span.end.min(text_len);
-                    let text = fit(
-                        &text
-                            .chars()
-                            .map(|c| if c.is_control() { ' ' } else { c })
-                            .collect::<String>(),
-                        width,
-                        ' ',
+                let frame = if layout.border == 0 {
+                    None
+                } else if y == rect.y {
+                    let title = format!(
+                        " Do · Project: {} ",
+                        self.current_project.as_deref().unwrap_or("None")
                     );
-                    // Semantic spaces cover backing glyphs; alignment and fill stay translucent.
-                    let text_styles: RcCharacterStyles = styles
-                        .background(Some(match styles.background {
-                            None | Some(AnsiCode::Reset) => {
-                                style.colors.text_unselected.background.into()
-                            },
-                            Some(background) => background,
-                        }))
-                        .into();
-                    let subtle: RcCharacterStyles = text_styles.dim(Some(AnsiCode::On)).into();
-                    let mut characters = Vec::new();
-                    if layout.border == 1 {
-                        characters.push(TerminalCharacter::new_styled('│', border.clone()));
-                    }
-                    characters.extend(text.chars().enumerate().map(|(index, c)| {
-                        TerminalCharacter::new_styled(
-                            c,
-                            paint_markdown_with_selection(
-                                if (shortcut_start..text_len).contains(&index) {
-                                    subtle.clone()
-                                } else if label_span.contains(&index) {
-                                    text_styles.clone()
-                                } else {
-                                    styles.clone()
-                                },
-                                markdown.styles.get(index).copied().unwrap_or_default(),
-                                style,
-                                selected_agent,
-                            ),
-                        )
-                    }));
-                    if layout.border == 1 {
-                        characters.push(TerminalCharacter::new_styled('│', border.clone()));
-                    }
-                    return CharacterChunk::new(characters, rect.x, y);
+                    Some(format!("╭{}╮", fit(&title, width, '─')))
+                } else if y == rect.y + rect.rows - 1 {
+                    Some(format!("╰{}╯", "─".repeat(width)))
+                } else {
+                    None
                 };
-                CharacterChunk::new(
-                    text.chars()
-                        .map(|c| TerminalCharacter::new_styled(c, styles.clone()))
-                        .collect(),
-                    rect.x,
-                    y,
-                )
+                if let Some(frame) = frame {
+                    let characters = frame
+                        .chars()
+                        .map(|c| TerminalCharacter::new_styled(c, border.clone()))
+                        .collect();
+                    return CharacterChunk::new(characters, rect.x, y);
+                }
+                let row = self.row_content(layout, y, width);
+                let styles = match row.style {
+                    RowStyle::Selected => selected.clone(),
+                    RowStyle::Heading => heading.clone(),
+                    RowStyle::Fill => fill.clone(),
+                };
+                let text_len = row.text.chars().count();
+                let label_span = row.label_span.start..row.label_span.end.min(text_len);
+                let text = fit(
+                    &row.text
+                        .chars()
+                        .map(|c| if c.is_control() { ' ' } else { c })
+                        .collect::<String>(),
+                    width,
+                    ' ',
+                );
+                // Semantic spaces cover backing glyphs; alignment and fill stay translucent.
+                let text_styles: RcCharacterStyles = styles
+                    .background(Some(match styles.background {
+                        None | Some(AnsiCode::Reset) => {
+                            style.colors.text_unselected.background.into()
+                        },
+                        Some(background) => background,
+                    }))
+                    .into();
+                let subtle: RcCharacterStyles = text_styles.dim(Some(AnsiCode::On)).into();
+                let mut characters = Vec::new();
+                if layout.border == 1 {
+                    characters.push(TerminalCharacter::new_styled('│', border.clone()));
+                }
+                characters.extend(text.chars().enumerate().map(|(index, c)| {
+                    TerminalCharacter::new_styled(
+                        c,
+                        paint_markdown_with_selection(
+                            if (row.shortcut_start..text_len).contains(&index) {
+                                subtle.clone()
+                            } else if label_span.contains(&index) {
+                                text_styles.clone()
+                            } else {
+                                styles.clone()
+                            },
+                            row.markdown.styles.get(index).copied().unwrap_or_default(),
+                            style,
+                            row.selected_agent,
+                        ),
+                    )
+                }));
+                if layout.border == 1 {
+                    characters.push(TerminalCharacter::new_styled('│', border.clone()));
+                }
+                CharacterChunk::new(characters, rect.x, y)
             })
             .collect()
     }
@@ -3321,6 +3375,28 @@ impl RowContent {
             text: markdown.text.clone(),
             markdown,
             ..Self::default()
+        }
+    }
+
+    fn text(text: String) -> Self {
+        Self::markdown(MdLine::plain(text))
+    }
+
+    fn heading(self) -> Self {
+        Self {
+            style: RowStyle::Heading,
+            ..self
+        }
+    }
+
+    fn selected(self, selected: bool) -> Self {
+        Self {
+            style: if selected {
+                RowStyle::Selected
+            } else {
+                self.style
+            },
+            ..self
         }
     }
 }
@@ -3452,6 +3528,123 @@ fn terminal_width(text: &str) -> usize {
     text.chars().map(|c| c.width().unwrap_or(0)).sum()
 }
 
+/// Cut `line` to `width` cells and mark the cut.
+fn clip_line(mut line: MdLine, width: usize) -> MdLine {
+    if terminal_width(&line.text) > width {
+        line.text = take_columns(&line.text, width.saturating_sub(1));
+        line.styles.truncate(line.text.chars().count());
+        if width > 0 {
+            append(&mut line, &MdLine::plain("…"));
+        }
+    }
+    line
+}
+
+/// Wrap `text` into at most `limit` lines and mark what is cut.
+fn clipped_lines(text: &str, width: usize, limit: usize) -> Vec<MdLine> {
+    if width == 0 {
+        return vec![MdLine::blank()];
+    }
+    let mut lines = if limit <= 1 {
+        vec![MdLine::plain(text)]
+    } else {
+        wrap_inline(&MdLine::plain(text), width)
+    };
+    if lines.len() > limit.max(1) {
+        lines.truncate(limit.max(1));
+        if let Some(last) = lines.last_mut() {
+            *last = MdLine::plain(format!(
+                "{}…",
+                take_columns(&last.text, width.saturating_sub(1))
+            ));
+        }
+    }
+    lines
+        .into_iter()
+        .map(|line| clip_line(line, width))
+        .collect()
+}
+
+/// Text for a single row: line breaks and tabs become spaces.
+fn one_line(text: &str) -> String {
+    text.chars()
+        .map(|c| if c.is_whitespace() { ' ' } else { c })
+        .collect()
+}
+
+/// What an empty list says about its search.
+pub fn no_matches(query: &str) -> String {
+    format!("No matches for \"{}\"", one_line(query.trim()))
+}
+
+/// Move a scroll position by `lines` and keep it within `0..=end`.
+fn moved(offset: usize, down: bool, lines: usize, end: usize) -> usize {
+    let offset = offset.min(end);
+    if down {
+        offset.saturating_add(lines).min(end)
+    } else {
+        offset.saturating_sub(lines)
+    }
+}
+
+/// Allocate in terminal cells. Collapse gaps first, then shrink preferred column widths so a
+/// flexible subject retains a useful share of the row.
+fn table_widths(columns: &[&Column], width: usize) -> (Vec<usize>, usize) {
+    let count = columns.len();
+    if count == 0 {
+        return (vec![], 0);
+    }
+    let gap = usize::from(width >= count * 2 - 1);
+    let available = width.saturating_sub(gap * (count - 1));
+    if available == 0 {
+        return (vec![0; count], gap);
+    }
+    let mut widths: Vec<_> = columns.iter().map(|c| c.width.unwrap_or(1)).collect();
+    let flexible = columns.iter().position(|c| c.width.is_none());
+    if let Some(index) = flexible {
+        widths[index] = (available / 3).max(1);
+    }
+    if widths.iter().sum::<usize>() > available {
+        // Find the common ceiling in logarithmic time instead of removing
+        // thousands of cells individually on every measurement/render pass.
+        let capped = |index: usize, width: usize, ceiling: usize| {
+            width.min(ceiling).max(usize::from(Some(index) == flexible))
+        };
+        let mut low = 0;
+        let mut high = widths.iter().copied().max().unwrap_or(0);
+        while low < high {
+            let ceiling = low + (high - low).div_ceil(2);
+            let total: usize = widths
+                .iter()
+                .enumerate()
+                .map(|(i, width)| capped(i, *width, ceiling))
+                .sum();
+            if total <= available {
+                low = ceiling;
+            } else {
+                high = ceiling - 1;
+            }
+        }
+        let total: usize = widths
+            .iter()
+            .enumerate()
+            .map(|(i, width)| capped(i, *width, low))
+            .sum();
+        let mut remaining = available.saturating_sub(total);
+        for (i, width) in widths.iter_mut().enumerate() {
+            let reduced = capped(i, *width, low);
+            // The old largest-first loop shrank later columns first on ties.
+            let extra = usize::from(remaining > 0 && reduced == low && *width > reduced);
+            *width = reduced + extra;
+            remaining -= extra;
+        }
+    }
+    if let Some(index) = flexible {
+        widths[index] += available.saturating_sub(widths.iter().sum());
+    }
+    (widths, gap)
+}
+
 fn fit(text: &str, cols: usize, pad: char) -> String {
     let mut text = take_columns(text, cols);
     let width = terminal_width(&text);
@@ -3467,18 +3660,14 @@ mod tests;
 #[path = "unit/command_palette_live_agent_tests.rs"]
 mod live_agent_tests;
 
-fn insert_multiline(input: &mut TextInput, text: &str) {
-    let text: String = text
-        .chars()
-        .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
-        .collect();
-    let cursor = input.get_cursor_position();
-    let mut value = input.get_text().to_owned();
-    let byte = value
-        .char_indices()
-        .nth(cursor)
-        .map(|(i, _)| i)
-        .unwrap_or(value.len());
-    value.insert_str(byte, &text);
-    input.replace_text(value, cursor + text.chars().count());
-}
+#[cfg(test)]
+#[path = "unit/command_palette_page_tests.rs"]
+mod page_tests;
+
+#[cfg(test)]
+#[path = "unit/command_palette_table_tests.rs"]
+mod table_tests;
+
+#[cfg(test)]
+#[path = "unit/command_palette_input_tests.rs"]
+mod input_tests;

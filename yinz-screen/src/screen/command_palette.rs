@@ -10,6 +10,7 @@ pub(super) mod plugins;
 pub(super) mod themes;
 
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
 use yinz_bus::screen::ScreenInstruction;
 use yinz_bus::ServerInstruction;
 use yinz_runtime::errors::prelude::*;
@@ -22,18 +23,32 @@ use yinz_types::internal_ids::{SessionName, TabId, TabNumber};
 use yinz_types::keys::KeyWithModifier;
 use yinz_types::mouse::{MouseEvent, MouseEventType};
 use yinz_types::pane_size::Viewport;
+use yinz_types::position::Position;
 
 use super::Screen;
 use crate::output::{Output, TranslucentOverlayBacking};
 use crate::ui::command_palette::{
-    CommandPalette, Entry, EntryKind, Field, Form, Outcome, PaletteSelection,
+    CommandPalette, CommandPaletteLayout, Entry, EntryKind, Field, Form, FormAction, Outcome,
+    PageId, PaletteSelection,
 };
 use crate::ui::damage::CellRect;
 use crate::ClientId;
 
+/// Why a click beside the palette did not close it.
+const UNSAVED_CHANGES: &str = "This page has unsaved changes · Esc to go back";
+/// The second press of a double click comes within this time. It must not act on the page that
+/// the first one opened.
+const DOUBLE_CLICK: Duration = Duration::from_millis(500);
+/// The button that saves a theme permanently has the ID of the theme behind this.
+const SAVE_THEME: &str = "save:";
+
 pub(super) struct CommandPaletteState {
     widget: CommandPalette,
     selection: PaletteSelection,
+    /// The page that the last click was on, while that click can still open another one.
+    clicked: Option<PageId>,
+    /// When a click opened the page on screen.
+    opened_by_click: Option<Instant>,
     suspended: bool,
     plugins: plugins::State,
     agents: agents::State,
@@ -58,6 +73,31 @@ impl CommandPaletteState {
     pub(super) fn set_suspended(&mut self, suspended: bool) {
         self.suspended = suspended;
         self.selection.clear();
+    }
+
+    /// Say in the open palette why the action `label` failed. Only a palette that is closed or
+    /// hidden needs a notification instead.
+    pub(super) fn show_failure(&mut self, label: &str, error: &str) {
+        self.widget.set_error(format!("{label}: {error}"));
+    }
+
+    /// Notice at `now` that the last click opened a page. Its rows can come much later than
+    /// the click.
+    fn note_page(&mut self, now: Instant) {
+        if self
+            .clicked
+            .take_if(|page| *page != self.widget.page())
+            .is_some()
+        {
+            self.opened_by_click = Some(now);
+        }
+    }
+
+    /// Whether a click at `now` can still belong to the one that opened the page.
+    fn repeats_click(&mut self, now: Instant) -> bool {
+        self.note_page(now);
+        self.opened_by_click
+            .is_some_and(|opened| now.saturating_duration_since(opened) < DOUBLE_CLICK)
     }
 
     /// Return an open palette to a new root for an action that opens one of its views.
@@ -186,6 +226,8 @@ impl Screen {
             CommandPaletteState {
                 widget: CommandPalette::default(),
                 selection: PaletteSelection::default(),
+                clicked: None,
+                opened_by_click: None,
                 suspended: false,
                 plugins: plugins::State::default(),
                 agents: agents::State::new(source, self.core.terminal_source(pane_id)),
@@ -369,23 +411,41 @@ impl Screen {
             return false;
         }
         state.selection.clear();
+        state.clicked = None;
+        self.apply_palette_input(client_id, |widget| {
+            if toggle {
+                Outcome::Dismiss
+            } else if let Some(key) = key {
+                widget.handle_key(key.clone())
+            } else {
+                // Explicit writes can still include bracketed-paste markers.
+                if bytes != b"\x1b[200~" && bytes != b"\x1b[201~" {
+                    widget.insert_text(&String::from_utf8_lossy(bytes));
+                }
+                Outcome::None
+            }
+        });
+        self.forget_agent_escapes_for(client_id);
+        self.render().non_fatal();
+        true
+    }
+
+    /// Give the widget input, and follow the page or the query it changes to.
+    pub(super) fn apply_palette_input(
+        &mut self,
+        client_id: ClientId,
+        input: impl FnOnce(&mut CommandPalette) -> Outcome,
+    ) {
+        let Some(state) = self.palette.command_palettes.get_mut(&client_id) else {
+            return;
+        };
         state.agents.save_form(&state.widget);
         let before = (
             state.widget.view(),
             state.widget.query().to_owned(),
             state.widget.is_root(),
         );
-        let outcome = if toggle {
-            Outcome::Dismiss
-        } else if let Some(key) = key {
-            state.widget.handle_key(key.clone())
-        } else {
-            // Explicit writes can still include bracketed-paste markers.
-            if bytes != b"\x1b[200~" && bytes != b"\x1b[201~" {
-                state.widget.insert_text(&String::from_utf8_lossy(bytes));
-            }
-            Outcome::None
-        };
+        let outcome = input(&mut state.widget);
         let changed = before
             != (
                 state.widget.view(),
@@ -401,9 +461,21 @@ impl Screen {
         }
         self.handle_palette_outcome(client_id, outcome);
         self.refresh_theme_preview(client_id);
-        self.forget_agent_escapes_for(client_id);
-        self.render().non_fatal();
-        true
+    }
+
+    fn click_palette(
+        &mut self,
+        client_id: ClientId,
+        layout: &CommandPaletteLayout,
+        position: Position,
+    ) {
+        let Some(state) = self.palette.command_palettes.get_mut(&client_id) else {
+            return;
+        };
+        if !state.widget.busy() {
+            state.clicked = Some(state.widget.page());
+            self.apply_palette_input(client_id, |widget| widget.click(layout, position));
+        }
     }
 
     pub(crate) fn command_palette_handles_mouse(
@@ -431,6 +503,7 @@ impl Screen {
             }
             return self.palette.palette_owns_input(client_id);
         };
+        let now = self.frame_now();
         let Some(state) = self.palette.command_palettes.get_mut(&client_id) else {
             return false;
         };
@@ -454,23 +527,32 @@ impl Screen {
             self.render().non_fatal();
             return true;
         }
+        // The page can be smaller than the one before it, so the second press can be beside it.
+        if event.event_type != MouseEventType::Motion && state.repeats_click(now) {
+            if event.event_type == MouseEventType::Release {
+                state.selection.release(event.position);
+            }
+            return true;
+        }
         if event.event_type == MouseEventType::Press && (event.left || event.right || event.middle)
         {
             let inside = usize::try_from(event.position.line())
                 .ok()
                 .is_some_and(|y| layout.rect.contains(event.position.column(), y));
             if !inside {
-                self.close_command_palette(client_id);
+                if !state.widget.holds_edits() {
+                    self.close_command_palette(client_id);
+                } else if !state.widget.busy() {
+                    state.selection.clear();
+                    state.widget.set_notice(UNSAVED_CHANGES.into());
+                }
                 self.palette
                     .command_palette_mouse_captures
                     .insert(client_id);
             } else if event.left {
                 if state.widget.mouse_control(&layout, event.position) {
                     state.selection.capture_control();
-                    if !state.widget.busy() {
-                        let outcome = state.widget.click(&layout, event.position);
-                        self.handle_palette_outcome(client_id, outcome);
-                    }
+                    self.click_palette(client_id, &layout, event.position);
                 } else {
                     state
                         .selection
@@ -493,10 +575,7 @@ impl Screen {
         } else if event.event_type == MouseEventType::Release && state.selection.captures_mouse() {
             let click = state.selection.release(event.position);
             if let Some(position) = click {
-                if !state.widget.busy() {
-                    let outcome = state.widget.click(&layout, position);
-                    self.handle_palette_outcome(client_id, outcome);
-                }
+                self.click_palette(client_id, &layout, position);
             } else if self.core.copy_options.copy_on_select {
                 self.copy_selection(client_id).non_fatal();
             }
@@ -544,10 +623,12 @@ impl Screen {
             .keys()
             .filter_map(|client| Some((*client, self.command_palette_surface(*client)?)))
             .collect();
+        let now = self.frame_now();
         for (client, surface) in surfaces {
             let Some(state) = self.palette.command_palettes.get_mut(&client) else {
                 continue;
             };
+            state.note_page(now);
             let rect = state
                 .widget
                 .layout_with_arrow_fonts(surface, self.core.arrow_fonts)
@@ -1356,10 +1437,6 @@ impl Screen {
                 state
                     .widget
                     .set_error("Source session no longer exists".into());
-                notify(
-                    &self.core.bus.senders,
-                    "Source session no longer exists".into(),
-                );
             }
             return;
         };
@@ -1385,10 +1462,6 @@ impl Screen {
                 state
                     .widget
                     .set_error("Warp target no longer exists".into());
-                notify(
-                    &self.core.bus.senders,
-                    "Warp target no longer exists".into(),
-                );
             }
             return;
         }
@@ -1525,7 +1598,7 @@ impl Screen {
         Ok(())
     }
 
-    fn handle_palette_outcome(&mut self, client: ClientId, outcome: Outcome) {
+    pub(super) fn handle_palette_outcome(&mut self, client: ClientId, outcome: Outcome) {
         if outcome == Outcome::Cancel
             && self
                 .palette
@@ -1560,37 +1633,31 @@ impl Screen {
             _ => return,
         };
         let label = state.widget.action_label(&id);
+        let saved_theme = id
+            .strip_prefix(SAVE_THEME)
+            .filter(|id| state.actions.contains_key(*id));
+        let permanent = saved_theme.is_some();
+        let id = saved_theme.unwrap_or(&id).to_owned();
         let Some(builtin) = state.actions.get(&id).cloned() else {
             if let Some(state) = self.palette.command_palettes.get_mut(&client) {
-                state
-                    .widget
-                    .set_error("Destination no longer exists".into());
-                notify(
-                    &self.core.bus.senders,
-                    "Destination no longer exists".into(),
-                );
+                state.show_failure(&label, "destination no longer exists");
             }
             return;
         };
         let result = match builtin {
             Builtin::Theme(name) => {
-                if let Some(values) = values {
-                    self.save_palette_theme(
-                        client,
-                        name,
-                        values.first().is_some_and(|v| v == "Save permanently"),
-                    );
+                if values.is_some() {
+                    self.save_palette_theme(client, name, permanent);
                 } else if let Some(state) = self.palette.command_palettes.get_mut(&client) {
-                    state.widget.open_form(Form::new(
-                        id,
-                        escape_literal(&format!("Apply theme {name}")),
-                        vec![Field::choice(
-                            "Destination",
-                            &["Apply to session", "Save permanently"],
-                        )],
-                        "Apply",
-                        false,
-                    ));
+                    let save = FormAction {
+                        id: format!("{SAVE_THEME}{id}"),
+                        label: "Save permanently".into(),
+                        description: String::new(),
+                    };
+                    let title = escape_literal(&format!("Apply theme {name}"));
+                    let mut form = Form::new(id, title, vec![], "Apply to this session", false);
+                    form.actions = vec![save];
+                    state.widget.open_form(form);
                 }
                 return;
             },
@@ -1625,10 +1692,6 @@ impl Screen {
                         state
                             .widget
                             .set_error("Source session no longer exists".into());
-                        notify(
-                            &self.core.bus.senders,
-                            "Source session no longer exists".into(),
-                        );
                     }
                 }
                 self.refresh_command_palettes();
@@ -1654,7 +1717,6 @@ impl Screen {
                     }
                 } else if let Some(state) = self.palette.command_palettes.get_mut(&client) {
                     state.widget.set_error("Project no longer exists".into());
-                    notify(&self.core.bus.senders, "Project no longer exists".into());
                 }
                 self.refresh_plugin_palette(client, false);
                 return;
@@ -1678,11 +1740,7 @@ impl Screen {
                         },
                         Err(error) => {
                             if let Some(state) = self.palette.command_palettes.get_mut(&client) {
-                                state.widget.set_error(error.clone());
-                                notify(
-                                    &self.core.bus.senders,
-                                    format!("Could not {}: {error}", label.to_lowercase()),
-                                );
+                                state.show_failure(&label, &error);
                             }
                         },
                     }
@@ -1718,11 +1776,7 @@ impl Screen {
             },
             Err(error) => {
                 if let Some(state) = self.palette.command_palettes.get_mut(&client) {
-                    state.widget.set_error(error.clone());
-                    notify(
-                        &self.core.bus.senders,
-                        format!("Could not {}: {error}", label.to_lowercase()),
-                    );
+                    state.show_failure(&label, &error);
                 }
             },
         }
@@ -1857,14 +1911,8 @@ impl Screen {
         let action = new_pane(None, None, Some(command), floating);
         if !self.palette_target_exists(pane, tab, &action) {
             if let Some(state) = self.palette.command_palettes.get_mut(&client) {
-                state
-                    .widget
-                    .set_error("Destination no longer exists".into());
+                state.show_failure("Open terminal", "destination no longer exists");
             }
-            notify(
-                &self.core.bus.senders,
-                "Destination no longer exists".into(),
-            );
             return;
         }
         self.close_command_palette(client);
@@ -1949,27 +1997,14 @@ impl Screen {
     ) {
         let target_exists = self.palette_target_exists(pane, tab, &action);
         if !self.core.active_tab_ids.contains_key(&client) || !target_exists {
-            self.core
-                .bus
-                .senders
-                .send_to_screen(ScreenInstruction::Notify(
-                    format!(
-                        "Could not {}: destination no longer exists",
-                        label.to_lowercase()
-                    ),
-                    None,
-                    None,
-                    None,
-                ))
-                .non_fatal();
+            notify(
+                &self.core.bus.senders,
+                format!("{label}: destination no longer exists"),
+            );
             return;
         }
         if let Err(error) = self.validate_palette_split(pane, tab, &action) {
-            self.core
-                .bus
-                .senders
-                .send_to_screen(ScreenInstruction::Notify(error, None, None, None))
-                .non_fatal();
+            notify(&self.core.bus.senders, format!("{label}: {error}"));
             return;
         }
         if matches!(&action, Action::MoveTabByTabId { .. }) && self.core.tabs.len() < 2 {

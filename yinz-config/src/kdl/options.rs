@@ -918,7 +918,7 @@ pub fn to_kdl(value: &Options, add_comments: bool) -> Vec<KdlNode> {
     );
     add_option(
         "background_opacity",
-        value.background_opacity.map(|opacity| format!("{opacity}%").into()),
+        value.background_opacity.map(|opacity| i64::from(opacity).into()),
         None,
         concat!(
             "\n",

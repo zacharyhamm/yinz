@@ -736,6 +736,7 @@ fn can_define_ui_configuration_in_configfile() {
         pane_frames: FrameConfig {
             rounded_corners: true,
             hide_session_name: true,
+            ..Default::default()
         },
     };
     assert_eq!(config.ui, expected_ui_config, "Ui config defined in config");

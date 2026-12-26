@@ -749,6 +749,11 @@ impl TestSession {
         }
     }
 
+    /// The client that started the session, for code that takes any client.
+    pub fn main_client(&self) -> &TestClient {
+        &self.main_client
+    }
+
     pub fn send_stdin(&self, bytes: &[u8]) {
         self.main_client.send_stdin(bytes);
     }

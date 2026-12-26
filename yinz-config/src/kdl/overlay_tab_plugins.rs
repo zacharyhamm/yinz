@@ -224,7 +224,7 @@ impl Config {
             let run = yinz_runtime::plugin_location::run_plugin_from_url(&tab.location)
                 .map_err(|error| format!("Invalid overlay_tab_plugins entry {name:?}: {error}"))?;
             let identity = crate::plugins::PluginConfig::overlay_identity(&run)
-                .map_err(|_| format!("Invalid overlay_tab_plugins plugin: {name}"))?
+                .map_err(|error| format!("Cannot use the overlay tab {name}: {error:#}"))?
                 .map_or_else(|| Target::Location(run.location.clone()), Target::Manifest);
             if !seen.insert(identity) {
                 return Err(format!(

@@ -2,7 +2,7 @@ use super::*;
 use std::net::SocketAddr;
 use yinz_types::configuration::{Node, Patch};
 use yinz_types::input::layout::RunPluginOrAlias;
-use yinz_types::input::web::WebConfig;
+use yinz_types::input::web::{origin, WebConfig};
 
 fn parse(text: &str) -> Result<Config, ConfigError> {
     Config::from_kdl(text, None)
@@ -132,6 +132,50 @@ fn web_non_loopback_address_needs_the_opt_in() {
             Ok("[::1]:7419".parse::<SocketAddr>().unwrap()),
             "{text}"
         );
+    }
+}
+
+/// The web app refuses the same texts in a request (`yinz-web/src/unit/policy.rs`).
+#[test]
+fn web_origins_have_a_scheme_a_host_and_maybe_a_port() {
+    for (text, expected) in [
+        ("https://box.tail1234.ts.net:7443", None),
+        ("http://localhost", None),
+        ("https://[::1]:7443", None),
+        ("https://[::1]", None),
+        ("https://My-Host:0", Some("https://my-host:0")),
+    ] {
+        assert_eq!(origin(text).as_deref(), Some(expected.unwrap_or(text)));
+    }
+    for text in [
+        "",
+        "foo",
+        "null",
+        "my-host:7443",
+        "ftp://my-host",
+        "HTTPS://my-host",
+        "https://",
+        "https://my-host/",
+        "https://my-host:7443/login",
+        "https://my-host?x",
+        "https://user@my-host",
+        "https://my host",
+        " https://my-host",
+        "https://my-host:",
+        "https://my-host:+80",
+        "https://my-host:65536",
+        "https://a:1:2",
+        "https://.a",
+        "https://a.",
+        "https://a..b",
+        "https://-a",
+        "https://::1",
+        "https://[::1",
+        "https://[::1]7443",
+        "https://[my-host]",
+        "https://b\u{fc}ro",
+    ] {
+        assert_eq!(origin(text), None, "{text:?}");
     }
 }
 
