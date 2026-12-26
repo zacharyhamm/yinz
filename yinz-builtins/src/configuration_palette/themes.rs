@@ -478,11 +478,11 @@ pub(super) fn theme_page(host: &mut Host<'_>, site: &Site, theme: &str, list: u6
                 let (label, help) = match removal(host, &snapshot, &name, &destination) {
                     Ok(Some(removal)) => ("Remove theme…".to_owned(), removal.help),
                     Ok(None) => (
-                        format!("{}…", label.replace("change", "changes")),
+                        format!("{label}s…"),
                         "Every part of this theme goes back to its earlier colors.",
                     ),
                     Err(_) => (
-                        "Retry theme preview…".to_owned(),
+                        format!("{label}s · Retry theme preview…"),
                         "Could not check whether this change would remove the theme. Try again.",
                     ),
                 };

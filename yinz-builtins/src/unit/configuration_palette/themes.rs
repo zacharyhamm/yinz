@@ -399,7 +399,10 @@ fn session_theme_reset_previews_the_live_base_and_retries_refusals() {
     editor.state.revision.push('+');
     editor.refusals = ["Missing plugin".into(), "Missing plugin".into()].into();
     editor.search("");
-    assert_eq!(editor.label("undo"), "Retry theme preview…");
+    assert_eq!(
+        editor.label("undo"),
+        "Undo session changes · Retry theme preview…"
+    );
     let undo = editor.handle("undo");
     assert!(editor.execute(&undo, None).is_err());
     assert!(editor.writes.is_empty());
@@ -881,7 +884,10 @@ fn a_refused_theme_preview_never_promises_a_reset_or_allows_a_write() {
         .find(|row| row["id"] == "forget")
         .unwrap()
         .clone();
-    assert_eq!(retry["label"], "Retry theme preview…");
+    assert_eq!(
+        retry["label"],
+        "Forget saved changes · Retry theme preview…"
+    );
     assert!(editor.execute(&retry["handle"], None).is_err());
     assert!(editor.writes.is_empty());
     editor.execute(&retry["handle"], None).unwrap();
@@ -892,6 +898,47 @@ fn a_refused_theme_preview_never_promises_a_reset_or_allows_a_write() {
     assert!(editor.writes.is_empty());
     editor.approve();
     assert_eq!(editor.written().reset, [["themes", "other"]]);
+}
+
+#[test]
+fn refused_theme_previews_keep_both_reset_destinations_searchable() {
+    let mut state = two();
+    state.managed = vec![vec!["themes".into(), "other".into()]];
+    let changed = style("text_unselected", [5, 5, 5]);
+    for layer in state.clients.values_mut() {
+        layer[1].children[0].children[0] = changed.clone();
+    }
+    state.overrides = vec![set(&["themes", "other", "text_unselected"], Some(changed))];
+
+    for (id, action, destination, question) in [
+        (
+            "undo",
+            "Undo session changes",
+            Destination::Session,
+            "Undo session changes to other?",
+        ),
+        (
+            "forget",
+            "Forget saved changes",
+            Destination::Permanent,
+            "Remove the theme other?",
+        ),
+    ] {
+        let mut editor = Editor::open(state.clone(), "themes");
+        let theme = editor.handle("theme:other");
+        editor.refusals = ["Missing plugin".into(), "Missing plugin".into()].into();
+        editor.execute(&theme, None).unwrap();
+        assert_eq!(editor.search("retry"), ["undo", "forget"]);
+        assert_eq!(editor.label(id), format!("{action} · Retry theme preview…"));
+        assert_eq!(editor.search(id), [id]);
+        assert_eq!(editor.search(action), [id]);
+        editor.choose(id);
+        assert_eq!(editor.question(), question);
+        assert!(editor.writes.is_empty());
+        editor.approve();
+        assert_eq!(editor.written().destination, destination);
+        assert_eq!(editor.written().reset, [["themes", "other"]]);
+    }
 }
 
 #[test]
