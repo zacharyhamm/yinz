@@ -500,7 +500,11 @@ fn ctrl_r_recalls_a_past_prompt_from_the_archive_into_the_draft() {
     yinz.wait_until("seeded picker reopened", |s| s.contains("> draft"));
     yinz.send_stdin(&BACKSPACE.repeat("draft".len()));
     let listing = yinz.wait_until("every prompt, without machinery", |s| {
-        s.contains("fix the flaky render test") && s.contains("Deploy it report back")
+        // Both prompts also match the intermediate query "d" in reverse order.
+        s.contains("> █")
+            && !s.contains("Searching prompts")
+            && s.contains("fix the flaky render test")
+            && s.contains("Deploy it report back")
     });
     assert!(!listing.contains("task-notification"), "{listing}");
     let line = |needle: &str| {
@@ -518,16 +522,21 @@ fn ctrl_r_recalls_a_past_prompt_from_the_archive_into_the_draft() {
     // Fuzzy, not substring. Accepting keeps the line break and sends nothing.
     yinz.send_stdin(b"dply");
     yinz.wait_until("fuzzy results replace the list", |s| {
-        s.contains("Deploy it report back") && !s.contains("fix the flaky render test")
+        s.contains("> dply")
+            && !s.contains("Searching prompts")
+            && s.contains("Deploy it report back")
+            && !s.contains("fix the flaky render test")
     });
     yinz.send_stdin(b"\r");
     yinz.wait_until("draft replaced", |s| {
-        s.contains("Prompt: [ Deploy it↵report back") && !s.contains("Past prompts")
+        s.contains("Prompt: [ Deploy it↵")
+            && s.contains("[ report back")
+            && !s.contains("Past prompts")
     });
     // Focus stays on the prompt field, ready for editing.
     yinz.send_stdin(b"!");
     yinz.wait_until("still editing the prompt", |s| {
-        s.contains("Prompt: [ Deploy it↵report back!")
+        s.contains("Prompt: [ Deploy it↵") && s.contains("[ report back!")
     });
     yinz.quit();
 }
@@ -1647,6 +1656,14 @@ fn command_palette_agent_history_event_back_focus_and_archive_resume() {
     yinz.send_stdin(b"\r");
     yinz.wait_until("expanded event", |s| {
         s.contains("Reader-only final paragraph") && s.contains("Agent info · Reader")
+    });
+    yinz.send_stdin(b"/READER-ONLY");
+    yinz.wait_until("find inside the full event", |s| {
+        s.contains("Find source") && s.contains("1/1") && s.contains("READER-ONLY")
+    });
+    yinz.send_stdin(&keys::ESC);
+    yinz.wait_until("restore the formatted reader", |s| {
+        s.contains("Reader-only final paragraph") && !s.contains("Find source")
     });
     yinz.send_stdin(&keys::ESC);
     yinz.wait_until("back to timeline", |s| {

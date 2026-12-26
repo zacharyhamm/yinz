@@ -6,6 +6,16 @@ use yinz_bus::command_palette::{HistoryEvent, HistoryHeader};
 use yinz_tile_markdown::{self as md, MdBlock, MdLine, MdStyle, Options};
 use yinz_types::structured_render::ButtonCell;
 
+#[path = "command_palette_reader.rs"]
+mod reader;
+
+#[path = "command_palette_timeline.rs"]
+mod timeline;
+
+#[path = "command_palette_prompt.rs"]
+mod prompt;
+use prompt::PromptLayout;
+
 struct Document {
     blocks: Vec<MdBlock>,
     width: Option<usize>,
@@ -58,6 +68,8 @@ struct Event {
 }
 struct Reader {
     header: String,
+    source: String,
+    find: Option<reader::Find>,
     document: Document,
     offset: usize,
     sections: Vec<agent_proto::envelope::Section>,
@@ -67,10 +79,12 @@ struct Reader {
     lines: Vec<MdLine>,
     starts: Vec<usize>,
     raw: bool,
+    other_offset: usize,
 }
 impl Reader {
     fn new(
         header: String,
+        source: String,
         document: Document,
         sections: Vec<agent_proto::envelope::Section>,
     ) -> Self {
@@ -80,6 +94,8 @@ impl Reader {
             .collect();
         Self {
             header,
+            source,
+            find: None,
             document,
             offset: 0,
             sections,
@@ -89,6 +105,7 @@ impl Reader {
             lines: vec![],
             starts: vec![],
             raw: false,
+            other_offset: 0,
         }
     }
     fn toggle_fold(&mut self, index: usize) {
@@ -127,6 +144,8 @@ pub(super) struct AgentView {
     focus: Focus,
     search_expanded: bool,
     prompt: TextInput,
+    prompt_width: usize,
+    prompt_column: Option<usize>,
     prompt_available: bool,
     pub following: bool,
     pub newest: bool,
@@ -149,6 +168,7 @@ struct Plan {
     footer: usize,
     search_rows: usize,
     prompt_rows: usize,
+    prompt: Option<PromptLayout>,
     separator: usize,
     buttons: Vec<ButtonRow>,
     message_rows: usize,
@@ -215,7 +235,8 @@ impl AgentLayout {
 #[derive(Clone, Copy)]
 enum Hit {
     Search,
-    Prompt,
+    Find,
+    Prompt(usize),
     Event(usize),
     Action(usize),
     Fold(usize),
@@ -238,6 +259,8 @@ impl AgentView {
             focus: Focus::Search,
             search_expanded: false,
             prompt: TextInput::default(),
+            prompt_width: 0,
+            prompt_column: None,
             prompt_available: false,
             following: true,
             newest: true,
@@ -342,8 +365,8 @@ impl AgentView {
         self.actions = actions;
         self.status = status;
     }
-    pub fn is_reader(&self) -> bool {
-        self.reader.is_some()
+    pub fn read_only_reader(&self) -> bool {
+        self.reader.as_ref().is_some_and(|r| r.find.is_none())
     }
     pub fn first_revision(&self) -> Option<u64> {
         self.events.first().map(|e| e.data.revision)
@@ -375,13 +398,15 @@ impl AgentView {
         self.anchor = None;
         self.reveal = true;
     }
-    pub fn reader(&mut self, header: String, markdown: String, tool: String) {
+    pub fn reader(&mut self, header: String, mut markdown: String, tool: String) {
         let sections = if header == "prompt" {
             agent_proto::envelope::sections(&markdown)
         } else {
             vec![]
         };
-        let mut document = if matches!(header.as_str(), "tool_call" | "tool_result") {
+        let mut document = if !sections.is_empty()
+            || matches!(header.as_str(), "tool_call" | "tool_result" | "Details")
+        {
             Document::literal(&markdown, false)
         } else {
             Document::markdown(&markdown)
@@ -390,12 +415,28 @@ impl AgentView {
             document
                 .blocks
                 .extend(Document::literal(&tool, true).blocks);
+            markdown.push_str("\n\n");
+            markdown.push_str(&tool);
         }
-        self.reader = Some(Reader::new(header, document, sections));
+        markdown.retain(|ch| !ch.is_control() || matches!(ch, '\n' | '\t'));
+        if markdown.contains('\t') {
+            markdown = markdown.replace('\t', " ");
+        }
+        self.reader = Some(Reader::new(header, markdown, document, sections));
     }
     pub fn back(&mut self, input: &mut TextInput) -> bool {
-        // Details stays in this view; event readers have their own palette history entry.
-        if self.reader.as_ref().is_some_and(|r| r.header == "Details") {
+        if let Some(reader) = &mut self.reader
+            && let Some(find) = reader.find.take()
+        {
+            reader.offset = find.original_offset;
+            return true;
+        }
+        // Only event readers have their own palette history entry.
+        if self
+            .reader
+            .as_ref()
+            .is_some_and(|r| matches!(r.header.as_str(), "Details" | "Agent keys"))
+        {
             self.reader = None;
             return true;
         }
@@ -409,32 +450,33 @@ impl AgentView {
     }
     pub fn prompt_sent(&mut self) {
         self.prompt.clear();
+        self.prompt_column = None;
     }
 
     pub fn prompt_text(&self) -> Option<&str> {
         self.prompt_available.then(|| self.prompt.get_text())
     }
 
-    /// Replace the draft, unlike a palette paste keeping line breaks, and leave it undoable.
-    ///
-    /// Inserting drops the controls agent control rejects. This field draws them as spaces, so
-    /// a recalled prompt holding one could be neither sent nor visibly corrected.
+    /// Recall and paste both preserve line breaks and drop rejected controls.
     pub fn set_prompt(&mut self, text: &str) {
+        self.prompt_column = None;
         self.prompt.clear();
         self.prompt.insert_text(text);
     }
 
     pub fn insert_text(&mut self, input: &mut TextInput, text: &str) {
-        if self.reader.is_some() {
+        if let Some(reader) = &mut self.reader {
+            if let Some(find) = &mut reader.find {
+                find.insert_text(text);
+            }
             return;
         }
-        let text: String = text
-            .chars()
-            .map(|c| if c.is_whitespace() { ' ' } else { c })
-            .collect();
         match self.focus {
-            Focus::Search if self.search_expanded => input.insert_text(&text),
-            Focus::Prompt if self.prompt_available => self.prompt.insert_text(&text),
+            Focus::Search if self.search_expanded => input.insert_text(&one_line(text)),
+            Focus::Prompt if self.prompt_available => {
+                self.prompt_column = None;
+                self.prompt.insert_text(text);
+            },
             _ => {},
         }
     }
@@ -457,11 +499,7 @@ impl AgentView {
     fn activate_action(&mut self, index: usize) -> Outcome {
         if let Some(action) = self.actions.get(index) {
             if action.id == "history-details" {
-                self.reader = Some(Reader::new(
-                    "Details".into(),
-                    Document::literal(&self.header.details, false),
-                    vec![],
-                ));
+                self.reader("Details".into(), self.header.details.clone(), String::new());
             } else {
                 return Outcome::Activate(action.id.clone());
             }
@@ -482,11 +520,7 @@ impl AgentView {
     pub fn scroll(&mut self, down: bool, amount: usize) {
         let end = self.total.saturating_sub(self.page);
         if let Some(reader) = &mut self.reader {
-            reader.offset = if down {
-                reader.offset.saturating_add(amount).min(end)
-            } else {
-                reader.offset.saturating_sub(amount)
-            };
+            reader.offset = moved(reader.offset, down, amount, end);
         } else {
             self.offset = if down {
                 self.offset.saturating_add(amount).min(end)
@@ -496,6 +530,17 @@ impl AgentView {
             self.following = self.newest && down && self.offset == end;
             if self.following {
                 self.selected = self.events.len().saturating_sub(1);
+            } else {
+                // Keep partial selections. Even when a poll has just added an
+                // event, Enter after paging must target a row on the displayed page.
+                let first = self.spans.partition_point(|s| s.end <= self.offset);
+                let past = self
+                    .spans
+                    .partition_point(|s| s.start < self.offset + self.page)
+                    .min(self.events.len());
+                if first < past {
+                    self.selected = self.selected.clamp(first, past - 1);
+                }
             }
             self.reveal = false;
             self.remember_anchor();
@@ -504,49 +549,21 @@ impl AgentView {
     pub fn key(&mut self, key: &KeyWithModifier, view: u64, input: &mut TextInput) -> Outcome {
         let bare = key.bare_key;
         if let Some(reader) = &mut self.reader {
-            if key.has_no_modifiers() && !reader.sections.is_empty() {
-                match bare {
-                    BareKey::Char('j') => {
-                        reader.fold = (reader.fold + 1).min(reader.sections.len() - 1)
-                    },
-                    BareKey::Char('k') => reader.fold = reader.fold.saturating_sub(1),
-                    BareKey::Char('v') => {
-                        reader.raw = !reader.raw;
-                        reader.offset = 0;
-                    },
-                    BareKey::Enter => {
-                        reader.toggle_fold(reader.fold);
-                    },
-                    _ => {},
-                }
-                if matches!(bare, BareKey::Char('j' | 'k') | BareKey::Enter) {
-                    reader.offset = reader.starts.get(reader.fold).copied().unwrap_or(0);
-                    return Outcome::None;
-                }
-            }
-            let bare = match bare {
-                BareKey::Char('p') if key.has_only_modifiers(&[KeyModifier::Ctrl]) => BareKey::Up,
-                BareKey::Char('n') if key.has_only_modifiers(&[KeyModifier::Ctrl]) => BareKey::Down,
-                _ => bare,
-            };
-            match bare {
-                BareKey::Up | BareKey::Left => self.scroll(false, 1),
-                BareKey::Down | BareKey::Right => self.scroll(true, 1),
-                BareKey::PageUp => self.scroll(false, self.page.max(1)),
-                BareKey::PageDown => self.scroll(true, self.page.max(1)),
-                BareKey::Home => self.scroll(false, usize::MAX),
-                BareKey::End => self.scroll(true, usize::MAX),
-                _ => {},
-            }
+            reader.key(key, self.page, self.total);
             return Outcome::None;
         }
         if bare == BareKey::Tab {
             self.tab(key.has_modifiers(&[KeyModifier::Shift]));
             return Outcome::None;
         }
+        if let Some(outcome) = self.shortcut(key) {
+            return outcome;
+        }
         match self.focus {
             Focus::Search => {
-                if self.search_expanded {
+                if self.search_expanded && bare == BareKey::Enter && key.has_no_modifiers() {
+                    self.focus = Focus::Messages;
+                } else if self.search_expanded {
                     input.handle_key(key.clone());
                 } else if key.has_no_modifiers()
                     && matches!(bare, BareKey::Enter | BareKey::Char(' '))
@@ -555,16 +572,31 @@ impl AgentView {
                 }
             },
             Focus::Prompt => {
+                if !self.prompt_available {
+                    return Outcome::None;
+                }
+                if matches!(bare, BareKey::Up | BareKey::Down) && key.has_no_modifiers() {
+                    let draft = PromptLayout::new(&self.prompt, self.prompt_width);
+                    draft.move_vertical(
+                        &mut self.prompt,
+                        bare == BareKey::Down,
+                        &mut self.prompt_column,
+                    );
+                    return Outcome::None;
+                }
+                self.prompt_column = None;
                 if bare == BareKey::Enter {
-                    if self.prompt_available && !self.prompt.get_text().trim().is_empty() {
+                    if key.has_only_modifiers(&[KeyModifier::Shift])
+                        || key.has_only_modifiers(&[KeyModifier::Alt])
+                    {
+                        self.prompt.insert_text("\n");
+                    } else if key.has_no_modifiers() && !self.prompt.get_text().trim().is_empty() {
                         return Outcome::Submit {
                             id: "history-prompt".into(),
                             values: vec![self.prompt.get_text().into()],
                         };
                     }
-                } else if self.prompt_available
-                    && bare == BareKey::Char('r')
-                    && key.has_only_modifiers(&[KeyModifier::Ctrl])
+                } else if bare == BareKey::Char('r') && key.has_only_modifiers(&[KeyModifier::Ctrl])
                 {
                     return Outcome::Activate(PROMPT_LIBRARY_ACTION.into());
                 } else {
@@ -639,6 +671,13 @@ impl AgentView {
             .map(|w| w.hit)
             .or_else(|| layout.hits.get(row).copied().flatten());
         match hit {
+            Some(Hit::Find) => {
+                if let Some(find) = self.reader.as_mut().and_then(|reader| reader.find.as_mut())
+                    && let Some(widget) = widget
+                {
+                    find.place_cursor(widget.rect.cols, column.saturating_sub(widget.rect.x));
+                }
+            },
             Some(Hit::Search) => {
                 self.focus = Focus::Search;
                 self.search_expanded = true;
@@ -652,17 +691,15 @@ impl AgentView {
                     ));
                 }
             },
-            Some(Hit::Prompt) if self.prompt_available => {
+            Some(Hit::Prompt(index)) if self.prompt_available => {
                 self.focus = Focus::Prompt;
+                self.prompt_column = None;
                 if let Some(widget) = widget {
-                    self.prompt.set_cursor_position(
-                        yinz_types::text_input::viewport::column_to_cursor(
-                            "Prompt: [ ",
-                            self.prompt.get_text(),
-                            self.prompt.get_cursor_position(),
-                            widget.rect.cols.saturating_sub(2),
-                            column.saturating_sub(widget.rect.x),
-                        ),
+                    let draft = PromptLayout::new(&self.prompt, widget.rect.cols);
+                    draft.place_cursor(
+                        &mut self.prompt,
+                        index,
+                        column.saturating_sub(widget.rect.x),
                     );
                 }
             },
@@ -676,9 +713,15 @@ impl AgentView {
                 return self.activate_action(i);
             },
             Some(Hit::Fold(i)) => {
-                if let Some(reader) = &mut self.reader {
+                if let Some(reader) = &mut self.reader
+                    && !reader.raw
+                    && reader.find.is_none()
+                    && let Some(section) = reader.sections.get(i)
+                {
                     reader.fold = i;
-                    reader.toggle_fold(i);
+                    if section.foldable() {
+                        reader.toggle_fold(i);
+                    }
                 }
             },
             _ => {},
@@ -694,7 +737,15 @@ impl AgentView {
         let reader = self.reader.is_some();
         let footer = usize::from(height >= 5);
         let search_rows = usize::from(!reader && height >= 4);
-        let prompt_rows = usize::from(!reader && height >= 5);
+        // Never type into a hidden composer, even when the window shrinks.
+        let show_prompt = !reader && (height >= 5 || (height > 0 && self.focus == Focus::Prompt));
+        let prompt =
+            (show_prompt && self.prompt_available).then(|| PromptLayout::new(&self.prompt, width));
+        // Expand only while composing. Keep room for the timeline and controls.
+        let prompt_rows = match &prompt {
+            Some(draft) if self.focus == Focus::Prompt => draft.len().min((height / 5).clamp(1, 4)),
+            _ => usize::from(show_prompt),
+        };
         let separator = usize::from(height >= 10);
         let buttons = if reader {
             vec![]
@@ -715,6 +766,7 @@ impl AgentView {
             footer,
             search_rows,
             prompt_rows,
+            prompt,
             separator,
             buttons,
             message_rows,
@@ -739,7 +791,7 @@ impl AgentView {
     }
 
     /// Whether the header row `layout` would draw first starts with the hook flash marker.
-    /// Only a one-row window has no header; its timeline row carries no marker.
+    /// Very short windows can reserve all available space for the timeline or editor.
     pub(super) fn header_flashes(&self, rect: CellRect, border: usize, arrow_fonts: bool) -> bool {
         let plan = self.plan(rect, border, arrow_fonts);
         if plan.height == 0 || plan.width == 0 || plan.reader {
@@ -795,6 +847,7 @@ impl AgentView {
             footer,
             search_rows,
             prompt_rows,
+            prompt,
             separator,
             buttons,
             action_rows,
@@ -802,7 +855,21 @@ impl AgentView {
             ..
         } = plan;
 
-        if reader && height >= 3 {
+        if let Some(find) = self.reader.as_ref().and_then(|r| r.find.as_ref()) {
+            let (line, cursor) = find.field(width);
+            layout.cursor = cursor.map(|x| (x, 0));
+            layout.widgets.push(Widget {
+                rect: CellRect {
+                    x: 0,
+                    y: 0,
+                    cols: width,
+                    rows: 1,
+                },
+                hit: Hit::Find,
+                focused: true,
+            });
+            add(&mut layout, line, None, false);
+        } else if reader && height >= 3 {
             add(
                 &mut layout,
                 MdLine::plain(
@@ -861,42 +928,19 @@ impl AgentView {
             add(&mut layout, line, None, false);
         }
         if separator > 0 {
-            add(&mut layout, dim("─".repeat(width)), None, false);
+            let line = if reader {
+                dim("─".repeat(width))
+            } else {
+                self.timeline_rule(width)
+            };
+            add(&mut layout, line, None, false);
         }
         let page = height.saturating_sub(layout.lines.len() + bottom_rows);
         self.page = page;
         let mut lines = vec![];
         self.spans.clear();
         if let Some(reader) = &mut self.reader {
-            let wrapped = if !reader.raw && !reader.sections.is_empty() {
-                if reader.width != Some(width) {
-                    let folded = agent_proto::envelope::wrap_sections(
-                        reader.section_blocks.iter().map(Vec::as_slice),
-                        width,
-                    );
-                    reader.starts = folded.starts;
-                    reader.lines = folded.lines;
-                    reader.width = Some(width);
-                }
-                &reader.lines
-            } else {
-                reader.document.lines(width)
-            };
-            lines.extend(wrapped.iter().cloned().enumerate().map(|(row, l)| {
-                let fold = (!reader.raw && !reader.starts.is_empty()).then(|| {
-                    reader
-                        .starts
-                        .partition_point(|start| *start <= row)
-                        .saturating_sub(1)
-                });
-                (
-                    l,
-                    fold.map(Hit::Fold),
-                    fold == Some(reader.fold) && reader.starts.get(reader.fold) == Some(&row),
-                )
-            }));
-            self.total = lines.len();
-            reader.offset = reader.offset.min(self.total.saturating_sub(page));
+            self.total = reader.draw(width, page, &mut layout);
             self.offset = reader.offset;
         } else {
             let now = agent_proto::agents::now_ms();
@@ -961,11 +1005,15 @@ impl AgentView {
             self.remember_anchor();
             if lines.is_empty() {
                 lines.push((
-                    dim(if self.status.is_empty() {
-                        "No retained events"
-                    } else {
-                        &self.status
-                    }),
+                    dim(
+                        if self.searching && self.status == "Matching retained events" {
+                            "No matching events · Esc clears search"
+                        } else if self.status.is_empty() {
+                            "No retained events"
+                        } else {
+                            &self.status
+                        },
+                    ),
                     None,
                     false,
                 ));
@@ -979,20 +1027,15 @@ impl AgentView {
         while layout.lines.len() < height.saturating_sub(bottom_rows) {
             add(&mut layout, MdLine::blank(), None, false);
         }
-        if prompt_rows > 0 {
-            let row = layout.lines.len();
+        if let Some(draft) = prompt {
+            if self.prompt_width != width {
+                self.prompt_column = None;
+                self.prompt_width = width;
+            }
             let focused = self.focus == Focus::Prompt;
-            let (line, cursor) = if self.prompt_available {
-                input_line(
-                    "Prompt",
-                    &self.prompt,
-                    "Type a message… (Ctrl r: past prompts)",
-                    width,
-                )
-            } else {
-                (dim("Prompt unavailable"), None)
-            };
-            if self.prompt_available {
+            let visible = draft.visible(prompt_rows);
+            for index in visible.clone() {
+                let row = layout.lines.len();
                 layout.widgets.push(Widget {
                     rect: CellRect {
                         x: 0,
@@ -1000,14 +1043,16 @@ impl AgentView {
                         cols: width,
                         rows: 1,
                     },
-                    hit: Hit::Prompt,
+                    hit: Hit::Prompt(index),
                     focused,
                 });
+                if focused && let Some(column) = draft.cursor(index) {
+                    layout.cursor = Some((column, row));
+                }
+                add(&mut layout, draft.line(index, &visible), None, false);
             }
-            if focused {
-                layout.cursor = cursor.map(|column| (column, row));
-            }
-            add(&mut layout, line, None, false);
+        } else if prompt_rows > 0 {
+            add(&mut layout, dim("Prompt unavailable"), None, false);
         }
         let focused_row = if let Focus::Action(index) = self.focus {
             buttons
@@ -1035,21 +1080,13 @@ impl AgentView {
             add(&mut layout, line, None, false);
         }
         if footer > 0 {
-            layout.lines.push(dim(if busy {
-                "Loading… · Esc Cancel"
-            } else if reader {
-                "↑↓ Scroll · j/k Folds · Enter Toggle · v Raw · Esc Back"
+            layout.lines.push(if busy {
+                dim("Loading… · Esc Cancel")
+            } else if let Some(reader) = &self.reader {
+                reader.footer(width, page, self.total)
             } else {
-                match self.focus {
-                    Focus::Prompt if width < 50 => "Tab · Enter Send · Esc",
-                    Focus::Prompt => "Tab Next · Enter Send · Esc Back",
-                    Focus::Action(_) if width < 50 => "Tab · ←/→ · Enter · Esc",
-                    Focus::Action(_) => "Tab Next · ←/→ Move · Enter Choose · Esc Back",
-                    Focus::Search if self.search_expanded => "Tab Messages · Esc Clear search",
-                    _ if width >= 50 => "Tab Next · j/k Move · Enter Read · Esc Back",
-                    _ => "Tab · j/k · Enter · Esc",
-                }
-            }));
+                self.timeline_footer(width)
+            });
             layout.hits.push(None);
             layout.selected.push(false);
         }
@@ -1164,6 +1201,7 @@ fn agent_header(
         .and_then(AgentPresentation::from_pane)
         .map(|mut live| {
             live.hook_flash = hook_flash;
+            live.peer_session.clone_from(&header.peer_session);
             live
         });
     let field = |label: &str, value: &str| {

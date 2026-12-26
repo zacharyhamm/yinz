@@ -10,7 +10,7 @@ expression: text
 │ Started: Oct. 9th, 2026, 5am                  │                    │
 │ Session: abc123                               │                    │
 │ [ Search ]                                                         │
-│ ────────────────────────────────────────────────────────────────── │
+│ 3/3 · message · 10:00 ──────────────────────────────────────────── │
 │      Event 1                                                       │
 │      • first                                                       │
 │      • second                                                      │
@@ -28,5 +28,5 @@ expression: text
 │                                                                    │
 │ Prompt: [ Type a message… (Ctrl r: past prompts)                 ] │
 │  Focus    Latest / Refresh    Details                        │
-│ Tab Next · Enter Send · Esc Back                                   │
+│ Enter Send  Shift+Enter New line  Ctrl+r Recall  Esc Back          │
 ╰────────────────────────────────────────────────────────────────────╯

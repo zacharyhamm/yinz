@@ -179,7 +179,14 @@ fn replacement_selection_is_visible_after_search_results_change() {
             layout(&mut view, 35, 20);
             assert_eq!(key(&mut view, BareKey::Enter), Outcome::None);
         }
-        view.update(header(), events(29), vec![], String::new());
+        // Drop the selected event along with the later ones. Paging now
+        // selects a visible event instead of leaving the tail off screen.
+        let remaining = if empty_first {
+            29
+        } else {
+            view.selected as u64
+        };
+        view.update(header(), events(remaining), vec![], String::new());
         let shown = layout(&mut view, 35, 20);
         assert_eq!(view.selected, 0);
         assert!(shown.hits.iter().any(|h| matches!(h, Some(Hit::Event(0)))));
@@ -512,6 +519,7 @@ fn clearing_run_search_restores_conversation_position() {
         let mut view = view(30);
         layout(&mut view, 70, 25);
         view.scroll(false, 12);
+        let selected = view.events[view.selected].data.revision;
         let before = (view.anchor, view.offset, view.following);
         view.search_mode(true);
         view.update(header(), events(2), vec![], String::new());
@@ -525,7 +533,7 @@ fn clearing_run_search_restores_conversation_position() {
         view.update(header(), restored, vec![], String::new());
         layout(&mut view, 70, 25);
         assert_eq!((view.anchor, view.offset, view.following), before);
-        assert_eq!(view.events[view.selected].data.revision, 30);
+        assert_eq!(view.events[view.selected].data.revision, selected);
     }
 }
 
@@ -757,6 +765,11 @@ fn folded_reader_reuses_parsing_and_wrapping_and_keeps_hit_targets() {
     layout(&mut view, 24, 20);
     key(&mut view, BareKey::Char('v'));
     layout(&mut view, 24, 20);
+    assert_eq!(
+        view.reader.as_ref().unwrap().offset,
+        1,
+        "raw scroll restored"
+    );
     assert_eq!(
         view.reader.as_ref().unwrap().document.lines.as_ptr(),
         raw_cache
@@ -1481,7 +1494,7 @@ fn message_navigation_aliases_and_text_inputs_do_not_interfere() {
         assert_eq!(palette.query(), "searchjk");
         let expected = Outcome::Submit {
             id: "history-prompt".into(),
-            values: vec!["jk prompt line".into()],
+            values: vec!["jk prompt\nline".into()],
         };
         assert_eq!(press(&mut palette, BareKey::Enter), expected);
         palette.set_error("Send failed".into());
@@ -1723,6 +1736,9 @@ fn input_cursors_and_wrapped_buttons_stay_inside_constrained_windows() {
                 );
                 if rows >= 8 {
                     assert!(palette.frame.agent().unwrap().page > 0);
+                }
+                if focus(&palette) == Focus::Prompt {
+                    assert!(palette.cursor(&layout).is_some(), "{cols}x{rows}");
                 }
                 if let Some((x, y)) = palette.cursor(&layout) {
                     assert!(layout.rect.contains(x, y));
@@ -2055,7 +2071,111 @@ fn a_recalled_prompt_drops_rejected_controls_and_undo_restores_the_draft() {
 }
 
 #[test]
-fn a_recalled_prompt_keeps_line_breaks_and_shows_them_as_one_cell() {
+fn multiline_paste_is_one_edit_and_modified_enter_never_submits() {
+    let mut palette = controls_palette(true);
+    press(&mut palette, BareKey::Tab);
+    press(&mut palette, BareKey::Tab);
+    press(&mut palette, BareKey::Char('a'));
+    palette.insert_text("\r\nb\r\tc\u{1b}");
+    assert_eq!(palette.agent_prompt_text().as_deref(), Some("a\nb\n\tc"));
+    palette.handle_key(KeyWithModifier::new(BareKey::Char('z')).with_ctrl_modifier());
+    assert_eq!(palette.agent_prompt_text().as_deref(), Some("a"));
+    palette.handle_key(KeyWithModifier::new(BareKey::Char('y')).with_ctrl_modifier());
+    let enter = KeyWithModifier::new(BareKey::Enter);
+    for key in [
+        enter.clone().with_shift_modifier(),
+        enter.clone().with_ctrl_modifier(),
+        enter.with_alt_modifier(),
+    ] {
+        assert_eq!(palette.handle_key(key), Outcome::None);
+    }
+    press(&mut palette, BareKey::Char('d'));
+    assert_eq!(
+        press(&mut palette, BareKey::Enter),
+        Outcome::Submit {
+            id: "history-prompt".into(),
+            values: vec!["a\nb\n\tc\n\nd".into()],
+        }
+    );
+}
+
+#[test]
+fn multiline_prompt_scrolls_reflows_and_keeps_the_cursor_column_across_blank_lines() {
+    let mut palette = controls_palette(true);
+    let view = palette.frame.agent_mut().unwrap();
+    view.focus = Focus::Prompt;
+    view.set_prompt("First\nSecond\nThird\n界abc\n\n123");
+    let bottom = layout(view, 40, 20);
+    let (x, y) = bottom.cursor.unwrap();
+    assert_eq!(x, "Prompt: [ 123".width());
+    assert!(bottom.lines[y - 3].text.contains("↑ Third↵"));
+    assert!(bottom.lines[y].text.contains("[ 123"));
+    assert!(view.page > 0);
+    key(view, BareKey::Up);
+    assert_eq!(layout(view, 40, 20).cursor.unwrap().0, 10);
+    key(view, BareKey::Up);
+    let middle = layout(view, 40, 20);
+    assert_eq!(middle.cursor.unwrap().0, x);
+    assert!(middle.lines.iter().any(|line| line.text.ends_with(" ↓")));
+    key(view, BareKey::Char('!'));
+    assert!(view.prompt.get_text().contains("界a!bc"));
+    key(view, BareKey::Home);
+    let top = layout(view, 20, 10);
+    let (x, y) = top.cursor.unwrap();
+    assert_eq!(x, 10);
+    assert!(top.lines[y].text.starts_with("Prompt: [ First↵"));
+    assert!(top.lines[y + 1].text.ends_with("Second↵↓"));
+    assert!(view.page > 0);
+}
+
+#[test]
+fn prompt_keeps_joined_emoji_text_and_marks_breaks_on_full_rows() {
+    let mut palette = controls_palette(true);
+    let view = palette.frame.agent_mut().unwrap();
+    view.focus = Focus::Prompt;
+    view.set_prompt("👩‍💻abc\n123456\n");
+    let shown = layout(view, 20, 20); // Six editable cells.
+    let (x, y) = shown.cursor.unwrap();
+    assert_eq!(x, 10);
+    assert_eq!(shown.lines[y - 3].text, "Prompt: [ 👩‍💻ab ]");
+    assert!(shown.lines[y - 2].text.starts_with("        [ c↵"));
+    assert_eq!(shown.lines[y - 1].text, "        [ 123456↵]");
+    key(view, BareKey::Left);
+    assert_eq!(layout(view, 20, 20).cursor, Some((16, y - 1)));
+    view.click(&shown, 11, y - 2, &mut TextInput::default());
+    key(view, BareKey::Char('!'));
+    assert_eq!(view.prompt.get_text(), "👩‍💻abc!\n123456\n");
+}
+
+#[test]
+fn prompt_soft_wrap_uses_screen_columns_for_clicks_and_vertical_movement() {
+    let mut palette = controls_palette(true);
+    let view = palette.frame.agent_mut().unwrap();
+    view.focus = Focus::Prompt;
+    view.set_prompt("12345 界abcd");
+    // Six text cells per row. The full last row leaves a new row for the cursor.
+    let shown = layout(view, 20, 20);
+    let (x, y) = shown.cursor.unwrap();
+    assert_eq!(x, 10);
+    assert!(shown.lines[y - 2].text.starts_with("Prompt: [ 12345 "));
+    assert!(shown.lines[y - 1].text.starts_with("        [ 界abcd"));
+    view.click(&shown, x + 1, y - 1, &mut TextInput::default());
+    assert_eq!(view.prompt.get_cursor_position(), 6);
+    view.click(&shown, x + 2, y - 1, &mut TextInput::default());
+    assert_eq!(view.prompt.get_cursor_position(), 7);
+    key(view, BareKey::Up);
+    assert_eq!(view.prompt.get_cursor_position(), 2);
+    key(view, BareKey::Down);
+    assert_eq!(view.prompt.get_cursor_position(), 7);
+    let wide = layout(view, 42, 20);
+    assert_eq!(wide.cursor.unwrap().0, x + 8);
+    assert!(wide.lines[wide.cursor.unwrap().1]
+        .text
+        .contains("12345 界abcd"));
+}
+
+#[test]
+fn a_recalled_prompt_shows_each_line_and_remains_editable() {
     let mut palette = controls_palette(true);
     press(&mut palette, BareKey::Tab);
     press(&mut palette, BareKey::Tab);
@@ -2063,10 +2183,11 @@ fn a_recalled_prompt_keeps_line_breaks_and_shows_them_as_one_cell() {
     palette.set_agent_prompt("one\ntwo");
     assert_eq!(palette.agent_prompt_text().as_deref(), Some("one\ntwo"));
 
-    let view = palette.frame.agent().unwrap();
-    let (line, cursor) = input_line("Prompt", &view.prompt, "", 40);
-    assert!(line.text.starts_with("Prompt: [ one↵two"), "{}", line.text);
-    assert_eq!(cursor, Some("Prompt: [ one↵two".width()));
+    let shown = layout(palette.frame.agent_mut().unwrap(), 42, 20);
+    let (x, y) = shown.cursor.unwrap();
+    assert!(shown.lines[y - 1].text.starts_with("Prompt: [ one↵"));
+    assert!(shown.lines[y].text.starts_with("        [ two"));
+    assert_eq!(x, "        [ two".width());
 
     press(&mut palette, BareKey::Char('!'));
     assert_eq!(
@@ -2075,5 +2196,233 @@ fn a_recalled_prompt_keeps_line_breaks_and_shows_them_as_one_cell() {
             id: "history-prompt".into(),
             values: vec!["one\ntwo!".into()],
         }
+    );
+}
+
+#[test]
+fn reader_find_includes_tool_output_and_highlights_across_wraps_and_resizes() {
+    let mut view = view(0);
+    view.reader(
+        "tool_result".into(),
+        format!("{}İ界.b?", "line\n".repeat(16)),
+        format!("{}İ界.a? and 界.A?", "x".repeat(13)),
+    );
+    key(&mut view, BareKey::Char('/'));
+    view.insert_text(&mut TextInput::default(), "界.A?");
+    let highlighted = |shown: &AgentLayout| -> String {
+        shown
+            .lines
+            .iter()
+            .flat_map(|l| {
+                l.text
+                    .chars()
+                    .zip(&l.styles)
+                    .filter_map(|(ch, style)| (style.color == Some(0) && style.bold).then_some(ch))
+            })
+            .collect()
+    };
+    // The source's İ lowercases to two scalars. The match must still align, even
+    // where only the first few characters of it fit on the current line.
+    let first = layout(&mut view, 19, 11);
+    assert_eq!(highlighted(&first), "界.a?");
+    assert_eq!(first.selected.iter().filter(|s| **s).count(), 2);
+    assert!(first.lines.last().unwrap().text.starts_with("1/2"));
+    assert!(first.cursor.is_some());
+    key(&mut view, BareKey::Enter);
+    let second = layout(&mut view, 60, 11);
+    assert_eq!(highlighted(&second), "界.A?");
+    assert!(second.lines.last().unwrap().text.starts_with("2/2"));
+    key(&mut view, BareKey::Down);
+    assert_eq!(highlighted(&layout(&mut view, 60, 11)), "界.a?");
+    key(&mut view, BareKey::Up);
+    assert_eq!(highlighted(&layout(&mut view, 19, 11)), "界.A?");
+    key(&mut view, BareKey::Char('x'));
+    let missing = layout(&mut view, 60, 11);
+    assert_eq!(highlighted(&missing), "");
+    assert!(missing.lines.last().unwrap().text.starts_with("No matches"));
+}
+
+#[test]
+fn local_find_restores_details_without_changing_the_run_query_or_prompt() {
+    let mut palette = controls_palette(true);
+    press(&mut palette, BareKey::Enter);
+    palette.insert_text("history filter");
+    press(&mut palette, BareKey::Tab);
+    press(&mut palette, BareKey::Tab);
+    palette.insert_text("unfinished draft");
+    palette.open_agent_reader(
+        "Details".into(),
+        format!("{}only once", "line\n".repeat(100)),
+        String::new(),
+    );
+    let surface = Viewport {
+        cols: 68,
+        rows: 18,
+        ..Default::default()
+    };
+    palette.layout(surface);
+    palette.scroll(true);
+    let before = palette.layout(surface).agent.unwrap();
+    assert!(before.lines.last().unwrap().text.contains("/ Find"));
+    assert!(before.lines.last().unwrap().text.starts_with("4–"));
+    assert!(!before.lines.last().unwrap().text.contains("Toggle"));
+    press(&mut palette, BareKey::Char('/'));
+    palette.insert_text("ONLY ONCE");
+    let found = palette.layout(surface).agent.unwrap();
+    assert!(found.lines.last().unwrap().text.contains("1/1"));
+    assert!(found.lines.iter().any(|l| l.text == "only once"));
+    assert_eq!(press(&mut palette, BareKey::Esc), Outcome::None);
+    assert_eq!(palette.layout(surface).agent.unwrap().lines, before.lines);
+    assert_eq!(press(&mut palette, BareKey::Esc), Outcome::None);
+    assert!(palette.frame.agent().unwrap().reader.is_none());
+    assert_eq!(palette.query(), "history filter");
+    assert_eq!(
+        palette.agent_prompt_text().as_deref(),
+        Some("unfinished draft")
+    );
+}
+
+#[test]
+fn reader_find_reaches_closed_sections_without_toggling_them_and_raw_disables_folds() {
+    let mut view = view(0);
+    view.reader(
+        "prompt".into(),
+        "<task-notification>\n<summary>done</summary>\n<result>one\nsecret\nthree</result>\n</task-notification>".into(),
+        String::new()
+    );
+    let original = layout(&mut view, 80, 16);
+    assert!(original.lines.last().unwrap().text.contains("v Raw"));
+    assert!(!original.lines.iter().any(|l| l.text.contains("secret")));
+    key(&mut view, BareKey::Char('/'));
+    for ch in "SECRET".chars() {
+        key(&mut view, BareKey::Char(ch));
+    }
+    let found = layout(&mut view, 80, 16);
+    assert!(found.lines.last().unwrap().text.starts_with("1/1"));
+    assert!(found.lines.iter().any(|l| l.text == "secret"));
+    assert!(found.hits.iter().all(Option::is_none));
+    assert!(view.back(&mut TextInput::default()));
+    assert_eq!(layout(&mut view, 80, 16).lines, original.lines);
+    key(&mut view, BareKey::Char('v'));
+    let raw = layout(&mut view, 80, 16);
+    assert!(raw.lines.iter().any(|l| l.text == "<task-notification>"));
+    assert!(raw.lines.last().unwrap().text.contains("v Sections"));
+    assert!(!raw.lines.last().unwrap().text.contains("Toggle"));
+    key(&mut view, BareKey::Char('j'));
+    key(&mut view, BareKey::Enter);
+    key(&mut view, BareKey::Char('v'));
+    assert_eq!(layout(&mut view, 80, 16).lines, original.lines);
+}
+
+#[test]
+fn reader_find_input_clicks_match_the_visible_unicode_cursor_at_each_width() {
+    for width in [12, 22, 48] {
+        let mut view = view(0);
+        view.reader("message".into(), "body".into(), String::new());
+        key(&mut view, BareKey::Char('/'));
+        view.insert_text(&mut TextInput::default(), "界b");
+        let shown = layout(&mut view, width, 12);
+        let end = shown.cursor.unwrap().0;
+        assert!(shown.mouse_control(end - 1, 0));
+        view.click(&shown, end - 1, 0, &mut TextInput::default());
+        key(&mut view, BareKey::Char('a'));
+        let edited = layout(&mut view, width, 12);
+        assert!(edited.lines[0].text.contains("界ab"));
+    }
+}
+
+#[test]
+fn timeline_shortcuts_follow_focus_and_leave_editor_text_literal() {
+    let mut palette = controls_palette(true);
+    let view = palette.frame.agent_mut().unwrap();
+    view.actions[0] = action("history-focus");
+    let ctrl_enter = KeyWithModifier::new(BareKey::Enter).with_ctrl_modifier();
+    assert_eq!(
+        palette.handle_key(ctrl_enter.clone()),
+        Outcome::Activate("history-focus".into())
+    );
+    press(&mut palette, BareKey::Char('?'));
+    let view = palette.frame.agent_mut().unwrap();
+    assert_eq!(view.reader.as_ref().unwrap().header, "Agent keys");
+    let shown = layout(view, 80, 40);
+    assert!(shown.lines.iter().any(|l| l.text.contains("Ctrl+Enter")));
+    press(&mut palette, BareKey::Esc);
+    assert_eq!(focus(&palette), Focus::Search);
+    press(&mut palette, BareKey::Char('d'));
+    assert_eq!(
+        palette
+            .frame
+            .agent()
+            .unwrap()
+            .reader
+            .as_ref()
+            .unwrap()
+            .header,
+        "Details"
+    );
+    press(&mut palette, BareKey::Esc);
+    press(&mut palette, BareKey::Char('/'));
+    for c in "p?d[]/".chars() {
+        press(&mut palette, BareKey::Char(c));
+    }
+    assert_eq!(palette.query(), "p?d[]/");
+    assert_eq!(press(&mut palette, BareKey::Enter), Outcome::None);
+    assert_eq!(focus(&palette), Focus::Messages);
+    press(&mut palette, BareKey::Char('p'));
+    for c in "p?d[]/".chars() {
+        press(&mut palette, BareKey::Char(c));
+    }
+    assert_eq!(palette.handle_key(ctrl_enter), Outcome::None);
+    assert_eq!(palette.agent_prompt_text().as_deref(), Some("p?d[]/"));
+    let mut archived = controls_palette(false);
+    press(&mut archived, BareKey::Char('p'));
+    assert_eq!(focus(&archived), Focus::Search);
+    assert_eq!(
+        archived.handle_key(KeyWithModifier::new(BareKey::Enter).with_ctrl_modifier()),
+        Outcome::None
+    );
+}
+
+#[test]
+fn timeline_prompt_jumps_pause_and_end_resumes_with_live_counts() {
+    let mut view = view(0);
+    view.focus = Focus::Search;
+    let mut conversation = events(20);
+    for i in [2, 10] {
+        conversation[i].kind = "prompt".into();
+    }
+    let mut header = header();
+    header.live = Some(Default::default());
+    view.update(header.clone(), conversation.clone(), vec![], String::new());
+    assert!(view.timeline_rule(70).text.contains("Following · 20/20"));
+    for (ch, expected) in [('[', 10), ('[', 2), ('[', 2), (']', 10), (']', 10)] {
+        key(&mut view, BareKey::Char(ch));
+        let shown = layout(&mut view, 70, 20);
+        assert_eq!(view.focus, Focus::Messages);
+        assert_eq!(view.selected, expected);
+        assert!(shown
+            .hits
+            .iter()
+            .any(|hit| matches!(hit, Some(Hit::Event(i)) if *i == expected)));
+    }
+    conversation.push(events(21).pop().unwrap());
+    view.update(header, conversation, vec![], String::new());
+    let status = view.timeline_rule(70).text;
+    assert!(
+        status.contains("Paused · 11/21 · End ↓ · prompt · 10:00"),
+        "{status}"
+    );
+    key(&mut view, BareKey::End);
+    assert!(view.timeline_rule(70).text.contains("Following · 21/21"));
+    key(&mut view, BareKey::PageUp);
+    let shown = layout(&mut view, 70, 20);
+    assert!(shown
+        .hits
+        .iter()
+        .any(|hit| matches!(hit, Some(Hit::Event(i)) if *i == view.selected)));
+    let revision = view.events[view.selected].data.revision;
+    assert_eq!(
+        key(&mut view, BareKey::Enter),
+        Outcome::Activate(format!("history:42:event:{revision}"))
     );
 }

@@ -337,6 +337,8 @@ pub struct HistoryRow {
 
 #[derive(Clone, Debug, Default)]
 pub struct HistoryHeader {
+    /// The Yinz session owning a live peer pane, distinct from a provider conversation ID.
+    pub peer_session: Option<String>,
     pub live: Option<yinz_types::data::PaneInfo>,
     pub branch: String,
     pub name: String,

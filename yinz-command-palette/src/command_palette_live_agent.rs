@@ -1,6 +1,5 @@
 //! Literal, display-only presentation of a live agent, matching the agents panel.
-use super::{append, md, take_columns, MdLine, MdStyle};
-use unicode_width::UnicodeWidthStr;
+use super::{append, md, take_columns, terminal_width, MdLine, MdStyle};
 use yinz_types::{agent::AgentState, data::PaneInfo};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -11,6 +10,7 @@ pub struct AgentPresentation {
     pub state: AgentState,
     pub host: Option<String>,
     pub bubblewrap: Option<String>,
+    pub peer_session: Option<String>,
     pub pane_id: String,
     pub activity: String,
     pub last_reply: Option<yinz_bus::command_palette::AgentReplyPreview>,
@@ -52,12 +52,53 @@ impl AgentPresentation {
                 .target
                 .bubblewrap_root()
                 .map(|root| one_line(&root.to_string_lossy())),
+            peer_session: None,
             pane_id: pane.id.legacy_parts().0.to_string(),
             activity,
             last_reply: None,
             hook_flash: false,
             focused: false,
         })
+    }
+
+    /// Pane numbers are local to their Yinz session, independent of the SSH host.
+    /// Keep the number intact and shorten the session before clipping the status glyph.
+    fn pane_tag(&self, width: usize) -> MdLine {
+        let style = MdStyle {
+            color: Some(3),
+            ..Default::default()
+        };
+        let id = format!("[{}]", self.pane_id);
+        let mut tag = MdLine::blank();
+        if self.focused {
+            tag = styled(
+                "⌖ ",
+                MdStyle {
+                    bold: true,
+                    color: Some(0),
+                    ..Default::default()
+                },
+            );
+        } else if let Some(session) = &self.peer_session {
+            let room = width.saturating_sub(terminal_width(&id));
+            let name = session.replace(char::is_control, " ");
+            let label = format!("session:{name}");
+            // On narrow cards give at least half the remaining row to the agent.
+            let budget = (room / 2).max(2).min(room);
+            if terminal_width(&label) < budget {
+                tag = styled(&format!("{label} "), style);
+            } else if budget > 1 {
+                tag = styled(&name, style);
+                if terminal_width(&name) >= budget {
+                    ellipsize(&mut tag, budget - 1);
+                }
+                append(&mut tag, &MdLine::plain(" "));
+            } else if budget == 1 {
+                tag = styled("…", style);
+            }
+        }
+        append(&mut tag, &styled(&id, style));
+        tag
     }
 
     pub(super) fn lines(&self, width: usize, max_lines: usize) -> Vec<MdLine> {
@@ -115,23 +156,7 @@ impl AgentPresentation {
                 ),
             );
         }
-        let tag_style = MdStyle {
-            color: Some(3),
-            ..Default::default()
-        };
-        let mut tag = if self.focused {
-            styled(
-                "⌖ ",
-                MdStyle {
-                    bold: true,
-                    color: Some(0),
-                    ..Default::default()
-                },
-            )
-        } else {
-            MdLine::plain("")
-        };
-        append(&mut tag, &styled(&format!("[{}]", self.pane_id), tag_style));
+        let mut tag = self.pane_tag(width);
         let max_lines = max_lines.clamp(1, 5);
         let reply = self.last_reply.as_ref().and_then(|reply| {
             let text = one_line(&reply.text);
@@ -141,40 +166,37 @@ impl AgentPresentation {
                     ..Default::default()
                 };
                 let mut line = styled(&format!("↳ {text}"), style);
-                if reply.truncated || line.text.width() > width {
+                if reply.truncated || terminal_width(&line.text) > width {
                     ellipsize(&mut line, width);
                     line.styles.fill(style);
                 }
                 line
             })
         });
-        // Keep the reply below the existing details, reserving its row before
-        // activity wraps. At two rows, identity takes priority over metadata.
-        let detail_lines = max_lines - usize::from(reply.is_some());
-        if detail_lines == 1 || self.focused {
-            // Reserve the ID and focus marker before truncating the identity.
-            let identity_width = width.saturating_sub(tag.text.width() + 2);
+        // A question takes priority over the previous reply. At two rows, give
+        // it the metadata row as well, even with a long SSH host or provider.
+        let waiting = self.state == AgentState::Waiting && !self.activity.is_empty();
+        let detail_lines = max_lines - usize::from(!waiting && reply.is_some());
+        let fixed_identity =
+            detail_lines == 1 || self.focused || self.peer_session.is_some() || waiting;
+        if fixed_identity {
+            let identity_width = width.saturating_sub(terminal_width(&tag.text) + 2);
             if identity_width == 0 {
                 main = MdLine::plain("");
-            } else if main.text.width() > identity_width {
+            } else if terminal_width(&main.text) > identity_width {
                 ellipsize(&mut main, identity_width);
             }
             tag.text = take_columns(&tag.text, width);
             tag.styles.truncate(tag.text.chars().count());
-            let gap = width.saturating_sub(main.text.width() + tag.text.width());
-            append(&mut main, &MdLine::plain(" ".repeat(gap)));
-            append(&mut main, &tag);
-            if max_lines == 1 {
-                return vec![main];
-            }
-        } else {
-            let gap = width.saturating_sub(main.text.width() + tag.text.width());
-            // Keep at least two columns between the status/host and the right-aligned ID.
-            append(
-                &mut main,
-                &MdLine::plain(" ".repeat(if gap >= 2 { gap } else { 2 })),
-            );
-            append(&mut main, &tag);
+        }
+        let gap = width.saturating_sub(terminal_width(&main.text) + terminal_width(&tag.text));
+        append(
+            &mut main,
+            &MdLine::plain(" ".repeat(if fixed_identity { gap } else { gap.max(2) })),
+        );
+        append(&mut main, &tag);
+        if max_lines == 1 {
+            return vec![main];
         }
 
         let mut lines = Vec::new();
@@ -182,7 +204,7 @@ impl AgentPresentation {
         let branch = self.branch.trim().replace(char::is_control, " ");
         let branch = if branch == "no branch" { "" } else { &branch };
         // A single row must retain the identity, including the right-aligned pane ID.
-        if detail_lines > 1 && (!project.is_empty() || !branch.is_empty()) {
+        if detail_lines > 1 + usize::from(waiting) && (!project.is_empty() || !branch.is_empty()) {
             let mut metadata = styled(
                 &project,
                 MdStyle {
@@ -208,18 +230,15 @@ impl AgentPresentation {
             );
             lines.push(metadata);
         }
-        if self.focused || detail_lines == 1 {
+        if fixed_identity {
             // Already fitted above; preserve the marker and ID as one aligned group.
             lines.push(main);
         } else {
             // One extra row tells us whether the final visible row needs an ellipsis.
             lines.extend(wrap(&main, width, 0, detail_lines + 1 - lines.len()));
         }
-        if detail_lines > 1
-            && (lines.len() < detail_lines || (!self.focused && lines.len() == detail_lines))
-            && !self.activity.is_empty()
-        {
-            let waiting = self.state == AgentState::Waiting;
+        // Don't replace the end of the pane number with an ellipsis for omitted activity.
+        if lines.len() < detail_lines && !self.activity.is_empty() {
             let activity = styled(
                 &self.activity,
                 MdStyle {
@@ -236,11 +255,13 @@ impl AgentPresentation {
             ellipsize(last, width);
         }
         for line in &mut lines {
-            if line.text.width() > width {
+            if terminal_width(&line.text) > width {
                 ellipsize(line, width);
             }
         }
-        lines.extend(reply);
+        if lines.len() < max_lines {
+            lines.extend(reply);
+        }
         lines
     }
 }

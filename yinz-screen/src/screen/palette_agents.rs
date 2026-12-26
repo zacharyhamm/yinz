@@ -431,6 +431,11 @@ impl Screen {
         let Some(prompts) = picker.prompts.clone() else {
             return;
         };
+        // Enter is disabled until the current ranking arrives. Keep the
+        // previous rows visible but make that delay apparent.
+        state
+            .widget
+            .set_section_status(Some("Searching prompts…".into()));
         picker.cancel();
         picker.generation += 1;
         picker.active = Arc::new(AtomicBool::new(true));

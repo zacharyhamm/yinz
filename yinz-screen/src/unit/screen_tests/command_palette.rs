@@ -4514,6 +4514,12 @@ fn live_agent_focus_marker_tracks_each_client_and_excludes_peer_sessions() {
             let frame = render_frame_into(&mut screen, &renders, client, &mut grid);
             check(&screen, client, expected);
             assert!(frame.contains(&format!("⌖ [{expected}]")), "{frame}");
+            for id in [1, 2] {
+                assert!(
+                    frame.contains(&format!("session:peer-agents [{id}]")),
+                    "{frame}"
+                );
+            }
             if picker {
                 let widget = screen.palette.command_palettes[&client].widget();
                 let selected = &widget.selected_entry().unwrap().id;
@@ -4736,6 +4742,23 @@ fn live_agent_last_replies_refresh_coalesce_and_reject_old_openings_and_runs() {
         screen.plugin_palette_instruction(reply(&changed, "current run reply"));
         let frame = render_frame_into(&mut screen, &renders, CLIENT, &mut grid);
         assert!(frame.contains("↳ current run reply"), "{frame}");
+
+        // The reply and resolved branch are searchable in both the root and picker.
+        let widget = screen
+            .palette
+            .command_palettes
+            .get_mut(&CLIENT)
+            .unwrap()
+            .widget_mut();
+        widget.set_query("project:project branch:branch current run reply".into());
+        assert_eq!(
+            widget.selected_entry().unwrap().kind,
+            crate::ui::command_palette::EntryKind::Agent
+        );
+        widget.set_query("branch:different current run reply".into());
+        assert!(widget
+            .selected_entry()
+            .is_none_or(|e| e.kind != crate::ui::command_palette::EntryKind::Agent));
 
         screen.close_command_palette(CLIENT);
         assert!(
@@ -5151,8 +5174,17 @@ fn agent_info_keeps_missing_history_readable_and_rejects_replaced_identity() {
     // Search -> empty messages: Enter must not invoke Focus.
     palette_key(&mut screen, BareKey::Tab);
     palette_key(&mut screen, BareKey::Enter);
-    // Messages -> prompt -> Focus.
+    // Messages -> prompt -> Focus. A stale draft must not reach the replacement.
     palette_key(&mut screen, BareKey::Tab);
+    screen.command_palette_handles_input(&None, b"review changes", false, CLIENT);
+    palette_key(&mut screen, BareKey::Enter);
+    let refused = render_frame_into(&mut screen, &receiver, CLIENT, &mut grid);
+    assert!(
+        refused.contains("changed identity")
+            && refused.contains("Draft kept")
+            && refused.contains("review changes"),
+        "{refused}"
+    );
     screen.command_palette_handles_input(
         &Some(KeyWithModifier::new(BareKey::Tab)),
         b"\t",
@@ -5614,9 +5646,26 @@ fn history_poll_generations_reject_ticks_after_search_refresh_and_event_return()
                     tool: String::new(),
                 })),
             });
-            // Same-run event readers retain the live target and schedule their own timer.
-            // Once back in the parent view, that timer must also be rejected as stale.
-            obsolete.push(next_tick());
+            // The event reader must not reload during a local find, even if
+            // a tick arrives for this view. Esc restores the event first.
+            let view = screen.palette.command_palettes[&CLIENT].widget().view();
+            palette_key(&mut screen, BareKey::Char('/'));
+            screen.command_palette_handles_input(&None, b"detail", false, CLIENT);
+            for generation in 0..=1 {
+                let tick = Instruction::HistoryTick {
+                    client: CLIENT,
+                    opening: request.opening,
+                    view,
+                    generation,
+                };
+                screen.plugin_palette_instruction(tick.clone());
+                obsolete.push(tick);
+            }
+            palette_key(&mut screen, BareKey::Esc);
+            assert_eq!(
+                screen.palette.command_palettes[&CLIENT].widget().view(),
+                view
+            );
             screen.command_palette_handles_input(
                 &Some(KeyWithModifier::new(BareKey::Esc)),
                 b"",
@@ -7207,9 +7256,11 @@ fn history_opens_at_tail_and_polls_before_explicit_backfill_preserving_manual_sc
         })
     ));
     screen.plugin_palette_instruction(reply(&latest, 110));
+    // The loaded count changes, but the selected event and viewport stay still.
+    assert!(before.contains("Paused · 59/60"));
     assert_eq!(
         render_frame_into(&mut screen, &receiver, CLIENT, &mut grid),
-        before
+        before.replace("59/60", "59/90")
     );
 
     palette_key(&mut screen, BareKey::Tab); // Messages -> prompt.
@@ -7735,10 +7786,16 @@ fn history_navigation_case(worker: Option<&str>, search: bool, cancel: bool) {
                 .agent_first_revision(),
             Some(68)
         );
-        assert_eq!(
-            render_frame_into(&mut screen, &receiver, CLIENT, &mut grid),
-            before
-        );
+        let after = render_frame_into(&mut screen, &receiver, CLIENT, &mut grid);
+        assert!(before.contains("3/3 · End") && after.contains("33/33 · End"));
+        // The position grows by 30 earlier events. Every other row stays anchored.
+        let body = |frame: &str| {
+            frame
+                .lines()
+                .filter(|line| !line.contains(" · End ↓"))
+                .collect::<String>()
+        };
+        assert_eq!(body(&after), body(&before));
     }
 }
 
@@ -8754,6 +8811,7 @@ fn peer_agent_quota_is_unavailable_without_local_usage_collection() {
         let receiver = screen_wired_to_server(&mut screen);
         let mut grid = grid_for_render_snapshot(SIZE);
         let frame = render_frame_into(&mut screen, &receiver, CLIENT, &mut grid);
+        assert!(frame.contains("session:quota-peer [1]"), "{frame}");
         assert!(frame.contains("Usage unavailable"), "{frame}");
         assert!(frame.contains("Quota unavailable…"), "{frame}");
         // The two-column header clips the explanation; the compact header has room for it.
@@ -8762,6 +8820,7 @@ fn peer_agent_quota_is_unavailable_without_local_usage_collection() {
             .unwrap();
         grid.change_size(11, 80);
         let frame = render_frame_into(&mut screen, &receiver, CLIENT, &mut grid);
+        assert!(frame.contains("session:quota-peer [1]"), "{frame}");
         assert!(
             frame.contains("Quota unavailable for peer-session agents"),
             "{frame}"
@@ -8776,7 +8835,7 @@ fn agent_info_usage_and_prompt_are_scoped_to_the_selected_agent() {
         AgentOutcome, AgentResponse, ProviderUsage, ProviderUsageStatus, ProviderUsageWindow,
     };
     use yinz_types::agent::{AgentInfo, AgentSource, AgentState};
-    for conversation in [None, Some("selected-conversation")] {
+    for conversation in [None, Some("selected-conversation"), Some("rejected")] {
         let mut screen = screen();
         let pane = PaneId::Terminal(TerminalId::new(1));
         screen
@@ -8803,6 +8862,10 @@ fn agent_info_usage_and_prompt_are_scoped_to_the_selected_agent() {
         screen.core.bus.senders.to_plugin = Some(SenderWithContext::new(tx));
         palette_search(&mut screen, "provider:codex");
         palette_key(&mut screen, BareKey::Enter);
+        // A quick prompt can begin before history loads. A later reply
+        // must not move focus or replace the draft.
+        palette_key(&mut screen, BareKey::Char('p'));
+        palette_key(&mut screen, BareKey::Char('c'));
         let usage_request = loop {
             let (instruction, _) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
             if let PluginInstruction::PaletteAgent(request) = instruction {
@@ -8849,11 +8912,20 @@ fn agent_info_usage_and_prompt_are_scoped_to_the_selected_agent() {
         });
         let frame = render_frame_into(&mut screen, &receiver, CLIENT, &mut grid);
         assert!(frame.contains("Weekly") && frame.contains("75%"), "{frame}");
-        for key in [BareKey::Tab, BareKey::Tab] {
-            palette_key(&mut screen, key);
-        }
-        screen.command_palette_handles_input(&None, b"continue\nwith tests", false, CLIENT);
+        screen.command_palette_handles_input(&None, b"ontinue\nwith tests", false, CLIENT);
         palette_key(&mut screen, BareKey::Enter);
+        if conversation.is_none() {
+            let frame = render_frame_into(&mut screen, &receiver, CLIENT, &mut grid);
+            assert!(
+                frame.contains("no conversation ID")
+                    && frame.contains("continue")
+                    && frame.contains("with tests"),
+                "{frame}"
+            );
+            assert!(!rx.try_iter().any(|(instruction, _)| matches!(instruction,
+                PluginInstruction::PaletteAgent(request) if matches!(request.action, AgentAction::Prompt { .. }))));
+            continue;
+        }
         let prompt_request = loop {
             let (instruction, _) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
             if let PluginInstruction::PaletteAgent(request) = instruction {
@@ -8863,30 +8935,27 @@ fn agent_info_usage_and_prompt_are_scoped_to_the_selected_agent() {
         assert!(
             matches!(&prompt_request.action, AgentAction::Prompt { pane_id, session_id, submission_id, target_session: None } if *pane_id == pane && session_id.as_deref() == conversation && !submission_id.is_empty())
         );
-        assert_eq!(prompt_request.values, vec!["continue with tests"]);
+        assert_eq!(prompt_request.values, vec!["continue\nwith tests"]);
         screen.plugin_palette_instruction(Instruction::AgentReply {
             client: CLIENT,
             opening: prompt_request.opening,
             step: prompt_request.step,
-            reply: if conversation.is_some() {
+            reply: if conversation == Some("rejected") {
+                Err("Send failed".into())
+            } else {
                 Ok(AgentReply::Prompted(AgentResponse::new(
                     AgentOutcome::Submitted,
                 )))
-            } else {
-                Err(
-                    "Agent has no conversation ID; refresh agent info before sending a prompt"
-                        .into(),
-                )
             },
         });
         let frame = render_frame_into(&mut screen, &receiver, CLIENT, &mut grid);
-        if conversation.is_some() {
+        if conversation != Some("rejected") {
             assert!(!frame.contains("continue"), "{frame}");
             assert!(frame.contains("Agent info"), "{frame}");
             assert!(frame.contains("Weekly") && frame.contains("75%"), "{frame}");
         } else {
             assert!(frame.contains("Prompt:"), "{frame}");
-            assert!(frame.contains("no conversation ID"), "{frame}");
+            assert!(frame.contains("Send failed"), "{frame}");
             assert!(frame.contains("continue"), "{frame}");
             assert!(frame.contains("with tests"), "{frame}");
             // A provider-level rejection also retains the draft, and a later success clears it.
@@ -8901,7 +8970,7 @@ fn agent_info_usage_and_prompt_are_scoped_to_the_selected_agent() {
                 assert!(
                     matches!((&retry.action, &prompt_request.action), (AgentAction::Prompt { submission_id: retry, .. }, AgentAction::Prompt { submission_id: original, .. }) if retry == original)
                 );
-                assert_eq!(retry.values, vec!["continue with tests"]);
+                assert_eq!(retry.values, vec!["continue\nwith tests"]);
                 screen.plugin_palette_instruction(Instruction::AgentReply {
                     client: CLIENT,
                     opening: retry.opening,

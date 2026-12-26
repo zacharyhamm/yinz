@@ -415,10 +415,69 @@ fn live_agent_activity_follows_state_and_falls_back_to_literal_title() {
 }
 
 #[test]
+fn live_agent_peer_session_stays_with_the_number_across_card_sizes() {
+    let mut peer = AgentPresentation::from_pane(&pane(AgentState::Busy)).unwrap();
+    peer.project = "work".into();
+    peer.peer_session = Some("review".into());
+    for rows in 1..=5 {
+        let identity = usize::from(rows > 1);
+        let full = &peer.lines(80, rows)[identity].text;
+        assert!(full.contains("@user@雪"));
+        assert!(full.ends_with("session:review [42]"), "{full}");
+        let narrow = &peer.lines(22, rows)[identity].text;
+        assert!(narrow.starts_with('●'));
+        assert!(narrow.ends_with("review [42]"), "{narrow}");
+    }
+
+    peer.peer_session = Some("雪_日本語 **literal**\n🚀".repeat(5));
+    for width in 0..80 {
+        let lines = peer.lines(width, 1);
+        let line = &lines[0];
+        assert_eq!(terminal_width(&line.text), width, "{line:?}");
+        assert!(!line.text.contains('\n'));
+        assert_eq!(line.text.chars().count(), line.styles.len());
+        assert!(line.text.ends_with(&take_columns("[42]", width)));
+        if width > 4 {
+            assert!(line.text.contains('…'));
+        }
+    }
+}
+
+#[test]
+fn waiting_question_precedes_reply_and_survives_compact_cards() {
+    let mut waiting = AgentPresentation::from_pane(&pane(AgentState::Waiting)).unwrap();
+    waiting.project = "work".into();
+    waiting.host = Some("long-host-name".repeat(6));
+    waiting.last_reply = Some(yinz_bus::command_palette::AgentReplyPreview {
+        text: "earlier reply".into(),
+        truncated: false,
+    });
+    for focused in [false, true] {
+        waiting.focused = focused;
+        let two = waiting.lines(36, 2);
+        assert!(two[0].text.ends_with("[42]"));
+        assert_eq!(two[1].text, "  Which **option**_ [a]?");
+        assert!(two[1].styles[2..]
+            .iter()
+            .all(|s| s.bold && s.color == Some(1)));
+        let three = waiting.lines(36, 3);
+        assert_eq!(three[0].text, "work");
+        assert_eq!(&three[1..], &two);
+        let full = waiting.lines(36, 5);
+        assert_eq!(&full[..3], &three);
+        assert_eq!(full[3].text, "↳ earlier reply");
+    }
+    waiting.activity = "A question with enough words to span several rows ".repeat(6);
+    let full = waiting.lines(36, 5);
+    assert!(!full.iter().any(|line| line.text.contains("earlier reply")));
+    assert!(full.last().unwrap().text.ends_with('…'));
+}
+
+#[test]
 fn live_agent_last_reply_is_literal_single_line_and_reserves_its_height() {
     use yinz_bus::command_palette::AgentReplyPreview;
 
-    let mut presentation = AgentPresentation::from_pane(&pane(AgentState::Waiting)).unwrap();
+    let mut presentation = AgentPresentation::from_pane(&pane(AgentState::Busy)).unwrap();
     presentation.project = "project".into();
     presentation.branch = "branch".into();
     presentation.activity =
@@ -458,7 +517,7 @@ fn live_agent_last_reply_is_literal_single_line_and_reserves_its_height() {
                         }));
                     if width >= 40 {
                         let identity = usize::from(max_lines > 2);
-                        assert!(lines[identity].text.starts_with('!'));
+                        assert!(lines[identity].text.starts_with('●'));
                         if focused {
                             assert!(lines[identity].text.ends_with("⌖ [42]"));
                         }
@@ -654,7 +713,7 @@ fn focused_agent_reserves_marker_and_id_in_compact_and_multiline_results() {
                 assert!(line.text.width() <= width, "{width}: {lines:?}");
                 assert_eq!(line.text.chars().count(), line.styles.len());
             }
-            let identity = &lines[usize::from(max_lines > 1)];
+            let identity = &lines[usize::from(max_lines > 2)];
             assert!(
                 identity.text.ends_with(&take_columns("⌖ [42]", width)),
                 "width={width}, max_lines={max_lines}: {lines:?}"
@@ -1211,4 +1270,49 @@ fn hook_flash_clock_ignores_filtered_and_scrolled_agents() {
     assert!(!palette.has_visible_flashing_agent(surface, true, &last));
     palette.set_query("no matching agents".into());
     assert!(!palette.has_visible_flashing_agent(surface, true, &first));
+}
+
+#[test]
+fn waiting_navigation_wraps_within_matches_and_counts_only_agent_cards() {
+    use AgentState::*;
+    let mut picker = grouped_palette(true, &[Busy, Waiting, Idle, Waiting]);
+    let mut entries = picker.frame.native_entries.clone();
+    entries.push(Entry {
+        id: "agent-filters".into(),
+        label: "Filters".into(),
+        description: String::new(),
+        aliases: vec![],
+        shortcut: String::new(),
+        kind: EntryKind::Command,
+    });
+    picker.set_entries(entries);
+    assert_eq!(
+        picker.agents_title(70).text,
+        "Agents (4)  ! 2  ● 1  ○ 1  Tab Next waiting"
+    );
+    assert_eq!(picker.selected_entry().unwrap().id, "agent:0");
+    for (reverse, id) in [(false, 1), (false, 3), (false, 1), (true, 3)] {
+        let key = KeyWithModifier::new(BareKey::Tab);
+        assert_eq!(
+            picker.handle_key(if reverse {
+                key.with_shift_modifier()
+            } else {
+                key
+            }),
+            Outcome::None
+        );
+        assert_eq!(picker.selected_entry().unwrap().id, format!("agent:{id}"));
+        assert_eq!(picker.query(), "alias");
+    }
+    picker.set_query("state:idle".into());
+    picker.handle_key(KeyWithModifier::new(BareKey::Tab));
+    assert_eq!(picker.selected_entry().unwrap().id, "agent:2");
+    assert_eq!(picker.agents_title(70).text, "Agents (1)  ○ 1");
+    assert_eq!(
+        picker.frame.notice.as_deref(),
+        Some("No matching agents need input")
+    );
+    picker.set_query("missing".into());
+    assert_eq!(picker.agents_title(70).text, "Agents · No matches");
+    assert_eq!(picker.selected_entry().unwrap().id, "agent-filters");
 }

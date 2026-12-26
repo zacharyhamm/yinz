@@ -185,7 +185,7 @@ fn text_hints(layout: &CommandPaletteLayout) -> Vec<String> {
 }
 
 /// As many of `hints` as fit before `esc`.
-fn fit_hints(hints: &[String], esc: &str, width: usize) -> String {
+pub(super) fn fit_hints(hints: &[String], esc: &str, width: usize) -> String {
     (0..=hints.len())
         .rev()
         .map(|kept| {

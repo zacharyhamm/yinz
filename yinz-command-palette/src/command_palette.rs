@@ -1014,6 +1014,15 @@ impl CommandPalette {
 
     /// The best match, passing over rows that are not destinations.
     fn automatic_row(&self) -> usize {
+        if self.agent_picker() && !self.query().trim().is_empty() {
+            // Keep Filters reachable with Up, but Enter should inspect the best hit.
+            return self
+                .frame
+                .matches
+                .iter()
+                .position(|i| self.frame.entries[*i].kind == EntryKind::Agent)
+                .unwrap_or(0);
+        }
         self.frame
             .matches
             .iter()
@@ -1946,6 +1955,13 @@ impl CommandPalette {
     }
 
     fn list_key(&mut self, key: KeyWithModifier) -> Outcome {
+        if self.agent_picker()
+            && key.bare_key == BareKey::Tab
+            && (key.has_no_modifiers() || key.has_only_modifiers(&[KeyModifier::Shift]))
+        {
+            self.next_waiting_agent(key.has_modifiers(&[KeyModifier::Shift]));
+            return Outcome::None;
+        }
         if self.is_unsearched_root() {
             match key.bare_key {
                 BareKey::Enter => return Outcome::None,
@@ -2048,7 +2064,7 @@ impl CommandPalette {
             self.type_ahead(TypedAhead::Text(text.into()));
             return;
         }
-        if self.frame.text().is_some() || self.frame.agent().is_some_and(|a| a.is_reader()) {
+        if self.frame.text().is_some() || self.frame.agent().is_some_and(|a| a.read_only_reader()) {
             return;
         }
         self.note_input();
@@ -2409,6 +2425,69 @@ impl CommandPalette {
         (entry.kind == EntryKind::Agent)
             .then(|| self.frame.agent_presentations.get(&entry.id))
             .flatten()
+    }
+
+    fn next_waiting_agent(&mut self, reverse: bool) {
+        let count = self.frame.matches.len();
+        let next = (1..=count)
+            .map(|step| (self.frame.selected + if reverse { count - step } else { step }) % count)
+            .find(|&index| {
+                self.agent_presentation(index)
+                    .is_some_and(|agent| agent.state == yinz_types::agent::AgentState::Waiting)
+            });
+        if let Some(index) = next {
+            self.select_row(&ResultRow::Entry(index, 0));
+        } else if self.frame.error.is_none() {
+            self.set_notice("No matching agents need input".into());
+        }
+    }
+
+    fn agents_title(&self, width: usize) -> MdLine {
+        use yinz_types::agent::AgentState::*;
+        let mut counts = [(Waiting, 0), (Busy, 0), (Idle, 0), (Exited, 0)];
+        for agent in (0..self.frame.matches.len()).filter_map(|i| self.agent_presentation(i)) {
+            if let Some((_, count)) = counts.iter_mut().find(|(state, _)| *state == agent.state) {
+                *count += 1;
+            }
+        }
+        let total: usize = counts.iter().map(|(_, count)| count).sum();
+        if total == 0 {
+            return MdLine::plain(if self.query().trim().is_empty() {
+                "Agents · None live"
+            } else {
+                "Agents · No matches"
+            });
+        }
+        let mut line = MdLine::plain(format!("Agents ({total})"));
+        let hint = "  Tab Next waiting";
+        let waiting = counts[0].1 > 0;
+        let mut stats = MdLine::blank();
+        for (state, count) in counts {
+            if count == 0 {
+                continue;
+            }
+            let (glyph, _, color) = yinz_terminal::ui::agent_title::status(state);
+            let text = format!("  {glyph} {count}");
+            let style = MdStyle {
+                color,
+                bold: state == Waiting,
+                ..Default::default()
+            };
+            append(
+                &mut stats,
+                &MdLine {
+                    styles: vec![style; text.chars().count()],
+                    text,
+                },
+            );
+        }
+        if terminal_width(&line.text) + terminal_width(&stats.text) <= width {
+            append(&mut line, &stats);
+        }
+        if waiting && terminal_width(&line.text) + terminal_width(hint) <= width {
+            append(&mut line, &MdLine::plain(hint));
+        }
+        line
     }
 
     fn has_visible_focus_marker(&self, layout: &CommandPaletteLayout) -> bool {
@@ -3245,6 +3324,7 @@ impl CommandPalette {
         }
         if Some(y) == layout.title_y {
             let title = match self.frame.picker {
+                Some(EntryKind::Agent) => self.agents_title(width),
                 Some(kind) => MdLine::plain(kind.parent_label().unwrap_or_default()),
                 None => inline(self.frame.title.as_deref().unwrap_or_default()),
             };

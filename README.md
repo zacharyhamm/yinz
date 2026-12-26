@@ -19,7 +19,9 @@ Type "config" in the command palette to change any setting while Yinz runs, for
 this session or permanently. One you might want to set: "Agent width (columns)"
 (max_agent_width), which keeps agents readable on wide screens.
 
-See running agents with "Ctrl+e+a".
+Press `Ctrl+e`, then `a` to [browse running agents](docs/agentic-development.md#agents-in-the-command-palette).
+`Tab` jumps to the next agent waiting for input. Press `Enter` to inspect it
+or `Ctrl+Enter` to focus its pane.
 
 Yinz works best with a modern terminal emulator. I use kitty and ghostty. Yinz
 makes use of the kitty graphics protocol. Applications in shared panes see one

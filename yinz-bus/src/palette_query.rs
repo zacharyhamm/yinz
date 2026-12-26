@@ -6,6 +6,7 @@ pub const LIVE_FIELDS: &[&str] = &[
     "provider",
     "source",
     "project",
+    "branch",
     "session",
     "host",
     "target",

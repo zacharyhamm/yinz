@@ -1191,6 +1191,11 @@ impl Screen {
             client,
             &self.core.bus.senders,
         );
+        for agent in &mut live {
+            if let Some(labels) = state.agents.labels.get(&agent.id()) {
+                agent.apply_labels(labels);
+            }
+        }
         state
             .widget
             .set_agent_metadata(live.iter().map(|a| (a.id(), a.metadata.clone())).collect());
@@ -1199,6 +1204,8 @@ impl Screen {
             live.iter()
                 .filter_map(|agent| {
                     agent.presentation().map(|mut presentation| {
+                        presentation.peer_session =
+                            (!agent.current_session).then(|| agent.session.to_string());
                         presentation.focused = agent.session == self.core.session_name
                             && Some(agent.pane.id) == focused_pane;
                         presentation.hook_flash = agent.session == self.core.session_name
@@ -1220,9 +1227,11 @@ impl Screen {
                 .cmp(&right.order(&state.agents.labels))
         });
         entries.extend(live.into_iter().map(|agent| {
+            let id = agent.id();
+            let presentation = state.widget.agent_presentations().get(&id);
             (
                 Entry {
-                    id: agent.id(),
+                    id,
                     label: escape_literal(&pane_label(&agent.pane)),
                     description: escape_literal(&agent.description()),
                     shortcut: String::new(),
@@ -1236,18 +1245,13 @@ impl Screen {
                             .cloned()
                             .collect::<Vec<_>>()
                             .join(" "),
-                        // Label changes must rebuild matches even when pane metadata is unchanged.
-                        state
-                            .agents
-                            .labels
-                            .get(&agent.id())
-                            .map(|labels| labels.project.clone())
-                            .unwrap_or_default(),
-                        state
-                            .agents
-                            .labels
-                            .get(&agent.id())
-                            .map(|labels| labels.branch.clone())
+                        // Rendered text can change without a pane metadata change.
+                        presentation.map(|p| p.project.clone()).unwrap_or_default(),
+                        presentation.map(|p| p.branch.clone()).unwrap_or_default(),
+                        presentation.map(|p| p.activity.clone()).unwrap_or_default(),
+                        presentation
+                            .and_then(|p| p.last_reply.as_ref())
+                            .map(|reply| reply.text.clone())
                             .unwrap_or_default(),
                     ],
                     kind: EntryKind::Agent,

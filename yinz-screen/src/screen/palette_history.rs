@@ -33,6 +33,17 @@ pub(in crate::screen) struct LiveAgent {
     pub(in crate::screen) metadata: BTreeMap<String, String>,
 }
 impl LiveAgent {
+    /// Keep exact filters and Details consistent with the labels shown on live cards.
+    pub(super) fn apply_labels(&mut self, labels: &yinz_bus::command_palette::AgentLabels) {
+        if !labels.project.is_empty() {
+            self.metadata
+                .insert("project".into(), labels.project.clone());
+        }
+        if !labels.branch.is_empty() && labels.branch != "no branch" {
+            self.metadata.insert("branch".into(), labels.branch.clone());
+        }
+    }
+
     pub(in crate::screen) fn id(&self) -> String {
         let host = self.host_id.as_ref().map_or("", HostId::as_str);
         format!(
@@ -108,6 +119,7 @@ impl LiveAgent {
         labels: Option<&yinz_bus::command_palette::AgentLabels>,
     ) {
         header.live = Some(self.pane.clone());
+        header.peer_session = (!self.current_session).then(|| self.session.to_string());
         if let Some(labels) = labels {
             header.project.clone_from(&labels.project);
             header.branch.clone_from(&labels.branch);
@@ -198,6 +210,17 @@ impl LiveAgent {
             text.push_str(&format!("\nWait needs a person: {}", a.wait_needs_a_person));
         }
         text
+    }
+}
+
+fn history_button(id: impl Into<String>, label: impl Into<String>) -> Entry {
+    Entry {
+        id: id.into(),
+        label: label.into(),
+        description: String::new(),
+        shortcut: String::new(),
+        aliases: vec![],
+        kind: EntryKind::Plugin,
     }
 }
 
@@ -488,18 +511,20 @@ impl Screen {
             "Archived agents"
         };
         state.widget.push_view(view, title.into());
-        let entries: Vec<_> = live
-            .as_ref()
-            .map(|_| Entry {
-                id: "history-focus".into(),
-                label: "Focus".into(),
-                description: String::new(),
-                shortcut: String::new(),
-                aliases: vec![],
-                kind: EntryKind::Plugin,
-            })
-            .into_iter()
-            .collect();
+        let mut entries = Vec::new();
+        if live.is_some() {
+            entries.push(history_button("history-focus", "Focus"));
+            // The target comes from the live pane. Composing needn't wait
+            // for the initial archive read.
+            if matches!(
+                action,
+                HistoryAction::Run { .. }
+                    | HistoryAction::Conversation { .. }
+                    | HistoryAction::Tools { .. }
+            ) {
+                entries.push(history_button("history-prompt", "Send prompt…"));
+            }
+        }
         if matches!(
             action,
             HistoryAction::Search(_) | HistoryAction::Workers { .. }
@@ -513,6 +538,10 @@ impl Screen {
         } else {
             state.widget.set_agent_history(
                 HistoryHeader {
+                    peer_session: live
+                        .as_ref()
+                        .filter(|agent| !agent.current_session)
+                        .map(|agent| agent.session.to_string()),
                     live: live.as_ref().map(|agent| agent.pane.clone()),
                     name: live
                         .as_ref()
@@ -603,7 +632,12 @@ impl Screen {
                 header,
                 markdown,
                 tool,
-            } => state.widget.open_agent_reader(header, markdown, tool),
+            } => {
+                state.widget.open_agent_reader(header, markdown, tool);
+                // A retained event is immutable. Refreshing it would discard a
+                // local find, fold or scroll. The parent polls again on return.
+                return;
+            },
             HistoryReply::Run {
                 mut header,
                 suppressed_result_revisions: _,
@@ -714,18 +748,10 @@ impl Screen {
                     live.header_overlay(&mut header, state.agents.labels.get(&live.id()));
                     header.usage = browser.usage.clone();
                 }
-                let entry = |id: String, label: String| Entry {
-                    id,
-                    label,
-                    description: String::new(),
-                    shortcut: String::new(),
-                    aliases: vec![],
-                    kind: EntryKind::Plugin,
-                };
                 let mut actions = Vec::new();
                 if browser.live.is_some() {
-                    actions.push(entry("history-focus".into(), "Focus".into()));
-                    actions.push(entry("history-prompt".into(), "Send prompt…".into()));
+                    actions.push(history_button("history-focus", "Focus"));
+                    actions.push(history_button("history-prompt", "Send prompt…"));
                 }
                 browser.rows.clear();
                 for row in rows {
@@ -736,14 +762,19 @@ impl Screen {
                     ) || row.id.starts_with("event:")
                         && matches!(row.action, HistoryAction::Tools { .. });
                     if !event {
-                        actions.push(entry(id.clone(), row.label));
+                        actions.push(history_button(id.clone(), row.label));
                     }
                     browser.rows.insert(id, row.action);
                 }
-                actions.push(entry("history-details".into(), "Details".into()));
-                if status.contains("Partial") {
+                actions.push(history_button("history-details", "Details"));
+                let status = if status.contains("Partial") {
                     state.widget.set_error(status.clone());
-                }
+                    status
+                } else if continuation.is_some() && events.is_empty() {
+                    "Searching history…".into()
+                } else {
+                    status
+                };
                 state
                     .widget
                     .set_agent_history(header, events, actions, status);
@@ -996,14 +1027,18 @@ impl Screen {
         let Some(browser) = state.agents.browsers.get_mut(&view) else {
             return;
         };
-        if browser.generation != generation {
+        if browser.generation != generation || matches!(browser.action, HistoryAction::Event { .. })
+        {
             return;
         }
         browser.generation += 1;
         let Some(old) = &browser.live else {
             return;
         };
-        if let Some(current) = live.into_iter().find(|a| old.same(a)) {
+        if let Some(mut current) = live.into_iter().find(|a| old.same(a)) {
+            if let Some(labels) = state.agents.labels.get(&current.id()) {
+                current.apply_labels(labels);
+            }
             if current.run() != old.run()
                 && let HistoryAction::Run { id, from, .. } = &mut browser.action
             {
@@ -1042,7 +1077,11 @@ impl Screen {
             );
         } else {
             let mut action = browser.action.clone();
-            let next = Some(browser.history.latest_received_revision.saturating_add(1));
+            // A prompt can preempt the first read. Still open at the tail.
+            let next = browser
+                .history_scope
+                .as_ref()
+                .map(|_| browser.history.latest_received_revision.saturating_add(1));
             match &mut action {
                 HistoryAction::Run { from, query, .. } if query.is_empty() => *from = next,
                 HistoryAction::Conversation {
@@ -1101,7 +1140,53 @@ impl Screen {
         self.dispatch_command_palette_action(pane, tab, action, client, "Focus agent".into());
     }
 
+    fn submit_palette_prompt(&mut self, client: ClientId, values: &[String]) {
+        let targets = self.live_palette_agents();
+        let Some(state) = self.palette.command_palettes.get_mut(&client) else {
+            return;
+        };
+        // Reject stale targets before interrupting polling. The provider
+        // still verifies the pinned conversation during delivery.
+        let Some(browser) = state.agents.browsers.get_mut(&state.widget.view()) else {
+            return;
+        };
+        let Some(live) = browser
+            .live
+            .as_ref()
+            .filter(|live| targets.iter().any(|current| live.same(current)))
+        else {
+            state
+                .widget
+                .set_error("Agent disappeared or changed identity. Draft kept.".into());
+            return;
+        };
+        if live
+            .pane
+            .process
+            .agent
+            .as_ref()
+            .and_then(|agent| agent.session_id.as_deref())
+            .is_none_or(str::is_empty)
+        {
+            state.widget.set_error(
+                "Agent has no conversation ID. Draft kept. Focus the pane to check setup.".into(),
+            );
+            return;
+        }
+        if let Some(action) = browser.prompt_action(&self.core.session_name, values) {
+            // A background history request may still be pending while composing.
+            state.agents.cancel();
+            self.request_palette_agent(client, action, values.to_vec());
+        }
+    }
+
     pub(super) fn history_palette_outcome(&mut self, client: ClientId, outcome: &Outcome) -> bool {
+        if let Outcome::Submit { id, values } = outcome
+            && id == "history-prompt"
+        {
+            self.submit_palette_prompt(client, values);
+            return true;
+        }
         let Some(state) = self.palette.command_palettes.get_mut(&client) else {
             return false;
         };
@@ -1136,21 +1221,6 @@ impl Screen {
             if let Some(Builtin::Inspect(agent)) = state.actions.get(id) {
                 let agent = agent.clone();
                 self.focus_palette_agent(client, agent);
-            }
-            return true;
-        }
-        if let Outcome::Submit { id, values } = outcome
-            && id == "history-prompt"
-        {
-            if let Some(action) = state
-                .agents
-                .browsers
-                .get_mut(&state.widget.view())
-                .and_then(|browser| browser.prompt_action(&self.core.session_name, values))
-            {
-                // A background history request may still be pending while composing.
-                state.agents.cancel();
-                self.request_palette_agent(client, action, values.clone());
             }
             return true;
         }

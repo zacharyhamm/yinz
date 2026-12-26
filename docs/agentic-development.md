@@ -1,21 +1,19 @@
 # Developing with coding agents
 
-This fork already covers most of an agent's development cycle. The main gaps were between existing features:
-finding an agent that needs input, moving a planned task into a working session, and choosing launch settings.
-This change connects those steps through the existing launcher and agent panel.
-
 The implementation has four main parts:
 
 | Part | Role | Source |
 | --- | --- | --- |
 | Agent launcher | Select an agent, project, branch, worktree, and execution environment | `yinz-builtins/src/new_agent.rs`, `yinz-agent-runtime/src/launch.rs` |
 | State and history | Receive agent hooks, track panes, record runs, and produce summaries | `default-plugins/agent-service/src/plugin.rs`, `default-plugins/agent-proto/src/agents.rs` |
-| Agent panel | Browse live agents and archived runs, read transcripts, and resume conversations | `yinz-command-palette/src/command_palette_agent.rs` |
+| Command palette | Browse live agents and archived runs, read transcripts, and resume conversations | `yinz-command-palette/src/command_palette_agent.rs` |
 | Projects | Remember projects and manage their configuration through the CLI | `default-plugins/project-store/src/plugin.rs`, `default-plugins/project-data/src/projects.rs`, `yinz-cli/src/projects.rs` |
 
-Use the shipped keybindings to open **New agent** with `Ctrl e`, then `n`.
-Open the agent panel with `Ctrl e`, then `a`.
-Custom configurations can bind the `new-agent` and `agents` aliases to other keys.
+## Agents in the command palette
+
+With the default bindings, press `Ctrl+e`, then `a` for **Agents**. Use
+`Ctrl+e`, then `n` for **New agent**. You can also open the palette with
+`Ctrl+Alt+p` and search for **Agents…**, **Archived agents…** or **Spawn**.
 
 To give an agent its own tab, open the command palette with `Ctrl Alt p` and
 search for the provider and destination. For example, `codex new tab` launches
@@ -24,55 +22,60 @@ the first tab of a new group when tab groups are enabled. Both actions use
 the focused pane's working directory and execution environment and move
 keyboard focus to the new agent.
 
-The panel is the agent list on the left and the agent conversation on the right.
-The panel contains the **Agents** list.
-Its own tab bar is the keyboard route between them: `Shift+Tab` from a tab's list reaches the bar, `←` and `→` switch tabs, and `Enter`, `↓`, `Tab`, or `Esc` return to the tab's list.
-`Tab` and `Shift+Tab` move focus between the panel tab bar and the active view.
-Press `?` in the list for a key sheet of every key the current tab answers.
-A hint line too narrow for all of its keys drops whole keys from its end.
-The Agents footer ends with `? keys` when there is room.
-Type `/keys` in the conversation for every key in the panel.
+### Find a live pane
 
-`Esc` steps back before it hides the panel: it leaves an event being read, a question, a search or filtered view, the tab bar, or the key sheet first.
-Clicking a pane under the panel, or moving the keyboard to one, also puts the panel away.
-The panel follows you to another tab without the keyboard.
-Moving the keyboard to another pane there puts it away, but clicking the pane that already has the keyboard changes nothing: click the panel or press `Ctrl e a` first, then `Esc`.
-`Ctrl e a` brings it back on the same tab, with the keyboard in that tab's list. `Ctrl e o` moves it one corner clockwise.
-Drag the divider, or type `/split 40` or `/split 35%` in the conversation, to change how the width is shared.
-The `width`, `height`, `split`, and `pad` keys in the `agent` block of `config.kdl` set the starting size (60%, 66%, 50%, and 3 by default).
-agent reports a value it cannot read in the conversation and uses the default instead.
+The heading counts agents matching your query. The symbols match the cards
+below it. `!` means waiting for input, `●` working and `○` idle. `⌖` marks
+your focused pane. A peer session name beside the pane number distinguishes
+panes with the same number. An SSH host is shown separately with `@`.
+A line starting with `↳` previews the last retained reply, which can predate
+the current question. On short cards the question takes priority.
 
-The **Agents** list shows live counts of agents by state: needing input, working, idle, held, exited, and unknown.
-Each live agent has a name and state line, followed by its current tool, question, or task title.
-The panel uses these two-line rows when the panel is at least eight rows tall and the list is at least 24 columns wide.
-Smaller lists use compact rows.
-The selected agent's details identify the tracking source, so observed activity is distinguishable from an explicit hook report.
+- Type to search titles, current activity, project and branch labels, or
+  reply previews. For example, try `provider:codex state:waiting` or
+  `project:frontend branch:release`. Quote values with spaces, as in
+  `directory:"my project"`. **Agent filters…** lists the available fields.
+- `Tab` and `Shift+Tab` cycle through waiting agents in the filtered list.
+  `↑` and `↓` visit all matches. With a query, the best matching agent is
+  selected automatically. Press `↑` from the first match for the filters.
+- `Enter` opens **Agent info**. `Ctrl+Enter` focuses a live pane directly,
+  switching sessions if needed.
 
-Press `n` to select the next live agent that needs input.
-This clears search, previous-runs, and waiting filters and keeps the full list visible.
-Press `Enter` to focus that agent.
-Press `w` to show only the agents waiting for input.
-While an agent is waiting, the list and history footers start with `w waiting (N)`; a search or previous-runs view shows it right after `Esc/c clear`, and the waiting view reads `Esc/w all · N waiting`.
-With nobody waiting, `w waiting (0)` follows the selection's own keys. A narrow pane can cut the count, like any other key.
-The waiting view keeps project and branch labels and updates when agent state changes.
-An agent stays in the view after it is answered, marked `no longer waiting`, until you move the selection off it.
-The view stays on after `Enter` and after the panel is hidden. `w`, `c`, or `Esc` returns to the full list, and `/` or `p` leaves it for a search or the agent's previous runs.
-Press `Enter` to focus the selected live agent, which also puts the panel away.
-On an archived run, `Enter` moves into the run's history, and a second `Enter` reads the event.
-Use `/` to search history and `r` to resume a selected archived run. A resume that starts puts the panel away.
+### Read and control a conversation
+
+`Tab` and `Shift+Tab` move between Search, messages, the prompt field when
+available, and action buttons. Outside the text fields, press `?` for keys,
+`d` for Details, `p` to compose, or `Ctrl+Enter` to focus a live pane.
+Details includes the tracking source. Idle alone does not prove success.
+
+| Goal | Keys |
+| --- | --- |
+| Select an event | `↑` / `↓` or `k` / `j` from the collapsed search or messages |
+| Move between loaded prompts | `[` for previous, `]` for next |
+| Review earlier work | `PgUp` / `PgDn` scroll. `Home` selects the first loaded event. Use **Load earlier messages** for more. |
+| Catch up | `End` selects the last loaded event and resumes following on the latest live page. The counter shows the selection and total loaded events. |
+| Search this run | `/`, type the query, then `Enter` to move to results. `Enter` on a hit opens its context. `Esc` clears search in the parent view. |
+| Read a message or inspect a tool group | `Enter` on the event. In a folded prompt, `j` / `k` move between sections, `Enter` toggles a fold and `v` switches to raw text. |
+| Find inside an open reader | `/` searches the retained source, including folded sections and tool output. Matching is literal and case insensitive. `Enter` or `↓` advances, `↑` goes back. `Esc` restores the prior view and another `Esc` closes the reader. |
+
+Paste a multiline prompt or use `Shift+Enter` or `Alt+Enter` for a new line
+if your terminal sends those modifiers. `↵` marks a hard break. `↑` and `↓`
+move within the wrapped draft. `Ctrl+r` recalls a past prompt for editing.
+**Plain Enter sends the prompt and can replace a draft in the agent’s own
+composer.** The palette checks the conversation ID before sending. When
+there is no ID, you can draft but cannot send. Focus the pane to check setup.
+A failed submission leaves the draft in the open palette for review.
+
+### Archived agents
+
+Search **Archived agents…** from the main palette. Open a run to read its
+history and use its **Resume** button when offered.
 The agent resumes in the folder where its conversation started, even if it moved to another one later. Runs recorded before Yinz kept that folder resume in their last one.
 A run that was active when its session on this host was killed is listed as `Session stopped` and can be resumed too.
 Such a run stays out of the archive while an agent can still be on it: while any session on this host has the conversation open, or a running session does not say which agents it has.
 A server that crashes leaves its panes running. Find them with `yinz pty-host list`. Take one over with `yinz pty-host adopt <id>`, or end them all with `yinz kill-session <name>`, if they are still orphaned.
 An adopted pane keeps active runs from its former session out of the archive until its command ends, even before the agent reports again. Until Yinz knows which conversation the adopted pane is on or its command ends, it also hides active runs from other stopped sessions. Older supervisors cannot report former sessions, so their running panes can also hide stopped sessions’ runs.
 A run on a remote machine is not listed, because that machine keeps its panes for a while after the session is gone.
-`D` and `F` open **New agent** to duplicate or fork the selected agent.
-The panel stays up under the launcher, so `Esc` in the launcher returns the keyboard to the Agents list; an agent it starts is focused, which puts the panel away.
-The footer changes with the current selection to expose these actions.
-
-Waiting means the same thing as the existing `!` marker and the `agent_list` tool's `awaiting_confirmation` field.
-An agent hook takes precedence. Without hooks, the existing fallback requires an idle pane and a summary matching its current screen.
-An exited agent or a stale summary does not count as waiting. The `◆` marker identifies agents with a hook feed.
 
 ## Agent awareness and Corgi
 
@@ -162,9 +165,7 @@ The next useful improvements need more than a shortcut:
 - **Build coordination:** show which runs are testing the same checkout or using the same build directory.
   A useful implementation needs actual process and artifact ownership, including project-specific build commands.
 - **Hook diagnostics:** distinguish missing hooks, missing transcript access, and an agent that has not reported yet.
-  Existing hook status commands and the `◆` marker provide pieces of this, but the panel lacks a guided recovery action.
-- **Summary request results:** report a rejected or failed summary request directly in the panel.
-  The current request relies on later run updates. After about 70 seconds without a new summary, the panel says `no new summary · s to try again`, but it cannot tell a rejected request from a slow one.
+  Existing hook status commands provide pieces of this, but the palette lacks a guided recovery action.
 
 These follow-ups should extend the existing run and store ownership mechanisms.
 The first iteration adds no task scheduler, new database schema, or separate build runner.
