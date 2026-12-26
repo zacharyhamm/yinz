@@ -281,12 +281,12 @@ pub(crate) mod describe_observation {
             path: &Path,
             client: crate::ClientId,
             generation: u64,
-            active: Arc<Mutex<bool>>,
+            activity: Arc<Mutex<Activity>>,
         ) -> Self {
             let hook = HOOKS.lock().unwrap().get(path).cloned();
             Self(hook.map(|hook| {
                 Arc::new(move |event| {
-                    let running = *active.lock().unwrap();
+                    let running = lock_activity(&activity).call.is_some();
                     hook(client, generation, running, event);
                 }) as _
             }))
@@ -2088,6 +2088,40 @@ fn callback_context_preserves_and_restores_the_acting_client() {
                 .to_string()
                 .contains("request it with RequestPluginPermissions"),
             "{error:#}"
+        );
+    }
+}
+
+/// A call that the client's departure ends early loses what the plugin would have saved, so the
+/// rule is pinned here, without a clock.
+#[test]
+fn only_a_loaded_parent_may_outlast_its_client() {
+    let start = Instant::now();
+    let at = |seconds| start + Duration::from_secs(seconds);
+    let activity = |departed: Option<u64>, loaded| Activity {
+        call: None,
+        departed: departed.map(at),
+        loaded,
+        grace: Duration::from_secs(3),
+    };
+    for (departed, loaded, call, now, overstayed) in [
+        // The client is still here.
+        (None, true, 0, 1000, false),
+        (None, false, 0, 1000, false),
+        // A call that ran when the client left has the grace from then on.
+        (Some(10), true, 0, 12, false),
+        (Some(10), true, 0, 13, true),
+        // A cleanup hook that starts later has it from its own start.
+        (Some(10), true, 100, 102, false),
+        (Some(10), true, 100, 103, true),
+        // A worker, or a parent that has not loaded, has none.
+        (Some(10), false, 0, 10, true),
+        (Some(10), false, 100, 100, true),
+    ] {
+        assert_eq!(
+            activity(departed, loaded).overstayed(at(call), at(now)),
+            overstayed,
+            "{departed:?} {loaded} {call} {now}"
         );
     }
 }

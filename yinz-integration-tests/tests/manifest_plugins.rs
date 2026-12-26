@@ -2178,3 +2178,37 @@ fn manifest_build_session_retarget_log_and_recovery() {
     );
     session.quit();
 }
+
+/// The session goes on without a client, and the plugin that ran for it has saved its state.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_detach_lets_a_plugin_save_and_a_reattach_starts_it_again() {
+    use yinz_types::cli::PluginState;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let plugin = yinz_test_support::stage_sdk_peer(&root, "saver", "workers \"disk\"");
+    let saved = plugin.join("saved");
+    let mut session = TestRunner::new(TERMINAL_SIZE)
+        .with_config(&format!(
+            "load_plugins clear-defaults=true {{\n\"file:{}\"\n}}",
+            plugin.display()
+        ))
+        .start();
+    wait_for_plugin_state(&session, &plugin, PluginState::Running);
+    assert!(!saved.exists());
+    session.detach_main_client();
+    let hooks = "worker saves\nparent hears it while unloading\nworker loops\n";
+    let deadline = std::time::Instant::now() + yinz_integration_tests::default_timeout();
+    while fs::read_to_string(&saved).unwrap_or_default() != hooks {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the plugin saved {:?}",
+            fs::read_to_string(&saved)
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let second = session.attach_client(TERMINAL_SIZE);
+    wait_for_plugin_state(&session, &plugin, PluginState::Running);
+    second.quit();
+    session.quit();
+}

@@ -1,8 +1,8 @@
 mod lifecycle;
-pub(crate) use lifecycle::reset_manifest_registrations;
 #[cfg(test)]
 use lifecycle::{arm_unload_watchdog, handle_plugin_loading_failure, PaneTicket};
 pub use lifecycle::{handle_plugin_crash, LoadingContext};
+pub(crate) use lifecycle::{reset_manifest_registrations, UNLOAD_GRACE};
 
 use super::{PinnedExecutor, PluginId, PluginInstruction};
 use crate::pipes::{

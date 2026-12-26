@@ -397,6 +397,7 @@ mod native {
             },
             Some("registrations") => return Ok(run(super::peers::Registrations)?),
             Some("scratch" | "poison") => return Ok(run(super::peers::Scratch::<false>)?),
+            Some("saver") => return Ok(run(super::peers::Saver::default())?),
             Some("blocked-close" | "scratch-pane") => {
                 return Ok(run(super::peers::Scratch::<true>)?)
             },

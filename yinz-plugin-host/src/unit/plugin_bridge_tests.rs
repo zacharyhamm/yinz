@@ -38,6 +38,8 @@ use yinz_types::data::PluginTag;
 
 #[path = "client_size_tests.rs"]
 mod client_size_tests;
+#[path = "detach_cleanup.rs"]
+mod detach_cleanup;
 #[path = "plugin_loader_tests.rs"]
 mod loader_tests;
 
@@ -10194,6 +10196,17 @@ fn strict_peer_with(
     caps: &str,
 ) -> (LoadingContext, PathBuf) {
     let dir = test._dirs[0].path().canonicalize().unwrap();
+    strict_peer_in(test, dir, id, client, pane, caps)
+}
+
+fn strict_peer_in(
+    test: &mut TestBridge,
+    dir: PathBuf,
+    id: u32,
+    client: ClientId,
+    pane: bool,
+    caps: &str,
+) -> (LoadingContext, PathBuf) {
     let path = dir.join("v1_peer.py");
     std::fs::write(&path, include_str!("v1_peer.py")).unwrap();
     let script = dir.join("v1_peer");

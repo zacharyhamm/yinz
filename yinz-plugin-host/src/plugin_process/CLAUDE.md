@@ -65,6 +65,18 @@ Shutdown keeps background jobs available
 until plugins finish so cleanup can await command results. No hook is guaranteed
 after a crash or after the session shutdown deadline.
 
+A detach runs the same two hooks for each instance of the client that left, under
+that client as actor. Keep "the client has left" apart from "the process is
+disposed": `is_disposed` is true from the departure on, so lookups, events and
+rendering take the instance for gone, while `closing` lets cleanup still call it.
+A loaded parent's running call gets `UNLOAD_GRACE` (three seconds), counted from
+the later of the call's start and the departure, and so does `BeforeClose`. The
+watcher keeps that time per instance, because `cancel` is shared by all clients
+of the plugin and `client_cancel` by all plugins of the client. An instance that
+is still loading, and every worker, is interrupted at once. `cancel` (shutdown or
+an expired unload) interrupts at once in every state. Detaching and attaching
+only queue work, but plugins pinned to the same thread wait for a call that loops.
+
 Each named worker has its own persistent process and state. Its queue waits for a
 deferred job to finish before starting the next job. One rejected job is logged
 without dropping later jobs. Parent disposal cancels and joins every worker before

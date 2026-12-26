@@ -937,3 +937,75 @@ impl Plugin for WebRestart {
         }
     }
 }
+
+/// Saves through its worker when it closes, and gives the worker an endless job before it ends.
+#[derive(Default)]
+pub struct Saver {
+    unloading: bool,
+    answer: Option<yinz_plugin_sdk::TaskId>,
+}
+
+fn save(line: &str) {
+    use std::io::Write;
+    let path = std::env::current_exe().unwrap().with_file_name("saved");
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .unwrap();
+    writeln!(file, "{line}").unwrap();
+}
+
+impl Plugin for Saver {
+    fn register_workers(
+        workers: &mut yinz_plugin_sdk::Workers,
+    ) -> Result<(), yinz_plugin_sdk::Error> {
+        workers.register("disk", || Disk)
+    }
+    fn load(&mut self, _: std::collections::BTreeMap<String, String>, h: &mut Host<'_>) {
+        h.raw_json(json!({"Subscribe": ["BeforeClose"]})).unwrap();
+    }
+    fn update(&mut self, event: yinz_plugin_sdk::Event, h: &mut Host<'_>) -> bool {
+        match event {
+            yinz_plugin_sdk::Event::BeforeClose => h.post_worker("disk", "save", "").unwrap(),
+            yinz_plugin_sdk::Event::CustomMessage(name, _) if name == "saved" => {
+                assert!(self.unloading);
+                save("parent hears it while unloading");
+                h.post_worker("disk", "loop", "").unwrap();
+            },
+            yinz_plugin_sdk::Event::CustomMessage(name, _) if name == "looping" => {
+                h.cancel(self.answer.take().unwrap()).unwrap();
+            },
+            _ => {},
+        }
+        false
+    }
+    fn unload(&mut self, h: &mut Host<'_>) {
+        self.unloading = true;
+        let wait = std::time::Duration::from_secs(60);
+        let id = h.sleep(wait, |_| Ok(())).unwrap();
+        h.await_unload(id).unwrap();
+        self.answer = Some(id);
+    }
+}
+
+struct Disk;
+impl yinz_plugin_sdk::Worker for Disk {
+    fn message(
+        &mut self,
+        name: &str,
+        _: &str,
+        h: &mut Host<'_>,
+    ) -> Result<yinz_plugin_sdk::Job, yinz_plugin_sdk::Error> {
+        if name == "save" {
+            save("worker saves");
+            h.post_plugin("saved", "")?;
+            return Ok(yinz_plugin_sdk::Job::Complete);
+        }
+        save("worker loops");
+        h.post_plugin("looping", "")?;
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+}

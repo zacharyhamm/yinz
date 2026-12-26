@@ -2,6 +2,7 @@
 import json
 import struct
 import sys
+import time
 from pathlib import Path
 
 
@@ -31,6 +32,35 @@ for arg in sys.argv[1:]:
     if arg.startswith("--runner="):
         runner["name"], runner["version"] = arg[len("--runner="):].split("@")
 caps = [arg for arg in sys.argv[1:] if not arg.startswith("--")]
+closed = 0
+
+
+def spin():
+    """Never return, like a guest in an endless loop."""
+    while True:
+        time.sleep(0.01)
+
+
+def obey(operation):
+    """Run long, or save state, as the detach tests ask."""
+    global closed
+    event = operation.get("Update", {}).get("event") if isinstance(operation, dict) else None
+    if event == {"CustomMessage": ["loop", ""]}:
+        spin()
+    if event == {"CustomMessage": ["hold", ""]}:
+        while not Path(__file__).with_suffix(".release").exists():
+            time.sleep(0.01)
+    if isinstance(operation, dict) and "Load" in operation and "--loop-load" in sys.argv:
+        spin()
+    if event == "BeforeClose":
+        closed += 1
+        if "--loop-close" in sys.argv:
+            spin()
+    if operation == "Unload":
+        with Path(__file__).with_suffix(".saved").open("a") as saved:
+            print(generation, closed, file=saved)
+
+
 drawn = {}
 hello = read()["Hello"]
 assert hello["versions"] == [1] and hello["exchange_id"] == 1
@@ -52,6 +82,7 @@ for grant in range(3, 80):
     kind = operation if isinstance(operation, str) else next(iter(operation))
     result = "Unit"
     redraw = False
+    obey(operation)
     if kind == "Describe":
         result = {"Pane": "render" in caps}
     if kind == "DescribeNames":

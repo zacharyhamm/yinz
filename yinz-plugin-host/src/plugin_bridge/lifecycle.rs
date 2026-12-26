@@ -425,7 +425,7 @@ fn close_plugin_instance(
         rp.mark_failed();
     }
 
-    if needs_before_close && rp.cleanup_eligible() {
+    if needs_before_close && rp.begin_cleanup() {
         // An idle cancellation token is safe to clear after taking the guest lock.
         rp.env().cancel.store(false, Ordering::Release);
         match apply_before_close_event_to_plugin(plugin_id, client_id, &mut rp, senders.clone()) {
@@ -499,6 +499,12 @@ fn close_removed_instances(
 ) {
     for (client_id, (plugin, subscriptions)) in removed {
         close_plugin_instance(plugin_id, client_id, plugin, subscriptions, senders.clone());
+        // `BeforeClose` and `unload` can intercept keys for a client that no longer has any.
+        // The rest is released with the instance, or belongs to the plugin, which runs on.
+        let _ = senders.send_to_screen(ScreenInstruction::ClearKeyPressesIntercepts(
+            plugin_id,
+            Some(client_id),
+        ));
     }
 }
 
@@ -1453,14 +1459,16 @@ impl PluginBridge {
                     .contains(&EventType::BeforeClose);
                 let old_instance = running_plugin.clone();
                 let mut running_plugin = running_plugin.lock().unwrap();
-                let cleanup_reason = if running_plugin.is_disposed() {
-                    "disposed"
-                } else if running_plugin.failed {
+                // An instance whose client has left counts as disposed, but still gets its hooks.
+                let eligible = running_plugin.cleanup_eligible();
+                let cleanup_reason = if running_plugin.failed {
                     "failed"
+                } else if !eligible && running_plugin.is_disposed() {
+                    "disposed"
+                } else if !eligible {
+                    "interrupted"
                 } else if !wants_before_close {
                     "unsubscribed"
-                } else if !running_plugin.cleanup_eligible() {
-                    "interrupted"
                 } else {
                     "deliver"
                 };
@@ -1478,7 +1486,7 @@ impl PluginBridge {
                 } else {
                     None
                 };
-                if wants_before_close && running_plugin.cleanup_eligible() {
+                if wants_before_close && running_plugin.begin_cleanup() {
                     running_plugin.env().cancel.store(false, Ordering::Release);
                     if running_plugin.env().generation.is_some() {
                         arm_unload_watchdog(
@@ -2290,7 +2298,10 @@ pub(super) fn handle_plugin_loading_failure(
 /// How long an unload gives the plugin's current entrypoint call to return before the plugin is
 /// cancelled. Its cleanup job is queued on its own pinned thread, behind that call; a call that
 /// has not returned in this long is not coming back on its own.
-const UNLOAD_GRACE: Duration = Duration::from_secs(3);
+///
+/// A plugin whose client has left gets the same, for the call that runs then and for
+/// `BeforeClose`. The watcher of its process keeps that time.
+pub(crate) const UNLOAD_GRACE: Duration = Duration::from_secs(3);
 
 /// Set `cancel` after `UNLOAD_GRACE` if one of the plugin's `instances` is still inside an
 /// entrypoint by then.

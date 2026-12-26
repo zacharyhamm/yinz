@@ -1718,7 +1718,18 @@ impl RunningPlugin {
     }
 
     pub(crate) fn cleanup_eligible(&self) -> bool {
-        !self.failed && !self.is_disposed() && self.runtime.cleanup_eligible()
+        !self.failed && !self.pipes_released && self.runtime.cleanup_eligible()
+    }
+
+    /// Start the cleanup of this instance, if it may still run its hooks: `BeforeClose` here, and
+    /// `unload` in [`Self::dispose`]. Its client may have left already.
+    pub(crate) fn begin_cleanup(&mut self) -> bool {
+        self.cleanup_eligible() && self.runtime.begin_cleanup()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn departure_grace(&self) -> impl Fn(std::time::Duration) + Send + 'static {
+        self.runtime.departure_grace()
     }
     /// Release thread-bound runtime state while still on the assigned executor.
     pub fn dispose(&mut self) {

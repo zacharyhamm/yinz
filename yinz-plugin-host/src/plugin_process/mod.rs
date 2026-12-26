@@ -106,10 +106,46 @@ fn check_host_cancellation(env: &PluginEnv, generation: u64) -> Result<()> {
     Ok(())
 }
 
-struct ActiveScope(Arc<Mutex<bool>>);
+/// What the watcher of a process needs to know of its instance. `cancel` is shared by every client
+/// of the plugin and `client_cancel` by every plugin of the client, so neither can carry this.
+pub(crate) struct Activity {
+    /// When the call that is running now started.
+    call: Option<Instant>,
+    /// When the watcher saw that the client had left.
+    departed: Option<Instant>,
+    /// Whether this is a parent whose `load` has returned. Only then can it have state to save,
+    /// which is what the grace is for. A worker's client token is its parent's order to stop.
+    loaded: bool,
+    /// How long a call may go on after the client has left, before it is interrupted.
+    grace: Duration,
+}
+
+impl Activity {
+    fn new() -> Arc<Mutex<Self>> {
+        Arc::new(Mutex::new(Self {
+            call: None,
+            departed: None,
+            loaded: false,
+            grace: crate::plugin_bridge::UNLOAD_GRACE,
+        }))
+    }
+
+    /// Whether the running call must end because the client has left.
+    fn overstayed(&self, call: Instant, now: Instant) -> bool {
+        self.departed.is_some_and(|departed| {
+            !self.loaded || now.saturating_duration_since(call.max(departed)) >= self.grace
+        })
+    }
+}
+
+pub(crate) fn lock_activity(activity: &Mutex<Activity>) -> std::sync::MutexGuard<'_, Activity> {
+    activity.lock().unwrap_or_else(|error| error.into_inner())
+}
+
+struct ActiveScope(Arc<Mutex<Activity>>);
 impl Drop for ActiveScope {
     fn drop(&mut self) {
-        *self.0.lock().unwrap_or_else(|error| error.into_inner()) = false;
+        lock_activity(&self.0).call = None;
     }
 }
 
@@ -128,8 +164,11 @@ pub struct PluginProcess {
     replies: Option<PluginReplies>,
     interrupt: InterruptHandle,
     watcher: tokio::task::JoinHandle<()>,
-    active: Arc<Mutex<bool>>,
+    activity: Arc<Mutex<Activity>>,
     client_cancel: Arc<AtomicBool>,
+    /// Set when cleanup starts, on the executor thread. Its hooks run although the client has
+    /// left, while everything else still takes the instance for gone.
+    closing: bool,
     #[cfg(test)]
     cleanup_probe: Option<peer::CleanupProbe>,
     label: String,
@@ -580,9 +619,9 @@ impl PluginProcess {
         crate::reply_verifier::register(&env);
         let host: HostEnv = Arc::default();
         let commands = host.clone();
-        let active = Arc::new(Mutex::new(false));
+        let activity = Activity::new();
         #[cfg(test)]
-        let probe = Probe::new(&source_path, env.client_id, generation, active.clone());
+        let probe = Probe::new(&source_path, env.client_id, generation, activity.clone());
         #[cfg(test)]
         let marker = probe.clone();
         let tag = if worker.is_none() {
@@ -693,23 +732,41 @@ impl PluginProcess {
             #[cfg(test)]
             let interrupted = probe.clone();
             let interrupt = interrupt.clone();
-            let active = active.clone();
+            let activity = activity.clone();
+            let (identity, plugin_id) = (env.log_identity(), env.plugin_id);
             let cancel = env.cancel.clone();
             let tripped = env.cancel_tripped.clone();
             let client_cancel = client_cancel.clone();
             get_tokio_runtime().spawn(async move {
+                let mut warned = false;
                 loop {
                     {
-                        let active = active.lock().unwrap_or_else(|error| error.into_inner());
-                        if *active
-                            && (cancel.load(Ordering::Acquire)
-                                || client_cancel.load(Ordering::Acquire))
+                        let mut activity = lock_activity(&activity);
+                        let now = Instant::now();
+                        if client_cancel.load(Ordering::Acquire) {
+                            activity.departed.get_or_insert(now);
+                        }
+                        let overstayed = activity
+                            .call
+                            .is_some_and(|call| activity.overstayed(call, now));
+                        if activity.call.is_some() && (cancel.load(Ordering::Acquire) || overstayed)
                         {
+                            if overstayed
+                                && activity.loaded
+                                && !std::mem::replace(&mut warned, true)
+                            {
+                                log::warn!(
+                                    "{identity} (plugin {plugin_id}) has not returned from its \
+                                     entrypoint {:?} after its client detached; cancelling it. \
+                                     Plugins on the same thread waited for it",
+                                    activity.grace
+                                );
+                            }
                             tripped.store(true, Ordering::Release);
                             interrupt.interrupt();
                             #[cfg(test)]
                             {
-                                drop(active);
+                                drop(activity);
                                 interrupted.record(Report::Interrupted);
                             }
                         }
@@ -729,8 +786,9 @@ impl PluginProcess {
             replies: Some(PluginReplies::new(generation)),
             interrupt,
             watcher,
-            active,
+            activity,
             client_cancel,
+            closing: false,
             #[cfg(test)]
             cleanup_probe: None,
             label: label.clone(),
@@ -805,8 +863,34 @@ impl PluginProcess {
         self.client_cancel.clone()
     }
 
+    /// Whether the instance is gone for everyone who would deliver to it or draw it. That is so
+    /// from the moment its client leaves, although its cleanup hooks have yet to run.
     pub fn is_disposed(&self) -> bool {
         self.disposed || self.client_cancel.load(Ordering::Acquire)
+    }
+
+    /// Whether the process takes no more calls. Unlike [`Self::is_disposed`] this lets cleanup
+    /// call a process whose client has left.
+    fn refuses_calls(&self) -> bool {
+        if self.closing {
+            self.disposed
+        } else {
+            self.is_disposed()
+        }
+    }
+
+    /// Let the cleanup hooks run from here on, if the instance may still run them.
+    pub(crate) fn begin_cleanup(&mut self) -> bool {
+        let eligible = self.cleanup_eligible();
+        self.closing |= eligible;
+        eligible
+    }
+
+    /// Sets how long a call may go on after the client has left, also while one is running.
+    #[cfg(test)]
+    pub(crate) fn departure_grace(&self) -> impl Fn(Duration) + Send + 'static {
+        let activity = self.activity.clone();
+        move |grace| lock_activity(&activity).grace = grace
     }
 
     /// Observe the process between callbacks without entering guest code. Runtimes are
@@ -832,7 +916,7 @@ impl PluginProcess {
         allow_host: bool,
         call: impl FnOnce(&mut Callback<'_>) -> Result<T>,
     ) -> Result<T> {
-        if self.is_disposed() {
+        if self.refuses_calls() {
             return Ok(T::default());
         }
         if self.thread != thread::current().id() {
@@ -844,12 +928,9 @@ impl PluginProcess {
             && !self.env().senders.session.owns_attachment(client))
         .then_some(client);
         {
-            let mut active = self
-                .active
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
+            let mut activity = lock_activity(&self.activity);
             check_host_cancellation(self.env(), self.generation)?;
-            *active = true;
+            activity.call = Some(Instant::now());
         }
         self.env_mut().detached_callback_owner = detached_owner;
         let session = self.env().senders.session.clone();
@@ -858,7 +939,7 @@ impl PluginProcess {
             .extract_if(|owner, _| !session.has_render_recipient(*owner))
             .map(|(owner, _)| owner)
             .collect();
-        let _scope = ActiveScope(self.active.clone());
+        let _scope = ActiveScope(self.activity.clone());
         #[cfg(test)]
         let capture_path = self.env().resolved_source_path.clone();
         let result = RUNTIMES.with(|runtimes| {
@@ -942,7 +1023,11 @@ impl PluginProcess {
         let configuration =
             serde_json::to_value(configuration).context("encoding plugin configuration")?;
         let started = Instant::now();
-        let loaded = self.with_lifecycle(|runtime| runtime.load(configuration, initial_render));
+        let mut called = false;
+        let loaded = self.with_lifecycle(|runtime| {
+            called = true;
+            runtime.load(configuration, initial_render)
+        });
         log::info!(
             "startup: {} plugin={} client={} generation={} phase=load elapsed={:?} ok={}",
             self.env().log_identity(),
@@ -953,6 +1038,7 @@ impl PluginProcess {
             loaded.is_ok()
         );
         loaded?;
+        lock_activity(&self.activity).loaded = called;
         // Permission prompts can hold resize events, so load's render request needs its own tick.
         // A headless plugin gets it too: the tick also polls the deferred work `load` started,
         // and it never renders an instance without a pane.
@@ -1088,7 +1174,7 @@ impl PluginProcess {
     }
 
     fn permission_completions(&mut self) -> Result<Vec<crate::permissions::Completion>> {
-        if self.is_disposed() {
+        if self.refuses_calls() {
             return Ok(vec![]);
         }
         check_host_cancellation(self.env(), self.generation)?;
@@ -1213,11 +1299,14 @@ impl PluginProcess {
             .filter(|frame| frame.size == (rows, columns))
     }
 
+    /// Whether the cleanup hooks may run. The client may have left, unless it did before `load`
+    /// returned: that plugin has nothing to save.
     pub(crate) fn cleanup_eligible(&self) -> bool {
         !self.interrupt.process_stopped()
             && self.env().generation == Some(self.generation)
             && self.thread == thread::current().id()
-            && !self.is_disposed()
+            && !self.disposed
+            && (!self.client_cancel.load(Ordering::Acquire) || lock_activity(&self.activity).loaded)
             && !self.env().cancel_tripped.load(Ordering::Acquire)
             && self
                 .env()
@@ -1231,7 +1320,7 @@ impl PluginProcess {
             return;
         }
         self.env().close_web();
-        if run_unload && self.cleanup_eligible() {
+        if run_unload && self.begin_cleanup() {
             self.env().cancel.store(false, Ordering::Release);
             let replies = self
                 .replies
