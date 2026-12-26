@@ -4,7 +4,7 @@ use super::{
     action,
     actions::bare,
     bindings,
-    format::{chords, count, plain, row_id, value},
+    format::{chords, count, plain, prepare_ids, value},
     menu::SEPARATOR_HELP,
     message,
     plugin_lists::own_options,
@@ -40,6 +40,7 @@ struct Found {
     group: u8,
     rank: u8,
     kind: Kind,
+    inexact: bool,
     index: usize,
 }
 
@@ -168,6 +169,7 @@ impl Index {
         }
         let mut index = Self::new(snapshot, client, kept.clone());
         index.add_removed(host)?;
+        prepare_ids(index.items.iter_mut().map(|item| &mut item.id));
         Ok(Rc::new(index))
     }
 
@@ -320,11 +322,12 @@ impl Index {
         let items = items.filter(|(_, item)| category.is_none_or(|name| item.category == name));
         let mut found: Vec<_> = items
             .filter_map(|(index, item)| {
-                let rank = query.rank(&item.searched)?;
+                let (rank, inexact) = query.sort_key(&item.searched)?;
                 Some(Found {
                     group: group(rank, item.kind),
                     rank,
                     kind: item.kind,
+                    inexact,
                     index,
                 })
             })
@@ -343,7 +346,7 @@ impl Index {
             _ => shown.set_by,
         };
         let index = self.clone();
-        let mut row = action(&row_id(&shown.id), &shown.label, move |host, request| {
+        let mut row = action(&shown.id, &shown.label, move |host, request| {
             index.open(host, item, request.scope().view)
         });
         let cells = [&shown.label, &shown.value, set_by, &shown.help];
@@ -515,7 +518,8 @@ fn entry_items<'a>(
             set_by: "",
             listed: false,
             target: Target::Position(section, vec![index]),
-            searched: Searched::new(own, &[name, &label], &keywords, &help),
+            searched: Searched::new(own, &[name, &label], &keywords, &help)
+                .with_variable_name((section.name == "env").then_some(name.as_str())),
             // Every row explains itself, if only by what its section is for. Hundreds of themes
             // would all say the same.
             help: if help.is_empty() && section.name != "themes" {

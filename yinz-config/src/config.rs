@@ -1042,7 +1042,7 @@ impl Config {
             return Config::from_default_assets();
         }
         let config_dir = resolve_config_dir(config_dir, search);
-        Self::load_layers(config_path, config_dir.as_deref(), mode).map(|(config, _)| config)
+        Self::load_layers(config_path, config_dir.as_deref(), mode)
     }
 
     /// Read the saved layers using regular files. I/O errors that could affect the
@@ -1054,16 +1054,14 @@ impl Config {
     ) -> ConfigResult {
         let mode = ConfigRead::Saved;
         let config_dir = resolve_config_dir(config_dir, search);
-        Self::load_layers(config_path, config_dir.as_deref(), mode).map(|(config, _)| config)
+        Self::load_layers(config_path, config_dir.as_deref(), mode)
     }
 
-    /// Also return the theme directory before overlays. The editor loads themes at that
-    /// point, even if an overlay or the default layout later selects another directory.
-    pub(crate) fn load_layers(
+    fn load_layers(
         config_path: Option<&Path>,
         config_dir: Option<&Path>,
         mode: ConfigRead,
-    ) -> Result<(Config, Option<PathBuf>), ConfigError> {
+    ) -> ConfigResult {
         let default_path;
         let main = match (config_path, config_dir) {
             (Some(path), _) => Some(path),
@@ -1074,17 +1072,12 @@ impl Config {
             },
             (None, None) => None,
         };
-        let mut config = Self::read_primary(main, config_dir, mode, mode.reader())?;
-        let theme_dir = config.options.theme_dir.clone();
-        let overlay_dir = home::get_config_overlay_dir(config_dir.map(Path::to_path_buf));
-        config.load_overlay_dir(overlay_dir.as_deref(), mode, None)?;
-        Ok((
-            config.resolve_repositories_in(config_path, config_dir)?,
-            theme_dir,
-        ))
+        Self::read_selected_layers(main, config_dir, None, mode, mode.reader(), None)?
+            .0
+            .resolve_repositories_in(config_path, config_dir)
     }
 
-    fn read_primary(
+    pub(crate) fn read_primary(
         main: Option<&Path>,
         config_dir: Option<&Path>,
         mode: ConfigRead,

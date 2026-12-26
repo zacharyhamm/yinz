@@ -49,7 +49,7 @@ pub(super) fn page(host: &mut Host<'_>, site: &Site) -> Response {
                 rows.push(Row::entry(
                     &format!("variable:{}", node.name),
                     &[&node.name, &value],
-                    Searched::new(&node.name, &[], &[], ""),
+                    Searched::new(&node.name, &[], &[], "").with_variable_name(Some(&node.name)),
                     move |host, request| {
                         let opened = site.open(host, request.scope().view)?;
                         let entry = opened.entry(&name);

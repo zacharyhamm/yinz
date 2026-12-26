@@ -241,13 +241,26 @@ pub(super) fn clip_marked(text: &str, chars: usize) -> String {
     format!("{shown}…")
 }
 
-/// IDs must be single-line, but clipping them like labels can merge distinct entries.
-/// Reserve a prefix for escaped IDs so a literal escape sequence stays distinct too.
-pub(super) fn row_id(id: &str) -> String {
-    if id.starts_with('#') || id.contains(char::is_control) || id.trim().is_empty() {
-        format!("#{id:?}")
-    } else {
-        id.to_owned()
+/// Assign IDs before filtering so a narrower result keeps the same identity.
+/// Keep ordinary IDs readable, but bound their total length to 75 KiB for 100 rows.
+/// Reserve # for compact IDs and distinguish even colliding hashes in list order.
+pub(super) fn prepare_ids<'a>(ids: impl Iterator<Item = &'a mut String>) {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    const MAX_ID_BYTES: usize = 768;
+    let mut counts = std::collections::HashMap::new();
+    for id in ids {
+        if id.len() > MAX_ID_BYTES
+            || id.starts_with('#')
+            || id.contains(char::is_control)
+            || id.trim().is_empty()
+        {
+            let mut hasher = DefaultHasher::new();
+            id.hash(&mut hasher);
+            let hash = hasher.finish();
+            let count = counts.entry(hash).or_insert(0usize);
+            *id = format!("#{hash:016x}:{count}");
+            *count += 1;
+        }
     }
 }
 

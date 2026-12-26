@@ -108,6 +108,91 @@ fn revision_retains_shared_background_changes_after_disconnect() {
         .contains("Reload"));
 }
 
+fn write_theme(dir: &Path, name: &str, color: u8) {
+    let mut definition = Config::default();
+    let mut theme = yinz_config::theme::Theme {
+        palette: Default::default(),
+        terminal: None,
+        sourced_from_external_file: false,
+    };
+    theme.palette.text_unselected.base = yinz_types::data::PaletteColor::EightBit(color);
+    definition.themes.insert(name.into(), theme);
+    std::fs::write(dir.join("theme.kdl"), definition.to_string(false).unwrap()).unwrap();
+}
+
+// The leaf edit needs the primary directory's theme, even after an intervening
+// drop-in switches directories. Skipping that edit also loses the rest of 20.kdl.
+fn theme_dependent_overlay(root: &Path, extra: &str) {
+    for folder in ["first", "empty", "config.d", "layouts"] {
+        std::fs::create_dir(root.join(folder)).unwrap();
+    }
+    write_theme(&root.join("first"), "deltaProbe", 3);
+    for (file, folder) in [("config.kdl", "first"), ("config.d/10.kdl", "empty")] {
+        std::fs::write(
+            root.join(file),
+            format!("theme_dir {:?}\n", root.join(folder)),
+        )
+        .unwrap();
+    }
+    std::fs::write(root.join("layouts/default.kdl"), "layout { pane; }").unwrap();
+    std::fs::write(
+        root.join("config.d/20.kdl"),
+        format!(r#"configuration_edits {{ set "themes" "deltaProbe" "text_unselected" "base" {{ base 7; }}; }}
+{extra}
+"#),
+    )
+    .unwrap();
+}
+
+fn assert_stale_revision(session: &mut SessionMetaData, revision: String) {
+    let edit = Edit {
+        revision,
+        destination: Destination::Session,
+        patches: vec![mouse(false)],
+        reset: vec![],
+        preview: true,
+    };
+    assert!(session
+        .configuration_editor(Some(edit))
+        .unwrap_err()
+        .contains("Reload"));
+}
+
+#[test]
+fn revision_tracks_layout_selected_by_theme_dependent_overlay() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let (mut session, _screen_rx) = session(root);
+    theme_dependent_overlay(root, r#"default_layout "delta-alt""#);
+    let third = root.join("third");
+    std::fs::create_dir(&third).unwrap();
+    std::fs::write(
+        root.join("layouts/delta-alt.kdl"),
+        format!("layout {{ pane; }}\ntheme_dir {third:?}\n"),
+    )
+    .unwrap();
+    let mut previous = None;
+    for color in [4, 9] {
+        write_theme(&third, "third", color);
+        let revision = session.configuration_revision().unwrap();
+        let snapshot = session.inspect_configuration(Some("third")).unwrap();
+        let path = ["themes", "third", "text_unselected", "base"].map(str::to_owned);
+        assert_eq!(
+            find_node(&snapshot.saved, &path).unwrap().arguments,
+            [json!(color)]
+        );
+        assert_eq!(snapshot.revision, revision);
+        assert_eq!(
+            session.inspect_configuration(None).unwrap().revision,
+            revision
+        );
+        if let Some(old) = previous.replace(revision.clone()) {
+            assert_ne!(old, revision);
+            assert_stale_revision(&mut session, old);
+        }
+    }
+}
+
 #[test]
 fn revision_tracks_themes_before_overlays_and_after_the_layout() {
     let dir = tempfile::tempdir().unwrap();
@@ -130,19 +215,7 @@ fn revision_tracks_themes_before_overlays_and_after_the_layout() {
     for name in ["first", "third"] {
         let mut previous = session.inspect_configuration(None).unwrap();
         for color in [7, 9] {
-            let mut definition = Config::default();
-            let mut theme = yinz_config::theme::Theme {
-                palette: Default::default(),
-                terminal: None,
-                sourced_from_external_file: false,
-            };
-            theme.palette.text_unselected.base = yinz_types::data::PaletteColor::EightBit(color);
-            definition.themes.insert(name.into(), theme);
-            std::fs::write(
-                root.join(name).join("theme.kdl"),
-                definition.to_string(false).unwrap(),
-            )
-            .unwrap();
+            write_theme(&root.join(name), name, color);
             let current = session.inspect_configuration(Some(name)).unwrap();
             assert_ne!(current.revision, previous.revision);
             assert_eq!(session.configuration_revision().unwrap(), current.revision);
@@ -163,7 +236,7 @@ fn revision_tracks_themes_before_overlays_and_after_the_layout() {
 #[test]
 fn revision_tracks_a_binding_that_inherits_a_non_default_tab_name() {
     let dir = tempfile::tempdir().unwrap();
-    let (session, _screen_rx) = session(dir.path());
+    let (mut session, _screen_rx) = session(dir.path());
     let layouts = dir.path().join("layouts");
     std::fs::create_dir(&layouts).unwrap();
     std::fs::write(layouts.join("default.kdl"), "layout { pane; }").unwrap();
@@ -174,10 +247,27 @@ fn revision_tracks_a_binding_that_inherits_a_non_default_tab_name() {
     }"#,
     )
     .unwrap();
-    let mut revisions = std::collections::BTreeSet::new();
+    check_tab_rename(&mut session, &layouts.join("custom.kdl"));
+}
+
+#[test]
+fn revision_tracks_action_layout_in_theme_dependent_overlay() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut session, _screen_rx) = session(dir.path());
+    theme_dependent_overlay(
+        dir.path(),
+        r#"keybinds clear-defaults=true {
+        normal { bind "Ctrl a" { NewTab { layout "delta-custom"; }; }; }
+    }"#,
+    );
+    check_tab_rename(&mut session, &dir.path().join("layouts/delta-custom.kdl"));
+}
+
+fn check_tab_rename(session: &mut SessionMetaData, layout: &Path) {
+    let mut previous = None;
     for name in ["before", "after"] {
         std::fs::write(
-            layouts.join("custom.kdl"),
+            layout,
             format!("layout {{ tab name={name:?} {{ pane; }}; }}"),
         )
         .unwrap();
@@ -190,7 +280,10 @@ fn revision_tracks_a_binding_that_inherits_a_non_default_tab_name() {
             .children
             .iter()
             .any(|node| node.name == "name" && node.arguments == [json!(name)]));
-        assert!(revisions.insert(snapshot.revision.clone()));
+        if let Some(old) = previous.replace(snapshot.revision.clone()) {
+            assert_ne!(old, snapshot.revision);
+            assert_stale_revision(session, old);
+        }
         assert_eq!(snapshot.revision, session.configuration_revision().unwrap());
     }
 }

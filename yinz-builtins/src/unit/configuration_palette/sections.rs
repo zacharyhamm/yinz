@@ -2060,3 +2060,55 @@ fn large_variable_tables_leave_room_for_commands_and_narrowing() {
     editor.choose(&target);
     assert_eq!(editor.field("name")["initialValue"], name(95));
 }
+
+/// Distinct names can all have the same normalized spelling. Exercise both
+/// entry points with the last name in file order, including beyond the row cap.
+#[test]
+fn tied_variable_names_open_from_the_list_and_home_search() {
+    for (count, suffix) in [
+        (80, "x".repeat(3193)),
+        (96, "𐐀".repeat(330)),
+        (128, "z".repeat(800)),
+    ] {
+        let mut names: Vec<_> = (0..count)
+            .map(|n| {
+                let mut name: String = (0..7)
+                    .map(|bit| if n & (1 << bit) == 0 { 'A' } else { 'a' })
+                    .collect();
+                name.push_str(&suffix);
+                name
+            })
+            .collect();
+        names.sort();
+        let target = names.last().unwrap();
+        let entries = names.iter().map(|name| variable(name, "1")).collect();
+        let mut editor = Editor::open(with("env", entries), "env");
+        let initial = editor.view["actions"].as_array().unwrap();
+        let ids: Vec<_> = initial
+            .iter()
+            .map(|row| row["id"].as_str().unwrap().to_owned())
+            .filter(|id| !matches!(id.as_str(), "add" | "advanced" | "status:more"))
+            .collect();
+        if count < RESULTS {
+            assert_eq!(ids.len(), count);
+            assert!(ids.iter().all(|id| id.len() < 100));
+        } else {
+            assert!(initial.iter().any(|row| row["id"] == "status:more"));
+        }
+        let found = editor.search(target);
+        if count < RESULTS {
+            assert_eq!(found.first(), ids.last());
+        } else {
+            assert!(!ids.contains(&found[0]));
+        }
+        editor.choose(&found[0]);
+        assert_eq!(editor.field("name")["initialValue"], *target);
+        editor.esc();
+        editor.esc();
+        let home = editor.search(target);
+        assert!(home[0].len() < 100);
+        assert_eq!(editor.search(target), home);
+        editor.choose(&home[0]);
+        assert_eq!(editor.field("name")["initialValue"], *target);
+    }
+}

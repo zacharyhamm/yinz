@@ -25,10 +25,11 @@ const FILLERS: [&str; 13] = [
     "use",
 ];
 
-/// The text to search. All of it is normalized.
+/// The text to search. Keep the exact spelling of case-sensitive variable names.
 #[derive(Default)]
 pub(super) struct Searched {
     label: String,
+    variable_name: Option<String>,
     /// What the configuration file and users call it. A whole name is as good as the label.
     names: Vec<String>,
     /// Its category, section or actions.
@@ -45,11 +46,17 @@ impl Searched {
         };
         Self {
             label: normalize(label),
+            variable_name: None,
             names: all(names),
             keywords: all(keywords),
             help: normalize(help),
             chords: vec![],
         }
+    }
+
+    pub fn with_variable_name(mut self, name: Option<&str>) -> Self {
+        self.variable_name = name.map(str::to_owned);
+        self
     }
 
     pub fn with_keyword(mut self, keyword: &str) -> Self {
@@ -67,6 +74,7 @@ impl Searched {
 
 /// What the user typed.
 pub(super) struct Query {
+    literal: String,
     text: String,
     /// The same without the words that do not tell what to look for.
     told: String,
@@ -84,6 +92,7 @@ struct Chord {
 
 impl Query {
     pub fn new(text: &str) -> Self {
+        let literal = text.to_owned();
         // A label copied from a list can end in this.
         let text = text.trim().trim_end_matches('…');
         let keys = split_chords(text);
@@ -99,6 +108,7 @@ impl Query {
             told => told,
         };
         Self {
+            literal,
             words: words(&told),
             text,
             told,
@@ -120,6 +130,14 @@ impl Query {
         let text = normalize(text);
         let starts = |word: &String| word.chars().count() >= ANYWHERE && starts_word(&text, word);
         !self.words.is_empty() && self.words.iter().all(starts)
+    }
+
+    /// Break normalized ties before applying the row and byte limits.
+    pub fn sort_key(&self, searched: &Searched) -> Option<(u8, bool)> {
+        if searched.variable_name.as_ref() == Some(&self.literal) {
+            return Some((0, false));
+        }
+        Some((self.rank(searched)?, true))
     }
 
     /// How well the text matches. Lower is better.

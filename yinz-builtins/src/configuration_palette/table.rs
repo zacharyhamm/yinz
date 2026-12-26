@@ -2,7 +2,7 @@
 
 use super::{
     action,
-    format::{display, plain, row_id},
+    format::{display, plain, prepare_ids},
     search::{action_bytes, limited, Query, Searched},
     RESULTS,
 };
@@ -82,7 +82,7 @@ impl Row {
         searched: Searched,
         run: impl Fn(&mut Host<'_>, Request) -> Response + 'static,
     ) -> Self {
-        let mut choice = action(&row_id(id), cells.first().unwrap_or(&""), run);
+        let mut choice = action(id, cells.first().unwrap_or(&""), run);
         choice.cells = Some(cells.iter().map(|cell| plain(cell)).collect());
         Self {
             place: Place::Entry,
@@ -192,6 +192,7 @@ fn list_with_rows(
 ) -> Outcome {
     let width = columns.len();
     let prepare = move |mut rows: Vec<Row>| {
+        prepare_ids(rows.iter_mut().map(|row| &mut row.choice.id));
         for cells in rows.iter_mut().filter_map(|row| row.choice.cells.as_mut()) {
             cells.resize(width.max(cells.len()), String::new());
         }
@@ -209,7 +210,7 @@ fn list_with_rows(
             if !query.is_empty() {
                 let ranked = rows.iter().enumerate();
                 let ranked =
-                    ranked.filter_map(|(index, row)| Some((query.rank(&row.searched)?, index)));
+                    ranked.filter_map(|(index, row)| Some((query.sort_key(&row.searched)?, index)));
                 let mut found: Vec<_> = ranked.collect();
                 found.sort_unstable();
                 return limited(found, RESULTS, 0, |(_, index)| rows[index].choice.clone());

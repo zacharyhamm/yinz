@@ -1359,13 +1359,38 @@ impl Disk {
         for path in paths {
             let text = match read(&path) {
                 Ok(text) => Some(text),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::NotFound
+                        && config_path != Some(path.as_path()) =>
+                {
+                    None
+                },
                 Err(e) => return Err(WriteFailure::input("read", &path, e)),
             };
             files.insert(path, text);
         }
-        let (configured, primary_themes) = Config::load_layers(config_path, Some(&dir), mode)
-            .map_err(|error| disk_failure(mode, "load", &dir, error))?;
+        let mut disk = Self {
+            overlay,
+            files,
+            primary,
+            layout: None,
+            theme_files: BTreeMap::new(),
+            tab_actions: Vec::new(),
+        };
+        // A drop-in can depend on a theme from the primary directory even after a
+        // previous drop-in switched directories. Replay the same captured layers as
+        // preview before choosing the layout or collecting layout-backed actions.
+        let primary = disk.primary_config(mode)?;
+        let primary_themes = primary.options.theme_dir.clone();
+        let configured = match disk.overlays(primary, &[], &[], mode) {
+            Ok((_, config, _)) => config,
+            // Keep malformed files available for diagnostics and reset previews.
+            // No successful inspection can have this disk's absent layout.
+            Err(error) if error.kind == crate::config::WriteFailureKind::Validation => {
+                return Ok(disk);
+            },
+            Err(error) => return Err(error),
+        };
         let layout_dir = crate::config::configured_layout_dir(None, &configured, Some(dir.clone()));
         let layout = crate::layout::stringified_from_path_or_default_with(
             configured.options.default_layout.as_ref(),
@@ -1382,9 +1407,9 @@ impl Disk {
             },
             None => configured,
         };
-        let tab_actions = tab_actions(&configured);
+        disk.layout = layout;
+        disk.tab_actions = tab_actions(&configured);
         // Preview merges external themes before the overlays and again after the layout.
-        let mut theme_files = BTreeMap::new();
         let directories = [primary_themes, configured.options.theme_dir]
             .map(|path| path.unwrap_or_else(|| dir.join("themes")));
         for theme_dir in directories
@@ -1400,7 +1425,7 @@ impl Disk {
                         if path.extension().and_then(|v| v.to_str()) == Some("kdl") {
                             let source =
                                 read(&path).map_err(|e| WriteFailure::input("read", &path, e))?;
-                            theme_files.insert(path, source);
+                            disk.theme_files.insert(path, source);
                         }
                     }
                 },
@@ -1408,14 +1433,7 @@ impl Disk {
                 Err(e) => return Err(WriteFailure::input("read", theme_dir, e)),
             }
         }
-        Ok(Self {
-            overlay,
-            files,
-            primary,
-            layout,
-            theme_files,
-            tab_actions,
-        })
+        Ok(disk)
     }
 
     /// [`managed_paths`] of the file that permanent edits are written to.
@@ -1440,6 +1458,67 @@ impl Disk {
 
     pub(crate) fn preview_with(
         &self,
+        patches: &[Patch],
+        reset: &[Vec<String>],
+        mode: ConfigRead,
+    ) -> Result<(String, Config, Config), WriteFailure> {
+        let primary = self.primary_config(mode)?;
+        let (fragment, config, underlay) = self.overlays(primary, patches, reset, mode)?;
+        let config_dir = self.overlay.parent().map(std::path::Path::to_path_buf);
+        let mut config = match mode {
+            // The config dir is the overlay's parent, so the search is never consulted.
+            ConfigRead::Ordinary => crate::config::load_layout_and_config(
+                None,
+                config,
+                config_dir.clone(),
+                self.primary.as_deref(),
+                None,
+                None,
+                std::path::PathBuf::from("."),
+                &yinz_runtime::ConfigSearch::empty(),
+            )
+            .map(|(_, config)| config)
+            .map_err(|e| disk_failure(mode, "layout", &self.overlay, e)),
+            ConfigRead::Checked | ConfigRead::Saved => crate::config::load_default_layout_config(
+                config,
+                config_dir.clone(),
+                self.primary.as_deref(),
+                mode,
+            )
+            .map_err(|e| WriteFailure::config("layout", &self.overlay, e)),
+        }?;
+        crate::config::apply_themes_with(&mut config, None, config_dir, mode)
+            .map_err(|e| disk_failure(mode, "themes", &self.overlay, e))?;
+        Ok((fragment, config, underlay))
+    }
+
+    fn primary_config(&self, mode: ConfigRead) -> Result<Config, WriteFailure> {
+        let config_dir = self.overlay.parent();
+        let main = self
+            .primary
+            .as_deref()
+            .filter(|path| self.files.get(*path).is_some_and(Option::is_some));
+        let mut config = Config::read_primary(main, config_dir, mode, |path| {
+            self.files
+                .get(path)
+                .cloned()
+                .flatten()
+                .ok_or_else(|| std::io::ErrorKind::NotFound.into())
+        })
+        .map_err(|error| disk_failure(mode, "primary", main.unwrap_or(&self.overlay), error))?;
+        crate::config::apply_themes_with(
+            &mut config,
+            None,
+            config_dir.map(std::path::Path::to_path_buf),
+            mode,
+        )
+        .map_err(|e| WriteFailure::config("themes", &self.overlay, e))?;
+        Ok(config)
+    }
+
+    fn overlays(
+        &self,
+        mut config: Config,
         patches: &[Patch],
         reset: &[Vec<String>],
         mode: ConfigRead,
@@ -1469,24 +1548,9 @@ impl Disk {
         }
         fragment.nodes_mut().push(edits);
         crate::config::merge_kdl_fragment(&mut managed, &fragment);
-        let mut config = Config::from_default_assets()
-            .map_err(|e| WriteFailure::config("defaults", &managed_path, e))?;
-        let config_dir = self.overlay.parent().map(std::path::Path::to_path_buf);
-        let layout_dir = yinz_runtime::home::get_layout_dir(config_dir.clone());
-        if let Some(path) = &self.primary
-            && let Some(Some(source)) = self.files.get(path)
-        {
-            config = Config::from_file_text(
-                path,
-                source.clone(),
-                Some(config),
-                mode,
-                layout_dir.as_deref(),
-            )
-            .map_err(|error| disk_failure(mode, "primary", path, error))?;
-        }
-        crate::config::apply_themes_with(&mut config, None, config_dir.clone(), mode)
-            .map_err(|e| WriteFailure::config("themes", &self.overlay, e))?;
+        let layout_dir = yinz_runtime::home::get_layout_dir(
+            self.overlay.parent().map(std::path::Path::to_path_buf),
+        );
         let mut underlay = config.clone();
         for (path, source) in &self.files {
             if self.primary.as_ref() == Some(path) {
@@ -1519,30 +1583,6 @@ impl Disk {
                 _ => WriteFailure::config("layer", path, error),
             })?;
         }
-        let mut config = match mode {
-            // The config dir is the overlay's parent, so the search is never consulted.
-            ConfigRead::Ordinary => crate::config::load_layout_and_config(
-                None,
-                config,
-                config_dir.clone(),
-                self.primary.as_deref(),
-                None,
-                None,
-                std::path::PathBuf::from("."),
-                &yinz_runtime::ConfigSearch::empty(),
-            )
-            .map(|(_, config)| config)
-            .map_err(|e| disk_failure(mode, "layout", &self.overlay, e)),
-            ConfigRead::Checked | ConfigRead::Saved => crate::config::load_default_layout_config(
-                config,
-                config_dir.clone(),
-                self.primary.as_deref(),
-                mode,
-            )
-            .map_err(|e| WriteFailure::config("layout", &self.overlay, e)),
-        }?;
-        crate::config::apply_themes_with(&mut config, None, config_dir, mode)
-            .map_err(|e| disk_failure(mode, "themes", &self.overlay, e))?;
         Ok((fragment.to_string(), config, underlay))
     }
 }
