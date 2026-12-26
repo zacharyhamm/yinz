@@ -18,6 +18,8 @@ pub(super) struct AgentThemeTracker {
     pub(super) palettes: Vec<Weak<SourcePalette>>,
     /// The agent run the pane is in, and the theme snapshot that run reported.
     pub(super) launch: Option<AgentThemeLaunch>,
+    // Retain ownership of pre-stop cells, without giving it to shell output.
+    paused: Option<(AgentThemeLaunch, Rc<SourcePalette>)>,
     /// The launch id of the latest detection report, kept even while a managed launch takes
     /// precedence, so a late report cannot revive a run that was superseded.
     pub(super) detected_interval: Option<String>,
@@ -33,9 +35,17 @@ impl AgentThemeTracker {
             active: Rc::new(SourcePalette::new(None, style)),
             palettes: vec![],
             launch: None,
+            paused: None,
             detected_interval: None,
             pending_updates: vec![],
             history_replay: None,
+        }
+    }
+
+    pub(super) fn pause(&mut self, id: &str, style: Style) {
+        if let Some(launch) = self.launch.take_if(|launch| launch.launch_id == id) {
+            self.paused = Some((launch, self.active.clone()));
+            self.install_palette(None, style);
         }
     }
 
@@ -48,13 +58,34 @@ impl AgentThemeTracker {
         if let (Some(active), Some(snapshot)) = (&self.launch, &event.snapshot)
             && active.launch_id == event.launch_id
         {
-            return self.resolve_pending(snapshot.clone(), style);
+            return self.resolve_pending(&event.launch_id, snapshot.clone(), style);
         }
         let previous = self.launch.as_ref().map(|a| a.launch_id.clone());
         event.apply(&mut self.launch);
         if self.launch.as_ref().map(|a| &a.launch_id) != previous.as_ref() {
-            let snapshot = self.launch.as_ref().map(|a| a.snapshot.clone());
-            self.install_palette(snapshot, style);
+            if let Some(launch_id) = previous.filter(|id| !id.starts_with(DETECTED_LAUNCH_PREFIX))
+                && self
+                    .active
+                    .snapshot()
+                    .is_some_and(|s| s.is_detection_pending())
+            {
+                self.pending_updates.push(AgentThemeEvent {
+                    version: EVENT_VERSION,
+                    launch_id,
+                    snapshot: None,
+                });
+            }
+            if let Some((launch, palette)) = self.paused.take_if(|(paused, _)| {
+                self.launch
+                    .as_ref()
+                    .is_some_and(|a| a.launch_id == paused.launch_id)
+            }) {
+                self.launch = Some(launch);
+                self.active = palette;
+            } else {
+                let snapshot = self.launch.as_ref().map(|a| a.snapshot.clone());
+                self.install_palette(snapshot, style);
+            }
             self.request_pending_theme();
         }
         false
@@ -75,8 +106,16 @@ impl AgentThemeTracker {
         }
     }
 
-    fn resolve_pending(&mut self, snapshot: AgentThemeSnapshot, style: Style) -> bool {
-        let Some(launch) = &mut self.launch else {
+    fn resolve_pending(&mut self, id: &str, snapshot: AgentThemeSnapshot, style: Style) -> bool {
+        let (launch, palette) = if let Some(launch) = &mut self.launch
+            && launch.launch_id == id
+        {
+            (launch, &self.active)
+        } else if let Some((launch, palette)) = &mut self.paused
+            && launch.launch_id == id
+        {
+            (launch, &*palette)
+        } else {
             return false;
         };
         if !launch.snapshot.is_detection_pending()
@@ -86,8 +125,8 @@ impl AgentThemeTracker {
         {
             return false;
         }
-        self.active.resolve(snapshot, style);
-        if let Some(snapshot) = self.active.snapshot() {
+        palette.resolve(snapshot, style);
+        if let Some(snapshot) = palette.snapshot() {
             launch.snapshot = snapshot.clone();
             self.pending_updates.push(AgentThemeEvent {
                 version: EVENT_VERSION,
@@ -107,13 +146,9 @@ impl AgentThemeTracker {
         if let Some(reply) = &state
             && !reply.launch_id.starts_with(DETECTED_LAUNCH_PREFIX)
         {
-            return self
-                .launch
-                .as_ref()
-                .is_some_and(|a| a.launch_id == reply.launch_id)
-                && state
-                    .and_then(|s| s.snapshot)
-                    .is_some_and(|s| self.resolve_pending(s, style));
+            return reply.snapshot.as_ref().is_some_and(|snapshot| {
+                self.resolve_pending(&reply.launch_id, snapshot.clone(), style)
+            });
         }
         let previous_interval = self.detected_interval.clone();
         self.detected_interval = state.as_ref().map(|s| s.launch_id.clone());
@@ -155,7 +190,7 @@ impl AgentThemeTracker {
         if same {
             return state
                 .snapshot
-                .is_some_and(|snapshot| self.resolve_pending(snapshot, style));
+                .is_some_and(|snapshot| self.resolve_pending(&state.launch_id, snapshot, style));
         }
         self.apply_event(
             AgentThemeEvent {
@@ -187,6 +222,7 @@ impl AgentThemeTracker {
 
     pub(super) fn begin_run(&mut self, style: Style) {
         self.detected_interval = None;
+        self.paused = None;
         self.launch = None;
         self.install_palette(None, style);
     }

@@ -4,6 +4,10 @@ use std::collections::BTreeMap;
 use yinz_types::agent::theme::{AgentThemeSnapshot, Channel, MatchKey, Role, SourceColor, Target};
 use yinz_types::{colors::PaletteColor, style::Style};
 
+use yinz_types::codex_terminal_colors;
+
+#[cfg(test)]
+#[path = "agent_theme/unit/codex_0_162_1.rs"]
 mod codex_0_162_1;
 
 #[derive(Debug)]
@@ -199,9 +203,9 @@ impl SourcePalette {
     /// Fill a pending palette in place so existing cells retain their ownership.
     pub fn resolve(&self, mut snapshot: AgentThemeSnapshot, style: Style) {
         if let Some(previous) = self.snapshot() {
-            for (code, rgb) in codex_0_162_1::terminal_colors(&previous) {
+            for (code, rgb) in codex_terminal_colors::terminal_colors(&previous) {
                 if let Some(rgb) = rgb {
-                    codex_0_162_1::observe(&mut snapshot, code, rgb);
+                    codex_terminal_colors::observe(&mut snapshot, code, rgb);
                 }
             }
         }
@@ -217,7 +221,7 @@ impl SourcePalette {
             if pending {
                 snapshot.availability = yinz_types::agent::theme::Availability::Available;
             }
-            let changed = codex_0_162_1::observe(snapshot, code, rgb);
+            let changed = codex_terminal_colors::observe(snapshot, code, rgb);
             if pending {
                 snapshot.availability = availability;
             }

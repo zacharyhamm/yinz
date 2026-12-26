@@ -81,13 +81,14 @@ fn resolved(detector: &mut Detector) -> AgentThemeSnapshot {
         .pending
         .as_ref()
         .unwrap()
+        .receiver
         .recv_timeout(Duration::from_secs(20))
         .unwrap()
         .unwrap();
     // Feed the completed worker back through poll's result delivery.
     let (sender, receiver) = mpsc::channel();
     sender.send(Some(snapshot.clone())).unwrap();
-    detector.pending = Some(receiver);
+    detector.pending.as_mut().unwrap().receiver = receiver;
     snapshot
 }
 
@@ -134,6 +135,7 @@ fn managed_child_is_not_probed_again() {
     detector.poll(Some(pid), ExecutionTarget::Local);
     let receiver = detector.pending.take().unwrap();
     assert!(receiver
+        .receiver
         .recv_timeout(Duration::from_secs(20))
         .unwrap()
         .is_none());
@@ -221,4 +223,40 @@ fn adoption_continues_a_pending_interval_with_a_fresh_worker() {
         pending.launch_id
     );
     assert_eq!(resolved(&mut adopted).theme, "light");
+}
+
+#[test]
+fn replacing_or_dropping_detector_cancels_blocked_version_probe() {
+    for target in [ExecutionTarget::Local, ExecutionTarget::Remote] {
+        let fixture = Fixture::new(false);
+        let root = fixture._root.path();
+        let fifo = root.join("probe");
+        nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::S_IRWXU).unwrap();
+        yinz_test_support::write_warm_script(
+            &root.join("claude"),
+            r#"exec /bin/sleep 60 > "$HOME/probe""#,
+        );
+        let (tx, rx) = mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            let mut probe = std::fs::File::open(fifo).unwrap();
+            tx.send("started").unwrap();
+            assert_eq!(probe.read(&mut [0]).unwrap(), 0);
+            tx.send("closed").unwrap();
+        });
+        let mut detector = Detector::default();
+        detector.poll(Some(fixture.child.id()), target).unwrap();
+        assert_eq!(
+            rx.recv_timeout(yinz_test_support::default_timeout())
+                .unwrap(),
+            "started"
+        );
+        if matches!(target, ExecutionTarget::Local) {
+            detector.poll(Some(std::process::id()), target);
+        } else {
+            drop(detector);
+        }
+        // EOF must precede the three-second version timeout.
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), "closed");
+        reader.join().unwrap();
+    }
 }

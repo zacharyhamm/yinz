@@ -2,10 +2,10 @@
 //! search and CIE76 quantization in sync with that release's tui/src/{color.rs,
 //! style.rs,style/contrast.rs,terminal_palette.rs}; these are source identities,
 //! not Yinz's destination theme calculations. Decorative/analytics palettes are excluded.
-use yinz_types::agent::theme::{
+use crate::agent::theme::{
     AgentThemeSnapshot, Availability, Channel, Definition, Role, SourceColor, SNAPSHOT_VERSION,
 };
-use yinz_types::codex_verified_version as verified_version;
+use crate::codex_verified_version as verified_version;
 
 type Rgb = (u8, u8, u8);
 const FG: &str = "codex.terminal.foreground";
@@ -13,7 +13,7 @@ const BG: &str = "codex.terminal.background";
 const BLUE_100: Rgb = (164, 205, 251);
 const BLUE_200: Rgb = (99, 168, 248);
 
-pub(super) fn observe(snapshot: &mut AgentThemeSnapshot, code: u8, rgb: Rgb) -> bool {
+pub fn observe(snapshot: &mut AgentThemeSnapshot, code: u8, rgb: Rgb) -> bool {
     // Later releases reuse these derivations; the resolver records the version difference.
     if snapshot.version != SNAPSHOT_VERSION
         || snapshot.provider != "codex"
@@ -46,7 +46,7 @@ pub(super) fn observe(snapshot: &mut AgentThemeSnapshot, code: u8, rgb: Rgb) -> 
     true
 }
 
-pub(super) fn terminal_colors(snapshot: &AgentThemeSnapshot) -> [(u8, Option<Rgb>); 2] {
+pub fn terminal_colors(snapshot: &AgentThemeSnapshot) -> [(u8, Option<Rgb>); 2] {
     [(10, observed(snapshot, FG)), (11, observed(snapshot, BG))]
 }
 
@@ -207,10 +207,10 @@ fn derive(snapshot: &mut AgentThemeSnapshot, fg: Rgb, bg: Rgb) {
         };
         let mut fill = best(preferred, indexed);
         let mut fill_rgb = as_rgb(fill).unwrap_or(preferred);
-        if ratio(fill_rgb, bg) < 1.25 {
+        if contrast_ratio(fill_rgb, bg) < 1.25 {
             let alternate_fill = best(alternate, indexed);
             let alternate_rgb = as_rgb(alternate_fill).unwrap_or(alternate);
-            if ratio(alternate_rgb, bg) > ratio(fill_rgb, bg) {
+            if contrast_ratio(alternate_rgb, bg) > contrast_ratio(fill_rgb, bg) {
                 fill = alternate_fill;
                 fill_rgb = alternate_rgb;
             }
@@ -322,7 +322,7 @@ fn color((r, g, b): Rgb) -> SourceColor {
 fn as_rgb(color: SourceColor) -> Option<Rgb> {
     match color {
         SourceColor::Rgb(r, g, b) => Some((r, g, b)),
-        SourceColor::Index(i) if i >= 16 => Some(yinz_types::colors::eightbit_to_rgb(i)),
+        SourceColor::Index(i) if i >= 16 => Some(crate::colors::eightbit_to_rgb(i)),
         _ => None,
     }
 }
@@ -331,8 +331,8 @@ fn best(preferred: Rgb, indexed: bool) -> SourceColor {
     if indexed {
         (16..=255u8)
             .min_by(|a, b| {
-                perceptual_distance(yinz_types::colors::eightbit_to_rgb(*a), preferred).total_cmp(
-                    &perceptual_distance(yinz_types::colors::eightbit_to_rgb(*b), preferred),
+                perceptual_distance(crate::colors::eightbit_to_rgb(*a), preferred).total_cmp(
+                    &perceptual_distance(crate::colors::eightbit_to_rgb(*b), preferred),
                 )
             })
             .map_or(SourceColor::Default, SourceColor::Index)
@@ -344,17 +344,19 @@ fn best(preferred: Rgb, indexed: bool) -> SourceColor {
 fn foreground(preferred: Rgb, background: Rgb, indexed: bool) -> SourceColor {
     if indexed {
         (16..=255u8)
-            .filter(|i| ratio(yinz_types::colors::eightbit_to_rgb(*i), background) >= 4.5)
+            .filter(|i| contrast_ratio(crate::colors::eightbit_to_rgb(*i), background) >= 4.5)
             .min_by(|a, b| {
-                perceptual_distance(yinz_types::colors::eightbit_to_rgb(*a), preferred).total_cmp(
-                    &perceptual_distance(yinz_types::colors::eightbit_to_rgb(*b), preferred),
+                perceptual_distance(crate::colors::eightbit_to_rgb(*a), preferred).total_cmp(
+                    &perceptual_distance(crate::colors::eightbit_to_rgb(*b), preferred),
                 )
             })
             .map_or(SourceColor::Default, SourceColor::Index)
-    } else if ratio(preferred, background) >= 4.5 {
+    } else if contrast_ratio(preferred, background) >= 4.5 {
         color(preferred)
     } else {
-        let endpoint = if ratio((0, 0, 0), background) >= ratio((255, 255, 255), background) {
+        let endpoint = if contrast_ratio((0, 0, 0), background)
+            >= contrast_ratio((255, 255, 255), background)
+        {
             (0, 0, 0)
         } else {
             (255, 255, 255)
@@ -362,13 +364,13 @@ fn foreground(preferred: Rgb, background: Rgb, indexed: bool) -> SourceColor {
         color(
             (1..=255)
                 .map(|step| blend(endpoint, preferred, step as f32 / 255.0))
-                .find(|candidate| ratio(*candidate, background) >= 4.5)
+                .find(|candidate| contrast_ratio(*candidate, background) >= 4.5)
                 .unwrap_or(endpoint),
         )
     }
 }
 
-fn ratio(a: Rgb, b: Rgb) -> f64 {
+pub fn contrast_ratio(a: Rgb, b: Rgb) -> f64 {
     let a = luminance(a);
     let b = luminance(b);
     (a.max(b) + 0.05) / (a.min(b) + 0.05)
@@ -384,10 +386,6 @@ fn luminance(rgb: Rgb) -> f64 {
     });
     0.2126 * r + 0.7152 * g + 0.0722 * b
 }
-
-#[cfg(test)]
-#[path = "unit/codex_0_162_1.rs"]
-mod tests;
 
 fn is_light(bg: (u8, u8, u8)) -> bool {
     let (r, g, b) = bg;

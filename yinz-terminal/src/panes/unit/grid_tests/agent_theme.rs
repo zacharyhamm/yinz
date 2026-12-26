@@ -346,16 +346,17 @@ fn diff_pairs_underline_and_blank_backgrounds_follow_dark_and_light_terminal_the
 }
 
 fn event(grid: &mut Grid, id: &str, snapshot: Option<AgentThemeSnapshot>) {
+    tagged_event(grid, "yinz-agent-theme", id, snapshot);
+}
+
+fn tagged_event(grid: &mut Grid, tag: &str, id: &str, snapshot: Option<AgentThemeSnapshot>) {
     let event = AgentThemeEvent {
         version: EVENT_VERSION,
         launch_id: id.into(),
         snapshot,
     };
     let encoded = BASE64_ENCODER.encode(serde_json::to_vec(&event).unwrap());
-    feed_bytes(
-        grid,
-        format!("\x1b]777;yinz-agent-theme;{encoded}\x1b\\").as_bytes(),
-    );
+    feed_bytes(grid, format!("\x1b]777;{tag};{encoded}\x1b\\").as_bytes());
 }
 
 fn painted(grid: &mut Grid) -> Vec<(char, Option<AnsiCode>, Option<AnsiCode>)> {
@@ -1509,4 +1510,102 @@ fn pending_managed_theme_repaints_early_bytes_and_keeps_query_replies() {
     event(&mut grid, "managed", None);
     grid.update_detected_agent_theme(reply("managed", Role::Success));
     assert!(grid.agent_theme.launch.is_none());
+}
+
+#[test]
+fn text_handoff_keeps_ended_pending_output_separate_from_the_live_run() {
+    let mut grid = create_grid_with_content("");
+    grid.update_theme(style().colors);
+    event(
+        &mut grid,
+        "first",
+        Some(AgentThemeSnapshot::pending("claude")),
+    );
+    feed_bytes(&mut grid, b"\x1b[32mOLD");
+    event(&mut grid, "first", None);
+    event(
+        &mut grid,
+        "second",
+        Some(AgentThemeSnapshot::pending("claude")),
+    );
+    feed_bytes(&mut grid, b"NEW");
+    let (contents, metadata) = grid.serialize_handoff(Some(0), 100_000).unwrap();
+    let mut restored = create_grid_with_content("");
+    restored.update_theme(style().colors);
+    feed_bytes(
+        &mut restored,
+        &crate::agent_theme::handoff_replay(contents, metadata),
+    );
+    restored.update_detected_agent_theme(Some(DetectedAgentTheme {
+        launch_id: "second".into(),
+        provider: "claude".into(),
+        snapshot: Some(source("claude", Role::Success)),
+    }));
+    let cells = painted(&mut restored);
+    let text: Vec<_> = cells.iter().filter(|c| !c.0.is_whitespace()).collect();
+    assert_eq!(text.iter().map(|c| c.0).collect::<String>(), "OLDNEW");
+    assert!(text[..3].iter().all(|c| c.1 == GREEN));
+    assert!(text[3..].iter().all(|c| c.1 == SUCCESS));
+}
+
+#[test]
+fn stale_inband_theme_reply_cannot_start_or_replace_a_launch() {
+    let mut grid = create_grid_with_content("");
+    grid.update_theme(style().colors);
+    let pending = || Some(AgentThemeSnapshot::pending("claude"));
+    event(&mut grid, "a", pending());
+    event(&mut grid, "b", pending());
+    let updates = grid.take_pending_agent_theme_updates();
+    assert_eq!(updates.len(), 3);
+    assert_eq!(updates[1].launch_id, "a");
+    assert!(updates[1].snapshot.is_none());
+    let reply = |grid: &mut Grid, id, role| {
+        tagged_event(
+            grid,
+            "yinz-agent-theme-resolved",
+            id,
+            Some(source("claude", role)),
+        );
+    };
+    reply(&mut grid, "a", Role::Error);
+    feed_bytes(&mut grid, b"\x1b[32mB");
+    assert_eq!(painted(&mut grid)[0].1, GREEN);
+    reply(&mut grid, "b", Role::Success);
+    assert_eq!(painted(&mut grid)[0].1, SUCCESS);
+    event(&mut grid, "b", None);
+    reply(&mut grid, "a", Role::Error);
+    assert!(grid.agent_theme.launch.is_none());
+}
+
+#[test]
+fn stopped_theme_repaints_both_agent_intervals_without_the_shell() {
+    for during_stop in [true, false] {
+        let mut grid = create_grid_with_content("");
+        grid.update_theme(style().colors);
+        let pending = || Some(AgentThemeSnapshot::pending("claude"));
+        let resolve = |grid: &mut Grid| {
+            grid.update_detected_agent_theme(Some(DetectedAgentTheme {
+                launch_id: "job".into(),
+                provider: "claude".into(),
+                snapshot: Some(source("claude", Role::Success)),
+            }));
+        };
+        event(&mut grid, "job", pending());
+        feed_bytes(&mut grid, b"\x1b[32mA");
+        tagged_event(&mut grid, "yinz-agent-theme-pause", "job", pending());
+        feed_bytes(&mut grid, b"S");
+        if during_stop {
+            resolve(&mut grid);
+        }
+        event(&mut grid, "job", pending());
+        feed_bytes(&mut grid, b"B");
+        if !during_stop {
+            resolve(&mut grid);
+        }
+        let cells = painted(&mut grid);
+        assert_eq!(
+            [cells[0].1, cells[1].1, cells[2].1],
+            [SUCCESS, GREEN, SUCCESS]
+        );
+    }
 }

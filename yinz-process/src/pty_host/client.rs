@@ -207,13 +207,17 @@ impl PtyHostHandle {
         &mut self,
         event: yinz_types::agent::theme::AgentThemeEvent,
     ) -> Result<()> {
-        if !event.valid()
-            || (event.snapshot.is_none()
-                && !event
-                    .launch_id
-                    .starts_with(yinz_types::agent::theme::DETECTED_LAUNCH_PREFIX))
-        {
+        if !event.valid() {
             bail!("invalid agent palette update");
+        }
+        if event.snapshot.is_none()
+            && !event
+                .launch_id
+                .starts_with(yinz_types::agent::theme::DETECTED_LAUNCH_PREFIX)
+        {
+            // The grid retires a remote subscription. Only the launcher
+            // ends a managed palette on the supervisor's named socket.
+            return Ok(());
         }
         if serde_json::to_vec(&event)
             .context("encode learned agent palette")?

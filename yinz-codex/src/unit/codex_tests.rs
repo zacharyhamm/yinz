@@ -181,6 +181,9 @@ fn launcher_forwards_its_directory_unless_overridden_or_bypassed() {
                             let gate = marker.with_extension("ready");
                             std::fs::read_to_string(gate).unwrap();
                             std::fs::write(marker.with_extension("resolved"), "dracula").unwrap();
+                            if mode == "stall_theme" {
+                                std::future::pending::<()>().await;
+                            }
                             json!({"config":{"tui":{"theme":"dracula"}},"layers":[]})
                         },
                         "config/read" => {
@@ -336,7 +339,15 @@ if [ "$1" = app-server ]; then
         export YINZ_TEST_TRUST_SOCKET="${3#unix://}"
         exec "$YINZ_TEST_TRUST_EXE" --exact "$YINZ_TEST_TRUST_TEST" --nocapture
     fi
-    [ "$YINZ_TEST_CODEX_THEME" != 1 ] || [ "$2" = proxy ] || exit 98
+    if [ "$YINZ_TEST_CODEX_THEME" = 1 ] && [ -z "$2" ]; then
+        [ "$YINZ_TEST_TRUST_MODE" = stall_theme ] || exit 98
+        read -r init
+        echo '{"id":1,"result":{}}'
+        read -r initialized
+        read -r request
+        echo '{"id":2,"result":{"config":{"tui":{"theme":"ansi"}}}}'
+        exit
+    fi
     export YINZ_TEST_TRUST_BACKEND=1
     exec "$YINZ_TEST_TRUST_EXE" --exact "$YINZ_TEST_TRUST_TEST" --nocapture 2>&1 >/dev/null
 fi
@@ -488,32 +499,40 @@ exit 23
     .unwrap();
     // A terminal launch enables the palette guard. The provider's config/read
     // exposes the project theme only after the trust backend writes registration.
-    for args in [vec![], vec!["--cd", worktree.to_str().unwrap()]] {
+    let dir = root.path().join("cv1/pty");
+    std::fs::create_dir_all(&dir).unwrap();
+    let listener = std::os::unix::net::UnixListener::bind(dir.join("abcdef012345.sock")).unwrap();
+    for (args, mode, expected) in [
+        (vec![], "", "dracula"),
+        (vec!["--cd", worktree.to_str().unwrap()], "", "dracula"),
+        (vec![], "stall_theme", "ansi"),
+    ] {
         let _ = std::fs::remove_file(&output);
         let _ = std::fs::remove_file(output.with_extension("registered"));
         let _ = std::fs::remove_file(output.with_extension("resolved"));
         let pty = nix::pty::openpty(None, None).unwrap();
         let input = std::fs::File::from(pty.slave.try_clone().unwrap());
+        let supervisor = listener.try_clone().unwrap();
         let reader = std::thread::spawn(move || {
+            use yinz_process::pty_host::protocol::{read_msg, ServerToHostMsg};
             let mut master = std::fs::File::from(pty.master);
-            let mut waiting = true;
+            let receive = || {
+                let (mut stream, _) = supervisor.accept().unwrap();
+                read_msg::<ServerToHostMsg, _>(&mut stream)
+                    .unwrap()
+                    .unwrap()
+            };
+            assert!(matches!(receive(), ServerToHostMsg::AgentTheme(_)));
+            let ServerToHostMsg::ResolveAgentTheme(reply) = receive() else {
+                panic!("missing palette")
+            };
+            master.write_all(b"finish\n").unwrap();
+            assert!(matches!(receive(), ServerToHostMsg::AgentTheme(_)));
             let mut bytes = Vec::new();
-            let mut buffer = [0; 8192];
-            loop {
-                match std::io::Read::read(&mut master, &mut buffer) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        bytes.extend_from_slice(&buffer[..n]);
-                        if waiting && bytes.windows(2).filter(|w| *w == b"\x1b\\").count() == 2 {
-                            waiting = false;
-                            master.write_all(b"finish\n").unwrap();
-                        }
-                    },
-                    Err(error) if error.raw_os_error() == Some(libc::EIO) => break,
-                    Err(error) => panic!("read terminal output: {error}"),
-                }
+            if let Err(error) = std::io::Read::read_to_end(&mut master, &mut bytes) {
+                assert_eq!(error.raw_os_error(), Some(libc::EIO));
             }
-            bytes
+            (bytes, reply.snapshot.unwrap())
         });
         let result = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", TEST, "--nocapture"])
@@ -521,6 +540,9 @@ exit 23
             .env(ARGS_ENV, serde_json::to_string(&args).unwrap())
             .env(OUTPUT_ENV, &output)
             .env("YINZ_TEST_CODEX_THEME", "1")
+            .env("YINZ_SOCKET_DIR", root.path())
+            .env("YINZ_AGENT_THEME_REF", "abcdef012345")
+            .env("YINZ_TEST_TRUST_MODE", mode)
             .env("YINZ_TEST_TRUST_EXPECTED", "1")
             .env("YINZ_TEST_TRUST_PRIMARY", &cwd)
             .env("YINZ_TEST_TRUST_WORKTREE", &worktree)
@@ -534,7 +556,9 @@ exit 23
             .stdout(std::fs::File::from(pty.slave))
             .output()
             .unwrap();
-        let bytes = reader.join().unwrap();
+        let (bytes, snapshot) = reader.join().unwrap();
+        assert_eq!(snapshot.theme, expected, "{:?}", snapshot.availability);
+        assert!(!snapshot.definitions.is_empty());
         let stdout = String::from_utf8_lossy(&bytes);
         assert!(result.status.success(), "{stdout}\n{result:?}");
         assert!(stdout.contains("1 passed"), "{stdout}");

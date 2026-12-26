@@ -1007,12 +1007,22 @@ fn serve_cli_connection(
         },
         Ok(Some(ServerToHostMsg::ResolveAgentTheme(event))) => {
             let outcome = if event.valid()
-                && let (Some(active), Some(snapshot)) = (&mut ctx.cmd.agent_theme, event.snapshot)
+                && let (Some(active), Some(mut snapshot)) =
+                    (&mut ctx.cmd.agent_theme, event.snapshot)
                 && active.launch_id == event.launch_id
                 && active.snapshot.provider == snapshot.provider
                 && active.snapshot.is_detection_pending()
                 && !snapshot.is_detection_pending()
             {
+                // The original grid may already be gone. Recompute derived colors
+                // from its samples against the final provider definitions.
+                for (code, rgb) in
+                    yinz_types::codex_terminal_colors::terminal_colors(&active.snapshot)
+                {
+                    if let Some(rgb) = rgb {
+                        yinz_types::codex_terminal_colors::observe(&mut snapshot, code, rgb);
+                    }
+                }
                 active.snapshot = snapshot;
                 CliOutcome::ThemeResolved
             } else {

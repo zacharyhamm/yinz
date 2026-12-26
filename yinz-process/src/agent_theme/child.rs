@@ -5,6 +5,7 @@ use yinz_runtime::errors::prelude::*;
 
 pub struct AgentChild {
     child: Child,
+    pub(super) theme: Option<super::LaunchGuard>,
     signals: signal_hook::iterator::Signals,
     terminal_fd: i32,
     foreground: bool,
@@ -74,6 +75,7 @@ impl AgentChild {
             terminal_fd,
             foreground,
             finished: false,
+            theme: None,
         };
         if foreground {
             managed.set_foreground(managed.child.id() as i32);
@@ -109,12 +111,18 @@ impl AgentChild {
                 if self.foreground {
                     self.set_foreground(unsafe { libc::getpgrp() });
                 }
+                if let Some(theme) = &self.theme {
+                    theme.mark_job_control(true);
+                }
                 // Expose the stop to the shell or pane supervisor. After `fg`/resume,
                 // restore the provider's foreground group before waking it.
                 unsafe {
                     libc::raise(libc::SIGSTOP);
                 }
                 self.foreground = unsafe { libc::tcgetpgrp(self.terminal_fd) == libc::getpgrp() };
+                if let Some(theme) = &self.theme {
+                    theme.mark_job_control(false);
+                }
                 if self.foreground {
                     self.set_foreground(self.child.id() as i32);
                 }

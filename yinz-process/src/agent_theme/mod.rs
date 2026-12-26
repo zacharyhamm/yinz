@@ -147,7 +147,19 @@ mod launch;
 pub use launch::LaunchGuard;
 const MANAGED_PARENT: &str = "YINZ_THEME_LAUNCHER_PID";
 
-fn retain(event: &AgentThemeEvent, sockets: &Path) -> Result<()> {
+fn supervisor_socket(sockets: &Path) -> Option<PathBuf> {
+    let reference = std::env::var("YINZ_AGENT_THEME_REF")
+        .or_else(|_| std::env::var("YINZ_PANE_REF"))
+        .ok()?;
+    (reference.len() == 12 && reference.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then(|| crate::pty_host::protocol::socket_path(sockets, &reference.into()))
+}
+
+/// Reports are ordered on the named listener. A status reply adds no delivery
+/// guarantee (the host applies the event before writing it). Never wait for one.
+async fn retain(event: &AgentThemeEvent, socket: &Path) -> Result<()> {
+    use crate::pty_host::protocol::{self, ServerToHostMsg};
+    use tokio::io::AsyncWriteExt;
     if serde_json::to_vec(event)
         .context("encode agent palette")?
         .len()
@@ -155,22 +167,6 @@ fn retain(event: &AgentThemeEvent, sockets: &Path) -> Result<()> {
     {
         bail!("agent theme event exceeds metadata limit");
     }
-    use crate::pty_host::protocol::{self, HostToServerMsg, ServerToHostMsg};
-    let reference = std::env::var("YINZ_AGENT_THEME_REF")
-        .or_else(|_| std::env::var("YINZ_PANE_REF"))
-        .context("no supervisor reference")?;
-    if reference.len() != 12 || !reference.bytes().all(|b| b.is_ascii_hexdigit()) {
-        bail!("invalid supervisor reference");
-    }
-    let mut stream =
-        std::os::unix::net::UnixStream::connect(protocol::socket_path(sockets, &reference.into()))
-            .context("connect theme supervisor")?;
-    stream
-        .set_read_timeout(Some(Duration::from_secs(1)))
-        .context("bound theme acknowledgement")?;
-    stream
-        .set_write_timeout(Some(Duration::from_secs(1)))
-        .context("bound theme report")?;
     let report = if event
         .snapshot
         .as_ref()
@@ -180,14 +176,19 @@ fn retain(event: &AgentThemeEvent, sockets: &Path) -> Result<()> {
     } else {
         ServerToHostMsg::AgentTheme(event.clone())
     };
-    protocol::write_msg(&mut stream, &report).context("retain source palette")?;
-    if !matches!(
-        protocol::read_msg::<HostToServerMsg, _>(&mut stream)?,
-        Some(HostToServerMsg::Status(_))
-    ) {
-        bail!("supervisor did not retain source palette");
-    }
-    Ok(())
+    let mut frame = Vec::new();
+    protocol::write_msg(&mut frame, &report).context("encode source palette")?;
+    tokio::time::timeout(Duration::from_millis(100), async {
+        let mut stream = tokio::net::UnixStream::connect(socket)
+            .await
+            .context("connect theme supervisor")?;
+        stream
+            .write_all(&frame)
+            .await
+            .context("retain source palette")
+    })
+    .await
+    .context("theme report timed out")?
 }
 
 /// A release identifier, never arbitrary output from a custom executable.
@@ -342,8 +343,6 @@ mod tests;
 pub fn launch(provider: &str, program: &Path, arguments: &[String], sockets: &Path) -> Result<i32> {
     let status = {
         let theme = LaunchGuard::start(provider, program, arguments, sockets);
-        // A named child drops before the theme guard. A tail-expression temporary
-        // would restore the terminal only after the guard had written its end.
         let mut child = theme.spawn(Command::new(program).args(arguments))?;
         child.wait()?
     };

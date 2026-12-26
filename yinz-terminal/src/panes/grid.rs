@@ -2555,7 +2555,13 @@ impl Grid {
         }
         let mut contents = self
             .output_buffer
-            .serialize_handoff(&rows, self.width, self.osc8_hyperlinks, &mut metadata)
+            .serialize_handoff(
+                &rows,
+                self.width,
+                self.osc8_hyperlinks,
+                &mut metadata,
+                &self.agent_theme.active,
+            )
             .ok()?;
         if metadata.snapshots.is_empty() {
             return serialize_legacy();

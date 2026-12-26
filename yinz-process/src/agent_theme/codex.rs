@@ -29,7 +29,11 @@ pub(super) async fn resolve(
     let result = tokio::time::timeout(Duration::from_secs(5), async {
         if overrides.is_empty()
             && let Some(read) = backend
-            && let Ok(result) = read(cwd.clone(), profile.is_some()).await
+            // A connected proxy can stall indefinitely. Leave three seconds
+            // of the overall deadline for a fresh standalone reader.
+            && let Ok(Ok(result)) = tokio::time::timeout(
+                Duration::from_secs(2), read(cwd.clone(), profile.is_some())
+            ).await
             && result["config"].is_object()
         {
             return Ok(result);

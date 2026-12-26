@@ -15,6 +15,7 @@ use std::sync::{
 use std::time::{Duration, Instant};
 
 use yinz_runtime::errors::prelude::*;
+use yinz_types::agent::theme::{AgentThemeEvent, DETECTED_LAUNCH_PREFIX};
 use yinz_types::input::command::RunCommand;
 
 use super::protocol::{
@@ -114,6 +115,9 @@ pub struct RemoteConn {
     unread: Mutex<Vec<u8>>,
     status: Mutex<RemoteStatus>,
     theme_changed: AtomicBool,
+    // The reader may already have consumed the start marker when the
+    // subscription is lost. Keep the latest request outside the socket queue.
+    pending_theme: Mutex<Option<AgentThemeEvent>>,
     /// `Some(status)` once the broker has reported the child exiting. This is
     /// the *only* thing that means the pane is over — a transport failure must
     /// never be read that way.
@@ -174,6 +178,7 @@ impl RemoteConn {
             unread: Mutex::new(Vec::new()),
             status: Mutex::new(RemoteStatus::default()),
             theme_changed: AtomicBool::new(false),
+            pending_theme: Mutex::default(),
             child_exit: Mutex::new(None),
             git_probe: Mutex::new(None),
             git_probe_target: Mutex::new(None),
@@ -417,6 +422,10 @@ impl RemoteConn {
                 refresh_token: refresh_token.clone(),
             })?;
         }
+        if let Some(event) = self.pending_theme.lock().to_anyhow()?.as_ref() {
+            self.send_control(&ServerToBrokerMsg::AgentTheme(event.clone()))
+                .context("restore remote palette request")?;
+        }
         Ok((resumed.read_socket, resumed.dropped))
     }
 
@@ -430,10 +439,24 @@ impl RemoteConn {
     }
 
     /// Retain palette lifecycle and observations on the execution host.
-    pub fn retain_agent_theme(
-        &self,
-        event: yinz_types::agent::theme::AgentThemeEvent,
-    ) -> Result<()> {
+    pub fn retain_agent_theme(&self, event: AgentThemeEvent) -> Result<()> {
+        let mut pending = self.pending_theme.lock().to_anyhow()?;
+        if event.valid() && !event.launch_id.starts_with(DETECTED_LAUNCH_PREFIX) {
+            if event
+                .snapshot
+                .as_ref()
+                .is_some_and(|s| s.is_detection_pending())
+            {
+                *pending = Some(event.clone());
+            } else if pending
+                .as_ref()
+                .is_some_and(|p| p.launch_id == event.launch_id)
+            {
+                // The grid confirms resolution with its enriched snapshot.
+                // It also retires a pending request on end or replacement.
+                *pending = None;
+            }
+        }
         self.send_control(&ServerToBrokerMsg::AgentTheme(event))
     }
     /// Tell the broker that this session is still there.

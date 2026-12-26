@@ -3665,3 +3665,68 @@ fn managed_agent_theme_replies_when_both_resolution_and_subscription_arrive() {
         host.join();
     }
 }
+
+#[test]
+fn pending_codex_theme_samples_survive_detached_resolution_and_adoption() {
+    use yinz_types::agent::theme::*;
+    let (mut host, _, socket) = TestHost::start();
+    let socket = socket.unwrap();
+    let (_, master) = host.spawn(sh("read line"));
+    let report = |msg| {
+        let mut stream = UnixStream::connect(&socket).unwrap();
+        stream.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+        write_msg(&mut stream, &msg).unwrap();
+        assert!(matches!(
+            read_msg::<HostToServerMsg, _>(&mut stream).unwrap(),
+            Some(HostToServerMsg::Status(_))
+        ));
+    };
+    let mut event = AgentThemeEvent {
+        version: EVENT_VERSION,
+        launch_id: "pending".into(),
+        snapshot: Some(AgentThemeSnapshot::pending("codex")),
+    };
+    report(ServerToHostMsg::AgentTheme(event.clone()));
+    let mut observations = AgentThemeSnapshot::pending("codex");
+    observations.availability = Availability::Available;
+    let fg = (205, 206, 207);
+    let bg = (25, 35, 48);
+    for (code, rgb) in [(10, fg), (11, bg)] {
+        assert!(yinz_types::codex_terminal_colors::observe(
+            &mut observations,
+            code,
+            rgb
+        ));
+    }
+    let mut learned = event.clone();
+    learned.snapshot.as_mut().unwrap().definitions = observations.definitions;
+    host.send(&ServerToHostMsg::AgentTheme(learned));
+    host.control.shutdown(std::net::Shutdown::Both).unwrap();
+    drop(master);
+    wait_until(|| !query_status(&socket).attached, "server disconnect");
+    let snapshot = event.snapshot.as_mut().unwrap();
+    snapshot.availability = Availability::Available;
+    snapshot.theme = "dracula".into();
+    report(ServerToHostMsg::ResolveAgentTheme(event));
+    let (reply, master) = attach_over_socket(
+        &socket,
+        yinz_types::internal_ids::TerminalId::new(42),
+        Some("recovered"),
+    );
+    let HostToServerMsg::AttachAck { cmd, .. } = reply else {
+        panic!("expected adoption")
+    };
+    let restored = cmd.agent_theme.unwrap().snapshot;
+    assert_eq!(restored.theme, "dracula");
+    assert_eq!(
+        yinz_types::codex_terminal_colors::terminal_colors(&restored),
+        [(10, Some(fg)), (11, Some(bg))]
+    );
+    assert!(restored
+        .definitions
+        .iter()
+        .any(|d| d.token == "codex.terminal.composer-plan"));
+    drop(master);
+    crate::pty_host::client::terminate_via_socket(&socket).unwrap();
+    host.join();
+}

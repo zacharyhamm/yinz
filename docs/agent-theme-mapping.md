@@ -41,7 +41,13 @@ Start/end events carry protocol version 1 and a unique launch ID. Duplicate star
 are idempotent. A stale end or palette reply cannot replace a newer launch.
 Supervised panes request the resolved palette over the control channel after
 processing the start marker, keeping the reply separate from the application's
-terminal byte stream. Unsupervised panes use a terminal escape sequence.
+terminal byte stream. Remote panes renew outstanding requests on reconnect.
+A control failure leaves the original colors in place. The launcher never
+waits for a supervisor acknowledgement on exit. Without a supervisor, the
+launcher cannot safely insert a reply while the provider is writing. It keeps
+the live UI in its original colors and sends any completed palette in a
+separate escape sequence at exit to repaint retained output. Suspending a
+managed UI pauses ownership until it resumes, leaving shell text unchanged.
 A matching end or pane teardown clears active metadata. Remote palette observation and retention use
 broker protocol version 9, requiring matching local and remote Yinz versions.
 
@@ -83,7 +89,8 @@ ignored.
   machine policy, trusted project layers, environment roots and CLI TOML
   overrides. Bridged launches reuse the UI's backend after worktree trust
   setup. CLI configuration overrides require a separate reader, which also
-  serves as a fallback if the bridge lookup fails. The pinned v2 profile
+  serves as a fallback if the bridge lookup fails or takes over two seconds.
+  The pinned v2 profile
   file's theme is inserted below enabled
   project and session layers. Profiles changing discovery/policy are unavailable.
   The two-face 0.5.1 palettes, six model palettes, custom `.tmTheme` scopes and

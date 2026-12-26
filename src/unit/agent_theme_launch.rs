@@ -21,10 +21,27 @@ fn terminal_output(command: &mut Command) -> Output {
 }
 
 fn terminal_output_with_input(command: &mut Command, input: &[u8]) -> Output {
-    terminal_run(command, input, false)
+    terminal_run(command, input, None).0
 }
 
-fn terminal_run(command: &mut Command, input: &[u8], wait_for_theme: bool) -> Output {
+fn supervised_run(root: &Path, command: &mut Command) -> (Output, AgentThemeSnapshot) {
+    let dir = root.join("cv1/pty");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("abcdef012345.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+    command.env("YINZ_AGENT_THEME_REF", "abcdef012345");
+    let (output, snapshot) = terminal_run(command, b"", Some(listener));
+    std::fs::remove_file(path).unwrap();
+    assert_eq!(events(&output.stdout).len(), 2);
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("yinz-agent-theme-resolved"));
+    (output, snapshot.unwrap())
+}
+
+fn terminal_run(
+    command: &mut Command,
+    input: &[u8],
+    supervisor: Option<std::os::unix::net::UnixListener>,
+) -> (Output, Option<AgentThemeSnapshot>) {
     use std::{io::Read, os::unix::process::CommandExt};
     let pty = nix::pty::openpty(None, None).unwrap();
     let mut termios = nix::sys::termios::tcgetattr(&pty.slave).unwrap();
@@ -52,20 +69,14 @@ fn terminal_run(command: &mut Command, input: &[u8], wait_for_theme: bool) -> Ou
         .stderr(Stdio::null());
     let mut master = std::fs::File::from(pty.master);
     master.write_all(input).unwrap();
+    let mut writer = master.try_clone().unwrap();
     let reader = std::thread::spawn(move || {
         let mut bytes = vec![];
-        let mut waiting = wait_for_theme;
         let mut buffer = [0; 8192];
         loop {
             match master.read(&mut buffer) {
                 Ok(0) => break,
-                Ok(n) => {
-                    bytes.extend_from_slice(&buffer[..n]);
-                    if waiting && bytes.windows(2).filter(|pair| *pair == b"\x1b\\").count() == 2 {
-                        master.write_all(b"finish\n").unwrap();
-                        waiting = false;
-                    }
-                },
+                Ok(n) => bytes.extend_from_slice(&buffer[..n]),
                 Err(e) if e.raw_os_error() == Some(libc::EIO) => break,
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(e) => panic!("PTY read: {e}"),
@@ -73,9 +84,40 @@ fn terminal_run(command: &mut Command, input: &[u8], wait_for_theme: bool) -> Ou
         }
         bytes
     });
+    let snapshot = supervisor.map(|listener| {
+        use yinz_process::pty_host::protocol::{read_msg, ServerToHostMsg};
+        // Withhold all acknowledgements. The UI finishes a split SGR only
+        // after the resolution arrives on the control channel.
+        let receive = || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(yinz_test_support::default_timeout()))
+                .unwrap();
+            let msg = read_msg::<ServerToHostMsg, _>(&mut stream)
+                .unwrap()
+                .unwrap();
+            (stream, msg)
+        };
+        let (_start, ServerToHostMsg::AgentTheme(start)) = receive() else {
+            panic!("missing start")
+        };
+        assert!(start.snapshot.unwrap().is_detection_pending());
+        let (stream, ServerToHostMsg::ResolveAgentTheme(reply)) = receive() else {
+            panic!("missing resolution")
+        };
+        assert_eq!(reply.launch_id, start.launch_id);
+        drop(stream);
+        writer.write_all(b"finish\n").unwrap();
+        let (_end, ServerToHostMsg::AgentTheme(end)) = receive() else {
+            panic!("missing end")
+        };
+        assert_eq!(end.launch_id, start.launch_id);
+        assert!(end.snapshot.is_none());
+        reply.snapshot.unwrap()
+    });
     let mut output = child.wait_with_output().unwrap();
     output.stdout = reader.join().unwrap();
-    output
+    (output, snapshot)
 }
 
 fn events(bytes: &[u8]) -> Vec<AgentThemeEvent> {
@@ -93,40 +135,16 @@ fn events(bytes: &[u8]) -> Vec<AgentThemeEvent> {
         .collect()
 }
 
-fn boundaries(bytes: &[u8]) -> Vec<AgentThemeEvent> {
-    // Short-lived providers can exit either side of the asynchronous reply.
-    let events = events(bytes);
-    let mut boundaries = Vec::new();
-    for event in events {
-        if event
-            .snapshot
-            .as_ref()
-            .is_none_or(AgentThemeSnapshot::is_detection_pending)
-        {
-            boundaries.push(event);
-        } else {
-            let start = boundaries.last().unwrap();
-            assert!(start.snapshot.is_some());
-            assert_eq!(event.launch_id, start.launch_id);
-        }
-    }
-    boundaries
-}
-
 fn launch(root: &Path, executable: &Path, target: &str) -> (AgentThemeSnapshot, Output) {
-    let output = terminal_run(
+    let (output, snapshot) = supervised_run(
+        root,
         provider_command(root, executable, "claude").env("YINZ_BUBBLEWRAP", target),
-        b"",
-        true,
     );
     let events = events(&output.stdout);
-    assert_eq!(events.len(), 3, "{:?}", output);
     assert!(events[0].snapshot.as_ref().unwrap().is_detection_pending());
-    assert!(events
-        .iter()
-        .all(|event| event.launch_id == events[0].launch_id));
-    assert!(events[2].snapshot.is_none());
-    (events[1].snapshot.clone().unwrap(), output)
+    assert_eq!(events[0].launch_id, events[1].launch_id);
+    assert!(events[1].snapshot.is_none());
+    (snapshot, output)
 }
 
 #[test]
@@ -198,7 +216,8 @@ fn real_bubblewrap_launch_reads_the_mounted_configuration() {
         &executable,
         "if [ \"$1\" = --version ]; then printf '%s\\n' '2.1.296 (Claude Code)'; exit; fi\nread -r finish\n",
     );
-    let output = terminal_run(
+    let (output, snapshot) = supervised_run(
+        temp.path(),
         Command::new("bwrap")
             .args(["--ro-bind", "/", "/", "--bind"])
             .arg(temp.path())
@@ -222,15 +241,12 @@ fn real_bubblewrap_launch_reads_the_mounted_configuration() {
             .env_remove("YINZ_REMOTE_PANE_TOKEN")
             .env_remove("YINZ_AGENT_THEME_REF")
             .stdin(Stdio::null()),
-        b"",
-        true,
     );
     assert!(
         output.status.success(),
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let snapshot = events(&output.stdout)[1].snapshot.clone().unwrap();
     assert!(
         !matches!(snapshot.availability, Availability::Unavailable(_)),
         "{:?}",
@@ -265,9 +281,10 @@ case "$1" in
         echo '{"id":2,"result":{"config":{"tui":{"theme":"ansi"}}}}'
         exit ;;
 esac
-printf UI_READY
+printf 'UI_READY\033[38;'
 echo ready > "$HOME/gate"
 read -r finish
+printf '5;42mTEXT'
 "#,
         );
         let mut cmd = provider_command(root.path(), &executable, kind);
@@ -279,16 +296,13 @@ read -r finish
                 "codex-cli 0.162.1"
             },
         );
-        let output = terminal_run(&mut cmd, b"", true);
-        let reports = events(&output.stdout);
-        assert_eq!(reports.len(), 3, "{kind}");
-        assert!(reports[0].snapshot.as_ref().unwrap().is_detection_pending());
+        let (output, snapshot) = supervised_run(root.path(), &mut cmd);
         assert_eq!(
-            reports[1].snapshot.as_ref().unwrap().theme,
+            snapshot.theme,
             if kind == "claude" { "dark" } else { "ansi" }
         );
-        assert!(reports[2].snapshot.is_none());
-        assert!(String::from_utf8_lossy(&output.stdout).contains("\x1b\\UI_READY\x1b]777;"));
+        assert!(String::from_utf8_lossy(&output.stdout)
+            .contains("\x1b\\UI_READY\x1b[38;5;42mTEXT\x1b]777;"));
     }
 }
 
@@ -359,7 +373,7 @@ fn terminal_spawn_failures_and_signals_close_the_launch() {
     for kind in ["claude", "codex-untracked", "codex"] {
         let output = terminal_output(&mut provider_command(root.path(), &executable, kind));
         assert!(!output.status.success());
-        let events = boundaries(&output.stdout);
+        let events = events(&output.stdout);
         assert_eq!(events.len(), 2);
         assert_eq!(events[0].launch_id, events[1].launch_id);
         assert!(events[1].snapshot.is_none());
@@ -374,7 +388,7 @@ kill -TERM $$
     for kind in ["claude", "codex-untracked", "codex"] {
         let output = terminal_output(&mut provider_command(root.path(), &executable, kind));
         assert_eq!(output.status.signal(), Some(libc::SIGTERM));
-        let events = boundaries(&output.stdout);
+        let events = events(&output.stdout);
         assert_eq!(events.len(), 2);
         assert!(events[1].snapshot.is_none());
     }
@@ -420,7 +434,7 @@ printf 'SHELL_BETWEEN'
     ]);
     let output = terminal_output(&mut shell);
     assert!(output.status.success(), "{output:?}");
-    let launches = boundaries(&output.stdout);
+    let launches = events(&output.stdout);
     assert_eq!(launches.len(), 4);
     assert_ne!(launches[0].launch_id, launches[2].launch_id);
     assert_eq!(launches[0].launch_id, launches[1].launch_id);
@@ -447,7 +461,7 @@ set -m
 "$YINZ_LAUNCHER" agent claude --command "$PROVIDER" &
 job=$!
 wait "$job"
-printf 'LAUNCHER_STOPPED'
+printf 'LAUNCHER_STOPPED\033[38;2;215;119;87mSHELL_TEXT'
 fg
 "#,
         ]);
@@ -461,9 +475,14 @@ fg
         "{stdout} STDERR: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let launches = boundaries(&output.stdout);
-    assert_eq!(launches.len(), 2);
-    assert!(launches[1].snapshot.is_none());
+    let launches = events(&output.stdout);
+    assert_eq!(launches.len(), 3);
+    assert_eq!(launches[0], launches[1]);
+    assert!(launches[2].snapshot.is_none());
+    let pause = stdout.find("yinz-agent-theme-pause;").unwrap();
+    let shell = stdout.find("SHELL_TEXT").unwrap();
+    let resume = stdout[shell..].find("yinz-agent-theme;").unwrap() + shell;
+    assert!(pause < shell && resume < stdout.find("AFTER_RESUME").unwrap());
 }
 
 #[test]
@@ -481,7 +500,7 @@ while :; do read -r line; done
     );
     let output = terminal_output(&mut provider_command(root.path(), &executable, "claude"));
     assert_eq!(output.status.signal(), Some(libc::SIGTERM));
-    let launches = boundaries(&output.stdout);
+    let launches = events(&output.stdout);
     assert_eq!(launches.len(), 2);
     assert_eq!(launches[0].launch_id, launches[1].launch_id);
     assert!(launches[1].snapshot.is_none());
@@ -525,7 +544,7 @@ printf 'SHELL_FOREGROUND'
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("PROVIDER_FOREGROUND"), "{output:?}");
     assert!(stdout.ends_with("SHELL_FOREGROUND"), "{output:?}");
-    let launches = boundaries(&output.stdout);
+    let launches = events(&output.stdout);
     assert_eq!(launches.len(), 4, "{output:?}");
     assert!(launches[1].snapshot.is_none());
     assert!(launches[3].snapshot.is_none());
@@ -567,6 +586,124 @@ printf 'IGNORED_INT'
             String::from_utf8_lossy(&output.stdout).contains("IGNORED_INT"),
             "{output:?}"
         );
-        assert_eq!(boundaries(&output.stdout).len(), 2, "{output:?}");
+        assert_eq!(events(&output.stdout).len(), 2, "{output:?}");
     }
+}
+
+#[test]
+fn unsupervised_theme_reply_follows_the_complete_provider_stream() {
+    use nix::poll::{poll, PollFd, PollFlags};
+    use std::os::fd::AsFd;
+    let root = tempfile::tempdir().unwrap();
+    nix::unistd::mkfifo(&root.path().join("gate"), nix::sys::stat::Mode::S_IRWXU).unwrap();
+    let executable = root.path().join("provider");
+    yinz_test_support::write_warm_script(
+        &executable,
+        r#"
+if [ "$1" = --version ]; then
+    read -r ready < "$HOME/gate"
+    echo '2.1.296 (Claude Code)'
+    exit
+fi
+printf '\033[38;'
+echo ready > "$HOME/gate"
+read -r finish
+printf '5;42mTEXT'
+"#,
+    );
+    let pty = nix::pty::openpty(None, None).unwrap();
+    let mut attrs = nix::sys::termios::tcgetattr(&pty.slave).unwrap();
+    nix::sys::termios::cfmakeraw(&mut attrs);
+    nix::sys::termios::tcsetattr(&pty.slave, nix::sys::termios::SetArg::TCSANOW, &attrs).unwrap();
+    let mut master = std::fs::File::from(pty.master);
+    let child = provider_command(root.path(), &executable, "claude")
+        .stdin(std::fs::File::from(pty.slave.try_clone().unwrap()))
+        .stdout(std::fs::File::from(pty.slave))
+        .spawn()
+        .unwrap();
+    let mut bytes = Vec::new();
+    while !bytes.ends_with(b"\x1b[38;") {
+        let mut byte = [0];
+        master.read_exact(&mut byte).unwrap();
+        bytes.push(byte[0]);
+    }
+    // The provider is idle mid-CSI. Even a completed lookup must leave the
+    // stream quiet for the entire idle interval.
+    let mut fds = [PollFd::new(master.as_fd(), PollFlags::POLLIN)];
+    assert_eq!(poll(&mut fds, 1000u16).unwrap(), 0);
+    master.write_all(b"finish\n").unwrap();
+    if let Err(error) = master.read_to_end(&mut bytes) {
+        assert_eq!(error.raw_os_error(), Some(libc::EIO));
+    }
+    assert!(child.wait_with_output().unwrap().status.success());
+    let stdout = String::from_utf8_lossy(&bytes);
+    assert!(
+        stdout.contains("\x1b[38;5;42mTEXT\x1b]777;yinz-agent-theme-resolved;"),
+        "{stdout}"
+    );
+    assert_eq!(events(&bytes).len(), 2);
+}
+
+#[test]
+fn silent_supervisor_does_not_hold_up_theme_exit_or_change_status() {
+    use std::time::Duration;
+    use yinz_process::pty_host::protocol::{read_msg, ServerToHostMsg};
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("cv1/pty");
+    std::fs::create_dir_all(&dir).unwrap();
+    let listener = std::os::unix::net::UnixListener::bind(dir.join("abcdef012345.sock")).unwrap();
+    let executable = root.path().join("provider");
+    yinz_test_support::write_warm_script(
+        &executable,
+        r#"
+if [ "$1" = --version ]; then exec /bin/sleep 60; fi
+printf READY
+read -r finish
+exit 42
+"#,
+    );
+    let pty = nix::pty::openpty(None, None).unwrap();
+    let mut attrs = nix::sys::termios::tcgetattr(&pty.slave).unwrap();
+    nix::sys::termios::cfmakeraw(&mut attrs);
+    nix::sys::termios::tcsetattr(&pty.slave, nix::sys::termios::SetArg::TCSANOW, &attrs).unwrap();
+    let mut master = std::fs::File::from(pty.master);
+    let child = provider_command(root.path(), &executable, "claude")
+        .env("YINZ_AGENT_THEME_REF", "abcdef012345")
+        .stdin(std::fs::File::from(pty.slave.try_clone().unwrap()))
+        .stdout(std::fs::File::from(pty.slave))
+        .spawn()
+        .unwrap();
+    let (mut silent, _) = listener.accept().unwrap();
+    let Some(ServerToHostMsg::AgentTheme(start)) = read_msg(&mut silent).unwrap() else {
+        panic!("missing start")
+    };
+    let mut bytes = Vec::new();
+    while !bytes.ends_with(b"READY") {
+        let mut byte = [0];
+        master.read_exact(&mut byte).unwrap();
+        bytes.push(byte[0]);
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    let waiter = std::thread::spawn(move || tx.send(child.wait_with_output().unwrap()).unwrap());
+    master.write_all(b"finish\n").unwrap();
+    // Neither the open start socket nor the unread end request can cost the
+    // old one-second acknowledgement timeout.
+    assert_eq!(
+        rx.recv_timeout(Duration::from_millis(800))
+            .unwrap()
+            .status
+            .code(),
+        Some(42)
+    );
+    waiter.join().unwrap();
+    let (mut end, _) = listener.accept().unwrap();
+    let Some(ServerToHostMsg::AgentTheme(end)) = read_msg(&mut end).unwrap() else {
+        panic!("missing end")
+    };
+    assert_eq!(start.launch_id, end.launch_id);
+    assert!(end.snapshot.is_none());
+    if let Err(error) = master.read_to_end(&mut bytes) {
+        assert_eq!(error.raw_os_error(), Some(libc::EIO));
+    }
+    assert_eq!(events(&bytes), [start, end]);
 }

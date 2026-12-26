@@ -11,6 +11,7 @@ pub use yinz_core::{
 
 pub mod animation;
 pub mod cli;
+pub mod codex_terminal_colors;
 pub mod diagnostics;
 pub mod envs;
 pub mod json_bridge;

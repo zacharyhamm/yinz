@@ -2907,13 +2907,22 @@ impl OutputBuffer {
         width: usize,
         osc8_hyperlinks: bool,
         handoff: &mut yinz_types::agent::theme::AgentThemeHandoff,
+        active: &Rc<crate::agent_theme::SourcePalette>,
     ) -> Result<String> {
         let mut chunks = Vec::new();
         for (y, row) in rows.iter().enumerate() {
             // Include implicit background cells: these also have palette ownership.
             let characters = self.extract_characters_from_row(row, row.width().max(width));
             let parts = row.split_palette_chunks(CharacterChunk::new(characters, 0, y));
-            for (index, part) in parts.into_iter().enumerate() {
+            for (index, mut part) in parts.into_iter().enumerate() {
+                // Value interning must never make a previous run share the
+                // active mutable palette. Ended pending spans stay unmapped.
+                if part.agent_theme.as_ref().is_some_and(|palette| {
+                    !Rc::ptr_eq(palette, active)
+                        && palette.snapshot().is_some_and(|s| s.is_detection_pending())
+                }) {
+                    part.agent_theme = None;
+                }
                 chunks.push((part, index == 0 && row.starts_line(), Some(row.width())));
             }
         }

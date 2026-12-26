@@ -24,8 +24,14 @@ pub struct Detector {
     identity: Option<Identity>,
     state: Option<DetectedAgentTheme>,
     retained: Option<yinz_types::agent::theme::AgentThemeLaunch>,
-    // One worker per observed interval; a replaced receiver discards stale results.
-    pending: Option<mpsc::Receiver<Option<yinz_types::agent::theme::AgentThemeSnapshot>>>,
+    pending: Option<Pending>,
+}
+
+// Dropping the sender on replacement, foreground loss or teardown cancels
+// the resolver, including any kill-on-drop provider child.
+struct Pending {
+    receiver: mpsc::Receiver<Option<yinz_types::agent::theme::AgentThemeSnapshot>>,
+    _cancel: tokio::sync::oneshot::Sender<()>,
 }
 
 impl Identity {
@@ -104,9 +110,9 @@ impl Detector {
                     },
                 }
             }
-        } else if let Some(receiver) = &self.pending {
+        } else if let Some(pending) = &self.pending {
             // Publish the pending interval first, even if the worker ran immediately.
-            match receiver.try_recv() {
+            match pending.receiver.try_recv() {
                 Ok(snapshot) => {
                     if let Some(state) = &mut self.state {
                         if snapshot.is_none() {
@@ -189,6 +195,7 @@ impl Detector {
         let pid = process.pid();
         let identity = self.identity.clone();
         let (sender, receiver) = mpsc::channel();
+        let (cancel, cancelled) = tokio::sync::oneshot::channel();
         std::thread::Builder::new()
             .name("detected-agent-theme".into())
             .spawn(move || {
@@ -269,16 +276,24 @@ impl Detector {
                         .cwd()
                         .context("agent working directory unavailable")?
                         .to_owned();
-                    let snapshot = super::resolve(
-                        &provider,
-                        &LaunchContext {
-                            executable,
-                            arguments,
-                            environment,
-                            cwd,
-                            target,
-                        },
-                    );
+                    let context = LaunchContext {
+                        executable,
+                        arguments,
+                        environment,
+                        cwd,
+                        target,
+                    };
+                    let runtime = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .context("start foreground theme resolver")?;
+                    let snapshot = runtime.block_on(async {
+                        tokio::select! {
+                            biased;
+                            _ = cancelled => None,
+                            result = super::resolve_async(&provider, &context, None) => result,
+                        }
+                    });
                     if let Some(snapshot) = &snapshot {
                         if serde_json::to_vec(snapshot)
                             .context("encode detected palette")?
@@ -323,7 +338,10 @@ impl Detector {
                 }
             })
             .context("start detected agent theme resolver")?;
-        self.pending = Some(receiver);
+        self.pending = Some(Pending {
+            receiver,
+            _cancel: cancel,
+        });
         Ok(())
     }
 }

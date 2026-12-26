@@ -2,14 +2,13 @@ use super::*;
 use tokio::sync::oneshot;
 
 /// Only the small ownership marker must precede the child. Probes and supervisor
-/// acknowledgements run off the launch path, in the final execution environment.
+/// reports run off the launch path, in the final execution environment.
 pub struct LaunchGuard(Option<Run>);
 
 struct Run {
-    end: AgentThemeEvent,
-    sockets: PathBuf,
+    pending: AgentThemeEvent,
     cancel: oneshot::Sender<()>,
-    worker: std::thread::JoinHandle<()>,
+    finished: std::sync::mpsc::Receiver<Option<AgentThemeEvent>>,
 }
 
 impl LaunchGuard {
@@ -48,27 +47,38 @@ impl LaunchGuard {
                 launch_id: uuid::Uuid::new_v4().to_string(),
                 snapshot: Some(AgentThemeSnapshot::pending(provider)),
             };
-            emit(&pending)?;
+            emit("yinz-agent-theme", &pending)?;
             let end = AgentThemeEvent {
                 snapshot: None,
                 ..pending.clone()
             };
             let provider = provider.to_owned();
-            let path = sockets.to_owned();
+            let socket = supervisor_socket(sockets);
+            let start = pending.clone();
             let (cancel, cancelled) = oneshot::channel();
-            let worker = std::thread::Builder::new()
+            let (done, finished) = std::sync::mpsc::channel();
+            std::thread::Builder::new()
                 .name("agent-theme".into())
                 .spawn(move || {
-                    run(pending, &path, &provider, context, backend, cancelled)
-                        .context("resolve managed agent palette")
-                        .non_fatal();
+                    let reply = run(
+                        start,
+                        socket.as_deref(),
+                        &provider,
+                        context,
+                        backend,
+                        cancelled,
+                    )
+                    .context("resolve managed agent palette")
+                    .map_err(|error| log::warn!("{error:#}"))
+                    .ok()
+                    .flatten();
+                    let _ = done.send(reply);
                 })
-                .inspect_err(|_| emit(&end).non_fatal())
+                .inspect_err(|_| emit("yinz-agent-theme", &end).non_fatal())
                 .context("start agent palette worker")?;
             Ok(Run {
-                end,
-                sockets: sockets.to_owned(),
-                worker,
+                pending,
+                finished,
                 cancel,
             })
         })();
@@ -79,83 +89,116 @@ impl LaunchGuard {
         )
     }
 
-    pub fn spawn(&self, command: &mut Command) -> Result<AgentChild> {
+    pub(super) fn mark_job_control(&self, paused: bool) {
+        if let Some(run) = &self.0 {
+            let tag = if paused {
+                "yinz-agent-theme-pause"
+            } else {
+                "yinz-agent-theme"
+            };
+            emit(tag, &run.pending).non_fatal();
+        }
+    }
+
+    pub fn spawn(self, command: &mut Command) -> Result<AgentChild> {
         if self.0.is_some() {
             command.env(MANAGED_PARENT, std::process::id().to_string());
         }
-        AgentChild::spawn(command)
+        let mut child = AgentChild::spawn(command)?;
+        // Keep terminal writes ordered even when the caller uses a temporary guard.
+        // AgentChild restores the foreground before dropping its fields.
+        child.theme = Some(self);
+        Ok(child)
     }
 }
 
 fn run(
     mut event: AgentThemeEvent,
-    sockets: &Path,
+    socket: Option<&Path>,
     provider: &str,
     context: LaunchContext,
     backend: Option<CodexConfigReader>,
-    cancelled: oneshot::Receiver<()>,
-) -> Result<()> {
-    let supervised = retain(&event, sockets).is_ok();
+    mut cancelled: oneshot::Receiver<()>,
+) -> Result<Option<AgentThemeEvent>> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .context("start agent theme runtime")?;
-    let snapshot = runtime.block_on(async {
+    runtime.block_on(async {
+        let lookup = async {
+            if let Some(socket) = socket {
+                retain(&event, socket)
+                    .await
+                    .context("start retained palette")
+                    .non_fatal();
+            }
+            if let Some(snapshot) = resolve_async(provider, &context, backend).await {
+                if !matches!(snapshot.availability, Availability::Available)
+                    || !snapshot.collisions.is_empty()
+                {
+                    log::warn!(
+                        "agent theme {provider}: {:?}; collisions: {:?}",
+                        snapshot.availability,
+                        snapshot.collisions
+                    );
+                }
+                event.snapshot = Some(snapshot);
+                if let Some(socket) = socket {
+                    retain(&event, socket)
+                        .await
+                        .context("resolve retained palette")
+                        .non_fatal();
+                }
+            }
+        };
         tokio::select! {
             biased;
-            _ = cancelled => None,
-            snapshot = resolve_async(provider, &context, backend) => snapshot,
+            _ = &mut cancelled => {},
+            _ = lookup => {
+                if socket.is_none() {
+                    return Ok(Some(event));
+                }
+                let _ = cancelled.await;
+            }
         }
-    });
-    let Some(snapshot) = snapshot else {
-        return Ok(());
-    };
-    if !matches!(snapshot.availability, Availability::Available) || !snapshot.collisions.is_empty()
-    {
-        log::warn!(
-            "agent theme {provider}: {:?}; collisions: {:?}",
-            snapshot.availability,
-            snapshot.collisions
-        );
-    }
-    event.snapshot = Some(snapshot);
-    // Keep the large payload out of the UI byte stream when the supervisor
-    // supports resolution. Older supervisors close unknown named requests.
-    if supervised && retain(&event, sockets).is_ok() {
-        Ok(())
-    } else {
-        // Unsupervised PTYs have only the original in-band transport. The
-        // launcher is in the background while the child owns the terminal.
-        let mask = nix::sys::signal::SigSet::from(nix::sys::signal::Signal::SIGTTOU);
-        mask.thread_block()
-            .context("allow background theme report")?;
-        emit(&event)
-    }
+        if let Some(socket) = socket {
+            event.snapshot = None;
+            retain(&event, socket)
+                .await
+                .context("end retained agent palette")?;
+        }
+        Ok(None)
+    })
 }
 
 impl Drop for LaunchGuard {
     fn drop(&mut self) {
         if let Some(run) = self.0.take() {
             let _ = run.cancel.send(());
-            if run.worker.join().is_err() {
-                log::warn!("agent palette worker panicked");
+            // A worker cannot safely splice an OSC into the provider's writes.
+            // Only publish a finished unsupervised result after child teardown.
+            match run.finished.recv_timeout(Duration::from_millis(150)) {
+                Ok(Some(reply)) => emit("yinz-agent-theme-resolved", &reply).non_fatal(),
+                Ok(None) => {},
+                Err(error) => log::warn!("agent palette cleanup: {error}"),
             }
-            emit(&run.end).context("end agent theme launch").non_fatal();
-            retain(&run.end, &run.sockets)
-                .context("end retained agent palette")
+            let mut end = run.pending;
+            end.snapshot = None;
+            emit("yinz-agent-theme", &end)
+                .context("end agent theme launch")
                 .non_fatal();
         }
     }
 }
 
-fn emit(event: &AgentThemeEvent) -> Result<()> {
+fn emit(tag: &str, event: &AgentThemeEvent) -> Result<()> {
     use base64::Engine;
     let bytes = serde_json::to_vec(event).context("encode agent theme event")?;
     if bytes.len() > MAX_SNAPSHOT_BYTES {
         bail!("agent theme event exceeds metadata limit");
     }
     let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
-    let frame = format!("\x1b]777;yinz-agent-theme;{encoded}\x1b\\");
+    let frame = format!("\x1b]777;{tag};{encoded}\x1b\\");
     let mut output = std::io::stdout().lock();
     output
         .write_all(frame.as_bytes())

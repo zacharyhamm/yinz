@@ -1,4 +1,8 @@
-use super::*;
+use yinz_types::agent::theme::{
+    AgentThemeSnapshot, Availability, Channel, Definition, Role, SourceColor, SNAPSHOT_VERSION,
+};
+use yinz_types::codex_terminal_colors::{contrast_ratio, observe};
+type Rgb = (u8, u8, u8);
 use std::collections::BTreeMap;
 
 fn snapshot() -> AgentThemeSnapshot {
@@ -215,7 +219,7 @@ fn nightfox_selected_secondary_uses_selection_colors_in_both_color_modes() {
         });
         assert_eq!(mapped.foreground, Some(AnsiCode::RgbCode((205, 206, 207))));
         assert_eq!(mapped.background, Some(AnsiCode::RgbCode((41, 57, 79))));
-        assert!(ratio((205, 206, 207), (41, 57, 79)) >= 4.5);
+        assert!(contrast_ratio((205, 206, 207), (41, 57, 79)) >= 4.5);
     }
 }
 
@@ -344,14 +348,13 @@ fn indexed_channels_and_selection_pairs_keep_semantic_roles_and_collision_preced
         );
     }
     // The existing explicit theme-accent precedence remains stronger than derived UI roles.
-    push(
-        &mut snapshot.definitions,
-        "codex.accent",
-        Channel::Foreground,
-        SourceColor::Index(245),
-        None,
-        Role::Accent,
-    );
+    snapshot.definitions.push(Definition {
+        token: "codex.accent".into(),
+        channel: Channel::Foreground,
+        color: SourceColor::Index(245),
+        pair: None,
+        target: Some(Role::Accent.into()),
+    });
     let (mapping, collisions) = snapshot.compile();
     assert_eq!(
         mapping[&MatchKey {

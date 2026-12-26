@@ -1112,3 +1112,66 @@ async fn a_release_after_a_reconnect_does_not_read_what_the_old_connection_left(
         .unwrap();
     assert_eq!(conn.received(), 5);
 }
+
+#[tokio::test]
+async fn managed_theme_subscription_survives_marker_delivery_and_transport_loss() {
+    use crate::pty_host::remote::protocol::read_frame;
+    use yinz_types::agent::theme::*;
+    let (mut reader, conn, mut peer, peers, _) = reconnecting_pair(0, 0);
+    let mut framed = Vec::new();
+    write_output(&mut framed, b"start").unwrap();
+    send(&mut peer, &framed);
+    assert_eq!(read_to_string(&mut reader, 5).await, "start");
+    conn.mark_transport_lost();
+    let mut request = AgentThemeEvent {
+        version: EVENT_VERSION,
+        launch_id: "first".into(),
+        snapshot: Some(AgentThemeSnapshot::pending("claude")),
+    };
+    let reconnect = || {
+        let _ = conn.reconnect().unwrap();
+        let peer = peers
+            .recv_timeout(yinz_test_support::default_timeout())
+            .unwrap();
+        peer.set_read_timeout(Some(yinz_test_support::default_timeout()))
+            .unwrap();
+        peer
+    };
+    let next = |peer: &mut UnixStream| {
+        read_frame(peer)
+            .unwrap()
+            .unwrap()
+            .decode_control::<ServerToBrokerMsg>()
+            .unwrap()
+    };
+    assert!(conn.retain_agent_theme(request.clone()).is_err());
+    let mut resumed = reconnect();
+    assert_eq!(
+        next(&mut resumed),
+        ServerToBrokerMsg::AgentTheme(request.clone())
+    );
+    for end in [true, false] {
+        conn.mark_transport_lost();
+        let mut retired = request.clone();
+        retired.snapshot = None;
+        request.launch_id.push('x');
+        assert!(conn.retain_agent_theme(request.clone()).is_err());
+        assert!(conn.retain_agent_theme(retired.clone()).is_err());
+        let mut peer = reconnect();
+        assert_eq!(
+            next(&mut peer),
+            ServerToBrokerMsg::AgentTheme(request.clone())
+        );
+        conn.mark_transport_lost();
+        retired.launch_id.clone_from(&request.launch_id);
+        if !end {
+            let mut resolved = AgentThemeSnapshot::pending("claude");
+            resolved.availability = Availability::Available;
+            retired.snapshot = Some(resolved);
+        }
+        assert!(conn.retain_agent_theme(retired).is_err());
+        let mut peer = reconnect();
+        conn.answer_ping().unwrap();
+        assert_eq!(next(&mut peer), ServerToBrokerMsg::Pong);
+    }
+}
