@@ -768,12 +768,21 @@ fn a_saved_shared_binding_reaches_the_modes_that_a_reset_took_out_of_its_block()
 #[test]
 fn every_line_of_a_saved_fragment_is_kept() {
     // The first save creates the block that the second one is merged into.
-    let (running, restarted, saved) = apply_and_save(&[
+    // An edit that the palette saved before gives way, alone or as a part of the whole section.
+    for before in [
         "web { port 7000; }",
-        r#"web { allowed_hosts "a.example"; allowed_hosts "b.example"; }"#,
-    ]);
-    assert_eq!(running.web.allowed_hosts, ["a.example", "b.example"]);
-    assert_eq!(restarted.web, running.web, "saved:\n{saved}");
+        r#"configuration_edits {
+            set "web" "allowed_hosts" { allowed_hosts "old.example"; }
+        }"#,
+        r#"configuration_edits {
+            set "web" { web { port 7000; allowed_hosts "old.example"; }; }
+        }"#,
+    ] {
+        let hosts = r#"web { allowed_hosts "a.example"; allowed_hosts "b.example"; }"#;
+        let (running, restarted, saved) = apply_and_save(&[before, hosts]);
+        assert_eq!(running.web.allowed_hosts, ["a.example", "b.example"]);
+        assert_eq!(restarted.web, running.web, "saved:\n{saved}");
+    }
     assert_keybindings_survive_a_restart(&[
         r#"keybinds { normal { bind "Alt F1" { NewPane; }; }; }"#,
         r#"keybinds {
