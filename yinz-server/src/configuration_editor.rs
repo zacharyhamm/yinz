@@ -2,10 +2,11 @@ use super::*;
 use std::hash::{Hash, Hasher};
 use yinz_config::editor::{self, find_node, Disk};
 use yinz_ipc::consts::validate_session_name;
-use yinz_process::command::command_exists;
+use yinz_process::command::{command_exists, editor_program_and_args};
 use yinz_types::configuration::{
     timing, ConfigurationSnapshot, Destination, Edit, Node, Patch, MISSING_PLUGIN,
 };
+use yinz_types::input::command::RunCommand;
 use yinz_types::input::layout::RunPluginLocation;
 
 const RUNNERS: &str = "plugin_runners";
@@ -108,35 +109,73 @@ pub(crate) fn saves_window_settings(edit: &Edit) -> bool {
             .any(|path| path.first().is_some_and(|root| root == "terminal"))
 }
 
-/// Refuse values that the parser takes but that a later start of Yinz fails with.
+/// Refuse values that the parser takes but that a later start of Yinz or a session cannot use.
 ///
 /// Only what `patches` set is checked, so a bad value that is already there does not block
 /// other edits. `config` is the configuration that they are applied to.
-fn check_startup_values(config: &Config, patches: &[Patch]) -> Result<(), String> {
+fn check_usable_values(config: &Config, patches: &[Patch]) -> Result<(), String> {
     let sets = |name: &str| {
         patches
             .iter()
             .any(|patch| patch.node.is_some() && patch.path == [name])
     };
-    let (shell, session_name) = (sets("default_shell"), sets("session_name"));
-    if !shell && !session_name {
+    let [shell, editor, folder, session_name] = [
+        "default_shell",
+        "scrollback_editor",
+        "default_cwd",
+        "session_name",
+    ]
+    .map(sets);
+    if !(shell || editor || folder || session_name) {
         return Ok(());
     }
     let options = editor::apply(config, patches)?.options;
     if shell
         && let Some(TerminalAction::RunCommand(command)) =
             thread_bus::default_shell_action(&options)
-        && !command_exists(&command)
     {
-        return Err(format!(
-            "Yinz cannot find the program {}",
-            command.command.display()
-        ));
+        check_program(&command)?;
+    }
+    if editor && let Some(editor) = options.scrollback_editor {
+        let (command, args) = editor_program_and_args(editor);
+        check_program(&RunCommand {
+            command,
+            args,
+            ..Default::default()
+        })?;
+    }
+    if folder && let Some(folder) = &options.default_cwd {
+        check_starting_folder(folder)?;
     }
     if session_name && let Some(name) = &options.session_name {
         validate_session_name(name.as_str())?;
     }
     Ok(())
+}
+
+fn check_program(command: &RunCommand) -> Result<(), String> {
+    if command_exists(command) {
+        return Ok(());
+    }
+    Err(format!(
+        "Yinz cannot find the program {}",
+        command.command.display()
+    ))
+}
+
+/// A session that cannot open in its starting folder opens where Yinz was started, without a
+/// message. An empty value asks for that.
+fn check_starting_folder(folder: &Path) -> Result<(), String> {
+    if folder.as_os_str().is_empty() || folder.is_absolute() && folder.is_dir() {
+        return Ok(());
+    }
+    let folder_name = folder.display();
+    // `~` is not expanded, and another relative path depends on where Yinz is started.
+    Err(if folder.is_absolute() {
+        format!("Yinz cannot find the folder {folder_name}")
+    } else {
+        format!("The starting folder needs a full path that starts with /, not {folder_name}")
+    })
 }
 
 /// The plugins that the node at `path` names, where a file that is not there goes unnoticed.
@@ -534,7 +573,7 @@ impl SessionMetaData {
                 ));
             }
         }
-        check_startup_values(&self.session_configuration.saved_config, &edit.patches)?;
+        check_usable_values(&self.session_configuration.saved_config, &edit.patches)?;
         let now = editor::apply(&staged.saved_config, &staged.editor_overrides)?;
         let misses_plugin = adds_missing_plugin(&nodes_at(&now, &touched)?, &edit.patches);
         staged

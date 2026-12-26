@@ -216,6 +216,29 @@ pub fn command_exists(cmd: &RunCommand) -> bool {
     can_exec(cmd, None)
 }
 
+/// The program and arguments that a configured `editor` stands for: a file that is there as a
+/// whole, else words such as `/usr/bin/vim -e`, where a backslash keeps a space in a word.
+pub fn editor_program_and_args(editor: PathBuf) -> (PathBuf, Vec<String>) {
+    if editor.exists() {
+        return (editor, vec![]);
+    }
+    let mut words = vec![];
+    let mut word = String::new();
+    for part in editor.display().to_string().split_ascii_whitespace() {
+        word.push_str(part);
+        if word.ends_with('\\') {
+            word.pop();
+            word.push(' ');
+        } else {
+            words.push(std::mem::take(&mut word));
+        }
+    }
+    if words.is_empty() {
+        return (editor, vec![]);
+    }
+    (words.remove(0).into(), words)
+}
+
 #[cfg(test)]
 #[path = "unit/command_tests.rs"]
 mod tests;

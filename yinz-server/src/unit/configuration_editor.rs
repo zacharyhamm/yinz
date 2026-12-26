@@ -2640,6 +2640,112 @@ fn a_value_that_stops_the_next_start_is_refused_where_it_is_set() {
     save(&mut session, vec![remove(&["default_shell"])], vec![]);
 }
 
+/// Each edit is refused for its reason, as a preview too, and leaves nothing behind.
+fn assert_refused(dir: &Path, edits: &[(Destination, Patch, String)]) {
+    let (mut session, screen) = with_clients(dir);
+    let before = session.configuration_editor(None).unwrap();
+    for (destination, patch, reason) in edits {
+        for preview in [true, false] {
+            let error = session
+                .configuration_editor(Some(Edit {
+                    revision: before.revision.clone(),
+                    destination: destination.clone(),
+                    patches: vec![mouse(false), patch.clone()],
+                    reset: vec![],
+                    preview,
+                }))
+                .unwrap_err();
+            assert_eq!(error, *reason);
+        }
+    }
+    assert_eq!(session.configuration_editor(None).unwrap(), before);
+    assert!(!dir.join("config.d").exists());
+    assert!(screen.is_empty());
+}
+
+#[test]
+fn a_starting_folder_that_a_session_cannot_open_in_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    // This folder is missing too. Only an edit that sets the starting folder is about it.
+    let source = "mouse_mode true\ndefault_cwd \"/missing/before\"\n";
+    let config = dir.path().join("config.kdl");
+    std::fs::write(&config, source).unwrap();
+    let folder = |folder: &str| set(&["default_cwd"], json!(folder));
+    let file = config.to_str().unwrap();
+    let missing = ["/nope/dir", file].map(|name| {
+        let reason = format!("Yinz cannot find the folder {name}");
+        (Destination::Permanent, folder(name), reason)
+    });
+    assert_refused(dir.path(), &missing);
+    let not_full = ["~/proj", "~", "src"].map(|name| {
+        let reason =
+            format!("The starting folder needs a full path that starts with /, not {name}");
+        (Destination::Permanent, folder(name), reason)
+    });
+    assert_refused(dir.path(), &not_full);
+
+    let (mut session, _screen) = with_clients(dir.path());
+    save(&mut session, vec![mouse(false)], vec![]);
+    let work = dir.path().join("my work");
+    std::fs::create_dir(&work).unwrap();
+    // No folder means the one where Yinz is started.
+    for name in [work.to_str().unwrap(), ""] {
+        save(&mut session, vec![folder(name)], vec![]);
+        assert_eq!(
+            load_saved(dir.path()).options.default_cwd,
+            Some(name.into())
+        );
+    }
+    save(&mut session, vec![remove(&["default_cwd"])], vec![]);
+}
+
+#[test]
+fn an_editor_that_a_session_cannot_run_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    // This program is missing too. Only an edit that sets the editor is about it.
+    let source = "mouse_mode true\nscrollback_editor \"missing-before\"\n";
+    std::fs::write(dir.path().join("config.kdl"), source).unwrap();
+    let editor = |editor: &str| set(&["scrollback_editor"], json!(editor));
+    let refused = [
+        (Destination::Session, "no-such-editor --x", "no-such-editor"),
+        (
+            Destination::Permanent,
+            "no-such-editor --x",
+            "no-such-editor",
+        ),
+        (Destination::Permanent, "/missing/vi", "/missing/vi"),
+        // A folder is there but does not run.
+        (Destination::Permanent, "/usr/bin", "/usr/bin"),
+    ]
+    .map(|(destination, value, program)| {
+        let reason = format!("Yinz cannot find the program {program}");
+        (destination, editor(value), reason)
+    });
+    assert_refused(dir.path(), &refused);
+
+    let (mut session, _screen) = with_clients(dir.path());
+    save(&mut session, vec![mouse(false)], vec![]);
+    let program = dir.path().join("my editor");
+    yinz_test_support::write_warm_script(&program, "exit 0\n");
+    let program = program.to_str().unwrap();
+    let escaped = format!("{} -e", program.replace(' ', "\\ "));
+    submit(
+        &mut session,
+        Destination::Session,
+        vec![editor("sh -e")],
+        vec![],
+    )
+    .unwrap();
+    for value in [program, &escaped] {
+        save(&mut session, vec![editor(value)], vec![]);
+        assert_eq!(
+            load_saved(dir.path()).options.scrollback_editor,
+            Some(value.into())
+        );
+    }
+    save(&mut session, vec![remove(&["scrollback_editor"])], vec![]);
+}
+
 #[test]
 fn a_session_takes_overlay_tabs_for_the_next_overlay() {
     let dir = tempfile::tempdir().unwrap();

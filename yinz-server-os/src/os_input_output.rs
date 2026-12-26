@@ -44,27 +44,7 @@ use std::{
 };
 
 pub(crate) use yinz_process::command::command_exists;
-
-// this is a utility method to separate the arguments from a pathbuf before we turn it into a
-// Command. eg. "/usr/bin/vim -e" ==> "/usr/bin/vim" + "-e" (the latter will be pushed to args)
-fn separate_command_arguments(command: &mut PathBuf, args: &mut Vec<String>) {
-    let mut parts = vec![];
-    let mut current_part = String::new();
-    for part in command.display().to_string().split_ascii_whitespace() {
-        current_part.push_str(part);
-        if current_part.ends_with('\\') {
-            let _ = current_part.pop();
-            current_part.push(' ');
-        } else {
-            let current_part = std::mem::take(&mut current_part);
-            parts.push(current_part);
-        }
-    }
-    if !parts.is_empty() {
-        *command = PathBuf::from(parts.remove(0));
-        args.append(&mut parts);
-    }
-}
+use yinz_process::command::editor_program_and_args;
 
 /// If a [`TerminalAction::OpenFile(file)`] is given, the text editor specified by environment variable `EDITOR`
 /// (or `VISUAL`, if `EDITOR` is not set) will be started in the new terminal, with the given
@@ -87,18 +67,13 @@ fn build_command(
                     payload.path = cwd.join(payload.path);
                 }
             }
-            let mut command = default_editor.unwrap_or_else(|| {
+            let editor = default_editor.unwrap_or_else(|| {
                 PathBuf::from(
                     env::var("EDITOR")
                         .unwrap_or_else(|_| env::var("VISUAL").unwrap_or_else(|_| "vi".into())),
                 )
             });
-
-            let mut args = vec![];
-
-            if !command.exists() {
-                separate_command_arguments(&mut command, &mut args);
-            }
+            let (command, mut args) = editor_program_and_args(editor);
             let file_to_open = payload
                 .path
                 .into_os_string()
