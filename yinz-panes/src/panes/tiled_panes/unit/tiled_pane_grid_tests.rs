@@ -10,125 +10,431 @@ fn oriented(mut pane: PaneSpec, direction: Direction) -> PaneSpec {
     pane
 }
 
-#[test]
-fn hole_filling_characterization() {
-    for direction in [
-        Direction::Up,
-        Direction::Down,
-        Direction::Left,
-        Direction::Right,
-    ] {
-        // Canonical coordinates describe up/down; transpose for left/right.
-        let specs = [
-            spec(1, 10, 0, dim_pct(20.0, 10), dim_pct(20.0, 10)),
-            spec(2, 30, 0, dim_pct(20.0, 10), dim_pct(20.0, 10)),
-            spec(3, 0, 0, dim_pct(20.0, 10), dim_pct(100.0, 50)),
-            spec(4, 20, 0, dim_pct(20.0, 10), dim_pct(100.0, 50)),
-            spec(5, 40, 0, dim_pct(20.0, 10), dim_pct(100.0, 50)),
-        ];
-        // Missing IDs fail during collection; fixed expansion dimensions fail before writes
-        // for that hole, but preserve earlier writes. Fixed hole dimensions remain fixed.
-        #[derive(Clone, Copy, Debug, PartialEq)]
-        enum Case {
-            InteriorAndTrailing,
-            EmptyHoles,
-            MissingExpansion,
-            MissingHole,
-            FixedExpansion,
-            FixedHole,
-            EmptyExpansion,
+const DIRECTIONS: [Direction; 4] = [
+    Direction::Up,
+    Direction::Down,
+    Direction::Left,
+    Direction::Right,
+];
+const AREA: Viewport = Viewport {
+    x: 0,
+    y: 0,
+    cols: 100,
+    rows: 60,
+};
+
+type Panes = HashMap<PaneId, Box<MockPane<GridState>>>;
+
+fn terminal(id: u32) -> PaneId {
+    PaneId::Terminal(crate::TerminalId::new(id))
+}
+
+/// A rectangle of `AREA` that holds a pane or, with several `ids`, a stack of them.
+#[derive(Clone, Copy)]
+struct Region<'a> {
+    ids: &'a [u32],
+    open: usize,
+    x: usize,
+    y: usize,
+    cols: usize,
+    rows: usize,
+    fixed_cols: bool,
+    fixed_rows: bool,
+}
+
+fn region(ids: &[u32], (x, y): (usize, usize), (cols, rows): (usize, usize)) -> Region<'_> {
+    Region {
+        ids,
+        open: 0,
+        x,
+        y,
+        cols,
+        rows,
+        fixed_cols: false,
+        fixed_rows: false,
+    }
+}
+
+impl Region<'_> {
+    /// Turn an arrangement for `Down` and `Right` into the one for the opposite direction.
+    fn facing(mut self, direction: Direction) -> Self {
+        match direction {
+            Direction::Up => self.y = AREA.rows - self.y - self.rows,
+            Direction::Left => self.x = AREA.cols - self.x - self.cols,
+            Direction::Down | Direction::Right => {},
         }
-        use Case::*;
-        for case in [
-            InteriorAndTrailing,
-            EmptyHoles,
-            MissingExpansion,
-            MissingHole,
-            FixedExpansion,
-            FixedHole,
-            EmptyExpansion,
-        ] {
-            let mut input = specs;
-            if case == FixedExpansion {
-                input[1].rows = Dimension::fixed(10);
-            }
-            if case == FixedHole {
-                input[2].rows = Dimension::fixed(50);
-            }
-            let mut panes: HashMap<_, Box<MockPane<GridState>>> = input
-                .iter()
-                .map(|s| (s.id, Box::new(MockPane::from_spec(oriented(*s, direction)))))
-                .collect();
-            let mut grid = TiledPaneGrid::new(
-                panes.iter_mut(),
-                &HashSet::new(),
-                Viewport::default(),
-                Viewport::default(),
-            );
-            let expand = if case == MissingExpansion {
-                vec![PaneId::Terminal(crate::TerminalId::new(99))]
-            } else if case == EmptyExpansion {
-                vec![]
+        self
+    }
+    fn geom(&self) -> PaneGeom {
+        let dimension = |size: usize, space: usize, is_fixed| {
+            if is_fixed {
+                Dimension::fixed(size)
             } else {
-                vec![
-                    PaneId::Terminal(crate::TerminalId::new(2)),
-                    PaneId::Terminal(crate::TerminalId::new(1)),
-                ]
-            };
-            let holes = if case == EmptyHoles {
-                vec![]
-            } else if case == MissingHole {
-                vec![
-                    PaneId::Terminal(crate::TerminalId::new(3)),
-                    PaneId::Terminal(crate::TerminalId::new(99)),
-                ]
-            } else {
-                vec![
-                    PaneId::Terminal(crate::TerminalId::new(5)),
-                    PaneId::Terminal(crate::TerminalId::new(4)),
-                    PaneId::Terminal(crate::TerminalId::new(3)),
-                ]
-            };
-            assert_eq!(
-                grid.fill_geom_holes(&expand, &holes, direction).is_err(),
-                matches!(
-                    case,
-                    MissingExpansion | MissingHole | FixedExpansion | EmptyExpansion
-                )
-            );
-            drop(grid);
-            let mut expected = input;
-            if matches!(case, InteriorAndTrailing | FixedExpansion | FixedHole) {
-                expected[0].x = 0;
-                expected[0].cols = dim_pct(20.0, 20);
-                if case != FixedHole {
-                    expected[2].rows = dim_pct(80.0, 40);
-                }
-                if matches!(direction, Direction::Down | Direction::Right) {
-                    expected[2].y = 10;
-                }
-                if case != FixedExpansion {
-                    // The trailing write uses the original pane 2 snapshot, overwriting its
-                    // interior-hole x adjustment rather than accumulating expansion.
-                    expected[1].cols = dim_pct(20.0, 20);
-                    for i in [3, 4] {
-                        expected[i].rows = dim_pct(80.0, 40);
-                        if matches!(direction, Direction::Down | Direction::Right) {
-                            expected[i].y = 10;
-                        }
-                    }
-                }
+                dim_pct(size as f64 * 100.0 / space as f64, size)
             }
-            for pane in expected {
-                assert_eq!(
-                    panes[&pane.id].position_and_size(),
-                    oriented(pane, direction).geom(),
-                    "{direction:?}, case {case:?}, {:?}",
-                    pane.id
-                );
+        };
+        PaneGeom {
+            x: self.x,
+            y: self.y,
+            cols: dimension(self.cols, AREA.cols, self.fixed_cols),
+            rows: dimension(self.rows, AREA.rows, self.fixed_rows),
+            ..Default::default()
+        }
+    }
+}
+
+fn panes_in(regions: &[Region]) -> Panes {
+    let mut panes = Panes::new();
+    for (stack_id, region) in regions.iter().enumerate() {
+        let geoms: Vec<PaneGeom> = if region.ids.len() > 1 {
+            super::super::stack_member_geoms(region.geom(), stack_id, region.ids.len(), region.open)
+                .collect()
+        } else {
+            vec![region.geom()]
+        };
+        for (id, geom) in region.ids.iter().zip(geoms) {
+            let mut pane = spec(*id, geom.x, geom.y, geom.cols, geom.rows);
+            pane.stacked = geom.stacked;
+            panes.insert(pane.id, Box::new(MockPane::from_spec(pane)));
+        }
+    }
+    panes
+}
+
+fn geoms_of(panes: &Panes) -> HashMap<PaneId, PaneGeom> {
+    panes
+        .iter()
+        .map(|(id, pane)| (*id, pane.position_and_size()))
+        .collect()
+}
+
+fn grid_of(panes: &mut Panes) -> TiledPaneGrid<'_, MockPane<GridState>> {
+    TiledPaneGrid::new(panes, &HashSet::new(), AREA, AREA)
+}
+
+/// Every cell of the area belongs to exactly one pane.
+fn assert_tiled(panes: &Panes, area: Size, what: &str) {
+    let mut owners: HashMap<(usize, usize), PaneId> = HashMap::new();
+    for (id, geom) in geoms_of(panes) {
+        for y in geom.y..geom.y + geom.rows.as_usize() {
+            for x in geom.x..geom.x + geom.cols.as_usize() {
+                assert!(x < area.cols && y < area.rows, "{what}: {id:?} at {geom:?}");
+                let other = owners.insert((x, y), id);
+                assert!(other.is_none(), "{what}: {id:?} is over {other:?}");
             }
         }
     }
+    assert_eq!(owners.len(), area.cols * area.rows, "{what}: blank cells");
+}
+
+/// The rectangle of the pane or of its whole stack, and the panes in it from top to bottom.
+fn rectangle(panes: &mut Panes, id: u32) -> ((usize, usize), (usize, usize), Vec<u32>) {
+    let grid = grid_of(panes);
+    let geom = grid.get_pane_geom(&terminal(id)).unwrap();
+    let units = StackedPanes::new(grid.panes.clone())
+        .units_of(&[terminal(id)])
+        .unwrap();
+    let ids = units[0]
+        .pane_ids
+        .iter()
+        .map(|id| match id {
+            PaneId::Terminal(id) => id.get(),
+            PaneId::Plugin(_) => unreachable!("only terminals here"),
+        })
+        .collect();
+    (
+        (geom.x, geom.y),
+        (geom.cols.as_usize(), geom.rows.as_usize()),
+        ids,
+    )
+}
+
+/// Stack the pane, and check that the answer names exactly the panes that moved.
+fn stack(panes: &mut Panes, id: u32, direction: Direction) -> bool {
+    let before = geoms_of(panes);
+    let changed = grid_of(panes).stack_pane(&terminal(id), direction);
+    let after = geoms_of(panes);
+    let moved: HashSet<PaneId> = after
+        .iter()
+        .filter(|(id, geom)| before[id] != **geom)
+        .map(|(id, _)| *id)
+        .collect();
+    let stacked = changed.is_some();
+    assert_eq!(
+        changed
+            .unwrap_or_default()
+            .into_iter()
+            .collect::<HashSet<_>>(),
+        moved,
+        "{direction:?}"
+    );
+    stacked
+}
+
+#[test]
+fn stacking_beside_a_stack_moves_the_whole_stack() {
+    for direction in DIRECTIONS {
+        for members in [&[2, 3][..], &[2, 3, 4][..]] {
+            for open in 0..members.len() {
+                for stack_is_shallow in [false, true] {
+                    // The root on one side; next to it a pane or stack that is deep, and one that
+                    // is shallow with another pane behind it.
+                    let (deep, shallow) = if stack_is_shallow {
+                        (&[10][..], members)
+                    } else {
+                        (members, &[10][..])
+                    };
+                    let mut regions = if direction.is_horizontal() {
+                        [
+                            region(&[1], (0, 0), (50, 60)),
+                            region(deep, (50, 0), (50, 20)),
+                            region(shallow, (50, 20), (20, 40)),
+                            region(&[11], (70, 20), (30, 40)),
+                        ]
+                    } else {
+                        [
+                            region(&[1], (0, 0), (100, 20)),
+                            region(deep, (0, 20), (40, 40)),
+                            region(shallow, (40, 20), (60, 15)),
+                            region(&[11], (40, 35), (60, 25)),
+                        ]
+                    };
+                    for region in &mut regions {
+                        *region = region.facing(direction);
+                        if region.ids.len() > 1 {
+                            region.open = open;
+                        }
+                    }
+                    let what = format!(
+                        "{direction:?}, {members:?}, open {open}, shallow {stack_is_shallow}"
+                    );
+                    let mut panes = panes_in(&regions);
+                    let area = Size {
+                        cols: AREA.cols,
+                        rows: AREA.rows,
+                    };
+                    assert_tiled(&panes, area, &what);
+
+                    assert!(stack(&mut panes, 1, direction), "{what}");
+
+                    assert_tiled(&panes, area, &what);
+                    let expected = if direction.is_horizontal() {
+                        [
+                            region(&[], (0, 0), (70, 60)),
+                            region(deep, (70, 0), (30, 20)),
+                        ]
+                    } else {
+                        [
+                            region(&[], (0, 0), (100, 35)),
+                            region(deep, (0, 35), (40, 25)),
+                        ]
+                    }
+                    .map(|region| region.facing(direction));
+                    let (origin, size, stacked) = rectangle(&mut panes, 1);
+                    assert_eq!(origin, (expected[0].x, expected[0].y), "{what}");
+                    assert_eq!(size, (expected[0].cols, expected[0].rows), "{what}");
+                    let mut stacked_with_root = shallow.to_vec();
+                    if matches!(direction, Direction::Up | Direction::Left) {
+                        stacked_with_root.push(1);
+                    } else {
+                        stacked_with_root.insert(0, 1);
+                    }
+                    assert_eq!(stacked, stacked_with_root, "{what}");
+                    assert_eq!(
+                        rectangle(&mut panes, deep[0]),
+                        (
+                            (expected[1].x, expected[1].y),
+                            (expected[1].cols, expected[1].rows),
+                            deep.to_vec()
+                        ),
+                        "{what}"
+                    );
+
+                    // The percentages have moved along, so another screen size is filled as well.
+                    let mut grid = grid_of(&mut panes);
+                    grid.layout(SplitDirection::Horizontal, 130).unwrap();
+                    grid.layout(SplitDirection::Vertical, 44).unwrap();
+                    drop(grid);
+                    let larger = Size {
+                        cols: 130,
+                        rows: 44,
+                    };
+                    assert_tiled(&panes, larger, &format!("{what}, resized"));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn stacking_shrinks_every_deeper_neighbor() {
+    for direction in DIRECTIONS {
+        // Along the root: a deep one, a shallow one with another pane behind it, and again.
+        let regions = if direction.is_horizontal() {
+            [
+                region(&[1], (0, 0), (50, 60)),
+                region(&[2], (50, 0), (50, 15)),
+                region(&[3], (50, 15), (20, 15)),
+                region(&[4], (70, 15), (30, 15)),
+                region(&[5], (50, 30), (50, 15)),
+                region(&[6], (50, 45), (20, 15)),
+                region(&[7], (70, 45), (30, 15)),
+            ]
+        } else {
+            [
+                region(&[1], (0, 0), (100, 30)),
+                region(&[2], (0, 30), (25, 30)),
+                region(&[3], (25, 30), (25, 12)),
+                region(&[4], (25, 42), (25, 18)),
+                region(&[5], (50, 30), (25, 30)),
+                region(&[6], (75, 30), (25, 12)),
+                region(&[7], (75, 42), (25, 18)),
+            ]
+        }
+        .map(|region| region.facing(direction));
+        let mut panes = panes_in(&regions);
+        let area = Size {
+            cols: AREA.cols,
+            rows: AREA.rows,
+        };
+        assert_tiled(&panes, area, "before");
+        assert!(stack(&mut panes, 1, direction), "{direction:?}");
+        assert_tiled(&panes, area, &format!("{direction:?}"));
+        let (_, _, mut stacked) = rectangle(&mut panes, 1);
+        stacked.sort_unstable();
+        assert_eq!(stacked, [1, 3, 6], "{direction:?}");
+    }
+}
+
+#[test]
+fn a_fixed_height_stack_keeps_its_height() {
+    for direction in [Direction::Left, Direction::Right] {
+        let fixed_stack = Region {
+            fixed_rows: true,
+            ..region(&[2, 3], (50, 0), (50, 10))
+        };
+        let mut regions = [
+            region(&[1], (0, 0), (50, 60)),
+            fixed_stack,
+            region(&[4], (50, 10), (20, 50)),
+            region(&[5], (70, 10), (30, 50)),
+        ]
+        .map(|region| region.facing(direction));
+        let mut panes = panes_in(&regions);
+        assert!(stack(&mut panes, 1, direction));
+        let x = if direction == Direction::Right { 70 } else { 0 };
+        assert_eq!(rectangle(&mut panes, 2), ((x, 0), (30, 10), vec![2, 3]));
+        assert!(grid_of(&mut panes)
+            .get_pane_geom(&terminal(2))
+            .unwrap()
+            .rows
+            .is_fixed());
+
+        // Where the root could only take it in, its rows would no longer be fixed.
+        regions[1].cols = 20;
+        regions[1].x = if direction == Direction::Right {
+            50
+        } else {
+            30
+        };
+        let with_a_shallow_stack = [
+            regions[0],
+            regions[1],
+            region(&[6], (70, 0), (30, 10)).facing(direction),
+            region(&[4], (50, 10), (50, 50)).facing(direction),
+        ];
+        let mut panes = panes_in(&with_a_shallow_stack);
+        let before = geoms_of(&panes);
+        assert!(!stack(&mut panes, 1, direction));
+        assert_eq!(geoms_of(&panes), before, "{direction:?}");
+    }
+}
+
+#[test]
+fn stacking_that_does_not_fit_changes_nothing() {
+    let fixed = |region: Region<'static>| Region {
+        fixed_cols: true,
+        ..region
+    };
+    let cases: [(&str, Direction, Vec<Region>); 6] = [
+        (
+            "the strip leaves a stack fewer rows than it has members",
+            Direction::Down,
+            vec![
+                region(&[1], (0, 0), (100, 20)),
+                region(&[2, 3, 4], (0, 20), (50, 40)),
+                region(&[5], (50, 20), (50, 38)),
+                region(&[6], (50, 58), (50, 2)),
+            ],
+        ),
+        (
+            "more members than rows",
+            Direction::Right,
+            vec![
+                region(&[1], (0, 0), (50, 5)),
+                region(&[2, 3, 4], (50, 0), (50, 3)),
+                region(&[5, 6], (50, 3), (50, 2)),
+                region(&[7], (0, 5), (100, 55)),
+            ],
+        ),
+        (
+            "a neighbor of a fixed width",
+            Direction::Right,
+            vec![
+                region(&[1], (0, 0), (50, 60)),
+                fixed(region(&[2], (50, 0), (50, 60))),
+            ],
+        ),
+        (
+            "a deeper neighbor of a fixed width",
+            Direction::Right,
+            vec![
+                region(&[1], (0, 0), (50, 60)),
+                fixed(region(&[2, 3], (50, 0), (50, 20))),
+                region(&[4], (50, 20), (20, 40)),
+                region(&[5], (70, 20), (30, 40)),
+            ],
+        ),
+        (
+            "a neighbor in the middle of the side is missing",
+            Direction::Right,
+            vec![
+                region(&[1], (0, 0), (50, 60)),
+                region(&[2], (50, 0), (50, 20)),
+                region(&[3], (50, 40), (50, 20)),
+            ],
+        ),
+        (
+            "no neighbor",
+            Direction::Up,
+            vec![region(&[1], (0, 0), (100, 60))],
+        ),
+    ];
+    for (what, direction, regions) in cases {
+        let mut panes = panes_in(&regions);
+        let before = geoms_of(&panes);
+        assert!(!stack(&mut panes, 1, direction), "{what}");
+        assert_eq!(geoms_of(&panes), before, "{what}");
+    }
+}
+
+#[test]
+fn stacking_does_not_leave_the_cell_that_rounding_added() {
+    // Two halves of 41 columns: one has 20 of them and the other 21.
+    let mut panes = panes_in(&[
+        region(&[1], (0, 0), (50, 60)),
+        region(&[2], (50, 0), (21, 30)),
+        region(&[3], (50, 30), (20, 30)),
+    ]);
+    for id in [2, 3] {
+        let pane = panes.get_mut(&terminal(id)).unwrap();
+        let mut geom = pane.position_and_size();
+        geom.cols.set_percent(25.0);
+        pane.set_geom(geom);
+    }
+    let before = geoms_of(&panes);
+    assert!(!stack(&mut panes, 1, Direction::Right));
+    assert_eq!(geoms_of(&panes), before);
 }
 
 #[test]
@@ -168,12 +474,7 @@ fn rejected_directional_stacking_does_not_change_any_geometry() {
                 Viewport::default(),
             );
             let root = specs[0].id;
-            let result = match direction {
-                Direction::Up => grid.stack_pane_up(&root),
-                Direction::Down => grid.stack_pane_down(&root),
-                Direction::Left => grid.stack_pane_left(&root),
-                Direction::Right => grid.stack_pane_right(&root),
-            };
+            let result = grid.stack_pane(&root, direction);
             assert!(result.is_none());
             drop(grid);
             for pane in specs {

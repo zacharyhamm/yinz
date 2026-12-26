@@ -6,6 +6,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use yinz_runtime::errors::prelude::*;
+use yinz_types::geometry::SplitDirection;
 use yinz_types::pane_size::{Dimension, PaneGeom};
 
 /// Divide a stack's rectangle into title rows and one expanded member. Its row
@@ -31,6 +32,61 @@ pub fn stack_member_geoms(
         region.y += geom.rows.as_usize();
         geom
     })
+}
+
+/// What takes one rectangle of the grid: a pane that is in no stack, or a whole stack.
+#[derive(Debug, Clone)]
+pub struct PaneUnit {
+    pub geom: PaneGeom,
+    /// The panes in it, from top to bottom.
+    pub pane_ids: Vec<PaneId>,
+}
+
+/// The rectangle of the root and of a strip along its side as deep as the neighbors, which must all
+/// have the same depth.
+///
+/// A size that is fixed stays as it is, so it is neither added to another one nor to a percentage.
+fn combined_region(
+    root: &PaneGeom,
+    neighbors: &[PaneUnit],
+    direction: SplitDirection,
+) -> Result<PaneGeom> {
+    let depth = |geom: &PaneGeom| match direction {
+        SplitDirection::Vertical => geom.rows,
+        SplitDirection::Horizontal => geom.cols,
+    };
+    let breadth = |geom: &PaneGeom| match direction {
+        SplitDirection::Vertical => geom.cols,
+        SplitDirection::Horizontal => geom.rows,
+    };
+    let first = neighbors.first().context("no panes to stack with")?.geom;
+    let (Some(root_percent), Some(percent)) =
+        (depth(root).as_percent(), depth(&first).as_percent())
+    else {
+        return Err(anyhow!("panes of a fixed size cannot be combined"));
+    };
+    let root_is_fixed = breadth(root).is_fixed();
+    if (neighbors.len() > 1 && root_is_fixed)
+        || neighbors
+            .iter()
+            .any(|neighbor| breadth(&neighbor.geom).is_fixed() != root_is_fixed)
+    {
+        return Err(anyhow!("a stack cannot take the place of a fixed size"));
+    }
+    let mut combined = Dimension::percent(root_percent + percent);
+    combined.set_inner(depth(root).as_usize() + depth(&first).as_usize());
+    let mut region = *root;
+    match direction {
+        SplitDirection::Vertical => {
+            region.rows = combined;
+            region.y = root.y.min(first.y);
+        },
+        SplitDirection::Horizontal => {
+            region.cols = combined;
+            region.x = root.x.min(first.x);
+        },
+    }
+    Ok(region)
 }
 
 pub struct StackedPanes<'a, G: PaneGeometry + ?Sized> {
@@ -526,242 +582,129 @@ impl<'a, G: PaneGeometry + ?Sized> StackedPanes<'a, G> {
         )
         .collect()
     }
-    fn extract_geoms_from_stack(
-        &self,
-        root_pane_id: PaneId,
-    ) -> Option<(PaneGeom, Vec<(PaneId, PaneGeom)>)> {
-        let panes = self.panes.borrow();
-        let mut geom_of_main_pane = panes.get(&root_pane_id).map(|p| p.position_and_size())?;
-        let mut extra_stacked_geoms_of_main_pane = vec![];
-        if geom_of_main_pane.is_stacked() {
-            let other_panes_in_stack = self.positions_in_stack(&root_pane_id).ok()?;
-            for other_pane in other_panes_in_stack {
-                if other_pane.0 != root_pane_id {
-                    // so it is not duplicated
-                    extra_stacked_geoms_of_main_pane.push(other_pane);
-                }
-            }
-            let logical_position = geom_of_main_pane.logical_position;
-            geom_of_main_pane = self.position_and_size_of_stack(&root_pane_id)?;
-            geom_of_main_pane.logical_position = logical_position;
+    /// The unit `pane_id` is in. The rectangle of a stack has its height and row constraint, and
+    /// no stack ID.
+    fn unit_of(&self, pane_id: &PaneId) -> Result<PaneUnit> {
+        let geom = self
+            .panes
+            .borrow()
+            .get(pane_id)
+            .with_context(|| format!("no tiled pane with ID {pane_id:?} found"))?
+            .position_and_size();
+        if !geom.is_stacked() {
+            return Ok(PaneUnit {
+                geom,
+                pane_ids: vec![*pane_id],
+            });
         }
-        Some((geom_of_main_pane, extra_stacked_geoms_of_main_pane))
+        let members = self.positions_in_stack(pane_id)?;
+        Ok(PaneUnit {
+            geom: self
+                .position_and_size_of_stack(pane_id)
+                .with_context(|| format!("no stack around {pane_id:?}"))?,
+            pane_ids: members.into_iter().map(|(id, _)| id).collect(),
+        })
     }
-    fn positions_of_panes_and_their_stacks(
-        &self,
-        pane_ids: Vec<PaneId>,
-    ) -> Option<Vec<(PaneId, PaneGeom)>> {
-        let mut positions = vec![];
-        let panes = self.panes.borrow();
-        for pane_id in &pane_ids {
-            let geom_of_pane = panes.get(pane_id).map(|p| p.position_and_size())?;
-            if geom_of_pane.is_stacked() {
-                let mut other_panes_in_stack = self.positions_in_stack(pane_id).ok()?;
-                positions.append(&mut other_panes_in_stack);
-            } else {
-                positions.push((*pane_id, geom_of_pane));
+    /// The units that hold `pane_ids`, each of them once.
+    pub fn units_of(&self, pane_ids: &[PaneId]) -> Result<Vec<PaneUnit>> {
+        let mut units: Vec<PaneUnit> = vec![];
+        for pane_id in pane_ids {
+            if !units.iter().any(|unit| unit.pane_ids.contains(pane_id)) {
+                units.push(self.unit_of(pane_id)?);
             }
         }
-        Some(positions)
+        Ok(units)
     }
-
-    fn combine_geoms_horizontally(
-        &self,
-        pane_ids_and_geoms: &Vec<(PaneId, PaneGeom)>,
-    ) -> Option<PaneGeom> {
-        let mut geoms_to_combine = HashSet::new();
-        for (other_pane_id, other_geom) in pane_ids_and_geoms {
-            if other_geom.is_stacked() {
-                geoms_to_combine.insert(self.position_and_size_of_stack(other_pane_id)?);
-            } else {
-                geoms_to_combine.insert(*other_geom);
-            }
+    /// Give a unit another rectangle, with all the panes in it.
+    pub fn set_unit_geom(&mut self, unit: &PaneUnit, geom: PaneGeom) -> Result<()> {
+        let first = unit.pane_ids.first().context("a unit without panes")?;
+        if unit.pane_ids.len() > geom.rows.as_usize() {
+            return Err(anyhow!(
+                "{} panes do not fit in {} rows",
+                unit.pane_ids.len(),
+                geom.rows.as_usize()
+            ));
         }
-        let mut geoms_to_combine: Vec<PaneGeom> = geoms_to_combine.iter().copied().collect();
-        geoms_to_combine.sort_by_key(|a_geom| a_geom.x);
-
-        let geom_to_combine = geoms_to_combine.first()?;
-        geom_to_combine
-            .combine_horizontally_with_many(&geoms_to_combine.iter().copied().skip(1).collect())
-            .or_else(|| {
-                Err::<(), _>(anyhow!("Can't combine fixed panes")).non_fatal();
-                None
-            })
-    }
-    fn combine_geoms_vertically(
-        &self,
-        pane_ids_and_geoms: &Vec<(PaneId, PaneGeom)>,
-    ) -> Option<PaneGeom> {
-        let mut geoms_to_combine = HashSet::new();
-        for (other_pane_id, other_geom) in pane_ids_and_geoms {
-            if other_geom.is_stacked() {
-                geoms_to_combine.insert(self.position_and_size_of_stack(other_pane_id)?);
-            } else {
-                geoms_to_combine.insert(*other_geom);
-            }
+        let is_stacked = self
+            .panes
+            .borrow()
+            .get(first)
+            .is_some_and(|pane| pane.position_and_size().is_stacked());
+        if is_stacked {
+            return self.resize_panes_in_stack(first, geom);
         }
-        let mut geoms_to_combine: Vec<PaneGeom> = geoms_to_combine.iter().copied().collect();
-
-        geoms_to_combine.sort_by_key(|a_geom| a_geom.y);
-        let geom_to_combine = geoms_to_combine.first()?;
-        geom_to_combine
-            .combine_vertically_with_many(&geoms_to_combine.iter().copied().skip(1).collect())
-            .or_else(|| {
-                Err::<(), _>(anyhow!("Can't combine fixed panes")).non_fatal();
-                None
-            })
+        self.panes
+            .borrow_mut()
+            .get_mut(first)
+            .with_context(|| format!("no tiled pane with ID {first:?} found"))?
+            .set_geom(geom);
+        Ok(())
     }
     pub fn combine_vertically_aligned_panes_to_stack(
         &mut self,
         root_pane_id: &PaneId,
         neighboring_pane_ids: Vec<PaneId>,
     ) -> Result<()> {
-        let (geom_of_main_pane, mut extra_stacked_geoms_of_main_pane) = self
-            .extract_geoms_from_stack(*root_pane_id)
-            .ok_or_else(|| anyhow!("Failed to extract geoms from stack"))?;
-        let mut other_pane_ids_and_geoms = self
-            .positions_of_panes_and_their_stacks(neighboring_pane_ids)
-            .ok_or_else(|| anyhow!("Failed to get pane geoms"))?;
-        if other_pane_ids_and_geoms.is_empty() {
-            // nothing to do
-            return Ok(());
-        };
-        let Some(geom_to_combine) = self.combine_geoms_horizontally(&other_pane_ids_and_geoms)
-        else {
-            log::error!("Failed to combine geoms horizontally");
-            return Ok(());
-        };
-        let new_stack_geom = if geom_to_combine.y < geom_of_main_pane.y {
-            geom_to_combine.combine_vertically_with(&geom_of_main_pane)
-        } else {
-            geom_of_main_pane.combine_vertically_with(&geom_to_combine)
-        };
-        let Some(new_stack_geom) = new_stack_geom else {
-            Err::<(), _>(anyhow!("Can't combine fixed panes")).non_fatal();
-            // nothing to do, likely the pane below is fixed
-            return Ok(());
-        };
-        let stack_id = self.next_stack_id();
-        // we add the extra panes in the original stack (if any) so that they will be assigned pane
-        // positions but not affect the stack geometry
-        other_pane_ids_and_geoms.append(&mut extra_stacked_geoms_of_main_pane);
-        let mut panes = self.panes.borrow_mut();
-        let mut running_y = new_stack_geom.y;
-        let mut geom_of_flexible_pane = new_stack_geom;
-        geom_of_flexible_pane
-            .rows
-            .decrease_inner(other_pane_ids_and_geoms.len());
-        geom_of_flexible_pane.stacked = Some(stack_id);
-        let mut all_stack_geoms = other_pane_ids_and_geoms;
-        let original_geom_of_main_pane = panes
-            .get(root_pane_id)
-            .ok_or_else(|| anyhow!("Failed to find root geom"))?
-            .position_and_size(); // for sorting purposes
-        all_stack_geoms.push((*root_pane_id, original_geom_of_main_pane));
-        all_stack_geoms.sort_by(|(_a_id, a_geom), (_b_id, b_geom)| {
-            if a_geom.y == b_geom.y {
-                a_geom.x.cmp(&b_geom.x)
-            } else {
-                a_geom.y.cmp(&b_geom.y)
-            }
-        });
-        for (pane_id, mut pane_geom) in all_stack_geoms {
-            if let Some(pane_in_stack) = panes.get_mut(&pane_id) {
-                if &pane_id == root_pane_id {
-                    pane_geom.x = new_stack_geom.x;
-                    pane_geom.cols = new_stack_geom.cols;
-                    pane_geom.y = running_y;
-                    pane_geom.rows = geom_of_flexible_pane.rows;
-                    pane_geom.stacked = Some(stack_id);
-                    running_y += geom_of_flexible_pane.rows.as_usize();
-                    pane_in_stack.set_geom(pane_geom);
-                } else {
-                    pane_geom.x = new_stack_geom.x;
-                    pane_geom.cols = new_stack_geom.cols;
-                    pane_geom.y = running_y;
-                    pane_geom.rows = Dimension::fixed(1);
-                    pane_geom.stacked = Some(stack_id);
-                    running_y += 1;
-                    pane_in_stack.set_geom(pane_geom);
-                }
-            }
-        }
-        Ok(())
+        self.combine_to_stack(
+            root_pane_id,
+            &neighboring_pane_ids,
+            SplitDirection::Vertical,
+        )
     }
     pub fn combine_horizontally_aligned_panes_to_stack(
         &mut self,
         root_pane_id: &PaneId,
         neighboring_pane_ids: Vec<PaneId>,
     ) -> Result<()> {
-        let (geom_of_main_pane, mut extra_stacked_geoms_of_main_pane) = self
-            .extract_geoms_from_stack(*root_pane_id)
-            .ok_or_else(|| anyhow!("Failed to extract geoms from stack"))?;
-        let mut other_pane_ids_and_geoms = self
-            .positions_of_panes_and_their_stacks(neighboring_pane_ids)
-            .ok_or_else(|| anyhow!("Failed to get pane geoms"))?;
-        if other_pane_ids_and_geoms.is_empty() {
-            // nothing to do
-            return Ok(());
+        self.combine_to_stack(
+            root_pane_id,
+            &neighboring_pane_ids,
+            SplitDirection::Horizontal,
+        )
+    }
+    /// Make one stack of the root pane, the panes next to it along `direction`, and the panes both
+    /// are stacked with. It takes the root's rectangle and, on the side of the neighbors, as much
+    /// as one of them is deep, along the whole side of the root. The root is the open member.
+    ///
+    /// Nothing changes on an error.
+    fn combine_to_stack(
+        &mut self,
+        root_pane_id: &PaneId,
+        neighboring_pane_ids: &[PaneId],
+        direction: SplitDirection,
+    ) -> Result<()> {
+        let root = self.unit_of(root_pane_id)?;
+        let neighbors = self.units_of(neighboring_pane_ids)?;
+        let region = combined_region(&root.geom, &neighbors, direction)?;
+        let mut members: Vec<(PaneId, PaneGeom)> = {
+            let panes = self.panes.borrow();
+            std::iter::once(&root)
+                .chain(&neighbors)
+                .flat_map(|unit| &unit.pane_ids)
+                .filter_map(|id| Some((*id, panes.get(id)?.position_and_size())))
+                .collect()
         };
-        let Some(geom_to_combine) = self.combine_geoms_vertically(&other_pane_ids_and_geoms) else {
-            log::error!("Failed to combine geoms vertically");
-            return Ok(());
-        };
-        let new_stack_geom = if geom_to_combine.x < geom_of_main_pane.x {
-            geom_to_combine.combine_horizontally_with(&geom_of_main_pane)
-        } else {
-            geom_of_main_pane.combine_horizontally_with(&geom_to_combine)
-        };
-        let Some(new_stack_geom) = new_stack_geom else {
-            Err::<(), _>(anyhow!("Can't combine fixed panes")).non_fatal();
-            // nothing to do, likely the pane below is fixed
-            return Ok(());
-        };
-        let stack_id = self.next_stack_id();
-        // we add the extra panes in the original stack (if any) so that they will be assigned pane
-        // positions but not affect the stack geometry
-        other_pane_ids_and_geoms.append(&mut extra_stacked_geoms_of_main_pane);
-        let mut panes = self.panes.borrow_mut();
-        let mut running_y = new_stack_geom.y;
-        let mut geom_of_flexible_pane = new_stack_geom;
-        geom_of_flexible_pane
-            .rows
-            .decrease_inner(other_pane_ids_and_geoms.len());
-        let mut all_stacked_geoms = other_pane_ids_and_geoms;
-        let original_geom_of_main_pane = panes
-            .get(root_pane_id)
-            .ok_or_else(|| anyhow!("Failed to find root geom"))?
-            .position_and_size(); // for sorting purposes
-        all_stacked_geoms.push((*root_pane_id, original_geom_of_main_pane));
-        all_stacked_geoms.sort_by(|(_a_id, a_geom), (_b_id, b_geom)| {
-            if a_geom.x == b_geom.x {
-                a_geom.y.cmp(&b_geom.y)
-            } else {
-                a_geom.x.cmp(&b_geom.x)
-            }
+        if members.len() > region.rows.as_usize() {
+            return Err(anyhow!(
+                "a stack of {} panes does not fit in {} rows",
+                members.len(),
+                region.rows.as_usize()
+            ));
+        }
+        members.sort_by_key(|(_, geom)| match direction {
+            SplitDirection::Vertical => (geom.y, geom.x),
+            SplitDirection::Horizontal => (geom.x, geom.y),
         });
-        for (pane_id, mut pane_geom) in all_stacked_geoms {
-            if &pane_id == root_pane_id {
-                if let Some(root_pane) = panes.get_mut(root_pane_id) {
-                    pane_geom.x = new_stack_geom.x;
-                    pane_geom.cols = new_stack_geom.cols;
-                    pane_geom.y = running_y;
-                    pane_geom.rows = geom_of_flexible_pane.rows;
-                    pane_geom.stacked = Some(stack_id);
-                    pane_geom.logical_position = root_pane.position_and_size().logical_position;
-                    root_pane.set_geom(pane_geom);
-                    running_y += pane_geom.rows.as_usize();
-                }
-            } else {
-                if let Some(pane_in_stack) = panes.get_mut(&pane_id) {
-                    pane_geom.x = new_stack_geom.x;
-                    pane_geom.cols = new_stack_geom.cols;
-                    pane_geom.y = running_y;
-                    pane_geom.rows = Dimension::fixed(1);
-                    pane_geom.stacked = Some(stack_id);
-                    running_y += 1;
-                    pane_in_stack.set_geom(pane_geom);
-                }
+        let open = members
+            .iter()
+            .position(|(id, _)| id == root_pane_id)
+            .context("the root pane is not in its own stack")?;
+        let geoms = stack_member_geoms(region, self.next_stack_id(), members.len(), open);
+        let mut panes = self.panes.borrow_mut();
+        for ((pane_id, old_geom), mut geom) in members.into_iter().zip(geoms) {
+            geom.logical_position = old_geom.logical_position;
+            if let Some(pane) = panes.get_mut(&pane_id) {
+                pane.set_geom(geom);
             }
         }
         Ok(())

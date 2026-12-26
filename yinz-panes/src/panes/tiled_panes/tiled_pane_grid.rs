@@ -1,6 +1,6 @@
 use super::is_inside_viewport;
 use super::pane_resizer::{self, PaneResizer, Span};
-use super::stacked_panes::StackedPanes;
+use super::stacked_panes::{PaneUnit, StackedPanes};
 use crate::pane::{MIN_TERMINAL_HEIGHT, MIN_TERMINAL_WIDTH};
 use crate::{pane::TiledGridPane, panes::PaneId};
 use std::cmp::{Ordering, Reverse};
@@ -46,6 +46,32 @@ fn lines_across(geom: &PaneGeom, direction: SplitDirection) -> Range<usize> {
         SplitDirection::Horizontal => geom.y..geom.y + geom.rows.as_usize(),
         SplitDirection::Vertical => geom.x..geom.x + geom.cols.as_usize(),
     }
+}
+
+/// Whether the units fill a side of the root from end to end, without a gap or an overlap, and all
+/// touch it.
+fn units_line_side(root: &PaneGeom, units: &[PaneUnit], direction: Direction) -> bool {
+    let along = SplitDirection::from(direction);
+    let touches = |unit: &PaneGeom| match direction {
+        Direction::Up => unit.y + unit.rows.as_usize() == root.y,
+        Direction::Down => root.y + root.rows.as_usize() == unit.y,
+        Direction::Left => unit.x + unit.cols.as_usize() == root.x,
+        Direction::Right => root.x + root.cols.as_usize() == unit.x,
+    };
+    let mut lines: Vec<Range<usize>> = units
+        .iter()
+        .map(|unit| lines_across(&unit.geom, along))
+        .collect();
+    lines.sort_by_key(|lines| lines.start);
+    let side = lines_across(root, along);
+    let mut end = side.start;
+    for lines in &lines {
+        if lines.start != end {
+            return false;
+        }
+        end = lines.end;
+    }
+    end == side.end && units.iter().all(|unit| touches(&unit.geom))
 }
 
 /// The sizes some panes ask for along one direction. A stack goes by the id of its expanded pane,
@@ -1992,195 +2018,19 @@ impl<'a, G: TiledGridPane + ?Sized> TiledPaneGrid<'a, G> {
     pub fn make_room_in_stack_of_pane_id_for_pane(&mut self, pane_id: &PaneId) -> Result<PaneGeom> {
         StackedPanes::new(self.panes.clone()).make_room_for_new_pane_in_stack(pane_id)
     }
-    fn pane_ids_have_the_same_y(&self, pane_ids: &[PaneId]) -> bool {
-        let panes = self.panes.borrow();
-        let mut pane_y = None;
-        let mut panes_all_have_the_same_y = true;
-        for p_id in pane_ids {
-            if let Some(pane) = panes.get(p_id) {
-                match pane_y {
-                    Some(pane_y) => {
-                        if pane_y != pane.position_and_size().y {
-                            panes_all_have_the_same_y = false;
-                        }
-                    },
-                    None => {
-                        pane_y = Some(pane.position_and_size().y);
-                    },
-                }
-            }
+    /// The panes that share the side of `root_pane_id` in `direction` and do not reach past its
+    /// ends, or none if they leave a part of that side to others.
+    pub fn direct_neighboring_pane_ids(
+        &self,
+        root_pane_id: &PaneId,
+        direction: Direction,
+    ) -> Vec<PaneId> {
+        match direction {
+            Direction::Up => self.direct_neighboring_pane_ids_above(root_pane_id),
+            Direction::Down => self.direct_neighboring_pane_ids_below(root_pane_id),
+            Direction::Left => self.direct_neighboring_pane_ids_to_the_left(root_pane_id),
+            Direction::Right => self.direct_neighboring_pane_ids_to_the_right(root_pane_id),
         }
-        panes_all_have_the_same_y
-    }
-    fn group_panes_by_highest_y(&self, pane_ids: &[PaneId]) -> (Vec<PaneId>, Vec<PaneId>) {
-        // returns (left to right)
-        // 1. panes with the highest y (geometrically closer to the bottom)
-        // 2. if there are panes left, returns them as the second group
-        let panes = self.panes.borrow();
-        let mut highest_pane_y = 0;
-        let mut first_group = vec![];
-        let mut second_group = vec![];
-        for p_id in pane_ids {
-            if let Some(pane) = panes.get(p_id) {
-                let pane_geom = pane.position_and_size();
-                let previous_highest_y = highest_pane_y;
-                highest_pane_y = std::cmp::max(pane_geom.y, highest_pane_y);
-                if previous_highest_y != highest_pane_y {
-                    second_group.append(&mut first_group);
-                }
-                if pane_geom.y == highest_pane_y {
-                    first_group.push(*p_id);
-                } else {
-                    second_group.push(*p_id);
-                }
-            }
-        }
-        (first_group, second_group)
-    }
-    fn group_panes_by_highest_x(&self, pane_ids: &[PaneId]) -> (Vec<PaneId>, Vec<PaneId>) {
-        // returns (left to right)
-        // 1. panes with the highest x (geometrically closer to the left)
-        // 2. if there are panes remaining, returns them as the second group
-        let panes = self.panes.borrow();
-        let mut highest_pane_x = 0;
-        let mut first_group = vec![];
-        let mut second_group = vec![];
-        for p_id in pane_ids {
-            if let Some(pane) = panes.get(p_id) {
-                let pane_geom = pane.position_and_size();
-                let previous_highest_x = highest_pane_x;
-                highest_pane_x = std::cmp::max(pane_geom.x, highest_pane_x);
-                if previous_highest_x != highest_pane_x {
-                    second_group.append(&mut first_group);
-                }
-                if pane_geom.x == highest_pane_x {
-                    first_group.push(*p_id);
-                } else {
-                    second_group.push(*p_id);
-                }
-            }
-        }
-        (first_group, second_group)
-    }
-    fn group_panes_by_lowest_rows(&self, pane_ids: &[PaneId]) -> (Vec<PaneId>, Vec<PaneId>) {
-        // returns (left to right)
-        // 1. panes with the lowest rows
-        // 2. if there are panes left, returns them as the second group
-        // we expect all given panes here to have the same y
-        let panes = self.panes.borrow();
-        let mut lowest_row_count = None;
-        let mut first_group = vec![];
-        let mut second_group = vec![];
-        for p_id in pane_ids {
-            if let Some(pane) = panes.get(p_id) {
-                let pane_geom = pane.position_and_size();
-                let previous_lowest_row_count =
-                    lowest_row_count.unwrap_or_else(|| pane_geom.rows.as_usize());
-                lowest_row_count = Some(std::cmp::min(
-                    pane_geom.rows.as_usize(),
-                    lowest_row_count.unwrap_or_else(|| pane_geom.rows.as_usize()),
-                ));
-                if Some(previous_lowest_row_count) != lowest_row_count {
-                    second_group.append(&mut first_group);
-                }
-                if Some(pane_geom.rows.as_usize()) == lowest_row_count {
-                    first_group.push(*p_id);
-                } else {
-                    second_group.push(*p_id);
-                }
-            }
-        }
-        (first_group, second_group)
-    }
-    fn group_panes_by_lowest_cols(&self, pane_ids: &[PaneId]) -> (Vec<PaneId>, Vec<PaneId>) {
-        // returns (left to right)
-        // 1. panes with the lowest cols
-        // 2. if there are panes left, returns them as the second group
-        // we expect all given panes here to have the same x
-        let panes = self.panes.borrow();
-        let mut lowest_col_count = None;
-        let mut first_group = vec![];
-        let mut second_group = vec![];
-        for p_id in pane_ids {
-            if let Some(pane) = panes.get(p_id) {
-                let pane_geom = pane.position_and_size();
-                let previous_lowest_col_count =
-                    lowest_col_count.unwrap_or_else(|| pane_geom.cols.as_usize());
-                lowest_col_count = Some(std::cmp::min(
-                    pane_geom.cols.as_usize(),
-                    lowest_col_count.unwrap_or_else(|| pane_geom.cols.as_usize()),
-                ));
-                if Some(previous_lowest_col_count) != lowest_col_count {
-                    second_group.append(&mut first_group);
-                }
-                if Some(pane_geom.cols.as_usize()) == lowest_col_count {
-                    first_group.push(*p_id);
-                } else {
-                    second_group.push(*p_id);
-                }
-            }
-        }
-        (first_group, second_group)
-    }
-    fn pane_ids_have_the_same_x(&self, pane_ids: &[PaneId]) -> bool {
-        let panes = self.panes.borrow();
-        let mut pane_x = None;
-        let mut panes_all_have_the_same_x = true;
-        for p_id in pane_ids {
-            if let Some(pane) = panes.get(p_id) {
-                match pane_x {
-                    Some(pane_x) => {
-                        if pane_x != pane.position_and_size().x {
-                            panes_all_have_the_same_x = false;
-                        }
-                    },
-                    None => {
-                        pane_x = Some(pane.position_and_size().x);
-                    },
-                }
-            }
-        }
-        panes_all_have_the_same_x
-    }
-    fn pane_ids_have_the_same_height(&self, pane_ids: &[PaneId]) -> bool {
-        let panes = self.panes.borrow();
-        let mut pane_height = None;
-        let mut panes_all_have_the_same_height = true;
-        for p_id in pane_ids {
-            if let Some(pane) = panes.get(p_id) {
-                match pane_height {
-                    Some(pane_height) => {
-                        if pane_height != pane.position_and_size().rows.as_usize() {
-                            panes_all_have_the_same_height = false;
-                        }
-                    },
-                    None => {
-                        pane_height = Some(pane.position_and_size().rows.as_usize());
-                    },
-                }
-            }
-        }
-        panes_all_have_the_same_height
-    }
-    fn pane_ids_have_the_same_width(&self, pane_ids: &[PaneId]) -> bool {
-        let panes = self.panes.borrow();
-        let mut pane_width = None;
-        let mut panes_all_have_the_same_width = true;
-        for p_id in pane_ids {
-            if let Some(pane) = panes.get(p_id) {
-                match pane_width {
-                    Some(pane_width) => {
-                        if pane_width != pane.position_and_size().cols.as_usize() {
-                            panes_all_have_the_same_width = false;
-                        }
-                    },
-                    None => {
-                        pane_width = Some(pane.position_and_size().cols.as_usize());
-                    },
-                }
-            }
-        }
-        panes_all_have_the_same_width
     }
     pub fn direct_neighboring_pane_ids_above(&self, root_pane_id: &PaneId) -> Vec<PaneId> {
         // here we look for panes that are directly above the provided root pane but that do not
@@ -2240,128 +2090,110 @@ impl<'a, G: TiledGridPane + ?Sized> TiledPaneGrid<'a, G> {
             geom_of_pane.y + geom_of_pane.rows.as_usize(),
         ]
     }
-    fn fill_geom_holes(
-        &mut self,
-        pane_ids_to_expand: &[PaneId],
-        holes: &[PaneId],
-        direction: Direction,
-    ) -> Result<()> {
-        // Expand across the holes on one axis, squeezing the holes in `direction` on the other.
-        // Selection and expansion both use the original geometry snapshots, including when a
-        // trailing hole writes to a pane that an earlier hole already expanded.
-        let err_context = || format!("Failed to fill geometry holes {direction:?}");
-        let collect_geoms = |ids: &[PaneId]| -> Result<Vec<(PaneId, PaneGeom)>> {
-            let panes = self.panes.borrow();
-            ids.iter()
-                .map(|id| {
-                    let pane = panes.get(id).with_context(err_context)?;
-                    Ok((*id, pane.position_and_size()))
-                })
-                .collect()
-        };
-        let mut panes_to_expand = collect_geoms(pane_ids_to_expand)?;
-        let mut hole_panes = collect_geoms(holes)?;
-        let position = |geom: &PaneGeom| match direction {
-            Direction::Up | Direction::Down => geom.x,
-            Direction::Left | Direction::Right => geom.y,
-        };
-        panes_to_expand.sort_by_key(|(_, geom)| position(geom));
-        hole_panes.sort_by_key(|(_, geom)| position(geom));
-        let fill_hole = |pane_id: PaneId,
-                         mut pane_geom: PaneGeom,
-                         hole_id: PaneId,
-                         mut hole_geom: PaneGeom,
-                         trailing: bool|
-         -> Result<()> {
-            match direction {
-                Direction::Up | Direction::Down => {
-                    pane_geom.cols.increase_inner(hole_geom.cols.as_usize());
-                    if !trailing {
-                        pane_geom.x = hole_geom.x;
-                    }
-                    hole_geom
-                        .rows
-                        .reduce_by(
-                            pane_geom.rows.as_percent().with_context(err_context)?,
-                            pane_geom.rows.as_usize(),
-                        )
-                        .with_context(err_context)
-                        .non_fatal();
-                    if direction == Direction::Down {
-                        hole_geom.y += pane_geom.rows.as_usize();
-                    }
-                },
-                Direction::Left | Direction::Right => {
-                    pane_geom.rows.increase_inner(hole_geom.rows.as_usize());
-                    if !trailing {
-                        pane_geom.y = hole_geom.y;
-                    }
-                    hole_geom
-                        .cols
-                        .reduce_by(
-                            pane_geom.cols.as_percent().with_context(err_context)?,
-                            pane_geom.cols.as_usize(),
-                        )
-                        .with_context(err_context)
-                        .non_fatal();
-                    if direction == Direction::Right {
-                        hole_geom.x += pane_geom.cols.as_usize();
-                    }
-                },
-            }
-            self.panes
-                .borrow_mut()
-                .get_mut(&pane_id)
-                .with_context(err_context)?
-                .set_geom(pane_geom);
-            self.panes
-                .borrow_mut()
-                .get_mut(&hole_id)
-                .with_context(err_context)?
-                .set_geom(hole_geom);
-            Ok(())
-        };
-        let mut uncovered_hole = None;
-        for (hole_id, hole_geom) in hole_panes {
-            let Some(&(pane_id, pane_geom)) = panes_to_expand
-                .iter()
-                .find(|(_, geom)| position(geom) >= position(&hole_geom))
-            else {
-                // Preserve the deferred last-hole fallback and its write order.
-                uncovered_hole = Some((hole_id, hole_geom));
-                continue;
-            };
-            fill_hole(pane_id, pane_geom, hole_id, hole_geom, false)?;
-        }
-        if let Some((hole_id, hole_geom)) = uncovered_hole {
-            let &(pane_id, pane_geom) = panes_to_expand.last().with_context(err_context)?;
-            fill_hole(pane_id, pane_geom, hole_id, hole_geom, true)?;
-        }
-        Ok(())
-    }
-    pub fn stack_pane_up(&mut self, pane_id: &PaneId) -> Option<Vec<PaneId>> {
-        let mut neighboring_pane_ids_above = self.direct_neighboring_pane_ids_above(pane_id);
-        if !self.pane_ids_are_all_selectable(&neighboring_pane_ids_above) {
+    /// Let `pane_id` take a strip along its whole side in `direction`, as deep as the shallowest
+    /// of its neighbors there, by stacking it with the neighbors of that depth. The deeper ones
+    /// keep what the strip leaves of them. A stack among them counts as one pane and moves as a
+    /// whole.
+    ///
+    /// Returns the panes whose geometry changed, or `None` if the neighbors cannot make room. No
+    /// geometry has changed then.
+    pub fn stack_pane(&mut self, pane_id: &PaneId, direction: Direction) -> Option<Vec<PaneId>> {
+        let neighbors = self.direct_neighboring_pane_ids(pane_id, direction);
+        if neighbors.is_empty() {
             return None;
         }
-        if !self.pane_ids_have_the_same_y(&neighboring_pane_ids_above) {
-            let (panes_with_highest_y, leftover_panes) =
-                self.group_panes_by_highest_y(&neighboring_pane_ids_above);
-            if let Err(e) =
-                self.fill_geom_holes(&panes_with_highest_y, &leftover_panes, Direction::Up)
-            {
-                log::error!("Failed to fill_geom_holes_horizontally upwards: {}", e);
-                return None;
-            }
-            neighboring_pane_ids_above = panes_with_highest_y;
+        let before: Vec<(PaneId, PaneGeom)> = self
+            .panes
+            .borrow()
+            .iter()
+            .map(|(id, pane)| (*id, pane.position_and_size()))
+            .collect();
+        let stacked = self.stack_with_neighbors(pane_id, &neighbors, direction);
+        let mut panes = self.panes.borrow_mut();
+        let changed = before.into_iter().filter(|(id, geom)| {
+            panes
+                .get(id)
+                .is_some_and(|pane| pane.position_and_size() != *geom)
+        });
+        match stacked {
+            Ok(()) => Some(changed.map(|(id, _)| id).collect()),
+            Err(error) => {
+                log::debug!("Not stacking {pane_id:?} with the panes {direction} of it: {error:#}");
+                for (id, geom) in changed.collect::<Vec<_>>() {
+                    if let Some(pane) = panes.get_mut(&id) {
+                        pane.set_geom(geom);
+                    }
+                }
+                None
+            },
         }
-        StackedPanes::new(self.panes.clone())
-            .combine_vertically_aligned_panes_to_stack(pane_id, neighboring_pane_ids_above)
-            .non_fatal();
-        StackedPanes::new(self.panes.clone())
-            .expand_pane(pane_id)
-            .non_fatal();
-        Some(vec![*pane_id])
+    }
+    fn stack_with_neighbors(
+        &mut self,
+        pane_id: &PaneId,
+        neighbors: &[PaneId],
+        direction: Direction,
+    ) -> Result<()> {
+        let mut stacked_panes = StackedPanes::new(self.panes.clone());
+        let mut units = stacked_panes.units_of(neighbors)?;
+        units.sort_by_key(|unit| (unit.geom.y, unit.geom.x));
+        if !units
+            .iter()
+            .all(|unit| self.pane_ids_are_all_selectable(&unit.pane_ids))
+        {
+            return Err(anyhow!("one of them cannot be selected"));
+        }
+        let root = self
+            .get_pane_geom(pane_id)
+            .with_context(|| no_pane_id(pane_id))?;
+        if !units_line_side(&root, &units, direction) {
+            return Err(anyhow!("they do not line its side"));
+        }
+        let along = SplitDirection::from(direction);
+        let depth = |unit: &PaneUnit| size_along(&unit.geom, along);
+        let (shallowest, deeper): (Vec<PaneUnit>, Vec<PaneUnit>) = {
+            let least = units.iter().map(|unit| depth(unit).as_usize()).min();
+            units
+                .into_iter()
+                .partition(|unit| Some(depth(unit).as_usize()) == least)
+        };
+        // The one whose percentage the stack adds to the root's: everything the strip leaves of
+        // the other neighbors gives up just as much.
+        let strip = depth(shallowest.first().context("no panes to stack with")?);
+        let strip_percent = strip
+            .as_percent()
+            .context("panes of a fixed size cannot be combined")?;
+        for unit in &deeper {
+            let mut geom = unit.geom;
+            let depth = match along {
+                SplitDirection::Horizontal => &mut geom.cols,
+                SplitDirection::Vertical => &mut geom.rows,
+            };
+            depth
+                .reduce_by(strip_percent, strip.as_usize())
+                .context("a pane of a fixed size cannot shrink")?;
+            if depth.as_percent().is_none_or(|percent| percent <= 0.0) {
+                return Err(anyhow!("a pane is only deeper by a rounded cell"));
+            }
+            match direction {
+                Direction::Down => geom.y += strip.as_usize(),
+                Direction::Right => geom.x += strip.as_usize(),
+                Direction::Up | Direction::Left => {},
+            }
+            stacked_panes.set_unit_geom(unit, geom)?;
+        }
+        let shallowest = shallowest
+            .iter()
+            .filter_map(|unit| unit.pane_ids.first().copied())
+            .collect();
+        match along {
+            SplitDirection::Horizontal => {
+                stacked_panes.combine_horizontally_aligned_panes_to_stack(pane_id, shallowest)
+            },
+            SplitDirection::Vertical => {
+                stacked_panes.combine_vertically_aligned_panes_to_stack(pane_id, shallowest)
+            },
+        }
     }
     pub fn unstack_pane_up(&mut self, pane_id: &PaneId) -> Option<Vec<PaneId>> {
         let pane_is_stacked = self
@@ -2412,30 +2244,6 @@ impl<'a, G: TiledGridPane + ?Sized> TiledPaneGrid<'a, G> {
             vec![]
         }
     }
-    pub fn stack_pane_down(&mut self, pane_id: &PaneId) -> Option<Vec<PaneId>> {
-        let mut neighboring_pane_ids_below = self.direct_neighboring_pane_ids_below(pane_id);
-        if !self.pane_ids_are_all_selectable(&neighboring_pane_ids_below) {
-            return None;
-        }
-        if !self.pane_ids_have_the_same_height(&neighboring_pane_ids_below) {
-            let (panes_with_lowest_rows, leftover_panes) =
-                self.group_panes_by_lowest_rows(&neighboring_pane_ids_below);
-            if let Err(e) =
-                self.fill_geom_holes(&panes_with_lowest_rows, &leftover_panes, Direction::Down)
-            {
-                log::error!("Failed to fill_geom_holes_horizontally downwards: {}", e);
-                return None;
-            }
-            neighboring_pane_ids_below = panes_with_lowest_rows;
-        }
-        StackedPanes::new(self.panes.clone())
-            .combine_vertically_aligned_panes_to_stack(pane_id, neighboring_pane_ids_below)
-            .non_fatal();
-        StackedPanes::new(self.panes.clone())
-            .expand_pane(pane_id)
-            .non_fatal();
-        Some(vec![*pane_id])
-    }
     pub fn direct_neighboring_pane_ids_to_the_left(&self, root_pane_id: &PaneId) -> Vec<PaneId> {
         // here we look for panes that are directly to the left the provided root pane but that do not
         // exceed its horizontal borders (y and y + rows)
@@ -2474,31 +2282,6 @@ impl<'a, G: TiledGridPane + ?Sized> TiledPaneGrid<'a, G> {
             vec![]
         }
     }
-    pub fn stack_pane_left(&mut self, pane_id: &PaneId) -> Option<Vec<PaneId>> {
-        let mut neighboring_pane_ids_to_the_left =
-            self.direct_neighboring_pane_ids_to_the_left(pane_id);
-        if !self.pane_ids_are_all_selectable(&neighboring_pane_ids_to_the_left) {
-            return None;
-        }
-        if !self.pane_ids_have_the_same_x(&neighboring_pane_ids_to_the_left) {
-            let (panes_with_highest_x, leftover_panes) =
-                self.group_panes_by_highest_x(&neighboring_pane_ids_to_the_left);
-            if let Err(e) =
-                self.fill_geom_holes(&panes_with_highest_x, &leftover_panes, Direction::Left)
-            {
-                log::error!("Failed to fill_geom_holes_vertically_to_the_left: {}", e);
-                return None;
-            }
-            neighboring_pane_ids_to_the_left = panes_with_highest_x;
-        }
-        StackedPanes::new(self.panes.clone())
-            .combine_horizontally_aligned_panes_to_stack(pane_id, neighboring_pane_ids_to_the_left)
-            .non_fatal();
-        StackedPanes::new(self.panes.clone())
-            .expand_pane(pane_id)
-            .non_fatal();
-        Some(vec![*pane_id])
-    }
     pub fn direct_neighboring_pane_ids_to_the_right(&self, root_pane_id: &PaneId) -> Vec<PaneId> {
         // here we look for panes that are directly to the right the provided root pane but that do not
         // exceed its horizontal borders (y and y + rows)
@@ -2536,31 +2319,6 @@ impl<'a, G: TiledGridPane + ?Sized> TiledPaneGrid<'a, G> {
         } else {
             vec![]
         }
-    }
-    pub fn stack_pane_right(&mut self, pane_id: &PaneId) -> Option<Vec<PaneId>> {
-        let mut neighboring_pane_ids_to_the_right =
-            self.direct_neighboring_pane_ids_to_the_right(pane_id);
-        if !self.pane_ids_are_all_selectable(&neighboring_pane_ids_to_the_right) {
-            return None;
-        }
-        if !self.pane_ids_have_the_same_width(&neighboring_pane_ids_to_the_right) {
-            let (panes_with_lowest_cols, leftover_panes) =
-                self.group_panes_by_lowest_cols(&neighboring_pane_ids_to_the_right);
-            if let Err(e) =
-                self.fill_geom_holes(&panes_with_lowest_cols, &leftover_panes, Direction::Right)
-            {
-                log::error!("Failed to fill_geom_holes_vertically_to_the_right: {}", e);
-                return None;
-            }
-            neighboring_pane_ids_to_the_right = panes_with_lowest_cols;
-        }
-        StackedPanes::new(self.panes.clone())
-            .combine_horizontally_aligned_panes_to_stack(pane_id, neighboring_pane_ids_to_the_right)
-            .non_fatal();
-        StackedPanes::new(self.panes.clone())
-            .expand_pane(pane_id)
-            .non_fatal();
-        Some(vec![*pane_id])
     }
     fn pane_ids_are_all_selectable(&self, pane_ids: &[PaneId]) -> bool {
         let panes = self.panes.borrow();

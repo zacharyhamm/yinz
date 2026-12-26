@@ -51,6 +51,53 @@ use std::{
     time::Instant,
 };
 
+/// Where the tiled panes are: each rectangle with the panes in it, from top to bottom. A stack is
+/// one rectangle, whatever its ID and whichever of its members is open, because dissolving the
+/// stack lists and forming them again changes those.
+#[derive(Debug, PartialEq, Eq)]
+struct Arrangement(BTreeMap<(usize, usize), (usize, usize, Vec<PaneId>)>);
+
+/// The stacked resizes of one pane that can still be undone, the last one at the end.
+struct StackedResizeSteps {
+    pane_id: PaneId,
+    steps: Vec<StackedResizeStep>,
+}
+
+struct StackedResizeStep {
+    before: HashMap<PaneId, PaneGeom>,
+    /// What the step made of it. Only from here does undoing it lead back.
+    after: Arrangement,
+}
+
+impl Arrangement {
+    fn of(geoms: &HashMap<PaneId, PaneGeom>) -> Self {
+        let mut members: Vec<_> = geoms.iter().collect();
+        members.sort_by_key(|(id, geom)| (geom.y, geom.x, **id));
+        let mut origins: HashMap<usize, (usize, usize)> = HashMap::new();
+        let mut arrangement = BTreeMap::new();
+        for (id, geom) in members {
+            let origin = (geom.x, geom.y);
+            // The members of a stack come from top to bottom, so the first one has its origin.
+            let origin = match geom.stacked {
+                Some(stack_id) => *origins.entry(stack_id).or_insert(origin),
+                None => origin,
+            };
+            let (_, rows, ids) = arrangement
+                .entry(origin)
+                .or_insert_with(|| (geom.cols.as_usize(), 0, vec![]));
+            *rows += geom.rows.as_usize();
+            ids.push(*id);
+        }
+        Self(arrangement)
+    }
+    fn stacks(&self) -> impl Iterator<Item = &Vec<PaneId>> {
+        self.0
+            .values()
+            .map(|(_, _, ids)| ids)
+            .filter(|ids| ids.len() > 1)
+    }
+}
+
 pub fn pane_content_offset(position_and_size: &PaneGeom, viewport: &Viewport) -> (usize, usize) {
     // (columns_offset, rows_offset)
     // if the pane is not on the bottom or right edge on the screen, we need to reserve one space
@@ -196,8 +243,8 @@ pub struct TiledPanes {
     fullscreen_covers_ui: Rc<Cell<bool>>,
     window_title: Option<String>,
     client_id_to_boundaries: HashMap<ClientId, Boundaries>,
-    tombstones_before_increase: Option<(PaneId, Vec<HashMap<PaneId, PaneGeom>>)>,
-    tombstones_before_decrease: Option<(PaneId, Vec<HashMap<PaneId, PaneGeom>>)>,
+    tombstones_before_increase: Option<StackedResizeSteps>,
+    tombstones_before_decrease: Option<StackedResizeSteps>,
     failed_tab_bar_resize: Option<(TabBarRows, Vec<(PaneId, PaneGeom)>)>,
     agent_width_input: Vec<(PaneId, PaneGeom, usize, usize)>,
     agent_width_ui: Vec<PaneGeom>,
@@ -2113,181 +2160,132 @@ impl TiledPanes {
 
         Ok(())
     }
-    fn resize_or_stack_pane_up(&mut self, pane_id: PaneId, resize_percent: (f64, f64)) -> bool {
-        // true - successfully resized
-        let mut strategy = ResizeStrategy::new(Resize::Increase, Some(Direction::Up));
-        strategy.invert_on_boundaries = false;
-        let successfully_resized_up = self
-            .resize_pane_with_id(strategy, pane_id, Some(resize_percent))
-            .unwrap_or(false);
-        if successfully_resized_up {
-            return true;
-        } else {
-            let mut pane_grid = TiledPaneGrid::new(
-                &mut self.panes,
-                &self.panes_to_hide,
-                display_area_viewport(&self.context.display_area),
-                self.context.viewport.get(),
-            );
-            if let Some(pane_ids_to_resize) = pane_grid.stack_pane_up(&pane_id) {
-                for pane_id in pane_ids_to_resize {
-                    if let Some(pane) = self.panes.get_mut(&pane_id) {
-                        resize_pty!(pane, self.context.senders, self.context.character_cell_size)
-                            .non_fatal();
-                    }
-                }
-                return true;
-            }
-        }
-        false
-    }
-    fn resize_or_stack_pane_down(&mut self, pane_id: PaneId, resize_percent: (f64, f64)) -> bool {
-        // true - successfully resized
-        let mut strategy = ResizeStrategy::new(Resize::Increase, Some(Direction::Down));
-        strategy.invert_on_boundaries = false;
-        let successfully_resized_up = self
-            .resize_pane_with_id(strategy, pane_id, Some(resize_percent))
-            .unwrap_or(false);
-        if successfully_resized_up {
-            return true;
-        } else {
-            let mut pane_grid = TiledPaneGrid::new(
-                &mut self.panes,
-                &self.panes_to_hide,
-                display_area_viewport(&self.context.display_area),
-                self.context.viewport.get(),
-            );
-            if let Some(pane_ids_to_resize) = pane_grid.stack_pane_down(&pane_id) {
-                for pane_id in pane_ids_to_resize {
-                    if let Some(pane) = self.panes.get_mut(&pane_id) {
-                        resize_pty!(pane, self.context.senders, self.context.character_cell_size)
-                            .non_fatal();
-                    }
-                }
-                return true;
-            }
-        }
-        false
-    }
-    fn resize_or_stack_pane_left(&mut self, pane_id: PaneId, resize_percent: (f64, f64)) -> bool {
-        // true - successfully resized
-        let mut strategy = ResizeStrategy::new(Resize::Increase, Some(Direction::Left));
-        strategy.invert_on_boundaries = false;
-        let successfully_resized_up = self
-            .resize_pane_with_id(strategy, pane_id, Some(resize_percent))
-            .unwrap_or(false);
-        if successfully_resized_up {
-            return true;
-        } else {
-            let mut pane_grid = TiledPaneGrid::new(
-                &mut self.panes,
-                &self.panes_to_hide,
-                display_area_viewport(&self.context.display_area),
-                self.context.viewport.get(),
-            );
-            if let Some(pane_ids_to_resize) = pane_grid.stack_pane_left(&pane_id) {
-                for pane_id in pane_ids_to_resize {
-                    if let Some(pane) = self.panes.get_mut(&pane_id) {
-                        resize_pty!(pane, self.context.senders, self.context.character_cell_size)
-                            .non_fatal();
-                    }
-                }
-                return true;
-            }
-        }
-        false
-    }
-    fn resize_or_stack_pane_right(&mut self, pane_id: PaneId, resize_percent: (f64, f64)) -> bool {
-        // true - successfully resized
-        let mut strategy = ResizeStrategy::new(Resize::Increase, Some(Direction::Right));
-        strategy.invert_on_boundaries = false;
-        let successfully_resized_up = self
-            .resize_pane_with_id(strategy, pane_id, Some(resize_percent))
-            .unwrap_or(false);
-        if successfully_resized_up {
-            return true;
-        } else {
-            let mut pane_grid = TiledPaneGrid::new(
-                &mut self.panes,
-                &self.panes_to_hide,
-                display_area_viewport(&self.context.display_area),
-                self.context.viewport.get(),
-            );
-            if let Some(pane_ids_to_resize) = pane_grid.stack_pane_right(&pane_id) {
-                for pane_id in pane_ids_to_resize {
-                    if let Some(pane) = self.panes.get_mut(&pane_id) {
-                        resize_pty!(pane, self.context.senders, self.context.character_cell_size)
-                            .non_fatal();
-                    }
-                }
-                return true;
-            }
-        }
-        false
-    }
-    fn update_tombstones_before_increase(
+    /// Returns whether the pane took room from its neighbors in `direction`.
+    fn resize_or_stack_pane(
         &mut self,
-        focused_pane_id: PaneId,
-        pane_state: HashMap<PaneId, PaneGeom>,
+        pane_id: PaneId,
+        direction: Direction,
+        resize_percent: (f64, f64),
+    ) -> bool {
+        let mut strategy = ResizeStrategy::new(Resize::Increase, Some(direction));
+        strategy.invert_on_boundaries = false;
+        if self
+            .resize_pane_with_id(strategy, pane_id, Some(resize_percent))
+            .unwrap_or(false)
+        {
+            return true;
+        }
+        let Some(changed) = self.grid().stack_pane(&pane_id, direction) else {
+            return false;
+        };
+        let frame_context = self.frame_context();
+        for pane_id in changed {
+            if let Some(pane) = self.panes.get_mut(&pane_id) {
+                apply_frame(&frame_context, pane);
+                resize_pty!(pane, self.context.senders, self.context.character_cell_size)
+                    .non_fatal();
+            }
+        }
+        self.reset_boundaries();
+        true
+    }
+    fn grid(&mut self) -> TiledPaneGrid<'_, dyn Pane> {
+        TiledPaneGrid::new(
+            &mut self.panes,
+            &self.panes_to_hide,
+            display_area_viewport(&self.context.display_area),
+            self.context.viewport.get(),
+        )
+    }
+    fn pane_geoms(&self) -> HashMap<PaneId, PaneGeom> {
+        self.panes
+            .iter()
+            .map(|(id, pane)| (*id, pane.position_and_size()))
+            .collect()
+    }
+    /// Remember the geometry before a stacked resize that has just changed it, for the opposite
+    /// resize to restore.
+    fn record_stacked_resize(
+        &mut self,
+        pane_id: PaneId,
+        resize: Resize,
+        before: HashMap<PaneId, PaneGeom>,
     ) {
-        match self.tombstones_before_increase.as_mut() {
-            Some((focused_pane_id_in_tombstone, pane_geoms)) => {
-                let last_state = pane_geoms.last();
-                let last_state_has_same_pane_count = last_state
-                    .map(|last_state| last_state.len() == pane_state.len())
-                    .unwrap_or(false);
-                let last_state_equals_current_state = last_state
-                    .map(|last_state| last_state == &pane_state)
-                    .unwrap_or(false);
-                if last_state_equals_current_state {
-                    return;
-                }
-                if *focused_pane_id_in_tombstone == focused_pane_id
-                    && last_state_has_same_pane_count
-                {
-                    pane_geoms.push(pane_state);
-                } else {
-                    self.clear_tombstones();
-                    self.tombstones_before_increase = Some((focused_pane_id, vec![pane_state]));
-                }
+        let start = Arrangement::of(&before);
+        let after = Arrangement::of(&self.pane_geoms());
+        if start == after {
+            return;
+        }
+        let step = StackedResizeStep { before, after };
+        let tombstones = match resize {
+            Resize::Increase => &mut self.tombstones_before_increase,
+            Resize::Decrease => &mut self.tombstones_before_decrease,
+        };
+        match tombstones {
+            Some(StackedResizeSteps {
+                pane_id: resized,
+                steps,
+            }) if *resized == pane_id && steps.last().is_some_and(|last| last.after == start) => {
+                steps.push(step);
             },
-            None => {
+            _ => {
                 self.clear_tombstones();
-                self.tombstones_before_increase = Some((focused_pane_id, vec![pane_state]));
+                let steps = Some(StackedResizeSteps {
+                    pane_id,
+                    steps: vec![step],
+                });
+                match resize {
+                    Resize::Increase => self.tombstones_before_increase = steps,
+                    Resize::Decrease => self.tombstones_before_decrease = steps,
+                }
             },
         }
     }
-    fn update_tombstones_before_decrease(
-        &mut self,
-        focused_pane_id: PaneId,
-        pane_state: HashMap<PaneId, PaneGeom>,
-    ) {
-        match self.tombstones_before_decrease.as_mut() {
-            Some((focused_pane_id_in_tombstone, pane_geoms)) => {
-                let last_state = pane_geoms.last();
-                let last_state_has_same_pane_count = last_state
-                    .map(|last_state| last_state.len() == pane_state.len())
-                    .unwrap_or(false);
-                let last_state_equals_current_state = last_state
-                    .map(|last_state| last_state == &pane_state)
-                    .unwrap_or(false);
-                if last_state_equals_current_state {
-                    return;
-                }
-                if *focused_pane_id_in_tombstone == focused_pane_id
-                    && last_state_has_same_pane_count
-                {
-                    pane_geoms.push(pane_state);
-                } else {
-                    self.clear_tombstones();
-                    self.tombstones_before_decrease = Some((focused_pane_id, vec![pane_state]));
-                }
-            },
-            None => {
-                self.clear_tombstones();
-                self.tombstones_before_decrease = Some((focused_pane_id, vec![pane_state]));
-            },
+    /// Take back the last stacked `resize` of `pane_id`, if the panes are still where it put them.
+    ///
+    /// If anything was opened, closed, replaced or moved since, the geometry before it is that of
+    /// another arrangement: it is forgotten, and the caller resizes as usual.
+    fn undo_stacked_resize(&mut self, pane_id: PaneId, resize: Resize) -> bool {
+        let tombstones = match resize {
+            Resize::Increase => &mut self.tombstones_before_increase,
+            Resize::Decrease => &mut self.tombstones_before_decrease,
+        };
+        let Some(step) = tombstones
+            .as_mut()
+            .filter(|tombstones| tombstones.pane_id == pane_id)
+            .and_then(|tombstones| tombstones.steps.pop())
+        else {
+            return false;
+        };
+        let geoms = self.pane_geoms();
+        let current = Arrangement::of(&geoms);
+        if step.after != current {
+            self.clear_tombstones();
+            return false;
         }
+        let restored = Arrangement::of(&step.before);
+        for (pane_id, geom) in step.before {
+            if let Some(pane) = self.panes.get_mut(&pane_id) {
+                pane.set_geom(geom);
+            }
+        }
+        // A stack that the step left alone keeps the member that was opened in it since.
+        let mut stacks = StackedPanes::new_from_btreemap(&mut self.panes, &HashSet::new());
+        for members in restored.stacks() {
+            if !current.stacks().any(|others| others == members) {
+                continue;
+            }
+            for member in members {
+                if geoms
+                    .get(member)
+                    .is_some_and(|geom| geom.is_expanded_in_stack())
+                {
+                    stacks.expand_pane(member).non_fatal();
+                }
+            }
+        }
+        self.reapply_pane_frames();
+        true
     }
     /// Forget the geometries that stacked resize would restore.
     pub fn clear_tombstones(&mut self) {
@@ -2304,80 +2302,32 @@ impl TiledPanes {
         let resize_percent = resize_percent_override.unwrap_or((30.0, 30.0));
         match strategy.resize {
             Resize::Increase => {
-                match self.tombstones_before_decrease.as_mut() {
-                    Some((tombstone_pane_id, tombstone_pane_state))
-                        if *tombstone_pane_id == pane_id =>
+                if self.undo_stacked_resize(pane_id, Resize::Decrease) {
+                    return Ok(true);
+                }
+                let before = self.pane_geoms();
+                for direction in [
+                    Direction::Up,
+                    Direction::Down,
+                    Direction::Left,
+                    Direction::Right,
+                ] {
+                    let has_neighbors = !self
+                        .grid()
+                        .direct_neighboring_pane_ids(&pane_id, direction)
+                        .is_empty();
+                    if has_neighbors
+                        && self.resize_or_stack_pane(pane_id, direction, resize_percent)
                     {
-                        if let Some(last_state) = tombstone_pane_state.pop() {
-                            if last_state.len() == self.panes.len() {
-                                for (pane_id, pane_geom) in last_state {
-                                    if let Some(pane) = self.panes.get_mut(&pane_id) {
-                                        pane.set_geom(pane_geom)
-                                    }
-                                }
-                                self.reapply_pane_frames();
-                                return Ok(true);
-                            } else {
-                                self.tombstones_before_decrease = None;
-                            }
-                        }
-                    },
-                    _ => {},
-                }
-
-                let mut current_pane_state = HashMap::new();
-                for (pane_id, pane) in &self.panes {
-                    current_pane_state.insert(*pane_id, pane.current_geom());
-                }
-
-                let (
-                    direct_neighboring_pane_ids_above,
-                    direct_neighboring_pane_ids_below,
-                    direct_neighboring_pane_ids_to_the_left,
-                    direct_neighboring_pane_ids_to_the_right,
-                ) = {
-                    let pane_grid = TiledPaneGrid::new(
-                        &mut self.panes,
-                        &self.panes_to_hide,
-                        display_area_viewport(&self.context.display_area),
-                        self.context.viewport.get(),
-                    );
-                    (
-                        pane_grid.direct_neighboring_pane_ids_above(&pane_id),
-                        pane_grid.direct_neighboring_pane_ids_below(&pane_id),
-                        pane_grid.direct_neighboring_pane_ids_to_the_left(&pane_id),
-                        pane_grid.direct_neighboring_pane_ids_to_the_right(&pane_id),
-                    )
-                };
-                if !direct_neighboring_pane_ids_above.is_empty()
-                    && self.resize_or_stack_pane_up(pane_id, resize_percent)
-                {
-                    self.update_tombstones_before_increase(pane_id, current_pane_state);
-                    return Ok(true);
-                }
-                if !direct_neighboring_pane_ids_below.is_empty()
-                    && self.resize_or_stack_pane_down(pane_id, resize_percent)
-                {
-                    self.update_tombstones_before_increase(pane_id, current_pane_state);
-                    return Ok(true);
-                }
-                if !direct_neighboring_pane_ids_to_the_left.is_empty()
-                    && self.resize_or_stack_pane_left(pane_id, resize_percent)
-                {
-                    self.update_tombstones_before_increase(pane_id, current_pane_state);
-                    return Ok(true);
-                }
-                if !direct_neighboring_pane_ids_to_the_right.is_empty()
-                    && self.resize_or_stack_pane_right(pane_id, resize_percent)
-                {
-                    self.update_tombstones_before_increase(pane_id, current_pane_state);
-                    return Ok(true);
+                        self.record_stacked_resize(pane_id, Resize::Increase, before);
+                        return Ok(true);
+                    }
                 }
                 // normal resize if we can't do anything...
                 match self.resize_pane_with_id(*strategy, pane_id, None) {
                     Ok(size_changed) => {
                         if size_changed {
-                            self.update_tombstones_before_increase(pane_id, current_pane_state);
+                            self.record_stacked_resize(pane_id, Resize::Increase, before);
                         } else {
                             if self.fullscreen_is_active.is_none() {
                                 self.toggle_pane_fullscreen(pane_id);
@@ -2397,38 +2347,11 @@ impl TiledPanes {
                     return Ok(true);
                 }
 
-                match self.tombstones_before_increase.as_mut() {
-                    Some((tombstone_pane_id, tombstone_pane_state))
-                        if *tombstone_pane_id == pane_id =>
-                    {
-                        if let Some(last_state) = tombstone_pane_state.pop() {
-                            if last_state.len() == self.panes.len() {
-                                for (pane_id, pane_geom) in last_state {
-                                    if let Some(pane) = self.panes.get_mut(&pane_id) {
-                                        pane.set_geom(pane_geom)
-                                    }
-                                }
-                                self.reapply_pane_frames();
-                                return Ok(true);
-                            } else {
-                                self.tombstones_before_increase = None;
-                            }
-                        }
-                    },
-                    _ => {},
+                if self.undo_stacked_resize(pane_id, Resize::Increase) {
+                    return Ok(true);
                 }
-
-                let mut current_pane_state = HashMap::new();
-                for (pane_id, pane) in &self.panes {
-                    current_pane_state.insert(*pane_id, pane.current_geom());
-                }
-
-                let mut pane_grid = TiledPaneGrid::new(
-                    &mut self.panes,
-                    &self.panes_to_hide,
-                    display_area_viewport(&self.context.display_area),
-                    self.context.viewport.get(),
-                );
+                let before = self.pane_geoms();
+                let mut pane_grid = self.grid();
                 if let Some(pane_ids_to_resize) = pane_grid.unstack_pane_up(&pane_id) {
                     for pane_id in pane_ids_to_resize {
                         if let Some(pane) = self.panes.get_mut(&pane_id) {
@@ -2441,7 +2364,7 @@ impl TiledPanes {
                         }
                     }
                     self.reapply_pane_frames();
-                    self.update_tombstones_before_decrease(pane_id, current_pane_state);
+                    self.record_stacked_resize(pane_id, Resize::Decrease, before);
                     Ok(true)
                 } else {
                     // normal resize if we were not inside a stack
@@ -2449,7 +2372,7 @@ impl TiledPanes {
                     match self.resize_pane_with_id(*strategy, pane_id, Some(resize_percent)) {
                         Ok(pane_size_changed) => {
                             if pane_size_changed {
-                                self.update_tombstones_before_decrease(pane_id, current_pane_state);
+                                self.record_stacked_resize(pane_id, Resize::Decrease, before);
                                 self.reapply_pane_frames();
                                 Ok(pane_size_changed)
                             } else {
@@ -2457,9 +2380,10 @@ impl TiledPanes {
                                 match self.resize_pane_with_id(*strategy, pane_id, None) {
                                     Ok(pane_size_changed) => {
                                         if pane_size_changed {
-                                            self.update_tombstones_before_decrease(
+                                            self.record_stacked_resize(
                                                 pane_id,
-                                                current_pane_state,
+                                                Resize::Decrease,
+                                                before,
                                             );
                                             self.reapply_pane_frames();
                                         }

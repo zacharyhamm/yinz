@@ -424,30 +424,36 @@ fn combine_vertically_aligned_panes_to_stack_with_multiple_non_stacked_neighbors
         mock_panes
     );
 
-    mock_stacked_pane_with_id!(
+    mock_stacked_pane_with_cols_and_id!(
         PaneId::Terminal(crate::TerminalId::new(3)),
         Dimension::fixed(1),
         1,
+        Dimension::percent(100.0),
+        100,
         0,
         50,
         Some(3),
         mock_panes,
         1
     );
-    mock_stacked_pane_with_id!(
+    mock_stacked_pane_with_cols_and_id!(
         PaneId::Terminal(crate::TerminalId::new(4)),
         Dimension::percent(50.0),
         48,
+        Dimension::percent(100.0),
+        100,
         0,
         51,
         Some(4),
         mock_panes,
         1
     );
-    mock_stacked_pane_with_id!(
+    mock_stacked_pane_with_cols_and_id!(
         PaneId::Terminal(crate::TerminalId::new(5)),
         Dimension::fixed(1),
         1,
+        Dimension::percent(100.0),
+        100,
         0,
         99,
         Some(5),
@@ -514,30 +520,36 @@ fn combine_vertically_aligned_panes_to_stack_with_multiple_stacked_neighbors() {
         2
     );
 
-    mock_stacked_pane_with_id!(
+    mock_stacked_pane_with_cols_and_id!(
         PaneId::Terminal(crate::TerminalId::new(4)),
         Dimension::fixed(1),
         1,
+        Dimension::percent(100.0),
+        100,
         0,
         50,
         Some(4),
         mock_panes,
         1
     );
-    mock_stacked_pane_with_id!(
+    mock_stacked_pane_with_cols_and_id!(
         PaneId::Terminal(crate::TerminalId::new(5)),
         Dimension::percent(50.0),
         48,
+        Dimension::percent(100.0),
+        100,
         0,
         51,
         Some(5),
         mock_panes,
         1
     );
-    mock_stacked_pane_with_id!(
+    mock_stacked_pane_with_cols_and_id!(
         PaneId::Terminal(crate::TerminalId::new(6)),
         Dimension::fixed(1),
         1,
+        Dimension::percent(100.0),
+        100,
         0,
         99,
         Some(6),
