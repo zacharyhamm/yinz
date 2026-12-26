@@ -4,7 +4,7 @@ use super::{
     action,
     actions::bare,
     bindings,
-    format::{chords, count, plain, value},
+    format::{chords, count, plain, row_id, value},
     menu::SEPARATOR_HELP,
     message,
     plugin_lists::own_options,
@@ -114,11 +114,11 @@ fn category_page(name: &'static str, index: Rc<Index>) -> Outcome {
         if query.is_empty() {
             let items = index.items.iter().enumerate();
             let items = items.filter(|(_, item)| item.listed && item.category == name);
-            return items.map(|(item, _)| index.row(item)).collect();
+            return limited(items.collect(), RESULTS, 0, |(item, _)| index.row(item));
         }
         let found = index.find(query, Some(name));
         if !found.is_empty() {
-            return limited(found, RESULTS, row);
+            return limited(found, RESULTS, 0, row);
         }
         let elsewhere = index.find(query, None);
         if elsewhere.is_empty() {
@@ -126,7 +126,7 @@ fn category_page(name: &'static str, index: Rc<Index>) -> Outcome {
         }
         let nothing = format!("Nothing in {name}. From all settings:");
         let mut rows = vec![status("status:elsewhere", nothing)];
-        rows.extend(limited(elsewhere, RESULTS - 1, row));
+        rows.extend(limited(elsewhere, RESULTS - 1, 0, row));
         rows
     })
 }
@@ -275,7 +275,7 @@ impl Index {
         lines.extend(items(&found[exact..named]));
         lines.extend(holds.into_iter().map(Line::Category));
         lines.extend(items(&found[named..]));
-        limited(lines, RESULTS, |line| match line {
+        limited(lines, RESULTS, 0, |line| match line {
             Line::Category(row) => row,
             Line::Item(item) => self.row(item),
         })
@@ -304,8 +304,9 @@ impl Index {
             };
             let id = format!("category:{name}");
             let index = self.clone();
-            let mut row = action(&id, name, move |_, _| {
-                Ok(category_page(name, index.clone()))
+            let mut row = action(&id, name, move |host, request| {
+                let current = Index::read(host, &request, &index.kept, Some(index.clone()))?;
+                Ok(category_page(name, current))
             });
             row.cells = Some(vec![name.into(), changed, String::new(), contains.into()]);
             rows.push(row);
@@ -342,7 +343,7 @@ impl Index {
             _ => shown.set_by,
         };
         let index = self.clone();
-        let mut row = action(&plain(&shown.id), &shown.label, move |host, request| {
+        let mut row = action(&row_id(&shown.id), &shown.label, move |host, request| {
             index.open(host, item, request.scope().view)
         });
         let cells = [&shown.label, &shown.value, set_by, &shown.help];

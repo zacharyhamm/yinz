@@ -68,6 +68,134 @@ fn revisions_cover_other_clients_and_external_writes() {
 }
 
 #[test]
+fn revision_retains_shared_background_changes_after_disconnect() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut session, _screen_rx) = session(dir.path());
+    let (a, b) = (ClientId::new(1), ClientId::new(2));
+    session
+        .session_configuration
+        .set_client_runtime_configuration(a, Config::default());
+    let before = session.inspect_configuration(None).unwrap();
+    let state = &mut session.session_configuration;
+    state.set_client_runtime_configuration(b, Config::default());
+    state
+        .reconfigure_runtime_config(
+            &b,
+            r#"load_plugins { "yinz:status-bar"; }"#.into(),
+            None,
+            None,
+            &yinz_runtime::ConfigSearch::empty(),
+        )
+        .unwrap();
+    state.remove_client(b);
+    let after = session.inspect_configuration(None).unwrap();
+    assert_ne!(
+        before.clients[&a.to_string()],
+        after.clients[&a.to_string()]
+    );
+    assert_ne!(before.revision, after.revision);
+    assert_eq!(session.configuration_revision().unwrap(), after.revision);
+    let stale = Edit {
+        revision: before.revision,
+        destination: Destination::Session,
+        patches: vec![mouse(false)],
+        reset: vec![],
+        preview: false,
+    };
+    assert!(session
+        .configuration_editor(Some(stale))
+        .unwrap_err()
+        .contains("Reload"));
+}
+
+#[test]
+fn revision_tracks_themes_before_overlays_and_after_the_layout() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let (session, _screen_rx) = session(root);
+    for folder in ["first", "second", "third", "config.d", "layouts"] {
+        std::fs::create_dir(root.join(folder)).unwrap();
+    }
+    for (file, folder, prefix) in [
+        ("config.kdl", "first", ""),
+        ("config.d/extra.kdl", "second", ""),
+        ("layouts/default.kdl", "third", "layout { pane; }\n"),
+    ] {
+        std::fs::write(
+            root.join(file),
+            format!("{prefix}theme_dir {:?}\n", root.join(folder)),
+        )
+        .unwrap();
+    }
+    for name in ["first", "third"] {
+        let mut previous = session.inspect_configuration(None).unwrap();
+        for color in [7, 9] {
+            let mut definition = Config::default();
+            let mut theme = yinz_config::theme::Theme {
+                palette: Default::default(),
+                terminal: None,
+                sourced_from_external_file: false,
+            };
+            theme.palette.text_unselected.base = yinz_types::data::PaletteColor::EightBit(color);
+            definition.themes.insert(name.into(), theme);
+            std::fs::write(
+                root.join(name).join("theme.kdl"),
+                definition.to_string(false).unwrap(),
+            )
+            .unwrap();
+            let current = session.inspect_configuration(Some(name)).unwrap();
+            assert_ne!(current.revision, previous.revision);
+            assert_eq!(session.configuration_revision().unwrap(), current.revision);
+            assert_eq!(
+                session.inspect_configuration(None).unwrap().revision,
+                current.revision
+            );
+            let path = ["themes", name, "text_unselected", "base"].map(str::to_owned);
+            assert_eq!(
+                find_node(&current.saved, &path).unwrap().arguments,
+                [json!(color)]
+            );
+            previous = current;
+        }
+    }
+}
+
+#[test]
+fn revision_tracks_a_binding_that_inherits_a_non_default_tab_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let (session, _screen_rx) = session(dir.path());
+    let layouts = dir.path().join("layouts");
+    std::fs::create_dir(&layouts).unwrap();
+    std::fs::write(layouts.join("default.kdl"), "layout { pane; }").unwrap();
+    std::fs::write(
+        dir.path().join("config.kdl"),
+        r#"keybinds clear-defaults=true {
+        normal { bind "Ctrl a" { NewTab { layout "custom"; }; }; }
+    }"#,
+    )
+    .unwrap();
+    let mut revisions = std::collections::BTreeSet::new();
+    for name in ["before", "after"] {
+        std::fs::write(
+            layouts.join("custom.kdl"),
+            format!("layout {{ tab name={name:?} {{ pane; }}; }}"),
+        )
+        .unwrap();
+        let snapshot = session.inspect_configuration(None).unwrap();
+        let path = ["keybinds", "normal", r#"bind:["Ctrl a"]"#].map(str::to_owned);
+        let binding = find_node(&snapshot.saved, &path).unwrap();
+        let action = &binding.children[0];
+        assert_eq!(action.name, "NewTab");
+        assert!(action
+            .children
+            .iter()
+            .any(|node| node.name == "name" && node.arguments == [json!(name)]));
+        assert!(revisions.insert(snapshot.revision.clone()));
+        assert_eq!(snapshot.revision, session.configuration_revision().unwrap());
+    }
+}
+
+#[test]
 fn revision_checks_match_inspections_and_notice_color_changes() {
     let dir = tempfile::tempdir().unwrap();
     let (mut session, _screen_rx) = session(dir.path());

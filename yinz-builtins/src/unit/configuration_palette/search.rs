@@ -864,3 +864,23 @@ fn a_search_finds_entries_that_were_removed_and_restores_them() {
     editor.search("removed");
     assert_eq!(rows(&editor).len(), 1);
 }
+
+#[test]
+fn category_activation_rechecks_the_first_answer_before_typing() {
+    let mut editor = Editor::start(full());
+    let category = editor.handle("category:Mouse");
+    editor
+        .state
+        .clients
+        .get_mut("1")
+        .unwrap()
+        .push(mouse(json!(false)));
+    editor.state.overrides = vec![set(&["mouse_mode"], Some(mouse(json!(false))))];
+    editor.state.revision.push('+');
+    editor.execute(&category, None).unwrap();
+    let cells = &editor.view["actions"][0]["cells"];
+    assert_eq!(cells[1], "Disabled");
+    assert_eq!(cells[2], "Session");
+    editor.search("mo");
+    assert_eq!(editor.table()[0][1], "Disabled");
+}

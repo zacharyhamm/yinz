@@ -1263,7 +1263,34 @@ pub struct Disk {
     /// The default layout, which can set options too. `None` if it cannot be read, which
     /// [`Self::preview`] reports.
     layout: Option<crate::layout::StringifiedLayout>,
-    theme_files: std::collections::BTreeMap<std::path::PathBuf, String>,
+    theme_files: BTreeMap<std::path::PathBuf, String>,
+    tab_actions: Vec<String>,
+}
+
+/// A NewTab action can inherit its name and focus from another layout. Keep the
+/// actual editor spelling, in stable binding and menu order, without building a snapshot.
+fn tab_actions(config: &Config) -> Vec<String> {
+    use yinz_types::input::actions::Action;
+    let bindings = config
+        .keybinds
+        .0
+        .iter()
+        .flat_map(|(mode, keys)| {
+            keys.iter()
+                .map(move |(key, actions)| ((mode, key), actions))
+        })
+        .collect::<BTreeMap<_, _>>();
+    let menus = config.context_menu.items().iter().map(|item| &item.actions);
+    bindings
+        .into_values()
+        .chain(menus)
+        .flatten()
+        .filter(|action| matches!(action, Action::NewTab { .. }))
+        .map(|action| match crate::kdl::action::to_kdl(action) {
+            Ok(node) => node.to_string(),
+            Err(_) => format!("{action:?}"),
+        })
+        .collect()
 }
 
 fn disk_failure(
@@ -1337,36 +1364,49 @@ impl Disk {
             };
             files.insert(path, text);
         }
-        // The dir is explicit, so the search is never consulted.
-        let search = yinz_runtime::ConfigSearch::empty();
-        let configured = Config::load_with(config_path, Some(&dir), false, mode, &search)
+        let (configured, primary_themes) = Config::load_layers(config_path, Some(&dir), mode)
             .map_err(|error| disk_failure(mode, "load", &dir, error))?;
+        let layout_dir = crate::config::configured_layout_dir(None, &configured, Some(dir.clone()));
         let layout = crate::layout::stringified_from_path_or_default_with(
             configured.options.default_layout.as_ref(),
-            crate::config::configured_layout_dir(None, &configured, Some(dir.clone())),
+            layout_dir.clone(),
             mode,
         )
         .ok();
-        let theme_dir = configured
-            .options
-            .theme_dir
-            .unwrap_or_else(|| dir.join("themes"));
-        let mut theme_files = std::collections::BTreeMap::new();
-        match std::fs::read_dir(&theme_dir) {
-            Ok(entries) => {
-                for entry in entries {
-                    let path = entry
-                        .map_err(|e| WriteFailure::input("read", &theme_dir, e))?
-                        .path();
-                    if path.extension().and_then(|v| v.to_str()) == Some("kdl") {
-                        let source =
-                            read(&path).map_err(|e| WriteFailure::input("read", &path, e))?;
-                        theme_files.insert(path, source);
-                    }
-                }
+        let configured = match &layout {
+            Some((path, source, _)) => {
+                Config::from_kdl_with(source, Some(configured), mode, layout_dir.as_deref())
+                    .map_err(|error| {
+                        disk_failure(mode, "layout", std::path::Path::new(path), error)
+                    })?
             },
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {},
-            Err(e) => return Err(WriteFailure::input("read", &theme_dir, e)),
+            None => configured,
+        };
+        let tab_actions = tab_actions(&configured);
+        // Preview merges external themes before the overlays and again after the layout.
+        let mut theme_files = BTreeMap::new();
+        let directories = [primary_themes, configured.options.theme_dir]
+            .map(|path| path.unwrap_or_else(|| dir.join("themes")));
+        for theme_dir in directories
+            .iter()
+            .collect::<std::collections::BTreeSet<_>>()
+        {
+            match std::fs::read_dir(theme_dir) {
+                Ok(entries) => {
+                    for entry in entries {
+                        let path = entry
+                            .map_err(|e| WriteFailure::input("read", theme_dir, e))?
+                            .path();
+                        if path.extension().and_then(|v| v.to_str()) == Some("kdl") {
+                            let source =
+                                read(&path).map_err(|e| WriteFailure::input("read", &path, e))?;
+                            theme_files.insert(path, source);
+                        }
+                    }
+                },
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {},
+                Err(e) => return Err(WriteFailure::input("read", theme_dir, e)),
+            }
         }
         Ok(Self {
             overlay,
@@ -1374,6 +1414,7 @@ impl Disk {
             primary,
             layout,
             theme_files,
+            tab_actions,
         })
     }
 

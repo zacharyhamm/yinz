@@ -241,7 +241,17 @@ pub(super) fn clip_marked(text: &str, chars: usize) -> String {
     format!("{shown}…")
 }
 
-/// One line of plain text for a table cell or an ID.
+/// IDs must be single-line, but clipping them like labels can merge distinct entries.
+/// Reserve a prefix for escaped IDs so a literal escape sequence stays distinct too.
+pub(super) fn row_id(id: &str) -> String {
+    if id.starts_with('#') || id.contains(char::is_control) || id.trim().is_empty() {
+        format!("#{id:?}")
+    } else {
+        id.to_owned()
+    }
+}
+
+/// One line of plain text for a table cell.
 pub(super) fn plain(text: &str) -> String {
     clip(&single_line(text), LABEL_CHARS).to_owned()
 }

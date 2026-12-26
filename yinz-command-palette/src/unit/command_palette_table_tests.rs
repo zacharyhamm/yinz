@@ -5,6 +5,10 @@ use super::tests::{entry, footer, key, rendered_lines, SURFACE};
 use super::*;
 use yinz_types::configuration::CATEGORIES;
 
+thread_local! {
+    pub(super) static WRAPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// A help text of the greatest length.
 const LONGEST: &str =
     "Draw a border around each pane, even around the only pane of a tab, unless a layout hides it. Always";
@@ -108,6 +112,35 @@ fn a_table_shows_its_title_and_explains_the_highlighted_row() {
     let shown = rendered_lines(&palette, &layout).join("\n");
     assert!(shown.contains("Explanation 0 says"), "{shown}");
     assert!(footer(&palette, &layout).contains("│1/60  "));
+}
+
+#[test]
+fn wrapped_table_rows_on_a_short_surface_only_rewrap_the_visible_clip() {
+    let names: Vec<_> = (0..60).map(|i| format!("Setting {i}")).collect();
+    let rows: Vec<_> = names
+        .iter()
+        .map(|name| [name.as_str(), "Enabled", "Saved", LONGEST])
+        .collect();
+    let mut palette = table(&rows);
+    let short = surface(120, 7);
+    palette.layout(short);
+    assert!(palette
+        .frame
+        .column_fit
+        .lines
+        .values()
+        .all(|row| row.len() > 1));
+    for i in 1..5 {
+        WRAPS.set(0);
+        key(&mut palette, BareKey::Down);
+        let layout = palette.layout(short);
+        assert_eq!(WRAPS.get(), 1, "only the header wraps during layout");
+        let shown = rendered_lines(&palette, &layout).join("\n");
+        assert!(
+            shown.contains(&format!("Setting {i}")) && shown.contains('…'),
+            "{shown}"
+        );
+    }
 }
 
 #[test]

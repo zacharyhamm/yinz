@@ -2294,6 +2294,8 @@ impl CommandPalette {
     }
 
     fn table_lines(&self, cells: &[String], width: usize, max_lines: usize) -> Vec<MdLine> {
+        #[cfg(test)]
+        table_tests::WRAPS.set(table_tests::WRAPS.get() + 1);
         let (shown, gap) = self.table_columns(width);
         // An explanation steps back behind the row that it explains.
         let quiet = self.explaining_column();
@@ -2333,15 +2335,22 @@ impl CommandPalette {
             .collect()
     }
 
+    fn cached_lines(&self, index: usize, width: usize) -> Option<&[MdLine]> {
+        let fit = &self.frame.column_fit;
+        if fit.width != width {
+            return None;
+        }
+        let entry = &self.frame.entries[self.frame.matches[index]];
+        fit.lines.get(&entry.id).map(Vec::as_slice)
+    }
+
     fn entry_lines(&self, index: usize, width: usize, max_lines: usize) -> Cow<'_, [MdLine]> {
         use unicode_width::UnicodeWidthStr;
         let entry = &self.frame.entries[self.frame.matches[index]];
         if !self.frame.columns.is_empty()
             && let Some(cells) = self.frame.table_cells.get(&entry.id)
         {
-            let fit = &self.frame.column_fit;
-            if fit.width == width
-                && let Some(lines) = fit.lines.get(&entry.id)
+            if let Some(lines) = self.cached_lines(index, width)
                 && lines.len() <= max_lines
             {
                 return Cow::Borrowed(lines);
@@ -2472,7 +2481,12 @@ impl CommandPalette {
             .flat_map(|row| {
                 if let ResultRow::Entry(index, _) = row {
                     let max_lines = self.entry_line_limit(index, capacity);
-                    (0..self.entry_lines(index, width, max_lines).len())
+                    // Only drawing a visible clipped row needs the new ellipsis.
+                    let height = self.cached_lines(index, width).map_or_else(
+                        || self.entry_lines(index, width, max_lines).len(),
+                        |lines| lines.len().min(max_lines),
+                    );
+                    (0..height)
                         .map(|line| ResultRow::Entry(index, line))
                         .collect()
                 } else {

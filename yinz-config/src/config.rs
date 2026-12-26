@@ -1042,13 +1042,7 @@ impl Config {
             return Config::from_default_assets();
         }
         let config_dir = resolve_config_dir(config_dir, search);
-        Self::load_layers(
-            config_path,
-            config_dir.as_deref(),
-            mode,
-            mode.reader(),
-            None,
-        )
+        Self::load_layers(config_path, config_dir.as_deref(), mode).map(|(config, _)| config)
     }
 
     /// Read the saved layers using regular files. I/O errors that could affect the
@@ -1060,24 +1054,16 @@ impl Config {
     ) -> ConfigResult {
         let mode = ConfigRead::Saved;
         let config_dir = resolve_config_dir(config_dir, search);
-        Self::load_layers(
-            config_path,
-            config_dir.as_deref(),
-            mode,
-            mode.reader(),
-            None,
-        )
+        Self::load_layers(config_path, config_dir.as_deref(), mode).map(|(config, _)| config)
     }
 
-    /// `config_dir` is the session's resolved config dir: the explicit one, else the
-    /// discovered one (see [`resolve_config_dir`]).
-    fn load_layers(
+    /// Also return the theme directory before overlays. The editor loads themes at that
+    /// point, even if an overlay or the default layout later selects another directory.
+    pub(crate) fn load_layers(
         config_path: Option<&Path>,
         config_dir: Option<&Path>,
         mode: ConfigRead,
-        read_main: impl FnOnce(&Path) -> io::Result<String>,
-        managed_file: Option<&mut Option<ManagedConfigRevision>>,
-    ) -> ConfigResult {
+    ) -> Result<(Config, Option<PathBuf>), ConfigError> {
         let default_path;
         let main = match (config_path, config_dir) {
             (Some(path), _) => Some(path),
@@ -1088,9 +1074,34 @@ impl Config {
             },
             (None, None) => None,
         };
-        Self::read_selected_layers(main, config_dir, None, mode, read_main, managed_file)?
-            .0
-            .resolve_repositories_in(config_path, config_dir)
+        let mut config = Self::read_primary(main, config_dir, mode, mode.reader())?;
+        let theme_dir = config.options.theme_dir.clone();
+        let overlay_dir = home::get_config_overlay_dir(config_dir.map(Path::to_path_buf));
+        config.load_overlay_dir(overlay_dir.as_deref(), mode, None)?;
+        Ok((
+            config.resolve_repositories_in(config_path, config_dir)?,
+            theme_dir,
+        ))
+    }
+
+    fn read_primary(
+        main: Option<&Path>,
+        config_dir: Option<&Path>,
+        mode: ConfigRead,
+        read_main: impl FnOnce(&Path) -> io::Result<String>,
+    ) -> ConfigResult {
+        let mut config = Config::from_default_assets()?;
+        if let Some(path) = main {
+            let (layered, _) = Config::read_config_layer(
+                path,
+                Some(config),
+                mode,
+                read_main,
+                home::get_layout_dir(config_dir.map(Path::to_path_buf)).as_deref(),
+            )?;
+            config = layered;
+        }
+        Ok(config)
     }
 
     fn read_selected_layers<'a>(
@@ -1106,17 +1117,7 @@ impl Config {
         // `/somewhere/config.d`.
         let overlay_dir = home::get_config_overlay_dir(config_dir.map(Path::to_path_buf));
 
-        let mut config = Config::from_default_assets()?;
-        if let Some(path) = main {
-            let (layered, _) = Config::read_config_layer(
-                path,
-                Some(config),
-                mode,
-                read_main,
-                home::get_layout_dir(config_dir.map(Path::to_path_buf)).as_deref(),
-            )?;
-            config = layered;
-        }
+        let mut config = Self::read_primary(main, config_dir, mode, read_main)?;
         let Some(site) = site_dir else {
             config.load_overlay_dir(overlay_dir.as_deref(), mode, managed_file)?;
             return Ok((config, config_dir));

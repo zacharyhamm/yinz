@@ -2,8 +2,8 @@
 
 use super::{
     action,
-    format::{display, plain},
-    search::{limited, Query, Searched},
+    format::{display, plain, row_id},
+    search::{action_bytes, limited, Query, Searched},
     RESULTS,
 };
 use std::{cell::RefCell, rc::Rc};
@@ -82,7 +82,7 @@ impl Row {
         searched: Searched,
         run: impl Fn(&mut Host<'_>, Request) -> Response + 'static,
     ) -> Self {
-        let mut choice = action(&plain(id), cells.first().unwrap_or(&""), run);
+        let mut choice = action(&row_id(id), cells.first().unwrap_or(&""), run);
         choice.cells = Some(cells.iter().map(|cell| plain(cell)).collect());
         Self {
             place: Place::Entry,
@@ -212,14 +212,18 @@ fn list_with_rows(
                     ranked.filter_map(|(index, row)| Some((query.rank(&row.searched)?, index)));
                 let mut found: Vec<_> = ranked.collect();
                 found.sort_unstable();
-                return limited(found, RESULTS, |(_, index)| rows[index].choice.clone());
+                return limited(found, RESULTS, 0, |(_, index)| rows[index].choice.clone());
             }
             let all = |place| rows.iter().filter(move |row| row.place == place);
             let entries: Vec<_> = all(Place::Entry).chain(all(Place::Removed)).collect();
-            let commands = all(Place::Top).count() + all(Place::Bottom).count();
-            let entries = limited(entries, RESULTS - commands.min(RESULTS), |row| {
-                row.choice.clone()
-            });
+            let commands = all(Place::Top).chain(all(Place::Bottom));
+            let reserved = commands.clone().map(|row| action_bytes(&row.choice)).sum();
+            let entries = limited(
+                entries,
+                RESULTS.saturating_sub(commands.count()),
+                reserved,
+                |row| row.choice.clone(),
+            );
             let choice = |row: &Row| row.choice.clone();
             all(Place::Top)
                 .map(choice)

@@ -2,7 +2,7 @@
 
 use super::action;
 use yinz_plugin_sdk::{
-    palette::{Choice, Outcome, Values},
+    palette::{Choice, Outcome, Values, MAX_DISPLAY_BYTES},
     types::data::{KeyModifier, KeyWithModifier},
 };
 
@@ -231,15 +231,48 @@ fn split_chords(text: &str) -> Vec<String> {
     parts
 }
 
-/// At most `limit` rows. The last one counts those that do not fit.
-pub(super) fn limited<T>(found: Vec<T>, limit: usize, row: impl Fn(T) -> Choice) -> Vec<Choice> {
+/// Upper bound for a configuration row in compact JSON. These choices have no
+/// aliases or resolved errors. Allow for field names, punctuation, status, four
+/// cells and a palette handle with a 20-digit serial. Text is already sanitized.
+pub(super) fn action_bytes(choice: &Choice) -> usize {
+    let strings = [&choice.id, &choice.label, &choice.description]
+        .into_iter()
+        .chain(choice.cells.iter().flatten());
+    160 + strings
+        .map(|s| {
+            s.len()
+                + s.bytes()
+                    .filter(|b| matches!(b, b'"' | b'\\' | b'\n' | b'\t'))
+                    .count()
+        })
+        .sum::<usize>()
+}
+
+/// Leave room for the page title, static help, columns, source and narrowing hint.
+/// The caller reserves the commands that must stay above and below the entries.
+pub(super) fn limited<T>(
+    found: Vec<T>,
+    limit: usize,
+    reserved: usize,
+    row: impl Fn(T) -> Choice,
+) -> Vec<Choice> {
+    let mut bytes = (MAX_DISPLAY_BYTES - 8192).saturating_sub(reserved);
     let count = found.len();
-    if count <= limit {
-        return found.into_iter().map(row).collect();
+    let mut rows = Vec::with_capacity(limit.min(count));
+    for item in found.into_iter().take(limit) {
+        let choice = row(item);
+        let Some(left) = bytes.checked_sub(action_bytes(&choice)) else {
+            break;
+        };
+        bytes = left;
+        rows.push(choice);
     }
-    let shown = limit.saturating_sub(1);
+    if rows.len() == count || limit == 0 {
+        return rows;
+    }
+    rows.truncate(limit - 1);
+    let shown = rows.len();
     let text = format!("Showing {shown} of {count}. Type more to narrow.");
-    let mut rows: Vec<_> = found.into_iter().take(shown).map(row).collect();
     rows.push(status("status:more", text));
     rows
 }

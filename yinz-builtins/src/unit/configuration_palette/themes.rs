@@ -763,3 +763,86 @@ fn a_base_is_chosen_by_name_only() {
     assert_eq!(editor.view["columns"].as_array().unwrap().len(), 1);
     assert_eq!(editor.table(), [["mine"], ["other"]]);
 }
+
+#[test]
+fn a_vanished_theme_cannot_open_a_setting_or_color_form() {
+    let mut state = two();
+    state.catalog = vec![ConfigurationSetting {
+        kind: "theme".into(),
+        ..setting("theme")
+    }];
+    let mut editor = Editor::open(state, "themes");
+    editor.choose("theme:other");
+    let actions = [editor.handle("use"), editor.handle("text_unselected")];
+    editor.state.clients.get_mut("1").unwrap()[1]
+        .children
+        .remove(0);
+    editor.state.revision.push('+');
+    for action in actions {
+        let error = editor.execute(&action, None).unwrap_err();
+        assert!(
+            error.contains("other is gone") && error.contains("theme list"),
+            "{error}"
+        );
+    }
+    assert!(editor.writes.is_empty());
+}
+
+#[test]
+fn a_refused_theme_preview_never_promises_a_reset_or_allows_a_write() {
+    let mut state = two();
+    state.managed = vec![vec!["themes".into(), "other".into()]];
+    let mut editor = Editor::open(state, "themes");
+    let theme = editor.handle("theme:other");
+    editor.refusals = ["Missing plugin".into(), "Missing plugin".into()].into();
+    editor.execute(&theme, None).unwrap();
+    let rows = editor.view["actions"].as_array().unwrap();
+    let retry = rows
+        .iter()
+        .find(|row| row["id"] == "forget")
+        .unwrap()
+        .clone();
+    assert_eq!(retry["label"], "Retry theme preview…");
+    assert!(editor.execute(&retry["handle"], None).is_err());
+    assert!(editor.writes.is_empty());
+    editor.execute(&retry["handle"], None).unwrap();
+    assert_eq!(editor.question(), "Remove the theme other?");
+    assert!(editor.description().contains("all its colors"));
+    editor.refusals.push_back("Missing plugin".into());
+    assert!(editor.try_submit(json!({})).is_err());
+    assert!(editor.writes.is_empty());
+    editor.approve();
+    assert_eq!(editor.written().reset, [["themes", "other"]]);
+}
+
+#[test]
+fn changed_theme_removal_and_usage_require_new_confirmation() {
+    let mut state = two();
+    state.managed = vec![vec!["themes".into(), "other".into()]];
+    let mut editor = Editor::open(state, "themes");
+    editor.file = vec![section("themes", vec![theme("other", [7, 7, 7])])];
+    editor.choose_all(&["theme:other", "forget"]);
+    assert_eq!(editor.question(), "Forget saved changes to other?");
+    editor.file.clear();
+    editor.approve();
+    assert!(editor.writes.is_empty());
+    assert_eq!(editor.question(), "Remove the theme other?");
+    assert!(editor.description().contains("all its colors"));
+    editor.state.clients.get_mut("2").unwrap()[0].arguments = vec![json!("other")];
+    editor.state.revision.push('+');
+    editor.approve();
+    assert!(editor.writes.is_empty());
+    assert!(editor.description().contains("falls back"));
+    editor.approve();
+    assert_eq!(editor.written().reset, [["themes", "other"]]);
+}
+
+#[test]
+fn matching_saved_colors_clear_the_theme_save_offer_on_refresh() {
+    let mut editor = session_theme("new");
+    assert!(editor.offers("keep"));
+    editor.state.saved[1].children.push(theme("new", [1, 2, 3]));
+    editor.state.revision.push('+');
+    editor.search("");
+    assert!(!editor.offers("keep"));
+}

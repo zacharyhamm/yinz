@@ -2006,3 +2006,57 @@ fn a_question_mentions_the_order_only_where_it_means_something() {
     assert_eq!(shown("overlay_tab_plugins"), "in the order a, b");
     assert_eq!(shown("env"), "a, b");
 }
+
+#[test]
+fn save_section_rechecks_the_changes_before_showing_the_summary() {
+    let sizes = |value| section("plugin_text_sizes", vec![variable("yinz:link", value)]);
+    let state = layers(sizes("60%"), sizes("60%"), sizes("70%"));
+    let mut editor = Editor::open(state, "plugin_text_sizes");
+    let keep = editor.handle("keep");
+    editor.state.clients.insert("1".into(), vec![sizes("80%")]);
+    editor.state.revision.push('+');
+    editor.execute(&keep, None).unwrap();
+    assert_eq!(editor.description(), "~ yinz:link: 70% → 80%");
+    editor.apply(PERMANENT);
+    assert_eq!(
+        editor.question(),
+        "This change also replaces these values. Continue?"
+    );
+    assert!(editor.description().contains("client 2: 60%"));
+    editor.approve();
+    assert_eq!(editor.state.saved, [sizes("80%")]);
+}
+
+#[test]
+fn variables_with_the_same_clipped_id_open_distinct_forms() {
+    let names = ["X", "Y"].map(|suffix| format!("{}{suffix}", "A".repeat(171)));
+    let variables = names.iter().map(|name| variable(name, name)).collect();
+    let mut editor = Editor::open(with("env", variables), "env");
+    let actions = editor.view["actions"].as_array().unwrap().clone();
+    for name in names {
+        let id = format!("variable:{name}");
+        let row = actions.iter().find(|row| row["id"] == id).unwrap();
+        editor.execute(&row["handle"], None).unwrap();
+        assert_eq!(editor.field("name")["initialValue"], name);
+        editor.esc();
+        assert_eq!(editor.search(&name), [id]);
+    }
+}
+
+#[test]
+fn large_variable_tables_leave_room_for_commands_and_narrowing() {
+    let name = |i| format!("V{i:02}{}", "𐐀".repeat(177));
+    let value = "𐐀".repeat(180);
+    let entries = (0..96).map(|i| variable(&name(i), &value)).collect();
+    let mut editor = Editor::open(with("env", entries), "env");
+    let initial = editor.view["actions"].as_array().unwrap();
+    for id in ["add", "advanced", "status:more"] {
+        assert!(initial.iter().any(|row| row["id"] == id));
+    }
+    let target = format!("variable:{}", name(95));
+    assert!(initial.iter().all(|row| row["id"] != target));
+    assert!(editor.search("V").contains(&"status:more".to_owned()));
+    assert_eq!(editor.search("V95"), [target.as_str()]);
+    editor.choose(&target);
+    assert_eq!(editor.field("name")["initialValue"], name(95));
+}

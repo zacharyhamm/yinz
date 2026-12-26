@@ -320,6 +320,8 @@ impl SessionConfiguration {
         if let Some(config) = &self.detached_runtime_config {
             hash_configuration(config, &mut hash);
         }
+        // Shared declarations, clear-defaults and aliases outlive the client that set them.
+        format!("{:?}", self.background_plugins).hash(&mut hash);
         format!("{:?}", self.runners).hash(&mut hash);
         format!("{:?}", self.editor_overrides).hash(&mut hash);
         format!("{:016x}", hash.finish())

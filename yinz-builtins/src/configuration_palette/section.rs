@@ -589,12 +589,19 @@ impl Opened {
         if self.draft.permanent_only() || unsaved.is_empty() {
             return Ok(None);
         }
-        let opened = self.clone();
+        let site = self.site.clone();
         Ok(Some(Row::bottom(
             "keep",
             KEEP,
             "Save this whole section as the session has it now.",
-            move |_, request| show(opened.save_form(&unsaved, request.scope().view)),
+            move |host, request| {
+                let opened = site.open(host, request.scope().view)?;
+                let changes = opened.against_saved()?;
+                if changes.is_empty() {
+                    return Err(message("There are no longer any session changes to save."));
+                }
+                show(opened.save_form(&changes, opened.to))
+            },
         )))
     }
 
