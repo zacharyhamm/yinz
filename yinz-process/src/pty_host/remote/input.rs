@@ -4,6 +4,10 @@
 //! waits. The thread that reads the session's frames must not do that: a close, a signal, a resize
 //! or the end of the connection would wait behind the input. So it only queues here, and a thread
 //! of its own writes.
+//!
+//! A server with a window has to be told what was written, on the wire that carries the pane's
+//! output. On a slow link that wire can be busy for seconds, so another thread does the telling:
+//! what is typed next must not wait for output to drain.
 
 use std::collections::VecDeque;
 use std::io::Write;
@@ -39,8 +43,10 @@ const HUNG_UP_INTERVAL: Duration = Duration::from_millis(50);
 /// is left at once.
 pub(super) struct InputWriter {
     queue: Arc<InputQueue>,
-    /// Set for a server that keeps to [`INPUT_WINDOW`], which is told how much was written.
-    report_to: Option<Wire>,
+    /// Whether the server keeps to [`INPUT_WINDOW`].
+    windowed: bool,
+    /// Tells such a server how much was written. The only one here that waits for the wire.
+    reporter: Option<JoinHandle<()>>,
     /// Wakes the thread while it waits for the terminal. It never carries a byte: closing it is
     /// the signal.
     stop: Option<UnixStream>,
@@ -65,6 +71,10 @@ struct State {
     stopping: Option<Instant>,
     /// The terminal has failed. Whatever comes is dropped.
     broken: bool,
+    /// Written or dropped, and not yet reported to a server with a window.
+    unreported: usize,
+    /// Nothing more will be written, so what is unreported is the last of it.
+    finished: bool,
 }
 
 impl InputQueue {
@@ -97,34 +107,44 @@ impl InputWriter {
             .context("failed to prepare a remote pane's terminal for input")?;
         let (stop, stopped) =
             UnixStream::pair().context("failed to create a remote pane's input stop signal")?;
-        let queue = Arc::new(InputQueue::default());
-        let report_to = windowed.then(|| wire.clone());
+        // Dropped if a thread cannot start, which ends the other one.
+        let mut input = Self {
+            queue: Arc::new(InputQueue::default()),
+            windowed,
+            reporter: None,
+            stop: Some(stop),
+            thread: None,
+            session: session.clone(),
+            generation,
+        };
+        if windowed {
+            let (queue, wire) = (input.queue.clone(), wire.clone());
+            input.reporter = Some(
+                std::thread::Builder::new()
+                    .name("remote-pane-input-report".to_owned())
+                    .spawn(move || report_written(&queue, &wire))
+                    .context("failed to start a remote pane's input report thread")?,
+            );
+        }
         let writer = Writer {
-            queue: queue.clone(),
+            queue: input.queue.clone(),
             session: session.clone(),
             generation,
             stopped,
-            report_to: report_to.clone(),
-            unreported: 0,
         };
-        let thread = std::thread::Builder::new()
-            .name("remote-pane-input".to_owned())
-            .spawn(move || writer.run())
-            .context("failed to start a remote pane's input thread")?;
-        Ok(Self {
-            queue,
-            report_to,
-            stop: Some(stop),
-            thread: Some(thread),
-            session: session.clone(),
-            generation,
-        })
+        input.thread = Some(
+            std::thread::Builder::new()
+                .name("remote-pane-input".to_owned())
+                .spawn(move || writer.run())
+                .context("failed to start a remote pane's input thread")?,
+        );
+        Ok(input)
     }
 
     /// Queue input behind what is there. Waits only for a server without a window.
     pub(super) fn push(&self, mut bytes: Vec<u8>) -> Result<Queued> {
         let mut state = self.queue.lock();
-        if self.report_to.is_some() && state.queued + bytes.len() > INPUT_WINDOW && !state.broken {
+        if self.windowed && state.queued + bytes.len() > INPUT_WINDOW && !state.broken {
             return Err(anyhow!(
                 "a server sent {} bytes of input beyond its window",
                 state.queued + bytes.len() - INPUT_WINDOW
@@ -137,8 +157,9 @@ impl InputWriter {
                     bytes.len(),
                     self.session.token
                 );
-                drop(state);
-                self.report_dropped(bytes.len());
+                // Keeps the window of the server open although its input goes nowhere.
+                state.unreported += bytes.len();
+                self.queue.changed.notify_all();
                 return Ok(Queued::Yes);
             }
             let room = UNWINDOWED_CAPACITY.saturating_sub(state.queued);
@@ -164,21 +185,9 @@ impl InputWriter {
         Ok(Queued::Yes)
     }
 
-    /// Keep the window of a server open although its input goes nowhere.
-    fn report_dropped(&self, bytes: usize) {
-        if let Some(wire) = &self.report_to {
-            let bytes = bytes as u64;
-            let _ = send(wire, &BrokerToServerMsg::InputWritten { bytes });
-        }
-    }
-
     /// Stop writing, and return once nothing more can reach the pane. Input that the terminal does
     /// not take within `grace` is discarded, and counted in the log.
-    pub(super) fn stop(mut self, grace: Duration) {
-        self.finish(grace);
-    }
-
-    fn finish(&mut self, grace: Duration) {
+    pub(super) fn stop(&mut self, grace: Duration) {
         let Some(thread) = self.thread.take() else {
             return;
         };
@@ -201,6 +210,21 @@ impl InputWriter {
         }
     }
 
+    /// Return once the server has been told of everything that was written, which can take as long
+    /// as the wire is busy. Only for a writer that has been stopped.
+    pub(super) fn finish_reports(mut self) {
+        self.queue.lock().finished = true;
+        self.queue.changed.notify_all();
+        if let Some(reporter) = self.reporter.take()
+            && reporter.join().is_err()
+        {
+            log::error!(
+                "the input report thread of remote pane {} died",
+                self.session.token
+            );
+        }
+    }
+
     #[cfg(test)]
     pub(super) fn queued(&self) -> usize {
         self.queue.lock().queued
@@ -209,7 +233,14 @@ impl InputWriter {
 
 impl Drop for InputWriter {
     fn drop(&mut self) {
-        self.finish(Duration::ZERO);
+        self.stop(Duration::ZERO);
+        // Nobody waits for the last report, and the thread may be waiting for the wire. It holds
+        // nothing else, and a write there has a time limit.
+        let mut state = self.queue.lock();
+        state.unreported = 0;
+        state.finished = true;
+        drop(state);
+        self.queue.changed.notify_all();
     }
 }
 
@@ -218,8 +249,6 @@ struct Writer {
     session: Arc<PaneSession>,
     generation: u64,
     stopped: UnixStream,
-    report_to: Option<Wire>,
-    unreported: usize,
 }
 
 enum Written {
@@ -231,7 +260,7 @@ enum Written {
 }
 
 impl Writer {
-    fn run(mut self) {
+    fn run(self) {
         loop {
             let mut state = self.queue.lock();
             while state.chunks.is_empty() && state.stopping.is_none() {
@@ -264,33 +293,31 @@ impl Writer {
                     state.chunks.clear();
                     state.offset = 0;
                     state.broken = true;
-                    self.queue.changed.notify_all();
+                    state.unreported += dropped;
                     drop(state);
+                    self.queue.changed.notify_all();
                     log::warn!(
                         "dropped {dropped} bytes of input to remote pane {}: {error}",
                         self.session.token
                     );
-                    self.report(dropped, true);
                     return;
                 },
             }
             state.queued -= taken;
+            state.unreported += taken;
             state.offset = offset + taken;
             if state.offset == chunk.len() {
                 state.offset = 0;
             } else {
                 state.chunks.push_front(chunk);
             }
-            let idle = state.chunks.is_empty();
             let stopping = state.stopping;
             drop(state);
             self.queue.changed.notify_all();
-            self.report(taken, idle);
             if taken == 0 && !self.wait_for_room(stopping) {
                 break;
             }
         }
-        self.report(0, true);
     }
 
     /// Write what the terminal takes right now, unless the pane has gone to another connection.
@@ -355,19 +382,31 @@ impl Writer {
         }
         true
     }
+}
 
-    fn report(&mut self, bytes: usize, now: bool) {
-        self.unreported += bytes;
-        let Some(wire) = &self.report_to else {
-            return;
-        };
-        if self.unreported == 0 || (!now && self.unreported < REPORT_EVERY) {
+/// Tell the server on `wire` how much of its input was written, until there is no more to come.
+/// While the wire is busy, the count adds up.
+fn report_written(queue: &InputQueue, wire: &Wire) {
+    loop {
+        let mut state = queue.lock();
+        while !state.finished
+            && (state.unreported == 0 || (state.unreported < REPORT_EVERY && state.queued > 0))
+        {
+            state = queue
+                .changed
+                .wait(state)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+        let bytes = std::mem::take(&mut state.unreported) as u64;
+        drop(state);
+        // Only once it is finished.
+        if bytes == 0 {
             return;
         }
-        let bytes = std::mem::take(&mut self.unreported) as u64;
         // A wire that fails is closed, which the control pump notices.
         if let Err(error) = send(wire, &BrokerToServerMsg::InputWritten { bytes }) {
             log::debug!("could not report written input: {error:#}");
+            return;
         }
     }
 }

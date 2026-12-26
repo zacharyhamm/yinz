@@ -84,7 +84,7 @@ fn numbered(bytes: usize) -> Vec<u8> {
 #[test]
 fn a_slow_program_gets_all_of_a_long_paste_in_order() {
     let mut pane = pane();
-    let writer = pane.writer(false);
+    let mut writer = pane.writer(false);
     let sent = numbered(3 << 20);
     let most_queued = std::thread::scope(|scope| {
         let (sent, writer) = (&sent, &writer);
@@ -149,11 +149,79 @@ fn a_server_with_a_window_hears_of_every_written_byte() {
     drop(writer);
 }
 
+impl Pane {
+    /// Wait for `wanted` to reach the program.
+    fn expect(&mut self, wanted: &[u8]) {
+        let mut arrived = Vec::new();
+        while arrived.len() < wanted.len() {
+            assert!(
+                readable(&self.slave, yinz_test_support::default_timeout()),
+                "only {arrived:?} arrived"
+            );
+            arrived.extend(self.arrived());
+        }
+        assert_eq!(arrived, wanted);
+    }
+
+    /// The input that the session is told of before its connection ends or falls silent.
+    fn reported(&mut self) -> u64 {
+        self.peer
+            .set_read_timeout(Some(Duration::from_millis(200)))
+            .unwrap();
+        let mut reported = 0;
+        while let Ok(Some(frame)) = protocol::read_frame(&mut self.peer) {
+            match frame.decode_control().unwrap() {
+                BrokerToServerMsg::InputWritten { bytes } => reported += bytes,
+                other => panic!("{other:?}"),
+            }
+        }
+        reported
+    }
+}
+
+/// On a slow link, output that is being sent has the wire for seconds. Ctrl-C must not wait for it.
+#[test]
+fn typing_does_not_wait_for_a_wire_that_is_busy_with_output() {
+    let mut pane = pane();
+    let mut writer = pane.writer(true);
+    let wire = pane.wire.clone();
+    let output = wire.lock().unwrap();
+    for key in [b"a", b"b", b"\x03"] {
+        writer.push(key.to_vec()).unwrap();
+        pane.expect(key);
+    }
+    // Nor does the end of the pane, or input for a terminal that has failed.
+    writer.stop(Duration::ZERO);
+    writer.queue.lock().broken = true;
+    writer.push(b"lost".to_vec()).unwrap();
+    drop(writer);
+    drop(output);
+}
+
+/// The session takes what it is not told of for lost, and says so to the user.
+#[test]
+fn a_session_that_gives_the_pane_back_hears_of_all_that_was_written() {
+    let mut pane = pane();
+    let mut writer = pane.writer(true);
+    let wire = pane.wire.clone();
+    let output = wire.lock().unwrap();
+    writer.push(vec![b'o'; 200_000]).unwrap();
+    writer.stop(Duration::from_millis(100));
+    let written = 200_000 - writer.queued() as u64;
+    assert!(written > 0 && written < 200_000, "{written}");
+    std::thread::scope(|scope| {
+        let reporting = scope.spawn(|| writer.finish_reports());
+        drop(output);
+        reporting.join().unwrap();
+    });
+    assert_eq!(pane.reported(), written);
+}
+
 /// What is left over must not turn up in front of what the next owner types.
 #[test]
 fn nothing_is_written_once_a_connection_is_done_with_the_pane() {
     let mut pane = pane();
-    let writer = pane.writer(false);
+    let mut writer = pane.writer(false);
     writer.push(vec![b'o'; 200_000]).unwrap();
     let stopping = Instant::now();
     writer.stop(Duration::from_millis(100));
@@ -178,7 +246,7 @@ fn a_replaced_connection_writes_nothing_more() {
         let waiting = scope.spawn(|| old.push(vec![b'o'; UNWINDOWED_CAPACITY]));
         let (next_wire, _next) = wire();
         let generation = pane.session.attach(next_wire.clone(), None);
-        let next = InputWriter::start(&pane.session, generation, &next_wire, false).unwrap();
+        let mut next = InputWriter::start(&pane.session, generation, &next_wire, false).unwrap();
         next.push(b"new".to_vec()).unwrap();
         assert_eq!(waiting.join().unwrap().unwrap(), Queued::Superseded);
         let arrived = pane.arrived();

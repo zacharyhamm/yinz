@@ -2381,6 +2381,79 @@ mod silent_link_loss {
         assert!(left.len() < 4 * MAX_STREAM_PAYLOAD);
     }
 
+    /// Serve a session with an input window that has typed `typed` and then sent `last`, while
+    /// output keeps the wire. `meanwhile` runs before the wire is free.
+    fn serve_behind_output(
+        broker: &Broker,
+        typed: &[u8],
+        last: &ServerToBrokerMsg,
+        meanwhile: impl FnOnce(&JoinHandle<Outcome>),
+    ) -> (Outcome, UnixStream) {
+        let (mut theirs, mut peer) = UnixStream::pair().unwrap();
+        peer.set_read_timeout(Some(yinz_test_support::default_timeout()))
+            .unwrap();
+        let wire: Wire = Arc::new(Mutex::new(theirs.try_clone().unwrap()));
+        let generation = broker.session.attach(wire.clone(), None);
+        protocol::write_input(&mut peer, typed).unwrap();
+        write_control(&mut peer, last).unwrap();
+        let output = wire.lock().unwrap();
+        let (session, registry) = (broker.session.clone(), broker.registry.clone());
+        let served = thread::spawn({
+            let wire = wire.clone();
+            move || pump_control(&mut theirs, &session, generation, &wire, &registry, true).unwrap()
+        });
+        meanwhile(&served);
+        drop(output);
+        (served.join().unwrap(), peer)
+    }
+
+    #[test]
+    fn a_pane_can_be_ended_while_output_keeps_the_wire() {
+        let broker = Broker::holding_one_pane();
+        let ended = |served: &JoinHandle<Outcome>| {
+            let deadline = std::time::Instant::now() + yinz_test_support::default_timeout();
+            while !served.is_finished() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the end of the pane waits for its output"
+                );
+                thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let (outcome, _peer) =
+            serve_behind_output(&broker, b"typed\n", &ServerToBrokerMsg::Terminate, ended);
+        assert!(matches!(outcome, Outcome::Terminated));
+    }
+
+    /// The session tells the user that input which is not reported by then is lost.
+    #[test]
+    fn a_handover_is_confirmed_after_the_last_report_of_written_input() {
+        let mut broker = Broker::holding_one_pane();
+        let session = broker.session.clone();
+        // Free for the next session as soon as nothing more is written, not once the link has room.
+        let detached = |_: &JoinHandle<Outcome>| {
+            let deadline = std::time::Instant::now() + yinz_test_support::default_timeout();
+            while session.is_attached() {
+                assert!(std::time::Instant::now() < deadline, "still attached");
+                thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let (outcome, mut peer) =
+            serve_behind_output(&broker, b"typed\n", &ServerToBrokerMsg::Release, detached);
+        assert!(matches!(outcome, Outcome::Released));
+        assert_eq!(broker.read_line(), "typed\n");
+        let mut reported = 0;
+        loop {
+            let frame = protocol::read_frame(&mut peer).unwrap().unwrap();
+            match frame.decode_control().unwrap() {
+                BrokerToServerMsg::InputWritten { bytes } => reported += bytes,
+                BrokerToServerMsg::Released => break,
+                other => panic!("{other:?}"),
+            }
+        }
+        assert_eq!(reported, 6);
+    }
+
     #[test]
     fn a_pane_that_does_not_read_its_input_is_free_when_its_link_is_lost() {
         let (broker, peer) = pane_with_unread_input();

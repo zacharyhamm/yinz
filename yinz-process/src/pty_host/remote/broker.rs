@@ -818,8 +818,17 @@ fn claim_pane(
 /// The pane itself is untouched: still in the registry, still running, still
 /// buffering into its ring. The orphan clock starts, which is correct — a
 /// handoff nobody completes is exactly an abandoned pane.
-fn release_pane(session: &Arc<PaneSession>, generation: u64, wire: &Wire) -> Result<()> {
+///
+/// `input` has been stopped. The server counts what it is not told of as lost, so the last report
+/// goes out before the acknowledgement, and after the detach, which keeps new output off the wire.
+fn release_pane(
+    session: &Arc<PaneSession>,
+    generation: u64,
+    wire: &Wire,
+    input: InputWriter,
+) -> Result<()> {
     session.detach_if(generation);
+    input.finish_reports();
     // Sent on the wire this connection still owns, even though the pane no
     // longer points at it: `send` writes to the socket, and detaching only means
     // the pumps will not.
@@ -1199,7 +1208,7 @@ fn pump_control(
     registry: &Arc<PaneRegistry>,
     windowed: bool,
 ) -> Result<Outcome> {
-    let input = InputWriter::start(session, generation, wire, windowed)?;
+    let mut input = InputWriter::start(session, generation, wire, windowed)?;
     let outcome = pump_frames(reader, session, generation, wire, registry, &input);
     // Before the pane is free, so that nothing typed here follows the next owner's input.
     input.stop(match &outcome {
@@ -1207,7 +1216,7 @@ fn pump_control(
         Ok(Outcome::Released | Outcome::Disconnected) | Err(_) => FAREWELL,
     });
     if let Ok(Outcome::Released) = &outcome {
-        release_pane(session, generation, wire)?;
+        release_pane(session, generation, wire, input)?;
     }
     outcome
 }
