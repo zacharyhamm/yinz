@@ -235,15 +235,21 @@ first attempt.
 
 One SQLite `plugin-data.db` serves all local servers using the same data directory.
 
-- Scope server rows by **both `host_id` and `yinz_session_name`**, using
-  `agent_proto::agents::rows::Owner`. Carry `PluginIds.host_id` from startup.
-  Do not call `get_plugin_ids()` in library code: it reads real stdin in native tests.
+- Scope rows about a session's own panes and tabs, such as registered kinds and
+  project assignments, by **`host_id` and session incarnation**, using
+  `store::SessionRows`. The incarnation (`PluginIds.session_incarnation`) lasts from
+  a session's creation to its end, through renames and live updates.
+- Scope rows that outlive the session, such as runs, by **both `host_id` and
+  `yinz_session_name`**, using `agent_proto::agents::rows::Owner`.
+- Carry the values of `PluginIds` from startup. Do not call `get_plugin_ids()` in
+  library code: it reads real stdin in native tests.
 - An empty `host_id` marks legacy data. Preserve legacy runs and import markers
   when adding host-specific claims (`store::import_recorded`). Delete legacy
-  latches and summaries; leave legacy jobs alone. Use `store::host_or_legacy`
-  only for readers that accept legacy rows (`rows::owned_or_unclaimed`, or
-  `run_history::Filter::pred` with a session). `rows::owned_by` and jobs require
-  strict host equality.
+  summaries; leave legacy jobs alone. Never change `agent_latch` or
+  `agent_assignment` rows: only the import into `SessionRows` reads them. Use
+  `store::host_or_legacy` only for readers that accept legacy rows
+  (`rows::owned_or_unclaimed`, or `run_history::Filter::pred` with a session).
+  `rows::owned_by` and jobs require strict host equality.
 - Guard read-modify-write `Put`/`Update` operations with `expect_rev` set to the
   **revision the value's author read**. Do not re-fetch it just before writing.
   Conflicts return `DataError::Conflict` and roll back the batch. Include `rev`

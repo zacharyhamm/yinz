@@ -247,7 +247,8 @@ pub(crate) fn notify_data_watchers(
     touched_entities: &BTreeSet<String>,
 ) {
     if namespace == project_data::store::SHARED
-        && (touched_entities.contains("project") || touched_entities.contains("agent_assignment"))
+        && (touched_entities.contains("project")
+            || touched_entities.contains("session_tab_project"))
     {
         senders
             .send_to_screen(ScreenInstruction::InvalidateAgentEventProjects)

@@ -4,6 +4,7 @@ use super::agent_launch::{
     PreparedAgent,
 };
 use crate::{PaneId, PluginInstruction};
+use project_data::store::{SessionRows, TabProject};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::process;
@@ -18,6 +19,7 @@ use yinz_types::agent::control::{
 };
 use yinz_types::agent::{AgentSpawnSpec, SpawnedAgent};
 use yinz_types::data::{DataError, SpawnAgentResponse};
+use yinz_types::internal_ids::TabId;
 use yinz_types::plugin_data::DataValue;
 
 /// Launch an agent for a direct CLI request, using the same planner and checkout policy as plugins.
@@ -230,21 +232,9 @@ pub fn control_agent(
             },
         };
         if let Some(project) = project {
-            let pending = filter_project(&mut response, &project, data, |pane_id, cwd| {
-                let (reply, receiver) = crossbeam::channel::bounded(1);
-                if let Err(error) = senders.send_to_pty(PtyInstruction::GetPaneGitProbe {
-                    pane_id,
-                    cwd: cwd.to_owned(),
-                    refresh_token: None,
-                    response_channel: reply,
-                }) {
-                    return yinz_types::data::GetPaneGitProbeResponse::Err(error.to_string());
-                }
-                receiver
-                    .recv_timeout(std::time::Duration::from_secs(5))
-                    .unwrap_or_else(|error| {
-                        yinz_types::data::GetPaneGitProbeResponse::Err(error.to_string())
-                    })
+            let session = session_rows(senders)?;
+            let pending = filter_project(&mut response, &project, data, &session, |pane, cwd| {
+                pane_git_probe(senders, pane, cwd)
             })?;
             if pending {
                 return Err(
@@ -265,44 +255,54 @@ pub fn control_agent(
     response
 }
 
+fn pane_git_probe(
+    senders: &ThreadSenders,
+    pane_id: PaneId,
+    cwd: &str,
+) -> yinz_types::data::GetPaneGitProbeResponse {
+    let (reply, receiver) = crossbeam::channel::bounded(1);
+    if let Err(error) = senders.send_to_pty(PtyInstruction::GetPaneGitProbe {
+        pane_id,
+        cwd: cwd.to_owned(),
+        refresh_token: None,
+        response_channel: reply,
+    }) {
+        return yinz_types::data::GetPaneGitProbeResponse::Err(error.to_string());
+    }
+    receiver
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .unwrap_or_else(|error| yinz_types::data::GetPaneGitProbeResponse::Err(error.to_string()))
+}
+
 pub(crate) fn agent_event_projects(
     agents: Vec<yinz_types::agent::control::AgentStatus>,
     projects: Vec<String>,
     data: &DataAccess,
     senders: &ThreadSenders,
 ) -> yinz_bus::screen::AgentEventProjectMemberships {
-    let mut memberships = yinz_bus::screen::AgentEventProjectMemberships::new();
-    for project in projects {
+    let session = session_rows(senders);
+    let members = |project: &str| {
+        let session = session.as_ref().map_err(String::clone)?;
         let mut response = AgentResponse::new(AgentOutcome::Ok);
         response.agents = agents.clone();
-        let result = filter_project(&mut response, &project, data, |pane_id, cwd| {
-            let (reply, receiver) = crossbeam::channel::bounded(1);
-            if let Err(error) = senders.send_to_pty(PtyInstruction::GetPaneGitProbe {
-                pane_id,
-                cwd: cwd.to_owned(),
-                refresh_token: None,
-                response_channel: reply,
-            }) {
-                return yinz_types::data::GetPaneGitProbeResponse::Err(error.to_string());
-            }
-            receiver
-                .recv_timeout(std::time::Duration::from_secs(5))
-                .unwrap_or_else(|error| {
-                    yinz_types::data::GetPaneGitProbeResponse::Err(error.to_string())
-                })
+        let pending = filter_project(&mut response, project, data, session, |pane, cwd| {
+            pane_git_probe(senders, pane, cwd)
+        })?;
+        Ok((!pending).then(|| {
+            response
+                .agents
+                .into_iter()
+                .map(|agent| agent.pane_id)
+                .collect()
+        }))
+    };
+    projects
+        .into_iter()
+        .map(|project| {
+            let members = members(&project);
+            (project, members)
         })
-        .map(|pending| {
-            (!pending).then(|| {
-                response
-                    .agents
-                    .into_iter()
-                    .map(|agent| agent.pane_id)
-                    .collect()
-            })
-        });
-        memberships.insert(project, result);
-    }
-    memberships
+        .collect()
 }
 
 pub(super) fn projects(data: &DataAccess) -> Result<yinz_types::data::DataRows, String> {
@@ -645,11 +645,41 @@ pub(crate) fn create_project(
     Ok(created)
 }
 
-// Returns whether any required local or remote probe is still pending.
+/// Where the rows of this server's session are.
+fn session_rows(senders: &ThreadSenders) -> Result<SessionRows, String> {
+    let context = senders.context().map_err(|error| format!("{error:#}"))?;
+    Ok(SessionRows {
+        host_id: context.host_id.clone(),
+        incarnation: senders.session.incarnation(),
+    })
+}
+
+fn tab_projects(
+    session: &SessionRows,
+    data: &DataAccess,
+) -> Result<BTreeMap<TabId, TabProject>, String> {
+    let stored = session.read_tab_projects(|request| {
+        match data
+            .plugin_data()
+            .fetch(project_data::store::SHARED, &request)
+        {
+            Ok(rows) if !rows.truncated => Ok(rows),
+            Ok(_) => Err("project assignments are incomplete".to_owned()),
+            Err(DataError::UnknownEntity(_)) => Ok(Default::default()),
+            Err(error) => Err(error.to_string()),
+        }
+    })?;
+    Ok(stored.merged())
+}
+
+/// Keep the agents of this server's session that belong to the project.
+///
+/// Returns whether any required local or remote probe is still pending.
 fn filter_project(
     response: &mut AgentResponse,
     name: &str,
     data: &DataAccess,
+    session: &SessionRows,
     mut probe_of: impl FnMut(PaneId, &str) -> yinz_types::data::GetPaneGitProbeResponse,
 ) -> Result<bool, String> {
     let rows = projects(data)?;
@@ -659,50 +689,20 @@ fn filter_project(
         .ok_or("unknown project; use project-list")?;
     let ids = project_data::projects::row_ids(&rows);
     let project_id = ids.get(name).ok_or("project has no identity")?;
-    let mut assignments = BTreeMap::new();
-    for status in response
-        .agents
-        .iter()
-        .filter(|status| status.tab_id.is_some())
-    {
-        let key = (status.host_id.clone(), status.session.clone());
-        if let std::collections::btree_map::Entry::Vacant(entry) = assignments.entry(key) {
-            let owner = project_data::store::Owner::new(
-                status.host_id.clone(),
-                status.session.clone().into(),
-            );
-            let rows = data.plugin_data().fetch(
-                project_data::store::SHARED,
-                &project_data::store::owned_rows_request("agent_assignment", &owner)
-                    .limit(project_data::store::LIST_FETCH_LIMIT),
-            );
-            entry.insert(match rows {
-                Ok(rows) if !rows.truncated => Some(rows),
-                Ok(_) => return Err("project assignments are incomplete".into()),
-                Err(DataError::UnknownEntity(_)) => None,
-                Err(error) => return Err(error.to_string()),
-            });
-        }
-    }
+    let assignments = if response.agents.iter().any(|status| status.tab_id.is_some()) {
+        tab_projects(session, data)?
+    } else {
+        BTreeMap::new()
+    };
     let mut pending = false;
     let probed = crate::project_provider::snapshot();
     response.agents.retain(|status| {
-        let rows = assignments
-            .get(&(status.host_id.clone(), status.session.clone()))
-            .and_then(Option::as_ref);
-        if let (Some(rows), Some(tab)) = (rows, status.tab_id)
-            && let Some(row) = rows
-                .rows
-                .iter()
-                .find(|row| rows.get(row, "tab_id") == Some(&DataValue::Int(tab.get() as i64)))
-        {
-            return rows.get(row, "project_id").is_some_and(|id| {
-                id == &DataValue::Int(project_id.get())
-                    || project
-                        .replaced_ids
-                        .iter()
-                        .any(|old| id == &DataValue::Int(old.get()))
-            });
+        if let Some(assigned) = status.tab_id.and_then(|tab| assignments.get(&tab)) {
+            return assigned.project_id == project_id.get()
+                || project
+                    .replaced_ids
+                    .iter()
+                    .any(|old| assigned.project_id == old.get());
         }
         let cwd = match &status.target {
             yinz_types::command::PaneTarget::Ssh { host } => {

@@ -1521,6 +1521,9 @@ impl From<yinz_types::input::cli_assets::CliAssets>
             update_configuration: cli_assets.update_configuration,
             update_layout: cli_assets.update_layout,
             update_themes: cli_assets.update_themes,
+            update_incarnation_json: cli_assets.update_incarnation.map(|incarnation| {
+                serde_json::to_string(&incarnation).expect("session incarnation is serializable")
+            }),
             timezone: cli_assets.timezone,
         }
     }
@@ -1585,6 +1588,11 @@ impl TryFrom<crate::client_server_contract::client_server_contract::CliAssets>
             update_configuration: cli_assets.update_configuration,
             update_layout: cli_assets.update_layout,
             update_themes: cli_assets.update_themes,
+            update_incarnation: cli_assets
+                .update_incarnation_json
+                .map(|incarnation| serde_json::from_str(&incarnation))
+                .transpose()
+                .context("decode session incarnation")?,
             timezone: cli_assets.timezone,
         })
     }

@@ -1020,6 +1020,7 @@ fn test_client_messages() {
             update_configuration: None,
             update_layout: None,
             update_themes: None,
+            update_incarnation: None,
             update_resume: None,
         },
     });
@@ -1060,6 +1061,7 @@ fn test_client_messages() {
             update_configuration: None,
             update_layout: None,
             update_themes: None,
+            update_incarnation: None,
             update_resume: None,
         },
     });
@@ -1174,6 +1176,7 @@ fn test_client_messages() {
             update_configuration: None,
             update_layout: None,
             update_themes: None,
+            update_incarnation: None,
             update_resume: None,
         },
     });
@@ -6629,6 +6632,7 @@ fn attach_without_session_request_capability_decodes_as_unsupported() {
     assert!(json.update_target.is_none() && json.update_source_session.is_none());
     assert!(json.update_resume.is_none() && json.update_configuration.is_none());
     assert!(json.update_themes.is_none());
+    assert!(older.update_incarnation.is_none() && json.update_incarnation.is_none());
     assert!(json.timezone.is_none());
 }
 
@@ -6682,6 +6686,10 @@ fn update_wire_messages_preserve_operation_correlation_and_restart_source() {
             ),
             update_configuration: Some("default_mode \"locked\"\n".into()),
             update_themes: Some("themes {\n}\n".into()),
+            update_incarnation: Some(yinz_types::data::SessionIncarnation {
+                id: "incarnation".into(),
+                legacy_session: Some("older-session".into()),
+            }),
             ..Default::default()
         },
         tab_number_to_focus: None,

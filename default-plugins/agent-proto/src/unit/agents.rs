@@ -2295,6 +2295,16 @@ fn a_records_stored_run_is_named_or_derived_or_neither() {
     assert_eq!(stored_run_id(&record(Some("  "), Some(" "))), None);
 }
 
+fn said(text: &str) -> Summary {
+    Summary {
+        text: text.to_owned(),
+        title: String::new(),
+        awaiting: false,
+        hash: 0,
+        created_at_ms: None,
+    }
+}
+
 /// Two sessions, one store file, one pane id. These rows used to be uid'd by the pane id
 /// alone, so each session's write landed on the other's row and each session's prune
 /// deleted the other's rows.
@@ -2306,36 +2316,44 @@ fn per_pane_rows_belong_to_one_session() {
     here.define_all(&store::shared_defs()).unwrap();
     let there = here.joined(store::SHARED, "agent");
 
-    here.apply(vec![rows::latch_mutation(&owner("here"), 5, "reviewer")])
-        .unwrap();
+    here.apply(vec![rows::summary_mutation(
+        &owner("here"),
+        5,
+        &said("reviewer"),
+    )])
+    .unwrap();
     there
-        .apply(vec![rows::latch_mutation(&owner("there"), 5, "builder")])
+        .apply(vec![rows::summary_mutation(
+            &owner("there"),
+            5,
+            &said("builder"),
+        )])
         .unwrap();
-    let latches_of = |backend: &dyn Backend, session: &str| {
+    let summaries_of = |backend: &dyn Backend, session: &str| {
         let rows = backend
             .fetch(&rows::owned_rows_request(
-                rows::LATCH_ENTITY,
+                rows::SUMMARY_ENTITY,
                 &owner(session),
             ))
             .unwrap();
-        rows::latches_from_rows(&rows)
+        rows::summaries_from_rows(&rows)
     };
     assert_eq!(
-        latches_of(&here, "here"),
-        BTreeMap::from([(5, "reviewer".to_owned())])
+        summaries_of(&here, "here"),
+        BTreeMap::from([(5, said("reviewer"))])
     );
     assert_eq!(
-        latches_of(&there, "there"),
-        BTreeMap::from([(5, "builder".to_owned())])
+        summaries_of(&there, "there"),
+        BTreeMap::from([(5, said("builder"))])
     );
 
     // And a prune reaches only its own.
-    here.apply(vec![rows::latch_delete_mutation(&owner("here"), [5])])
+    here.apply(vec![rows::summary_delete_mutation(&owner("here"), [5])])
         .unwrap();
-    assert!(latches_of(&here, "here").is_empty());
+    assert!(summaries_of(&here, "here").is_empty());
     assert_eq!(
-        latches_of(&there, "there"),
-        BTreeMap::from([(5, "builder".to_owned())]),
+        summaries_of(&there, "there"),
+        BTreeMap::from([(5, said("builder"))]),
         "the other session's pane 5 is a different pane"
     );
 }
@@ -2358,36 +2376,44 @@ fn per_pane_rows_belong_to_one_machine_as_well_as_one_session() {
     let on_build_box = rows::Owner::new(HostId::new("host-build-box"), "main".into());
 
     laptop
-        .apply(vec![rows::latch_mutation(&on_laptop, 5, "reviewer")])
+        .apply(vec![rows::summary_mutation(
+            &on_laptop,
+            5,
+            &said("reviewer"),
+        )])
         .unwrap();
     build_box
-        .apply(vec![rows::latch_mutation(&on_build_box, 5, "builder")])
+        .apply(vec![rows::summary_mutation(
+            &on_build_box,
+            5,
+            &said("builder"),
+        )])
         .unwrap();
 
-    let latches_of = |backend: &dyn Backend, owner: &rows::Owner| {
+    let summaries_of = |backend: &dyn Backend, owner: &rows::Owner| {
         let rows = backend
-            .fetch(&rows::owned_rows_request(rows::LATCH_ENTITY, owner))
+            .fetch(&rows::owned_rows_request(rows::SUMMARY_ENTITY, owner))
             .unwrap();
-        rows::latches_from_rows(&rows)
+        rows::summaries_from_rows(&rows)
     };
     assert_eq!(
-        latches_of(&laptop, &on_laptop),
-        BTreeMap::from([(5, "reviewer".to_owned())])
+        summaries_of(&laptop, &on_laptop),
+        BTreeMap::from([(5, said("reviewer"))])
     );
     assert_eq!(
-        latches_of(&build_box, &on_build_box),
-        BTreeMap::from([(5, "builder".to_owned())]),
+        summaries_of(&build_box, &on_build_box),
+        BTreeMap::from([(5, said("builder"))]),
         "the other machine's pane 5 is a different pane"
     );
 
     // And a prune reaches only its own machine's.
     laptop
-        .apply(vec![rows::latch_delete_mutation(&on_laptop, [5])])
+        .apply(vec![rows::summary_delete_mutation(&on_laptop, [5])])
         .unwrap();
-    assert!(latches_of(&laptop, &on_laptop).is_empty());
+    assert!(summaries_of(&laptop, &on_laptop).is_empty());
     assert_eq!(
-        latches_of(&build_box, &on_build_box),
-        BTreeMap::from([(5, "builder".to_owned())]),
+        summaries_of(&build_box, &on_build_box),
+        BTreeMap::from([(5, said("builder"))]),
         "one machine's prune deleted another machine's row"
     );
 }
@@ -2454,13 +2480,13 @@ fn the_pane_id_only_entities_migrate_rather_than_refusing() {
     // The definitions as they were, and a row under the uid they used.
     local
         .define(
-            &EntityDef::new(rows::LATCH_ENTITY, 1)
+            &EntityDef::new("agent_latch", 1)
                 .attr(AttrDef::int("pane_id").unique().required())
                 .attr(AttrDef::text("kind").required()),
         )
         .expect("the old definition still declares");
     local
-        .apply(vec![Mutation::put(rows::LATCH_ENTITY)
+        .apply(vec![Mutation::put("agent_latch")
             .uid("5")
             .set("pane_id", 5_u32)
             .set("kind", "reviewer")
@@ -2472,26 +2498,26 @@ fn the_pane_id_only_entities_migrate_rather_than_refusing() {
         .expect("the new definition migrates rather than being refused");
 
     // Two sessions can now hold pane 5, which is what the unique index forbade.
+    let latch = |session: &str| {
+        Mutation::put("agent_latch")
+            .uid(format!("{HOST}:{session}:5"))
+            .set("pane_id", 5_u32)
+            .set("yinz_session_name", session)
+            .set("host_id", HOST)
+            .set("kind", "reviewer")
+            .build()
+    };
     local
-        .apply(vec![
-            rows::latch_mutation(&owner("here"), 5, "reviewer"),
-            rows::latch_mutation(&owner("there"), 5, "builder"),
-        ])
+        .apply(vec![latch("here"), latch("there")])
         .expect("one pane id, two sessions");
 
-    // And the row from before, which no predicate a current row matches can reach, is
-    // dropped by the one-time cleanup.
-    local
-        .apply(rows::stale_unowned_delete_mutations())
-        .expect("cleaned up");
-    let all = local
-        .fetch(&FetchRequest::entity(rows::LATCH_ENTITY))
-        .unwrap();
-    assert_eq!(
-        all.rows.len(),
-        2,
-        "only the two session-scoped rows are left"
-    );
+    // The row from before names no machine, so no session reads it.
+    let read = |request| local.fetch(&request).unwrap().rows.len();
+    assert_eq!(read(FetchRequest::entity("agent_latch")), 3);
+    for session in ["here", "there"] {
+        let mine = rows::owned_rows_request("agent_latch", &owner(session));
+        assert_eq!(read(mine), 1);
+    }
 }
 
 /// The `agent_run` half of the same migration, and the one that could not be cleaned up
@@ -2625,39 +2651,39 @@ fn a_guarded_close_can_close_a_run_that_predates_the_host_column() {
     );
 }
 
-/// And the case that must *not* be adopted, so the two predicates stay distinct. A latch or
-/// a summary that names no machine names a pane in a server that is gone, and is dropped
-/// rather than taken over — a stale latch is worth less than a wrong one.
+/// And the case that must *not* be adopted, so the two predicates stay distinct. A summary
+/// that names no machine names a pane in a server that is gone, and is dropped rather than taken
+/// over — a stale summary is worth less than a wrong one.
 #[test]
-fn a_latch_that_predates_the_host_column_is_not_adopted() {
+fn a_summary_that_predates_the_host_column_is_not_adopted() {
     use crate::store::{self, Backend};
     use yinz_tile::prelude::{FetchRequest, Mutation};
 
     let local = store::Local::shared("agent");
     local.define_all(&store::shared_defs()).unwrap();
     local
-        .apply(vec![Mutation::put(rows::LATCH_ENTITY)
+        .apply(vec![Mutation::put(rows::SUMMARY_ENTITY)
             .uid("yinz:5")
             .set("pane_id", 5_u32)
             .set("yinz_session_name", "yinz")
             .set("host_id", "")
-            .set("kind", "reviewer")
+            .set("text", "reviewer")
             .build()])
-        .expect("a latch from before the column");
+        .expect("a summary from before the column");
 
     let mine = local
         .fetch(&rows::owned_rows_request(
-            rows::LATCH_ENTITY,
+            rows::SUMMARY_ENTITY,
             &owner("yinz"),
         ))
         .unwrap();
     assert!(
-        rows::latches_from_rows(&mine).is_empty(),
-        "a latch naming no machine is not this machine's to restore"
+        rows::summaries_from_rows(&mine).is_empty(),
+        "a summary naming no machine is not this machine's to restore"
     );
     local.apply(rows::stale_unowned_delete_mutations()).unwrap();
     assert!(local
-        .fetch(&FetchRequest::entity(rows::LATCH_ENTITY))
+        .fetch(&FetchRequest::entity(rows::SUMMARY_ENTITY))
         .unwrap()
         .is_empty());
 }

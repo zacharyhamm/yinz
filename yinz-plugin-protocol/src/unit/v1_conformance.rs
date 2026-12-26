@@ -262,6 +262,7 @@ fn plugin_ids() -> TypedReply {
         hostname: "local".into(),
         host_id: HostId::new("host7"),
         max_session_name_bytes: Some(81),
+        session_incarnation: None,
     })
 }
 fn render() -> Operation {

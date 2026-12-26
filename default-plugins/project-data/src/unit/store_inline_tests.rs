@@ -433,3 +433,106 @@ fn incomplete_pagination_never_returns_partial_rows() {
         assert!(backend.0.borrow().is_empty());
     }
 }
+
+/// The definitions that v0.1.3 declares. A released server shares this store, and refuses to work
+/// with it if a newer one has declared something else under the same version.
+fn v0_1_3_defs() -> [EntityDef; 2] {
+    [
+        EntityDef::new("agent_latch", 3)
+            .attr(AttrDef::int("pane_id").indexed().required())
+            .attr(
+                AttrDef::text("yinz_session_name")
+                    .indexed()
+                    .required()
+                    .default(""),
+            )
+            .attr(AttrDef::text("host_id").indexed().required().default(""))
+            .attr(AttrDef::text("kind").required()),
+        EntityDef::new("agent_assignment", 1)
+            .attr(AttrDef::text("host_id").indexed().required())
+            .attr(AttrDef::text("yinz_session_name").indexed().required())
+            .attr(AttrDef::int("tab_id").required())
+            .attr(AttrDef::int("project_id").required())
+            .attr(AttrDef::text("project").required()),
+    ]
+}
+
+#[test]
+fn a_released_server_can_still_declare_what_it_writes() {
+    assert_eq!([agent_latch_def(), agent_assignment_def()], v0_1_3_defs());
+
+    let new = Local::shared("agent-service");
+    new.define_all(&v0_1_3_defs()).unwrap();
+    new.define_all(&shared_defs()).unwrap();
+    let released = new.joined(SHARED, "agent-service");
+    released.define_all(&v0_1_3_defs()).unwrap();
+    let latch = Mutation::put("agent_latch")
+        .uid("host:work:5")
+        .set("pane_id", 5_u32)
+        .set("yinz_session_name", "work")
+        .set("host_id", "host")
+        .set("kind", "codex")
+        .build();
+    released.apply(vec![latch]).unwrap();
+}
+
+fn session_rows(host: &str, id: &str) -> SessionRows {
+    SessionRows {
+        host_id: host.into(),
+        incarnation: SessionIncarnation {
+            id: id.into(),
+            legacy_session: None,
+        },
+    }
+}
+
+/// Pane and tab ids are only unique within one session, and all sessions share one store.
+#[test]
+fn session_rows_belong_to_one_incarnation_on_one_machine() {
+    let backend = Local::shared("agent-service");
+    backend.define_all(&shared_defs()).unwrap();
+    // The uid must keep apart what a separator between its parts would join.
+    let sessions = [
+        session_rows("a", "b"),
+        session_rows("a", "c"),
+        session_rows("c", "b"),
+        session_rows("a\",\"b", ""),
+    ];
+    let (pane, tab) = (5, TabId::new(5));
+    let project = |id| TabProject {
+        project_id: id,
+        project: format!("project {id}"),
+    };
+    for (id, rows) in (1..).zip(&sessions) {
+        backend
+            .apply(vec![
+                rows.kind_mutation(pane, &format!("kind-{id}")),
+                rows.tab_project_mutation(tab, &project(id)),
+            ])
+            .unwrap();
+    }
+    let read = |rows: &SessionRows| {
+        let fetch = |request| backend.fetch(&request);
+        (
+            rows.read_kinds(fetch).unwrap().merged(),
+            rows.read_tab_projects(fetch).unwrap().merged(),
+        )
+    };
+    for (id, rows) in (1..).zip(&sessions) {
+        let expected = (
+            BTreeMap::from([(pane, format!("kind-{id}"))]),
+            BTreeMap::from([(tab, project(id))]),
+        );
+        assert_eq!(read(rows), expected);
+    }
+    backend
+        .apply(vec![
+            sessions[0].delete_kinds_mutation([pane]),
+            sessions[0].delete_tab_projects_mutation([tab]),
+        ])
+        .unwrap();
+    assert_eq!(read(&sessions[0]), Default::default());
+    for rows in &sessions[1..] {
+        assert_eq!((read(rows).0.len(), read(rows).1.len()), (1, 1));
+    }
+}

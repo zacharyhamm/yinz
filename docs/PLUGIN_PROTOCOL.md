@@ -272,6 +272,8 @@ interface PluginIds {
   hostname: string; host_id: string;
   /** Maximum session-name bytes for the host's socket directory; absent on older hosts. */
   max_session_name_bytes?: number | null;
+  /** Sent to bundled SDK plugins only; see "Compatibility on typed reads". */
+  session_incarnation?: { id: string; legacy_session?: string | null } | null;
 }
 
 interface PipeMessage {
@@ -1670,11 +1672,19 @@ commands listed in the [runner protocol](PLUGIN_RUNNERS.md#wire-format).
 | Selected reply | Omitted key accepted by the typed reader | Current output |
 |---|---|---|
 | `GetPluginIds` | `max_session_name_bytes` defaults to none | Key with integer or null |
+| `GetPluginIds` | `session_incarnation` defaults to none | No key for external plugins; bundled plugins get an object |
 | `GetPluginInfo` | `pane` defaults to none | Key with boolean or null |
 | `GetPaneInfo`, `GetSessionList.live_sessions[*].panes.panes[tab][*]` | `metadata` defaults to an empty map | Key with a map |
 | `ProjectConfigRead`, `ProjectConfigWrite` | `config.sections` defaults to an empty map | Key with a map |
 | `GetSessionInventory` | `current_server_only` defaults to false | Key with boolean |
 | `ListNotifications[*]` | `outcome` defaults to none | Key with null or named resolution |
+
+`session_incarnation` identifies one session from its creation to its end. A rename
+and a live update keep its `id`; a new, recreated or resurrected session gets another.
+`legacy_session` is the name of a session that was updated from a version without
+incarnations, and null otherwise. The host sends the field only to bundled SDK plugins,
+which scope stored rows by it. It omits the field from replies to external v1 plugins,
+because older typed readers refuse a key that they do not know.
 
 The bare inventory fallback for an unsupported client emits
 `current_server_only: true`. A successful switch returns `"Pending"`,

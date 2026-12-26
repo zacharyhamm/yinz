@@ -37,6 +37,7 @@ fn loaded(probe_reply: Result<(), String>) -> Result<Harness<Clock>, Error> {
             hostname: "local".into(),
             host_id: HostId::new("test"),
             max_session_name_bytes: None,
+            session_incarnation: None,
         }),
     )?;
     let probe = PluginCommand::RunCommand(

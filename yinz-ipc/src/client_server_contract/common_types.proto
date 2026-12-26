@@ -1012,6 +1012,8 @@ message CliAssets {
   // With over_ssh: the stream goes through a QUIC tunnel (true) or SSH itself (false). Older
   // clients omit it, which means unknown.
   optional bool over_quic = 34;
+  // The session incarnation that a replacement server continues. Older sources omit it.
+  optional string update_incarnation_json = 35;
 }
 
 message LayoutInfo {

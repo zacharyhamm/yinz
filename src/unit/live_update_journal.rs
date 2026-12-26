@@ -625,6 +625,24 @@ fn native_record_complete_finishes_a_partial_retire() {
     );
 }
 
+/// The inventory that a source server reports, with these startup assets.
+fn source_inventory(
+    assets: yinz_types::input::cli_assets::CliAssets,
+) -> yinz_types::session_update::Inventory {
+    yinz_types::session_update::Inventory {
+        session: "session".into(),
+        server_pid: 1,
+        server_instance: uuid::Uuid::new_v4().to_string(),
+        executable: "/usr/bin/true".into(),
+        running_version: "0.0.0".into(),
+        running_binary_sha256: None,
+        assets,
+        configuration: serde_json::Value::String(String::new()),
+        themes: Some("carried".into()),
+        clients: vec![],
+    }
+}
+
 /// A replacement starts at the size the session had when it froze, not the size its source
 /// server's first client had at startup - which no resize ever updates. Likewise it takes the
 /// file themes the source last held, not any its own startup assets inherited.
@@ -633,7 +651,6 @@ fn replacement_assets_start_at_the_frozen_session_size() {
     use yinz_types::{
         pane_size::Size,
         session_migration::{SessionMigrationInventory, SESSION_MIGRATION_FORMAT},
-        session_update::Inventory,
     };
     let root = tempfile::tempdir().unwrap();
     let operation = uuid::Uuid::new_v4().to_string();
@@ -647,23 +664,12 @@ fn replacement_assets_start_at_the_frozen_session_size() {
         rows: 86,
         cols: 317,
     };
-    store.journal.source = Some(Inventory {
-        session: "session".into(),
-        server_pid: 1,
-        server_instance: uuid::Uuid::new_v4().to_string(),
-        executable: "/usr/bin/true".into(),
-        running_version: "0.0.0".into(),
-        running_binary_sha256: None,
-        assets: yinz_types::input::cli_assets::CliAssets {
-            terminal_window_size: startup,
-            supports_in_place_update: true,
-            update_themes: Some("stale".into()),
-            ..Default::default()
-        },
-        configuration: serde_json::Value::String(String::new()),
-        themes: Some("carried".into()),
-        clients: vec![],
-    });
+    store.journal.source = Some(source_inventory(yinz_types::input::cli_assets::CliAssets {
+        terminal_window_size: startup,
+        supports_in_place_update: true,
+        update_themes: Some("stale".into()),
+        ..Default::default()
+    }));
     let frozen = |display_size| SessionMigrationInventory {
         format: SESSION_MIGRATION_FORMAT,
         session_name: "session".into(),
@@ -692,6 +698,52 @@ fn replacement_assets_start_at_the_frozen_session_size() {
     store.journal.migration = Some(frozen(None));
     let assets = super::super::coordinator::replacement_assets(&store.journal).unwrap();
     assert_eq!(assets.terminal_window_size, startup);
+}
+
+/// The replacement and a source that a rollback recreates both start from these assets.
+#[test]
+fn replacement_assets_carry_the_session_incarnation() {
+    use super::super::{coordinator::replacement_assets, journal::Journal};
+    let root = tempfile::tempdir().unwrap();
+    let mut store = Store::open(
+        &root.path().join("session"),
+        &root.path().join("data"),
+        &uuid::Uuid::new_v4().to_string(),
+    )
+    .unwrap();
+    let incarnation = yinz_types::data::SessionIncarnation {
+        id: "incarnation".into(),
+        legacy_session: Some("older".into()),
+    };
+    store.journal.source = Some(source_inventory(yinz_types::input::cli_assets::CliAssets {
+        update_incarnation: Some(incarnation.clone()),
+        ..Default::default()
+    }));
+    let mut saved = serde_json::to_value(&store.journal).unwrap();
+    let journal: Journal = serde_json::from_value(saved.clone()).unwrap();
+    for journal in [&store.journal, &journal] {
+        assert_eq!(
+            replacement_assets(journal).unwrap().update_incarnation,
+            Some(incarnation.clone())
+        );
+    }
+
+    // A source from before incarnations writes its assets without the field.
+    saved["source"]["assets"]
+        .as_object_mut()
+        .unwrap()
+        .remove("update_incarnation")
+        .unwrap();
+    let journal: Journal = serde_json::from_value(saved).unwrap();
+    let assets = replacement_assets(&journal).unwrap();
+    assert_eq!(assets.update_incarnation, None);
+    assert_eq!(
+        assets
+            .update_source_session
+            .as_ref()
+            .map(|name| name.as_str()),
+        Some("session")
+    );
 }
 
 #[test]

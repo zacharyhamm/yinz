@@ -235,6 +235,8 @@ pub(super) fn get_plugin_ids(env: &mut PluginEnv) -> Result<TypedReply> {
         hostname: yinz_runtime::host_identity::host_display_name(),
         host_id: env.senders.context()?.host_id.clone(),
         max_session_name_bytes: Some(max_session_name_bytes(env.paths.socket_dir())),
+        // Older external v1 readers reject unknown reply fields.
+        session_incarnation: env.builtin_sdk.then(|| env.senders.session.incarnation()),
     };
     Ok(TypedReply::PluginIds(ids))
 }

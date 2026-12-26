@@ -1,6 +1,7 @@
 //! Replay the original new-agent recordings against the Rust plugin.
 use super::{
     data_parity::DataHost,
+    project_store_parity::session_row_defs,
     runtime_parity::{
         assert_same_cells, cells, default_reply, json_reply, normalize_command_settings, Responder,
         WasmReference,
@@ -55,19 +56,34 @@ impl Replay {
         let root = tempfile::tempdir().unwrap();
         let calls = Calls::default();
         let recorded = calls.clone();
+        let record = move |command: &PluginCommand| {
+            let reply = responder(command);
+            let value = match &reply {
+                None => Ok(Value::Null),
+                Some(Ok(DecodedResponse::Json(value))) => Ok(value.clone()),
+                Some(Ok(DecodedResponse::Bytes(bytes))) => Ok(json!(bytes)),
+                Some(Err(error)) => Err(error.clone()),
+            };
+            recorded.lock().unwrap().push((command.clone(), value));
+            reply
+        };
         let recording = WasmReference::new(
             "new-agent",
             config.clone(),
             root.path(),
             Arc::new(move |command| {
-                let reply = responder(command);
-                let value = match &reply {
-                    None => Ok(Value::Null),
-                    Some(Ok(DecodedResponse::Json(value))) => Ok(value.clone()),
-                    Some(Ok(DecodedResponse::Bytes(bytes))) => Ok(json!(bytes)),
-                    Some(Err(error)) => Err(error.clone()),
-                };
-                recorded.lock().unwrap().push((command.clone(), value));
+                let reply = record(command);
+                // The plugin also declares the rows of a session, which the recordings predate.
+                if matches!(command, PluginCommand::DataDefineEntity { def, .. } if def.name == "agent_assignment")
+                {
+                    for def in session_row_defs() {
+                        record(&PluginCommand::DataDefineEntity {
+                            namespace: Some(agent_proto::store::SHARED.into()),
+                            def,
+                            allow_destructive: false,
+                        });
+                    }
+                }
                 reply
             }),
         );

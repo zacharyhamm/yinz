@@ -15,7 +15,29 @@ const SECOND: TabId = TabId::new(20);
 const SUBSCRIBER: PluginId = PluginId::new(1);
 
 pub(crate) fn state() -> State {
-    State::new(HostId::new("h1"), Vec::new())
+    State::new(rows(), Vec::new())
+}
+
+/// The rows of the session that these tests run in.
+pub(crate) fn rows() -> SessionRows {
+    rows_of("h1", "one")
+}
+
+pub(crate) fn rows_of(host: &str, incarnation: &str) -> SessionRows {
+    SessionRows {
+        host_id: HostId::new(host),
+        incarnation: SessionIncarnation {
+            id: incarnation.into(),
+            legacy_session: None,
+        },
+    }
+}
+
+/// The same session, taken over from a server that kept its rows under this name.
+pub(crate) fn updated_from(name: &str) -> SessionRows {
+    let mut rows = rows();
+    rows.incarnation.legacy_session = Some(name.into());
+    rows
 }
 
 pub(crate) fn pane(id: TerminalId, title: &str, command: Option<&str>) -> PaneInfo {
@@ -188,9 +210,9 @@ impl Backend for CheckedBackend {
 fn delayed_bootstrap_keeps_live_owner_layout_command_clear_and_cwd() {
     let db = backend();
     let mut state = state();
-    let (effects, metadata) = state.bootstrap(None, BTreeMap::new(), &db);
+    let (_, metadata) = state.bootstrap(None, BTreeMap::new(), &db);
     metadata.unwrap();
-    assert!(effects.cleanup.is_empty());
+    assert!(state.pending_cleanup.is_empty());
     assert!(!state.bootstrapped());
     assert!(state.snapshot().panes.is_none());
     assert!(db.reads.borrow().is_empty());
@@ -485,17 +507,17 @@ fn bootstrap_from_an_older_session_cannot_seed_the_live_owner() {
 fn bootstrap_seeds_missing_lookup_data_and_distinguishes_an_empty_view() {
     let db = backend();
     let mut state = state();
-    let (effects, metadata) = state.bootstrap(
+    let (_, metadata) = state.bootstrap(
         Some(session("empty", PaneManifest::default(), vec![])),
         BTreeMap::new(),
         &db,
     );
     metadata.unwrap();
-    assert!(effects.cleanup.is_empty());
+    assert!(state.pending_cleanup.is_empty());
     assert!(state.bootstrapped());
     assert!(state.snapshot().panes.as_ref().unwrap().is_empty());
 
-    let mut state = State::new(HostId::new("h1"), Vec::new());
+    let mut state = State::new(rows(), Vec::new());
     state
         .bootstrap(
             Some(session(
@@ -914,8 +936,8 @@ fn split_reports_hold_the_previous_view_until_reorder_or_move_settles() {
         .unwrap();
     seed_projects(&db, [("first", None), ("second", None)]);
     db.apply(vec![
-        assignment(state.owner(), FIRST, 1),
-        assignment(state.owner(), SECOND, 2),
+        assignment(&rows(), FIRST, 1),
+        assignment(&rows(), SECOND, 2),
     ])
     .unwrap();
     state.refresh_metadata(&db).unwrap();
@@ -944,7 +966,7 @@ fn split_reports_hold_the_previous_view_until_reorder_or_move_settles() {
     active.are_floating_panes_visible = true;
     let tabs = vec![tab(0, SECOND, false), active];
     let effects = state.settle_tabs(&tabs);
-    assert!(effects.cleanup.is_empty());
+    assert!(state.pending_cleanup.is_empty());
     assert!(effects.panes.is_empty());
     let after = payload(&publish(&mut state), AGENT_SNAPSHOT);
     assert_eq!(after["panes"][0]["tab"][0], FIRST.get());
@@ -970,7 +992,7 @@ fn split_reports_hold_the_previous_view_until_reorder_or_move_settles() {
         &db,
     );
     metadata.unwrap();
-    assert!(effects.cleanup.is_empty());
+    assert!(state.pending_cleanup.is_empty());
     assert!(matches!(
         effects.panes.as_slice(),
         [(
@@ -1005,18 +1027,32 @@ pub(crate) fn seed_projects<'a>(
     .unwrap();
 }
 
-pub(crate) fn assignment(owner: &Owner, tab: TabId, project: i64) -> Mutation {
-    Mutation::put(ASSIGNMENT)
-        .uid(format!(
-            "{}/{}/{}",
-            owner.host_id, owner.yinz_session_name, tab
-        ))
-        .set("host_id", owner.host_id.clone())
-        .set("yinz_session_name", owner.yinz_session_name.clone())
-        .set("tab_id", i64::try_from(tab.get()).unwrap())
-        .set("project_id", project)
-        .set("project", "stale project name")
-        .build()
+pub(crate) fn assignment(rows: &SessionRows, tab: TabId, project_id: i64) -> Mutation {
+    rows.tab_project_mutation(
+        tab,
+        &TabProject {
+            project_id,
+            project: "stale project name".into(),
+        },
+    )
+}
+
+/// How many kinds and tab projects these rows hold.
+fn stored(db: &CheckedBackend, rows: &SessionRows) -> [u64; 2] {
+    [rows.kinds_request(), rows.tab_projects_request()].map(|request| db.count(&request).unwrap())
+}
+
+fn open_session(name: &str) -> SessionInfo {
+    session(
+        name,
+        report([(0, vec![pane(TERM, "shell", Some("sh"))])]),
+        vec![tab(0, FIRST, true)],
+    )
+}
+
+/// The session after its pane and its tab closed, with another tab open.
+fn closed_session(name: &str) -> SessionInfo {
+    session(name, report([(0, vec![])]), vec![tab(0, SECOND, true)])
 }
 
 #[test]
@@ -1029,34 +1065,28 @@ fn metadata_limits_owner_transition_and_confirmed_cleanup_in_a_shared_store() {
             .iter()
             .map(|name| (name.as_str(), (name == "project-101").then_some(200))),
     );
-    let a = Owner::new("h1".into(), "A".into());
-    let other_host = Owner::new("h2".into(), "A".into());
-    let b = Owner::new("h1".into(), "B".into());
-    for (owner, kind, project) in [
-        (&a, "codex", 200),
-        (&other_host, "agy", 5),
-        (&b, "claude", 2),
+    let others = [rows_of("h2", "one"), rows_of("h1", "two")];
+    for (rows, kind, project) in [
+        (&rows(), "codex", 200),
+        (&others[0], "agy", 5),
+        (&others[1], "claude", 2),
     ] {
         db.apply(vec![
-            agents::rows::latch_mutation(owner, TERM.get(), kind),
-            assignment(owner, FIRST, project),
+            rows.kind_mutation(TERM.get(), kind),
+            assignment(rows, FIRST, project),
         ])
         .unwrap();
     }
 
-    let terminal = pane(TERM, "shell", Some("sh"));
-    let open = report([(0, vec![terminal])]);
-    let tabs = vec![tab(0, FIRST, true)];
     let mut state = state();
     state
-        .bootstrap(
-            Some(session("A", open.clone(), tabs.clone())),
-            BTreeMap::new(),
-            &db,
-        )
+        .bootstrap(Some(open_session("A")), BTreeMap::new(), &db)
         .1
         .unwrap();
-    assert_eq!(*db.reads.borrow(), ["agent_latch", ASSIGNMENT, "project"]);
+    assert_eq!(
+        *db.reads.borrow(),
+        ["session_agent_kind", "session_tab_project", "project"]
+    );
     assert_eq!(state.snapshot().manual_kinds[&TERM.get()], "codex");
     assert_eq!(state.snapshot().tab_projects[&FIRST], "project-101");
     subscribe(&mut state);
@@ -1070,100 +1100,398 @@ fn metadata_limits_owner_transition_and_confirmed_cleanup_in_a_shared_store() {
     assert!(publish(&mut state).is_empty());
     let effects = state.settle_tabs(&remaining_tabs);
     assert!(effects.panes.contains(&(TERM, PaneChange::Closed)));
-    assert_eq!(
-        db.apply(effects.cleanup.mutations()).unwrap().per_mutation,
-        [1, 1]
-    );
-    for (owner, count) in [(&a, 0), (&other_host, 1), (&b, 1)] {
-        for entity in ["agent_latch", ASSIGNMENT] {
-            assert_eq!(
-                db.count(&store::owned_rows_request(entity, owner)).unwrap(),
-                count
-            );
-        }
+    state.apply_cleanup(&db).unwrap();
+    assert_eq!(stored(&db, &rows()), [0, 0]);
+    for other in &others {
+        assert_eq!(stored(&db, other), [1, 1]);
     }
 
     db.apply(vec![
-        agents::rows::latch_mutation(&a, TERM.get(), "codex"),
-        assignment(&a, FIRST, 101),
+        rows().kind_mutation(TERM.get(), "codex"),
+        assignment(&rows(), FIRST, 101),
     ])
     .unwrap();
     state
-        .session_update(Some(session("A", open.clone(), tabs.clone())), None, &db)
+        .session_update(Some(open_session("A")), None, &db)
         .1
         .unwrap();
+    state.apply_cleanup(&db).unwrap();
     state.refresh_metadata(&db).unwrap();
     publish(&mut state);
     db.impairment = Some(("project", true));
     assert!(state.refresh_metadata(&db).is_err());
     assert_eq!(state.snapshot().tab_projects[&FIRST], "project-101");
 
-    db.impairment = Some((ASSIGNMENT, false));
-    let (effects, metadata) = state.session_update(Some(session("B", open, tabs)), None, &db);
-    assert!(metadata.is_err());
-    assert!(effects.cleanup.is_empty());
-    let messages = publish(&mut state);
-    let snapshot = payload(&messages, AGENT_SNAPSHOT);
-    assert_eq!(snapshot["yinz_session_name"], "B");
-    assert_eq!(snapshot["manual_kinds"], serde_json::json!({}));
-    assert_eq!(snapshot["tab_projects"], serde_json::json!({}));
-    assert_eq!(payload(&messages, AGENT_COUNTS)["total"], 0);
-
-    db.impairment = None;
-    state.refresh_metadata(&db).unwrap();
-    let messages = publish(&mut state);
-    let snapshot = payload(&messages, AGENT_SNAPSHOT);
-    assert_eq!(snapshot["manual_kinds"]["7"], "claude");
-    assert_eq!(snapshot["tab_projects"]["10"], "project-2");
-    assert_eq!(payload(&messages, AGENT_COUNTS)["total"], 1);
+    // A rename keeps both, also when the store cannot be read.
+    for impairment in [Some(("session_tab_project", false)), None] {
+        db.impairment = impairment;
+        let name = if impairment.is_some() { "B" } else { "C" };
+        let (_, metadata) = state.session_update(Some(open_session(name)), None, &db);
+        assert_eq!(metadata.is_err(), impairment.is_some());
+        assert!(state.pending_cleanup.is_empty());
+        let messages = publish(&mut state);
+        let snapshot = payload(&messages, AGENT_SNAPSHOT);
+        assert_eq!(snapshot["yinz_session_name"], name);
+        assert_eq!(snapshot["manual_kinds"]["7"], "codex");
+        assert_eq!(snapshot["tab_projects"]["10"], "project-101");
+        assert_eq!(payload(&messages, AGENT_COUNTS)["total"], 1);
+    }
 }
 
 #[test]
-fn confirmed_close_deletes_owner_latch_after_failed_refresh() {
+fn a_rename_writes_nothing() {
     let mut db = backend();
-    let a = Owner::new("h1".into(), "A".into());
-    let b = Owner::new("h1".into(), "B".into());
-    let other_host = Owner::new("h2".into(), "B".into());
-    db.apply(
-        [&a, &b, &other_host]
-            .into_iter()
-            .map(|owner| agents::rows::latch_mutation(owner, TERM.get(), "codex"))
-            .collect(),
-    )
+    seed_projects(&db, [("repo", None)]);
+    db.apply(vec![
+        rows().kind_mutation(TERM.get(), "codex"),
+        assignment(&rows(), FIRST, 1),
+    ])
     .unwrap();
     let mut state = state();
-    let open = report([(0, vec![pane(TERM, "shell", Some("sh"))])]);
-    let tabs = vec![tab(0, FIRST, true)];
     state
-        .session_update(Some(session("A", open.clone(), tabs.clone())), None, &db)
+        .session_update(Some(open_session("A")), None, &db)
         .1
         .unwrap();
-    assert!(state.snapshot().manual_kinds.contains_key(&TERM.get()));
-    db.impairment = Some((ASSIGNMENT, false));
-    let (effects, metadata) = state.session_update(Some(session("B", open, tabs)), None, &db);
+    db.refuses_writes = true;
+    state
+        .session_update(Some(open_session("B")), None, &db)
+        .1
+        .unwrap();
+    state.apply_cleanup(&db).unwrap();
+    assert_eq!(state.snapshot().manual_kinds[&TERM.get()], "codex");
+    assert_eq!(state.snapshot().tab_projects[&FIRST], "repo");
+    assert_eq!(stored(&db, &rows()), [1, 1]);
+}
+
+#[test]
+fn what_closes_around_a_rename_loses_its_rows() {
+    enum Close {
+        /// In the report that brings the new name.
+        WithTheName,
+        /// In a report that settles only after the one with the new name.
+        WhileSettling,
+        /// Before the rename, when the store refused the delete.
+        Before,
+    }
+    let others = [rows_of("h2", "one"), rows_of("h1", "two")];
+    for close in [Close::WithTheName, Close::WhileSettling, Close::Before] {
+        let mut db = backend();
+        seed_projects(&db, [("repo", None)]);
+        for rows in [&rows(), &others[0], &others[1]] {
+            db.apply(vec![
+                rows.kind_mutation(TERM.get(), "codex"),
+                assignment(rows, FIRST, 1),
+            ])
+            .unwrap();
+        }
+        let mut state = state();
+        state
+            .session_update(Some(open_session("A")), None, &db)
+            .1
+            .unwrap();
+        match close {
+            Close::WithTheName => {
+                let update = state.session_update(Some(closed_session("B")), None, &db);
+                update.1.unwrap();
+            },
+            Close::WhileSettling => {
+                let mut torn = closed_session("B");
+                torn.panes = report([(1, vec![])]);
+                state.session_update(Some(torn), None, &db).1.unwrap();
+                assert!(state.is_settling());
+                assert!(state.pending_cleanup.is_empty());
+                state.stage_panes(report([(0, vec![])]));
+                state.settle_tabs(&[tab(0, SECOND, true)]);
+            },
+            Close::Before => {
+                state
+                    .session_update(Some(closed_session("A")), None, &db)
+                    .1
+                    .unwrap();
+                db.refuses_writes = true;
+                assert!(state.apply_cleanup(&db).is_err());
+                db.refuses_writes = false;
+                state
+                    .session_update(Some(closed_session("B")), None, &db)
+                    .1
+                    .unwrap();
+            },
+        }
+        // The rows are still there, but what they are about is not.
+        assert_eq!(stored(&db, &rows()), [1, 1]);
+        state.refresh_metadata(&db).unwrap();
+        assert!(state.snapshot().manual_kinds.is_empty());
+        assert!(state.snapshot().tab_projects.is_empty());
+        state.apply_cleanup(&db).unwrap();
+        assert_eq!(stored(&db, &rows()), [0, 0]);
+        for other in &others {
+            assert_eq!(stored(&db, other), [1, 1]);
+        }
+    }
+}
+
+#[test]
+fn confirmed_close_deletes_rows_after_failed_refresh() {
+    let mut db = backend();
+    let other = rows_of("h1", "two");
+    db.apply(vec![
+        rows().kind_mutation(TERM.get(), "codex"),
+        other.kind_mutation(TERM.get(), "codex"),
+    ])
+    .unwrap();
+    let mut state = state();
+    state
+        .session_update(Some(open_session("A")), None, &db)
+        .1
+        .unwrap();
+    db.impairment = Some(("session_tab_project", false));
+    let (_, metadata) = state.session_update(Some(open_session("B")), None, &db);
     assert!(metadata.is_err());
-    assert!(effects.cleanup.is_empty());
-    assert!(state.snapshot().manual_kinds.is_empty());
+    assert!(state.snapshot().manual_kinds.contains_key(&TERM.get()));
 
     let effects = settle(&mut state, vec![]);
     assert_eq!(effects.panes, [(TERM, PaneChange::Closed)]);
-    assert_eq!(
-        db.apply(effects.cleanup.mutations()).unwrap().per_mutation,
-        [1]
-    );
+    state.apply_cleanup(&db).unwrap();
     db.impairment = None;
     state.refresh_metadata(&db).unwrap();
     assert!(state.snapshot().manual_kinds.is_empty());
-    for (owner, expected) in [(&a, 1), (&b, 0), (&other_host, 1)] {
-        assert_eq!(
-            db.count(&store::owned_rows_request(
-                agents::rows::LATCH_ENTITY,
-                owner
-            ))
-            .unwrap(),
-            expected
-        );
+    assert_eq!(stored(&db, &rows()), [0, 0]);
+    assert_eq!(stored(&db, &other), [1, 0]);
+}
+
+/// The rows of a server up to v0.1.3, as it writes them.
+pub(crate) fn old_kind(owner: &Owner, pane: u32, kind: &str) -> Mutation {
+    Mutation::put("agent_latch")
+        .uid(format!(
+            "{}:{}:{pane}",
+            owner.host_id, owner.yinz_session_name
+        ))
+        .set("pane_id", pane)
+        .set("host_id", owner.host_id.clone())
+        .set("yinz_session_name", owner.yinz_session_name.clone())
+        .set("kind", kind)
+        .build()
+}
+
+pub(crate) fn old_assignment(owner: &Owner, tab: TabId, project: i64) -> Mutation {
+    let uid = serde_json::json!([owner.host_id, owner.yinz_session_name, tab]);
+    Mutation::put("agent_assignment")
+        .uid(uid.to_string())
+        .set("host_id", owner.host_id.clone())
+        .set("yinz_session_name", owner.yinz_session_name.clone())
+        .set("tab_id", i64::try_from(tab.get()).unwrap())
+        .set("project_id", project)
+        .set("project", "repo")
+        .build()
+}
+
+const GONE_PANE: u32 = 99;
+const GONE_TAB: TabId = TabId::new(98);
+
+/// A store that a v0.1.3 server left: rows of the session `source`, two of them about a pane and
+/// a tab of an earlier session with that name, and rows of a session `A`.
+pub(crate) fn updated_store() -> CheckedBackend {
+    let db = backend();
+    seed_projects(&db, [("repo", None), ("web", None)]);
+    let source = Owner::new("h1".into(), "source".into());
+    let other = Owner::new("h1".into(), "A".into());
+    db.apply(vec![
+        old_kind(&source, TERM.get(), "codex"),
+        old_kind(&source, GONE_PANE, "agy"),
+        old_assignment(&source, FIRST, 1),
+        old_assignment(&source, GONE_TAB, 1),
+        old_kind(&other, TERM.get(), "claude"),
+        old_assignment(&other, FIRST, 2),
+    ])
+    .unwrap();
+    db
+}
+
+/// Every old row, with its revision.
+pub(crate) fn old_rows(db: &CheckedBackend) -> [DataRows; 2] {
+    ["agent_latch", "agent_assignment"].map(|entity| {
+        let request = FetchRequest::entity(entity).limit(store::LIST_FETCH_LIMIT);
+        db.local.fetch(&request).unwrap()
+    })
+}
+
+fn markers(db: &CheckedBackend) -> u64 {
+    db.count(&FetchRequest::entity("import_marker")).unwrap()
+}
+
+fn shown(state: &State) -> (Option<&str>, Option<&str>) {
+    let view = state.snapshot();
+    (
+        view.manual_kinds.get(&TERM.get()).map(String::as_str),
+        view.tab_projects.get(&FIRST).map(String::as_str),
+    )
+}
+
+const FROM_THE_SOURCE: (Option<&str>, Option<&str>) = (Some("codex"), Some("repo"));
+
+#[test]
+fn an_update_imports_the_rows_of_live_panes_and_tabs_once() {
+    let db = updated_store();
+    let before = old_rows(&db);
+    let mut state = State::new(updated_from("source"), Vec::new());
+    state
+        .session_update(Some(open_session("source")), None, &db)
+        .1
+        .unwrap();
+    assert_eq!(shown(&state), FROM_THE_SOURCE);
+    assert_eq!(state.snapshot().manual_kinds.len(), 1);
+    assert_eq!(state.snapshot().tab_projects.len(), 1);
+    assert_eq!(stored(&db, &rows()), [1, 1]);
+    assert_eq!(markers(&db), 1);
+    assert_eq!(old_rows(&db), before);
+
+    // The source, or another session with its name, changes an old row later.
+    let source = Owner::new("h1".into(), "source".into());
+    db.apply(vec![
+        old_kind(&source, TERM.get(), "agy"),
+        old_assignment(&source, FIRST, 2),
+    ])
+    .unwrap();
+    let mut reloaded = State::new(updated_from("source"), Vec::new());
+    reloaded
+        .session_update(Some(open_session("source")), None, &db)
+        .1
+        .unwrap();
+    state.refresh_metadata(&db).unwrap();
+    assert_eq!(shown(&state), FROM_THE_SOURCE);
+    assert_eq!(shown(&reloaded), FROM_THE_SOURCE);
+    assert_eq!(markers(&db), 1);
+}
+
+#[test]
+fn a_session_that_no_update_took_over_does_not_read_old_rows() {
+    let db = updated_store();
+    let mut state = state();
+    state
+        .session_update(Some(open_session("source")), None, &db)
+        .1
+        .unwrap();
+    assert_eq!(shown(&state), (None, None));
+    assert_eq!(
+        *db.reads.borrow(),
+        ["session_agent_kind", "session_tab_project", "project"]
+    );
+    assert_eq!(markers(&db), 0);
+}
+
+#[test]
+fn a_failed_import_shows_the_old_rows_until_it_succeeds() {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Between {
+        Nothing,
+        Rename,
+        /// Another update hands the session to another server.
+        Update,
+        /// The other instance imports after this one has read that nobody did.
+        Race,
     }
+    use Between::*;
+    for between in [Nothing, Rename, Update, Race] {
+        let mut db = updated_store();
+        let before = old_rows(&db);
+        db.refuses_writes = true;
+        let mut state = State::new(updated_from("source"), Vec::new());
+        let (_, metadata) = state.session_update(Some(open_session("source")), None, &db);
+        assert!(metadata.is_err());
+        assert!(state.refresh_metadata(&db).is_err());
+        assert_eq!(shown(&state), FROM_THE_SOURCE);
+        assert_eq!((stored(&db, &rows()), markers(&db)), ([0, 0], 0));
+        assert!(state.can_import());
+
+        let name = if between == Nothing { "source" } else { "new" };
+        if between == Update {
+            state = State::new(updated_from("source"), Vec::new());
+        }
+        let (_, metadata) = state.session_update(Some(open_session(name)), None, &db);
+        assert_eq!(metadata.is_err(), between != Nothing);
+        assert_eq!(shown(&state), FROM_THE_SOURCE);
+
+        db.refuses_writes = false;
+        if between == Race {
+            db.raced.replace(updated_from("source").import_mutations(
+                &state.snapshot().manual_kinds,
+                &BTreeMap::from([(
+                    FIRST,
+                    TabProject {
+                        project_id: 1,
+                        project: "repo".into(),
+                    },
+                )]),
+            ));
+        }
+        state.refresh_metadata(&db).unwrap();
+        assert!(!state.can_import());
+        assert_eq!(shown(&state), FROM_THE_SOURCE);
+        assert_eq!((stored(&db, &rows()), markers(&db)), ([1, 1], 1));
+        assert_eq!(old_rows(&db), before);
+    }
+}
+
+#[test]
+fn an_import_waits_for_the_first_settled_view() {
+    let db = updated_store();
+    let mut state = State::new(updated_from("source"), Vec::new());
+    let mut torn = open_session("source");
+    torn.tabs[0].position = TabPosition::new(1);
+    state.session_update(Some(torn), None, &db).1.unwrap();
+    assert!(state.is_settling() && !state.can_import());
+    assert_eq!(markers(&db), 0);
+    assert_eq!(shown(&state), FROM_THE_SOURCE);
+
+    state.settle_tabs(&[tab(0, FIRST, true)]);
+    assert!(state.can_import());
+    state.refresh_metadata(&db).unwrap();
+    assert_eq!((stored(&db, &rows()), markers(&db)), ([1, 1], 1));
+}
+
+#[test]
+fn what_closes_before_the_import_is_not_brought_back() {
+    let mut db = updated_store();
+    db.refuses_writes = true;
+    let mut state = State::new(updated_from("source"), Vec::new());
+    let update = state.session_update(Some(open_session("source")), None, &db);
+    assert!(update.1.is_ok() || db.refuses_writes);
+    let update = state.session_update(Some(closed_session("source")), None, &db);
+    assert!(update.1.is_ok() || db.refuses_writes);
+    assert!(state.apply_cleanup(&db).is_err());
+    assert!(state.refresh_metadata(&db).is_err());
+    assert_eq!(shown(&state), (None, None));
+    // The ids are used again, for a pane and a tab of which the source knew nothing.
+    let update = state.session_update(Some(open_session("source")), None, &db);
+    assert!(update.1.is_ok() || db.refuses_writes);
+    assert!(state.refresh_metadata(&db).is_err());
+    assert_eq!(shown(&state), (None, None));
+
+    db.refuses_writes = false;
+    let update = state.session_update(Some(closed_session("source")), None, &db);
+    assert!(update.1.is_ok() || db.refuses_writes);
+    state.apply_cleanup(&db).unwrap();
+    assert!(!state.can_import());
+    state.refresh_metadata(&db).unwrap();
+    assert_eq!(shown(&state), (None, None));
+    assert_eq!((stored(&db, &rows()), markers(&db)), ([0, 0], 1));
+}
+
+#[test]
+fn an_unreadable_marker_does_not_count_as_an_import() {
+    let mut db = updated_store();
+    db.impairment = Some(("import_marker", false));
+    let mut state = State::new(updated_from("source"), Vec::new());
+    let (_, metadata) = state.session_update(Some(open_session("source")), None, &db);
+    assert!(metadata.is_err());
+    let put = rows().kind_mutation(TERM.get(), "agy");
+    assert!(state.write_rows(&db, vec![put]).is_err());
+    assert_eq!((stored(&db, &rows()), markers(&db)), ([0, 0], 0));
+
+    db.impairment = None;
+    state.refresh_metadata(&db).unwrap();
+    assert_eq!(shown(&state), FROM_THE_SOURCE);
+    assert_eq!((stored(&db, &rows()), markers(&db)), ([1, 1], 1));
 }
 
 #[test]
@@ -1171,10 +1499,9 @@ fn ambiguous_or_invalid_project_ids_do_not_attach_to_tabs() {
     let db = backend();
     seed_projects(&db, [("current", None), ("competing", Some(1))]);
     let mut state = state();
-    let owner = Owner::new("h1".into(), "A".into());
     db.apply(vec![
-        assignment(&owner, FIRST, 1),
-        assignment(&owner, SECOND, -1),
+        assignment(&rows(), FIRST, 1),
+        assignment(&rows(), SECOND, -1),
     ])
     .unwrap();
     state
@@ -1196,7 +1523,7 @@ fn provider_replacement_alone_changes_classification_on_one_state() {
         ..Default::default()
     };
     let registry = provider::providers();
-    let mut with = State::new("h1".into(), vec![provider.clone()]);
+    let mut with = State::new(rows(), vec![provider.clone()]);
     let mut without = state();
     let mut pane = pane(TERM, "custom-agent", Some("wrapper"));
     pane.focus.is_focused = true;
@@ -1516,44 +1843,29 @@ fn failed_cleanup_retries_on_identical_report_and_spares_reused_ids() {
     for reuse in [false, true] {
         let mut db = backend();
         seed_projects(&db, [("repo", None)]);
-        let owner = Owner::new("h1".into(), "A".into());
         db.apply(vec![
-            agents::rows::latch_mutation(&owner, TERM.get(), "claude"),
-            assignment(&owner, FIRST, 1),
+            rows().kind_mutation(TERM.get(), "claude"),
+            assignment(&rows(), FIRST, 1),
         ])
         .unwrap();
         let mut state = state();
-        let open = session(
-            "A",
-            report([(0, vec![pane(TERM, "shell", Some("sh"))])]),
-            vec![tab(0, FIRST, true)],
-        );
-        let closed = session(
-            "A",
-            report([(0, vec![])]),
-            vec![tab(0, TabId::new(99), true)],
-        );
         state
-            .session_update(Some(open.clone()), None, &db)
+            .session_update(Some(open_session("A")), None, &db)
             .1
             .unwrap();
-        let effects = state.session_update(Some(closed.clone()), None, &db).0;
+        state
+            .session_update(Some(closed_session("A")), None, &db)
+            .1
+            .unwrap();
         db.refuses_writes = true;
-        assert!(state.apply_cleanup(effects.cleanup, &db).is_err());
+        assert!(state.apply_cleanup(&db).is_err());
         state.refresh_metadata(&db).unwrap();
         assert!(state.snapshot().manual_kinds.is_empty());
         assert!(state.snapshot().tab_projects.is_empty());
         db.refuses_writes = false;
-        let effects = state
-            .session_update(Some(if reuse { open } else { closed }), None, &db)
-            .0;
-        state.apply_cleanup(effects.cleanup, &db).unwrap();
-        for entity in [agents::rows::LATCH_ENTITY, ASSIGNMENT] {
-            assert_eq!(
-                db.count(&store::owned_rows_request(entity, &owner))
-                    .unwrap(),
-                u64::from(reuse)
-            );
-        }
+        let next = if reuse { open_session } else { closed_session };
+        state.session_update(Some(next("A")), None, &db).1.unwrap();
+        state.apply_cleanup(&db).unwrap();
+        assert_eq!(stored(&db, &rows()), [u64::from(reuse); 2]);
     }
 }

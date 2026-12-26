@@ -4,7 +4,7 @@ use agent_proto::{
     pane_operations::{plan_swap, PaneDirection, PanePosition},
     panes,
     projects::{self, Probed, Project, Registry},
-    store::{self, Backend},
+    store::{self, Backend, TabProject},
 };
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -36,7 +36,7 @@ pub fn operation(
         || state.snapshot().panes.is_none()
         || state.owner().yinz_session_name != session.name
     {
-        // Rows written now could land under a name this session no longer has.
+        // The view behind the answer is still the one from before the rename.
         return Err(anyhow!(
             "agent-service has not caught up with the current session; try again"
         ));
@@ -252,13 +252,8 @@ fn register(
             "kind must be 1 to 32 characters of a-z, 0-9, _ or -"
         ));
     }
-    backend
-        .apply(vec![agents::rows::latch_mutation(
-            state.owner(),
-            id.get(),
-            kind,
-        )])
-        .map_err(|error| anyhow!("{error}"))?;
+    let put = state.rows().kind_mutation(id.get(), kind);
+    state.write_rows(backend, vec![put])?;
     state.record_manual_kind(id.get(), kind.to_owned());
     host.command(PluginCommand::SetPaneAgent {
         pane_id: PaneId::Terminal(id),
@@ -325,22 +320,14 @@ fn commit(
     name: &str,
     project: DataRowId,
 ) -> Result<Value> {
-    let owner = state.owner();
-    let uid = json!([owner.host_id, owner.yinz_session_name, tab]).to_string();
-    let put = Mutation::put(crate::state::ASSIGNMENT)
-        .uid(uid)
-        .set("host_id", owner.host_id.clone())
-        .set("yinz_session_name", owner.yinz_session_name.clone())
-        .set(
-            "tab_id",
-            i64::try_from(tab.get()).context("tab ID does not fit the store")?,
-        )
-        .set("project", name)
-        .set("project_id", project.get())
-        .build();
-    backend
-        .apply(vec![unchanged, put])
-        .map_err(|error| anyhow!("{error}"))?;
+    let put = state.rows().tab_project_mutation(
+        tab,
+        &TabProject {
+            project_id: project.get(),
+            project: name.to_owned(),
+        },
+    );
+    state.write_rows(backend, vec![unchanged, put])?;
     state.record_assignment(tab, name.to_owned());
     Ok(json!({"tab_id": tab, "project": name}))
 }

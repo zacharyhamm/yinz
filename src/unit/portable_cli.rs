@@ -1354,8 +1354,8 @@ fn background_operations_data_revisions_and_waits_work_without_chat() {
             Some(&mutations.to_string()),
         )
     };
-    let latches = session.fetch(FetchRequest::entity("agent_latch").select(["host_id"]));
-    let Some(DataValue::Text(host)) = latches.get(&latches.rows[0], "host_id") else {
+    let kinds = session.fetch(FetchRequest::entity("session_agent_kind").select(["host_id"]));
+    let Some(DataValue::Text(host)) = kinds.get(&kinds.rows[0], "host_id") else {
         panic!("missing service owner")
     };
     let run = json!({"id":"claude:repair","pane_id":42,"host_id":host,"yinz_session_name":"portable-test","kind":"claude","session_id":"repair","cwd":"/repo","started_at_ms":1,"ended_at_ms":2,"revision":0,"entries":[]});

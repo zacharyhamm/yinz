@@ -25,6 +25,8 @@ mod restored_agent_adoption;
 mod composer_live;
 #[path = "local_attach.rs"]
 mod local_attach;
+#[path = "project_assignments.rs"]
+mod project_assignments;
 #[path = "remote_relay_process.rs"]
 mod remote_relay_process;
 #[path = "remote_startup.rs"]

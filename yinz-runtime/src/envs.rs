@@ -3,6 +3,7 @@ use anyhow::Result;
 use std::collections::HashMap;
 use std::env::var;
 use std::sync::{Arc, RwLock};
+use yinz_types::data::SessionIncarnation;
 use yinz_types::internal_ids::{ClientId, SessionName};
 
 pub const YINZ_ENV_KEY: &str = "YINZ";
@@ -39,20 +40,50 @@ pub fn get_socket_dir() -> Result<String> {
 }
 
 /// Mutable identity belongs to one server, never to the process environment.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct SessionState {
     name: Arc<RwLock<SessionName>>,
+    incarnation: Arc<RwLock<SessionIncarnation>>,
     watched_source: Arc<RwLock<Option<ClientId>>>,
     // Standalone components can run without a socket registry.
     attachments: Arc<RwLock<Option<HashMap<u32, ClientId>>>>,
 }
 
+impl Default for SessionState {
+    fn default() -> Self {
+        Self::new(SessionName::default())
+    }
+}
+
 impl SessionState {
+    /// A session with an incarnation of its own.
     pub fn new(name: SessionName) -> Self {
         Self {
             name: Arc::new(RwLock::new(name)),
-            ..Default::default()
+            incarnation: Arc::new(RwLock::new(SessionIncarnation {
+                id: uuid::Uuid::new_v4().to_string(),
+                legacy_session: None,
+            })),
+            watched_source: Arc::default(),
+            attachments: Arc::default(),
         }
+    }
+
+    /// Which session this is, whatever its current name.
+    pub fn incarnation(&self) -> SessionIncarnation {
+        self.incarnation
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// Continue the session that a live update hands to this server. Call it before any session
+    /// thread starts.
+    pub fn adopt_incarnation(&self, incarnation: SessionIncarnation) {
+        *self
+            .incarnation
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = incarnation;
     }
 
     pub fn register_attachment(&self, owner: ClientId) -> Option<ClientId> {
@@ -135,6 +166,7 @@ impl SessionState {
             .clone()
     }
 
+    /// Rename the session. It keeps its incarnation.
     pub fn set(&self, name: SessionName) {
         // Replacing a name cannot leave partially updated session data after a panic.
         *self

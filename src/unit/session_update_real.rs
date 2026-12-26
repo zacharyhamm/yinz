@@ -314,21 +314,31 @@ fn assert_server_exited(pid: u32) {
     });
 }
 
+const PERSISTENT_BUILTINS: &str = "detachable_panes true\nplugins { project-store location=\"yinz:project-store\" { shared true; }; agent-service location=\"yinz:agent-service\" { shared true; }; }\nload_plugins clear-defaults=true { project-store; agent-service; }\n";
+
+const OLD_ROWS: [(&str, &[&str]); 2] = [
+    ("agent_latch", &["uid", "rev", "pane_id", "kind"]),
+    (
+        "agent_assignment",
+        &["uid", "rev", "tab_id", "project_id", "project"],
+    ),
+];
+
 /// These are real builtin-owned SQLite rows. An empty intermediate pane/tab
 /// manifest would make agent-service prune them; checking only terminal state
 /// cannot detect that loss.
 struct PersistentBindings {
     host: String,
-    latch: yinz_types::plugin_data::DataRows,
-    assignment: yinz_types::plugin_data::DataRows,
+    incarnation: String,
+    rows: [yinz_types::plugin_data::DataRows; 2],
 }
 
 impl PersistentBindings {
-    fn context(session: &Session) -> serde_json::Value {
+    fn context(session: &Session, name: &str) -> serde_json::Value {
         // Pane visibility can precede delivery of the manifest to agent-service.
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
-            let out = session.run(&["--session", NAME, "action", "context", "--pane-id", "0"]);
+            let out = session.run(&["--session", name, "action", "context", "--pane-id", "0"]);
             if out.status.success() {
                 return serde_json::from_slice(&out.stdout).unwrap();
             }
@@ -342,27 +352,50 @@ impl PersistentBindings {
         }
     }
 
+    fn store(session: &Session) -> yinz_storage::plugin_data_store::PluginDataStore {
+        yinz_storage::plugin_data_store::PluginDataStore::new(&session.0.path().join("data/yinz"))
+    }
+
+    fn fetch(
+        session: &Session,
+        entity: &str,
+        columns: &[&str],
+        filter: Option<yinz_types::plugin_data::Pred>,
+    ) -> yinz_types::plugin_data::DataRows {
+        let request = yinz_types::plugin_data::FetchRequest::entity(entity);
+        let request = request.select(columns.iter().copied());
+        let request = match filter {
+            Some(filter) => request.filter(filter),
+            None => request,
+        };
+        Self::store(session).fetch("shared:yinz", &request).unwrap()
+    }
+
+    /// The rows of the session itself: they say nothing of its name.
     fn rows(
         session: &Session,
         host: &str,
-        entity: &str,
-        attributes: &[&str],
-    ) -> yinz_types::plugin_data::DataRows {
-        use yinz_types::plugin_data::{FetchRequest, Pred};
-        yinz_storage::plugin_data_store::PluginDataStore::new(&session.0.path().join("data/yinz"))
-            .fetch(
-                "shared:yinz",
-                &FetchRequest::entity(entity)
-                    .filter(Pred::eq("host_id", host).and(Pred::eq("yinz_session_name", NAME)))
-                    .select(attributes.iter().copied()),
-            )
-            .unwrap()
+        incarnation: &str,
+    ) -> [yinz_types::plugin_data::DataRows; 2] {
+        use yinz_types::plugin_data::Pred;
+        [
+            ("session_agent_kind", &["uid", "pane_id", "kind"][..]),
+            (
+                "session_tab_project",
+                &["uid", "tab_id", "project_id", "project"],
+            ),
+        ]
+        .map(|(entity, columns)| {
+            let owned = Pred::eq("host_id", host).and(Pred::eq("incarnation", incarnation));
+            Self::fetch(session, entity, columns, Some(owned))
+        })
     }
 
-    fn seed(session: &Session) -> Self {
-        let context = Self::context(session);
-        let host = context["host_id"].as_str().unwrap().to_owned();
-        let tab = context["tab_id"].as_u64().unwrap().to_string();
+    fn old_rows(session: &Session) -> [yinz_types::plugin_data::DataRows; 2] {
+        OLD_ROWS.map(|(entity, columns)| Self::fetch(session, entity, columns, None))
+    }
+
+    fn remember_project(session: &Session) {
         session.success(&[
             "--session",
             NAME,
@@ -372,6 +405,13 @@ impl PersistentBindings {
             "--root",
             session.0.path().to_str().unwrap(),
         ]);
+    }
+
+    fn seed(session: &Session) -> Self {
+        let context = Self::context(session, NAME);
+        let host = context["host_id"].as_str().unwrap().to_owned();
+        let tab = context["tab_id"].as_u64().unwrap().to_string();
+        Self::remember_project(session);
         session.success(&[
             "--session",
             NAME,
@@ -382,47 +422,72 @@ impl PersistentBindings {
             &tab,
         ]);
         session.success(&["--session", NAME, "agent", "register", "0", "reviewer"]);
-        let latch = Self::rows(session, &host, "agent_latch", &["uid", "pane_id", "kind"]);
-        let assignment = Self::rows(
-            session,
-            &host,
-            "agent_assignment",
-            &["uid", "tab_id", "project_id", "project"],
-        );
-        assert_eq!(latch.len(), 1);
-        assert_eq!(assignment.len(), 1);
+        let incarnation = incarnation(&mut Peer::connect(&session.socket()));
+        let rows = Self::rows(session, &host, &incarnation);
+        assert_eq!([rows[0].len(), rows[1].len()], [1, 1]);
         let bindings = Self {
             host,
-            latch,
-            assignment,
+            incarnation,
+            rows,
         };
-        bindings.assert_preserved(session);
+        bindings.assert_preserved(session, NAME);
         bindings
     }
 
-    fn assert_preserved(&self, session: &Session) {
+    /// Store a kind and an assignment only as v0.1.3 did, by the name of the session.
+    fn seed_old(session: &Session) -> [yinz_types::plugin_data::DataRows; 2] {
+        use yinz_types::plugin_data::{DataValue, Mutation};
+        let context = Self::context(session, NAME);
+        let host = context["host_id"].as_str().unwrap();
+        let tab = context["tab_id"].as_i64().unwrap();
+        Self::remember_project(session);
+        let projects = Self::fetch(session, "project", &["id"], None);
+        let Some(DataValue::Int(project)) = projects.get(&projects.rows[0], "id") else {
+            panic!("no project id: {projects:?}")
+        };
+        let owned = |entity: &str, uid: String| {
+            Mutation::put(entity)
+                .uid(uid)
+                .set("host_id", host)
+                .set("yinz_session_name", NAME)
+        };
+        let rows = [
+            owned("agent_latch", format!("{host}:{NAME}:0"))
+                .set("pane_id", 0_i64)
+                .set("kind", "reviewer")
+                .build(),
+            owned("agent_assignment", format!("[\"{host}\",\"{NAME}\",{tab}]"))
+                .set("tab_id", tab)
+                .set("project_id", *project)
+                .set("project", "migration-project")
+                .build(),
+        ];
+        Self::store(session).apply("shared:yinz", &rows).unwrap();
+        assert_eq!(
+            Self::context(session, NAME)["project"],
+            serde_json::Value::Null,
+            "a session that is not from an old server reads no old rows"
+        );
+        Self::old_rows(session)
+    }
+
+    fn assert_preserved(&self, session: &Session, name: &str) {
         // The RPC runs on the actual resumed builtin worker, after its queued
         // lifecycle events, and proves its in-memory assignment was restored.
-        assert_eq!(Self::context(session)["project"], "migration-project");
+        assert_eq!(Self::context(session, name)["project"], "migration-project");
         assert_eq!(
-            Self::rows(
-                session,
-                &self.host,
-                "agent_latch",
-                &["uid", "pane_id", "kind"]
-            ),
-            self.latch
-        );
-        assert_eq!(
-            Self::rows(
-                session,
-                &self.host,
-                "agent_assignment",
-                &["uid", "tab_id", "project_id", "project"]
-            ),
-            self.assignment
+            Self::rows(session, &self.host, &self.incarnation),
+            self.rows
         );
     }
+}
+
+/// The incarnation that a server hands to its replacement.
+fn incarnation(server: &mut Peer) -> String {
+    let operation = uuid::Uuid::new_v4().to_string();
+    let inventory = server.request(&operation, UpdateCommand::Inventory);
+    let inventory: Inventory = serde_json::from_value(inventory.unwrap()).unwrap();
+    inventory.assets.update_incarnation.unwrap().id
 }
 
 fn assert_terminal_output(session: &Session, pane: yinz_types::pane_id::PaneId, marker: &str) {
@@ -469,9 +534,7 @@ fn migration(rollback: bool) {
     migration_with_web(rollback, false);
 }
 fn migration_with_web(rollback: bool, web: bool) {
-    let (session, pids) = setup_with_options(
-        "detachable_panes true\nplugins { project-store location=\"yinz:project-store\" { shared true; }; agent-service location=\"yinz:agent-service\" { shared true; }; }\nload_plugins clear-defaults=true { project-store; agent-service; }\n", web, None
-    );
+    let (session, pids) = setup_with_options(PERSISTENT_BUILTINS, web, None);
     let bindings = PersistentBindings::seed(&session);
     let operation = uuid::Uuid::new_v4().to_string();
     let mut source = Peer::connect(&session.socket());
@@ -556,7 +619,7 @@ fn migration_with_web(rollback: bool, web: bool) {
         if let Some(web) = &web {
             web.verify_after(&session, inventory.server_pid);
         }
-        bindings.assert_preserved(&session);
+        bindings.assert_preserved(&session, NAME);
         assert_alive(&pids);
         let pane = restored_mapping.panes[0].1;
         assert_terminal_output(&session, pane, "ordered-update-tail");
@@ -582,7 +645,7 @@ fn migration_with_web(rollback: bool, web: bool) {
             .send_client_msg(ClientToServerMsg::KillSession)
             .unwrap();
         assert_server_exited(destination_pid);
-        bindings.assert_preserved(&session);
+        bindings.assert_preserved(&session, NAME);
         drop(destination);
         let _ = socket;
     } else {
@@ -611,7 +674,7 @@ fn migration_with_web(rollback: bool, web: bool) {
                 .unwrap() as u32;
             web.verify_after(&session, pid);
         }
-        bindings.assert_preserved(&session);
+        bindings.assert_preserved(&session, NAME);
         assert_alive(&pids);
         assert_terminal_output(&session, mapping.panes[0].1, "ordered-update-tail");
         let after: SessionMigrationInventory = destination.prepare_migration(&operation);
@@ -628,7 +691,7 @@ fn migration_with_web(rollback: bool, web: bool) {
             .send_client_msg(ClientToServerMsg::KillSession)
             .unwrap();
         assert_server_exited(inventory.server_pid);
-        bindings.assert_preserved(&session);
+        bindings.assert_preserved(&session, NAME);
         drop(destination);
     }
 }
@@ -641,6 +704,116 @@ fn live_session_update_preserves_terminal_processes_and_session_name() {
 #[test]
 fn live_session_update_rolls_back_after_destination_adoption() {
     migration(true);
+}
+
+/// Update the session with this name, or roll the update back once the replacement has its panes,
+/// and wait for the exit of the server that no longer runs it.
+fn transfer(session: &Session, name: &str, rollback: bool, edit: impl FnOnce(&mut Inventory)) {
+    let operation = uuid::Uuid::new_v4().to_string();
+    let mut source = Peer::connect(&session.socket().with_file_name(name));
+    let inventory = source.request(&operation, UpdateCommand::Inventory);
+    let mut inventory: Inventory = serde_json::from_value(inventory.unwrap()).unwrap();
+    assert_eq!(inventory.session, name);
+    edit(&mut inventory);
+    let snapshot = release(session, &mut source, &operation);
+    let (mut destination, _) = target(session, &inventory, &operation);
+    let adopt = UpdateCommand::AdoptMigration { snapshot };
+    destination.request(&operation, adopt.clone()).unwrap();
+    let mut ended = if rollback {
+        destination
+            .request(&operation, UpdateCommand::AbortMigration)
+            .unwrap();
+        source.request(&operation, adopt).unwrap();
+        source
+            .request(&operation, UpdateCommand::FinishMigration)
+            .unwrap();
+        destination
+    } else {
+        for (server, name) in [
+            (&mut source, format!(".retired-{operation}")),
+            (&mut destination, name.to_owned()),
+        ] {
+            server
+                .request(&operation, UpdateCommand::RenameSession { name })
+                .unwrap();
+        }
+        destination
+            .request(&operation, UpdateCommand::FinishMigration)
+            .unwrap();
+        source
+    };
+    let ended_inventory = ended.request(&operation, UpdateCommand::Inventory).unwrap();
+    ended
+        .sender
+        .send_client_msg(ClientToServerMsg::KillSession)
+        .unwrap();
+    assert_server_exited(ended_inventory["server_pid"].as_u64().unwrap() as u32);
+}
+
+#[test]
+fn live_session_update_keeps_the_bindings_of_a_renamed_session_each_time() {
+    let (session, pids) = setup_with_options(PERSISTENT_BUILTINS, false, None);
+    let bindings = PersistentBindings::seed(&session);
+    session.success(&["--session", NAME, "action", "rename-session", "renamed"]);
+    bindings.assert_preserved(&session, "renamed");
+    for rollback in [true, false, false] {
+        transfer(&session, "renamed", rollback, |_| {});
+        bindings.assert_preserved(&session, "renamed");
+        assert_alive(&pids);
+    }
+}
+
+/// Update a session whose server knows no incarnations and stored its rows by its name.
+fn update_from_an_old_server(rollback: bool) {
+    let (session, pids) = setup_with_options(PERSISTENT_BUILTINS, false, None);
+    let old = PersistentBindings::seed_old(&session);
+    transfer(&session, NAME, rollback, |inventory| {
+        assert!(inventory.assets.update_incarnation.take().is_some());
+    });
+    assert_alive(&pids);
+    let context = PersistentBindings::context(&session, NAME);
+    let host = context["host_id"].as_str().unwrap();
+    let incarnation = incarnation(&mut Peer::connect(&session.socket()));
+    let markers = || {
+        let markers = PersistentBindings::fetch(&session, "import_marker", &["what"], None);
+        let of_rows = |row: &&Vec<_>| format!("{row:?}").contains("session-rows:");
+        markers.rows.iter().filter(of_rows).count()
+    };
+    if rollback {
+        assert_eq!(markers(), 0);
+        for entity in ["session_agent_kind", "session_tab_project"] {
+            let rows = PersistentBindings::fetch(&session, entity, &["uid"], None);
+            assert!(rows.is_empty(), "{rows:?}");
+        }
+    } else {
+        let bindings = PersistentBindings {
+            host: host.to_owned(),
+            rows: PersistentBindings::rows(&session, host, &incarnation),
+            incarnation,
+        };
+        let [kinds, projects] = &bindings.rows;
+        assert_eq!([kinds.len(), projects.len(), markers()], [1, 1, 1]);
+        assert_eq!(
+            kinds.get(&kinds.rows[0], "kind"),
+            Some(&yinz_types::plugin_data::DataValue::Text("reviewer".into()))
+        );
+        bindings.assert_preserved(&session, NAME);
+        // The next update carries the incarnation, and what it imported.
+        transfer(&session, NAME, false, |_| {});
+        bindings.assert_preserved(&session, NAME);
+        assert_eq!(markers(), 1);
+    }
+    assert_eq!(PersistentBindings::old_rows(&session), old);
+}
+
+#[test]
+fn live_session_update_from_an_old_server_takes_its_bindings_over() {
+    update_from_an_old_server(false);
+}
+
+#[test]
+fn live_session_update_from_an_old_server_leaves_no_rows_after_a_rollback() {
+    update_from_an_old_server(true);
 }
 
 #[test]
@@ -691,7 +864,7 @@ fn live_update_retries_partial_source_readoption_after_transient_supervisor_fail
 /// Starts an update's transfer, after which the update can rename the session.
 fn release(session: &Session, source: &mut Peer, operation: &str) -> PathBuf {
     source.prepare_update(operation);
-    let snapshot = session.0.path().join("snapshot.json");
+    let snapshot = session.0.path().join(format!("snapshot-{operation}.json"));
     source
         .request(
             operation,

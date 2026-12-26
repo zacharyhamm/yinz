@@ -76,3 +76,7 @@ contains `source` and `expected`: use the exact source returned by the read, or
 null for an absent file. Stale writes fail. Merge preserves the target's settings;
 inspect both projects before merging. Use `action context` and `list-tabs --json`
 to verify live associations.
+
+An assignment belongs to the session itself. It follows a rename, a live update and a
+plugin reload, and ends with the session. A new, recreated or resurrected session
+with that name starts without assignments; assign its tabs again.

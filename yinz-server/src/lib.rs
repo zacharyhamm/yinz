@@ -2271,7 +2271,7 @@ fn run_server(
                 );
             }
             match instruction {
-                ServerInstruction::FirstClientConnected(cli_assets, client_id) => {
+                ServerInstruction::FirstClientConnected(mut cli_assets, client_id) => {
                     if let Some(operation) = &cli_assets.update_target {
                         uuid::Uuid::parse_str(operation)
                             .context("invalid update target operation")?;
@@ -2285,6 +2285,7 @@ fn run_server(
                         );
                         session_identity.set(source.clone());
                     }
+                    update::settle_incarnation(&session_identity, &mut cli_assets);
                     if let Ok(mut state) = session_state.write() {
                         state.update_startup_assets = Some(cli_assets.clone());
                         state

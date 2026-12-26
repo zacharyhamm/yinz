@@ -60,3 +60,29 @@ fn session_environment_response_uses_current_identity_and_preserves_config() {
     }
     assert_eq!(std::env::var_os("YINZ_SESSION_NAME"), inherited_name);
 }
+
+#[test]
+fn plugin_ids_name_the_session_incarnation_to_bundled_plugins_only() {
+    use yinz_types::data::PluginCommand;
+
+    let mut env = crate::test_env::test_env();
+    let session = env.senders.session.clone();
+    let ids = |env: &mut crate::plugin_map::PluginEnv| {
+        super::run_plugin_command(env, PluginCommand::GetPluginIds)
+            .unwrap()
+            .expect_json()
+    };
+    env.builtin_sdk = true;
+    let bundled = ids(&mut env);
+    assert_eq!(
+        bundled["session_incarnation"],
+        serde_json::json!({"id": session.incarnation().id})
+    );
+    session.set("renamed".into());
+    assert_eq!(ids(&mut env), bundled);
+
+    env.builtin_sdk = false;
+    let external = ids(&mut env);
+    assert!(external.get("session_incarnation").is_none());
+    assert_eq!(external["host_id"], bundled["host_id"]);
+}

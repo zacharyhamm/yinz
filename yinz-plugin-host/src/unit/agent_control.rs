@@ -417,7 +417,10 @@ fn project_filter_uses_repository_identity_before_containment() {
         .unwrap();
         let mut response = AgentResponse::new(AgentOutcome::Ok);
         response.agents.push(agent_status(cwd));
-        filter_project(&mut response, name, &data, |_, _| panic!("local probe")).unwrap();
+        filter_project(&mut response, name, &data, &this_session(), |_, _| {
+            panic!("local probe")
+        })
+        .unwrap();
         assert_eq!(!response.agents.is_empty(), expected, "{cwd:?}: {name}");
     };
     for remote in [true, false] {
@@ -447,68 +450,142 @@ fn project_filter_uses_repository_identity_before_containment() {
 }
 
 #[test]
-fn project_filter_limits_assignments_per_host_and_session() {
+fn project_filter_limits_assignments_per_session() {
     let temp = tempfile::tempdir().unwrap();
-    let data = DataAccess::sqlite(temp.path());
-    let store = data.plugin_data();
-    for def in project_data::store::shared_defs() {
-        store
-            .define_entity(project_data::store::SHARED, "test", &def, false)
-            .unwrap();
-    }
-    let project = project_data::projects::validate("work", "/work").unwrap();
-    let id = store
-        .apply(
-            project_data::store::SHARED,
-            &[project_data::projects::to_mutation(&project)],
-        )
-        .unwrap()
-        .report
-        .ids[0];
-    let assignment = |host: &str, session: &str, tab: i64| {
-        Mutation::put("agent_assignment")
-            .uid(format!("{host}/{session}/{tab}"))
-            .set("host_id", host)
-            .set("yinz_session_name", session)
-            .set("tab_id", tab)
-            .set("project", "work")
-            .set("project_id", id.get())
-            .build()
-    };
-    // Each unrelated owner exceeds the limit independently: neither half may be omitted.
-    for (host, session) in [("other", "session"), ("host", "other")] {
-        let mutations: Vec<_> = (0..=project_data::store::LIST_FETCH_LIMIT)
-            .map(|tab| assignment(host, session, i64::from(tab)))
-            .collect();
-        store
+    let (data, id) = work_project(temp.path());
+    let assign = |rows: &SessionRows, tabs: std::ops::RangeInclusive<usize>| {
+        let mutations: Vec<_> = tabs.map(|tab| assignment(rows, tab, id)).collect();
+        data.plugin_data()
             .apply(project_data::store::SHARED, &mutations)
             .unwrap();
-    }
-    store
-        .apply(
-            project_data::store::SHARED,
-            &[assignment("host", "session", 3)],
-        )
-        .unwrap();
+    };
+    let limit = project_data::store::LIST_FETCH_LIMIT as usize;
+    // Each unrelated session exceeds the limit independently: neither half may be omitted.
+    assign(&session_named("other", "one"), 0..=limit);
+    assign(&session_named("host", "two"), 0..=limit);
+    assign(&this_session(), 3..=3);
     let mut response = AgentResponse::new(AgentOutcome::Ok);
     response
         .agents
         .push(agent_status(std::path::Path::new("/outside")));
-    filter_project(&mut response, "work", &data, |_, _| {
+    filter_project(&mut response, "work", &data, &this_session(), |_, _| {
         panic!("assignment wins")
     })
     .unwrap();
     assert_eq!(response.agents.len(), 1);
-    let mutations: Vec<_> = (0..=project_data::store::LIST_FETCH_LIMIT)
-        .map(|tab| assignment("host", "session", i64::from(tab)))
-        .collect();
-    store
-        .apply(project_data::store::SHARED, &mutations)
-        .unwrap();
+    assign(&this_session(), 0..=limit);
     assert_eq!(
-        filter_project(&mut response, "work", &data, |_, _| panic!("truncated")),
+        filter_project(&mut response, "work", &data, &this_session(), |_, _| {
+            panic!("truncated")
+        }),
         Err("project assignments are incomplete".into())
     );
+}
+
+/// A session of this server, by the machine and the incarnation it has.
+fn session_named(host: &str, incarnation: &str) -> SessionRows {
+    SessionRows {
+        host_id: host.into(),
+        incarnation: yinz_types::data::SessionIncarnation {
+            id: incarnation.into(),
+            legacy_session: None,
+        },
+    }
+}
+
+fn this_session() -> SessionRows {
+    session_named("host", "one")
+}
+
+fn assignment(rows: &SessionRows, tab: usize, project_id: i64) -> Mutation {
+    rows.tab_project_mutation(
+        TabId::new(tab),
+        &TabProject {
+            project_id,
+            project: "work".into(),
+        },
+    )
+}
+
+/// A store with the project `work` at `/work`, and the project's id.
+fn work_project(directory: &std::path::Path) -> (DataAccess, i64) {
+    let data = new_project_data(directory);
+    let project = project_data::projects::validate("work", "/work").unwrap();
+    let applied = data
+        .plugin_data()
+        .apply(
+            project_data::store::SHARED,
+            &[project_data::projects::to_mutation(&project)],
+        )
+        .unwrap();
+    (data, applied.report.ids[0].get())
+}
+
+/// Whether the agent in tab 3, in a folder of no project, is listed for `work`.
+fn is_assigned(data: &DataAccess, rows: &SessionRows) -> bool {
+    let mut response = AgentResponse::new(AgentOutcome::Ok);
+    response
+        .agents
+        .push(agent_status(std::path::Path::new("/outside")));
+    filter_project(&mut response, "work", data, rows, |_, _| panic!("local")).unwrap();
+    !response.agents.is_empty()
+}
+
+/// Agent statuses name the session as it was when they were built. A rename since then neither
+/// loses the assignment nor ends a subscription with an error.
+#[test]
+fn project_filter_follows_a_session_through_a_rename() {
+    let temp = tempfile::tempdir().unwrap();
+    let (data, id) = work_project(temp.path());
+    let senders = ThreadSenders {
+        context: Some(crate::test_env::test_context()),
+        ..Default::default()
+    };
+    let rows = session_rows(&senders).unwrap();
+    data.plugin_data()
+        .apply(project_data::store::SHARED, &[assignment(&rows, 3, id)])
+        .unwrap();
+    let status = agent_status(std::path::Path::new("/outside"));
+    for name in ["session", "renamed"] {
+        senders.session.set(name.into());
+        assert!(is_assigned(&data, &session_rows(&senders).unwrap()));
+        let memberships =
+            agent_event_projects(vec![status.clone()], vec!["work".into()], &data, &senders);
+        assert_eq!(memberships["work"], Ok(Some(vec![status.pane_id])));
+    }
+}
+
+#[test]
+fn project_filter_reads_old_assignments_only_until_they_are_imported() {
+    let temp = tempfile::tempdir().unwrap();
+    let (data, id) = work_project(temp.path());
+    let apply = |mutations: &[Mutation]| {
+        data.plugin_data()
+            .apply(project_data::store::SHARED, mutations)
+            .unwrap();
+    };
+    let old = |session: &str| {
+        Mutation::put("agent_assignment")
+            .uid(session)
+            .set("host_id", "host")
+            .set("yinz_session_name", session)
+            .set("tab_id", 3i64)
+            .set("project", "work")
+            .set("project_id", id)
+            .build()
+    };
+    // The status has this session's name, and so has the old row.
+    apply(&[old("session")]);
+    assert!(!is_assigned(&data, &this_session()));
+
+    let mut updated = this_session();
+    updated.incarnation.legacy_session = Some("source".into());
+    assert!(!is_assigned(&data, &updated));
+    apply(&[old("source")]);
+    assert!(is_assigned(&data, &updated));
+    // The import leaves out what is not this session's, and the old row stays.
+    apply(&updated.import_mutations(&BTreeMap::new(), &BTreeMap::new()));
+    assert!(!is_assigned(&data, &updated));
 }
 
 #[test]
@@ -1201,7 +1278,7 @@ exec "$YINZ_TEST_REAL_GIT" "$@"
 }
 
 #[test]
-fn project_filter_respects_host_session_assignment_and_remote_paths() {
+fn project_filter_respects_session_assignment_and_remote_paths() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
     git(&root, &["init", "-b", "main"]);
@@ -1226,7 +1303,7 @@ fn project_filter_respects_host_session_assignment_and_remote_paths() {
     let listed = |status: AgentStatus| {
         let mut response = AgentResponse::new(AgentOutcome::Ok);
         response.agents.push(status);
-        filter_project(&mut response, "work", &data, |_, _| {
+        filter_project(&mut response, "work", &data, &this_session(), |_, _| {
             yinz_types::data::GetPaneGitProbeResponse::Pending
         })
         .unwrap();
@@ -1253,11 +1330,17 @@ fn project_filter_respects_host_session_assignment_and_remote_paths() {
     let remote_listed = |probe: Probe| {
         let mut response = AgentResponse::new(AgentOutcome::Ok);
         response.agents.push(remote.clone());
-        let pending = filter_project(&mut response, "work", &data, |pane, cwd| {
-            assert_eq!(pane, remote.pane_id);
-            assert_eq!(cwd, "/work/src");
-            probe.clone()
-        })
+        let pending = filter_project(
+            &mut response,
+            "work",
+            &data,
+            &this_session(),
+            |pane, cwd| {
+                assert_eq!(pane, remote.pane_id);
+                assert_eq!(cwd, "/work/src");
+                probe.clone()
+            },
+        )
         .unwrap();
         (!response.agents.is_empty(), pending)
     };
@@ -1301,19 +1384,12 @@ fn project_filter_respects_host_session_assignment_and_remote_paths() {
         store
             .apply(
                 project_data::store::SHARED,
-                &[Mutation::put("agent_assignment")
-                    .uid("remote-override")
-                    .set("host_id", "host")
-                    .set("yinz_session_name", "session")
-                    .set("tab_id", 3i64)
-                    .set("project", "assigned")
-                    .set("project_id", project_id)
-                    .build()],
+                &[assignment(&this_session(), 3, project_id)],
             )
             .unwrap();
         let mut response = AgentResponse::new(AgentOutcome::Ok);
         response.agents.push(remote.clone());
-        let pending = filter_project(&mut response, "work", &data, |_, _| {
+        let pending = filter_project(&mut response, "work", &data, &this_session(), |_, _| {
             panic!("explicit assignment wins")
         })
         .unwrap();
@@ -1323,32 +1399,22 @@ fn project_filter_respects_host_session_assignment_and_remote_paths() {
     store
         .apply(
             project_data::store::SHARED,
-            &[Mutation::delete(
-                "agent_assignment",
-                yinz_types::plugin_data::Pred::eq("uid", "remote-override"),
-            )],
+            &[this_session().delete_tab_projects_mutation([TabId::new(3)])],
         )
         .unwrap();
     let outside = AgentStatus {
         cwd: Some("/other".into()),
         ..status
     };
-    for (host, session, expected) in [
-        ("other", "session", false),
-        ("host", "other", false),
-        ("host", "session", true),
+    for (host, incarnation, expected) in [
+        ("other", "one", false),
+        ("host", "two", false),
+        ("host", "one", true),
     ] {
         store
             .apply(
                 project_data::store::SHARED,
-                &[Mutation::put("agent_assignment")
-                    .uid(format!("{host}/{session}"))
-                    .set("host_id", host)
-                    .set("yinz_session_name", session)
-                    .set("tab_id", 3i64)
-                    .set("project", "work")
-                    .set("project_id", id.get())
-                    .build()],
+                &[assignment(&session_named(host, incarnation), 3, id.get())],
             )
             .unwrap();
         assert_eq!(listed(outside.clone()), expected);
@@ -1431,17 +1497,15 @@ fn project_agent_list_rejects_partial_membership_until_local_probes_finish() {
         )
         .unwrap();
     let project_id = projects::row_ids(&super::projects(&data).unwrap())["work"];
+    let session = yinz_runtime::envs::SessionState::new("session".into());
+    let rows = SessionRows {
+        host_id: crate::test_env::test_context().host_id.clone(),
+        incarnation: session.incarnation(),
+    };
     data.plugin_data()
         .apply(
             project_data::store::SHARED,
-            &[Mutation::put("agent_assignment")
-                .uid("assigned")
-                .set("host_id", "host")
-                .set("yinz_session_name", "session")
-                .set("tab_id", 3i64)
-                .set("project", "work")
-                .set("project_id", project_id.get())
-                .build()],
+            &[assignment(&rows, 3, project_id.get())],
         )
         .unwrap();
     let assigned = agent_status(std::path::Path::new("/outside"));
@@ -1467,6 +1531,7 @@ fn project_agent_list_rejects_partial_membership_until_local_probes_finish() {
         let (to_screen, screen_rx) = yinz_runtime::channels::unbounded();
         let senders = ThreadSenders {
             context: Some(crate::test_env::test_context()),
+            session: session.clone(),
             to_screen: Some(yinz_runtime::channels::SenderWithContext::new(to_screen)),
             ..Default::default()
         };
@@ -1537,9 +1602,13 @@ fn project_provider_snapshot_drives_native_filter_and_membership_events() {
     .unwrap();
     let mut response = AgentResponse::new(AgentOutcome::Ok);
     response.agents = vec![status.clone()];
-    assert!(!filter_project(&mut response, "work", &data, |_, _| panic!(
-        "must use service snapshot"
-    ))
+    assert!(!filter_project(
+        &mut response,
+        "work",
+        &data,
+        &this_session(),
+        |_, _| panic!("must use service snapshot")
+    )
     .unwrap());
     assert_eq!(response.agents.len(), 1);
     let memberships = agent_event_projects(

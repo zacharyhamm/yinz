@@ -2288,6 +2288,24 @@ pub struct PluginIds {
     /// Absent when the host predates this field.
     #[serde(default)]
     pub max_session_name_bytes: Option<usize>,
+    /// Which session this is, whatever its name. Sent to the plugins bundled with the host only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_incarnation: Option<SessionIncarnation>,
+}
+
+/// One session from its creation to its end.
+///
+/// A rename and a live update keep the incarnation. A new, recreated or resurrected session gets
+/// another one, also if it has the name of an earlier session.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Deserialize, Serialize)]
+pub struct SessionIncarnation {
+    /// Opaque and never empty.
+    pub id: String,
+    /// Set only for a session that an update took over from a server without incarnations: the
+    /// session's name at that update. A later rename does not change it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub legacy_session: Option<SessionName>,
 }
 
 /// The part of a client's [`ModeInfo`] that a guarded rebinding was planned from.

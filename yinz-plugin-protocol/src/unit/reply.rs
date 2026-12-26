@@ -1422,6 +1422,7 @@ fn legacy_plugin_ids_limit_default_survives_sdk_decode() {
         hostname: "local".into(),
         host_id: yinz_types::internal_ids::HostId::new("host7"),
         max_session_name_bytes: None,
+        session_incarnation: None,
     };
     let mut canonical = previous.clone();
     canonical["max_session_name_bytes"] = Value::Null;
@@ -1444,10 +1445,54 @@ fn legacy_plugin_ids_limit_default_survives_sdk_decode() {
     for (key, value) in [
         ("max_session_name_bytes", json!("81")),
         ("max_session_name_bites", Value::Null),
+        ("session_incarnations", Value::Null),
+        ("session_incarnation", json!({"legacy_session": "main"})),
+        ("session_incarnation", json!({"id": "one", "name": "main"})),
     ] {
         let mut bad = previous.clone();
         bad[key] = value;
         invalid(&command, bad);
+    }
+}
+
+#[test]
+fn plugin_ids_without_an_incarnation_are_the_bytes_that_v0_1_3_sent() {
+    let recorded = r#"{"plugin_id":10,"yinz_pid":20,"initial_cwd":"/home","client_id":3,"hostname":"local","host_id":"host7","max_session_name_bytes":81}"#;
+    let ids: PluginIds = serde_json::from_str(recorded).unwrap();
+    assert_eq!(ids.session_incarnation, None);
+    assert_eq!(serde_json::to_string(&ids).unwrap(), recorded);
+    typed(
+        CommandType::GetPluginIds,
+        serde_json::from_str(recorded).unwrap(),
+        TypedReply::PluginIds(ids),
+    );
+}
+
+#[test]
+fn plugin_ids_carry_the_session_incarnation() {
+    let sent = |incarnation: Value| {
+        json!({"plugin_id":10,"yinz_pid":20,"initial_cwd":"/home","client_id":3,
+            "hostname":"local","host_id":"host7","max_session_name_bytes":81,
+            "session_incarnation":incarnation})
+    };
+    for (wire, legacy_session) in [
+        (json!({"id":"one"}), None),
+        (
+            json!({"id":"one","legacy_session":"main"}),
+            Some("main".into()),
+        ),
+    ] {
+        let mut ids: PluginIds = serde_json::from_value(sent(Value::Null)).unwrap();
+        assert_eq!(ids.session_incarnation, None);
+        ids.session_incarnation = Some(yinz_types::data::SessionIncarnation {
+            id: "one".into(),
+            legacy_session,
+        });
+        typed(
+            CommandType::GetPluginIds,
+            sent(wire),
+            TypedReply::PluginIds(ids),
+        );
     }
 }
 

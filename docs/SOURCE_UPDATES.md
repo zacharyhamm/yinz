@@ -75,6 +75,12 @@ before it has taken over the session is rolled back by the same update, without 
 The exception is a crash while it was taking over a pane. The pane's latest output may be lost then,
 so the update stops, and every recovery is refused.
 
+Project assignments and registered agent kinds follow a session through an update and a rollback.
+Up to v0.1.3 they were stored by the session's name. The first update from such a version copies
+them for the panes and tabs that are open, and leaves the old records as they are. An update to a
+version that stores them by name does not carry later changes back: the session may show the ones
+from before its update to this version, or none.
+
 If recovery is refused for good, the session stays paused, but its remaining programs keep running.
 Take them over from a different session before you end the paused one:
 

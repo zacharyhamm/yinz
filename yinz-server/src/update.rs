@@ -945,6 +945,31 @@ pub(crate) fn active_status(
     ))
 }
 
+/// Decide which session this server runs, and name it in the assets that a later update carries.
+///
+/// A replacement, and a source recreated by a rollback, continue the session they take over.
+/// Every other server runs a new session, whatever its client sent.
+pub(crate) fn settle_incarnation(
+    session: &yinz_runtime::envs::SessionState,
+    assets: &mut CliAssets,
+) {
+    if assets.update_target.is_some() {
+        let carried = assets.update_incarnation.take();
+        session.adopt_incarnation(carried.unwrap_or_else(|| {
+            // The source is older than incarnations, so its rows are under its name.
+            yinz_types::data::SessionIncarnation {
+                legacy_session: assets.update_source_session.clone(),
+                ..session.incarnation()
+            }
+        }));
+    }
+    assets.update_incarnation = Some(session.incarnation());
+}
+
+#[cfg(test)]
+#[path = "unit/update_identity.rs"]
+mod identity_tests;
+
 /// Restore the source session's effective configuration, including runtime runner overrides.
 pub(crate) fn restore_configuration(
     cli_assets: &CliAssets,

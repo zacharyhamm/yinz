@@ -1652,6 +1652,9 @@ pub struct CliAssets {
     /// clients omit it, which means unknown.
     #[prost(bool, optional, tag="34")]
     pub over_quic: ::core::option::Option<bool>,
+    /// The session incarnation that a replacement server continues. Older sources omit it.
+    #[prost(string, optional, tag="35")]
+    pub update_incarnation_json: ::core::option::Option<::prost::alloc::string::String>,
 }
 #[allow(clippy::derive_partial_eq_without_eq)]
 #[derive(Clone, PartialEq, ::prost::Message)]

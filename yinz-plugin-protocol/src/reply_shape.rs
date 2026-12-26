@@ -150,6 +150,7 @@ impl WireShape {
 enum Scope {
     Plain,
     PluginIds,
+    SessionIncarnation,
     PluginInfo,
     SessionList,
     Session,
@@ -222,6 +223,7 @@ impl Scope {
             (Session, "tabs") => List(&Tab),
             (Session, "panes") => PaneManifest,
             (PaneManifest, "panes") => Map(&List(&Pane)),
+            (PluginIds, "session_incarnation") => SessionIncarnation,
             (Pane, "agent") => Agent,
             (Pane, "pane_tabs") => PaneTabs,
             (PaneTabs, "tabs") => List(&PaneTab),
@@ -320,6 +322,8 @@ impl Scope {
                 WireShape::Null,
             )
             | (Tab, "group" | "incarnation", WireShape::Null)
+            | (PluginIds, "session_incarnation", WireShape::Null)
+            | (SessionIncarnation, "legacy_session", WireShape::Null)
             | (Agent, "wait_reason", WireShape::Null)
             | (PaneTab, "terminal_id", WireShape::Null)
             | (PaneTabDescriptor, "initial_cwd", WireShape::Null)

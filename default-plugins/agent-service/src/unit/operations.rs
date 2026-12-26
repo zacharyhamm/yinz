@@ -1,9 +1,9 @@
 use super::*;
 use crate::state::tests::{
-    assignment, backend, pane, report, seed_projects, session, state, tab, CheckedBackend, Script,
-    FIRST, TERM,
+    assignment, backend, old_rows, pane, report, rows, rows_of, seed_projects, session, state, tab,
+    updated_from, updated_store, CheckedBackend, Script, FIRST, TERM,
 };
-use agent_proto::{agents::rows::Owner, location::Location, projects::Repository};
+use agent_proto::{location::Location, projects::Repository, store::SessionRows};
 use yinz_types::project_config;
 
 const CHECKOUT: &str = "/checkout";
@@ -121,15 +121,15 @@ impl World {
         error
     }
 
-    fn rows(&self, entity: &str, owner: &Owner) -> DataRows {
-        let mut request = store::owned_rows_request(entity, owner);
-        request.limit = store::LIST_FETCH_LIMIT;
-        self.db.fetch(&request).unwrap()
+    /// The kind stored for each pane of the session.
+    fn kinds(&self) -> BTreeMap<u32, String> {
+        let fetch = |request: FetchRequest| self.db.fetch(&request);
+        rows().read_kinds(fetch).unwrap().merged()
     }
 
-    /// The project name and ID stored for each tab of `owner`.
-    fn assigned(&self, owner: &Owner) -> Vec<(i64, String, i64)> {
-        let rows = self.rows("agent_assignment", owner);
+    /// The project name and ID stored for each tab of `rows`.
+    fn assigned(&self, rows: &SessionRows) -> Vec<(i64, String, i64)> {
+        let rows = self.db.fetch(&rows.tab_projects_request()).unwrap();
         rows.rows
             .iter()
             .map(|row| {
@@ -149,10 +149,6 @@ impl World {
             })
             .collect()
     }
-}
-
-fn owner(host: &str, session: &str) -> Owner {
-    Owner::new(host.into(), session.into())
 }
 
 fn shell(id: u32) -> PaneInfo {
@@ -180,15 +176,10 @@ fn operations_need_the_current_session_under_its_own_name() {
     let mut world = World::new(vec![shell(7)]);
     world.session.name = SessionName::new("B");
     assert_eq!(world.refused("agent_register", register()), retry);
-    for session in ["A", "B"] {
-        assert!(world
-            .rows("agent_latch", &owner("h1", session))
-            .rows
-            .is_empty());
-    }
+    assert!(world.kinds().is_empty());
     world.update();
     world.call("agent_register", register()).unwrap();
-    assert_eq!(world.rows("agent_latch", &owner("h1", "B")).rows.len(), 1);
+    assert_eq!(world.kinds(), BTreeMap::from([(7, "codex".to_owned())]));
 
     world.state = state();
     assert_eq!(world.refused("context", json!({})), retry);
@@ -215,10 +206,10 @@ fn unknown_and_history_operations_are_refused() {
 }
 
 #[test]
-fn assignments_are_stored_for_one_owner_and_pruned_with_their_tab() {
+fn assignments_are_stored_for_one_session_and_pruned_with_their_tab() {
     let mut world = World::new(vec![shell(7)]);
-    let mine = owner("h1", "A");
-    let others = [owner("h2", "A"), owner("h1", "B")];
+    let mine = rows();
+    let others = [rows_of("h2", "one"), rows_of("h1", "two")];
     for other in &others {
         world.db.apply(vec![assignment(other, FIRST, 1)]).unwrap();
     }
@@ -264,14 +255,15 @@ fn assignments_are_stored_for_one_owner_and_pruned_with_their_tab() {
         .enumerate()
         .map(|(position, id)| tab(position, TabId::new(id), position == 0))
         .collect();
-    assert!(world.update().cleanup.is_empty());
+    world.update();
+    assert!(world.state.pending_cleanup.is_empty());
     world.session.tabs.truncate(1);
-    let effects = world.update();
-    world.db.apply(effects.cleanup.mutations()).unwrap();
+    world.update();
+    world.state.apply_cleanup(&world.db).unwrap();
     assert_eq!(world.assigned(&mine), [(10, "web".to_owned(), 2)]);
     world.session.tabs = vec![tab(0, TabId::new(20), true)];
-    let effects = world.update();
-    world.db.apply(effects.cleanup.mutations()).unwrap();
+    world.update();
+    world.state.apply_cleanup(&world.db).unwrap();
     assert!(world.assigned(&mine).is_empty());
     for other in &others {
         assert_eq!(world.assigned(other).len(), 1);
@@ -280,7 +272,7 @@ fn assignments_are_stored_for_one_owner_and_pruned_with_their_tab() {
 
 #[test]
 fn refused_assignments_leave_the_state_and_the_rows_alone() {
-    let mine = owner("h1", "A");
+    let mine = rows();
     let mut world = World::new(vec![shell(7)]);
     world
         .call("project_assign", json!({"tab_id": 10, "project": "web"}))
@@ -407,6 +399,66 @@ fn registering_latches_the_kind_before_the_host_records_the_agent() {
     assert_eq!(world.state.visible_agent(7).unwrap().1, "custom");
     world.state.refresh_metadata(&world.db).unwrap();
     assert_eq!(world.state.snapshot().manual_kinds[&7], "custom");
+}
+
+/// A value set after an update commits together with the rows that the update brings, or not at
+/// all, so that no later import can replace it.
+#[test]
+fn a_command_before_the_import_commits_with_it() {
+    let old = |project: &str| (10, project.to_owned(), 1);
+    let imported = TabProject {
+        project_id: 1,
+        project: "repo".into(),
+    };
+    for raced in [false, true] {
+        for (op, args, kind, assigned) in [
+            (
+                "agent_register",
+                json!({"pane_id": 7, "kind": "agy"}),
+                "agy",
+                old("repo"),
+            ),
+            (
+                "project_assign",
+                json!({"tab_id": 10, "project": "web"}),
+                "codex",
+                (10, "web".to_owned(), 2),
+            ),
+        ] {
+            let mut world = World::new(vec![shell(7)]);
+            world.db = updated_store();
+            let before = old_rows(&world.db);
+            world.state = State::new(updated_from("source"), Vec::new());
+            world.db.refuses_writes = true;
+            let first =
+                world
+                    .state
+                    .bootstrap(Some(world.session.clone()), BTreeMap::new(), &world.db);
+            assert!(first.1.is_err());
+            assert!(world
+                .refused(op, args.clone())
+                .contains("injected write failure"));
+            assert!(world.kinds().is_empty() && world.assigned(&rows()).is_empty());
+
+            world.db.refuses_writes = false;
+            if raced && op == "agent_register" {
+                // Another instance imports right after this one read that nobody did.
+                world.db.raced.replace(rows().import_mutations(
+                    &BTreeMap::from([(7, "codex".to_owned())]),
+                    &BTreeMap::from([(FIRST, imported.clone())]),
+                ));
+            }
+            world.call(op, args).unwrap();
+            for _ in 0..2 {
+                assert_eq!(world.kinds(), BTreeMap::from([(7, kind.to_owned())]));
+                assert_eq!(world.assigned(&rows()), std::slice::from_ref(&assigned));
+                assert_eq!(world.state.snapshot().manual_kinds[&7], kind);
+                assert_eq!(world.state.snapshot().tab_projects[&FIRST], assigned.1);
+                world.state.refresh_metadata(&world.db).unwrap();
+            }
+            assert_eq!(old_rows(&world.db), before);
+        }
+    }
 }
 
 #[test]

@@ -4,14 +4,12 @@ use agent_proto::{
     location::Location,
     panes, paths, projects,
     service_api::{self, AgentCounts, CountsReply, Subscribers, Subscription},
-    store::{self, Backend, Owner},
+    store::{self, Backend, Owner, SessionRows, TabProject},
     wire::PollReply,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use yinz_tile::prelude::provider::AgentProvider;
 use yinz_tile::prelude::*;
-
-pub(crate) const ASSIGNMENT: &str = "agent_assignment";
 
 #[derive(Default)]
 pub struct BootstrapLookup {
@@ -42,48 +40,41 @@ pub enum PaneChange {
 #[derive(Debug, Default)]
 pub struct Effects {
     pub panes: Vec<(TerminalId, PaneChange)>,
-    pub cleanup: Cleanup,
     pub waiting: Vec<WaitingNotification>,
 }
 
 impl Effects {
-    /// Add the effects of a later change, all but its cleanup, which is applied by itself.
+    /// Add the effects of a later change.
     pub(crate) fn append(&mut self, later: Self) {
         self.panes.extend(later.panes);
         self.waiting.extend(later.waiting);
     }
 }
 
-#[derive(Debug, Default)]
-pub struct Cleanup {
-    owner: Owner,
-    panes: Vec<u32>,
-    tabs: Vec<TabId>,
+/// Some panes and tabs of this session, by the ids that its rows have.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Ids {
+    panes: BTreeSet<u32>,
+    tabs: BTreeSet<TabId>,
 }
 
-impl Cleanup {
-    pub fn is_empty(&self) -> bool {
+impl Ids {
+    pub(crate) fn is_empty(&self) -> bool {
         self.panes.is_empty() && self.tabs.is_empty()
     }
 
-    pub fn mutations(&self) -> Vec<Mutation> {
+    fn remove(&mut self, other: &Self) {
+        self.panes.retain(|id| !other.panes.contains(id));
+        self.tabs.retain(|id| !other.tabs.contains(id));
+    }
+
+    fn delete_mutations(&self, rows: &SessionRows) -> Vec<Mutation> {
         let mut writes = Vec::new();
         if !self.panes.is_empty() {
-            writes.push(agents::rows::latch_delete_mutation(
-                &self.owner,
-                self.panes.iter().copied(),
-            ));
+            writes.push(rows.delete_kinds_mutation(self.panes.iter().copied()));
         }
         if !self.tabs.is_empty() {
-            writes.push(Mutation::delete(
-                ASSIGNMENT,
-                store::owned_by(&self.owner).and(Pred::is_in(
-                    "tab_id",
-                    self.tabs
-                        .iter()
-                        .filter_map(|id| i64::try_from(id.get()).ok()),
-                )),
-            ));
+            writes.push(rows.delete_tab_projects_mutation(self.tabs.iter().copied()));
         }
         writes
     }
@@ -146,12 +137,22 @@ pub(crate) type ProcessIdentity = (Option<u64>, Option<String>);
 
 pub struct State {
     owner: Owner,
+    /// Where the kinds and tab projects are. This session's name has no part in it.
+    ///
+    /// `legacy_session` is cleared once the rows from before the update are known to be imported.
+    rows: SessionRows,
     pub(crate) providers: Vec<AgentProvider>,
     pub(crate) view: PollReply,
     pending_manifest: Option<PaneManifest>,
     pub(crate) pending_observations: Vec<Observation>,
     tabs: BTreeSet<TabId>,
-    pending_cleanup: Vec<Cleanup>,
+    /// What the last settled report had, whatever has become of the view since.
+    settled: Option<Ids>,
+    /// What the first settled report had and has not closed since. An old row about anything else
+    /// is from an earlier session.
+    importable: Ids,
+    /// Closed panes and tabs whose rows are not deleted yet.
+    pub(crate) pending_cleanup: Ids,
     focus_candidates: Option<BTreeSet<PaneId>>,
     bootstrapped: bool,
     // A delayed reply identifies terminals by number and cannot prove their incarnation.
@@ -172,9 +173,10 @@ pub struct State {
 }
 
 impl State {
-    pub fn new(host: HostId, providers: Vec<AgentProvider>) -> Self {
+    pub fn new(rows: SessionRows, providers: Vec<AgentProvider>) -> Self {
         Self {
-            owner: Owner::new(host, SessionName::default()),
+            owner: Owner::new(rows.host_id.clone(), SessionName::default()),
+            rows,
             providers,
             view: PollReply {
                 panes: None,
@@ -193,7 +195,9 @@ impl State {
             pending_manifest: None,
             pending_observations: Vec::new(),
             tabs: BTreeSet::new(),
-            pending_cleanup: vec![],
+            settled: None,
+            importable: Ids::default(),
+            pending_cleanup: Ids::default(),
             focus_candidates: None,
             bootstrapped: false,
             bootstrap_blocked: BTreeSet::new(),
@@ -214,6 +218,10 @@ impl State {
 
     pub fn owner(&self) -> &Owner {
         &self.owner
+    }
+
+    pub(crate) fn rows(&self) -> &SessionRows {
+        &self.rows
     }
 
     pub fn snapshot(&self) -> &PollReply {
@@ -443,6 +451,7 @@ impl State {
         (effects, metadata)
     }
 
+    /// Take a new name. It is the same session, so its registered kinds and tab projects stay.
     fn set_owner(&mut self, name: SessionName) -> bool {
         if self.owner.yinz_session_name == name {
             return false;
@@ -453,8 +462,6 @@ impl State {
         }
         self.owner.yinz_session_name = name.clone();
         self.view.yinz_session_name = name;
-        self.view.manual_kinds.clear();
-        self.view.tab_projects.clear();
         self.view.repositories.clear();
         self.view.summaries.clear();
         self.view.runs.clear();
@@ -507,7 +514,6 @@ impl State {
         self.commands.retain(|id, _| live.contains(id));
         self.checkouts.retain(|id, _| live.contains(id));
         let mut effects = Effects::default();
-        let mut gone = Vec::new();
         for id in previous.keys().filter(|id| !live.contains(id)).copied() {
             self.reset_incarnation(id);
             self.launch_commands.remove(&id);
@@ -515,28 +521,12 @@ impl State {
                 effects
                     .panes
                     .push((TerminalId::new(id), PaneChange::Closed));
-                self.view.manual_kinds.remove(&id);
-                gone.push(id);
             }
         }
-        if same_owner && self.owner.is_known() {
-            let tabs: Vec<_> = self.tabs.difference(&tab_ids).copied().collect();
-            for id in &tabs {
-                self.view.tab_projects.remove(id);
-            }
-            effects.cleanup = Cleanup {
-                owner: self.owner.clone(),
-                panes: gone,
-                tabs,
-            };
-        }
-        // A reused ID belongs to the new pane or tab, even if an earlier delete failed.
-        for batch in &mut self.pending_cleanup {
-            if batch.owner == self.owner {
-                batch.panes.retain(|id| !live.contains(id));
-                batch.tabs.retain(|id| !tab_ids.contains(id));
-            }
-        }
+        self.settle_ids(Ids {
+            panes: live,
+            tabs: tab_ids.clone(),
+        });
         self.tabs = tab_ids;
 
         let pending_commands: BTreeSet<_> = self
@@ -685,6 +675,32 @@ impl State {
         effects
     }
 
+    /// Find what has closed since the last settled report. A rename in between changes nothing.
+    fn settle_ids(&mut self, open: Ids) {
+        // A reused ID belongs to the new pane or tab, even if an earlier delete failed.
+        self.pending_cleanup.remove(&open);
+        match self.settled.replace(open.clone()) {
+            None => self.importable = open,
+            Some(mut closed) => {
+                closed.remove(&open);
+                self.importable.remove(&closed);
+                self.pending_cleanup.panes.extend(closed.panes);
+                self.pending_cleanup.tabs.extend(closed.tabs);
+            },
+        }
+        self.forget_closed();
+    }
+
+    fn forget_closed(&mut self) {
+        let closed = &self.pending_cleanup;
+        self.view
+            .manual_kinds
+            .retain(|id, _| !closed.panes.contains(id));
+        self.view
+            .tab_projects
+            .retain(|id, _| !closed.tabs.contains(id));
+    }
+
     fn reset_incarnation(&mut self, id: u32) {
         if self.view.last_focused_agent == Some(id) {
             self.view.last_focused_agent = None;
@@ -764,61 +780,128 @@ impl State {
         });
     }
 
-    pub(crate) fn apply_cleanup(&mut self, batch: Cleanup, backend: &impl Backend) -> Result<()> {
-        if !batch.is_empty() {
-            self.pending_cleanup.push(batch);
-        }
+    /// Delete the rows of closed panes and tabs. A failed delete is tried again next time.
+    pub(crate) fn apply_cleanup(&mut self, backend: &impl Backend) -> Result<()> {
         if self.is_settling() || self.pending_cleanup.is_empty() {
             return Ok(());
         }
-        let writes: Vec<_> = self
-            .pending_cleanup
-            .iter()
-            .flat_map(Cleanup::mutations)
-            .collect();
-        if !writes.is_empty() {
-            backend
-                .apply(writes)
-                .map_err(|e| anyhow!("{e}"))
-                .context("removing closed pane and tab metadata")?;
-        }
-        self.pending_cleanup.clear();
+        let writes = self.pending_cleanup.delete_mutations(&self.rows);
+        self.write_rows(backend, writes)
+            .context("removing closed pane and tab metadata")?;
+        self.pending_cleanup = Ids::default();
         Ok(())
     }
 
-    /// Refresh both owner-scoped maps atomically. A failed same-owner refresh retains them.
+    /// Write rows of this session, in one batch with the import if that has not happened yet.
+    ///
+    /// So no import can come after a newer value and overwrite it, or after a delete and bring
+    /// the row back.
+    pub(crate) fn write_rows(
+        &mut self,
+        backend: &impl Backend,
+        writes: Vec<Mutation>,
+    ) -> Result<()> {
+        let mut batch = self.pending_import(backend)?;
+        let imports = !batch.is_empty();
+        batch.extend(writes.iter().cloned());
+        let written = match backend.apply(batch) {
+            // Another instance can have imported first. The conflict is then not about `writes`.
+            Err(WriteError::Conflict(_)) if imports && self.pending_import(backend)?.is_empty() => {
+                backend.apply(writes)
+            },
+            written => written,
+        };
+        written.map_err(|error| anyhow!("{error}"))?;
+        self.rows.incarnation.legacy_session = None;
+        Ok(())
+    }
+
+    /// The import, if it has not happened yet.
+    fn pending_import(&mut self, backend: &impl Backend) -> Result<Vec<Mutation>> {
+        if self.rows.incarnation.legacy_session.is_none() {
+            return Ok(Vec::new());
+        }
+        if self.settled.is_none() {
+            return Err(anyhow!("the panes of this session are not known yet"));
+        }
+        let read = |request| fetch(backend, request);
+        let kinds = self.rows.read_kinds(read)?;
+        let projects = self.rows.read_tab_projects(read)?;
+        Ok(self.import_of(kinds.old, projects.old))
+    }
+
+    /// The import of what these old rows say about the panes and tabs that it is for. Empty if
+    /// it has happened, which this notes.
+    fn import_of(
+        &mut self,
+        kinds: Option<BTreeMap<u32, String>>,
+        projects: Option<BTreeMap<TabId, TabProject>>,
+    ) -> Vec<Mutation> {
+        let (Some(mut kinds), Some(mut projects)) = (kinds, projects) else {
+            self.rows.incarnation.legacy_session = None;
+            return Vec::new();
+        };
+        kinds.retain(|id, _| self.importable.panes.contains(id));
+        projects.retain(|id, _| self.importable.tabs.contains(id));
+        self.rows.import_mutations(&kinds, &projects)
+    }
+
+    /// Whether the rows from before an update can be imported now and have not been.
+    pub(crate) fn can_import(&self) -> bool {
+        self.rows.incarnation.legacy_session.is_some()
+            && self.settled.is_some()
+            && !self.is_settling()
+    }
+
+    /// Refresh both maps atomically, and import the rows from before an update. A failed read
+    /// keeps the maps, and a failed import leaves them with the old rows.
     pub fn refresh_metadata(&mut self, backend: &impl Backend) -> Result<()> {
         if !self.owner.is_known() {
             return Ok(());
         }
-        let latches = fetch(
-            backend,
-            store::owned_rows_request(agents::rows::LATCH_ENTITY, &self.owner)
-                .limit(store::LIST_FETCH_LIMIT),
-        )?;
-        let assignments = fetch(
-            backend,
-            store::owned_rows_request(ASSIGNMENT, &self.owner).limit(store::LIST_FETCH_LIMIT),
-        )?;
+        let import = self.read_metadata(backend)?;
+        if import.is_empty() {
+            return Ok(());
+        }
+        match backend.apply(import) {
+            Ok(_) => self.rows.incarnation.legacy_session = None,
+            // Another instance imported first.
+            Err(WriteError::Conflict(_)) if self.read_metadata(backend)?.is_empty() => {},
+            Err(error) => {
+                return Err(anyhow!("{error}")).context("importing metadata from before the update")
+            },
+        }
+        Ok(())
+    }
+
+    /// Read both maps. Returns the import that is due.
+    fn read_metadata(&mut self, backend: &impl Backend) -> Result<Vec<Mutation>> {
+        let read = |request| fetch(backend, request);
+        let mut kinds = self.rows.read_kinds(read)?;
+        let mut assignments = self.rows.read_tab_projects(read)?;
         let projects = fetch(backend, store::project_list_request())?;
 
+        if self.settled.is_some() {
+            if let Some(old) = &mut kinds.old {
+                old.retain(|id, _| self.importable.panes.contains(id));
+            }
+            if let Some(old) = &mut assignments.old {
+                old.retain(|id, _| self.importable.tabs.contains(id));
+            }
+        }
+        let import = if self.can_import() {
+            self.import_of(kinds.old.clone(), assignments.old.clone())
+        } else {
+            Vec::new()
+        };
         let registry = projects::from_rows(&projects);
         let ids = projects::row_ids(&projects);
         self.view.tab_projects = assignments
-            .rows
-            .iter()
-            .filter_map(|row| {
-                let DataValue::Int(tab) = assignments.get(row, "tab_id")? else {
-                    return None;
-                };
-                let tab = TabId::new(usize::try_from(*tab).ok()?);
-                let DataValue::Int(project) = assignments.get(row, "project_id")? else {
-                    return None;
-                };
-                if *project <= 0 {
-                    return None;
-                }
-                let project = DataRowId::new(*project);
+            .merged()
+            .into_iter()
+            .filter(|(_, assigned)| assigned.project_id > 0)
+            .filter_map(|(tab, assigned)| {
+                let project = DataRowId::new(assigned.project_id);
                 let mut matches = registry.iter().filter(|(name, entry)| {
                     ids.get(*name) == Some(&project) || entry.replaced_ids.contains(&project)
                 });
@@ -826,19 +909,10 @@ impl State {
                 matches.next().is_none().then(|| (tab, name.clone()))
             })
             .collect();
-        self.view.manual_kinds = agents::rows::latches_from_rows(&latches);
-        for batch in &self.pending_cleanup {
-            if batch.owner == self.owner {
-                for id in &batch.panes {
-                    self.view.manual_kinds.remove(id);
-                }
-                for id in &batch.tabs {
-                    self.view.tab_projects.remove(id);
-                }
-            }
-        }
+        self.view.manual_kinds = kinds.merged();
+        self.forget_closed();
         self.update_classification();
-        Ok(())
+        Ok(import)
     }
 
     pub(crate) fn clear_feed(&mut self, id: u32) {

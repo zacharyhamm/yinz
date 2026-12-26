@@ -98,4 +98,8 @@ pub struct CliAssets {
     /// `yinz_config::cli_assets::file_themes_to_string`. Older sources leave this absent.
     #[serde(default)]
     pub update_themes: Option<String>,
+    /// The session that `update_target` continues. A server writes its own here at startup, and
+    /// ignores the value of any other client. Older sources leave this absent.
+    #[serde(default)]
+    pub update_incarnation: Option<crate::data::SessionIncarnation>,
 }

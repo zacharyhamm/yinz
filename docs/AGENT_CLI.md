@@ -39,6 +39,10 @@ between separate commands.
 Registration returns the service's JSON acknowledgement; `--json` also structures
 its errors. It does not establish managed prompt readiness or accept a conversation guard.
 
+Registered kinds, and the projects assigned to tabs with `yinz action project-assign`, belong to
+the session itself. They follow a rename, a live update and a plugin reload. They end with the
+session: a new, recreated or resurrected session with the same name starts without them.
+
 ## Reusing past prompts in the Agents panel
 
 In a live agent's detail view, focus the prompt field and press `Ctrl r` to

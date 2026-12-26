@@ -33,9 +33,24 @@ fn host(
     let responder = service_host(&data, session, configured);
     (data, responder)
 }
+/// The rows of the session with this name. Each of these tests gives a name to one session only.
+fn session_rows(name: &str) -> project_data::store::SessionRows {
+    project_data::store::SessionRows {
+        host_id: "parity-host-id".into(),
+        incarnation: SessionIncarnation {
+            id: format!("incarnation of {name}"),
+            legacy_session: None,
+        },
+    }
+}
 fn service_host(data: &Arc<DataHost>, session: SessionInfo, configured: bool) -> Responder {
     data.responder(Arc::new(move |command| {
         Some(match command {
+            PluginCommand::GetPluginIds => {
+                let mut ids = default_reply(command).unwrap().unwrap().expect_json();
+                ids["session_incarnation"] = json!(session_rows(session.name.as_str()).incarnation);
+                json_reply(ids)
+            },
             PluginCommand::GetAgentProviders => json_reply(serde_json::json!([])),
             PluginCommand::GetSessionEnvironmentVariables => {
                 json_reply(if configured { json!({"OPENAI_API_KEY":"parity-test-key"}) } else { json!({}) })
@@ -779,13 +794,28 @@ fn stored_equal(wasm: &DataHost, sdk: &DataHost, started: Started) {
     compare_rows(wasm, sdk, started, false);
 }
 fn compare_rows(wasm: &DataHost, sdk: &DataHost, started: Started, repeated_summary: bool) {
-    for entity in [
-        "agent_run",
-        "agent_run_entry",
-        "agent_latch",
-        "agent_summary",
-        "agent_assignment",
+    // The recordings key these by session name, and the service by incarnation.
+    for (recorded, current, columns) in [
+        (
+            "agent_latch",
+            "session_agent_kind",
+            &["pane_id", "kind"][..],
+        ),
+        (
+            "agent_assignment",
+            "session_tab_project",
+            &["tab_id", "project_id", "project"],
+        ),
     ] {
+        let rows = |host: &DataHost, entity: &str| {
+            let request = FetchRequest::entity(entity).sort_by(columns[0], SortDir::Asc);
+            let request = request.select(columns.iter().copied());
+            host.fetch(&request.in_namespace("shared:yinz"))
+        };
+        assert_eq!(rows(sdk, current), rows(wasm, recorded), "stored {current}");
+        assert!(rows(sdk, recorded).is_empty());
+    }
+    for entity in ["agent_run", "agent_run_entry", "agent_summary"] {
         let request = FetchRequest {
             namespace: Some("shared:yinz".into()),
             ..FetchRequest::entity(entity).sort_by("uid", SortDir::Asc)
@@ -955,12 +985,11 @@ fn agent_service_actual_runtimes_match_operation_authorization_and_registration(
         }
         stored_equal(&wasm, &sdk, pair.started);
     }
-    let expected = wasm.changed();
-    let actual = sdk.changed();
-    assert_eq!(actual, expected);
-    for event in expected {
-        pair.event(event);
-    }
+    // Each reads its own rows, which `stored_equal` compares.
+    let (recorded, current) = (wasm.changed(), sdk.changed());
+    assert_eq!((recorded.len(), current.len()), (1, 1));
+    assert_eq!(pair.sdk.update(&current[0]), pair.wasm.update(&recorded[0]));
+    pair.commands();
     pair.pipe(message(
         "agent_action",
         PipeSource::Cli("caller".into()),
@@ -1946,6 +1975,18 @@ impl Live {
         Some(result.render_requested)
     }
 }
+/// The replies as the recordings have them. They predate session incarnations.
+fn recorded(host: Responder) -> Responder {
+    Arc::new(move |command| {
+        let reply = host(command);
+        if !matches!(command, PluginCommand::GetPluginIds) {
+            return reply;
+        }
+        let mut ids = reply.unwrap().unwrap().expect_json();
+        ids.as_object_mut().unwrap().remove("session_incarnation");
+        Some(json_reply(ids))
+    })
+}
 struct Pair {
     extra_revision_sent: bool,
     started: Started,
@@ -1965,7 +2006,7 @@ impl Pair {
         let mut pair = Self {
             extra_revision_sent: false,
             started: &[],
-            wasm: WasmReference::with_clock(name, config.clone(), root, a, clock.clone()),
+            wasm: WasmReference::with_clock(name, config.clone(), root, recorded(a), clock.clone()),
             sdk: Live::with_clock(name, config, root, b, clock),
         };
         let commands = pair.commands();
@@ -2090,11 +2131,8 @@ fn a_slow_load_never_publishes_an_older_state_than_its_subscribers_have() {
         let mut service =
             Live::load_with_queued_events(BTreeMap::new(), responder.clone(), None, parent());
         service.take_commands();
-        let owner = agents::rows::Owner::new("parity-host-id".into(), "work".into());
-        data.apply(
-            "shared:yinz",
-            &[agents::rows::latch_mutation(&owner, 10, "custom")],
-        );
+        let rows = session_rows("work");
+        data.apply("shared:yinz", &[rows.kind_mutation(10, "custom")]);
 
         let open = session(true);
         let pane = |command: &str, cwd: Option<&str>| {
@@ -2128,9 +2166,11 @@ fn a_slow_load_never_publishes_an_older_state_than_its_subscribers_have() {
             assert!(pipe_sends(queued.clone(), name).is_empty(), "{queued:?}");
         }
         assert_eq!(
-            agents::rows::latches_from_rows(&data.fetch(
-                &FetchRequest::entity(agents::rows::LATCH_ENTITY).in_namespace("shared:yinz")
+            rows.read_kinds(|request| Ok::<_, String>(
+                data.fetch(&request.in_namespace("shared:yinz"))
             ))
+            .unwrap()
+            .current
             .get(&10)
             .map(String::as_str),
             Some("custom"),
@@ -2677,7 +2717,7 @@ fn a_cli_request_during_a_load_keeps_its_pipe_until_the_answer() {
 }
 
 #[test]
-fn shared_watch_refreshes_only_the_owning_session_and_reload_restores_its_latch() {
+fn a_shared_store_refreshes_only_the_owning_session_and_reload_restores_its_kind() {
     let data = DataHost::new("service-watch");
     let start = |name: &str| {
         let mut current = session(true);
@@ -2721,17 +2761,19 @@ fn shared_watch_refreshes_only_the_owning_session_and_reload_restores_its_latch(
         service.pipe(&request);
         service.take_commands();
     }
-    let owner = agents::rows::Owner::new("parity-host-id".into(), "first".into());
     data.apply(
         "shared:yinz",
-        &[agents::rows::latch_mutation(&owner, 10, "custom")],
+        &[session_rows("first").kind_mutation(10, "custom")],
     );
+    // Only the owning session has a watch whose result this changes.
     let events = data.changed();
-    assert_eq!(events.len(), 2);
+    assert_eq!(events.len(), 1);
     for event in events {
         a.update(&event);
         b.update(&event);
     }
+    assert!(b.take_commands().is_empty());
+    b.pipe(&request);
     let kind = |service: &mut Live| {
         let snapshots = pipe_sends(service.take_commands(), wire::AGENT_SNAPSHOT);
         assert_eq!(snapshots.len(), 1);

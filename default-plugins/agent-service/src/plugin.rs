@@ -3,7 +3,7 @@ use crate::*;
 use agent_proto::{
     agents::AgentPane,
     service_api,
-    store::{self, Backend},
+    store::{self, Backend, SessionRows},
     wire,
 };
 use project_store::SdkBackend;
@@ -151,6 +151,16 @@ impl Plugin for AgentService {
             arm(&db);
             return;
         };
+        let Some(incarnation) = ids.session_incarnation else {
+            db.log("agent-service: the host did not say which session this is");
+            self.retry = Some(config);
+            arm(&db);
+            return;
+        };
+        let rows = SessionRows {
+            host_id: ids.host_id,
+            incarnation,
+        };
         let mut s = Service {
             id: ids.plugin_id,
             startup: None,
@@ -158,7 +168,7 @@ impl Plugin for AgentService {
             need_agents: true,
             need_projects: true,
             need_env: true,
-            state: State::new(ids.host_id, vec![]),
+            state: State::new(rows, vec![]),
             runs: Runs::default(),
             probes: Probes::default(),
             config,
@@ -260,10 +270,14 @@ impl Service {
         if !self.defined {
             self.defined = logged(db, db.define_all(&store::shared_defs())).is_some();
         }
-        for name in ["project", "agent_assignment", "agent_latch"] {
+        let rows = self.state.rows();
+        for (name, request) in [
+            ("projects", FetchRequest::entity("project")),
+            ("tab projects", rows.tab_projects_request()),
+            ("kinds", rows.kinds_request()),
+        ] {
             if !self.watches.contains_key(name)
-                && let Some(handle) =
-                    logged(db, db.watch(&FetchRequest::entity(name), WatchMode::Rows))
+                && let Some(handle) = logged(db, db.watch(&request, WatchMode::Rows))
             {
                 self.watches.insert(name, handle.watch_id);
             }
@@ -403,12 +417,8 @@ impl Service {
                         process: is_reported.then_some(process),
                         view: self.state.settled_pane(pane).cloned(),
                     });
-                } else if let Some(mut effects) = self.observe(event, db) {
-                    logged(
-                        db,
-                        self.state
-                            .apply_cleanup(std::mem::take(&mut effects.cleanup), db),
-                    );
+                } else if let Some(effects) = self.observe(event, db) {
+                    logged(db, self.state.apply_cleanup(db));
                     self.part_from_replaced(&effects);
                     if let Some(startup) = &mut self.startup {
                         startup.effects.append(effects);
@@ -431,7 +441,7 @@ impl Service {
         }
         None
     }
-    fn apply(&mut self, db: &Db, mut e: Effects) {
+    fn apply(&mut self, db: &Db, e: Effects) {
         for (id, change) in &e.panes {
             if matches!(change, PaneChange::Replaced) {
                 self.probes.replaced(&self.state, *id);
@@ -462,10 +472,7 @@ impl Service {
                 )],
             );
         }
-        logged(
-            db,
-            self.state.apply_cleanup(std::mem::take(&mut e.cleanup), db),
-        );
+        logged(db, self.state.apply_cleanup(db));
         if !self.state.owner().is_known() || self.state.is_settling() {
             return;
         }
@@ -711,7 +718,7 @@ impl Service {
             let effects = self.bootstrap(db, session, lookups);
             self.apply(db, effects);
         }
-        if self.dirty {
+        if self.dirty || self.state.can_import() {
             self.dirty = logged(db, self.state.refresh_metadata(db)).is_none();
         }
         let now = Instant::now();

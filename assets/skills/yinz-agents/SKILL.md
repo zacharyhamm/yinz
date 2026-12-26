@@ -148,6 +148,7 @@ Read `agent spawn --help` for model, effort, permissions and resume options.
 For SSH, provide an absolute `--cwd` and `--remote-host`. Verify the remote worktree and explicitly use `--allow-outside-worktree`.
 SSH launches cannot use local project, branch, or worktree options. General pane creation owns arbitrary programs.
 Register an existing pane with `agent register PANE_ID KIND --json` for tracking. Registration alone does not enable guarded prompts or turn a shell-launched agent into a managed command pane.
+A registered kind, like a project assigned to a tab, belongs to the session itself. It follows a rename, a live update and a plugin reload. A new, recreated or resurrected session with that name starts without it.
 `agent list` also shows an agent started by hand in a shell as source `detected` with `not_ready_reason: unmanaged`.
 Yinz cannot prompt it; relaunch it with `agent spawn` to control it.
 

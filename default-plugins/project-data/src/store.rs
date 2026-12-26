@@ -2,6 +2,7 @@
 //! With `test-support`, `Local` uses the real SQLite store for native model tests. Scheme plugins send
 //! data commands through their confined host bridge and keep transactions in guest code.
 
+use std::collections::BTreeMap;
 use yinz_tile::prelude::HostId;
 use yinz_tile::prelude::*;
 
@@ -48,6 +49,219 @@ pub fn owned_by(owner: &Owner) -> Pred {
 /// Fetch only rows belonging to this host and session, before applying a limit.
 pub fn owned_rows_request(entity: &str, owner: &Owner) -> FetchRequest {
     FetchRequest::entity(entity).filter(owned_by(owner))
+}
+
+/// The rows about one session's own panes and tabs: the kinds registered for its panes and the
+/// projects assigned to its tabs.
+///
+/// They belong to the session's incarnation, not to its name. So they follow a rename and a live
+/// update, and a later session with the same name starts without them. Rows that outlive their
+/// session, such as runs, are scoped by [`Owner`] instead.
+///
+/// Rows of ended sessions stay in the store. Nothing there says that an incarnation has ended: a
+/// live server can use another socket directory, and a retired source of an update shares the id
+/// of its successor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionRows {
+    pub host_id: HostId,
+    pub incarnation: SessionIncarnation,
+}
+
+/// The project assigned to a tab. The id is the reference; the name is what it was called then.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TabProject {
+    pub project_id: i64,
+    pub project: String,
+}
+
+/// What the store holds about one session's panes or tabs.
+#[derive(Debug)]
+pub struct Stored<K, V> {
+    /// The rows under the session's name from before the update to a version with incarnations.
+    /// `None` once they are imported, and for every session that has none to import.
+    pub old: Option<BTreeMap<K, V>>,
+    pub current: BTreeMap<K, V>,
+}
+
+impl<K: Ord, V> Stored<K, V> {
+    /// A current row wins over an old one about the same pane or tab.
+    pub fn merged(self) -> BTreeMap<K, V> {
+        let mut rows = self.old.unwrap_or_default();
+        rows.extend(self.current);
+        rows
+    }
+}
+
+const KIND: &str = "session_agent_kind";
+const TAB_PROJECT: &str = "session_tab_project";
+const OLD_KIND: &str = "agent_latch";
+const OLD_TAB_PROJECT: &str = "agent_assignment";
+
+impl SessionRows {
+    fn owned(&self) -> Pred {
+        Pred::eq("host_id", &self.host_id)
+            .and(Pred::eq("incarnation", self.incarnation.id.as_str()))
+    }
+
+    pub fn kinds_request(&self) -> FetchRequest {
+        FetchRequest::entity(KIND)
+            .filter(self.owned())
+            .limit(LIST_FETCH_LIMIT)
+    }
+
+    pub fn tab_projects_request(&self) -> FetchRequest {
+        FetchRequest::entity(TAB_PROJECT)
+            .filter(self.owned())
+            .limit(LIST_FETCH_LIMIT)
+    }
+
+    fn put(&self, entity: &str, id: i64) -> PutBuilder {
+        let uid = serde_json::json!([self.host_id, self.incarnation.id, id]);
+        Mutation::put(entity)
+            .uid(uid.to_string())
+            .set("host_id", &self.host_id)
+            .set("incarnation", self.incarnation.id.as_str())
+    }
+
+    fn kind_put(&self, pane_id: u32, kind: &str) -> PutBuilder {
+        self.put(KIND, pane_id.into())
+            .set("pane_id", pane_id)
+            .set("kind", kind)
+    }
+
+    fn tab_project_put(&self, tab: TabId, project: &TabProject) -> PutBuilder {
+        // A tab id counts the tabs that a session has opened.
+        let tab = i64::try_from(tab.get()).unwrap_or(i64::MAX);
+        self.put(TAB_PROJECT, tab)
+            .set("tab_id", tab)
+            .set("project_id", project.project_id)
+            .set("project", project.project.as_str())
+    }
+
+    pub fn kind_mutation(&self, pane_id: u32, kind: &str) -> Mutation {
+        self.kind_put(pane_id, kind).build()
+    }
+
+    pub fn tab_project_mutation(&self, tab: TabId, project: &TabProject) -> Mutation {
+        self.tab_project_put(tab, project).build()
+    }
+
+    pub fn delete_kinds_mutation(&self, pane_ids: impl IntoIterator<Item = u32>) -> Mutation {
+        Mutation::delete(KIND, self.owned().and(Pred::is_in("pane_id", pane_ids)))
+    }
+
+    pub fn delete_tab_projects_mutation(&self, tabs: impl IntoIterator<Item = TabId>) -> Mutation {
+        let tabs = tabs
+            .into_iter()
+            .filter_map(|tab| i64::try_from(tab.get()).ok());
+        Mutation::delete(TAB_PROJECT, self.owned().and(Pred::is_in("tab_id", tabs)))
+    }
+
+    /// The kinds registered for this session's panes. `fetch` must refuse a truncated result.
+    pub fn read_kinds<E>(
+        &self,
+        fetch: impl Fn(FetchRequest) -> Result<DataRows, E>,
+    ) -> Result<Stored<u32, String>, E> {
+        self.read(fetch, OLD_KIND, self.kinds_request(), |rows, row| {
+            let Some(DataValue::Text(kind)) = rows.get(row, "kind") else {
+                return None;
+            };
+            let pane = u32::try_from(int_at(rows, row, "pane_id")?).ok()?;
+            (!kind.is_empty()).then(|| (pane, kind.clone()))
+        })
+    }
+
+    /// The projects assigned to this session's tabs. `fetch` must refuse a truncated result.
+    pub fn read_tab_projects<E>(
+        &self,
+        fetch: impl Fn(FetchRequest) -> Result<DataRows, E>,
+    ) -> Result<Stored<TabId, TabProject>, E> {
+        self.read(
+            fetch,
+            OLD_TAB_PROJECT,
+            self.tab_projects_request(),
+            |rows, row| {
+                let Some(DataValue::Text(project)) = rows.get(row, "project") else {
+                    return None;
+                };
+                let tab = usize::try_from(int_at(rows, row, "tab_id")?).ok()?;
+                let project = TabProject {
+                    project_id: int_at(rows, row, "project_id")?,
+                    project: project.clone(),
+                };
+                Some((TabId::new(tab), project))
+            },
+        )
+    }
+
+    /// The marker comes first and no server with incarnations changes an old row. So this order
+    /// finds every row, also while an import commits.
+    fn read<K: Ord, V, E>(
+        &self,
+        fetch: impl Fn(FetchRequest) -> Result<DataRows, E>,
+        old_entity: &str,
+        current: FetchRequest,
+        decode: impl Fn(&DataRows, &[DataValue]) -> Option<(K, V)>,
+    ) -> Result<Stored<K, V>, E> {
+        let decoded = |rows: DataRows| {
+            rows.rows
+                .iter()
+                .filter_map(|row| decode(&rows, row))
+                .collect()
+        };
+        let old = match &self.incarnation.legacy_session {
+            Some(name) if fetch(self.import_marker_request())?.is_empty() => {
+                let owner = Owner::new(self.host_id.clone(), name.clone());
+                let request = owned_rows_request(old_entity, &owner).limit(LIST_FETCH_LIMIT);
+                Some(decoded(fetch(request)?))
+            },
+            _ => None,
+        };
+        Ok(Stored {
+            old,
+            current: decoded(fetch(current)?),
+        })
+    }
+
+    fn import_marker(&self) -> String {
+        format!("session-rows:{}", self.incarnation.id)
+    }
+
+    /// Unlike [`import_recorded`], this leaves it to the caller what a failed read means: here it
+    /// is an error, never "done".
+    fn import_marker_request(&self) -> FetchRequest {
+        FetchRequest::entity("import_marker")
+            .filter(Pred::eq("host_id", &self.host_id).and(Pred::eq("what", self.import_marker())))
+            .limit(LIST_FETCH_LIMIT)
+    }
+
+    /// Give this session the old rows it keeps, and record that this is done.
+    ///
+    /// The batch commits once per incarnation. The old rows stay as they are, for a rollback to
+    /// the server that wrote them.
+    pub fn import_mutations(
+        &self,
+        kinds: &BTreeMap<u32, String>,
+        tab_projects: &BTreeMap<TabId, TabProject>,
+    ) -> Vec<Mutation> {
+        let marker = self.import_marker();
+        std::iter::once(import_marker_put(&self.host_id, &marker))
+            .chain(kinds.iter().map(|(pane, kind)| self.kind_put(*pane, kind)))
+            .chain(
+                tab_projects
+                    .iter()
+                    .map(|(tab, project)| self.tab_project_put(*tab, project)),
+            )
+            .map(|put| put.expect_absent().build())
+            .collect()
+    }
+}
+
+fn int_at(rows: &DataRows, row: &[DataValue], column: &str) -> Option<i64> {
+    match rows.get(row, column) {
+        Some(DataValue::Int(value)) => Some(*value),
+        _ => None,
+    }
 }
 
 /// The namespace agent and project-store share.
@@ -137,11 +351,14 @@ pub fn import_marker_def() -> EntityDef {
 /// machine to import would mark the job done for everyone sharing the database, and the rest
 /// would never read their own.
 pub fn import_marker_mutation(host_id: &HostId, what: &str) -> Mutation {
+    import_marker_put(host_id, what).build()
+}
+
+fn import_marker_put(host_id: &HostId, what: &str) -> PutBuilder {
     Mutation::put("import_marker")
         .uid(format!("{host_id}:{what}"))
         .set("what", what)
         .set("host_id", host_id)
-        .build()
 }
 
 /// The host a marker written before the key carried one has, once the migration has filled the
@@ -184,11 +401,8 @@ pub fn import_marker_request(host_id: &HostId, what: &str) -> FetchRequest {
 /// had genuinely imported found no marker on its next launch and read its entire archive in a
 /// second time, with no dedupe key to collapse the duplicates.
 ///
-/// This is why the move is *not* the one agent-proto's
-/// `agents::rows::stale_unowned_delete_mutations` makes for latches and summaries, despite the
-/// shape being the same. An unowned latch is litter, worth nothing to whoever wrote it; an
-/// unowned import marker is the only record that somebody has already done an expensive,
-/// non-idempotent thing.
+/// An unowned latch or summary is litter, worth nothing to whoever wrote it. An unowned import
+/// marker is the only record that somebody has already done an expensive, non-idempotent thing.
 ///
 /// The residual, accepted deliberately: a machine that joins a store already carrying a
 /// pre-host marker is told the import is done and will not read its own legacy files. That is
@@ -219,18 +433,47 @@ pub fn import_recorded(backend: &impl Backend, host_id: &HostId, what: &str) -> 
     true
 }
 
-/// A kind the user set on a pane by hand with `agent_register`, keyed by host, session *and*
-/// pane id. Pruned as panes go, so a stale row names a pane id that has since been reused only
-/// until the next snapshot.
+/// A kind the user set on a pane by hand with `agent_register`. See [`SessionRows`], which
+/// addresses it. Deleted when its pane closes.
+pub fn session_agent_kind_def() -> EntityDef {
+    EntityDef::new(KIND, 1)
+        .attr(AttrDef::text("host_id").indexed().required())
+        .attr(AttrDef::text("incarnation").indexed().required())
+        .attr(AttrDef::int("pane_id").required())
+        .attr(AttrDef::text("kind").required())
+}
+
+/// The project the user assigned to a tab. See [`SessionRows`], which addresses it. Deleted when
+/// its tab closes.
+pub fn session_tab_project_def() -> EntityDef {
+    EntityDef::new(TAB_PROJECT, 1)
+        .attr(AttrDef::text("host_id").indexed().required())
+        .attr(AttrDef::text("incarnation").indexed().required())
+        .attr(AttrDef::int("tab_id").required())
+        .attr(AttrDef::int("project_id").required())
+        .attr(AttrDef::text("project").required())
+}
+
+/// The tab projects of servers up to v0.1.3, keyed by host, session name and tab id.
 ///
-/// The session is part of the key because this namespace is not one: every yinz server on a
-/// machine shares one store, so a bare pane id made session A's pane 5 and session B's pane 5
-/// into one row — each overwriting the other's kind, and A's prune deleting B's rows outright.
+/// Only read, by the import of a session that an update takes over ([`SessionRows::read_tab_projects`]).
+/// Released servers share this store, so the definition must stay as they declare it.
+pub fn agent_assignment_def() -> EntityDef {
+    EntityDef::new(OLD_TAB_PROJECT, 1)
+        .attr(AttrDef::text("host_id").indexed().required())
+        .attr(AttrDef::text("yinz_session_name").indexed().required())
+        .attr(AttrDef::int("tab_id").required())
+        .attr(AttrDef::int("project_id").required())
+        .attr(AttrDef::text("project").required())
+}
+
+/// The registered kinds of servers up to v0.1.3, keyed by host, session name and pane id. Only
+/// read, and as fixed as [`agent_assignment_def`].
 ///
-/// Host identity also distinguishes installations with the same session and pane ids.
-/// `pane_id` stays indexed for the prune, but is not unique and never was.
+/// The row of a session that ended with the pane open stays, so a later session with that name
+/// can find one for its own pane. That is why [`session_agent_kind_def`] replaced it.
 pub fn agent_latch_def() -> EntityDef {
-    EntityDef::new("agent_latch", 3)
+    EntityDef::new(OLD_KIND, 3)
         .attr(AttrDef::int("pane_id").indexed().required())
         .attr(
             AttrDef::text("yinz_session_name")
@@ -243,7 +486,8 @@ pub fn agent_latch_def() -> EntityDef {
 }
 
 /// What the daemon's model last said about an idle agent's pane, keyed by host, session and
-/// pane id for the same reason [`agent_latch_def`] is. The activity hash is deliberately not
+/// pane id: every yinz server on a machine shares one store, and pane ids are only unique within
+/// a server. The activity hash is deliberately not
 /// here: it is not stable across runs.
 pub fn agent_summary_def() -> EntityDef {
     EntityDef::new("agent_summary", 3)
@@ -347,12 +591,9 @@ pub fn shared_defs() -> Vec<EntityDef> {
         project_def(),
         import_marker_def(),
         agent_latch_def(),
-        EntityDef::new("agent_assignment", 1)
-            .attr(AttrDef::text("host_id").indexed().required())
-            .attr(AttrDef::text("yinz_session_name").indexed().required())
-            .attr(AttrDef::int("tab_id").required())
-            .attr(AttrDef::int("project_id").required())
-            .attr(AttrDef::text("project").required()),
+        agent_assignment_def(),
+        session_agent_kind_def(),
+        session_tab_project_def(),
         agent_summary_def(),
         agent_run_def(),
         agent_run_entry_def(),

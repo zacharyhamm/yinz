@@ -1,8 +1,9 @@
 //! Persisted agent rows and host/session ownership.
 //!
-//! The `agent_latch` and `agent_summary` rows in `shared:yinz`: what `agent_register` set by
-//! hand, and what the daemon last said about each idle pane, so a agent reload keeps both.
-//! agent is the only writer; see `store::agent_latch_def` and `store::agent_summary_def`.
+//! The `agent_summary` rows in `shared:yinz`, what the daemon last said about each idle pane, and
+//! the runs with their entries. These are scoped by [`Owner`], a host and a session name. What the
+//! user set on a session's own panes and tabs belongs to the session itself, whatever its name:
+//! see `store::SessionRows`.
 
 use yinz_tile::prelude::HostId;
 
@@ -19,7 +20,6 @@ use yinz_tile::prelude::{
 use crate::store::owned_by;
 pub use crate::store::{owned_rows_request, Owner};
 
-pub const LATCH_ENTITY: &str = "agent_latch";
 pub const SUMMARY_ENTITY: &str = "agent_summary";
 pub const RUN_ENTITY: &str = "agent_run";
 pub const ENTRY_ENTITY: &str = "agent_run_entry";
@@ -349,8 +349,8 @@ fn owner_values(put: PutBuilder, owner: &Owner) -> PutBuilder {
         .set("yinz_session_name", owner.yinz_session_name.clone())
 }
 
-/// Rows left behind by earlier versions of these entities: the one that keyed on the pane id
-/// alone, and the one that keyed on the session without the machine.
+/// Rows left behind by earlier versions of this entity: the one that keyed on the pane id alone,
+/// and the one that keyed on the session without the machine.
 ///
 /// Neither can be reached by a predicate that a current row matches, and their uids collide
 /// with nothing, so they would simply accumulate. Dropped once, on the first write after the
@@ -359,43 +359,9 @@ fn owner_values(put: PutBuilder, owner: &Owner) -> PutBuilder {
 /// An empty `host_id` is the marker for the second kind, since that is what the migration
 /// fills the new column with. It cannot be told apart from a row this machine wrote before
 /// upgrading, which is the point: the pane ids in it belong to a server that is gone either
-/// way, and a stale latch is worth less than a wrong one.
+/// way, and a stale summary is worth less than a wrong one.
 pub fn stale_unowned_delete_mutations() -> Vec<Mutation> {
-    [LATCH_ENTITY, SUMMARY_ENTITY]
-        .into_iter()
-        .map(|entity| Mutation::delete(entity, Pred::eq("host_id", "")))
-        .collect()
-}
-
-pub fn latch_mutation(owner: &Owner, pane_id: u32, kind: &str) -> Mutation {
-    owner_values(
-        Mutation::put(LATCH_ENTITY)
-            .uid(pane_uid(owner, pane_id))
-            .set("pane_id", pane_id),
-        owner,
-    )
-    .set("kind", kind)
-    .build()
-}
-
-pub fn latch_delete_mutation(owner: &Owner, pane_ids: impl IntoIterator<Item = u32>) -> Mutation {
-    Mutation::delete(
-        LATCH_ENTITY,
-        Pred::is_in("pane_id", pane_ids).and(owned_by(owner)),
-    )
-}
-
-pub fn latches_from_rows(rows: &DataRows) -> BTreeMap<u32, String> {
-    rows.rows
-        .iter()
-        .filter_map(|row| {
-            let kind = text_at(rows, row, "kind");
-            if kind.is_empty() {
-                return None;
-            }
-            Some((pane_id_at(rows, row)?, kind))
-        })
-        .collect()
+    vec![Mutation::delete(SUMMARY_ENTITY, Pred::eq("host_id", ""))]
 }
 
 pub fn summary_mutation(owner: &Owner, pane_id: u32, summary: &Summary) -> Mutation {

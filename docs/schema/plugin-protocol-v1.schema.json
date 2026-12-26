@@ -20673,6 +20673,16 @@
         "plugin_id": {
           "$ref": "#/definitions/PluginId"
         },
+        "session_incarnation": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/SessionIncarnation"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "yinz_pid": {
           "$ref": "#/definitions/ProcessId"
         }
@@ -27288,6 +27298,28 @@
         "status",
         "current",
         "saved"
+      ],
+      "type": "object"
+    },
+    "SessionIncarnation": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "legacy_session": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/SessionName"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "id"
       ],
       "type": "object"
     },

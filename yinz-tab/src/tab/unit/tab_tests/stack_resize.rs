@@ -2,6 +2,8 @@ use super::*;
 use yinz_types::mouse::MouseEvent;
 use yinz_types::position::Position;
 
+type Change = fn(&mut Tab);
+
 /// Three panes in one stack: the stack cannot be laid out in fewer than three rows.
 fn tab_with_a_three_pane_stack(size: Size) -> Tab {
     let stack = TiledPaneLayout {
@@ -241,7 +243,7 @@ fn as_many_decreases_as_increases_return_to_the_start() {
 #[test]
 fn a_decrease_does_not_restore_the_geometry_of_other_panes() {
     // What happens between the increase and the decrease, and how many panes that leaves.
-    let changes: [(&str, fn(&mut Tab), usize); 4] = [
+    let changes: [(&str, Change, usize); 4] = [
         (
             "a pane is closed and another one opened",
             |tab| {
@@ -305,7 +307,7 @@ fn a_decrease_does_not_restore_the_geometry_of_other_panes() {
 
 #[test]
 fn a_decrease_does_not_undo_a_later_arrangement() {
-    let changes: [(&str, fn(&mut Tab)); 2] = [
+    let changes: [(&str, Change); 2] = [
         ("a directed resize", |tab| {
             tab_resize_right(tab, CLIENT);
         }),

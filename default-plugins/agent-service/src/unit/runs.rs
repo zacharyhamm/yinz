@@ -176,7 +176,7 @@ impl<'a> Server<'a> {
         Self {
             db,
             name,
-            state: State::new(HostId::new(host), Vec::new()),
+            state: State::new(crate::state::tests::rows_of(host, name), Vec::new()),
             runs: Runs::default(),
         }
     }

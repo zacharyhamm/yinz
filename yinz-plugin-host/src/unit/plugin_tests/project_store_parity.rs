@@ -50,6 +50,8 @@ const IMPORT_GUARD: &str = "import guard";
 const LEGACY_FILE: &str = "legacy file access";
 /// Entry rows gained worker and turn attribution, and then an index over it, in version 8.
 const ENTRY_VERSION: &str = "agent_run_entry version 8";
+/// The plugin also declares the rows that belong to a session rather than to its name.
+const SESSION_ROWS: &str = "session row definitions";
 /// Project context gained each project's remote or folder.
 const CONTEXT_SOURCES: &str = "project context sources";
 /// The original asked for the same identity twice while loading.
@@ -473,6 +475,18 @@ impl Pair {
                 "the rest of the declaration is unchanged"
             );
             self.live.expect(current).unwrap();
+            if recorded["name"] == "agent_assignment" {
+                for def in session_row_defs() {
+                    self.live
+                        .expect(PluginCommand::DataDefineEntity {
+                            namespace: Some(store::SHARED.into()),
+                            def,
+                            allow_destructive: false,
+                        })
+                        .unwrap();
+                }
+                self.differ(SESSION_ROWS);
+            }
             return;
         }
         if let Some(request) = command.pointer_mut("/DataFetch/request") {
@@ -705,7 +719,11 @@ impl Pair {
     }
 
     fn rows(&self) {
-        for def in store::shared_defs() {
+        let added = session_row_defs();
+        for def in store::shared_defs()
+            .into_iter()
+            .filter(|def| !added.contains(def))
+        {
             let request = FetchRequest::entity(def.name)
                 .in_namespace(store::SHARED)
                 .select(
@@ -733,6 +751,13 @@ impl Pair {
             );
         }
     }
+}
+
+pub(super) fn session_row_defs() -> [EntityDef; 2] {
+    [
+        store::session_agent_kind_def(),
+        store::session_tab_project_def(),
+    ]
 }
 
 /// Reads the plugin's database and keeps the requests.
@@ -808,6 +833,7 @@ fn project_store_rust_plugin_matches_recorded_project_commands() {
     pair.finish_test(&[
         (CONTEXT_SOURCES, 3),
         (ENTRY_VERSION, 1),
+        (SESSION_ROWS, 1),
         (IMPORT_GUARD, 1),
         (LEGACY_FILE, 1),
         (ONE_IDENTITY, 1),
@@ -849,6 +875,7 @@ fn project_store_rust_plugin_matches_recorded_archive_empty_and_invalid_requests
         (ABSENT_RUN, 3),
         (CONTEXT_SOURCES, 1),
         (ENTRY_VERSION, 1),
+        (SESSION_ROWS, 1),
         (IMPORT_GUARD, 1),
         (LEGACY_FILE, 1),
         (ONE_IDENTITY, 1),
@@ -1004,6 +1031,7 @@ fn project_store_rust_plugin_matches_recorded_archive_pages_scopes_and_search() 
     pair.finish_test(&[
         (CONTEXT_SOURCES, 1),
         (ENTRY_VERSION, 1),
+        (SESSION_ROWS, 1),
         (IMPORT_GUARD, 1),
         (LEGACY_FILE, 1),
         (ONE_IDENTITY, 1),
@@ -1060,6 +1088,7 @@ fn project_store_rust_plugin_matches_recorded_real_legacy_import_files() {
     pair.finish_test(&[
         (CONTEXT_SOURCES, 3),
         (ENTRY_VERSION, 3),
+        (SESSION_ROWS, 3),
         (IMPORT_GUARD, 1),
         (LEGACY_FILE, 1),
         (ONE_IDENTITY, 3),
@@ -1107,6 +1136,7 @@ fn project_store_rust_plugin_matches_recorded_discovery_context() {
         (CONTEXT_SOURCES, 3),
         (DISCOVERY_GUARD, 1),
         (ENTRY_VERSION, 1),
+        (SESSION_ROWS, 1),
         (IMPORT_GUARD, 1),
         (LEGACY_FILE, 1),
         (ONE_IDENTITY, 1),
@@ -1163,6 +1193,7 @@ fn project_store_rust_plugin_retries_failed_discovery_without_clearing_context()
     pair.finish_test(&[
         (CONTEXT_SOURCES, 3),
         (ENTRY_VERSION, 1),
+        (SESSION_ROWS, 1),
         (IMPORT_GUARD, 1),
         (LEGACY_FILE, 1),
         (ONE_IDENTITY, 1),
