@@ -386,3 +386,39 @@ fn a_worker_that_starts_after_its_build_was_given_up_builds_nothing() {
     assert!(!directory.join("result.json").exists());
     assert!(!directory.join("worker.json").exists());
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_worker_owns_its_build_for_as_long_as_it_runs() {
+    use std::io::{BufRead, BufReader};
+    let build = tempfile::tempdir().unwrap();
+    let directory = build.path();
+    fs::write(
+        directory.join("build.py"),
+        include_str!("../live_update/source_build.py"),
+    )
+    .unwrap();
+    // `-c` instead of the record's path, by which the scan would find it without the lock.
+    let mut worker = Command::new("python3")
+        .args([
+            "-c",
+            "import build, pathlib, sys; lock = build.own(pathlib.Path('.')); print('owned', \
+             flush=True); sys.stdin.read()",
+        ])
+        .current_dir(directory)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut owned = String::new();
+    BufReader::new(worker.stdout.take().unwrap())
+        .read_line(&mut owned)
+        .unwrap();
+    assert_eq!(owned, "owned\n");
+    let error = format!("{:#}", prove_stopped(directory, "operation").unwrap_err());
+    let expected = format!("is still running as process {}", worker.id());
+    assert!(error.contains(&expected), "{error}");
+    drop(worker.stdin.take());
+    assert!(worker.wait().unwrap().success());
+    prove_stopped(directory, "operation").unwrap();
+}

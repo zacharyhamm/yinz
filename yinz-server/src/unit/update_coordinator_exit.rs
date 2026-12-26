@@ -219,9 +219,14 @@ fn renamed_session_keeps_the_update_it_started() {
     }
 }
 
-/// A build of a source update, whose session is gone, and a session that asks for a release. The
-/// coordinator settles the first with `phase`.
-fn start_release_after_abandoned_build(phase: &str) -> (String, Result<serde_json::Value, String>) {
+/// A build of a source update, recorded by the server `source`, and a session that asks for a
+/// release. A coordinator that is asked to settle the first does it with `phase`. `coordinated` if
+/// one already runs.
+fn start_release_after_build(
+    phase: &str,
+    source: &str,
+    coordinated: bool,
+) -> (String, Result<serde_json::Value, String>) {
     let root = tempfile::tempdir().unwrap();
     let data_dir = root.path().join("data");
     let mut session = crate::session_shutdown_tests::empty_session();
@@ -241,11 +246,15 @@ fn start_release_after_abandoned_build(phase: &str) -> (String, Result<serde_jso
         directory.join("journal.json"),
         serde_json::to_vec(&serde_json::json!({
             "operation": abandoned, "phase": "Discover", "source_build": true,
-            "source": {"server_instance": "gone"},
+            "source": {"server_instance": source},
         }))
         .unwrap(),
     )
     .unwrap();
+    let running = coordinator_lock(&record).unwrap();
+    if coordinated {
+        running.try_lock().unwrap();
+    }
     let coordinator = root.path().join("coordinator");
     yinz_test_support::write_warm_script(
         &coordinator,
@@ -287,11 +296,19 @@ fn start_release_after_abandoned_build(phase: &str) -> (String, Result<serde_jso
 
 #[test]
 fn an_abandoned_source_build_is_settled_before_a_release_update_is_refused() {
-    let (requested, started) = start_release_after_abandoned_build("Failed");
+    let (requested, started) = start_release_after_build("Failed", "gone", false);
     assert_eq!(started.unwrap()["operation"], requested);
 
-    // The build may still run, so its update goes on refusing.
-    let (_, refused) = start_release_after_abandoned_build("Discover");
-    let error = refused.unwrap_err();
-    assert!(error.contains("already in progress"), "{error}");
+    let own = identity().server_instance;
+    for (phase, source, coordinated) in [
+        // The build may still run, so its update goes on refusing.
+        ("Discover", "gone", false),
+        // Nobody is asked to settle what is not abandoned.
+        ("Failed", own.as_str(), false),
+        ("Failed", "gone", true),
+    ] {
+        let (_, refused) = start_release_after_build(phase, source, coordinated);
+        let error = refused.unwrap_err();
+        assert!(error.contains("already in progress"), "{error}");
+    }
 }
