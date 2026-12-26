@@ -67,7 +67,15 @@ one second. Launching a plugin pane and waiting for a command have no limit.
 
 `write`, `write-chars`, `send-keys` and `paste` are confirmed when the program's
 terminal has taken the input. If the program does not read, they exit with status
-2, and the input stays queued for it.
+2, and the input stays queued for it. Do not repeat the command then, or the program
+gets the input twice.
+
+`send-keys` sends its keys one after another and waits up to a second for each. An
+unconfirmed key does not stop it: it sends the remaining keys, prints the message
+once and exits with status 2 at the end. A key that fails, for example because its
+pane is gone, ends the command, and the keys after it are not sent. In the same way,
+`rename-tab` without `--tab-id` still sets the new name if clearing the old one was
+not confirmed.
 
 An action sent while a session starts waits up to ten seconds for the first tabs.
 If the session does not start in that time, or is ending, the action is not run,

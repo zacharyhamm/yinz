@@ -704,6 +704,32 @@ fn a_write_to_a_pane_that_reads_nothing_is_reported_as_unconfirmed() {
     yinz.quit();
 }
 
+/// `send-keys` sends one action for each key. All of them are queued although none is confirmed, so
+/// that the program does not read half an answer later.
+#[test]
+fn every_key_sent_to_a_pane_that_reads_nothing_stays_queued() {
+    let mut yinz = start_yinz();
+    let terminal = claim_first_terminal_and_wait_for_prompt(&yinz);
+    let mut expected = vec![];
+    for pane_id in [Some("terminal_0".to_owned()), None] {
+        terminal.set_stdin_full(true);
+        let (status, printed) = yinz.run_cli_action_reporting(CliAction::SendKeys {
+            keys: ["a", "b", "Enter"].map(String::from).to_vec(),
+            pane_id,
+        });
+        assert_eq!(status, 2, "{printed}");
+        assert!(
+            printed.contains("was not confirmed in time; it may still take effect"),
+            "{printed}"
+        );
+        assert_eq!(terminal.stdin_bytes(), expected);
+        terminal.set_stdin_full(false);
+        expected.extend_from_slice(b"ab\r");
+        terminal.wait_for_stdin("every key in order", |stdin| stdin == expected);
+    }
+    yinz.quit();
+}
+
 /// `yinz events` streams the session's state as it changes: a subscriber starts from the
 /// state as it stands, a new pane is a pane report and a tab report, and a filter keeps the
 /// rest out.

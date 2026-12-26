@@ -13,8 +13,8 @@ use uuid::Uuid;
 use {
     yinz_cli::args::EventsCli, yinz_cli::args::SubscribeCli, yinz_cli::args::SubscribeFormat,
     yinz_ipc::ipc::ClientToServerMsg, yinz_ipc::ipc::ExitReason, yinz_ipc::ipc::IpcRecv,
-    yinz_ipc::ipc::ServerToClientMsg, yinz_types::data::EventType, yinz_types::data::PaneId,
-    yinz_types::input::actions::Action,
+    yinz_ipc::ipc::ServerToClientMsg, yinz_ipc::ipc::UNCONFIRMED_ACTION,
+    yinz_types::data::EventType, yinz_types::data::PaneId, yinz_types::input::actions::Action,
 };
 
 pub fn start_cli_client_at(
@@ -29,6 +29,7 @@ pub fn start_cli_client_at(
         return 1;
     }
 
+    let mut unconfirmed = false;
     for action in actions {
         match action {
             Action::CliPipe {
@@ -68,7 +69,7 @@ pub fn start_cli_client_at(
             },
             action => {
                 if let Some(exit_status) =
-                    individual_messages_client(&mut os_input, action, pane_id)
+                    individual_messages_client(&mut os_input, action, pane_id, &mut unconfirmed)
                 {
                     return exit_status;
                 }
@@ -76,7 +77,11 @@ pub fn start_cli_client_at(
         }
     }
     os_input.send_to_server(ClientToServerMsg::ClientExited);
-    0
+    if unconfirmed {
+        2
+    } else {
+        0
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -226,10 +231,13 @@ fn pipe_client(
     }
 }
 
+/// Returns the exit status if `action` ends the command. Sets `unconfirmed` if its outcome is
+/// unknown but the actions after it still have to be sent.
 fn individual_messages_client(
     os_input: &mut Box<dyn CliClientOs>,
     action: Action,
     pane_id: Option<yinz_types::internal_ids::TerminalId>,
+    unconfirmed: &mut bool,
 ) -> Option<i32> {
     // A blocking pane, or the pane of a blocking tab, waits for its own `Exit`, condition or no
     // condition. A session running an older server broadcasts `UnblockInputThread` to every
@@ -249,6 +257,13 @@ fn individual_messages_client(
                 | Action::AdoptPane { .. }
                 | Action::AdoptTab { .. }
         );
+    // `send-keys` sends an action for each key, and `rename-tab` one to clear the name and one to set
+    // it. An unconfirmed part is still queued, so without the rest a slow program would later read
+    // half an answer.
+    let is_part_of_input = matches!(
+        &action,
+        Action::Write { .. } | Action::WriteToPaneId { .. } | Action::TabNameInput { .. }
+    );
     // The first `Log` is the answer. The router's unblock always follows it, unless the action
     // ended the connection. What comes in between, such as the pane ID of a new tab, must be read
     // here, or the next action would take it for its own answer.
@@ -280,6 +295,18 @@ fn individual_messages_client(
             IpcRecv::Msg(ServerToClientMsg::Log { lines: log_lines }, _) => {
                 if let Err(error) = write_log_lines(&mut os_input.get_stdout_writer(), &log_lines) {
                     return Some(output_error_status(error));
+                }
+                answered = true;
+            },
+            IpcRecv::Msg(ServerToClientMsg::LogError { lines: log_lines }, _)
+                if is_part_of_input
+                    && log_lines
+                        .iter()
+                        .any(|line| line.ends_with(UNCONFIRMED_ACTION)) =>
+            {
+                // Once for the command, not for each of its keys.
+                if !std::mem::replace(unconfirmed, true) {
+                    log_lines.iter().for_each(|line| eprintln!("{line}"));
                 }
                 answered = true;
             },

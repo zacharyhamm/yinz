@@ -7,7 +7,7 @@ use yinz_bus::os_input_output::ClientTransport;
 use yinz_bus::route::ActionCompletionResult;
 use yinz_bus::ClientId;
 use yinz_errors::prelude::*;
-use yinz_ipc::ipc::{ExitReason, ServerToClientMsg};
+use yinz_ipc::ipc::{ExitReason, ServerToClientMsg, UNCONFIRMED_ACTION};
 use yinz_types::input::actions::Action;
 
 use crate::ActionCaller;
@@ -108,9 +108,7 @@ pub(super) fn wait_for_routed_action(
     wait_for_completion(receiver, action_name, timeout).unwrap_or_else(|unanswered| {
         let mut result = unconfirmed();
         if unanswered == Unanswered::TimedOut && caller == ActionCaller::Cli {
-            result.error_message = Some(format!(
-                "Action {action_name} was not confirmed in time; it may still take effect"
-            ));
+            result.error_message = Some(format!("Action {action_name} {UNCONFIRMED_ACTION}"));
         }
         result
     })

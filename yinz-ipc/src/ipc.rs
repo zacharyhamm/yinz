@@ -361,6 +361,11 @@ impl ClientToServerMsg {
     }
 }
 
+/// How the error ends that tells the CLI that the outcome of an action is unknown. The CLI knows by
+/// this text that the action did not fail, so a change to it stops a `send-keys` to a slow program
+/// after its first key wherever client and server differ in version.
+pub const UNCONFIRMED_ACTION: &str = "was not confirmed in time; it may still take effect";
+
 // Types of messages sent from the server to the client
 #[derive(
     Serialize,

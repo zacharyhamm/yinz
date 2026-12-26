@@ -2,7 +2,9 @@ use crate::cli_client::{start_cli_client, start_events_client, start_subscribe_c
 use crate::os_input_output::ServerConnection;
 use crate::test_support::FakeClientOsApi;
 use yinz_cli::args::{EventsCli, SubscribeCli, SubscribeFormat};
-use yinz_ipc::ipc::{ClientToServerMsg, ExitReason, IpcRecv, ServerToClientMsg};
+use yinz_ipc::ipc::{
+    ClientToServerMsg, ExitReason, IpcRecv, ServerToClientMsg, UNCONFIRMED_ACTION,
+};
 use yinz_types::input::actions::Action;
 
 fn isolated_socket_dir() -> Option<tempfile::TempDir> {
@@ -422,6 +424,142 @@ fn run_actions(actions: Vec<Action>, replies: Vec<ServerToClientMsg>) -> (i32, S
         None,
     );
     (status, String::from_utf8(os.stdout_bytes()).unwrap())
+}
+
+/// Runs `cli_action` against a server that answers with `replies`. Returns the exit status, the
+/// number of actions the command consists of and the actions that were sent.
+fn run_command(
+    cli_action: yinz_cli::args::CliAction,
+    replies: Vec<ServerToClientMsg>,
+) -> (i32, usize, Vec<Action>) {
+    let actions = yinz_cli::actions::actions_from_cli(
+        cli_action,
+        yinz_cli::actions::PathResolution::Session,
+        None,
+    )
+    .unwrap();
+    let count = actions.len();
+    let os = FakeClientOsApi::default();
+    for reply in replies {
+        os.queue_from_server(reply);
+    }
+    os.queue_server_hangup();
+    let status = start_cli_client(
+        Box::new(os.clone()),
+        &crate::test_support::test_paths(),
+        &"test".into(),
+        actions,
+        None,
+    );
+    let sent = os
+        .sent_messages()
+        .into_iter()
+        .filter_map(|message| match message {
+            ClientToServerMsg::Action { action, .. } => Some(action),
+            _ => None,
+        })
+        .collect();
+    (status, count, sent)
+}
+
+fn error(line: &str) -> ServerToClientMsg {
+    ServerToClientMsg::LogError {
+        lines: vec![line.into()],
+    }
+}
+
+fn unconfirmed(action: &str) -> ServerToClientMsg {
+    error(&format!("Action {action} {UNCONFIRMED_ACTION}"))
+}
+
+fn send_keys(pane_id: Option<&str>) -> yinz_cli::args::CliAction {
+    yinz_cli::args::CliAction::SendKeys {
+        keys: ["a", "b", "Enter"].map(String::from).to_vec(),
+        pane_id: pane_id.map(String::from),
+    }
+}
+
+/// A program that reads nothing leaves the first key unconfirmed, but queued. The keys after it
+/// have to follow, or the program later reads half an answer.
+#[test]
+fn a_command_that_sends_input_goes_on_after_an_unconfirmed_part() {
+    let Some(_socket_dir) = isolated_socket_dir() else {
+        return;
+    };
+    use ServerToClientMsg::UnblockInputThread;
+
+    for pane_id in [Some("terminal_1"), None] {
+        // One key after another is unconfirmed, or the program reads again after the first.
+        for confirmed_later in [false, true] {
+            let mut replies = vec![unconfirmed("Write"), UnblockInputThread];
+            for _ in 0..2 {
+                if !confirmed_later {
+                    replies.push(unconfirmed("Write"));
+                }
+                replies.push(UnblockInputThread);
+            }
+            let (status, count, sent) = run_command(send_keys(pane_id), replies);
+            assert_eq!(status, 2);
+            assert_eq!((count, sent.len()), (3, 3), "{sent:?}");
+        }
+    }
+
+    // Clears the name, then sets the new one.
+    let (status, count, sent) = run_command(
+        yinz_cli::args::CliAction::RenameTab {
+            name: "build".into(),
+            tab_id: None,
+        },
+        vec![
+            unconfirmed("TabNameInput"),
+            UnblockInputThread,
+            UnblockInputThread,
+        ],
+    );
+    assert_eq!(status, 2);
+    assert_eq!((count, sent.len()), (2, 2), "{sent:?}");
+    assert!(
+        matches!(&sent[1], Action::TabNameInput { input } if input == b"build"),
+        "{sent:?}"
+    );
+}
+
+/// A key that failed is lost, so the keys after it must not reach the program without it.
+#[test]
+fn a_failed_key_ends_send_keys() {
+    let Some(_socket_dir) = isolated_socket_dir() else {
+        return;
+    };
+    use ServerToClientMsg::UnblockInputThread;
+
+    for earlier in [
+        vec![UnblockInputThread],
+        vec![unconfirmed("WriteToPaneId"), UnblockInputThread],
+    ] {
+        let mut replies = earlier;
+        replies.extend([error("PTY write failed"), UnblockInputThread]);
+        let (status, _, sent) = run_command(send_keys(Some("terminal_1")), replies);
+        assert_eq!(status, 2);
+        assert_eq!(sent.len(), 2, "{sent:?}");
+    }
+}
+
+/// Whether the tab opened is not known, so the tabs after it are not requested.
+#[test]
+fn an_unconfirmed_tab_ends_a_layout() {
+    let Some(_socket_dir) = isolated_socket_dir() else {
+        return;
+    };
+    let (status, output) = run_actions(
+        vec![new_tab(None), new_tab(None)],
+        vec![
+            unconfirmed("NewTab"),
+            ServerToClientMsg::UnblockInputThread,
+            log("2"),
+            ServerToClientMsg::UnblockInputThread,
+        ],
+    );
+    assert_eq!((status, output.as_str()), (2, ""));
 }
 
 /// The server answers a new tab with the tab's ID, its first pane's ID and an unblock. A layout of
