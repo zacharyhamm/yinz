@@ -446,6 +446,9 @@ impl Screen {
             state.widget.is_root(),
         );
         let outcome = input(&mut state.widget);
+        if state.widget.view() < before.0 {
+            state.agents.discard_view(before.0);
+        }
         let changed = before
             != (
                 state.widget.view(),
@@ -1950,27 +1953,27 @@ impl Screen {
             .tabs
             .get(&tab)
             .is_some_and(|tab| tab.are_floating_panes_visible());
-        let mut command = self.shell_command_in(cwd);
-        command.target = yinz_types::command::PaneTarget::Local;
-        let action = new_pane(None, None, Some(command), floating);
-        if !self.palette_target_exists(pane, tab, &action) {
+        let action = new_pane(None, None, None, floating);
+        if !self.core.active_tab_ids.contains_key(&client)
+            || !self.palette_target_exists(pane, tab, &action)
+        {
             if let Some(state) = self.palette.command_palettes.get_mut(&client) {
                 state.show_failure("Open terminal", "destination no longer exists");
             }
             return;
         }
+        // Route as the shell for this one action so RunCommandAction cannot drop require_cwd.
+        let mut command = yinz_types::input::command::RunCommand::from(self.shell_command_in(cwd));
+        command.target = yinz_types::command::PaneTarget::Local;
+        command.require_cwd = true;
         self.close_command_palette(client);
-        self.core
-            .bus
-            .senders
-            .send_to_screen(ScreenInstruction::ActivateCommandPaletteAction {
-                label: "Open terminal".into(),
-                pane_id: pane,
-                tab_id: tab,
-                action,
-                client_id: client,
-            })
-            .non_fatal();
+        self.run_overlay_actions(
+            pane,
+            vec![action],
+            client,
+            Some((tab, "Open terminal".into())),
+            Some(TerminalAction::RunCommand(command)),
+        );
     }
 
     fn palette_form_action(
@@ -2065,7 +2068,13 @@ impl Screen {
         if let Some(message) = departure {
             notify(&self.core.bus.senders, message);
         }
-        self.run_overlay_actions(pane, vec![action], client, Some((tab, label)));
+        self.run_overlay_actions(
+            pane,
+            vec![action],
+            client,
+            Some((tab, label)),
+            self.core.default_shell_action.clone(),
+        );
     }
 
     pub(crate) fn move_command_palette_pane(

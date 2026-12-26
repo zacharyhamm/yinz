@@ -174,7 +174,7 @@ impl Proc {
         self.input(&format!("type:{text}"));
     }
 
-    /// A single-line field would turn the newline from `type_text` into a trailing space.
+    /// Enter a field value without appending a line ending.
     pub(super) fn type_field(&mut self, text: &str) {
         assert!(!text.contains('\n'), "one line: {text:?}");
         self.input(&format!("field:{text}"));

@@ -10159,16 +10159,13 @@ fn plugin_table_refresh_validates_shape_and_preserves_original_handle() {
 
 #[test]
 fn created_project_choices_replace_the_form_and_open_a_local_terminal() {
-    use std::path::PathBuf;
-    use yinz_bus::command_palette::{AgentAction, AgentReply, Instruction};
+    use std::sync::Arc;
+    use yinz_bus::command_palette::{AgentAction, AgentReply, Instruction, SavedProject};
     use yinz_runtime::channels::{unbounded, SenderWithContext};
     use yinz_types::command::PaneTarget;
     use yinz_types::input::command::{RunCommand, TerminalAction};
-    let root = PathBuf::from("/projects/new-app");
-    let identity = yinz_types::agent::control::DirectoryIdentity {
-        device: 1,
-        inode: 2,
-    };
+    let root = std::env::current_dir().unwrap();
+    let directory = Arc::new(std::fs::File::open(&root).unwrap());
     let mut screen = screen();
     screen.core.default_shell_action = Some(TerminalAction::RunCommand(RunCommand {
         command: "shell".into(),
@@ -10177,7 +10174,8 @@ fn created_project_choices_replace_the_form_and_open_a_local_terminal() {
         },
         ..Default::default()
     }));
-    let actions = palette_actions_receiver(&mut screen);
+    let (pty, commands) = unbounded();
+    screen.core.bus.senders.to_pty = Some(SenderWithContext::new(pty));
     let (tx, rx) = unbounded();
     screen.core.bus.senders.to_plugin = Some(SenderWithContext::new(tx));
     let next = || {
@@ -10216,11 +10214,11 @@ fn created_project_choices_replace_the_form_and_open_a_local_terminal() {
             client: CLIENT,
             opening: request.opening,
             step: request.step,
-            reply: Ok(AgentReply::ProjectSaved {
+            reply: Ok(AgentReply::ProjectSaved(SavedProject {
                 name: "new-app".into(),
                 root: root.clone(),
-                identity,
-            }),
+                directory: directory.clone(),
+            })),
         });
     };
 
@@ -10233,6 +10231,7 @@ fn created_project_choices_replace_the_form_and_open_a_local_terminal() {
     let palette = screen.palette.command_palettes[&CLIENT].widget();
     assert!(palette.is_root(), "Esc must skip the submitted form");
     assert!(palette.form_values().is_none());
+    assert_eq!(Arc::strong_count(&directory), 1);
     screen.close_command_palette(CLIENT);
 
     create(&mut screen, &next);
@@ -10240,31 +10239,94 @@ fn created_project_choices_replace_the_form_and_open_a_local_terminal() {
     palette_key(&mut screen, BareKey::Enter);
     assert!(matches!(
         next().action,
-        AgentAction::ProjectFolder { root: selected, identity: saved, .. }
-        if selected == root && saved == identity
+        AgentAction::ProjectFolder { project, .. }
+        if project.root == root && Arc::ptr_eq(&project.directory, &directory)
     ));
     screen.close_command_palette(CLIENT);
 
     create(&mut screen, &next);
     screen.command_palette_handles_input(&None, b"Open terminal", false, CLIENT);
     palette_key(&mut screen, BareKey::Enter);
-    assert!(screen.palette.command_palettes.is_empty());
-    let activation = actions
-        .try_iter()
-        .find_map(|(instruction, _)| match instruction {
-            ScreenInstruction::ActivateCommandPaletteAction { action, .. } => Some(action),
-            _ => None,
-        })
-        .expect("expected palette activation");
-    let Action::NewTiledPane {
-        command: Some(command),
-        ..
-    } = activation
-    else {
-        panic!("expected a tiled pane running a shell");
+    let request = next();
+    let AgentAction::OpenTerminal(project) = request.action else {
+        panic!("expected terminal validation");
     };
+    assert_eq!(project.name, "new-app");
+    assert!(Arc::ptr_eq(&project.directory, &directory));
+    assert!(commands.is_empty());
+    screen.plugin_palette_instruction(Instruction::AgentReply {
+        client: CLIENT,
+        opening: request.opening,
+        step: request.step,
+        reply: Ok(AgentReply::OpenTerminal(project)),
+    });
+    assert!(screen.palette.command_palettes.is_empty());
+    let yinz_bus::pty::PtyInstruction::SpawnTerminal(Some(TerminalAction::RunCommand(command)), ..) =
+        commands.recv_timeout(Duration::from_secs(5)).unwrap().0
+    else {
+        panic!("expected a shell");
+    };
+    assert!(command.require_cwd);
     assert_eq!(command.cwd, Some(root));
     assert_eq!(command.target, PaneTarget::Local);
+}
+
+#[test]
+fn project_save_cancellation_and_retry_point_to_the_project_picker() {
+    use yinz_bus::command_palette::{AgentAction, AgentReply, Instruction};
+    for action in [
+        AgentAction::CreateProject,
+        AgentAction::AdoptProject { kind: None },
+    ] {
+        let mut screen = screen();
+        let receiver = screen_wired_to_server(&mut screen);
+        let mut grid = grid_for_render_snapshot(SIZE);
+        let (tx, rx) = channels::unbounded();
+        screen.core.bus.senders.to_plugin = Some(SenderWithContext::new(tx));
+        let next = || {
+            rx.try_iter()
+                .find_map(|(instruction, _)| match instruction {
+                    PluginInstruction::PaletteAgent(request) => Some(*request),
+                    _ => None,
+                })
+        };
+        palette_search(
+            &mut screen,
+            if matches!(action, AgentAction::CreateProject) {
+                "Create new project"
+            } else {
+                "Adopt existing project"
+            },
+        );
+        palette_key(&mut screen, BareKey::Enter);
+        let request = next().unwrap();
+        screen.plugin_palette_instruction(Instruction::AgentReply {
+            client: CLIENT,
+            opening: request.opening,
+            step: request.step,
+            reply: Ok(AgentReply::Form {
+                title: "Project".into(),
+                labels: vec!["Project path".into()],
+                submit: "Save".into(),
+                action,
+            }),
+        });
+        screen.command_palette_handles_input(&None, b"/projects/app", false, CLIENT);
+        palette_key(&mut screen, BareKey::Enter);
+        palette_key(&mut screen, BareKey::Enter);
+        let pending = next().unwrap();
+        for key in [BareKey::Esc, BareKey::Enter] {
+            palette_key(&mut screen, key);
+            let frame = render_frame_into(&mut screen, &receiver, CLIENT, &mut grid);
+            assert!(
+                frame.contains("Project save") && frame.contains("Switch current project"),
+                "{frame}"
+            );
+            assert!(!frame.contains("Inspect agents"));
+            assert!(next().is_none());
+        }
+        assert!(!pending.active.load(std::sync::atomic::Ordering::Acquire));
+    }
 }
 
 #[test]

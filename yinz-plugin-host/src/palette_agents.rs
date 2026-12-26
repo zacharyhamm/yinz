@@ -9,7 +9,7 @@ use std::sync::atomic;
 use std::time::Duration;
 use yinz_agent_runtime::launch::OfferedProvider;
 use yinz_bus::command_palette::{
-    AgentAction, AgentChoice, AgentProject, AgentReply, AgentRequest, Instruction,
+    AgentAction, AgentChoice, AgentProject, AgentReply, AgentRequest, Instruction, SavedProject,
 };
 use yinz_bus::pty::PtyInstruction;
 use yinz_bus::screen::ScreenInstruction;
@@ -211,10 +211,20 @@ fn project_root(
         AgentProject::Repository(root) => Ok((primary_worktree(root)?, None)),
         AgentProject::Registered(name) => {
             let registry = project_data::projects::from_rows(&agent_control::projects(data)?);
-            let project = registry.get(name).ok_or("Project no longer exists")?;
+            let project = registry
+                .get(name)
+                .ok_or("Project no longer exists. Select it again.")?;
             Ok((PathBuf::from(&project.root), Some(project.clone())))
         },
     }
+}
+
+fn validate_folder(project: &SavedProject, data: &DataAccess) -> Result<(), String> {
+    let (root, _) = project_root(&AgentProject::Registered(project.name.clone()), data)?;
+    if !agent_control::Directory::project(&root).is_ok_and(|dir| dir.matches(project)) {
+        return Err("Project folder changed. Select it again.".into());
+    }
+    Ok(())
 }
 
 fn project_path(path: &str, senders: &ThreadSenders) -> Result<PathBuf, String> {
@@ -306,7 +316,10 @@ pub(crate) fn execute(
         History(_) | Prompt { .. } | Usage { .. } | PromptLibrary => {
             unreachable!("handled above")
         },
-        OpenTerminal { .. } => Err("Terminals open from the screen thread".into()),
+        OpenTerminal(project) => {
+            validate_folder(project, data)?;
+            Ok(AgentReply::OpenTerminal(project.clone()))
+        },
         CreateProject | AdoptProject { .. } => {
             let adopt = matches!(request.action, AdoptProject { .. });
             let here = request
@@ -330,7 +343,12 @@ pub(crate) fn execute(
                             "Project path"
                         }
                         .into(),
-                        "Project name (default: folder name)".into(),
+                        if adopt {
+                            "Project name (blank keeps registered name or uses folder name)"
+                        } else {
+                            "Project name (default: folder name)"
+                        }
+                        .into(),
                     ],
                     submit: if adopt { "Adopt" } else { "Create" }.into(),
                     action: request.action.clone(),
@@ -350,7 +368,7 @@ pub(crate) fn execute(
                 return Err("Project path must be absolute".into());
             }
             still_wanted(request)?;
-            let (name, root, identity) = if adopt {
+            let project = if adopt {
                 agent_control::adopt_project(name, &destination, senders, data)?
             } else {
                 agent_control::create_project(
@@ -361,11 +379,7 @@ pub(crate) fn execute(
                     data,
                 )?
             };
-            Ok(AgentReply::ProjectSaved {
-                name,
-                root,
-                identity,
-            })
+            Ok(AgentReply::ProjectSaved(project))
         },
         NewProject { kind } => {
             if request.values.is_empty() {
@@ -482,9 +496,7 @@ pub(crate) fn execute(
                             saved.root.clone(),
                             ProjectFolder {
                                 kind: kind.clone(),
-                                name: saved.name.clone(),
-                                root: directory.path,
-                                identity: directory.identity,
+                                project: directory.saved(saved.name.clone()),
                                 placement: AgentPlacement::Automatic,
                             },
                         ),
@@ -550,8 +562,18 @@ pub(crate) fn execute(
             } else {
                 None
             };
-            let (spec, cwd) = project_launch(kind, project, path.as_deref(), branch, data)?;
+            let resolve = || project_launch(kind, project, path.as_deref(), branch.clone(), data);
+            let (spec, selected) = resolve()?;
+            // A linked checkout can be replaced while its Git directory stays intact.
+            let directory = agent_control::Directory::project(&selected)?;
+            let original = super::web_agents::CheckoutIdentity::open(&selected)?;
             launch(request, senders, data, spec, |spec, p| {
+                let (current, cwd) = resolve()?;
+                original.verify(&cwd)?;
+                if cwd != selected || !directory.is_current() {
+                    return Err("Selected checkout changed during pane reservation".into());
+                }
+                *spec = current;
                 prepare_agent_with_plan(
                     &*agent_control::session_paths(senders)?,
                     spec,
@@ -564,9 +586,9 @@ pub(crate) fn execute(
             })
         },
         Current { kind, .. } | ProjectFolder { kind, .. } => {
-            let (cwd, target) = if let ProjectFolder { root, .. } = &request.action {
+            let (cwd, target) = if let ProjectFolder { project, .. } = &request.action {
                 (
-                    root.to_str().ok_or("Project path must be UTF-8")?,
+                    project.root.to_str().ok_or("Project path must be UTF-8")?,
                     PaneTarget::Local,
                 )
             } else {
@@ -724,19 +746,8 @@ fn launch(
     };
     let still_valid = || -> Result<(), String> {
         current_source(request, senders)?;
-        if let AgentAction::ProjectFolder {
-            name,
-            root,
-            identity,
-            ..
-        } = &request.action
-        {
-            let (saved, _) = project_root(&AgentProject::Registered(name.clone()), data)?;
-            if !agent_control::Directory::project(&saved)
-                .is_ok_and(|dir| dir.path == *root && dir.identity == *identity)
-            {
-                return Err("Project folder changed. Select it again.".into());
-            }
+        if let AgentAction::ProjectFolder { project, .. } = &request.action {
+            validate_folder(project, data)?;
         }
         Ok(())
     };

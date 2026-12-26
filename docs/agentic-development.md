@@ -116,7 +116,8 @@ Open the palette with `Ctrl Alt p`. You can also find both actions under
 
 Paths are absolute on the machine running the session. You can use `~` for
 your home directory. For an SSH pane, enter a path on the session host.
-The name defaults to the folder name or the name already registered for it.
+Leave the project name blank to keep the registered name. If the folder
+is unregistered, Yinz uses the folder name.
 You can give a discovered project a permanent name and keep its worktree
 settings and history. A name already used for another folder is rejected.
 

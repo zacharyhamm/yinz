@@ -462,15 +462,10 @@ fn palette_create_project_can_launch_an_agent_in_a_new_repository() {
     create.values = vec![destination.display().to_string(), String::new()];
     let (reply, commands) = run(&create, &data);
     assert!(commands.is_empty(), "creating launches nothing");
-    let AgentReply::ProjectSaved {
-        name,
-        root,
-        identity,
-    } = reply.unwrap()
-    else {
+    let AgentReply::ProjectSaved(project) = reply.unwrap() else {
         panic!("expected created project");
     };
-    assert_eq!(name, "new-app");
+    assert_eq!(project.name, "new-app");
     let head = process::Command::new("git")
         .arg("-C")
         .arg(&destination)
@@ -484,12 +479,10 @@ fn palette_create_project_can_launch_an_agent_in_a_new_repository() {
     let registry = project_data::projects::from_rows(&agent_control::projects(&data).unwrap());
     assert_eq!(registry["new-app"].root, destination.to_str().unwrap());
 
-    assert_eq!(root, destination);
+    assert_eq!(project.root, destination);
     // A new repository has no commits, and its agent must still start in the main checkout.
     let action = AgentAction::ProjectFolder {
-        name,
-        root,
-        identity,
+        project,
         kind: "claude".into(),
         placement: AgentPlacement::Automatic,
     };
@@ -517,7 +510,7 @@ fn palette_create_project_can_launch_an_agent_in_a_new_repository() {
     create.values = vec![same_name.display().to_string(), " second-app ".into()];
     let (reply, _) = run(&create, &data);
     assert!(
-        matches!(reply.unwrap(), AgentReply::ProjectSaved { name, .. } if name == "second-app")
+        matches!(reply.unwrap(), AgentReply::ProjectSaved(project) if project.name == "second-app")
     );
     assert!(same_name.join(".git").is_dir());
 
@@ -541,7 +534,7 @@ fn palette_adopts_a_plain_folder_without_changing_files_or_replacing_projects() 
     let mut adopt = request(&root, AgentAction::AdoptProject { kind: None });
     let (reply, _) = run(&adopt, &data);
     assert!(
-        matches!(reply.unwrap(), AgentReply::Form { labels, .. } if labels[0].contains("current directory"))
+        matches!(reply.unwrap(), AgentReply::Form { labels, .. } if labels[0].contains("current directory") && labels[1].contains("keeps registered name or uses folder name"))
     );
     for (path, name, error) in [
         (file.clone(), "", "folder"),
@@ -563,10 +556,8 @@ fn palette_adopts_a_plain_folder_without_changing_files_or_replacing_projects() 
     adopt.source.process.target = PaneTarget::Local;
     let (reply, commands) = run(&adopt, &data);
     assert!(commands.is_empty());
-    assert!(
-        matches!(reply.unwrap(), AgentReply::ProjectSaved { name, root: path, .. }
-        if name == "plain folder" && path == root)
-    );
+    assert!(matches!(reply.unwrap(), AgentReply::ProjectSaved(project)
+        if project.name == "plain folder" && project.root == root));
     assert_eq!(fs::read_to_string(&file).unwrap(), "keep me");
     assert!(!root.join(".git").exists());
 
@@ -591,6 +582,46 @@ fn palette_adopts_a_plain_folder_without_changing_files_or_replacing_projects() 
 }
 
 #[test]
+fn palette_project_launch_rejects_removed_recreated_and_remapped_folders() {
+    let (repo, data) = repository();
+    let parent = tempfile::tempdir().unwrap();
+    let folder = parent.path().canonicalize().unwrap().join("app");
+    fs::create_dir(&folder).unwrap();
+    let mut adopt = request(repo.path(), AgentAction::AdoptProject { kind: None });
+    adopt.values = vec![folder.display().to_string(), String::new()];
+    let AgentReply::ProjectSaved(project) = run(&adopt, &data).0.unwrap() else {
+        panic!("expected adopted project");
+    };
+    let terminal = request(repo.path(), AgentAction::OpenTerminal(project.clone()));
+    assert!(matches!(
+        run(&terminal, &data).0.unwrap(),
+        AgentReply::OpenTerminal(_)
+    ));
+    let agent = request(
+        repo.path(),
+        AgentAction::ProjectFolder {
+            project,
+            kind: "claude".into(),
+            placement: AgentPlacement::Automatic,
+        },
+    );
+    let reject = || {
+        for launch in [&terminal, &agent] {
+            let (reply, commands) = run(launch, &data);
+            assert!(reply.unwrap_err().contains("Select it again"));
+            assert!(commands.is_empty());
+        }
+    };
+    register_project(&data, "app", parent.path());
+    reject();
+    register_project(&data, "app", &folder);
+    fs::remove_dir(&folder).unwrap();
+    reject();
+    fs::create_dir(&folder).unwrap();
+    reject();
+}
+
+#[test]
 fn palette_adopted_folder_is_rechecked_after_pane_reservation() {
     let (repo, data) = repository();
     let parent = tempfile::tempdir().unwrap();
@@ -598,20 +629,13 @@ fn palette_adopted_folder_is_rechecked_after_pane_reservation() {
     fs::create_dir(&folder).unwrap();
     let mut adopt = request(&folder, AgentAction::AdoptProject { kind: None });
     adopt.values = vec![String::new(), String::new()];
-    let AgentReply::ProjectSaved {
-        name,
-        root,
-        identity,
-    } = run(&adopt, &data).0.unwrap()
-    else {
+    let AgentReply::ProjectSaved(project) = run(&adopt, &data).0.unwrap() else {
         panic!("expected adopted project");
     };
     let launch = request(
         repo.path(),
         AgentAction::ProjectFolder {
-            name,
-            root,
-            identity,
+            project,
             kind: "claude".into(),
             placement: AgentPlacement::Automatic,
         },
@@ -704,8 +728,8 @@ fn palette_adoption_keeps_discovered_checkout_identity_defaults_and_history() {
         };
         for _ in 0..2 {
             assert!(
-                matches!(run(&adopt, &data).0.unwrap(), AgentReply::ProjectSaved { name: saved, root, .. }
-                if saved == name && root == repo.path().canonicalize().unwrap())
+                matches!(run(&adopt, &data).0.unwrap(), AgentReply::ProjectSaved(saved)
+                if saved.name == name && saved.root == repo.path().canonicalize().unwrap())
             );
             let registry = from_rows(&agent_control::projects(&data).unwrap());
             assert_eq!(registry.len(), 1);
@@ -996,6 +1020,57 @@ fn web_agent_launch_creates_the_first_worktree_for_a_bare_repository() {
         git(&path, &["rev-parse", "HEAD"]),
         git(seed.path(), &["rev-parse", "main"])
     );
+}
+
+#[test]
+fn palette_checkout_rechecks_the_repository_after_reserving_a_pane() {
+    for (new_worktree, keep_git_dir) in [(false, false), (false, true), (true, false)] {
+        let (repo, data) = repository();
+        let parent = tempfile::tempdir().unwrap();
+        let checkout = parent.path().join("detached");
+        if !new_worktree {
+            git(
+                repo.path(),
+                &["worktree", "add", "--detach", checkout.to_str().unwrap()],
+            );
+        }
+        let mut launch = request(
+            repo.path(),
+            AgentAction::Checkout {
+                kind: "claude".into(),
+                project: AgentProject::Registered("project".into()),
+                path: (!new_worktree).then(|| checkout.clone()),
+            },
+        );
+        if new_worktree {
+            launch.values.push("topic".into());
+        }
+        let (reply, commands) = run_with_reservation(&launch, &data, || {
+            if new_worktree {
+                fs::rename(repo.path().join(".git"), repo.path().join("old-git")).unwrap();
+                git(repo.path(), &["init", "-b", "replacement"]);
+            } else {
+                fs::rename(&checkout, parent.path().join("original")).unwrap();
+                if keep_git_dir {
+                    fs::create_dir(&checkout).unwrap();
+                    fs::copy(parent.path().join("original/.git"), checkout.join(".git")).unwrap();
+                } else {
+                    git(parent.path(), &["init", "detached"]);
+                }
+            }
+        });
+        let AgentReply::Launched(response) = reply.unwrap() else {
+            panic!("expected launch response");
+        };
+        let expected = if new_worktree || keep_git_dir {
+            "checkout changed"
+        } else {
+            "another repository"
+        };
+        assert!(response.message.unwrap().contains(expected));
+        assert!(commands.is_empty());
+        assert!(!repo.path().join("custom-checkouts/topic").exists());
+    }
 }
 
 #[test]

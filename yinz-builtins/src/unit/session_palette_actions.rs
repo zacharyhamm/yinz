@@ -699,6 +699,68 @@ fn every_root_action_is_listed_and_running_sessions_are_separate_from_saved_ones
     );
 }
 
+fn remote_form() -> Reply {
+    view(View::Form {
+        title: "New session on box".into(),
+        description: "If you cancel, the session may already be running. Check Switch session before retrying.".into(),
+        fields: vec![name_input("Name (optional)", "")],
+        submit_label: "Create and switch".into(),
+        handle: String::new(),
+        actions: vec![],
+        confirmation: false,
+    })
+}
+
+#[test]
+fn cancelling_remote_creation_refreshes_the_same_picker_before_retry() {
+    let mut t = Test::start();
+    let view = t.open("switch-session", "Switch session");
+    let mut inventory = places(&SessionListSnapshot::default());
+    inventory.entries.push(Place {
+        destination: Destination::Remote("box".into()),
+        name: None,
+        saved: false,
+        current: false,
+        status: super::super::NO_SESSIONS.into(),
+    });
+    t.inventory = Some(inventory.clone());
+    t.poll(1);
+    let rows = t.find(
+        &view,
+        "box",
+        vec![item(
+            "row:1",
+            "box",
+            "no live sessions · Create a new session…",
+        )],
+    );
+    t.poll(1);
+    let form = t.run(&rows, "row:1", &[], remote_form());
+    t.change(
+        SwitchRequest::NewRemote {
+            id: inventory_id(2),
+            host: "box".into(),
+            name: None,
+        },
+        ClientReply::Pending,
+    );
+    t.unit(C::Subscribe([EventType::Timer].into()));
+    t.unit(C::SetTimeout(FractionalSeconds::new(0.1)));
+    t.send(handle(&form, ""), &[("name", "")]);
+    t.still_pending(2);
+    let scope = t.scope();
+    t.cancels(2);
+    t.cancels(1);
+    t.unsubscribe_timer();
+    t.message(Message::Cancel { scope });
+    t.wake();
+    inventory.entries[0].name = Some("work".into());
+    inventory.entries[0].status = "Running".into();
+    t.inventory = Some(inventory);
+    t.poll(3);
+    t.find(&view, "box", vec![item("row:2", "box / work", "Running")]);
+}
+
 #[test]
 fn both_remote_creation_paths_prepare_a_fresh_session_on_the_chosen_host() {
     for (action, title, name, description) in [
@@ -729,17 +791,7 @@ fn both_remote_creation_paths_prepare_a_fresh_session_on_the_chosen_host() {
         t.poll(1);
         let rows = t.find(&view, "box", vec![item("row:1", "box", description)]);
         t.poll(1);
-        let form = t.run(
-            &rows,
-            "row:1",
-            &[],
-            form_view(
-                "New session on box",
-                "Create and switch",
-                vec![name_input("Name (optional)", "")],
-                vec![],
-            ),
-        );
+        let form = t.run(&rows, "row:1", &[], remote_form());
         t.fails(
             &form,
             "",
@@ -789,6 +841,42 @@ fn bookmark_picker_refresh_clears_the_last_removed_bookmark() {
         ClientReply::Inventory(places(&SessionListSnapshot::default())),
     );
     t.find(&view, "", vec![]);
+}
+
+#[test]
+fn long_bookmark_hosts_keep_the_session_visible_and_confirm_the_full_target() {
+    let mut t = Test::start();
+    let view = t.open("remove-bookmark", "Remove bookmark");
+    let prefix = format!("{}.", "a".repeat(60)).repeat(3);
+    let mut inventory = places(&SessionListSnapshot::default());
+    for (slot, suffix, name) in [(1, "east", "ops"), (2, "west", "dev")] {
+        inventory
+            .bookmarks
+            .push(yinz_plugin_sdk::types::session_destination::Bookmark {
+                destination: Destination::Remote(format!("{prefix}{suffix}")),
+                name: name.into(),
+                slot,
+            });
+    }
+    t.change(
+        SwitchRequest::ListBookmarks,
+        ClientReply::Inventory(inventory),
+    );
+    let rows = t.find(
+        &view,
+        &prefix,
+        vec![
+            item("1", "1 · …aaaaaaa.east / ops", ""),
+            item("2", "2 · …aaaaaaa.west / dev", ""),
+        ],
+    );
+    let target = escape_literal(&format!("2 · {prefix}west / dev"));
+    t.run(
+        &rows,
+        "2",
+        &[],
+        confirmation(&format!("Remove bookmark {target}?"), "Remove bookmark"),
+    );
 }
 
 #[test]

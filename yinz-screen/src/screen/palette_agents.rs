@@ -10,13 +10,13 @@ use std::sync::{
 };
 use yinz_bus::command_palette::{
     AgentAction, AgentChoice, AgentLabelSource, AgentLabels, AgentLabelsRequest, AgentReply,
-    AgentRequest, Instruction, PromptRecord,
+    AgentRequest, Instruction, PromptRecord, SavedProject,
 };
 use yinz_bus::os_input_output::TerminalSource;
 use yinz_bus::plugins::PluginInstruction;
 use yinz_runtime::errors::prelude::*;
 use yinz_types::{
-    agent::control::{AgentOutcome, AgentPlacement, DirectoryIdentity},
+    agent::control::{AgentOutcome, AgentPlacement},
     data::PaneInfo,
     internal_ids::ClientId,
 };
@@ -24,13 +24,7 @@ use yinz_types::{
 static OPENING: AtomicU64 = AtomicU64::new(1);
 const FIRST_VIEW: u64 = 1 << 63;
 
-fn project_choices(
-    name: &str,
-    root: std::path::PathBuf,
-    identity: DirectoryIdentity,
-    kind: Option<String>,
-    groups: bool,
-) -> Vec<AgentChoice> {
+fn project_choices(project: &SavedProject, kind: Option<String>, groups: bool) -> Vec<AgentChoice> {
     let providers = kind.map_or_else(yinz_agent_runtime::launch::offered, |kind| vec![kind]);
     let agents = |placement: AgentPlacement, suffix: &str| {
         providers
@@ -40,9 +34,7 @@ fn project_choices(
                 description: String::new(),
                 action: AgentAction::ProjectFolder {
                     kind: kind.clone(),
-                    name: name.into(),
-                    root: root.clone(),
-                    identity,
+                    project: project.clone(),
                     placement: placement.clone(),
                 },
             })
@@ -51,8 +43,8 @@ fn project_choices(
     let mut choices = agents(AgentPlacement::Automatic, "");
     choices.push(AgentChoice {
         label: "Open terminal".into(),
-        description: root.display().to_string(),
-        action: AgentAction::OpenTerminal { cwd: root.clone() },
+        description: project.root.display().to_string(),
+        action: AgentAction::OpenTerminal(project.clone()),
     });
     choices.extend(agents(AgentPlacement::NewTab(None), " in new tab"));
     if groups {
@@ -130,6 +122,15 @@ impl Drop for PromptPicker {
 
 const PROMPTS_UNREADABLE: &str = "Could not read past prompts";
 
+#[derive(Clone, Copy)]
+enum Submission {
+    Launch,
+    Save,
+}
+
+const SAVE_PENDING: &str =
+    "Project save may still complete. Check Switch current project before retrying.";
+
 pub(super) struct State {
     pub(super) opening: u64,
     pub(super) step: u64,
@@ -138,7 +139,7 @@ pub(super) struct State {
     pending: Option<(u64, Arc<AtomicBool>, AgentAction)>,
     pub(super) actions: HashMap<String, AgentAction>,
     pub(super) browsers: HashMap<u64, super::history::Browser>,
-    submitted: bool,
+    submitted: Option<Submission>,
     pub(super) values: HashMap<String, Vec<String>>,
     pub(super) labels: BTreeMap<String, AgentLabels>,
     prompt_picker: Option<PromptPicker>,
@@ -158,7 +159,7 @@ impl State {
             pending: None,
             actions: HashMap::new(),
             browsers: HashMap::new(),
-            submitted: false,
+            submitted: None,
             values: HashMap::new(),
             labels: BTreeMap::new(),
             prompt_picker: None,
@@ -229,6 +230,13 @@ impl State {
             self.values.insert(format!("{action:?}"), values);
         }
     }
+    pub(super) fn discard_view(&mut self, view: u64) {
+        if let Some(step) = view.checked_sub(FIRST_VIEW) {
+            let prefix = format!("native-agent:{step}:");
+            self.actions.retain(|id, _| !id.starts_with(&prefix));
+        }
+    }
+
     pub(super) fn owns_view(&self, view: u64) -> bool {
         view >= FIRST_VIEW
     }
@@ -256,6 +264,7 @@ fn agent_action_label(action: &AgentAction) -> &'static str {
         AgentAction::Duplicate { .. } => "Duplicate agent",
         AgentAction::Fork => "Fork agent",
         AgentAction::Prompt { .. } => "Send prompt",
+        AgentAction::OpenTerminal(_) => "Open terminal",
         AgentAction::CreateProject => "Create project",
         AgentAction::AdoptProject { .. } => "Adopt project",
         _ => LAUNCH_AGENT,
@@ -485,20 +494,31 @@ impl Screen {
         if state.agents.pending() {
             return;
         }
-        if state.agents.submitted {
-            let message = "Launch already submitted; inspect agents before reopening the palette";
+        if let Some(submission) = state.agents.submitted {
+            let message = match submission {
+                Submission::Save => SAVE_PENDING,
+                Submission::Launch => {
+                    "Launch already submitted. Inspect agents before reopening the palette."
+                },
+            };
             state.widget.set_error(message.into());
             return;
         }
         state.cancel_requests(&self.core.bus.senders, client);
-        state.agents.submitted = matches!(
-            &action,
+        state.agents.submitted = match &action {
+            AgentAction::CreateProject | AgentAction::AdoptProject { .. } if !values.is_empty() => {
+                Some(Submission::Save)
+            },
             AgentAction::Current { .. }
-                | AgentAction::Duplicate { .. }
-                | AgentAction::ProjectFolder { .. }
-                | AgentAction::History(yinz_bus::command_palette::HistoryAction::Resume { .. })
-        ) || matches!(&action, AgentAction::Checkout { path, .. } if path.is_some() || !values.is_empty())
-            || matches!(&action, AgentAction::NewProject { .. } | AgentAction::CreateProject | AgentAction::AdoptProject { .. } if !values.is_empty());
+            | AgentAction::Duplicate { .. }
+            | AgentAction::ProjectFolder { .. }
+            | AgentAction::History(yinz_bus::command_palette::HistoryAction::Resume { .. })
+            | AgentAction::Checkout { path: Some(_), .. } => Some(Submission::Launch),
+            AgentAction::Checkout { .. } | AgentAction::NewProject { .. } if !values.is_empty() => {
+                Some(Submission::Launch)
+            },
+            _ => None,
+        };
         state.agents.step += 1;
         let active = Arc::new(AtomicBool::new(true));
         state.agents.pending = Some((state.widget.view(), active.clone(), action.clone()));
@@ -558,7 +578,7 @@ impl Screen {
             .send_to_plugin(PluginInstruction::PaletteAgent(Box::new(request)))
         {
             state.agents.cancel();
-            state.agents.submitted = false;
+            state.agents.submitted = None;
             state.widget.set_busy(false);
             state.show_failure(label, &error.to_string());
             if prompt {
@@ -575,11 +595,12 @@ impl Screen {
             let prompt = state.agents.prompt_pending();
             state.agents.cancel();
             state.widget.set_busy(false);
-            if state.agents.submitted {
-                state.widget.set_error(
-                    "Stopped waiting; launch may still complete. Inspect agents before retrying."
-                        .into(),
-                );
+            if let Some(submission) = state.agents.submitted {
+                let message = match submission {
+                    Submission::Save => SAVE_PENDING,
+                    Submission::Launch => "Stopped waiting. Launch may still complete. Inspect agents before retrying.",
+                };
+                state.widget.set_error(message.into());
             }
             if prompt {
                 self.schedule_palette_history_tick(client);
@@ -594,10 +615,6 @@ impl Screen {
         let Some(action) = state.agents.actions.get(id).cloned() else {
             return false;
         };
-        if let AgentAction::OpenTerminal { cwd } = action {
-            self.open_palette_terminal(client, cwd);
-            return true;
-        }
         self.request_palette_agent(client, action, values);
         true
     }
@@ -660,7 +677,7 @@ impl Screen {
                 }
             },
             Err(error) => {
-                state.agents.submitted = false;
+                state.agents.submitted = None;
                 // The archive is read in the background, not by an action the user chose.
                 if history_action.as_ref().is_none_or(|action| {
                     matches!(
@@ -680,15 +697,15 @@ impl Screen {
                 self.palette_history_reply(client, reply, history_action);
             },
             Ok(AgentReply::Choices { title, choices }) => {
-                state.agents.submitted = false;
+                state.agents.submitted = None;
                 show_choices(state, step, title, choices);
             },
-            Ok(AgentReply::ProjectSaved {
-                name,
-                root,
-                identity,
-            }) => {
-                state.agents.submitted = false;
+            Ok(AgentReply::OpenTerminal(project)) => {
+                self.open_palette_terminal(client, project.root)
+            },
+            Ok(AgentReply::ProjectSaved(project)) => {
+                let name = &project.name;
+                state.agents.submitted = None;
                 state.agents.values.remove(&format!("{action:?}"));
                 let (verb, kind) = match action {
                     AgentAction::AdoptProject { kind } => ("Adopted", kind),
@@ -696,19 +713,20 @@ impl Screen {
                 };
                 super::notify(&self.core.bus.senders, format!("{verb} project {name}"));
                 self.core.projects.insert(name.clone());
-                self.core.last_project.remember(&name);
+                self.core.last_project.remember(name);
                 self.palette
                     .client_projects
                     .entry(client)
                     .or_default()
                     .current = Some(name.clone());
                 state.widget.reset_to_root();
+                state.agents.actions.clear();
                 state.widget.clear_searches();
                 show_choices(
                     state,
                     step,
                     format!("{verb} {name} · Open in"),
-                    project_choices(&name, root, identity, kind, groups),
+                    project_choices(&project, kind, groups),
                 );
             },
             Ok(AgentReply::Form {
@@ -717,7 +735,7 @@ impl Screen {
                 submit,
                 action,
             }) => {
-                state.agents.submitted = false;
+                state.agents.submitted = None;
                 state.widget.push_view(FIRST_VIEW + step, title.clone());
                 let id = format!("native-agent:{step}:form");
                 state.agents.actions.insert(id.clone(), action.clone());
@@ -749,7 +767,7 @@ impl Screen {
                     && response.spawned.is_none()
                     && response.launch_resources.is_none()
                 {
-                    state.agents.submitted = false;
+                    state.agents.submitted = None;
                 }
                 if response.outcome == AgentOutcome::Ok
                     && let Some(spawned) = response.spawned

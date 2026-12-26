@@ -1639,7 +1639,7 @@ fn launch_status(
 
 // Keep the original Git directory open across reservation. Even if the entire
 // project is replaced at the same pathname its inode cannot be recycled.
-struct CheckoutIdentity(std::fs::File);
+pub(super) struct CheckoutIdentity(std::fs::File);
 
 fn file_identity(
     metadata: std::io::Result<std::fs::Metadata>,
@@ -1651,7 +1651,7 @@ fn file_identity(
 }
 
 impl CheckoutIdentity {
-    fn open(cwd: &std::path::Path) -> std::result::Result<Self, String> {
+    pub(super) fn open(cwd: &std::path::Path) -> std::result::Result<Self, String> {
         let output = std::process::Command::new("git")
             .arg("-C")
             .arg(cwd)
@@ -1670,7 +1670,7 @@ impl CheckoutIdentity {
             .map_err(|e| format!("Open selected Git directory: {e}"))
     }
 
-    fn verify(&self, cwd: &std::path::Path) -> std::result::Result<(), String> {
+    pub(super) fn verify(&self, cwd: &std::path::Path) -> std::result::Result<(), String> {
         if file_identity(self.0.metadata())? != file_identity(Self::open(cwd)?.0.metadata())? {
             return Err("Selected checkout changed during pane reservation".into());
         }

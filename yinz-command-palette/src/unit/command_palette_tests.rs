@@ -877,6 +877,30 @@ fn clicking_uses_scrolled_geometry() {
 }
 
 #[test]
+fn single_line_form_paste_keeps_spaces_and_rejects_embedded_breaks() {
+    for suffix in ["\r\n", "\n", "\r"] {
+        let mut palette = palette();
+        palette.open_form(Form::new(
+            "form".into(),
+            "Create".into(),
+            vec![Field::text("Name", "")],
+            "Create",
+            false,
+        ));
+        palette.insert_text(&format!("work{suffix}"));
+        key(&mut palette, BareKey::Char(' '));
+        for bad in ["a\nb", "a\rb", "a\n\n", "a\r\nb"] {
+            palette.insert_text(bad);
+            assert_eq!(
+                palette.error_text().as_deref(),
+                Some("Paste a single line.")
+            );
+        }
+        assert_eq!(palette.form_values().unwrap().1, ["work "]);
+    }
+}
+
+#[test]
 fn editor_keys_unicode_and_paste() {
     let mut palette = CommandPalette::default();
     palette.insert_text("日本\n\ttext\u{2003}more\x1b");

@@ -38,18 +38,25 @@ pub(super) fn start(
     prepare: impl FnOnce(String) -> SwitchRequest,
 ) -> Response {
     let id = pickers.borrow_mut().next_request();
+    let operation = prepare(id.clone());
     let cancelled = id.clone();
+    let refresh = matches!(operation, SwitchRequest::NewRemote { .. })
+        .then(|| (pickers.clone(), selection.clone()));
     let hook = request.on_cancel(host, move |host| {
-        send(host, SwitchRequest::Cancel(cancelled)).map(drop)
+        let result = send(host, SwitchRequest::Cancel(cancelled));
+        // The host can have created the session before the attachment was cancelled.
+        if let Some((pickers, selection)) = refresh {
+            discover_again(host, &pickers, &selection);
+        }
+        result.map(drop)
     });
     let switch = Rc::new(Switch {
-        id: id.clone(),
+        id,
         hook: RefCell::new(hook),
         request: request.clone(),
         pickers: pickers.clone(),
         selection: selection.clone(),
     });
-    let operation = prepare(id);
     let saved = match &operation {
         SwitchRequest::Prepare { target, .. } if target.saved => {
             Some(SessionName::new(&target.name))

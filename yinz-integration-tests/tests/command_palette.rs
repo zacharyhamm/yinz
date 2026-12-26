@@ -1348,7 +1348,7 @@ fn create_project_from_palette(
     yinz.wait_until("create project form", |s| {
         s.contains("Project path") && s.contains("Project name")
     });
-    yinz.send_stdin(destination.to_str().unwrap().as_bytes());
+    yinz.send_stdin(format!("\x1b[200~{}\r\n\x1b[201~", destination.display()).as_bytes());
     yinz.send_stdin(&keys::ENTER);
     yinz.send_stdin(&keys::ENTER);
     yinz.send_stdin(&keys::ENTER);
@@ -1477,6 +1477,22 @@ fn command_palette_adopts_folders_from_the_root_and_both_project_pickers() {
 }
 
 #[test]
+fn command_palette_rejects_a_replaced_project_before_opening_a_terminal() {
+    let parent = tempfile::tempdir().unwrap();
+    let destination = parent.path().canonicalize().unwrap().join("new-app");
+    let (mut yinz, _shell) = create_project_from_palette(&destination);
+    std::fs::rename(&destination, parent.path().join("original")).unwrap();
+    std::fs::create_dir(&destination).unwrap();
+    yinz.send_stdin(b"Open terminal");
+    yinz.send_stdin(&keys::ENTER);
+    yinz.wait_until("project choice rejected", |s| {
+        s.contains("Project folder changed") && s.contains("Select it again")
+    });
+    yinz.assert_no_pty_spawn();
+    yinz.quit();
+}
+
+#[test]
 fn command_palette_creates_a_project_and_opens_a_terminal_in_it() {
     let parent = tempfile::tempdir().unwrap();
     let destination = parent.path().canonicalize().unwrap().join("new-app");
@@ -1485,6 +1501,7 @@ fn command_palette_creates_a_project_and_opens_a_terminal_in_it() {
     yinz.send_stdin(&keys::ENTER);
     let terminal = yinz.expect_pty_spawn();
     assert_eq!(terminal.run_command().cwd.as_ref(), Some(&destination));
+    assert!(terminal.run_command().require_cwd);
     terminal.output(b"PROJECT TERMINAL READY\r\n");
     yinz.wait_until("palette closes after terminal opens", |s| {
         s.contains("PROJECT TERMINAL READY") && !s.contains("Open in")
@@ -2501,9 +2518,11 @@ esac
         });
         yinz.send_stdin(&keys::ENTER);
         yinz.wait_until("the host is fixed in the name form", |s| {
-            s.contains("New session on build-box") && s.contains("Name (optional):")
+            s.contains("New session on build-box")
+                && s.contains("Name (optional):")
+                && s.contains("already be running")
         });
-        yinz.send_stdin(b"project\r\r");
+        yinz.send_stdin(b"\x1b[200~project\n\x1b[201~\r\r");
         yinz.wait_until("bootstrap errors leave the form open", |s| {
             s.contains("SSH bootstrap on build-box failed") && s.contains("project")
         });
@@ -2514,7 +2533,7 @@ esac
     assert_eq!(calls.lines().count(), 2);
     for line in calls.lines() {
         assert!(
-            line.contains("build-box") && line.contains("--new") && line.contains("project"),
+            line.contains("build-box") && line.contains("--new") && line.ends_with("'project'"),
             "{line}"
         );
     }

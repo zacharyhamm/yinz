@@ -491,6 +491,20 @@ fn bookmarks(host: &mut Host<'_>) -> Result<Vec<Entry>, Error> {
         return Err(message("Unexpected bookmark list result"));
     };
     inventory.bookmarks.sort_by_key(|bookmark| bookmark.slot);
+    let hosts = super::excerpt::excerpts(
+        inventory
+            .bookmarks
+            .iter()
+            .filter_map(|bookmark| {
+                let Destination::Remote(alias) = &bookmark.destination else {
+                    return None;
+                };
+                let host = super::ssh_display_alias(alias);
+                (super::excerpt::cost(host) > super::HOST_COST).then(|| host.to_owned())
+            })
+            .collect(),
+        super::HOST_COST,
+    );
     Ok(inventory
         .bookmarks
         .into_iter()
@@ -500,9 +514,11 @@ fn bookmarks(host: &mut Host<'_>) -> Result<Vec<Entry>, Error> {
                 other => other.label(),
             };
             let slot = bookmark.slot;
-            let label = format!("{slot} · {machine} / {}", bookmark.name);
-            let title = format!("Remove bookmark {}?", display(&label, LABEL_CHARS));
-            entry(&slot.to_string(), &label, move |_| {
+            let full = format!("{slot} · {machine} / {}", bookmark.name);
+            let title = format!("Remove bookmark {}?", escape_literal(&single_line(&full)));
+            let host = hosts.get(machine).map_or(machine, String::as_str);
+            let label = format!("{slot} · {host} / {}", bookmark.name);
+            let mut row = entry(&slot.to_string(), &label, move |_| {
                 let expected = bookmark.clone();
                 let mut form = form(&title, vec![], "Remove bookmark", move |host, _| {
                     let request = SwitchRequest::RemoveBookmark(expected.clone());
@@ -513,7 +529,9 @@ fn bookmarks(host: &mut Host<'_>) -> Result<Vec<Entry>, Error> {
                 });
                 form.confirmation = true;
                 Ok(Outcome::View(Page::Form(form)))
-            })
+            });
+            row.search = full;
+            row
         })
         .collect())
 }
@@ -641,7 +659,7 @@ fn new_remote_session(alias: String, pickers: Model, selection: Selection) -> Re
         "New session on {}",
         display(super::ssh_display_alias(&alias), LABEL_CHARS)
     );
-    let form = form(
+    let mut form = form(
         &title,
         vec![name_field("Name (optional)", "")?],
         "Create and switch",
@@ -659,6 +677,9 @@ fn new_remote_session(alias: String, pickers: Model, selection: Selection) -> Re
             })
         },
     );
+    form.description =
+        "If you cancel, the session may already be running. Check Switch session before retrying."
+            .into();
     Ok(Outcome::View(Page::Form(form)))
 }
 

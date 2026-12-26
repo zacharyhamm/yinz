@@ -2049,8 +2049,8 @@ impl CommandPalette {
         }
         self.note_input();
         let error = self.error_text();
-        let inserted = self.with_form(|form, _| form.insert_text(text, error.as_deref()));
-        if inserted.is_some() {
+        if let Some(event) = self.with_form(|form, _| form.insert_text(text, error.as_deref())) {
+            self.form_outcome(event);
             return;
         }
         let PaletteFrame { mode, input, .. } = &mut self.frame;

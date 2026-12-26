@@ -186,10 +186,7 @@ pub enum AgentAction {
     AdoptProject {
         kind: Option<String>,
     },
-    /// Screen-handled: open a shell in a folder, without a worker round trip.
-    OpenTerminal {
-        cwd: std::path::PathBuf,
-    },
+    OpenTerminal(SavedProject),
     Start {
         kind: String,
         project: Option<String>,
@@ -208,9 +205,7 @@ pub enum AgentAction {
     },
     ProjectFolder {
         kind: String,
-        name: String,
-        root: std::path::PathBuf,
-        identity: yinz_types::agent::control::DirectoryIdentity,
+        project: SavedProject,
         placement: yinz_types::agent::control::AgentPlacement,
     },
     Current {
@@ -252,11 +247,16 @@ pub enum AgentReply {
     },
     Launched(yinz_types::agent::control::AgentResponse),
     /// A successful registration replaces the form with launch choices.
-    ProjectSaved {
-        name: String,
-        root: std::path::PathBuf,
-        identity: yinz_types::agent::control::DirectoryIdentity,
-    },
+    ProjectSaved(SavedProject),
+    OpenTerminal(SavedProject),
+}
+
+/// Keep the directory open while choices or launches can still refer to its inode.
+#[derive(Clone, Debug)]
+pub struct SavedProject {
+    pub name: String,
+    pub root: std::path::PathBuf,
+    pub directory: Arc<std::fs::File>,
 }
 
 #[path = "palette_query.rs"]

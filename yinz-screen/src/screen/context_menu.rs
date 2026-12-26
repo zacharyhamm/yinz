@@ -434,7 +434,13 @@ impl Screen {
             log::debug!("context menu pane {pane_id:?} is gone, dropping its item's actions");
             return;
         }
-        self.run_overlay_actions(pane_id, actions, client_id, None);
+        self.run_overlay_actions(
+            pane_id,
+            actions,
+            client_id,
+            None,
+            self.core.default_shell_action.clone(),
+        );
     }
 
     /// Route an item's actions, in order, off the screen thread - each one against `pane_id`.
@@ -461,9 +467,9 @@ impl Screen {
         actions: Vec<Action>,
         client_id: ClientId,
         palette_tab: Option<(yinz_types::internal_ids::TabId, String)>,
+        default_shell: Option<yinz_types::input::command::TerminalAction>,
     ) {
         let senders = self.core.bus.senders.clone();
-        let default_shell = self.core.default_shell_action.clone();
         // `UserInput` calls this a terminal id, and the only other place the two are related -
         // routing a CLI action - reads one back as `PaneId::Terminal`. A menu over a plugin pane
         // therefore has no terminal to name.

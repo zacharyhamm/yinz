@@ -491,23 +491,33 @@ impl Form {
         }
     }
 
-    pub(super) fn insert_text(&mut self, text: &str, error: Option<&str>) {
+    pub(super) fn insert_text(&mut self, text: &str, error: Option<&str>) -> FormEvent {
         if self.capturing {
-            return;
+            return FormEvent::None;
         }
         self.resume_typing(error);
         let Some(field) = self.fields.get_mut(self.selected) else {
-            return;
+            return FormEvent::None;
         };
         let lines = field.is_kind("multiline") || field.is_kind("text");
         if let FieldValue::Text(input) = &mut field.value {
             if lines {
                 insert_multiline(input, text);
             } else {
+                let text = text
+                    .strip_suffix("\r\n")
+                    .or_else(|| text.strip_suffix(['\r', '\n']))
+                    .unwrap_or(text);
+                if text.contains(['\r', '\n', '\u{2028}', '\u{2029}']) {
+                    return FormEvent::Invalid(PaletteError::reported(
+                        "Paste a single line.".into(),
+                    ));
+                }
                 input.insert_text(&super::one_line(text));
             }
             self.recorded = true;
         }
+        FormEvent::None
     }
 
     /// The cursor that decides which part of a long value shows: the end where the user types,
