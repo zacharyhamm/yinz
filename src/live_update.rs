@@ -123,18 +123,42 @@ pub(crate) fn recover_session(
             journal.operation
         ),
     };
-    println!(
+    for line in outcome_lines(session, &journal, outcome) {
+        println!("{line}");
+    }
+    Ok(())
+}
+
+fn outcome_lines(session: &str, journal: &journal::Journal, outcome: &str) -> Vec<String> {
+    let mut lines = vec![format!(
         "Session {}, update {}: {outcome}",
         session.escape_debug(),
         journal.operation
-    );
+    )];
     if journal.phase == journal::Phase::Failed {
         if let Some(reason) = journal.failed_update_reason() {
-            println!("Update failed: {}", reason.escape_debug());
+            lines.push(format!("Update failed: {}", printable(reason)));
         }
-        println!("Start a new update in the intended session to try again.");
+        if let Some(ending) = journal.restored_session_ending() {
+            lines.push(format!("Note: {}", printable(ending)));
+        }
+        lines.push("Start a new update in the intended session to try again.".into());
     }
-    Ok(())
+    lines
+}
+
+/// Keeps control characters off the terminal, and commands in a message as they have to be typed.
+fn printable(message: &str) -> String {
+    message
+        .chars()
+        .map(|c| {
+            if c.is_control() {
+                c.escape_debug().to_string()
+            } else {
+                c.into()
+            }
+        })
+        .collect()
 }
 
 pub(crate) const SESSION_RECOVERY_HINT: &str =

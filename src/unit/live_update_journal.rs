@@ -221,6 +221,14 @@ fn restored_update_reason_excludes_recovery_only_history() {
         journal.errors.push(format!("Recovery incomplete: {retry}"));
         journal.errors.push(retry.into());
         assert_eq!(journal.failed_update_reason(), cause);
+        assert_eq!(journal.restored_session_ending(), None);
+        // Nor is the end of the restored session a reason for the update to have failed.
+        journal.errors.push(format!(
+            "{}it ended",
+            super::super::journal::RESTORED_SESSION_ENDED
+        ));
+        assert_eq!(journal.failed_update_reason(), cause);
+        assert_eq!(journal.restored_session_ending(), Some("it ended"));
     }
 }
 

@@ -181,3 +181,22 @@ fn staging_from_before_a_manual_installation_is_discarded_without_touching_it() 
     assert_eq!(fs::read(&installed.binary).unwrap(), b"reinstalled binary");
     installed.stage(THIS_HOST).rollback().unwrap();
 }
+
+/// The session that published it is gone, and the next update of this installation says so.
+#[test]
+fn rollback_of_an_ended_update_frees_an_installation_that_has_its_release() {
+    for status in [Status::Publishing, Status::Published] {
+        let installed = Installed::new();
+        installed.stage(OTHER_HOST).publish().unwrap();
+        installed.interrupt(status);
+        installed
+            .request(ParticipantRequest::Rollback {
+                operation: OTHER_HOST.into(),
+                prepare_unconfirmed: true,
+            })
+            .unwrap();
+        installed.assert_holds("old");
+        installed.stage(THIS_HOST).publish().unwrap();
+        installed.assert_holds("new");
+    }
+}

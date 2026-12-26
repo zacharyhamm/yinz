@@ -41,6 +41,14 @@ pub struct Participant {
 }
 
 impl Participant {
+    /// The host of this installation, for the user.
+    pub(super) fn place(&self) -> String {
+        match &self.route {
+            Route::Remote { host, .. } => format!("SSH host {host}"),
+            Route::Client(_) | Route::Server => self.installation.host.clone(),
+        }
+    }
+
     /// Whether this installation was never asked to publish. The request is recorded first, so
     /// nothing in the installation can have changed.
     pub fn unpublished(&self) -> bool {
@@ -101,8 +109,10 @@ pub struct Journal {
     pub migration: Option<yinz_types::session_migration::SessionMigrationInventory>,
     pub release: Option<serde_json::Value>,
     pub participants: Vec<Participant>,
-    /// Client installations that left this update before it published them, and that can still
-    /// hold what it staged. Nothing there took effect, so they never keep the update open.
+    /// Client and SSH host installations that this update ended without. An
+    /// [`unpublished`](Participant::unpublished) one can still hold what was staged there, and
+    /// nothing took effect. Any other is on another host than the server and has or may have the
+    /// release: its rollback is due. The next update of the installation settles both.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub left_behind: Vec<Participant>,
     #[serde(default)]
@@ -227,6 +237,9 @@ pub(super) fn updates_that_left_behind(
 pub(super) const PREPARATION_FAILED: &str = "Preparation failed: ";
 pub(super) const PUBLICATION_FAILED: &str = "Publication failed: ";
 pub(super) const HANDOFF_FAILED: &str = "Handoff failed: ";
+/// The session that a recovery restored ended before the update did. This is no reason for the
+/// update to have failed, so [`Journal::failed_update_reason`] leaves it out.
+pub(super) const RESTORED_SESSION_ENDED: &str = "Restored session ended: ";
 
 impl Journal {
     pub(super) fn failed_update_reason(&self) -> Option<&str> {
@@ -241,6 +254,15 @@ impl Journal {
                 .iter()
                 .any(|prefix| error.starts_with(prefix))
         })
+    }
+}
+
+impl Journal {
+    pub(super) fn restored_session_ending(&self) -> Option<&str> {
+        self.errors
+            .iter()
+            .rev()
+            .find_map(|error| error.strip_prefix(RESTORED_SESSION_ENDED))
     }
 }
 

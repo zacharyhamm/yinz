@@ -1,4 +1,5 @@
 use super::*;
+use std::collections::BTreeMap;
 use yinz_types::{
     internal_ids::{PluginId, TabId, TerminalId},
     pane_id::PaneId,
@@ -537,5 +538,630 @@ fn a_server_whose_pid_another_process_has_is_dead() {
             incarnation,
         };
         assert_eq!(ensure_process_dead(&server).is_ok(), dead, "{server:?}");
+    }
+}
+
+fn live_payload() -> yinz_types::data::WarpedPane {
+    Default::default()
+}
+
+/// Every state that the terminals of a snapshot can be in, as the classification finds them.
+fn classified() -> Vec<(&'static str, BTreeMap<PaneId, ending::TerminalState>)> {
+    let supervised = |pids: &[u32]| {
+        let panes = (1..).zip(pids);
+        let mut snapshot = released_snapshot(
+            "op",
+            panes
+                .clone()
+                .map(|(id, _)| (terminal_id(id), live_payload()))
+                .collect(),
+        );
+        snapshot.terminals = panes
+            .map(|(id, pid)| (terminal_id(id), supervised_by(*pid)))
+            .collect();
+        snapshot
+    };
+    let (dead, alive) = (exited_pid(), std::process::id());
+    let held = released_snapshot("op", vec![(terminal_id(1), held_payload())]);
+    let mut held_and_dead = supervised(&[dead, dead]);
+    held_and_dead.tabs[0].payload.tiled_panes[0] = held_payload();
+    [
+        ("none", prepared_snapshot("op", vec![])),
+        ("held", held),
+        ("dead", supervised(&[dead, dead])),
+        ("held and dead", held_and_dead),
+        ("one alive", supervised(&[dead, alive])),
+        ("one uncertain", supervised(&[dead, 0])),
+        (
+            "prepared without a record",
+            prepared_snapshot("op", vec![terminal_id(1)]),
+        ),
+    ]
+    .into_iter()
+    .map(|(name, snapshot)| (name, ending::classify_terminals(&snapshot)))
+    .collect()
+}
+
+#[test]
+fn transfer_ends_only_when_nothing_of_it_can_be_recovered() {
+    use ending::{Ending::*, NameOwner, Remains, ServerState};
+    const SERVERS: [ServerState; 5] = [
+        ServerState::Absent,
+        ServerState::Dead,
+        ServerState::Private,
+        ServerState::Public,
+        ServerState::Uncertain,
+    ];
+    const NAMES: [NameOwner; 4] = [
+        NameOwner::Free,
+        NameOwner::Ours,
+        NameOwner::Taken,
+        NameOwner::Unclear,
+    ];
+    let mut rows = Vec::new();
+    for terminals in classified() {
+        for name in NAMES {
+            for replayable in [true, false] {
+                rows.push((terminals.clone(), name, replayable));
+            }
+        }
+    }
+    for ((label, terminals), name, replayable) in rows {
+        let lost = matches!(label, "dead" | "held and dead");
+        let protected = !lost && !matches!(label, "none" | "held");
+        for source_restored in [true, false] {
+            for recovery in SERVERS {
+                for replacement in SERVERS {
+                    let remains = Remains {
+                        handoff_committed: false,
+                        source_restored,
+                        original: ServerState::Dead,
+                        recovery,
+                        replacement,
+                        terminals: terminals.clone(),
+                        name,
+                        replayable,
+                    };
+                    let gone = matches!(recovery, ServerState::Absent | ServerState::Dead);
+                    let expected = if protected || replacement == ServerState::Uncertain {
+                        None
+                    } else if source_restored {
+                        gone.then_some(RestoredSessionEnded)
+                    } else if !gone && recovery != ServerState::Private {
+                        None
+                    } else if lost {
+                        Some(ProgramsEnded)
+                    } else if name == NameOwner::Taken {
+                        Some(NameTaken)
+                    } else if !replayable {
+                        Some(NotReplayable)
+                    } else {
+                        None
+                    };
+                    assert_eq!(remains.ending(), expected, "{label}: {remains:?}");
+                    for original in SERVERS {
+                        if original != ServerState::Dead {
+                            let alive = Remains {
+                                original,
+                                ..remains.clone()
+                            };
+                            assert_eq!(alive.ending(), None, "{alive:?}");
+                        }
+                    }
+                    let committed = Remains {
+                        handoff_committed: true,
+                        ..remains
+                    };
+                    assert_eq!(committed.ending(), None);
+                }
+            }
+        }
+    }
+}
+
+fn identity(pid: u32, instance: &str) -> yinz_types::session_update::ServerIdentity {
+    yinz_types::session_update::ServerIdentity {
+        server_pid: pid,
+        server_instance: instance.into(),
+    }
+}
+
+fn inventory_of(pid: u32, instance: &str) -> Inventory {
+    Inventory {
+        server_pid: pid,
+        server_instance: instance.into(),
+        ..preparation_tests::source_inventory("/yinz".into())
+    }
+}
+
+/// An interrupted transfer in private directories. Its source is dead.
+struct Interrupted {
+    root: tempfile::TempDir,
+    paths: yinz_runtime::RuntimePaths,
+    staged: preparation_tests::StagedInstallation,
+    store: Store,
+}
+
+impl Interrupted {
+    /// The release is published here, and `snapshot` is what the source left.
+    fn new(snapshot: impl FnOnce(&str) -> SessionMigrationSnapshot) -> Self {
+        let root = tempfile::tempdir().unwrap();
+        let paths = preparation_tests::isolated_paths(root.path());
+        yinz_runtime::shared::ensure_secure_dir(paths.socket_dir()).unwrap();
+        std::fs::create_dir_all(paths.session_info_dir()).unwrap();
+        let operation = uuid::Uuid::new_v4().to_string();
+        let staged = preparation_tests::StagedInstallation::new(root.path(), &operation);
+        update::transaction::Transaction::open(&staged.executable, &staged.data_dir, &operation)
+            .unwrap()
+            .publish()
+            .unwrap();
+        let mut store = Store::open(
+            &paths.socket_dir().join("session"),
+            paths.data_dir(),
+            &operation,
+        )
+        .unwrap();
+        store.journal.source = Some(inventory_of(exited_pid(), "source"));
+        store.journal.participants = vec![Participant {
+            installation: Installation {
+                host: "host".into(),
+                executable: staged.executable.clone(),
+                data_dir: staged.data_dir.clone(),
+                running_version: "1.0.0".into(),
+                installed_version: "1.0.0".into(),
+                target: "target".into(),
+                capabilities: capabilities(),
+            },
+            route: Route::Server,
+            state: "published".into(),
+        }];
+        journal::atomic_json(&store.journal.snapshot, &snapshot(&operation)).unwrap();
+        store.phase(Phase::Transfer).unwrap();
+        Self {
+            root,
+            paths,
+            staged,
+            store,
+        }
+    }
+
+    /// The programs of the session died with its source.
+    fn dead() -> Self {
+        Self::new(|operation| {
+            let mut snapshot = released_snapshot(operation, vec![(terminal_id(1), live_payload())]);
+            snapshot.terminals = vec![(terminal_id(1), supervised_by(exited_pid()))];
+            snapshot
+        })
+    }
+
+    fn operation(&self) -> String {
+        self.store.journal.operation.clone()
+    }
+
+    fn socket(&self, name: &str) -> PathBuf {
+        self.store.journal.source_socket.with_file_name(name)
+    }
+
+    fn folder(&self, name: &str) -> PathBuf {
+        self.paths.session_info_dir().join(name)
+    }
+
+    fn save_layout(&self, name: &str, layout: &str) {
+        std::fs::create_dir_all(self.folder(name)).unwrap();
+        std::fs::write(self.folder(name).join("session-layout.kdl"), layout).unwrap();
+    }
+
+    fn layout(&self, name: &str) -> Option<String> {
+        std::fs::read_to_string(self.folder(name).join("session-layout.kdl")).ok()
+    }
+
+    fn status(&self) -> update::transaction::Status {
+        self.staged.status(&self.operation()).unwrap()
+    }
+
+    /// Recovers once. The store is opened again for what follows.
+    fn recover(&mut self) -> Result<()> {
+        let (socket, operation) = (self.socket("session"), self.operation());
+        let placeholder = Store::open(
+            &self.root.path().join("placeholder"),
+            self.root.path(),
+            &uuid::Uuid::new_v4().to_string(),
+        )
+        .unwrap();
+        let store = std::mem::replace(&mut self.store, placeholder);
+        let result = run_store(&self.paths, store).map(|_| ());
+        self.store = Store::open(&socket, self.paths.data_dir(), &operation).unwrap();
+        result
+    }
+
+    fn assert_ended(&self) {
+        assert_eq!(self.store.journal.phase, Phase::Failed);
+        assert_ne!(self.status(), update::transaction::Status::Published);
+        assert_ne!(
+            std::fs::read(&self.staged.executable).unwrap(),
+            b"new binary"
+        );
+        assert!(!self.store.journal.snapshot.exists());
+    }
+
+    fn assert_blocked(&self) {
+        assert_eq!(self.store.journal.phase, Phase::RecoveryRequired);
+        assert_eq!(self.status(), update::transaction::Status::Published);
+        assert!(self.store.journal.snapshot.exists());
+        assert!(self.store.journal.left_behind.is_empty());
+    }
+}
+
+/// A participant on another host that nobody can ask any more.
+fn unreachable_client(state: &str) -> Participant {
+    let remote = preparation_tests::ssh_participant("op", state);
+    Participant {
+        installation: Installation {
+            host: "client-host".into(),
+            ..remote.installation
+        },
+        route: Route::Client(ClientId::new(1)),
+        ..remote
+    }
+}
+
+#[test]
+fn dead_transfer_ends_without_the_installations_of_other_hosts() {
+    for remote in [
+        unreachable_client("published"),
+        unreachable_client("publishing"),
+        preparation_tests::ssh_participant("op", "published"),
+        preparation_tests::ssh_participant("op", "publishing"),
+    ] {
+        let mut transfer = Interrupted::dead();
+        let configuration =
+            preparation_tests::stub_ssh(transfer.root.path(), "echo unreachable >&2; exit 255");
+        let journal = &mut transfer.store.journal;
+        journal.source.as_mut().unwrap().configuration = configuration;
+        journal.participants.push(remote.clone());
+        transfer.store.save().unwrap();
+        transfer.recover().unwrap();
+        transfer.assert_ended();
+        let journal = &transfer.store.journal;
+        assert_eq!(journal.participants.len(), 1);
+        assert_eq!(journal.left_behind.len(), 1);
+        assert_eq!(journal.left_behind[0].state, remote.state);
+        let expected = format!(
+            "The installation /client/yinz on {} can still have the release",
+            remote.place()
+        );
+        assert!(
+            journal.errors.iter().any(|error| error.contains(&expected)),
+            "{:?}",
+            journal.errors
+        );
+        let reason = journal.failed_update_reason().unwrap();
+        assert!(
+            reason.contains("programs of session session had ended"),
+            "{reason}"
+        );
+        // Nothing keeps another kind of update from starting.
+        let (socket, data) = (transfer.socket("session"), transfer.paths.data_dir());
+        let next = uuid::Uuid::new_v4().to_string();
+        drop(transfer.store);
+        let store = Store::open_with_source(&socket, data, &next, true).unwrap();
+        assert_eq!(store.journal.operation, next);
+    }
+}
+
+#[test]
+fn dead_transfer_stays_open_for_an_installation_of_this_host_that_cannot_be_rolled_back() {
+    let mut transfer = Interrupted::dead();
+    let record = transfer
+        .staged
+        .executable
+        .with_file_name(".yinz.yinz-update.json");
+    let kept = std::fs::read(&record).unwrap();
+    std::fs::write(&record, "invalid").unwrap();
+    let error = format!("{:#}", transfer.recover().unwrap_err());
+    assert!(
+        error.contains("on this host still require recovery"),
+        "{error}"
+    );
+    std::fs::write(&record, kept).unwrap();
+    transfer.assert_blocked();
+    // Nothing else kept it open.
+    transfer.recover().unwrap();
+    transfer.assert_ended();
+}
+
+/// A restored session whose client could not be reached for its rollback.
+fn restored(server_pid: u32) -> Interrupted {
+    let mut transfer = Interrupted::dead();
+    let journal = &mut transfer.store.journal;
+    journal.source_restored = true;
+    journal.recovery_source_identity = Some(identity(server_pid, "restored"));
+    journal
+        .errors
+        .push(format!("{}no space left", journal::HANDOFF_FAILED));
+    journal.participants.push(unreachable_client("published"));
+    transfer.store.phase(Phase::RecoveryRequired).unwrap();
+    transfer
+}
+
+#[test]
+fn update_whose_restored_session_has_ended_does_not_wait_for_its_client() {
+    let mut transfer = restored(exited_pid());
+    transfer.recover().unwrap();
+    transfer.assert_ended();
+    let journal = &transfer.store.journal;
+    assert_eq!(journal.left_behind.len(), 1);
+    let lines = crate::live_update::outcome_lines("session", journal, "outcome");
+    let line = |text: &str| {
+        lines
+            .iter()
+            .position(|line| line.contains(text))
+            .unwrap_or_else(|| panic!("no {text:?} in {lines:?}"))
+    };
+    let failure = line("Update failed: Handoff failed: no space left");
+    let programs = line("`yinz pty-host list`");
+    assert!(failure < programs);
+    assert!(lines[programs].contains("`yinz pty-host adopt ID`"));
+    assert!(lines[programs].contains("`yinz kill-session session` would end them"));
+}
+
+#[test]
+fn restored_session_that_cannot_be_reached_is_not_taken_for_ended() {
+    let mut transfer = restored(std::process::id());
+    let error = format!("{:#}", transfer.recover().unwrap_err());
+    assert!(error.contains("already resumed input"), "{error}");
+    transfer.assert_blocked();
+    assert_eq!(transfer.store.journal.participants.len(), 2);
+}
+
+#[test]
+fn saved_layout_of_a_dead_transfer_returns_to_the_name_of_its_session() {
+    for (private, others) in [
+        (".retired-", vec![]),
+        // Without a layout, a folder only says that some server crashed.
+        (".retired-", vec!["session"]),
+        (".update-", vec![]),
+    ] {
+        let mut transfer = Interrupted::dead();
+        let operation = transfer.operation();
+        let private = format!("{private}{operation}");
+        transfer.save_layout(&private, "saved");
+        for other in others {
+            std::fs::create_dir_all(transfer.folder(other)).unwrap();
+            std::fs::write(transfer.folder(other).join("recovery-run"), "run").unwrap();
+        }
+        let rollback = format!(".rollback-{operation}");
+        std::fs::create_dir_all(transfer.folder(&rollback)).unwrap();
+        transfer.recover().unwrap();
+        transfer.assert_ended();
+        assert_eq!(transfer.layout("session").as_deref(), Some("saved"));
+        let left: Vec<_> = std::fs::read_dir(transfer.paths.session_info_dir())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(left, ["session"]);
+        let reason = transfer.store.journal.failed_update_reason().unwrap();
+        assert!(
+            reason.contains("`yinz attach session` resurrects"),
+            "{reason}"
+        );
+    }
+}
+
+#[test]
+fn saved_layout_of_a_dead_transfer_is_kept_where_it_is_if_its_name_is_in_use() {
+    for saved in [true, false] {
+        let mut transfer = Interrupted::dead();
+        let private = format!(".retired-{}", transfer.operation());
+        transfer.save_layout(&private, "old");
+        // Another session of the name runs, or has run and left its own layout.
+        let claim = (!saved).then(|| {
+            yinz_ipc::session_ownership::SessionOwnership::acquire(&transfer.socket("session"))
+                .unwrap()
+                .unwrap()
+        });
+        if saved {
+            transfer.save_layout("session", "new");
+        }
+        transfer.recover().unwrap();
+        transfer.assert_ended();
+        assert_eq!(transfer.layout(&private).as_deref(), Some("old"));
+        assert_eq!(
+            transfer.layout("session").as_deref(),
+            saved.then_some("new")
+        );
+        let reason = transfer.store.journal.failed_update_reason().unwrap();
+        assert!(
+            reason.contains(&format!("`yinz attach {private}`")),
+            "{reason}"
+        );
+        yinz_session::sessions::validate_session_name(&private).unwrap();
+        drop(claim);
+    }
+}
+
+#[test]
+fn owner_of_a_session_name_is_told_apart_without_changing_anything() {
+    use ending::{name_owner, NameOwner};
+    use preparation_tests::{Server, UNSETTLED};
+    use yinz_ipc::session_ownership::SessionOwnership;
+    let mut transfer = Interrupted::dead();
+    transfer.store.journal.replacement_identity = Some(identity(1, "replacement"));
+    transfer.store.journal.recovery_source_identity = Some(identity(1, "recovery"));
+    let socket = transfer.socket("session");
+    let owner = || name_owner(&transfer.store);
+    let claim = || SessionOwnership::acquire(&socket).unwrap();
+
+    assert_eq!(owner(), NameOwner::Free);
+    assert!(!socket.exists());
+    let starting = claim().unwrap();
+    assert_eq!(owner(), NameOwner::Unclear);
+    drop(starting);
+
+    let inode = || {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::symlink_metadata(&socket).unwrap().ino()
+    };
+    let source = transfer.store.journal.source.clone().unwrap();
+    for (inventory, expected) in [
+        (source, NameOwner::Ours),
+        (inventory_of(1, "replacement"), NameOwner::Ours),
+        (inventory_of(1, "recovery"), NameOwner::Ours),
+        (inventory_of(1, "another session"), NameOwner::Taken),
+    ] {
+        let claimed = claim().unwrap();
+        let server = Server::new(socket.clone(), inventory, UNSETTLED);
+        let bound = inode();
+        assert_eq!(owner(), expected);
+        assert_eq!(inode(), bound);
+        assert!(claim().is_none());
+        drop(claimed);
+        if expected == NameOwner::Taken {
+            assert_eq!(owner(), NameOwner::Unclear, "a server without a claim");
+        }
+        drop(server);
+        assert!(!socket.exists());
+    }
+
+    // Too old to know the question.
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let bound = inode();
+    let claimed = claim().unwrap();
+    let done = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let (done, listener) = (&done, &listener);
+        scope.spawn(move || {
+            while !done.load(std::sync::atomic::Ordering::Acquire) {
+                drop(listener.accept().unwrap());
+            }
+        });
+        let found = owner();
+        done.store(true, std::sync::atomic::Ordering::Release);
+        std::os::unix::net::UnixStream::connect(&socket).unwrap();
+        assert_eq!(found, NameOwner::Taken);
+    });
+    drop((claimed, listener));
+    assert_eq!(owner(), NameOwner::Free, "a stale socket");
+    assert_eq!(inode(), bound);
+    assert!(claim().is_some());
+}
+
+#[test]
+#[ignore = "subprocess fixture of the test that stops a server"]
+fn stoppable_server_worker() {
+    let socket = PathBuf::from(std::env::var_os("YINZ_TEST_STOPPABLE").unwrap());
+    let _server = preparation_tests::Server::new(
+        socket,
+        inventory_of(std::process::id(), "stoppable"),
+        preparation_tests::UNSETTLED,
+    );
+    // Its parent stops it. If that fails, it still ends.
+    std::thread::sleep(Duration::from_secs(120));
+}
+
+#[test]
+fn server_is_stopped_only_as_the_process_that_was_recorded() {
+    use ending::{forget_private_name, stop_server, Layout};
+    let transfer = Interrupted::dead();
+    let operation = transfer.operation();
+    let private = format!(".rollback-{operation}");
+    let socket = transfer.socket(&private);
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "live_update::coordinator::cold_recovery_tests::stoppable_server_worker",
+            "--ignored",
+        ])
+        .env("YINZ_TEST_STOPPABLE", &socket)
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let pid = child.id();
+    let deadline = Instant::now() + yinz_test_support::default_timeout();
+    let connect = || loop {
+        // The process has nothing else to tell that it listens.
+        match Connection::connect(&socket) {
+            Ok(connection) => break connection,
+            Err(error) => assert!(Instant::now() < deadline, "{error:#}"),
+        }
+        std::thread::park_timeout(Duration::from_millis(10));
+    };
+    let mut connection = connect();
+    let server = RecordedServer {
+        identity: identity(pid, "stoppable"),
+        incarnation: Some(yinz_process::liveness::incarnation(pid).unwrap()),
+    };
+    let mut earlier = server.clone();
+    earlier.incarnation.as_mut().unwrap().started -= 1;
+    let mut other = server.clone();
+    other.identity.server_instance = "another".into();
+    for wrong in [earlier, other] {
+        stop_server(&mut connection, &operation, &wrong).unwrap_err();
+    }
+    let gone = transfer.socket("gone");
+    let ended = preparation_tests::Server::new(
+        gone.clone(),
+        inventory_of(pid, "stoppable"),
+        preparation_tests::UNSETTLED,
+    );
+    let mut broken = Connection::connect(&gone).unwrap();
+    broken.kill().unwrap();
+    ended.killed.wait_until(
+        "the connection to end",
+        yinz_test_support::default_timeout(),
+        |killed| killed.then_some(()),
+    );
+    stop_server(&mut broken, &operation, &server).unwrap_err();
+    assert!(child.try_wait().unwrap().is_none(), "it was signalled");
+
+    let own = RecordedServer {
+        identity: identity(std::process::id(), "stoppable"),
+        incarnation: None,
+    };
+    let error = stop_server(&mut connection, &operation, &own).unwrap_err();
+    assert!(error.to_string().contains("itself"), "{error:#}");
+
+    // While it lives, nothing of it is removed.
+    std::fs::create_dir_all(transfer.folder(&private)).unwrap();
+    let forget = |name: &str| {
+        forget_private_name(&transfer.paths, &transfer.store.journal, name, Layout::Keep)
+    };
+    forget(&private);
+    assert!(socket.exists() && transfer.folder(&private).exists());
+
+    stop_server(&mut connection, &operation, &server).unwrap();
+    assert!(!child.wait().unwrap().success());
+    let claimed = yinz_ipc::session_ownership::SessionOwnership::acquire(&socket)
+        .unwrap()
+        .unwrap();
+    forget(&private);
+    assert!(socket.exists() && transfer.folder(&private).exists());
+    drop(claimed);
+    let public = std::os::unix::net::UnixListener::bind(transfer.socket("session")).unwrap();
+    transfer.save_layout("session", "saved");
+    forget(&private);
+    assert!(!socket.exists() && !transfer.folder(&private).exists());
+    assert!(transfer.socket("session").exists() && transfer.folder("session").exists());
+    drop(public);
+}
+
+#[test]
+fn advice_about_a_taken_name_keeps_the_user_from_ending_the_programs() {
+    for (name, argument) in [("work", "work"), ("my work", "'my work'")] {
+        let note = ending::name_taken_note(name);
+        let position = |text: String| {
+            note.find(&text)
+                .unwrap_or_else(|| panic!("no {text:?} in {note:?}"))
+        };
+        let rename = position(format!(
+            "`yinz --session {argument} action rename-session NEW_NAME`"
+        ));
+        let recover = position(format!("`yinz update --recover --session {argument}`"));
+        let warning = position(format!(
+            "do not run `yinz kill-session {argument}` or `yinz kill-session NEW_NAME`"
+        ));
+        let adopt = position("`yinz pty-host adopt ID` takes over".into());
+        assert!(rename < recover && recover < warning && warning < adopt);
+        assert!(!note.contains("quit"), "{note}");
     }
 }

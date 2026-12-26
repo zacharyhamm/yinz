@@ -4,8 +4,23 @@ use crate::live_update::{
     transport::Connection,
 };
 
+#[path = "client_update_ended.rs"]
+mod ended;
+
+/// How far a transfer gets before its coordinator is gone. All servers still run then.
+#[derive(Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+enum Interruption {
+    /// The source has released its terminals.
+    Released,
+    /// The replacement has taken them.
+    Adopted,
+    /// It has the session's name too.
+    Named,
+}
+
 #[derive(serde::Serialize, serde::Deserialize)]
 struct ColdFixture {
+    interruption: Option<Interruption>,
     socket: PathBuf,
     data: PathBuf,
     binary: PathBuf,
@@ -84,6 +99,15 @@ fn cold_recovery_worker() {
     store.journal.participants[0].state = "published".into();
     store.save().unwrap();
     let snapshot = store.journal.snapshot.clone();
+    if let Some(interruption) = request.interruption {
+        if interruption != Interruption::Released {
+            let (mut replacement, _) = replace_source(&request, &mut store, &original);
+            if interruption == Interruption::Named {
+                hand_over_name(&request, &mut source, &mut replacement, &original);
+            }
+        }
+        return;
+    }
     if request.crashed_replacement {
         return retry_after_unreachable_supervisor(&request, store, source);
     }
@@ -186,15 +210,13 @@ fn kill_server(pid: u32) {
     });
 }
 
-/// The replacement owns every terminal and the session's name when it crashes, and the handoff is
-/// not recorded yet. One recovery returns both to the source.
-fn recover_name_from_dead_replacement(
+/// Starts a replacement that takes every terminal, and returns it with its pid.
+fn replace_source(
     request: &ColdFixture,
-    mut store: Store,
-    mut source: Connection,
+    store: &mut Store,
     original: &Inventory,
-) {
-    use crate::live_update::coordinator::{replacement_assets, run, start_server_at};
+) -> (Connection, u32) {
+    use crate::live_update::coordinator::{replacement_assets, start_server_at};
     let operation = &request.operation;
     let mut replacement =
         start_server_at(&original.executable, &store.journal.replacement_socket).unwrap();
@@ -220,10 +242,34 @@ fn recover_name_from_dead_replacement(
     ] {
         replacement.request(operation, command).unwrap();
     }
+    (replacement, pid)
+}
+
+fn hand_over_name(
+    request: &ColdFixture,
+    source: &mut Connection,
+    replacement: &mut Connection,
+    original: &Inventory,
+) {
+    let operation = &request.operation;
     source
         .rename(operation, &format!(".retired-{operation}"))
         .unwrap();
     replacement.rename(operation, &original.session).unwrap();
+}
+
+/// The replacement owns every terminal and the session's name when it crashes, and the handoff is
+/// not recorded yet. One recovery returns both to the source.
+fn recover_name_from_dead_replacement(
+    request: &ColdFixture,
+    mut store: Store,
+    mut source: Connection,
+    original: &Inventory,
+) {
+    use crate::live_update::coordinator::run;
+    let operation = &request.operation;
+    let (mut replacement, pid) = replace_source(request, &mut store, original);
+    hand_over_name(request, &mut source, &mut replacement, original);
     let snapshot = store.journal.snapshot.clone();
     drop(store);
     kill_server(pid);
@@ -308,26 +354,14 @@ fn cold_recovery(failure: Failure) {
     initial.wait_for("READY-first");
     // The second pane is in a hidden tab, so its script can still be on its way to writing this
     // file, which has no notification to wait on.
-    let started = Instant::now();
-    let pids = ["first-input.pid", "second-input.pid"].map(|name| loop {
-        let written = fs::read_to_string(fixture.root.path().join(name));
-        if let Some(pid) = written
-            .as_ref()
-            .ok()
-            .and_then(|pid| pid.trim().parse::<i32>().ok())
-        {
-            break pid;
-        }
-        assert!(started.elapsed() < TIMEOUT, "{name}: {written:?}");
-        std::thread::park_timeout(Duration::from_millis(10));
-    });
+    let pids = ["first", "second"].map(|name| program(&fixture, name));
     let operation = uuid::Uuid::new_v4().to_string();
     let old_inode = fs::metadata(&fixture.binary).unwrap().ino();
     fixture.prepare(&operation);
-    let request = fixture.root.path().join("cold-recovery.json");
-    fs::write(
-        &request,
-        serde_json::to_vec(&ColdFixture {
+    run_worker(
+        &fixture,
+        &ColdFixture {
+            interruption: None,
             socket: fixture.socket(),
             data: fixture.data.clone(),
             binary: fixture.binary.clone(),
@@ -335,10 +369,73 @@ fn cold_recovery(failure: Failure) {
             uncertain_adoption: failure == Failure::UncertainAdoption,
             crashed_replacement: failure == Failure::UnreachableSupervisor,
             lost_name: failure == Failure::ReplacementDiedWithTheName,
-        })
+        },
+    );
+    assert_eq!(fs::metadata(&fixture.binary).unwrap().ino(), old_inode);
+    for pid in pids {
+        nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None).unwrap();
+    }
+    drop(initial);
+    let mut resumed = Attached::start(&fixture);
+    resumed.screen.wait_until(
+        "restored terminal content",
+        Duration::from_secs(15),
+        |screen| {
+            let text = String::from_utf8_lossy(screen);
+            if text.contains("READY-first") {
+                Some(())
+            } else {
+                None
+            }
+        },
+    );
+    resumed.master.write_all(b"after-cold-recovery\n").unwrap();
+    resumed.wait_for("ECHO-first:after-cold-recovery");
+    assert_eq!(
+        fs::read_to_string(fixture.root.path().join("first-input")).unwrap(),
+        "after-cold-recovery\n"
+    );
+    let journal: crate::live_update::journal::Journal = serde_json::from_slice(
+        &fs::read(
+            fixture
+                .data
+                .join("updates")
+                .join(operation)
+                .join("journal.json"),
+        )
         .unwrap(),
     )
     .unwrap();
+    assert_eq!(journal.phase, Phase::Failed);
+    assert!(journal.source_restored);
+    assert_eq!(
+        journal.recovery_source_identity.is_some(),
+        matches!(failure, Failure::SourceDied | Failure::UncertainAdoption)
+    );
+}
+
+/// The pid of the program in the pane `name`, once it has started.
+fn program(fixture: &Fixture, name: &str) -> i32 {
+    let started = Instant::now();
+    let path = fixture.root.path().join(format!("{name}-input.pid"));
+    loop {
+        let written = fs::read_to_string(&path);
+        if let Some(pid) = written
+            .as_ref()
+            .ok()
+            .and_then(|pid| pid.trim().parse::<i32>().ok())
+        {
+            return pid;
+        }
+        assert!(started.elapsed() < TIMEOUT, "{name}: {written:?}");
+        std::thread::park_timeout(Duration::from_millis(10));
+    }
+}
+
+/// Runs [`cold_recovery_worker`] in the environment of the fixture's sessions.
+fn run_worker(fixture: &Fixture, recovery: &ColdFixture) {
+    let request = fixture.root.path().join("cold-recovery.json");
+    fs::write(&request, serde_json::to_vec(recovery).unwrap()).unwrap();
     let log_path = fixture.root.path().join("cold-recovery.log");
     let log = File::create(&log_path).unwrap();
     let environment = fixture.command();
@@ -416,47 +513,6 @@ fn cold_recovery(failure: Failure) {
         status.success(),
         "{}",
         fs::read_to_string(log_path).unwrap()
-    );
-    assert_eq!(fs::metadata(&fixture.binary).unwrap().ino(), old_inode);
-    for pid in pids {
-        nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None).unwrap();
-    }
-    drop(initial);
-    let mut resumed = Attached::start(&fixture);
-    resumed.screen.wait_until(
-        "restored terminal content",
-        Duration::from_secs(15),
-        |screen| {
-            let text = String::from_utf8_lossy(screen);
-            if text.contains("READY-first") {
-                Some(())
-            } else {
-                None
-            }
-        },
-    );
-    resumed.master.write_all(b"after-cold-recovery\n").unwrap();
-    resumed.wait_for("ECHO-first:after-cold-recovery");
-    assert_eq!(
-        fs::read_to_string(fixture.root.path().join("first-input")).unwrap(),
-        "after-cold-recovery\n"
-    );
-    let journal: crate::live_update::journal::Journal = serde_json::from_slice(
-        &fs::read(
-            fixture
-                .data
-                .join("updates")
-                .join(operation)
-                .join("journal.json"),
-        )
-        .unwrap(),
-    )
-    .unwrap();
-    assert_eq!(journal.phase, Phase::Failed);
-    assert!(journal.source_restored);
-    assert_eq!(
-        journal.recovery_source_identity.is_some(),
-        matches!(failure, Failure::SourceDied | Failure::UncertainAdoption)
     );
 }
 

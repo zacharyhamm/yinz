@@ -1,4 +1,6 @@
 mod ending;
+#[cfg(test)]
+pub(super) use ending::every_program_has_ended;
 
 use super::*;
 use super::{
@@ -420,6 +422,15 @@ pub(super) fn run_store(paths: &yinz_runtime::RuntimePaths, mut store: Store) ->
         if source.is_none() && nothing_released(&store) && source_exited(&store) {
             return abandon_exited_source(paths, &mut store);
         }
+        // Neither the session nor a server that a recovery started in its place.
+        if store.journal.phase != Phase::Discover
+            && !store.journal.handoff_committed
+            && (source.is_none() || store.journal.recovery_source_identity.is_some())
+            && ending::end_if_nothing_is_left(paths, &mut store)?
+        {
+            source = None;
+            return Ok(());
+        }
         let mut recreated = false;
         if !store.journal.handoff_committed && source.is_none() && store.journal.source.is_some() {
             match recreate_source(paths, &mut store) {
@@ -457,6 +468,23 @@ pub(super) fn run_store(paths: &yinz_runtime::RuntimePaths, mut store: Store) ->
             Err(anyhow!("the recorded source server is unavailable; terminal ownership must be recovered before installation rollback"))
         }
     })();
+    // Its rename fails for as long as another session has the name, and until then the advice has
+    // to keep the user from ending the programs that the recovery protects.
+    let result = result.map_err(|error: anyhow::Error| {
+        let journal = &store.journal;
+        if journal.handoff_committed
+            || journal.source_restored
+            || !journal.snapshot.exists()
+            || ending::name_owner(&store) != ending::NameOwner::Taken
+        {
+            return error;
+        }
+        let session = journal
+            .source
+            .as_ref()
+            .map_or_else(String::new, |source| source.session.clone());
+        anyhow!("{error:#}. {}", ending::name_taken_note(&session))
+    });
     if let Err(error) = &result {
         store.journal.errors.push(format!("{error:#}"));
         store.save()?;
@@ -1213,11 +1241,9 @@ fn stage_participant(
         state,
     } = store.journal.participants[index].clone();
     require_prerelease_support(release, &installation)?;
-    if state == "inventoried"
-        && let Route::Client(client) = route
-    {
-        clear_left_behind(store, source, client, &installation)
-            .context("clear what an earlier update left with a client")
+    if state == "inventoried" && !matches!(route, Route::Server) {
+        settle_earlier_updates(paths, store, source, index)
+            .context("settle what earlier updates left in an installation")
             .non_fatal();
     }
     if let Some(source_release) = &release.source {
@@ -1253,45 +1279,74 @@ fn stage_participant(
             {
                 std::thread::park_timeout(Duration::from_secs(1));
             },
-            result => return result.map(|_| ()),
+            result => {
+                result?;
+                break;
+            },
         }
     }
-}
-
-/// An earlier update of this data directory may have ended without a client that had already
-/// staged it. Older helpers refuse every later update until that operation is rolled back, and
-/// only they can do it.
-fn clear_left_behind(
-    store: &Store,
-    source: &mut Connection,
-    client: ClientId,
-    installation: &Installation,
-) -> Result<()> {
-    let updates = store
-        .directory
-        .parent()
-        .context("update journal has no parent")?;
-    for (path, mut journal) in journal::updates_that_left_behind(updates, installation)? {
-        client_participant(
-            source,
-            &store.journal.operation,
-            client,
-            ParticipantRequest::Rollback {
-                operation: journal.operation.clone(),
-                // Nothing was published there, so another owner means nothing is left.
-                prepare_unconfirmed: true,
-            },
-        )?;
-        journal
-            .left_behind
-            .retain(|left| !same_installation(&left.installation, installation));
-        // The write below changes the file time.
-        journal.finished_at = journal
-            .finished_at
-            .or_else(|| yinz_runtime::session_update::file_time(&path));
-        journal::atomic_json(&path, &journal)?;
+    if !matches!(route, Route::Server) {
+        // It refuses while another operation owns the installation, so none of them does.
+        forget_earlier_updates(store, &installation)
+            .context("settle what earlier updates left in an installation")
+            .non_fatal();
     }
     Ok(())
+}
+
+/// An earlier update of this data directory may have ended without an installation that it had
+/// staged, or that has its release and is due to be rolled back. The installation refuses every
+/// later update until that operation is settled, and only its own host can do it. A helper of an
+/// SSH host is the one that this update has just put there: the recorded one can be gone.
+fn settle_earlier_updates(
+    paths: &yinz_runtime::RuntimePaths,
+    store: &Store,
+    source: &mut Connection,
+    index: usize,
+) -> Result<()> {
+    let installation = &store.journal.participants[index].installation;
+    for (path, journal) in journal::updates_that_left_behind(updates(store)?, installation)? {
+        let request = ParticipantRequest::Rollback {
+            operation: journal.operation.clone(),
+            // Another operation can own the installation only once this one has ended there, so
+            // another owner means nothing is left.
+            prepare_unconfirmed: true,
+        };
+        participant(paths, source, &store.journal, index, request)
+            .and_then(|_| forget_installation(&path, journal, installation))
+            .with_context(|| format!("settle update {}", path.display()))
+            .non_fatal();
+    }
+    Ok(())
+}
+
+fn updates(store: &Store) -> Result<&Path> {
+    store
+        .directory
+        .parent()
+        .context("update journal has no parent")
+}
+
+fn forget_earlier_updates(store: &Store, installation: &Installation) -> Result<()> {
+    for (path, journal) in journal::updates_that_left_behind(updates(store)?, installation)? {
+        forget_installation(&path, journal, installation)?;
+    }
+    Ok(())
+}
+
+fn forget_installation(
+    path: &Path,
+    mut journal: Journal,
+    installation: &Installation,
+) -> Result<()> {
+    journal
+        .left_behind
+        .retain(|left| !same_installation(&left.installation, installation));
+    // The write below changes the file time.
+    journal.finished_at = journal
+        .finished_at
+        .or_else(|| yinz_runtime::session_update::file_time(path));
+    journal::atomic_json(path, &journal)
 }
 
 /// Returns whether an installation had to be staged.
@@ -1741,6 +1796,8 @@ pub(super) fn require_renamed_native_support(
     }
 }
 
+/// Remove the temporary directories of the helpers on SSH hosts. The outcome of the update is
+/// decided, and nothing uses them again, so one that cannot be removed is only recorded.
 fn cleanup_remote_helpers(paths: &yinz_runtime::RuntimePaths, store: &mut Store) -> Result<()> {
     if store
         .journal
@@ -1750,27 +1807,47 @@ fn cleanup_remote_helpers(paths: &yinz_runtime::RuntimePaths, store: &mut Store)
     {
         return Ok(());
     }
-    let config = decode_configuration(
-        paths.config(),
-        &store
-            .journal
-            .source
-            .as_ref()
-            .context("missing source configuration")?
-            .configuration,
-    )?;
+    let environment = store
+        .journal
+        .source
+        .as_ref()
+        .context("missing source configuration")
+        .and_then(|source| decode_configuration(paths.config(), &source.configuration))
+        .map(|config| config.env);
     for index in 0..store.journal.remote_helpers.len() {
         let helper = &store.journal.remote_helpers[index];
         if helper.cleaned {
             continue;
         }
-        transport::remove_remote_helper(
-            &helper.host,
-            &helper.directory,
-            &store.journal.operation,
-            &config.env,
-        )?;
-        store.journal.remote_helpers[index].cleaned = true;
+        let removed = match &environment {
+            Ok(environment) => transport::remove_remote_helper(
+                &helper.host,
+                &helper.directory,
+                &store.journal.operation,
+                environment,
+            ),
+            Err(error) => Err(anyhow!("{error:#}")),
+        };
+        match removed {
+            Ok(()) => store.journal.remote_helpers[index].cleaned = true,
+            Err(error) => {
+                let leftover = format!(
+                    "The temporary directory {} on SSH host {} could not be removed",
+                    helper.directory.display(),
+                    helper.host
+                );
+                log::error!("{leftover}: {error:#}");
+                // A later attempt can fail for another reason.
+                if !store
+                    .journal
+                    .errors
+                    .iter()
+                    .any(|error| error.starts_with(&leftover))
+                {
+                    store.journal.errors.push(format!("{leftover}: {error:#}"));
+                }
+            },
+        }
         store.save()?;
     }
     Ok(())
@@ -2652,11 +2729,12 @@ fn initialize_recovery_source(store: &Store, source: &mut Connection) -> Result<
     Ok(())
 }
 
-/// Finish without a client installation that could not be rolled back, if nothing in it ever
-/// changed. Returns false if it may have been published, which only its rollback can settle.
+/// Finish without a client or SSH host installation that could not be rolled back, if nothing in
+/// it ever changed. Returns false if it may have been published, which only its rollback can
+/// settle.
 fn leave_behind(journal: &mut Journal, index: usize, error: &anyhow::Error) -> bool {
     let participant = journal.participants[index].clone();
-    if !matches!(participant.route, Route::Client(_)) || !participant.unpublished() {
+    if matches!(participant.route, Route::Server) || !participant.unpublished() {
         return false;
     }
     journal
@@ -2666,7 +2744,7 @@ fn leave_behind(journal: &mut Journal, index: usize, error: &anyhow::Error) -> b
         "The installation {} on {} was not changed, but may still hold files staged for this \
          update, which its next update discards: {error:#}",
         participant.installation.executable.display(),
-        participant.installation.host,
+        participant.place(),
     ));
     journal.left_behind.push(participant);
     true
@@ -2742,8 +2820,8 @@ fn source_exited(store: &Store) -> bool {
 }
 
 /// End the update of a session that was quit, or whose server died, while installations were
-/// staged. Nothing was published, so an installation that only its lost client could reach
-/// still has its old release and does not keep the update open.
+/// staged. Nothing was published, so an installation that only its lost client could reach, or
+/// whose SSH host no longer answers, still has its old release and does not keep the update open.
 fn abandon_exited_source(paths: &yinz_runtime::RuntimePaths, store: &mut Store) -> Result<()> {
     store.phase(Phase::Recovering)?;
     let result = (|| {
@@ -2859,19 +2937,36 @@ fn recreate_source(paths: &yinz_runtime::RuntimePaths, store: &mut Store) -> Res
     Ok(recovery)
 }
 
-fn release_cold_snapshot(store: &Store) -> Result<()> {
-    let mut snapshot = read_recovery_snapshot(&store.journal.snapshot)?;
-    use yinz_types::session_migration::{MigrationOwnership, MigrationPhase};
+/// The snapshot of this very transfer.
+fn read_own_snapshot(
+    store: &Store,
+) -> Result<yinz_types::session_migration::SessionMigrationSnapshot> {
+    let snapshot = read_recovery_snapshot(&store.journal.snapshot)?;
     anyhow::ensure!(
         snapshot.operation == store.journal.operation
             && snapshot.format == yinz_types::session_migration::SESSION_MIGRATION_FORMAT,
         "cold recovery snapshot identity or format mismatch"
     );
+    Ok(snapshot)
+}
+
+/// Whether `snapshot` has all that a server needs to take the source's place.
+fn ensure_replayable(
+    snapshot: &yinz_types::session_migration::SessionMigrationSnapshot,
+) -> Result<()> {
+    use yinz_types::session_migration::{MigrationOwnership, MigrationPhase};
     anyhow::ensure!(snapshot.phase!=MigrationPhase::Prepared
         && snapshot.tabs.len()==snapshot.inventory.tabs.len(),
-        "source exited before a full terminal snapshot was durable; use normal session recovery, retaining the update journal");
+        "source exited before a full terminal snapshot was durable, so its panes cannot be restored. The programs can be taken over from another session: `yinz pty-host list` shows them, and `yinz pty-host adopt ID` takes one. `yinz kill-session` would end them");
     anyhow::ensure!(!snapshot.ownership.iter().any(|(_,owner)|matches!(owner,MigrationOwnership::Adopting)),
         "destination exited during an unacknowledged adoption; consumed terminal output may not be durable, so automatic cold restoration is unsafe. Every recovery of this update is refused. The programs can be taken over from another session: `yinz pty-host list` shows them, and `yinz pty-host adopt ID` takes one. `yinz kill-session` would end them");
+    Ok(())
+}
+
+fn release_cold_snapshot(store: &Store) -> Result<()> {
+    use yinz_types::session_migration::{MigrationOwnership, MigrationPhase};
+    let mut snapshot = read_own_snapshot(store)?;
+    ensure_replayable(&snapshot)?;
     snapshot.phase = MigrationPhase::Released;
     snapshot.mapping = Default::default();
     snapshot.errors.clear();
@@ -3013,33 +3108,8 @@ fn locate_server(store: &Store, replacement: bool) -> Result<Option<Connection>>
         return Ok(None);
     };
     let expected = &server.identity;
-    let retired = store
-        .journal
-        .source_socket
-        .with_file_name(format!(".retired-{}", store.journal.operation));
-    let recovery = store
-        .journal
-        .source_socket
-        .with_file_name(format!(".rollback-{}", store.journal.operation));
-    for path in [
-        &public_socket(&store.journal),
-        &store.journal.source_socket,
-        &store.journal.replacement_socket,
-        &retired,
-        &recovery,
-    ] {
-        if !path.exists() {
-            continue;
-        }
-        let Ok(mut connection) = Connection::connect(path) else {
-            continue;
-        };
-        match query_identity(&mut connection, &store.journal.operation) {
-            Ok(identity) if &identity == expected => return Ok(Some(connection)),
-            // Reading a name is never authority to mutate the unrelated session
-            // that may now own it, including after a PID has been reused.
-            _ => continue,
-        }
+    if let Some((connection, _)) = find_server(store, expected) {
+        return Ok(Some(connection));
     }
     if replacement
         || yinz_process::liveness::incarnation_has_exited(
@@ -3069,6 +3139,42 @@ fn locate_server(store: &Store, replacement: bool) -> Result<Option<Connection>>
         }
     }
     Ok(None)
+}
+
+/// A server of this update, at one of the names that its servers can have, and its socket.
+fn find_server(
+    store: &Store,
+    expected: &yinz_types::session_update::ServerIdentity,
+) -> Option<(Connection, PathBuf)> {
+    let retired = store
+        .journal
+        .source_socket
+        .with_file_name(format!(".retired-{}", store.journal.operation));
+    let recovery = store
+        .journal
+        .source_socket
+        .with_file_name(format!(".rollback-{}", store.journal.operation));
+    for path in [
+        &public_socket(&store.journal),
+        &store.journal.source_socket,
+        &store.journal.replacement_socket,
+        &retired,
+        &recovery,
+    ] {
+        if !path.exists() {
+            continue;
+        }
+        let Ok(mut connection) = Connection::connect(path) else {
+            continue;
+        };
+        match query_identity(&mut connection, &store.journal.operation) {
+            Ok(identity) if &identity == expected => return Some((connection, path.clone())),
+            // Reading a name is never authority to mutate the unrelated session
+            // that may now own it, including after a PID has been reused.
+            _ => continue,
+        }
+    }
+    None
 }
 
 fn set_installation_state(journal: &mut Journal, index: usize, state: &str) {
@@ -3778,12 +3884,18 @@ fn recover(
         } else {
             source.request(&operation, Command::AbortMigration)?;
         }
-        if let Some(destination) = replacement
-            && let Err(error) = destination.kill()
-        {
+        if let Some(destination) = replacement {
             // It has given everything back, so it only has to be gone.
             let server = replacement_server(store).context("missing replacement incarnation")?;
-            await_process_death(&server).context(error)?;
+            if let Err(error) = ending::stop_server(destination, &operation, &server) {
+                await_process_death(&server).context(error)?;
+            }
+            ending::forget_private_name(
+                paths,
+                &store.journal,
+                &replacement_name(&operation),
+                ending::Layout::Discard,
+            );
         }
         anyhow::ensure!(
             failures.is_empty(),

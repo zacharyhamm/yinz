@@ -13,18 +13,18 @@ use yinz_types::session_migration::{
 };
 use yinz_types::{internal_ids::TerminalId, pane_id::PaneId};
 
-struct Server {
+pub(super) struct Server {
     socket: PathBuf,
     stop: Arc<AtomicBool>,
     worker: Option<std::thread::JoinHandle<()>>,
     commands: yinz_test_support::Watched<Vec<Command>>,
     fail_recheck: Arc<AtomicBool>,
-    killed: yinz_test_support::Watched<bool>,
+    pub(super) killed: yinz_test_support::Watched<bool>,
 }
 
 /// How the session answers the read-only check and each request to pause for the transfer.
 #[derive(Clone, Copy)]
-struct Terminals {
+pub(super) struct Terminals {
     preflight: fn() -> Result<SessionMigrationInventory, String>,
     /// Given how many times the session was asked, including this one. `None` withholds the
     /// reply.
@@ -58,7 +58,7 @@ fn unfinished_work() -> MigrationPreparation {
 }
 
 /// Work in the session never finishes, so neither request can succeed.
-const UNSETTLED: Terminals = Terminals {
+pub(super) const UNSETTLED: Terminals = Terminals {
     preflight: || Err("a pane transfer is already active".into()),
     prepare: |_| Some(unfinished_work()),
     loading_plugins: &[],
@@ -86,7 +86,7 @@ fn transferable() -> SessionMigrationInventory {
 }
 
 impl Server {
-    fn new(socket: PathBuf, inventory: Inventory, terminals: Terminals) -> Self {
+    pub(super) fn new(socket: PathBuf, inventory: Inventory, terminals: Terminals) -> Self {
         Self::with_clients(
             socket,
             move || inventory.clone(),
@@ -348,7 +348,7 @@ impl Drop for Server {
     }
 }
 
-fn source_inventory(executable: PathBuf) -> Inventory {
+pub(super) fn source_inventory(executable: PathBuf) -> Inventory {
     Inventory {
         session: "session".into(),
         server_pid: std::process::id(),
@@ -513,19 +513,19 @@ fn named_plugins_leave_room_in_the_update_toasts() {
 }
 
 /// Paths under `root`, so staging probes no session of the account running the tests.
-fn isolated_paths(root: &Path) -> yinz_runtime::RuntimePaths {
+pub(super) fn isolated_paths(root: &Path) -> yinz_runtime::RuntimePaths {
     yinz_runtime::RuntimePaths::resolve(&yinz_runtime::PathInputs::for_root(root)).unwrap()
 }
 
 /// An installation the update can stage without a download: its release is already prepared.
-struct StagedInstallation {
-    executable: PathBuf,
-    data_dir: PathBuf,
+pub(super) struct StagedInstallation {
+    pub(super) executable: PathBuf,
+    pub(super) data_dir: PathBuf,
     release: update::Release,
 }
 
 impl StagedInstallation {
-    fn new(root: &Path, operation: &str) -> Self {
+    pub(super) fn new(root: &Path, operation: &str) -> Self {
         Self::with_binary(root, operation, |binary| {
             std::fs::write(binary, b"new binary").unwrap()
         })
@@ -577,7 +577,7 @@ impl StagedInstallation {
         inventory
     }
 
-    fn status(&self, operation: &str) -> Option<update::transaction::Status> {
+    pub(super) fn status(&self, operation: &str) -> Option<update::transaction::Status> {
         update::transaction::Transaction::lookup(&self.executable, &self.data_dir, operation)
             .unwrap()
             .map(|transaction| transaction.status())
@@ -2433,4 +2433,346 @@ fn replacement_that_crashes_while_it_takes_a_terminal_leaves_the_update_recovera
         .asked
         .iter()
         .any(|command| matches!(command, Command::AdoptMigration { .. })));
+}
+
+/// A session configuration whose updates reach SSH hosts through `script`, which finds the remote
+/// command in `$command` and the helper's request on its standard input.
+pub(super) fn stub_ssh(root: &Path, script: &str) -> serde_json::Value {
+    let directory = root.join("stub-ssh");
+    std::fs::create_dir_all(&directory).unwrap();
+    yinz_test_support::write_warm_script(
+        &directory.join("ssh"),
+        &format!("#!/bin/sh\nPATH=/usr/bin:/bin\nfor command in \"$@\"; do :; done\n{script}\n"),
+    );
+    format!("env {{\n    PATH \"{}\"\n}}\n", directory.display()).into()
+}
+
+pub(super) const SSH_HOST: &str = "elsewhere";
+
+pub(super) fn ssh_participant(operation: &str, state: &str) -> Participant {
+    let directory = PathBuf::from(format!("/tmp/yinz-update.{operation}.1"));
+    Participant {
+        installation: Installation {
+            host: "ssh-host".into(),
+            ..Separate::installation()
+        },
+        route: Route::Remote {
+            host: SSH_HOST.into(),
+            helper: directory.join("yinz"),
+            directory,
+        },
+        state: state.into(),
+    }
+}
+
+/// An update that staged this host and an SSH host, and whose session is gone unless the test
+/// brings it back.
+struct StagedWithSshHost {
+    root: tempfile::TempDir,
+    staged: StagedInstallation,
+    store: Store,
+}
+
+impl StagedWithSshHost {
+    fn new(script: &str, state: &str) -> Self {
+        let root = tempfile::tempdir().unwrap();
+        let operation = uuid::Uuid::new_v4().to_string();
+        let staged = StagedInstallation::new(root.path(), &operation);
+        let mut store = Store::open(&root.path().join("session"), root.path(), &operation).unwrap();
+        let mut source = staged.inventory();
+        source.configuration = stub_ssh(root.path(), script);
+        let mut exited = Process::new("/usr/bin/true").spawn().unwrap();
+        source.server_pid = exited.id();
+        assert!(exited.wait().unwrap().success());
+        store.journal.source = Some(source);
+        let remote = ssh_participant(&operation, state);
+        let Route::Remote { directory, .. } = &remote.route else {
+            unreachable!()
+        };
+        store.journal.remote_helpers = vec![journal::RemoteHelper {
+            host: SSH_HOST.into(),
+            directory: directory.clone(),
+            cleaned: false,
+        }];
+        store.journal.participants = vec![
+            Participant {
+                installation: Installation {
+                    host: "host".into(),
+                    executable: staged.executable.clone(),
+                    data_dir: staged.data_dir.clone(),
+                    ..Separate::installation()
+                },
+                route: Route::Server,
+                state: "prepared".into(),
+            },
+            remote,
+        ];
+        store.phase(Phase::Prepare).unwrap();
+        Self {
+            root,
+            staged,
+            store,
+        }
+    }
+
+    fn assert_blocks(self, expected: &str) {
+        let before = self.store.journal.participants.clone();
+        let paths = isolated_paths(self.root.path());
+        let error = format!("{:#}", run_store(&paths, self.store).err().unwrap());
+        assert!(error.contains(expected), "{error}");
+        let journal = Store::open_active(&self.root.path().join("session"), self.root.path())
+            .unwrap()
+            .journal;
+        assert!(!matches!(journal.phase, Phase::Failed), "{journal:?}");
+        assert!(journal.left_behind.is_empty(), "{journal:?}");
+        assert_eq!(journal.participants[1].state, before[1].state);
+    }
+}
+
+const HOST_UNREACHABLE: &str = "echo unreachable >&2; exit 255";
+const HELPER_GONE: &str = "case $command in *rm*) ;; *) echo 'not found' >&2; exit 127;; esac";
+
+#[test]
+fn ssh_host_that_was_only_staged_does_not_keep_the_update_of_a_quit_session_open() {
+    for (script, state, phase) in [
+        (HELPER_GONE, "preparing", Phase::Prepare),
+        (HELPER_GONE, "prepared", Phase::Quiesce),
+        (HOST_UNREACHABLE, "preparing", Phase::Prepare),
+        // As an earlier version left it.
+        (HOST_UNREACHABLE, "prepared", Phase::RecoveryRequired),
+    ] {
+        let mut update = StagedWithSshHost::new(script, state);
+        update.store.phase(phase).unwrap();
+        let operation = update.store.journal.operation.clone();
+        let paths = isolated_paths(update.root.path());
+        let journal = run_store(&paths, update.store).unwrap();
+        assert_eq!(journal.phase, Phase::Failed);
+        assert_ne!(
+            update.staged.status(&operation),
+            Some(update::transaction::Status::Prepared)
+        );
+        let [left] = &journal.left_behind[..] else {
+            panic!("{journal:?}")
+        };
+        assert_eq!(left.state, state);
+        assert!(matches!(&left.route, Route::Remote { host, .. } if host == SSH_HOST));
+        let named = |text: &str| journal.errors.iter().any(|error| error.contains(text));
+        assert!(
+            named("/client/yinz on SSH host elsewhere was not changed"),
+            "{:?}",
+            journal.errors
+        );
+        // Its temporary directory is only as reachable as the host.
+        let cleaned = script == HELPER_GONE;
+        assert_eq!(journal.remote_helpers[0].cleaned, cleaned);
+        assert_eq!(
+            named(&format!(
+                "/tmp/yinz-update.{operation}.1 on SSH host elsewhere"
+            )),
+            !cleaned,
+            "{:?}",
+            journal.errors
+        );
+        let reason = journal.failed_update_reason().unwrap();
+        assert!(reason.contains("session exited"), "{reason}");
+        let next = uuid::Uuid::new_v4().to_string();
+        let socket = update.root.path().join("session");
+        let store = Store::open_with_source(&socket, update.root.path(), &next, true).unwrap();
+        assert_eq!(store.journal.operation, next);
+    }
+}
+
+#[test]
+fn ssh_host_that_still_answers_is_rolled_back_with_the_update_of_a_quit_session() {
+    let update = StagedWithSshHost::new(
+        "case $command in *rm*) ;; *) echo '{\"Ok\":\"rolled_back\"}';; esac",
+        "prepared",
+    );
+    let paths = isolated_paths(update.root.path());
+    let journal = run_store(&paths, update.store).unwrap();
+    assert_eq!(journal.phase, Phase::Failed);
+    assert_eq!(journal.participants[1].state, "rolled_back");
+    assert!(journal.left_behind.is_empty());
+    assert!(journal.remote_helpers[0].cleaned);
+}
+
+#[test]
+fn update_of_a_quit_session_stays_open_for_what_only_its_rollback_can_settle() {
+    StagedWithSshHost::new(HOST_UNREACHABLE, "published").assert_blocks("unreachable");
+
+    let update = StagedWithSshHost::new(HOST_UNREACHABLE, "published");
+    std::fs::write(
+        update
+            .staged
+            .executable
+            .with_file_name(".yinz.yinz-update.json"),
+        "invalid",
+    )
+    .unwrap();
+    update.assert_blocks("still require recovery");
+
+    let mut update = StagedWithSshHost::new(HOST_UNREACHABLE, "prepared");
+    update.store.journal.source.as_mut().unwrap().server_pid = std::process::id();
+    update.store.save().unwrap();
+    update.assert_blocks("still present or reused");
+}
+
+#[test]
+fn restored_session_does_not_wait_for_an_ssh_host_that_was_only_staged() {
+    let mut update = StagedWithSshHost::new(HOST_UNREACHABLE, "prepared");
+    let source = update.store.journal.source.clone().unwrap();
+    let socket = update.root.path().join("session");
+    let _session = Server::new(socket.clone(), source, UNSETTLED);
+    let mut connection = Connection::connect(&socket).unwrap();
+    let paths = isolated_paths(update.root.path());
+    recover(&paths, &mut update.store, &mut connection, None).unwrap();
+    let journal = &update.store.journal;
+    assert_eq!(journal.phase, Phase::Failed);
+    assert!(journal.source_restored);
+    assert_eq!(journal.left_behind.len(), 1);
+}
+
+/// What the helper of an SSH host was asked, one request for each line.
+fn asked_over_ssh(log: &Path) -> Vec<(String, ParticipantRequest)> {
+    std::fs::read_to_string(log)
+        .unwrap_or_default()
+        .lines()
+        .map(|line| {
+            let (command, invocation) = line.split_once(' ').unwrap();
+            let invocation: ParticipantInvocation = serde_json::from_str(invocation).unwrap();
+            (command.to_owned(), invocation.request)
+        })
+        .collect()
+}
+
+/// A finished update that `owes` something to the installation of an SSH host, and a new one that
+/// stages the same installation. Returns the result, what the host was asked, the earlier
+/// operation, and the earlier journal afterwards.
+fn stage_ssh_host_again(
+    owes: impl FnOnce(&mut Journal, Participant),
+    script: &str,
+) -> (
+    Result<()>,
+    Vec<(String, ParticipantRequest)>,
+    String,
+    Journal,
+) {
+    let root = tempfile::tempdir().unwrap();
+    let log = root.path().join("asked");
+    let earlier = uuid::Uuid::new_v4().to_string();
+    let mut store = Store::open(&root.path().join("quit"), root.path(), &earlier).unwrap();
+    owes(&mut store.journal, ssh_participant(&earlier, "published"));
+    let phase = store.journal.phase;
+    store.phase(phase).unwrap();
+    drop(store);
+
+    let operation = uuid::Uuid::new_v4().to_string();
+    let socket = root.path().join("session");
+    let mut store = Store::open(&socket, root.path(), &operation).unwrap();
+    let mut source = source_inventory(root.path().join("yinz"));
+    source.configuration = stub_ssh(
+        root.path(),
+        &format!(
+            "request=$(cat)\necho \"${{command%% *}} $request\" >> '{}'\n{script}",
+            log.display()
+        ),
+    );
+    store.journal.source = Some(source.clone());
+    store.journal.participants = vec![ssh_participant(&operation, "inventoried")];
+    let release = update::Release {
+        channel: ReleaseChannel::Stable,
+        tag_name: "2.0.0".into(),
+        assets: vec![],
+        source: None,
+    };
+    store.journal.release = Some(serde_json::to_value(&release).unwrap());
+    let _session = Server::new(socket.clone(), source, UNSETTLED);
+    let mut connection = Connection::connect(&socket).unwrap();
+    let paths = isolated_paths(root.path());
+    let result = stage_participant(&paths, &mut store, &mut connection, &release, 0);
+    let helper = format!("'/tmp/yinz-update.{operation}.1/yinz'");
+    let asked = asked_over_ssh(&log);
+    for (command, _) in &asked {
+        assert_eq!(
+            command.trim_matches('\''),
+            helper.trim_matches('\''),
+            "not the new helper"
+        );
+    }
+    let path = root
+        .path()
+        .join("updates")
+        .join(&earlier)
+        .join("journal.json");
+    let journal = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    (result, asked, earlier, journal)
+}
+
+const OK: &str = "echo '{\"Ok\":null}'";
+
+fn left_behind(state: &'static str) -> impl FnOnce(&mut Journal, Participant) {
+    move |journal, participant| {
+        journal.phase = Phase::Failed;
+        journal.left_behind = vec![Participant {
+            state: state.into(),
+            ..participant
+        }];
+    }
+}
+
+#[test]
+fn next_update_first_rolls_back_what_an_abandoned_one_left_on_an_ssh_host() {
+    for state in ["prepared", "published", "publishing"] {
+        let (result, asked, earlier, journal) = stage_ssh_host_again(left_behind(state), OK);
+        result.unwrap();
+        let [(_, ParticipantRequest::Rollback { operation, .. }), (_, ParticipantRequest::Prepare { .. })] =
+            &asked[..]
+        else {
+            panic!("{asked:?}")
+        };
+        assert_eq!(*operation, earlier);
+        assert!(journal.left_behind.is_empty());
+    }
+}
+
+#[test]
+fn installation_that_can_be_staged_again_owes_nothing_to_an_earlier_update() {
+    let refuses_rollback =
+        "case $request in *Rollback*) echo '{\"Err\":\"no\"}';; *) echo '{\"Ok\":null}';; esac";
+    let (result, asked, _, journal) =
+        stage_ssh_host_again(left_behind("published"), refuses_rollback);
+    result.unwrap();
+    assert_eq!(asked.len(), 2);
+    assert!(journal.left_behind.is_empty());
+
+    let (result, asked, _, journal) =
+        stage_ssh_host_again(left_behind("published"), "echo '{\"Err\":\"no\"}'");
+    result.unwrap_err();
+    assert_eq!(asked.len(), 2);
+    assert_eq!(journal.left_behind.len(), 1);
+}
+
+/// The client had the release of an update that ended without it.
+#[test]
+fn next_update_first_rolls_back_what_a_dead_transfer_published_to_a_client() {
+    let abandoned = uuid::Uuid::new_v4().to_string();
+    let earlier = |root: &Path| {
+        let mut store = Store::open(&root.join("quit"), root, &abandoned).unwrap();
+        store.journal.left_behind = vec![Participant {
+            installation: Separate::installation(),
+            route: Route::Client(ClientId::new(7)),
+            state: "published".into(),
+        }];
+        store.phase(Phase::Failed).unwrap();
+    };
+    let (_, commands) = stage_separate(
+        &Separate::new(),
+        |_| Ok(ClientReply::Participant(serde_json::json!("prepared"))),
+        earlier,
+    );
+    let rollback = commands.iter().position(|command| {
+        client_rollbacks(std::slice::from_ref(command)) == [(ClientId::new(1), abandoned.clone())]
+    });
+    let staged = commands.iter().position(|command| is_prepare(command, 1));
+    assert!(rollback.is_some() && rollback < staged, "{commands:?}");
 }
