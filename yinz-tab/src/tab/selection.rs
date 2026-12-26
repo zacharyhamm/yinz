@@ -455,11 +455,24 @@ impl Tab {
             .with_context(|| "failed to write text to clipboard".to_string())
     }
 
+    /// A private palette action sends OSC 52 only to the requesting terminal.
+    pub fn copy_text_to_client_clipboard(&self, client: ClientId, text: &str) -> Result<()> {
+        if !self.connected_clients.contains(&client) {
+            return Err(anyhow!("Clipboard client is no longer on this tab"));
+        }
+        self.write_clipboard(text, HashSet::from([client]))
+            .context("failed to copy text for client")
+    }
+
     pub fn write_selection_to_clipboard(&self, selection: &str) -> Result<()> {
+        self.write_clipboard(selection, self.connected_clients.to_set())
+            .context("failed to copy selection for tab")
+    }
+
+    fn write_clipboard(&self, selection: &str, connected_clients: HashSet<ClientId>) -> Result<()> {
         let err_context = || "failed to write selection to clipboard";
 
         let mut output = Output::default();
-        let connected_clients: HashSet<ClientId> = self.connected_clients.to_set();
         output.add_clients(&connected_clients, self.link_handler.clone(), None);
         let client_ids = connected_clients.iter().copied();
         let record = yinz_bus::plugins::ClipboardHistoryEntry {

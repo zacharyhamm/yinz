@@ -985,6 +985,19 @@ fn event(data: &DataAccess, run: &str, rev: u64) -> Result<HistoryReply> {
     })
 }
 
+// Compatibility groups include both fields twice, as JSON and rendered HTML.
+// Even sixfold escaping of both copies fits 4 MiB with room for the reader
+// markup, separators and clipping notices. Share each field among all revisions.
+const GROUP_FIELD_BYTES: usize = 160 * 1024;
+
+fn group_preview(mut text: String, limit: usize) -> String {
+    if text.len() > limit {
+        text.truncate(text.floor_char_boundary(limit));
+        text.push_str("\n[incomplete tool preview]");
+    }
+    text
+}
+
 /// How many past prompts the web app's picker offers.
 const WEB_PROMPTS: usize = 500;
 const MAX_FILE_PREVIEW_BYTES: usize = 256 * 1024;
@@ -2113,6 +2126,7 @@ fn execute(
             if let Some(revisions) = revisions {
                 let mut markdown = Vec::new();
                 let mut tools = Vec::new();
+                let limit = GROUP_FIELD_BYTES / revisions.len();
                 for rev in revisions {
                     if let HistoryReply::Reader {
                         markdown: text,
@@ -2120,9 +2134,9 @@ fn execute(
                         ..
                     } = event(data, &run, rev)?
                     {
-                        markdown.push(text);
+                        markdown.push(group_preview(text, limit));
                         if !tool.is_empty() {
-                            tools.push(tool);
+                            tools.push(group_preview(tool, limit));
                         }
                     }
                 }

@@ -171,6 +171,9 @@ impl AgentView {
         let mut parts = vec![];
         if self.searching {
             parts.push("Results");
+        } else if self.target_lost {
+            parts.push("Offline");
+            parts.push("Retrying");
         } else if self.header.live.is_some() && self.header.pinned {
             parts.push("Paused");
             if self

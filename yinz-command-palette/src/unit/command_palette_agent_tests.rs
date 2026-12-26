@@ -2226,6 +2226,78 @@ fn paging_then_shrinking_selects_and_opens_the_visible_revision() {
 }
 
 #[test]
+fn find_restores_markdown_block_and_position_after_reflow() {
+    for (prefix, offset, restored) in [("", 2, 2), ("> ", 12, 22)] {
+        let mut view = view(0);
+        let before = if prefix.is_empty() { 0 } else { 580 };
+        view.reader(
+            "message".into(),
+            format!(
+                "---\n\n{prefix}{}HERE{}needle",
+                "x".repeat(before),
+                "y".repeat(3000)
+            ),
+            String::new(),
+        );
+        layout(&mut view, 62, 12);
+        view.scroll(true, offset);
+        assert!(layout(&mut view, 62, 12).lines[2].text.contains("HERE"));
+        key(&mut view, BareKey::Char('/'));
+        view.insert_text(&mut TextInput::default(), "needle");
+        assert!(layout(&mut view, 32, 12)
+            .lines
+            .last()
+            .unwrap()
+            .text
+            .starts_with("1/1"));
+        assert!(view.back(&mut TextInput::default()));
+        let shown = layout(&mut view, 32, 12);
+        assert_eq!(view.reader.as_ref().unwrap().offset, restored);
+        assert!(shown.lines[2].text.contains("HERE"));
+    }
+}
+
+#[test]
+fn focused_resume_is_visible_even_on_short_archive_surfaces() {
+    let mut palette = controls_palette(false);
+    let view = palette.frame.agent_mut().unwrap();
+    view.actions = vec![action("Resume"), action("history-details")];
+    press(&mut palette, BareKey::Tab);
+    press(&mut palette, BareKey::Tab);
+    for rows in 1..=9 {
+        let shown = palette
+            .layout(Viewport {
+                cols: 80,
+                rows,
+                ..Default::default()
+            })
+            .agent
+            .unwrap();
+        let focused = shown.widgets.iter().find(|w| w.focused).unwrap();
+        assert!(matches!(focused.hit, Hit::Action(0)));
+        assert!(
+            shown.lines[focused.rect.y].text.contains("Resume"),
+            "height {rows}"
+        );
+    }
+    let short = Viewport {
+        cols: 80,
+        rows: 7,
+        ..Default::default()
+    };
+    palette.set_error("Archive temporarily unavailable. ".repeat(6));
+    let covered = palette.layout(short).agent.unwrap();
+    assert!(!covered.widgets.iter().any(|w| w.focused));
+    assert_eq!(press(&mut palette, BareKey::Enter), Outcome::None);
+    let visible = palette.layout(short).agent.unwrap();
+    assert!(visible.widgets.iter().any(|w| w.focused));
+    assert_eq!(
+        press(&mut palette, BareKey::Enter),
+        Outcome::Activate("Resume".into())
+    );
+}
+
+#[test]
 fn find_restores_the_passage_after_tool_reflow() {
     let mut view = view(0);
     view.reader(

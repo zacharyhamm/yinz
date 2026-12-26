@@ -253,6 +253,8 @@ pub(super) struct Browser {
 struct HistoryCache {
     events: BTreeMap<u64, yinz_bus::command_palette::HistoryEvent>,
     earlier: Option<HistoryRow>,
+    // An initial bounded context can be disjoint from the next tail page.
+    pinned: bool,
     // Highest revision covered by the initial tail or live revision delivery.
     latest_received_revision: u64,
 }
@@ -343,6 +345,7 @@ impl Screen {
                 continue;
             };
             let Some(current) = live.iter().find(|agent| old.same(agent)) else {
+                state.widget.set_agent_target_lost(true);
                 continue;
             };
             let id = current.id();
@@ -544,7 +547,10 @@ impl Screen {
                 entries.push(history_button("history-prompt", "Send prompt…"));
             }
         }
-        if matches!(
+        if matches!(action, HistoryAction::Event { .. }) {
+            // Accept local find keys immediately, even before the source arrives.
+            state.widget.open_loading_agent_reader();
+        } else if matches!(
             action,
             HistoryAction::Search(_) | HistoryAction::Workers { .. }
         ) {
@@ -673,10 +679,6 @@ impl Screen {
                 let mut rows = rows;
                 header.searching =
                     matches!(&request, Some(HistoryAction::Run { query, .. }) if !query.is_empty());
-                // Its agent is still there, so resuming would start a second one.
-                if browser.live.is_some() {
-                    rows.retain(|row| !matches!(row.action, HistoryAction::Resume { .. }));
-                }
                 let mut events = events;
                 if let Some((id, query)) = request.as_ref().and_then(HistoryAction::scope) {
                     let scope = (id.to_owned(), query.clone());
@@ -702,6 +704,14 @@ impl Screen {
                             }
                         )
                     );
+                    // Commit the new window and its cursor together on success.
+                    // Keep the old window usable if Latest fails or is cancelled.
+                    if browser.history.pinned && !older {
+                        browser.history = HistoryCache::default();
+                    }
+                    if browser.history.events.is_empty() {
+                        browser.history.pinned = older;
+                    }
                     let mut earlier = None;
                     rows.retain(|row| match row.id.as_str() {
                         "continue" => {
@@ -790,6 +800,10 @@ impl Screen {
                     }
                 ) || matches!(&browser.action, HistoryAction::Tools { range, .. } if range.end.is_some());
                 header.worker = browser.worker().map(str::to_owned);
+                // Resume launches the parent run. Offer it only on that archive.
+                if browser.live.is_some() || header.worker.is_some() {
+                    rows.retain(|row| !matches!(row.action, HistoryAction::Resume { .. }));
+                }
                 if let Some(live) = &browser.live {
                     live.header_overlay(&mut header, state.agents.labels.get(&live.id()));
                     header.usage = browser.usage.clone();
@@ -1102,10 +1116,12 @@ impl Screen {
                 state.widget.agent_retarget_run();
             }
             browser.live = Some(current);
+            state.widget.set_agent_target_lost(false);
         } else {
-            state
-                .widget
-                .set_error("Agent disappeared or changed identity; Focus is unavailable".into());
+            // Keep the original identity and cursor. Only a matching pane
+            // can restart delivery, even after the transient error is cleared.
+            state.widget.set_agent_target_lost(true);
+            self.schedule_palette_history_tick(client);
             return;
         }
         let missing = browser.live.as_ref().is_some_and(|a| a.run().is_none());
@@ -1132,6 +1148,7 @@ impl Screen {
             let next = browser
                 .history_scope
                 .as_ref()
+                .filter(|_| !browser.history.pinned)
                 .map(|_| browser.history.latest_received_revision.saturating_add(1));
             match &mut action {
                 HistoryAction::Run { from, query, .. } if query.is_empty() => *from = next,
@@ -1173,40 +1190,57 @@ impl Screen {
         })
     }
 
+    fn confirm_draft_exit(
+        state: &mut super::CommandPaletteState,
+        title: &str,
+        discard: Option<(String, &str)>,
+    ) {
+        state.agents.cancel();
+        state.agents.step += 1;
+        state
+            .widget
+            .push_view((1 << 63) + state.agents.step, "Unsent draft".into());
+        let mut form = Form::new(
+            "history-copy-draft".into(),
+            title.into(),
+            vec![],
+            "Copy draft and stay",
+            true,
+        );
+        if let Some((id, label)) = discard {
+            form.actions.push(FormAction {
+                id,
+                label: label.into(),
+                description: String::new(),
+            });
+        }
+        state.widget.open_form(form);
+    }
+
     fn focus_palette_agent(&mut self, client: ClientId, target: LiveAgent, discard: bool) {
-        let action = match self.live_agent_focus_action(&target) {
-            Ok(action) => action,
-            Err(message) => {
-                if let Some(state) = self.palette.command_palettes.get_mut(&client) {
-                    state.show_failure("Focus agent", message);
-                }
-                return;
-            },
-        };
+        let action = self.live_agent_focus_action(&target);
         let Some(state) = self.palette.command_palettes.get_mut(&client) else {
             return;
         };
         if !discard && state.widget.unsent_agent_prompt().is_some() {
-            state.agents.cancel();
-            state.agents.step += 1;
-            state
-                .widget
-                .push_view((1 << 63) + state.agents.step, "Unsent draft".into());
-            let mut form = Form::new(
-                "history-copy-draft".into(),
-                "Focus closes the palette and discards unsent drafts. Copy the most recent draft first?".into(),
-                vec![],
-                "Copy draft and stay",
-                true,
-            );
-            form.actions.push(FormAction {
-                id: "history-discard-focus".into(),
-                label: "Discard and focus".into(),
-                description: String::new(),
-            });
-            state.widget.open_form(form);
+            match action {
+                Ok(_) => Self::confirm_draft_exit(
+                    state,
+                    "Focus closes the palette and discards unsent drafts. Copy the most recent draft first?",
+                    Some(("history-discard-focus".into(), "Discard and focus")),
+                ),
+                Err(message) => Self::confirm_draft_exit(state, message, None),
+            }
             return;
         }
+        let action = match action {
+            Ok(action) => action,
+            Err(message) => {
+                state.show_failure("Focus agent", message);
+                self.schedule_palette_history_tick(client);
+                return;
+            },
+        };
         let (pane, tab) = (state.context.pane_id, state.context.tab_id);
         self.close_command_palette(client);
         self.dispatch_command_palette_action(pane, tab, action, client, "Focus agent".into());
@@ -1291,7 +1325,8 @@ impl Screen {
             return true;
         }
         if let Outcome::Submit { id, .. } = outcome
-            && matches!(id.as_str(), "history-copy-draft" | "history-discard-focus")
+            && (matches!(id.as_str(), "history-copy-draft" | "history-discard-focus")
+                || id.starts_with("history-discard-resume:"))
             && matches!(state.widget.form_values(), Some(("history-copy-draft", _)))
         {
             state.widget.back();
@@ -1302,7 +1337,8 @@ impl Screen {
                     .get(&state.context.tab_id)
                     .context("Original tab unavailable")
                     .and_then(|tab| {
-                        tab.copy_text_to_clipboard(
+                        tab.copy_text_to_client_clipboard(
+                            client,
                             state
                                 .widget
                                 .unsent_agent_prompt()
@@ -1317,6 +1353,21 @@ impl Screen {
                     Err(error) => state.widget.set_error(format!("Draft kept. {error:#}")),
                 }
                 self.refresh_palette_history(client, false);
+            } else if let Some(row) = id.strip_prefix("history-discard-resume:") {
+                // Resolve the exact action from the view that opened the form.
+                if let Some(action @ HistoryAction::Resume { .. }) = state
+                    .agents
+                    .browsers
+                    .get(&state.widget.view())
+                    .and_then(|browser| browser.rows.get(row))
+                    .cloned()
+                {
+                    self.request_palette_agent(client, AgentAction::History(action), vec![]);
+                } else {
+                    state
+                        .widget
+                        .set_error("Resume unavailable. Draft kept.".into());
+                }
             } else if let Some(live) = state
                 .agents
                 .browsers
@@ -1366,6 +1417,14 @@ impl Screen {
         };
         match &action {
             HistoryAction::Resume { .. } => {
+                if state.widget.unsent_agent_prompt().is_some() {
+                    Self::confirm_draft_exit(
+                        state,
+                        "Resume closes the palette and discards unsent drafts. Copy the most recent draft first?",
+                        Some((format!("history-discard-resume:{id}"), "Discard and resume")),
+                    );
+                    return true;
+                }
                 state.agents.cancel();
                 self.request_palette_agent(client, AgentAction::History(action), vec![])
             },

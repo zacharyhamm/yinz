@@ -691,6 +691,10 @@ impl CommandPalette {
             agent.header.usage = Some(usage);
         }
     }
+    pub fn open_loading_agent_reader(&mut self) {
+        self.frame
+            .open_agent(Default::default, agent::AgentView::loading_reader);
+    }
     pub fn open_agent_reader(&mut self, header: String, markdown: String, tool: String) {
         self.frame.open_agent(
             || yinz_bus::command_palette::HistoryHeader {
@@ -704,15 +708,22 @@ impl CommandPalette {
             |agent| agent.reader(header, markdown, tool),
         );
     }
+    pub fn set_agent_target_lost(&mut self, lost: bool) {
+        if let Some(agent) = self.frame.agent_mut() {
+            agent.target_lost = lost;
+        }
+    }
     pub fn agent_following(&self) -> bool {
-        self.frame.agent().is_some_and(|a| a.following)
+        self.frame
+            .agent()
+            .is_some_and(|a| a.following && !a.target_lost)
     }
     pub fn agent_prompt_text(&self) -> Option<String> {
         self.frame
             .agent()
             .and_then(|agent| agent.prompt_text().map(str::to_owned))
     }
-    /// Focus closes the whole stack, including drafts under a worker or tool view.
+    /// Focus and Resume close the whole stack, including drafts under a worker or tool view.
     pub fn unsent_agent_prompt(&self) -> Option<&str> {
         self.frames
             .iter()

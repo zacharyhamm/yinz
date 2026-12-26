@@ -43,6 +43,13 @@ impl Find {
         }
     }
 
+    pub(super) fn on_source(self, source: &str) -> Self {
+        let mut find = Self::new(source, 0);
+        find.input = self.input;
+        find.search();
+        find
+    }
+
     pub(super) fn insert_text(&mut self, text: &str) {
         self.input.insert_text(&one_line(text));
         self.search();
@@ -199,11 +206,34 @@ impl Find {
     }
 }
 
-// Find renders its own rows. The original document and section caches still
-// describe the pre-find width when Esc restores the old top row. Count content
-// within that section so soft wraps (which can drop spaces) don't move the reader.
+// Keep block boundaries alongside the cached rows. Match md::wrap spacing,
+// with compact blocks inside folded sections. Separators get their own anchor.
+pub(super) fn wrap_blocks(
+    blocks: &[MdBlock],
+    width: usize,
+    compact: bool,
+    lines: &mut Vec<MdLine>,
+    starts: &mut Vec<usize>,
+) {
+    if blocks.is_empty() {
+        starts.push(lines.len());
+        lines.push(MdLine::blank());
+    }
+    for (i, block) in blocks.iter().enumerate() {
+        if !compact && i > 0 && !(blocks[i - 1].compact && block.compact) {
+            starts.push(lines.len());
+            lines.push(MdLine::blank());
+        }
+        starts.push(lines.len());
+        lines.extend(md::render_block(block, width));
+    }
+}
+
+// Find renders its own rows. The original cache still describes the pre-find
+// width on Esc. Map within a single source block, ignoring soft-wrap spaces
+// and the dim prefixes and borders the Markdown renderer adds.
 struct Passage {
-    section: usize,
+    block: usize,
     characters: usize,
 }
 
@@ -211,18 +241,19 @@ impl Passage {
     fn length(line: &MdLine) -> usize {
         line.text
             .chars()
-            .filter(|c| !c.is_whitespace())
+            .zip(&line.styles)
+            .filter(|(c, style)| !c.is_whitespace() && !style.dim)
             .count()
             .max(1)
     }
 
     fn at(lines: &[MdLine], starts: &[usize], offset: usize) -> Self {
-        let section = starts
+        let block = starts
             .partition_point(|start| *start <= offset)
             .saturating_sub(1);
-        let first = starts.get(section).copied().unwrap_or(0);
+        let first = starts.get(block).copied().unwrap_or(0);
         Self {
-            section,
+            block,
             characters: lines
                 .iter()
                 .take(offset)
@@ -233,8 +264,8 @@ impl Passage {
     }
 
     fn row(mut self, lines: &[MdLine], starts: &[usize]) -> usize {
-        let start = starts.get(self.section).copied().unwrap_or(0);
-        let end = starts.get(self.section + 1).copied().unwrap_or(lines.len());
+        let start = starts.get(self.block).copied().unwrap_or(0);
+        let end = starts.get(self.block + 1).copied().unwrap_or(lines.len());
         for (row, line) in lines.iter().enumerate().take(end).skip(start) {
             let len = Self::length(line);
             if self.characters < len {
@@ -299,30 +330,32 @@ impl Reader {
             if self.width != Some(width) {
                 let passage = self
                     .width
-                    .map(|_| Passage::at(&self.lines, &self.starts, self.offset));
-                let folded = agent_proto::envelope::wrap_sections(
-                    self.section_blocks.iter().map(Vec::as_slice),
-                    width,
-                );
-                self.starts = folded.starts;
-                self.lines = folded.lines;
+                    .map(|_| Passage::at(&self.lines, &self.blocks_at, self.offset));
+                let mut lines = Vec::new();
+                let mut starts = Vec::with_capacity(self.sections.len());
+                self.blocks_at.clear();
+                for blocks in &self.section_blocks {
+                    starts.push(lines.len());
+                    wrap_blocks(blocks, width, true, &mut lines, &mut self.blocks_at);
+                }
+                self.lines = lines;
+                self.starts = starts;
                 self.width = Some(width);
                 if let Some(passage) = passage {
-                    self.offset = passage.row(&self.lines, &self.starts);
+                    self.offset = passage.row(&self.lines, &self.blocks_at);
                 }
             }
             &self.lines
         } else {
-            let passage = self
-                .document
-                .width
-                .filter(|old| *old != width)
-                .map(|_| Passage::at(&self.document.lines, &[], self.offset));
-            let lines = self.document.lines(width);
+            let passage =
+                self.document.width.filter(|old| *old != width).map(|_| {
+                    Passage::at(&self.document.lines, &self.document.blocks_at, self.offset)
+                });
+            self.document.lines(width);
             if let Some(passage) = passage {
-                self.offset = passage.row(lines, &[]);
+                self.offset = passage.row(&self.document.lines, &self.document.blocks_at);
             }
-            lines
+            &self.document.lines
         };
         self.offset = self.offset.min(wrapped.len().saturating_sub(page));
         for (row, line) in wrapped.iter().enumerate().skip(self.offset).take(page) {
@@ -340,7 +373,9 @@ impl Reader {
     pub(super) fn footer(&self, width: usize, page: usize, total: usize) -> MdLine {
         let mut hints = vec![];
         let escape = if let Some(find) = &self.find {
-            hints.push(if find.input.is_empty() {
+            hints.push(if self.loading {
+                "Loading…".into()
+            } else if find.input.is_empty() {
                 "Source".into()
             } else if find.matches.is_empty() && width < 15 {
                 "0/0".into()

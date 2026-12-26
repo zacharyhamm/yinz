@@ -2093,6 +2093,76 @@ fn web_agents_peer_controls_keep_wire_guard_and_retry_id_on_disconnect() {
 }
 
 #[test]
+fn web_agents_large_tool_group_fits_after_reader_enrichment() {
+    use agent_proto::agents::{rows, RunEntry, RunEntryKind};
+    use yinz_builtins::web_render;
+    use yinz_types::agent::tool_capture;
+    let (_dir, data) = data();
+    let revisions: Vec<u64> = (1..=30).collect();
+    let hook = json!({
+        "hook_event_name": "PostToolUse",
+        "tool_name": "shell",
+        "tool_response": "abc ".repeat(10_000),
+    })
+    .try_into()
+    .unwrap();
+    let capture = tool_capture::prepare("codex", &hook).unwrap();
+    assert_eq!(capture.output.as_ref().unwrap().text.len(), 40_000);
+    let entries: Vec<_> = revisions
+        .iter()
+        .map(|&revision| {
+            let mut tool = capture.clone();
+            tool.name = format!("command-{revision:02}");
+            rows::entry_mutation(
+                "group",
+                &yinz_types::internal_ids::HostId::new("test-host"),
+                &RunEntry {
+                    revision,
+                    created_at_ms: None,
+                    kind: RunEntryKind::ToolResult,
+                    text: tool.text(),
+                    worker_id: None,
+                    conversation_turn_id: None,
+                    event_id: None,
+                    tool: Some(tool),
+                },
+            )
+        })
+        .collect();
+    for batch in entries.chunks(5) {
+        data.plugin_data()
+            .apply(project_data::store::SHARED, batch)
+            .unwrap();
+    }
+    let reply = handle(
+        &json!({"op":"tools","run":"group","revisions":revisions}).to_string(),
+        true,
+        ClientId::new(1),
+        &ThreadSenders {
+            context: Some(crate::test_env::test_context()),
+            ..Default::default()
+        },
+        &data,
+    );
+    let enriched = web_render::enrich_reader(&reply["ok"], web_render::reader).unwrap();
+    assert!(enriched.to_string().len() <= 4 * 1024 * 1024);
+    for field in ["markdown", "tool", "html"] {
+        let text = enriched[field].as_str().unwrap();
+        assert!(text.contains("incomplete tool preview"));
+        for revision in &revisions {
+            assert!(
+                text.contains(&format!("command-{revision:02}")),
+                "{field} {revision}"
+            );
+        }
+    }
+    assert_eq!(
+        group_preview("a界b".into(), 3),
+        "a\n[incomplete tool preview]"
+    );
+}
+
+#[test]
 fn web_agents_archive_adapter_pages_ties_nulls_workers_search_tools_and_live_delivery() {
     use agent_proto::agents::{rows, AgentRun, RunEntry, RunEntryKind, RunOutcome};
     use yinz_types::plugin_data::REV_ABSENT;

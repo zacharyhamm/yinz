@@ -5106,8 +5106,17 @@ fn agent_info_focus_reports_success_when_focus_changes_or_is_already_set() {
 
 #[test]
 fn agent_info_keeps_missing_history_readable_and_rejects_replaced_identity() {
+    use base64::Engine;
     use yinz_types::agent::{AgentInfo, AgentSource, AgentState};
-    let mut screen = screen();
+    let mut screen = create_non_mirrored_screen(SIZE);
+    // The tab captures its senders at construction.
+    let receiver = screen_wired_to_server(&mut screen);
+    let (sender, plugins) = channels::unbounded();
+    screen.core.bus.senders.to_plugin = Some(SenderWithContext::new(sender));
+    new_tab(&mut screen, 1, TabId::new(0));
+    let other = ClientId::new(2);
+    screen.add_client(other).unwrap();
+    assert!(screen.core.tabs[&TabId::new(0)].has_connected_client(&other));
     let pane = PaneId::Terminal(TerminalId::new(1));
     let agent = AgentInfo {
         kind: "codex".into(),
@@ -5127,7 +5136,6 @@ fn agent_info_keeps_missing_history_readable_and_rejects_replaced_identity() {
         .get_mut(&TabId::new(0))
         .unwrap()
         .set_pane_agent(pane, Some(agent.clone()));
-    let receiver = screen_wired_to_server(&mut screen);
     let mut grid = grid_for_render_snapshot(SIZE);
     screen.with_pane(pane, |pane| {
         pane.update_name("shell");
@@ -5176,7 +5184,8 @@ fn agent_info_keeps_missing_history_readable_and_rejects_replaced_identity() {
     palette_key(&mut screen, BareKey::Enter);
     // Messages -> prompt -> Focus. A stale draft must not reach the replacement.
     palette_key(&mut screen, BareKey::Tab);
-    screen.command_palette_handles_input(&None, b"review changes", false, CLIENT);
+    let draft = "private\nsecond\nthird\nfourth\nfifth\nreview changes";
+    screen.command_palette_handles_input(&None, draft.as_bytes(), false, CLIENT);
     palette_key(&mut screen, BareKey::Enter);
     let refused = render_frame_into(&mut screen, &receiver, CLIENT, &mut grid);
     assert!(
@@ -5193,7 +5202,31 @@ fn agent_info_keeps_missing_history_readable_and_rejects_replaced_identity() {
     );
     screen.command_palette_handles_input(&enter, b"\r", false, CLIENT);
     let stale = render_frame_into(&mut screen, &receiver, CLIENT, &mut grid);
-    assert!(stale.contains("changed identity"), "{stale}");
+    assert!(
+        stale.contains("changed identity") && stale.contains("Copy draft and stay"),
+        "{stale}"
+    );
+    assert!(!stale.contains("Discard and focus"), "{stale}");
+    palette_key(&mut screen, BareKey::Down);
+    palette_key(&mut screen, BareKey::Enter);
+    let writes: Vec<_> = receiver
+        .try_iter()
+        .filter_map(|(instruction, _)| match instruction {
+            ServerInstruction::ClipboardUpdate(clients) => Some(clients),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(writes.len(), 1);
+    assert_eq!(writes[0].len(), 1);
+    let encoded = base64::engine::general_purpose::STANDARD.encode(draft);
+    assert!(writes[0][&CLIENT].contains(&format!("]52;c;{encoded}")));
+    assert_eq!(copied_text(&plugins), [draft]);
+    assert_eq!(
+        screen.palette.command_palettes[&CLIENT]
+            .widget()
+            .unsent_agent_prompt(),
+        Some(draft)
+    );
     screen.command_palette_handles_input(
         &Some(KeyWithModifier::new(BareKey::Esc)),
         b"\x1b",
@@ -5505,9 +5538,7 @@ fn history_typing_preserves_pending_hit_and_event_replies() {
                 break *request;
             }
         };
-        if matches!(action, HistoryAction::Hit { .. }) {
-            palette_key(&mut screen, BareKey::Char('/'));
-        }
+        palette_key(&mut screen, BareKey::Char('/'));
         palette_key(&mut screen, BareKey::Char('n'));
         assert!(request.active.load(Ordering::Acquire));
         screen.command_palette_handles_input(&None, b"eedle", false, CLIENT);
@@ -5526,7 +5557,7 @@ fn history_typing_preserves_pending_hit_and_event_replies() {
             }]),
             _ => HistoryReply::Reader {
                 header: "Event".into(),
-                markdown: "Loaded history content".into(),
+                markdown: "Loaded history content with needle".into(),
                 tool: String::new(),
             },
         };
@@ -5575,6 +5606,22 @@ fn history_typing_preserves_pending_hit_and_event_replies() {
         }
         assert!(loaded.contains("Loaded history content"), "{loaded}");
         assert!(!loaded.contains("Loading"), "{loaded}");
+        assert!(
+            loaded.contains("Find source") && loaded.contains("1/1"),
+            "{loaded}"
+        );
+        palette_key(&mut screen, BareKey::Char('x'));
+        let edited = render_frame_into(&mut screen, &receiver, CLIENT, &mut grid);
+        assert!(
+            edited.contains("needlex") && edited.contains("No matches"),
+            "{edited}"
+        );
+        palette_key(&mut screen, BareKey::Esc);
+        let restored = render_frame_into(&mut screen, &receiver, CLIENT, &mut grid);
+        assert!(
+            restored.contains("Loaded history content") && !restored.contains("Find source"),
+            "{restored}"
+        );
     }
 }
 
@@ -6502,18 +6549,27 @@ fn history_workers_picker_case(live: bool) {
     ));
     screen.plugin_palette_instruction(reply(
         &conversation,
-        history_run(vec![HistoryRow {
-            id: "event:2".into(),
-            label: "Worker message".into(),
-            description: String::new(),
-            action: HistoryAction::Event {
-                id: "run".into(),
-                revision: 2,
+        history_run(vec![
+            HistoryRow {
+                id: "resume".into(),
+                label: "Resume".into(),
+                description: String::new(),
+                action: HistoryAction::Resume { id: "run".into() },
             },
-        }]),
+            HistoryRow {
+                id: "event:2".into(),
+                label: "Worker message".into(),
+                description: String::new(),
+                action: HistoryAction::Event {
+                    id: "run".into(),
+                    revision: 2,
+                },
+            },
+        ]),
     ));
     let frame = render_frame_into(&mut screen, &receiver, CLIENT, &mut grid);
     assert!(frame.contains("Worker message"), "{frame}");
+    assert!(!frame.contains("Resume"), "{frame}");
     assert!(
         frame.contains("Worker bravo") && frame.contains("Read only"),
         "{frame}"
@@ -6649,6 +6705,11 @@ fn history_navigation_keeps_live_target_only_for_the_current_run() {
                 action: action.clone(),
             }]),
         ));
+        let previous = matches!(action, HistoryAction::Run { .. });
+        if previous {
+            palette_key(&mut screen, BareKey::Char('p'));
+            screen.command_palette_handles_input(&None, b"parent\ndraft", false, CLIENT);
+        }
         let position = palette_text_position(&mut screen, CLIENT, "Open history");
         screen.command_palette_handles_mouse(&MouseEvent::new_left_press_event(position), CLIENT);
         screen.command_palette_handles_mouse(&MouseEvent::new_left_release_event(position), CLIENT);
@@ -6658,6 +6719,15 @@ fn history_navigation_keeps_live_target_only_for_the_current_run() {
                 rows: vec![],
                 status: String::new(),
             }
+        } else if previous {
+            history_run(vec![HistoryRow {
+                id: "resume".into(),
+                label: "Resume".into(),
+                description: String::new(),
+                action: HistoryAction::Resume {
+                    id: "previous".into(),
+                },
+            }])
         } else {
             history_run(vec![])
         };
@@ -6673,6 +6743,37 @@ fn history_navigation_keeps_live_target_only_for_the_current_run() {
                 view,
                 generation,
             });
+        }
+        if previous {
+            palette_key(&mut screen, BareKey::Tab);
+            palette_key(&mut screen, BareKey::Tab);
+            for choice in [None, Some(BareKey::Down), Some(BareKey::Up)] {
+                palette_key(&mut screen, BareKey::Enter);
+                let warning = render_frame_into(&mut screen, &receiver, CLIENT, &mut grid);
+                assert!(
+                    warning.contains("Copy draft and stay")
+                        && warning.contains("Discard and resume"),
+                    "{warning}"
+                );
+                if let Some(key) = choice {
+                    palette_key(&mut screen, key);
+                }
+                palette_key(&mut screen, BareKey::Enter);
+                assert_eq!(
+                    screen.palette.command_palettes[&CLIENT]
+                        .widget()
+                        .unsent_agent_prompt(),
+                    Some("parent\ndraft")
+                );
+                if choice == Some(BareKey::Up) {
+                    assert!(
+                        matches!(next().action, AgentAction::History(HistoryAction::Resume { id }) if id == "previous")
+                    );
+                } else {
+                    assert!(!requests.try_iter().any(|(instruction, _)| matches!(instruction,
+                        PluginInstruction::PaletteAgent(request) if matches!(request.action, AgentAction::History(HistoryAction::Resume { .. })))));
+                }
+            }
         }
         if keeps_live {
             let poll = next();
@@ -6863,6 +6964,106 @@ fn history_tool_activity_search_restores_range_and_cursor() {
             .plugin_palette_instruction(reply(&restored, history_page_rows(31..=59, false, None)));
         let frame = render_frame_into(&mut screen, &receiver, CLIENT, &mut grid);
         assert!(frame.contains("Event 59"), "{frame}");
+    }
+}
+
+#[test]
+fn history_latest_from_archived_hit_can_backfill_the_whole_conversation() {
+    use yinz_bus::command_palette::{
+        AgentAction, AgentReply, HistoryAction, HistoryRow, Instruction,
+    };
+    use yinz_types::agent::history::Cursor;
+
+    let mut screen = screen();
+    let (tx, requests) = channels::unbounded();
+    screen.core.bus.senders.to_plugin = Some(SenderWithContext::new(tx));
+    let receiver = screen_wired_to_server(&mut screen);
+    let mut grid = grid_for_render_snapshot(SIZE);
+    screen.toggle_command_palette(CLIENT);
+    screen.open_palette_history(
+        CLIENT,
+        None,
+        Some(HistoryAction::Hit {
+            id: "run".into(),
+            revision: 50,
+        }),
+    );
+    let page = |before: Option<u64>| HistoryAction::Conversation {
+        id: "run".into(),
+        worker: None,
+        before: before.map(|revision| Cursor {
+            created_at_ms: None,
+            revision,
+        }),
+        after_revision: None,
+    };
+    // The hit stops at 50. Latest begins at 101, with two pages in between.
+    for (label, first, last) in [
+        ("", 21, 50),
+        ("Latest / Refresh", 101, 130),
+        ("Load earlier messages", 71, 100),
+        ("Load earlier messages", 41, 70),
+        ("Load earlier messages", 11, 40),
+        ("Load earlier messages", 1, 10),
+    ] {
+        if !label.is_empty() {
+            let position = palette_text_position(&mut screen, CLIENT, label);
+            screen
+                .command_palette_handles_mouse(&MouseEvent::new_left_press_event(position), CLIENT);
+            screen.command_palette_handles_mouse(
+                &MouseEvent::new_left_release_event(position),
+                CLIENT,
+            );
+        }
+        let request = loop {
+            let (instruction, _) = requests.recv_timeout(Duration::from_secs(5)).unwrap();
+            if let PluginInstruction::PaletteAgent(request) = instruction {
+                break request;
+            }
+        };
+        let mut rows = history_page_rows(first..=last, first > 1, None);
+        match &request.action {
+            AgentAction::History(HistoryAction::Hit { revision: 50, .. }) if label.is_empty() => {
+                rows.push(HistoryRow {
+                    id: "context".into(),
+                    label: String::new(),
+                    description: String::new(),
+                    action: page(Some(51)),
+                });
+            },
+            AgentAction::History(HistoryAction::Conversation { before, .. }) => {
+                assert_eq!(
+                    before.as_ref().map(|c| c.revision),
+                    (last < 130).then_some(last + 1)
+                );
+            },
+            other => panic!("unexpected request {other:?}"),
+        }
+        rows.push(HistoryRow {
+            id: "latest".into(),
+            label: "Latest / Refresh".into(),
+            description: String::new(),
+            action: page(None),
+        });
+        screen.plugin_palette_instruction(Instruction::AgentReply {
+            client: CLIENT,
+            opening: request.opening,
+            step: request.step,
+            reply: Ok(AgentReply::History(history_run(rows))),
+        });
+        let frame = render_frame_into(&mut screen, &receiver, CLIENT, &mut grid);
+        assert_eq!(
+            screen.palette.command_palettes[&CLIENT]
+                .widget()
+                .agent_first_revision(),
+            Some(first)
+        );
+        if first == 1 {
+            assert!(
+                frame.contains("130/130") && !frame.contains("Load earlier messages"),
+                "{frame}"
+            );
+        }
     }
 }
 
@@ -7297,7 +7498,41 @@ fn history_opens_at_tail_and_polls_before_explicit_backfill_preserving_manual_sc
     assert!(frame.contains("Event 79"), "{frame}");
     assert!(frame.contains("Load earlier messages"), "{frame}");
     assert!(!frame.contains("Loading history"), "{frame}");
+    let pane = PaneId::Terminal(TerminalId::new(1));
+    let original = screen
+        .live_palette_agents()
+        .pop()
+        .unwrap()
+        .pane
+        .process
+        .agent
+        .unwrap();
+    let mut replacement = original.clone();
+    replacement.session_id = Some("replacement".into());
+    screen
+        .get_active_tab_mut(CLIENT)
+        .unwrap()
+        .set_pane_agent(pane, Some(replacement));
     screen.plugin_palette_instruction(tick);
+    for key in [BareKey::Char('?'), BareKey::Esc, BareKey::End] {
+        palette_key(&mut screen, key);
+    }
+    let offline = render_frame_into(&mut screen, &receiver, CLIENT, &mut grid);
+    assert!(
+        offline.contains("Offline · Retrying") && !offline.contains("Following"),
+        "{offline}"
+    );
+    assert!(!screen.palette.command_palettes[&CLIENT]
+        .widget()
+        .agent_following());
+    let retry = next_tick();
+    assert!(!rx.try_iter().any(|(instruction, _)| matches!(instruction,
+        PluginInstruction::PaletteAgent(request) if matches!(request.action, AgentAction::History(_)))));
+    screen
+        .get_active_tab_mut(CLIENT)
+        .unwrap()
+        .set_pane_agent(pane, Some(original));
+    screen.plugin_palette_instruction(retry);
     let latest = next();
     assert!(matches!(
         latest.action,
@@ -7326,7 +7561,7 @@ fn history_opens_at_tail_and_polls_before_explicit_backfill_preserving_manual_sc
     assert!(frame.contains("Event 109"), "{frame}");
     assert!(frame.contains("Load earlier messages"), "{frame}");
 
-    palette_key(&mut screen, BareKey::Tab);
+    // End above already moved focus from Search to Messages.
     palette_key(&mut screen, BareKey::Up);
     let before = render_frame_into(&mut screen, &receiver, CLIENT, &mut grid);
     screen.plugin_palette_instruction(next_tick());

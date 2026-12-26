@@ -3,7 +3,7 @@ use super::*;
 use std::ops::Range;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use yinz_bus::command_palette::{HistoryEvent, HistoryHeader};
-use yinz_tile_markdown::{self as md, MdBlock, MdLine, MdStyle, Options};
+use yinz_tile_markdown::{self as md, MdBlock, MdLine, MdStyle};
 use yinz_types::structured_render::ButtonCell;
 
 #[path = "command_palette_reader.rs"]
@@ -20,6 +20,7 @@ struct Document {
     blocks: Vec<MdBlock>,
     width: Option<usize>,
     lines: Vec<MdLine>,
+    blocks_at: Vec<usize>,
 }
 impl Document {
     fn markdown(text: &str) -> Self {
@@ -27,6 +28,7 @@ impl Document {
             blocks: md::parse(text),
             width: None,
             lines: vec![],
+            blocks_at: vec![],
         }
     }
     fn literal(text: &str, code: bool) -> Self {
@@ -48,15 +50,22 @@ impl Document {
             }],
             width: None,
             lines: vec![],
+            blocks_at: vec![],
         }
     }
     fn lines(&mut self, width: usize) -> &[MdLine] {
         if self.width != Some(width) {
-            self.lines = if width == 0 {
-                vec![]
-            } else {
-                md::wrap(&self.blocks, width, Options::default())
-            };
+            self.lines.clear();
+            self.blocks_at.clear();
+            if width > 0 {
+                reader::wrap_blocks(
+                    &self.blocks,
+                    width,
+                    false,
+                    &mut self.lines,
+                    &mut self.blocks_at,
+                );
+            }
             self.width = Some(width);
         }
         &self.lines
@@ -70,6 +79,7 @@ struct Reader {
     header: String,
     source: String,
     find: Option<reader::Find>,
+    loading: bool,
     document: Document,
     offset: usize,
     sections: Vec<agent_proto::envelope::Section>,
@@ -77,6 +87,7 @@ struct Reader {
     fold: usize,
     width: Option<usize>,
     lines: Vec<MdLine>,
+    blocks_at: Vec<usize>,
     starts: Vec<usize>,
     raw: bool,
     other_offset: usize,
@@ -96,6 +107,7 @@ impl Reader {
             header,
             source,
             find: None,
+            loading: false,
             document,
             offset: 0,
             sections,
@@ -103,6 +115,7 @@ impl Reader {
             fold: 0,
             width: None,
             lines: vec![],
+            blocks_at: vec![],
             starts: vec![],
             raw: false,
             other_offset: 0,
@@ -143,12 +156,14 @@ pub(super) struct AgentView {
     status: String,
     selected: usize,
     focus: Focus,
+    action_covered: bool,
     search_expanded: bool,
     prompt: TextInput,
     prompt_width: usize,
     prompt_column: Option<usize>,
     prompt_available: bool,
     pub following: bool,
+    pub target_lost: bool,
     pub newest: bool,
     anchor: Option<(u64, usize)>,
     reveal: bool,
@@ -258,12 +273,14 @@ impl AgentView {
             status: String::new(),
             selected: 0,
             focus: Focus::Search,
+            action_covered: false,
             search_expanded: false,
             prompt: TextInput::default(),
             prompt_width: 0,
             prompt_column: None,
             prompt_available: false,
             following: true,
+            target_lost: false,
             newest: true,
             anchor: None,
             reveal: true,
@@ -310,7 +327,10 @@ impl AgentView {
         .into();
     }
     pub fn history_failed(&mut self) {
-        if self.events.is_empty() {
+        if let Some(reader) = self.reader.as_mut().filter(|reader| reader.loading) {
+            reader.header = "Event unavailable".into();
+            reader.loading = false;
+        } else if self.events.is_empty() {
             self.status = "History unavailable".into();
         }
     }
@@ -428,6 +448,16 @@ impl AgentView {
         self.anchor = None;
         self.reveal = true;
     }
+    pub fn loading_reader(&mut self) {
+        let mut reader = Reader::new(
+            "Loading…".into(),
+            String::new(),
+            Document::literal("", false),
+            vec![],
+        );
+        reader.loading = true;
+        self.reader = Some(reader);
+    }
     pub fn reader(&mut self, header: String, mut markdown: String, tool: String) {
         let sections = if header == "prompt" {
             agent_proto::envelope::sections(&markdown)
@@ -452,7 +482,13 @@ impl AgentView {
         if markdown.contains('\t') {
             markdown = markdown.replace('\t', " ");
         }
-        self.reader = Some(Reader::new(header, markdown, document, sections));
+        let mut reader = Reader::new(header, markdown, document, sections);
+        if let Some(pending) = self.reader.take().filter(|r| r.loading)
+            && let Some(find) = pending.find
+        {
+            reader.find = Some(find.on_source(&reader.source));
+        }
+        self.reader = Some(reader);
     }
     pub fn back(&mut self, input: &mut TextInput) -> bool {
         if let Some(reader) = &mut self.reader
@@ -636,7 +672,9 @@ impl AgentView {
                 }
             },
             Focus::Action(index) => match bare {
-                BareKey::Enter | BareKey::Char(' ') if key.has_no_modifiers() => {
+                BareKey::Enter | BareKey::Char(' ')
+                    if key.has_no_modifiers() && !self.action_covered =>
+                {
                     return self.activate_action(index)
                 },
                 BareKey::Left | BareKey::Up => self.focus = Focus::Action(index.saturating_sub(1)),
@@ -786,9 +824,13 @@ impl AgentView {
         };
         // Even constrained windows keep a message visible; larger windows reserve three.
         let message_rows = if height >= 10 { 3 } else { 1 };
+        // At action focus, give the selected button the last row before
+        // reserving a header or (at one row high) a message.
+        let minimum = usize::from(matches!(self.focus, Focus::Action(_)) && height > 0);
         let action_rows = buttons.len().min(
             height
-                .saturating_sub(footer + search_rows + prompt_rows + separator + message_rows + 1),
+                .saturating_sub(footer + search_rows + prompt_rows + separator + message_rows + 1)
+                .max(minimum),
         );
         Plan {
             height,
@@ -866,6 +908,7 @@ impl AgentView {
                 " Agent info ".into()
             },
         };
+        self.action_covered = matches!(self.focus, Focus::Action(_)) && !plan.reader;
         if plan.height == 0 || plan.width == 0 {
             return layout;
         }
@@ -1133,6 +1176,8 @@ impl AgentView {
             layout.selected.push(false);
         }
         layout.show_message(message);
+        // The first key dismisses a notice covering the focused action.
+        self.action_covered &= !layout.widgets.iter().any(|widget| widget.focused);
         layout
     }
 }
@@ -1180,7 +1225,7 @@ fn button_rows(actions: &[Entry], width: usize, arrow_fonts: bool) -> Vec<Button
     for (index, action) in actions.iter().enumerate() {
         let chrome = if arrow_fonts { 4 } else { 2 };
         let label = plain_text(&action.label);
-        let button = if width < chrome {
+        let button = if width <= chrome {
             MdLine::plain(take_columns(&label, width))
         } else {
             let label = take_columns(&label, width - chrome);
