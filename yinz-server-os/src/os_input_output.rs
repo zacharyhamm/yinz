@@ -1393,6 +1393,16 @@ fn check_bubblewrap_launch(
     Err(anyhow!("Bubblewrap agent environments require Linux"))
 }
 
+impl ServerOsInputOutput {
+    fn theme_foreground_pid(&self, terminal_id: TerminalId, child_pid: ProcessId) -> u32 {
+        self.pty_backend
+            .tcgetpgrp(terminal_id)
+            .and_then(|pid| u32::try_from(pid).ok())
+            .filter(|pid| *pid > 0)
+            .unwrap_or(child_pid.get())
+    }
+}
+
 impl SupervisorThemeHooks for ServerOsInputOutput {
     fn retain_agent_theme(
         &self,
@@ -1401,17 +1411,30 @@ impl SupervisorThemeHooks for ServerOsInputOutput {
     ) -> Result<()> {
         self.pty_backend.retain_agent_theme(terminal_id, event)
     }
+    fn poll_agent_theme(
+        &self,
+        terminal_id: TerminalId,
+        child_pid: Option<ProcessId>,
+    ) -> Option<Option<yinz_types::agent::theme::DetectedAgentTheme>> {
+        if let Some(theme) = self.pty_backend.take_resolved_theme(terminal_id) {
+            return Some(Some(theme));
+        }
+        let Some(child_pid) = child_pid else {
+            return self.pty_backend.take_remote_theme_change(terminal_id);
+        };
+        let pid = self.theme_foreground_pid(terminal_id, child_pid);
+        let mut detectors = self.detected_themes.lock().ok()?;
+        let detector = detectors.entry(terminal_id).or_default();
+        detector
+            .needs_poll(pid)
+            .then(|| detector.poll(Some(pid), yinz_process::agent_theme::ExecutionTarget::Local))
+    }
     fn detected_agent_theme(
         &self,
         terminal_id: TerminalId,
         child_pid: ProcessId,
     ) -> Option<yinz_types::agent::theme::DetectedAgentTheme> {
-        let pid = self
-            .pty_backend
-            .tcgetpgrp(terminal_id)
-            .and_then(|pid| u32::try_from(pid).ok())
-            .filter(|pid| *pid > 0)
-            .unwrap_or(child_pid.get());
+        let pid = self.theme_foreground_pid(terminal_id, child_pid);
         self.detected_themes
             .lock()
             .ok()?

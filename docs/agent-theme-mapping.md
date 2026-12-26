@@ -1,11 +1,18 @@
 # Agent colors
 
 `agent_theme_mapping "semantic"` is the default. Managed Claude and Codex
-launches capture their source palette on the execution host, after environment
-and working-directory setup. Claude and Codex started directly in a terminal are
-also themed automatically, without shell wrappers or reporting hooks. Foreground
-process observation reserves a new output interval, then resolves its palette in
-a background worker on that process's execution host (including remote brokers).
+launches mark the start of agent output before spawning the UI. The UI starts
+while a worker checks the provider version and resolves the palette on the
+execution host. Until then the pane shows the application's original colors.
+Once the palette arrives, Yinz repaints early output and preserves any terminal
+color replies Codex already received. If the agent exits first, Yinz cancels
+the lookup.
+
+Claude and Codex started directly in a terminal are also themed automatically,
+without shell wrappers or reporting hooks. Yinz checks for foreground group
+changes and completed lookups every 100 ms, with a full command check once
+per second to catch changes under the same PID. A foreground agent gets its
+own background worker on the execution host, including on remote brokers.
 Resolution uses the agent's executable, arguments, environment and working directory;
 if these cannot be recovered, its original colors remain. Filesystem namespaces
 that cannot be resolved safely are skipped. Reporting hooks can be disabled independently.
@@ -31,9 +38,11 @@ Resolution errors never prevent a launch. The launcher supervises the provider,
 preserving exit status, signals, and foreground terminal stop/resume behavior.
 
 Start/end events carry protocol version 1 and a unique launch ID. Duplicate starts
-are idempotent; a stale end cannot clear a newer launch. Matching end and dedicated
-pane teardown clear active metadata. PTY events work over local and remote sessions;
-supervisor retention is best effort. Remote palette observation and retention use
+are idempotent. A stale end or palette reply cannot replace a newer launch.
+Supervised panes request the resolved palette over the control channel after
+processing the start marker, keeping the reply separate from the application's
+terminal byte stream. Unsupervised panes use a terminal escape sequence.
+A matching end or pane teardown clears active metadata. Remote palette observation and retention use
 broker protocol version 9, requiring matching local and remote Yinz versions.
 
 Palette ownership is stored in compact column spans alongside the original cells.
@@ -72,7 +81,10 @@ ignored.
   rainbow colors pass through unless they share a mapped source color.
 - Codex CLI **0.162.1**: the pinned provider's read-only `config/read` API resolves
   machine policy, trusted project layers, environment roots and CLI TOML
-  overrides. The pinned v2 profile file's theme is inserted below enabled
+  overrides. Bridged launches reuse the UI's backend after worktree trust
+  setup. CLI configuration overrides require a separate reader, which also
+  serves as a fallback if the bridge lookup fails. The pinned v2 profile
+  file's theme is inserted below enabled
   project and session layers. Profiles changing discovery/policy are unavailable.
   The two-face 0.5.1 palettes, six model palettes, custom `.tmTheme` scopes and
   fixed status/diff colors are supported. Successful foreground/background

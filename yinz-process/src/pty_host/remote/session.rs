@@ -668,7 +668,12 @@ impl PaneSession {
         self.git_probe.lock().ok().and_then(|p| p.clone())
     }
 
-    /// End the pane. The only thing that does.
+    pub(super) fn take_resolved_theme(
+        &self,
+    ) -> Option<yinz_types::agent::theme::DetectedAgentTheme> {
+        self.handle.try_lock().ok()?.take_resolved_theme()
+    }
+
     pub fn retain_agent_theme(
         &self,
         event: yinz_types::agent::theme::AgentThemeEvent,

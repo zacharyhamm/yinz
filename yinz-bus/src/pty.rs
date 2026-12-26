@@ -501,6 +501,7 @@ pub enum PtyInstruction {
         cwd: String,
         response_channel: crossbeam::channel::Sender<GetPaneGitProbeResponse>,
     },
+    PollAgentThemes,
     UpdateAndReportCwds,
     NotifyCwdFromOsc7(TerminalId, PathBuf),
     Exit,

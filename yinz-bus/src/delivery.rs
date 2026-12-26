@@ -409,6 +409,7 @@ impl PtyInstruction {
             | Self::GetPaneCwd { .. }
             | Self::GetPanesMetadata { .. }
             | Self::GetPaneGitProbe { .. }
+            | Self::PollAgentThemes
             | Self::UpdateAndReportCwds
             | Self::NotifyCwdFromOsc7(..)
             | Self::Exit => Delivery::BestEffort,

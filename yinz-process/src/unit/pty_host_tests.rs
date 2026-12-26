@@ -574,6 +574,7 @@ fn host_with_process_group(member_script: &str) -> (TestHost, PathBuf, GroupProc
     );
     let (session, event_rx, wake_rx) = session_with_child(leader.child.take().unwrap());
     let mut ctx = HostContext {
+        requested_theme: None,
         previous_sessions: Some(vec![]),
         sockets: yinz_runtime::RuntimePaths::from_process()
             .unwrap()
@@ -1497,6 +1498,7 @@ fn failed_attach_preserves_owner_output_and_loss_count_for_retry() {
     let pty = openpty(None, None).unwrap();
     let (_reaped_tx, child_reaped) = mpsc::channel();
     let mut ctx = HostContext {
+        requested_theme: None,
         previous_sessions: Some(vec![]),
         sockets: yinz_runtime::RuntimePaths::from_process()
             .unwrap()
@@ -3606,4 +3608,60 @@ async fn bubblewrap_question_uses_read_only_supervisor_mount() {
     assert!(query(Some(&submission))["error"].is_string());
     host.send(&ServerToHostMsg::Terminate);
     host.join();
+}
+
+#[test]
+fn managed_agent_theme_replies_when_both_resolution_and_subscription_arrive() {
+    use yinz_types::agent::theme::*;
+    for early in [true, false] {
+        let (mut host, _, socket) = TestHost::start();
+        let socket = socket.unwrap();
+        let (_, _master) = host.spawn(sh("read line"));
+        let report = |event: AgentThemeEvent| {
+            let mut stream = UnixStream::connect(&socket).unwrap();
+            stream.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+            let report = if event.snapshot.as_ref().unwrap().is_detection_pending() {
+                ServerToHostMsg::AgentTheme(event)
+            } else {
+                ServerToHostMsg::ResolveAgentTheme(event)
+            };
+            write_msg(&mut stream, &report).unwrap();
+            assert!(matches!(
+                read_msg::<HostToServerMsg, _>(&mut stream).unwrap(),
+                Some(HostToServerMsg::Status(_))
+            ));
+        };
+        let pending = AgentThemeEvent {
+            version: EVENT_VERSION,
+            launch_id: "managed".into(),
+            snapshot: Some(AgentThemeSnapshot::pending("codex")),
+        };
+        let mut resolved = pending.clone();
+        let snapshot = resolved.snapshot.as_mut().unwrap();
+        snapshot.availability = Availability::Available;
+        snapshot.theme = "dracula".into();
+        if early {
+            report(pending.clone());
+            report(resolved.clone());
+        }
+        host.send(&ServerToHostMsg::AgentTheme(pending.clone()));
+        if !early {
+            report(pending.clone());
+            report(resolved.clone());
+        }
+        let HostToServerMsg::ResolvedAgentTheme(launch) = host.recv() else {
+            panic!("missing managed theme reply");
+        };
+        assert_eq!(launch.launch_id, pending.launch_id);
+        assert_eq!(Some(&launch.snapshot), resolved.snapshot.as_ref());
+        let mut stale = resolved;
+        stale.launch_id = "previous".into();
+        report(stale);
+        host.send(&ServerToHostMsg::AgentTheme(pending));
+        assert!(
+            matches!(host.recv(), HostToServerMsg::ResolvedAgentTheme(active) if active == launch)
+        );
+        host.send(&ServerToHostMsg::Terminate);
+        host.join();
+    }
 }

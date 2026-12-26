@@ -113,6 +113,7 @@ pub struct RemoteConn {
     /// [`Self::return_unread`].
     unread: Mutex<Vec<u8>>,
     status: Mutex<RemoteStatus>,
+    theme_changed: AtomicBool,
     /// `Some(status)` once the broker has reported the child exiting. This is
     /// the *only* thing that means the pane is over — a transport failure must
     /// never be read that way.
@@ -172,6 +173,7 @@ impl RemoteConn {
             outbound_ready: tokio::sync::Notify::new(),
             unread: Mutex::new(Vec::new()),
             status: Mutex::new(RemoteStatus::default()),
+            theme_changed: AtomicBool::new(false),
             child_exit: Mutex::new(None),
             git_probe: Mutex::new(None),
             git_probe_target: Mutex::new(None),
@@ -644,8 +646,19 @@ impl RemoteConn {
 
     pub fn set_status(&self, status: RemoteStatus) {
         if let Ok(mut slot) = self.status.lock() {
+            if slot.detected_theme != status.detected_theme {
+                self.theme_changed.store(true, Ordering::Release);
+            }
             *slot = status;
         }
+    }
+
+    pub fn take_theme_change(
+        &self,
+    ) -> Option<Option<yinz_types::agent::theme::DetectedAgentTheme>> {
+        self.theme_changed
+            .swap(false, Ordering::AcqRel)
+            .then(|| self.status().detected_theme)
     }
 
     pub fn status(&self) -> RemoteStatus {

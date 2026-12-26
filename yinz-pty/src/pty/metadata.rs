@@ -516,6 +516,23 @@ impl Pty {
             .send_to_screen(ScreenInstruction::UpdateDetectedAgentTheme(id, state));
     }
 
+    pub(crate) fn poll_agent_themes(&mut self) {
+        let Some(os) = self.bus.os_input.as_ref() else {
+            return;
+        };
+        let changes: Vec<_> = self
+            .id_to_child_pid
+            .iter()
+            .map(|(id, pid)| (*id, Some(*pid)))
+            .chain(os.remote_pane_ids().into_iter().map(|id| (id, None)))
+            .filter(|(id, _)| !self.reruns.contains_key(id))
+            .filter_map(|(id, pid)| os.poll_agent_theme(id, pid).map(|state| (id, state)))
+            .collect();
+        for (id, state) in changes {
+            self.report_detected_theme(id, state);
+        }
+    }
+
     pub(crate) fn update_and_report_cwds(&mut self) {
         use std::sync::atomic::Ordering;
 

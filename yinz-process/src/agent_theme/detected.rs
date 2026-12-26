@@ -42,6 +42,12 @@ impl Detector {
         self.retained = Some(launch);
     }
 
+    /// Between full command scans, only inspect a new foreground group or
+    /// revalidate an identity with an outstanding resolution.
+    pub fn needs_poll(&self, pid: u32) -> bool {
+        self.pending.is_some() || self.identity.as_ref().map(|id| id.pid) != Some(pid)
+    }
+
     /// Probe even idle panes: exit and foreground changes need no output to be observable.
     pub fn poll(
         &mut self,
@@ -98,12 +104,16 @@ impl Detector {
                     },
                 }
             }
-        }
-        if let Some(receiver) = &self.pending {
+        } else if let Some(receiver) = &self.pending {
+            // Publish the pending interval first, even if the worker ran immediately.
             match receiver.try_recv() {
                 Ok(snapshot) => {
                     if let Some(state) = &mut self.state {
-                        state.snapshot = snapshot;
+                        if snapshot.is_none() {
+                            self.state = None;
+                        } else {
+                            state.snapshot = snapshot;
+                        }
                     }
                     self.pending = None;
                 },
@@ -216,6 +226,17 @@ impl Detector {
                             ))
                         })
                         .collect();
+                    // A managed launcher is already resolving the invocation with
+                    // its original arguments (before the Codex bridge adds --remote).
+                    if let Some(parent) = p.parent()
+                        && environment
+                            .get(std::ffi::OsStr::new(super::MANAGED_PARENT))
+                            .is_some_and(|pid| {
+                                pid == std::ffi::OsStr::new(&parent.as_u32().to_string())
+                            })
+                    {
+                        return Ok(None);
+                    }
                     if !environment.contains_key(std::ffi::OsStr::new("HOME")) {
                         bail!("agent environment is unavailable");
                     }

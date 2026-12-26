@@ -843,6 +843,29 @@ impl UnixPtyBackend {
         Ok(())
     }
 
+    pub fn take_remote_theme_change(
+        &self,
+        terminal_id: TerminalId,
+    ) -> Option<Option<yinz_types::agent::theme::DetectedAgentTheme>> {
+        self.terminal_id_to_transport
+            .lock()
+            .ok()?
+            .get(&terminal_id)?
+            .remote()?
+            .take_theme_change()
+    }
+
+    pub fn take_resolved_theme(
+        &self,
+        terminal_id: TerminalId,
+    ) -> Option<yinz_types::agent::theme::DetectedAgentTheme> {
+        self.terminal_id_to_host
+            .try_lock()
+            .ok()?
+            .get(&terminal_id)?
+            .take_resolved_theme()
+    }
+
     pub fn retain_agent_theme(
         &self,
         terminal_id: TerminalId,

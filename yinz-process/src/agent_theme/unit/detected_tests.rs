@@ -14,6 +14,9 @@ struct Fixture {
 }
 impl Fixture {
     fn new(redirected: bool) -> Self {
+        Self::start(redirected, false)
+    }
+    fn start(redirected: bool, managed: bool) -> Self {
         let root = tempfile::tempdir().unwrap();
         let script = root.path().join("claude");
         yinz_test_support::write_warm_script(&script,
@@ -37,6 +40,9 @@ impl Fixture {
             } else {
                 Stdio::from(pty.slave.try_clone().unwrap())
             });
+        if managed {
+            command.env(super::super::MANAGED_PARENT, std::process::id().to_string());
+        }
         let mut child = command.spawn().unwrap();
         let ready = yinz_test_support::Watched::new(false);
         let observed = ready.clone();
@@ -117,6 +123,21 @@ fn execution_host_context_and_launch_identity_survive_idle_polling() {
         .poll(Some(fixture.child.id()), ExecutionTarget::Remote)
         .unwrap();
     assert_ne!(resumed.launch_id, state.launch_id);
+}
+
+#[test]
+fn managed_child_is_not_probed_again() {
+    let fixture = Fixture::start(false, true);
+    let mut detector = Detector::default();
+    let pid = fixture.child.id();
+    assert!(detector.needs_poll(pid));
+    detector.poll(Some(pid), ExecutionTarget::Local);
+    let receiver = detector.pending.take().unwrap();
+    assert!(receiver
+        .recv_timeout(Duration::from_secs(20))
+        .unwrap()
+        .is_none());
+    assert!(!detector.needs_poll(pid));
 }
 
 #[test]

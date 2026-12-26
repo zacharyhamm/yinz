@@ -41,6 +41,8 @@ pub enum ServerToHostMsg {
     /// Named-socket reports start/end launches; attached control-channel reports
     /// update snapshots only for the active launch.
     AgentTheme(yinz_types::agent::theme::AgentThemeEvent),
+    /// Named socket only. A delayed resolution must never start a launch.
+    ResolveAgentTheme(yinz_types::agent::theme::AgentThemeEvent),
     Hello {
         protocol_version: u32,
         yinz_version: String,
@@ -175,6 +177,9 @@ pub enum HostToServerMsg {
     /// it — an external `kill -CONT` clears the pane's suspended state too.
     ChildContinued,
     Status(HostStatus),
+    /// Only sent after the attached screen requests a pending managed launch
+    /// via AgentTheme. Older clients never opt in.
+    ResolvedAgentTheme(yinz_types::agent::theme::AgentThemeLaunch),
     Relabelled,
     TerminationComplete {
         terminated: bool,

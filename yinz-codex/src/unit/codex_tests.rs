@@ -176,6 +176,13 @@ fn launcher_forwards_its_directory_unless_overridden_or_bypassed() {
                     let result = match request["method"].as_str().unwrap() {
                         "initialize" => json!({}),
                         "initialized" => continue,
+                        "config/read" if request["params"]["cwd"].is_string() => {
+                            assert!(marker.exists(), "theme lookup preceded trust registration");
+                            let gate = marker.with_extension("ready");
+                            std::fs::read_to_string(gate).unwrap();
+                            std::fs::write(marker.with_extension("resolved"), "dracula").unwrap();
+                            json!({"config":{"tui":{"theme":"dracula"}},"layers":[]})
+                        },
                         "config/read" => {
                             if mode == "malformed" {
                                 std::fs::write(&marker, "failed").unwrap();
@@ -329,20 +336,7 @@ if [ "$1" = app-server ]; then
         export YINZ_TEST_TRUST_SOCKET="${3#unix://}"
         exec "$YINZ_TEST_TRUST_EXE" --exact "$YINZ_TEST_TRUST_TEST" --nocapture
     fi
-    if [ "$YINZ_TEST_CODEX_THEME" = 1 ] && [ -z "$2" ]; then
-        theme=catppuccin-latte
-        [ -f "$YINZ_TEST_CODEX_OUTPUT.registered" ] && theme=dracula
-        while IFS= read -r line; do
-            case "$line" in
-                *'"id":1'*) printf '%s\n' '{"id":1,"result":{}}' ;;
-                *'"id":2'*)
-                    printf '%s' "$theme" > "$YINZ_TEST_CODEX_OUTPUT.resolved"
-                    printf '{"id":2,"result":{"config":{"tui":{"theme":"%s"}},"layers":[]}}\n' "$theme"
-                    ;;
-            esac
-        done
-        exit 0
-    fi
+    [ "$YINZ_TEST_CODEX_THEME" != 1 ] || [ "$2" = proxy ] || exit 98
     export YINZ_TEST_TRUST_BACKEND=1
     exec "$YINZ_TEST_TRUST_EXE" --exact "$YINZ_TEST_TRUST_TEST" --nocapture 2>&1 >/dev/null
 fi
@@ -350,7 +344,8 @@ if [ "$YINZ_TEST_TRUST_EXPECTED" = 1 ]; then
     [ -f "$YINZ_TEST_CODEX_OUTPUT.registered" ] || exit 99
 fi
 if [ "$YINZ_TEST_CODEX_THEME" = 1 ]; then
-    [ "$(cat "$YINZ_TEST_CODEX_OUTPUT.resolved")" = dracula ] || exit 99
+    echo ready > "$YINZ_TEST_CODEX_OUTPUT.ready"
+    read -r done
 fi
 printf '%s\0' "$@" > "$YINZ_TEST_CODEX_OUTPUT"
 exit 23
@@ -486,6 +481,11 @@ exit 23
             );
         }
     }
+    nix::unistd::mkfifo(
+        &output.with_extension("ready"),
+        nix::sys::stat::Mode::S_IRWXU,
+    )
+    .unwrap();
     // A terminal launch enables the palette guard. The provider's config/read
     // exposes the project theme only after the trust backend writes registration.
     for args in [vec![], vec!["--cd", worktree.to_str().unwrap()]] {
@@ -493,14 +493,22 @@ exit 23
         let _ = std::fs::remove_file(output.with_extension("registered"));
         let _ = std::fs::remove_file(output.with_extension("resolved"));
         let pty = nix::pty::openpty(None, None).unwrap();
+        let input = std::fs::File::from(pty.slave.try_clone().unwrap());
         let reader = std::thread::spawn(move || {
             let mut master = std::fs::File::from(pty.master);
+            let mut waiting = true;
             let mut bytes = Vec::new();
             let mut buffer = [0; 8192];
             loop {
                 match std::io::Read::read(&mut master, &mut buffer) {
                     Ok(0) => break,
-                    Ok(n) => bytes.extend_from_slice(&buffer[..n]),
+                    Ok(n) => {
+                        bytes.extend_from_slice(&buffer[..n]);
+                        if waiting && bytes.windows(2).filter(|w| *w == b"\x1b\\").count() == 2 {
+                            waiting = false;
+                            master.write_all(b"finish\n").unwrap();
+                        }
+                    },
                     Err(error) if error.raw_os_error() == Some(libc::EIO) => break,
                     Err(error) => panic!("read terminal output: {error}"),
                 }
@@ -522,6 +530,7 @@ exit 23
             .env("CODEX_HOME", root.path().join("codex-home"))
             .env_remove("YINZ_REMOTE_PANE_TOKEN")
             .env_remove("YINZ_BUBBLEWRAP")
+            .stdin(input)
             .stdout(std::fs::File::from(pty.slave))
             .output()
             .unwrap();

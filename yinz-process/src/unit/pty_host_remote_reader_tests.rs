@@ -336,6 +336,11 @@ async fn a_status_report_updates_the_cache_without_disturbing_the_stream() {
         status.detected_theme.as_ref().unwrap().launch_id,
         "detected:remote"
     );
+    assert_eq!(
+        conn.take_theme_change(),
+        Some(status.detected_theme.clone())
+    );
+    assert!(conn.take_theme_change().is_none());
     assert_eq!(status.cwd.as_deref(), Some("/home/me/work"));
     assert_eq!(status.foreground_argv, Some(vec!["claude".to_owned()]));
 }

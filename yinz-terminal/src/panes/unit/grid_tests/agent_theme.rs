@@ -1459,3 +1459,54 @@ fn empty_detection_after_handoff_clears_palette_for_subsequent_shell_output() {
     assert!(text[..5].iter().all(|cell| cell.1 == SUCCESS));
     assert!(text[5..].iter().all(|cell| cell.1 == GREEN));
 }
+
+#[test]
+fn pending_managed_theme_repaints_early_bytes_and_keeps_query_replies() {
+    let mut grid = create_grid_with_content("");
+    grid.update_theme(style().colors);
+    feed_bytes(&mut grid, b"\x1b[32mSHELL ");
+    event(
+        &mut grid,
+        "managed",
+        Some(AgentThemeSnapshot::pending("codex")),
+    );
+    let request = grid.take_pending_agent_theme_updates().pop().unwrap();
+    assert_eq!(request.launch_id, "managed");
+    assert!(request.snapshot.unwrap().is_detection_pending());
+    feed_bytes(&mut grid, b"AGENT");
+    grid.observe_agent_terminal_color(10, (210, 211, 212));
+    grid.observe_agent_terminal_color(11, (10, 11, 12));
+    assert_eq!(painted(&mut grid)[6].1, GREEN);
+    let reply = |id: &str, role| {
+        Some(DetectedAgentTheme {
+            launch_id: id.into(),
+            provider: "codex".into(),
+            snapshot: Some(source("codex", role)),
+        })
+    };
+    grid.update_detected_agent_theme(reply("old", Role::Error));
+    assert_eq!(painted(&mut grid)[6].1, GREEN);
+    grid.update_detected_agent_theme(reply("managed", Role::Success));
+    let cells = painted(&mut grid);
+    assert_eq!(cells[0].1, GREEN);
+    assert_eq!(cells[6].1, Some(AnsiCode::RgbCode((11, 22, 33))));
+    let snapshot = grid
+        .take_pending_agent_theme_updates()
+        .pop()
+        .unwrap()
+        .snapshot
+        .unwrap();
+    assert!(snapshot
+        .definitions
+        .iter()
+        .any(|d| d.token == "codex.terminal.foreground"));
+    assert!(snapshot
+        .definitions
+        .iter()
+        .any(|d| d.token == "codex.terminal.background"));
+    grid.update_detected_agent_theme(reply("managed", Role::Error));
+    assert_eq!(grid.agent_theme.launch.as_ref().unwrap().snapshot, snapshot);
+    event(&mut grid, "managed", None);
+    grid.update_detected_agent_theme(reply("managed", Role::Success));
+    assert!(grid.agent_theme.launch.is_none());
+}

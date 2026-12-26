@@ -697,6 +697,7 @@ impl Grid {
         self.height = state.height;
         self.selection = state.selection;
         self.agent_theme.launch = state.agent_launch;
+        self.agent_theme.request_pending_theme();
         self.agent_theme.detected_interval = state.detected_theme_interval;
         self.copied_text_selection = state.copied_text_selection;
         self.text_selection_active = state.text_selection_active;

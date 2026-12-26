@@ -367,6 +367,15 @@ fn codex_composer_and_footer_repaint_on_theme_switch_preview_cancel_and_typing()
 
 #[test]
 fn manually_started_agent_palette_resolves_and_ends_without_pty_activity() {
+    check_late_palette(false);
+}
+
+#[test]
+fn managed_palette_repaints_early_output_without_pty_activity() {
+    check_late_palette(true);
+}
+
+fn check_late_palette(managed: bool) {
     let yinz = TestRunner::new(TERMINAL_SIZE)
         .with_config(
             "load_plugins clear-defaults=true {}\npane_animations false\ntheme \"nightfox\"",
@@ -377,12 +386,32 @@ fn manually_started_agent_palette_resolves_and_ends_without_pty_activity() {
     yinz.wait_until("shell output is visible", |grid| {
         foreground(grid, "SHELL-BEFORE") == Some(AnsiCode::RgbCode((18, 52, 86)))
     });
+    let launch_id = if managed {
+        "managed"
+    } else {
+        "detected:manual"
+    };
+    let mark = |snapshot| {
+        let encoded = STANDARD.encode(
+            serde_json::to_vec(&AgentThemeEvent {
+                version: EVENT_VERSION,
+                launch_id: launch_id.into(),
+                snapshot,
+            })
+            .unwrap(),
+        );
+        pane.output(format!("\x1b]777;yinz-agent-theme;{encoded}\x1b\\").as_bytes());
+    };
     let pending = DetectedAgentTheme {
-        launch_id: "detected:manual".into(),
+        launch_id: launch_id.into(),
         provider: "claude".into(),
         snapshot: None,
     };
-    pane.set_detected_theme(Some(pending.clone()));
+    if managed {
+        mark(Some(AgentThemeSnapshot::pending("claude")));
+    } else {
+        pane.set_detected_theme(Some(pending.clone()));
+    }
     pane.output(b"\x1b[38;2;18;52;86mMANUAL-COLOR\x1b[0m\r\n");
     yinz.wait_until(
         "pending agent output is visible in original colors",
@@ -416,7 +445,13 @@ fn manually_started_agent_palette_resolves_and_ends_without_pty_activity() {
                 && foreground(grid, "SHELL-BEFORE") == Some(AnsiCode::RgbCode((18, 52, 86)))
         },
     );
-    pane.set_detected_theme(None);
+    if managed {
+        // The launcher owns the end marker. The grid only reports the end
+        // back to the supervisor for manually detected intervals.
+        mark(None);
+    } else {
+        pane.set_detected_theme(None);
+    }
     pane.output(b"\x1b[38;2;18;52;86mSHELL-AFTER\x1b[0m\r\n");
     yinz.wait_until("shell output is no longer mapped", |grid| {
         foreground(grid, "SHELL-AFTER") == Some(AnsiCode::RgbCode((18, 52, 86)))

@@ -303,6 +303,19 @@ pub struct AgentThemeSnapshot {
 }
 
 impl AgentThemeSnapshot {
+    pub fn pending(provider: &str) -> Self {
+        Self {
+            version: SNAPSHOT_VERSION,
+            provider: provider.into(),
+            provider_version: String::new(),
+            theme: String::new(),
+            provenance: vec![],
+            availability: Availability::Unavailable(DETECTED_THEME_PENDING.into()),
+            definitions: vec![],
+            collisions: vec![],
+        }
+    }
+
     pub fn is_detection_pending(&self) -> bool {
         matches!(&self.availability, Availability::Unavailable(detail) if detail == DETECTED_THEME_PENDING)
             && self.provider_version.is_empty()

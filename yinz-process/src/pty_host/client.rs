@@ -9,7 +9,10 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use yinz_types::agent::theme::{AgentThemeLaunch, DetectedAgentTheme};
+
+type ResolvedTheme = Arc<Mutex<Option<AgentThemeLaunch>>>;
 use std::time::{Duration, Instant};
 use yinz_types::internal_ids::ProcessId;
 use yinz_types::internal_ids::SessionName;
@@ -99,7 +102,9 @@ impl PendingHost {
     pub fn finish(mut self, quit_cb: QuitCb, child_state_cb: Option<ChildStateCb>) -> SpawnedHost {
         let reported = Arc::new(AtomicBool::new(false));
         let released = Arc::new(AtomicBool::new(false));
+        let resolved_theme = ResolvedTheme::default();
         spawn_reader_thread(
+            resolved_theme.clone(),
             self.reader_stream
                 .take()
                 .expect("reader stream taken twice"),
@@ -115,6 +120,7 @@ impl PendingHost {
         );
         SpawnedHost {
             handle: PtyHostHandle {
+                resolved_theme,
                 host_id: std::mem::take(&mut self.host_id),
                 host_pid: self.host_pid,
                 child_pid: self.child_pid,
@@ -148,6 +154,7 @@ pub struct SpawnedHost {
 /// The server's end of one supervisor. Dropping it does **not** kill the pane —
 /// that is the whole point. Only `terminate()` does.
 pub struct PtyHostHandle {
+    resolved_theme: ResolvedTheme,
     pub child_pid: ProcessId,
     pub host_id: SupervisorId,
     pub host_pid: ProcessId,
@@ -172,6 +179,7 @@ impl PtyHostHandle {
     /// this handle's is not a real supervisor's.
     pub(crate) fn for_test(control: UnixStream) -> Self {
         Self {
+            resolved_theme: Default::default(),
             host_id: SupervisorId::new("test"),
             host_pid: ProcessId::new(std::process::id()),
             child_pid: ProcessId::new(std::process::id()),
@@ -184,6 +192,15 @@ impl PtyHostHandle {
 }
 
 impl PtyHostHandle {
+    pub fn take_resolved_theme(&self) -> Option<DetectedAgentTheme> {
+        let launch = self.resolved_theme.lock().ok()?.take()?;
+        Some(DetectedAgentTheme {
+            launch_id: launch.launch_id,
+            provider: launch.snapshot.provider.clone(),
+            snapshot: Some(launch.snapshot),
+        })
+    }
+
     /// Enrich the active launch without starting or ending a launch. The
     /// supervisor consumes this before EOF if the owning server crashes.
     pub fn retain_agent_theme(
@@ -503,7 +520,9 @@ impl PendingAttach {
     pub fn finish(mut self, quit_cb: QuitCb, child_state_cb: Option<ChildStateCb>) -> AttachedHost {
         let reported = Arc::new(AtomicBool::new(false));
         let released = Arc::new(AtomicBool::new(false));
+        let resolved_theme = ResolvedTheme::default();
         spawn_reader_thread(
+            resolved_theme.clone(),
             self.reader_stream
                 .take()
                 .expect("reader stream taken twice"),
@@ -519,6 +538,7 @@ impl PendingAttach {
         );
         AttachedHost {
             handle: PtyHostHandle {
+                resolved_theme,
                 host_id: std::mem::take(&mut self.host_id),
                 host_pid: self.host_pid,
                 child_pid: self.child_pid,
@@ -733,6 +753,7 @@ fn place_control_fd(host_raw: RawFd) -> std::io::Result<()> {
 
 #[allow(clippy::too_many_arguments)]
 fn spawn_reader_thread(
+    resolved_theme: ResolvedTheme,
     mut stream: UnixStream,
     host_process: HostProcess,
     host_id: SupervisorId,
@@ -755,6 +776,11 @@ fn spawn_reader_thread(
                         }
                         // Keep reading: the supervisor lingers until it is told to
                         // go, and its EOF is what tells us the pane is finished.
+                    },
+                    Ok(Some(HostToServerMsg::ResolvedAgentTheme(launch))) => {
+                        if let Ok(mut slot) = resolved_theme.lock() {
+                            *slot = Some(launch);
+                        }
                     },
                     Ok(Some(HostToServerMsg::ChildStopped { .. })) => {
                         if let Some(cb) = child_state_cb.as_ref() {

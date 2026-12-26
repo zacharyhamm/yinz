@@ -986,20 +986,42 @@ fn start_status_pump(session: Arc<PaneSession>) -> Result<()> {
             let mut last: Option<super::status::Probe> = None;
             let mut detector = crate::agent_theme::detected::Detector::default();
             let mut git = GitProbePump::new(git_refresh_interval());
+            let mut next_scan = std::time::Instant::now() + STATUS_INTERVAL;
+            let mut managed = None;
             loop {
-                thread::sleep(STATUS_INTERVAL);
+                thread::sleep(std::time::Duration::from_millis(100));
                 if session.is_terminated()
                     || (session.child_exit().is_some()
                         && last.as_ref().is_some_and(|p| p.child_group_terminated))
                 {
                     return;
                 }
-                let mut probe = super::status::probe(session.master_fd(), session.child_pid);
                 let pid = super::status::foreground_pid(session.master_fd(), session.child_pid)
                     .unwrap_or(session.child_pid)
                     .get();
-                probe.detected_theme =
+                let full_scan = std::time::Instant::now() >= next_scan;
+                let reply = session.take_resolved_theme();
+                if !full_scan && reply.is_none() && !detector.needs_poll(pid) {
+                    continue;
+                }
+                if full_scan {
+                    next_scan = std::time::Instant::now() + STATUS_INTERVAL;
+                }
+                let mut probe = super::status::probe(session.master_fd(), session.child_pid);
+                // Preserve the supervisor's reply through a reconnect, until
+                // the foreground changes. Only a matching pending grid accepts it.
+                if let Some(reply) = reply {
+                    managed = Some((pid, reply));
+                }
+                if managed.as_ref().is_some_and(|(owner, _)| *owner != pid) {
+                    managed = None;
+                }
+                let detected =
                     detector.poll(Some(pid), crate::agent_theme::ExecutionTarget::Remote);
+                probe.detected_theme = managed
+                    .as_ref()
+                    .map(|(_, reply)| reply.clone())
+                    .or(detected);
                 if let Ok(mut state) = session.detected_theme.lock() {
                     // The server may have enriched this launch with terminal-color
                     // observations. A repeated resolver result cannot erase them.
@@ -1019,7 +1041,8 @@ fn start_status_pump(session: Arc<PaneSession>) -> Result<()> {
                     }
                 }
 
-                if let Some((cwd, refresh_token)) = session.git_probe_target()
+                if full_scan
+                    && let Some((cwd, refresh_token)) = session.git_probe_target()
                     && let Some(ran) = git.tick_with_refresh(
                         &cwd,
                         refresh_token.as_deref(),

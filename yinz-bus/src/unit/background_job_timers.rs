@@ -239,10 +239,13 @@ fn periodic_tasks_are_joined_on_exit_and_receive_error() {
             worker.screen_events().as_slice(),
             [ScreenInstruction::SerializeLayoutForResurrection]
         ));
-        assert!(matches!(
-            worker.pty.try_recv().unwrap().0,
-            PtyInstruction::UpdateAndReportCwds
-        ));
+        let events: Vec<_> = worker.pty.try_iter().map(|(event, _)| event).collect();
+        assert!(events
+            .iter()
+            .any(|event| matches!(event, PtyInstruction::UpdateAndReportCwds)));
+        assert!(events
+            .iter()
+            .any(|event| matches!(event, PtyInstruction::PollAgentThemes)));
         worker.stop(disconnect);
         assert_eq!(worker.runtime.metrics().num_alive_tasks(), 0);
         worker.advance(5000);

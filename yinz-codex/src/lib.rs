@@ -1159,6 +1159,50 @@ async fn private_backend(
     Ok(child)
 }
 
+/// Reuse the UI's backend for read-only theme lookup after worktree trust is established.
+async fn theme_configuration(
+    program: &Path,
+    socket: Option<&Path>,
+    cwd: PathBuf,
+    include_layers: bool,
+) -> Result<Value> {
+    let (mut child, stream) = daemon_connection(program, socket)?;
+    let limit = Some(4 * 1024 * 1024);
+    let (mut ws, _) = tokio_tungstenite::client_async_with_config(
+        "ws://localhost",
+        stream,
+        Some(
+            WebSocketConfig::default()
+                .max_message_size(limit)
+                .max_frame_size(limit),
+        ),
+    )
+    .await
+    .context("connect Codex theme reader")?;
+    capability_request(
+        &mut ws,
+        0,
+        "initialize",
+        serde_json::json!({
+            "clientInfo": {"name":"yinz_theme_resolver","version":"1"},
+            "capabilities": {"experimentalApi":true}
+        }),
+    )
+    .await?;
+    ws.send(Message::text(r#"{"method":"initialized"}"#))
+        .await
+        .context("initialize Codex theme reader")?;
+    let response = capability_request(
+        &mut ws,
+        1,
+        "config/read",
+        serde_json::json!({"cwd":cwd,"includeLayers":include_layers}),
+    )
+    .await;
+    let _ = child.kill().await;
+    response
+}
+
 /// Run the ordinary Codex UI through a pane-aware connection to its backend.
 pub fn launch(program: &Path, args: &[String], agent: &AgentEnvironment) -> Result<i32> {
     let result = launch_inner(program, args, agent);
@@ -1177,14 +1221,13 @@ fn launch_inner(
             .any(|key| env.get(*key).is_some_and(|value| !value.is_empty()))
     });
     let Some(options) = options else {
-        let _theme = yinz_process::agent_theme::LaunchGuard::start(
+        let theme = yinz_process::agent_theme::LaunchGuard::start(
             "codex",
             program,
             args,
             &agent.socket_dir,
         );
-        let mut ui =
-            yinz_process::agent_theme::AgentChild::spawn(Command::new(program).args(args))?;
+        let mut ui = theme.spawn(Command::new(program).args(args))?;
         return ui.wait();
     };
     let cwd = match &options.cd {
@@ -1250,13 +1293,20 @@ fn launch_inner(
             if options.cd.is_none() {
                 command.arg("--cd").arg(&cwd);
             }
-            let _theme = yinz_process::agent_theme::LaunchGuard::start(
-                "codex",
+            let backend = registration.backend_socket.clone();
+            let executable = program.to_owned();
+            let theme = yinz_process::agent_theme::LaunchGuard::bridged_codex(
                 program,
                 args,
                 &agent.socket_dir,
+                Box::new(move |cwd, include_layers| {
+                    Box::pin(async move {
+                        theme_configuration(&executable, backend.as_deref(), cwd, include_layers)
+                            .await
+                    })
+                }),
             );
-            let mut ui = yinz_process::agent_theme::AgentChild::spawn(command.args(args))?;
+            let mut ui = theme.spawn(command.args(args))?;
             tokio::select! {
                 status = async {
                     loop {

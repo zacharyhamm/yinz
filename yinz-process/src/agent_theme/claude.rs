@@ -11,7 +11,6 @@ macro_rules! verified_version {
 pub(super) const PROVIDER: Provider = Provider {
     version,
     verified: verified_version!(),
-    resolve,
 };
 
 fn version(line: &str) -> Option<&str> {

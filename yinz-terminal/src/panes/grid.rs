@@ -4792,7 +4792,9 @@ impl Grid {
         }
     }
     pub fn apply_agent_theme_event(&mut self, event: yinz_types::agent::theme::AgentThemeEvent) {
-        self.agent_theme.apply_event(event, self.style);
+        if self.agent_theme.apply_event(event, self.style) {
+            self.repaint_for_agent_theme();
+        }
     }
     /// Out-of-band state never enters the VTE parser: a split escape sequence
     /// in the application's output must not consume a discovery notification.

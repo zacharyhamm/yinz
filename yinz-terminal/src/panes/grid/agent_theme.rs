@@ -6,7 +6,7 @@
 
 use std::rc::{Rc, Weak};
 
-use yinz_types::agent::theme::{AgentThemeEvent, AgentThemeHandoff, AgentThemeLaunch};
+use yinz_types::agent::theme::*;
 use yinz_types::style::Style;
 
 use crate::agent_theme::SourcePalette;
@@ -39,22 +39,82 @@ impl AgentThemeTracker {
         }
     }
 
-    pub(super) fn apply_event(&mut self, event: AgentThemeEvent, style: Style) {
-        let previous = self.launch.clone();
+    /// Start and end travel in the byte stream. Only the first matching resolution
+    /// may fill a pending palette, including cells drawn before the reply.
+    pub(super) fn apply_event(&mut self, event: AgentThemeEvent, style: Style) -> bool {
+        if !event.valid() {
+            return false;
+        }
+        if let (Some(active), Some(snapshot)) = (&self.launch, &event.snapshot)
+            && active.launch_id == event.launch_id
+        {
+            return self.resolve_pending(snapshot.clone(), style);
+        }
+        let previous = self.launch.as_ref().map(|a| a.launch_id.clone());
         event.apply(&mut self.launch);
-        if self.launch != previous {
+        if self.launch.as_ref().map(|a| &a.launch_id) != previous.as_ref() {
             let snapshot = self.launch.as_ref().map(|a| a.snapshot.clone());
             self.install_palette(snapshot, style);
+            self.request_pending_theme();
         }
+        false
+    }
+
+    /// Subscribe after installing the palette, including after transfer.
+    /// The reply can only reach a grid that already owns this output.
+    pub(super) fn request_pending_theme(&mut self) {
+        if let Some(launch) = &self.launch
+            && !launch.launch_id.starts_with(DETECTED_LAUNCH_PREFIX)
+            && launch.snapshot.is_detection_pending()
+        {
+            self.pending_updates.push(AgentThemeEvent {
+                version: EVENT_VERSION,
+                launch_id: launch.launch_id.clone(),
+                snapshot: Some(launch.snapshot.clone()),
+            });
+        }
+    }
+
+    fn resolve_pending(&mut self, snapshot: AgentThemeSnapshot, style: Style) -> bool {
+        let Some(launch) = &mut self.launch else {
+            return false;
+        };
+        if !launch.snapshot.is_detection_pending()
+            || snapshot.is_detection_pending()
+            || snapshot.version != launch.snapshot.version
+            || snapshot.provider != launch.snapshot.provider
+        {
+            return false;
+        }
+        self.active.resolve(snapshot, style);
+        if let Some(snapshot) = self.active.snapshot() {
+            launch.snapshot = snapshot.clone();
+            self.pending_updates.push(AgentThemeEvent {
+                version: EVENT_VERSION,
+                launch_id: launch.launch_id.clone(),
+                snapshot: Some(launch.snapshot.clone()),
+            });
+        }
+        true
     }
 
     /// Returns whether the palettes were recompiled, so the grid must repaint.
     pub(super) fn update_detected(
         &mut self,
-        state: Option<yinz_types::agent::theme::DetectedAgentTheme>,
+        state: Option<DetectedAgentTheme>,
         style: Style,
     ) -> bool {
-        use yinz_types::agent::theme::*;
+        if let Some(reply) = &state
+            && !reply.launch_id.starts_with(DETECTED_LAUNCH_PREFIX)
+        {
+            return self
+                .launch
+                .as_ref()
+                .is_some_and(|a| a.launch_id == reply.launch_id)
+                && state
+                    .and_then(|s| s.snapshot)
+                    .is_some_and(|s| self.resolve_pending(s, style));
+        }
         let previous_interval = self.detected_interval.clone();
         self.detected_interval = state.as_ref().map(|s| s.launch_id.clone());
         let managed = self
@@ -80,9 +140,7 @@ impl AgentThemeTracker {
             }
             return false;
         };
-        if !state.launch_id.starts_with(DETECTED_LAUNCH_PREFIX)
-            || !matches!(state.provider.as_str(), "claude" | "codex")
-        {
+        if !matches!(state.provider.as_str(), "claude" | "codex") {
             return false;
         }
         let same = self
@@ -94,44 +152,23 @@ impl AgentThemeTracker {
         if !same && previous_interval.as_ref() == Some(&state.launch_id) {
             return false;
         }
-        if same
-            && !self
-                .launch
-                .as_ref()
-                .is_some_and(|launch| launch.snapshot.is_detection_pending())
-        {
-            return false;
-        }
-        if !same {
-            let snapshot = state
+        if same {
+            return state
                 .snapshot
-                .clone()
-                .unwrap_or_else(|| AgentThemeSnapshot {
-                    version: SNAPSHOT_VERSION,
-                    provider: state.provider.clone(),
-                    provider_version: String::new(),
-                    theme: String::new(),
-                    provenance: vec![],
-                    definitions: vec![],
-                    collisions: vec![],
-                    availability: Availability::Unavailable(DETECTED_THEME_PENDING.into()),
-                });
-            self.apply_event(
-                AgentThemeEvent {
-                    version: EVENT_VERSION,
-                    launch_id: state.launch_id.clone(),
-                    snapshot: Some(snapshot),
-                },
-                style,
-            );
-        } else if let Some(snapshot) = state.snapshot {
-            self.active.resolve(snapshot, style);
-            if let (Some(launch), Some(snapshot)) = (&mut self.launch, self.active.snapshot()) {
-                launch.snapshot = snapshot.clone();
-            }
-        } else {
-            return false;
+                .is_some_and(|snapshot| self.resolve_pending(snapshot, style));
         }
+        self.apply_event(
+            AgentThemeEvent {
+                version: EVENT_VERSION,
+                launch_id: state.launch_id,
+                snapshot: Some(
+                    state
+                        .snapshot
+                        .unwrap_or_else(|| AgentThemeSnapshot::pending(&state.provider)),
+                ),
+            },
+            style,
+        );
         if let Some(launch) = &self.launch {
             self.pending_updates.push(AgentThemeEvent {
                 version: EVENT_VERSION,
@@ -139,15 +176,10 @@ impl AgentThemeTracker {
                 snapshot: Some(launch.snapshot.clone()),
             });
         }
-        self.recompile(style);
         true
     }
 
-    pub(super) fn install_palette(
-        &mut self,
-        snapshot: Option<yinz_types::agent::theme::AgentThemeSnapshot>,
-        style: Style,
-    ) {
+    pub(super) fn install_palette(&mut self, snapshot: Option<AgentThemeSnapshot>, style: Style) {
         self.active = Rc::new(SourcePalette::new(snapshot, style));
         self.palettes.retain(|p| p.strong_count() > 0);
         self.palettes.push(Rc::downgrade(&self.active));
@@ -171,7 +203,7 @@ impl AgentThemeTracker {
             if let (Some(launch), Some(snapshot)) = (&mut self.launch, self.active.snapshot()) {
                 launch.snapshot = snapshot.clone();
                 self.pending_updates.push(AgentThemeEvent {
-                    version: yinz_types::agent::theme::EVENT_VERSION,
+                    version: EVENT_VERSION,
                     launch_id: launch.launch_id.clone(),
                     snapshot: Some(launch.snapshot.clone()),
                 });

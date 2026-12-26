@@ -280,10 +280,16 @@ fn background_jobs_with_runtime(
             let mut ticker = tokio::time::interval(std::time::Duration::from_millis(
                 UPDATE_AND_REPORT_CWDS_INTERVAL_MS,
             ));
+            let mut themes = tokio::time::interval(Duration::from_millis(100));
+            themes.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             ticker.tick().await;
+            themes.tick().await;
             loop {
-                ticker.tick().await;
-                let _ = senders.send_to_pty(PtyInstruction::UpdateAndReportCwds);
+                let event = tokio::select! {
+                    _ = ticker.tick() => PtyInstruction::UpdateAndReportCwds,
+                    _ = themes.tick() => PtyInstruction::PollAgentThemes,
+                };
+                let _ = senders.send_to_pty(event);
             }
         })
     };

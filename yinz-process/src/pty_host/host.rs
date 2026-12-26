@@ -388,6 +388,7 @@ pub fn serve(mut control: UnixStream, config: ServeConfig) -> Result<()> {
     };
 
     let mut ctx = HostContext {
+        requested_theme: None,
         previous_sessions: Some(vec![]),
         host_id,
         host_pid,
@@ -467,6 +468,7 @@ pub fn serve(mut control: UnixStream, config: ServeConfig) -> Result<()> {
 }
 
 struct HostContext {
+    requested_theme: Option<String>,
     previous_sessions: Option<Vec<SessionName>>,
     host_id: SupervisorId,
     host_pid: ProcessId,
@@ -482,6 +484,23 @@ struct HostContext {
 }
 
 impl HostContext {
+    // The terminal's pending marker and the launcher's result travel on different
+    // channels. Whichever arrives last completes the request, exactly once.
+    fn reply_to_theme_request(&mut self, control: &mut UnixStream) -> Result<()> {
+        if let Some(active) = &self.cmd.agent_theme
+            && self.requested_theme.as_ref() == Some(&active.launch_id)
+            && !active.snapshot.is_detection_pending()
+        {
+            self.requested_theme = None;
+            write_msg(
+                control,
+                &HostToServerMsg::ResolvedAgentTheme(active.clone()),
+            )
+            .context("send resolved agent palette")?;
+        }
+        Ok(())
+    }
+
     fn relabel(
         &mut self,
         expected_session: SessionName,
@@ -665,6 +684,11 @@ fn event_loop(
                         match listener.accept() {
                             Ok((stream, _)) => {
                                 match serve_cli_connection(ctx, stream, &mut questions) {
+                                    CliOutcome::ThemeResolved => {
+                                        if let Some(control) = attached_control.as_mut() {
+                                            ctx.reply_to_theme_request(control).non_fatal();
+                                        }
+                                    },
                                     CliOutcome::Done => {},
                                     CliOutcome::TerminateWithCompletion(mut stream) => {
                                         let error = terminate(ctx, &event_rx)
@@ -729,7 +753,9 @@ fn handle_server_msg(
     event_rx: &Receiver<HostEvent>,
 ) -> Result<ControlOutcome> {
     match msg {
-        ServerToHostMsg::Question(_) => Ok(ControlOutcome::Continue),
+        ServerToHostMsg::Question(_) | ServerToHostMsg::ResolveAgentTheme(_) => {
+            Ok(ControlOutcome::Continue)
+        },
         ServerToHostMsg::Relabel {
             expected_session,
             session_name,
@@ -803,10 +829,18 @@ fn handle_server_msg(
                     .session
                     .as_ref()
                     .is_some_and(|s| s.exit_status.is_none())
-                && let (Some(active), Some(snapshot)) = (&mut ctx.cmd.agent_theme, event.snapshot)
-                && active.launch_id == event.launch_id
+                && let Some(snapshot) = event.snapshot
             {
-                active.snapshot = snapshot;
+                if snapshot.is_detection_pending() {
+                    ctx.requested_theme = Some(event.launch_id.clone());
+                }
+                if let Some(active) = &mut ctx.cmd.agent_theme
+                    && active.launch_id == event.launch_id
+                    && active.snapshot.is_detection_pending() == snapshot.is_detection_pending()
+                {
+                    active.snapshot = snapshot;
+                }
+                ctx.reply_to_theme_request(control).non_fatal();
             }
             Ok(ControlOutcome::Continue)
         },
@@ -870,6 +904,7 @@ fn enter_detached(ctx: &mut HostContext) -> Result<()> {
     if ctx.state == State::Detached {
         return Ok(());
     }
+    ctx.requested_theme = None;
     ctx.state = State::Detached;
     if let Some(session) = ctx.session.as_ref() {
         // The server's RawFdAsyncReader may already have set O_NONBLOCK — that
@@ -929,6 +964,7 @@ fn drain_wake(wake_rx: &mut UnixStream) {
 
 /// What an accepted named-socket connection asked us to do.
 enum CliOutcome {
+    ThemeResolved,
     /// Answered in place; the connection is finished with.
     Done,
     Terminate,
@@ -968,6 +1004,22 @@ fn serve_cli_connection(
             }
             let _ = write_msg(&mut stream, &HostToServerMsg::Status(ctx.status()));
             CliOutcome::Done
+        },
+        Ok(Some(ServerToHostMsg::ResolveAgentTheme(event))) => {
+            let outcome = if event.valid()
+                && let (Some(active), Some(snapshot)) = (&mut ctx.cmd.agent_theme, event.snapshot)
+                && active.launch_id == event.launch_id
+                && active.snapshot.provider == snapshot.provider
+                && active.snapshot.is_detection_pending()
+                && !snapshot.is_detection_pending()
+            {
+                active.snapshot = snapshot;
+                CliOutcome::ThemeResolved
+            } else {
+                CliOutcome::Done
+            };
+            let _ = write_msg(&mut stream, &HostToServerMsg::Status(ctx.status()));
+            outcome
         },
         Ok(Some(ServerToHostMsg::Relabel {
             expected_session,

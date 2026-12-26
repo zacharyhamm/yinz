@@ -466,6 +466,7 @@ impl Grid {
                             launch_id: active.launch_id,
                             snapshot: metadata.snapshots[active.palette].clone(),
                         });
+                        self.agent_theme.request_pending_theme();
                     }
                 }
             },

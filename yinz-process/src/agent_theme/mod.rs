@@ -1,4 +1,4 @@
-//! Resolve only on the execution host, inside the managed launcher, immediately before exec.
+//! Resolve in the background on the execution host, with the original invocation.
 //! No provider configuration or environment is retained in pane metadata.
 mod child;
 mod claude;
@@ -12,7 +12,7 @@ use std::{
     io::{IsTerminal, Read, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    time::{Duration, Instant},
+    time::Duration,
 };
 use yinz_runtime::errors::prelude::*;
 use yinz_types::agent::theme::*;
@@ -65,35 +65,44 @@ impl LaunchContext {
 }
 
 /// What a provider module verified: how its `--version` output names a release, the release
-/// its descriptor follows, and how it reads the current theme.
+/// its descriptor follows.
 struct Provider {
     /// The release a whole `--version` line names, when the line identifies this provider.
     version: fn(&str) -> Option<&str>,
     verified: &'static str,
-    resolve: fn(&LaunchContext, &mut AgentThemeSnapshot) -> Result<()>,
 }
 
 pub fn resolve(provider: &str, context: &LaunchContext) -> Option<AgentThemeSnapshot> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .context("start agent theme resolver")
+        .map_err(|error| log::warn!("{error:#}"))
+        .ok()?;
+    runtime.block_on(resolve_async(provider, context, None))
+}
+
+type CodexConfigReader = Box<
+    dyn FnOnce(PathBuf, bool) -> futures_util::future::BoxFuture<'static, Result<serde_json::Value>>
+        + Send,
+>;
+
+async fn resolve_async(
+    provider: &str,
+    context: &LaunchContext,
+    backend: Option<CodexConfigReader>,
+) -> Option<AgentThemeSnapshot> {
     let descriptor = match provider {
         "claude" => claude::PROVIDER,
         "codex" => codex::PROVIDER,
         _ => return None,
     };
-    let mut snapshot = AgentThemeSnapshot {
-        version: SNAPSHOT_VERSION,
-        provider: provider.into(),
-        provider_version: String::new(),
-        theme: String::new(),
-        provenance: vec![],
-        availability: Availability::Available,
-        definitions: vec![],
-        collisions: vec![],
-    };
+    let mut snapshot = AgentThemeSnapshot::pending(provider);
     let mut version_note = None;
-    let result = (|| {
+    let result = async {
         let mut command = context.command();
         command.arg("--version");
-        let output = bounded_output(command, Duration::from_secs(3))?;
+        let output = bounded_output(command, Duration::from_secs(3)).await?;
         // Wrapper notices may precede the version line, and the capture limit can split a
         // character. Only the identifying line matters, and its version is ASCII-filtered.
         let output = String::from_utf8_lossy(&output);
@@ -113,8 +122,13 @@ pub fn resolve(provider: &str, context: &LaunchContext) -> Option<AgentThemeSnap
                 descriptor.verified, snapshot.provider_version
             ));
         }
-        (descriptor.resolve)(context, &mut snapshot)
-    })();
+        if provider == "codex" {
+            codex::resolve(context, &mut snapshot, backend).await
+        } else {
+            claude::resolve(context, &mut snapshot)
+        }
+    }
+    .await;
     if let Err(error) = result {
         snapshot.definitions.clear();
         snapshot.availability = Availability::Unavailable(format!("{error:#}"));
@@ -129,91 +143,18 @@ pub fn resolve(provider: &str, context: &LaunchContext) -> Option<AgentThemeSnap
     Some(snapshot)
 }
 
-/// Starts only on a terminal: even probing a provider is inappropriate for piped output.
-/// Drop runs on spawn/setup errors too, before the launcher reports an error to its shell.
-///
-/// `sockets` is the local socket dir, where the pane's supervisor retains the theme.
-pub struct LaunchGuard(Option<(String, PathBuf)>);
-
-impl LaunchGuard {
-    pub fn start(provider: &str, executable: &Path, arguments: &[String], sockets: &Path) -> Self {
-        if !std::io::stdout().is_terminal()
-            || !["YINZ_PANE_REF", "YINZ_REMOTE_PANE_TOKEN", "YINZ_PANE_ID"]
-                .iter()
-                .any(|key| std::env::var_os(key).is_some())
-        {
-            return Self(None);
-        }
-        let result: Result<Option<String>> = (|| {
-            let context = LaunchContext::current(executable, arguments)?;
-            let Some(snapshot) = resolve(provider, &context) else {
-                return Ok(None);
-            };
-            if !matches!(snapshot.availability, Availability::Available)
-                || !snapshot.collisions.is_empty()
-            {
-                log::warn!(
-                    "agent theme {provider}: {:?}; collisions: {:?}",
-                    snapshot.availability,
-                    snapshot.collisions
-                );
-            }
-            let launch_id = uuid::Uuid::new_v4().to_string();
-            emit(
-                &AgentThemeEvent {
-                    version: EVENT_VERSION,
-                    launch_id: launch_id.clone(),
-                    snapshot: Some(snapshot),
-                },
-                sockets,
-            )?;
-            Ok(Some(launch_id))
-        })();
-        match result {
-            Ok(id) => Self(id.map(|id| (id, sockets.to_path_buf()))),
-            Err(error) => {
-                log::warn!("agent theme unavailable: {error:#}");
-                Self(None)
-            },
-        }
-    }
-}
-
-impl Drop for LaunchGuard {
-    fn drop(&mut self) {
-        if let Some((launch_id, sockets)) = self.0.take() {
-            emit(
-                &AgentThemeEvent {
-                    version: EVENT_VERSION,
-                    launch_id,
-                    snapshot: None,
-                },
-                &sockets,
-            )
-            .context("end agent theme launch")
-            .non_fatal();
-        }
-    }
-}
-
-fn emit(event: &AgentThemeEvent, sockets: &Path) -> Result<()> {
-    let bytes = serde_json::to_vec(event).context("encode agent theme event")?;
-    if bytes.len() > MAX_SNAPSHOT_BYTES {
-        bail!("agent theme event exceeds metadata limit");
-    }
-    use base64::Engine;
-    let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
-    let mut output = std::io::stdout().lock();
-    write!(output, "\x1b]777;yinz-agent-theme;{encoded}\x1b\\")
-        .context("attach agent theme event to pane")?;
-    output.flush().context("flush agent theme event")?;
-    retain(event, sockets)
-        .context("retain agent theme event")
-        .non_fatal();
-    Ok(())
-}
+mod launch;
+pub use launch::LaunchGuard;
+const MANAGED_PARENT: &str = "YINZ_THEME_LAUNCHER_PID";
 
 fn retain(event: &AgentThemeEvent, sockets: &Path) -> Result<()> {
+    if serde_json::to_vec(event)
+        .context("encode agent palette")?
+        .len()
+        > MAX_SNAPSHOT_BYTES
+    {
+        bail!("agent theme event exceeds metadata limit");
+    }
     use crate::pty_host::protocol::{self, HostToServerMsg, ServerToHostMsg};
     let reference = std::env::var("YINZ_AGENT_THEME_REF")
         .or_else(|_| std::env::var("YINZ_PANE_REF"))
@@ -230,8 +171,16 @@ fn retain(event: &AgentThemeEvent, sockets: &Path) -> Result<()> {
     stream
         .set_write_timeout(Some(Duration::from_secs(1)))
         .context("bound theme report")?;
-    protocol::write_msg(&mut stream, &ServerToHostMsg::AgentTheme(event.clone()))
-        .context("retain source palette")?;
+    let report = if event
+        .snapshot
+        .as_ref()
+        .is_some_and(|s| !s.is_detection_pending())
+    {
+        ServerToHostMsg::ResolveAgentTheme(event.clone())
+    } else {
+        ServerToHostMsg::AgentTheme(event.clone())
+    };
+    protocol::write_msg(&mut stream, &report).context("retain source palette")?;
     if !matches!(
         protocol::read_msg::<HostToServerMsg, _>(&mut stream)?,
         Some(HostToServerMsg::Status(_))
@@ -252,29 +201,24 @@ fn release(token: &str) -> Option<&str> {
     .then_some(token)
 }
 
-fn bounded_output(mut command: Command, timeout: Duration) -> Result<Vec<u8>> {
+async fn bounded_output(command: Command, timeout: Duration) -> Result<Vec<u8>> {
     // A regular temporary file avoids pipe backpressure and bounds the bytes we read into memory.
     let output = tempfile::tempfile().context("create agent version capture")?;
-    let mut child = command
-        .stdin(Stdio::null())
-        .stdout(output.try_clone().context("clone version capture")?)
-        .stderr(Stdio::null())
-        .spawn()
-        .context("query agent version")?;
-    let deadline = Instant::now() + timeout;
-    let result = loop {
-        match child.try_wait().context("wait for agent version")? {
-            Some(status) if status.success() => break Ok(()),
-            Some(_) => break Err(anyhow!("agent version query failed")),
-            None if Instant::now() >= deadline => {
-                break Err(anyhow!("agent version query timed out"))
-            },
-            None => std::thread::sleep(Duration::from_millis(10)),
-        }
-    };
-    let _ = child.kill();
-    let _ = child.wait();
-    result?;
+    let status = tokio::time::timeout(
+        timeout,
+        tokio::process::Command::from(command)
+            .stdin(Stdio::null())
+            .stdout(output.try_clone().context("clone version capture")?)
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .status(),
+    )
+    .await
+    .context("agent version query timed out")?
+    .context("query agent version")?;
+    if !status.success() {
+        bail!("agent version query failed");
+    }
     use std::io::{Seek, SeekFrom};
     let mut output = output;
     output
@@ -288,13 +232,33 @@ fn bounded_output(mut command: Command, timeout: Duration) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+// A FIFO in a project must not park the resolver (or the launcher at teardown).
+fn open_config(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::other(
+            "agent theme configuration is not a regular file",
+        ));
+    }
+    Ok(file)
+}
+
 fn read_json(path: &Path) -> Result<Option<serde_json::Value>> {
-    let file = match std::fs::File::open(path) {
+    let file = match open_config(path) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error).context("open agent theme configuration"),
     };
-    serde_json::from_reader(file.take(1024 * 1024))
+    // serde_json's reader otherwise issues one syscall per byte of Claude's global preferences.
+    let mut bytes = Vec::new();
+    file.take(1024 * 1024)
+        .read_to_end(&mut bytes)
+        .context("read agent theme configuration")?;
+    serde_json::from_slice(&bytes)
         .context("parse agent theme configuration")
         .map(Some)
 }
@@ -377,10 +341,10 @@ mod tests;
 /// Preserve provider stdio and arguments, with palette lifetime tied to the child.
 pub fn launch(provider: &str, program: &Path, arguments: &[String], sockets: &Path) -> Result<i32> {
     let status = {
-        let _theme = LaunchGuard::start(provider, program, arguments, sockets);
+        let theme = LaunchGuard::start(provider, program, arguments, sockets);
         // A named child drops before the theme guard. A tail-expression temporary
         // would restore the terminal only after the guard had written its end.
-        let mut child = AgentChild::spawn(Command::new(program).args(arguments))?;
+        let mut child = theme.spawn(Command::new(program).args(arguments))?;
         child.wait()?
     };
     Ok(exit_status(status))

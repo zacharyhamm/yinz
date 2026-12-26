@@ -550,6 +550,14 @@ pub trait SupervisorThemeHooks: Send + Sync {
     ) -> Result<()> {
         Ok(())
     }
+    /// Cheap check between full command scans. None skips this tick.
+    fn poll_agent_theme(
+        &self,
+        _terminal_id: TerminalId,
+        _child_pid: Option<ProcessId>,
+    ) -> Option<Option<yinz_types::agent::theme::DetectedAgentTheme>> {
+        None
+    }
     /// Execution-host detection state, including pending asynchronous resolution.
     fn detected_agent_theme(
         &self,

@@ -546,6 +546,7 @@ fn a_supervisor_that_will_not_take_a_message_is_killed() {
         .expect("shutdown failed");
 
     let mut handle = PtyHostHandle {
+        resolved_theme: Default::default(),
         child_pid: host_pid,
         host_id: SupervisorId::new("abcdef012345".to_owned()),
         host_pid,

@@ -3066,6 +3066,7 @@ cat > "$fixture/claude" <<'AGENT'
 #!/bin/sh
 if [ "$1" = --version ]; then printf '%s\n' '2.1.296 (Claude Code)'; exit; fi
 printf '\033[38;2;18;52;86mREMOTE_AGENT_READY\033[0m\n'
+read -r finish
 AGENT
 chmod +x "$fixture/claude"
 "$fixture/claude" --version >/dev/null
@@ -3076,20 +3077,38 @@ echo LAUNCH_COMPLETE
 read -r finish
 "##;
     let pane = open_pane(&hosts, script);
-    let output = pane.wait_for_output("LAUNCH_COMPLETE");
-    assert!(output.contains("REMOTE_AGENT_READY"), "{output}");
-    let events: Vec<AgentThemeEvent> = output
-        .split("\x1b]777;yinz-agent-theme;")
-        .skip(1)
-        .map(|part| {
-            serde_json::from_slice(
-                &base64::engine::general_purpose::STANDARD
-                    .decode(part.split("\x1b\\").next().unwrap())
-                    .unwrap(),
-            )
-            .unwrap()
+    let output = pane.wait_for_output("REMOTE_AGENT_READY");
+    let parse = |output: &str| -> Vec<AgentThemeEvent> {
+        output
+            .split("\x1b]777;yinz-agent-theme;")
+            .skip(1)
+            .map(|part| {
+                serde_json::from_slice(
+                    &base64::engine::general_purpose::STANDARD
+                        .decode(part.split("\x1b\\").next().unwrap())
+                        .unwrap(),
+                )
+                .unwrap()
+            })
+            .collect()
+    };
+    let start = parse(&output).remove(0);
+    assert!(start.snapshot.as_ref().unwrap().is_detection_pending());
+    pane.conn.retain_agent_theme(start.clone()).unwrap();
+    let status = pane.wait_for_status("resolved remote palette", |status| {
+        status.detected_theme.as_ref().is_some_and(|state| {
+            state.launch_id == start.launch_id
+                && state
+                    .snapshot
+                    .as_ref()
+                    .is_some_and(|s| !s.is_detection_pending())
         })
-        .collect();
+    });
+    let snapshot = status.detected_theme.unwrap().snapshot.unwrap();
+    pane.send_line("next");
+    pane.wait_for_output("SHELL_BETWEEN");
+    pane.send_line("finish");
+    let events = parse(&pane.wait_for_output("LAUNCH_COMPLETE"));
     assert_eq!(events.len(), 4);
     assert_ne!(events[0].launch_id, events[2].launch_id);
     for pair in events.as_chunks::<2>().0 {
@@ -3097,20 +3116,6 @@ read -r finish
         assert!(pair[0].snapshot.is_some());
         assert!(pair[1].snapshot.is_none());
     }
-    let encoded = output
-        .split("\x1b]777;yinz-agent-theme;")
-        .nth(1)
-        .unwrap()
-        .split("\x1b\\")
-        .next()
-        .unwrap();
-    let event: AgentThemeEvent = serde_json::from_slice(
-        &base64::engine::general_purpose::STANDARD
-            .decode(encoded)
-            .unwrap(),
-    )
-    .unwrap();
-    let snapshot = event.snapshot.unwrap();
     assert_eq!(snapshot.theme, "custom:remote");
     assert!(!matches!(
         snapshot.availability,

@@ -8,21 +8,36 @@ use yinz_types::codex_verified_version as verified_version;
 pub(super) const PROVIDER: Provider = Provider {
     version,
     verified: verified_version!(),
-    resolve,
 };
 
 fn version(line: &str) -> Option<&str> {
     release(line.strip_prefix("codex-cli ")?)
 }
 
-pub(super) fn resolve(context: &LaunchContext, snapshot: &mut AgentThemeSnapshot) -> Result<()> {
+pub(super) async fn resolve(
+    context: &LaunchContext,
+    snapshot: &mut AgentThemeSnapshot,
+    backend: Option<CodexConfigReader>,
+) -> Result<()> {
     let (cwd, overrides, profile) = launch_options(context)?;
     let root = context
         .environment
         .get(OsStr::new("CODEX_HOME"))
         .map(PathBuf::from)
         .unwrap_or(context.home()?.join(".codex"));
-    let result = read_configuration(context, &cwd, &overrides)?;
+    // Only a standalone app-server accepts invocation-specific TOML overrides.
+    let result = tokio::time::timeout(Duration::from_secs(5), async {
+        if overrides.is_empty()
+            && let Some(read) = backend
+            && let Ok(result) = read(cwd.clone(), profile.is_some()).await
+            && result["config"].is_object()
+        {
+            return Ok(result);
+        }
+        read_configuration(context, &cwd, &overrides, profile.is_some()).await
+    })
+    .await
+    .context("Codex theme configuration reader timed out")??;
     let mut theme = result["config"]["tui"]["theme"].as_str().map(str::to_owned);
     if let Some(profile) = profile {
         // 0.162.1 uses profile files, not the historical [profiles.name] merge. The
@@ -111,7 +126,7 @@ pub(super) fn resolve(context: &LaunchContext, snapshot: &mut AgentThemeSnapshot
         let path = root.join("themes").join(format!("{theme}.tmTheme"));
         snapshot.provenance.push(path.display().to_string());
         if path.try_exists().context("locate selected Codex theme")? {
-            let file = std::fs::File::open(&path).context("open selected Codex tmTheme")?;
+            let file = open_config(&path).context("open selected Codex tmTheme")?;
             let mut reader = std::io::BufReader::new(file.take(1024 * 1024));
             ThemeSet::load_from_reader(&mut reader).context("parse selected Codex tmTheme")?
         } else {
@@ -165,11 +180,14 @@ fn model_theme(name: &str) -> Result<Option<Theme>> {
 }
 
 fn read_toml(path: &Path) -> Result<Option<toml::Table>> {
-    let source = match std::fs::read_to_string(path) {
-        Ok(source) => source,
+    let mut file = match open_config(path) {
+        Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error).context("read Codex theme configuration"),
     };
+    let mut source = String::new();
+    file.read_to_string(&mut source)
+        .context("read Codex theme configuration")?;
     toml::from_str(&source)
         .map_err(|_| anyhow!("malformed Codex theme configuration"))
         .map(Some)
@@ -241,9 +259,14 @@ pub(super) fn launch_options(
 
 /// Ask the pinned provider to resolve machine policy, environment roots, CLI TOML and
 /// trusted project layers. This deliberately does not implement a generic TOML merge.
-fn read_configuration(context: &LaunchContext, cwd: &Path, overrides: &[String]) -> Result<Value> {
-    use std::io::{BufRead, BufReader};
-    let mut command = context.command();
+async fn read_configuration(
+    context: &LaunchContext,
+    cwd: &Path,
+    overrides: &[String],
+    include_layers: bool,
+) -> Result<Value> {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    let mut command = tokio::process::Command::from(context.command());
     command.arg("app-server");
     for value in overrides {
         command.args(["-c", value]);
@@ -252,53 +275,44 @@ fn read_configuration(context: &LaunchContext, cwd: &Path, overrides: &[String])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
+        .kill_on_drop(true)
         .spawn()
         .context("start Codex configuration reader")?;
-    let result = (|| {
-        let mut stdin = child.stdin.take().context("Codex config reader stdin")?;
-        let stdout = child.stdout.take().context("Codex config reader stdout")?;
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            for line in BufReader::new(stdout.take(4 * 1024 * 1024)).lines() {
-                let Ok(line) = line else {
-                    break;
-                };
-                if let Ok(value) = serde_json::from_str::<Value>(&line)
-                    && tx.send(value).is_err()
-                {
-                    break;
-                }
+    let mut stdin = child.stdin.take().context("Codex config reader stdin")?;
+    let stdout = child.stdout.take().context("Codex config reader stdout")?;
+    let mut lines = BufReader::new(stdout.take(4 * 1024 * 1024)).lines();
+    let initialize = json!({"id":1,"method":"initialize","params":{"clientInfo":{"name":"yinz_theme_resolver","version":"1"},"capabilities":{"experimentalApi":true}}});
+    stdin
+        .write_all(format!("{initialize}\n").as_bytes())
+        .await
+        .context("initialize Codex theme configuration reader")?;
+    while let Some(line) = lines
+        .next_line()
+        .await
+        .context("read Codex theme configuration")?
+    {
+        let Ok(mut value) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        if value["id"] == 1 {
+            if value.get("error").is_some() {
+                bail!("Codex rejected theme configuration initialization");
             }
-        });
-        writeln!(stdin, "{}", json!({"id":1,"method":"initialize","params":{"clientInfo":{"name":"yinz_theme_resolver","version":"1"},"capabilities":{"experimentalApi":true}}})).context("initialize Codex theme configuration reader")?;
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            let value = rx
-                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                .context("Codex theme configuration reader timed out")?;
-            if value["id"] == 1 {
-                if value.get("error").is_some() {
-                    bail!("Codex rejected theme configuration initialization");
-                }
-                writeln!(stdin, "{}", json!({"method":"initialized"}))
-                    .context("acknowledge Codex initialization")?;
-                writeln!(
-                    stdin,
-                    "{}",
-                    json!({"id":2,"method":"config/read","params":{"cwd":cwd,"includeLayers":true}})
-                )
+            let request = json!({"id":2,"method":"config/read","params":{"cwd":cwd,"includeLayers":include_layers}});
+            stdin
+                .write_all(format!("{{\"method\":\"initialized\"}}\n{request}\n").as_bytes())
+                .await
                 .context("request invocation configuration")?;
-            } else if value["id"] == 2 {
-                return value
-                    .get("result")
-                    .cloned()
-                    .context("Codex could not resolve invocation configuration");
-            }
+        } else if value["id"] == 2 {
+            let result = value
+                .get_mut("result")
+                .map(Value::take)
+                .context("Codex could not resolve invocation configuration")?;
+            let _ = child.kill().await;
+            return Ok(result);
         }
-    })();
-    let _ = child.kill();
-    let _ = child.wait();
-    result
+    }
+    bail!("Codex configuration reader closed without a reply")
 }
 
 fn source(color: Color) -> Option<SourceColor> {

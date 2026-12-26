@@ -828,6 +828,7 @@ pub fn pty_thread_main(mut pty: Pty, layout: Box<Layout>) -> Result<()> {
                 let response = pty.get_pane_git_probe(pane_id, &cwd, refresh_token.as_deref());
                 let _ = response_channel.send(response);
             },
+            PtyInstruction::PollAgentThemes => pty.poll_agent_themes(),
             PtyInstruction::UpdateAndReportCwds => {
                 pty.update_and_report_cwds();
             },
