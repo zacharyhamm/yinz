@@ -179,11 +179,12 @@ export function createEvidenceMethods(dependencies = evidenceDependencies) {
         // New acceptances only: accepted receipts replay above without policy.
         if (
           (validated.payload.role === "plan" ||
+            validated.payload.role === "review_plan" ||
             validated.payload.role === "plan_review_fixes" ||
             validated.payload.role === "implement_review_fixes") &&
           validated.payload.evidence.checks
         ) {
-          // A repair result's checks are optional; plans always carry them.
+          // A brief draft gets its checks from the reviewer.
           assertCheckPolicy(validated.payload.evidence.checks);
         }
         const task = await checkTask(context, assignment);
@@ -395,7 +396,7 @@ async function parentTaskWithIdentity(
 
 export const behavior = {
   type: "@yinz/issue-evidence",
-  version: "2026.12.21.1",
+  version: "2026.12.26.1",
   globalArguments: z.object({}).strict(),
   resources: {
     submission: {

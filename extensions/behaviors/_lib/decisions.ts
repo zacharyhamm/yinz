@@ -151,7 +151,7 @@ export function resolveDecisionArgs(
         throw new Error(
           `Plan version ${h.planVersion} has unresolved blocking findings (${
             blocking.map((f) => `review_plan/${f.id}`).join(", ")
-          }). Approving it anyway needs the user's explicit decision to defer them: add --ignore review_plan/<id> for each finding the user accepts (or --ignore-remaining), or authorize a revision instead`,
+          }). Approving it anyway needs the user's explicit decision to defer them: add --ignore review_plan/<id> for each finding the user accepts (or --ignore-remaining)`,
         );
       }
       const planVersion = derived("planVersion", a.planVersion, h.planVersion);

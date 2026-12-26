@@ -15,8 +15,8 @@ instruction reorganization and the determinism revision against their baselines.
 
 ```mermaid
 flowchart LR
-    A[Agenda issue] --> P[Investigate and plan]
-    P --> PR[Review plan]
+    A[Agenda issue] --> P[Draft a short plan]
+    P --> PR[Revise once for correctness]
     PR -->|Explicit approval| I[Implement]
     W[Existing committed worktree] -->|adopt| R
     I --> R[Technical code review]
@@ -31,7 +31,6 @@ flowchart LR
     B --> V[Full CI gate]
     V --> F[Local fast-forward merge]
     F --> S[Outcome and Agenda completion]
-    PR -->|Revise| P
     C -->|Failure| I
     B -->|Conflict| I
     V -->|Failure| I
@@ -394,25 +393,25 @@ plan review is recorded, the plan no longer counts as adopted.
 
 ### Planning generations and adjudication
 
-The initial planner investigates source, reproduces bugs when practical and
-records acceptance criteria and uncertainty in the summary and assumptions.
-Plan review is automatic. Revision reviews focus on changed steps, earlier
-findings and consequential regressions. One targeted revision and
-review is available per requirements generation, atomically reserved with its
-complete assignment before launch. Resume, rollback, restart, manual planning
-and reinvocation do not replenish it. Only refresh with genuinely changed
-requirements begins a new generation with initial planning and one automatic
-revision; plan versions remain monotonic.
+The planner writes one sentence for the desired outcome, lists only required
+constraints and gives a few short implementation steps. The `review_plan`
+worker checks the draft against the issue and relevant source once. It corrects
+the draft directly, leaves sound text alone and supplies focused verification
+commands separately. It reports only correctness problems it cannot resolve.
+The controller includes the planning instructions with each assignment so a
+worker in an older checkout receives guidance matching its evidence template.
 
-After that allowance, unresolved blocking findings produce
-`authorize_plan_revision` with the current plan, original review, effective
-findings, history, revision responses and proposed next version. Repeated drive
-calls reuse the handoff without launching workers. Explicit authorization binds
-one additional targeted revision to the exact current handoff and actual user
-request. Authorization and complete assignment are saved together before
-launch; resume reuses it and reviews the result. State, assignment or requirements
-changes invalidate proposals. Blank requests and other handoff types are rejected.
-Restart instructions reach replacement workers; accumulated feedback survives.
+The review names the draft version. Its import archives the draft, advances the
+version and records the corrected plan, checks and matching review together.
+`drive` then returns `approve_plan`. Even with blockers it never sends this plan
+back to the planner. Repeated calls reuse the handoff. Resolve supported findings
+or record the user's explicit deferral before approval. Implementation and merge
+still need separate authorization.
+
+Refreshing changed requirements starts a new generation. Explicit rollback to
+`plan` starts a fresh draft and rollback to `review_plan` repeats the correctness
+pass on the retained plan. Version numbers keep increasing. Older detailed plans
+follow the [legacy rules](#legacy-states).
 
 Controller dispositions are stored separately from the original review and apply
 only to the matching plan and review fingerprint. That fingerprint fences plan,
@@ -455,9 +454,8 @@ their repair diff, so the full review before them carries that obligation.
 Rolling back to `approve` or earlier, or a new plan version, revokes the
 approval and its deferral together.
 
-This decision never comes from the controller's judgment, a repeated `drive`
-or an automatic revision; drive's single automatic revision still runs before
-the first `authorize_plan_revision` handoff.
+Only the user may defer a finding. Neither a revision nor a repeated `drive`
+grants that authorization.
 
 ### User agency and operational prerequisites
 
@@ -631,13 +629,13 @@ branch names or abbreviations.
 | Contract | Fields |
 | --- | --- |
 | Legacy triage result | `classification`: `bug`, `feature`, `maintenance` or `security`; `summary`: investigation and acceptance criteria. |
-| Plan result | `summary`; nonempty `steps` with unique `id`, `description` (including risks) and `files`; `testingStrategy`; nonempty `checks`; optional `assumptions`. Revisions add `revision`: `summary`, `responses` (`findingId`, `status`, `rationale`, nonempty `evidence`) and `acceptedDecisions`. Response status is `addressed`, `disputed` or `unresolved`. |
-| Plan review result | `planVersion`; `findings` with unique `id`, `severity`, `description`, optional `resolution`. Blockers require `requirement`, `mechanism`, nonempty source `evidence`; reopening requires `reopening: {rationale, evidence}` with new evidence. |
+| Plan draft | `summary` gives the desired outcome. `constraints` lists required limits and can be empty. `steps` contains at least one short `description` with a unique `id` per step. |
+| Plan correctness pass | `planVersion` identifies the draft. `revisedPlan` contains the same three fields, pre-filled. `checks` contains focused commands covering the final steps. `findings` contains only remaining blockers with unique `id`, `severity` (medium, high or critical), `description`, `requirement`, `mechanism` and nonempty source `evidence`. Reviewers cannot supply `resolution`. |
 | `start` | Optional `agent` override; launcher flag `--new-worktree` creates or adopts the canonical issue worktree. |
-| `adopt` | `request` (from `--request`); `plan` as in a plan result; `title` and `note` for the new Agenda issue, or launcher flag `--item` for an existing one; optional `agent` as for `start` and `focusedChecks: true`. The `agent` also replaces an existing issue's selection when `adopt` continues with drive, but not with `--no-drive`. Launcher flag `--worktree` selects the worktree (default: the current one). |
+| `adopt` | `request` (from `--request`); `plan` as a detailed record of delivered work (`summary`, `steps` with `files`, `testingStrategy`, `checks` and optional `assumptions`); `title` and `note` for the new Agenda issue, or launcher flag `--item` for an existing one; optional `agent` as for `start` and `focusedChecks: true`. The `agent` also replaces an existing issue's selection when `adopt` continues with drive, but not with `--no-drive`. Launcher flag `--worktree` selects the worktree (default: the current one). |
 | `adjudicate-plan` | `handoffId` of the current `authorize_plan_revision` or `approve_plan` handoff (plan version and review fingerprint are derived from it); nonempty `dispositions`: `findingId`, `disposition` (`resolved`, `rejected`, `downgraded`), `rationale`, nonempty `evidence`; lower corrected `severity` required only for downgrade. |
 | `approve` | `handoffId` of the current `approve_plan` handoff (plan version derived); `request`: actual user authorization and scope. To approve despite findings, `ignore` (plan finding IDs, from `--ignore review_plan/<id>`) and/or `ignoreRemaining` (every unresolved blocking finding) at the current `approve_plan` or `authorize_plan_revision` handoff; see [User-directed plan approval](#user-directed-plan-approval). |
-| `drive` | Optional `agent` and `control`; `revisionApproval: {handoffId, request}` from `--handoff` with `--request` authorizes one targeted revision; `autoRepair: {request}` from `--auto-repair --request` records a standing instruction to repair blocking review findings, and `autoRepair: {withdraw: true}` from `--no-auto-repair` withdraws it. |
+| `drive` | Optional `agent` and `control`; legacy `revisionApproval: {handoffId, request}` from `--handoff` with `--request` authorizes one targeted revision; `autoRepair: {request}` from `--auto-repair --request` records a standing instruction to repair blocking review findings, and `autoRepair: {withdraw: true}` from `--no-auto-repair` withdraws it. |
 | `implement` | Normally run by `drive`. Explicitly, a deliberately selected absolute `worktree` and existing feature `branch`; omitted values default to the recorded worker worktree and its branch. |
 | Implementation result | `summary`; full `commit` of clean issue worktree. |
 | Code review result | `planVersion`, `commit`, `steps` covering plan step IDs with `implemented` or `deviated` status; deviations require `justification`; `findings`; optional advisory `preliminaryChecks`. The controller stamps `scope` (`{kind: "full"}` or `{kind: "delta", base, paths, findings}`) from the assignment. |
@@ -661,7 +659,7 @@ Implementation review findings of medium
 or higher severity require user direction; users may accept any of them for
 merge. Low implementation findings are follow-ups (`FOLLOW_UP_SEVERITIES`): they
 start no repair round. Empty findings mean a real review found none, never skipped
-review. New plan versions require fresh review, as do repaired implementations.
+review. Each draft gets one correctness pass. Repaired implementations need fresh reviews.
 The user-requested `adopt` skips planning, plan review and implementation for
 existing work, never implementation reviews, verification or merge authorization.
 Requirement changes invalidate affected planning evidence through refresh;
@@ -673,7 +671,7 @@ run verbatim without a shell, for example
 `["cargo", "x", "test", "-p", "yinz-server", "-E", "test(/^tabs::/)"]`.
 Checks are focused according to `AGENTS.md`, not unfiltered full suites already
 covered by the merge gate. The [check policy](../.agents/skills/issue-lifecycle/references/planning.md#check-policy)
-enforces argv form and focused selection when `plan`, `plan_review_fixes` or
+enforces argv form and focused selection when `review_plan`, legacy `plan` or `plan_review_fixes`, or
 `implement_review_fixes` (its optional `checks`) evidence is submitted and when a
 controller records those methods directly. It
 never runs in transitions or receipt replay, so persisted plans still verify. Reviewer preliminary checks contain `command`,
@@ -1143,8 +1141,8 @@ the recovery reference. Every run remains in event history. The launcher prints
 the checklist (probe line, baseline lines, plan lines) on stderr and JSON on
 stdout, exiting 2 on failure.
 
-New plans/revisions require checks. Empty or cancelled checks are not success.
-Plans without `checks` are described under [Legacy states](#legacy-states).
+The correctness pass must supply checks. Empty or cancelled checks cannot pass.
+Older approved plans without `checks` are described under [Legacy states](#legacy-states).
 
 ## Development checks and the merge gate
 
@@ -1172,6 +1170,58 @@ at the reviewed commit and omits configured baselines. The separate `ready`
 decision still authorizes that commit. Integration reruns the same checks after
 rebase under the shared merge lock and fast-forwards only if they pass. The
 focused gate cannot be combined with a CI waiver or the pinned bootstrap.
+
+### Check command rules
+
+Checks are validated when evidence (`review_plan`, legacy `plan` or `plan_review_fixes`,
+or the optional `checks` of an `implement_review_fixes` result) is
+submitted; a violation is rejected and listed in full, and the worker corrects
+the submission in place. Persisted plans are not re-validated. Each check's
+`command` is an argv array run directly in the issue worktree without a shell:
+
+- Put every argument in its own element. Shell operators (`&&`, `||`, `|`, `;`,
+  `&`, redirections), `sh`/`bash -c` wrappers, `$VARIABLES` and `~` paths are
+  rejected because nothing is expanded.
+- Set environment variables only through a leading `env NAME=VALUE`. Never set
+  `CARGO_TARGET_DIR`, `--target-dir`, or a target-dir or build-dir config. A
+  `CARGO_TARGET_DIR=`, `CARGO_BUILD_TARGET_DIR=` or `CARGO_BUILD_BUILD_DIR=`
+  assignment is rejected wherever it appears in argv, including behind any
+  runner or in an `env -S` string, which is split with GNU env's quoting and
+  `\_` separators. Any element containing such an assignment is rejected, even
+  a `grep` pattern; search for `CARGO_TARGET_DIR` without the `=`. Use only
+  env's `-i`, `-0`, `-v`, `-u`, `-C`, `-S` and `-a` options (and their long
+  forms); other env options and `--env0-from`, whose entries cannot be
+  inspected, are rejected.
+- `cargo x test`, `cargo test` and `cargo nextest run` need a package (`-p`) or a
+  test selection (`-E` filterset, a test name, or a named `--test`, `--bench`,
+  `--bin` or `--example` target); `--workspace` (or a package glob such as
+  `-p '*'` or `-p 'yinz-*'`) does not count, and neither does an empty name,
+  `-E 'all()'`, `-E 'not none()'` or a `--skip` pattern.
+  The values of nextest options such as `--no-tests`, `--build-jobs` or
+  `--config-file` are not test names. `cargo x test` and
+  `cargo x integration-test` pass everything after `--` to nextest as nextest
+  options, so `cargo x test -- --run-ignored all` is unfiltered and
+  `cargo x integration-test -- -E 'test(x)' -j 16` is bounded. With an explicit
+  `--`, put every nextest option after it (`cargo x test -- -p a -- --exact
+  name`): xtask rejects flags it does not own before the `--`.
+- `cargo x integration-test` needs a selection and `-j N` (or `--serial`).
+- `cargo x format` needs `--check`; `cargo x lint` must not use `--fix`;
+  `cargo x build` is allowed. `cargo x ci` is the merge gate the lifecycle runs
+  at merge. `cargo x run` (and the `cargo q` alias) launches the interactive app,
+  and a check must terminate. Other `cargo x` subcommands are not development
+  checks.
+- The xtask rules also apply to `cargo run` of the xtask package, however it is
+  named (`-p xtask`, `-p=xtask`, `xtask@0.1.0` or another package spec,
+  `--bin xtask`, `-m`/`--manifest-path xtask/Cargo.toml`, or a working directory
+  inside `xtask/`), to the xtask binary itself (`target/debug/xtask`), and to
+  the repository's cargo aliases in `.cargo/config.toml` (`xtask`, `x`, `q`,
+  `make`); the nextest rules apply to the `cargo-nextest` binary. Checks must not define cargo aliases
+  (`--config alias.…`, `CARGO_ALIAS_…=`) or pass `--config` files.
+- Use nextest's `--no-capture` and `-j N`, never libtest's `--nocapture` or
+  `--test-threads`.
+- Wrappers do not exempt a command: the cargo rules apply behind `env`
+  (including `-C`, `-S` and `-a`), `timeout`, `nice`, `ionice`, `time`,
+  `stdbuf`, `nohup`, and to every `cargo` that appears later in the argv.
 
 ### Merge-gate evidence
 
@@ -1308,8 +1358,9 @@ version, and dispatched technical/UX review commit. `status` includes the task's
 submission resource, with its embedded lifecycle states replaced by `beforeDigest`
 and `nextDigest`, as well as the lifecycle and provider records.
 
-New tasks use assignment contract 3 and bind `evidencePolicy: "medium-defects"`
-into the assignment digest. Submission and receipt replay use the same policy.
+New tasks use assignment contract 3 and bind `evidencePolicy` into the
+assignment digest. Brief drafts and their correctness reviews use `brief-plan`.
+Other tasks use `medium-defects`. Submission and receipt replay use the same policy.
 Older assignments keep their original review evidence and revision response
 requirements, including while a worker is still running.
 
@@ -1541,9 +1592,9 @@ development. Root Python test modules are selected separately with
 Focused tests cover transitions, role dispatch, revision authorization,
 adjudication, human handoffs, timeout observation, interrupted imports, stale
 evidence, restart invalidation, Agenda/Yinz adapters and prompt correlation.
-Agent tests inject a Yinz runner. The installed-command smoke test checks one
-automatic revision, one further revision per explicit authorization, continued
-blocker adjudication, separate implementation approval, original-submission timeout
+Agent tests inject a Yinz runner. The installed-command smoke test checks a
+single correctness revision, unresolved blocker adjudication without another
+worker, separate implementation approval, original-submission timeout
 resume and handoff resume without duplicate prompts. It also fails a fake Cargo
 merge gate, checks receipt/log/blocked handoff/repair, then both attempts after a
 passing merge.
@@ -1569,7 +1620,7 @@ python3.12 scripts/issue_lifecycle/unit/live_agy.py -v
 
 The shorter check (`-k triage`) runs one worker through classification.
 The other (`-k drive`) runs planning and plan review through the first human
-approval or revision handoff. Neither approves a plan or starts implementation.
+approval handoff. Neither approves a plan or starts implementation.
 
 Each check starts a private headless Yinz session with the worktree binary
 and seeds a disposable issue with this checkout as the worker directory,
@@ -1644,7 +1695,7 @@ rewrite). When a handoff, status or blocker names one of these states:
 | Legacy pending task without a typed submission | `continue-agent` with the user's request asks the original worker for a typed submission supplement without changing its prompt or configuration. Legacy implementation-only reports need one because their commit binding was stored only in chat. A legacy `applying` task with a saved state-changing `next` projection reconciles directly. An unavailable original conversation blocks supplementation and never launches another investigation. |
 | Legacy structured rejection | A resource-free structured `launch_rejected` without a version-two receipt stays readable and discard-eligible; legacy ID-less launches remain uncertain. |
 | Legacy placement and cleanup | Existing saved tasks keep their original tab placement and cleanup behavior. |
-| Legacy first-version plan | May receive one automatic revision; later legacy versions count as having used it. Recorded revision authorizations remain usable. |
+| Detailed plans and saved assignments | Plans without `constraints` keep the earlier contract. Blocking findings permit one automatic revision and review per generation. Later versions count as having used it. Only `authorize_plan_revision` with explicit direction allows another round. Resume reuses saved reservations, prompts and authorizations. Refresh with changed requirements starts a short draft. |
 | Legacy plan without `checks` | Keeps the reviewer-reported gate: both current reviews are required and `ready` rejects failed preliminary checks from either reviewer. Repair checks augment it without discarding failed preliminary checks; without them the handoff states that no deterministic verification ran. A separate current UX assessment is still required. |
 | Repair selected before planning was retired | Drains without a data rewrite. With no repair plan yet, or a plan awaiting `approve_review_fixes`, the next `drive` dispatches `implement_review_fixes` directly and replaces the saved handoff; until then `approve-review-fixes` against that current handoff still records approval. A running `plan_review_fixes` worker's evidence still imports and the plan becomes guidance. An unapproved plan's checks are not added to verification; an approved one's are. New planner dispatch and planner restart are refused. |
 | Decisions without `generation`/`rollbackId` | Parse unchanged; their ignores apply only to the exact reviews they named and never carry forward. |
@@ -1791,10 +1842,11 @@ Archives retain requirements/generation, rollback, role and fingerprint. A UX-on
 rollback archives only UX and retains matching technical evidence. Archives never
 satisfy current gates. Concern identity includes issue, role, origin fingerprint
 and stable finding ID. Cross-role links preserve independent obligations. New delta assignments carry `continuity.packetFormat: "delta"`. Their bound
-packet contains the requirements, approved plan summary, relevant steps and
+packet contains the requirements, approved outcome, constraints, steps and
 checks, outstanding role findings and evidence, applicable decisions, repair
 responses, paths, endpoints and a reference to the authoritative snapshot.
-The complete snapshot and feature diff remain available on demand. The same
+Brief plans carry all steps. Detailed plans include steps selected by file and
+check references. The complete snapshot and feature diff remain available on demand. The same
 function generates and validates these bytes. Unmarked assignments retain their
 original digests. The full packet carries complete saved planning/review decisions, user authorizations,
 selected findings, legacy repair plans, repair responses, approved and repair checks and failure log

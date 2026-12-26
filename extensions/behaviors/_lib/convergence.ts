@@ -40,7 +40,7 @@ export interface PlanVersionMetrics {
   files: number;
   /** Distinct text before the first '/'; a file without '/' counts as '.'. */
   directories: number;
-  /** 0 for legacy plans recorded without checks. */
+  /** 0 for drafts and legacy plans recorded without checks. */
   checks: number;
   /**
    * Reviewer-reported severities of every finding in the version's latest
@@ -76,7 +76,7 @@ export interface PlanMetrics {
 }
 
 function distinctFiles(plan: Plan): Set<string> {
-  return new Set(plan.steps.flatMap((step) => step.files));
+  return new Set(plan.steps.flatMap((step) => step.files ?? []));
 }
 
 function topLevel(file: string): string {

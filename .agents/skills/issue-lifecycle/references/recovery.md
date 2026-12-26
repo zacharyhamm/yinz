@@ -283,10 +283,9 @@ records.
 
 ## Review and verification failures
 
-Plan blockers use the skill's `authorize_plan_revision` route: supported
-adjudication, separately authorized targeted revision, or the user's own
-decision that the plan is sufficient (`approve --ignore review_plan/<id>` or
-`--ignore-remaining`), never implied approval.
+Address remaining plan blockers at `approve_plan` through supported adjudication
+or the user's explicit deferral. The [authorization rules](../SKILL.md#review-and-authorization)
+also cover the legacy `authorize_plan_revision` handoff.
 Technical and UX reviews run on the same commit before one
 `address_review_findings` handoff for demonstrated medium defects and high or
 critical findings. Low findings are

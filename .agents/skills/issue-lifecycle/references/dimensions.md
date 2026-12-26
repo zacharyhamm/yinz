@@ -1,15 +1,16 @@
 # Yinz review dimensions
 
-Read these dimensions for plan, technical code and UX review alongside the
-[planning standards](planning.md) and [review standards](review.md). The names
+Read these dimensions for technical and UX review alongside the
+[review standards](review.md). The names
 below are stable descriptive categories. Apply only dimensions relevant to the
 change; an inapplicable dimension creates no finding or additional testing
 obligation. Current [repository instructions](../../../../AGENTS.md) and
 applicable local instructions govern conflicts, including the root focused-test
 policy when a local guide suggests full suites.
 
-For plan review, inspect the proposed behavior, affected callers and
-verification coverage against source. For code review, inspect the committed
+The plan review examples are optional background for older detailed plans.
+For the single correctness pass, use the [planning standards](planning.md).
+For code review, inspect the committed
 implementation, affected callers and actual verification evidence. For UX review,
 trace the affected user tasks and interaction surfaces through normal, waiting,
 failure, cancellation, recovery and repeat use; consider indirect effects even

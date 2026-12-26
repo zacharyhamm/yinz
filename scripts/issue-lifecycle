@@ -29,6 +29,9 @@ METHODS = (
 )
 
 EPILOG = """\
+Planning drafts the desired outcome, required constraints and short steps.
+One reviewer corrects the draft and supplies verification checks before approval.
+
 Decision commands (approve, adjudicate-plan, decide-review, approve-review-fixes,
 ready) and adopt, implement, repair, refresh, resume-rollback and merge continue with
 drive unless --no-drive. Only after ready or drive, when drive yields an
@@ -46,8 +49,8 @@ then starts at code review. RECORD holds title and note (new issue only), plan
 (summary, steps, testingStrategy, checks), and optionally agent and
 focusedChecks. approve --handoff ID --request TEXT --ignore review_plan/ID (or
 --ignore-remaining) records the user's decision that the plan is sufficient
-despite unresolved findings, at an approve_plan or authorize_plan_revision
-handoff; the findings stay unresolved for implementation review. Pending
+despite unresolved findings, at an approve_plan or legacy authorize_plan_revision
+handoff. The findings stay unresolved for implementation review. Pending
 workers, stale handoffs, invalid evidence and failed checks are never ignorable.
 drive --auto-repair --request TEXT records the user's standing
 instruction to repair every blocking review finding of the current or next

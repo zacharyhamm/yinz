@@ -183,14 +183,15 @@ function recordedTransition<K extends keyof typeof ActionSchemas>(
           requireBootstrap(context, undefined);
         }
         if (
-          action === "plan" || action === "plan_review_fixes" ||
+          action === "plan" || action === "review_plan" ||
+          action === "plan_review_fixes" ||
           action === "implement_review_fixes"
         ) {
           // Submission-time policy for new plans; transition() replays persisted
           // plans without it. Malformed checks fall through to transition's error.
           const plan = z.object({ checks: z.array(CheckSchema) }).loose()
             .safeParse(input);
-          // A repair result's checks are optional; plans always carry them.
+          // Brief plans receive their checks in the correctness pass.
           if (plan.success) assertCheckPolicy(plan.data.checks);
         }
         if (
@@ -362,7 +363,7 @@ export function createRepairMethod(dependencies = defaultDependencies) {
 /** Local behavior; the issue's state and every decision are versioned Swamp data. */
 export const behavior = {
   type: "@yinz/issue-lifecycle",
-  version: "2026.12.21.1",
+  version: "2026.12.26.1",
   globalArguments: GlobalArgsSchema,
   resources: {
     rounds: {
@@ -566,7 +567,7 @@ export const behavior = {
     ),
     review_plan: recordedTransition(
       "review_plan",
-      "Record adversarial findings for the current plan",
+      "Correct the draft once and record its verification checks and any unresolved findings",
     ),
     adjudicate_plan: recordedTransition(
       "adjudicate_plan",

@@ -74,8 +74,14 @@ export function nextStep(
   const run = `scripts/issue-lifecycle --item ${state.issue.itemId}`;
   const worktreeInput = `--input-file <{"worktree": "...", "branch": "..."}>`;
   switch (h.decision) {
-    case "approve_plan":
+    case "approve_plan": {
+      const blockers = blockingPlanFindings(effectivePlanFindings(state));
+      if (blockers.length) {
+        const ids = blockers.map((f) => `review_plan/${f.id}`).join(", ");
+        return `Next: ${run} adjudicate-plan --handoff ${h.id} --input-file <{"dispositions": [...]}> for supported resolutions. Only if the user explicitly defers ${ids}, run ${run} approve --handoff ${h.id} --request '<their approval and deferral>' --ignore-remaining`;
+      }
       return `Next: ${run} approve --handoff ${h.id} --request '<the explicit user approval of plan version ${h.planVersion} and its checks>' (records the approval; drive then continues to the next handoff)`;
+    }
     case "authorize_plan_revision": {
       const blocking = state.planReview
         ? blockingPlanFindings(effectivePlanFindings(state)).map((f) =>

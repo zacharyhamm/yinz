@@ -291,14 +291,13 @@ else:
                         "checks":[{"id":"feedback","command":["grep","-q","repaired feedback","marker.txt"],"covers":["review_ux/ux-feedback"]}],
                         "responses":[{**response, "status":"addressed", "rationale":"Added the repair marker for the selected feedback", "affectedPaths":["marker.txt"], "evidence":["marker.txt: repaired feedback"], "checkIds":["feedback"]} for response in evidence["responses"]]}
         elif role == "review_plan":
-            if evidence["planVersion"] <= int(os.environ.get("YINZ_SMOKE_BLOCKED_VERSIONS", "0")):
+            evidence["revisedPlan"]["steps"][0]["description"] = "Write the smoke marker to marker.txt"
+            evidence["checks"] = [{"id":"marker","command":["grep","-q","smoke marker","marker.txt"],"covers":["marker"]}]
+            if os.environ.get("YINZ_SMOKE_PLAN_BLOCKER"):
                 evidence["findings"] = [{"id":"coverage", "severity":"high", "description":"Cover the missing caller", "requirement":"Marker covers caller", "mechanism":"Caller can miss the marker", "evidence":["marker.txt"]}]
         elif role == "plan":
-            revision = evidence.get("revision")
-            evidence = {"summary":"Add the disposable fixture marker.","steps":[{"id":"marker","description":"Create marker.txt","files":["marker.txt"]}],"testingStrategy":"Inspect marker contents with focused fixture checks.","checks":[{"id":"marker","command":["grep","-q","smoke marker","marker.txt"],"covers":["marker"]}],"assumptions":["The marker is the complete fixture requirement."]}
-            if revision is not None:
-                evidence["revision"] = {"summary":"Kept marker scope and checked the caller", "acceptedDecisions":["One fixture marker is sufficient"],
-                                        "responses":[{**response, "status":"disputed", "rationale":"The fixture has only one caller", "evidence":["marker.txt"]} for response in revision["responses"]]}
+            assert set(evidence) == {"summary", "constraints", "steps"}
+            evidence = {"summary":"The disposable fixture marker exists.", "constraints":["Keep the marker local."], "steps":[{"id":"marker","description":"Create marker.txt"}]}
         else:
             assert role == "triage", role
             evidence = {"classification":"maintenance","summary":"Add a smoke marker; acceptance requires the marker on local main."}
@@ -336,6 +335,9 @@ print(json.dumps(response))
         self.assertEqual(self.git(self.repo, "rev-parse", "--absolute-git-dir"), str(self.repo / ".git"))
         self.git(self.repo, "config", "user.name", "Lifecycle Smoke")
         self.git(self.repo, "config", "user.email", "lifecycle@example.invalid")
+        # Git can detach automatic maintenance after a commit. The fixture's
+        # subreaper correctly refuses commands that leave a child running.
+        self.git(self.repo, "config", "maintenance.auto", "false")
         self.git(self.repo, "add", ".")
         self.git(self.repo, "commit", "-m", "smoke fixture")
         self.agenda("workspace", "create", "lifecycle-test", workspace=False)
@@ -429,9 +431,9 @@ class InstalledSwampSmokeTest(SwampFixture):
         handoff = json.loads(self.lifecycle("drive", {"agent": {"session": "smoke", "kind": "claude"}}))
         self.assertEqual(handoff["decision"], "approve_plan", handoff)
         self.assertEqual(self.agenda_status(), "waiting")
-        self.assertEqual(handoff["planVersion"], 1)
-        self.assertEqual(self.handoff_state(handoff)["planReview"], {"planVersion": 1, "findings": []})
-        for label in ("Proposed behavior", "Implementation steps", "Tests:", "Assumptions:", "Plan review findings", "controlling agent must collect and present"):
+        self.assertEqual(handoff["planVersion"], 2)
+        self.assertEqual(self.handoff_state(handoff)["planReview"], {"planVersion": 2, "findings": []})
+        for label in ("Desired outcome", "Required constraints", "Implementation steps", "Write the smoke marker", "Verification checks", "grep"):
             self.assertIn(label, handoff["presentation"])
         self.assertNotIn("approval", self.state())
         self.assertNotIn("implementation", self.state())
@@ -447,7 +449,7 @@ class InstalledSwampSmokeTest(SwampFixture):
         self.assertEqual(resumed["id"], handoff["id"])
         self.assertEqual(self.agenda_status(), "waiting")
         self.assertEqual(len(self.yinz_log.read_text().splitlines()), len(calls))
-        self.lifecycle("approve", {"planVersion": 1, "request": "Approve this disposable fixture plan"})
+        self.lifecycle("approve", {"planVersion": 2, "request": "Approve this disposable fixture plan"})
         self.assertEqual(self.agenda_status(), "in-progress")
         self.assertEqual(len(self.yinz_log.read_text().splitlines()), len(calls))
         # drive adopts the recorded origin and its checked-out branch, then implements there.
@@ -516,7 +518,7 @@ class InstalledSwampSmokeTest(SwampFixture):
         handoff = json.loads(self.lifecycle("drive", {"agent": {"timeoutSeconds": 42}}))
         self.assertEqual(handoff["decision"], "approve_plan", handoff)
         self.assertEqual(self.handoff_state(handoff)["workerAgent"], expected)
-        self.assertIn("Saved worker choice: claude; model: fixture-model; effort: provider default", handoff["presentation"])
+        self.assertNotIn("Saved worker choice:", handoff["presentation"])
         calls = self.yinz_log.read_text()
         spawns = [json.loads(line)["args"] for line in calls.splitlines()
                   if json.loads(line)["args"][3] == "spawn"]
@@ -608,58 +610,37 @@ class InstalledSwampSmokeTest(SwampFixture):
         self.assertEqual(json.loads(self.lifecycle("drive"))["id"], recovered["id"])
         self.assertEqual(self.yinz_log.read_text(), log)
 
-    def test_installed_revision_approval_is_single_use(self):
+    def test_installed_correctness_pass_stops_with_unresolved_findings(self):
         worktree = self.root / "revision"
         self.git(self.repo, "worktree", "add", "-b", "revision", str(worktree))
         self.lifecycle("start", cwd=worktree)
-        self.env["YINZ_SMOKE_BLOCKED_VERSIONS"] = "3"
+        self.env["YINZ_SMOKE_PLAN_BLOCKER"] = "1"
         handoff = json.loads(self.lifecycle("drive", {"agent": {"session": "smoke", "kind": "claude"}}))
-        self.assertEqual(handoff["decision"], "authorize_plan_revision")
+        self.assertEqual(handoff["decision"], "approve_plan", handoff)
         self.assertEqual(handoff["planVersion"], 2)
-        self.assertEqual(handoff["proposedPlanVersion"], 3)
         self.assertIn("Cover the missing caller", handoff["presentation"])
+        self.assertIn("adjudicate-plan", handoff["presentation"])
         calls = self.yinz_log.read_text()
         self.assertEqual(json.loads(self.lifecycle("drive"))["id"], handoff["id"])
         self.assertEqual(self.yinz_log.read_text(), calls)
-        approval = {"handoffId": handoff["id"], "request": "Revise this disposable plan once"}
-        revised = json.loads(self.lifecycle("drive", {"revisionApproval": approval}))
-        self.assertEqual(revised["decision"], "authorize_plan_revision")
-        self.assertEqual(revised["planVersion"], 3)
-        self.assertEqual(revised["proposedPlanVersion"], 4)
-        self.assertNotEqual(revised["id"], handoff["id"])
-        calls = self.yinz_log.read_text()
-        self.assertEqual(json.loads(self.lifecycle("drive"))["id"], revised["id"])
-        stale = json.loads(self.lifecycle("drive", {"revisionApproval": approval}))
-        self.assertEqual(stale["decision"], "blocked")
-        self.assertIn("stale", stale["reason"])
-        self.assertEqual(self.yinz_log.read_text(), calls)
-        proposal = json.loads(self.lifecycle("drive"))
         self.lifecycle("adjudicate-plan", {
-            "planVersion": 3, "reviewFingerprint": proposal["reviewFingerprint"],
+            "handoffId": handoff["id"],
             "dispositions": [{"findingId": "coverage", "disposition": "rejected",
-                              "rationale": "Inspected fixture source: marker is the entire caller contract",
+                              "rationale": "The marker is the entire caller contract",
                               "evidence": ["marker.txt and the smoke fixture acceptance requirement"]}],
         })
         reviewed = json.loads(self.lifecycle("drive"))
         self.assertEqual(reviewed["decision"], "approve_plan")
-        self.assertEqual(reviewed["planVersion"], 3)
+        self.assertEqual(reviewed["planVersion"], 2)
         self.assertNotIn("approval", self.state())
         self.assertNotIn("implementation", self.state())
-        prompts = [json.loads(line) for line in self.yinz_log.read_text().splitlines()
-                   if json.loads(line)["args"][3] == "prompt"]
-        self.assertEqual(len(prompts), 6)
-        self.assertIn(approval["request"], prompts[4]["stdin"])
-        self.assertIn("Kept marker scope", reviewed["presentation"])
-        self.assertIn("Inspected fixture source", reviewed["presentation"])
-        self.assertEqual(self.handoff_state(reviewed)["planReview"]["findings"][0]["severity"], "high")
-        calls = self.yinz_log.read_text()
-        self.assertEqual(json.loads(self.lifecycle("drive"))["id"], reviewed["id"])
+        self.assertEqual(sum(json.loads(line)["args"][3] == "prompt" for line in calls.splitlines()), 2)
         self.assertEqual(self.yinz_log.read_text(), calls)
-        self.lifecycle("approve", {"planVersion": 3, "request": "Implement the reviewed fixture plan"})
+        self.assertNotIn("Cover the missing caller", reviewed["presentation"])
+        self.assertEqual(self.handoff_state(reviewed)["planReview"]["findings"][0]["severity"], "high")
+        self.lifecycle("approve", {"handoffId": reviewed["id"], "request": "Implement the reviewed fixture plan"})
         implemented = json.loads(self.lifecycle("drive"))
         self.assertEqual(implemented["decision"], "authorize_merge", implemented)
-        adopted = self.state()["implementation"]
-        self.assertEqual((adopted["worktree"], adopted["branch"]), (str(worktree.resolve()), "revision"))
 
     def closeout_fixture(self, agenda_open=False):
         worktree = self.dispatch_completion_fixture(replay=False, agenda_open=agenda_open)
@@ -874,13 +855,13 @@ raise SystemExit(result.returncode)
         self.lifecycle("start", cwd=worktree)
         handoff = json.loads(self.lifecycle("drive", {"agent": {"session": "smoke", "kind": "claude"}}))
         self.assertEqual(handoff["decision"], "approve_plan", handoff)
-        self.lifecycle("approve", {"planVersion": 1, "request": "Implement fixture"})
+        self.lifecycle("approve", {"planVersion": 2, "request": "Implement fixture"})
         self.lifecycle("implement", {"worktree": str(worktree), "branch": "review-issue"})
         (worktree / "marker.txt").write_text("smoke marker\n")
         self.git(worktree, "add", "marker.txt")
         self.git(worktree, "commit", "-m", "fixture marker")
         commit = self.git(worktree, "rev-parse", "HEAD")
-        self.lifecycle("review-code", {"planVersion": 1, "commit": commit,
+        self.lifecycle("review-code", {"planVersion": 2, "commit": commit,
                                       "steps": [{"id": "marker", "status": "implemented"}], "findings": []})
         # Technical approval alone cannot run a check or authorize merging.
         launcher = [sys.executable, str(self.repo / "scripts" / "issue-lifecycle"), "--control", str(self.repo), "--item", str(self.item_id)]

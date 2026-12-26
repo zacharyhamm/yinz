@@ -84,6 +84,21 @@ function assertReviewDuties(
   prompt: string,
   identity: string[],
 ) {
+  if (role === "review_plan") {
+    assert(!prompt.includes("planning.md"), "Checkout-local planning guide");
+    assert(!prompt.includes("revisedPlan"), "Unexpected draft revision");
+    for (
+      const text of [
+        "Return only planVersion and findings",
+        "correctness findings",
+        ...identity,
+        "Evaluation-only response contract",
+      ]
+    ) {
+      assert(prompt.includes(text), `${role} missing ${text}`);
+    }
+    return;
+  }
   for (
     const text of [
       "/standards/review.md",
@@ -123,13 +138,6 @@ function assertReviewDuties(
         "meaningful user decision",
       ]
     ) assert(prompt.includes(text), text);
-  } else {
-    assert(
-      prompt.includes(
-        "valid command argument arrays that execute directly without a shell",
-      ),
-      "Plain command wording",
-    );
   }
 }
 Deno.test("production review prompts retain independent duties, standards and exact identity", () => {
@@ -207,13 +215,18 @@ Deno.test("contract-3 review prompts retain duties and reference private assignm
     assertReviewDuties(role, prompt, [
       `The commit being reviewed is ${commit}.`,
     ]);
-    for (
-      const text of [
-        "Assignment contract version 3. Assignment files are read-only",
-        `read ${files.files.packet.path} completely (sha256 ${continuity.packetDigest}`,
-        `resolve inside ${files.files.snapshot.path}`,
-      ]
-    ) assert(prompt.includes(text), `${role} missing ${text}`);
+    if (role === "review_plan") {
+      assert(prompt.includes(files.files.packet.path), "Missing plan packet");
+      assert(!prompt.includes("advisoryEvidence"), "Implementation guidance");
+    } else {
+      for (
+        const text of [
+          "Assignment contract version 3. Assignment files are read-only",
+          `read ${files.files.packet.path} completely (sha256 ${continuity.packetDigest}`,
+          `resolve inside ${files.files.snapshot.path}`,
+        ]
+      ) assert(prompt.includes(text), `${role} missing ${text}`);
+    }
     assert(
       prompt.includes(`Start from ${files.files.template.path};`) ===
         (role !== "review_plan"),
@@ -401,7 +414,7 @@ Deno.test("paired continuity evaluation artifacts retain evaluated source identi
   }
 });
 
-Deno.test("planning and plan-review prompts state the submission check policy", () => {
+Deno.test("draft prompts omit the long check policy and legacy assignments retain it", () => {
   const state = transition(
     createState({
       workspace: "test",
@@ -428,7 +441,7 @@ Deno.test("planning and plan-review prompts state the submission check policy", 
     const prompt = taskPrompt(role, state, "/fixture", "/standards", "Submit");
     assert(
       prompt.includes(CHECK_POLICY_SUMMARY) ===
-        ["plan", "review_plan", "plan_review_fixes", "implement_review_fixes"]
+        ["review_plan", "plan_review_fixes", "implement_review_fixes"]
           .includes(role),
       `${role} check policy summary`,
     );

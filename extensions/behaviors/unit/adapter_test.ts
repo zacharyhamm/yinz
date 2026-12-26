@@ -2759,6 +2759,26 @@ Deno.test("controller plan methods reject policy-violating checks before recordi
       "triage",
       { classification: "bug", summary: "Confirmed reproduction" },
     );
+    const draft = {
+      summary: "The marker exists",
+      constraints: [],
+      steps: [{ id: "marker", description: "Write the marker" }],
+    };
+    const reviewing = fakeContext(repo, transition(triaged, "plan", draft));
+    const correct = (command: string[]) =>
+      behavior.methods.review_plan.execute({
+        planVersion: 1,
+        revisedPlan: draft,
+        checks: plan(command).checks,
+        findings: [],
+      }, reviewing.context);
+    await rejects(
+      () => correct(["cargo", "x", "test"]),
+      "violate repository test policy",
+    );
+    equal(reviewing.writes.length, 0);
+    await correct(["grep", "-q", "marker", "m.txt"]);
+    equal((await loadState(reviewing.context)).planReview?.planVersion, 2);
     let decided = transition(
       triaged,
       "plan",

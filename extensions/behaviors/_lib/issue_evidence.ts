@@ -6,9 +6,13 @@ import {
   activeReviewFix,
   adoptedPlan,
   blockingPlanFindings,
+  CorrectnessReviewSchema,
+  DetailedPlanSchema,
+  DraftSchema,
   implementationReviewFingerprint,
   initialPlanning,
   planningGeneration,
+  PlanReviewSchema,
   previousPlanFindings,
   priorFindingObligations,
   priorImplementationFindings,
@@ -16,6 +20,7 @@ import {
   RepairResultSchema,
   repositoryPath,
   reviewScope,
+  ReviewWithRevisionSchema,
   RevisionPlanSchema,
   selectedRepairFindings,
   StateSchema,
@@ -170,7 +175,7 @@ const AssignmentCoreSchema = z.object({
   reviewCommit: Commit.optional(),
   // 3 is contract 2 plus private assignment files; the digest core is the same.
   contractVersion: z.literal([2, 3]).optional(),
-  evidencePolicy: z.literal("medium-defects").optional(),
+  evidencePolicy: z.literal(["medium-defects", "brief-plan"]).optional(),
   continuity: ContinuityContext.optional(),
   round: RoundRecord.optional(),
 }).strict();
@@ -222,6 +227,31 @@ export type AssignmentTask = {
   continuity?: z.infer<typeof ContinuityContext>;
   round?: z.infer<typeof RoundRecord>;
 };
+
+/** Saved assignments must regenerate their original schema byte for byte. */
+export function assignmentEvidenceSchema(
+  task: Pick<AssignmentTask, "role" | "before" | "evidencePolicy">,
+  fillVersion: boolean,
+) {
+  if (task.role === "plan") {
+    if (task.evidencePolicy === "brief-plan") return DraftSchema;
+    return initialPlanning(task.before)
+      ? DetailedPlanSchema
+      : RevisionPlanSchema;
+  }
+  if (task.role === "review_plan") {
+    if (task.evidencePolicy === "brief-plan") {
+      return fillVersion
+        ? CorrectnessReviewSchema.partial({ planVersion: true })
+        : CorrectnessReviewSchema;
+    }
+    const schema = task.before.plan?.constraints
+      ? ReviewWithRevisionSchema
+      : PlanReviewSchema;
+    return fillVersion ? schema.partial({ planVersion: true }) : schema;
+  }
+  return fillVersion ? SubmitRoleSchemas[task.role] : RoleSchemas[task.role];
+}
 export function assignmentCore(
   parent: { modelId: string; definition: { name: string } },
   task: AssignmentTask,
@@ -385,8 +415,10 @@ export function assignmentPacket(
   const covered = new Set(
     checks.filter((c) => checkIds.has(c.id)).flatMap((c) => c.covers),
   );
+  // Brief plans have no file inventory. Keep their short step list intact.
   const steps = plan.steps.filter((s) =>
-    covered.has(s.id) || s.files.some((f) => paths.has(repositoryPath(f)))
+    !s.files || covered.has(s.id) ||
+    s.files.some((f) => paths.has(repositoryPath(f)))
   );
   const dispositions = state.reviewDecisions!.flatMap((d, index) => {
     if (
@@ -409,7 +441,12 @@ export function assignmentPacket(
   });
   return {
     requirements: state.issue,
-    approvedPlan: { version: plan.version, summary: plan.summary, steps },
+    approvedPlan: {
+      version: plan.version,
+      summary: plan.summary,
+      ...(plan.constraints ? { constraints: plan.constraints } : {}),
+      steps,
+    },
     checks: checks.filter((c) =>
       checkIds.has(c.id) || c.covers.some((id) =>
         steps.some((s) => s.id === id)
@@ -614,12 +651,16 @@ export function validateEvidence(assignment: Assignment, raw: unknown) {
     }
   }
   // Pending assignments and accepted receipts share the policy saved at dispatch.
-  const mediumDefects = assignment.evidencePolicy === "medium-defects";
+  const mediumDefects = assignment.evidencePolicy !== undefined;
   const delta = assignment.continuity?.packetFormat === "delta";
   if ((mediumDefects || delta) && "findings" in payload.evidence) {
     validateFindingEvidence(payload.evidence.findings, delta);
   }
-  if (payload.role === "plan" && !initialPlanning(state)) {
+  if (payload.role === "plan" && assignment.evidencePolicy === "brief-plan") {
+    DraftSchema.parse(payload.evidence);
+  } else if (payload.role === "plan" && initialPlanning(state)) {
+    DetailedPlanSchema.parse(payload.evidence);
+  } else if (payload.role === "plan") {
     const { revision } = RevisionPlanSchema.parse(payload.evidence);
     for (const finding of blockingPlanFindings(previousPlanFindings(state))) {
       if (!mediumDefects && finding.severity === "medium") continue;
@@ -713,9 +754,7 @@ export function submissionInstructions(
     JSON.stringify(envelope),
     `Evidence schema: ${
       JSON.stringify(z.toJSONSchema(
-        task.role === "plan" && !initialPlanning(task.before)
-          ? RevisionPlanSchema
-          : RoleSchemas[task.role],
+        assignmentEvidenceSchema(task, false),
       ))
     }`,
     `Submit (replace /tmp/submission.json with your file):\n${command} behavior run ${

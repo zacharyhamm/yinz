@@ -13,16 +13,15 @@ import {
   type LifecycleState,
   previousPlanFindings,
   priorFindingObligations,
-  RevisionPlanSchema,
   selectedRepairFindings,
 } from "./lifecycle.ts";
 import {
+  assignmentEvidenceSchema,
   assignmentPacket,
   type AssignmentTask,
   canonical,
   type EvidenceTargetSchema,
   type RoleSchema,
-  SubmitRoleSchemas,
 } from "./issue_evidence.ts";
 import { isInlineBaseline } from "./review_continuity.ts";
 import {
@@ -79,7 +78,7 @@ type Role = z.infer<typeof RoleSchema>;
 export type AssignmentSource =
   & Pick<
     AssignmentTask,
-    "id" | "role" | "before" | "reviewCommit" | "continuity"
+    "id" | "role" | "before" | "reviewCommit" | "continuity" | "evidencePolicy"
   >
   & { submission: z.infer<typeof EvidenceTargetSchema> };
 
@@ -188,7 +187,7 @@ function planSkeleton() {
 export function evidenceTemplate(
   task:
     & Pick<AssignmentSource, "role" | "before" | "reviewCommit">
-    & Partial<Pick<AssignmentSource, "continuity">>,
+    & Partial<Pick<AssignmentSource, "continuity" | "evidencePolicy">>,
   legacyPlan = false,
 ): { role: Role; evidence: Record<string, unknown> } {
   const state: LifecycleState = task.before;
@@ -215,6 +214,13 @@ export function evidenceTemplate(
       case "triage":
         return { classification: "", summary: "" };
       case "plan": {
+        if (task.evidencePolicy === "brief-plan") {
+          return {
+            summary: "",
+            constraints: [],
+            steps: [{ id: "", description: "" }],
+          };
+        }
         if (initialPlanning(state) || (legacyPlan && !plan)) {
           return planSkeleton();
         }
@@ -243,6 +249,15 @@ export function evidenceTemplate(
         };
       }
       case "review_plan":
+        if (plan?.constraints) {
+          const { summary, constraints, steps } = plan;
+          return {
+            planVersion: plan.version,
+            revisedPlan: { summary, constraints, steps },
+            checks: plan.checks ?? planSkeleton().checks,
+            findings: [],
+          };
+        }
         return { planVersion: plan?.version, findings: [] };
       case "implement":
         return { summary: "", commit: "" };
@@ -330,11 +345,7 @@ export function assignmentFileContents(
   contents.set("template", pretty(evidenceTemplate(task)));
   contents.set(
     "schema",
-    pretty(z.toJSONSchema(
-      task.role === "plan" && !initialPlanning(task.before)
-        ? RevisionPlanSchema
-        : SubmitRoleSchemas[task.role],
-    )),
+    pretty(z.toJSONSchema(assignmentEvidenceSchema(task, true))),
   );
   const baseline = continuity.baseline;
   if (baseline) {

@@ -58,11 +58,13 @@ export function isFollowUpSeverity(
 ) {
   return FOLLOW_UP_SEVERITIES.includes(severity);
 }
-const FindingsSchema = z.array(FindingSchema).refine(
-  (findings) =>
-    new Set(findings.map((finding) => finding.id)).size === findings.length,
-  "Finding IDs must be unique",
-);
+function findings<T extends z.ZodType<{ id: string }>>(finding: T) {
+  return z.array(finding).refine(
+    (items) => new Set(items.map((item) => item.id)).size === items.length,
+    "Finding IDs must be unique",
+  );
+}
+const FindingsSchema = findings(FindingSchema);
 export const RevisionSchema = z.object({
   summary: Text,
   responses: z.array(
@@ -104,18 +106,23 @@ export const BaselineCheckSchema = z.object({
   command: CheckCommand,
 }).strict();
 export type BaselineCheck = z.infer<typeof BaselineCheckSchema>;
-const PlanBaseSchema = z.object({
-  summary: Text,
-  steps: z.array(
-    z.object({
-      id: Text,
-      description: Text,
-      files: z.array(Text),
-    }).strict(),
-  ).min(1).refine(
+const Step = z.object({ id: Text, description: Text }).strict();
+function planSteps<T extends z.ZodType<{ id: string }>>(step: T) {
+  return z.array(step).min(1).refine(
     (steps) => new Set(steps.map((step) => step.id)).size === steps.length,
     "Plan step IDs must be unique",
-  ),
+  );
+}
+/** A draft describes the outcome, constraints and steps. Verification comes at review. */
+export const DraftSchema = z.object({
+  summary: Text,
+  constraints: z.array(Text),
+  steps: planSteps(Step),
+}).strict();
+const DetailedStep = Step.extend({ files: z.array(Text) });
+const PlanBaseSchema = z.object({
+  summary: Text,
+  steps: planSteps(DetailedStep),
   testingStrategy: Text,
   assumptions: z.array(Text).optional(),
   revision: RevisionSchema.optional(),
@@ -127,7 +134,7 @@ const CheckedPlanSchema = PlanBaseSchema.extend({
   checks: z.array(CheckSchema).min(1),
 });
 function validateChecks(
-  plan: z.infer<typeof CheckedPlanSchema>,
+  plan: { steps: { id: string }[]; checks: Check[] },
   context: z.RefinementCtx,
 ) {
   const ids = new Set(plan.checks.map((check) => check.id));
@@ -152,25 +159,56 @@ function validateChecks(
     }
   }
 }
-/** New plans must declare the checks the lifecycle runs before merge authorization. */
-const PlanContentSchema = CheckedPlanSchema.superRefine(validateChecks);
-/** Result contract for a plan revision dispatched with the current worker contract. */
+/** Saved planning assignments and adoption records use the original detailed format. */
+export const DetailedPlanSchema = CheckedPlanSchema.superRefine(validateChecks);
 export const RevisionPlanSchema = CheckedPlanSchema.extend({
   revision: RevisionSchema,
 }).superRefine(validateChecks);
-export const PlanSchema = PlanBaseSchema.extend({
-  version: z.number().int().positive(),
+const PlanContentSchema = PlanBaseSchema.extend({
+  constraints: DraftSchema.shape.constraints.optional(),
+  steps: planSteps(DetailedStep.partial({ files: true })),
+  testingStrategy: Text.optional(),
 });
+export const PlanSchema = PlanContentSchema.extend({
+  version: z.number().int().positive(),
+}).refine(
+  (plan) =>
+    plan.constraints
+      ? !plan.testingStrategy && !plan.assumptions && !plan.revision &&
+        plan.steps.every((s) => !s.files)
+      : !!plan.testingStrategy && plan.steps.every((s) => !!s.files),
+  "Expected a brief plan with constraints or a complete legacy plan",
+);
 export type Plan = z.infer<typeof PlanSchema>;
 
 /** Plans recorded before structured checks keep the reviewer-reported gate. */
 export function isLegacyPlan(plan: Plan): boolean {
-  return !plan.checks;
+  return !plan.checks && !plan.constraints;
 }
-const PlanReviewSchema = z.object({
+export const PlanReviewSchema = z.object({
   planVersion: z.number().int().positive(),
   findings: FindingsSchema,
 }).strict();
+// The shared action accepts both review formats. The draft selects the strict
+// contract in transition(), after the assigned plan version is known.
+export const ReviewWithRevisionSchema = PlanReviewSchema.extend({
+  revisedPlan: DraftSchema,
+  checks: z.array(CheckSchema).min(1),
+});
+export const CorrectnessReviewSchema = ReviewWithRevisionSchema.extend({
+  findings: findings(
+    FindingSchema.omit({ resolution: true }).extend({
+      severity: z.enum(["medium", "high", "critical"]),
+      requirement: Text,
+      mechanism: Text,
+      evidence: z.array(Text).min(1),
+    }),
+  ),
+});
+const CheckedReviewSchema = CorrectnessReviewSchema.superRefine(
+  ({ revisedPlan, checks }, context) =>
+    validateChecks({ ...revisedPlan, checks }, context),
+);
 const DispositionSchema = z.object({
   findingId: Text,
   disposition: z.enum(["resolved", "rejected", "downgraded"]),
@@ -1233,6 +1271,11 @@ export function planningGeneration(state: LifecycleState): string {
 export function initialPlanning(state: LifecycleState): boolean {
   return state.planVersion === (state.planningContext?.initialPlanVersion ?? 0);
 }
+/** An explicit rollback to a brief plan starts a fresh draft, even with prior versions. */
+export function legacyRevision(state: LifecycleState): boolean {
+  return !initialPlanning(state) &&
+    !(state.plan ?? state.planningContext?.history.at(-1)?.plan)?.constraints;
+}
 export function archivePlanning(state: LifecycleState): void {
   const context = planningContext(state);
   if (!state.plan) return;
@@ -1520,8 +1563,17 @@ export function rollbackState(
 /** The behavior adapter and pure transition layer share the same public input contract. */
 export const ActionSchemas = {
   triage: StateSchema.shape.classification.unwrap().strict(),
-  plan: PlanContentSchema,
-  review_plan: PlanReviewSchema,
+  plan: PlanContentSchema.superRefine((plan, context) => {
+    const schema = plan.constraints ? DraftSchema : DetailedPlanSchema;
+    const result = schema.safeParse(plan);
+    if (!result.success) {
+      for (const issue of result.error.issues) context.addIssue({ ...issue });
+    }
+  }),
+  review_plan: ReviewWithRevisionSchema.partial({
+    revisedPlan: true,
+    checks: true,
+  }),
   adjudicate_plan: AdjudicationSchema,
   approve: ApprovalInputSchema,
   adopt: z.object({
@@ -1529,7 +1581,7 @@ export const ActionSchemas = {
     worktree: Text,
     branch: Text,
     commit: Commit,
-    plan: PlanContentSchema,
+    plan: DetailedPlanSchema,
     focusedChecks: z.literal(true).optional(),
   }).strict(),
   implement: ImplementationSchema.omit({ head: true }).strict(),
@@ -2258,9 +2310,28 @@ export function transition(
     case "review_plan": {
       requirePhase(state, ["planning"]);
       const review = ActionSchemas.review_plan.parse(args);
-      requirePlan(state, review.planVersion);
+      const draft = requirePlan(state, review.planVersion);
+      if (draft.constraints) {
+        if (state.planReview) {
+          throw new Error("The plan already had its correctness pass");
+        }
+        const { revisedPlan, checks, findings } = CheckedReviewSchema.parse(
+          review,
+        );
+        // Record the corrected version and its review atomically. The worker
+        // names the input version, never the version it is about to create.
+        archivePlanning(state);
+        state.planVersion++;
+        state.plan = PlanSchema.parse({
+          ...revisedPlan,
+          checks,
+          version: state.planVersion,
+        });
+        state.planReview = { planVersion: state.planVersion, findings };
+        break;
+      }
       archivePlanning(state);
-      state.planReview = review;
+      state.planReview = PlanReviewSchema.parse(review);
       break;
     }
     case "adjudicate_plan": {
@@ -2301,6 +2372,11 @@ export function transition(
       requirePhase(state, ["planning"]);
       const approval = ActionSchemas.approve.parse(args);
       const plan = requirePlan(state, approval.planVersion);
+      if (plan.constraints && !plan.checks) {
+        throw new Error(
+          "A draft needs a correctness review with focused checks before approval",
+        );
+      }
       if (approval.focusedChecks && !plan.checks?.length) {
         throw new Error("Focused approval requires structured plan checks");
       }

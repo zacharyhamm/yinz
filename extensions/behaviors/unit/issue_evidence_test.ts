@@ -4,6 +4,7 @@ import {
 } from "../issue_evidence.ts";
 import {
   assignmentCore,
+  assignmentEvidenceSchema,
   AssignmentSchema,
   canonical,
   evidenceDigest,
@@ -61,11 +62,18 @@ const plan = {
   }],
 };
 
+const draft = {
+  summary: "The caller sees failures",
+  constraints: [],
+  steps: [{ id: "fix", description: "Propagate command failures" }],
+};
+
 async function fixture(
   role: RoleEvidence["role"] = "triage",
-  { withHistory = false, evidencePolicy }: {
+  { withHistory = false, evidencePolicy, brief = false }: {
+    brief?: boolean;
     withHistory?: boolean;
-    evidencePolicy?: "medium-defects";
+    evidencePolicy?: "medium-defects" | "brief-plan";
   } = {},
 ) {
   let state = createState(issue);
@@ -80,7 +88,7 @@ async function fixture(
       "implement_review_fixes",
     ].includes(role)
   ) {
-    state = transition(state, "plan", plan);
+    state = transition(state, "plan", brief ? draft : plan);
   }
   if (
     [
@@ -947,5 +955,125 @@ Deno.test("new medium findings require a demonstrated failure and block plan app
         request: "Implement",
       }),
     "Resolve blocking findings",
+  );
+});
+
+Deno.test("brief reviews accept only evidenced blockers and reserve resolutions for adjudication", async () => {
+  const reviewer = await fixture("review_plan", {
+    brief: true,
+    evidencePolicy: "brief-plan",
+  });
+  const review = { planVersion: 1, revisedPlan: draft, checks: plan.checks };
+  const finding = {
+    id: "guard",
+    severity: "critical",
+    description: "The caller misses the failure",
+  };
+  const resolved = { ...finding, resolution: "Add a guard" };
+  const blocker = {
+    ...finding,
+    severity: "medium",
+    requirement: "Report failed commands",
+    mechanism: "The next command overwrites the failed exit status",
+    evidence: ["checks.ts:20"],
+  };
+  for (
+    const [invalid, message] of [
+      [resolved, "resolution"],
+      [{ ...blocker, resolution: "Add a guard" }, "resolution"],
+      [{ ...blocker, requirement: undefined }, "requirement"],
+      [{ ...blocker, mechanism: "" }, "mechanism"],
+      [{ ...blocker, evidence: [] }, "evidence"],
+      [{ ...blocker, severity: "low" }, "severity"],
+    ] as const
+  ) {
+    const input = { ...review, findings: [invalid] };
+    await rejects(() => reviewer.submit(input), message);
+    await rejects(
+      () => transition(reviewer.assignment.before, "review_plan", input),
+      message,
+    );
+  }
+  equal(
+    SubmissionSchema.parse(reviewer.records.get("submission")).status,
+    "open",
+  );
+  await reviewer.submit({ ...review, findings: [blocker] });
+  const saved = SubmissionSchema.parse(reviewer.records.get("submission"));
+  assert(saved.status === "accepted");
+  const { next } = validateReceipt(reviewer.assignment, saved.receipt);
+  await rejects(
+    () => transition(next, "approve", { planVersion: 2, request: "Implement" }),
+    "Resolve blocking findings",
+  );
+
+  // Preserve the schema bound to an earlier brief assignment's manifest,
+  // while still rejecting self-resolved findings on submission.
+  const earlier = await fixture("review_plan", {
+    brief: true,
+    evidencePolicy: "medium-defects",
+  });
+  const selfResolved = { ...review, findings: [resolved] };
+  assignmentEvidenceSchema(earlier.assignment, true).parse(selfResolved);
+  await rejects(() => earlier.submit(selfResolved), "resolution");
+
+  const legacy = await fixture("review_plan", {
+    evidencePolicy: "medium-defects",
+  });
+  await legacy.submit({ planVersion: 1, findings: [resolved] });
+  const prior = SubmissionSchema.parse(legacy.records.get("submission"));
+  assert(prior.status === "accepted");
+  equal(validateReceipt(legacy.assignment, prior.receipt), prior.receipt);
+});
+
+Deno.test("brief assignments reject detailed evidence and require a single checked revision", async () => {
+  const planner = await fixture("plan", { evidencePolicy: "brief-plan" });
+  await rejects(() => planner.submit(plan), "constraints");
+  await planner.submit(draft);
+  const reviewer = await fixture("review_plan", {
+    brief: true,
+    evidencePolicy: "brief-plan",
+  });
+  const review = { revisedPlan: draft, findings: [], checks: plan.checks };
+  await rejects(() => reviewer.submit({ findings: [] }), "revisedPlan");
+  await rejects(
+    () => reviewer.submit({ ...review, planVersion: 2 }),
+    "current plan version",
+  );
+  await rejects(() => reviewer.submit({ ...review, checks: [] }), "checks");
+  await rejects(
+    () =>
+      reviewer.submit({
+        ...review,
+        checks: [{ ...plan.checks[0], covers: ["missing"] }],
+      }),
+    "unknown plan steps",
+  );
+  await rejects(
+    () =>
+      reviewer.submit({
+        ...review,
+        checks: [{ ...plan.checks[0], command: ["cargo", "x", "test"] }],
+      }),
+    "violate repository test policy",
+  );
+  equal(
+    SubmissionSchema.parse(reviewer.records.get("submission")).status,
+    "open",
+  );
+  await reviewer.submit(review);
+  await reviewer.submit(review);
+  const saved = SubmissionSchema.parse(reviewer.records.get("submission"));
+  assert(saved.status === "accepted");
+  const { next } = validateReceipt(reviewer.assignment, saved.receipt);
+  equal(next.plan, { ...draft, checks: plan.checks, version: 2 });
+  equal(next.planReview, { planVersion: 2, findings: [] });
+  await rejects(
+    () => transition(next, "review_plan", { ...review, planVersion: 2 }),
+    "already had its correctness pass",
+  );
+  await rejects(
+    () => transition(next, "approve", { planVersion: 1, request: "Implement" }),
+    "current plan version",
   );
 });

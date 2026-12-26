@@ -120,7 +120,7 @@ print("{}")
 
     def test_agy_drive(self):
         handoff = json.loads(self.lifecycle("drive", {"agent": self.agent}))
-        self.assertIn(handoff["decision"], ("approve_plan", "authorize_plan_revision"), handoff.get("reason"))
+        self.assertEqual(handoff["decision"], "approve_plan", handoff.get("reason"))
         state = self.check_completed("review_plan", 2)
         self.assertEqual(state["phase"], "planning")
         self.assertEqual(state["planReview"]["planVersion"], state["plan"]["version"])

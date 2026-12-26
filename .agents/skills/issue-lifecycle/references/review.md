@@ -1,11 +1,9 @@
 # Shared review standards
 
-Inspect source and requirements, not just the plan's prose. Review correctness,
-scope and unnecessary complexity. For revisions, compare the previous plan,
-findings, planner responses, controller dispositions and current plan. Focus on changed steps, prior findings and consequential regressions. Verify
-claimed fixes while preserving supported tradeoffs.
-
-For plan, technical code and UX review, read the [Yinz review dimensions](dimensions.md) and
+For the single plan revision, follow the [planning standards](planning.md).
+The following instructions cover technical and UX review of the implementation.
+Inspect source and requirements independently of the approved plan. Read the
+[Yinz review dimensions](dimensions.md) and
 apply those relevant to the change. Findings may cite a dimension name in
 `description` and its authoritative source in `evidence`, alongside concrete
 affected code or plan locations. Use the existing finding fields, without a
@@ -24,7 +22,7 @@ unsupported findings rather than escalating uncertainty into a blocker.
 Reuse a finding's ID when the same concern persists; don't rename it to avoid its
 history. Retain valid resolved or rejected decisions. Reopening a disposed or
 previously fixed concern requires `reopening: {rationale, evidence}`: cite new
-evidence and explain why the previous disposition no longer holds. A planner's
+evidence and explain why the previous disposition no longer holds. A worker's
 claim of a fix is not proof; inspect the relevant code or plan change. Retain a
 finding with a supported `resolution`, or omit it once verified fixed. Leave
 `resolution` unset for a newly reported defect. A proposed repair belongs in the
@@ -176,3 +174,29 @@ Patch identity alone is insufficient. Missing logs/objects, unknown dependencies
 dirty execution and failed/flaky results cannot support passing reuse. Free-text
 `preliminaryChecks` remain available: never describe reused output as a fresh
 execution. Advisory reuse never replaces approved verification or rebased merge CI.
+
+## Review repair continuity
+
+Contract-2 and contract-3 repair assignments include the exact selected findings and their full
+origin identities, original evidence, ignored concerns, scoped planning decisions
+and controller/user authorizations, approved checks, previous repair responses,
+failure log references and captured Git endpoints. Use this packet as the source
+of repair obligations; preserve unaffected decisions. Worker-proposed tradeoffs
+are distinct from controller adjudications and user approval.
+
+Selection authorizes the repair worker directly; there is no repair plan or
+approval step. A repair implementation returns exactly one `responses` entry for
+each selected finding (pre-filled in the template): `addressed`, `disputed` or
+`unresolved`, rationale, affected repository paths, source/check evidence and
+relevant check IDs. When the approved plan's checks do not cover a repaired
+behavior, return `checks`: focused argv checks under the
+[check policy](planning.md#check-policy), with IDs no plan check uses and `covers` naming
+the repaired findings or plan steps. Verification runs them after the plan's
+checks. Disputes and partial repairs remain visible. `scopeChanges` are rejected:
+report a finding that needs broader work as `unresolved`, which needs a plan
+revision. Implementation claims never close findings. Delta-scoped independent
+reviews and deterministic verification still follow every repair.
+
+Repair plans (`findingMappings`, `scopeChanges`, `proposedTradeoffs`) exist only
+on issues saved before repair planning was retired. A saved plan is guidance for
+the repair worker, and its checks join verification only if the user approved it.

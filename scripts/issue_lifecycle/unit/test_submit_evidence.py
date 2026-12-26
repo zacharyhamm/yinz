@@ -143,7 +143,8 @@ class SubmitEvidenceTests(unittest.TestCase):
 
     def helper(self, *args, stdin=None, task_dir=None, digest=DIGEST):
         env = {
-            **os.environ,
+            # Keep the fake Swamp environment independent of local feature flags.
+            **{key: value for key, value in os.environ.items() if not key.startswith("SWAMP_")},
             "PATH": str(self.bin) + os.pathsep + os.environ["PATH"],
             "FAKE_SWAMP_ROOT": str(self.root),
             "SWAMP_SERVE_URL": "http://remote.invalid",

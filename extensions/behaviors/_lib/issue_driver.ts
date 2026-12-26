@@ -42,7 +42,7 @@ import {
   describeMergeFailure,
   effectivePlanFindings,
   implementationMergeGate,
-  initialPlanning,
+  legacyRevision,
   type LifecycleState,
   LifecycleSummarySchema,
   pendingReviewFindings,
@@ -352,13 +352,15 @@ function present(
   issueName: string,
   bootstrap: ReturnType<typeof bootstrapSession>,
 ) {
+  const brief = state.plan?.constraints !== undefined;
+  const approving = brief && handoff.decision === "approve_plan";
   const lines = [
     `Issue ${state.issue.workspace}/${state.issue.itemId}: ${state.issue.text}`,
     `Handoff ${handoff.id}: ${handoff.decision}`,
     handoff.reason,
     ...(handoff.planVersion ? [`Plan version: ${handoff.planVersion}`] : []),
     ...(handoff.commit ? [`Commit: ${handoff.commit}`] : []),
-    `Requirements: ${state.issue.note}`,
+    ...(approving ? [] : [`Requirements: ${state.issue.note}`]),
     ...(handoff.requirementsChange
       ? [
         "Requirements changes:",
@@ -373,7 +375,7 @@ function present(
           : []),
       ]
       : []),
-    ...(state.workerAgent
+    ...(approving ? [] : state.workerAgent
       ? [
         `Saved worker choice: ${state.workerAgent.kind}; model: ${
           state.workerAgent.model ?? "provider default"
@@ -487,7 +489,7 @@ function present(
     );
   }
   if (state.outcome) lines.push(`Recorded outcome: ${state.outcome.summary}`);
-  for (const decision of state.reviewDecisions ?? []) {
+  for (const decision of approving ? [] : state.reviewDecisions ?? []) {
     lines.push(
       `Review decision ${decision.id}: ${decision.request}`,
       `Decision scope: ${decision.reviewFingerprint} at ${decision.commit}; historical decisions do not authorize current review evidence.`,
@@ -535,7 +537,7 @@ function present(
       );
     }
   }
-  if (state.planningContext) {
+  if (!brief && state.planningContext) {
     const context = state.planningContext;
     if (context.userFeedback.length) {
       lines.push(
@@ -594,7 +596,7 @@ function present(
       );
     }
   }
-  if (state.planReview) {
+  if (!brief && state.planReview) {
     lines.push(
       "Effective current plan findings:",
       ...effectivePlanFindings(state).map((f) =>
@@ -608,40 +610,61 @@ function present(
       ),
     );
   }
-  if (state.classification) {
+  if (!brief && state.classification) {
     lines.push(`Investigation: ${state.classification.summary}`);
   }
   if (state.plan) {
-    lines.push(
-      `Proposed behavior: ${state.plan.summary}`,
-      "Implementation steps:",
-    );
-    for (const step of state.plan.steps) {
+    if (state.plan.constraints) {
       lines.push(
-        `- ${step.id}: ${step.description} (${step.files.join(", ")})`,
-      );
-    }
-    lines.push(`Tests: ${state.plan.testingStrategy}`);
-    if (state.plan.checks) {
-      lines.push(
-        "Checks (run verbatim in the issue worktree before merge authorization):",
-        ...state.plan.checks.map((check) =>
-          `- ${check.id}: ${displayCommand(check.command)} (covers ${
-            check.covers.join(", ")
-          })`
+        "Desired outcome",
+        state.plan.summary,
+        "Required constraints",
+        ...(state.plan.constraints.length
+          ? state.plan.constraints.map((c) => `- ${c}`)
+          : ["- None."]),
+        "Implementation steps",
+        ...state.plan.steps.map((step, index) =>
+          approving
+            ? `${index + 1}. ${step.description}`
+            : `- ${step.id}: ${step.description}`
         ),
       );
     } else {
+      lines.push(
+        `Proposed behavior: ${state.plan.summary}`,
+        "Implementation steps:",
+        ...state.plan.steps.map((step) =>
+          `- ${step.id}: ${step.description} (${step.files?.join(", ")})`
+        ),
+        `Tests: ${state.plan.testingStrategy}`,
+      );
+    }
+    if (state.plan.checks) {
+      lines.push(
+        brief
+          ? "Verification checks"
+          : "Checks (run verbatim in the issue worktree before merge authorization):",
+        ...state.plan.checks.map((check) =>
+          brief
+            ? `- ${displayCommand(check.command)}`
+            : `- ${check.id}: ${displayCommand(check.command)} (covers ${
+              check.covers.join(", ")
+            })`
+        ),
+      );
+    } else if (!brief) {
       lines.push("Checks: none; this legacy plan predates structured checks.");
     }
-    lines.push("Assumptions:");
-    lines.push(
-      ...(state.plan.assumptions?.length
-        ? state.plan.assumptions.map((value) => `- ${value}`)
-        : [
-          "- No assumptions recorded; assess the investigation and plan risks.",
-        ]),
-    );
+    if (!brief) {
+      lines.push(
+        "Assumptions:",
+        ...(state.plan.assumptions?.length
+          ? state.plan.assumptions.map((value) => `- ${value}`)
+          : [
+            "- No assumptions recorded; assess the investigation and plan risks.",
+          ]),
+      );
+    }
   }
   for (
     const [label, review] of [
@@ -651,6 +674,25 @@ function present(
     ] as const
   ) {
     if (!review) continue;
+    if (brief && label === "Plan review") {
+      if (deferred) continue;
+      const pending = effectivePlanFindings(state).filter((f) => !f.resolution);
+      if (pending.length) {
+        lines.push(
+          "Unresolved plan findings",
+          ...pending.map((f) =>
+            [
+              `- review_plan/${f.id} (${f.severity})`,
+              f.description,
+              f.requirement,
+              f.mechanism,
+              f.evidence?.join(", "),
+            ].filter(Boolean).join(" ")
+          ),
+        );
+      }
+      continue;
+    }
     lines.push(`${label} findings:`);
     lines.push(
       ...(review.findings.length
@@ -742,7 +784,7 @@ function present(
       `Merge authorization for ${authorization.commit} (plan version ${authorization.planVersion}): ${authorization.request}`,
     );
   }
-  if (handoff.assignmentRef) {
+  if (handoff.assignmentRef && !approving) {
     lines.push(
       `Worker: ${handoff.assignmentRef.role}, task ${handoff.assignmentRef.id}, behavior ${handoff.assignmentRef.behaviorName}`,
     );
@@ -1690,6 +1732,12 @@ async function drive(
           state.planReview.planVersion !== state.plan.version
         ) role = "review_plan";
         else if (blockingPlanFindings(effectivePlanFindings(state)).length) {
+          if (state.plan.constraints) {
+            return await handoff(
+              "approve_plan",
+              "The correctness pass left unresolved findings. Resolve them or explicitly defer them before implementation.",
+            );
+          }
           role = "plan";
         } else {
           return await handoff(
@@ -2016,7 +2064,7 @@ async function drive(
       }
 
       let next: Task;
-      if (role === "plan" && !initialPlanning(state)) {
+      if (role === "plan" && legacyRevision(state)) {
         const authorization = driver.revisionAuthorization;
         const automatic = driver.automaticRevision;
         const applicable = (

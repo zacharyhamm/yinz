@@ -2229,16 +2229,7 @@ Deno.test("explicit restart supersedes every worker outcome without querying or 
     ]
   ) {
     const initial = transition(createState(issue), "triage", triage);
-    const evidence = {
-      summary: "New plan",
-      steps: [{ id: "fix", description: "Fix it", files: [] }],
-      testingStrategy: "Focused tests",
-      checks: [{
-        id: "focused",
-        command: ["cargo", "x", "test", "-p", "demo"],
-        covers: ["fix"],
-      }],
-    };
+    const evidence = briefDraft;
     const h = harness(initial, evidence);
     h.controls.childPhase = "waiting";
     h.controls.childOutcome = failure;
@@ -2667,6 +2658,14 @@ const driverPlan = {
     },
   ],
 };
+const briefDraft = {
+  summary: "Repair issue behavior",
+  constraints: ["Keep the caller API"],
+  steps: [{ id: "fix", description: "Repair the caller" }],
+};
+function legacyDraft(state = createState(issue)) {
+  return transition(state, "plan", driverPlan);
+}
 function driverImplementing(): LifecycleState {
   let state = transition(createState(issue), "triage", triage);
   state = transition(state, "plan", driverPlan);
@@ -2685,6 +2684,7 @@ function driverEvidence(task: TaskView): unknown {
     case "triage":
       return triage;
     case "plan":
+      if (task.evidencePolicy === "brief-plan") return briefDraft;
       return initialPlanning(task.before) ? driverPlan : {
         ...driverPlan,
         revision: {
@@ -2700,6 +2700,17 @@ function driverEvidence(task: TaskView): unknown {
         },
       };
     case "review_plan":
+      if (task.before.plan?.constraints) {
+        return {
+          planVersion: task.before.plan.version,
+          revisedPlan: {
+            ...briefDraft,
+            summary: "Repair issue behavior for all callers",
+          },
+          checks: driverPlan.checks,
+          findings: [],
+        };
+      }
       return { planVersion: task.before.plan!.version, findings: [] };
     case "implement":
       return {
@@ -2773,22 +2784,10 @@ Deno.test("the Yinz review dimensions guide is available from the repository", a
   assert(guide.startsWith("# Yinz review dimensions\n"));
 });
 
-for (
-  const { role, prepared } of [
-    { role: "review_plan", prepared: false },
-    { role: "review_plan", prepared: true },
-    { role: "review_code", prepared: true },
-    { role: "review_ux", prepared: true },
-  ] as const
-) {
-  Deno.test(`${role} reads Yinz dimensions from the ${prepared ? "control" : "worker"} checkout and retains the finding contract`, async () => {
+for (const role of ["review_code", "review_ux"] as const) {
+  Deno.test(`${role} reads Yinz dimensions from the control checkout and retains the finding contract`, async () => {
     const origin = "/repo/issue";
-    let state = prepared
-      ? { ...implementing(), workerWorktree: origin }
-      : transition(createState(issue, origin), "triage", triage);
-    if (role === "review_plan") {
-      state = transition(state, "plan", driverPlan);
-    }
+    let state: LifecycleState = { ...implementing(), workerWorktree: origin };
     if (role === "review_ux") {
       state = transition(state, "review_code", {
         planVersion: 1,
@@ -2802,9 +2801,8 @@ for (
     await h.methods.run_agent.execute({ ...options, role }, h.context);
     const task = AgentTaskSchema.parse(h.resources.get("agent-task"));
     equal(task.config.cwd, origin);
-    const references = `${
-      prepared ? h.context.repoDir : origin
-    }/.agents/skills/issue-lifecycle/references`;
+    const references =
+      `${h.context.repoDir}/.agents/skills/issue-lifecycle/references`;
     assert(
       task.prompt.includes(
         `Read ${references}/review.md and ${references}/dimensions.md before reviewing.`,
@@ -2826,45 +2824,18 @@ for (
         "An inapplicable dimension creates no finding or additional testing obligation",
       ),
     );
-    if (role === "review_plan") {
-      assert(
-        task.prompt.includes(
-          `Read ${references}/planning.md and ${references}/review.md before working.`,
-        ),
-      );
-      assert(
-        task.prompt.includes("proposed behavior and verification coverage"),
-      );
-      assert(
-        task.prompt.includes(
-          "Every blocker needs an affected requirement, concrete failure mechanism and source evidence",
-        ),
-      );
-      assert(
-        task.prompt.includes(
-          "speculative concerns alone are not high severity",
-        ),
-      );
-      assert(task.prompt.includes("Reuse finding IDs for persistent concerns"));
-      assert(
-        task.prompt.includes(
-          "focus on changed steps, prior findings, revision responses and consequential regressions",
-        ),
-      );
-    } else {
-      assert(
-        task.prompt.includes("committed implementation and affected callers"),
-      );
-      assert(
-        task.prompt.includes(
-          role === "review_code"
-            ? "Review the committed diff from the captured merge base to reviewed HEAD"
-            : "Review the supplied committed change specifically",
-        ),
-      );
-      assert(task.prompt.includes("Preliminary checks are advisory"));
-      assert(task.prompt.includes(`The commit being reviewed is ${head}.`));
-    }
+    assert(
+      task.prompt.includes("committed implementation and affected callers"),
+    );
+    assert(
+      task.prompt.includes(
+        role === "review_code"
+          ? "Review the committed diff from the captured merge base to reviewed HEAD"
+          : "Review the supplied committed change specifically",
+      ),
+    );
+    assert(task.prompt.includes("Preliminary checks are advisory"));
+    assert(task.prompt.includes(`The commit being reviewed is ${head}.`));
 
     const contract = JSON.parse(assignmentText(h, task, "schema"));
     const finding = contract.properties.findings.items;
@@ -2887,53 +2858,56 @@ for (
   });
 }
 
-Deno.test("initial and revision planners retain planning and review guidance", async () => {
-  const origin = "/repo/issue";
-  for (const prepared of [false, true]) {
-    const state = prepared
-      ? { ...implementing(), workerWorktree: origin }
-      : transition(createState(issue, origin), "triage", triage);
-    const h = harness(state);
-    h.controls.evidenceForRole = driverEvidence;
-    await h.methods.run_agent.execute(
-      { ...options, role: "plan" },
-      h.context,
-    );
-    const task = AgentTaskSchema.parse(h.resources.get("agent-task"));
-    const references = `${
-      prepared ? h.context.repoDir : origin
-    }/.agents/skills/issue-lifecycle/references`;
-    assert(
-      task.prompt.includes(
-        `Read ${references}/planning.md and ${references}/review.md before working.`,
-      ),
-    );
-    assert(
-      task.prompt.includes("testingStrategy explaining the test selection"),
-    );
-    assert(
-      task.prompt.includes("focused development checks selected per AGENTS.md"),
-    );
-    assert(
-      task.prompt.includes(
-        "Preserve unaffected steps, accepted decisions and tradeoffs",
-      ),
-    );
-    assert(task.prompt.includes("Reuse finding IDs for persistent concerns"));
-    if (prepared) {
-      assert(
-        task.prompt.includes(
-          "This is a targeted revision. Include revision.summary, acceptedDecisions and a response (addressed, disputed with evidence, or unresolved) to each blocking finding",
-        ),
-      );
-    } else {
-      assert(
-        task.prompt.includes(
-          "Every blocker needs an affected requirement, concrete failure mechanism and source evidence",
-        ),
-      );
+Deno.test("the planner drafts only the outcome, constraints and steps, and the reviewer corrects them once", async () => {
+  const h = harness(createState(issue, "/repo/issue"));
+  h.controls.evidenceForRole = driverEvidence;
+  await h.drive.execute({ agent: options }, h.context);
+  const [planner, reviewer] = h.calls.map((c) => taskOfCall(h, c));
+  assert(planner.prompt.includes("desired outcome in one sentence"));
+  assert(reviewer.prompt.includes("one correctness pass"));
+  assert(reviewer.prompt.includes("Omit resolution"));
+  for (const task of [planner, reviewer]) {
+    equal(task.config.cwd, "/repo/issue");
+    equal(task.evidencePolicy, "brief-plan");
+    assert(task.prompt.includes(task.assignmentFiles!.files.packet.path));
+    for (
+      const text of [
+        "planning.md",
+        "testingStrategy",
+        "dimensions.md",
+        "review.md",
+        "revision.summary",
+        "advisoryEvidence",
+      ]
+    ) {
+      assert(!task.prompt.includes(text), text);
     }
   }
+  const draft = JSON.parse(assignmentText(h, planner, "template")).evidence;
+  equal(draft, {
+    summary: "",
+    constraints: [],
+    steps: [{ id: "", description: "" }],
+  });
+  const template = JSON.parse(assignmentText(h, reviewer, "template")).evidence;
+  equal(template.revisedPlan, briefDraft);
+  equal(template.planVersion, 1);
+  equal(template.findings, []);
+  assert(template.checks.length === 1);
+  const blocker = JSON.parse(assignmentText(h, reviewer, "schema"))
+    .properties.findings.items;
+  assert(!("resolution" in blocker.properties));
+  equal(blocker.additionalProperties, false);
+  equal(blocker.properties.severity.enum, ["medium", "high", "critical"]);
+  equal(blocker.properties.evidence.minItems, 1);
+  equal(blocker.required, [
+    "id",
+    "severity",
+    "description",
+    "requirement",
+    "mechanism",
+    "evidence",
+  ]);
 });
 
 function dispatchedRoles(h: ReturnType<typeof harness>) {
@@ -2998,10 +2972,11 @@ for (const phase of ["planning", "implementing"] as const) {
       equal(call.arguments?.session, options.session);
     }
     equal((await loadState(h.context)).workerAgent, savedChoice);
-    assert(
+    equal(
       result(h).presentation.includes(
         "Saved worker choice: codex; model: custom; effort: deep",
       ),
+      phase !== "planning",
     );
     const count = h.calls.length;
     await h.drive.execute({}, h.context);
@@ -3091,20 +3066,30 @@ Deno.test("driver takes planning through fresh review to a reusable approval han
   equal(dispatchedRoles(h), ["plan", "review_plan"]);
   const handoff = result(h);
   equal(handoff.decision, "approve_plan");
-  equal(handoff.planVersion, 1);
+  equal(handoff.planVersion, 2);
+  const state = await loadState(h.context);
+  equal(state.plan?.constraints, briefDraft.constraints);
+  equal(state.plan?.checks, driverPlan.checks);
+  equal(state.planReview, { planVersion: 2, findings: [] });
   equal(
-    (await loadState(h.context)).plan?.assumptions,
-    driverPlan.assumptions,
+    state.planningContext?.history[0].plan,
+    StateSchema.shape.plan.parse({ ...briefDraft, version: 1 }),
   );
+  assert(!handoff.presentation.includes("Assumptions:"));
+  assert(!handoff.presentation.includes("Planning history"));
+  assert(!handoff.presentation.includes("Worker:"));
+  assert(!handoff.presentation.includes(issue.note));
+  assert(!handoff.presentation.includes("Tests:"));
   equal(handoff.state, undefined);
   equal(handoff.stateDigest, stateDigest(await loadState(h.context)));
   for (
     const text of [
-      "Proposed behavior",
+      "Desired outcome\nRepair issue behavior for all callers",
+      "Required constraints",
+      "Keep the caller API",
       "Implementation steps",
-      "Tests:",
-      "Assumptions:",
-      "Plan review findings",
+      "1. Repair the caller",
+      "Verification checks",
       "controlling agent must collect and present",
     ]
   ) {
@@ -3118,12 +3103,43 @@ Deno.test("driver takes planning through fresh review to a reusable approval han
   await h.drive.execute({ control }, h.context);
   equal(result(h).id, handoff.id);
   equal((await loadState(h.context)).approval, undefined);
+  await rejects(
+    () =>
+      h.methods.run_agent.execute(
+        { ...options, role: "review_plan" },
+        h.context,
+      ),
+    "already had its correctness pass",
+  );
+  equal(h.calls.length, 2);
+});
+
+Deno.test("an explicit rollback starts one new pass without a legacy revision handoff", async () => {
+  const h = harness();
+  h.controls.evidenceForRole = driverEvidence;
+  await h.drive.execute({ agent: options }, h.context);
+  for (const step of ["review_plan", "plan"] as const) {
+    await h.methods.rollback.execute(
+      { step, request: "Recheck requirements" },
+      h.context,
+    );
+    await h.drive.execute({}, h.context);
+    equal(result(h).decision, "approve_plan");
+    equal(result(h).planVersion, step === "review_plan" ? 3 : 5);
+  }
+  equal(dispatchedRoles(h), [
+    "plan",
+    "review_plan",
+    "review_plan",
+    "plan",
+    "review_plan",
+  ]);
 });
 
 function blockedPlanEvidence(task: TaskView) {
   return task.role === "review_plan"
     ? {
-      planVersion: task.before.plan!.version,
+      ...driverEvidence(task) as object,
       findings: [{
         id: "gap",
         severity: "critical",
@@ -3143,7 +3159,7 @@ function revisionApproval(h: ReturnType<typeof harness>) {
 }
 
 Deno.test("a reserved revision retains the issue worker choice when future drive settings change", async () => {
-  const h = harness(createState(issue, undefined, savedChoice));
+  const h = harness(legacyDraft(createState(issue, undefined, savedChoice)));
   h.controls.evidenceForRole = blockedPlanEvidence;
   h.controls.failWrite = (spec, _name, value) =>
     spec === "agent-task" && value.status === "running" &&
@@ -3164,8 +3180,8 @@ Deno.test("a reserved revision retains the issue worker choice when future drive
   equal(launch.arguments?.effort, savedChoice.effort);
 });
 
-Deno.test("driver automatically revises once then stops at a stable revision proposal and one authorization permits only one revision and review", async () => {
-  const h = harness();
+Deno.test("legacy detailed plan automatically revises once then stops at a stable revision proposal and one authorization permits only one revision and review", async () => {
+  const h = harness(legacyDraft());
   h.controls.evidenceForRole = blockedPlanEvidence;
   await h.drive.execute({ agent: options }, h.context);
   const proposal = result(h);
@@ -3178,18 +3194,29 @@ Deno.test("driver automatically revises once then stops at a stable revision pro
     proposal.presentation.includes("does not approve implementation or merge"),
   );
   equal(dispatchedRoles(h), [
-    "plan",
     "review_plan",
     "plan",
     "review_plan",
   ]);
+  for (const call of h.calls) {
+    const task = taskOfCall(h, call);
+    assert(!task.prompt.includes("planning.md"));
+    assert(!task.prompt.includes("revisedPlan"));
+    const template = JSON.parse(assignmentText(h, task, "template")).evidence;
+    if (task.role === "review_plan") {
+      assert(task.prompt.includes("Return only planVersion and findings"));
+      equal(Object.keys(template).sort(), ["findings", "planVersion"]);
+    } else {
+      assert(task.prompt.includes("revision.responses"));
+      assert(template.revision.responses.length === 1);
+    }
+  }
   await h.drive.execute({}, h.context);
   equal(result(h).id, proposal.id);
-  equal(h.calls.length, 4);
+  equal(h.calls.length, 3);
   const approval = revisionApproval(h);
   await h.drive.execute({ revisionApproval: approval }, h.context);
   equal(dispatchedRoles(h), [
-    "plan",
     "review_plan",
     "plan",
     "review_plan",
@@ -3201,7 +3228,7 @@ Deno.test("driver automatically revises once then stops at a stable revision pro
   equal(result(h).proposedPlanVersion, 4);
   assert(result(h).id !== proposal.id);
   assert(
-    workerMaterial(h, taskOfCall(h, h.calls[2])).includes("Cover the caller"),
+    workerMaterial(h, taskOfCall(h, h.calls[1])).includes("Cover the caller"),
   );
   const authorization = DriverSchema.parse(h.resources.get("driver"))
     .revisionAuthorization!;
@@ -3224,11 +3251,11 @@ Deno.test("driver automatically revises once then stops at a stable revision pro
   const nextProposal = result(h);
   await h.drive.execute({}, h.context);
   equal(result(h).id, nextProposal.id);
-  equal(h.calls.length, 6);
+  equal(h.calls.length, 5);
   await h.drive.execute({ revisionApproval: approval }, h.context);
   equal(result(h).decision, "blocked");
   assert(result(h).reason.includes("stale"));
-  equal(h.calls.length, 6);
+  equal(h.calls.length, 5);
   await h.drive.execute({}, h.context);
   h.controls.evidenceForRole = driverEvidence;
   await h.drive.execute({ revisionApproval: revisionApproval(h) }, h.context);
@@ -3260,7 +3287,7 @@ Deno.test("revision approval rejects blank requests and other handoff types with
 
 for (const fault of ["dispatch", "worker", "event", "completion"]) {
   Deno.test(`authorized revision recovers interrupted ${fault} using the exact assignment`, async () => {
-    const h = harness();
+    const h = harness(legacyDraft());
     h.controls.evidenceForRole = blockedPlanEvidence;
     await h.drive.execute({ agent: options }, h.context);
     const approval = revisionApproval(h);
@@ -3299,11 +3326,11 @@ for (const fault of ["dispatch", "worker", "event", "completion"]) {
     equal(result(h).decision, "authorize_plan_revision");
     equal(result(h).planVersion, 3);
     assert(
-      h.calls.slice(4).every((call) =>
+      h.calls.slice(3).every((call) =>
         call.arguments?.model === "revision-model"
       ),
     );
-    const planners = h.calls.slice(4).filter((call) =>
+    const planners = h.calls.slice(3).filter((call) =>
       call.name === authorization.assignment.behaviorName
     );
     equal(planners.filter((call) => call.method === "run").length, 1);
@@ -3325,7 +3352,7 @@ for (const fault of ["dispatch", "worker", "event", "completion"]) {
 for (const change of ["requirements", "rollback", "manual_plan"]) {
   for (const authorized of [false, true]) {
     Deno.test(`${change} invalidates ${authorized ? "persisted authorization" : "revision proposal"} and gates the next automatic plan`, async () => {
-      const h = harness();
+      const h = harness(legacyDraft());
       h.controls.evidenceForRole = blockedPlanEvidence;
       await h.drive.execute({ agent: options }, h.context);
       const approval = revisionApproval(h);
@@ -3361,16 +3388,22 @@ for (const change of ["requirements", "rollback", "manual_plan"]) {
       }
       await h.drive.execute({ revisionApproval: approval }, h.context);
       equal(result(h).decision, "blocked");
-      equal(h.calls.length, 4);
+      equal(h.calls.length, 3);
       await h.drive.execute({}, h.context);
+      if (change === "requirements") {
+        equal(result(h).decision, "approve_plan");
+        equal(result(h).planVersion, 4);
+        equal(h.calls.length, 5);
+        return;
+      }
       equal(result(h).decision, "authorize_plan_revision");
       equal(
         result(h).proposedPlanVersion,
-        change === "requirements" ? 5 : change === "manual_plan" ? 4 : 3,
+        change === "manual_plan" ? 4 : 3,
       );
       equal(
         dispatchedRoles(h).filter((role) => role === "plan").length,
-        change === "requirements" ? 4 : 2,
+        1,
       );
       assert(result(h).id !== approval.handoffId);
       // The new proposal can authorize exactly the next version.
@@ -3380,14 +3413,14 @@ for (const change of ["requirements", "rollback", "manual_plan"]) {
       );
       equal(
         result(h).planVersion,
-        change === "requirements" ? 5 : change === "manual_plan" ? 4 : 3,
+        change === "manual_plan" ? 4 : 3,
       );
     });
   }
 }
 
 Deno.test("manual planning and planner restart remain ungated, and legacy running planners can finish", async () => {
-  const h = harness();
+  const h = harness(legacyDraft());
   h.controls.evidenceForRole = blockedPlanEvidence;
   await h.drive.execute({ agent: options }, h.context);
   await h.methods.run_agent.execute({ ...options, role: "plan" }, h.context);
@@ -3439,6 +3472,55 @@ Deno.test("driver requires legacy worktree preparation after explicit approval, 
   await h.drive.execute({}, h.context);
   equal(result(h).id, id);
   equal(h.calls.length, 3);
+});
+
+Deno.test("merge coverage and verification use the brief plan's original step IDs", async () => {
+  const draft = {
+    ...briefDraft,
+    steps: [
+      { id: "2", description: "Propagate errors" },
+      { id: "1", description: "Report errors" },
+      { id: "caller", description: "Test the caller" },
+    ],
+  };
+  let state = transition(createState(issue), "plan", draft);
+  state = transition(state, "review_plan", {
+    planVersion: 1,
+    revisedPlan: draft,
+    checks: [{ ...driverPlan.checks[0], covers: ["2", "1", "caller"] }],
+    findings: [],
+  });
+  state = transition(state, "approve", {
+    planVersion: 2,
+    request: "Implement",
+  });
+  const h = harness(transition(state, "implement", {
+    worktree: "/repo/issue",
+    branch: "issue-85",
+  }));
+  h.controls.evidenceForRole = (task) =>
+    task.role === "review_code"
+      ? {
+        ...driverEvidence(task) as object,
+        steps: [
+          { id: "1", status: "deviated", justification: "Already reported" },
+          { id: "2", status: "implemented" },
+          { id: "caller", status: "implemented" },
+        ],
+      }
+      : driverEvidence(task);
+  await h.drive.execute({ agent: options }, h.context);
+  const handoff = result(h);
+  equal(handoff.decision, "authorize_merge");
+  for (
+    const text of [
+      "- 2: Propagate errors",
+      "- 1: Report errors",
+      "- caller: Test the caller",
+      "- 1: deviated (Already reported)",
+      "(covers 2, 1, caller)",
+    ]
+  ) assert(handoff.presentation.includes(text), text);
 });
 
 Deno.test("driver completes UX before asking about code findings and before running checks", async () => {
@@ -4753,7 +4835,7 @@ Deno.test("driver reconciles an interrupted result write and continues to review
   equal(result(h).decision, "approve_plan");
   equal(h.calls.length, 2);
   equal(h.calls.map((call) => call.method), ["run", "run"]);
-  equal(result(h).planVersion, 1);
+  equal(result(h).planVersion, 2);
 });
 
 Deno.test("driver stops on stale requirements, invalid evidence and changed worktree commits", async () => {
@@ -4816,8 +4898,8 @@ Deno.test("driver refreshes changed requirements before approval and re-plans", 
   const previous = state.planningContext!.history.filter((entry) =>
     entry.generation === 0
   );
-  equal(previous.map((entry) => entry.plan.version), [1]);
-  assert(previous[0].review);
+  equal(previous.map((entry) => entry.plan.version), [1, 2]);
+  assert(previous[1].review);
   equal(dispatchedRoles(h), [
     "plan",
     "review_plan",
@@ -4825,7 +4907,7 @@ Deno.test("driver refreshes changed requirements before approval and re-plans", 
     "review_plan",
   ]);
   equal(result(h).decision, "approve_plan");
-  equal(result(h).planVersion, 2);
+  equal(result(h).planVersion, 4);
   // The earlier approval handoff can no longer be used.
   assert(result(h).id !== approval.id);
   const calls = h.calls.length;
@@ -4848,7 +4930,7 @@ Deno.test("driver refreshes changed requirements before approval and re-plans", 
   await retry.drive.execute({}, retry.context);
   equal(result(retry).decision, "approve_plan");
   equal(refreshEvents(retry).length, 1);
-  equal(result(retry).planVersion, 2);
+  equal(result(retry).planVersion, 4);
 
   // Requirements that change back and forth keep distinct refresh events.
   h.controls.agenda = issue;
@@ -4910,7 +4992,7 @@ Deno.test("driver blocks changed requirements after approval with the change and
 });
 
 Deno.test("driver will not auto-refresh changed requirements over an unspent revision authorization", async () => {
-  const h = harness();
+  const h = harness(legacyDraft());
   h.controls.evidenceForRole = blockedPlanEvidence;
   await h.drive.execute({ agent: options }, h.context);
   const approval = revisionApproval(h);
@@ -4983,7 +5065,7 @@ Deno.test("restart invalidates an old approval handoff and driver follows the re
   await h.drive.execute({}, h.context);
   assert(result(h).decision === "approve_plan", result(h).reason);
   assert(result(h).id !== previous.id);
-  equal(result(h).planVersion, 2);
+  equal(result(h).planVersion, 4);
   equal(
     result(h).assignmentRef?.id,
     AgentTaskSchema.parse(h.resources.get("agent-task")).id,
@@ -6445,7 +6527,6 @@ Deno.test("driver omits obsolete implementation summaries for replacement review
 Deno.test("every lifecycle role, plan revision, repair and restart resolves the control pane anew", async () => {
   const h = harness();
   const launched: { role: string; tab: string }[] = [];
-  let firstReview = true;
   h.controls.agentRunner = (args) => {
     const task = taskView(h.resources);
     let value: Record<string, unknown>;
@@ -6477,21 +6558,7 @@ Deno.test("every lifecycle role, plan revision, repair and restart resolves the 
       };
     } else {
       const prompt = args[3] === "prompt";
-      let evidence = driverEvidence(task);
-      if (prompt && task.role === "review_plan" && firstReview) {
-        firstReview = false;
-        evidence = {
-          planVersion: 1,
-          findings: [{
-            id: "coverage",
-            severity: "high",
-            description: "Add missing coverage",
-            requirement: "Caller coverage",
-            mechanism: "Caller can bypass validation",
-            evidence: ["src/lib.rs:42"],
-          }],
-        };
-      }
+      const evidence = driverEvidence(task);
       if (prompt) {
         h.controls.controlTab++;
         h.controls.evidenceForRole = undefined;
@@ -6524,8 +6591,6 @@ Deno.test("every lifecycle role, plan revision, repair and restart resolves the 
   await h.drive.execute({ agent: options }, h.context);
   equal(result(h).decision, "approve_plan");
   equal(launched.map((launch) => launch.role), [
-    "plan",
-    "review_plan",
     "plan",
     "review_plan",
   ]);
@@ -6562,8 +6627,6 @@ Deno.test("every lifecycle role, plan revision, repair and restart resolves the 
   equal(launched.map((launch) => launch.role), [
     "plan",
     "review_plan",
-    "plan",
-    "review_plan",
     "implement",
     "review_code",
     "review_ux",
@@ -6583,7 +6646,7 @@ Deno.test("every lifecycle role, plan revision, repair and restart resolves the 
 for (const legacy of [false, true]) {
   for (const explicit of [false, true]) {
     Deno.test(`driver retains updated control after adopting a completed ${legacy ? "legacy" : "standalone"} task with ${explicit ? "explicit" : "implicit"} settings`, async () => {
-      const h = harness();
+      const h = harness(legacyDraft());
       h.controls.evidenceForRole = driverEvidence;
       await h.drive.execute({ agent: options }, h.context);
       equal(result(h).decision, "approve_plan");
@@ -7005,13 +7068,13 @@ Deno.test("adjudication advances the driver without another submission or implem
   await saveState(h.context, "adjudicate_plan", adjudicated);
   await h.drive.execute({}, h.context);
   equal(result(h).decision, "approve_plan");
-  equal(h.calls.length, 4);
+  equal(h.calls.length, 2);
   const presented = await loadState(h.context);
   equal(result(h).stateDigest, stateDigest(presented));
   equal(presented.planReview, original.planReview);
   assert(effectivePlanFindings(presented)[0].resolution);
   equal(presented.approval, undefined);
-  assert(result(h).presentation.includes("Inspected caller"));
+  assert(!result(h).presentation.includes("Cover the caller"));
 });
 
 Deno.test("a user decision that the plan is sufficient defers its findings and drive continues into implementation", async () => {
@@ -7019,14 +7082,11 @@ Deno.test("a user decision that the plan is sufficient defers its findings and d
   h.controls.evidenceForRole = blockedPlanEvidence;
   await h.drive.execute({ agent: options }, h.context);
   const proposal = result(h);
-  equal(proposal.decision, "authorize_plan_revision");
-  assert(
-    proposal.presentation.includes(
-      "--ignore <review_plan/id> for each finding the user defers",
-    ),
-    proposal.presentation,
-  );
-  assert(proposal.presentation.includes("Blocking findings: review_plan/gap"));
+  equal(proposal.decision, "approve_plan");
+  equal(dispatchedRoles(h), ["plan", "review_plan"]);
+  assert(proposal.presentation.includes("--ignore-remaining"));
+  assert(proposal.presentation.includes("review_plan/gap"));
+  assert(!proposal.presentation.includes("authorize_plan_revision"));
   const original = await loadState(h.context);
   const read = () => HandoffSchema.parse(h.resources.get("handoff"));
   // Repeated drive never approves on its own, and a bare approval is refused.
@@ -7081,9 +7141,9 @@ Deno.test("a user decision that the plan is sufficient defers its findings and d
   );
   await h.drive.execute({}, h.context);
   equal(result(h).decision, "authorize_merge");
-  equal(dispatchedRoles(h).slice(4), ["implement", "review_code", "review_ux"]);
+  equal(dispatchedRoles(h).slice(2), ["implement", "review_code", "review_ux"]);
   // Each implementation worker sees the deferred finding as unresolved.
-  for (const call of h.calls.slice(4)) {
+  for (const call of h.calls.slice(2)) {
     const task = taskOfCall(h, call);
     const material = workerMaterial(h, task);
     assert(
@@ -7106,15 +7166,10 @@ Deno.test("a user decision that the plan is sufficient defers its findings and d
     merge,
   );
   assert(merge.includes("- review_plan/gap (critical): Cover the caller"));
-  assert(
-    merge.includes(
-      "- gap: critical, unresolved (deferred by the user to implementation review)",
-    ),
-  );
 });
 
 Deno.test("revision and restart deliver exact feedback and cumulative context", async () => {
-  const h = harness();
+  const h = harness(legacyDraft());
   h.controls.evidenceForRole = blockedPlanEvidence;
   await h.drive.execute({ agent: options }, h.context);
   const request = "  Preserve the public API.\nAddress only the caller gap.  ";
@@ -7208,7 +7263,7 @@ Deno.test("legacy first plans get one automatic revision and later versions get 
 });
 
 Deno.test("a saved revision authorization resumes its original prompt", async () => {
-  const h = harness();
+  const h = harness(legacyDraft());
   h.controls.evidenceForRole = blockedPlanEvidence;
   await h.drive.execute({ agent: options }, h.context);
   h.controls.failWrite = (spec) => spec === "agent-task";
@@ -7234,7 +7289,7 @@ Deno.test("a saved revision authorization resumes its original prompt", async ()
 });
 
 Deno.test("restart preserves feedback from a reserved revision that never dispatched", async () => {
-  const h = harness();
+  const h = harness(legacyDraft());
   h.controls.evidenceForRole = blockedPlanEvidence;
   await h.drive.execute({ agent: options }, h.context);
   const approval = {
@@ -7273,7 +7328,7 @@ Deno.test("origin persists across all worker roles, later drive and explicit res
   let state = await loadState(h.context);
   equal(state.workerWorktree, origin);
   state = transition(state, "approve", {
-    planVersion: 1,
+    planVersion: 2,
     request: "Implement",
   });
   state = transition(state, "implement", {
@@ -7305,7 +7360,7 @@ Deno.test("origin persists across all worker roles, later drive and explicit res
   equal(h.calls.length, 7);
   assert(h.calls.every((call) => call.arguments?.cwd === origin));
   equal((await loadState(h.context)).workerWorktree, origin);
-  equal((await loadState(h.context)).planVersion, 2);
+  equal((await loadState(h.context)).planVersion, 4);
 });
 
 Deno.test("legacy workers retain implementation/control selection and pending tasks keep saved config", async () => {
@@ -8423,7 +8478,10 @@ Deno.test("both reviews feed one repair and both re-review its delta", async () 
 function autoRepairHarness(initial: LifecycleState) {
   const h = harness(initial);
   h.controls.evidenceForRole = (task) => {
-    if (task.role === "review_plan" && task.before.planVersion === 1) {
+    if (
+      task.role === "review_plan" && !task.before.plan?.constraints &&
+      task.before.planVersion === 1
+    ) {
       return blockedPlanEvidence(task);
     }
     const evidence = driverEvidence(task) as Record<string, unknown>;
@@ -8934,12 +8992,12 @@ Deno.test("every human handoff ends with its exact launcher command", async () =
     lastLine(h).startsWith(
       `${run} approve --handoff ${
         result(h).id
-      } --request '<the explicit user approval of plan version 1 and its checks>'`,
+      } --request '<the explicit user approval of plan version 2 and its checks>'`,
     ),
     lastLine(h),
   );
   // authorize_plan_revision: no transcription of handoff fields remains.
-  h = harness();
+  h = harness(legacyDraft());
   h.controls.evidenceForRole = blockedPlanEvidence;
   await h.drive.execute({ agent: options }, h.context);
   equal(result(h).decision, "authorize_plan_revision");

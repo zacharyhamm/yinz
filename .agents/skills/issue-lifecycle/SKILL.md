@@ -132,9 +132,10 @@ one handoff JSON. A killed launcher leaves an interrupted attempt for
 inspection; it is never re-run automatically.
 
 Wait for the structured handoff, then present the readable result before ending
-the controlling turn: issue, plan version/commit, decision and evidence (plan
-behavior, steps, tests, assumptions/review, or delivered change, review and
-verification checklist). Each presentation ends with a `Next:` line naming the
+the controlling turn. Give the issue, plan version or commit and decision. For
+plan approval, show the outcome, constraints and steps, followed by verification
+commands and any unresolved blockers. For merge, show the delivered change,
+reviews and verification checklist. Each presentation ends with a `Next:` line naming the
 exact command. Pane/workflow IDs and progress are not completion. Explain
 blocker cause/recovery; do not promise a later controller wakeup.
 
@@ -159,7 +160,7 @@ and present the decision and evidence when user direction is needed.
 | Phase | Next action after pending work is resolved |
 | --- | --- |
 | `triaging`, `classified` | Resume a saved triage worker if present, then proceed to planning. |
-| `planning` | The planner investigates the source, reproduces bugs when practical, and records acceptance criteria, uncertainties, steps, risks and focused checks. Review each version. Blocking findings allow one automatic targeted revision per generation, then require `authorize_plan_revision`. Present the checks at `approve_plan` because approval authorizes running them. |
+| `planning` | Draft the desired outcome, required constraints and a few simple implementation steps. One reviewer corrects the draft and selects focused checks. Proceed to `approve_plan` without another planning round. |
 | `approved` | `drive` adopts the recorded worker worktree and its branch (or the implementation a rollback kept), rejecting conflicting paths before Git preparation. `prepare_worktree` appears only after accepted close-out cleanup or for a legacy issue. |
 | `implementing` | `drive` implements and commits (adopted work skips this), checks for rebase conflicts before fresh technical review, then runs technical and UX reviews in sequence on that commit. Both feed one `address_review_findings` decision. One worker handles the selected repairs, then both roles review the delta. Low findings become follow-ups. Verification failure blocks and a pass yields `authorize_merge`. |
 | `ready` | `integrate`, which the launcher merges unless `--no-merge`. An active merge failure blocks: read its log and `repair`. |
@@ -172,7 +173,7 @@ repair IDs and commits from that exact handoff and rejects it once stale.
 
 | Handoff decision | Controller action |
 | --- | --- |
-| `authorize_plan_revision` | Supported adjudication, authorization for one targeted revision, or the user's decision that the plan is sufficient despite its findings, below. |
+| `authorize_plan_revision` | Legacy detailed plans only. See [legacy states](../../../docs/ISSUE_LIFECYCLE.md#legacy-states). |
 | `approve_plan` | Present the reviewed plan and its checks; `approve --handoff <id> --request '<approval>'` records explicit approval and continues. Existing session authorization within scope suffices; ask only if absent. |
 | `prepare_worktree` | Only after accepted close-out cleanup or for a legacy issue: `implement --input-file <{worktree, branch}>` with a deliberately selected worktree; drive continues. |
 | `address_review_findings` | Present both reviews' blocking findings together and any follow-ups, and ask which to address. Record the actual direction with `decide-review --handoff <id> --request '<direction>'` plus `--repair`/`--ignore <role/id>` per finding (or `--ignore-remaining`); drive continues and selected repairs go straight to a repair worker. Never select or ignore findings on the user's behalf; only the user's own standing instruction enables `drive --auto-repair`. |
@@ -196,56 +197,34 @@ workers first. Verification and locked integration check independently.
 
 ## Review and authorization
 
-One automatic targeted revision/review is reserved with its exact assignment before
-launch per requirements generation. Resume, rollback, restart, manual planning and
-reinvocation never replenish it; only refresh with genuinely changed requirements
-does. Saved revision authorizations remain valid.
+Use the [planning standards](references/planning.md) for brief plans. Workers
+follow the instructions and evidence template bound to their assignment.
+The reviewer makes one correctness pass directly on the draft. Show the short
+final plan and list the commands separately because approval authorizes them.
+Keep earlier drafts and investigation notes out of the approval request.
 
-At `authorize_plan_revision`, inspect cited source and explain judgment.
-`adjudicate-plan --handoff <id> --input-file <{dispositions}>` binds the
-handoff's plan version and review fingerprint. Each disposition has `findingId`,
-`disposition` (`resolved`, `rejected`, `downgraded`), `rationale`, nonempty
-source `evidence`, plus corrected lower `severity` for downgrade. Supported
-dispositions need no extra permission. Preserve original review; stale
-inputs/mutations during unresolved assignments are rejected. Accepted unresolved
-blocking risk stays blocked for user direction (below). Drive then continues.
+If a blocker remains at `approve_plan`, inspect its evidence. Record supported
+dispositions with `adjudicate-plan --handoff <id> --input-file <{dispositions}>`.
+Each entry needs `findingId`, `disposition` (`resolved`, `rejected` or
+`downgraded`), `rationale` and nonempty source `evidence`. A downgrade also needs
+a lower `severity`. Preserve the original review.
 
-The user may always decide the plan is sufficient instead. Only on the user's
-own explicit direction (never the controller's judgment), run
-`approve --handoff <id> --request '<their words>' --ignore review_plan/<id>`
-for each unresolved finding they accept (`--ignore-remaining` for every
-remaining blocker) at the current `authorize_plan_revision` or
-`approve_plan` handoff. It binds that handoff, plan version and review
-fingerprint and records the findings, unresolved, in the approval as deferred:
-implementers account for them, full code and UX reviews revisit them, and later
-handoffs list them. Bare approval with blocking findings stays refused. The
-user's earlier explicit request for this plan and its findings (for example
-"defer those findings to code review, approve v3 and implement") suffices; ask
-only if absent.
+Only the user may accept an unresolved finding. With their explicit direction,
+run `approve --handoff <id> --request '<their words>'` with
+`--ignore review_plan/<id>` per accepted finding or `--ignore-remaining` for all
+remaining blockers. Bare approval refuses outstanding blockers. Implementation
+and both full reviews revisit deferred findings. This decision never waives
+operational prerequisites, verification, merge authorization or merge CI.
 
-User agency covers discretionary findings only: plan findings via `approve
---ignore`, implementation findings via `decide-review --ignore`, and remaining
-findings via merge sign-off with `ready`. It never waives operational
-prerequisites (unresolved workers or reservations, an incomplete rollback,
-stale handoffs or evidence, changed requirements, missing reviews, failed
-verification checks, or merge CI without its separate explicit waiver).
+For a legacy `authorize_plan_revision` handoff, the same disposition and deferral
+rules apply. Only the user's explicit request authorizes one further targeted
+revision with `drive --handoff <id> --request '<authorization>'`. Resume reuses
+the saved assignment.
 
-For another revision, present the concrete handoff and obtain authorization for
-exactly one targeted revision. `drive --handoff <id> --request '<authorization>'`
-binds that handoff and the actual user request; the complete assignment is saved
-before dispatch, reused on resume and freshly reviewed. Never infer blanket
-approval or ask again for that assignment. Revision, implementation, merge and
-CI-waiver authorizations are separate; the driver grants none itself.
-
-Planners/reviewers read [planning](references/planning.md) and
-[review](references/review.md); plan/code/UX reviewers also read applicable
-[Yinz review dimensions](references/dimensions.md). Preserve unaffected steps,
-accepted tradeoffs and finding IDs. Reopening disposed concerns needs new evidence
-explaining why the disposition no longer holds. History never replaces current
-review; repairs need fresh review. Existing code skips planning only through the
-user-requested `adopt`; it always needs real reviews and verification. Never
-fabricate evidence. Keep human descriptions in Agenda;
-launcher transitions retain evidence and history in Swamp.
+Technical and UX reviewers read the [review standards](references/review.md)
+and applicable [Yinz review dimensions](references/dimensions.md). History
+never replaces current review. Existing work skips planning only through
+user-requested `adopt` and still requires reviews and verification.
 
 Technical review assesses requirements independently of plan compliance.
 Even with technical findings, a distinct visible `review_ux` worker reviews the same
