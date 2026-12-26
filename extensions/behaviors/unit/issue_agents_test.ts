@@ -1,3 +1,4 @@
+import { createRepairMethod } from "../issue_lifecycle.ts";
 import { codeOnlyDecision } from "./fixtures/issue_review/legacy.ts";
 import { launchReply, launchSupport } from "./launch_fixtures.ts";
 import {
@@ -340,6 +341,10 @@ function harness(
       main: "b".repeat(40),
       status: "clean",
     }),
+    settingsReads: 0,
+    probeHeads: [] as unknown[],
+    logs: [] as string[],
+    verificationLogReads: [] as string[],
     // Every Git helper action, in call order.
     gitActions: [] as string[],
     // When set, review-context reports a descendant endpoint delta that
@@ -376,7 +381,10 @@ function harness(
     definition: { name: "issue-default-85" },
     globalArgs: { workspace: "default", itemId: 85 },
     signal: new AbortController().signal,
-    logger: { info() {} },
+    logger: {
+      info: (message, values) =>
+        controls.logs.push(`${message} ${JSON.stringify(values)}`),
+    },
     readResource: (name) =>
       Promise.resolve(structuredClone(resources.get(name) ?? null)),
     writeResource: (spec, name, value) => {
@@ -420,6 +428,9 @@ function harness(
           value = submissions.get(name)?.get(resource);
         } else if (type === "@yinz/issue-lifecycle") {
           equal(name, context.modelId);
+          if (/^(check|baseline)-log-/.test(resource)) {
+            controls.verificationLogReads.push(resource);
+          }
           const file = files.get(resource);
           if (file) return Promise.resolve(file.slice());
           value = resources.get(resource);
@@ -680,10 +691,11 @@ function harness(
       }
       return Promise.resolve(controls.agenda);
     },
-    inspect: () => Promise.resolve(controls.repo),
+    inspect: () => Promise.resolve({ ...controls.repo }),
     gitOperation: (_context, request, log, spec) => {
       controls.gitActions.push(String(request.action));
       if (request.action === "rebase-probe") {
+        controls.probeHeads.push(request.expectedHead);
         try {
           return Promise.resolve(controls.rebaseProbe(request));
         } catch (error) {
@@ -749,7 +761,10 @@ function harness(
     id: () => `a6da10b0-c980-4b82-b920-${String(++serial).padStart(12, "0")}`,
     now: () => timestamp,
     submissionPreflight: () => Promise.resolve(),
-    verificationSettings: () => controls.verificationSettings(),
+    verificationSettings: () => {
+      controls.settingsReads++;
+      return controls.verificationSettings();
+    },
     publishAssignment: (task) => {
       controls.publishCalls.push(structuredClone(task));
       return controls.failPublish
@@ -817,6 +832,8 @@ function harness(
     submissions,
     submitEvidence,
     methods: createAgentMethods(dependencies),
+    dependencies,
+    repair: createRepairMethod(dependencies),
     drive: createDriveMethod(dependencies, () => controls.bootstrap),
   };
 }
@@ -3795,6 +3812,637 @@ Deno.test("scoped timeout records the failing check and presents the retained ch
 });
 const lintBaseline = { id: "lint", command: ["cargo", "x", "lint"] };
 
+const enabledProbe = { baselineChecks: [], rebaseProbe: true };
+const earlyConflict = {
+  main: "b".repeat(40),
+  status: "conflicts",
+  paths: ["docs/a b.md"],
+};
+
+function preReviewHarness(state = adoptedWork()) {
+  const h = harness(state);
+  h.controls.evidenceForRole = driverEvidence;
+  h.controls.verificationSettings = () => Promise.resolve(enabledProbe);
+  h.controls.rebaseProbe = () => earlyConflict;
+  return h;
+}
+
+Deno.test("pre-review blocks every fresh route before reserving a review", async () => {
+  for (const route of ["adopt", "implement", "rollback", "repair"]) {
+    const h = route === "repair"
+      ? await reviewRepairHarness()
+      : preReviewHarness(
+        route === "implement" ? driverImplementing() : adoptedWork(),
+      );
+    if (route === "rollback") {
+      await h.methods.rollback.execute({
+        step: "review_code",
+        request: "Review my amended commit",
+      }, h.context);
+      h.controls.repo.head = "9".repeat(40);
+    }
+    const paths = Array.from({ length: 23 }, (_, i) => `docs/page ${i}.md`);
+    h.controls.verificationSettings = () => Promise.resolve(enabledProbe);
+    h.controls.rebaseProbe = () => ({
+      ...earlyConflict,
+      paths,
+      pathsTruncated: 6,
+    });
+    const workers = h.controls.publishCalls.length;
+    const reads = h.controls.settingsReads;
+    const actions = h.controls.gitActions.length;
+    await h.drive.execute({ agent: options }, h.context);
+    const commit = h.controls.repo.head;
+    const handoff = result(h);
+    equal(handoff.decision, "blocked");
+    equal(
+      handoff.reason,
+      `Issue ${commit}: rebase conflicts with local main ${earlyConflict.main} in ${
+        paths.slice(0, 20).map((p) => JSON.stringify(p)).join(", ")
+      } (+9 more). Run repair (no input needed)`,
+    );
+    const preceding = route === "repair"
+      ? ["implement_review_fixes"]
+      : route === "implement"
+      ? ["implement"]
+      : [];
+    equal(h.controls.publishCalls.slice(workers).map((t) => t.role), preceding);
+    equal(
+      h.controls.gitActions.slice(actions).filter((a) =>
+        ["review-context", "rebase-probe", "check"].includes(a)
+      ),
+      [...preceding.map(() => "review-context"), "rebase-probe"],
+    );
+    equal(h.controls.settingsReads, reads + 1);
+    equal(h.controls.probeHeads, [commit]);
+    const blocked = await loadState(h.context);
+    equal(blocked.codeReview, undefined);
+    equal(blocked.verification, undefined);
+    equal(blocked.lastFailure, undefined);
+    const rounds = h.resources.get("rounds");
+    await h.drive.execute({}, h.context);
+    equal(result(h).reason, handoff.reason);
+    equal(h.resources.get("rounds"), rounds);
+    equal(h.controls.publishCalls.length, workers + preceding.length);
+    equal(h.controls.checkCalls, []);
+    equal(h.controls.probeHeads, [commit, commit]);
+    await h.repair.execute({}, h.context);
+    equal(h.controls.probeHeads, [commit, commit, commit]);
+    assert(
+      (await loadState(h.context)).lastFailure?.includes(`Issue ${commit}:`),
+    );
+  }
+});
+
+Deno.test("pre-review replays after a cleared stop and independently verifies the reviewed commit", async () => {
+  const h = preReviewHarness();
+  await h.drive.execute({ agent: options }, h.context);
+  const blocked = result(h);
+  equal(blocked.decision, "blocked");
+  const before = await loadState(h.context);
+  h.controls.rebaseProbe = () => ({
+    status: "clean",
+    main: h.controls.repo.main,
+  });
+  await rejects(() => h.repair.execute({}, h.context), "Run drive");
+  equal(await loadState(h.context), before);
+  equal(result(h), blocked);
+  await h.drive.execute({}, h.context);
+  equal(result(h).decision, "authorize_merge");
+  equal(dispatchedRoles(h), ["review_code", "review_ux"]);
+  equal(h.controls.probeHeads, [head, head, head, head]);
+  equal(h.controls.settingsReads, 4);
+  equal(
+    (await loadState(h.context)).verification?.rebaseProbe?.status,
+    "clean",
+  );
+});
+
+Deno.test("pre-review repair publishes fresh conflict evidence and reviews the replacement commit", async () => {
+  for (const reason of [undefined, "Keep both edits"]) {
+    const h = preReviewHarness();
+    await h.drive.execute({ agent: options }, h.context);
+    equal(result(h).decision, "blocked");
+    const main = "c".repeat(40);
+    h.controls.repo.main = main;
+    h.controls.rebaseProbe = () => ({
+      status: "conflicts",
+      main,
+      paths: ["new.rs"],
+    });
+    await h.repair.execute({ reason }, h.context);
+    const repaired = await loadState(h.context);
+    equal(repaired.implementation?.head, undefined);
+    const failure = repaired.lastFailure!;
+    assert(
+      failure.includes(
+        `Issue ${head}: rebase conflicts with local main ${main} in "new.rs"`,
+      ),
+    );
+    assert(
+      !failure.includes(earlyConflict.main) && !failure.includes("docs/a b.md"),
+    );
+    if (reason) assert(failure.startsWith(reason));
+    const replacement = "f".repeat(40);
+    h.controls.evidenceForRole = (task) => {
+      if (task.role === "implement") h.controls.repo.head = replacement;
+      return { ...driverEvidence(task) as object, commit: replacement };
+    };
+    h.controls.rebaseProbe = () => ({ status: "clean", main });
+    await h.drive.execute({}, h.context);
+    const task = h.controls.publishCalls[0];
+    equal(JSON.parse(assignmentText(h, task, "packet")).lastFailure, failure);
+    assert(
+      task.prompt.includes("lastFailure records conflicts with local main"),
+    );
+    equal(dispatchedRoles(h), ["implement", "review_code", "review_ux"]);
+    equal(h.controls.probeHeads, [head, head, replacement, replacement]);
+    equal(result(h).decision, "authorize_merge");
+    equal(result(h).commit, replacement);
+  }
+});
+
+Deno.test("pre-review repeated repair supersedes unchanged implementation and driver fallback receipts", async () => {
+  for (const fallback of [false, true]) {
+    const h = preReviewHarness();
+    await h.drive.execute({ agent: options }, h.context);
+    const conflict = result(h).reason.split(". Run repair")[0];
+    for (let i = 0; i < 2; i++) {
+      if (fallback && i === 1) {
+        const driver = DriverSchema.parse(h.resources.get("driver"));
+        equal(driver.implementation?.id, h.controls.publishCalls[0].id);
+        h.resources.delete("agent-task");
+      }
+      await h.repair.execute({}, h.context);
+      await h.drive.execute({}, h.context);
+      equal(result(h).decision, "blocked");
+      equal(result(h).reason.split(". Run repair")[0], conflict);
+    }
+    equal(dispatchedRoles(h), ["implement", "implement"]);
+    const [first, second] = h.controls.publishCalls;
+    assert(
+      first.id !== second.id && first.beforeDigest !== second.beforeDigest,
+    );
+    for (const task of [first, second]) {
+      assert(
+        taskView(h.resources, task).before.lastFailure?.startsWith(conflict),
+      );
+    }
+    equal(h.controls.probeHeads, [head, head, head, head, head]);
+  }
+});
+
+Deno.test("pre-review repeated reason dispatches another implementer after a conflict stop", async () => {
+  const reason = "Keep both edits";
+  const replacement = "f".repeat(40);
+  const eligible = ["clean", "disabled", "unavailable"];
+  for (const fallback of [false, true]) {
+    for (
+      const mode of [
+        ...eligible,
+        "retry before drive",
+        "pending conflict repair",
+        "dirty",
+        "amended",
+      ]
+    ) {
+      const h = preReviewHarness();
+      const clean = () => ({ status: "clean", main: h.controls.repo.main });
+      h.controls.rebaseProbe = clean;
+      await h.repair.execute({ reason }, h.context);
+      equal((await loadState(h.context)).lastFailure, reason);
+      h.controls.evidenceForRole = (task) => {
+        if (task.role === "implement") h.controls.repo.head = replacement;
+        return { ...driverEvidence(task) as object, commit: replacement };
+      };
+      h.controls.rebaseProbe = () => earlyConflict;
+      await h.drive.execute({ agent: options }, h.context);
+      equal(result(h).decision, "blocked");
+      assert(
+        result(h).reason.includes(`Issue ${replacement}: rebase conflicts`),
+      );
+      equal(dispatchedRoles(h), ["implement"]);
+      const first = taskView(h.resources);
+      // Exercise each receipt source independently.
+      const driver = DriverSchema.parse(h.resources.get("driver"));
+      equal(driver.implementation?.id, first.id);
+      if (fallback) {
+        h.resources.delete("agent-task");
+      } else {
+        delete driver.implementation;
+        h.resources.set("driver", driver);
+      }
+
+      if (mode === "pending conflict repair") {
+        await h.repair.execute({}, h.context);
+        assert(
+          (await loadState(h.context)).lastFailure?.includes(
+            "rebase conflicts",
+          ),
+        );
+      }
+      h.controls.repo.main = "c".repeat(40);
+      h.controls.verificationSettings = () =>
+        Promise.resolve(
+          mode === "disabled" ? NO_VERIFICATION_EXTRAS : enabledProbe,
+        );
+      h.controls.rebaseProbe = mode === "unavailable"
+        ? () => ({ status: "unavailable", reason: "no history" })
+        : clean;
+      if (eligible.includes(mode)) {
+        await rejects(
+          () => h.repair.execute({}, h.context),
+          "supply a repair reason",
+        );
+      } else if (mode === "retry before drive") {
+        // A successful repair --no-drive can be retried before dispatch.
+        await h.repair.execute({ reason }, h.context);
+        assert(stateDigest(await loadState(h.context)) !== first.nextDigest);
+      }
+      if (mode === "dirty") h.controls.repo.clean = false;
+      if (mode === "amended") h.controls.repo.head = "e".repeat(40);
+      const reads = h.controls.settingsReads;
+      await h.repair.execute({ reason }, h.context);
+      equal(
+        h.controls.settingsReads,
+        reads + (eligible.includes(mode) ? 1 : 0),
+      );
+      h.controls.repo.clean = true;
+      h.controls.verificationSettings = () => Promise.resolve(enabledProbe);
+      h.controls.rebaseProbe = clean;
+      await h.drive.execute({}, h.context);
+      equal(h.controls.publishCalls[1]?.role, "implement");
+      equal(dispatchedRoles(h), [
+        "implement",
+        "implement",
+        "review_code",
+        "review_ux",
+      ]);
+      const second = h.controls.publishCalls[1];
+      assert(
+        second.id !== first.id && second.beforeDigest !== first.nextDigest,
+      );
+      const failure =
+        JSON.parse(assignmentText(h, second, "packet")).lastFailure;
+      assert(failure.startsWith(`${reason}\n\nRepair request `));
+      assert(!failure.includes("rebase conflicts"));
+      equal(result(h).decision, "authorize_merge");
+    }
+  }
+});
+
+Deno.test("pre-review quotes conflict paths reversibly without requesting verification logs", async () => {
+  const h = preReviewHarness();
+  const paths = [
+    " leading",
+    "trailing ",
+    "  ",
+    "in ternal",
+    'a"b',
+    "c\\d",
+    "line\nbreak",
+    "literal\\u003b",
+    "b'\\xff'",
+    "semi;colon",
+    ...["check", "baseline"].map((prefix) =>
+      `docs/a; log: ${prefix}-log-12345678-1234-4123-8123-123456789012-lint)`
+    ),
+  ];
+  h.controls.rebaseProbe = () => ({ ...earlyConflict, paths });
+  const decode = (message: string) => {
+    const names = message.split(`${earlyConflict.main} in `)[1].split(
+      /\. Run repair|\n\nRepair request/,
+    )[0];
+    assert(!names.includes(";") && names.includes("\\u003b"));
+    return JSON.parse(`[${names}]`);
+  };
+  await h.drive.execute({ agent: options }, h.context);
+  equal(decode(result(h).reason), paths);
+  await h.repair.execute({}, h.context);
+  equal(decode((await loadState(h.context)).lastFailure!), paths);
+  await h.drive.execute({}, h.context);
+  equal(dispatchedRoles(h), ["implement"]);
+  const task = h.controls.publishCalls[0];
+  equal(
+    decode(JSON.parse(assignmentText(h, task, "packet")).lastFailure),
+    paths,
+  );
+  equal(task.assignmentFiles?.files.verificationLogs, undefined);
+  equal(h.controls.verificationLogReads, []);
+});
+
+Deno.test("pre-review rejects checkout drift during settings, replay or preparation", async () => {
+  const replacement = "e".repeat(40);
+  for (
+    const stage of [
+      "settings",
+      "clean",
+      "conflict",
+      "preparation",
+      "baseline",
+      "branch",
+      "dirty",
+    ]
+  ) {
+    const h = preReviewHarness();
+    await h.methods.rollback.execute({
+      step: "review_code",
+      request: "Review current commit",
+    }, h.context);
+    h.controls.verificationSettings = () => {
+      if (stage === "settings") h.controls.repo.head = replacement;
+      return Promise.resolve(enabledProbe);
+    };
+    h.controls.rebaseProbe = () => {
+      if (stage === "branch") h.controls.repo.branch = "other";
+      if (stage === "dirty") h.controls.repo.clean = false;
+      if (stage === "clean" || stage === "conflict") {
+        h.controls.repo.head = replacement;
+      }
+      return stage === "conflict"
+        ? earlyConflict
+        : { status: "clean", main: earlyConflict.main };
+    };
+    h.dependencies.submissionPreflight = () => {
+      if (stage === "preparation") h.controls.repo.head = replacement;
+      return Promise.resolve();
+    };
+    if (stage === "baseline") {
+      const git = h.dependencies.gitOperation;
+      h.dependencies.gitOperation = async (context, request, log, spec) => {
+        const captured = await git(context, request, log, spec);
+        if (request.action === "review-context") {
+          equal(request.head, head);
+          h.controls.repo.head = replacement;
+        }
+        return captured;
+      };
+    }
+    await h.drive.execute({ agent: options }, h.context);
+    equal(result(h).decision, "blocked");
+    assert(result(h).reason.includes("worktree changed"), result(h).reason);
+    equal(h.controls.probeHeads, [head]);
+    equal(h.controls.publishCalls, []);
+    equal(
+      h.controls.gitActions.includes("review-context"),
+      stage === "baseline",
+    );
+    h.controls.repo = {
+      ...h.controls.repo,
+      branch: "issue-85",
+      clean: true,
+      head: replacement,
+    };
+    h.controls.rebaseProbe = () => earlyConflict;
+    await h.drive.execute({}, h.context);
+    equal(h.controls.probeHeads, [head, replacement]);
+    assert(result(h).reason.includes(`Issue ${replacement}`));
+  }
+});
+
+Deno.test("pre-review repair rejects observed drift before saving even with an operator reason", async () => {
+  for (
+    const change of [{ head: "e".repeat(40) }, { clean: false }, {
+      branch: "other",
+    }, { worktree: "/other" }]
+  ) {
+    const h = preReviewHarness();
+    await h.drive.execute({ agent: options }, h.context);
+    const blocked = result(h);
+    const before = await loadState(h.context);
+    h.controls.rebaseProbe = () => {
+      Object.assign(h.controls.repo, change);
+      return earlyConflict;
+    };
+    await rejects(
+      () => h.repair.execute({ reason: "More context" }, h.context),
+      "worktree changed",
+    );
+    equal(h.controls.probeHeads, [head, head]);
+    equal(await loadState(h.context), before);
+    equal(result(h), blocked);
+    equal(h.controls.publishCalls, []);
+  }
+});
+
+Deno.test("pre-review permits local main movement without retry", async () => {
+  const h = preReviewHarness();
+  const moved = "e".repeat(40);
+  h.controls.rebaseProbe = () => {
+    const main = h.controls.repo.main;
+    h.controls.repo.main = moved;
+    return { status: "clean", main };
+  };
+  await h.drive.execute({ agent: options }, h.context);
+  equal(result(h).decision, "authorize_merge");
+  equal(h.controls.probeHeads, [head, head]);
+  equal((await loadState(h.context)).codeReview?.baseline?.main, moved);
+});
+
+Deno.test("pre-review repair explains checkout changes after a conflict handoff", async () => {
+  const moved = { head: "f".repeat(40) };
+  const repaired = await reviewRepairHarness();
+  repaired.controls.verificationSettings = () => Promise.resolve(enabledProbe);
+  repaired.controls.rebaseProbe = () => earlyConflict;
+  for (
+    const [h, change, diagnostic] of [
+      [
+        preReviewHarness(),
+        moved,
+        `Adopted work changed since commit ${head} was recorded: commit the intended changes in /repo/issue, then rollback to review_code`,
+      ],
+      [preReviewHarness(), { clean: false }, "Issue worktree is not clean"],
+      [
+        preReviewHarness(),
+        { branch: "other" },
+        "Issue worktree branch changed",
+      ],
+      [
+        preReviewHarness(),
+        { worktree: "/other" },
+        "Issue worktree path changed",
+      ],
+      [
+        preReviewHarness(driverImplementing()),
+        moved,
+        "Implementation evidence is stale",
+      ],
+      [repaired, moved, "Issue worktree moved from"],
+    ] as const
+  ) {
+    await h.drive.execute({ agent: options }, h.context);
+    const blocked = result(h);
+    equal(blocked.decision, "blocked");
+    assert(blocked.reason.includes("Run repair (no input needed)"));
+    const before = await loadState(h.context);
+    const commit = h.controls.repo.head;
+    const reads = h.controls.settingsReads;
+    const workers = h.controls.publishCalls.length;
+    Object.assign(h.controls.repo, change);
+    await rejects(
+      () => h.repair.execute({}, h.context),
+      `No pre-review probe ran. Inspect /repo/issue before you run drive again. ${diagnostic}`,
+    );
+    equal(await loadState(h.context), before);
+    equal(result(h), blocked);
+    equal(h.controls.settingsReads, reads);
+    equal(h.controls.probeHeads, [commit]);
+    equal(h.controls.publishCalls.length, workers);
+
+    // An explicit reason still requests work without inheriting the old conflict.
+    await h.repair.execute({ reason: "Keep both edits" }, h.context);
+    equal((await loadState(h.context)).lastFailure, "Keep both edits");
+    equal(h.controls.probeHeads, [commit]);
+  }
+});
+
+Deno.test("pre-review skips ineligible and stale checkouts and preserves reason-only repair", async () => {
+  const pending = preReviewHarness(driverImplementing());
+  await rejects(
+    () => pending.repair.execute({}, pending.context),
+    "needs a reason",
+  );
+  equal(pending.controls.settingsReads, 0);
+  for (
+    const change of [{ clean: false }, { branch: "other" }, {
+      head: "9".repeat(40),
+    }]
+  ) {
+    const h = preReviewHarness();
+    Object.assign(h.controls.repo, change);
+    await h.drive.execute({ agent: options }, h.context);
+    equal(result(h).decision, "blocked");
+    await rejects(
+      () => h.repair.execute({}, h.context),
+      "No pre-review probe ran",
+    );
+    equal(h.controls.settingsReads, 0);
+    equal(h.controls.publishCalls, []);
+  }
+  const h = preReviewHarness();
+  h.controls.rebaseProbe = () => ({
+    status: "clean",
+    main: earlyConflict.main,
+  });
+  await h.repair.execute({ reason: "Fix a missing case" }, h.context);
+  equal(h.controls.probeHeads, [head]);
+  equal((await loadState(h.context)).lastFailure, "Fix a missing case");
+  await h.drive.execute({ agent: options }, h.context);
+  equal(dispatchedRoles(h), ["implement", "review_code", "review_ux"]);
+});
+
+Deno.test("pre-review reads live settings and logs unavailable results and exceptions", async () => {
+  for (const mode of ["disabled", "unavailable", "throw"]) {
+    const h = preReviewHarness();
+    h.controls.verificationSettings = () =>
+      Promise.resolve(
+        mode === "disabled" || h.controls.settingsReads > 2
+          ? NO_VERIFICATION_EXTRAS
+          : enabledProbe,
+      );
+    h.controls.rebaseProbe = () => {
+      if (mode === "throw") throw new Error("no history");
+      return { status: "unavailable", reason: "no history" };
+    };
+    await rejects(() => h.repair.execute({}, h.context), "Run drive");
+    await h.drive.execute({ agent: options }, h.context);
+    equal(result(h).decision, "authorize_merge");
+    equal(dispatchedRoles(h), ["review_code", "review_ux"]);
+    equal(h.controls.settingsReads, 3);
+    equal(h.controls.probeHeads, mode === "disabled" ? [] : [head, head]);
+    equal(
+      h.controls.logs.filter((line) => line.includes("no history")).length,
+      mode === "disabled" ? 0 : 2,
+    );
+    equal((await loadState(h.context)).verification?.rebaseProbe, undefined);
+  }
+});
+
+Deno.test("pre-review propagates invalid settings and cancellation without dispatch or repair", async () => {
+  for (const stage of ["invalid", "settings", "probe", "throw"]) {
+    for (const repair of [true, false]) {
+      const h = preReviewHarness();
+      const controller = new AbortController();
+      h.context.signal = controller.signal;
+      const cancel = () =>
+        controller.abort(new Error("Cancelled by controller"));
+      h.controls.verificationSettings = () => {
+        if (stage === "settings") cancel();
+        if (stage === "invalid") {
+          return Promise.resolve({ ...enabledProbe, extra: true });
+        }
+        return Promise.resolve(enabledProbe);
+      };
+      h.controls.rebaseProbe = () => {
+        cancel();
+        if (stage === "throw") throw controller.signal.reason;
+        return earlyConflict;
+      };
+      const run = () =>
+        repair
+          ? h.repair.execute({ reason: "Fix" }, h.context)
+          : h.drive.execute({ agent: options }, h.context);
+      if (stage === "invalid" && !repair) {
+        await run();
+        equal(result(h).decision, "blocked");
+        assert(result(h).reason.includes("extra"));
+      } else {
+        await rejects(
+          run,
+          stage === "invalid" ? "extra" : "Cancelled by controller",
+        );
+      }
+      equal(
+        h.controls.probeHeads,
+        ["invalid", "settings"].includes(stage) ? [] : [head],
+      );
+      equal(h.controls.publishCalls, []);
+      equal((await loadState(h.context)).lastFailure, undefined);
+    }
+  }
+});
+
+Deno.test("pre-review resumes an interrupted technical review without another early replay or launch", async () => {
+  const h = preReviewHarness();
+  h.controls.rebaseProbe = () => ({
+    status: "clean",
+    main: earlyConflict.main,
+  });
+  const controller = new AbortController();
+  h.context.signal = controller.signal;
+  // Lose the controller response after the child submitted, before import.
+  h.controls.afterRun = () => {
+    controller.abort(new Error("Interrupted after submission"));
+    throw controller.signal.reason;
+  };
+  await rejects(
+    () => h.drive.execute({ agent: options }, h.context),
+    "Interrupted after submission",
+  );
+  equal(h.controls.probeHeads, [head]);
+  const saved = taskView(h.resources);
+  equal(saved.role, "review_code");
+  equal(saved.status, "running");
+  h.controls.afterRun = () => {};
+  h.context.signal = new AbortController().signal;
+  await rejects(() => h.repair.execute({}, h.context), "unresolved");
+  h.controls.rebaseProbe = () => {
+    assert(
+      dispatchedRoles(h).includes("review_ux"),
+      "only final verification may replay",
+    );
+    return earlyConflict;
+  };
+  await h.drive.execute({}, h.context);
+  equal(dispatchedRoles(h), ["review_code", "review_ux"]);
+  equal(
+    h.calls.filter((c) => c.name === saved.behaviorName).map((c) => c.method),
+    ["run"],
+  );
+  equal(h.controls.probeHeads, [head, head]);
+  equal((await loadState(h.context)).verification?.status, "failed");
+});
+
 Deno.test("drive runs the rebase probe and baseline checks before plan checks", async () => {
   const h = harness(driverImplementing());
   h.controls.evidenceForRole = driverEvidence;
@@ -3809,8 +4457,20 @@ Deno.test("drive runs the rebase probe and baseline checks before plan checks", 
   const verification = (await loadState(h.context)).verification!;
   equal(verification.status, "passed");
   equal(
-    h.controls.gitActions.filter((a) => a === "rebase-probe" || a === "check"),
-    ["rebase-probe", "check", "check", "check", "check"],
+    h.controls.gitActions.filter((a) =>
+      ["review-context", "rebase-probe", "check"].includes(a)
+    ),
+    [
+      "review-context", // implement
+      "rebase-probe",
+      "review-context", // review_code
+      "review-context", // review_ux
+      "rebase-probe",
+      "check",
+      "check",
+      "check",
+      "check",
+    ],
   );
   equal(
     h.controls.checkCalls.map(({ request, log, spec }) => [
@@ -3871,16 +4531,31 @@ Deno.test("failed baseline check or rebase conflict blocks drive with repair gui
         worktreeUnchanged: true,
       });
     } else {
-      h.controls.rebaseProbe = () => ({
-        main: "b".repeat(40),
-        status: "conflicts",
-        paths: ["src/lib.rs", "docs/a b.md"],
-      });
+      h.controls.rebaseProbe = () => {
+        if (h.controls.probeHeads.length === 1) {
+          return { main: "b".repeat(40), status: "clean" };
+        }
+        h.controls.repo.main = "c".repeat(40);
+        return {
+          main: h.controls.repo.main,
+          status: "conflicts",
+          paths: ["src/lib.rs", "docs/a b.md"],
+        };
+      };
     }
     await h.drive.execute({ agent: options }, h.context);
     const handoff = result(h);
     equal(handoff.decision, "blocked");
-    const verification = (await loadState(h.context)).verification!;
+    const state = await loadState(h.context);
+    equal(state.codeReview?.baseline?.main, "b".repeat(40));
+    equal(dispatchedRoles(h), ["implement", "review_code", "review_ux"]);
+    equal(h.controls.probeHeads, [head, head]);
+    const verification = state.verification!;
+    equal(verification.commit, head);
+    if (kind === "conflicts") {
+      equal(verification.rebaseProbe?.status, "conflicts");
+      equal(verification.rebaseProbe?.main, "c".repeat(40));
+    }
     equal(verification.status, "failed");
     // Every check still ran, so the checklist is complete.
     equal(h.controls.checkCalls.length, 3);
@@ -3890,7 +4565,7 @@ Deno.test("failed baseline check or rebase conflict blocks drive with repair gui
           kind === "baseline"
             ? `baseline lint (exit 101; log: swamp data query 'modelName == "issue-default-85" && name == "baseline-log-${verification.id}-lint"' --select content)`
             : `rebase conflicts with local main ${
-              "b".repeat(40)
+              "c".repeat(40)
             } in src/lib.rs, docs/a b.md`
         }. Run repair (no input needed: the recorded failures become lastFailure for the implementation worker; add a reason only for context the logs lack), or rerun verify explicitly for an environment failure at this same commit`,
       ),
@@ -3909,7 +4584,7 @@ Deno.test("failed baseline check or rebase conflict blocks drive with repair gui
         kind === "baseline"
           ? "- [ ] baseline lint: cargo x lint -> exit 101"
           : `- [ ] rebase probe: conflicts with local main ${
-            "b".repeat(40)
+            "c".repeat(40)
           } in src/lib.rs, docs/a b.md`,
       ),
       handoff.presentation,
@@ -3919,6 +4594,9 @@ Deno.test("failed baseline check or rebase conflict blocks drive with repair gui
     equal(result(h).decision, "blocked");
     equal(h.controls.checkCalls.length, 3);
     equal((await loadState(h.context)).verification?.id, verification.id);
+    await h.repair.execute({}, h.context);
+    equal(h.controls.settingsReads, 2);
+    assert((await loadState(h.context)).lastFailure?.includes(verification.id));
   }
 });
 
@@ -3952,7 +4630,10 @@ Deno.test("verification settings errors stop drive before any check runs", async
   h.controls.evidenceForRole = driverEvidence;
   const message =
     "/repo/control/.yinz/issue-lifecycle.json: verification.baselineChecks[0].id must match [a-z0-9][a-z0-9_-]{0,47}";
-  h.controls.verificationSettings = () => Promise.reject(new Error(message));
+  h.controls.verificationSettings = () =>
+    h.controls.settingsReads === 1
+      ? Promise.resolve(NO_VERIFICATION_EXTRAS)
+      : Promise.reject(new Error(message));
   await h.drive.execute({ agent: options }, h.context);
   const state = await loadState(h.context);
   equal(state.verification, undefined);
@@ -3986,7 +4667,7 @@ Deno.test("repair of a failed verification hands its logs to the implementation 
   const name = verification.baseline![0].log!;
   h.files.set(name, new TextEncoder().encode("lint failed on worker source"));
   // No reason is needed: the recorded failure becomes lastFailure.
-  await saveState(h.context, "repair", transition(failed, "repair", {}));
+  await h.repair.execute({}, h.context);
   const repaired = await loadState(h.context);
   assert(
     repaired.lastFailure?.startsWith(
@@ -6723,6 +7404,10 @@ Deno.test("driver blocks a failed merge attempt with its evidence and keeps it l
     assert(blocked.presentation.includes(text), blocked.presentation);
   }
   equal(h.calls.length, 0);
+  await h.repair.execute({}, h.context);
+  equal(h.controls.settingsReads, 0);
+  equal(h.controls.gitActions.at(-1), "receipt");
+  assert((await loadState(h.context)).lastFailure?.includes(failure.summary));
   // After repair and a passing attempt, the earlier failure is still listed.
   const merged = transition(state, "merged", {
     receipt: {
@@ -7308,6 +7993,11 @@ Deno.test("legacy implementation reports block pending review while accepted tec
     }
     assert(!result(h).presentation.includes("Truncated legacy"));
     equal(h.calls.length, calls + (reviewed ? 1 : 0));
+    if (!reviewed) {
+      await h.repair.execute({ reason: "Rework legacy changes" }, h.context);
+      equal((await loadState(h.context)).lastFailure, "Rework legacy changes");
+      equal(h.controls.settingsReads, 0);
+    }
   }
 });
 

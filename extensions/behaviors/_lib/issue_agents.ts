@@ -1196,6 +1196,22 @@ export function lifecycleWorkerMetadata(worker: {
   };
 }
 
+/** Only local main may move between an early probe and use of its result. */
+export function requireReviewCheckout(
+  repo: Awaited<ReturnType<typeof inspect>>,
+  implementation: NonNullable<LifecycleState["implementation"]>,
+  expectedHead: string,
+) {
+  if (
+    !repo.clean || repo.worktree !== implementation.worktree ||
+    repo.branch !== implementation.branch || repo.head !== expectedHead
+  ) {
+    throw new Error(
+      `Issue worktree changed during the pre-review check for ${expectedHead}. Check the branch and commit, then run drive again`,
+    );
+  }
+}
+
 /**
  * A new assignment for the current state. The returned task carries `before`
  * in memory for dispatch; it persists only the snapshot's digest.
@@ -1206,6 +1222,7 @@ export async function prepareTask(
   state: z.infer<typeof StateSchema>,
   dependencies: IssueAgentDependencies,
   allowCompleted = false,
+  expectedReviewHead?: string,
 ): Promise<HydratedTask> {
   if (
     state.closeout?.authorizedRequest &&
@@ -1285,6 +1302,9 @@ export async function prepareTask(
       );
     }
     const repo = await dependencies.inspect(context, cwd);
+    if (expectedReviewHead) {
+      requireReviewCheckout(repo, state.implementation, expectedReviewHead);
+    }
     if (args.kind === "agy") {
       gitPreflight = {
         head: repo.head,
@@ -1302,7 +1322,7 @@ export async function prepareTask(
         "Commit implementation changes before requesting code review",
       );
     }
-    if (args.role !== "implement") commit = repo.head;
+    if (args.role !== "implement") commit = expectedReviewHead ?? repo.head;
     if (args.role === "plan_review_fixes") {
       throw new Error(
         "Repair planning is retired: run drive, which dispatches implement_review_fixes for the selected findings",
@@ -1397,6 +1417,9 @@ export async function prepareTask(
         h.role === role && h.issueDigest === state.issue.digest
       )?.review;
     const repo = await dependencies.inspect(context, cwd);
+    if (expectedReviewHead) {
+      requireReviewCheckout(repo, state.implementation, expectedReviewHead);
+    }
     baseline = GitBaseline.parse(
       await dependencies.gitOperation(context, {
         action: "review-context",
@@ -1505,6 +1528,12 @@ export async function prepareTask(
     promptDigest: await promptDigest(prompt),
     status: "running",
   };
+  if (expectedReviewHead) {
+    // Capturing the baseline and assembling the packet can take time.
+    const current = await dependencies.inspect(context, cwd);
+    context.signal.throwIfAborted();
+    requireReviewCheckout(current, state.implementation!, expectedReviewHead);
+  }
   return task;
 }
 

@@ -21,6 +21,7 @@ import {
   persistedTask,
   prepareTask,
   RecoverySchema,
+  requireReviewCheckout,
   resumeTask,
   runTask,
   taskBeforeDigest,
@@ -75,6 +76,7 @@ import {
 import {
   checkLogQuery,
   displayCommand,
+  preReviewConflict,
   runVerification,
   verificationChecklist,
 } from "./verification.ts";
@@ -1048,6 +1050,82 @@ async function currentImplementation(
   return candidate;
 }
 
+/** The completed task drive would reuse for this state, even after a discarded review. */
+export function matchingImplementation(
+  state: LifecycleState,
+  assignment: Task | undefined,
+  driver: z.infer<typeof DriverSchema>,
+): Task | undefined {
+  const implementation = assignment?.role === "implement"
+    ? assignment
+    : driver.implementation;
+  return implementation?.status === "completed" &&
+      taskNextDigest(implementation) === stateDigest(state)
+    ? implementation
+    : undefined;
+}
+
+/** Shared by drive and repair before the first technical review of this commit. */
+export function freshReviewRoute(
+  state: LifecycleState,
+  repo: z.infer<typeof InspectionSchema>,
+  assignment: Task | undefined,
+  driver: z.infer<typeof DriverSchema>,
+  recovery: z.infer<typeof RecoverySchema> | undefined,
+):
+  | { role: "implement" }
+  | { role: "review_code"; implementation?: Task }
+  | { role: "blocked"; reason: string } {
+  const binding = state.implementation!;
+  const repaired = state.reviewDecisions?.at(-1)?.result;
+  if (
+    repaired && repo.clean && repo.head === repaired.commit &&
+    binding.head === repaired.commit
+  ) return { role: "review_code" };
+  if (
+    recovery?.status === "completed" && recovery.id === state.rollbackId &&
+    recovery.step === "review_code" &&
+    // Refresh and new plans keep the rollback ID, but not its scope.
+    recovery.next.plan?.version === state.plan!.version &&
+    // A later repair sets lastFailure and needs an implementer.
+    !state.lastFailure
+  ) return { role: "review_code" };
+  const adopted = adoptedPlan(state);
+  if (adopted && binding.head === adopted.commit) {
+    // Repair, refresh and rollback clear the adoption's head binding.
+    if (!repo.clean || repo.head !== adopted.commit) {
+      return {
+        role: "blocked",
+        reason:
+          `Adopted work changed since commit ${adopted.commit} was recorded: commit the intended changes in ${binding.worktree}, then rollback to review_code and drive to review the new commit`,
+      };
+    }
+    return { role: "review_code" };
+  }
+  const implementation = matchingImplementation(state, assignment, driver);
+  if (implementation) {
+    // An unusable receipt blocks review but cannot prevent reason-only repair.
+    let evidence;
+    try {
+      evidence = implementationEvidence(implementation);
+    } catch (error) {
+      return {
+        role: "blocked",
+        reason: error instanceof Error ? error.message : String(error),
+      };
+    }
+    if (!repo.clean || repo.head !== evidence.commit) {
+      return {
+        role: "blocked",
+        reason:
+          "Implementation evidence is stale for the current worktree commit",
+      };
+    }
+    return { role: "review_code", implementation };
+  }
+  return { role: "implement" };
+}
+
 /** The caller owns the issue lock. Helpers here deliberately do not acquire it again. */
 async function drive(
   input: z.infer<typeof DriveInputSchema>,
@@ -1602,6 +1680,7 @@ async function drive(
         );
       }
       let role: z.infer<typeof AgentInputSchema>["role"];
+      let expectedReviewHead: string | undefined;
       if (state.phase === "triaging" || state.phase === "classified") {
         role = "plan";
       } else if (state.phase === "planning") {
@@ -1773,58 +1852,51 @@ async function drive(
             );
           }
         } else {
-          // A discarded review launch does not erase the completed implementation.
-          const implementation = assignment?.role === "implement"
-            ? assignment
-            : driver.implementation;
-          const repaired = state.reviewDecisions?.at(-1)?.result;
-          const adopted = adoptedPlan(state);
-          if (
-            repaired && repo.clean && repo.head === repaired.commit &&
-            state.implementation.head === repaired.commit
-          ) {
-            role = "review_code";
-          } else if (
-            recovery?.status === "completed" &&
-            recovery.id === state.rollbackId &&
-            recovery.step === "review_code" &&
-            // Refresh and new plans keep the rollback ID, but not its scope.
-            recovery.next.plan?.version === state.plan.version &&
-            // The rollback cleared lastFailure; a later repair sets it and
-            // needs an implementer, not another review of the same commit.
-            !state.lastFailure
-          ) {
-            role = "review_code";
-          } else if (
-            adopted && state.implementation.head === adopted.commit
-          ) {
-            // Repair, refresh and rollback clear the head, so this holds only
-            // until the adopted commit is reviewed or superseded.
-            if (!repo.clean || repo.head !== adopted.commit) {
+          const route = freshReviewRoute(
+            state,
+            repo,
+            assignment,
+            driver,
+            recovery,
+          );
+          if (route.role === "blocked") throw new Error(route.reason);
+          role = route.role;
+          if (route.role === "review_code") {
+            const head = repo.head;
+            if (!repo.clean) {
               throw new Error(
-                `Adopted work changed since commit ${adopted.commit} was recorded: commit the intended changes in ${state.implementation.worktree}, then rollback to review_code and drive to review the new commit`,
+                "Commit implementation changes before requesting code review",
               );
             }
-            role = "review_code";
-          } else if (
-            implementation?.status === "completed" &&
-            taskNextDigest(implementation) === stateDigest(state)
-          ) {
-            const evidence = implementationEvidence(implementation);
-            if (!repo.clean || repo.head !== evidence.commit) {
-              throw new Error(
-                "Implementation evidence is stale for the current worktree commit",
+            requireReviewCheckout(repo, state.implementation, head);
+            if (route.implementation) {
+              driver = {
+                ...driver,
+                implementation: persistedTask(route.implementation),
+              };
+              handles.push(
+                await context.writeResource("driver", "driver", driver),
               );
             }
-            driver = {
-              ...driver,
-              implementation: persistedTask(implementation),
-            };
-            handles.push(
-              await context.writeResource("driver", "driver", driver),
+            const conflict = await preReviewConflict(
+              context,
+              dependencies,
+              head,
             );
-            role = "review_code";
-          } else role = "implement";
+            if (conflict) {
+              const current = await dependencies.inspect(
+                context,
+                state.implementation.worktree,
+              );
+              context.signal.throwIfAborted();
+              requireReviewCheckout(current, state.implementation, head);
+              return await handoff(
+                "blocked",
+                `${conflict}. Run repair (no input needed)`,
+              );
+            }
+            expectedReviewHead = head;
+          }
         }
       } else if (state.phase === "ready") {
         const pin = state.verification?.bootstrap?.pin;
@@ -1996,6 +2068,8 @@ async function drive(
           { ...driver.agent, role },
           state,
           dependencies,
+          false,
+          expectedReviewHead,
         );
       }
       driver = { ...driver, assignmentId: next.id };

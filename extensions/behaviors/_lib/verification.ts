@@ -135,11 +135,12 @@ export function verificationChecklist(
 
 async function rebaseProbe(
   context: Context,
-  dependencies: VerificationDependencies,
+  dependencies: Pick<VerificationDependencies, "gitOperation">,
   commit: string,
+  parse: (value: unknown) => RebaseProbe = RebaseProbeSchema.parse,
 ): Promise<RebaseProbe> {
   try {
-    return RebaseProbeSchema.parse(
+    return parse(
       await dependencies.gitOperation(context, {
         action: "rebase-probe",
         expectedHead: commit,
@@ -154,6 +155,50 @@ async function rebaseProbe(
       reason: message || "The rebase probe failed",
     };
   }
+}
+
+// Git names are data, including leading, trailing and all-whitespace names.
+// Leave the parser for saved verifications unchanged.
+const EarlyProbeSchema = RebaseProbeSchema.safeExtend({
+  paths: z.array(z.string().min(1)).optional(),
+});
+
+/** Read live policy for each fresh review or explicit repair. Never cache a replay. */
+export async function preReviewConflict(
+  context: Context,
+  dependencies: Pick<
+    VerificationDependencies,
+    "gitOperation" | "verificationSettings"
+  >,
+  commit: string,
+): Promise<string | undefined> {
+  context.signal.throwIfAborted();
+  const settings = VerificationSettingsSchema.parse(
+    await dependencies.verificationSettings(context),
+  );
+  context.signal.throwIfAborted();
+  if (!settings.rebaseProbe) return;
+  const probe = await rebaseProbe(
+    context,
+    dependencies,
+    commit,
+    EarlyProbeSchema.parse,
+  );
+  context.signal.throwIfAborted();
+  if (probe.status === "unavailable") {
+    context.logger.info("Pre-review rebase probe unavailable: {reason}", {
+      reason: probe.reason,
+    });
+  }
+  if (probe.status !== "conflicts") return;
+  // A filename must never form the "; log: ..." delimiter in lastFailure
+  // that verificationLogBytes uses to attach failed check logs.
+  const paths = probe.paths?.map((path) =>
+    JSON.stringify(path).replaceAll(";", "\\u003b")
+  );
+  return `Issue ${commit}: rebase conflicts with local main ${probe.main} in ${
+    probeConflictPaths({ ...probe, paths })
+  }`;
 }
 
 /**

@@ -5,8 +5,10 @@ import {
   adoptWorkerWorktree,
   createDriveMethod,
   DriverSchema,
+  freshReviewRoute,
   HandoffSchema,
   ImplementArgsSchema,
+  matchingImplementation,
   saveApproval,
 } from "./_lib/issue_driver.ts";
 import {
@@ -14,8 +16,11 @@ import {
   AgentTaskSchema,
   assertNoPendingAgent,
   assertNoPendingRecovery,
+  defaultDependencies,
   type IssueAgentContext,
+  type IssueAgentDependencies,
   RecoverySchema,
+  requireReviewCheckout,
 } from "./_lib/issue_agents.ts";
 import { compactIssue } from "./_lib/issue_compaction.ts";
 import { completeIssue } from "./_lib/issue_completion.ts";
@@ -66,6 +71,7 @@ import {
 import { RoundRecord } from "./_lib/review_continuity.ts";
 import {
   loadVerificationSettings,
+  preReviewConflict,
   runVerification,
 } from "./_lib/verification.ts";
 import { WorkerSelectionSchema } from "./_lib/worker_selection.ts";
@@ -225,6 +231,130 @@ function recordedTransition<K extends keyof typeof ActionSchemas>(
         return action === "approve"
           ? saveApproval(context, next)
           : saveState(context, action, next);
+      }),
+  };
+}
+
+/** Recheck a fresh review candidate under the issue lock, never an old handoff. */
+async function repairReason(
+  context: Context,
+  state: LifecycleState,
+  dependencies: IssueAgentDependencies,
+  assignment: z.infer<typeof AgentTaskSchema> | undefined,
+  driver: z.infer<typeof DriverSchema>,
+  reason?: string,
+) {
+  const binding = state.implementation;
+  if (
+    state.phase !== "implementing" || !state.plan || !binding ||
+    state.approval?.planVersion !== state.plan.version || state.codeReview ||
+    state.verification?.status === "failed" || state.attempt
+  ) return reason;
+
+  const recovery = await context.readResource("recovery");
+  const repo = await dependencies.inspect(context, binding.worktree);
+  context.signal.throwIfAborted();
+  const skipProbe = (problem: string) => {
+    // An explicit reason can still request work on an ineligible checkout.
+    if (reason) return reason;
+    throw new Error(
+      `No pre-review probe ran. Inspect ${binding.worktree} before you run drive again. ${problem}`,
+    );
+  };
+  if (repo.worktree !== binding.worktree) {
+    return skipProbe(`Issue worktree path changed to ${repo.worktree}`);
+  }
+  if (repo.branch !== binding.branch) {
+    return skipProbe(
+      `Issue worktree branch changed. Restore ${binding.branch}`,
+    );
+  }
+  if (!repo.clean) {
+    return skipProbe(
+      "Issue worktree is not clean. Commit the intended changes",
+    );
+  }
+  const route = freshReviewRoute(
+    state,
+    repo,
+    assignment,
+    driver,
+    recovery == null ? undefined : RecoverySchema.parse(recovery),
+  );
+  if (route.role === "blocked") return skipProbe(route.reason);
+  if (route.role === "implement") {
+    if (binding.head && repo.head !== binding.head) {
+      return skipProbe(
+        `Issue worktree moved from ${binding.head} to ${repo.head}`,
+      );
+    }
+    return reason;
+  }
+
+  const head = repo.head;
+  const conflict = await preReviewConflict(context, dependencies, head);
+  const current = await dependencies.inspect(context, binding.worktree);
+  context.signal.throwIfAborted();
+  requireReviewCheckout(current, binding, head);
+  if (conflict) {
+    return [reason, conflict, `Repair request ${dependencies.id()}`]
+      .filter(Boolean).join("\n\n");
+  }
+  if (!reason) {
+    throw new Error(
+      "No pre-review conflict confirmed. Run drive or supply a repair reason",
+    );
+  }
+  return reason;
+}
+
+export function createRepairMethod(dependencies = defaultDependencies) {
+  return {
+    kind: "update" as const,
+    description:
+      "Return to implementation with a confirmed pre-review conflict, recorded verification or merge failure, or operator reason",
+    arguments: ActionSchemas.repair.strip(),
+    execute: (args: z.infer<typeof ActionSchemas.repair>, context: Context) =>
+      dependencies.withIssue(context, async () => {
+        const state = await mutableState(context);
+        await requireUnfenced(context, state, dependencies.gitOperation);
+        if (state.attempt) {
+          const raw = await dependencies.gitOperation(context, {
+            action: "receipt",
+            attemptId: state.attempt.id,
+          });
+          const { status } = z.object({ status: z.string() }).parse(raw);
+          if (status === "merged") {
+            return saveState(
+              context,
+              "reconcile_merge",
+              transition(state, "merged", {
+                receipt: normalizeReceipt(raw, state),
+              }),
+            );
+          }
+        }
+        const raw = await context.readResource("agent-task");
+        const assignment = raw == null ? undefined : AgentTaskSchema.parse(raw);
+        const driver = DriverSchema.parse(
+          await context.readResource("driver") ?? {},
+        );
+        const reason = await repairReason(
+          context,
+          state,
+          dependencies,
+          assignment,
+          driver,
+          args.reason,
+        );
+        context.signal.throwIfAborted();
+        const next = transition(state, "repair", { reason });
+        // A retry before drive can recreate the completed task's state even
+        // when the current lastFailure differs or the checkout skipped probing.
+        if (matchingImplementation(next, assignment, driver)) {
+          next.lastFailure += `\n\nRepair request ${dependencies.id()}`;
+        }
+        return saveState(context, "repair", next);
       }),
   };
 }
@@ -622,38 +752,7 @@ export const behavior = {
           return saveState(context, "refresh", refreshIssue(state, issue));
         }),
     },
-    repair: {
-      kind: "update",
-      description:
-        "Return to implementation after inspecting any previous merge attempt; a recorded failed verification or merge attempt becomes lastFailure",
-      arguments: ActionSchemas.repair.strip(),
-      execute: (args: z.infer<typeof ActionSchemas.repair>, context: Context) =>
-        withIssue(context, async () => {
-          const state = await mutableState(context);
-          await requireUnfenced(context, state);
-          if (state.attempt) {
-            const raw = await gitOperation(context, {
-              action: "receipt",
-              attemptId: state.attempt.id,
-            });
-            const { status } = z.object({ status: z.string() }).parse(raw);
-            if (status === "merged") {
-              return saveState(
-                context,
-                "reconcile_merge",
-                transition(state, "merged", {
-                  receipt: normalizeReceipt(raw, state),
-                }),
-              );
-            }
-          }
-          return saveState(
-            context,
-            "repair",
-            transition(state, "repair", args),
-          );
-        }),
-    },
+    repair: createRepairMethod(),
     integrate: {
       kind: "action",
       description:

@@ -245,8 +245,9 @@ Supported kinds are `claude`, `codex`, `muse`, `pi` and `agy`. Model and effort
 are provider-defined strings; omit them for provider defaults. Unknown fields,
 unsupported kinds, empty strings and malformed configuration are errors. The file
 is always read from `--control`, even when invoked in another worktree: `start`
-reads `agent`, and the Git helper reads `verification` at verification time
-and again when a new merge attempt acquires the repository lock.
+reads `agent`, and the Git helper reads `verification` before fresh technical
+review, when rechecking a pre-review conflict for repair, at verification time
+and when a new merge attempt acquires the repository lock.
 
 The optional `verification` object configures checks every verification runs
 before the plan's checks:
@@ -254,7 +255,7 @@ before the plan's checks:
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `baselineChecks` | `format` (`cargo x format --check`), `dependency-boundaries` (`cargo x test -p xtask --no-tests=warn -E 'test(=metadata::tests::current_workspace_respects_dependency_boundaries)'`), `lint` (`cargo x lint`) | Up to 16 `{id, command}` argv checks; `[]` opts out. |
-| `rebaseProbe` | `true` | Probe for conflicts with local `main` during verification and again under the merge lock before reserving build slots. Set to `false` to disable both probes. |
+| `rebaseProbe` | `true` | Check local `main` [before fresh technical review and on eligible repair](#pre-review-conflict-check), during verification and under the merge lock before reserving build slots. Set to `false` to disable these probes. The locked rebase still runs. |
 
 The boundary check passes `--no-tests=warn` through to nextest: a branch based
 before that test existed matches no test, which nextest otherwise fails with
@@ -384,10 +385,10 @@ request, worktree, branch, commit, plan version and skipped stages (`plan`,
 review is recorded, and handoffs, both reviewers' prompts and the final outcome
 say that these stages were skipped and that nobody reviewed the plan.
 
-`drive` dispatches `review_code` while the recorded commit is the clean worktree
-HEAD and blocks if it is not. Reviews, repairs, verification, merge authorization
-and the merge gate are unchanged; a failed verification or merge gate goes to an
-ordinary `implement` worker. Rollback to `implement` or later works without a
+`drive` requires the recorded commit at the clean worktree HEAD and runs the
+[pre-review conflict check](#pre-review-conflict-check) before dispatching
+`review_code`. An explicit repair for a conflict, failed verification or failed
+merge gate goes to an ordinary `implement` worker. Rollback to `implement` or later works without a
 plan review. Rollback to `review_plan` or `plan` restores the real stage; once a
 plan review is recorded, the plan no longer counts as adopted.
 
@@ -647,7 +648,7 @@ branch names or abbreviations.
 | `verify` | No input; approved issue checks and completed repairs' checks run at the reviewed commit through `yinz-issue-verify`. |
 | `ready` | `handoffId` of the current `authorize_merge` handoff (commit derived); `mergeRequest` (from `--request`): user authorization to merge, accepting remaining findings at this commit. |
 | `merge` | Normally no input; explicit exception is `skipCiRequest`. |
-| `repair` | Optional `reason`; required only when no failed verification or merge attempt is recorded, whose details are attached automatically. |
+| `repair` | Optional `reason` adds context to a freshly confirmed pre-review conflict or a recorded verification or merge failure. Otherwise supply a reason. |
 | `closeout` | Invoke from the pane requesting cleanup. The launcher captures `YINZ_PANE_REF`; `resume-closeout` uses the saved reference. |
 | `discard-agent` | Actual operator `request`; optional `confirmedStopped: true` only for a completed worker the behavior reports it cannot observe. |
 | `accept-submission` | Current running pane task's `taskId`; `request`: actual user authorization to import its accepted evidence without waiting for the pane. |
@@ -1001,6 +1002,83 @@ identify which failures came from contention.
 | Median full CI execution | 17.7 min | <16 min |
 | Unsuccessful full CI runs | 39.8% | <15% |
 | Median authorization to merge, including retries | 142 min | <75 min |
+
+## Pre-review conflict check
+
+In `implementing`, `drive` first resumes any pending task. Before launching a
+fresh `review_code` worker it checks the clean issue HEAD against local `main`.
+This happens after implementation, adoption, rollback to technical review and
+completed review repairs. Each eligible pass reads the live policy and runs
+one enabled probe. Resuming a dispatched review and starting UX review skip
+this step.
+
+A confirmed conflict returns `blocked` before either review or any checks.
+The reason names both full commits, then up to 20 distinct paths from the
+first conflicting commit and the number omitted, if any. Each path is a JSON
+string. Decode JSON escapes (including `\u003b` for a semicolon) to recover
+the Git helper's display name. Unusual names retain the [escaped byte
+representation](#merge-gate-evidence). This stop creates no verification
+record and `drive` never starts a repair on its own.
+
+- Run `scripts/issue-lifecycle --item <id> repair` without input. It probes
+  again, even with an optional `reason`. A confirmed conflict goes into
+  `lastFailure` with both current hashes, paths, any operator context and a
+  unique request ID. The implementation worker may rebase onto local `main`
+  and must resolve conflicts deliberately. If it returns the same commit and
+  the conflict persists, another explicit repair requests a new worker.
+- If the conflict cleared, run `drive`. Without a confirmed conflict or recorded
+  failure, `repair` requires a reason. A clean or disabled probe allows review.
+  An unavailable probe logs its reason and also allows review. Correct invalid
+  control settings before retrying. Cancellation interrupts the operation.
+- If the checkout changes during the check, inspect the issue worktree, restore
+  the intended clean branch and commit, then run `drive`. A replacement commit
+  needs its own check when eligible. For amended adopted work, roll back to
+  `review_code` first. Movement of `main` alone does not trigger a retry.
+
+[Verification](#deterministic-verification) probes independently after both
+reviews. A later conflict fails that run even when all checks pass.
+[Integration](#parallel-development-and-serialized-integration) still checks
+under the merge lock and requires separate merge authorization.
+
+### Reproduce early and late conflicts
+
+Run these focused checks from the repository root. The driver fixtures cover
+early stops and a clean replay followed by a conflict on a different `main`.
+The Python fixture creates a disposable Git conflict while holding the merge lock.
+
+```sh
+deno test --config extensions/deno.json --frozen --allow-read --allow-env \
+  --filter pre-review extensions/behaviors/unit/issue_agents_test.ts
+deno test --config extensions/deno.json --frozen --allow-read --allow-env \
+  --filter 'failed baseline check or rebase conflict' extensions/behaviors/unit/issue_agents_test.ts
+python3 -B -m unittest discover -s scripts/issue_lifecycle/unit -p test_git_ops.py \
+  -k test_rebase_probe_lists_conflicting_paths_while_merge_lock_is_held
+```
+
+### Measure the late-conflict rate
+
+State the observation window, time zone and issue population. Select saved
+`verify` events by event time and deduplicate by workspace, issue and
+`state.verification.id`. Count each rerun with a new ID once, including passes.
+Later events can repeat the same verification snapshot. Exclude those copies.
+
+For each gate (full and focused, using `verification.focusedChecks`), report
+**runs with `verification.rebaseProbe.status` equal to `conflicts` divided by
+all verification runs**. Give the numerator, denominator and rate. Report
+disabled, unavailable and missing probe evidence separately, keeping those
+runs in the denominator. Only classify an absent probe as disabled when the
+policy at that time is known. Report gaps in retained history and missing
+review baselines. Count early blocked handoffs and queued-merge conflicts
+separately. The 31 conflicts among 46 failed verifications in #1320 exclude
+passes and cannot establish this rate.
+
+For each late conflict compare `verification.commit` and
+`verification.rebaseProbe.main` to `codeReview.baseline.head` and
+`codeReview.baseline.main` in that same event. Matching pairs show a conflict
+already present at review start. With the same head and a changed `main`,
+compare a replay against the captured review base before attributing onset
+to later changes. A clean replay there establishes later onset. Leave missing,
+unmatched or inconclusive comparisons unclassified and report their count.
 
 ## Deterministic verification
 

@@ -161,7 +161,7 @@ and present the decision and evidence when user direction is needed.
 | `triaging`, `classified` | Resume a saved triage worker if present, then proceed to planning. |
 | `planning` | The planner investigates the source, reproduces bugs when practical, and records acceptance criteria, uncertainties, steps, risks and focused checks. Review each version. Blocking findings allow one automatic targeted revision per generation, then require `authorize_plan_revision`. Present the checks at `approve_plan` because approval authorizes running them. |
 | `approved` | `drive` adopts the recorded worker worktree and its branch (or the implementation a rollback kept), rejecting conflicting paths before Git preparation. `prepare_worktree` appears only after accepted close-out cleanup or for a legacy issue. |
-| `implementing` | `drive` implements and commits (adopted work skips this), then runs technical and UX reviews in sequence on that commit. Both feed one `address_review_findings` decision. One worker handles the selected repairs, then both roles review the delta. Low findings become follow-ups. Verification failure blocks and a pass yields `authorize_merge`. |
+| `implementing` | `drive` implements and commits (adopted work skips this), checks for rebase conflicts before fresh technical review, then runs technical and UX reviews in sequence on that commit. Both feed one `address_review_findings` decision. One worker handles the selected repairs, then both roles review the delta. Low findings become follow-ups. Verification failure blocks and a pass yields `authorize_merge`. |
 | `ready` | `integrate`, which the launcher merges unless `--no-merge`. An active merge failure blocks: read its log and `repair`. |
 | `merged` | `drive` completes the issue without stopping: it records the outcome from the landed receipt, plan and review evidence, files follow-ups and closes the Agenda item, then returns completion. Only after an explicit rollback to `summarize` does it return `summarize` for a corrected outcome. |
 | `done` | `complete`. When the user requested cleanup, run `scripts/issue-lifecycle --item <id> closeout` from the requesting pane. |
@@ -184,6 +184,15 @@ repair IDs and commits from that exact handoff and rejects it once stale.
 | `resume_closeout` | Run `resume-closeout` to finish the saved Git and requesting-pane operation. See [close-out recovery](references/recovery.md#close-out-failures). |
 | `complete` | Present completed result and retained cleanup decision/results. |
 | `blocked` | Read `status`'s `taskRecovery` first; it names the deterministic recovery for the current pane task. Then read the matching recovery section below, resolve deliberately, then `drive`. |
+
+Before each fresh technical review, including after rollback or a review
+repair, `drive` checks the clean issue HEAD against local `main` when
+`verification.rebaseProbe` is enabled. A [pre-review conflict](../../../docs/ISSUE_LIFECYCLE.md#pre-review-conflict-check)
+blocks before either reviewer launches. Run `repair` without input to recheck
+and pass current evidence to an implementer. An optional reason adds context.
+If the conflict cleared, run `drive`. Unavailable probes log the reason and
+allow review. Correct configuration errors before retrying. Resume existing
+workers first. Verification and locked integration check independently.
 
 ## Review and authorization
 
@@ -347,7 +356,7 @@ Then read the matching section of `references/recovery.md`:
 | Unusable completed evidence, stopped failure, structured `not_sent` | [Unusable evidence and stopped failures](references/recovery.md#unusable-evidence-and-stopped-failures) |
 | Partial import, pane cleanup | [Interrupted imports and cleanup](references/recovery.md#interrupted-imports-and-cleanup) |
 | Interrupted rollback/restart | [Rollback and restart](references/recovery.md#rollback-and-restart) |
-| Review blocker, stale evidence, failed verification | [Review and verification failures](references/recovery.md#review-and-verification-failures) |
+| Pre-review conflict, review blocker, stale evidence, failed verification | [Review and verification failures](references/recovery.md#review-and-verification-failures) |
 | Failed `adopt`, or adopted work changed before review | [Adoption failures](references/recovery.md#adoption-failures) |
 | Conflict, failed CI, interrupted integration | [Integration failures](references/recovery.md#integration-failures) |
 | Failed close-out after landing, unmet outcome | [Close-out failures](references/recovery.md#close-out-failures) |

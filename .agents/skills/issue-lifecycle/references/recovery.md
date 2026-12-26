@@ -316,6 +316,24 @@ but clears UX, verification, merge authorization and attempt eligibility. Rollba
 to `review_code` or earlier clears both reviews. Ready-only rollback retains both
 reviews and same-commit verification. A new technical review clears prior UX.
 
+For a [pre-review conflict](../../../../docs/ISSUE_LIFECYCLE.md#pre-review-conflict-check),
+the blocked reason shows the issue and local `main` hashes, JSON-quoted paths
+and any omitted count. Decode `\u003b` as a semicolon. No reviewer or check
+has run for this pass and there is no failed verification to rerun.
+
+- Run `repair` without input. It probes again and passes a confirmed conflict
+  in `lastFailure` to the implementation worker for deliberate resolution on
+  local `main`. An optional reason adds context. Each confirmed repair has
+  a new request ID so it can launch another implementer even at unchanged HEAD.
+- If the conflict cleared, run `drive`. Without a conflict or recorded failure,
+  repair needs a reason. If the checkout moved during the check, inspect and
+  restore the intended clean branch and commit before trying `drive` again.
+  Follow the adoption instructions below for amended adopted work.
+- A disabled or unavailable probe allows review. Check the logged reason for
+  unavailability. Fix invalid control settings before retrying. Resume any
+  dispatched review through ordinary task recovery. Final verification and
+  the authorized merge under lock still check independently.
+
 For a failed verification, read the checklist and each failing check's log.
 `repair` needs no input: the recorded failed probe, baseline and plan checks and
 their log names become `lastFailure` for the implementation worker, which reads
