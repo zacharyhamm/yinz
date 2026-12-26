@@ -9,7 +9,7 @@ struct BuildFixture {
 
 impl BuildFixture {
     fn new(probe: &str) -> Self {
-        let root = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir_in(yinz_test_support::synced_fixture_parent()).unwrap();
         let operation = uuid::Uuid::new_v4().to_string();
         let store = Store::open_with_source(
             &root.path().join("session"),

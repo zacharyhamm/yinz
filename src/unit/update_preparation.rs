@@ -399,7 +399,7 @@ fn stalled_update_preparation_reports_pending_work_and_runs_failure_cleanup() {
             "layout application, plugin loading of plugin_7 (git://issues), plugin_9 (yinz:link)",
         ),
     ] {
-        let root = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir_in(yinz_test_support::synced_fixture_parent()).unwrap();
         let socket = root.path().join("session");
         let mut store =
             Store::open(&socket, root.path(), &uuid::Uuid::new_v4().to_string()).unwrap();
@@ -608,7 +608,7 @@ fn update_client(id: ClientId) -> yinz_types::session_update::Client {
 /// client attached and another joining while the first is staged. Returns what the session was
 /// asked, in order.
 fn stage_two_clients(terminals: Terminals) -> Vec<Command> {
-    let root = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir_in(yinz_test_support::synced_fixture_parent()).unwrap();
     let socket = root.path().join("session");
     let operation = uuid::Uuid::new_v4().to_string();
     let installation = StagedInstallation::new(root.path(), &operation);
@@ -731,7 +731,7 @@ fn session_that_must_settle_first_is_reopened_before_staging() {
 
 #[test]
 fn failed_staging_leaves_the_name_of_a_session_renamed_meanwhile() {
-    let root = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir_in(yinz_test_support::synced_fixture_parent()).unwrap();
     let socket = root.path().join("session");
     let mut store = Store::open(&socket, root.path(), &uuid::Uuid::new_v4().to_string()).unwrap();
     let mut inventory = source_inventory(root.path().join("yinz"));
@@ -755,7 +755,7 @@ fn failed_staging_leaves_the_name_of_a_session_renamed_meanwhile() {
 /// must not leave the installation claimed by an update nobody can finish.
 #[test]
 fn quitting_a_session_while_its_update_is_staged_releases_the_installation() {
-    let root = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir_in(yinz_test_support::synced_fixture_parent()).unwrap();
     let socket = root.path().join("session");
     let operation = uuid::Uuid::new_v4().to_string();
     let staged = StagedInstallation::new(root.path(), &operation);
@@ -816,7 +816,7 @@ fn quitting_a_session_while_its_update_is_staged_releases_the_installation() {
 /// Quitting is possible from the first check on, before any installation is known.
 #[test]
 fn quitting_a_session_before_any_installation_is_known_ends_its_update() {
-    let root = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir_in(yinz_test_support::synced_fixture_parent()).unwrap();
     let socket = root.path().join("session");
     let mut store = Store::open(&socket, root.path(), &uuid::Uuid::new_v4().to_string()).unwrap();
     let mut source = source_inventory(root.path().join("yinz"));
@@ -835,7 +835,7 @@ fn quitting_a_session_before_any_installation_is_known_ends_its_update() {
 /// during a source build, must not hide the server, and no other server may stand in for it.
 #[test]
 fn renamed_source_is_found_by_its_process_before_the_journal_knows_its_name() {
-    let root = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir_in(yinz_test_support::synced_fixture_parent()).unwrap();
     let mut store = Store::open(
         &root.path().join("started"),
         root.path(),
@@ -1138,7 +1138,7 @@ fn client_that_is_silent_from_the_start_does_not_fail_staging() {
 /// The build waits for nobody who is away or leaves, and has to know the platforms of all others.
 #[test]
 fn client_that_is_lost_before_a_source_build_does_not_fail_it() {
-    let root = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir_in(yinz_test_support::synced_fixture_parent()).unwrap();
     let socket = root.path().join("session");
     let mut store = Store::open(&socket, root.path(), &uuid::Uuid::new_v4().to_string()).unwrap();
     let executable = root.path().join("yinz");
@@ -1193,7 +1193,7 @@ fn client_that_is_lost_before_a_source_build_does_not_fail_it() {
 /// A client that answers with an error is there. Its update has to fail, not go on without it.
 #[test]
 fn client_that_reports_a_failure_is_not_taken_for_a_silent_one() {
-    let root = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir_in(yinz_test_support::synced_fixture_parent()).unwrap();
     let socket = root.path().join("session");
     let mut store = Store::open(&socket, root.path(), &uuid::Uuid::new_v4().to_string()).unwrap();
     let mut inventory = source_inventory(root.path().join("yinz"));
@@ -1227,7 +1227,7 @@ fn client_that_reports_a_failure_is_not_taken_for_a_silent_one() {
 /// published.
 #[test]
 fn silent_client_is_not_asked_to_publish() {
-    let root = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir_in(yinz_test_support::synced_fixture_parent()).unwrap();
     let socket = root.path().join("session");
     let mut store = Store::open(&socket, root.path(), &uuid::Uuid::new_v4().to_string()).unwrap();
     let mut inventory = source_inventory(root.path().join("yinz"));
@@ -1296,7 +1296,7 @@ fn silent_client_is_not_asked_to_publish() {
 /// A failed transfer rolls its installations back before it gives the terminals back.
 #[test]
 fn rollback_does_not_wait_for_a_silent_client() {
-    let root = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir_in(yinz_test_support::synced_fixture_parent()).unwrap();
     let socket = root.path().join("session");
     let mut store = Store::open(&socket, root.path(), &uuid::Uuid::new_v4().to_string()).unwrap();
     let mut inventory = source_inventory(root.path().join("yinz"));
@@ -1429,7 +1429,7 @@ fn next_update_first_rolls_back_what_an_abandoned_one_left_with_a_client() {
 
 #[test]
 fn restored_update_reports_prepare_phase_write_failure() {
-    let root = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir_in(yinz_test_support::synced_fixture_parent()).unwrap();
     let socket = root.path().join("session");
     let operation = uuid::Uuid::new_v4().to_string();
     let mut store = Store::open(&socket, root.path(), &operation).unwrap();
@@ -1479,7 +1479,7 @@ impl ForeignInstallation {
     const OWNER: &str = "06f0f3ef-e66c-4b97-a1c1-6c00f74edb45";
 
     fn new() -> Self {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = tempfile::tempdir_in(yinz_test_support::synced_fixture_parent()).unwrap();
         let release = directory.path().join("release");
         std::fs::create_dir_all(release.join("plugins/builtins")).unwrap();
         std::fs::write(release.join("yinz"), b"foreign binary").unwrap();
@@ -1526,7 +1526,7 @@ impl ForeignInstallation {
 /// journal a failed preparation leaves behind with its participant in `state`.
 fn recover_installation_owned_by_another_update(state: &str) -> (Store, Result<()>) {
     let installation = ForeignInstallation::new();
-    let root = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir_in(yinz_test_support::synced_fixture_parent()).unwrap();
     let socket = root.path().join("session");
     let operation = uuid::Uuid::new_v4().to_string();
     // This is how the participant's preparation fails.
@@ -1616,7 +1616,7 @@ fn confirmed_preparation_recovery_still_refuses_another_updates_installation() {
 
 #[test]
 fn recovery_commit_reports_installation_failure_in_returned_and_latest_error() {
-    let root = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir_in(yinz_test_support::synced_fixture_parent()).unwrap();
     let socket = root.path().join("session");
     let operation = uuid::Uuid::new_v4().to_string();
     let mut store = Store::open(&socket, root.path(), &operation).unwrap();
@@ -1784,7 +1784,7 @@ mod session_rollback_feedback {
     }
 
     fn check(state: ClientState) {
-        let root = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir_in(yinz_test_support::synced_fixture_parent()).unwrap();
         let socket = root.path().join("session");
         let op = uuid::Uuid::new_v4().to_string();
         let mut store = Store::open(&socket, root.path(), &op).unwrap();

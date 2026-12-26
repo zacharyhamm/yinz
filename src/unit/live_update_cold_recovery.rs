@@ -8,7 +8,7 @@ use yinz_types::{
 
 #[test]
 fn cold_release_discards_destination_mappings_and_preserves_terminal_state() {
-    let root = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir_in(yinz_test_support::synced_fixture_parent()).unwrap();
     let operation = uuid::Uuid::new_v4().to_string();
     let store = Store::open(&root.path().join("session"), root.path(), &operation).unwrap();
     let tab = TabId::new(1);
@@ -484,7 +484,7 @@ fn a_payload_that_is_held_wins_over_the_supervisor_that_was_recorded() {
 fn a_supervisor_of_an_old_snapshot_is_judged_by_its_socket() {
     use ending::TerminalState::*;
     use std::os::unix::net::UnixListener;
-    let root = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir_in(yinz_test_support::synced_fixture_parent()).unwrap();
     let at = |name: &str| yinz_types::data::WarpedPane {
         control_socket: root.path().join(name),
         ..Default::default()
@@ -1520,7 +1520,7 @@ fn later_update_does_not_hide_what_an_earlier_one_is_owed() {
 
 #[test]
 fn pending_commits_are_absent_from_old_journals_and_survive_a_save() {
-    let root = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir_in(yinz_test_support::synced_fixture_parent()).unwrap();
     let operation = uuid::Uuid::new_v4().to_string();
     let mut store = Store::open(&root.path().join("session"), root.path(), &operation).unwrap();
     let mut old = serde_json::to_value(&store.journal).unwrap();
