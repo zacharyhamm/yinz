@@ -12,8 +12,15 @@ use yinz_cli::args::CliAction;
 use yinz_integration_tests::{
     default_timeout, keys, GridSnapshot, LayoutInfo, TestRunner, TestSession,
 };
+use yinz_ipc::ipc::{ClientToServerMsg, IpcRecv, IpcSenderWithContext, ServerToClientMsg};
 use yinz_test_support::write_warm_script;
-use yinz_types::pane_size::Size;
+use yinz_types::{
+    agent::{
+        control::{AgentOutcome, AgentPlacement, AgentRequest, AgentResponse, AgentRestartSession},
+        AgentSpawnSpec,
+    },
+    pane_size::Size,
+};
 
 const DELETE: &[u8] = b"\x1b[3~";
 const OFFER: &str = "Delete: Delete worktree & branch and close pane";
@@ -104,20 +111,27 @@ impl Fixture {
         assert_eq!(self.revision("refs/heads/topic"), *revision);
     }
 
-    /// Start a session whose agent has exited, with the hook's view over its pane.
-    fn exited_agent(&self) -> TestSession {
+    /// An agent that ends with its first line of input. A question for its version is not a run.
+    fn agent(&self) -> PathBuf {
         // The host restarts only commands that it recognizes as agents.
         let agent = self.path("claude");
         let runs = self.runs_file();
         write_warm_script(
             &agent,
             &format!(
-                "printf 'agent running\\n'\n\
+                "[ \"$1\" != --version ] || exit 0\n\
+                 printf 'agent running\\n'\n\
                  echo \"$YINZ_PANE_ID\" >> '{}'\n\
                  read -r _",
                 runs.display()
             ),
         );
+        agent
+    }
+
+    /// Start a session whose agent has exited, with the hook's view over its pane.
+    fn exited_agent(&self) -> TestSession {
+        let agent = self.agent();
         let layout = format!(
             "layout {{\n pane command=\"{}\" cwd=\"{}\" focus=true\n pane\n}}",
             agent.display(),
@@ -241,6 +255,115 @@ fn refused_cleanup_keeps_the_worktree_and_restarts_the_same_pane() {
     yinz.wait_until("the restarted agent replaces the view", |screen| {
         screen.contains("agent running") && !shows(screen, "retry cleanup")
     });
+    yinz.quit();
+}
+
+fn ask(yinz: &TestSession, request: AgentRequest) -> AgentResponse {
+    let paths = yinz_integration_tests::test_env::paths();
+    let socket = paths.socket_dir().join(yinz.session_name());
+    let socket = yinz_ipc::consts::ipc_connect(&socket).unwrap();
+    let mut sender = IpcSenderWithContext::<ClientToServerMsg>::new(socket);
+    let mut receiver = sender.get_receiver::<ServerToClientMsg>().unwrap();
+    receiver.set_recv_timeout(Some(default_timeout())).unwrap();
+    sender
+        .send_client_msg(ClientToServerMsg::AgentControl(request))
+        .unwrap();
+    loop {
+        match receiver.recv_server_msg() {
+            IpcRecv::Msg(ServerToClientMsg::AgentControl(response), _) => return response,
+            IpcRecv::Msg(..) => {},
+            _ => panic!("the session did not answer"),
+        }
+    }
+}
+
+/// A launched agent never starts outside its own folder. When that folder is gone, a restart has
+/// to say so in the pane, which must stay ready for another restart.
+#[test]
+fn a_restart_without_the_agents_folder_names_it_and_can_be_repeated() {
+    let fixture = Fixture::new();
+    let agent = fixture.agent();
+    let mut yinz = TestRunner::new(Size {
+        rows: 50,
+        cols: 150,
+    })
+    .start_with_plugin_server(&format!("printf '{OTHER_PANE} '\nexec cat"));
+    yinz.wait_until("the shell runs", |screen| screen.contains(OTHER_PANE));
+    let launched = ask(
+        &yinz,
+        AgentRequest::Spawn {
+            placement: AgentPlacement::Automatic,
+            spec: AgentSpawnSpec {
+                kind: Some("claude".into()),
+                command: Some(agent.to_str().unwrap().into()),
+                ..Default::default()
+            },
+            cwd: Some(fixture.topic()),
+            project: None,
+            remote_host: None,
+        },
+    );
+    assert_eq!(launched.outcome, AgentOutcome::Ok, "{launched:?}");
+    let pane_id = launched.spawned.unwrap().pane_id;
+    wait_for("the first run marker", || fixture.runs().len() == 1);
+    let state = || {
+        let listed = terminals(&yinz);
+        let pane = listed
+            .iter()
+            .find(|pane| pane["id"] == fixture.agent_pane());
+        pane.unwrap().clone()
+    };
+    let end_run = || {
+        let (code, answer) = yinz.run_cli_action_reporting(CliAction::WriteChars {
+            chars: "\n".into(),
+            pane_id: Some(pane_id.to_string()),
+        });
+        assert_eq!(code, 0, "{answer}");
+        wait_for("the agent to exit", || state()["exit_status"] == 0);
+    };
+    let restart = || {
+        let session = AgentRestartSession::Fresh;
+        let answer = ask(
+            &yinz,
+            AgentRequest::Restart {
+                pane_id,
+                prompt: None,
+                session,
+            },
+        );
+        assert_eq!(answer.outcome, AgentOutcome::Ok, "{answer:?}");
+    };
+    end_run();
+
+    let moved = fixture.path("moved");
+    fs::rename(fixture.topic(), &moved).unwrap();
+    // The second attempt finds the pane as ready as the first one did.
+    for _ in 0..2 {
+        restart();
+        wait_for("the pane to be held again", || state()["exit_status"] == 2);
+        let pane = state();
+        assert_eq!(pane["is_held"], true, "{pane}");
+        assert_eq!(pane["agent"]["state"], "Exited", "{pane}");
+        let (code, shown) = yinz.run_cli_action_reporting(CliAction::DumpScreen {
+            path: None,
+            full: true,
+            pane_id: Some(pane_id.to_string()),
+            ansi: false,
+        });
+        assert_eq!(code, 0, "{shown}");
+        let shown: String = shown.split_whitespace().collect();
+        let reason = format!(
+            "theworkingdirectoryismissingorisnotadirectory:{}",
+            fixture.topic().display()
+        );
+        assert!(shown.contains(&reason), "{shown}");
+    }
+    assert_eq!(fixture.runs().len(), 1, "the agent ran in another folder");
+
+    fs::rename(&moved, fixture.topic()).unwrap();
+    restart();
+    wait_for("the second run marker", || fixture.runs().len() == 2);
+    end_run();
     yinz.quit();
 }
 

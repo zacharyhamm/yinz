@@ -2348,7 +2348,11 @@ fn a_listed_worktree_whose_folder_is_gone_is_not_reused() {
             .map(|prepared| prepared.path)
             .expect_err(request);
             assert!(error.contains(".worktrees/topic"), "{request}: {error}");
-            assert!(error.contains("git worktree prune"), "{request}: {error}");
+            // As much as the New Agent dialog shows.
+            let shown: String = error.chars().take(58).collect();
+            for part in ["worktree missing", "restore it", "`git worktree prune`"] {
+                assert!(shown.contains(part), "{request}: {shown}");
+            }
         }
     }
     let listed = process::Command::new("git")
@@ -2416,7 +2420,7 @@ fn a_primary_checkout_with_separate_git_metadata_is_not_called_a_missing_worktre
     };
     let error = request(&linked).unwrap_err();
     assert!(
-        error.contains("start the agent from the primary checkout"),
+        error.starts_with("start the agent from the primary checkout; "),
         "{error}"
     );
     assert!(!error.contains("prune"), "{error}");

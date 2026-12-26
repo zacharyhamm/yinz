@@ -17,7 +17,7 @@ use yinz_plugin_sdk::{
     },
     ui::{
         serialize_text_with_coordinates,
-        text::{truncate, truncate_with_ellipsis, width, wrap},
+        text::{truncate, truncate_with_ellipsis, wrap},
         Text,
     },
     Capabilities, Error, Event, Host, Plugin, PluginCommand, TypedReply,
@@ -106,30 +106,35 @@ impl Ignored {
         }
     }
 
-    /// The line for the confirmation, with as many names as fit in it.
-    fn describe(&self, columns: usize) -> Option<String> {
+    /// The text for the confirmation, for a pane that has `rows` left for it. The names may take
+    /// one row more than the count, but never one that the pane does not have. A name that does
+    /// not fit is left out, because a shorter one after it can matter as much.
+    fn describe(&self, rows: usize, columns: usize) -> Option<String> {
         let (entries, truncated) = match self {
             Self::Unavailable => {
                 return Some("Ignored files could not be checked. Any are deleted too.".into());
             },
             Self::Listed { entries, truncated } => (entries, *truncated),
         };
-        let mut line = match entries.len() {
+        let mut text = match entries.len() {
             _ if truncated => "Also deletes many ignored files".to_owned(),
             0 => return None,
             1 => "Also deletes 1 ignored entry".to_owned(),
             count => format!("Also deletes {count} ignored entries"),
         };
-        for (index, entry) in entries.iter().take(NAMED_ENTRIES).enumerate() {
-            let separator = if index == 0 { ": " } else { ", " };
+        let height = |text: &str| wrap_all([text], columns).len();
+        let mut separator = ": ";
+        let rows = rows.min(height(&format!("{text}:")) + 1);
+        for entry in entries.iter().take(NAMED_ENTRIES) {
             let name = entry.replace(char::is_control, "\u{fffd}");
-            let longer = format!("{line}{separator}{}", truncate(&name, NAME_COLUMNS));
-            if width(&longer) > columns {
-                break;
+            let name = truncate(&name, NAME_COLUMNS.min(columns));
+            let longer = format!("{text}{separator}{name}");
+            if height(&longer) <= rows {
+                text = longer;
+                separator = ", ";
             }
-            line = longer;
         }
-        Some(line)
+        Some(text)
     }
 }
 
@@ -686,24 +691,33 @@ impl AgentExit {
             "Delete worktree and branch?"
         };
         let branch = branch.as_deref().unwrap_or("detached HEAD (checkout only)");
-        let ignored = (!self.worktree_removed)
-            .then(|| self.ignored.describe(columns))
-            .flatten();
         let checkout = [
             format!("Worktree: {path}"),
             format!("Branch: {branch}"),
             format!("Revision: {head}"),
         ];
-        let text = [question]
-            .into_iter()
-            .chain(checkout.iter().map(String::as_str))
-            .chain(ignored.as_deref())
-            .chain([
+        let mut lines = wrap_all(
+            [question]
+                .into_iter()
+                .chain(checkout.iter().map(String::as_str)),
+            columns,
+        );
+        let conditions = wrap_all(
+            [
                 "Deletion requires a clean worktree and commits merged into the local base \
                  branch or its freshly fetched origin branch.",
                 "Delete again: confirm deletion. Esc: cancel.",
-            ]);
-        let mut lines = wrap_all(text, columns);
+            ],
+            columns,
+        );
+        if !self.worktree_removed {
+            let left = rows.saturating_sub(lines.len() + conditions.len());
+            lines.extend(wrap_all(
+                self.ignored.describe(left, columns).as_deref(),
+                columns,
+            ));
+        }
+        lines.extend(conditions);
         let visible = columns > 0 && lines.len() <= rows;
         if !visible {
             let footer = wrap_all(

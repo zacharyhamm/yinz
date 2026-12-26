@@ -86,11 +86,12 @@ Model-generated activity phases would also require inference settings and explic
 ## Closing an exited agent
 
 When an agent exits, a prompt over its pane can restart it with `Enter` or close the pane with `Esc`.
+If the agent's folder is gone, a restart fails. The pane says which folder is missing and can be restarted once the folder is back.
 In a linked worktree that is not on the base branch, `Delete` offers to remove the worktree and its branch and close the pane. A second `Delete` confirms.
 The worktree must be clean, and its commits must be merged into the local base branch or its freshly fetched origin branch.
 
 Files that Git ignores do not make a worktree unclean, but they are deleted with it.
-The confirmation counts them and names the first ones, for example `Also deletes 2 ignored entries: .env, target/`. A folder that is ignored as a whole counts as one entry.
+The confirmation counts them and names up to three of the first ones, for example `Also deletes 2 ignored entries: .env, target/`. Long names are shortened, and names for which a small pane has no room are left out. A folder that is ignored as a whole counts as one entry.
 If Git cannot list them, the confirmation says so.
 If the entries change after the confirmation, or can no longer be checked, Yinz keeps the worktree and branch. Press `Delete` again to review the current entries. Changes inside a folder that counts as one entry are not noticed.
 

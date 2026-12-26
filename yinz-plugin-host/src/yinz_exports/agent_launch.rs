@@ -1594,17 +1594,15 @@ fn existing_worktree(
         return Ok(Some(worktree));
     }
     let path = worktree.path.display();
+    // The New Agent dialog cuts an error after 58 columns, so the path comes last.
     Err(LookupError::Unusable(if index == 0 {
         // With --separate-git-dir, Git cannot name the primary checkout from a linked one.
         format!(
-            "{path} holds the Git data of the primary checkout and is not a working folder; \
-             start the agent from the primary checkout"
+            "start the agent from the primary checkout; {path} holds its Git data and is not a \
+             working folder"
         )
     } else {
-        format!(
-            "the folder of the worktree {path} is missing; restore it, or run \
-             `git worktree prune` to forget the worktree"
-        )
+        format!("worktree missing; restore it, or run `git worktree prune`. Missing folder: {path}")
     }))
 }
 

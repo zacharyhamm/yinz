@@ -1431,41 +1431,70 @@ fn ignored_files_must_be_the_confirmed_ones_when_the_worktree_is_removed() {
 }
 
 #[test]
-fn the_confirmation_names_ignored_files_on_one_line() {
+fn the_confirmation_names_the_ignored_files_that_fit() {
     let long = format!("{}/", "x".repeat(40));
-    let shortened = format!("Also deletes 1 ignored entry: {}…", "x".repeat(29));
+    let shortened = format!("{}…", "x".repeat(29));
+    let one_long = format!("Also deletes 1 ignored entry: {shortened}");
     let four = "a/\0b.env\0c\0d\0";
+    let settings = ".claude/settings.local.json\0.env\0";
     let cut = "a/\0b.en\n[truncated]";
+    // The pane has rows to spare.
     for (listed, columns, expected) in [
-        (Some(""), 100, None),
+        (Some(""), 100, vec![]),
         (
             Some(four),
             100,
-            Some("Also deletes 4 ignored entries: a/, b.env, c"),
+            vec!["Also deletes 4 ignored entries: a/, b.env, c"],
         ),
         (
             Some(four),
-            41,
-            Some("Also deletes 4 ignored entries: a/, b.env"),
+            40,
+            vec!["Also deletes 4 ignored entries: a/,", "b.env, c"],
         ),
-        (Some(four), 40, Some("Also deletes 4 ignored entries: a/")),
-        (Some(four), 33, Some("Also deletes 4 ignored entries")),
-        (Some(&*long), 100, Some(&*shortened)),
+        // A side-by-side pane in a terminal of 100 columns, and one of 80.
+        (
+            Some(settings),
+            49,
+            vec![
+                "Also deletes 2 ignored entries:",
+                ".claude/settings.local.json, .env",
+            ],
+        ),
+        (
+            Some(settings),
+            39,
+            vec![
+                "Also deletes 2 ignored entries:",
+                ".claude/settings.local.json, .env",
+            ],
+        ),
+        // The count alone takes two rows.
+        (
+            Some(settings),
+            20,
+            vec!["Also deletes 2", "ignored entries:", ".claude/settings.lo…"],
+        ),
+        (Some(&*long), 100, vec![&*one_long]),
+        (
+            Some(&*long),
+            49,
+            vec!["Also deletes 1 ignored entry:", &*shortened],
+        ),
         (
             Some("two\nlines\u{1b}[2J\0"),
             100,
-            Some("Also deletes 1 ignored entry: two\u{fffd}lines\u{fffd}[2J"),
+            vec!["Also deletes 1 ignored entry: two\u{fffd}lines\u{fffd}[2J"],
         ),
-        (Some(cut), 100, Some("Also deletes many ignored files: a/")),
+        (Some(cut), 100, vec!["Also deletes many ignored files: a/"]),
         (
             Some("cut.en\n[truncated]"),
             100,
-            Some("Also deletes many ignored files"),
+            vec!["Also deletes many ignored files"],
         ),
         (
             None,
             100,
-            Some("Ignored files could not be checked. Any are deleted too."),
+            vec!["Ignored files could not be checked. Any are deleted too."],
         ),
     ] {
         let mut view = View::open("local", &listing());
@@ -1473,10 +1502,31 @@ fn the_confirmation_names_ignored_files_on_one_line() {
         let rows = view.rows(30, columns);
         let shown: Vec<_> = rows
             .iter()
-            .filter(|row| row.to_lowercase().contains("ignored"))
+            .skip_while(|row| !row.starts_with("Also deletes") && !row.starts_with("Ignored"))
+            .take_while(|row| !row.starts_with("Deletion requires"))
             .collect();
-        assert_eq!(shown, Vec::from_iter(expected), "{listed:?} in {columns}");
+        assert_eq!(shown, Vec::from_iter(&expected), "{listed:?} in {columns}");
     }
+}
+
+/// Names take only a row that the pane has, so they never disable a deletion. One that does not
+/// fit in the row of the count is left out, not the names after it.
+#[test]
+fn names_of_ignored_files_do_not_take_the_room_of_the_confirmation() {
+    let mut view = View::open("local", &listing());
+    let files = ".claude/settings.local.json\0.env\0";
+    view.list_for_confirmation(&listing(), Some(files));
+    let needed = view.rows(30, 49).len();
+    // Even the count has no room here.
+    let disabled = view.rows(needed - 2, 49).join("\n");
+    assert!(disabled.contains("Deletion disabled"), "{disabled}");
+    view.key("Delete", vec![]);
+    let shown = view.rows(needed - 1, 49).join("\n");
+    assert!(
+        shown.contains("Also deletes 2 ignored entries: .env\nDeletion requires"),
+        "{shown}"
+    );
+    view.start_fetch("main");
 }
 
 /// The line about ignored files counts as a part of the confirmation.

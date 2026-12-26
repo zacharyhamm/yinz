@@ -5718,6 +5718,74 @@ fn failed_rerun_waits_for_write_cancellation_before_retry_and_ignores_stale_acks
     }
 }
 
+/// Screen clears a pane before its command runs again. A failure that names no pane, such as a
+/// working directory that is gone, must still end in a held pane that says why.
+#[test]
+fn a_rerun_that_cannot_start_shows_the_reason_and_holds_the_pane_again() {
+    let id = TerminalId::new(41);
+    let pane = PaneId::Terminal(id);
+    let command = RunCommand {
+        command: "claude".into(),
+        cwd: Some("/repo/.worktrees/gone".into()),
+        hold_on_close: true,
+        require_cwd: true,
+        ..Default::default()
+    };
+    let os = MockOsApi::new();
+    os.fail_rerun_of(id);
+    let (mut pty, _plugins, screen) = make_pty_with_screen_receiver(os.clone());
+    let (tx, rx) = channels::unbounded();
+    pty.bus.senders.to_pty = Some(SenderWithContext::new(tx));
+    let mut rerun = |command: &RunCommand| {
+        pty.request_rerun(pane, command.clone(), None).unwrap();
+        place_launches(&mut pty);
+        let (pending, spawned) = resolved_rerun(&rx);
+        let generation = pending.generation;
+        pty.handle_rerun_spawned(pending, spawned).unwrap();
+        pty.startup_writes_cancelled(id, generation).unwrap();
+        drain_screen(&screen)
+    };
+
+    // The second attempt fails in the same way.
+    for _ in 0..2 {
+        let shown = rerun(&command);
+        assert_eq!(
+            pane_messages(&shown).get(&id).map(String::as_str),
+            Some("injected rerun failure"),
+            "{shown:?}"
+        );
+        assert!(
+            matches!(
+                shown.last(),
+                Some(ScreenInstruction::HoldPane(held, Some(2), again))
+                    if *held == pane && *again == command
+            ),
+            "{shown:?}"
+        );
+    }
+
+    // The held pane can run once the cause is gone.
+    os.rerun_failures.lock().unwrap().remove(&id);
+    let shown = rerun(&command);
+    assert!(
+        !shown
+            .iter()
+            .any(|instruction| matches!(instruction, ScreenInstruction::HoldPane(..))),
+        "{shown:?}"
+    );
+    assert!(shown
+        .iter()
+        .any(|instruction| matches!(instruction, ScreenInstruction::PaneReplaced(..))));
+
+    // A pane that does not stay open after its command only logs the failure, as before.
+    os.fail_rerun_of(id);
+    let shown = rerun(&RunCommand {
+        hold_on_close: false,
+        ..command
+    });
+    assert!(pane_messages(&shown).is_empty(), "{shown:?}");
+}
+
 #[test]
 fn failed_agent_resume_keeps_pane_and_reports_error() {
     let command = RunCommand {

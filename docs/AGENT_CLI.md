@@ -98,6 +98,10 @@ agent without an opening task; `--file -` reads one from stdin. Muse refuses
 resume with an opening prompt. Unsafe or ambiguous restart arguments are
 returned as errors.
 
+The command returns before the agent has started. If the start then fails, for
+example because the agent's folder is gone, the pane shows the reason and is held
+again with exit status 2.
+
 A prompt can start with `-`, like a Markdown list. Restart and every launch with
 an opening prompt then put `--` before it for Claude, Codex, Cursor, Muse and Pi,
 unless the launch's own arguments already end the agent's options.

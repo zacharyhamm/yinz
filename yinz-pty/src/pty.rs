@@ -1331,6 +1331,21 @@ impl Pty {
                     ))?;
             }
         }
+        // Screen has already cleared the pane for this run. A failure without a pane would only be
+        // logged, and the pane would stay empty and could not run again.
+        let spawned = match spawned {
+            Err(error)
+                if pending.run_command.shows_start_failure()
+                    && pane_start_failure(&error).is_none() =>
+            {
+                Err(YinzError::PaneStartFailed {
+                    terminal_id,
+                    message: format!("{error:#}"),
+                }
+                .into())
+            },
+            spawned => spawned,
+        };
         let result = self.finish_rerun(
             pending.pane_id,
             pending.previous_host,
