@@ -26,13 +26,16 @@ def read():
 # A sized peer draws each client's size once, and answers Unchanged until that size changes.
 # At 77 columns it has nothing new either.
 sized = "--sized" in sys.argv
-caps = [arg for arg in sys.argv[1:] if arg != "--sized"]
+runner = dict(name="strict", version="1")
+for arg in sys.argv[1:]:
+    if arg.startswith("--runner="):
+        runner["name"], runner["version"] = arg[len("--runner="):].split("@")
+caps = [arg for arg in sys.argv[1:] if not arg.startswith("--")]
 drawn = {}
 hello = read()["Hello"]
 assert hello["versions"] == [1] and hello["exchange_id"] == 1
 assert "extensions" not in hello["host"]
-send({"Ready": dict(exchange_id=1, version=1, runner=dict(name="strict", version="1"),
-                    capabilities=caps)})
+send({"Ready": dict(exchange_id=1, version=1, runner=runner, capabilities=caps)})
 init = read()["Initialize"]
 assert init["exchange_id"] == 2 and init["role"] == "parent"
 generation = init["plugin"]["generation"]

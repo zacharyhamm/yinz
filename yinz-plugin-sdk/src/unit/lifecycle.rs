@@ -528,3 +528,101 @@ fn sdk_panics_before_and_after_callback() {
         assert_eq!(t.terminals().len(), 3);
     }
 }
+
+/// A later host has actions and events that this SDK does not know.
+#[test]
+fn an_update_from_a_later_host_does_not_end_the_plugin() {
+    use crate::types::input::actions::Action;
+
+    #[derive(Default)]
+    struct Seen(Vec<Event>);
+    impl Plugin for Seen {
+        const CAPABILITIES: Capabilities = Capabilities::NONE;
+        fn update(&mut self, event: Event, _: &mut Host<'_>) -> bool {
+            self.0.push(event);
+            true
+        }
+    }
+    let update = |event: Json| Op::Update(v1::Event { event });
+    let mut t = Harness::start(Seen::default(), parent()).unwrap();
+    let mut call = |op: Op| {
+        let finished = t.call(Some(actor(1)), op).unwrap();
+        assert_eq!(finished.value, Ok(Value::Unit));
+        let Port::Text(log) = finished.diagnostics else {
+            panic!()
+        };
+        (finished.render_requested, log)
+    };
+
+    let key = protocol::encode_event(&Event::InterceptedKeyPress("Alt a".parse().unwrap()));
+    let key = key.unwrap()["InterceptedKeyPress"].clone();
+    let keybinds = json!([["Normal", [[key, ["Copy", {"FutureAction": {"id": 1}}]]]]]);
+    let (render, log) = call(update(json!({ "InitialKeybinds": keybinds })));
+    assert_eq!((render, log.as_str()), (true, ""));
+
+    // Skipped without a render, and logged once for each name.
+    let (render, log) = call(update(json!({"FutureEvent": {"id": 1}})));
+    assert!(!render && log.contains("\"FutureEvent\""), "{log}");
+    assert_eq!(
+        call(update(json!({"FutureEvent": {"id": 2}}))),
+        (false, String::new())
+    );
+    let (render, log) = call(update(json!("OtherEvent")));
+    assert!(!render && log.contains("\"OtherEvent\""), "{log}");
+
+    assert!(call(update(json!("InputReceived"))).0);
+    let bound = vec![(
+        crate::types::data::InputMode::Normal,
+        vec![("Alt a".parse().unwrap(), vec![Action::Copy, Action::NoOp])],
+    )];
+    assert_eq!(
+        t.plugin().0,
+        [Event::InitialKeybinds(bound), Event::InputReceived]
+    );
+}
+
+/// Only the event in a call may be unknown. A malformed call is still an error.
+#[test]
+fn a_malformed_call_is_still_an_error() {
+    for (call, valid) in [
+        (json!({"Update": {"event": {"FutureEvent": 1}}}), true),
+        (json!({"Update": {}}), false),
+        (json!({"Update": 1}), false),
+        (
+            json!({"FutureOperation": {"event": "InputReceived"}}),
+            false,
+        ),
+    ] {
+        let frame = json!({"Call": {
+            "exchange_id": 3, "generation": 1, "actor": null, "operation": call
+        }});
+        let mut bytes = vec![];
+        v1::CODEC.write_json(&mut bytes, &frame).unwrap();
+        let read = v1::CODEC.read_json::<v1::HostMessage>(&mut bytes.as_slice());
+        assert_eq!(read.is_ok(), valid, "{frame}");
+    }
+}
+
+/// A plugin that is built as documented reports this version, by which the host chooses the
+/// actions that it sends.
+#[test]
+fn the_documented_revision_is_the_one_whose_version_the_host_knows() {
+    let (revision, version) = protocol::DOCUMENTED_SDK;
+    for (name, text) in [
+        ("PLUGIN_SDK.md", include_str!("../../../docs/PLUGIN_SDK.md")),
+        ("DEPENDENCIES.md", include_str!("../../DEPENDENCIES.md")),
+    ] {
+        let named = if name == "PLUGIN_SDK.md" {
+            text.split_once("yinz\", rev = \"")
+        } else {
+            text.split_once("pins local revision\n`")
+        };
+        let (_, rest) = named.unwrap_or_else(|| panic!("{name} names no revision"));
+        assert_eq!(&rest[..40], revision, "{name}");
+        let flat = rest.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            flat.contains(&format!("reports SDK version `{version}`")),
+            "{name}"
+        );
+    }
+}

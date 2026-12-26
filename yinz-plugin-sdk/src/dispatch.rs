@@ -5,7 +5,6 @@ use crate::v1::{
 use crate::{
     capture::{fail, Budget, Buffer, Display},
     deferred::{Rendered, Tasks},
-    protocol,
     wire::{Transport, Wire},
     Error, Host, Plugin,
 };
@@ -243,8 +242,9 @@ impl<P: Plugin, T: Transport> Driver<P, T> {
                 f.render_requested = load.initial_render;
             },
             Update(event) => {
-                let event = protocol::decode_event(event.event)
-                    .map_err(|e| format!("invalid event: {e:#}"))?;
+                let Some(event) = host.known_event(event.event) else {
+                    return Ok(());
+                };
                 if matches!(event, crate::Event::BeforeClose) {
                     host.shutdown_palette();
                 }

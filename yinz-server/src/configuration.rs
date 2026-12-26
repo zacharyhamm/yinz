@@ -3132,8 +3132,9 @@ fn keybinds_by_slot(
         .collect()
 }
 
-/// The plugin wire drops some native-only action metadata and what JSON cannot carry, so actions
-/// that differ only there are the same binding to a plugin.
+/// The plugin wire drops some native-only action metadata and what JSON cannot carry, and a plugin
+/// with an older SDK receives `NoOp` for an action that it does not know. Actions that differ only
+/// there are the same binding to a plugin.
 fn same_actions(ours: &[Action], theirs: &[Action]) -> bool {
     let wire = |action: &Action| serde_json::to_value(action.for_plugin_event());
     let without_field = |action: &Action| action.without_unresolved_layout().map(|a| wire(&a));
@@ -3143,6 +3144,11 @@ fn same_actions(ours: &[Action], theirs: &[Action]) -> bool {
                 .iter()
                 .zip(theirs)
                 .all(|(ours, theirs)| match (wire(ours), wire(theirs)) {
+                    _ if *theirs == Action::NoOp
+                        && yinz_plugin_protocol::action_added_in(ours).is_some() =>
+                    {
+                        true
+                    },
                     (Ok(wired), Ok(theirs)) => {
                         wired == theirs
                             || without_field(ours)

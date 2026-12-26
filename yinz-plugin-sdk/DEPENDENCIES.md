@@ -6,7 +6,8 @@ local path with a separate lockfile. The [harness](src/testing.rs) drives
 the same dispatcher and callback queue without starting a session.
 
 The [Rust chapter](../docs/PLUGIN_SDK.md#rust-sdk) pins local revision
-`6445399148ef190892bba6d52a8123bdb9129a84`. From the consumer directory
+`7aa908c1fa5fc98b49c4f8ace2b27bfba0640511`, which reports SDK
+version `0.1.3`. From the consumer directory
 `../../..` selects that checkout's SDK. The path builds below verify
 local sources only. Git availability and its lockfile require a separate
 published revision check.

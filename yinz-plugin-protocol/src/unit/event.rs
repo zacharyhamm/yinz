@@ -647,3 +647,58 @@ fn a_mode_update_projects_its_paths_and_its_actions_and_keeps_the_rest() {
         serde_json::to_value(&valid).unwrap()
     );
 }
+
+/// What a host with one more action sends. Only that action is lost.
+#[test]
+fn a_lenient_decode_replaces_unknown_actions_and_nothing_else() {
+    use crate::decode_event_lenient;
+    let unknown = json!({"FutureAction": {"deep": [1]}});
+    let wrapped = json!({"SkipConfirm": {"action": unknown}});
+    let keybinds = |action: &Value| json!([["Normal", [["a", ["Copy", action]], ["b", ["Quit"]]]]]);
+    let key = |key: &str| key.parse().unwrap();
+    let bound = vec![(
+        InputMode::Normal,
+        vec![
+            (key("a"), vec![Action::Copy, Action::NoOp]),
+            (key("b"), vec![Action::Quit]),
+        ],
+    )];
+    let mut mode = encode_event(&Event::ModeUpdate(ModeInfo::default())).unwrap();
+    let encoded_keys = encode_event(&Event::InitialKeybinds(bound.clone())).unwrap();
+    for action in [&unknown, &wrapped] {
+        let mut keys = encoded_keys.clone();
+        keys["InitialKeybinds"][0][1][0][1][1] = (*action).clone();
+        mode["ModeUpdate"]["keybinds"] = keys["InitialKeybinds"].clone();
+        assert!(decode_event(keys.clone()).is_err());
+        assert_eq!(
+            decode_event_lenient(keys).unwrap(),
+            Event::InitialKeybinds(bound.clone())
+        );
+        let Event::ModeUpdate(decoded) = decode_event_lenient(mode.clone()).unwrap() else {
+            panic!("expected a mode");
+        };
+        assert_eq!(decoded.keybinds, bound);
+        for (event, decoded) in [
+            (
+                json!({"UserAction": [action, 1, null, null]}),
+                Event::UserAction(Action::NoOp, ClientId::new(1), None, None),
+            ),
+            (
+                json!({"ActionComplete": [action, null, {"a": "b"}]}),
+                Event::ActionComplete(Action::NoOp, None, [("a".into(), "b".into())].into()),
+            ),
+        ] {
+            assert!(decode_event(event.clone()).is_err());
+            assert_eq!(decode_event_lenient(event).unwrap(), decoded);
+        }
+    }
+    // Everything else that does not decode is still an error.
+    for event in [
+        Value::Null,
+        json!({"FutureEvent": 1}),
+        json!({"UserAction": ["Copy", "client", null, null]}),
+        json!({"InitialKeybinds": keybinds(&unknown)[0]}),
+    ] {
+        assert!(decode_event_lenient(event.clone()).is_err(), "{event}");
+    }
+}

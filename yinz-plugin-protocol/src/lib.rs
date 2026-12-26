@@ -4,6 +4,7 @@
 //! the `supervisor` module for child and process-group cleanup and owned
 //! nonblocking standard streams.
 
+mod action_versions;
 mod binary_data;
 mod command;
 mod command_validation;
@@ -29,10 +30,13 @@ mod reply_validation;
 ))]
 pub mod supervisor;
 
+pub use action_versions::{action_added_in, withhold_actions, DOCUMENTED_SDK, SDK_RUNNER};
 pub use command::decode_command;
 pub use command_validation::validate_command_native_metadata;
 pub use encode::encode_command;
-pub use event::{decode_event, encode_event, json_form, make_pane_paths_readable};
+pub use event::{
+    decode_event, decode_event_lenient, encode_event, json_form, make_pane_paths_readable,
+};
 pub use launch_reply::{decode_launch_reply, encode_launch_reply, LaunchReply};
 pub use permission::command_permission;
 pub use pick_request_reply::{decode_pick_request_reply, encode_pick_request_reply};

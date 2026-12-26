@@ -3,6 +3,7 @@
 use std::{borrow::Cow, collections::BTreeMap, path::PathBuf};
 
 use anyhow::{anyhow, ensure, Context, Result};
+use serde::Deserialize;
 use serde_json::{json, Value};
 use yinz_types::{
     command::PaneTarget,
@@ -179,6 +180,57 @@ fn make_readable(path: &mut PathBuf) {
 /// Decode an owned bare event with compact markers or legacy arrays in typed fields.
 pub fn decode_event(value: Value) -> Result<Event> {
     decode_with_limit(value, MAX_BYTES).context("decoding plugin event")
+}
+
+/// Decode an event from a host that may be newer than this crate. An action that this crate does
+/// not know becomes [`Action::NoOp`]: its key stays bound, and the event keeps all the rest.
+pub fn decode_event_lenient(mut value: Value) -> Result<Event> {
+    let carries_actions = matches!(
+        tagged_payload(&mut value),
+        Some((
+            "UserAction" | "ActionComplete" | "InitialKeybinds" | "ModeUpdate",
+            _
+        ))
+    );
+    if !carries_actions {
+        return decode_event(value);
+    }
+    // These events have no binary field, so a valid one is read in place.
+    if let Ok(event) = Event::deserialize(&value) {
+        return Ok(event);
+    }
+    match tagged_payload(&mut value) {
+        Some(("UserAction" | "ActionComplete", payload)) => {
+            payload.get_mut(0).into_iter().for_each(drop_unknown_action);
+        },
+        Some(("ModeUpdate", mode)) => {
+            mode.get_mut("keybinds")
+                .into_iter()
+                .for_each(drop_unknown_bindings);
+        },
+        Some((_, keybinds)) => drop_unknown_bindings(keybinds),
+        None => {},
+    }
+    decode_event(value)
+}
+
+/// `keybinds` is a list of modes, each with a list of keys, each with a list of actions.
+fn drop_unknown_bindings(keybinds: &mut Value) {
+    fn lists(pairs: &mut Value) -> impl Iterator<Item = &mut Value> {
+        let pairs = pairs.as_array_mut().into_iter().flatten();
+        pairs.filter_map(|pair| pair.get_mut(1))
+    }
+    lists(keybinds)
+        .flat_map(lists)
+        .filter_map(Value::as_array_mut)
+        .flatten()
+        .for_each(drop_unknown_action);
+}
+
+fn drop_unknown_action(action: &mut Value) {
+    if Action::deserialize(&*action).is_err() {
+        *action = json!("NoOp");
+    }
 }
 
 pub(crate) fn decode_with_limit(mut value: Value, limit: usize) -> Result<Event> {

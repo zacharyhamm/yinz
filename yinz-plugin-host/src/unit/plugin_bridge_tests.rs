@@ -10238,6 +10238,128 @@ fn wire_ops(log: &std::path::Path) -> Vec<String> {
         .collect()
 }
 
+/// The events that `peer` was sent, in order.
+fn wire_events(log: &std::path::Path) -> Vec<serde_json::Value> {
+    let log = std::fs::read_to_string(log).unwrap();
+    let calls = log.lines().filter_map(|line| {
+        let mut call: serde_json::Value = serde_json::from_str(line).unwrap();
+        let update = call.pointer_mut("/Call/operation/Update/event")?;
+        Some(update.take())
+    });
+    calls.collect()
+}
+
+/// Run `call` with the plugin on its own thread, which is the only one that may enter it.
+fn on_executor<T: Send + 'static>(
+    test: &TestBridge,
+    plugin: PluginId,
+    call: impl FnOnce(&mut RunningPlugin) -> T + Send + 'static,
+) -> T {
+    let (tx, rx) = std::sync::mpsc::channel();
+    test.bridge
+        .plugin_executor
+        .execute_for_plugin(plugin, move |_, map, _| {
+            let running = map.lock().unwrap().get_running_plugin(plugin, None);
+            tx.send(call(&mut running.unwrap().lock().unwrap()))
+                .unwrap();
+        });
+    rx.recv_timeout(rv::default_timeout()).unwrap()
+}
+
+/// An SDK that does not know an action cannot read an event with it, and its plugin ends.
+#[test]
+fn v1_an_older_sdk_is_not_sent_actions_that_it_does_not_know() {
+    use yinz_types::data::{InputMode, ModeInfo};
+    use yinz_types::input::actions::Action;
+
+    let confirmed = |action: Action| Action::SkipConfirm {
+        action: Box::new(action),
+    };
+    let actions = [
+        Action::Copy,
+        Action::FollowPaneCursor,
+        Action::OpenSessions,
+        confirmed(Action::Copy),
+        confirmed(confirmed(Action::OpenSessions)),
+    ];
+    // How many of `actions` the runner knows, by the place in this list: old, 0.1.2, 0.1.3.
+    let received = |knows: [bool; 5]| {
+        let pairs = actions.iter().zip(knows);
+        let received = pairs.map(|(action, known)| if known { action } else { &Action::NoOp });
+        received.cloned().collect::<Vec<_>>()
+    };
+    let old = received([true, false, false, true, false]);
+    let all = received([true; 5]);
+    for (id, runner, expected) in [
+        (1, "yinz-plugin-sdk@0.1.2-alpha.40", old.clone()),
+        (2, "yinz-plugin-sdk@unreadable", old),
+        (
+            3,
+            "yinz-plugin-sdk@0.1.2",
+            received([true, true, false, true, false]),
+        ),
+        (4, "yinz-plugin-sdk@0.1.3", all.clone()),
+        (5, "yinz-plugin-sdk@0.2.0-alpha.1", all.clone()),
+        (6, "another-sdk@0.1.0", all),
+    ] {
+        let mut test = TestBridge::new();
+        let client = probe_client();
+        test.bridge.senders.session.register_attachment(client);
+        test.connect(&[client]);
+        let peer = format!("--runner={runner}");
+        let (context, log) = strict_peer_with(&mut test, id, client, false, &peer);
+        let plugin = context.plugin_id;
+        test.load(context).unwrap();
+        let keys = |actions: &[Action]| {
+            vec![(
+                InputMode::Normal,
+                vec![("Alt a".parse().unwrap(), actions.to_vec())],
+            )]
+        };
+        let events = |actions: &[Action]| {
+            let mut events = vec![Event::ModeUpdate(ModeInfo {
+                keybinds: keys(actions),
+                ..Default::default()
+            })];
+            for action in actions {
+                events.push(Event::UserAction(action.clone(), client, None, None));
+                events.push(Event::ActionComplete(
+                    action.clone(),
+                    None,
+                    Default::default(),
+                ));
+            }
+            events
+        };
+        let sent = events(&actions);
+        on_executor(&test, plugin, move |running| {
+            for event in &sent {
+                running.update(event).unwrap();
+            }
+        });
+        let expected: Vec<_> = events(&expected)
+            .iter()
+            .map(|event| yinz_plugin_protocol::encode_event(event).unwrap())
+            .collect();
+        assert_eq!(wire_events(&log), expected, "{runner}");
+    }
+}
+
+/// The bindings that every session starts with must reach a plugin built as documented.
+#[test]
+fn the_documented_sdk_knows_every_action_of_the_default_bindings() {
+    let (_, documented) = yinz_plugin_protocol::DOCUMENTED_SDK;
+    let documented = semver::Version::parse(documented).unwrap();
+    let config = yinz_config::config::Config::from_default_assets().unwrap();
+    let keys = config.keybinds.0.values().flat_map(|keys| keys.values());
+    for action in keys.flatten() {
+        if let Some(added) = yinz_plugin_protocol::action_added_in(action) {
+            let added = semver::Version::parse(added).unwrap();
+            assert!(added <= documented, "{action} needs a newer pinned SDK");
+        }
+    }
+}
+
 #[test]
 fn v1_render_assets_distinguish_unchanged_empty_and_tick() {
     use yinz_types::internal_ids::AttachmentGeneration;

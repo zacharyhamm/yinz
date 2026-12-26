@@ -1,0 +1,76 @@
+//! Which SDK first knew each action.
+//!
+//! An SDK decodes the actions in its events into its own `Action`. One that it does not know used
+//! to make the whole event undecodable, and that ended the plugin.
+use std::borrow::Cow;
+
+use yinz_types::{
+    data::{Event, KeybindsVec},
+    input::actions::{Action, ActionKind},
+};
+
+/// The name that an SDK plugin gives for its runner. Its version is the SDK's.
+pub const SDK_RUNNER: &str = "yinz-plugin-sdk";
+
+/// The SDK revision that the documentation pins, and the version it reports.
+pub const DOCUMENTED_SDK: (&str, &str) = ("7aa908c1fa5fc98b49c4f8ace2b27bfba0640511", "0.1.3");
+
+/// Every action added since 0.1.2-alpha.40, with the first release that has it. A build between
+/// two releases reports the earlier one, and gets `NoOp` although it may know the action.
+const ADDED: [(ActionKind, &str); 3] = [
+    (ActionKind::PanPane, "0.1.2"),
+    (ActionKind::FollowPaneCursor, "0.1.2"),
+    (ActionKind::OpenSessions, "0.1.3"),
+];
+
+/// The SDK version that `action` needs, or `None` if every SDK knows it. An action that wraps a
+/// newer one needs what that one needs.
+pub fn action_added_in(action: &Action) -> Option<&'static str> {
+    if let Action::SkipConfirm { action } = action {
+        return action_added_in(action);
+    }
+    let kind = ActionKind::from(action);
+    ADDED
+        .iter()
+        .find(|(added, _)| *added == kind)
+        .map(|(_, version)| *version)
+}
+
+/// `event` with `NoOp` in place of each action that needs a version which `knows` refuses.
+pub fn withhold_actions<'a>(event: &'a Event, knows: impl Fn(&str) -> bool) -> Cow<'a, Event> {
+    let unknown = |action: &Action| action_added_in(action).is_some_and(|version| !knows(version));
+    let any_unknown = |keybinds: &KeybindsVec| {
+        let mut keys = keybinds.iter().flat_map(|(_, keys)| keys);
+        keys.any(|(_, actions)| actions.iter().any(unknown))
+    };
+    let affected = match event {
+        Event::UserAction(action, ..) | Event::ActionComplete(action, ..) => unknown(action),
+        Event::InitialKeybinds(keybinds) => any_unknown(keybinds),
+        Event::ModeUpdate(mode) => any_unknown(&mode.keybinds),
+        _ => false,
+    };
+    if !affected {
+        return Cow::Borrowed(event);
+    }
+    let mut event = event.clone();
+    let withhold = |action: &mut Action| {
+        if unknown(action) {
+            *action = Action::NoOp;
+        }
+    };
+    match &mut event {
+        Event::UserAction(action, ..) | Event::ActionComplete(action, ..) => withhold(action),
+        Event::InitialKeybinds(keybinds)
+        | Event::ModeUpdate(yinz_types::data::ModeInfo { keybinds, .. }) => keybinds
+            .iter_mut()
+            .flat_map(|(_, keys)| keys)
+            .flat_map(|(_, actions)| actions)
+            .for_each(withhold),
+        _ => {},
+    }
+    Cow::Owned(event)
+}
+
+#[cfg(test)]
+#[path = "unit/action_versions.rs"]
+mod tests;

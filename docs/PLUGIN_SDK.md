@@ -22,10 +22,10 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-yinz-plugin-sdk = { git = "https://github.com/zacharyhamm/yinz", rev = "6445399148ef190892bba6d52a8123bdb9129a84" }
+yinz-plugin-sdk = { git = "https://github.com/zacharyhamm/yinz", rev = "7aa908c1fa5fc98b49c4f8ace2b27bfba0640511" }
 ```
 
-This revision identifies local source. Confirm your chosen revision is
+This revision reports SDK version `0.1.3`. It identifies local source. Confirm your chosen revision is
 published before distributing a Git dependency. Commit the consumer's
 `Cargo.lock` and build with `cargo build --locked` after initial resolution.
 For offline use with a sibling checkout at the same revision replace the

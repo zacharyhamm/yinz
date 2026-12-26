@@ -45,6 +45,7 @@ log = { workspace = true }
 isahc = { workspace = true }
 notify-debouncer-full = { workspace = true }
 num_cpus = { workspace = true }
+semver = "1"
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }

@@ -9024,6 +9024,47 @@ plugin_runners { sibling "R"; }"#,
         );
     }
 
+    /// A plugin with an older SDK receives `NoOp` for an action that it does not know.
+    #[test]
+    fn guarded_rebind_accepts_the_bindings_an_older_sdk_received() {
+        let f = Fixture::new(&[CLIENT]);
+        let confirmed = |action: Action| Action::SkipConfirm {
+            action: Box::new(action),
+        };
+        let slot = |chord, action| (InputMode::Normal, key(chord), vec![Action::Copy, action]);
+        let new = vec![
+            slot("Ctrl Alt o", Action::OpenSessions),
+            slot("Ctrl Alt u", confirmed(Action::FollowPaneCursor)),
+            slot("Ctrl Alt y", confirmed(Action::Detach)),
+        ];
+        f.rebind(CLIENT, new, vec![], false).unwrap();
+        f.drain();
+        let received = |withheld: &[&str]| {
+            let mut expected = f.expected(CLIENT);
+            for (chord, actions) in expected.keybinds.iter_mut().flat_map(|(_, keys)| keys) {
+                if withheld.iter().any(|name| *chord == key(name)) {
+                    actions[1] = Action::NoOp;
+                }
+            }
+            expected
+        };
+        // Every SDK knows this one, so `NoOp` in its place means that the binding has changed.
+        assert_conflict(
+            f.guarded(CLIENT, quit_edit(), false, received(&["Ctrl Alt y"])),
+            "bindings",
+        );
+        let received = received(&["Ctrl Alt o", "Ctrl Alt u"]);
+        assert_eq!(
+            f.guarded(CLIENT, quit_edit(), false, received),
+            RebindOutcome::Applied
+        );
+        let live = f.client_config(CLIENT).keybinds;
+        assert_eq!(
+            bound(&live, InputMode::Normal, "Ctrl Alt o"),
+            Some(vec![Action::Copy, Action::OpenSessions])
+        );
+    }
+
     #[test]
     fn guarded_rebind_accepts_received_bindings_whose_swap_layouts_were_left_out() {
         // `name` loads the default layout, whose swap layouts depend on the pane count.

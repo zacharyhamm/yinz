@@ -456,19 +456,31 @@ fn worker_fatal_results_are_idle() {
 
 #[test]
 fn worker_invalid_delivery_discards_pending_job() {
-    for (op, reason) in [
-        (message("panic"), "already busy"),
-        (Op::Event(v1::Event { event: Json::Null }), "invalid event"),
-    ] {
-        let mut t = start();
-        unit(&mut t, C::RequestPluginPermissions(vec![]));
-        turn(&mut t, message("permission"), true);
-        let failed = t.call(Some(client(1)), op).unwrap();
-        assert!(failed.value.unwrap_err().contains(reason));
-        assert_eq!(failed.busy, Some(false));
-        assert_eq!(t.driver.tasks.counts().0, 0);
-        t.verify_script().unwrap();
-    }
+    let mut t = start();
+    unit(&mut t, C::RequestPluginPermissions(vec![]));
+    turn(&mut t, message("permission"), true);
+    let failed = t.call(Some(client(1)), message("panic")).unwrap();
+    assert!(failed.value.unwrap_err().contains("already busy"));
+    assert_eq!(failed.busy, Some(false));
+    assert_eq!(t.driver.tasks.counts().0, 0);
+    t.verify_script().unwrap();
+}
+
+#[test]
+fn worker_skips_an_unknown_event_and_keeps_its_job() {
+    let unknown = |event: Json| Op::Event(v1::Event { event });
+    let mut t = start();
+    assert!(turn(&mut t, unknown(Json::Null), false).contains("skipped the event"));
+    unit(&mut t, C::RequestPluginPermissions(vec![]));
+    turn(&mut t, message("permission"), true);
+    let future = json!({"FutureEvent": {"id": 1}});
+    assert!(turn(&mut t, unknown(future.clone()), true).contains("\"FutureEvent\""));
+    assert_eq!(turn(&mut t, unknown(future), true), "");
+    let action = json!({"UserAction": [{"FutureAction": 1}, 1, null, null]});
+    assert_eq!(turn(&mut t, unknown(action), true), "event\n");
+    let granted = permission(&t);
+    assert_eq!(turn(&mut t, granted, false), "private\n");
+    t.verify_script().unwrap();
 }
 
 #[test]

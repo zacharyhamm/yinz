@@ -169,6 +169,8 @@ pub(crate) struct Tasks {
     publishing: Option<Key>,
     pub(crate) builtin_permission_cancellation: bool,
     pub diagnostic: Option<String>,
+    /// The names of the events that did not decode, each logged once.
+    skipped_events: BTreeSet<String>,
 }
 
 impl Tasks {
@@ -196,6 +198,7 @@ impl Tasks {
             builtin_permission_cancellation: init.runner.as_str()
                 == Some(BUILTIN_PERMISSION_CANCELLATION),
             diagnostic: None,
+            skipped_events: BTreeSet::new(),
         })
     }
     // Worker replies are routed by generation. Publishing a worker's wait
@@ -1223,6 +1226,30 @@ impl Host<'_> {
         }
         Rendered::Cached(key)
     }
+    /// Decode an event. A later host can send one that this SDK does not know, which is skipped:
+    /// the call around it is valid, and the plugin goes on with the next one.
+    pub(crate) fn known_event(&mut self, event: Json) -> Option<Event> {
+        let name = match &event {
+            Json::String(name) => name.clone(),
+            Json::Object(fields) => fields.keys().next().cloned().unwrap_or_default(),
+            _ => String::new(),
+        };
+        match protocol::decode_event_lenient(event) {
+            Ok(event) => Some(event),
+            Err(error) => {
+                if self.tasks.skipped_events.insert(name.clone()) {
+                    // The reason can list every event that this SDK knows.
+                    let reason = format!("{error:#}");
+                    self.log(&format!(
+                        "skipped the event {name:?}, which this SDK cannot read: {reason:.256} \
+                         (further skips of this event are not logged)"
+                    ));
+                }
+                None
+            },
+        }
+    }
+
     pub(crate) fn worker_turn(
         &mut self,
         worker: &mut dyn crate::Worker,
@@ -1248,8 +1275,9 @@ impl Host<'_> {
                 }
             },
             Operation::Event(delivery) => {
-                let event = crate::protocol::decode_event(delivery.event)
-                    .map_err(|e| format!("invalid event: {e:#}"))?;
+                let Some(event) = self.known_event(delivery.event) else {
+                    return Ok(self.tasks.job.is_some());
+                };
                 self.tasks.event(Some(self.actor), &event);
                 worker.event(event, self);
             },
