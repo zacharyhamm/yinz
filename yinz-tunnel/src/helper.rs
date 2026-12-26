@@ -95,7 +95,7 @@ pub enum HelperStatus {
 }
 
 impl HelperStatus {
-    /// The line that `yinz remote-tunnel` prints for this status.
+    /// The status name on the local helper pipe.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Ready => "ready",
@@ -137,6 +137,7 @@ impl NotConnected {
 /// An attempt to connect that `stop` does not interrupt reports exactly one of
 /// [`Ready`](HelperStatus::Ready), [`Unreachable`](HelperStatus::Unreachable) and
 /// [`Refused`](HelperStatus::Refused), unless the relay accepts and only the socket fails.
+/// For a contact transition, `report` receives the wall time sampled before the datagram count.
 pub async fn run_helper(
     relay: SocketAddr,
     relay_fingerprint: Fingerprint,
@@ -144,7 +145,7 @@ pub async fn run_helper(
     socket: &Path,
     keep_alive_ms: u16,
     stop: impl Future<Output = ()>,
-    mut report: impl FnMut(HelperStatus),
+    mut report: impl FnMut(HelperStatus, SystemTime),
 ) -> anyhow::Result<()> {
     let wildcard: IpAddr = match relay {
         SocketAddr::V4(_) => Ipv4Addr::UNSPECIFIED.into(),
@@ -168,7 +169,7 @@ pub async fn run_helper(
         ended => {
             // Before the close, because the caller is waiting to fall back.
             let ended = ended.map(drop).map_err(|failure| {
-                report(failure.status);
+                report(failure.status, SystemTime::now());
                 failure.error
             });
             close(&endpoint, &closing, ABANDON_LIMIT).await;
@@ -200,10 +201,10 @@ async fn serve(
     keep_alive_ms: u16,
     stop: impl Future<Output = ()>,
     wall: impl Fn() -> SystemTime,
-    report: &mut impl FnMut(HelperStatus),
+    report: &mut impl FnMut(HelperStatus, SystemTime),
 ) -> anyhow::Result<()> {
     let local = PrivateSocket::bind(socket)?;
-    report(HelperStatus::Ready);
+    report(HelperStatus::Ready, wall());
     let lost = tokio::select! {
         biased;
         () = stop => return Ok(()),
@@ -425,7 +426,7 @@ async fn watch_contact(
     connection: &Connection,
     keep_alive_ms: u16,
     wall: impl Fn() -> SystemTime,
-    report: &mut impl FnMut(HelperStatus),
+    report: &mut impl FnMut(HelperStatus, SystemTime),
 ) -> ConnectionError {
     let received = || connection.stats().udp_rx.datagrams;
     let mut ticks = interval_at(Instant::now() + CONTACT_TICK, CONTACT_TICK);
@@ -436,7 +437,7 @@ async fn watch_contact(
         let now = wall();
         match contact.check(now, received()) {
             Checked::Unchanged => {},
-            Checked::Report(status) => report(status),
+            Checked::Report(status) => report(status, now),
             Checked::RelayGone => return ConnectionError::TimedOut,
         }
     }

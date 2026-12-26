@@ -130,20 +130,27 @@ impl Silence {
                 return;
             },
             TunnelStatus::Ended => return,
-            TunnelStatus::InContact => {},
+            TunnelStatus::InContact => {
+                // Even a pre-sleep restoration ends the previous outage.
+                self.lost = None;
+                self.checking = false;
+                self.last_contact = Some(now);
+            },
         }
-        // Checking and restoration can both fall between polls, even before the
-        // first wake poll. Reject a restoration read before the machine slept.
-        let may_be_silent = self.slept_at.is_some_and(|wake| {
-            let confirmed = report
-                .restored_at
-                .is_some_and(|restored| SuspendDetector::sleep_between(restored, wake).is_none());
-            !confirmed && now.saturating_duration_since(wake.1) <= delay + SUSPEND_POLL
-        });
-        if !may_be_silent {
-            *self = Self::default();
+        let Some(wake) = self.slept_at else {
+            return;
+        };
+        // A new loss can still be pending. Keep only sleep since the helper
+        // confirmed contact, even if both transitions fell between polls.
+        if now.saturating_duration_since(wake.1) > delay + SUSPEND_POLL {
+            self.slept = Duration::ZERO;
+        } else if let Some(restored) = report.restored_at {
+            let since = SuspendDetector::sleep_between(restored, wake).unwrap_or_default();
+            self.slept = self.slept.min(since);
         }
-        self.last_contact = Some(now);
+        if self.slept.is_zero() {
+            self.slept_at = None;
+        }
     }
 
     /// The last tick that read contact, or the first that did not; `None` while in contact.

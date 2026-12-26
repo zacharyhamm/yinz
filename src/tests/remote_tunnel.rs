@@ -440,6 +440,40 @@ fn a_silent_relay_is_reported_and_so_is_its_return() {
 }
 
 #[test]
+fn a_tunnel_can_report_the_time_of_restoration_to_its_parent() {
+    use std::time::{Duration, SystemTime};
+    use yinz_process::ssh::TUNNEL_REPORT_TIME;
+
+    let fixture = Fixture::new();
+    let identity = Identity::generate().unwrap();
+    let relay = Relay::start(identity.fingerprint());
+    let mut process = Process::start(
+        helper(relay.address, &relay.pin.to_string(), &fixture.socket).env(TUNNEL_REPORT_TIME, "1"),
+        &format!("{}\n", identity.to_secret_line()),
+    );
+    process.wait_for_line("ready");
+    let (release, until) = std_mpsc::channel();
+    relay.order(Order::Block(until));
+    process.wait_for_line("contact-lost");
+    let start = SystemTime::now();
+    release.send(()).unwrap();
+    let line = process
+        .stdout
+        .wait_until("timed restoration", default_timeout(), |out| {
+            out.lines.get(2).cloned()
+        });
+    let fields: Vec<_> = line.split_whitespace().collect();
+    assert_eq!(fields.len(), 3, "{line}");
+    assert_eq!(fields[0], "contact-restored");
+    let wall = SystemTime::UNIX_EPOCH + Duration::from_nanos(fields[1].parse().unwrap());
+    assert!((start..=SystemTime::now()).contains(&wall));
+    assert!(fields[2].parse::<u64>().is_ok());
+    drop(process.stdin.take());
+    let (code, _, stderr) = process.finish();
+    assert_eq!(code, Some(0), "{stderr}");
+}
+
+#[test]
 fn an_incomplete_identity_fails_without_repeating_it() {
     let identity = Identity::generate().unwrap();
     let line = identity.to_secret_line();

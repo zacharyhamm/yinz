@@ -52,13 +52,72 @@ pub struct HostForward {
     pub(crate) tunnel: Option<Arc<Mutex<TunnelReport>>>,
 }
 
+/// Opt in on the local child only. Older parents expect a bare `contact-restored`.
+pub const TUNNEL_REPORT_TIME: &str = "YINZ_TUNNEL_REPORT_TIME";
+
 /// One snapshot, so a poll can detect a restoration even if it missed the preceding check.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TunnelReport {
     pub status: TunnelStatus,
-    /// Both clocks when the reader saw `contact-restored`, so a window can tell
-    /// whether the machine slept since. Initial readiness confirms no restoration.
+    /// Both clocks at the helper's contact check, absent for initial readiness
+    /// and reports from older helpers.
     pub restored_at: Option<(SystemTime, Instant)>,
+}
+
+impl TunnelReport {
+    /// Include the check's wall time and a monotonic reading before writing to
+    /// the pipe. The reader can be suspended with the entire line still queued.
+    pub fn restoration_line(wall: SystemTime) -> String {
+        match (wall.duration_since(SystemTime::UNIX_EPOCH), uptime()) {
+            (Ok(wall), Some(awake)) => {
+                format!("contact-restored {} {}", wall.as_nanos(), awake.as_nanos())
+            },
+            _ => "contact-restored".into(),
+        }
+    }
+
+    fn from_line(host: &str, line: &str) -> Option<Self> {
+        let mut restored_at = None;
+        let status = match line {
+            "checking-contact" => TunnelStatus::CheckingContact,
+            "contact-lost" => {
+                log::warn!("the tunnel to {host} lost contact");
+                TunnelStatus::ContactLost
+            },
+            "contact-restored" => TunnelStatus::InContact,
+            _ => {
+                let stamp = line.strip_prefix("contact-restored ")?;
+                restored_at = Some(Self::restoration_time(stamp)?);
+                TunnelStatus::InContact
+            },
+        };
+        if status == TunnelStatus::InContact {
+            log::info!("the tunnel to {host} has contact again");
+        }
+        Some(Self {
+            status,
+            restored_at,
+        })
+    }
+
+    fn restoration_time(stamp: &str) -> Option<(SystemTime, Instant)> {
+        let (wall, awake) = stamp.split_once(' ')?;
+        let wall = SystemTime::UNIX_EPOCH.checked_add(Duration::from_nanos(wall.parse().ok()?))?;
+        // Instant has no portable epoch. Translate the shared clock into
+        // an Instant here, subtracting only awake time spent in the pipe.
+        let age = uptime()?.checked_sub(Duration::from_nanos(awake.parse().ok()?))?;
+        Some((wall, Instant::now().checked_sub(age)?))
+    }
+}
+
+/// The host clock underlying Instant, shared by both processes and excluding sleep.
+fn uptime() -> Option<Duration> {
+    use nix::time::ClockId;
+    #[cfg(target_os = "macos")]
+    let clock = ClockId::from_raw(libc::CLOCK_UPTIME_RAW);
+    #[cfg(not(target_os = "macos"))]
+    let clock = ClockId::CLOCK_MONOTONIC;
+    clock.now().ok().map(Duration::from)
 }
 
 /// The state of a tunnel, as its helper reports it.
@@ -533,13 +592,14 @@ impl HostForward {
     /// caller can read its [`Self::diagnostics`]; only cancellation and local failures are errors.
     pub fn start_tunnel(
         host: &str,
-        command: Command,
+        mut command: Command,
         local_socket: &Path,
         identity: &str,
         cancelled: Option<&AtomicBool>,
         deadline: Instant,
     ) -> Result<(Self, FirstLine)> {
         check_cancelled(cancelled)?;
+        command.env(TUNNEL_REPORT_TIME, "1");
         let mut tunnel = Self::spawn_owned(
             host,
             command,
@@ -693,29 +753,20 @@ fn follow_tunnel_status(
     std::thread::Builder::new()
         .name("tunnel-status".into())
         .spawn(move || {
-            let set = |status| {
-                let restored_at = (status == TunnelStatus::InContact)
-                    .then(|| (SystemTime::now(), Instant::now()));
-                *current.lock().unwrap_or_else(|error| error.into_inner()) = TunnelReport {
-                    status,
-                    restored_at,
-                };
+            let set = |report| {
+                *current.lock().unwrap_or_else(|error| error.into_inner()) = report;
             };
-            for status in BufReader::new(stdout).lines().map_while(Result::ok) {
-                match status.as_str() {
-                    "checking-contact" => set(TunnelStatus::CheckingContact),
-                    "contact-lost" => {
-                        log::warn!("the tunnel to {host} lost contact");
-                        set(TunnelStatus::ContactLost);
-                    },
-                    "contact-restored" => {
-                        log::info!("the tunnel to {host} has contact again");
-                        set(TunnelStatus::InContact);
-                    },
-                    status => log::info!("the tunnel to {host} reported {status:?}"),
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                if let Some(report) = TunnelReport::from_line(&host, &line) {
+                    set(report);
+                } else {
+                    log::info!("the tunnel to {host} reported {line:?}");
                 }
             }
-            set(TunnelStatus::Ended);
+            set(TunnelReport {
+                status: TunnelStatus::Ended,
+                restored_at: None,
+            });
         })
         .context("start the tunnel's status reader")?;
     Ok(())

@@ -36,6 +36,40 @@ fn quic_keep_alive_contact_delay_counts_awake_and_asleep_time() {
 }
 
 #[test]
+fn quic_contact_restored_before_sleep_ends_only_the_previous_outage() {
+    let start = Instant::now();
+    let wall = SystemTime::UNIX_EPOCH + Duration::from_secs(1000);
+    let sleep = Duration::from_secs(60);
+    let poll = Duration::from_millis(500);
+    let restored = TunnelReport {
+        status: TunnelStatus::InContact,
+        restored_at: Some((wall, start)),
+    };
+    for (ticks, seconds) in [(15, 68), (65, 93)] {
+        let delay = poll * ticks;
+        for previous in [TunnelStatus::ContactLost, TunnelStatus::CheckingContact] {
+            let mut silence = Silence::default();
+            // An earlier sleep belongs to the outage that just ended.
+            silence.add_sleep(Duration::from_secs(595), wall, start);
+            silence.read(tunnel_report(previous), delay, start);
+            silence.add_sleep(sleep, wall + sleep, start);
+            // No further transition on a healthy short wake. The stale report
+            // ends the previous warning but cannot confirm post-wake contact.
+            for tick in 0..ticks {
+                let now = start + tick * poll;
+                silence.read(restored, delay, now);
+                assert_eq!(silence.duration(now), None);
+                assert!(!silence.checking);
+                assert_eq!(silence.slept, sleep);
+            }
+            let now = start + delay;
+            silence.read(tunnel_report(TunnelStatus::ContactLost), delay, now);
+            assert_eq!(silence.duration(now), Some(Duration::from_secs(seconds)));
+        }
+    }
+}
+
+#[test]
 fn quic_contact_restoration_must_be_from_after_the_latest_sleep() {
     let mut silence = Silence::default();
     let delay = Duration::from_millis(32500);

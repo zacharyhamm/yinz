@@ -114,6 +114,13 @@ fn stub_helper(listener: &UnixListener) -> ! {
             eprintln!("Error: Lost the connection: timed out");
             std::process::exit(1);
         }
+        let line = if line == "contact-restored" {
+            yinz_client::remote_sessions::TunnelReport::restoration_line(
+                std::time::SystemTime::now(),
+            )
+        } else {
+            line
+        };
         writeln!(statuses, "{line}").unwrap();
     }
     // The test is over, and stdin ends with it.

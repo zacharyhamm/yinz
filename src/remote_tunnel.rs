@@ -14,6 +14,7 @@ use tokio::{
     signal::unix::{signal, SignalKind},
     sync::oneshot,
 };
+use yinz_process::ssh::{TunnelReport, TUNNEL_REPORT_TIME};
 use yinz_runtime::errors::prelude::*;
 use yinz_tunnel::{run_helper, Fingerprint, HelperStatus, Identity};
 use zeroize::Zeroizing;
@@ -82,6 +83,7 @@ async fn serve(
             _ = parent_gone => {},
         }
     };
+    let timed = std::env::var_os(TUNNEL_REPORT_TIME).is_some_and(|value| value == "1");
     run_helper(
         relay,
         relay_fingerprint,
@@ -89,7 +91,7 @@ async fn serve(
         socket,
         keep_alive_ms,
         stop,
-        report,
+        |status, wall| report(status, wall, timed),
     )
     .await
 }
@@ -127,7 +129,14 @@ fn read_identity(input: &mut impl BufRead) -> Result<Identity> {
 }
 
 /// A parent that has closed the pipe or has gone is not an error here. Stdin decides about that.
-fn report(status: HelperStatus) {
+fn report(status: HelperStatus, wall: std::time::SystemTime, timed: bool) {
+    let restoration;
+    let line = if timed && status == HelperStatus::ContactRestored {
+        restoration = TunnelReport::restoration_line(wall);
+        restoration.as_str()
+    } else {
+        status.as_str()
+    };
     let mut stdout = std::io::stdout().lock();
-    let _ = writeln!(stdout, "{}", status.as_str()).and_then(|()| stdout.flush());
+    let _ = writeln!(stdout, "{line}").and_then(|()| stdout.flush());
 }

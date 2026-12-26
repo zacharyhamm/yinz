@@ -85,7 +85,7 @@ impl Helper {
         let path = socket.clone();
         let task = tokio::spawn(async move {
             let stop = async { drop(stopped.await) };
-            let report = |status| {
+            let report = |status, _| {
                 let failed = matches!(status, HelperStatus::Unreachable | HelperStatus::Refused);
                 assert_eq!(path.exists(), !failed, "{status:?}");
                 reports.send_modify(|all: &mut Statuses| all.push((Instant::now(), status)));
@@ -300,7 +300,7 @@ async fn an_existing_path_is_neither_replaced_nor_removed() {
             &path,
             500,
             pending(),
-            |status| reported.push(status),
+            |status, _| reported.push(status),
         ),
         accept(&relay),
     );
@@ -792,7 +792,7 @@ async fn cut_for(rtt_ms: u64, cut: Duration, slept: Duration) -> (Instant, Insta
     let socket = dir.path().join("tunnel.sock");
     let (reports, mut statuses) = watch::channel(Statuses::new());
     let mut report =
-        |status| reports.send_modify(|all: &mut Statuses| all.push((Instant::now(), status)));
+        |status, _| reports.send_modify(|all: &mut Statuses| all.push((Instant::now(), status)));
     let (stop, stopped) = oneshot::channel::<()>();
     let mut forwards = JoinSet::new();
     // When the client last received a datagram. The cut itself can be 500 ms later.
@@ -914,7 +914,12 @@ async fn a_sleep_of_eleven_minutes_ends_the_helper_only_if_the_relay_is_silent()
     let socket = dir.path().join("tunnel.sock");
     let wall = Wall::new();
     let statuses = std::cell::RefCell::new(Vec::new());
-    let mut report = |status| statuses.borrow_mut().push(status);
+    let mut report = |status, observed| {
+        // The paused clock advances only between polls. The check and
+        // its report must share the simulated wall clock, including sleep.
+        assert_eq!(observed, wall.now());
+        statuses.borrow_mut().push(status);
+    };
     let mut forwards = JoinSet::new();
 
     let mut serving = pin!(serve(

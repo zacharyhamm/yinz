@@ -942,6 +942,37 @@ fn quic_contact_restored_between_polls_allows_escape_to_cancel_the_switch() {
     source.finish();
 }
 
+#[test]
+fn quic_contact_restored_before_sleep_allows_escape_on_wake() {
+    use yinz_client::remote_sessions::TunnelStatus;
+    const TEST: &str =
+        "window::tests::remote_switch::quic_contact_restored_before_sleep_allows_escape_on_wake";
+    if stub_ssh() {
+        return;
+    }
+    let mut source = Source::remote(TEST, Mode::DefaultTunnel, &Replacements::default());
+    let held = Held::stage(&mut source, TEST);
+    source.report("contact-lost");
+    source.assert_contact_notice("Typing may be lost: a switch is opening.");
+    source.forward().unwrap().tell("contact-restored");
+    await_report(&source.app, TunnelStatus::InContact);
+
+    // The reader saw restoration before sleep, the window first sees it on wake.
+    let wake = Clocks::start().asleep(Duration::from_secs(60));
+    for tick in 0..=4 {
+        let next = wake.awake(Duration::from_millis(500 * tick));
+        source.app.recovery_tick(next.now, next.wall);
+        assert_eq!(source.app.contact_overlay(next.now), None);
+    }
+    source.assert_notice("Esc cancels\nOpening: other / work\nInput: host / work");
+    source.escape();
+    source.assert_unswitched();
+    held.release();
+    source.app.teardowns.join();
+    held.assert_released();
+    source.finish();
+}
+
 /// The notice about a silent source replaces the opening one, because typing still goes there.
 #[test]
 fn lost_contact_with_the_source_outranks_the_switch() {

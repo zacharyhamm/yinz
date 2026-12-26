@@ -11321,7 +11321,7 @@ impl Clocks {
         }
     }
 
-    /// End the simulated sleep on the real clock used by the tunnel status reader.
+    /// End the simulated sleep on the real clock used by the tunnel helper.
     fn before_sleep(seconds: u64) -> Self {
         let mut clocks = Self::start();
         clocks.wall -= Duration::from_secs(seconds);
@@ -11591,6 +11591,54 @@ fn quic_contact_notice_clears_when_contact_returns() {
     restored.lose_contact(&mut window);
     assert_eq!(restored.shown(&window), Some(3));
     window.finish();
+}
+
+#[cfg(unix)]
+#[test]
+fn quic_contact_restoration_delivered_after_sleep_does_not_confirm_a_reply() {
+    use crate::prepared_tests::{stub_ssh, Mode};
+    use yinz_client::remote_sessions::{TunnelReport, TunnelStatus};
+    const TEST: &str =
+        "window::tests::quic_contact_restoration_delivered_after_sleep_does_not_confirm_a_reply";
+    if stub_ssh() {
+        return;
+    }
+    for seconds in [60, 610] {
+        let (mut window, _) = RemoteWindow::attach_over(
+            Mode::DefaultTunnel,
+            TEST,
+            true,
+            &Replacements::default(),
+            |_| {},
+        );
+        let start = Clocks::before_sleep(seconds);
+        start.tick(&mut window);
+        // The window misses the entire outage. The restoration reaches the
+        // reader at wake with the helper's pre-sleep timestamp.
+        window.fixture.tell("contact-lost");
+        await_report(&window.app, TunnelStatus::ContactLost);
+        let line = TunnelReport::restoration_line(start.wall);
+        let wake = start.asleep(Duration::from_secs(seconds));
+        window.fixture.tell(&line);
+        await_report(&window.app, TunnelStatus::InContact);
+        wake.tick(&mut window);
+        if seconds == 610 {
+            assert_eq!(
+                window.overlay(),
+                Some(window.notice("Checking connection…\nTyping may be lost."))
+            );
+        } else {
+            for tick in 1..15 {
+                let next = wake.awake(Duration::from_millis(500 * tick));
+                next.tick(&mut window);
+                assert_eq!(next.shown(&window), None);
+            }
+            let lost = wake.awake(Duration::from_millis(7500));
+            lost.lose_contact(&mut window);
+            assert_eq!(lost.shown(&window), Some(68));
+        }
+        window.finish();
+    }
 }
 
 #[cfg(unix)]

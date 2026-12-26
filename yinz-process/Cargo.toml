@@ -31,7 +31,7 @@ uuid = { workspace = true }
 chrono = { workspace = true }
 close_fds = "0.3.2"
 libc = { workspace = true }
-nix = { workspace = true, features = ["fs", "hostname", "poll", "process", "signal", "socket", "term", "uio", "user"] }
+nix = { workspace = true, features = ["fs", "hostname", "poll", "process", "signal", "socket", "term", "time", "uio", "user"] }
 signal-hook = { workspace = true }
 sha2 = { workspace = true }
 futures-util = { workspace = true }

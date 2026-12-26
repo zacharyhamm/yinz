@@ -645,12 +645,35 @@ fn a_tunnels_later_status_lines_are_read_until_it_ends() {
 }
 
 #[test]
+fn a_tunnel_restoration_buffered_through_sleep_keeps_the_helpers_observation() {
+    let (reader, mut writer) = std::io::pipe().unwrap();
+    let sleep = Duration::from_secs(60);
+    let before = SystemTime::now() - sleep;
+    writeln!(writer, "contact-lost").unwrap();
+    writeln!(writer, "{}", TunnelReport::restoration_line(before)).unwrap();
+    // The reader runs only at the simulated wake, with both reports queued.
+    let wake = before + sleep;
+    let mut lines = BufReader::new(reader).lines();
+    let mut read = || TunnelReport::from_line("host", &lines.next().unwrap().unwrap()).unwrap();
+    assert_eq!(read().status, TunnelStatus::ContactLost);
+    let report = read();
+    assert_eq!(report.status, TunnelStatus::InContact);
+    assert_eq!(
+        wake.duration_since(report.restored_at.unwrap().0).unwrap(),
+        sleep
+    );
+    assert!(TunnelReport::from_line("host", "contact-restored invalid").is_none());
+}
+
+#[test]
 fn a_tunnels_reports_change_its_status_until_it_ends() {
     let tunnel = Tunnel::new();
-    // Each line on stdin, after the identity, lets it go on.
+    // The first restoration echoes a timestamped report. The second uses
+    // the bare line an older helper sends, which cannot prove freshness.
     let (mut forward, first) = tunnel.start(
-        "read -r line; echo ready; read -r go; echo checking-contact; read -r go; \
-         echo contact-restored; read -r go; echo contact-lost; read -r go; echo other; \
+        "test \"$YINZ_TUNNEL_REPORT_TIME\" = 1 || exit 1; read -r line; echo ready; \
+         read -r go; echo checking-contact; read -r line; echo \"$line\"; \
+         read -r go; echo contact-lost; read -r go; echo other; \
          echo contact-restored; read -r go; echo contact-lost; exit 1",
         soon(),
     );
@@ -662,26 +685,23 @@ fn a_tunnels_reports_change_its_status_until_it_ends() {
             restored_at: None,
         })
     );
-    for expected in [
-        TunnelStatus::CheckingContact,
-        TunnelStatus::InContact,
-        TunnelStatus::ContactLost,
-        TunnelStatus::InContact,
-        TunnelStatus::Ended,
+    let wall = SystemTime::now();
+    let timed = TunnelReport::restoration_line(wall);
+    for (line, expected, restored) in [
+        ("go", TunnelStatus::CheckingContact, None),
+        (timed.as_str(), TunnelStatus::InContact, Some(wall)),
+        ("go", TunnelStatus::ContactLost, None),
+        ("go", TunnelStatus::InContact, None),
+        ("go", TunnelStatus::Ended, None),
     ] {
-        let before = Instant::now();
-        writeln!(forward.ssh.stdin.as_mut().unwrap(), "go").unwrap();
+        writeln!(forward.ssh.stdin.as_mut().unwrap(), "{line}").unwrap();
         let deadline = soon();
         while forward.tunnel_status() != Some(expected) {
             assert!(Instant::now() < deadline, "timed out for {expected:?}");
             std::thread::sleep(Duration::from_millis(1));
         }
         let report = forward.tunnel_report().unwrap();
-        if expected == TunnelStatus::InContact {
-            assert!(report.restored_at.unwrap().1 >= before);
-        } else {
-            assert!(report.restored_at.is_none());
-        }
+        assert_eq!(report.restored_at.map(|(wall, _)| wall), restored);
     }
 }
 

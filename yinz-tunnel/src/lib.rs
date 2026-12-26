@@ -44,6 +44,8 @@
 //!   other's certificate. `ready` is followed by `contact-lost` after [`contact_lost_after`] without a datagram, and by
 //!   `contact-restored`. If a long sleep could time out the relay first, the helper reports
 //!   `checking-contact` until it confirms contact, reports a loss or exits.
+//!   With `YINZ_TUNNEL_REPORT_TIME=1`, the helper appends Unix time and awake uptime in
+//!   nanoseconds to `contact-restored` so a delayed read cannot hide a sleep.
 //! - Any other end is a failure: exit code 1 and one error on stderr. That includes `unreachable` and
 //!   `refused`. The parent may fall back to SSH after `unreachable`, but not after `refused`. Without
 //!   any status line, the helper itself failed.
