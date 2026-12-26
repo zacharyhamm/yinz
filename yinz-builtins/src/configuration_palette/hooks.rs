@@ -17,9 +17,9 @@ use super::{
 use crate::configuration_drafts::{Draft, DraftNode};
 use serde_json::json;
 use yinz_plugin_sdk::{
-    palette::{Outcome, Response, Values},
+    palette::{Response, Values},
     types::configuration::{timing, Node},
-    Error,
+    Error, Host,
 };
 
 const NONE: &str = "None";
@@ -27,9 +27,10 @@ const NONE: &str = "None";
 const ONCE: &str = "session_start";
 
 /// Every event has a row, also one without a plugin.
-pub(super) fn page(site: &Site) -> Outcome {
+pub(super) fn page(host: &mut Host<'_>, site: &Site) -> Response {
     let opened = site.clone();
     table::list(
+        host,
         &site.title(&[]),
         site.section.help,
         &[
@@ -37,9 +38,9 @@ pub(super) fn page(site: &Site) -> Outcome {
             ("Plugin", Some(26), 2),
             ("What it does", None, 3),
         ],
-        move |host, request| {
+        move |host| {
             let site = &opened;
-            let opened = site.open(host, request.scope().view)?;
+            let opened = site.listing(host)?;
             let mut rows = site.commands(host, &opened)?;
             for hook in &HOOKS {
                 let plugin = plugin(opened.entry(hook.name));

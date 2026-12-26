@@ -112,6 +112,7 @@ pub enum ServerInstruction {
     GetDisconnectTargets(ClientId, crossbeam::channel::Sender<Vec<ClientId>>),
     ChangeMode(ClientId, InputMode, Option<NotificationEnd>),
     SetCommandPaletteOpen(ClientId, bool),
+    GetConfigurationRevision(crossbeam::channel::Sender<Result<String, String>>),
     ConfigurationEditor {
         theme: Option<String>,
         edit: Option<yinz_types::configuration::Edit>,

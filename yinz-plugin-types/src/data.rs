@@ -4126,6 +4126,8 @@ pub enum PluginCommand {
     GetLocalTime {
         epoch_ms: SignedUnixMillis,
     },
+    /// The revision that InspectConfiguration would return, without the rest of the snapshot.
+    GetConfigurationRevision,
 }
 
 #[cfg(feature = "schema")]

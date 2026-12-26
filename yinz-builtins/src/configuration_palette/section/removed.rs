@@ -243,15 +243,17 @@ impl Opened {
                 preview: true,
             },
         );
-        if let Ok(below) = below {
-            for removed in found.iter_mut() {
-                if removed.node.is_none() {
-                    removed.node = find(&below.saved, &removed.path);
-                }
+        let Ok(below) = below else {
+            self.site.kept.inspection.forget();
+            return;
+        };
+        for removed in found.iter_mut() {
+            if removed.node.is_none() {
+                removed.node = find(&below.saved, &removed.path);
             }
-            // The user's own file can have lost an entry too.
-            found.retain(|removed| removed.node.is_some());
         }
+        // The user's own file can have lost an entry too.
+        found.retain(|removed| removed.node.is_some());
     }
 
     /// The rows for the entries that edits removed. The list of the key modes shows only what a

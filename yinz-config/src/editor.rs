@@ -1255,11 +1255,14 @@ pub fn keybinding_edits(changes: &[KeybindingChange]) -> Result<String, String> 
 #[path = "unit/editor.rs"]
 mod tests;
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Hash)]
 pub struct Disk {
     pub overlay: std::path::PathBuf,
     pub files: std::collections::BTreeMap<std::path::PathBuf, Option<String>>,
     primary: Option<std::path::PathBuf>,
+    /// The default layout, which can set options too. `None` if it cannot be read, which
+    /// [`Self::preview`] reports.
+    layout: Option<crate::layout::StringifiedLayout>,
     theme_files: std::collections::BTreeMap<std::path::PathBuf, String>,
 }
 
@@ -1338,6 +1341,12 @@ impl Disk {
         let search = yinz_runtime::ConfigSearch::empty();
         let configured = Config::load_with(config_path, Some(&dir), false, mode, &search)
             .map_err(|error| disk_failure(mode, "load", &dir, error))?;
+        let layout = crate::layout::stringified_from_path_or_default_with(
+            configured.options.default_layout.as_ref(),
+            crate::config::configured_layout_dir(None, &configured, Some(dir.clone())),
+            mode,
+        )
+        .ok();
         let theme_dir = configured
             .options
             .theme_dir
@@ -1363,6 +1372,7 @@ impl Disk {
             overlay,
             files,
             primary,
+            layout,
             theme_files,
         })
     }

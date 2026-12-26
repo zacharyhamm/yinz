@@ -17,13 +17,13 @@ use crate::configuration_drafts::{Draft, DraftNode, NodeId};
 use serde_json::{json, Value};
 use std::rc::Rc;
 use yinz_plugin_sdk::{
-    palette::{self, Choice, Field, Form, Outcome, Response, Values},
+    palette::{self, Choice, Field, Form, Response, Values},
     types::{
         configuration::Node,
         data::ContextMenuItem,
         input::{actions::Action, context_menu::ContextMenu},
     },
-    Error,
+    Error, Host,
 };
 
 const SEPARATOR: &str = "separator";
@@ -31,15 +31,16 @@ pub(super) const SEPARATOR_HELP: &str = "A line between two groups of items.";
 const LINE: &str = "────────────";
 const SHIPPED: &str = "This is the menu that comes with Yinz. You have not changed it yet.";
 
-pub(super) fn page(site: &Site) -> Outcome {
+pub(super) fn page(host: &mut Host<'_>, site: &Site) -> Response {
     let opened = site.clone();
     table::list(
+        host,
         &site.title(&[]),
         site.section.help,
         &[("Item", Some(30), 2), ("Action", None, 2)],
-        move |host, request| {
+        move |host| {
             let site = &opened;
-            let opened = site.open(host, request.scope().view)?;
+            let opened = site.listing(host)?;
             let mut rows = site.commands(host, &opened)?;
             if is_built_in(&opened) {
                 rows.insert(0, Row::status("status:shipped", SHIPPED));
@@ -50,12 +51,12 @@ pub(super) fn page(site: &Site) -> Outcome {
                 "add",
                 "Add menu item…",
                 help,
-                move |_, request| {
+                move |host, request| {
                     let (site, to) = (add.clone(), request.scope().view);
                     let title = site.title(&["choose an action"]);
-                    Ok(pick_action(&title, &site.clone(), move |host, name| {
+                    pick_action(host, &title, &site.clone(), move |host, name| {
                         new_form(&site.open(host, to)?, bare(name))
-                    }))
+                    })
                 },
             ));
             let add = site.clone();
@@ -278,15 +279,15 @@ impl Item {
     }
 
     fn change_action(self: Rc<Self>) -> Choice {
-        action("action", "Change action…", move |_, request| {
+        action("action", "Change action…", move |host, request| {
             let (item, typed) = (self.clone(), request.values.unwrap_or_default());
             let site = item.opened.site.clone();
             let title = site.title(&["choose an action"]);
-            Ok(pick_action(&title, &site, move |_, name| {
+            pick_action(host, &title, &site, move |_, name| {
                 let mut changed = (*item).clone();
                 changed.node.children = vec![bare(name)];
                 show(changed.form(&typed)?)
-            }))
+            })
         })
     }
 

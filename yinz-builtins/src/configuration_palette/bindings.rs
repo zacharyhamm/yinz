@@ -18,7 +18,7 @@ use crate::configuration_drafts::{is_chord_node, key, Draft, DraftNode, NodeId};
 use serde_json::{json, Value};
 use std::rc::Rc;
 use yinz_plugin_sdk::{
-    palette::{self, escape_literal, Field, Form, Outcome, Request, Response, Values},
+    palette::{self, escape_literal, Field, Form, Request, Response, Values},
     types::{configuration::Node, data::KeyWithModifier},
     Error, Host,
 };
@@ -37,9 +37,10 @@ fn mode_label(name: &str) -> &str {
 }
 
 /// A mode with its keys. Every mode has a row, also one without keys.
-pub(super) fn page(site: &Site) -> Outcome {
+pub(super) fn page(host: &mut Host<'_>, site: &Site) -> Response {
     let opened = site.clone();
     table::list(
+        host,
         &site.title(&[]),
         site.section.help,
         &[
@@ -47,17 +48,17 @@ pub(super) fn page(site: &Site) -> Outcome {
             ("When it is active", None, 2),
             ("Keys", Some(6), 1),
         ],
-        move |host, request| {
+        move |host| {
             let site = opened.clone();
-            let opened = site.open(host, request.scope().view)?;
+            let opened = site.listing(host)?;
             let mut rows = site.commands(host, &opened)?;
             for mode in &MODES {
                 let node = opened.entry(mode.name);
                 let searched = Searched::new(mode.label, &[mode.name], &[], mode.help);
                 let cells = [mode.label, mode.help, &keys(node).count().to_string()];
                 let below = site.clone();
-                rows.push(Row::entry(mode.name, &cells, searched, move |_, _| {
-                    Ok(mode_page(&below, mode.name))
+                rows.push(Row::entry(mode.name, &cells, searched, move |host, _| {
+                    mode_page(host, &below, mode.name)
                 }));
                 for binding in keys(node) {
                     let actions = describe(&binding);
@@ -128,11 +129,12 @@ fn open_binding(
 }
 
 /// The keys of one mode.
-pub(super) fn mode_page(site: &Site, mode: &str) -> Outcome {
+pub(super) fn mode_page(host: &mut Host<'_>, site: &Site, mode: &str) -> Response {
     let (label, mode) = (mode_label(mode).to_owned(), mode.to_owned());
     let named = text::mode(&mode);
     let opened = site.clone();
     table::list(
+        host,
         &site.title(&[&label]),
         named.map_or("", |mode| mode.help),
         // An action with its values takes the room, so that its explanation is not in the table.
@@ -142,9 +144,9 @@ pub(super) fn mode_page(site: &Site, mode: &str) -> Outcome {
             ("Action", Some(80), 2),
             ("What it does", None, 3),
         ],
-        move |host, request| {
+        move |host| {
             let site = opened.clone();
-            let opened = site.open(host, request.scope().view)?;
+            let opened = site.listing(host)?;
             let mut rows = site.unsaved_rows(None);
             let (add, to_mode) = (site.clone(), mode.clone());
             let help = "Choose what the key does, then press it.";
@@ -152,13 +154,13 @@ pub(super) fn mode_page(site: &Site, mode: &str) -> Outcome {
                 "add",
                 "Add key binding…",
                 help,
-                move |_, request| {
+                move |host, request| {
                     let (site, mode, to) = (add.clone(), to_mode.clone(), request.scope().view);
                     let title = site.title(&[mode_label(&mode), "choose an action"]);
-                    Ok(pick_action(&title, &site.clone(), move |host, name| {
+                    pick_action(host, &title, &site.clone(), move |host, name| {
                         let opened = site.open(host, to)?;
                         new_form(&opened, &mode, name)
-                    }))
+                    })
                 },
             ));
             for binding in keys(opened.entry(&mode)) {
@@ -181,17 +183,19 @@ pub(super) fn mode_page(site: &Site, mode: &str) -> Outcome {
 
 /// A list of every action. `chosen` gets the name of one.
 pub(super) fn pick_action(
+    host: &mut Host<'_>,
     title: &str,
     site: &Site,
     chosen: impl Fn(&mut Host<'_>, &str) -> Response + 'static,
-) -> Outcome {
+) -> Response {
     let (site, chosen) = (site.clone(), Rc::new(chosen));
     table::list(
+        host,
         title,
         "",
         &[("Action", Some(30), 1), ("What it does", None, 3)],
-        move |host, _| {
-            let opened = site.open(host, 0)?;
+        move |host| {
+            let opened = site.listing(host)?;
             let templates = &opened.draft.snapshot().actions;
             let mut names: Vec<_> = templates.iter().map(|node| node.name.as_str()).collect();
             let offered =
@@ -447,7 +451,7 @@ impl Editor {
     }
 
     fn change_action(self: Rc<Self>) -> palette::Choice {
-        action("action", "Change action…", move |_, request| {
+        action("action", "Change action…", move |host, request| {
             let editor = self.clone();
             let mut typed = request.values.unwrap_or_default();
             // The values of the old action do not fit another one.
@@ -455,7 +459,7 @@ impl Editor {
             let site = editor.opened.site.clone();
             let old = editor.old.as_ref().map(chords).unwrap_or_default();
             let title = site.title(&[mode_label(&editor.mode), &old, "choose an action"]);
-            Ok(pick_action(&title, &site, move |_, name| {
+            pick_action(host, &title, &site, move |_, name| {
                 let mut changed = (*editor).clone();
                 changed.main = Some(bare(name));
                 changed.others = vec![];
@@ -464,7 +468,7 @@ impl Editor {
                     .site
                     .title(&[mode_label(&changed.mode), &old]);
                 show(changed.form(&title, "", &typed)?)
-            }))
+            })
         })
     }
 

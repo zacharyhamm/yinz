@@ -16,7 +16,7 @@ use super::{
 use crate::configuration_drafts::{key, Draft, DraftNode, NodeId};
 use serde_json::{json, Value};
 use yinz_plugin_sdk::{
-    palette::{self, escape_literal, Choice, Field, Outcome, Response, Values},
+    palette::{self, escape_literal, Choice, Field, Response, Values},
     types::{configuration::Node, structured_render::TextScale},
     Error, Host,
 };
@@ -30,12 +30,12 @@ type NewForm = fn(&Opened, &str) -> Response;
 
 fn add_row(site: &Site, label: &'static str, help: &str, form: NewForm) -> Row {
     let site = site.clone();
-    Row::top("add", label, help, move |_, request| {
+    Row::top("add", label, help, move |host, request| {
         let (site, to) = (site.clone(), request.scope().view);
         let title = site.title(&["choose a plugin"]);
-        Ok(plugins::pick(&title, &site.clone(), move |host, name| {
+        plugins::pick(host, &title, &site.clone(), move |host, name| {
             form(&site.open(host, to)?, name)
-        }))
+        })
     })
 }
 
@@ -59,15 +59,16 @@ fn shown(opened: &Opened, name: &str) -> Shown {
     Shown::new(opened.draft.snapshot(), &opened.site.client, name)
 }
 
-pub(super) fn background(site: &Site) -> Outcome {
+pub(super) fn background(host: &mut Host<'_>, site: &Site) -> Response {
     let opened = site.clone();
     table::list(
+        host,
         &site.title(&[]),
         site.section.help,
         plugins::COLUMNS,
-        move |host, request| {
+        move |host| {
             let site = &opened;
-            let opened = site.open(host, request.scope().view)?;
+            let opened = site.listing(host)?;
             let mut rows = site.commands(host, &opened)?;
             let help = "Choose a plugin to run without a pane.";
             rows.push(add_row(
@@ -265,9 +266,10 @@ pub(super) fn replace(draft: &mut Draft, id: NodeId, new: Node) -> Result<(), Er
     Ok(())
 }
 
-pub(super) fn overlay(site: &Site) -> Outcome {
+pub(super) fn overlay(host: &mut Host<'_>, site: &Site) -> Response {
     let opened = site.clone();
     table::list(
+        host,
         &site.title(&[]),
         site.section.help,
         &[
@@ -275,9 +277,9 @@ pub(super) fn overlay(site: &Site) -> Outcome {
             ("Plugin", Some(24), 2),
             ("What it does", None, 3),
         ],
-        move |host, request| {
+        move |host| {
             let site = &opened;
-            let opened = site.open(host, request.scope().view)?;
+            let opened = site.listing(host)?;
             let mut rows = site.commands(host, &opened)?;
             let help = "Choose the plugin that the tab shows.";
             rows.push(add_row(site, "Add overlay tab…", help, new_overlay));
@@ -415,9 +417,10 @@ fn place_label(node: &Node) -> String {
     }
 }
 
-pub(super) fn text_sizes(site: &Site) -> Outcome {
+pub(super) fn text_sizes(host: &mut Host<'_>, site: &Site) -> Response {
     let opened = site.clone();
     table::list(
+        host,
         &site.title(&[]),
         site.section.help,
         &[
@@ -425,9 +428,9 @@ pub(super) fn text_sizes(site: &Site) -> Outcome {
             ("Text size", Some(16), 1),
             ("What it does", None, 3),
         ],
-        move |host, request| {
+        move |host| {
             let site = &opened;
-            let opened = site.open(host, request.scope().view)?;
+            let opened = site.listing(host)?;
             let mut rows = site.commands(host, &opened)?;
             let help = "Others use the normal size, and the bars use 80%.";
             rows.push(add_row(site, "Add plugin text size…", help, new_text_size));

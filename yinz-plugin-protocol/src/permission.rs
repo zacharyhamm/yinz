@@ -278,6 +278,7 @@ pub fn command_permission(kind: CommandType) -> Option<PermissionType> {
         | CommandType::RebindKeysGuarded
         | CommandType::RegisterDefaultKeybindings
         | CommandType::InspectConfiguration
+        | CommandType::GetConfigurationRevision
         | CommandType::EditConfiguration
         | CommandType::Reconfigure => PermissionType::Reconfigure,
         CommandType::ChangeHostFolder => PermissionType::FullHdAccess,

@@ -751,6 +751,18 @@ pub(super) fn reload_plugin_by_url(env: &PluginEnv, url: String) -> Result<()> {
         .with_context(|| format!("failed to reload plugin at {url}"))
 }
 
+pub(super) fn configuration_revision(env: &mut PluginEnv) -> Result<TypedReply> {
+    let (reply, receiver) = crossbeam::channel::bounded(1);
+    env.senders
+        .send_to_server(ServerInstruction::GetConfigurationRevision(reply))
+        .context("requesting configuration revision")?;
+    let revision = receiver
+        .recv_timeout(std::time::Duration::from_secs(30))
+        .context("configuration editor did not reply")?
+        .map_err(|e| anyhow!("{e}"))?;
+    Ok(TypedReply::String(revision))
+}
+
 pub(super) fn configuration_editor(
     env: &mut PluginEnv,
     edit: Option<yinz_types::configuration::Edit>,

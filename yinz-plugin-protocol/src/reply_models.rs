@@ -247,10 +247,22 @@ pub fn reply_model(command: &CommandType) -> ReplyModel {
         | FsRemove
         | FsCreateDir
         | FsRename => ReplyModel::Boolean,
-        GetSessionRun | GetSavedGeneration | GetYinzVersion | GetUserPluginDir | GetLayoutDir
-        | GetLocalTime | GetPaneCwd | DumpLayout | WarpPaneToSession | WarpPaneFromSession
-        | WarpTabToSession | WarpTabFromSession | AdoptOrphanedPane | ReadPluginLog
-        | GenerateRandomName => ReplyModel::String,
+        GetSessionRun
+        | GetSavedGeneration
+        | GetYinzVersion
+        | GetUserPluginDir
+        | GetLayoutDir
+        | GetLocalTime
+        | GetPaneCwd
+        | DumpLayout
+        | WarpPaneToSession
+        | WarpPaneFromSession
+        | WarpTabToSession
+        | WarpTabFromSession
+        | AdoptOrphanedPane
+        | ReadPluginLog
+        | GenerateRandomName
+        | GetConfigurationRevision => ReplyModel::String,
         GetClientTimezone => ReplyModel::NullableString,
         GetPaneRunningCommand => ReplyModel::Strings,
         GetSessionEnvironmentVariables | GetPluginAliasConfiguration => ReplyModel::StringMap,

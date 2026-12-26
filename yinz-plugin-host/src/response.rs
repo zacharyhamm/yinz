@@ -78,6 +78,7 @@ pub(crate) fn denied(
     use CommandType::*;
     match kind {
         InspectConfiguration
+        | GetConfigurationRevision
         | EditConfiguration
         | RebindKeysGuarded
         | SetInputLayer

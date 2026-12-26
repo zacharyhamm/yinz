@@ -104,7 +104,7 @@ impl Themes {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Hash, Deserialize, Serialize)]
 pub struct Theme {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub terminal: Option<yinz_types::style::TerminalTheme>,

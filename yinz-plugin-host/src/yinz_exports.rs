@@ -176,14 +176,14 @@ pub(crate) use plugins::broadcast_agent_providers;
 pub(crate) use plugins::broadcast_project_providers;
 use plugins::{
     block_cli_pipe_input, check_plugin, clear_key_presses_intercepts, cli_pipe_output,
-    configuration_editor, generate_random_name, get_cell_pixel_size, get_local_time,
-    get_local_utc_offset, get_plugin_alias_configuration, get_plugin_ids, get_plugin_ids_for_url,
-    get_plugin_info, get_session_environment_variables, get_user_plugin_dir, get_yinz_version,
-    intercept_key_presses, load_new_plugin, message_to_plugin, post_message_to,
-    post_message_to_plugin, project_config, read_plugin_log, rebind_keys, rebind_keys_guarded,
-    reconfigure, register_default_keybindings, reload_plugin, reload_plugin_by_url, report_panic,
-    set_input_layer, set_selectable, show_cursor, start_or_reload_plugin, subscribe,
-    unblock_cli_pipe_input, unsubscribe,
+    configuration_editor, configuration_revision, generate_random_name, get_cell_pixel_size,
+    get_local_time, get_local_utc_offset, get_plugin_alias_configuration, get_plugin_ids,
+    get_plugin_ids_for_url, get_plugin_info, get_session_environment_variables,
+    get_user_plugin_dir, get_yinz_version, intercept_key_presses, load_new_plugin,
+    message_to_plugin, post_message_to, post_message_to_plugin, project_config, read_plugin_log,
+    rebind_keys, rebind_keys_guarded, reconfigure, register_default_keybindings, reload_plugin,
+    reload_plugin_by_url, report_panic, set_input_layer, set_selectable, show_cursor,
+    start_or_reload_plugin, subscribe, unblock_cli_pipe_input, unsubscribe,
 };
 use queries::{
     get_focused_pane_info, get_pane_cwd, get_pane_git_probe, get_pane_info, get_pane_pid,
@@ -1276,6 +1276,9 @@ pub fn run_plugin_command(env: &mut PluginEnv, command: PluginCommand) -> Result
                 return finish(data_unwatch(env, watch_id)).map_err(guest_error)
             },
             PluginCommand::ScanHostFolder(folder_to_scan) => scan_host_folder(env, folder_to_scan),
+            PluginCommand::GetConfigurationRevision => {
+                return finish(configuration_revision(env)).map_err(guest_error)
+            },
             PluginCommand::InspectConfiguration(theme) => {
                 return finish(configuration_editor(env, None, theme)).map_err(guest_error)
             },

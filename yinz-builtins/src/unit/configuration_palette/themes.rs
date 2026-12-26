@@ -78,7 +78,14 @@ fn a_theme_opens_with_its_colors() {
     assert_eq!(table.len(), 17);
     assert_eq!(table[0][..2], ["Text", "#ff0010 0 #000000 +3"]);
     assert_eq!(table[1][..2], ["Selected text", "Not set"]);
+    editor.search("");
     editor.choose("text_unselected");
+    // One inspection for the names and one for the colors, even after a refresh and activation.
+    let inspections = editor
+        .script
+        .iter()
+        .filter(|(command, _)| command.get("InspectConfiguration").is_some());
+    assert_eq!(inspections.count(), 2);
     assert_eq!(editor.title(), "Theme colors / mine / Text");
     assert_eq!(editor.field("base")["label"], "Main color");
     assert_eq!(editor.field("base")["initialValue"], "#ff0010");
@@ -86,6 +93,17 @@ fn a_theme_opens_with_its_colors() {
     // A search opens the same page.
     let editor = Editor::find(two(), "other", "themes:0:other");
     assert_eq!(editor.title(), "Theme colors / other");
+}
+
+#[test]
+fn opening_a_color_rechecks_the_theme_after_another_edit() {
+    let mut editor = Editor::open(two(), "themes");
+    editor.choose("theme:mine");
+    assert_eq!(editor.table()[0][1], "#ff0010 0 #000000 +3");
+    editor.state = themes(vec![theme("mine", [1, 2, 3])]);
+    editor.state.revision.push('+');
+    editor.choose("text_unselected");
+    assert_eq!(editor.field("base")["initialValue"], "#010203");
 }
 
 /// Without a chosen theme Yinz looks for one with this name.
@@ -363,6 +381,7 @@ fn a_theme_that_these_pages_added_is_removed_and_not_reset() {
     let mut editor = session_theme("new");
     let nodes = editor.state.clients.get_mut("1").unwrap();
     nodes[0].arguments = vec![json!("new")];
+    editor.state.revision.push('+');
     editor.found.clear();
     editor.choose("undo");
     assert_eq!(

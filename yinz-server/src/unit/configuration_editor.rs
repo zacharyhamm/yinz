@@ -68,6 +68,59 @@ fn revisions_cover_other_clients_and_external_writes() {
 }
 
 #[test]
+fn revision_checks_match_inspections_and_notice_color_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut session, _screen_rx) = session(dir.path());
+    let client = ClientId::new(1);
+    let mut config = Config::default();
+    let mut theme = yinz_config::theme::Theme {
+        palette: Default::default(),
+        terminal: None,
+        sourced_from_external_file: false,
+    };
+    for color in [7, 9] {
+        theme.palette.text_unselected.base = yinz_types::data::PaletteColor::EightBit(color);
+        config.themes.insert("night".into(), theme.clone());
+        let before = session.configuration_revision().unwrap();
+        session
+            .session_configuration
+            .set_client_runtime_configuration(client, config.clone());
+        let after = session.configuration_revision().unwrap();
+        assert_ne!(after, before);
+        assert_eq!(after, session.inspect_configuration(None).unwrap().revision);
+        assert_eq!(
+            after,
+            session
+                .inspect_configuration(Some("night"))
+                .unwrap()
+                .revision
+        );
+    }
+}
+
+/// The default layout can set options too, and the configuration watcher does not follow it.
+#[test]
+fn revisions_cover_settings_in_the_default_layout() {
+    let dir = tempfile::tempdir().unwrap();
+    let (session, _screen_rx) = session(dir.path());
+    let layouts = dir.path().join("layouts");
+    std::fs::create_dir(&layouts).unwrap();
+    let mut revisions = std::collections::BTreeSet::new();
+    for value in [false, true] {
+        std::fs::write(
+            layouts.join("default.kdl"),
+            format!("layout {{ pane; }}\nmouse_mode {value}\n"),
+        )
+        .unwrap();
+        let snapshot = session.inspect_configuration(None).unwrap();
+        let mouse = find_node(&snapshot.saved, &["mouse_mode".into()]).unwrap();
+        assert_eq!(mouse.arguments, [json!(value)]);
+        assert_eq!(session.configuration_revision().unwrap(), snapshot.revision);
+        assert!(revisions.insert(snapshot.revision));
+    }
+}
+
+#[test]
 fn configuration_reply_snapshots_match_public_contract() {
     let dir = tempfile::tempdir().unwrap();
     let source = "mouse_mode true\npane_frames true\n";

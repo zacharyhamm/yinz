@@ -5,7 +5,6 @@ use super::{
     actions::bare,
     bindings,
     format::{chords, count, plain, value},
-    inspect,
     menu::SEPARATOR_HELP,
     message,
     plugin_lists::own_options,
@@ -98,18 +97,19 @@ struct Index {
     items: Vec<Item>,
 }
 
-pub(super) fn home(kept: &Kept) -> Outcome {
-    page("Configuration", "Name", kept, |index, query| {
+pub(super) fn home(host: &mut Host<'_>, request: &Request, kept: &Kept) -> Response {
+    let index = Index::read(host, request, kept, None)?;
+    Ok(page("Configuration", "Name", index, |index, query| {
         if query.is_empty() {
             return index.categories(|_, _| true);
         }
         index.results(query)
-    })
+    }))
 }
 
-fn category_page(name: &'static str, kept: &Kept) -> Outcome {
+fn category_page(name: &'static str, index: Rc<Index>) -> Outcome {
     let title = format!("Configuration / {name}");
-    page(&title, "Setting", kept, move |index, query| {
+    page(&title, "Setting", index, move |index, query| {
         let row = |found: Found| index.row(found.index);
         if query.is_empty() {
             let items = index.items.iter().enumerate();
@@ -135,7 +135,7 @@ fn category_page(name: &'static str, kept: &Kept) -> Outcome {
 fn page(
     title: &str,
     first: &str,
-    kept: &Kept,
+    index: Rc<Index>,
     rows: impl Fn(&Rc<Index>, &Query) -> Vec<Choice> + 'static,
 ) -> Outcome {
     let columns = [
@@ -144,17 +144,33 @@ fn page(
         ("Set by", Some(8), 1),
         ("What it does", None, 3),
     ];
-    let kept = kept.clone();
-    let read = move |host: &mut Host<'_>, request: &Request| {
-        let client = request.context.client_id.to_string();
-        let mut index = Index::new(inspect(host)?, client, kept.clone());
-        index.add_removed(host)?;
-        Ok(index)
+    let kept = index.kept.clone();
+    let read = move |host: &mut Host<'_>, request: &Request, previous| {
+        Index::read(host, request, &kept, previous)
     };
-    table::searched(title, "", &columns, read, rows)
+    table::searched(title, "", &columns, index, read, rows)
 }
 
 impl Index {
+    fn read(
+        host: &mut Host<'_>,
+        request: &Request,
+        kept: &Kept,
+        previous: Option<Rc<Self>>,
+    ) -> Result<Rc<Self>, Error> {
+        let client = request.context.client_id.to_string();
+        let snapshot = kept.inspection.read(host)?;
+        if let Some(index) = previous
+            && index.client == client
+            && Rc::ptr_eq(&index.snapshot, &snapshot)
+        {
+            return Ok(index);
+        }
+        let mut index = Self::new(snapshot, client, kept.clone());
+        index.add_removed(host)?;
+        Ok(Rc::new(index))
+    }
+
     fn new(snapshot: Rc<ConfigurationSnapshot>, client: String, kept: Kept) -> Self {
         let inspection = Inspection::new(&snapshot, &client);
         let children = |name: &str| section::listed(&snapshot, &client, name);
@@ -287,8 +303,10 @@ impl Index {
                 changed => format!("{changed} changed"),
             };
             let id = format!("category:{name}");
-            let kept = self.kept.clone();
-            let mut row = action(&id, name, move |_, _| Ok(category_page(name, &kept)));
+            let index = self.clone();
+            let mut row = action(&id, name, move |_, _| {
+                Ok(category_page(name, index.clone()))
+            });
             row.cells = Some(vec![name.into(), changed, String::new(), contains.into()]);
             rows.push(row);
         }
@@ -350,10 +368,11 @@ impl Index {
         let site = |section| self.site(section);
         match &self.items[item].target {
             Target::Setting(name) => {
-                let draft = Draft::open(inspect(host)?, &self.client, name).map_err(message)?;
+                let draft = Draft::open(self.kept.inspection.read(host)?, &self.client, name)
+                    .map_err(message)?;
                 show(setting_form(&draft, &self.client, to)?)
             },
-            Target::Section(section) => Ok(section::page(&site(section))),
+            Target::Section(section) => section::page(host, &site(section)),
             Target::Position(section, indices) => {
                 let opened = site(section).at(self.unchanged(host)?, to)?;
                 section::entry_page(host, &opened, indices)
@@ -367,7 +386,7 @@ impl Index {
 
     /// A newer configuration, if positions in this one still name the same entries.
     fn unchanged(&self, host: &mut Host<'_>) -> Result<Rc<ConfigurationSnapshot>, Error> {
-        let fresh = inspect(host)?;
+        let fresh = self.kept.inspection.read(host)?;
         if fresh.revision == self.snapshot.revision {
             return Ok(fresh);
         }

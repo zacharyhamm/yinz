@@ -17,23 +17,24 @@ use super::{
 use crate::configuration_drafts::{key, Draft, DraftNode};
 use serde_json::{json, Value};
 use yinz_plugin_sdk::{
-    palette::{self, Outcome, Response, Values},
+    palette::{self, Response, Values},
     types::configuration::Node,
-    Error,
+    Error, Host,
 };
 
 /// Names that a manifest uses for the runners in Yinz itself.
 const RESERVED: [&str; 4] = ["steel", "exec", "bind", "unbind"];
 
-pub(super) fn page(site: &Site) -> Outcome {
+pub(super) fn page(host: &mut Host<'_>, site: &Site) -> Response {
     let opened = site.clone();
     table::list(
+        host,
         &site.title(&[]),
         site.section.help,
         &[("Runner", Some(24), 1), ("Program and arguments", None, 2)],
-        move |host, request| {
+        move |host| {
             let site = &opened;
-            let opened = site.open(host, request.scope().view)?;
+            let opened = site.listing(host)?;
             let mut rows = site.commands(host, &opened)?;
             let add = site.clone();
             let help = "Name a program that can run plugins.";

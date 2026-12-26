@@ -8,10 +8,11 @@ use super::{
     advanced::{Advanced, Pages},
     bindings, confirm,
     format::{chords, clip_marked, count, describe_values, entry_label, title, DETAIL_CHARS},
-    hooks, inspect, menu, message, plugin_lists, plugins, root_id, runners, send, show,
+    hooks, menu, message, plugin_lists, plugins, root_id, runners, send, show,
     table::Row,
     text, themes, variables,
     write::{back, write_form, Prepare, Question, Write, PERMANENT},
+    InspectionCache,
 };
 use crate::{
     configuration_drafts::{
@@ -22,7 +23,7 @@ use crate::{
 };
 use std::{cell::RefCell, collections::HashMap, rc::Rc};
 use yinz_plugin_sdk::{
-    palette::{escape_literal, Choice, Field, Form, Outcome, Response, Values},
+    palette::{escape_literal, Choice, Field, Form, Response, Values},
     types::configuration::{timing, ConfigurationSnapshot, Destination, Edit, Node},
     Error, Host,
 };
@@ -52,6 +53,7 @@ pub(super) struct Memory {
     /// The drafts of the advanced editor by client and section, so that Esc loses nothing.
     drafts: RefCell<HashMap<(String, &'static str), Rc<Advanced>>>,
     origins: RefCell<Origins>,
+    pub inspection: InspectionCache,
 }
 
 pub(super) type Kept = Rc<Memory>;
@@ -135,18 +137,18 @@ pub(super) fn listed<'a>(
 }
 
 /// The page of a section.
-pub(super) fn page(site: &Site) -> Outcome {
+pub(super) fn page(host: &mut Host<'_>, site: &Site) -> Response {
     match site.section.name {
-        "keybinds" => bindings::page(site),
-        "context_menu" => menu::page(site),
-        "env" => variables::page(site),
-        "plugins" => plugins::page(site),
-        "load_plugins" => plugin_lists::background(site),
-        "overlay_tab_plugins" => plugin_lists::overlay(site),
-        "plugin_text_sizes" => plugin_lists::text_sizes(site),
-        "hooks" => hooks::page(site),
-        "plugin_runners" => runners::page(site),
-        _ => themes::page(site),
+        "keybinds" => bindings::page(host, site),
+        "context_menu" => menu::page(host, site),
+        "env" => variables::page(host, site),
+        "plugins" => plugins::page(host, site),
+        "load_plugins" => plugin_lists::background(host, site),
+        "overlay_tab_plugins" => plugin_lists::overlay(host, site),
+        "plugin_text_sizes" => plugin_lists::text_sizes(host, site),
+        "hooks" => hooks::page(host, site),
+        "plugin_runners" => runners::page(host, site),
+        _ => themes::page(host, site),
     }
 }
 
@@ -158,7 +160,7 @@ pub(super) fn entry_page(host: &mut Host<'_>, opened: &Opened, indices: &[usize]
         .try_fold(root, |node, index| node.children().get(*index));
     let entry = entry.ok_or_else(|| message("The entry is no longer there"))?;
     match opened.site.section.name {
-        "keybinds" => Ok(bindings::mode_page(&opened.site, &entry.node().name)),
+        "keybinds" => bindings::mode_page(host, &opened.site, &entry.node().name),
         "context_menu" => menu::form(opened, entry.id()),
         "env" => variables::form(opened, Some(entry)),
         "plugins" => plugins::form(opened, Some(entry)),
@@ -167,18 +169,20 @@ pub(super) fn entry_page(host: &mut Host<'_>, opened: &Opened, indices: &[usize]
         "plugin_text_sizes" => plugin_lists::text_size_form(opened, entry),
         "hooks" => hooks::form(opened, &entry.node().name),
         "plugin_runners" => runners::form(opened, Some(entry)),
-        _ => Ok(themes::theme_page(
-            &opened.site,
-            &entry.node().name,
-            opened.to,
-        )),
+        _ => themes::theme_page(host, &opened.site, &entry.node().name, opened.to),
     }
 }
 
 impl Site {
     /// Read the configuration. `to` is the list that a finished write goes back to.
     pub fn open(&self, host: &mut Host<'_>, to: u64) -> Result<Opened, Error> {
-        self.at(inspect(host)?, to)
+        self.at(self.kept.inspection.read(host)?, to)
+    }
+
+    /// A list has no view ID until the host opens it. Its choices take the return
+    /// view from the activation request when they open a form.
+    pub fn listing(&self, host: &mut Host<'_>) -> Result<Opened, Error> {
+        self.open(host, 0)
     }
 
     pub fn at(&self, snapshot: Rc<ConfigurationSnapshot>, to: u64) -> Result<Opened, Error> {
@@ -231,7 +235,7 @@ impl Site {
 
     /// The draft that the advanced editor continues, carried over to a newer configuration.
     pub fn advanced(&self, host: &mut Host<'_>) -> Result<Rc<Advanced>, Error> {
-        let snapshot = inspect(host)?;
+        let snapshot = self.kept.inspection.read(host)?;
         if let Some(kept) = self.kept().filter(|kept| kept.has_edits()) {
             kept.refresh(&snapshot);
             return Ok(kept);

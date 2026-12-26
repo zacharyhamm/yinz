@@ -295,14 +295,31 @@ fn managed_after(disk: &Disk, fragment: &str) -> Result<Vec<Vec<String>>, String
     editor::managed_paths(&merged)
 }
 
+/// The debug representation of a theme library pretty-prints every color of every theme.
+/// Hash the actual colors in name order, independent of the library's hash map order.
+fn hash_configuration(config: &Config, hash: &mut impl Hasher) {
+    let mut rest = config.clone();
+    let themes = std::mem::take(&mut rest.themes);
+    let sorted: BTreeMap<_, _> = themes.inner().iter().collect();
+    sorted.hash(hash);
+    format!("{rest:?}").hash(hash);
+}
+
 impl SessionConfiguration {
     fn editor_revision(&self, disk: &Disk) -> String {
         let mut hash = std::collections::hash_map::DefaultHasher::new();
-        format!("{:?}", disk).hash(&mut hash);
-        format!("{:?}", self.saved_config).hash(&mut hash);
+        disk.hash(&mut hash);
+        hash_configuration(&self.saved_config, &mut hash);
         let clients: BTreeMap<_, _> = self.runtime_config.iter().collect();
-        format!("{clients:?}").hash(&mut hash);
-        format!("{:?}", self.detached_runtime_config).hash(&mut hash);
+        clients.len().hash(&mut hash);
+        for (client, config) in clients {
+            client.hash(&mut hash);
+            hash_configuration(config, &mut hash);
+        }
+        self.detached_runtime_config.is_some().hash(&mut hash);
+        if let Some(config) = &self.detached_runtime_config {
+            hash_configuration(config, &mut hash);
+        }
         format!("{:?}", self.runners).hash(&mut hash);
         format!("{:?}", self.editor_overrides).hash(&mut hash);
         format!("{:016x}", hash.finish())
@@ -496,27 +513,33 @@ impl SessionMetaData {
         }))
     }
 
+    fn editor_disk(&self) -> Result<Disk, String> {
+        Disk::read(
+            self.config_file_path.as_deref(),
+            self.config_dir.as_deref(),
+            &self.config_search().map_err(|error| format!("{error:#}"))?,
+        )
+    }
+
+    pub(crate) fn configuration_revision(&self) -> Result<String, String> {
+        Ok(self
+            .session_configuration
+            .editor_revision(&self.editor_disk()?))
+    }
+
     pub(crate) fn inspect_configuration(
         &self,
         theme: Option<&str>,
     ) -> Result<ConfigurationSnapshot, String> {
-        let disk = Disk::read(
-            self.config_file_path.as_deref(),
-            self.config_dir.as_deref(),
-            &self.config_search().map_err(|error| format!("{error:#}"))?,
-        )?;
-        self.session_configuration.editor_snapshot(&disk, "", theme)
+        self.session_configuration
+            .editor_snapshot(&self.editor_disk()?, "", theme)
     }
 
     pub(crate) fn configuration_editor(
         &mut self,
         edit: Option<Edit>,
     ) -> Result<ConfigurationSnapshot, String> {
-        let disk = Disk::read(
-            self.config_file_path.as_deref(),
-            self.config_dir.as_deref(),
-            &self.config_search().map_err(|error| format!("{error:#}"))?,
-        )?;
+        let disk = self.editor_disk()?;
         let Some(edit) = edit else {
             return self.session_configuration.editor_snapshot(&disk, "", None);
         };
@@ -527,11 +550,7 @@ impl SessionMetaData {
             return self.preview_configuration_edit(&disk, edit);
         }
         let notice = self.apply_configuration_edit(&disk, edit, None, None)?;
-        let disk = Disk::read(
-            self.config_file_path.as_deref(),
-            self.config_dir.as_deref(),
-            &self.config_search().map_err(|error| format!("{error:#}"))?,
-        )?;
+        let disk = self.editor_disk()?;
         self.session_configuration
             .editor_snapshot(&disk, &notice, None)
     }

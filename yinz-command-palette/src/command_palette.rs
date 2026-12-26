@@ -26,7 +26,8 @@ use nucleo_matcher::{
     pattern::{AtomKind, CaseMatching, Normalization, Pattern},
     Matcher, Utf32Str,
 };
-use std::collections::VecDeque;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::{atomic::AtomicBool, Arc};
 use yinz_types::command_palette::Column;
 use yinz_types::keys::{BareKey, KeyModifier, KeyWithModifier};
@@ -176,7 +177,7 @@ struct PaletteFrame {
     agent_presentations: std::collections::BTreeMap<String, AgentPresentation>,
     description: String,
     columns: Vec<Column>,
-    table_cells: std::collections::BTreeMap<String, Vec<String>>,
+    table_cells: BTreeMap<String, Vec<String>>,
     column_fit: ColumnFit,
     /// The entry the last layout drew at the top, so that moving the highlight and clicking keep
     /// the rows still.
@@ -219,6 +220,10 @@ struct ColumnFit {
     cols: usize,
     /// The rows between the description and the footer of the largest page.
     room: usize,
+    /// Wrapped rows at the current inner width. Selection and scrolling only change which
+    /// lines are visible, so measuring the page and drawing it can share these.
+    width: usize,
+    lines: BTreeMap<String, Vec<MdLine>>,
 }
 
 /// What keeps Enter on the row the user saw while a provider replaces a view's rows.
@@ -320,7 +325,7 @@ struct LayoutMemo {
 impl PaletteFrame {
     /// Take the texts of the current rows into account for the widths of the columns.
     fn note_cells(&mut self) {
-        // The host takes a table away for a moment to build the next one.
+        self.column_fit.lines.clear();
         if self.columns.is_empty() {
             return;
         }
@@ -1272,11 +1277,10 @@ impl CommandPalette {
     }
 
     /// Table columns and each entry's cells; empty columns show a plain list.
-    pub fn set_table(
-        &mut self,
-        columns: Vec<Column>,
-        cells: std::collections::BTreeMap<String, Vec<String>>,
-    ) {
+    pub fn set_table(&mut self, columns: Vec<Column>, cells: BTreeMap<String, Vec<String>>) {
+        if self.frame.columns == columns && self.frame.table_cells == cells {
+            return;
+        }
         self.frame.columns = columns;
         self.frame.table_cells = cells;
         self.frame.note_cells();
@@ -2329,22 +2333,30 @@ impl CommandPalette {
             .collect()
     }
 
-    fn entry_lines(&self, index: usize, width: usize, max_lines: usize) -> Vec<MdLine> {
+    fn entry_lines(&self, index: usize, width: usize, max_lines: usize) -> Cow<'_, [MdLine]> {
         use unicode_width::UnicodeWidthStr;
         let entry = &self.frame.entries[self.frame.matches[index]];
         if !self.frame.columns.is_empty()
             && let Some(cells) = self.frame.table_cells.get(&entry.id)
         {
-            return self.table_lines(cells, width.saturating_sub(2), max_lines);
+            let fit = &self.frame.column_fit;
+            if fit.width == width
+                && let Some(lines) = fit.lines.get(&entry.id)
+                && lines.len() <= max_lines
+            {
+                return Cow::Borrowed(lines);
+            }
+            // A row cut off at the bottom needs a new ellipsis on its last visible line.
+            return Cow::Owned(self.table_lines(cells, width.saturating_sub(2), max_lines));
         }
         let shortcut = take_columns(&entry.shortcut, width.saturating_sub(3));
         let width = width.saturating_sub(shortcut.width() + usize::from(!shortcut.is_empty()));
         let width = width - width.saturating_sub(1).min(2);
         if width == 0 {
-            return vec![MdLine::blank()];
+            return Cow::Owned(vec![MdLine::blank()]);
         }
         if let Some(agent) = self.agent_presentation(index) {
-            return agent.lines(width, max_lines);
+            return Cow::Owned(agent.lines(width, max_lines));
         }
         let mut description = MdLine::blank();
         if !entry.description.is_empty() {
@@ -2380,7 +2392,7 @@ impl CommandPalette {
                 append(last, &description);
             }
         }
-        lines
+        Cow::Owned(lines)
     }
 
     fn agent_presentation(&self, index: usize) -> Option<&AgentPresentation> {
@@ -2760,11 +2772,15 @@ impl CommandPalette {
             return;
         }
         let (cols, max_rows, border) = self.bounds(surface);
-        let description = self
-            .description_lines(cols.saturating_sub(2 * border))
-            .len();
+        let width = cols.saturating_sub(2 * border);
+        let description = self.description_lines(width).len();
         let fit = &mut self.frame.column_fit;
-        fit.room = body_rows(max_rows, border).saturating_sub(description);
+        let room = body_rows(max_rows, border).saturating_sub(description);
+        if fit.room != room || fit.width != width {
+            fit.lines.clear();
+            fit.room = room;
+            fit.width = width;
+        }
         if fit.cols != cols {
             // Every column moves now, so only the rows on screen count. A column that has shown
             // a text still stays.
@@ -2773,6 +2789,15 @@ impl CommandPalette {
                 *widest = (*widest).min(1);
             }
             self.frame.note_cells();
+        }
+        if self.frame.column_fit.lines.is_empty() {
+            let cells = self.frame.table_cells.iter();
+            self.frame.column_fit.lines = cells
+                .map(|(id, cells)| {
+                    let lines = self.table_lines(cells, width.saturating_sub(2), usize::MAX);
+                    (id.clone(), lines)
+                })
+                .collect();
         }
     }
 

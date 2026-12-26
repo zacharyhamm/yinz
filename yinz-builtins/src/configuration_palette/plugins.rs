@@ -17,7 +17,7 @@ use crate::configuration_drafts::{key, Draft, DraftNode};
 use serde_json::{json, Value};
 use std::rc::Rc;
 use yinz_plugin_sdk::{
-    palette::{self, escape_literal, Choice, Field, Outcome, Response, Values},
+    palette::{self, escape_literal, Choice, Field, Response, Values},
     types::configuration::{ConfigurationSnapshot, Node},
     Error, Host,
 };
@@ -239,13 +239,14 @@ fn file_form(
 
 /// A list of the plugins that a section can take. `chosen` gets a name or a location.
 pub(super) fn pick(
+    host: &mut Host<'_>,
     title: &str,
     site: &Site,
     chosen: impl Fn(&mut Host<'_>, &str) -> Response + 'static,
-) -> Outcome {
+) -> Response {
     let (site, chosen, heading) = (site.clone(), Rc::new(chosen), title.to_owned());
-    table::list(title, "", COLUMNS, move |host, _| {
-        let opened = site.open(host, 0)?;
+    table::list(host, title, "", COLUMNS, move |host| {
+        let opened = site.listing(host)?;
         let snapshot = opened.draft.snapshot();
         let (title, picked) = (heading.clone(), chosen.clone());
         let help = "Choose a plugin that is not in this list.";
@@ -415,15 +416,16 @@ pub(super) fn changed_values(old: &Node, new: &Node) -> Option<&'static str> {
 }
 
 /// The plugin list.
-pub(super) fn page(site: &Site) -> Outcome {
+pub(super) fn page(host: &mut Host<'_>, site: &Site) -> Response {
     let opened = site.clone();
     table::list(
+        host,
         &site.title(&[]),
         site.section.help,
         COLUMNS,
-        move |host, request| {
+        move |host| {
             let site = opened.clone();
-            let opened = site.open(host, request.scope().view)?;
+            let opened = site.listing(host)?;
             let mut rows = site.commands(host, &opened)?;
             for (id, label, help, git) in [
                 (

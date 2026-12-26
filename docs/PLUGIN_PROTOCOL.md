@@ -371,6 +371,8 @@ interface CommandArgs {
   GetAgentProviders: undefined;
   GetCellPixelSize: undefined;
   GetClientTimezone: { client_id?: Integer };
+  /** Returns the current InspectConfiguration revision without the snapshot. */
+  GetConfigurationRevision: undefined;
   GetDisconnectTargets: undefined;
   GetFocusedPaneInfo: undefined;
   GetHttpSections: undefined;
@@ -675,6 +677,7 @@ interface CommandReplies {
   GetAgentProviders: AgentProvider[]; // Wire<"ReplyAgentProviders">
   GetCellPixelSize: { height: Integer; width: Integer } | null; // Wire<"ReplyCellPixelSize">
   GetClientTimezone: string | null;
+  GetConfigurationRevision: string;
   GetDisconnectTargets: Integer[];
   GetFocusedPaneInfo: { pane_id: Wire<"PaneId">; tab_id: Integer }; // Wire<"FocusedPaneInfo">
   GetHttpSections: Wire<"WebSection">[];

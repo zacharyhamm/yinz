@@ -27,7 +27,7 @@ use std::{cell::RefCell, rc::Rc};
 use yinz_plugin_sdk::{
     palette::{self, escape_literal, Field, Form, Outcome, Response, Values},
     types::configuration::{ConfigurationSnapshot, Destination, Node},
-    Error,
+    Error, Host,
 };
 
 /// More fields than this open from a list, one per page. The host takes no more on one form.
@@ -322,7 +322,7 @@ impl Pages {
         if let Place::At(id) = place
             && fields.len() > FORM_FIELDS
         {
-            return Ok(self.field_list(id, &title, up));
+            return self.field_list(id, &title, up);
         }
         let pages = self.clone();
         let mut form = form(&title, fields, move |_, request| {
@@ -333,9 +333,9 @@ impl Pages {
         show(form)
     }
 
-    fn field_list(&self, id: NodeId, title: &str, up: u64) -> Outcome {
+    fn field_list(&self, id: NodeId, title: &str, up: u64) -> Response {
         let (pages, heading) = (self.clone(), title.to_owned());
-        table::list(title, "", &[("Value", None, 1)], move |_, _| {
+        table::draft(title, "", &[("Value", None, 1)], move || {
             let (path, node) = pages.draft.entry(id)?;
             let values = Rc::new(pages.values(&path, &node)?);
             let rows = values.fields(&node)?.into_iter().map(|field| {
@@ -421,12 +421,13 @@ impl Pages {
 
     fn add_row(&self, id: NodeId, path: &[String], node: &Node) -> Option<Row> {
         let pages = self.clone();
-        let row = |label: &str, help: &str, run: fn(&Pages, NodeId, u64) -> Response| {
-            let pages = pages.clone();
-            Row::top("add", label, help, move |_, request| {
-                run(&pages, id, request.scope().view)
-            })
-        };
+        let row =
+            |label: &str, help: &str, run: fn(&Pages, &mut Host<'_>, NodeId, u64) -> Response| {
+                let pages = pages.clone();
+                Row::top("add", label, help, move |host, request| {
+                    run(&pages, host, id, request.scope().view)
+                })
+            };
         match kind(path) {
             Kind::MenuItem if node.name == "separator" => None,
             _ if holds_actions(path, node) => Some(row(
@@ -445,16 +446,16 @@ impl Pages {
         }
     }
 
-    fn add_action(&self, parent: NodeId, to: u64) -> Response {
+    fn add_action(&self, host: &mut Host<'_>, parent: NodeId, to: u64) -> Response {
         let (path, _) = self.draft.entry(parent)?;
         let title = format!("{} / choose an action", self.title(&path));
         let pages = self.clone();
-        Ok(pick_action(&title, &self.site, move |_, name| {
+        pick_action(host, &title, &self.site, move |_, name| {
             pages.new_entry(parent, &path, &bare(name), to)
-        }))
+        })
     }
 
-    fn add_entry(&self, parent: NodeId, to: u64) -> Response {
+    fn add_entry(&self, _: &mut Host<'_>, parent: NodeId, to: u64) -> Response {
         let (path, node) = self.draft.entry(parent)?;
         let templates = self.templates(&path, &node);
         if let [template] = &templates[..] {
@@ -462,23 +463,18 @@ impl Pages {
         }
         let title = format!("{} / choose an entry", self.title(&path));
         let pages = self.clone();
-        Ok(table::list(
-            &title,
-            "",
-            &[("Entry", None, 1)],
-            move |_, _| {
-                let rows = templates.iter().enumerate().map(|(index, template)| {
-                    let (pages, node, path) = (pages.clone(), template.node.clone(), path.clone());
-                    Row::entry(
-                        &format!("template:{index}"),
-                        &[&template.label],
-                        Searched::new(&template.label, &[&template.node.name], &[], ""),
-                        move |_, _| pages.new_entry(parent, &path, &node, to),
-                    )
-                });
-                Ok(rows.collect())
-            },
-        ))
+        table::draft(&title, "", &[("Entry", None, 1)], move || {
+            let rows = templates.iter().enumerate().map(|(index, template)| {
+                let (pages, node, path) = (pages.clone(), template.node.clone(), path.clone());
+                Row::entry(
+                    &format!("template:{index}"),
+                    &[&template.label],
+                    Searched::new(&template.label, &[&template.node.name], &[], ""),
+                    move |_, _| pages.new_entry(parent, &path, &node, to),
+                )
+            });
+            Ok(rows.collect())
+        })
     }
 
     /// Ask for the values of a new entry, if it has any.
@@ -736,12 +732,9 @@ pub(super) fn page(pages: &Pages, id: NodeId, up: u64) -> Response {
     };
     let shared = pages.clone();
     let columns = &[("Entry", Some(34), 2), ("Value", None, 2)];
-    Ok(table::list(
-        &pages.title(&path),
-        help,
-        columns,
-        move |_, _| shared.rows(id, up),
-    ))
+    table::draft(&pages.title(&path), help, columns, move || {
+        shared.rows(id, up)
+    })
 }
 
 /// Every change of the draft, with a button for each place that can take them.

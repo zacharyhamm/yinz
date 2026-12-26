@@ -25,9 +25,8 @@ fn columns() -> Vec<Column> {
     ]
 }
 
-/// Show `rows` as the host does, which clears a table before it sets the next one.
+/// Show `rows` as the host does.
 fn show(palette: &mut CommandPalette, columns: Vec<Column>, rows: &[[&str; 4]]) {
-    palette.set_table(vec![], Default::default());
     let cells = rows.iter().map(|row| {
         let cells = row[..columns.len()].iter().map(|cell| (*cell).to_owned());
         (row[0].to_owned(), cells.collect())
@@ -109,6 +108,26 @@ fn a_table_shows_its_title_and_explains_the_highlighted_row() {
     let shown = rendered_lines(&palette, &layout).join("\n");
     assert!(shown.contains("Explanation 0 says"), "{shown}");
     assert!(footer(&palette, &layout).contains("│1/60  "));
+}
+
+#[test]
+fn wrapped_table_rows_are_reused_until_their_cells_change() {
+    let wide = surface(120, 40);
+    let mut palette = table(&[["Pane frames", "Enabled", "Saved", LONGEST]]);
+    let layout = palette.layout(wide);
+    let width = layout.rect.cols - 2 * layout.border;
+    assert!(matches!(palette.entry_lines(0, width, 3), Cow::Borrowed(_)));
+    // Cutting off a wrapped row changes the last visible line.
+    assert!(palette.entry_lines(0, width, 1)[0].text.contains('…'));
+    show(
+        &mut palette,
+        columns(),
+        &[["Pane frames", "Disabled", "Saved", "New explanation"]],
+    );
+    let shown = text(&mut palette, wide);
+    assert!(shown.contains("New explanation"), "{shown}");
+    assert!(shown.contains("Disabled"), "{shown}");
+    assert!(!shown.contains("Always"), "{shown}");
 }
 
 #[test]

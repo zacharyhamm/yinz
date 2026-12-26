@@ -13,21 +13,23 @@ use super::{
 use crate::configuration_drafts::{key, Draft, DraftNode};
 use serde_json::json;
 use yinz_plugin_sdk::{
-    palette::{self, Outcome, Response, Values},
+    palette::{self, Response, Values},
     types::configuration::Node,
+    Host,
 };
 
 pub(super) const HIDDEN: &str = "(hidden)";
 
-pub(super) fn page(site: &Site) -> Outcome {
+pub(super) fn page(host: &mut Host<'_>, site: &Site) -> Response {
     let opened = site.clone();
     table::list(
+        host,
         &site.title(&[]),
         site.section.help,
         &[("Variable", Some(34), 2), ("Value", None, 2)],
-        move |host, request| {
+        move |host| {
             let site = &opened;
-            let opened = site.open(host, request.scope().view)?;
+            let opened = site.listing(host)?;
             let mut rows = site.commands(host, &opened)?;
             let add = site.clone();
             rows.push(Row::top(

@@ -27,7 +27,7 @@ use crate::{
 };
 use format::{clip, display, DETAIL_CHARS};
 use section::Kept;
-use std::{collections::BTreeMap, fmt::Display, rc::Rc};
+use std::{cell::RefCell, collections::BTreeMap, fmt::Display, rc::Rc};
 use yinz_plugin_sdk::{
     palette::{
         self, escape_literal, Choice, Field, Form, Input, Outcome, Page, Request, Response, Root,
@@ -69,8 +69,8 @@ impl Plugin for ConfigurationPalette {
 
     fn load(&mut self, _: BTreeMap<String, String>, host: &mut Host<'_>) {
         let kept = Kept::default();
-        let mut root = action("configuration", "Configuration…", move |_, _| {
-            Ok(home::home(&kept))
+        let mut root = action("configuration", "Configuration…", move |host, request| {
+            home::home(host, &request, &kept)
         });
         root.aliases = ALIASES.map(String::from).into();
         let root = Root::Static(vec![root]);
@@ -156,6 +156,42 @@ fn show(form: Form) -> Response {
 fn inspect(host: &mut Host<'_>) -> Result<Rc<ConfigurationSnapshot>, Error> {
     let command = PluginCommand::InspectConfiguration(None);
     host.call(command, configuration).map(Rc::new)
+}
+
+/// All clients share one inspection, with names only for the themes. A theme page keeps its
+/// own inspection with colors. Never cache previews or use them to answer a later inspection.
+#[derive(Default)]
+struct InspectionCache {
+    theme: Option<String>,
+    last: RefCell<Option<Rc<ConfigurationSnapshot>>>,
+}
+
+impl InspectionCache {
+    /// Check both the files and the session on refresh and activation, even for a cached page.
+    fn read(&self, host: &mut Host<'_>) -> Result<Rc<ConfigurationSnapshot>, Error> {
+        if let Some(snapshot) = self.last.borrow().as_ref() {
+            let revision = host.call(
+                PluginCommand::GetConfigurationRevision,
+                |reply| match reply {
+                    TypedReply::String(revision) => Some(revision),
+                    _ => None,
+                },
+            )?;
+            if snapshot.revision == revision {
+                return Ok(snapshot.clone());
+            }
+        }
+        let command = PluginCommand::InspectConfiguration(self.theme.clone());
+        let snapshot = Rc::new(host.call(command, configuration)?);
+        *self.last.borrow_mut() = Some(snapshot.clone());
+        Ok(snapshot)
+    }
+
+    /// Inspect again on the next refresh, so that a page does not keep what it built from a
+    /// refused preview. A preview also depends on plugin files, which have no part in the revision.
+    fn forget(&self) {
+        self.last.take();
+    }
 }
 
 fn send(host: &mut Host<'_>, edit: Edit) -> Result<ConfigurationSnapshot, Error> {

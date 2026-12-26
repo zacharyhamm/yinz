@@ -18,21 +18,23 @@ const EXPLANATIONS: [&str; 2] = ["What it does", "What it colors"];
 /// A header, its width or none for the column that takes the rest, and its most lines.
 pub(super) type Columns<'a> = &'a [(&'a str, Option<usize>, usize)];
 
-/// A list whose rows come from one reading while the user types. The host asks again with the
-/// same text to refresh the page, which reads again.
+/// Send the first rows with the page so that it opens at its full size. Keep searching
+/// that reading while the user types. The same query again asks for a refresh.
 pub(super) fn searched<T: 'static>(
     title: &str,
     description: &str,
     columns: Columns<'_>,
-    read: impl Fn(&mut Host<'_>, &Request) -> Result<T, Error> + 'static,
+    initial: Rc<T>,
+    read: impl Fn(&mut Host<'_>, &Request, Option<Rc<T>>) -> Result<Rc<T>, Error> + 'static,
     rows: impl Fn(&Rc<T>, &Query) -> Vec<Choice> + 'static,
 ) -> Outcome {
-    let shown: RefCell<Option<(String, Rc<T>)>> = RefCell::default();
+    let actions = rows(&initial, &Query::new(""));
+    let shown = RefCell::new(Some((String::new(), initial)));
     let source = Source::new(move |host, request| {
         let last = shown.borrow_mut().take();
-        let reading = match last.filter(|(query, _)| *query != request.query) {
-            Some((_, reading)) => reading,
-            None => Rc::new(read(host, &request).map_err(Error::into_user)?),
+        let reading = match last {
+            Some((query, reading)) if query != request.query => reading,
+            last => read(host, &request, last.map(|(_, data)| data)).map_err(Error::into_user)?,
         };
         let rows = rows(&reading, &Query::new(&request.query));
         *shown.borrow_mut() = Some((request.query, reading));
@@ -48,6 +50,7 @@ pub(super) fn searched<T: 'static>(
         title: display(title),
         description: description.into(),
         columns: columns.collect(),
+        actions,
         source: Some(source),
         ..Default::default()
     }))
@@ -146,41 +149,83 @@ impl Row {
     }
 }
 
-/// A list of commands and entries. The commands stay in reach however many entries there are.
+/// A list that reads the configuration when it opens and on refresh.
 pub(super) fn list(
+    host: &mut Host<'_>,
     title: &str,
     description: &str,
     columns: Columns<'_>,
-    read: impl Fn(&mut Host<'_>, &Request) -> Result<Vec<Row>, Error> + 'static,
+    read: impl Fn(&mut Host<'_>) -> Result<Vec<Row>, Error> + 'static,
+) -> Response {
+    Ok(list_with_rows(
+        title,
+        description,
+        columns,
+        read(host)?,
+        read,
+    ))
+}
+
+/// The advanced editor reads its own draft without asking the host.
+pub(super) fn draft(
+    title: &str,
+    description: &str,
+    columns: Columns<'_>,
+    read: impl Fn() -> Result<Vec<Row>, Error> + 'static,
+) -> Response {
+    Ok(list_with_rows(
+        title,
+        description,
+        columns,
+        read()?,
+        move |_| read(),
+    ))
+}
+
+/// The commands stay in reach however many entries there are.
+fn list_with_rows(
+    title: &str,
+    description: &str,
+    columns: Columns<'_>,
+    initial: Vec<Row>,
+    read: impl Fn(&mut Host<'_>) -> Result<Vec<Row>, Error> + 'static,
 ) -> Outcome {
     let width = columns.len();
-    let read = move |host: &mut Host<'_>, request: &Request| {
-        let mut rows = read(host, request)?;
+    let prepare = move |mut rows: Vec<Row>| {
         for cells in rows.iter_mut().filter_map(|row| row.choice.cells.as_mut()) {
             cells.resize(width.max(cells.len()), String::new());
         }
-        Ok(rows)
+        Rc::new(rows)
     };
-    searched(title, description, columns, read, |rows, query| {
-        if !query.is_empty() {
-            let ranked = rows.iter().enumerate();
-            let ranked =
-                ranked.filter_map(|(index, row)| Some((query.rank(&row.searched)?, index)));
-            let mut found: Vec<_> = ranked.collect();
-            found.sort_unstable();
-            return limited(found, RESULTS, |(_, index)| rows[index].choice.clone());
-        }
-        let all = |place| rows.iter().filter(move |row| row.place == place);
-        let entries: Vec<_> = all(Place::Entry).chain(all(Place::Removed)).collect();
-        let commands = all(Place::Top).count() + all(Place::Bottom).count();
-        let entries = limited(entries, RESULTS - commands.min(RESULTS), |row| {
-            row.choice.clone()
-        });
-        let choice = |row: &Row| row.choice.clone();
-        all(Place::Top)
-            .map(choice)
-            .chain(entries)
-            .chain(all(Place::Bottom).map(choice))
-            .collect()
-    })
+    let refresh =
+        move |host: &mut Host<'_>, _: &Request, _: Option<Rc<Vec<Row>>>| read(host).map(prepare);
+    searched(
+        title,
+        description,
+        columns,
+        prepare(initial),
+        refresh,
+        |rows, query| {
+            if !query.is_empty() {
+                let ranked = rows.iter().enumerate();
+                let ranked =
+                    ranked.filter_map(|(index, row)| Some((query.rank(&row.searched)?, index)));
+                let mut found: Vec<_> = ranked.collect();
+                found.sort_unstable();
+                return limited(found, RESULTS, |(_, index)| rows[index].choice.clone());
+            }
+            let all = |place| rows.iter().filter(move |row| row.place == place);
+            let entries: Vec<_> = all(Place::Entry).chain(all(Place::Removed)).collect();
+            let commands = all(Place::Top).count() + all(Place::Bottom).count();
+            let entries = limited(entries, RESULTS - commands.min(RESULTS), |row| {
+                row.choice.clone()
+            });
+            let choice = |row: &Row| row.choice.clone();
+            all(Place::Top)
+                .map(choice)
+                .chain(entries)
+                .chain(all(Place::Bottom).map(choice))
+                .collect()
+        },
+    )
 }

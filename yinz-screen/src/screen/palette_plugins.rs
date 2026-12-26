@@ -239,7 +239,14 @@ impl CommandPaletteState {
         if self.agents.owns_view(self.widget.view()) {
             return;
         }
-        self.widget.set_table(vec![], Default::default());
+        // A live source can replace its handles without changing any of the displayed cells.
+        // Keep the table in place so the widget can reuse its wrapped rows in that case.
+        let nested = self.plugins.views.get(&self.widget.view());
+        if self.plugins.launch.is_some()
+            || !matches!(nested.map(|view| &view.display), Some(View::Actions { .. }))
+        {
+            self.widget.set_table(vec![], Default::default());
+        }
         if let Some(launch) = &self.plugins.launch {
             let status = launch.failure.clone();
             self.widget.set_sections(vec![PluginSection {
@@ -250,7 +257,7 @@ impl CommandPaletteState {
             }]);
             return;
         }
-        if let Some(nested) = self.plugins.views.get(&self.widget.view()) {
+        if let Some(nested) = nested {
             if let View::Actions {
                 title,
                 actions,

@@ -3679,6 +3679,12 @@ fn run_server(
                         session.change_mode_for_all_clients(input_mode)
                     })?;
                 },
+                ServerInstruction::GetConfigurationRevision(reply) => {
+                    let result =
+                        with_session(&session_data, SessionMetaData::configuration_revision)?
+                            .unwrap_or_else(|| Err("Session is unavailable".into()));
+                    let _ = reply.send(result);
+                },
                 ServerInstruction::ConfigurationEditor { edit, theme, reply } => {
                     edit_configuration(
                         edit,

@@ -2889,6 +2889,39 @@ fn session_palette_disconnect_targets_preserve_watchers() {
     host.quit();
 }
 
+#[test]
+fn configuration_palette_opens_categories_with_their_rows() {
+    let config_dir = tempfile::tempdir().unwrap();
+    let mut yinz = TestRunner::new(TERMINAL_SIZE)
+        .with_config_dir(config_dir.path().into())
+        .with_config("pane_animations false\npane_frames true\npane_frame_style \"full\"\n")
+        .with_layout(LayoutInfo::Stringified("layout { pane; }".into()))
+        .start_with_plugin_server(SHELL);
+    yinz.wait_until("shell ready", |screen| screen.contains("$"));
+    client_palette_query(yinz.main_client(), "Configuration");
+    yinz.wait_until("configuration home page", |screen| {
+        screen.contains("› Appearance")
+    });
+    yinz.send_stdin(b"\x1b[B");
+    yinz.wait_until("Keyboard highlighted", |screen| {
+        screen.contains("› Keyboard")
+    });
+    let start = yinz.raw_bytes().len();
+    yinz.send_stdin(&keys::ENTER);
+    yinz.wait_until("key bindings highlighted", |screen| {
+        screen.contains("› Key bindings")
+    });
+    yinz.send_stdin(&keys::ENTER);
+    yinz.wait_until("key binding modes", |screen| {
+        screen.contains("When it is active")
+    });
+    // A temporary empty page makes the menu shrink and grow again during navigation.
+    for (_, screen) in yinz.frames_after(start) {
+        assert!(!screen.contains("Loading…"));
+    }
+    yinz.quit();
+}
+
 /// Search the configuration home page and open the page of a setting.
 fn open_setting(yinz: &yinz_integration_tests::TestClient, label: &str) {
     client_palette_query(yinz, "Configuration");

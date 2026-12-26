@@ -110,6 +110,9 @@ impl Opened {
             },
         );
         // Without an answer there is nothing to offer.
+        if below.is_err() {
+            self.site.kept.inspection.forget();
+        }
         let below = below.as_ref();
         let below = below.map_or(now, |below| listed(below, SAVED, REPEATS));
         let origins = self.site.kept.origins.borrow();

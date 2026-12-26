@@ -569,6 +569,7 @@ fn a_row_never_opens_another_background_entry_for_the_same_plugin() {
     editor.look();
     let row = editor.handle("plugin:2:yinz:link");
     editor.state = with("load_plugins", vec![y.clone(), z.clone()]);
+    editor.state.revision.push('+');
     editor.execute(&row, None).unwrap();
     assert_eq!(editor.field("options")["initialValue"], "example y");
 
@@ -576,6 +577,7 @@ fn a_row_never_opens_another_background_entry_for_the_same_plugin() {
     editor.look();
     let row = editor.handle("plugin:2:yinz:link");
     editor.state = with("load_plugins", vec![x.clone()]);
+    editor.state.revision.push('+');
     let error = editor.execute(&row, None).unwrap_err();
     assert_eq!(error, "The entry is no longer there");
 
@@ -584,6 +586,7 @@ fn a_row_never_opens_another_background_entry_for_the_same_plugin() {
     editor.look();
     let row = editor.handle("plugin:yinz:link");
     editor.state = with("load_plugins", vec![z]);
+    editor.state.revision.push('+');
     editor.execute(&row, None).unwrap();
     assert_eq!(editor.field("options")["initialValue"], "example z");
 }
@@ -715,8 +718,7 @@ fn one_of_several_background_entries_is_removed_and_restored() {
         // The search of the first page finds it too.
         let mut editor = background(&[&x, &y]);
         remove_row(&mut editor, "plugin:2:yinz:link", button);
-        let mut home = Editor::start(editor.state.clone());
-        home.file.clone_from(&editor.file);
+        let mut home = Editor::start_with_file(editor.state.clone(), editor.file.clone());
         home.search("removed");
         assert_eq!(home.table().len(), 1);
         assert!(home.table()[0][0].ends_with("link (example y)"));
@@ -725,6 +727,22 @@ fn one_of_several_background_entries_is_removed_and_restored() {
         home.submit(json!({}));
         assert_eq!(entries(&home), [x.clone(), y.clone()]);
     }
+}
+
+/// The host refuses every preview while the file of a background plugin is missing. The file is
+/// not part of the revision.
+#[test]
+fn a_refused_look_at_removed_entries_is_tried_again() {
+    let [x, y] = ["x", "y"].map(|value| link(&[("example", value)]));
+    let mut editor = background(&[&x, &y]);
+    remove_row(&mut editor, "plugin:2:yinz:link", PERMANENT);
+    let mut home = Editor::start_with_file(editor.state.clone(), editor.file.clone());
+    home.state.revision.push('+');
+    home.refusals = ["Failed to resolve plugin".into()].into();
+    home.search("");
+    assert!(home.refusals.is_empty());
+    assert_eq!(home.search("removed"), [""; 0]);
+    assert_eq!(home.search("removed").len(), 1);
 }
 
 /// Two removed entries for one plugin have a row each, and one comes back without the other.
@@ -752,8 +770,7 @@ fn removed_background_entries_for_one_plugin_have_their_own_rows() {
         editor.written();
         assert_eq!(entries(&editor), [x.clone(), z.clone()]);
         assert_eq!(removed(&mut editor), ["link (example y)"]);
-        let mut home = Editor::start(editor.state.clone());
-        home.file.clone_from(&editor.file);
+        let mut home = Editor::start_with_file(editor.state.clone(), editor.file.clone());
         home.search("removed");
         assert_eq!(home.table().len(), 1);
     }
@@ -1886,6 +1903,7 @@ fn the_question_before_a_reset_lists_the_changes() {
     editor.state.overrides.clear();
     let saved = editor.state.saved.clone();
     editor.state.clients.insert("1".into(), saved);
+    editor.state.revision.push('+');
     editor.choose("forget-all");
     assert_eq!(editor.description(), "This changes no values.");
     editor.esc();

@@ -347,6 +347,7 @@ fn plugin_options_need_their_plugin_and_other_settings_a_value() {
     let odd = node("odd_one", vec![json!(false)], vec![]);
     editor.state.saved.push(odd.clone());
     editor.state.clients.get_mut("1").unwrap().push(odd);
+    editor.state.revision.push('+');
     editor.back(&home);
     editor.choose(&format!("category:{OTHER}"));
     assert_eq!(editor.search(""), ["odd_one"]);
@@ -491,7 +492,7 @@ fn a_long_result_says_how_many_it_leaves_out() {
 }
 
 #[test]
-fn typing_reuses_one_inspection_and_a_refresh_takes_a_new_one() {
+fn typing_and_browsing_reuse_one_inspection_until_the_revision_changes() {
     let mut editor = Editor::start(full());
     let inspections = |editor: &Editor| {
         let commands = editor.script.iter();
@@ -499,12 +500,30 @@ fn typing_reuses_one_inspection_and_a_refresh_takes_a_new_one() {
             .filter(|(command, _)| command.get("InspectConfiguration").is_some())
             .count()
     };
+    let initial = &editor.view["actions"];
+    assert!(initial
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|row| row["id"] == "category:Mouse"));
     editor.search("");
     assert_eq!(inspections(&editor), 1);
+    let before_typing = editor.script.len();
     for query in ["m", "mo", "mouse"] {
         editor.search(query);
     }
     assert_eq!(inspections(&editor), 1);
+    assert!(!editor.script[before_typing..]
+        .iter()
+        .any(|(command, _)| command == "GetConfigurationRevision"));
+    editor.search("mouse");
+    editor.choose("category:Mouse");
+    assert_eq!(editor.view["actions"][0]["id"], "mouse_mode");
+    editor.choose("mouse_mode");
+    editor.esc();
+    editor.esc();
+    assert_eq!(inspections(&editor), 1);
+    editor.state.revision.push('+');
     let setting = &mut editor.state.catalog[0];
     setting.label = "Mouse input".into();
     editor.search("mouse");

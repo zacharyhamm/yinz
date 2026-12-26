@@ -5776,6 +5776,9 @@
         "GetClientTimezone": {
           "$ref": "#/definitions/ReplyNullableString"
         },
+        "GetConfigurationRevision": {
+          "$ref": "#/definitions/ReplyString"
+        },
         "GetDisconnectTargets": {
           "$ref": "#/definitions/ReplyClients"
         },
@@ -20633,6 +20636,10 @@
             "GetLocalTime"
           ],
           "type": "object"
+        },
+        {
+          "const": "GetConfigurationRevision",
+          "type": "string"
         }
       ]
     },

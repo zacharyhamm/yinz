@@ -42,21 +42,26 @@ impl Pages {
         let edits = Rc::new(RefCell::new(vec![]));
         let mut harness = Harness::start(ConfigurationPalette, parent()).unwrap();
         let (answering, written) = (host.clone(), edits.clone());
+        // Tests drain the edit log between writes. The revision must keep advancing.
+        let version = std::cell::Cell::new(0);
         harness.respond_with(move |command| {
-            let revision = |state: ConfigurationSnapshot| ConfigurationSnapshot {
-                revision: format!("revision {}", written.borrow().len()),
+            let revision = || format!("revision {}", version.get());
+            let current = |state: ConfigurationSnapshot| ConfigurationSnapshot {
+                revision: revision(),
                 ..state
             };
             let state =
-                |theme: Option<&str>| Ok(json!(revision(answering.borrow().inspect_theme(theme))));
+                |theme: Option<&str>| Ok(json!(current(answering.borrow().inspect_theme(theme))));
             match command {
+                PluginCommand::GetConfigurationRevision => Ok(json!(revision())),
                 PluginCommand::InspectConfiguration(theme) => state(theme.as_deref()),
                 PluginCommand::EditConfiguration(edit) => {
                     let (_, after, _) = answering.borrow().try_stage(edit)?;
                     if edit.preview {
-                        return Ok(json!(revision(after)));
+                        return Ok(json!(current(after)));
                     }
                     answering.borrow_mut().write(edit);
+                    version.set(version.get() + 1);
                     written.borrow_mut().push(edit.clone());
                     state(None)
                 },

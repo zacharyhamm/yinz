@@ -319,6 +319,9 @@ pub(crate) fn tables(document: &Value) -> Result<[String; 3]> {
     let mut results = String::from("interface CommandReplies {\n");
     for (tag, body) in commands {
         match tag {
+            "GetConfigurationRevision" => args.push_str(
+                "  /** Returns the current InspectConfiguration revision without the snapshot. */\n",
+            ),
             "InspectConfiguration" => args.push_str(
                 "  /** Pass a theme name to load its fields; null returns searchable theme names. */\n",
             ),

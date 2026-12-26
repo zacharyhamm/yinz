@@ -51,7 +51,7 @@ fn command_forms() {
         command(&json!({&name:{"unexpected":42}}), open);
         command(&json!({&name: null,"extra":true}), false);
     }
-    assert_eq!(count, 60);
+    assert_eq!(count, 61);
     for value in [
         json!("Unknown"),
         json!({"Unknown":null}),

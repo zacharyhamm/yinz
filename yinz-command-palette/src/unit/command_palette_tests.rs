@@ -3551,7 +3551,7 @@ fn table_columns_align_wrap_and_ellipsis_at_terminal_widths() {
         let lines = palette.entry_lines(0, width, 3);
         assert!(!lines.is_empty());
         assert!(lines.len() <= 3);
-        for line in &lines {
+        for line in lines.iter() {
             assert!(
                 line.text.width() <= width.saturating_sub(2),
                 "width {width}: {:?}",

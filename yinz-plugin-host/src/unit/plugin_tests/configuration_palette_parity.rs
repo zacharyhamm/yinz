@@ -31,6 +31,7 @@ struct Step {
     reply: Value,
     /// Whether it read the configuration.
     inspected: bool,
+    checked_revision: bool,
     edits: Vec<Value>,
 }
 
@@ -39,6 +40,7 @@ impl Step {
         let mut step = Self {
             reply: Value::Null,
             inspected: false,
+            checked_revision: false,
             edits: vec![],
         };
         for command in commands {
@@ -51,6 +53,7 @@ impl Step {
                 step.edits.push(json!(edit));
             } else {
                 step.inspected |= command.get("InspectConfiguration").is_some();
+                step.checked_revision |= command == "GetConfigurationRevision";
             }
         }
         step
@@ -83,6 +86,7 @@ impl Replay {
         recording.commands.clear();
         let mut plugin = Harness::start(ConfigurationPalette, parent()).unwrap();
         plugin.respond_with(move |command| match command {
+            PluginCommand::GetConfigurationRevision => Ok(snapshot["revision"].clone()),
             PluginCommand::InspectConfiguration(_) | PluginCommand::EditConfiguration(_) => {
                 Ok(snapshot.clone())
             },
@@ -156,13 +160,15 @@ fn configuration_palette_deno_rust_parity() {
     let handles = [&old.row()["handle"], &new.row()["handle"]];
     let [old, new] = replay.execute(0, Value::Null, handles);
     assert_eq!(new.reply["view"]["title"], old.reply["view"]["title"]);
+    // The new page has its initial rows already and searches that inspection.
+    assert!(new.inspected);
     let sources = [&old.reply["view"]["source"], &new.reply["view"]["source"]];
     let [old, new] = replay.discover(1, "mouse_mode", sources);
-    assert!(old.inspected && new.inspected);
+    assert!(old.inspected && !new.inspected);
     assert_eq!(new.row()["id"], old.row()["id"]);
     let handles = [&old.row()["handle"], &new.row()["handle"]];
     let [old, new] = replay.execute(1, Value::Null, handles);
-    assert!(old.inspected && new.inspected);
+    assert!(old.inspected && new.checked_revision && !new.inspected);
     let current = |step: &Step| {
         let field = &step.reply["view"]["fields"][0];
         ["type", "id", "initialValue"].map(|part| field[part].clone())

@@ -121,13 +121,17 @@ struct Open {
 impl Editor {
     /// Open the Configuration list.
     fn start(state: ConfigurationSnapshot) -> Self {
+        Self::start_with_file(state, vec![])
+    }
+
+    fn start_with_file(state: ConfigurationSnapshot, file: Vec<Node>) -> Self {
         let mut editor = Self {
             steps: vec![],
             script: vec![],
             state,
             preview: None,
             refusals: VecDeque::new(),
-            file: vec![],
+            file,
             later: vec![],
             respell: |_| {},
             moving: false,
@@ -193,6 +197,9 @@ impl Editor {
     }
 
     fn answer(&mut self, command: &Value) -> Result<Value, String> {
+        if command == "GetConfigurationRevision" {
+            return Ok(json!(self.state.revision));
+        }
         let snapshot = |state: &ConfigurationSnapshot| Ok(json!(state));
         let Some(edit) = command.get("EditConfiguration") else {
             return match command.get("InspectConfiguration") {

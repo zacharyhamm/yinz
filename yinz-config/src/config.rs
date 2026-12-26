@@ -2815,7 +2815,7 @@ pub async fn watch_layout_dir_changes<F, Fut>(
         }
     }
 }
-fn configured_layout_dir(
+pub(crate) fn configured_layout_dir(
     cli_config_options: Option<&Options>,
     config: &Config,
     config_dir: Option<PathBuf>,

@@ -16,6 +16,7 @@ use super::{
     table::{self, Row},
     text::{named, Named},
     write::{back, destination_form, NO_CHANGE},
+    InspectionCache,
 };
 use crate::configuration_drafts::{theme_names, Draft, Inspection};
 use serde_json::{json, Value};
@@ -192,9 +193,10 @@ pub(super) fn uses(nodes: &[Node], theme: &str) -> String {
     used(nodes, theme).join(", ")
 }
 
-pub(super) fn page(site: &Site) -> Outcome {
+pub(super) fn page(host: &mut Host<'_>, site: &Site) -> Response {
     let opened = site.clone();
     table::list(
+        host,
         &site.title(&[]),
         site.section.help,
         &[
@@ -202,14 +204,17 @@ pub(super) fn page(site: &Site) -> Outcome {
             ("Used as", Some(24), 2),
             ("Changed", Some(8), 1),
         ],
-        move |host, request| {
+        move |host| {
             let site = &opened;
-            let opened = site.open(host, request.scope().view)?;
+            let opened = site.listing(host)?;
             let add = site.clone();
             let help = "Start from the colors of another theme.";
-            let mut rows = vec![Row::top("add", "Add theme…", help, move |_, request| {
-                Ok(pick_base(&add, request.scope().view))
-            })];
+            let mut rows = vec![Row::top(
+                "add",
+                "Add theme…",
+                help,
+                move |host, request| pick_base(host, &add, request.scope().view),
+            )];
             if !named_in(session_edits(opened.draft.snapshot())).is_empty() {
                 let help = "Save every theme as the session has it now.";
                 rows.push(keep_row(site, None, help));
@@ -218,7 +223,7 @@ pub(super) fn page(site: &Site) -> Outcome {
             rows.extend(opened.removed_rows(host));
             rows.extend(theme_rows(&opened, 3, |site, name| {
                 let site = site.clone();
-                Box::new(move |_, request| Ok(theme_page(&site, &name, request.scope().view)))
+                Box::new(move |host, request| theme_page(host, &site, &name, request.scope().view))
             }));
             Ok(rows)
         },
@@ -254,14 +259,15 @@ fn theme_rows(opened: &Opened, columns: usize, run: impl Fn(&Site, String) -> Ru
     rows.collect()
 }
 
-fn pick_base(site: &Site, to: u64) -> Outcome {
+fn pick_base(host: &mut Host<'_>, site: &Site, to: u64) -> Response {
     let opened = site.clone();
     table::list(
+        host,
         &site.title(&["choose a theme to start from"]),
         "",
         &[("Theme", None, 1)],
-        move |host, _| {
-            let opened = opened.open(host, 0)?;
+        move |host| {
+            let opened = opened.listing(host)?;
             Ok(theme_rows(&opened, 1, |site, base| {
                 let site = site.clone();
                 Box::new(move |_, _| new_form(&site, &base, to))
@@ -384,8 +390,8 @@ fn use_row(site: &Site, theme: &str, nodes: &[Node]) -> Option<Row> {
         "Use this theme…",
         help,
         move |host, request| {
-            let draft =
-                Draft::open(super::inspect(host)?, &site.client, "theme").map_err(message)?;
+            let draft = Draft::open(site.kept.inspection.read(host)?, &site.client, "theme")
+                .map_err(message)?;
             let mut form = setting_form(&draft, &site.client, request.scope().view)?;
             for field in &mut form.fields {
                 if let Field::Choice {
@@ -404,9 +410,14 @@ fn use_row(site: &Site, theme: &str, nodes: &[Node]) -> Option<Row> {
 }
 
 /// The parts of one theme. `list` is the page to go back to if the theme is removed.
-pub(super) fn theme_page(site: &Site, theme: &str, list: u64) -> Outcome {
+pub(super) fn theme_page(host: &mut Host<'_>, site: &Site, theme: &str, list: u64) -> Response {
     let (opened, name) = (site.clone(), theme.to_owned());
+    let colors = Rc::new(InspectionCache {
+        theme: Some(name.clone()),
+        ..Default::default()
+    });
     table::list(
+        host,
         &site.title(&[theme]),
         "",
         &[
@@ -414,8 +425,8 @@ pub(super) fn theme_page(site: &Site, theme: &str, list: u64) -> Outcome {
             ("Colors", Some(30), 2),
             ("What it colors", None, 3),
         ],
-        move |host, _| {
-            let snapshot = Rc::new(inspect(host, &name)?);
+        move |host| {
+            let snapshot = colors.read(host)?;
             let theme = find(&snapshot, &opened.client, &name);
             let theme = theme.ok_or_else(|| message(format!("The theme {name} is gone")))?;
             let used = use_row(&opened, &name, nodes(&snapshot, &opened.client));
@@ -427,12 +438,13 @@ pub(super) fn theme_page(site: &Site, theme: &str, list: u64) -> Outcome {
                 }
                 let shown = summary(part.name, node.as_ref());
                 let (site, theme) = (opened.clone(), name.clone());
+                let colors = colors.clone();
                 rows.push(Row::entry(
                     part.name,
                     &[part.label, &shown, part.help],
                     Searched::new(part.label, &[part.name], &[&shown], part.help),
                     move |host, request| {
-                        let snapshot = inspect(host, &theme)?;
+                        let snapshot = colors.read(host)?;
                         part_form(&site, &snapshot, &theme, part, request.scope().view)
                     },
                 ));
@@ -991,22 +1003,25 @@ impl Write {
         Some(theme)
     }
 
-    fn done(&self, text: &str) -> Response {
-        let page = (self.part.is_none() && self.new.is_some())
-            .then(|| theme_page(&self.site, &self.theme, self.list));
-        Ok(match (back(self.to, text), page) {
-            (
-                Outcome::Return {
-                    to, notification, ..
+    fn done(&self, host: &mut Host<'_>, text: &str) -> Response {
+        let mut outcome = back(self.to, text);
+        if self.part.is_none()
+            && self.new.is_some()
+            && let Outcome::Return { view, .. } = &mut outcome
+        {
+            // Adding the theme succeeded even if another change prevents opening its page.
+            match theme_page(host, &self.site, &self.theme, self.list) {
+                Ok(Outcome::View(page)) => *view = Some(page),
+                Err(error) => {
+                    return Ok(back(
+                        self.to,
+                        &format!("{text}. Could not open the theme. {error}"),
+                    ))
                 },
-                Some(Outcome::View(view)),
-            ) => Outcome::Return {
-                to,
-                notification,
-                view: Some(view),
-            },
-            (outcome, _) => outcome,
-        })
+                _ => {},
+            }
+        }
+        Ok(outcome)
     }
 
     /// `replace` is whether the user agreed to replace values that are not those of the page.
@@ -1025,7 +1040,7 @@ impl Write {
                 let mut clients = snapshot.clients.values();
                 let held = clients.all(|nodes| holds(nodes)) && (!saves || holds(&snapshot.saved));
                 if held && whole.is_none() {
-                    return self.done(NO_CHANGE);
+                    return self.done(host, NO_CHANGE);
                 }
                 if now != self.old && now != self.new {
                     return show(self.ask(part, now.as_ref()));
@@ -1103,10 +1118,10 @@ impl Write {
                 Destination::Session => "session change undone",
                 Destination::Permanent => "saved change forgotten",
             };
-            return self.done(&format!("{of}{} ({done})", self.theme));
+            return self.done(host, &format!("{of}{} ({done})", self.theme));
         };
         if self.destination == Destination::Session {
-            return self.done(&format!("{text} (this session)"));
+            return self.done(host, &format!("{text} (this session)"));
         }
         let end = if kept(&inspect(host, &self.theme)?.saved, patch) {
             ""
@@ -1118,6 +1133,6 @@ impl Write {
         } else {
             " (saved)"
         };
-        self.done(&format!("{text}{place}{end}"))
+        self.done(host, &format!("{text}{place}{end}"))
     }
 }
