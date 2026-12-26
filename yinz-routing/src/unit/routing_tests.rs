@@ -33,7 +33,7 @@ fn actions_without_completion_owners_do_not_wait_for_timeout() {
             None,
             None,
             true,
-            true,
+            ActionCaller::Interactive,
         )
         .unwrap();
         // Timing is the regression: these local no-op/dispatch paths used to wait a full second.
@@ -131,7 +131,7 @@ fn keybind_pipe_forwards_in_place_intent_and_explicit_targets() {
             None,
             None,
             true,
-            true, // is_client_input
+            ActionCaller::Interactive,
         );
         result.unwrap();
         assert!(screen_rx.try_recv().is_err());
@@ -182,7 +182,7 @@ fn cli_pipe_eof_requires_a_previous_message_on_the_same_connection() {
                 Some(&mut seen),
                 None,
                 true,
-                true, // is_client_input
+                ActionCaller::Cli,
             )
             .unwrap();
             let (
@@ -282,7 +282,7 @@ fn a_suppressed_action_tells_the_plugins_nothing_about_the_input() {
             None,
             None,
             leaves_clipboard_message,
-            true, // is_client_input
+            ActionCaller::Interactive,
         );
         let mut events = Vec::new();
         while let Ok((instruction, _ctx)) = rx.try_recv() {
@@ -367,7 +367,7 @@ fn a_keybind_pipe_opened_in_place_carries_the_intent_without_a_pane_id() {
         None,
         None,
         false,
-        true, // is_client_input
+        ActionCaller::Interactive,
     )
     .unwrap();
     let placement = responder.join().unwrap();
@@ -660,7 +660,7 @@ fn legacy_scheme_layout_alias_refused_before_dispatch() {
         None,
         None,
         false,
-        true,
+        ActionCaller::Interactive,
     )
     .unwrap();
     let result = result.unwrap();
@@ -710,7 +710,7 @@ fn a_blocking_pane_without_an_exit_status_still_ends_its_clients_wait() {
                 None,
                 Some(Box::new(transport)),
                 false,
-                true,
+                ActionCaller::Cli,
             )
             .unwrap()
         });
@@ -738,10 +738,11 @@ fn a_blocking_pane_without_an_exit_status_still_ends_its_clients_wait() {
     }
 }
 
-/// The first terminal of a new tab can be waited for as well, but the CLI reads that answer only up
-/// to the ID. A layout of several tabs is one action for each on a single connection: whatever
+/// A terminal of a new tab can be waited for as well, but a CLI up to 0.1.3 reads that answer only
+/// up to the ID. A layout of several tabs is one action for each on a single connection: whatever
 /// follows the ID is read as the answer for the next tab, and an `Exit` ends the command there. A
-/// command without an exit status must not add one.
+/// command without an exit status must not add one, for the sake of those clients. Later ones stop
+/// at the unblock that follows.
 #[test]
 fn a_blocking_new_tab_is_sent_an_exit_only_for_an_exit_status() {
     use yinz_ipc::ipc::{ExitReason, ServerToClientMsg};
@@ -779,7 +780,7 @@ fn a_blocking_new_tab_is_sent_an_exit_only_for_an_exit_status() {
                 None,
                 Some(Box::new(transport)),
                 false,
-                true,
+                ActionCaller::Cli,
             )
             .unwrap()
         });
@@ -805,4 +806,247 @@ fn a_blocking_new_tab_is_sent_an_exit_only_for_an_exit_status() {
         }));
         assert_eq!(*client.0.lock().unwrap(), expected);
     }
+}
+
+/// An action that is not confirmed in time has no answer yet. The CLI treats the router's unblock
+/// as success, so it must be told that the outcome is unknown, or kept waiting for the answer.
+#[test]
+fn a_cli_action_that_is_not_confirmed_in_time_is_not_reported_as_done() {
+    use yinz_bus::route::NotificationEnd;
+    use yinz_ipc::ipc::ServerToClientMsg;
+
+    let mut routes = vec![];
+    for action in [
+        Action::DumpLayout,
+        Action::ListClients,
+        new_tab(None),
+        Action::ToggleTab,
+    ] {
+        let name = action.to_string();
+        let (screen_tx, screen_rx) = yinz_runtime::channels::unbounded();
+        let (done_tx, done_rx) = yinz_runtime::channels::unbounded();
+        let client = RecordingClient::default();
+        let transport = client.clone();
+        let route = std::thread::spawn(move || {
+            route_action(
+                action,
+                ClientId::new(1),
+                Some(ClientId::new(2)),
+                None,
+                ThreadSenders {
+                    to_screen: Some(SenderWithContext::new(screen_tx)),
+                    ..Default::default()
+                }
+                .or_sink(),
+                None,
+                None,
+                Some(Box::new(transport)),
+                false,
+                ActionCaller::Cli,
+            )
+            .unwrap();
+            done_tx.send(()).unwrap();
+        });
+        let completion: NotificationEnd = match screen_rx
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .unwrap()
+            .0
+        {
+            ScreenInstruction::DumpLayout(_, _, completion) => completion,
+            ScreenInstruction::ListClientsMetadata(_, _, completion) => completion,
+            ScreenInstruction::NewTab(request) => request.completion_tx,
+            ScreenInstruction::ToggleTab(_, completion) => completion,
+            _ => panic!("{name}: unexpected screen instruction"),
+        }
+        .expect("the request carries a completion");
+        routes.push((name, completion, client, done_rx, route));
+    }
+    // Hold every completion past the ordinary deadline.
+    assert!(
+        nothing_arrives_for(
+            completion::ACTION_COMPLETION_TIMEOUT + std::time::Duration::from_millis(500)
+        ),
+        "nothing sends on this channel"
+    );
+    let mut reported_as_done = vec![];
+    for (name, completion, client, done_rx, route) in routes {
+        let gave_up = done_rx.try_recv().is_ok();
+        let told = client
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|sent| matches!(sent, ServerToClientMsg::LogError { .. }));
+        if gave_up && !told {
+            reported_as_done.push(name);
+        }
+        drop(completion);
+        route.join().unwrap();
+    }
+    assert!(
+        reported_as_done.is_empty(),
+        "answered without a result and without an error: {reported_as_done:?}"
+    );
+}
+
+/// An action that waits for its completion, which the test holds.
+struct HeldRoute {
+    completion: NotificationEnd,
+    client: RecordingClient,
+    result: yinz_runtime::channels::Receiver<ActionCompletionResult>,
+    thread: std::thread::JoinHandle<()>,
+}
+
+/// Routes `action` for `caller` on its own thread, up to the request that it sends the screen.
+fn route_and_hold(action: Action, caller: ActionCaller) -> HeldRoute {
+    use yinz_types::internal_ids::PluginId;
+
+    let name = action.to_string();
+    let (screen_tx, screen_rx) = yinz_runtime::channels::unbounded();
+    let (result_tx, result) = yinz_runtime::channels::unbounded();
+    let client = RecordingClient::default();
+    let transport = client.clone();
+    let thread = std::thread::spawn(move || {
+        let is_plugin = caller == ActionCaller::Plugin;
+        let (_, routed) = route_action(
+            action,
+            ClientId::new(1),
+            // The router passes the ID for an interactive client's request as well.
+            (!is_plugin).then_some(ClientId::new(2)),
+            is_plugin.then_some(PaneId::Plugin(PluginId::new(7))),
+            ThreadSenders {
+                to_screen: Some(SenderWithContext::new(screen_tx)),
+                ..Default::default()
+            }
+            .or_sink(),
+            None,
+            None,
+            Some(Box::new(transport)),
+            false,
+            caller,
+        )
+        .unwrap();
+        result_tx.send(routed.unwrap()).unwrap();
+    });
+    let completion = match screen_rx
+        .recv_timeout(std::time::Duration::from_secs(30))
+        .unwrap()
+        .0
+    {
+        ScreenInstruction::NewTab(request) => request.completion_tx,
+        ScreenInstruction::OverrideLayout(request) => request.completion_tx,
+        ScreenInstruction::Notify(_, _, _, completion)
+        | ScreenInstruction::PluginNotify { completion, .. }
+        | ScreenInstruction::GoToTabName(_, _, _, _, completion)
+        | ScreenInstruction::StartOrReloadPluginPane(_, _, _, completion) => completion,
+        _ => panic!("{name}: unexpected screen instruction"),
+    }
+    .expect("the request carries a completion");
+    HeldRoute {
+        completion,
+        client,
+        result,
+        thread,
+    }
+}
+
+fn new_tab(first_pane_unblock_condition: Option<yinz_types::data::UnblockCondition>) -> Action {
+    Action::NewTab {
+        layout_source: None,
+        tiled_layout: None,
+        floating_layouts: vec![],
+        swap_tiled_layouts: None,
+        swap_floating_layouts: None,
+        tab_name: None,
+        should_change_focus_to_new_tab: true,
+        cwd: None,
+        initial_panes: None,
+        first_pane_unblock_condition,
+    }
+}
+
+/// A notification waits for its policy, and the other actions for a plugin or the panes of a
+/// layout. The CLI waits for them as it does for a new tab. A key binding holds its client's input
+/// meanwhile, and a plugin has a deadline of its own, so both give up after a second. They read
+/// that from the result and are told of no error.
+#[test]
+fn only_the_cli_waits_longer_for_a_slow_action() {
+    let slow = || {
+        [
+            new_tab(None),
+            Action::Notify("done".into()),
+            Action::OverrideLayout {
+                tabs: vec![],
+                retain_existing_terminal_panes: false,
+                retain_existing_plugin_panes: false,
+                apply_only_to_active_tab: false,
+            },
+            Action::StartOrReloadPlugin {
+                plugin: Default::default(),
+            },
+            Action::GoToTabName {
+                name: "work".into(),
+                create: true,
+            },
+        ]
+    };
+    let mut routes = vec![];
+    for caller in [
+        ActionCaller::Cli,
+        ActionCaller::Interactive,
+        ActionCaller::Plugin,
+    ] {
+        for action in slow() {
+            let what = format!("{caller:?} {action}");
+            routes.push((what, caller, route_and_hold(action, caller)));
+        }
+    }
+    assert!(nothing_arrives_for(
+        completion::ACTION_COMPLETION_TIMEOUT + std::time::Duration::from_millis(500)
+    ));
+    for (what, caller, held) in routes {
+        let waits = caller == ActionCaller::Cli;
+        if waits {
+            assert!(held.result.try_recv().is_err(), "{what} gave up early");
+            drop(held.completion);
+        }
+        // The completion of the others is still held here.
+        let result = held
+            .result
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap();
+        assert_eq!(result.confirmed, waits, "{what}");
+        assert_eq!(result.error_message, None, "{what}");
+        assert_eq!(*held.client.0.lock().unwrap(), [], "{what}");
+        held.thread.join().unwrap();
+    }
+}
+
+/// The pane of a blocking tab sets its ID when it is created. A completion that ends without one
+/// means that the command never had a pane, and the unblock alone does not end the client's wait.
+#[test]
+fn a_blocking_new_tab_that_never_had_a_pane_is_an_error() {
+    use yinz_ipc::ipc::ServerToClientMsg;
+    use yinz_types::data::UnblockCondition;
+
+    let held = route_and_hold(
+        new_tab(Some(UnblockCondition::OnAnyExit)),
+        ActionCaller::Cli,
+    );
+    drop(held.completion);
+    held.thread.join().unwrap();
+    let sent = held.client.0.lock().unwrap();
+    assert!(
+        matches!(
+            sent.as_slice(),
+            [ServerToClientMsg::LogError { lines }] if lines[0].contains("without a pane ID")
+        ),
+        "{sent:?}"
+    );
+}
+
+/// Waits out `period` on a channel that nobody writes to.
+fn nothing_arrives_for(period: std::time::Duration) -> bool {
+    let (_open, silent) = yinz_runtime::channels::unbounded::<()>();
+    silent.recv_timeout(period).is_err()
 }

@@ -69,6 +69,8 @@ pub struct NotificationEnd {
     pub agent_tab: Option<AgentTabPlacement>,
     pub created_tab_id: Option<TabId>,
     requires_input_barrier: bool,
+    /// See `complete_when_queued`.
+    completes_when_queued: bool,
     exit_status: Option<i32>,
     unblock_condition: Option<UnblockCondition>,
     affected_pane_id: Option<PaneId>, // optional payload of the pane id affected by this action
@@ -115,6 +117,7 @@ impl Clone for NotificationEnd {
             agent_tab: self.agent_tab.clone(),
             created_tab_id: self.created_tab_id,
             requires_input_barrier: self.requires_input_barrier,
+            completes_when_queued: self.completes_when_queued,
             exit_status: self.exit_status,
             unblock_condition: self.unblock_condition,
             affected_pane_id: self.affected_pane_id,
@@ -142,6 +145,7 @@ impl NotificationEnd {
             agent_tab: None,
             created_tab_id: None,
             requires_input_barrier: false,
+            completes_when_queued: false,
             exit_status: None,
             unblock_condition: None,
             affected_pane_id: None,
@@ -167,7 +171,17 @@ impl NotificationEnd {
         notification
     }
 
+    /// Input from an interactive client. The client's next message waits for it, so it completes
+    /// once its bytes are queued.
     pub fn new_client_input(sender: oneshot::Sender<ActionCompletionResult>) -> Self {
+        let mut completion = Self::new_cli_input(sender);
+        completion.complete_when_queued();
+        completion
+    }
+
+    /// Input that a CLI command writes to a pane. It completes only when the terminal has accepted
+    /// it, because the command reports whether it was delivered.
+    pub fn new_cli_input(sender: oneshot::Sender<ActionCompletionResult>) -> Self {
         let mut completion = Self::new(sender);
         completion.requires_input_barrier = true;
         completion
@@ -175,6 +189,16 @@ impl NotificationEnd {
 
     pub fn requires_input_barrier(&self) -> bool {
         self.requires_input_barrier
+    }
+
+    /// Complete once the PTY writer has queued the bytes, even if the terminal accepts none of
+    /// them yet. Nobody learns of a failure after that, so this is only for interactive input.
+    pub fn complete_when_queued(&mut self) {
+        self.completes_when_queued = true;
+    }
+
+    pub fn completes_when_queued(&self) -> bool {
+        self.completes_when_queued
     }
 
     /// Wait for every input target, reporting any target's write failure to the original caller.
@@ -191,6 +215,7 @@ impl NotificationEnd {
             let (tx, rx) = oneshot::channel();
             let mut completion = Self::new(tx);
             completion.requires_input_barrier = self.requires_input_barrier;
+            completion.completes_when_queued = self.completes_when_queued;
             completions.push(completion);
             results.push(rx);
         }
@@ -273,6 +298,7 @@ impl NotificationEnd {
             agent_tab: None,
             created_tab_id: None,
             requires_input_barrier: false,
+            completes_when_queued: false,
             exit_status: None,
             unblock_condition: Some(unblock_condition),
             affected_pane_id: None,

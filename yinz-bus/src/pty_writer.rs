@@ -159,8 +159,12 @@ pub fn pty_writer_main(bus: Bus<PtyWriteInstruction>) -> Result<()> {
                         queue.push_back(PendingWrite {
                             bytes,
                             offset: 0,
-                            _completion: completion,
+                            _completion: completion
+                                .take_if(|completion| !completion.completes_when_queued()),
                         });
+                        // Interactive input is answered here: its client must not wait for a
+                        // program to read.
+                        drop(completion);
                     }
                 },
                 PtyWriteInstruction::ResizePty(

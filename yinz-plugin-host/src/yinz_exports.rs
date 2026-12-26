@@ -13,7 +13,7 @@ macro_rules! apply_action {
             None,
             None,
             false,
-            false, // is_client_input
+            yinz_routing::ActionCaller::Plugin,
         ) {
             Ok((_, result)) => result,
             Err(e) => {

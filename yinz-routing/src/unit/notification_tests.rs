@@ -6,10 +6,18 @@ use yinz_types::internal_ids::{PluginId, TerminalId};
 #[test]
 fn notifications_preserve_pane_context_and_plugin_origin() {
     let plugin_id = PluginId::new(7);
-    for (pane_id, is_client_input, expected_plugin) in [
-        (Some(PaneId::Terminal(TerminalId::new(42))), true, None),
-        (None, true, None),
-        (Some(PaneId::Plugin(plugin_id)), false, Some(plugin_id)),
+    for (pane_id, caller, expected_plugin) in [
+        (
+            Some(PaneId::Terminal(TerminalId::new(42))),
+            ActionCaller::Cli,
+            None,
+        ),
+        (None, ActionCaller::Interactive, None),
+        (
+            Some(PaneId::Plugin(plugin_id)),
+            ActionCaller::Plugin,
+            Some(plugin_id),
+        ),
     ] {
         let (screen_tx, screen_rx) = yinz_runtime::channels::unbounded();
         let senders = ThreadSenders {
@@ -47,14 +55,14 @@ fn notifications_preserve_pane_context_and_plugin_origin() {
         let (_, result) = route_action(
             Action::Notify("task finished".into()),
             ClientId::new(1),
-            is_client_input.then_some(ClientId::new(2)),
+            (caller == ActionCaller::Cli).then_some(ClientId::new(2)),
             pane_id,
             senders,
             None,
             None,
             None,
             false,
-            is_client_input,
+            caller,
         )
         .unwrap();
         screen.join().unwrap();

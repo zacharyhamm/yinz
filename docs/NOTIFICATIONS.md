@@ -6,6 +6,9 @@ history entry focuses the pane, including across tabs. Omit `--pane-id` to use
 the calling pane; bare terminal numbers are also accepted. Sending a notification
 does not move focus.
 
+The command returns once the notification is delivered or suppressed. If a policy
+plugin is assigned, as described below, that is when it has decided or its time is up.
+
 Click a toast, press Enter on its history entry, or press **Alt+a** to
 activate the latest pending notification. When activation changes your focused
 pane, press **Alt+u** to return to the pane you were using immediately before

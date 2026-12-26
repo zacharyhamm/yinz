@@ -97,7 +97,7 @@ fn run(session: &MockSession, command: &str) -> ActionCompletionResult {
             None,
             None,
             false,
-            false,
+            ActionCaller::Cli,
         )
         .unwrap();
         last = result;

@@ -44,7 +44,7 @@ use crate::background_jobs::BackgroundJob;
 use crate::output::Output;
 use crate::panes::PaneId;
 use crate::plugins::PluginInstruction;
-use crate::route::{actions_leave_clipboard_message, route_action};
+use crate::route::{actions_leave_clipboard_message, route_action, ActionCaller};
 use crate::ui::context_menu::{
     context_menu_chunks, context_menu_contains, context_menu_item_at, context_menu_layout,
     next_selectable, ContextMenuLayout,
@@ -558,7 +558,7 @@ impl Screen {
                         None,
                         None,
                         leaves_clipboard_message,
-                        true, // is_client_input
+                        ActionCaller::Interactive,
                     );
                     let confirmed =
                         matches!(&result, Ok((_, Some(completion))) if completion.confirmed);
@@ -593,7 +593,7 @@ impl Screen {
                                     None,
                                     None,
                                     false,
-                                    true,
+                                    ActionCaller::Interactive,
                                 )
                                 .non_fatal();
                             }

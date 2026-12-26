@@ -33,7 +33,7 @@ use yinz_bus::global_async_runtime::get_tokio_runtime;
 use yinz_bus::pty::{ClientTabIndexOrPaneId, PtyInstruction, ReplacedPane};
 use yinz_bus::route::NotificationEnd;
 use yinz_bus::screen::ScreenInstruction;
-use yinz_routing::{route_action, wait_for_action_completion};
+use yinz_routing::{route_action, wait_for_action_completion, ActionCaller};
 use yinz_runtime::errors::prelude::*;
 use yinz_types::agent::AgentLaunchResources;
 use yinz_types::command::{CommandToRun, GitCheckout};
@@ -388,7 +388,7 @@ pub(super) fn run_action(env: &PluginEnv, mut action: Action, context: BTreeMap<
             None,
             None,
             false,
-            false, // is_client_input
+            ActionCaller::Plugin,
         ) {
             Ok((_should_break, result)) => {
                 // Extract pane_id from ActionCompletionResult

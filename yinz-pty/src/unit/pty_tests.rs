@@ -1843,6 +1843,137 @@ fn a_failing_layout_closes_the_panes_it_already_spawned() {
     assert_eq!(unloaded, vec![PluginId::new(100), PluginId::new(101)]);
 }
 
+/// A blocking new tab waits for the command it was given. The command goes to the first empty slot
+/// that the layout has, wherever that is among its panes.
+#[test]
+fn a_blocking_new_tab_waits_for_the_pane_that_received_its_command() {
+    use yinz_types::data::CommandOrPlugin;
+    use yinz_types::input::command::RunCommandAction;
+
+    let pane = |run: Option<Run>| TiledPaneLayout {
+        run,
+        ..Default::default()
+    };
+    let command = |name: &str| {
+        pane(Some(Run::Command(RunCommand {
+            command: PathBuf::from(name),
+            ..Default::default()
+        })))
+    };
+    let plugin = || pane(Some(Run::Plugin(RunPluginOrAlias::default())));
+    let split = |children: Vec<TiledPaneLayout>| TiledPaneLayout {
+        children,
+        ..Default::default()
+    };
+    // Each layout with the position of the requested command among its terminals.
+    for (what, layout, expected) in [
+        ("the only slot", pane(None), Some(0)),
+        (
+            "a slot with a directory",
+            pane(Some(Run::Cwd("/".into()))),
+            Some(0),
+        ),
+        (
+            "after a command",
+            split(vec![command("server"), pane(None), pane(None)]),
+            Some(1),
+        ),
+        (
+            "after a plugin and a command",
+            split(vec![plugin(), command("server"), pane(None)]),
+            Some(1),
+        ),
+        // Terminals are spawned in the order server, outer, inner, requested: the first pane of
+        // every split comes before the rest of any.
+        (
+            "nested",
+            split(vec![
+                split(vec![command("server"), command("inner"), pane(None)]),
+                command("outer"),
+            ]),
+            Some(3),
+        ),
+        // The search for an empty slot takes a pane of the outer split first, although the nested
+        // one is spawned before it.
+        (
+            "beside a nested empty slot",
+            split(vec![split(vec![pane(None), command("server")]), pane(None)]),
+            Some(1),
+        ),
+        (
+            "no empty slot",
+            split(vec![plugin(), command("server")]),
+            None,
+        ),
+    ] {
+        let os_api = MockOsApi::new();
+        let first_terminal = os_api.next_terminal_id.load(Ordering::SeqCst);
+        let (mut pty, plugin_rx, screen_rx) = make_pty_with_screen_receiver(os_api.clone());
+        let (server_tx, _server_rx) = channels::unbounded();
+        pty.bus.senders.to_server = Some(SenderWithContext::new(server_tx));
+        let (completion_tx, mut completion_rx) = tokio::sync::oneshot::channel();
+        let result = pty.spawn_terminals_for_layout(
+            None,
+            layout,
+            vec![],
+            Some(TerminalAction::RunCommand(RunCommand::default())),
+            HashMap::from([(
+                RunPluginOrAlias::default(),
+                vec![(PluginId::new(100), CLIENT_1)],
+            )]),
+            Some(vec![CommandOrPlugin::Command(RunCommandAction {
+                command: PathBuf::from("requested"),
+                ..Default::default()
+            })]),
+            TabId::new(0),
+            true,
+            true,
+            CLIENT_1,
+            Some(NotificationEnd::new(completion_tx)),
+        );
+        let instructions = drain_screen(&screen_rx);
+        let applied = instructions
+            .iter()
+            .find_map(|instruction| match instruction {
+                ScreenInstruction::ApplyLayout(request) => Some(request),
+                _ => None,
+            });
+        let Some(expected) = expected else {
+            assert!(result.is_err(), "{what}");
+            assert!(applied.is_none(), "{what}");
+            assert!(instructions.iter().any(|instruction| matches!(
+                instruction,
+                ScreenInstruction::LayoutSpawnFailed(id, _) if *id == TabId::new(0)
+            )));
+            let error = completion_rx.try_recv().unwrap().error_message.unwrap();
+            assert!(
+                error.contains("the layout has no empty pane for the command"),
+                "{error}"
+            );
+            assert_eq!(
+                os_api.next_terminal_id.load(Ordering::SeqCst),
+                first_terminal,
+                "no terminal is reserved for a refused layout"
+            );
+            assert!(pty.id_to_child_pid.is_empty());
+            assert!(plugin_rx.try_iter().any(|(instruction, _)| matches!(
+                instruction,
+                PluginInstruction::Unload(id) if id == PluginId::new(100)
+            )));
+            continue;
+        };
+        result.unwrap();
+        let request = applied.unwrap_or_else(|| panic!("{what}: no layout was applied"));
+        let (waited_for, _) = request
+            .blocking_terminal
+            .as_ref()
+            .unwrap_or_else(|| panic!("{what}: nothing is waited for"));
+        assert_eq!(*waited_for, request.new_pane_pids[expected].0, "{what}");
+        assert!(request.completion_tx.is_none(), "{what}");
+        assert!(completion_rx.try_recv().is_err(), "{what}: answered early");
+    }
+}
+
 /// The same, for the layout-override path - whose caller logs the failure and
 /// carries on, so nothing else would ever notice the orphans.
 #[test]

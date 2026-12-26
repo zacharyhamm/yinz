@@ -10,7 +10,11 @@ use yinz_types::{
 fn only_client_writes_require_an_input_barrier() {
     let pane_id = PaneId::Plugin(PluginId::new(100));
     let key = KeyWithModifier::new(BareKey::Char('x'));
-    for is_client_input in [false, true] {
+    for caller in [
+        ActionCaller::Interactive,
+        ActionCaller::Cli,
+        ActionCaller::Plugin,
+    ] {
         for action in [
             Action::Write {
                 key_with_modifier: Some(key.clone()),
@@ -46,8 +50,13 @@ fn only_client_writes_require_an_input_barrier() {
             },
             Action::ToggleTab,
         ] {
-            let expected_barrier = is_client_input
+            let expected_barrier = caller != ActionCaller::Plugin
                 && matches!(action, Action::Write { .. } | Action::WriteChars { .. });
+            let expected_queued = caller == ActionCaller::Interactive
+                && matches!(
+                    action,
+                    Action::Write { .. } | Action::WriteChars { .. } | Action::Paste { .. }
+                );
             let expected_scroll_target = match &action {
                 Action::WriteToPaneId { pane_id, .. }
                 | Action::WriteCharsToPaneId { pane_id, .. } => Some(*pane_id),
@@ -78,6 +87,7 @@ fn only_client_writes_require_an_input_barrier() {
                     _ => panic!("unexpected screen instruction"),
                 };
                 assert_eq!(completion.requires_input_barrier(), expected_barrier);
+                assert_eq!(completion.completes_when_queued(), expected_queued);
                 assert_eq!(
                     completion.clone().requires_input_barrier(),
                     expected_barrier
@@ -94,7 +104,7 @@ fn only_client_writes_require_an_input_barrier() {
                 None,
                 None,
                 false,
-                is_client_input,
+                caller,
             )
             .unwrap();
             screen.join().unwrap();

@@ -459,6 +459,251 @@ fn a_blocking_command_in_the_last_pane_answers_before_the_session_ends() {
     }
 }
 
+/// `yinz action new-tab`, waiting for `command` if there is one.
+fn new_tab(layout: Option<&str>, command: &[&str], close_on_exit: bool) -> CliAction {
+    CliAction::NewTab {
+        name: None,
+        layout: None,
+        layout_string: layout.map(str::to_owned),
+        layout_dir: None,
+        cwd: None,
+        initial_command: command.iter().map(|part| part.to_string()).collect(),
+        initial_plugin: None,
+        close_on_exit,
+        start_suspended: false,
+        block_until_exit_success: false,
+        block_until_exit_failure: false,
+        block_until_exit: !command.is_empty(),
+        no_focus: false,
+    }
+}
+
+fn tab_count(yinz: &TestSession) -> usize {
+    let (status, json) = yinz.run_cli_action_reporting(CliAction::ListTabs {
+        state: false,
+        dimensions: false,
+        panes: false,
+        layout: false,
+        all: false,
+        json: true,
+    });
+    assert_eq!(status, 0, "{json}");
+    let tabs: serde_json::Value = serde_json::from_str(&json).unwrap();
+    tabs.as_array().unwrap().len()
+}
+
+/// The server answers each tab with its ID, the ID of its first pane and an unblock. Only the tab's
+/// ID is the answer.
+#[test]
+fn a_layout_of_several_tabs_prints_one_id_for_each() {
+    let mut yinz = start_yinz();
+    claim_first_terminal_and_wait_for_prompt(&yinz);
+    assert_eq!(
+        yinz.run_cli_action_reporting(new_tab(Some("layout { tab; tab; tab; tab; }"), &[], false)),
+        (0, "1\n2\n3\n4\n".to_owned())
+    );
+    assert_eq!(
+        yinz.run_cli_action_reporting(new_tab(None, &[], false)),
+        (0, "5\n".to_owned())
+    );
+    yinz.quit();
+}
+
+#[test]
+fn a_blocking_new_tab_answers_with_the_status_of_its_command() {
+    let mut yinz = start_yinz();
+    claim_first_terminal_and_wait_for_prompt(&yinz);
+
+    let start = |close_on_exit| {
+        let command =
+            yinz.run_cli_action_async(new_tab(None, &["blocking-command"], close_on_exit));
+        let terminal = yinz.expect_pty_spawn();
+        terminal.wait_for_command("blocking-command");
+        let id = format!("terminal_{}", terminal.terminal_id());
+        (command, terminal, id)
+    };
+    for close_on_exit in [false, true] {
+        for (exit_status, expected) in [(Some(7), 7), (Some(0), 0), (None, 2)] {
+            let (command, terminal, id) = start(close_on_exit);
+            terminal.exit(exit_status);
+            let (status, printed) = command.wait_for_outcome();
+            assert_eq!(status, expected, "{exit_status:?}: {printed}");
+            assert_eq!(printed, format!("{id}\n"), "{exit_status:?}");
+        }
+    }
+    // A pane that is closed ends the wait without a status.
+    let (command, _terminal, id) = start(false);
+    yinz.run_cli_action(CliAction::ClosePane {
+        pane_ref: None,
+        pane_id: Some(id),
+    });
+    assert_eq!(command.wait_for_exit(), 2);
+    yinz.quit();
+}
+
+/// Each tab of a layout carries the blocking flag and runs the command.
+#[test]
+fn a_blocking_layout_opens_its_tabs_until_a_command_fails() {
+    for (statuses, expected) in [(vec![0, 0, 0], 0), (vec![0, 7], 7)] {
+        let mut yinz = start_yinz();
+        claim_first_terminal_and_wait_for_prompt(&yinz);
+        let command = yinz.run_cli_action_async(new_tab(
+            Some("layout { tab; tab; tab; }"),
+            &["blocking-command"],
+            false,
+        ));
+        let mut ids = String::new();
+        for exit_status in &statuses {
+            let terminal = yinz.expect_pty_spawn();
+            terminal.wait_for_command("blocking-command");
+            assert!(!command.is_finished(), "{statuses:?}");
+            ids.push_str(&format!("terminal_{}\n", terminal.terminal_id()));
+            terminal.exit(Some(*exit_status));
+        }
+        assert_eq!(command.wait_for_outcome(), (expected, ids), "{statuses:?}");
+        yinz.assert_no_pty_spawn();
+        assert_eq!(tab_count(&yinz), 1 + statuses.len());
+        yinz.quit();
+    }
+}
+
+/// As `a_blocking_command_in_the_last_pane_answers_before_the_session_ends`, for a tab.
+#[test]
+fn a_blocking_new_tab_in_the_last_pane_answers_before_the_session_ends() {
+    let mut yinz = start_yinz();
+    let shell = claim_first_terminal_and_wait_for_prompt(&yinz);
+    let command = yinz.run_cli_action_async(new_tab(None, &["blocking-command"], true));
+    let terminal = yinz.expect_pty_spawn();
+    yinz.run_cli_action(CliAction::ClosePane {
+        pane_ref: None,
+        pane_id: Some(format!("terminal_{}", shell.terminal_id())),
+    });
+    yinz.wait_until("only the blocking tab left", |grid_snapshot| {
+        !grid_snapshot.contains("$ ") && grid_snapshot.contains("blocking-command")
+    });
+
+    let (answering, release) = yinz.hold_next_client_log();
+    terminal.exit(Some(3));
+    answering
+        .recv_timeout(yinz_integration_tests::default_timeout())
+        .unwrap();
+    yinz.wait_until("the session told its window that it ended", |s| {
+        s.contains("Bye from Yinz!")
+    });
+    release.send(()).unwrap();
+
+    assert_eq!(command.wait_for_exit(), 3);
+    yinz.wait_for_exit();
+}
+
+/// The command goes to the first empty pane of the layout, which need not be its first pane. The
+/// wait follows the command.
+#[test]
+fn a_blocking_new_tab_waits_for_its_command_and_not_for_another_pane_of_the_layout() {
+    let mut yinz = start_yinz();
+    claim_first_terminal_and_wait_for_prompt(&yinz);
+    let command = yinz.run_cli_action_async(new_tab(
+        Some(r#"layout { pane command="server"; pane; }"#),
+        &["blocking-command"],
+        false,
+    ));
+    let spawned = [yinz.expect_pty_spawn(), yinz.expect_pty_spawn()];
+    let runs = |name: &str| {
+        spawned
+            .iter()
+            .find(|terminal| terminal.run_command().command == std::path::Path::new(name))
+            .unwrap_or_else(|| panic!("{name} was not started"))
+    };
+    let (server, requested) = (runs("server"), runs("blocking-command"));
+    server.exit(Some(0));
+    yinz.wait_until("the other command ended", |grid_snapshot| {
+        grid_snapshot.contains("EXIT CODE: 0")
+    });
+    assert!(
+        !command.is_finished(),
+        "the client returned when another command of the layout ended"
+    );
+    requested.exit(Some(7));
+    assert_eq!(
+        command.wait_for_outcome(),
+        (7, format!("terminal_{}\n", requested.terminal_id()))
+    );
+    yinz.quit();
+}
+
+#[test]
+fn a_blocking_new_tab_without_room_for_its_command_is_refused() {
+    let mut yinz = start_yinz();
+    claim_first_terminal_and_wait_for_prompt(&yinz);
+    let (status, printed) = yinz.run_cli_action_reporting(new_tab(
+        Some(r#"layout { tab { pane command="server"; }; tab; }"#),
+        &["blocking-command"],
+        false,
+    ));
+    assert_eq!(status, 2, "{printed}");
+    assert!(
+        printed.contains("the layout has no empty pane for the command"),
+        "{printed}"
+    );
+    yinz.assert_no_pty_spawn();
+    assert_eq!(tab_count(&yinz), 1);
+    yinz.quit();
+}
+
+/// Waits until an action that began before this call has outlasted the ordinary limit. The limit
+/// is the behavior under test, so there is no event to wait for.
+fn outlast_the_action_timeout() {
+    let (_open, silent) = std::sync::mpsc::channel::<()>();
+    let limit = std::time::Duration::from_secs(1);
+    silent
+        .recv_timeout(limit + std::time::Duration::from_millis(500))
+        .unwrap_err();
+}
+
+/// A discovery hook or a busy PTY thread can hold the layout back for more than a second. The
+/// command used to exit with status 0 and no output then, which empties `dump-layout > file`.
+#[test]
+fn a_layout_dump_that_takes_more_than_a_second_is_printed() {
+    let mut yinz = start_yinz();
+    claim_first_terminal_and_wait_for_prompt(&yinz);
+    let (entered, release) = yinz.hold_next_metadata_collection();
+    let dump = yinz.run_cli_action_async(CliAction::DumpLayout);
+    entered
+        .recv_timeout(yinz_integration_tests::default_timeout())
+        .unwrap();
+    // The PTY thread panics if it is held for 10 s.
+    outlast_the_action_timeout();
+    let finished_early = dump.is_finished();
+    release.send(()).unwrap();
+    assert!(!finished_early, "the client did not wait for the layout");
+    let (status, layout) = dump.wait_for_outcome();
+    assert_eq!(status, 0, "{layout}");
+    assert!(layout.starts_with("layout {"), "{layout}");
+    yinz.quit();
+}
+
+/// The program may never read what a command wrote, so the command cannot report success. The bytes
+/// stay queued.
+#[test]
+fn a_write_to_a_pane_that_reads_nothing_is_reported_as_unconfirmed() {
+    let mut yinz = start_yinz();
+    let terminal = claim_first_terminal_and_wait_for_prompt(&yinz);
+    terminal.set_stdin_full(true);
+    let (status, printed) = yinz.run_cli_action_reporting(CliAction::WriteChars {
+        chars: "late".into(),
+        pane_id: None,
+    });
+    assert_eq!(status, 2, "{printed}");
+    assert!(
+        printed.contains("was not confirmed in time; it may still take effect"),
+        "{printed}"
+    );
+    assert!(terminal.stdin_bytes().is_empty());
+    terminal.set_stdin_full(false);
+    terminal.wait_for_stdin("the queued characters", |stdin| stdin == b"late");
+    yinz.quit();
+}
+
 /// `yinz events` streams the session's state as it changes: a subscriber starts from the
 /// state as it stands, a new pane is a pane report and a tab report, and a filter keeps the
 /// rest out.

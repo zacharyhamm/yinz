@@ -10,7 +10,7 @@ use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use yinz_config::config::ConfigError;
 use yinz_plugin_protocol::TypedReply;
-use yinz_routing::route_action;
+use yinz_routing::{route_action, ActionCaller};
 use yinz_runtime::errors::prelude::*;
 use yinz_types::data::{
     FileToOpen, LayoutInfo, LayoutMetadata, LayoutParsingError, NewPanePlacement, NewTabResponse,
@@ -679,7 +679,7 @@ pub(super) fn try_edit_layout(
         None,
         None,
         false,
-        false, // is_client_input
+        ActionCaller::Plugin,
     )
     .map(|_| ())
     .map_err(|e| format!("Failed to route edit action: {:?}", e))

@@ -8,14 +8,51 @@ use yinz_bus::route::ActionCompletionResult;
 use yinz_bus::ClientId;
 use yinz_errors::prelude::*;
 use yinz_ipc::ipc::{ExitReason, ServerToClientMsg};
+use yinz_types::input::actions::Action;
+
+use crate::ActionCaller;
 
 pub(super) const ACTION_COMPLETION_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// How long the CLI waits for a save. A save syncs several files and directories in turn, after
 /// any background checkpoint, and one sync can take seconds on a busy disk.
 pub(super) const CLI_SAVE_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long the CLI waits for an answer that can take more than a moment: see
+/// [`cli_completion_timeout`].
+pub(super) const CLI_QUERY_TIMEOUT: Duration = Duration::from_secs(30);
 /// Plugins wait for less, to report the outcome before their own thirty-second call deadline.
 pub const PLUGIN_SAVE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long the CLI waits for `action`, unless it waits without a limit. It holds up nothing but
+/// that command.
+pub(super) fn cli_completion_timeout(action: &Action) -> Duration {
+    match action {
+        // Their answer is what the command prints. The PTY thread looks up the command of every
+        // pane for the first two, and may run a discovery hook for each.
+        Action::DumpLayout
+        | Action::ListClients
+        | Action::NewTab {
+            first_pane_unblock_condition: None,
+            ..
+        }
+        // These start the panes of a layout, as a new tab does.
+        | Action::OverrideLayout { .. }
+        | Action::GoToTabName { create: true, .. }
+        // Loads a plugin, for which a CLI launch waits without a limit.
+        | Action::StartOrReloadPlugin { .. }
+        // Held by the notification policy until it decides or runs out of time.
+        | Action::Notify(_) => CLI_QUERY_TIMEOUT,
+        _ => ACTION_COMPLETION_TIMEOUT,
+    }
+}
+
+/// Why a wait ended without a result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Unanswered {
+    /// The sender was dropped, which some actions do on purpose.
+    Dropped,
+    TimedOut,
+}
 
 /// What a wait reports when the action owner never acknowledged completion.
 fn unconfirmed() -> ActionCompletionResult {
@@ -41,7 +78,8 @@ pub fn wait_for_session_save(
     timeout: Duration,
     checkpoint: &SessionCheckpointWriter,
 ) -> ActionCompletionResult {
-    let mut result = wait_for_completion(receiver, action_name, Some(timeout));
+    let mut result =
+        wait_for_completion(receiver, action_name, Some(timeout)).unwrap_or_else(|_| unconfirmed());
     if !result.confirmed && result.error_message.is_none() {
         log::error!("Unconfirmed session save: {}", checkpoint.progress());
         result.error_message =
@@ -56,28 +94,42 @@ pub fn wait_for_action_completion(
     wait_forever: bool,
 ) -> ActionCompletionResult {
     let timeout = (!wait_forever).then_some(ACTION_COMPLETION_TIMEOUT);
-    wait_for_completion(receiver, action_name, timeout)
+    wait_for_completion(receiver, action_name, timeout).unwrap_or_else(|_| unconfirmed())
+}
+
+/// Wait for a routed action. The CLI takes an answer without a result for success, so it is told
+/// when the outcome is unknown. Other callers read `confirmed`.
+pub(super) fn wait_for_routed_action(
+    receiver: oneshot::Receiver<ActionCompletionResult>,
+    action_name: &str,
+    timeout: Option<Duration>,
+    caller: ActionCaller,
+) -> ActionCompletionResult {
+    wait_for_completion(receiver, action_name, timeout).unwrap_or_else(|unanswered| {
+        let mut result = unconfirmed();
+        if unanswered == Unanswered::TimedOut && caller == ActionCaller::Cli {
+            result.error_message = Some(format!(
+                "Action {action_name} was not confirmed in time; it may still take effect"
+            ));
+        }
+        result
+    })
 }
 
 fn wait_for_completion(
     receiver: impl Future<Output = Result<ActionCompletionResult, RecvError>>,
     action_name: &str,
     timeout: Option<Duration>,
-) -> ActionCompletionResult {
+) -> Result<ActionCompletionResult, Unanswered> {
     let runtime = get_tokio_runtime();
     let Some(timeout) = timeout else {
-        return runtime.block_on(async {
-            match receiver.await {
-                Ok(result) => result,
-                Err(e) => {
-                    log::error!("Failed to wait for action {}: {}", action_name, e);
-                    unconfirmed()
-                },
-            }
+        return runtime.block_on(receiver).map_err(|e| {
+            log::error!("Failed to wait for action {}: {}", action_name, e);
+            Unanswered::Dropped
         });
     };
     match runtime.block_on(async { tokio::time::timeout(timeout, receiver).await }) {
-        Ok(Ok(result)) => result,
+        Ok(Ok(result)) => Ok(result),
         // The sender was dropped rather than signalled. That is not a
         // failure and emphatically not a timeout: an action that does its
         // own waiting — every warp does, on a budget of its own — drops the
@@ -86,10 +138,10 @@ fn wait_for_completion(
         // put an `Action WarpTab did not complete within 1s timeout` on top
         // of every warp, successful ones included, directly over the signal
         // anyone debugging a warp is looking for.
-        Ok(Err(_)) => unconfirmed(),
+        Ok(Err(_)) => Err(Unanswered::Dropped),
         Err(_) => {
             log::error!("Action {action_name} did not complete within {timeout:?} timeout");
-            unconfirmed()
+            Err(Unanswered::TimedOut)
         },
     }
 }
@@ -97,13 +149,13 @@ fn wait_for_completion(
 pub(super) fn report_action_completion(
     result: &mut ActionCompletionResult,
     action_name: &str,
-    creates_pane: bool,
+    must_name_pane: bool,
     creates_group: bool,
     is_blocking_pane: bool,
     cli_client_id: Option<ClientId>,
     os_input: Option<&dyn ClientTransport>,
 ) {
-    if creates_pane && result.affected_pane_id.is_none() && result.error_message.is_none() {
+    if must_name_pane && result.affected_pane_id.is_none() && result.error_message.is_none() {
         result.error_message = Some(format!("Action {action_name} completed without a pane ID"));
     }
     if let Some(error_message) = &result.error_message {
@@ -137,9 +189,10 @@ pub(super) fn report_action_completion(
     // A blocking pane's exit status, last: the client stops reading at `Exit`, so the ids above
     // have to be on the wire before it. Not sent alongside an error or a stdout message, which
     // already ended the client's wait. The client of a blocking pane reads until `Exit`, so it is
-    // sent one without a status too, and never one that says the command succeeded. The client of a
-    // blocking new tab reads only up to the ID. It would take that `Exit` for the answer to the next
-    // tab of its layout, and stop there.
+    // sent one without a status too, and never one that says the command succeeded. A blocking new
+    // tab without a status is sent none: its client stops at the unblock that follows the ID.
+    // Clients up to 0.1.3 read that answer only up to the ID. They would take the `Exit` for the
+    // answer to the next tab of their layout, and stop there.
     let exit_reason = match result.exit_status {
         Some(exit_status) => Some(ExitReason::CustomExitStatus(exit_status)),
         None => is_blocking_pane.then(|| {

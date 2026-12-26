@@ -29,6 +29,8 @@ pub(crate) struct FakePtyState {
     pub terminal_action: Option<TerminalAction>,
     pub output_tx: Option<tokio::sync::mpsc::UnboundedSender<Vec<u8>>>,
     pub stdin: Vec<u8>,
+    /// The program has stopped reading and the tty buffer is full: a write takes no bytes.
+    pub stdin_full: bool,
     pub size: Option<(u16, u16)>,
     pub pixel_size: Option<(u16, u16)>,
     pub size_history: Vec<(u16, u16)>,
@@ -235,6 +237,7 @@ impl SharedPtys {
                     terminal_action,
                     output_tx: Some(output_tx),
                     stdin: Vec::new(),
+                    stdin_full: false,
                     size,
                     pixel_size,
                     size_history,
@@ -634,6 +637,15 @@ impl SharedPtys {
         });
     }
 
+    pub(crate) fn stdin_is_full(&self, terminal_id: TerminalId) -> bool {
+        self.read(|fake_pty_registry| {
+            fake_pty_registry
+                .fake_pty_states
+                .get(&terminal_id)
+                .is_some_and(|fake_pty_state| fake_pty_state.stdin_full)
+        })
+    }
+
     pub(crate) fn append_stdin(&self, terminal_id: TerminalId, bytes: &[u8]) -> bool {
         self.mutate(|fake_pty_registry| {
             match fake_pty_registry.fake_pty_states.get_mut(&terminal_id) {
@@ -788,6 +800,17 @@ impl FakePtyHandle {
     /// it is the thing worth testing.
     pub fn fail_warp(&self, failure: WarpFailure) {
         self.shared_ptys.fail_warp_of(self.terminal_id, failure);
+    }
+
+    /// Make the program stop reading its input with a full tty buffer, or read it again.
+    pub fn set_stdin_full(&self, full: bool) {
+        self.shared_ptys.mutate(|fake_pty_registry| {
+            if let Some(fake_pty_state) =
+                fake_pty_registry.fake_pty_states.get_mut(&self.terminal_id)
+            {
+                fake_pty_state.stdin_full = full;
+            }
+        });
     }
 
     pub fn disable_echo(&self) {

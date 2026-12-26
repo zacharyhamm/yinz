@@ -164,6 +164,7 @@ fn action_and_pipe_logs_accept_closed_stdout_but_report_other_write_errors() {
             os.queue_from_server(ServerToClientMsg::Log {
                 lines: vec!["first".into(), "second".into()],
             });
+            os.queue_from_server(ServerToClientMsg::UnblockInputThread);
             assert_eq!(
                 start_cli_client(
                     Box::new(os.clone()),
@@ -385,10 +386,229 @@ fn pipe_focus_survives_explicit_payload_stdin_and_eof() {
     }
 }
 
+fn new_tab(first_pane_unblock_condition: Option<yinz_types::data::UnblockCondition>) -> Action {
+    Action::NewTab {
+        layout_source: None,
+        tiled_layout: None,
+        floating_layouts: vec![],
+        swap_tiled_layouts: None,
+        swap_floating_layouts: None,
+        tab_name: None,
+        should_change_focus_to_new_tab: true,
+        cwd: None,
+        initial_panes: None,
+        first_pane_unblock_condition,
+    }
+}
+
 fn log(line: &str) -> ServerToClientMsg {
     ServerToClientMsg::Log {
         lines: vec![line.into()],
     }
+}
+
+/// Runs `actions` against a server that answers with `replies`. Returns the exit status and
+/// standard output.
+fn run_actions(actions: Vec<Action>, replies: Vec<ServerToClientMsg>) -> (i32, String) {
+    let os = FakeClientOsApi::default().capturing_stdout();
+    for reply in replies {
+        os.queue_from_server(reply);
+    }
+    let status = start_cli_client(
+        Box::new(os.clone()),
+        &crate::test_support::test_paths(),
+        &"test".into(),
+        actions,
+        None,
+    );
+    (status, String::from_utf8(os.stdout_bytes()).unwrap())
+}
+
+/// The server answers a new tab with the tab's ID, its first pane's ID and an unblock. A layout of
+/// several tabs is one action for each, and each has to read its own answer to the end.
+#[test]
+fn every_tab_of_a_layout_reads_its_own_answer() {
+    let Some(_socket_dir) = isolated_socket_dir() else {
+        return;
+    };
+    let created = |tab: usize| {
+        [
+            log(&tab.to_string()),
+            log(&format!("terminal_{tab}")),
+            ServerToClientMsg::UnblockInputThread,
+        ]
+    };
+    let actions = |count: usize| {
+        std::iter::repeat_with(|| new_tab(None))
+            .take(count)
+            .collect()
+    };
+    assert_eq!(
+        run_actions(actions(1), created(1).into()),
+        (0, "1\n".to_owned()),
+        "one new tab prints its ID alone"
+    );
+    assert_eq!(
+        run_actions(actions(4), (1..=4).flat_map(created).collect()),
+        (0, "1\n2\n3\n4\n".to_owned())
+    );
+    // The second of three tabs is refused.
+    let mut replies = Vec::from(created(1));
+    replies.extend([
+        ServerToClientMsg::LogError {
+            lines: vec!["the tab could not be opened".into()],
+        },
+        ServerToClientMsg::UnblockInputThread,
+    ]);
+    replies.extend(created(3));
+    assert_eq!(
+        run_actions(actions(3), replies),
+        (2, "1\n".to_owned()),
+        "a tab that fails ends the command with its error"
+    );
+}
+
+/// `new-tab --block-until-exit` waits for its command, so its status is the command's. The server
+/// answers it as it answers a blocking pane.
+#[test]
+fn a_blocking_new_tab_exits_with_the_status_of_its_command() {
+    use yinz_types::data::UnblockCondition;
+    let Some(_socket_dir) = isolated_socket_dir() else {
+        return;
+    };
+    for condition in [UnblockCondition::OnAnyExit, UnblockCondition::OnExitFailure] {
+        assert_eq!(
+            run_actions(
+                vec![new_tab(Some(condition))],
+                vec![
+                    log("terminal_1"),
+                    ServerToClientMsg::Exit {
+                        exit_reason: ExitReason::CustomExitStatus(7),
+                    },
+                    ServerToClientMsg::UnblockInputThread,
+                ],
+            ),
+            (7, "terminal_1\n".to_owned()),
+            "{condition:?}"
+        );
+    }
+}
+
+fn exited(status: i32) -> ServerToClientMsg {
+    ServerToClientMsg::Exit {
+        exit_reason: ExitReason::CustomExitStatus(status),
+    }
+}
+
+/// Every tab of a layout carries the blocking flag, so each command that succeeds makes room for
+/// the next tab, and the first that fails ends the client with its status.
+#[test]
+fn blocking_tabs_open_one_after_another_until_a_command_fails() {
+    use yinz_types::data::UnblockCondition;
+    let Some(_socket_dir) = isolated_socket_dir() else {
+        return;
+    };
+    let finished = |tab: usize, status| {
+        [
+            log(&format!("terminal_{tab}")),
+            exited(status),
+            ServerToClientMsg::UnblockInputThread,
+        ]
+    };
+    let tabs = |count| vec![new_tab(Some(UnblockCondition::OnAnyExit)); count];
+    for (statuses, expected) in [
+        (vec![0, 0], (0, "terminal_1\nterminal_2\n")),
+        (vec![0, 7, 0], (7, "terminal_1\nterminal_2\n")),
+    ] {
+        let replies = statuses
+            .iter()
+            .enumerate()
+            .flat_map(|(index, status)| finished(index + 1, *status))
+            .collect();
+        assert_eq!(
+            run_actions(tabs(statuses.len()), replies),
+            (expected.0, expected.1.to_owned()),
+            "{statuses:?}"
+        );
+    }
+}
+
+/// Servers send no `Exit` for a blocking tab whose command has no status: its pane was closed, or
+/// a signal ended the command.
+#[test]
+fn a_blocking_new_tab_without_a_status_does_not_report_success() {
+    use yinz_types::data::UnblockCondition;
+    let Some(_socket_dir) = isolated_socket_dir() else {
+        return;
+    };
+    assert_eq!(
+        run_actions(
+            vec![new_tab(Some(UnblockCondition::OnAnyExit)); 2],
+            vec![
+                // An unblock before the ID belongs to another pane.
+                ServerToClientMsg::UnblockInputThread,
+                log("terminal_1"),
+                ServerToClientMsg::UnblockInputThread,
+                log("terminal_2"),
+                exited(0),
+            ],
+        ),
+        (2, "terminal_1\n".to_owned())
+    );
+}
+
+/// An action that ends its route, such as a session switch, closes the connection in place of the
+/// unblock. A blocking command that loses its connection has no status.
+#[test]
+fn a_connection_that_ends_after_the_answer_fails_only_a_blocking_action() {
+    use yinz_types::data::UnblockCondition;
+    let Some(_socket_dir) = isolated_socket_dir() else {
+        return;
+    };
+    for (action, expected) in [
+        (Action::NoOp, 0),
+        (new_tab(None), 0),
+        (new_tab(Some(UnblockCondition::OnAnyExit)), 2),
+        (blocking_pane(), 2),
+    ] {
+        let name = action.to_string();
+        let os = FakeClientOsApi::default().capturing_stdout();
+        os.queue_from_server(log("answer"));
+        os.queue_server_hangup();
+        let status = start_cli_client(
+            Box::new(os.clone()),
+            &crate::test_support::test_paths(),
+            &"test".into(),
+            vec![action],
+            None,
+        );
+        assert_eq!(status, expected, "{name}");
+        assert_eq!(os.stdout_bytes(), b"answer\n", "{name}");
+    }
+}
+
+/// Servers up to 0.1.3 also unblock a warp's client before the warp has its result.
+#[test]
+fn a_warp_reads_past_an_early_unblock_to_the_end_of_its_answer() {
+    let Some(_socket_dir) = isolated_socket_dir() else {
+        return;
+    };
+    let warp = || Action::WarpTab {
+        tab_id: None,
+        to_session: "other".into(),
+    };
+    let mut replies = vec![];
+    for answer in ["first", "second"] {
+        replies.extend([
+            ServerToClientMsg::UnblockInputThread,
+            log(answer),
+            ServerToClientMsg::UnblockInputThread,
+        ]);
+    }
+    assert_eq!(
+        run_actions(vec![warp(), warp()], replies),
+        (0, "first\nsecond\n".to_owned())
+    );
 }
 
 fn blocking_pane() -> Action {

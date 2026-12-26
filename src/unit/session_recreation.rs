@@ -132,9 +132,8 @@ impl Session {
         });
         eprintln!("ready panes: {panes:?}");
     }
-    /// Poll `list-panes` until its panes satisfy `ready`, and return them. An action such as
-    /// `new-tab` waits only a second for its panes and then exits successfully without them, so
-    /// a single read after one can come too early on a busy machine.
+    /// Poll `list-panes` until its panes satisfy `ready`, and return them. The session answers
+    /// before the panes of its layout exist, so a single read can come too early.
     fn wait_for_pane_list(
         &self,
         what: &str,
@@ -172,6 +171,30 @@ impl Session {
                 |(panes, _)| format!("last panes: {panes:#}"),
             )
         })
+    }
+    /// Poll the server's log until `ready` accepts it. For events that nothing outside the server
+    /// can observe otherwise.
+    fn wait_for_log(&self, what: &str, ready: impl Fn(&str) -> bool + Sync) {
+        let path = self.0.path().join(format!(
+            "tmp/yinz-{}/yinz-log/yinz.log",
+            nix::unistd::Uid::current()
+        ));
+        let timeout = yinz_test_support::default_timeout();
+        let found = yinz_test_support::Watched::new(false);
+        std::thread::scope(|scope| {
+            let (found, ready) = (&found, &ready);
+            scope.spawn(move || {
+                let deadline = std::time::Instant::now() + timeout;
+                while std::time::Instant::now() < deadline {
+                    if ready(&fs::read_to_string(&path).unwrap()) {
+                        *found.lock() = true;
+                        return;
+                    }
+                    std::thread::park_timeout(Duration::from_millis(10));
+                }
+            });
+            found.wait_until(what, timeout, |found| found.then_some(()));
+        });
     }
     fn plugin_running(&self, id: &serde_json::Value) -> bool {
         let out = self
@@ -561,30 +584,8 @@ fn a_detached_creator_leaving_late_keeps_its_plugins_running() {
     assert!(running(&session));
 
     drop(creator);
-    let log = session.0.path().join(format!(
-        "tmp/yinz-{}/yinz-log/yinz.log",
-        nix::unistd::Uid::current()
-    ));
-    let departed = yinz_test_support::Watched::new(String::new());
-    std::thread::scope(|scope| {
-        let departed = &departed;
-        scope.spawn(move || {
-            // The log is the only record of the departure outside the server; poll it.
-            let deadline = std::time::Instant::now() + timeout;
-            while std::time::Instant::now() < deadline {
-                let text = fs::read_to_string(&log).unwrap();
-                let done = text.contains("client 1 closed its connection");
-                *departed.lock() = text;
-                if done {
-                    return;
-                }
-                std::thread::park_timeout(Duration::from_millis(10));
-            }
-        });
-        departed.wait_until("the creator's departure to be handled", timeout, |text| {
-            text.contains("client 1 closed its connection")
-                .then_some(())
-        });
+    session.wait_for_log("the creator's departure to be handled", |log| {
+        log.contains("client 1 closed its connection")
     });
     // Each query passes through the server after the creator's removal.
     for _ in 0..3 {
@@ -1280,6 +1281,60 @@ fn simultaneous_new_bootstraps_create_one_session() {
     let error = String::from_utf8_lossy(&refused[0].stderr);
     assert!(error.contains("already exists"), "{error}");
     session.wait_for_panes(false);
+}
+
+/// Another client may have started the server and not opened the session yet. The bootstrap asks
+/// it for its panes until it answers, and gives up at the first error.
+#[test]
+fn a_remote_bootstrap_waits_for_a_session_that_is_still_starting() {
+    let session = Session::in_memory();
+    let socket = session.socket();
+    session.success(&["--server", socket.to_str().unwrap()]);
+    let connect = || {
+        yinz_client::os_input_output::connect_with_deadline(
+            &socket,
+            yinz_test_support::default_timeout(),
+            Duration::from_millis(5),
+        )
+        .unwrap()
+    };
+    // The bootstrap refuses a server that does not listen yet.
+    drop(connect());
+
+    let bootstrap = std::sync::Mutex::new(session.remote_bootstrap(false).spawn().unwrap());
+    let gave_up = || bootstrap.lock().unwrap().try_wait().unwrap().is_some();
+    session.wait_for_log("the bootstrap to repeat its question", |log| {
+        // One connection is the test's, one asks whether the server lives, and two ask whether
+        // the session is ready.
+        gave_up() || log.matches("server listener router spawned").count() >= 4
+    });
+    if !gave_up() {
+        let mut creator = IpcSenderWithContext::<ClientToServerMsg>::new(connect());
+        creator
+            .send_client_msg(ClientToServerMsg::FirstClientConnected {
+                cli_assets: yinz_types::input::cli_assets::CliAssets {
+                    layout: Some(yinz_types::data::LayoutInfo::Stringified(
+                        "layout { pane; }".into(),
+                    )),
+                    config_file_path: Some(session.0.path().join("config.kdl")),
+                    config_dir: Some(session.0.path().join("config")),
+                    terminal_window_size: yinz_types::pane_size::Size { rows: 50, cols: 50 },
+                    creates_detached: true,
+                    ..Default::default()
+                },
+            })
+            .unwrap();
+        session.wait_for_panes(false);
+    }
+    let output = bootstrap.into_inner().unwrap().wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let endpoint: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(endpoint["session_name"], NAME);
+    session.success(&["kill-session", NAME]);
 }
 
 #[test]

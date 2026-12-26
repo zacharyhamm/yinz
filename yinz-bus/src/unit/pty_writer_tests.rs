@@ -546,6 +546,43 @@ fn write_completion_reports_partial_write_failure_overflow_and_shutdown() {
     }
 }
 
+/// A client's route thread waits for the completion of each key before it reads the next message.
+/// If it waited for the program to read its input, one stuck pane would hold up everything that
+/// client does next. The bytes stay queued in order.
+#[test]
+fn client_input_completes_when_it_is_queued_even_if_the_terminal_accepts_nothing() {
+    let mock = MockServerOsApi::new();
+    let terminal = TerminalId::new(1);
+    mock.set_behavior(terminal, WriteBehavior::AcceptNone);
+    let (bus, sender) = make_test_bus(mock);
+    let (typed, mut typed_result) = tokio::sync::oneshot::channel();
+    let (requested, mut requested_result) = tokio::sync::oneshot::channel();
+    run_pty_writer(
+        bus,
+        sender,
+        vec![
+            PtyWriteInstruction::Write(
+                b"typed".to_vec(),
+                terminal,
+                Some(NotificationEnd::new_client_input(typed)),
+            ),
+            PtyWriteInstruction::Write(
+                b"requested".to_vec(),
+                terminal,
+                Some(NotificationEnd::new(requested)),
+            ),
+        ],
+    );
+    // A write still queued when the writer stops fails its completion. The typed one was answered
+    // before that; a program that asked for a write must learn that it was not delivered.
+    assert!(requested_result.try_recv().unwrap().error_message.is_some());
+    assert_eq!(
+        typed_result.try_recv().unwrap().error_message,
+        None,
+        "the key was held until the terminal accepted it"
+    );
+}
+
 #[test]
 fn overflowing_a_new_paste_after_an_older_barrier_fails_both_barriers() {
     let terminal = TerminalId::new(1);

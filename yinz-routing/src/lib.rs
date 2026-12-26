@@ -69,6 +69,30 @@ pub fn actions_leave_clipboard_message(actions: &[Action]) -> bool {
 pub const SAVE_ENDED_EARLY: &str =
     "Session was not saved: the save ended before the checkpoint was written";
 
+/// Who asked for an action. This decides when it counts as done and how long to wait for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActionCaller {
+    /// An attached client: a key, a mouse action, a menu or a palette. The client's next input
+    /// waits for the action.
+    Interactive,
+    /// A `yinz action` command, which prints the outcome and exits.
+    Cli,
+    /// A plugin, which reads the result itself.
+    Plugin,
+}
+
+impl ActionCaller {
+    /// The completion of input written to whichever pane is focused. Only a client's input may
+    /// wait for a plugin pane to handle it, and only an interactive client's is done once queued.
+    fn input_completion(self, sender: oneshot::Sender<ActionCompletionResult>) -> NotificationEnd {
+        match self {
+            ActionCaller::Interactive => NotificationEnd::new_client_input(sender),
+            ActionCaller::Cli => NotificationEnd::new_cli_input(sender),
+            ActionCaller::Plugin => NotificationEnd::new(sender),
+        }
+    }
+}
+
 pub fn route_action(
     action: Action,
     client_id: ClientId,
@@ -79,7 +103,7 @@ pub fn route_action(
     seen_cli_pipes: Option<&mut HashSet<String>>,
     os_input: Option<Box<dyn ClientTransport>>,
     leaves_clipboard_message: bool,
-    is_client_input: bool,
+    caller: ActionCaller,
 ) -> Result<(bool, Option<ActionCompletionResult>)> {
     route_action_with_key_origin(
         action,
@@ -91,7 +115,7 @@ pub fn route_action(
         seen_cli_pipes,
         os_input,
         leaves_clipboard_message,
-        is_client_input,
+        caller,
         None,
     )
 }
@@ -106,7 +130,7 @@ pub fn route_action_with_key_origin(
     mut seen_cli_pipes: Option<&mut HashSet<String>>,
     os_input: Option<Box<dyn ClientTransport>>,
     leaves_clipboard_message: bool,
-    is_client_input: bool,
+    caller: ActionCaller,
     key_origin: Option<ClientId>,
 ) -> Result<(bool, Option<ActionCompletionResult>)> {
     let refusal = if senders
@@ -178,6 +202,13 @@ pub fn route_action_with_key_origin(
             | Action::NewInPlacePluginPane { .. }
     );
     let is_blocking_pane = matches!(action, Action::NewBlockingPane { .. });
+    // A blocking tab's pane sets its ID when it is created, so a completion without one means that
+    // the command never had a pane. A blocking pane is always sent an `Exit`.
+    let must_name_pane = creates_pane || (action.waits_for_command() && !is_blocking_pane);
+    let limit = match caller {
+        ActionCaller::Cli => completion::cli_completion_timeout(&action),
+        ActionCaller::Interactive | ActionCaller::Plugin => completion::ACTION_COMPLETION_TIMEOUT,
+    };
     // Wait for the operation's completion however long startup takes. A plugin launch
     // can report its identity while resolving, through an overlay slot, or when headless.
     // Blocking panes retain their separate command-exit/unblock-condition wait.
@@ -214,11 +245,7 @@ pub fn route_action_with_key_origin(
             bytes: raw_bytes,
             is_kitty_keyboard_protocol,
         } => {
-            let completion = if is_client_input {
-                NotificationEnd::new_client_input(completion_tx)
-            } else {
-                NotificationEnd::new(completion_tx)
-            };
+            let completion = caller.input_completion(completion_tx);
             senders
                 .send_to_screen(ScreenInstruction::ClearScroll(None, client_id))
                 .with_context(err_context)?;
@@ -233,11 +260,7 @@ pub fn route_action_with_key_origin(
                 .with_context(err_context)?;
         },
         Action::WriteChars { chars } => {
-            let completion = if is_client_input {
-                NotificationEnd::new_client_input(completion_tx)
-            } else {
-                NotificationEnd::new(completion_tx)
-            };
+            let completion = caller.input_completion(completion_tx);
             senders
                 .send_to_screen(ScreenInstruction::ClearScroll(None, client_id))
                 .with_context(err_context)?;
@@ -282,12 +305,16 @@ pub fn route_action_with_key_origin(
                 .send_to_screen(ScreenInstruction::ClearScroll(pane_id, client_id))
                 .with_context(err_context)?;
             let bytes = chars.into_bytes();
+            let mut completion = NotificationEnd::new(completion_tx);
+            if caller == ActionCaller::Interactive {
+                completion.complete_when_queued();
+            }
             senders
                 .send_to_screen(ScreenInstruction::Paste(
                     bytes,
                     pane_id,
                     client_id,
-                    Some(NotificationEnd::new(completion_tx)),
+                    Some(completion),
                 ))
                 .with_context(err_context)?;
         },
@@ -1231,7 +1258,9 @@ pub fn route_action_with_key_origin(
         //
         // The modal itself is built on the screen thread rather than here: it carries whatever
         // the plugins asked to have said about a quit, and those notices live there.
-        Action::Quit if is_client_input && pane_id.is_none() && cli_client_id.is_none() => {
+        Action::Quit
+            if caller != ActionCaller::Plugin && pane_id.is_none() && cli_client_id.is_none() =>
+        {
             senders
                 .send_to_screen(ScreenInstruction::ConfirmQuit(
                     client_id,
@@ -1838,7 +1867,7 @@ pub fn route_action_with_key_origin(
         },
         Action::Notify(text) => {
             let completion = Some(NotificationEnd::new(completion_tx));
-            let instruction = match pane_id.filter(|_| !is_client_input) {
+            let instruction = match pane_id.filter(|_| caller == ActionCaller::Plugin) {
                 Some(PaneId::Plugin(plugin_id)) => ScreenInstruction::PluginNotify {
                     text,
                     pane_id: None,
@@ -2411,7 +2440,8 @@ pub fn route_action_with_key_origin(
             &senders.session_checkpoint,
         )
     } else {
-        wait_for_action_completion(completion_rx, &action_name, wait_forever)
+        let timeout = (!wait_forever).then_some(limit);
+        completion::wait_for_routed_action(completion_rx, &action_name, timeout, caller)
     };
     // A retained source keeps reading keys while its destination stages a repaint.
     // A CLI socket targeting that source still completes its own request.
@@ -2421,7 +2451,7 @@ pub fn route_action_with_key_origin(
     completion::report_action_completion(
         &mut result,
         &action_name,
-        creates_pane,
+        must_name_pane,
         creates_group,
         is_blocking_pane,
         cli_client_id,

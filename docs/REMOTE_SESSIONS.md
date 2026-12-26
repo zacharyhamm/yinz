@@ -566,6 +566,10 @@ Recovery attaches to the active host and session, following session renames and 
 
 Retries continue indefinitely for connection refusals, network failures, timeouts, and unknown SSH failures (whose diagnostics are retained in the client log). Confirmed authentication, host-key, compatibility, installation, forwarding-permission, and missing-session errors stop recovery with a diagnostic. Explicit server exit, detach, and session-switch messages retain their normal behavior. Initial attachment failures still exit normally without automatic retries. Remote panes have [a separate reconnect policy](#remote-panes-after-a-lost-connection).
 
+### Remote panes that are still connecting
+
+Input typed or pasted into a pane opened with `--remote-host` before its host has answered is kept and reaches the program in order once the pane is connected. The window does not wait for it: other panes, tabs and shortcuts keep working meanwhile.
+
 ### Remote panes after a lost connection
 
 A pane opened with `--remote-host` in a local session keeps its process running on that host while the connection is lost. The pane says that it is disconnected and tries again after 0.25 seconds, then waits up to 10 seconds between tries. It does not end, and its command is not run again. Input typed while it is disconnected is discarded.

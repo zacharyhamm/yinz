@@ -5,7 +5,7 @@ use crate::panes::PaneEnvironment;
 use crate::panes::{PaneId, PluginPane};
 use crate::{
     channels::SenderWithContext,
-    route::{actions_leave_clipboard_message, route_action},
+    route::{actions_leave_clipboard_message, route_action, ActionCaller},
     thread_bus::Bus,
     ClientId, ServerInstruction, ThreadSenders,
 };
@@ -243,7 +243,7 @@ fn send_cli_action_to_server(
             None,
             None,
             leaves_clipboard_message,
-            true, // is_client_input
+            ActionCaller::Interactive,
         )
         .unwrap();
     }
@@ -256,8 +256,16 @@ fn route_arbitrary_action_to_server(
 ) {
     let senders = session_metadata.senders.clone();
     route_action(
-        action, client_id, None, None, senders, None, None, None, false,
-        true, // is_client_input
+        action,
+        client_id,
+        None,
+        None,
+        senders,
+        None,
+        None,
+        None,
+        false,
+        ActionCaller::Interactive,
     )
     .unwrap();
 }

@@ -53,6 +53,41 @@ An action that names a tab or pane that does not exist prints an error and exits
 with a non-zero status. `go-to-tab-name NAME --create` creates the tab instead and
 prints its ID. With no client attached, it creates the tab without focusing it.
 
+## Slow and blocking actions
+
+If the session does not confirm an action in time, the command prints `Action … was
+not confirmed in time; it may still take effect` and exits with status 2. Look at the
+state of the session before you repeat such an action, for example with
+`list-panes` or `list-tabs`.
+
+`dump-layout`, `list-clients`, `new-tab`, `notify`, `override-layout`,
+`start-or-reload-plugin` and `go-to-tab-name NAME --create` have 30 seconds, because
+they can wait for programs, plugins or a notification policy. Most other actions have
+one second. Launching a plugin pane and waiting for a command have no limit.
+
+`write`, `write-chars`, `send-keys` and `paste` are confirmed when the program's
+terminal has taken the input. If the program does not read, they exit with status
+2, and the input stays queued for it.
+
+An action sent while a session starts waits up to ten seconds for the first tabs.
+If the session does not start in that time, or is ending, the action is not run,
+and the command says so and exits with status 2.
+
+`new-tab` prints the ID of the tab. For a layout with several tabs it prints one ID
+per line.
+
+With `--block-until-exit`, `--block-until-exit-success` or
+`--block-until-exit-failure`, `new-tab` waits for the command it was given:
+
+- It prints the ID of the command's pane, such as `terminal_7`, instead of the tab's.
+- It exits with the command's status, or with 2 if there is none, because a signal
+  ended the command or its pane was closed.
+- The command runs in the first empty pane of the layout. `new-tab` waits for that
+  pane only. A tab without an empty pane is refused and does not open.
+- A layout with several tabs runs the command in each. The next tab opens when the
+  command has succeeded in the one before. Any other status ends `new-tab`, which
+  exits with it.
+
 ## Tab groups
 
 Create a group with a fresh tab and capture its stable ID:

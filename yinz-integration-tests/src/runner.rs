@@ -522,6 +522,19 @@ fn join_cli_client(
     }
 }
 
+/// What the CLI client wrote to standard output, then the errors it was sent, which end it. The
+/// message trail alone would include replies that the client reads and does not print.
+fn printed_by_cli_client(client_screen: &ClientScreen) -> String {
+    let mut printed = String::from_utf8_lossy(&client_screen.raw_bytes()).into_owned();
+    for message in client_screen.server_messages().lock().iter() {
+        if let Some(error) = message.strip_prefix("LogError: ") {
+            printed.push_str(error);
+            printed.push('\n');
+        }
+    }
+    printed
+}
+
 pub struct TestSession {
     restored_observer: Option<yinz_server::RestoredAgentObserver>,
     session_name: String,
@@ -538,6 +551,7 @@ pub struct TestSession {
 
 pub struct CliClientHandle {
     thread: JoinHandle<i32>,
+    client_screen: ClientScreen,
 }
 
 /// A `yinz events` client on this session. What it was sent is read off the fake client's
@@ -602,8 +616,25 @@ impl EventsClientHandle {
 }
 
 impl CliClientHandle {
+    fn new((thread, client_screen): (JoinHandle<i32>, ClientScreen)) -> Self {
+        CliClientHandle {
+            thread,
+            client_screen,
+        }
+    }
+
     pub fn wait_for_exit(self) -> i32 {
-        join_cli_client(self.thread, "an asynchronous action", None)
+        self.wait_for_outcome().0
+    }
+
+    /// The exit code together with what the client printed, as `run_cli_action_reporting` has it.
+    pub fn wait_for_outcome(self) -> (i32, String) {
+        let exit_code = join_cli_client(
+            self.thread,
+            "an asynchronous action",
+            Some(&self.client_screen),
+        );
+        (exit_code, printed_by_cli_client(&self.client_screen))
     }
 
     /// Whether the client has already returned. A test that asserts a client is *still*
@@ -625,9 +656,7 @@ impl TestSession {
     }
 
     pub fn run_cli_action_async(&self, action: CliAction) -> CliClientHandle {
-        CliClientHandle {
-            thread: self.spawn_cli_client(action).0,
-        }
+        CliClientHandle::new(self.spawn_cli_client(action))
     }
     pub fn session_name(&self) -> &str {
         &self.session_name
@@ -904,18 +933,7 @@ impl TestSession {
         let what = format!("{cli_action:?}");
         let (handle, client_screen) = self.spawn_cli_client_with_stdin(cli_action, stdin);
         let exit_code = join_cli_client(handle, &what, Some(&client_screen));
-        let reported = client_screen
-            .server_messages()
-            .lock()
-            .iter()
-            .filter_map(|message| message.split_once(": "))
-            .filter_map(|(name, output)| match name {
-                "Log" | "LogError" => Some(format!("{output}\n")),
-                "CliPipeOutput" => Some(output.to_owned()),
-                _ => None,
-            })
-            .collect::<String>();
-        (exit_code, reported)
+        (exit_code, printed_by_cli_client(&client_screen))
     }
 
     /// Run actions already built - what a CLI action turns into after it has read its own
@@ -925,18 +943,7 @@ impl TestSession {
         let what = format!("{actions:?}");
         let (handle, client_screen) = self.spawn_cli_client_with_actions(actions, None, None);
         let exit_code = join_cli_client(handle, &what, Some(&client_screen));
-        let reported = client_screen
-            .server_messages()
-            .lock()
-            .iter()
-            .filter_map(|message| message.split_once(": "))
-            .filter_map(|(name, output)| match name {
-                "Log" | "LogError" => Some(format!("{output}\n")),
-                "CliPipeOutput" => Some(output.to_owned()),
-                _ => None,
-            })
-            .collect::<String>();
-        (exit_code, reported)
+        (exit_code, printed_by_cli_client(&client_screen))
     }
 
     fn spawn_cli_client(&self, cli_action: CliAction) -> (JoinHandle<i32>, ClientScreen) {
@@ -1123,17 +1130,13 @@ impl TestSession {
         let floating = false;
         let close_on_exit = true;
         let block_until_exit = true;
-        CliClientHandle {
-            thread: self
-                .spawn_cli_client(new_pane_cli_action(
-                    command,
-                    floating,
-                    close_on_exit,
-                    false,
-                    block_until_exit,
-                ))
-                .0,
-        }
+        CliClientHandle::new(self.spawn_cli_client(new_pane_cli_action(
+            command,
+            floating,
+            close_on_exit,
+            false,
+            block_until_exit,
+        )))
     }
 
     /// `yinz run --block-until-exit -- <command>` as the CLI spells it, with no
@@ -1144,17 +1147,13 @@ impl TestSession {
         let floating = false;
         let close_on_exit = false;
         let block_until_exit = true;
-        CliClientHandle {
-            thread: self
-                .spawn_cli_client(new_pane_cli_action(
-                    command,
-                    floating,
-                    close_on_exit,
-                    false,
-                    block_until_exit,
-                ))
-                .0,
-        }
+        CliClientHandle::new(self.spawn_cli_client(new_pane_cli_action(
+            command,
+            floating,
+            close_on_exit,
+            false,
+            block_until_exit,
+        )))
     }
 
     /// `yinz run --block-until-exit --start-suspended`: the command runs once the user presses
@@ -1164,17 +1163,13 @@ impl TestSession {
         let close_on_exit = false;
         let start_suspended = true;
         let block_until_exit = true;
-        CliClientHandle {
-            thread: self
-                .spawn_cli_client(new_pane_cli_action(
-                    command,
-                    floating,
-                    close_on_exit,
-                    start_suspended,
-                    block_until_exit,
-                ))
-                .0,
-        }
+        CliClientHandle::new(self.spawn_cli_client(new_pane_cli_action(
+            command,
+            floating,
+            close_on_exit,
+            start_suspended,
+            block_until_exit,
+        )))
     }
 
     /// `yinz run --blocking`: waits for the pane's command to exit, with no condition on the
@@ -1184,9 +1179,7 @@ impl TestSession {
         if let CliAction::NewPane { blocking, .. } = &mut action {
             *blocking = true;
         }
-        CliClientHandle {
-            thread: self.spawn_cli_client(action).0,
-        }
+        CliClientHandle::new(self.spawn_cli_client(action))
     }
 
     /// `yinz events [--type ...]`, streaming until the session ends.
@@ -1219,17 +1212,13 @@ impl TestSession {
         let floating = true;
         let close_on_exit = true;
         let block_until_exit = true;
-        CliClientHandle {
-            thread: self
-                .spawn_cli_client(new_pane_cli_action(
-                    command,
-                    floating,
-                    close_on_exit,
-                    false,
-                    block_until_exit,
-                ))
-                .0,
-        }
+        CliClientHandle::new(self.spawn_cli_client(new_pane_cli_action(
+            command,
+            floating,
+            close_on_exit,
+            false,
+            block_until_exit,
+        )))
     }
 
     pub fn detach_main_client(&mut self) {

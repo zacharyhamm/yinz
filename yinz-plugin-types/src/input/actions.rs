@@ -936,6 +936,19 @@ impl Action {
         }
     }
 
+    /// Whether the request is answered only when the command it starts has ended, or meets its
+    /// unblock condition.
+    pub fn waits_for_command(&self) -> bool {
+        matches!(
+            self,
+            Action::NewBlockingPane { .. }
+                | Action::NewTab {
+                    first_pane_unblock_condition: Some(_),
+                    ..
+                }
+        )
+    }
+
     /// Checks that two Action are match except their mutable attributes.
     pub fn shallow_eq(&self, other_action: &Action) -> bool {
         match (self, other_action) {

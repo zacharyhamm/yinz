@@ -58,6 +58,35 @@ fn input_typed_while_a_session_starts_does_not_confirm_its_suspended_command() {
     yinz.quit();
 }
 
+/// Keys for a program that has stopped reading wait in that pane's queue. The client's later
+/// input does not wait behind them.
+#[test]
+fn typing_into_a_pane_that_reads_nothing_does_not_delay_a_new_tab() {
+    const KEYS: usize = 20;
+    let mut yinz = start_yinz();
+    let terminal = claim_first_terminal_and_wait_for_prompt(&yinz);
+    terminal.set_stdin_full(true);
+
+    let typed_at = std::time::Instant::now();
+    for _ in 0..KEYS {
+        yinz.send_stdin(b"x");
+    }
+    yinz.send_stdin(&keys::ctrl('t'));
+    yinz.send_stdin(&keys::key('n'));
+    yinz.expect_pty_spawn();
+    // Each key used to hold up the ones behind it for the full second of the action timeout.
+    // Anything under that is only how busy the machine is.
+    let delay = typed_at.elapsed();
+    assert!(
+        delay < std::time::Duration::from_secs(KEYS as u64),
+        "the tab opened {delay:?} after {KEYS} keys were typed"
+    );
+
+    terminal.set_stdin_full(false);
+    terminal.wait_for_stdin("the queued keys", |stdin| stdin == [b'x'; KEYS]);
+    yinz.quit();
+}
+
 #[test]
 fn split_terminals_vertically() {
     let mut yinz = start_yinz();

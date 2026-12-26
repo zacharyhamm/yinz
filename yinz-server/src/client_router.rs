@@ -27,7 +27,7 @@ use {
 
 use crate::route::{
     actions_dismiss_context_menu, actions_leave_clipboard_message, route_action,
-    wait_for_action_completion, NotificationEnd,
+    wait_for_action_completion, ActionCaller, NotificationEnd,
 };
 use crate::{ClientId, PluginId};
 
@@ -907,11 +907,32 @@ pub(crate) fn route_thread_main(
                     // nothing to wait for. Reports and agent control are not included: hooks must
                     // not be delayed, and agent control requests carry deadlines and report
                     // unavailability as an outcome.
-                    let senders = if let ClientToServerMsg::PluginRequest { .. }
-                    | ClientToServerMsg::DataRequest { .. } = &instruction
-                    {
+                    //
+                    // A CLI action waits as well, and for the initial tabs, so that a new tab does
+                    // not come before those of the layout. It is refused only if no session is
+                    // published by then: a remote bootstrap, also of 0.1.2 and 0.1.3, asks for the
+                    // panes until it gets an answer, but gives up at an error. An adoption does not
+                    // wait. The session that sent the pane takes it back when its own wait is over,
+                    // and a late adoption could then claim it too.
+                    let waits_for_startup = match &instruction {
+                        ClientToServerMsg::PluginRequest { .. }
+                        | ClientToServerMsg::DataRequest { .. } => true,
+                        ClientToServerMsg::Action {
+                            action,
+                            is_cli_client,
+                            ..
+                        } => {
+                            *is_cli_client
+                                && !matches!(
+                                    action,
+                                    Action::AdoptPane { .. } | Action::AdoptTab { .. }
+                                )
+                        },
+                        _ => false,
+                    };
+                    let senders = if waits_for_startup {
                         let needs_tabs =
-                            matches!(&instruction, ClientToServerMsg::PluginRequest { .. });
+                            !matches!(&instruction, ClientToServerMsg::DataRequest { .. });
                         let ready = |senders: &ThreadSenders| {
                             !needs_tabs
                                 || !senders
@@ -1307,7 +1328,7 @@ pub(crate) fn route_thread_main(
                                             Some(&mut seen_cli_pipes),
                                             Some(os_input.clone()),
                                             leaves_clipboard_message,
-                                            true, // is_client_input
+                                            ActionCaller::Interactive,
                                             key_origin,
                                         ) {
                                             Ok(route_action_should_break) => {
@@ -1386,8 +1407,7 @@ pub(crate) fn route_thread_main(
                                         cli_client_id: is_cli_client.then_some(cli_client_id),
                                     }).with_context(err_context).non_fatal();
                                     // The session does not end before this has sent the answer.
-                                    let is_blocking_command =
-                                        matches!(action, Action::NewBlockingPane { .. });
+                                    let is_blocking_command = action.waits_for_command();
                                     if is_blocking_command {
                                         session_state
                                             .write()
@@ -1406,7 +1426,13 @@ pub(crate) fn route_thread_main(
                                         Some(&mut seen_cli_pipes),
                                         Some(os_input.clone()),
                                         action_leaves_clipboard_message,
-                                        true, // is_client_input
+                                        // An interactive client's request is input: what it
+                                        // sends next waits for the action.
+                                        if is_cli_client {
+                                            ActionCaller::Cli
+                                        } else {
+                                            ActionCaller::Interactive
+                                        },
                                     ) {
                                         Ok(route_action_should_break) => {
                                             if route_action_should_break.0 {
@@ -1426,6 +1452,12 @@ pub(crate) fn route_thread_main(
                                             .remove(&cli_client_id);
                                     }
                                 }
+                            } else if is_cli_client {
+                                // The unblock alone would read as success, and a blocking command
+                                // would wait on after it.
+                                os_input.send_to_client(cli_client_id, ServerToClientMsg::LogError {
+                                    lines: vec!["The session is still starting or is ending, so the action was not run".into()],
+                                }).context("refuse a CLI action without a session")?;
                             }
                         },
                         ClientToServerMsg::RequestRepaint => {

@@ -7,12 +7,30 @@ use yinz_types::internal_ids::PluginId;
 fn quit_confirmation_depends_on_input_origin() {
     let client = ClientId::new(1);
     let plugin_pane = Some(PaneId::Plugin(PluginId::new(7)));
-    for (origin, is_client_input, cli_client, pane, confirm) in [
-        ("keybinding", true, None, None, true),
-        ("CLI", true, Some(ClientId::new(2)), None, false),
-        ("headless plugin", false, None, None, false),
-        ("plugin pane", false, None, plugin_pane, false),
-        ("context menu", true, None, plugin_pane, false),
+    for (origin, caller, cli_client, pane, confirm) in [
+        ("keybinding", ActionCaller::Interactive, None, None, true),
+        (
+            "CLI",
+            ActionCaller::Cli,
+            Some(ClientId::new(2)),
+            None,
+            false,
+        ),
+        ("headless plugin", ActionCaller::Plugin, None, None, false),
+        (
+            "plugin pane",
+            ActionCaller::Plugin,
+            None,
+            plugin_pane,
+            false,
+        ),
+        (
+            "context menu",
+            ActionCaller::Interactive,
+            None,
+            plugin_pane,
+            false,
+        ),
     ] {
         let (screen_tx, screen_rx) = channels::unbounded();
         let (server_tx, server_rx) = channels::unbounded();
@@ -53,7 +71,7 @@ fn quit_confirmation_depends_on_input_origin() {
             None,
             None,
             false,
-            is_client_input,
+            caller,
         )
         .unwrap();
         receiver.join().unwrap();

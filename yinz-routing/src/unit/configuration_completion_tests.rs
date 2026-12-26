@@ -27,7 +27,7 @@ fn reconfiguration_waits_for_server_completion_past_the_action_timeout() {
                 None,
                 None,
                 false,
-                false,
+                ActionCaller::Plugin,
             )
             .unwrap()
             .1
@@ -86,7 +86,7 @@ fn cli_saves_wait_for_the_disk_and_never_report_an_unconfirmed_save() {
                 None,
                 None,
                 false,
-                false,
+                ActionCaller::Cli,
             )
             .unwrap()
             .1
@@ -161,7 +161,7 @@ fn a_cli_rename_waits_for_its_outcome_past_the_action_timeout() {
             None,
             None,
             false,
-            false,
+            ActionCaller::Cli,
         )
         .unwrap()
         .1

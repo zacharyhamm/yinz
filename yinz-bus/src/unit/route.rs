@@ -1,6 +1,28 @@
 use super::*;
 
 #[tokio::test]
+async fn split_input_completion_keeps_when_it_completes() {
+    for count in [1, 3] {
+        for (constructor, when_queued) in [
+            (
+                NotificationEnd::new_client_input
+                    as fn(oneshot::Sender<ActionCompletionResult>) -> NotificationEnd,
+                true,
+            ),
+            (NotificationEnd::new_cli_input, false),
+        ] {
+            let (tx, _rx) = oneshot::channel();
+            let completion = constructor(tx);
+            assert_eq!(completion.clone().completes_when_queued(), when_queued);
+            for part in completion.split_for_input(count) {
+                assert!(part.requires_input_barrier());
+                assert_eq!(part.completes_when_queued(), when_queued);
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn split_input_completion_waits_for_all_targets_and_preserves_failures() {
     for count in [0, 1, 3] {
         for failed in [false, true] {

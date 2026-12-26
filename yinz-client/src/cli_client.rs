@@ -231,19 +231,16 @@ fn individual_messages_client(
     action: Action,
     pane_id: Option<yinz_types::internal_ids::TerminalId>,
 ) -> Option<i32> {
-    // Every blocking pane waits for its own `Exit`, condition or no condition. A session running
-    // an older server broadcasts `UnblockInputThread` to every connection whenever any pane
-    // closes anywhere in the session, so a plain `--blocking` that returned on it would report
-    // success the moment an unrelated pane went away. This server unblocks interactive clients
-    // only.
-    let is_blocking = matches!(&action, Action::NewBlockingPane { .. });
-    // The server names a blocking pane when the wait for it is over, and an `Exit` follows at once.
-    // Servers up to 0.1.3 send none if the pane was closed or a signal ended its command, so the
-    // unblock that ends their answer has to do.
-    let mut pane_named = false;
+    // A blocking pane, or the pane of a blocking tab, waits for its own `Exit`, condition or no
+    // condition. A session running an older server broadcasts `UnblockInputThread` to every
+    // connection whenever any pane closes anywhere in the session, so a plain `--blocking` that
+    // returned on it would report success the moment an unrelated pane went away. This server
+    // unblocks interactive clients only.
+    let waits_for_command = action.waits_for_command();
+    let opens_tab = matches!(&action, Action::NewTab { .. });
     // An older server's warp placement and rollback also broadcast input unblocks before their
     // result arrives.
-    let wait_for_result = is_blocking
+    let wait_for_result = waits_for_command
         || matches!(
             &action,
             Action::WarpPane { .. }
@@ -252,6 +249,10 @@ fn individual_messages_client(
                 | Action::AdoptPane { .. }
                 | Action::AdoptTab { .. }
         );
+    // The first `Log` is the answer. The router's unblock always follows it, unless the action
+    // ended the connection. What comes in between, such as the pane ID of a new tab, must be read
+    // here, or the next action would take it for its own answer.
+    let mut answered = false;
     let msg = ClientToServerMsg::Action {
         action,
         terminal_id: pane_id,
@@ -261,23 +262,26 @@ fn individual_messages_client(
     os_input.send_to_server(msg);
     loop {
         match os_input.recv_from_server() {
-            IpcRecv::Msg(ServerToClientMsg::UnblockInputThread, _) if !wait_for_result => {
-                return None;
-            },
-            IpcRecv::Msg(ServerToClientMsg::UnblockInputThread, _) if pane_named => {
+            // The server names a blocking pane when the wait for it is over, and an `Exit` with the
+            // status follows at once. None follows for a new tab whose command has no status, and
+            // servers up to 0.1.3 send none for a pane either.
+            IpcRecv::Msg(ServerToClientMsg::UnblockInputThread, _)
+                if answered && waits_for_command =>
+            {
                 eprintln!("The pane was closed or moved to another session, or a signal ended its command");
                 return Some(2);
             },
+            IpcRecv::Msg(ServerToClientMsg::UnblockInputThread, _)
+                if answered || !wait_for_result =>
+            {
+                return None;
+            },
+            IpcRecv::Msg(ServerToClientMsg::Log { .. }, _) if answered && !waits_for_command => {},
             IpcRecv::Msg(ServerToClientMsg::Log { lines: log_lines }, _) => {
                 if let Err(error) = write_log_lines(&mut os_input.get_stdout_writer(), &log_lines) {
                     return Some(output_error_status(error));
                 }
-                // A blocking pane's ids arrive ahead of its exit status; the status is the
-                // answer, so keep reading for it.
-                if !is_blocking {
-                    return None;
-                }
-                pane_named = true;
+                answered = true;
             },
             IpcRecv::Msg(ServerToClientMsg::LogError { lines: log_lines }, _) => {
                 log_lines.iter().for_each(|line| eprintln!("{line}"));
@@ -288,12 +292,17 @@ fn individual_messages_client(
                     eprintln!("{}", e);
                     return Some(2);
                 },
+                // Each tab of a layout waits for its own command. One that succeeds is no reason
+                // to leave out the tabs after it.
+                ExitReason::CustomExitStatus(0) if opens_tab => {
+                    return None;
+                },
                 ExitReason::CustomExitStatus(exit_status) => {
                     return Some(exit_status);
                 },
                 // Sent to everyone when the session ends. Whether the command succeeded is not
                 // known then, so do not report that it did.
-                _ if is_blocking => {
+                _ if waits_for_command => {
                     eprintln!(
                         "The session ended or disconnected this client before it reported the command's exit status"
                     );
@@ -302,6 +311,10 @@ fn individual_messages_client(
                 _ => {
                     return None;
                 },
+            },
+            // Switching or ending a session ends the connection in place of the unblock.
+            IpcRecv::Eof if answered && !waits_for_command => {
+                return None;
             },
             IpcRecv::Eof => {
                 eprintln!("Server disconnected before completing the action");

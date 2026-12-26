@@ -33,7 +33,8 @@ struct PendingLayoutSpawn {
     run_instructions: Vec<Option<Run>>,
     floating_run_instructions: Vec<Option<Run>>,
     tab_index: TabId,
-    block_on_first_terminal: bool,
+    /// The position among the tiled terminals of the one that `completion_tx` waits for.
+    blocking_terminal_index: Option<usize>,
     should_change_focus_to_new_tab: bool,
     client_id: ClientId,
     completion_tx: Option<NotificationEnd>,
@@ -103,6 +104,18 @@ fn held_ids(panes: &[SpawnedPane]) -> PlacedPanes {
             (*terminal_id, hold_for_command)
         })
         .collect()
+}
+
+/// The position, among the terminals that `filled` spawns, of the slot that was empty in `slots`.
+/// This takes the order from the list that the terminals are spawned from: the search for an empty
+/// slot visits nested panes in another order. Plugin slots spawn no terminal.
+fn filled_terminal_index(slots: &[Option<Run>], filled: &[Option<Run>]) -> usize {
+    slots
+        .iter()
+        .zip(filled)
+        .take_while(|(before, after)| before == after)
+        .filter(|(run, _)| !matches!(run, Some(Run::Plugin(_))))
+        .count()
 }
 
 impl Pty {
@@ -188,27 +201,38 @@ impl Pty {
             default_shell.unwrap_or_else(|| self.get_default_terminal(cwd, None));
         self.fill_cwd(&mut default_shell, client_id);
 
-        // Match initial_panes commands to empty slots in the layout
+        // Match initial_panes commands to empty slots in the layout. A wait is for the first of
+        // them, which need not be the first terminal of the layout.
         let mut layout = layout;
-        if let Some(ref initial_panes_vec) = initial_panes {
-            for initial_pane in initial_panes_vec.iter() {
-                if let CommandOrPlugin::Command(run_command_action) = initial_pane {
-                    let run_command: RunCommand = run_command_action.clone().into();
-                    if !layout.replace_next_empty_slot_with_run(Run::Command(run_command)) {
-                        log::warn!("More initial_panes provided than empty slots available");
-                        break;
-                    }
-                } else if let CommandOrPlugin::File(file_to_open) = initial_pane
-                    && !layout.replace_next_empty_slot_with_run(Run::EditFile(
-                        file_to_open.path.clone(),
-                        file_to_open.line_number,
-                        file_to_open.cwd.clone(),
-                    ))
-                {
-                    log::warn!("More initial_panes provided than empty slots available");
-                    break;
+        let mut blocking_terminal_index = block_on_first_terminal.then_some(0);
+        let mut wait_is_placed = !block_on_first_terminal;
+        for initial_pane in initial_panes.iter().flatten() {
+            let run = match initial_pane {
+                CommandOrPlugin::Command(command) => Run::Command(command.clone().into()),
+                CommandOrPlugin::File(file) => {
+                    Run::EditFile(file.path.clone(), file.line_number, file.cwd.clone())
+                },
+                // Already handled by the plugin thread
+                CommandOrPlugin::Plugin(_) => continue,
+            };
+            let slots = (!wait_is_placed).then(|| layout.extract_run_instructions());
+            if !layout.replace_next_empty_slot_with_run(run) {
+                if !wait_is_placed {
+                    // The caller waits for a command that would never run.
+                    let error = anyhow!("the layout has no empty pane for the command");
+                    self.discard_layout_plugins(plugin_ids.values().flatten().map(|(id, _)| *id));
+                    self.report_layout_spawn_failure(tab_index, client_id, completion_tx, &error);
+                    return Err(error);
                 }
-                // Skip CommandOrPlugin::Plugin entries (already handled by plugin thread)
+                log::warn!("More initial_panes provided than empty slots available");
+                break;
+            }
+            if let Some(slots) = slots {
+                blocking_terminal_index = Some(filled_terminal_index(
+                    &slots,
+                    &layout.extract_run_instructions(),
+                ));
+                wait_is_placed = true;
             }
         }
 
@@ -244,12 +268,41 @@ impl Pty {
             run_instructions: extracted_run_instructions,
             floating_run_instructions: extracted_floating_run_instructions,
             tab_index,
-            block_on_first_terminal,
+            blocking_terminal_index,
             should_change_focus_to_new_tab,
             client_id,
             completion_tx,
         };
         self.finish_layout_spawn(pending)
+    }
+
+    /// Answer the caller of a tab whose layout did not spawn, and let Screen give the tab up.
+    fn report_layout_spawn_failure(
+        &self,
+        tab_index: TabId,
+        client_id: ClientId,
+        mut completion_tx: Option<NotificationEnd>,
+        error: &anyError,
+    ) {
+        let message = format!("Failed to spawn layout for tab {tab_index}: {error:#}");
+        if let Some(completion) = completion_tx.as_mut() {
+            completion.set_exit_status(1);
+            completion.set_error_message(message.clone());
+        }
+        self.bus
+            .senders
+            .send_to_server(ServerInstruction::LogError(vec![message], client_id, None))
+            .context("failed to report layout spawn failure")
+            .non_fatal();
+        // Screen may already own panes moved into this pending tab.
+        self.bus
+            .senders
+            .send_to_screen(ScreenInstruction::LayoutSpawnFailed(
+                tab_index,
+                completion_tx.as_ref().and_then(|c| c.agent_tab.clone()),
+            ))
+            .context("failed to recover a tab whose layout could not spawn")
+            .non_fatal();
     }
 
     fn finish_layout_spawn(&mut self, pending: PendingLayoutSpawn) -> Result<()> {
@@ -264,10 +317,10 @@ impl Pty {
             run_instructions,
             floating_run_instructions,
             tab_index,
-            block_on_first_terminal,
+            blocking_terminal_index,
             should_change_focus_to_new_tab,
             client_id,
-            mut completion_tx,
+            completion_tx,
         } = pending;
         let panes = match self.spawn_layout_panes(
             run_instructions,
@@ -277,25 +330,7 @@ impl Pty {
         ) {
             Ok(panes) => panes,
             Err(error) => {
-                let message = format!("Failed to spawn layout for tab {tab_index}: {error:#}");
-                if let Some(completion) = completion_tx.as_mut() {
-                    completion.set_exit_status(1);
-                    completion.set_error_message(message.clone());
-                }
-                self.bus
-                    .senders
-                    .send_to_server(ServerInstruction::LogError(vec![message], client_id, None))
-                    .context("failed to report layout spawn failure")
-                    .non_fatal();
-                // Screen may already own panes moved into this pending tab.
-                self.bus
-                    .senders
-                    .send_to_screen(ScreenInstruction::LayoutSpawnFailed(
-                        tab_index,
-                        completion_tx.as_ref().and_then(|c| c.agent_tab.clone()),
-                    ))
-                    .context("failed to recover a tab whose layout could not spawn")
-                    .non_fatal();
+                self.report_layout_spawn_failure(tab_index, client_id, completion_tx, &error);
                 return Err(error);
             },
         };
@@ -325,12 +360,9 @@ impl Pty {
             None => vec![],
         };
 
-        // Track the first terminal_id if blocking is requested
-        let first_initial_pane_terminal_id = if block_on_first_terminal {
-            panes.tiled.first().map(|(terminal_id, ..)| *terminal_id)
-        } else {
-            None
-        };
+        let blocking_terminal_id = blocking_terminal_index
+            .and_then(|index| panes.tiled.get(index))
+            .map(|(terminal_id, ..)| *terminal_id);
 
         log::info!(
             "startup: PTY NewTab tab={tab_index:?} client={client_id} sending ApplyLayout at {:?}",
@@ -338,7 +370,7 @@ impl Pty {
         );
         // Prepare blocking_terminal for ApplyLayout
         let (direct_completion_tx, blocking_terminal) =
-            if let Some(terminal_id) = first_initial_pane_terminal_id {
+            if let Some(terminal_id) = blocking_terminal_id {
                 (None, completion_tx.map(|tx| (terminal_id, tx)))
             } else {
                 (completion_tx, None)

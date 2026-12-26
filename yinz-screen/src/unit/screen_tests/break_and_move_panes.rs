@@ -1321,7 +1321,7 @@ fn only_the_routed_coordinates_action_floats_a_tiled_pane_and_refusals_are_repor
             None,
             None,
             false,
-            true, // is_client_input
+            ActionCaller::Interactive,
         )
         .unwrap()
         .1

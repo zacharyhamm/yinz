@@ -194,6 +194,9 @@ impl TerminalIo for FakeServerOsApi {
             .collect()
     }
     fn write_to_tty_stdin(&self, terminal_id: TerminalId, buf: &[u8]) -> Result<usize> {
+        if self.shared_ptys.stdin_is_full(terminal_id) {
+            return Ok(0);
+        }
         if self.shared_ptys.append_stdin(terminal_id, buf) {
             Ok(buf.len())
         } else {

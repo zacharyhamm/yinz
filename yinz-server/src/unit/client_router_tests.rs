@@ -3146,3 +3146,260 @@ fn a_watchers_input_does_not_wait_for_the_initial_tabs() {
     assert_eq!(counts, [(watcher.unwrap(), 1)]);
     assert_eq!(names, ["InputHandled", "RemoveWatcherClient"]);
 }
+
+fn cli_action(action: Action) -> ClientToServerMsg {
+    ClientToServerMsg::Action {
+        action,
+        terminal_id: None,
+        client_id: None,
+        is_cli_client: true,
+    }
+}
+
+/// What a remote bootstrap asks a session to learn whether it is ready.
+fn readiness_probe() -> Action {
+    Action::ListPanes {
+        show_tab: false,
+        show_command: false,
+        show_state: false,
+        show_geometry: false,
+        show_all: false,
+        output_json: false,
+        omit_commands: false,
+    }
+}
+
+fn blocking_new_tab() -> Action {
+    Action::NewTab {
+        layout_source: None,
+        tiled_layout: None,
+        floating_layouts: vec![],
+        swap_tiled_layouts: None,
+        swap_floating_layouts: None,
+        tab_name: None,
+        should_change_focus_to_new_tab: true,
+        cwd: None,
+        initial_panes: None,
+        first_pane_unblock_condition: Some(yinz_types::data::UnblockCondition::OnAnyExit),
+    }
+}
+
+/// A CLI action sent during startup runs once, after the initial tabs. Bootstraps of 0.1.2 and
+/// 0.1.3 repeat their probe while they get no answer, and give up at an error.
+#[test]
+fn a_cli_action_received_during_startup_runs_once_after_the_initial_tabs() {
+    const CLI: ClientId = ClientId::new(2);
+    for (action, instruction, answers) in [
+        (readiness_probe(), "ListPanes", true),
+        (Action::ToggleTab, "ToggleTab", false),
+    ] {
+        let (session, threads, pending) = session_opening_tabs();
+        let to_screen = session.senders.clone();
+        let screen = threads.screen_receiver.clone();
+        let screen = thread::spawn(move || {
+            let mut seen = vec![];
+            loop {
+                let received = screen.recv_timeout(SESSION_READY_WAIT * 3).unwrap().0;
+                let name: &'static str = (&received).into();
+                match received {
+                    ScreenInstruction::Exit => return seen,
+                    ScreenInstruction::ListPanes {
+                        response_channel, ..
+                    } => response_channel.send(vec![]).unwrap(),
+                    _ => {},
+                }
+                seen.push(name);
+            }
+        });
+        let published = Arc::new(RwLock::new(None));
+        let os = CapturingOs::default();
+        ON_SESSION_WAIT.with(|hook| {
+            let (published, os) = (published.clone(), os.clone());
+            let to_screen = to_screen.clone();
+            *hook.borrow_mut() = Some(Box::new(move || {
+                *published.write().unwrap() = Some(session);
+                // Published, but its tabs are not open: the router has to keep waiting. Its wait
+                // reads the flag after this returns, so clear it from another thread.
+                thread::spawn(move || {
+                    assert_eq!(sent_to(&os, CLI), []);
+                    // Stands for the initial tabs.
+                    to_screen
+                        .send_to_screen(ScreenInstruction::RequestStateUpdateForPlugins)
+                        .unwrap();
+                    pending.store(false, std::sync::atomic::Ordering::Release);
+                });
+            }));
+        });
+        route_messages(
+            &published,
+            &Arc::new(RwLock::new(SessionState::new())),
+            &os,
+            &threads.to_server,
+            CLI,
+            vec![cli_action(action)],
+        );
+        to_screen.send_to_screen(ScreenInstruction::Exit).unwrap();
+        let seen: Vec<_> = screen
+            .join()
+            .unwrap()
+            .into_iter()
+            .filter(|name| ["RequestStateUpdateForPlugins", instruction].contains(name))
+            .collect();
+        assert_eq!(seen, ["RequestStateUpdateForPlugins", instruction]);
+        let sent = sent_to(&os, CLI);
+        let unblock = ServerToClientMsg::UnblockInputThread;
+        if answers {
+            assert!(
+                matches!(sent.as_slice(), [ServerToClientMsg::Log { .. }, last] if *last == unblock),
+                "{sent:?}"
+            );
+        } else {
+            assert_eq!(sent, [unblock], "{instruction}");
+        }
+    }
+}
+
+/// The unblock alone reads as success, and does not end the wait of a blocking command.
+#[test]
+fn a_cli_action_is_refused_when_no_session_is_published() {
+    const CLI: ClientId = ClientId::new(2);
+    let adopt_tab = || Action::AdoptTab {
+        payload: Default::default(),
+    };
+    let adopt_pane = || Action::AdoptPane {
+        payload: Default::default(),
+        placement: Default::default(),
+    };
+    for (action, waits) in [
+        (blocking_new_tab(), true),
+        (readiness_probe(), true),
+        (Action::ToggleTab, true),
+        // The session that sent the pane takes it back when its own wait is over.
+        (adopt_tab(), false),
+        (adopt_pane(), false),
+    ] {
+        let name = action.to_string();
+        let shutdown = yinz_runtime::channels::Shutdown::default();
+        let (to_server, _server_receiver) = channels::unbounded();
+        let to_server = shutdown.sender(to_server);
+        ON_SESSION_WAIT.with(|hook| *hook.borrow_mut() = Some(Box::new(move || shutdown.begin())));
+        let os = CapturingOs::default();
+        route_messages(
+            &Arc::new(RwLock::new(None)),
+            &Arc::new(RwLock::new(SessionState::new())),
+            &os,
+            &to_server,
+            CLI,
+            vec![cli_action(action)],
+        );
+        let waited = ON_SESSION_WAIT
+            .with(|hook| hook.borrow_mut().take())
+            .is_none();
+        assert_eq!(waited, waits, "{name}");
+        let sent = sent_to(&os, CLI);
+        assert!(
+            matches!(
+                sent.as_slice(),
+                [ServerToClientMsg::LogError { lines }, ServerToClientMsg::UnblockInputThread]
+                    if lines[0].contains("the action was not run")
+            ),
+            "{name}: {sent:?}"
+        );
+    }
+}
+
+/// What a window sends before the session exists is dropped without a word, as before.
+#[test]
+fn an_interactive_action_does_not_wait_for_startup() {
+    ON_SESSION_WAIT
+        .with(|hook| *hook.borrow_mut() = Some(Box::new(|| panic!("the action waited"))));
+    let (_session, threads) = paused_session();
+    let os = CapturingOs::default();
+    route_messages(
+        &Arc::new(RwLock::new(None)),
+        &Arc::new(RwLock::new(SessionState::new())),
+        &os,
+        &threads.to_server,
+        CLIENT_1,
+        vec![ClientToServerMsg::Action {
+            action: Action::ToggleTab,
+            terminal_id: None,
+            client_id: None,
+            is_cli_client: false,
+        }],
+    );
+    ON_SESSION_WAIT.with(|hook| hook.borrow_mut().take());
+    assert_eq!(
+        sent_to(&os, CLIENT_1),
+        [ServerToClientMsg::UnblockInputThread]
+    );
+}
+
+/// Whoever types or pastes in a window does not wait for the program to read it. A CLI command
+/// does, because it reports whether the program got its input.
+#[test]
+fn only_input_from_a_window_completes_once_it_is_queued() {
+    use yinz_types::internal_ids::TerminalId;
+    let pane_id = Some(PaneId::Terminal(TerminalId::new(1)));
+    let action = |action, is_cli_client| ClientToServerMsg::Action {
+        action,
+        terminal_id: None,
+        client_id: None,
+        is_cli_client,
+    };
+    let write = || Action::WriteChars { chars: "a".into() };
+    let paste = |pane_id| Action::Paste {
+        chars: "a".into(),
+        pane_id,
+    };
+    for (what, message, expected) in [
+        ("text", ClientToServerMsg::Text("a".into()), true),
+        ("paste", ClientToServerMsg::Paste("a".into()), true),
+        ("key", typed("a", b"a"), true),
+        ("window write", action(write(), false), true),
+        ("window paste", action(paste(None), false), true),
+        (
+            "window paste to a pane",
+            action(paste(pane_id), false),
+            true,
+        ),
+        ("CLI write", action(write(), true), false),
+        ("CLI paste", action(paste(None), true), false),
+        ("CLI paste to a pane", action(paste(pane_id), true), false),
+    ] {
+        let (mut session, threads) = paused_session();
+        default_keys(&mut session, InputMode::Normal);
+        let to_screen = session.senders.clone();
+        let screen = threads.screen_receiver.clone();
+        let screen = thread::spawn(move || {
+            let mut completions = vec![];
+            loop {
+                match screen.recv_timeout(ROUTER_TEST_TIMEOUT).unwrap().0 {
+                    ScreenInstruction::Exit => return completions,
+                    ScreenInstruction::WriteCharacter(_, _, _, _, completion)
+                    | ScreenInstruction::TextFromClient(_, _, completion)
+                    | ScreenInstruction::PasteFromClient(_, _, completion)
+                    | ScreenInstruction::Paste(_, _, _, completion) => {
+                        completions.push(completion.unwrap().completes_when_queued());
+                    },
+                    _ => {},
+                }
+            }
+        });
+        route_messages(
+            &Arc::new(RwLock::new(Some(session))),
+            &Arc::new(RwLock::new(SessionState::new())),
+            &CapturingOs::default(),
+            &threads.to_server,
+            CLIENT_1,
+            vec![message],
+        );
+        to_screen.send_to_screen(ScreenInstruction::Exit).unwrap();
+        let completions = screen.join().unwrap();
+        assert!(!completions.is_empty(), "{what}");
+        assert!(
+            completions.iter().all(|queued| *queued == expected),
+            "{what}: {completions:?}"
+        );
+    }
+}

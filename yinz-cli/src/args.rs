@@ -2415,7 +2415,13 @@ pub enum CliAction {
     },
     /// Create a new tab, optionally with a specified tab layout and name
     ///
-    /// Returns: The created tab's ID as a single number on stdout
+    /// Returns: The created tab's ID as a single number on stdout. A layout with several tabs
+    /// prints one ID per line. With one of the --block-until-exit flags, the ID of the command's
+    /// pane is printed instead (format: terminal_<id>), and the exit status is the command's, or 2
+    /// if it has none.
+    ///
+    /// If the tab is not confirmed within 30 seconds, an error is printed and the exit status is 2.
+    /// The tab may still open.
     NewTab {
         /// Layout to use for the new tab
         #[clap(short, long, value_parser, conflicts_with = "layout_string")]
@@ -2454,6 +2460,9 @@ pub enum CliAction {
         start_suspended: bool,
 
         /// Block until the command exits successfully (exit status 0) OR its pane has been closed
+        ///
+        /// The layout needs an empty pane for the command. If it has several tabs, each runs the
+        /// command, and the next one opens when the command has succeeded in the one before.
         #[clap(
             long,
             requires("initial_command"),
@@ -2464,6 +2473,9 @@ pub enum CliAction {
 
         /// Block until the command exits with failure (non-zero exit status, or ended by a signal)
         /// OR its pane has been closed
+        ///
+        /// The layout needs an empty pane for the command. If it has several tabs, the first
+        /// failure ends the wait, and the tabs after it do not open.
         #[clap(
             long,
             requires("initial_command"),
@@ -2473,6 +2485,9 @@ pub enum CliAction {
         block_until_exit_failure: bool,
 
         /// Block until the command exits (regardless of exit status) OR its pane has been closed
+        ///
+        /// The layout needs an empty pane for the command. If it has several tabs, each runs the
+        /// command, and the next one opens when the command has succeeded in the one before.
         #[clap(
             long,
             requires("initial_command"),

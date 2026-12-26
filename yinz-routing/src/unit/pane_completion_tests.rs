@@ -36,7 +36,7 @@ fn start_or_reload_plugin_preserves_the_requesting_client() {
         None,
         None,
         false,
-        false,
+        ActionCaller::Plugin,
     )
     .unwrap();
     screen.join().unwrap();
@@ -141,7 +141,7 @@ fn create_pane(
         None,
         None,
         false,
-        false,
+        ActionCaller::Plugin,
     )
     .unwrap()
     .1
@@ -304,7 +304,11 @@ fn cli_plugin_launches_wait_for_the_plugin_past_the_action_timeout() {
                     None,
                     None,
                     false,
-                    false,
+                    if cli_client.is_some() {
+                        ActionCaller::Cli
+                    } else {
+                        ActionCaller::Interactive
+                    },
                 )
                 .unwrap()
                 .1
