@@ -191,7 +191,7 @@ pub fn control_agent(
                 destination,
                 parent,
             } => {
-                let (name, root) = create_project(&name, &destination, parent, senders, data)?;
+                let (name, root, _) = create_project(&name, &destination, parent, senders, data)?;
                 let mut response = AgentResponse::new(AgentOutcome::Ok);
                 response.project = Some(yinz_types::agent::control::CreatedProject { name, root });
                 return Ok(response);
@@ -375,8 +375,7 @@ pub(super) fn prepare_new_project_agent(
             .validate_spawn_env(&spec.env)
             .map_err(|error| format!("{error:#}"))?;
     }
-    let root = plan.root.clone();
-    materialize_new_project(plan, senders, data, progress)?;
+    let (_, root, _) = materialize_new_project(plan, senders, data, progress)?;
     // Creating a new project explicitly selects its main checkout.
     spec.allow_outside_worktree = Some(true);
     let mut prepared = prepare_automation_agent(
@@ -408,13 +407,20 @@ struct NewProjectPlan {
 }
 
 /// An open directory and the canonical path it was opened at.
-struct Directory {
-    path: PathBuf,
+pub(super) struct Directory {
+    pub(super) path: PathBuf,
     handle: std::fs::File,
-    identity: DirectoryIdentity,
+    pub(super) identity: DirectoryIdentity,
 }
 
 impl Directory {
+    pub(super) fn project(path: &std::path::Path) -> Result<Self, String> {
+        let root = path
+            .canonicalize()
+            .map_err(|error| format!("Resolve project folder: {error}"))?;
+        Self::open(root).map_err(|error| format!("Open project folder: {error}"))
+    }
+
     /// Only the last path component is checked for a symlink: pass a canonical path.
     fn open(path: PathBuf) -> std::io::Result<Self> {
         use std::os::unix::fs::OpenOptionsExt;
@@ -565,7 +571,7 @@ fn materialize_new_project(
     senders: &ThreadSenders,
     data: &DataAccess,
     progress: &mut NewProjectProgress,
-) -> Result<(), String> {
+) -> Result<(String, PathBuf, DirectoryIdentity), String> {
     use std::os::{fd::AsRawFd, unix::process::CommandExt};
 
     if !plan.parent.is_current() {
@@ -611,7 +617,7 @@ fn materialize_new_project(
     save_project(&plan.mutations, senders, data)
         .map_err(|error| format!("register new project: {error}"))?;
     progress.registered = true;
-    Ok(())
+    Ok((plan.name, child.path, child.identity))
 }
 
 fn save_project(
@@ -638,14 +644,10 @@ pub(super) fn adopt_project(
     path: &std::path::Path,
     senders: &ThreadSenders,
     data: &DataAccess,
-) -> Result<(String, PathBuf), String> {
+) -> Result<(String, PathBuf, DirectoryIdentity), String> {
     use project_data::projects::{from_rows, plan_adopt, validate};
 
-    let root = path
-        .canonicalize()
-        .map_err(|error| format!("Resolve project folder: {error}"))?;
-    let directory =
-        Directory::open(root).map_err(|error| format!("Open project folder: {error}"))?;
+    let directory = Directory::project(path)?;
     let root = directory
         .path
         .to_str()
@@ -701,12 +703,12 @@ pub(super) fn adopt_project(
     }
     save_project(&mutations, senders, data)
         .map_err(|error| format!("Register project: {error}"))?;
-    Ok((adopted.project.name, directory.path))
+    Ok((adopted.project.name, directory.path, directory.identity))
 }
 
 /// Creates a registered project without launching anything in it.
 ///
-/// Returns the registered name and the resolved root. `parent` is the directory the caller
+/// Returns the registered name, resolved root and its identity. `parent` is the directory the caller
 /// validated; without it, the directory found here is used throughout.
 pub(crate) fn create_project(
     name: &str,
@@ -714,17 +716,15 @@ pub(crate) fn create_project(
     parent: Option<DirectoryIdentity>,
     senders: &ThreadSenders,
     data: &DataAccess,
-) -> Result<(String, PathBuf), String> {
+) -> Result<(String, PathBuf, DirectoryIdentity), String> {
     let plan = plan_new_project(name, destination, parent, data)?;
-    let created = (plan.name.clone(), plan.root.clone());
     let mut progress = NewProjectProgress::default();
-    materialize_new_project(plan, senders, data, &mut progress).map_err(|error| match progress
-        .retained
-    {
-        Some(root) => format!("{error}; retained project directory {}", root.display()),
-        None => error,
-    })?;
-    Ok(created)
+    materialize_new_project(plan, senders, data, &mut progress).map_err(|error| {
+        match progress.retained {
+            Some(root) => format!("{error}; retained project directory {}", root.display()),
+            None => error,
+        }
+    })
 }
 
 /// Where the rows of this server's session are.

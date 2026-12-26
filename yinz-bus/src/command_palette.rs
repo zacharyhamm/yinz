@@ -210,6 +210,7 @@ pub enum AgentAction {
         kind: String,
         name: String,
         root: std::path::PathBuf,
+        identity: yinz_types::agent::control::DirectoryIdentity,
         placement: yinz_types::agent::control::AgentPlacement,
     },
     Current {
@@ -254,6 +255,7 @@ pub enum AgentReply {
     ProjectSaved {
         name: String,
         root: std::path::PathBuf,
+        identity: yinz_types::agent::control::DirectoryIdentity,
     },
 }
 

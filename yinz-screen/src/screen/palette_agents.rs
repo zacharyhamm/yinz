@@ -16,7 +16,7 @@ use yinz_bus::os_input_output::TerminalSource;
 use yinz_bus::plugins::PluginInstruction;
 use yinz_runtime::errors::prelude::*;
 use yinz_types::{
-    agent::control::{AgentOutcome, AgentPlacement},
+    agent::control::{AgentOutcome, AgentPlacement, DirectoryIdentity},
     data::PaneInfo,
     internal_ids::ClientId,
 };
@@ -27,6 +27,7 @@ const FIRST_VIEW: u64 = 1 << 63;
 fn project_choices(
     name: &str,
     root: std::path::PathBuf,
+    identity: DirectoryIdentity,
     kind: Option<String>,
     groups: bool,
 ) -> Vec<AgentChoice> {
@@ -41,6 +42,7 @@ fn project_choices(
                     kind: kind.clone(),
                     name: name.into(),
                     root: root.clone(),
+                    identity,
                     placement: placement.clone(),
                 },
             })
@@ -681,7 +683,11 @@ impl Screen {
                 state.agents.submitted = false;
                 show_choices(state, step, title, choices);
             },
-            Ok(AgentReply::ProjectSaved { name, root }) => {
+            Ok(AgentReply::ProjectSaved {
+                name,
+                root,
+                identity,
+            }) => {
                 state.agents.submitted = false;
                 state.agents.values.remove(&format!("{action:?}"));
                 let (verb, kind) = match action {
@@ -702,7 +708,7 @@ impl Screen {
                     state,
                     step,
                     format!("{verb} {name} · Open in"),
-                    project_choices(&name, root, kind, groups),
+                    project_choices(&name, root, identity, kind, groups),
                 );
             },
             Ok(AgentReply::Form {

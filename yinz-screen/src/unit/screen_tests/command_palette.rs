@@ -10165,6 +10165,10 @@ fn created_project_choices_replace_the_form_and_open_a_local_terminal() {
     use yinz_types::command::PaneTarget;
     use yinz_types::input::command::{RunCommand, TerminalAction};
     let root = PathBuf::from("/projects/new-app");
+    let identity = yinz_types::agent::control::DirectoryIdentity {
+        device: 1,
+        inode: 2,
+    };
     let mut screen = screen();
     screen.core.default_shell_action = Some(TerminalAction::RunCommand(RunCommand {
         command: "shell".into(),
@@ -10215,6 +10219,7 @@ fn created_project_choices_replace_the_form_and_open_a_local_terminal() {
             reply: Ok(AgentReply::ProjectSaved {
                 name: "new-app".into(),
                 root: root.clone(),
+                identity,
             }),
         });
     };
@@ -10228,6 +10233,16 @@ fn created_project_choices_replace_the_form_and_open_a_local_terminal() {
     let palette = screen.palette.command_palettes[&CLIENT].widget();
     assert!(palette.is_root(), "Esc must skip the submitted form");
     assert!(palette.form_values().is_none());
+    screen.close_command_palette(CLIENT);
+
+    create(&mut screen, &next);
+    screen.command_palette_handles_input(&None, b"Spawn claude agent", false, CLIENT);
+    palette_key(&mut screen, BareKey::Enter);
+    assert!(matches!(
+        next().action,
+        AgentAction::ProjectFolder { root: selected, identity: saved, .. }
+        if selected == root && saved == identity
+    ));
     screen.close_command_palette(CLIENT);
 
     create(&mut screen, &next);

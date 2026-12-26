@@ -490,9 +490,6 @@ fn bookmarks(host: &mut Host<'_>) -> Result<Vec<Entry>, Error> {
     else {
         return Err(message("Unexpected bookmark list result"));
     };
-    if inventory.bookmarks.is_empty() {
-        return Err(message("No session bookmarks to remove"));
-    }
     inventory.bookmarks.sort_by_key(|bookmark| bookmark.slot);
     Ok(inventory
         .bookmarks

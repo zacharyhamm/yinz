@@ -768,6 +768,30 @@ fn both_remote_creation_paths_prepare_a_fresh_session_on_the_chosen_host() {
 }
 
 #[test]
+fn bookmark_picker_refresh_clears_the_last_removed_bookmark() {
+    let mut t = Test::start();
+    let view = t.open("remove-bookmark", "Remove bookmark");
+    let mut inventory = places(&SessionListSnapshot::default());
+    inventory
+        .bookmarks
+        .push(yinz_plugin_sdk::types::session_destination::Bookmark {
+            destination: Destination::Remote("box".into()),
+            name: "old".into(),
+            slot: 3,
+        });
+    t.change(
+        SwitchRequest::ListBookmarks,
+        ClientReply::Inventory(inventory),
+    );
+    t.find(&view, "", vec![item("3", "3 · box / old", "")]);
+    t.change(
+        SwitchRequest::ListBookmarks,
+        ClientReply::Inventory(places(&SessionListSnapshot::default())),
+    );
+    t.find(&view, "", vec![]);
+}
+
+#[test]
 fn removing_an_offline_bookmark_confirms_its_slot_machine_and_name() {
     let mut t = Test::start();
     let view = t.open("remove-bookmark", "Remove bookmark");

@@ -394,6 +394,10 @@ impl RuntimePaths {
         &self.xdg_data_dir
     }
 
+    pub fn home_dir(&self) -> Option<&Path> {
+        self.home_dir.as_deref()
+    }
+
     pub fn cache_dir(&self) -> &Path {
         &self.cache_dir
     }

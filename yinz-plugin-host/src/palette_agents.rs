@@ -143,7 +143,7 @@ pub(crate) fn handle(mut request: AgentRequest, senders: &ThreadSenders, data: &
             .is_ok()
             && let Ok(GetPaneCwdResponse::Ok(cwd)) = rx.recv_timeout(Duration::from_secs(5))
         {
-            request.source.process.cwd = Some(cwd.to_string_lossy().into_owned());
+            request.source.process.cwd = cwd.into_os_string().into_string().ok();
         }
     }
     let reply = execute(&request, senders, data);
@@ -217,11 +217,21 @@ fn project_root(
     }
 }
 
-fn project_path(path: &str) -> Result<PathBuf, String> {
+fn project_path(path: &str, senders: &ThreadSenders) -> Result<PathBuf, String> {
     if path.trim().is_empty() {
         return Err("Project path is required".into());
     }
-    yinz_runtime::shared::expand_path(path.trim())
+    let path = Path::new(path);
+    let Ok(tail) = path.strip_prefix("~") else {
+        return Ok(path.to_owned());
+    };
+    let context = senders.context().map_err(|error| format!("{error:#}"))?;
+    let home = context
+        .paths
+        .home_dir()
+        .filter(|home| home.is_absolute())
+        .ok_or("Home directory unavailable. Enter an absolute project path.")?;
+    Ok(home.join(tail))
 }
 
 fn project_name<'a>(name: &'a str, path: &'a Path) -> Result<&'a str, String> {
@@ -334,13 +344,13 @@ pub(crate) fn execute(
             {
                 PathBuf::from(cwd)
             } else {
-                project_path(path)?
+                project_path(path, senders)?
             };
             if !destination.is_absolute() {
                 return Err("Project path must be absolute".into());
             }
             still_wanted(request)?;
-            let (name, root) = if adopt {
+            let (name, root, identity) = if adopt {
                 agent_control::adopt_project(name, &destination, senders, data)?
             } else {
                 agent_control::create_project(
@@ -351,7 +361,11 @@ pub(crate) fn execute(
                     data,
                 )?
             };
-            Ok(AgentReply::ProjectSaved { name, root })
+            Ok(AgentReply::ProjectSaved {
+                name,
+                root,
+                identity,
+            })
         },
         NewProject { kind } => {
             if request.values.is_empty() {
@@ -368,7 +382,7 @@ pub(crate) fn execute(
             let [name, destination] = request.values.as_slice() else {
                 return Err("Destination directory is required".into());
             };
-            let destination = project_path(destination)?;
+            let destination = project_path(destination, senders)?;
             let name = project_name(name, &destination)?.to_owned();
             current_source(request, senders)?;
             Ok(AgentReply::Launched(super::agent_launch::selected_control(
@@ -452,12 +466,14 @@ pub(crate) fn execute(
         },
         Worktrees { kind, project } => {
             let (root, registered) = project_root(project, data)?;
-            if let Some(saved) = &registered
+            let worktrees = available_worktrees(&root);
+            if worktrees.is_err()
+                && let Some(saved) = &registered
                 && !saved.is_checkout()
                 && root.is_dir()
                 && !root.join(".git").exists()
-                && !primary_worktree(&root).is_ok_and(|primary| primary == root)
             {
+                let directory = agent_control::Directory::project(&root)?;
                 return choices(
                     format!("{} · Project folder", saved.name),
                     vec![
@@ -467,9 +483,8 @@ pub(crate) fn execute(
                             ProjectFolder {
                                 kind: kind.clone(),
                                 name: saved.name.clone(),
-                                root: root
-                                    .canonicalize()
-                                    .map_err(|error| format!("Resolve project folder: {error}"))?,
+                                root: directory.path,
+                                identity: directory.identity,
                                 placement: AgentPlacement::Automatic,
                             },
                         ),
@@ -494,7 +509,7 @@ pub(crate) fn execute(
                     path: None,
                 },
             )];
-            entries.extend(available_worktrees(&root)?.into_iter().map(|w| {
+            entries.extend(worktrees?.into_iter().map(|w| {
                 choice(
                     w.branch.unwrap_or_else(|| "Detached HEAD".into()),
                     w.path.display().to_string(),
@@ -549,11 +564,7 @@ pub(crate) fn execute(
             })
         },
         Current { kind, .. } | ProjectFolder { kind, .. } => {
-            let (cwd, target) = if let ProjectFolder { name, root, .. } = &request.action {
-                let (saved, _) = project_root(&AgentProject::Registered(name.clone()), data)?;
-                if saved.canonicalize().as_ref().ok() != Some(root) {
-                    return Err("Project folder changed. Select it again.".into());
-                }
+            let (cwd, target) = if let ProjectFolder { root, .. } = &request.action {
                 (
                     root.to_str().ok_or("Project path must be UTF-8")?,
                     PaneTarget::Local,
@@ -711,7 +722,24 @@ fn launch(
     } else {
         None
     };
-    let still_valid = || current_source(request, senders).map(drop);
+    let still_valid = || -> Result<(), String> {
+        current_source(request, senders)?;
+        if let AgentAction::ProjectFolder {
+            name,
+            root,
+            identity,
+            ..
+        } = &request.action
+        {
+            let (saved, _) = project_root(&AgentProject::Registered(name.clone()), data)?;
+            if !agent_control::Directory::project(&saved)
+                .is_ok_and(|dir| dir.path == *root && dir.identity == *identity)
+            {
+                return Err("Project folder changed. Select it again.".into());
+            }
+        }
+        Ok(())
+    };
     still_valid()?;
     let kind = spec.kind.as_deref().ok_or("Provider is unavailable")?;
     let provider = if matches!(

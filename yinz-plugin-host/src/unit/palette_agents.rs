@@ -176,7 +176,7 @@ fn request(root: &Path, action: AgentAction) -> AgentRequest {
         source: PaneInfo {
             id: PaneId::Terminal(TerminalId::new(1)),
             process: PaneInfoProcess {
-                cwd: Some(root.to_string_lossy().into_owned()),
+                cwd: root.to_str().map(str::to_owned),
                 ..Default::default()
             },
             ..Default::default()
@@ -192,6 +192,14 @@ fn request(root: &Path, action: AgentAction) -> AgentRequest {
 }
 
 fn run(request: &AgentRequest, data: &DataAccess) -> (Result<AgentReply, String>, Vec<RunCommand>) {
+    run_with_reservation(request, data, || {})
+}
+
+fn run_with_reservation(
+    request: &AgentRequest,
+    data: &DataAccess,
+    on_reserve: impl Fn() + Send,
+) -> (Result<AgentReply, String>, Vec<RunCommand>) {
     let (screen_tx, screen_rx) = unbounded();
     let (pty_tx, pty_rx) = unbounded();
     let senders = ThreadSenders {
@@ -275,6 +283,7 @@ fn run(request: &AgentRequest, data: &DataAccess) -> (Result<AgentReply, String>
                 assert_eq!(completion.agent_source, expected_source);
                 assert_eq!(placement, TILED);
                 assert!(command.hold_on_start);
+                on_reserve();
                 let terminal = TerminalId::new(42);
                 let gate = completion.launch.as_ref().unwrap().clone();
                 gate.allocated(terminal);
@@ -362,6 +371,62 @@ fn palette_projects_offer_creation_first_and_preserve_provider_through_selection
 }
 
 #[test]
+fn palette_worktrees_include_nested_projects_and_symlinked_bare_repositories() {
+    let (repo, data) = repository();
+    let app = repo.path().join("packages/app");
+    fs::create_dir_all(&app).unwrap();
+    register_project(&data, "app", &app);
+    git(repo.path(), &["init", "--bare", "--template=", "bare.git"]);
+    let alias = repo.path().join("alias");
+    std::os::unix::fs::symlink(repo.path().join("bare.git"), &alias).unwrap();
+    register_project(&data, "bare", &alias);
+
+    for name in ["app", "bare"] {
+        let select = request(
+            repo.path(),
+            AgentAction::Worktrees {
+                kind: "claude".into(),
+                project: AgentProject::Registered(name.into()),
+            },
+        );
+        let AgentReply::Choices { choices, .. } = run(&select, &data).0.unwrap() else {
+            panic!("expected worktree choices");
+        };
+        assert!(matches!(
+            choices[0].action,
+            AgentAction::Checkout { path: None, .. }
+        ));
+        assert_eq!(choices.iter().any(|c| c.label == "main"), name == "app");
+    }
+}
+
+#[test]
+fn palette_project_paths_expand_only_the_session_home() {
+    let mut inputs = yinz_runtime::PathInputs::for_root(Path::new("/session"));
+    let senders = |inputs: &yinz_runtime::PathInputs| ThreadSenders {
+        context: Some(Arc::new(yinz_runtime::RuntimeContext::new(
+            Arc::new(yinz_runtime::RuntimePaths::resolve(inputs).unwrap()),
+            HostId::new("test-host"),
+        ))),
+        ..Default::default()
+    };
+    let session = senders(&inputs);
+    assert_eq!(
+        project_path("~", &session).unwrap(),
+        Path::new("/session/home")
+    );
+    assert_eq!(
+        project_path("~//$USER", &session).unwrap(),
+        Path::new("/session/home/$USER")
+    );
+    inputs.home_dir = None;
+    let no_home = senders(&inputs);
+    assert!(project_path("~/app", &no_home).is_err());
+    let literal = "/projects/$USER/$YINZ_UNSET_VARIABLE ";
+    assert_eq!(project_path(literal, &no_home).unwrap(), Path::new(literal));
+}
+
+#[test]
 fn palette_create_project_validates_before_touching_disk() {
     let (repo, data) = repository();
     let mut create = request(repo.path(), AgentAction::CreateProject);
@@ -390,13 +455,19 @@ fn palette_create_project_validates_before_touching_disk() {
 fn palette_create_project_can_launch_an_agent_in_a_new_repository() {
     let (repo, data) = repository();
     let parent = tempfile::tempdir().unwrap();
-    let parent = parent.path().canonicalize().unwrap();
+    let parent = parent.path().canonicalize().unwrap().join("$USER");
+    fs::create_dir(&parent).unwrap();
     let destination = parent.join("new-app");
     let mut create = request(repo.path(), AgentAction::CreateProject);
     create.values = vec![destination.display().to_string(), String::new()];
     let (reply, commands) = run(&create, &data);
     assert!(commands.is_empty(), "creating launches nothing");
-    let AgentReply::ProjectSaved { name, root } = reply.unwrap() else {
+    let AgentReply::ProjectSaved {
+        name,
+        root,
+        identity,
+    } = reply.unwrap()
+    else {
         panic!("expected created project");
     };
     assert_eq!(name, "new-app");
@@ -418,10 +489,12 @@ fn palette_create_project_can_launch_an_agent_in_a_new_repository() {
     let action = AgentAction::ProjectFolder {
         name,
         root,
+        identity,
         kind: "claude".into(),
         placement: AgentPlacement::Automatic,
     };
-    let (reply, commands) = run(&request(repo.path(), action), &data);
+    let launch = request(repo.path(), action);
+    let (reply, commands) = run(&launch, &data);
     assert!(
         matches!(&reply, Ok(AgentReply::Launched(r)) if r.outcome == AgentOutcome::Ok),
         "{reply:?}"
@@ -447,6 +520,12 @@ fn palette_create_project_can_launch_an_agent_in_a_new_repository() {
         matches!(reply.unwrap(), AgentReply::ProjectSaved { name, .. } if name == "second-app")
     );
     assert!(same_name.join(".git").is_dir());
+
+    fs::rename(&destination, parent.join("original")).unwrap();
+    fs::create_dir(&destination).unwrap();
+    let (reply, commands) = run(&launch, &data);
+    assert!(reply.unwrap_err().contains("Project folder changed"));
+    assert!(commands.is_empty());
 }
 
 #[test]
@@ -485,7 +564,7 @@ fn palette_adopts_a_plain_folder_without_changing_files_or_replacing_projects() 
     let (reply, commands) = run(&adopt, &data);
     assert!(commands.is_empty());
     assert!(
-        matches!(reply.unwrap(), AgentReply::ProjectSaved { name, root: path }
+        matches!(reply.unwrap(), AgentReply::ProjectSaved { name, root: path, .. }
         if name == "plain folder" && path == root)
     );
     assert_eq!(fs::read_to_string(&file).unwrap(), "keep me");
@@ -512,6 +591,97 @@ fn palette_adopts_a_plain_folder_without_changing_files_or_replacing_projects() 
 }
 
 #[test]
+fn palette_adopted_folder_is_rechecked_after_pane_reservation() {
+    let (repo, data) = repository();
+    let parent = tempfile::tempdir().unwrap();
+    let folder = parent.path().join("app");
+    fs::create_dir(&folder).unwrap();
+    let mut adopt = request(&folder, AgentAction::AdoptProject { kind: None });
+    adopt.values = vec![String::new(), String::new()];
+    let AgentReply::ProjectSaved {
+        name,
+        root,
+        identity,
+    } = run(&adopt, &data).0.unwrap()
+    else {
+        panic!("expected adopted project");
+    };
+    let launch = request(
+        repo.path(),
+        AgentAction::ProjectFolder {
+            name,
+            root,
+            identity,
+            kind: "claude".into(),
+            placement: AgentPlacement::Automatic,
+        },
+    );
+    let (reply, commands) = run_with_reservation(&launch, &data, || {
+        fs::rename(&folder, parent.path().join("original")).unwrap();
+        fs::create_dir(&folder).unwrap();
+    });
+    let AgentReply::Launched(response) = reply.unwrap() else {
+        panic!("expected launch response");
+    };
+    assert_eq!(response.outcome, AgentOutcome::Failed);
+    assert!(response.message.unwrap().contains("Project folder changed"));
+    assert!(commands.is_empty());
+}
+
+#[test]
+fn palette_adoption_rejects_a_lossy_pane_cwd_even_if_the_display_path_exists() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let (repo, data) = repository();
+    let cwd = repo.path().join(std::ffi::OsStr::from_bytes(b"app-\xff"));
+    fs::create_dir(&cwd).unwrap();
+    fs::create_dir(cwd.to_string_lossy().as_ref()).unwrap();
+    let mut adopt = request(repo.path(), AgentAction::AdoptProject { kind: None });
+    adopt.source.process.cwd = None;
+    adopt.values = vec![String::new(), String::new()];
+    let (screen_tx, screen_rx) = unbounded();
+    let (pty_tx, pty_rx) = unbounded();
+    let senders = ThreadSenders {
+        context: Some(crate::test_env::test_context()),
+        to_screen: Some(SenderWithContext::new(screen_tx)),
+        to_pty: Some(SenderWithContext::new(pty_tx)),
+        ..Default::default()
+    };
+    thread::scope(|scope| {
+        let source = adopt.source.clone();
+        let data = &data;
+        scope.spawn(move || handle(adopt, &senders, data));
+        let (
+            PtyInstruction::GetPaneCwd {
+                response_channel, ..
+            },
+            _,
+        ) = pty_rx.recv().unwrap()
+        else {
+            panic!("expected pane cwd query");
+        };
+        response_channel.send(GetPaneCwdResponse::Ok(cwd)).unwrap();
+        let (
+            ScreenInstruction::GetPaneInfo {
+                response_channel, ..
+            },
+            _,
+        ) = screen_rx.recv().unwrap()
+        else {
+            panic!("expected source check");
+        };
+        response_channel.send(Some(source)).unwrap();
+        let (ScreenInstruction::CommandPalette(Instruction::AgentReply { reply, .. }), _) =
+            screen_rx.recv().unwrap()
+        else {
+            panic!("expected palette reply");
+        };
+        assert!(reply.unwrap_err().contains("Project path is required"));
+    });
+    assert_eq!(agent_control::projects(&data).unwrap().len(), 1);
+}
+
+#[test]
 fn palette_adoption_keeps_discovered_checkout_identity_defaults_and_history() {
     use project_data::projects::{from_rows, row_ids, to_mutation};
     for requested in ["", "mine"] {
@@ -523,7 +693,7 @@ fn palette_adoption_keeps_discovered_checkout_identity_defaults_and_history() {
         data.plugin_data()
             .apply(project_data::store::SHARED, &[to_mutation(&project)])
             .unwrap();
-        let alias = repo.path().join("alias");
+        let alias = repo.path().join("$YINZ_UNSET_VARIABLE");
         std::os::unix::fs::symlink(repo.path(), &alias).unwrap();
         let mut adopt = request(repo.path(), AgentAction::AdoptProject { kind: None });
         adopt.values = vec![alias.display().to_string(), requested.into()];
@@ -534,7 +704,7 @@ fn palette_adoption_keeps_discovered_checkout_identity_defaults_and_history() {
         };
         for _ in 0..2 {
             assert!(
-                matches!(run(&adopt, &data).0.unwrap(), AgentReply::ProjectSaved { name: saved, root }
+                matches!(run(&adopt, &data).0.unwrap(), AgentReply::ProjectSaved { name: saved, root, .. }
                 if saved == name && root == repo.path().canonicalize().unwrap())
             );
             let registry = from_rows(&agent_control::projects(&data).unwrap());
@@ -555,7 +725,9 @@ fn palette_adoption_keeps_discovered_checkout_identity_defaults_and_history() {
 fn palette_new_project_form_validation_and_launch_use_the_shared_backend() {
     let (repo, data) = repository();
     let parent = tempfile::tempdir().unwrap();
-    let destination = parent.path().canonicalize().unwrap().join("new-app");
+    let literal = parent.path().canonicalize().unwrap().join("$USER");
+    fs::create_dir(&literal).unwrap();
+    let destination = literal.join("new-app");
     let mut create = request(
         repo.path(),
         AgentAction::NewProject {
