@@ -100,9 +100,11 @@ pub(super) fn background(site: &Site) -> Outcome {
                         let named: Vec<_> = named(opened.entries(), &entry.name).collect();
                         let same = named.iter().find(|other| other.node() == entry);
                         match (same, &named[..]) {
-                            (Some(same), _) => background_form(&opened, same),
+                            (Some(same), _) => background_form(host, &opened, same),
                             // Someone else can have changed the only entry of a plugin meanwhile.
-                            (None, [only]) if options.is_none() => background_form(&opened, only),
+                            (None, [only]) if options.is_none() => {
+                                background_form(host, &opened, only)
+                            },
                             _ => Err(message("The entry is no longer there")),
                         }
                     },
@@ -174,7 +176,8 @@ fn new_background(opened: &Opened, name: &str) -> Response {
     show(form)
 }
 
-pub(super) fn background_form(opened: &Opened, entry: &DraftNode) -> Response {
+pub(super) fn background_form(host: &mut Host<'_>, opened: &Opened, entry: &DraftNode) -> Response {
+    let opened = &opened.compared(host);
     let node = entry.node();
     let shown = shown(opened, &node.name);
     let settings = Settings::new(&node.children);
@@ -254,7 +257,7 @@ fn change_background(
     }
 }
 
-fn replace(draft: &mut Draft, id: NodeId, new: Node) -> Result<(), Error> {
+pub(super) fn replace(draft: &mut Draft, id: NodeId, new: Node) -> Result<(), Error> {
     if draft.entry(id).map_err(message)?.node() == new {
         return Ok(());
     }

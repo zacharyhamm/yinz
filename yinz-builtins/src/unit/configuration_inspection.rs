@@ -72,6 +72,102 @@ fn origins_follow_the_layers_and_the_session_changes() {
     assert_eq!(row(&differs, "pane_frame_style"), expected);
 }
 
+/// A state whose catalog has these settings with their defaults.
+fn with_defaults(
+    settings: &[(&str, &str, &str)],
+    saved: Vec<Node>,
+    client: Vec<Node>,
+) -> ConfigurationSnapshot {
+    let mut state = state(saved, client);
+    let settings = settings
+        .iter()
+        .map(|(name, kind, default)| ConfigurationSetting {
+            default: (*default).into(),
+            ..setting(name, kind, "")
+        });
+    state.catalog = settings.collect();
+    state
+}
+
+/// The host fills defaults in, but a start option or `action reconfigure` can set other values.
+#[test]
+fn a_value_without_a_record_is_a_default_only_if_it_is_the_default() {
+    let settings = [
+        ("theme", "theme", "Not set"),
+        ("notification_timeout", "number", "5"),
+        ("visual_bell", "boolean", "Enabled"),
+    ];
+    let client = |theme: Option<&str>, timeout: u64, bell: bool| {
+        let theme = theme.map(|theme| value("theme", json!(theme)));
+        let others = [
+            value("notification_timeout", json!(timeout)),
+            value("visual_bell", json!(bell)),
+        ];
+        theme.into_iter().chain(others).collect()
+    };
+    let rows = |client| {
+        let state = with_defaults(&settings, vec![], client);
+        settings.map(|(name, ..)| row(&state, name).0)
+    };
+    assert_eq!(rows(client(None, 5, true)), [Origin::Default; 3]);
+    assert_eq!(
+        rows(client(Some("dracula"), 33, false)),
+        [Origin::Session; 3]
+    );
+    let state = with_defaults(&settings, vec![], client(None, 33, true));
+    let inspection = Inspection::new(&state, "1");
+    let found = inspection.setting(&state.catalog[1]);
+    assert_eq!((found.configured, found.saved), (found.client, None));
+    assert!(!found.overridden);
+}
+
+/// These four follow the setting for all hover effects, which the host fills in for them.
+#[test]
+fn a_hover_effect_that_follows_the_others_is_a_default() {
+    let settings = [
+        ("mouse_hover_effects", "boolean", "Enabled"),
+        ("mouse_hover_tips", "boolean", "Follows hover effects"),
+    ];
+    let origins = |effects: bool, tips: bool| {
+        let client = [("mouse_hover_effects", effects), ("mouse_hover_tips", tips)];
+        let client = client.map(|(name, on)| value(name, json!(on))).into();
+        let state = with_defaults(&settings, vec![], client);
+        settings.map(|(name, ..)| row(&state, name).0)
+    };
+    assert_eq!(origins(true, true), [Origin::Default; 2]);
+    assert_eq!(origins(false, false), [Origin::Session, Origin::Default]);
+    assert_eq!(origins(true, false), [Origin::Default, Origin::Session]);
+}
+
+/// Each of the two settings can turn frames off, and the host then fills in the other one.
+#[test]
+fn a_frame_setting_follows_the_other_one_only_if_that_is_configured() {
+    let settings = [
+        (PANE_FRAMES, "boolean", "Enabled"),
+        (FRAME_STYLE, "choice", "titles"),
+    ];
+    let frames = || value(PANE_FRAMES, json!(false));
+    let style = || value(FRAME_STYLE, json!("none"));
+    let origins = |saved: Vec<Node>, records: Vec<Patch>| {
+        let mut state = with_defaults(&settings, saved, vec![frames(), style()]);
+        state.overrides = records;
+        settings.map(|(name, ..)| row(&state, name).0)
+    };
+    use Origin::{Default, Saved, Session};
+    assert_eq!(origins(vec![frames()], vec![]), [Saved, Default]);
+    assert_eq!(origins(vec![style()], vec![]), [Default, Saved]);
+    let set = |node: fn() -> Node| patch(&node().name, Some(node()), false);
+    assert_eq!(origins(vec![], vec![set(frames)]), [Session, Default]);
+    assert_eq!(origins(vec![], vec![set(style)]), [Default, Session]);
+    // `yinz options --pane-frames false`, or the same with the style.
+    assert_eq!(origins(vec![], vec![]), [Session, Session]);
+    let removed = |name: &str| patch(name, None, false);
+    assert_eq!(
+        origins(vec![], vec![removed(FRAME_STYLE)]),
+        [Session, Session]
+    );
+}
+
 #[test]
 fn a_value_that_the_session_removed_is_not_configured() {
     let style = |text: &str| vec![value("pane_frame_style", json!(text))];

@@ -598,21 +598,22 @@ fn saving_one_of_several_background_entries_keeps_the_others() {
         state.saved[1].children = list(file);
         state
     };
+    let only = "Only this session has it. It is not saved.";
     let save = |state: ConfigurationSnapshot, row: &str, options: &str| {
         let mut editor = Editor::open(state, "load_plugins");
         editor.choose(row);
-        let only = "Only this session has it. It is not saved.";
-        let not_saved = editor.description().contains(only);
+        let description = editor.description();
+        let saved = description.lines().last().unwrap_or_default().to_owned();
         editor.write(PERMANENT, json!({"folder": "", "options": options}));
-        (editor, not_saved)
+        (editor, saved)
     };
     // One entry changed in the session, so it takes the place of the saved one after a question.
-    let (mut editor, not_saved) = save(
+    let (mut editor, line) = save(
         state(&[&x, &z], &[&x, &y]),
         "plugin:2:yinz:link",
         "example z",
     );
-    assert!(not_saved);
+    assert_eq!(line, "Saved: { example y }");
     assert_eq!(
         editor.question(),
         "link is saved with other options. Replace them?"
@@ -624,16 +625,221 @@ fn saving_one_of_several_background_entries_keeps_the_others() {
     assert_eq!(saved(&editor), [x.clone(), z.clone()]);
 
     // The session has one more, and which entry it came from is not known.
-    let (editor, not_saved) = save(state(&[&x, &z], &[&x]), "plugin:2:yinz:link", "example z");
-    assert!(not_saved);
+    let (editor, line) = save(state(&[&x, &z], &[&x]), "plugin:2:yinz:link", "example z");
+    assert_eq!(line, only);
     editor.written();
     assert_eq!(saved(&editor), [x.clone(), z.clone()]);
 
     // This one is saved, and only the other is not.
-    let (editor, not_saved) = save(state(&[&x, &z], &[&x, &y]), "plugin:yinz:link", "example x");
-    assert!(!not_saved);
+    let (editor, line) = save(state(&[&x, &z], &[&x, &y]), "plugin:yinz:link", "example x");
+    assert!(line != only && !line.starts_with("Saved"), "{line}");
     editor.unchanged();
     assert_eq!(saved(&editor), [x, y]);
+}
+
+/// A list of background plugins that the user's own file has, open on its page.
+fn background(file: &[&Node]) -> Editor {
+    let file: Vec<_> = file.iter().map(|node| (*node).clone()).collect();
+    let mut editor = Editor::open(with("load_plugins", file.clone()), "load_plugins");
+    editor.file = vec![section("load_plugins", file)];
+    editor
+}
+
+/// Choose this row, then this button, and answer its question.
+fn remove_row(editor: &mut Editor, row: &str, button: &str) {
+    editor.choose_all(&[row, "remove"]);
+    editor.apply(button);
+    editor.writes.clear();
+}
+
+/// Such an entry has no path of its own, so edits of it write the whole section.
+#[test]
+fn one_of_several_background_entries_is_removed_and_restored() {
+    let [x, y] = ["x", "y"].map(|value| link(&[("example", value)]));
+    for (button, place, gone) in [
+        (
+            SESSION,
+            "this session",
+            "This session removed it. It is still saved.",
+        ),
+        (PERMANENT, "saved", "A saved change removed it."),
+    ] {
+        let mut editor = background(&[&x, &y]);
+        remove_row(&mut editor, "plugin:2:yinz:link", button);
+        assert_eq!(removed(&mut editor), ["link (example y)"]);
+        assert_eq!(editor.search("removed"), ["removed:yinz:link"]);
+        editor.search("");
+        editor.choose("removed:yinz:link");
+        assert_eq!(editor.title(), "Background plugins / link (example y)");
+        assert_eq!(
+            editor.description(),
+            format!("{gone}\nWas: {{ example y }}")
+        );
+        assert_eq!(editor.view["submitLabel"], "Restore");
+        editor.submit(json!({}));
+        assert_eq!(
+            editor.notice(),
+            format!("link (example y) restored ({place})")
+        );
+        // Nothing else was changed, so no record stays.
+        assert_eq!(editor.written().reset, [["load_plugins"]]);
+        assert!(editor.written().patches.is_empty());
+        assert!(editor.state.overrides.is_empty() && editor.state.managed.is_empty());
+        assert_eq!(entries(&editor), [x.clone(), y.clone()]);
+        assert_eq!(saved(&editor), [x.clone(), y.clone()]);
+        assert_eq!(removed(&mut editor), [""; 0]);
+
+        // The search of the first page finds it too.
+        let mut editor = background(&[&x, &y]);
+        remove_row(&mut editor, "plugin:2:yinz:link", button);
+        let mut home = Editor::start(editor.state.clone());
+        home.file.clone_from(&editor.file);
+        home.search("removed");
+        assert_eq!(home.table().len(), 1);
+        assert!(home.table()[0][0].ends_with("link (example y)"));
+        let id = home.ids().remove(0);
+        home.choose(&id);
+        home.submit(json!({}));
+        assert_eq!(entries(&home), [x.clone(), y.clone()]);
+    }
+}
+
+/// Two removed entries for one plugin have a row each, and one comes back without the other.
+#[test]
+fn removed_background_entries_for_one_plugin_have_their_own_rows() {
+    let [x, y, z] = ["x", "y", "z"].map(|value| link(&[("example", value)]));
+    for button in [SESSION, PERMANENT] {
+        let mut editor = background(&[&x, &y, &z]);
+        for _ in 0..2 {
+            remove_row(&mut editor, "plugin:2:yinz:link", button);
+        }
+        assert_eq!(entries(&editor), std::slice::from_ref(&x));
+        assert_eq!(
+            removed(&mut editor),
+            ["link (example y)", "link (example z)"]
+        );
+        assert_eq!(
+            editor.search("removed"),
+            ["removed:yinz:link", "removed:2:yinz:link"]
+        );
+        editor.search("");
+        editor.choose("removed:2:yinz:link");
+        editor.submit(json!({}));
+        assert!(editor.notice().starts_with("link (example z) restored"));
+        editor.written();
+        assert_eq!(entries(&editor), [x.clone(), z.clone()]);
+        assert_eq!(removed(&mut editor), ["link (example y)"]);
+        let mut home = Editor::start(editor.state.clone());
+        home.file.clone_from(&editor.file);
+        home.search("removed");
+        assert_eq!(home.table().len(), 1);
+    }
+}
+
+/// The edit of one entry must not hide what happened to the others before.
+#[test]
+fn an_edit_of_a_repeated_background_entry_keeps_the_removed_rows_of_others() {
+    let [x, y] = ["x", "y"].map(|value| link(&[("example", value)]));
+    let store = leaf("yinz:project-store");
+    for button in [SESSION, PERMANENT] {
+        let mut editor = background(&[&x, &y, &store]);
+        remove_row(&mut editor, "plugin:yinz:project-store", button);
+        assert_eq!(removed(&mut editor).len(), 1);
+        editor.choose("plugin:2:yinz:link");
+        editor.write(button, json!({"folder": "", "options": "example z"}));
+        editor.writes.clear();
+        let rows = removed(&mut editor);
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        editor.choose("removed:yinz:project-store");
+        editor.submit(json!({}));
+        editor.written();
+        assert!(entries(&editor).contains(&store));
+        // The other change stays.
+        assert!(entries(&editor).contains(&link(&[("example", "z")])));
+        assert_eq!(removed(&mut editor), [""; 0]);
+    }
+}
+
+#[test]
+fn a_change_to_one_of_several_background_entries_is_taken_back() {
+    let [x, y, z] = ["x", "y", "z"].map(|value| link(&[("example", value)]));
+    for (button, id, message) in [
+        (SESSION, "undo", "yinz:link (session change undone)"),
+        (PERMANENT, "forget", "yinz:link (saved change forgotten)"),
+    ] {
+        let mut editor = background(&[&x, &y]);
+        editor.choose("plugin:2:yinz:link");
+        assert!(!editor.offers(id));
+        editor.write(button, json!({"folder": "", "options": "example z"}));
+        editor.writes.clear();
+        // A change is not a removal.
+        assert_eq!(removed(&mut editor), [""; 0]);
+        editor.choose("plugin:yinz:link");
+        assert!(!editor.offers("undo") && !editor.offers("forget"));
+        editor.esc();
+        editor.choose("plugin:2:yinz:link");
+        let line = if button == SESSION {
+            "\nSaved: { example y }"
+        } else {
+            ""
+        };
+        assert!(editor.description().ends_with(line));
+        let other = if id == "undo" { "forget" } else { "undo" };
+        assert!(!editor.offers(other));
+        editor.act(id, json!({}));
+        assert_eq!(editor.notice(), message);
+        assert_eq!(editor.written().reset, [["load_plugins"]]);
+        assert_eq!(entries(&editor), [x.clone(), y.clone()]);
+        assert_eq!(saved(&editor), [x.clone(), y.clone()]);
+
+        // With another change in the list only this one goes.
+        let mut editor = background(&[&x, &y, &leaf("mine")]);
+        remove_row(&mut editor, "plugin:mine", button);
+        editor.choose("plugin:2:yinz:link");
+        editor.write(button, json!({"folder": "", "options": "example z"}));
+        editor.writes.clear();
+        editor.choose("plugin:2:yinz:link");
+        editor.act(id, json!({}));
+        assert_eq!(editor.notice(), message);
+        editor.written();
+        assert_eq!(entries(&editor), [x.clone(), y.clone()]);
+        assert_eq!(removed(&mut editor), ["mine"]);
+    }
+    // Two changes: nothing says which entry was which.
+    let w = link(&[("example", "w")]);
+    let mut editor = background(&[&x, &y]);
+    for (row, options) in [
+        ("plugin:yinz:link", "example w"),
+        ("plugin:2:yinz:link", "example z"),
+    ] {
+        editor.choose(row);
+        editor.write(SESSION, json!({"folder": "", "options": options}));
+        editor.writes.clear();
+    }
+    assert_eq!(entries(&editor), [w.clone(), z]);
+    assert_eq!(
+        removed(&mut editor),
+        ["link (example x)", "link (example y)"]
+    );
+    editor.choose("plugin:2:yinz:link");
+    editor.act("undo", json!({}));
+    assert_eq!(
+        editor.notice(),
+        "yinz:link (session change undone). Still removed: link (example x), link (example y)."
+    );
+    editor.writes.clear();
+    assert_eq!(entries(&editor), std::slice::from_ref(&w));
+    editor.choose("removed:yinz:link");
+    editor.submit(json!({}));
+    // The one that is left can only have been the other.
+    assert_eq!(removed(&mut editor), [""; 0]);
+    editor.writes.clear();
+    editor.choose("plugin:yinz:link");
+    editor.act("undo", json!({}));
+    let mut now = entries(&editor).to_vec();
+    now.sort_by_key(|node| json!(node).to_string());
+    assert_eq!(now, [x, y]);
+    assert!(editor.state.overrides.is_empty());
 }
 
 #[test]

@@ -5,6 +5,10 @@ use super::{
     *,
 };
 
+/// Each of the two can turn pane frames off.
+pub const PANE_FRAMES: &str = "pane_frames";
+pub const FRAME_STYLE: &str = "pane_frame_style";
+
 /// What decides the value that a client uses.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Origin {
@@ -12,7 +16,8 @@ pub enum Origin {
     Default,
     /// The configuration files. For an entry of a section this includes what Yinz ships.
     Saved,
-    /// Only this session has the value, or only this session lacks it.
+    /// Only this session has the value, or only this session lacks it. A start option or
+    /// `action reconfigure` can be the reason too.
     Session,
 }
 
@@ -89,13 +94,13 @@ impl<'a> Inspection<'a> {
     pub fn setting(&self, setting: &ConfigurationSetting) -> State<'a> {
         let path = setting.full_path();
         let [saved, client] = self.find(&path);
-        self.describe(&path, saved, client, setting.permanent_only())
+        self.describe(&path, saved, client, Some(setting))
     }
 
     /// The state of one entry of a section. A repeated entry gives its first one.
     pub fn entry(&self, path: &[String]) -> State<'a> {
         let [saved, client] = self.find(path);
-        self.describe(path, saved, client, false)
+        self.describe(path, saved, client, None)
     }
 
     fn find(&self, path: &[String]) -> [Option<&'a Node>; 2] {
@@ -120,9 +125,49 @@ impl<'a> Inspection<'a> {
         });
         let states = catalog.iter().zip(&paths).map(|(setting, path)| {
             let [saved, client] = [&saved, &client].map(|nodes| nodes.get(&path[..]).copied());
-            self.describe(path, saved, client, setting.permanent_only())
+            self.describe(path, saved, client, Some(setting))
         });
         states.collect()
+    }
+
+    /// Whether the client's value is what the host fills in without a configured one. A start
+    /// option or `action reconfigure` can set another value, and leaves no record.
+    fn is_default(&self, setting: &ConfigurationSetting, node: &Node) -> bool {
+        // The catalog does not always say what the default is.
+        let default =
+            setting.default.is_empty() || value_text(&setting.kind, node) == setting.default;
+        match setting.name.as_str() {
+            "mouse_hover_pane_highlight"
+            | "mouse_hover_tips"
+            | "mouse_hover_bars"
+            | "mouse_hover_plugins" => {
+                let effects = top_level(self.client, "mouse_hover_effects");
+                default || effects.is_some_and(|effects| effects.arguments == node.arguments)
+            },
+            PANE_FRAMES if self.turns_frames_off(FRAME_STYLE) => without_frames(node),
+            FRAME_STYLE if self.turns_frames_off(PANE_FRAMES) => without_frames(node),
+            _ => default,
+        }
+    }
+
+    /// Whether this one of the two settings for pane frames certainly has a value that turns
+    /// frames off, which is then the default of the other one. If a start option turned them off,
+    /// nothing tells which of the two it set, so both count as set in the session.
+    pub fn turns_frames_off(&self, name: &str) -> bool {
+        let last = |name: &str| self.overrides.last(&[name.to_owned()]);
+        let other = match name {
+            PANE_FRAMES => FRAME_STYLE,
+            _ => PANE_FRAMES,
+        };
+        let sets = match last(name) {
+            Some(Record::Set) => true,
+            Some(Record::Removed) => false,
+            Some(Record::Reset) | None => {
+                top_level(&self.snapshot.saved, name).is_some()
+                    || last(other) == Some(Record::Removed)
+            },
+        };
+        sets && top_level(self.client, name).is_some_and(without_frames)
     }
 
     fn describe(
@@ -130,12 +175,16 @@ impl<'a> Inspection<'a> {
         path: &[String],
         saved: Option<&'a Node>,
         client: Option<&'a Node>,
-        permanent_only: bool,
+        setting: Option<&ConfigurationSetting>,
     ) -> State<'a> {
+        let permanent_only = setting.is_some_and(ConfigurationSetting::permanent_only);
         let last = self.overrides.last(path);
         let overridden = last.is_some_and(|record| record != Record::Reset);
         // The host fills in defaults only at the top level.
-        let filled = client.filter(|_| path.len() == 1);
+        let filled = client.filter(|node| {
+            let default = |setting| permanent_only || self.is_default(setting, node);
+            path.len() == 1 && setting.is_none_or(default)
+        });
         let origin = match (saved, client) {
             (Some(_), _) if permanent_only => Origin::Saved,
             (None, _) if permanent_only => Origin::Default,
@@ -161,6 +210,16 @@ impl<'a> Inspection<'a> {
             managed: self.managed.hold(path),
         }
     }
+}
+
+fn top_level<'a>(nodes: &'a [Node], name: &str) -> Option<&'a Node> {
+    nodes.iter().find(|node| node.name == name)
+}
+
+/// Whether this value of [`PANE_FRAMES`] or [`FRAME_STYLE`] turns pane frames off.
+fn without_frames(node: &Node) -> bool {
+    let value = node.arguments.first();
+    value.is_some_and(|value| *value == false || *value == "none")
 }
 
 /// The nodes at known paths in one layer.

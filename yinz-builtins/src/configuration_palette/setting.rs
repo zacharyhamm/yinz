@@ -7,7 +7,9 @@ use super::{
     write::{write_form, Prepare, Write},
 };
 use crate::{
-    configuration_drafts::{theme_names, value_text, Draft, Inspection, Origin, State},
+    configuration_drafts::{
+        theme_names, value_text, Draft, Inspection, Origin, State, FRAME_STYLE, PANE_FRAMES,
+    },
     session_palette::single_line,
 };
 use serde_json::Value;
@@ -118,12 +120,12 @@ pub(super) fn default_text(setting: &ConfigurationSetting) -> String {
 /// other one.
 const FRAMES: [(&str, &str, &str); 2] = [
     (
-        "pane_frames",
+        PANE_FRAMES,
         "Disabled",
         "The default is Disabled while Frame style is none.",
     ),
     (
-        "pane_frame_style",
+        FRAME_STYLE,
         "none",
         "The default is none while Pane frames is Disabled.",
     ),
@@ -136,13 +138,8 @@ fn with_default(
     client: &str,
 ) -> ConfigurationSetting {
     let mut setting = setting.clone();
-    let off = |name: &str| {
-        let state = Inspection::new(snapshot, client).entry(&[name.to_owned()]);
-        let value = state.configured.and_then(|node| node.arguments.first());
-        value.is_some_and(|value| *value == false || *value == "none")
-    };
     if let Some(at) = FRAMES.iter().position(|(name, ..)| *name == setting.name)
-        && off(FRAMES[1 - at].0)
+        && Inspection::new(snapshot, client).turns_frames_off(FRAMES[1 - at].0)
     {
         let (_, default, why) = FRAMES[at];
         setting.default = default.into();

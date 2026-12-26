@@ -842,8 +842,9 @@ Use **Edit configuration…** to add, change, or remove configuration entries be
 Use **Configuration…** to change any setting while Yinz runs. The first page groups settings by
 topic, such as **Keyboard**, **Window text** and **Web access**. Type to search all of them by name
 or explanation, and key bindings also by their key. Each row shows the current value and who
-set it: **Default**, **Saved** (your files) or **Session**. On a narrow screen the explanation of the
-highlighted row is below the list.
+set it: **Default**, **Saved** (your files) or **Session**. **Session** also stands for values from
+start options, such as `yinz options --theme dracula`, and from `yinz action reconfigure`. On a
+narrow screen the explanation of the highlighted row is below the list.
 
 A setting's page explains it and shows its default, the saved value and the value in this session.
 
@@ -867,6 +868,11 @@ back. If you gave a key binding, plugin or runner a new key or name, **Undo sess
 **Forget saved change** also brings the old one back if it is certain which one that was. Otherwise,
 and always for environment variables, the message names what is still removed.
 
+A background plugin can be in its list several times with different options. Each of these entries has
+the same buttons and its own **Removed** row, which shows the options. If you changed several of them
+and it is not certain what an entry was before, taking back its change removes it, and the message
+names the earlier entries that you can restore.
+
 **Undo session changes…** and **Forget saved changes…** take back all changes to a section. The
 question before them names the entries that this deletes, what still uses them, and what comes back
 or changes. Forgetting the saved changes to a section also drops the changes of the session there.
@@ -884,8 +890,8 @@ be saved from the palette. For a section, the message after the save names what 
 decides.
 
 A value that a session cannot use is refused with the reason, such as a **Shell**, **Editor** or
-**Copy command** program that is not there, or a **Starting folder** or **Layouts folder** that is
-not there. Write these folders as full paths: `~` is not expanded.
+**Copy command** program that is not there, or a **Starting folder**, **Layouts folder** or **Plugins
+folder** that is not there. Write these folders as full paths: `~` is not expanded.
 
 See [WEB.md](WEB.md) for the builtin web app and custom sites.
 

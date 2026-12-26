@@ -2792,6 +2792,52 @@ fn a_layouts_folder_that_a_session_cannot_read_is_refused() {
 }
 
 #[test]
+fn a_plugins_folder_that_a_session_cannot_find_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    // This folder is missing too. Only an edit that sets the plugins folder is about it.
+    let source = "mouse_mode true\nuser_plugin_dir \"/missing/before\"\n";
+    let config = dir.path().join("config.kdl");
+    std::fs::write(&config, source).unwrap();
+    let folder = |folder: &str| set(&["user_plugin_dir"], json!(folder));
+    let full_path = "The plugins folder needs a full path that starts with /, not";
+    let not_there = "Yinz cannot find the folder";
+    let file = config.to_str().unwrap();
+    let mut refused = vec![];
+    for (name, reason) in [
+        ("~/plugs", format!("{full_path} ~/plugs")),
+        ("~", format!("{full_path} ~")),
+        ("plugs", format!("{full_path} plugs")),
+        ("", format!("{full_path} an empty one")),
+        ("/nope/plugs", format!("{not_there} /nope/plugs")),
+        (file, format!("{not_there} {file}")),
+    ] {
+        for destination in [Destination::Session, Destination::Permanent] {
+            refused.push((destination, folder(name), reason.clone()));
+        }
+    }
+    assert_refused(dir.path(), &refused);
+
+    let (mut session, _screen) = with_clients(dir.path());
+    save(&mut session, vec![mouse(false)], vec![]);
+    let plugins = dir.path().join("my plugins");
+    std::fs::create_dir(&plugins).unwrap();
+    let name = plugins.to_str().unwrap();
+    submit(
+        &mut session,
+        Destination::Session,
+        vec![folder(name)],
+        vec![],
+    )
+    .unwrap();
+    save(&mut session, vec![folder(name)], vec![]);
+    assert_eq!(
+        load_saved(dir.path()).options.user_plugin_dir,
+        Some(plugins)
+    );
+    save(&mut session, vec![remove(&["user_plugin_dir"])], vec![]);
+}
+
+#[test]
 fn a_copy_command_that_a_session_cannot_run_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     // This program is missing too. Only an edit that sets the copy command is about it.

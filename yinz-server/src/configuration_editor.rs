@@ -126,13 +126,14 @@ fn check_usable_values(config: &Config, patches: &[Patch]) -> Result<(), String>
         "copy_command",
         "default_cwd",
         "layout_dir",
+        "user_plugin_dir",
         "session_name",
     ]
     .map(sets);
     if !checked.contains(&true) {
         return Ok(());
     }
-    let [shell, editor, copy, folder, layouts, session_name] = checked;
+    let [shell, editor, copy, folder, layouts, plugins, session_name] = checked;
     let options = editor::apply(config, patches)?.options;
     if shell
         && let Some(TerminalAction::RunCommand(command)) =
@@ -170,6 +171,10 @@ fn check_usable_values(config: &Config, patches: &[Patch]) -> Result<(), String>
         std::fs::read_dir(folder).map_err(|error| {
             format!("Yinz cannot read the folder {}: {error}", folder.display())
         })?;
+    }
+    // Plugins that a key or a command names by a relative path would not load.
+    if plugins && let Some(folder) = &options.user_plugin_dir {
+        check_folder("plugins folder", folder)?;
     }
     if session_name && let Some(name) = &options.session_name {
         validate_session_name(name.as_str())?;

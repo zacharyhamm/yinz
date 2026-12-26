@@ -28,8 +28,11 @@ use yinz_plugin_sdk::{
 };
 
 mod removed;
+mod whole;
 pub(super) use removed::Removed;
 use removed::{find, still_removed};
+use whole::Whole;
+pub(super) use whole::REPEATS;
 
 /// Names no client. A draft opened for it shows the saved configuration.
 const SAVED: &str = "";
@@ -62,6 +65,8 @@ pub(super) struct Opened {
     pub to: u64,
     /// When a change counts, if that is not at once. `None` follows the section.
     pub timing: Option<&'static str>,
+    /// The edits of the whole section. Only [`Self::compared`] fills this in.
+    pub wholes: Vec<Whole>,
 }
 
 /// What a form did to a draft.
@@ -138,7 +143,7 @@ pub(super) fn page(site: &Site) -> Outcome {
 }
 
 /// The page of one entry by its position in the section. A key has its own.
-pub(super) fn entry_page(opened: &Opened, indices: &[usize]) -> Response {
+pub(super) fn entry_page(host: &mut Host<'_>, opened: &Opened, indices: &[usize]) -> Response {
     let root = opened.root()?;
     let entry = indices
         .iter()
@@ -149,7 +154,7 @@ pub(super) fn entry_page(opened: &Opened, indices: &[usize]) -> Response {
         "context_menu" => menu::form(opened, entry.id()),
         "env" => variables::form(opened, Some(entry)),
         "plugins" => plugins::form(opened, Some(entry)),
-        "load_plugins" => plugin_lists::background_form(opened, entry),
+        "load_plugins" => plugin_lists::background_form(host, opened, entry),
         "overlay_tab_plugins" => plugin_lists::overlay_form(opened, entry),
         "plugin_text_sizes" => plugin_lists::text_size_form(opened, entry),
         "hooks" => hooks::form(opened, &entry.node().name),
@@ -176,6 +181,7 @@ impl Site {
             draft,
             to,
             timing: None,
+            wholes: vec![],
         })
     }
 
@@ -416,7 +422,11 @@ impl Opened {
         if saved.len() > 1 || entries(themes::nodes(snapshot, client)).len() > 1 {
             // Only the values tell which of the entries with this path is saved.
             let entry = self.draft.entry(id).map_err(message)?.node();
-            return Ok(only_here().filter(|_| !saved.contains(&entry)));
+            return Ok(match self.saved_form(&entry) {
+                Some(saved) if saved == entry => None,
+                Some(saved) => Some(saved_values(&saved, path)),
+                None => only_here(),
+            });
         }
         let state = Inspection::new(snapshot, client).entry(path);
         let same = |a: &Node, b: &Node| a.properties == b.properties && a.children == b.children;
@@ -429,16 +439,7 @@ impl Opened {
                 if path[0] == "keybinds" && same(saved, client) {
                     return Ok(None);
                 }
-                let values = describe_values(std::slice::from_ref(saved), path, false);
-                let values = if values.is_empty() {
-                    "no values".into()
-                } else {
-                    values
-                };
-                Some(format!(
-                    "Saved: {}",
-                    clip_marked(&single_line(&values), LINE_CHARS)
-                ))
+                Some(saved_values(saved, path))
             },
             _ => None,
         })
@@ -482,6 +483,11 @@ impl Opened {
                 "saved change forgotten",
             ),
         ] {
+            let mut wholes = self.wholes.iter();
+            if let Some(whole) = wholes.find(|whole| whole.destination == destination) {
+                buttons.extend(self.take_back_button(whole, &entry, [id_, name, place])?);
+                continue;
+            }
             // A change to the whole section covers its entries, and only the section can drop it.
             let id = match destination {
                 Destination::Session => id,
@@ -804,6 +810,18 @@ impl Opened {
         }
         found
     }
+}
+
+/// `Saved: 50%`
+fn saved_values(saved: &Node, path: &[String]) -> String {
+    let values = describe_values(std::slice::from_ref(saved), path, false);
+    let values = if values.is_empty() {
+        "no values".into()
+    } else {
+        values
+    };
+    let values = clip_marked(&single_line(&values), LINE_CHARS);
+    format!("Saved: {values}")
 }
 
 /// Put an entry in place of the one called `old`, or at the end. Returns the other entries that

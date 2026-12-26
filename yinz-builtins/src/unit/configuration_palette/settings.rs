@@ -309,6 +309,42 @@ fn a_default_that_the_host_fills_in_is_not_a_configured_value() {
     assert_eq!(editor.written().patches, [expected]);
 }
 
+/// `yinz options --mouse-mode false` and `yinz action reconfigure` leave no record.
+#[test]
+fn a_value_that_only_the_session_has_is_not_the_default() {
+    let mut state = unset("boolean", "Enabled", &[]);
+    for nodes in state.clients.values_mut() {
+        nodes.push(mouse(json!(false)));
+    }
+    let mut editor = Editor::start(state.clone());
+    editor.search("mouse_mode");
+    assert_eq!(editor.table()[0][1..3], ["Disabled", "Session"]);
+    let open = || Editor::open(state.clone(), "mouse_mode");
+    let editor = open();
+    assert_eq!(
+        editor.description(),
+        "Lets the mouse select panes.\nDefault: Enabled · This session: Disabled"
+    );
+    assert_eq!(editor.field("value")["initialValue"], "Disabled");
+    // There is no session change of these pages to undo.
+    assert_eq!(actions(&editor), ["save"]);
+
+    let mut editor = open();
+    editor.write(SESSION, json!({"value": "Disabled"}));
+    editor.unchanged();
+    let mut editor = open();
+    editor.write(PERMANENT, json!({"value": "Disabled"}));
+    let expected = set(&["mouse_mode"], Some(mouse(json!(false))));
+    assert_eq!(editor.written().patches, [expected]);
+    let mut editor = open();
+    editor.write(SESSION, json!({"value": "Default (Enabled)"}));
+    assert_eq!(
+        editor.notice(),
+        "Mouse support: Enabled, the default (this session)"
+    );
+    assert_eq!(editor.written().patches, [set(&["mouse_mode"], None)]);
+}
+
 #[test]
 fn only_a_permanent_write_asks_the_host_for_its_result_first() {
     for (button, _) in BUTTONS {

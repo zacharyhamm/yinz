@@ -2,7 +2,7 @@
 //! one can come back without the loss of other changes.
 
 use super::{
-    super::{form, search::Searched},
+    super::{form, plugin_lists::own_options, search::Searched},
     *,
 };
 use crate::configuration_drafts::{entries_at, holds_bindings};
@@ -24,6 +24,12 @@ pub(in super::super) struct Removed {
     node: Option<Node>,
     /// Whether it is in another list than the entry that a message is about.
     elsewhere: bool,
+    /// The edit that removed it, if that wrote the whole section. It has no record of its own.
+    whole: Option<Rc<Whole>>,
+    /// Its options, if the section has or had others with the same name.
+    options: Option<String>,
+    /// How many of the entries before it have the same path.
+    earlier: usize,
 }
 
 /// What the removed entries tell about an entry that is there.
@@ -38,8 +44,36 @@ pub(in super::super) struct Neighbors {
 }
 
 impl Removed {
+    fn new(path: Vec<String>, destination: Destination, node: Option<Node>) -> Self {
+        Self {
+            path,
+            destination,
+            node,
+            elsewhere: false,
+            whole: None,
+            options: None,
+            earlier: 0,
+        }
+    }
+
     pub fn node(&self) -> Option<&Node> {
         self.node.as_ref()
+    }
+
+    /// The ID of a row for it. `id` is what tells its path from others.
+    pub fn id(&self, id: &str) -> String {
+        match self.earlier {
+            0 => format!("removed:{id}"),
+            earlier => format!("removed:{}:{id}", earlier + 1),
+        }
+    }
+
+    /// The label with the options, if only they tell it from other entries.
+    pub fn with_options(&self, label: String) -> String {
+        match &self.options {
+            Some(options) => format!("{label} ({options})"),
+            None => label,
+        }
     }
 
     /// Whether a saved change removed it, or else this session.
@@ -58,7 +92,7 @@ impl Removed {
             ("overlay_tab_plugins", Some(tab)) => tab.to_owned(),
             ("load_plugins" | "overlay_tab_plugins" | "plugin_text_sizes", _) => {
                 let snapshot = opened.draft.snapshot();
-                plugins::Shown::new(snapshot, &opened.site.client, name).label
+                self.with_options(plugins::Shown::new(snapshot, &opened.site.client, name).label)
             },
             _ => entry_label(parent, &self.path[parent.len()]),
         }
@@ -82,12 +116,12 @@ impl Removed {
 
     /// A row that leads to the page with `Restore`. `label` is what the list calls the entry.
     pub fn row(&self, site: &Site, label: &str) -> Row {
-        let (site, path) = (site.clone(), self.path.clone());
+        let (site, removed) = (site.clone(), self.clone());
         Row::removed(
-            &format!("removed:{}", path[1..].join(":")),
+            &self.id(&self.path[1..].join(":")),
             &[label, REMOVED],
             Searched::new(label, &[], &[REMOVED], ""),
-            move |host, request| site.restore_page(host, &path, request.scope().view),
+            move |host, request| site.restore_page(host, &removed, request.scope().view),
         )
     }
 
@@ -106,13 +140,18 @@ impl Removed {
 }
 
 impl Site {
-    /// The page that brings back the entry at this path. `to` is the list that it goes back to.
-    pub fn restore_page(&self, host: &mut Host<'_>, path: &[String], to: u64) -> Response {
+    /// The page that brings back an entry of a list. `to` is the list that it goes back to.
+    pub fn restore_page(&self, host: &mut Host<'_>, listed: &Removed, to: u64) -> Response {
         let opened = self.open(host, to)?;
-        let mut removed = opened.removed(host).into_iter();
-        let removed = removed.find(|removed| removed.path == path);
+        let mut removed = opened.removed(host);
+        removed.retain(|removed| removed.path == listed.path);
+        // Someone else can have changed the only entry at this path meanwhile.
+        if removed.len() > 1 || listed.whole.is_some() {
+            removed.retain(|removed| removed.node == listed.node);
+        }
+        let removed = removed.first();
         let removed = removed.ok_or_else(|| message("The entry is no longer removed"))?;
-        show(opened.restore_form(&removed))
+        show(opened.restore_form(removed)?)
     }
 }
 
@@ -127,15 +166,14 @@ impl Opened {
                 && path.len() == depth
                 && entries_at(listed.as_ref(), path).is_empty()
         };
-        let removed = |path: &Vec<String>, destination, node| Removed {
-            path: path.clone(),
-            destination,
-            node,
-            elsewhere: false,
-        };
+        let removed =
+            |path: &Vec<String>, destination, node| Removed::new(path.clone(), destination, node);
         let mut found = vec![];
+        let whole = self.session_whole();
+        found.extend(whole.iter().flat_map(|whole| self.removed_from(whole)));
         for patch in &snapshot.overrides {
-            let removes = patch.node.is_none() && !patch.reset && !self.draft.permanent_only();
+            let own = whole.is_none() && !self.draft.permanent_only();
+            let removes = patch.node.is_none() && !patch.reset && own;
             if removes
                 && gone(&patch.path)
                 && let Some(node) = find(&snapshot.saved, &patch.path)
@@ -144,19 +182,55 @@ impl Opened {
             }
         }
         let managed = snapshot.managed.iter().filter(|path| gone(path));
+        let managed = managed.filter(|_| !self.saved_as_whole());
         // One that is still saved was removed for the session.
         let managed = managed.filter(|path| find(&snapshot.saved, path).is_none());
         found.extend(managed.map(|path| removed(path, Destination::Permanent, None)));
         found
     }
 
-    /// The entries that edits removed and that a reset brings back.
+    /// The entries that an edit of the whole section removed.
+    fn removed_from(&self, whole: &Whole) -> Vec<Removed> {
+        let shared = Rc::new(whole.clone());
+        let gone = whole.removed().into_iter();
+        let gone = gone.filter(|node| self.lacks(whole, node));
+        let removed = gone.map(|node| {
+            let path = vec![REPEATS.to_owned(), node.name.clone()];
+            Removed {
+                whole: Some(shared.clone()),
+                ..Removed::new(path, whole.destination.clone(), Some(node.clone()))
+            }
+        });
+        removed.collect()
+    }
+
+    /// The entries that edits removed and that can come back.
     pub fn removed(&self, host: &mut Host<'_>) -> Vec<Removed> {
         let mut found = self.removals();
+        let whole = self.saved_whole(host);
+        found.extend(whole.iter().flat_map(|whole| self.removed_from(whole)));
+        self.find_removed(host, &mut found);
+        if self.site.section.name == REPEATS {
+            let entries = self.entries().iter().map(DraftNode::node);
+            let gone = found.iter().filter_map(|removed| removed.node.clone());
+            let entries: Vec<_> = entries.chain(gone).collect();
+            let mut paths: Vec<Vec<String>> = vec![];
+            for removed in &mut found {
+                let node = removed.node.as_ref();
+                removed.options = node.and_then(|node| own_options(&entries, node));
+                removed.earlier = paths.iter().filter(|path| **path == removed.path).count();
+                paths.push(removed.path.clone());
+            }
+        }
+        found
+    }
+
+    /// Find the values of the entries that saved changes removed. Those without any go.
+    fn find_removed(&self, host: &mut Host<'_>, found: &mut Vec<Removed>) {
         let unknown = found.iter().filter(|removed| removed.node.is_none());
         let reset: Vec<_> = unknown.map(|removed| removed.path.clone()).collect();
         if reset.is_empty() {
-            return found;
+            return;
         }
         // The inspection names a saved removal without its value. Only the host has the files.
         let below = send(
@@ -170,7 +244,7 @@ impl Opened {
             },
         );
         if let Ok(below) = below {
-            for removed in &mut found {
+            for removed in found.iter_mut() {
                 if removed.node.is_none() {
                     removed.node = find(&below.saved, &removed.path);
                 }
@@ -178,7 +252,6 @@ impl Opened {
             // The user's own file can have lost an entry too.
             found.retain(|removed| removed.node.is_some());
         }
-        found
     }
 
     /// The rows for the entries that edits removed. The list of the key modes shows only what a
@@ -200,25 +273,37 @@ impl Opened {
         rows.collect()
     }
 
-    fn restore(&self, removed: &Removed) -> Write {
-        let mut draft = self.draft.clone();
-        draft.restore(removed.path.clone());
+    fn restore(&self, removed: &Removed) -> Result<Write, Error> {
+        let draft = match &removed.whole {
+            Some(whole) => self.take_back(whole, None, removed.node.as_ref())?,
+            None => {
+                let mut draft = self.draft.clone();
+                draft.restore(removed.path.clone());
+                draft
+            },
+        };
         let label = removed.labels(self).join(" / ");
-        let (opened, path) = (self.clone(), removed.path.clone());
+        let (opened, gone) = (self.clone(), removed.clone());
         let changed = Rc::new(move |written: &ConfigurationSnapshot| {
-            if opened.lists(written, &path) {
+            let client = &opened.site.client;
+            let there = match (&gone.whole, &gone.node) {
+                (Some(_), Some(node)) => listed(written, client, REPEATS).contains(node),
+                _ => opened.lists(written, &gone.path),
+            };
+            if there {
                 format!("{label} restored")
             } else {
                 format!("{label} has no earlier value")
             }
         });
-        Write::new(draft, removed.destination.clone(), self.to, changed)
+        let destination = removed.destination.clone();
+        Ok(Write::new(draft, destination, self.to, changed))
     }
 
-    fn restore_form(&self, removed: &Removed) -> Form {
+    fn restore_form(&self, removed: &Removed) -> Result<Form, Error> {
         let labels = removed.labels(self);
         let labels: Vec<_> = labels.iter().map(String::as_str).collect();
-        let write = self.restore(removed);
+        let write = self.restore(removed)?;
         let mut form = form(&self.site.title(&labels), vec![], move |host, _| {
             write.clone().run(host, None)
         });
@@ -231,14 +316,14 @@ impl Opened {
         let was = (removed.node.is_some() && !was.is_empty())
             .then(|| format!("Was: {}", clip_marked(&single_line(&was), DETAIL_CHARS)));
         form.description = self.describe([why.to_owned()].into_iter().chain(was));
-        form
+        Ok(form)
     }
 
     /// A button for the page of an entry that is always in the list, such as a hook.
     pub fn restore_button(&self, name: &str) -> Option<Choice> {
         let mut removals = self.removals().into_iter();
         let removed = removals.find(|removed| removed.path[1] == name)?;
-        let write = self.restore(&removed);
+        let write = self.restore(&removed).ok()?;
         Some(action("restore", RESTORE, move |host, _| {
             write.clone().run(host, None)
         }))

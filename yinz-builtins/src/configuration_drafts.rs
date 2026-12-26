@@ -15,7 +15,7 @@ mod settings;
 pub(crate) use commit::{add_patch, entries_at, holds_bindings, within};
 use commit::{part_identity, same, Identity};
 pub use commit::{Commit, Layer, Pending, Preview, Replacement};
-pub use inspection::{value_text, Inspection, Origin, State};
+pub use inspection::{value_text, Inspection, Origin, State, FRAME_STYLE, PANE_FRAMES};
 pub use rebase::Newer;
 pub use review::{ChangeKind, DraftChange};
 use serde_json::Value;

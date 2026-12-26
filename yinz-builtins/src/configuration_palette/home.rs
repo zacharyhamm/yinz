@@ -11,7 +11,7 @@ use super::{
     plugin_lists::own_options,
     plugins::Shown,
     search::{limited, status, Query, Searched},
-    section::{self, Kept, Removed, Site, REMOVED},
+    section::{self, Kept, Removed, Site, REMOVED, REPEATS},
     setting::{default_text, repeats_default, setting_form, shown},
     show, table, text, themes, RESULTS,
 };
@@ -71,8 +71,8 @@ enum Target {
     Position(&'static text::Section, Vec<usize>),
     /// A mode, a binding in it and one key of the binding.
     Key(&'static text::Section, [usize; 3]),
-    /// The path of an entry that is gone.
-    Removed(&'static text::Section, Vec<String>),
+    /// An entry that is gone.
+    Removed(&'static text::Section, Box<Removed>),
 }
 
 /// One thing to open. A default configuration has hundreds, so rows are made only to show them.
@@ -208,7 +208,8 @@ impl Index {
     fn add_removed(&mut self, host: &mut Host<'_>) -> Result<(), Error> {
         let snapshot = self.snapshot.clone();
         let removals = snapshot.overrides.iter();
-        let removals = removals.filter(|patch| patch.node.is_none());
+        // An edit of the whole section can leave entries out.
+        let removals = removals.filter(|patch| patch.node.is_none() || patch.path == [REPEATS]);
         let removals = removals.map(|patch| &patch.path).chain(&snapshot.managed);
         let touched: BTreeSet<_> = removals.map(|path| &path[0]).collect();
         for section in &text::SECTIONS {
@@ -355,12 +356,12 @@ impl Index {
             Target::Section(section) => Ok(section::page(&site(section))),
             Target::Position(section, indices) => {
                 let opened = site(section).at(self.unchanged(host)?, to)?;
-                section::entry_page(&opened, indices)
+                section::entry_page(host, &opened, indices)
             },
             Target::Key(section, indices) => {
                 bindings::form(&site(section).at(self.unchanged(host)?, to)?, *indices)
             },
-            Target::Removed(section, path) => site(section).restore_page(host, path, to),
+            Target::Removed(section, removed) => site(section).restore_page(host, removed, to),
         }
     }
 
@@ -594,14 +595,15 @@ fn removed_items(
         _ => entry_items(section, nodes.as_slice(), snapshot, client).collect(),
     };
     for item in &mut items {
-        item.id = format!("removed:{}", item.id);
+        item.id = removed.id(&item.id);
+        item.label = removed.with_options(std::mem::take(&mut item.label));
         item.value = REMOVED.into();
         item.set_by = if removed.is_saved() {
             "Saved"
         } else {
             "Session"
         };
-        item.target = Target::Removed(section, removed.path.clone());
+        item.target = Target::Removed(section, Box::new(removed.clone()));
         item.searched = std::mem::take(&mut item.searched).with_keyword(REMOVED);
     }
     items

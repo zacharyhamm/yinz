@@ -641,6 +641,111 @@ fn configuration_pages_change_one_of_two_entries_for_a_background_plugin() {
     assert_eq!(after.clients, session.clients);
 }
 
+/// Such an entry has no path of its own, so the editor writes the whole section for it.
+#[test]
+fn configuration_pages_bring_back_one_of_two_entries_for_a_background_plugin() {
+    let config = r#"load_plugins { "yinz:link" { example "x"; }; }"#;
+    // The order of these entries has no meaning.
+    let ordered = |nodes: &[Node]| {
+        let mut nodes = sorted(nodes);
+        let list = nodes.iter_mut().find(|node| node.name == "load_plugins");
+        let entries = &mut list.unwrap().children;
+        entries.sort_by_key(|entry| json!(entry).to_string());
+        nodes
+    };
+    let layers = |pages: &Pages| {
+        let state = pages.host.borrow().inspect();
+        let layers = state.clients.values().chain([&state.saved]);
+        layers.map(|nodes| ordered(nodes)).collect::<Vec<_>>()
+    };
+    let removed = |pages: &mut Pages| -> Vec<String> {
+        pages.find("load_plugins", "load_plugins");
+        let rows = pages.search("removed").into_iter();
+        let rows = rows.filter(|row| row.id.starts_with("removed:"));
+        rows.map(|row| row.id).collect()
+    };
+    let store = "removed:project-store";
+    let link = "removed:yinz:link";
+    for (destination, take_back) in [
+        (SESSION, "Undo session change"),
+        (PERMANENT, "Forget saved change"),
+    ] {
+        let mut pages = Pages::new(Host::new(config, ""));
+        let before = layers(&pages);
+        for row in ["plugin:project-store", "plugin:2:yinz:link"] {
+            open_entry(&mut pages, "load_plugins", &[row]);
+            press_with(&mut pages, "Remove background plugin…", None);
+            press_with(&mut pages, destination, None);
+        }
+        let mut rows = removed(&mut pages);
+        rows.sort();
+        assert_eq!(rows, [store, link], "{destination}");
+        open_entry(&mut pages, "load_plugins", &[link]);
+        press_with(&mut pages, "Restore", None);
+        assert!(pages.notice.contains("link (example x) restored"));
+        assert_eq!(removed(&mut pages), [store], "{destination}");
+
+        open_entry(&mut pages, "load_plugins", &["plugin:2:yinz:link"]);
+        press_with(&mut pages, destination, Some(("options", "example y")));
+        assert_eq!(removed(&mut pages), [store], "{destination}");
+        open_entry(&mut pages, "load_plugins", &["plugin:2:yinz:link"]);
+        press_with(&mut pages, take_back, None);
+        assert_eq!(removed(&mut pages), [store], "{destination}");
+        open_entry(&mut pages, "load_plugins", &[store]);
+        press_with(&mut pages, "Restore", None);
+        assert_eq!(removed(&mut pages), [""; 0], "{destination}");
+        assert_eq!(layers(&pages), before, "{destination}");
+        let state = pages.host.borrow().inspect();
+        assert_eq!(state.overrides, [], "{destination}");
+        assert_eq!(state.managed, [[""; 0]; 0], "{destination}");
+    }
+}
+
+/// `yinz options` and `yinz action reconfigure` change a client without a file or a record.
+#[test]
+fn configuration_pages_show_values_that_only_the_session_has() {
+    let start = r#"
+theme "dracula"
+visual_bell false
+pane_frames false
+notification_timeout 33
+"#;
+    let mut host = Host::new("", "");
+    let base = host.saved();
+    let client = Config::from_kdl(start, Some(base)).unwrap();
+    host.clients.insert("1".into(), client);
+    let mut pages = Pages::new(host);
+    for (name, default, value) in [
+        ("theme", None, "dracula"),
+        ("visual_bell", Some("Enabled"), "Disabled"),
+        ("pane_frames", Some("Enabled"), "Disabled"),
+        ("notification_timeout", None, "33"),
+    ] {
+        pages.open.truncate(1);
+        let found = pages.search(name);
+        let row = found.iter().find(|row| row.id == name).unwrap();
+        assert_eq!(cells(row)[1..3], [value, "Session"], "{name}");
+        pages.find(name, name);
+        let form = pages.form();
+        let session = format!("This session: {value}");
+        assert!(form.description.contains(&session), "{}", form.description);
+        if let Some(default) = default {
+            let line = format!("Default: {default} · {session}");
+            assert!(form.description.contains(&line), "{}", form.description);
+            press_with(
+                &mut pages,
+                SESSION,
+                Some(("value", &format!("Default ({default})"))),
+            );
+            let state = pages.host.borrow().inspect();
+            let found = Inspection::new(&state, "1");
+            let setting = state.catalog.iter().find(|setting| setting.name == name);
+            let setting = setting.unwrap();
+            assert_eq!(found.setting(setting).text(setting), default, "{name}");
+        }
+    }
+}
+
 /// An entry that got a new name in the session, and is then saved, is there once: the saved
 /// configuration and the session differ from before by the name only.
 fn check_rename(section: &str, page: &[&str], rows: [&str; 2], field: &str, names: [&str; 2]) {
