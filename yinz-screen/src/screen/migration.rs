@@ -1783,10 +1783,16 @@ impl Screen {
                 source.slots.len() == slots.len(),
                 "migrated layout slot count changed"
             );
+            let mut payloads = source
+                .payload
+                .tiled_panes
+                .iter()
+                .chain(&source.payload.floating_panes);
             for (source_id, destination_id) in source.slots.iter().zip(slots) {
                 match (source_id, destination_id) {
                     (PaneId::Plugin(_), PaneId::Plugin(_)) => {},
                     (PaneId::Terminal(_), PaneId::Terminal(_)) => {
+                        let held = payloads.next().and_then(|pane| pane.held.as_ref());
                         let (_, saved) = source
                             .terminal_states
                             .iter()
@@ -1798,6 +1804,20 @@ impl Screen {
                         terminal
                             .restore_migration_state(saved.clone())
                             .map_err(|e| anyhow!("restore {source_id}: {e}"))?;
+                        if let Some(held) = held.filter(|_| !terminal.is_held()) {
+                            // Its supervisor died after this state was captured, so the state is
+                            // of a running program. It ends like one whose exit arrives during
+                            // the handoff: once this commits, so that a failed attempt runs no
+                            // exit hooks. Unlike that one it is always held.
+                            let queued = self.transfer.take_queued_exit(*source_id);
+                            self.transfer.migration_deferred.push_back(
+                                ScreenInstruction::HoldPane(
+                                    *destination_id,
+                                    held.exit_status.or(queued),
+                                    held.command.clone(),
+                                ),
+                            );
+                        }
                         terminal.set_provisional_text_budget(self.transfer.native_capture.clone());
                     },
                     _ => {
@@ -1830,6 +1850,24 @@ impl Screen {
 }
 
 impl crate::screen::MigrationController {
+    /// Drops the exits queued for a terminal that is given up, and returns the first status they
+    /// report. A supervisor that dies between the pause and its release queues one that would
+    /// close the pane, and an earlier placement of the same terminal queued its hold. What a user
+    /// or a waiting command asked for stays queued.
+    fn take_queued_exit(&mut self, terminal: PaneId) -> Option<i32> {
+        let mut exit_status = None;
+        self.migration_deferred.retain(|event| match event {
+            ScreenInstruction::HoldPane(id, status, _)
+            | ScreenInstruction::ClosePane(id, None, None, status)
+                if *id == terminal =>
+            {
+                exit_status = exit_status.or(*status);
+                false
+            },
+            _ => true,
+        });
+        exit_status
+    }
     pub(in crate::screen) fn migration_tab_pending(&self, tab: TabId) -> bool {
         self.migration
             .as_ref()

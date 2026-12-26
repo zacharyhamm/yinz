@@ -693,3 +693,112 @@ fn replacement_assets_start_at_the_frozen_session_size() {
     let assets = super::super::coordinator::replacement_assets(&store.journal).unwrap();
     assert_eq!(assets.terminal_window_size, startup);
 }
+
+#[test]
+fn new_update_discards_the_terminal_contents_of_finished_updates_only() {
+    let root = tempfile::tempdir().unwrap();
+    let data = root.path().join("data");
+    let channel = yinz_types::session_update::ReleaseChannel::Stable;
+    let start = |name: &str| {
+        Store::open_with_channel(
+            &root.path().join(name),
+            &data,
+            &uuid::Uuid::new_v4().to_string(),
+            false,
+            channel,
+        )
+        .unwrap()
+    };
+    let mut kept = Vec::new();
+    let mut discarded = Vec::new();
+    let stores = [
+        ("complete", Phase::Complete),
+        ("failed", Phase::Failed),
+        ("unfinished", Phase::RecoveryRequired),
+        ("unreadable", Phase::Complete),
+    ]
+    .map(|(name, phase)| {
+        let mut store = start(name);
+        store.phase(phase).unwrap();
+        (name, store)
+    });
+    for (name, store) in stores {
+        // Written after the phase, as versions that kept the contents left them.
+        std::fs::write(&store.journal.snapshot, "terminal contents").unwrap();
+        std::fs::write(
+            store.directory.join(".migration-interrupted"),
+            "terminal contents",
+        )
+        .unwrap();
+        if name == "unreadable" {
+            std::fs::write(store.directory.join("journal.json"), "{").unwrap();
+        }
+        match name {
+            "complete" | "failed" => &mut discarded,
+            _ => &mut kept,
+        }
+        .push(store.directory.clone());
+    }
+    drop(Store::open(
+        &root.path().join("recovery"),
+        &data,
+        &uuid::Uuid::new_v4().to_string(),
+    ));
+    assert!(discarded
+        .iter()
+        .all(|directory| directory.join("snapshot.json").exists()));
+    drop(start("next"));
+    for directory in discarded {
+        assert!(!directory.join("snapshot.json").exists());
+        assert!(!directory.join(".migration-interrupted").exists());
+        assert!(directory.join("journal.json").exists());
+    }
+    for directory in kept {
+        assert!(directory.join("snapshot.json").exists());
+        assert!(directory.join(".migration-interrupted").exists());
+    }
+}
+
+/// A process that dies while it rewrites the snapshot leaves a full copy of it. The copy has to be
+/// recognizable, or it would outlive the update.
+#[test]
+fn unpublished_snapshot_can_be_told_from_an_unpublished_journal() {
+    struct Staged<'a>(&'a std::path::Path);
+    impl serde::Serialize for Staged<'_> {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            let staged: Vec<_> = std::fs::read_dir(self.0)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .collect();
+            serde::Serialize::serialize(&staged, serializer)
+        }
+    }
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("snapshot.json");
+    super::super::journal::atomic_snapshot(&path, &Staged(directory.path())).unwrap();
+    let staged: Vec<String> = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert!(
+        matches!(&staged[..], [name] if name.starts_with(".migration-")),
+        "{staged:?}"
+    );
+}
+
+/// What the update did is settled by then, so a snapshot that cannot be removed only stays behind.
+#[test]
+fn undeletable_terminal_contents_do_not_change_the_outcome() {
+    for phase in [Phase::Complete, Phase::Failed] {
+        let root = tempfile::tempdir().unwrap();
+        let mut store = Store::open(
+            &root.path().join("session"),
+            &root.path().join("data"),
+            &uuid::Uuid::new_v4().to_string(),
+        )
+        .unwrap();
+        std::fs::create_dir(store.directory.join("snapshot.json")).unwrap();
+        let copy = store.directory.join(".migration-interrupted");
+        std::fs::write(&copy, "terminal contents").unwrap();
+        store.phase(phase).unwrap();
+        assert_eq!(store.journal.phase, phase);
+        assert!(!copy.exists());
+    }
+}

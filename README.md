@@ -278,8 +278,13 @@ next update on its host, or by `yinz update --recover` there. If that client is 
 0.1.2 or older, it cannot discard them itself: attach it to a session on the same server
 host and update that session.
 
-Failures before session handoff restore the previous installation. After handoff,
-recovery finishes the committed update to preserve work entered in the new session.
+Failures before session handoff restore the previous installation, even if the new
+server crashed. A local pane whose supervisor process died during the transfer returns as
+an exited pane with its last screen and its command, and the other panes keep running. If a
+supervisor or a remote host is only unreachable, the session stays paused; run the recovery
+command above once it is back. After handoff, recovery finishes the committed update to
+preserve work entered in the new session. The saved terminal contents are deleted once the
+update completes or is rolled back.
 If the replacement has exited and the source is retired or exited, recovery finalizes
 the local installation without restoring an old session snapshot.
 Disconnected remote participants may still require recovery on their host.

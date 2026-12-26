@@ -2755,7 +2755,7 @@ fn release_cold_snapshot(store: &Store) -> Result<()> {
     for (_, owner) in &mut snapshot.ownership {
         *owner = MigrationOwnership::Released;
     }
-    journal::atomic_json(&store.journal.snapshot, &snapshot)
+    journal::atomic_snapshot(&store.journal.snapshot, &snapshot)
 }
 
 /// The source acknowledges and replays every hook while it owns the public session name.
@@ -2781,7 +2781,7 @@ fn forget_agent_tracking(store: &Store, include_input: bool) -> Result<()> {
             }
         }
     }
-    journal::atomic_json(&store.journal.snapshot, &snapshot)
+    journal::atomic_snapshot(&store.journal.snapshot, &snapshot)
 }
 
 fn replacement_replays_agent_reports(store: &Store, replacement: &mut Connection) -> Result<bool> {
@@ -3461,6 +3461,67 @@ fn finish_forward(
     commit(paths, store, source, replacement)
 }
 
+/// Take back every terminal that the replacement may own. It answers only once it owns none.
+fn release_destination(store: &Store, destination: &mut Connection, original: &str) -> Result<()> {
+    let operation = &store.journal.operation;
+    verify_identity(
+        destination,
+        operation,
+        store
+            .journal
+            .replacement_identity
+            .as_ref()
+            .context("missing replacement incarnation")?,
+    )?;
+    // Identity also reports initialization without waiting for session
+    // startup, so a failed release cannot deadlock on an empty listener.
+    let status = destination.request(operation, Command::Identity)?;
+    if status
+        .get("initialized")
+        .and_then(serde_json::Value::as_bool)
+        != Some(true)
+    {
+        return Ok(());
+    }
+    anyhow::ensure!(
+        status
+            .get("update_operation")
+            .and_then(serde_json::Value::as_str)
+            == Some(operation),
+        "replacement initialization belongs to another update"
+    );
+    let current: Inventory =
+        serde_json::from_value(destination.request(operation, Command::Inventory)?)
+            .context("inspect recovery destination endpoint")?;
+    let public_owner = Connection::connect(&public_socket(&store.journal))
+        .ok()
+        .and_then(|mut connection| query_identity(&mut connection, operation).ok());
+    if current.session == original
+        && public_owner.as_ref() == store.journal.replacement_identity.as_ref()
+    {
+        // Release the public endpoint while migration's authority is
+        // still active; AbortMigration retires that authority.
+        destination.rename(operation, &format!(".update-{operation}"))?;
+    }
+    destination
+        .request(operation, Command::AbortMigration)
+        .context("release destination-owned terminals before restoring source")?;
+    Ok(())
+}
+
+/// [`ensure_process_dead`] for a server whose connection was just lost: it closes its connections
+/// a moment before its process is gone.
+fn await_process_death(identity: &yinz_types::session_update::ServerIdentity) -> Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let dead = ensure_process_dead(identity);
+        if dead.is_ok() || Instant::now() >= deadline {
+            return dead;
+        }
+        std::thread::park_timeout(Duration::from_millis(20));
+    }
+}
+
 fn recover(
     paths: &yinz_runtime::RuntimePaths,
     store: &mut Store,
@@ -3474,12 +3535,6 @@ fn recover(
     store.phase(Phase::Recovering)?;
     let operation = store.journal.operation.clone();
     let result = (|| {
-        let mut found = if replacement.is_none() {
-            locate_server(store, true)?
-        } else {
-            None
-        };
-        let mut replacement = replacement.or(found.as_mut());
         let original = store
             .journal
             .source
@@ -3487,51 +3542,29 @@ fn recover(
             .context("missing original session")?
             .session
             .clone();
-        if let Some(destination) = replacement.as_deref_mut() {
-            verify_identity(
-                destination,
-                &operation,
-                store
-                    .journal
-                    .replacement_identity
-                    .as_ref()
-                    .context("missing replacement incarnation")?,
-            )?;
-            // Identity also reports initialization without waiting for session
-            // startup, so a failed release cannot deadlock on an empty listener.
-            let status = destination.request(&operation, Command::Identity)?;
-            if status
-                .get("initialized")
-                .and_then(serde_json::Value::as_bool)
-                == Some(true)
-            {
-                anyhow::ensure!(
-                    status
-                        .get("update_operation")
-                        .and_then(serde_json::Value::as_str)
-                        == Some(&operation),
-                    "replacement initialization belongs to another update"
-                );
-                let current: Inventory =
-                    serde_json::from_value(destination.request(&operation, Command::Inventory)?)
-                        .context("inspect recovery destination endpoint")?;
-                let public_owner = Connection::connect(&public_socket(&store.journal))
-                    .ok()
-                    .and_then(|mut connection| query_identity(&mut connection, &operation).ok());
-                if current.session == original
-                    && public_owner.as_ref() == store.journal.replacement_identity.as_ref()
-                {
-                    // Release the public endpoint while migration's authority is
-                    // still active; AbortMigration retires that authority.
-                    destination.rename(&operation, &format!(".update-{}", operation))?;
+        let mut replacement = replacement;
+        let mut lost = false;
+        if let Some(destination) = replacement.as_deref_mut()
+            && let Err(error) = release_destination(store, destination, &original)
+        {
+            // The replacement may have died under this connection, or only the connection broke.
+            // The recorded process decides which, not the error.
+            log::warn!("reconnect to the replacement of update {operation}: {error:#}");
+            replacement = None;
+            lost = true;
+        }
+        let mut found = None;
+        if replacement.is_none() {
+            found = locate_server(store, true)?;
+            if let Some(destination) = found.as_mut() {
+                release_destination(store, destination, &original)?;
+            } else if let Some(identity) = &store.journal.replacement_identity {
+                if lost {
+                    await_process_death(identity)
+                } else {
+                    ensure_process_dead(identity)
                 }
-                destination
-                    .request(&operation, Command::AbortMigration)
-                    .context("release destination-owned terminals before restoring source")?;
-            }
-        } else {
-            if let Some(identity) = &store.journal.replacement_identity {
-                ensure_process_dead(identity).context("replacement ownership is uncertain")?;
+                .context("replacement ownership is uncertain")?;
                 if store.journal.snapshot.exists() && !store.journal.source_restored {
                     release_cold_snapshot(store)?;
                 }
@@ -3539,6 +3572,7 @@ fn recover(
                 anyhow::ensure!(store.journal.replacement.is_none(), "replacement ownership is uncertain; cannot restore source until it is inspected");
             }
         }
+        let replacement = replacement.or(found.as_mut());
         // The source process is the old generation. Restore its builtin sources
         // before Adopt queues any plugin initialization, and before Finish lets
         // those plugins write persisted state again.
@@ -3623,8 +3657,16 @@ fn recover(
         } else {
             source.request(&operation, Command::AbortMigration)?;
         }
-        if let Some(destination) = replacement {
-            destination.kill()?;
+        if let Some(destination) = replacement
+            && let Err(error) = destination.kill()
+        {
+            // It has given everything back, so it only has to be gone.
+            let identity = store
+                .journal
+                .replacement_identity
+                .as_ref()
+                .context("missing replacement incarnation")?;
+            await_process_death(identity).context(error)?;
         }
         anyhow::ensure!(
             failures.is_empty(),

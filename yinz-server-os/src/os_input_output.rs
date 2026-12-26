@@ -1780,6 +1780,9 @@ impl TerminalSupervision for ServerOsInputOutput {
     fn owns_terminal_for_migration(&self, terminal_id: TerminalId) -> Result<bool> {
         self.pty_backend.owns_terminal_for_migration(terminal_id)
     }
+    fn released_supervisor_exited(&self, host_pid: ProcessId) -> Result<bool> {
+        yinz_process::liveness::has_exited(host_pid.get())
+    }
     fn reserve_terminal_id_for_migration(&self, terminal_id: TerminalId) -> Result<()> {
         self.pty_backend
             .reserve_terminal_id_for_migration(terminal_id)

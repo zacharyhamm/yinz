@@ -130,6 +130,12 @@ struct MockOsApi {
     migration_owned: Arc<Mutex<std::collections::HashSet<TerminalId>>>,
     /// Every identity a session migration reserved, in order.
     migration_reservations: Arc<Mutex<Vec<TerminalId>>>,
+    /// The supervisor process of each terminal whose migration address is known.
+    migration_supervisors: Arc<Mutex<HashMap<TerminalId, ProcessId>>>,
+    /// Terminals whose supervisor accepts a migration's attachment.
+    migration_reachable: Arc<Mutex<std::collections::HashSet<TerminalId>>>,
+    /// Whether each supervisor process has exited. One that is absent cannot be inspected.
+    supervisor_exits: Arc<Mutex<HashMap<ProcessId, bool>>>,
 }
 
 impl MockOsApi {
@@ -139,6 +145,9 @@ impl MockOsApi {
             terminal_source_refs: Default::default(),
             migration_owned: Default::default(),
             migration_reservations: Default::default(),
+            migration_supervisors: Default::default(),
+            migration_reachable: Default::default(),
+            supervisor_exits: Default::default(),
             cmds: Arc::new(Mutex::new(HashMap::new())),
             cmds_by_ppid: Arc::new(Mutex::new(HashMap::new())),
             local_signals: Arc::new(Mutex::new(Vec::new())),
@@ -491,7 +500,48 @@ impl TerminalSupervision for MockOsApi {
     }
     fn terminal_migration_address(&self, terminal_id: TerminalId) -> anyhow::Result<ReleasedPane> {
         self.check_terminal_can_be_warped(terminal_id)?;
-        Err(anyhow::anyhow!("this backend gives no addresses"))
+        let supervisors = self.migration_supervisors.lock().unwrap();
+        let host_pid = supervisors
+            .get(&terminal_id)
+            .context("this backend gives no addresses")?;
+        Ok(ReleasedPane::Local(
+            crate::os_input_output::ReleasedPtyHost {
+                host_id: SupervisorId::new(format!("host-{terminal_id}")),
+                host_pid: *host_pid,
+                control_socket: Some(PathBuf::from("/tmp/migration-test.sock")),
+            },
+        ))
+    }
+    fn released_supervisor_exited(&self, host_pid: ProcessId) -> Result<bool> {
+        self.supervisor_exits
+            .lock()
+            .unwrap()
+            .get(&host_pid)
+            .copied()
+            .context("this supervisor cannot be inspected")
+    }
+    fn adopt_terminal_for_migration(
+        &self,
+        terminal_id: TerminalId,
+        _: &std::path::Path,
+        _: Box<dyn Fn(PaneId, Option<i32>, RunCommand) + Send>,
+    ) -> Result<crate::os_input_output::AdoptedTerminal> {
+        anyhow::ensure!(
+            self.migration_reachable
+                .lock()
+                .unwrap()
+                .contains(&terminal_id),
+            "the supervisor cannot be reached"
+        );
+        self.migration_owned.lock().unwrap().insert(terminal_id);
+        Ok(crate::os_input_output::AdoptedTerminal {
+            terminal_id,
+            reader: Box::new(crate::os_input_output::NullAsyncReader),
+            child_pid: None,
+            cmd: RunCommand::default(),
+            buffered: vec![],
+            child_exit_status: None,
+        })
     }
     fn check_terminal_can_be_warped(&self, terminal_id: TerminalId) -> anyhow::Result<()> {
         self.warp_checks.lock().unwrap().push(terminal_id);
@@ -6930,5 +6980,343 @@ fn save_session_reports_whether_its_checkpoint_was_published() {
             assert!(published);
             assert!(save_time_reported);
         }
+    }
+}
+
+/// A source that has released three terminals: two tiled ones, then a floating one. Each has its
+/// own command and a supervisor whose process id is 100 above the terminal's.
+struct ReleasedMigration {
+    mock: MockOsApi,
+    pty: Pty,
+    screen: ScreenReceiver,
+    _plugins: PluginReceiver,
+    operation: String,
+    path: PathBuf,
+    _directory: tempfile::TempDir,
+}
+
+const MIGRATED: [TerminalId; 3] = [TerminalId::new(1), TerminalId::new(2), TerminalId::new(3)];
+
+impl ReleasedMigration {
+    fn new() -> Self {
+        use yinz_types::session_migration::*;
+        let mock = MockOsApi::new();
+        mock.migration_owned.lock().unwrap().extend(MIGRATED);
+        for id in MIGRATED {
+            mock.migration_supervisors
+                .lock()
+                .unwrap()
+                .insert(id, Self::supervisor(id));
+        }
+        let (mut pty, plugins, screen) = make_pty_with_screen_receiver(mock.clone());
+        for id in MIGRATED {
+            pty.terminal_launch_commands.insert(
+                id,
+                RunCommand {
+                    command: PathBuf::from(format!("command-{id}")),
+                    ..Default::default()
+                },
+            );
+        }
+        let operation = uuid::Uuid::new_v4().to_string();
+        let directory = tempfile::tempdir_in(yinz_test_support::synced_fixture_parent()).unwrap();
+        let path = directory.path().join("migration.json");
+        let slots = MIGRATED.map(PaneId::Terminal);
+        let snapshot = migration_snapshot_with_states(
+            &operation,
+            MigrationPhase::Releasing,
+            slots.to_vec(),
+            WarpedTab {
+                tiled_panes: vec![
+                    live_migration_pane(MIGRATED[0]),
+                    live_migration_pane(MIGRATED[1]),
+                ],
+                floating_panes: vec![live_migration_pane(MIGRATED[2])],
+                ..Default::default()
+            },
+            &slots,
+            MigrationOwnership::Source,
+        );
+        yinz_bus::migration::save_snapshot(&path, &snapshot).unwrap();
+        let mut released = Self {
+            mock,
+            pty,
+            screen,
+            _plugins: plugins,
+            operation,
+            path,
+            _directory: directory,
+        };
+        released
+            .pty
+            .session_migration(yinz_bus::migration::PtyRequest::Release {
+                operation: released.operation.clone(),
+                terminals: MIGRATED.to_vec(),
+                held: HashMap::new(),
+                deadline: std::time::Instant::now() + yinz_test_support::default_timeout(),
+                path: released.path.clone(),
+            });
+        assert_eq!(
+            released.snapshot().ownership,
+            slots.map(|id| (id, MigrationOwnership::Released))
+        );
+        released
+    }
+
+    fn supervisor(id: TerminalId) -> ProcessId {
+        ProcessId::new(100 + id.get())
+    }
+
+    fn snapshot(&self) -> yinz_types::session_migration::SessionMigrationSnapshot {
+        yinz_bus::migration::load_snapshot(&self.path, &self.operation).unwrap()
+    }
+
+    fn set_reachable(&self, ids: &[TerminalId]) {
+        *self.mock.migration_reachable.lock().unwrap() = ids.iter().copied().collect();
+    }
+
+    fn set_exited(&self, id: TerminalId, exited: bool) {
+        self.mock
+            .supervisor_exits
+            .lock()
+            .unwrap()
+            .insert(Self::supervisor(id), exited);
+    }
+
+    /// Adopts the snapshot as it is on disk, like each new attempt of the source.
+    fn adopt(&mut self) -> Result<Vec<yinz_bus::pty::AdoptedTabPanes>, String> {
+        let mut snapshot = self.snapshot();
+        snapshot.errors.clear();
+        let (reply, _) = crossbeam::channel::bounded(1);
+        self.pty
+            .session_migration(yinz_bus::migration::PtyRequest::Adopt {
+                snapshot: Box::new(snapshot),
+                client: CLIENT_1,
+                path: self.path.clone(),
+                reply,
+            });
+        migration_adoption_result(&self.screen)
+    }
+
+    /// The source aborts its own failed attempt before it makes the next one.
+    fn abort(&mut self) {
+        let (reply, _) = crossbeam::channel::bounded(1);
+        self.pty
+            .session_migration(yinz_bus::migration::PtyRequest::Abort {
+                operation: self.operation.clone(),
+                reply,
+            });
+        loop {
+            let (event, _) = self
+                .screen
+                .recv_timeout(yinz_test_support::default_timeout())
+                .unwrap();
+            if let ScreenInstruction::SessionMigration(
+                yinz_bus::migration::ScreenRequest::Aborted { result, .. },
+            ) = event
+            {
+                break result.unwrap();
+            }
+        }
+    }
+
+    /// `lost` was given up: it is shown as exited with its command, and `output` ends in the one
+    /// notice that says so.
+    fn assert_given_up(
+        &self,
+        lost: TerminalId,
+        adopted: &[yinz_bus::pty::AdoptedTabPanes],
+        output: &str,
+    ) {
+        let [adopted] = adopted else {
+            panic!("expected the one migrated tab");
+        };
+        let placed: Vec<_> = adopted.tiled.iter().chain(&adopted.floating).collect();
+        assert_eq!(
+            placed
+                .iter()
+                .map(|pane| pane.terminal_id)
+                .collect::<Vec<_>>(),
+            MIGRATED
+        );
+        let snapshot = self.snapshot();
+        let payload = &snapshot.tabs[0].payload;
+        let saved = payload.tiled_panes.iter().chain(&payload.floating_panes);
+        for (pane, saved) in placed.into_iter().zip(saved) {
+            if pane.terminal_id != lost {
+                assert_eq!(pane.child_exit_status, None);
+                assert_eq!(*saved, live_migration_pane(pane.terminal_id));
+                continue;
+            }
+            let command = PathBuf::from(format!("command-{lost}"));
+            assert_eq!(pane.cmd.command, command);
+            assert_eq!(pane.child_exit_status, Some(None));
+            let shown = String::from_utf8(pane.buffered.clone()).unwrap();
+            assert!(shown.starts_with(output), "{shown:?}");
+            assert_eq!(shown.matches("supervisor ended").count(), 1, "{shown:?}");
+            let held = saved.held.as_ref().unwrap();
+            assert_eq!(held.command.command, command);
+            assert!(!held.first_run);
+            assert_eq!(saved.control_socket, PathBuf::new());
+        }
+        let owned = self.mock.migration_owned.lock().unwrap().clone();
+        assert_eq!(
+            owned,
+            MIGRATED.into_iter().filter(|id| *id != lost).collect()
+        );
+    }
+}
+
+/// The source gives up a terminal whose supervisor is gone, wherever it is in the layout, and
+/// takes back the others. What a failed replacement had read from it is still shown.
+#[test]
+fn migration_gives_up_only_the_terminal_whose_supervisor_is_gone() {
+    for lost in MIGRATED {
+        let mut migration = ReleasedMigration::new();
+        let mut consumed = migration.snapshot();
+        consumed.tabs[0].local_replay = vec![(PaneId::Terminal(lost), b"consumed output".to_vec())];
+        yinz_bus::migration::save_snapshot(&migration.path, &consumed).unwrap();
+        let others: Vec<_> = MIGRATED.into_iter().filter(|id| *id != lost).collect();
+        migration.set_reachable(&others);
+        migration.set_exited(lost, true);
+
+        let adopted = migration.adopt().unwrap();
+        migration.assert_given_up(lost, &adopted, "consumed output\r\n");
+    }
+}
+
+/// Another terminal can fail the attempt that gives one up, or fail it before that. The source
+/// aborts the attempt and still knows which supervisors it released.
+#[test]
+fn migration_gives_up_a_lost_terminal_after_an_aborted_attempt() {
+    for (lost, unreachable) in [(MIGRATED[0], MIGRATED[1]), (MIGRATED[1], MIGRATED[0])] {
+        let mut migration = ReleasedMigration::new();
+        migration.set_reachable(&[MIGRATED[2]]);
+        migration.set_exited(lost, true);
+        migration.set_exited(unreachable, false);
+        let error = migration.adopt().unwrap_err();
+        assert!(error.contains("cannot be reached"), "{error}");
+        migration.abort();
+
+        migration.set_reachable(&[unreachable, MIGRATED[2]]);
+        let adopted = migration.adopt().unwrap();
+        migration.assert_given_up(lost, &adopted, "\r\n");
+    }
+}
+
+/// Giving up a terminal whose process may still run would abandon it, so every doubt fails the
+/// attempt and leaves the terminal as it was for the next one.
+#[test]
+fn migration_does_not_give_up_a_terminal_that_may_still_run() {
+    use yinz_types::session_migration::MigrationOwnership;
+    type Arrange = fn(&mut ReleasedMigration);
+    let doubts: [(&str, Arrange); 5] = [
+        ("the supervisor still runs", |migration| {
+            migration.set_exited(MIGRATED[1], false)
+        }),
+        ("the supervisor cannot be inspected", |_| {}),
+        ("the terminal runs on another host", |migration| {
+            migration.set_exited(MIGRATED[1], true);
+            let mut snapshot = migration.snapshot();
+            snapshot.tabs[0].payload.tiled_panes[1] = WarpedPane {
+                remote: Some(yinz_types::data::RemotePaneHandoff {
+                    host: "elsewhere".into(),
+                    pane_token: "token".into(),
+                    received: 0,
+                    cmd: RunCommand::default(),
+                }),
+                ..Default::default()
+            };
+            yinz_bus::migration::save_snapshot(&migration.path, &snapshot).unwrap();
+        }),
+        ("this server resumed the session since", |migration| {
+            migration.set_exited(MIGRATED[1], true);
+            migration
+                .pty
+                .session_migration(yinz_bus::migration::PtyRequest::Resume);
+        }),
+        ("another server released the terminal", |migration| {
+            migration.set_exited(MIGRATED[1], true);
+            let (pty, plugins, screen) = make_pty_with_screen_receiver(migration.mock.clone());
+            migration.pty = pty;
+            migration._plugins = plugins;
+            migration.screen = screen;
+        }),
+    ];
+    for (doubt, arrange) in doubts {
+        let mut migration = ReleasedMigration::new();
+        migration.set_reachable(&[MIGRATED[0], MIGRATED[2]]);
+        arrange(&mut migration);
+        let before = migration.snapshot();
+        migration.adopt().err().unwrap_or_else(|| panic!("{doubt}"));
+        let after = migration.snapshot();
+        assert_eq!(after.tabs[0].payload, before.tabs[0].payload, "{doubt}");
+        assert!(after.tabs[0].local_replay.is_empty(), "{doubt}");
+        assert_eq!(
+            after.ownership,
+            MIGRATED.map(|id| (PaneId::Terminal(id), MigrationOwnership::Released)),
+            "{doubt}: every terminal is free for the next attempt"
+        );
+        assert!(
+            migration.mock.migration_owned.lock().unwrap().is_empty(),
+            "{doubt}"
+        );
+    }
+}
+
+/// A server that reports a failed adoption is alive to say that it holds nothing, so its terminals
+/// are free again, the refused one included.
+#[test]
+fn migration_refused_terminal_is_recorded_as_released() {
+    use yinz_bus::migration;
+    use yinz_types::session_migration::*;
+    let ids = [TerminalId::new(1), TerminalId::new(2), TerminalId::new(3)];
+    let slots: Vec<_> = ids.iter().copied().map(PaneId::Terminal).collect();
+    for owned in [false, true] {
+        let mock = MockOsApi::new();
+        if owned {
+            mock.migration_owned.lock().unwrap().insert(ids[1]);
+        }
+        let (mut pty, _, screen) = make_pty_with_screen_receiver(mock);
+        let operation = uuid::Uuid::new_v4().to_string();
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("migration.json");
+        let snapshot = migration_snapshot_with_states(
+            &operation,
+            MigrationPhase::Released,
+            slots.clone(),
+            WarpedTab {
+                tiled_panes: vec![
+                    held_migration_pane("command-1"),
+                    live_migration_pane(ids[1]),
+                    live_migration_pane(ids[2]),
+                ],
+                ..Default::default()
+            },
+            &slots,
+            MigrationOwnership::Released,
+        );
+        let (reply, _) = crossbeam::channel::bounded(1);
+        pty.session_migration(yinz_bus::migration::PtyRequest::Adopt {
+            snapshot: Box::new(snapshot),
+            client: CLIENT_1,
+            path: path.clone(),
+            reply,
+        });
+        migration_adoption_result(&screen).unwrap_err();
+        let recorded = migration::load_snapshot(&path, &operation).unwrap();
+        let refused = if owned {
+            MigrationOwnership::Adopting
+        } else {
+            MigrationOwnership::Released
+        };
+        assert_eq!(
+            recorded.ownership,
+            [
+                (slots[0], MigrationOwnership::Released),
+                (slots[1], refused),
+                (slots[2], MigrationOwnership::Released),
+            ]
+        );
     }
 }

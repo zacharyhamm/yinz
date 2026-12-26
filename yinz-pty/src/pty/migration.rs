@@ -1,6 +1,7 @@
 //! The PTY half of a session update. No command is ever respawned here.
 use super::Pty;
 use crate::global_async_runtime::get_tokio_runtime as async_runtime;
+use crate::os_input_output::ReleasedPane;
 use std::{collections::HashMap, time::Instant};
 use yinz_bus::{
     migration::{PtyRequest, ScreenRequest},
@@ -8,7 +9,11 @@ use yinz_bus::{
     screen::ScreenInstruction,
 };
 use yinz_runtime::errors::prelude::*;
-use yinz_types::{data::HeldTerminal, internal_ids::TerminalId};
+use yinz_types::{
+    data::{HeldTerminal, WarpedPane},
+    input::command::RunCommand,
+    internal_ids::{ProcessId, TerminalId},
+};
 use yinz_types::{
     pane_id::PaneId,
     session_migration::{MigrationOwnership, MigrationPhase, MigrationTab},
@@ -59,6 +64,44 @@ fn migration_terminal_identities(tab: &MigrationTab) -> Result<Vec<TerminalId>> 
         identities.len()
     );
     Ok(identities)
+}
+
+/// The local terminals this server released for an update, with each one's supervisor and command.
+pub(super) struct ReleasedTerminals {
+    operation: String,
+    supervisors: HashMap<TerminalId, (ProcessId, RunCommand)>,
+}
+
+const LOST_TERMINAL: &[u8] = "\r\n\u{1b}[31m── this pane's supervisor ended during the session update; its programs are gone ──\u{1b}[0m\r\n".as_bytes();
+
+/// Hold a terminal of `tab` that no server can attach to again, and say so below what it last
+/// showed. `position` counts the tab's terminal payloads. Returns the payload that replaces it.
+fn give_up_terminal(
+    tab: &mut MigrationTab,
+    position: usize,
+    id: PaneId,
+    held: HeldTerminal,
+) -> Result<WarpedPane> {
+    let pane = tab
+        .payload
+        .tiled_panes
+        .iter_mut()
+        .chain(&mut tab.payload.floating_panes)
+        .nth(position)
+        .context("missing payload of a lost terminal")?;
+    pane.held = Some(held);
+    pane.host_id = Default::default();
+    pane.control_socket = Default::default();
+    let pane = pane.clone();
+    match tab
+        .local_replay
+        .iter_mut()
+        .find(|(replayed, _)| *replayed == id)
+    {
+        Some((_, output)) => output.extend_from_slice(LOST_TERMINAL),
+        None => tab.local_replay.push((id, LOST_TERMINAL.to_vec())),
+    }
+    Ok(pane)
 }
 
 impl Pty {
@@ -167,6 +210,55 @@ impl Pty {
         }
         self.forget_released_terminal(id);
         Ok(())
+    }
+
+    /// The local supervisors of these terminals, to tell after the release whether one died.
+    fn released_supervisors(
+        &self,
+        terminals: &[TerminalId],
+        held: &HashMap<TerminalId, HeldTerminal>,
+    ) -> HashMap<TerminalId, (ProcessId, RunCommand)> {
+        let Some(os) = &self.bus.os_input else {
+            return HashMap::new();
+        };
+        terminals
+            .iter()
+            .filter(|id| !held.contains_key(id))
+            .filter_map(|id| match os.terminal_migration_address(*id) {
+                Ok(ReleasedPane::Local(host)) => Some((
+                    *id,
+                    (host.host_pid, super::warp::warp_restart_command(self, *id)),
+                )),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// What to show for a terminal that this server released and cannot attach to again, if its
+    /// supervisor is proven gone. Another server has no record of the release and gets nothing.
+    fn lost_terminal(
+        &self,
+        operation: &str,
+        id: TerminalId,
+        pane: &WarpedPane,
+    ) -> Option<HeldTerminal> {
+        let released = self.migration_released.as_ref()?;
+        if released.operation != operation || pane.remote.is_some() || pane.held.is_some() {
+            return None;
+        }
+        let (host_pid, command) = released.supervisors.get(&id)?;
+        self.bus
+            .os_input
+            .as_ref()?
+            .released_supervisor_exited(*host_pid)
+            .with_context(|| format!("inspect the supervisor of terminal_{id}"))
+            .to_log()
+            .unwrap_or(false)
+            .then(|| HeldTerminal {
+                command: command.clone(),
+                first_run: false,
+                exit_status: None,
+            })
     }
 
     fn record_migration_handback(&mut self, id: TerminalId) -> Result<()> {
@@ -283,6 +375,10 @@ impl Pty {
                 // Readers have acknowledged that every byte they consumed was sent
                 // to Screen, and Screen durably recorded the matching snapshot and
                 // replay offsets before issuing this instruction.
+                self.migration_released = Some(ReleasedTerminals {
+                    operation: operation.clone(),
+                    supervisors: self.released_supervisors(&terminals, &held),
+                });
                 let mut results = Vec::new();
                 let mut document = yinz_bus::migration::load_snapshot(&path, &operation);
                 let mut stopped = false;
@@ -411,6 +507,7 @@ impl Pty {
             },
             PtyRequest::Resume => {
                 self.migration_owned = None;
+                self.migration_released = None;
                 self.migration_recovery_snapshot = None;
                 self.resume_migration_readers();
             },
@@ -478,6 +575,8 @@ impl Pty {
                 self.migration_readers_paused = true;
                 let mut adopted = Vec::new();
                 let mut ownership = Vec::new();
+                // The terminal recorded as `Adopting` whose attempt has no outcome yet.
+                let mut attempted = None;
                 let result: Result<Vec<AdoptedTabPanes>> = (|| {
                     // Pair every source identity before adopting even the first terminal.
                     let identities = match snapshot
@@ -499,33 +598,55 @@ impl Pty {
                             tab.payload.tiled_panes.clone(),
                             tab.payload.floating_panes.clone(),
                         ];
-                        let mut source_ids = identities.into_iter();
+                        let mut source_ids = identities.into_iter().enumerate();
                         let mut panes = AdoptedTabPanes {
                             tiled: vec![],
                             floating: vec![],
                         };
-                        for (sources, destination) in
-                            sources.iter().zip([&mut panes.tiled, &mut panes.floating])
+                        for (sources, destination) in sources
+                            .into_iter()
+                            .zip([&mut panes.tiled, &mut panes.floating])
                         {
-                            for source in sources {
-                                let requested = source_ids
+                            for mut source in sources {
+                                let (position, requested) = source_ids
                                     .next()
                                     .context("missing migration terminal identity")?;
                                 let source_id = PaneId::Terminal(requested);
                                 snapshot.record_ownership(source_id, MigrationOwnership::Adopting);
+                                attempted = Some(requested);
                                 yinz_bus::migration::save_snapshot(&path, &snapshot)
                                     .context("record pending destination adoption")?;
-                                let mut pane = self
-                                    .adopt_terminal_with_id(source, Some(requested))
-                                    .context("adopt session terminal")?;
+                                let mut adopted =
+                                    self.adopt_terminal_with_id(&source, Some(requested));
+                                if let Err(error) = &adopted
+                                    && let Some(held) =
+                                        self.lost_terminal(&snapshot.operation, requested, &source)
+                                {
+                                    log::error!(
+                                        "update {}: terminal_{requested} is lost, its supervisor {} has exited: {error:#}",
+                                        snapshot.operation,
+                                        source.host_id
+                                    );
+                                    source = give_up_terminal(
+                                        &mut snapshot.tabs[tab_index],
+                                        position,
+                                        source_id,
+                                        held,
+                                    )?;
+                                    yinz_bus::migration::save_snapshot(&path, &snapshot)
+                                        .context("record lost terminal")?;
+                                    adopted = self.adopt_terminal_with_id(&source, Some(requested));
+                                }
+                                let mut pane = adopted.context("adopt session terminal")?;
                                 ownership.push((pane.terminal_id, source.held.is_some()));
+                                attempted = None;
                                 snapshot.record_ownership(
                                     source_id,
                                     MigrationOwnership::Destination {
                                         terminal_id: pane.terminal_id,
                                     },
                                 );
-                                if source.remote.is_none() && source.held.is_none() {
+                                if source.remote.is_none() {
                                     let replay = &mut snapshot.tabs[tab_index].local_replay;
                                     if let Some((_, bytes)) =
                                         replay.iter_mut().find(|(id, _)| *id == source_id)
@@ -578,6 +699,17 @@ impl Pty {
                                 remaining.push((id, held));
                             }
                         }
+                    }
+                    // This server is alive to say that the attempt failed and that it holds nothing,
+                    // so the terminal is free again. Only a server that dies before it says so
+                    // leaves an adoption that nobody can account for.
+                    if let Some(id) = attempted.filter(|_| replay_saved)
+                        && self.bus.os_input.as_ref().is_some_and(|os| {
+                            os.owns_terminal_for_migration(id).is_ok_and(|owned| !owned)
+                        })
+                    {
+                        snapshot
+                            .record_ownership(PaneId::Terminal(id), MigrationOwnership::Released);
                     }
                     ownership = remaining;
                     snapshot.phase = yinz_types::session_migration::MigrationPhase::Recovery;

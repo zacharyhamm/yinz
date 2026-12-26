@@ -632,6 +632,7 @@ pub struct Pty {
     migration_readers_paused: bool,
     warp_recovery: HashMap<TerminalId, yinz_types::data::WarpReplay>,
     migration_owned: Option<(String, Vec<(TerminalId, bool)>)>,
+    migration_released: Option<migration::ReleasedTerminals>,
     migration_recovery_snapshot: Option<(
         PathBuf,
         yinz_types::session_migration::SessionMigrationSnapshot,
@@ -744,6 +745,7 @@ impl Pty {
             migration_readers_paused: false,
             warp_recovery: HashMap::new(),
             migration_owned: None,
+            migration_released: None,
             migration_recovery_snapshot: None,
             default_editor,
             originating_plugins: HashMap::new(),

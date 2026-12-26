@@ -7,8 +7,11 @@ use std::sync::{
 };
 use yinz_ipc::ipc::{ClientToServerMsg, IpcReceiverWithContext, IpcRecv, ServerToClientMsg};
 use yinz_types::session_migration::{
-    MigrationPreparation, PreparationWork, SessionMigrationInventory, SESSION_MIGRATION_FORMAT,
+    MigrationOwnership, MigrationPhase, MigrationPreparation, PreparationWork,
+    SessionMigrationInventory, SessionMigrationMap, SessionMigrationSnapshot,
+    SESSION_MIGRATION_FORMAT,
 };
+use yinz_types::{internal_ids::TerminalId, pane_id::PaneId};
 
 struct Server {
     socket: PathBuf,
@@ -16,6 +19,7 @@ struct Server {
     worker: Option<std::thread::JoinHandle<()>>,
     commands: yinz_test_support::Watched<Vec<Command>>,
     fail_recheck: Arc<AtomicBool>,
+    killed: yinz_test_support::Watched<bool>,
 }
 
 /// How the session answers the read-only check and each request to pause for the transfer.
@@ -27,6 +31,15 @@ struct Terminals {
     prepare: fn(usize) -> Option<MigrationPreparation>,
     /// The plugins it names while it waits for some. Older servers name none.
     loading_plugins: &'static [&'static str],
+    /// What a replacement server does when it is given the session to run.
+    start: fn(),
+    /// Whether the server takes the terminals it is offered.
+    adopt: fn(&Path) -> Result<SessionMigrationMap, String>,
+    /// Whether the connection breaks instead of carrying the answer to an adoption.
+    drops_adoption: bool,
+    /// What the server does when it is told to give the terminals back, and once it has.
+    abort: fn(),
+    gave_back: fn(),
 }
 
 /// Clients that are still attached but no longer read their connection, like one on a machine that
@@ -47,6 +60,11 @@ const UNSETTLED: Terminals = Terminals {
     preflight: || Err("a pane transfer is already active".into()),
     prepare: |_| Some(unfinished_work()),
     loading_plugins: &[],
+    start: || panic!("an attached session was started again"),
+    adopt: |_| panic!("terminals were offered before any were released"),
+    drops_adoption: false,
+    abort: || {},
+    gave_back: || {},
 };
 
 fn transferable() -> SessionMigrationInventory {
@@ -92,10 +110,18 @@ impl Server {
         let received = commands.clone();
         let fail_recheck = Arc::new(AtomicBool::new(false));
         let unavailable = fail_recheck.clone();
+        let killed = yinz_test_support::Watched::new(false);
+        let ended = killed.clone();
+        let started = Arc::new(AtomicBool::new(false));
+        let name = Arc::new(std::sync::Mutex::new(None));
+        let renamed = name.clone();
         let detached = Arc::new(std::sync::Mutex::new(Vec::new()));
         let gone = detached.clone();
         let inventory = move || {
             let mut current = inventory();
+            if let Some(name) = &*name.lock().unwrap() {
+                current.session = String::clone(name);
+            }
             let gone = gone.lock().unwrap();
             current.clients.retain(|client| !gone.contains(&client.id));
             current
@@ -113,6 +139,9 @@ impl Server {
                 let terminals = &terminals;
                 let silent = &silent;
                 let detached = &detached;
+                let ended = &ended;
+                let started = &started;
+                let renamed = &renamed;
                 scope.spawn(move || {
                     let mut receiver = IpcReceiverWithContext::<ClientToServerMsg>::new(stream);
                     receiver
@@ -144,6 +173,7 @@ impl Server {
                             IpcRecv::Msg(ClientToServerMsg::SessionUpdate(request), _) => {
                                 received.lock().push(request.command.clone());
                                 let mut loading_plugins = vec![];
+                                let gives_back = matches!(request.command, Command::AbortMigration);
                                 let result = match request.command {
                                     Command::PrepareMigration => (terminals.preflight)()
                                         .map(|ready| serde_json::to_value(ready).unwrap()),
@@ -161,8 +191,54 @@ impl Server {
                                         Ok(serde_json::to_value(progress).unwrap())
                                     },
                                     Command::Identity => {
-                                        Ok(serde_json::to_value(server_identity(&inventory()))
-                                            .unwrap())
+                                        let inventory = inventory();
+                                        let mut identity =
+                                            serde_json::to_value(server_identity(&inventory))
+                                                .unwrap();
+                                        identity["initialized"] =
+                                            started.load(Ordering::Acquire).into();
+                                        identity["update_operation"] =
+                                            inventory.assets.update_target.into();
+                                        Ok(identity)
+                                    },
+                                    Command::ReleaseMigration { snapshot, .. } => {
+                                        journal::atomic_json(
+                                            &snapshot,
+                                            &SessionMigrationSnapshot {
+                                                format: SESSION_MIGRATION_FORMAT,
+                                                operation: request.operation.clone(),
+                                                inventory: transferable(),
+                                                phase: MigrationPhase::Released,
+                                                tabs: vec![],
+                                                mapping: Default::default(),
+                                                errors: vec![],
+                                                ownership: vec![(
+                                                    PaneId::Terminal(TerminalId::new(1)),
+                                                    MigrationOwnership::Released,
+                                                )],
+                                            },
+                                        )
+                                        .unwrap();
+                                        Ok(serde_json::json!({
+                                            "agent_reports": false,
+                                            "inventory": transferable(),
+                                        }))
+                                    },
+                                    Command::AdoptMigration { snapshot } => {
+                                        let adopted = (terminals.adopt)(&snapshot);
+                                        if terminals.drops_adoption {
+                                            break;
+                                        }
+                                        adopted
+                                            .map(|mapping| serde_json::to_value(mapping).unwrap())
+                                    },
+                                    Command::AbortMigration => {
+                                        (terminals.abort)();
+                                        Ok(serde_json::Value::Null)
+                                    },
+                                    Command::RenameSession { name } => {
+                                        *renamed.lock().unwrap() = Some(name);
+                                        Ok(serde_json::Value::Null)
                                     },
                                     Command::Inventory
                                         if failed && unavailable.load(Ordering::Acquire) =>
@@ -210,7 +286,7 @@ impl Server {
                                         }
                                     },
                                     Command::Notify { .. }
-                                    | Command::AbortMigration
+                                    | Command::RestoreClients { .. }
                                     | Command::FinishMigration => Ok(serde_json::Value::Null),
                                     command => panic!(
                                         "unexpected preparation/recovery command: {command:?}"
@@ -227,6 +303,17 @@ impl Server {
                                         },
                                     ))
                                     .unwrap();
+                                if gives_back {
+                                    (terminals.gave_back)();
+                                }
+                            },
+                            IpcRecv::Msg(ClientToServerMsg::FirstClientConnected { .. }, _) => {
+                                (terminals.start)();
+                                started.store(true, Ordering::Release);
+                            },
+                            IpcRecv::Msg(ClientToServerMsg::KillSession, _) => {
+                                *ended.lock() = true;
+                                break;
                             },
                             IpcRecv::Msg(ClientToServerMsg::ClientExited, _) | IpcRecv::Eof => {
                                 break
@@ -243,6 +330,7 @@ impl Server {
             worker: Some(worker),
             commands,
             fail_recheck,
+            killed,
         }
     }
 }
@@ -433,10 +521,17 @@ struct StagedInstallation {
 
 impl StagedInstallation {
     fn new(root: &Path, operation: &str) -> Self {
+        Self::with_binary(root, operation, |binary| {
+            std::fs::write(binary, b"new binary").unwrap()
+        })
+    }
+
+    /// `write_binary` creates the staged release's executable.
+    fn with_binary(root: &Path, operation: &str, write_binary: impl FnOnce(&Path)) -> Self {
         use sha2::{Digest, Sha256};
         let source = root.join("release");
         std::fs::create_dir_all(source.join("plugins/builtins")).unwrap();
-        std::fs::write(source.join("yinz"), b"new binary").unwrap();
+        write_binary(&source.join("yinz"));
         std::fs::write(source.join("plugins/builtins/main.scm"), b"new plugin").unwrap();
         let executable = root.join("yinz");
         yinz_test_support::write_warm_script(&executable, "#!/bin/sh\necho 'yinz 1.0.0'\n");
@@ -2041,4 +2136,263 @@ fn parked_update_inventory_confirms_departure_on_same_source() {
             }
         }
     }
+}
+
+/// What the staged release does once the update starts it as the session's new server.
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+enum Replacement {
+    /// It crashes as soon as it is given the session, before it owns any terminal.
+    Crashes,
+    /// It cannot take the terminals, and gives back what it took.
+    RefusesTerminals,
+    /// It cannot take the terminals either, and crashes when it is asked to give them back.
+    CrashesWhileGivingBack,
+    /// It cannot take the terminals either, and crashes once it has given them back.
+    CrashesAfterGivingBack,
+    /// It crashes while it takes a terminal, so nobody can tell what it read from it.
+    CrashesWhileAdopting,
+    /// Its connection breaks while it takes the terminals, but it goes on running.
+    LosesItsConnection,
+    TakesOver,
+}
+
+fn record_adoption(snapshot: &Path, owner: MigrationOwnership) {
+    let mut document = read_recovery_snapshot(snapshot).unwrap();
+    document.ownership[0].1 = owner;
+    journal::atomic_json(snapshot, &document).unwrap();
+}
+
+/// A server answers for an attempt that failed: it records the terminal as free again.
+fn refuse_terminals(snapshot: &Path) -> Result<SessionMigrationMap, String> {
+    record_adoption(snapshot, MigrationOwnership::Adopting);
+    record_adoption(snapshot, MigrationOwnership::Released);
+    Err("a terminal could not be taken over".into())
+}
+
+const TRANSFERABLE: Terminals = Terminals {
+    preflight: || Ok(transferable()),
+    prepare: |_| Some(MigrationPreparation::Ready(transferable())),
+    loading_plugins: &[],
+    start: || {},
+    adopt: |_| Ok(SessionMigrationMap::default()),
+    drops_adoption: false,
+    abort: || {},
+    gave_back: || {},
+};
+
+/// The staged release's server, run in a process of its own by the executable that
+/// [`update_with`] stages. It ends with the update, or after a while if that never ends it.
+#[test]
+#[ignore = "subprocess fixture started by the updates below"]
+fn replacement_server_worker() {
+    let (behavior, operation, socket): (Replacement, String, PathBuf) =
+        serde_json::from_str(&std::env::var("YINZ_TEST_REPLACEMENT").unwrap()).unwrap();
+    let terminals = match behavior {
+        Replacement::Crashes => Terminals {
+            start: || std::process::exit(101),
+            ..TRANSFERABLE
+        },
+        Replacement::RefusesTerminals => Terminals {
+            adopt: refuse_terminals,
+            ..TRANSFERABLE
+        },
+        Replacement::CrashesWhileGivingBack => Terminals {
+            adopt: refuse_terminals,
+            abort: || std::process::exit(101),
+            ..TRANSFERABLE
+        },
+        Replacement::CrashesAfterGivingBack => Terminals {
+            adopt: refuse_terminals,
+            gave_back: || std::process::exit(101),
+            ..TRANSFERABLE
+        },
+        Replacement::CrashesWhileAdopting => Terminals {
+            adopt: |snapshot| {
+                record_adoption(snapshot, MigrationOwnership::Adopting);
+                std::process::exit(101)
+            },
+            ..TRANSFERABLE
+        },
+        Replacement::LosesItsConnection => Terminals {
+            drops_adoption: true,
+            ..TRANSFERABLE
+        },
+        Replacement::TakesOver => TRANSFERABLE,
+    };
+    let mut inventory = source_inventory("/replacement/yinz".into());
+    inventory.session = format!(".update-{operation}");
+    inventory.server_instance = "replacement".into();
+    inventory.running_version = "2.0.0".into();
+    inventory.assets.update_target = Some(operation);
+    let server = Server::new(socket, inventory, terminals);
+    server.killed.wait_until(
+        "the update to end its replacement server",
+        yinz_test_support::default_timeout(),
+        |killed| killed.then_some(()),
+    );
+    // Requests that still wait on other connections must not keep this process alive.
+    std::process::exit(0);
+}
+
+struct Finished {
+    _root: tempfile::TempDir,
+    store: Store,
+    result: Result<()>,
+    /// What the update asked the session that it started from.
+    asked: Vec<Command>,
+    installation: Option<update::transaction::Status>,
+}
+
+/// Runs a whole update of a session without clients, up to and including any rollback.
+fn update_with(replacement: Replacement) -> Finished {
+    let root = tempfile::tempdir_in(yinz_test_support::synced_fixture_parent()).unwrap();
+    let socket = root.path().join("session");
+    let operation = uuid::Uuid::new_v4().to_string();
+    let mut store = Store::open(&socket, root.path(), &operation).unwrap();
+    let worker =
+        serde_json::to_string(&(replacement, &operation, &store.journal.replacement_socket))
+            .unwrap();
+    let mut capabilities = capabilities();
+    capabilities.source_binary_sha256 = None;
+    let installation = StagedInstallation::with_binary(root.path(), &operation, |binary| {
+        // The launcher returns at once and leaves the server running, as `yinz --server` does.
+        yinz_test_support::write_warm_script(
+            binary,
+            &format!(
+                "case \"$1\" in\n--server) YINZ_TEST_REPLACEMENT='{worker}' '{}' --exact {} --ignored --nocapture &\n;;\n{}) printf '%s' '{}'\n;;\n*) echo 'yinz 2.0.0'\n;;\nesac",
+                std::env::current_exe().unwrap().display(),
+                "live_update::coordinator::preparation_tests::replacement_server_worker",
+                yinz_types::session_update::CAPABILITIES_ARG,
+                serde_json::to_string(&capabilities).unwrap(),
+            ),
+        );
+    });
+    let inventory = installation.inventory();
+    let server = Server::new(socket.clone(), inventory.clone(), TRANSFERABLE);
+    let mut source = Connection::connect(&socket).unwrap();
+    let result = execute_release(
+        &isolated_paths(root.path()),
+        &mut store,
+        &mut source,
+        inventory,
+        installation.release.clone(),
+    );
+    if matches!(replacement, Replacement::TakesOver)
+        && let Ok(mut replacement) = Connection::connect(&store.journal.replacement_socket)
+    {
+        replacement.kill().unwrap();
+    }
+    let asked = server.commands.lock().clone();
+    Finished {
+        installation: installation.status(&operation),
+        _root: root,
+        store,
+        result,
+        asked,
+    }
+}
+
+/// The update is still running and knows which process it started, so it can tell that nothing
+/// owns the terminals any more. The user need not find and run the recovery command.
+#[test]
+fn replacement_that_crashes_before_it_owns_a_terminal_is_rolled_back_by_the_same_update() {
+    let update = update_with(Replacement::Crashes);
+    update.result.unwrap_err();
+    assert_eq!(
+        update.store.journal.phase,
+        Phase::Failed,
+        "{:#?}",
+        update.store.journal.errors
+    );
+    assert!(update.store.journal.source_restored);
+    assert_eq!(
+        update.installation,
+        Some(update::transaction::Status::RolledBack)
+    );
+    let restored: Vec<_> = update
+        .asked
+        .iter()
+        .filter(|command| {
+            matches!(
+                command,
+                Command::ReleaseMigration { .. }
+                    | Command::AdoptMigration { .. }
+                    | Command::FinishMigration
+            )
+        })
+        .collect();
+    assert!(
+        matches!(
+            restored[..],
+            [
+                Command::ReleaseMigration { .. },
+                Command::AdoptMigration { .. },
+                Command::FinishMigration
+            ]
+        ),
+        "the session should take back what it released: {restored:?}"
+    );
+}
+
+/// The snapshot holds everything the session's terminals show, scrollback included. Only an
+/// update that is not over can need it.
+fn assert_only_the_journal_remains(replacement: Replacement, phase: Phase) {
+    let update = update_with(replacement);
+    assert_eq!(
+        update.store.journal.phase, phase,
+        "{:?}; {:#?}",
+        update.result, update.store.journal.errors
+    );
+    assert!(update.store.directory.join("journal.json").exists());
+    assert!(
+        !update.store.journal.snapshot.exists(),
+        "the finished update left the terminals' contents in snapshot.json"
+    );
+}
+
+#[test]
+fn completed_update_does_not_keep_the_terminals_contents() {
+    assert_only_the_journal_remains(Replacement::TakesOver, Phase::Complete);
+}
+
+#[test]
+fn rolled_back_update_does_not_keep_the_terminals_contents() {
+    assert_only_the_journal_remains(Replacement::RefusesTerminals, Phase::Failed);
+}
+
+#[test]
+fn replacement_that_crashes_while_it_gives_the_terminals_back_is_rolled_back() {
+    assert_only_the_journal_remains(Replacement::CrashesWhileGivingBack, Phase::Failed);
+}
+
+#[test]
+fn replacement_that_crashes_once_it_gave_the_terminals_back_is_rolled_back() {
+    assert_only_the_journal_remains(Replacement::CrashesAfterGivingBack, Phase::Failed);
+}
+
+#[test]
+fn replacement_that_only_loses_its_connection_gives_the_terminals_back() {
+    assert_only_the_journal_remains(Replacement::LosesItsConnection, Phase::Failed);
+}
+
+#[test]
+fn replacement_that_crashes_while_it_takes_a_terminal_leaves_the_update_recoverable() {
+    let update = update_with(Replacement::CrashesWhileAdopting);
+    let error = update.result.unwrap_err();
+    assert_eq!(update.store.journal.phase, Phase::RecoveryRequired);
+    assert!(
+        update
+            .store
+            .journal
+            .errors
+            .iter()
+            .any(|error| error.contains("unacknowledged adoption")),
+        "{error:#}; {:#?}",
+        update.store.journal.errors
+    );
+    assert!(update.store.journal.snapshot.exists());
+    assert!(!update
+        .asked
+        .iter()
+        .any(|command| matches!(command, Command::AdoptMigration { .. })));
 }

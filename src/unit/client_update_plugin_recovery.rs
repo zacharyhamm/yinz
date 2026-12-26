@@ -241,7 +241,7 @@ pub(super) fn wait_for_plugin_log(fixture: &Fixture, marker: &str) {
 fn plugin_readiness_failure_reconnects_clients_for_interactive_repair_and_retry() {
     let fixture = Fixture::new();
     let (plugin, location) = install_repair(&fixture);
-    fs::write(fixture.root.path().join("config.kdl"), format!("detachable_panes true\nmirror_session false\ndefault_mode \"locked\"\nplugins {{ repair-fixture location={location:?}; }}\nload_plugins clear-defaults=true {{ repair-fixture; }}\n")).unwrap();
+    fs::write(fixture.root.path().join("config.kdl"), format!("detachable_panes true\nmirror_session false\ndefault_mode \"locked\"\nscreensaver false\nplugins {{ repair-fixture location={location:?}; }}\nload_plugins clear-defaults=true {{ repair-fixture; }}\n")).unwrap();
     fixture.start();
     let mut first = Attached::start(&fixture);
     first.wait_for("READY-first");

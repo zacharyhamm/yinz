@@ -24,7 +24,7 @@ impl Staging {
         // Panes must sit in transferable pty hosts for the session to migrate.
         fs::write(
             fixture.root.path().join("config.kdl"),
-            "detachable_panes true\nmirror_session false\nload_plugins clear-defaults=true\ndefault_mode \"locked\"\n",
+            "detachable_panes true\nmirror_session false\nload_plugins clear-defaults=true\ndefault_mode \"locked\"\nscreensaver false\n",
         )
         .unwrap();
         fixture.start();

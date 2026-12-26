@@ -118,13 +118,16 @@ impl Fixture {
         yinz_runtime::builtin_generation::install(&fixture.data).unwrap();
         fixture
     }
+    /// The configuration turns the screensaver off, and so does every other one here whose test
+    /// types into an attached client: on a busy machine a client can sit idle for the minute that
+    /// starts it, and the input that ends it never reaches the pane.
     fn with_installed(root: real_fixture::RealFixture, binary: PathBuf, data: PathBuf) -> Self {
         for name in ["home", "config", "data", "cache", "tmp", "runtime"] {
             fs::create_dir(root.path().join(name)).unwrap();
         }
         fs::write(
             root.path().join("config.kdl"),
-            "detachable_panes false\nload_plugins clear-defaults=true\ndefault_mode \"locked\"\n",
+            "detachable_panes false\nload_plugins clear-defaults=true\ndefault_mode \"locked\"\nscreensaver false\n",
         )
         .unwrap();
         Self { root, binary, data }
@@ -1679,7 +1682,7 @@ fn hold_staging(fixture: &Fixture, coordinator: &mut Child) -> interprocess::loc
 fn check_full_update_coordinator(from_source: bool, stale_clients: bool, use_meanwhile: bool) {
     use sha2::{Digest, Sha256};
     let fixture = Fixture::new();
-    fs::write(fixture.root.path().join("config.kdl"), "detachable_panes true\nmirror_session false\nload_plugins clear-defaults=true\ndefault_mode \"locked\"\n").unwrap();
+    fs::write(fixture.root.path().join("config.kdl"), "detachable_panes true\nmirror_session false\nload_plugins clear-defaults=true\ndefault_mode \"locked\"\nscreensaver false\n").unwrap();
     fixture.start();
     let mut first = Attached::start(&fixture);
     first.wait_for("READY-first");

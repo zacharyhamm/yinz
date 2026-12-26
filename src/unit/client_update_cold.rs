@@ -11,6 +11,9 @@ struct ColdFixture {
     binary: PathBuf,
     operation: String,
     uncertain_adoption: bool,
+    /// The source lives and its replacement died; the source's first attempt cannot reach one
+    /// supervisor.
+    crashed_replacement: bool,
 }
 
 #[test]
@@ -79,6 +82,9 @@ fn cold_recovery_worker() {
     store.journal.participants[0].state = "published".into();
     store.save().unwrap();
     let snapshot = store.journal.snapshot.clone();
+    if request.crashed_replacement {
+        return retry_after_unreachable_supervisor(&request, store, source);
+    }
     if request.uncertain_adoption {
         let mut document: yinz_types::session_migration::SessionMigrationSnapshot =
             serde_json::from_slice(&fs::read(&snapshot).unwrap()).unwrap();
@@ -136,6 +142,7 @@ fn cold_recovery_worker() {
         )
         .unwrap_err();
         assert!(format!("{error:#}").contains("unacknowledged adoption"));
+        assert!(snapshot.exists());
         assert_eq!(
             Transaction::open(&request.binary, &request.data, &request.operation)
                 .unwrap()
@@ -166,11 +173,52 @@ fn cold_recovery_worker() {
     .unwrap();
 }
 
-fn cold_recovery(uncertain_adoption: bool) {
+/// The source refuses the first recovery because it cannot reach one supervisor. It has answered
+/// for that terminal, so the replacement's death leaves nothing in doubt and the next one succeeds.
+fn retry_after_unreachable_supervisor(request: &ColdFixture, mut store: Store, source: Connection) {
+    let mut exited = Command::new("/usr/bin/true").spawn().unwrap();
+    let pid = exited.id();
+    exited.wait().unwrap();
+    store.journal.replacement_identity = Some(yinz_types::session_update::ServerIdentity {
+        server_pid: pid,
+        server_instance: "crashed replacement".into(),
+    });
+    store.save().unwrap();
+    let snapshot = store.journal.snapshot.clone();
+    drop(source);
+    drop(store);
+    let read = || -> yinz_types::session_migration::SessionMigrationSnapshot {
+        serde_json::from_slice(&fs::read(&snapshot).unwrap()).unwrap()
+    };
+    let run = || {
+        crate::live_update::coordinator::run(
+            &yinz_runtime::RuntimePaths::from_process().unwrap(),
+            &request.socket,
+            &request.data,
+            &request.operation,
+        )
+    };
+    let socket = read().tabs[1].payload.tiled_panes[0].control_socket.clone();
+    let hidden = socket.with_extension("hidden");
+    fs::rename(&socket, &hidden).unwrap();
+    let error = run().unwrap_err();
+    fs::rename(&hidden, &socket).unwrap();
+    let ownership = read().ownership;
+    assert!(
+        ownership.iter().all(
+            |(_, owner)| *owner == yinz_types::session_migration::MigrationOwnership::Released
+        ),
+        "{ownership:?} after {error:#}"
+    );
+    run().unwrap();
+    assert!(!snapshot.exists());
+}
+
+fn cold_recovery(uncertain_adoption: bool, crashed_replacement: bool) {
     let fixture = Fixture::new();
     fs::write(
         fixture.root.path().join("config.kdl"),
-        "detachable_panes true\nload_plugins clear-defaults=true\ndefault_mode \"locked\"\n",
+        "detachable_panes true\nload_plugins clear-defaults=true\ndefault_mode \"locked\"\nscreensaver false\n",
     )
     .unwrap();
     fixture.start();
@@ -203,6 +251,7 @@ fn cold_recovery(uncertain_adoption: bool) {
             binary: fixture.binary.clone(),
             operation: operation.clone(),
             uncertain_adoption,
+            crashed_replacement,
         })
         .unwrap(),
     )
@@ -322,15 +371,23 @@ fn cold_recovery(uncertain_adoption: bool) {
     .unwrap();
     assert_eq!(journal.phase, Phase::Failed);
     assert!(journal.source_restored);
-    assert!(journal.recovery_source_identity.is_some());
+    assert_eq!(
+        journal.recovery_source_identity.is_some(),
+        !crashed_replacement
+    );
 }
 
 #[test]
 fn cold_update_recovers_released_source_after_process_death() {
-    cold_recovery(false);
+    cold_recovery(false, false);
+}
+
+#[test]
+fn crashed_replacement_then_unreachable_supervisor_is_retryable() {
+    cold_recovery(false, true);
 }
 
 #[test]
 fn cold_update_refuses_unacknowledged_adoption_without_deleting_backups() {
-    cold_recovery(true);
+    cold_recovery(true, false);
 }

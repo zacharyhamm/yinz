@@ -414,6 +414,9 @@ impl Store {
             },
             Err(e) => return Err(e).context("read update journal"),
         };
+        if requested.is_some() {
+            discard_finished_terminal_contents(&root);
+        }
         let store = Self {
             directory,
             journal,
@@ -446,6 +449,11 @@ impl Store {
                 yinz_runtime::session_update::epoch_millis(std::time::SystemTime::now());
         }
         self.save()?;
+        if matches!(phase, Phase::Complete | Phase::Failed) {
+            // Only now that the outcome is durable: until then the snapshot is what the terminals
+            // are recovered from.
+            discard_terminal_contents(&self.directory);
+        }
         if phase == Phase::Complete {
             self.discard_native_records();
         }
@@ -506,9 +514,83 @@ impl Store {
     }
 }
 
+/// How the unpublished copy of a snapshot is named, by [`atomic_snapshot`] and by the servers
+/// (`yinz_bus::migration::save_snapshot`).
+const UNPUBLISHED_SNAPSHOT: &str = ".migration-";
+
+/// The files in an operation's directory that hold what the session's terminals show. A process
+/// that dies while it saves the snapshot leaves its unpublished copy.
+fn terminal_contents(directory: &Path) -> Result<Vec<PathBuf>> {
+    let mut contents = Vec::new();
+    for entry in fs::read_dir(directory).context("read operation directory")? {
+        let entry = entry.context("read operation directory")?;
+        let name = entry.file_name();
+        if name == "snapshot.json" || name.to_string_lossy().starts_with(UNPUBLISHED_SNAPSHOT) {
+            contents.push(entry.path());
+        }
+    }
+    Ok(contents)
+}
+
+/// The outcome of the update stands whether or not this works. The next update tries again.
+fn discard_terminal_contents(directory: &Path) {
+    let contents = terminal_contents(directory)
+        .context("find the terminal contents of a finished update")
+        .to_log()
+        .unwrap_or_default();
+    for path in contents {
+        match fs::remove_file(&path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
+            removed => removed
+                .with_context(|| {
+                    format!(
+                        "remove the terminal contents of a finished update at {}",
+                        path.display()
+                    )
+                })
+                .non_fatal(),
+        }
+    }
+}
+
+/// Earlier versions kept the terminal contents of finished updates, and a process can die before
+/// it removes them.
+fn discard_finished_terminal_contents(updates: &Path) {
+    #[derive(Deserialize)]
+    struct Finished {
+        phase: Phase,
+    }
+    let Ok(entries) = fs::read_dir(updates) else {
+        return;
+    };
+    for directory in entries.flatten().map(|entry| entry.path()) {
+        if terminal_contents(&directory).is_ok_and(|contents| !contents.is_empty())
+            && fs::read(directory.join("journal.json"))
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<Finished>(&bytes).ok())
+                .is_some_and(|journal| matches!(journal.phase, Phase::Complete | Phase::Failed))
+        {
+            discard_terminal_contents(&directory);
+        }
+    }
+}
+
 pub fn atomic_json(path: &Path, value: &impl Serialize) -> Result<()> {
+    publish_json(path, ".tmp", value)
+}
+
+/// [`atomic_json`] for the snapshot. A copy that is never published can be told from a journal's
+/// and is removed with the snapshot.
+pub(super) fn atomic_snapshot(path: &Path, value: &impl Serialize) -> Result<()> {
+    publish_json(path, UNPUBLISHED_SNAPSHOT, value)
+}
+
+fn publish_json(path: &Path, staging_prefix: &str, value: &impl Serialize) -> Result<()> {
     let parent = path.parent().context("journal has no parent")?;
-    let mut file = tempfile::NamedTempFile::new_in(parent).context("stage update journal")?;
+    let mut file = tempfile::Builder::new()
+        .prefix(staging_prefix)
+        .tempfile_in(parent)
+        .context("stage update journal")?;
     serde_json::to_writer(&mut file, value).context("write update journal")?;
     file.flush().context("flush update journal")?;
     file.as_file().sync_all().context("sync update journal")?;

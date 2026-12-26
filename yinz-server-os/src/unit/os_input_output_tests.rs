@@ -3465,3 +3465,21 @@ fn verify_projection_refusal_writer() {
         assert!(completion.take().is_none());
     }
 }
+
+/// An update gives up a pane only when this says that its supervisor is gone.
+#[test]
+fn released_supervisor_is_reported_exited_only_once_its_process_is_gone() {
+    let server = make_server();
+    let mut supervisor = std::process::Command::new("/bin/cat")
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let pid = ProcessId::new(supervisor.id());
+    assert!(!server.released_supervisor_exited(pid).unwrap());
+    drop(supervisor.stdin.take());
+    assert!(supervisor.wait().unwrap().success());
+    assert!(server.released_supervisor_exited(pid).unwrap());
+    server
+        .released_supervisor_exited(ProcessId::new(0))
+        .unwrap_err();
+}

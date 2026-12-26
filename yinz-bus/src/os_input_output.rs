@@ -340,6 +340,11 @@ pub trait TerminalSupervision: Send + Sync {
     fn owns_terminal_for_migration(&self, _terminal_id: TerminalId) -> Result<bool> {
         Err(anyhow!("this backend cannot reconcile migration ownership"))
     }
+    /// Whether the supervisor process that a release named has exited. A process that was given
+    /// the same pid since counts as the supervisor, so only `true` proves anything.
+    fn released_supervisor_exited(&self, _host_pid: ProcessId) -> Result<bool> {
+        Err(anyhow!("this backend cannot inspect a released supervisor"))
+    }
     fn reserve_terminal_id_for_migration(&self, _terminal_id: TerminalId) -> Result<()> {
         Err(anyhow!(
             "this backend cannot preserve migration terminal identities"

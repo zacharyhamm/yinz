@@ -1675,6 +1675,172 @@ fn readopt_with_attached_clients(mirrored: bool, clients: [(ClientId, usize, Inp
     assert!(screen.core.parked_clients.contains(&clients[1].0));
 }
 
+/// A supervisor that dies before its release makes the source queue an ordinary exit. The pane that
+/// is given up for it ends once, when the handoff commits, and stays. A pane that was already held
+/// does not end again.
+#[test]
+fn lost_terminal_is_held_once_and_not_closed_by_its_queued_exit() {
+    use crate::screen::thread_main::{process_instruction, EventLoopState};
+    use yinz_bus::pty::{AdoptedPane, AdoptedTabPanes};
+    let id = PaneId::Terminal(TerminalId::new(1));
+    let close = ScreenInstruction::ClosePane(id, None, None, Some(3));
+    let hold = ScreenInstruction::HoldPane(id, Some(3), RunCommand::default());
+    let cases = [
+        (false, None, vec![("HoldPane", None)]),
+        (false, Some(close), vec![("HoldPane", Some(3))]),
+        (false, Some(hold), vec![("HoldPane", Some(3))]),
+        (true, None, vec![]),
+    ];
+    for (already_held, queued, expected) in cases {
+        let mut screen = create_new_screen(Size { cols: 80, rows: 24 }, false, false);
+        let (plugin_tx, _plugin_rx) = channels::unbounded();
+        screen.core.bus.senders.to_plugin = Some(SenderWithContext::new(plugin_tx));
+        let (screen_tx, screen_rx) = channels::unbounded();
+        screen.core.bus.senders.to_screen = Some(SenderWithContext::new(screen_tx));
+        let tab = TabId::new(3);
+        new_tab(&mut screen, 1, tab);
+        if already_held {
+            screen
+                .core
+                .tabs
+                .get_mut(&tab)
+                .unwrap()
+                .get_terminal_mut(id)
+                .unwrap()
+                .hold(Some(0), false, RunCommand::default());
+        }
+        let client = ClientId::new(1);
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("snapshot.json");
+        let operation = operation();
+        let (reply, released) = crossbeam::channel::bounded(1);
+        screen.session_migration(ScreenRequest::Release {
+            operation: operation.clone(),
+            snapshot: path.clone(),
+            client,
+            deadline: std::time::Instant::now() + yinz_test_support::default_timeout(),
+            forward_agent_reports: false,
+            destination_pane_metadata: false,
+            reply,
+        });
+        if let Some(event) = queued {
+            assert!(screen.defer_for_migration(event).is_none());
+        }
+        let terminal = TerminalId::new(1);
+        let held = yinz_types::data::HeldTerminal {
+            command: RunCommand::default(),
+            first_run: false,
+            exit_status: already_held.then_some(0),
+        };
+        let address = if already_held {
+            ReleasedPane::Held(held.clone())
+        } else {
+            ReleasedPane::Local(ReleasedPtyHost {
+                host_id: SupervisorId::new("fixture"),
+                host_pid: ProcessId::new(42),
+                control_socket: Some(directory.path().join("1.sock")),
+            })
+        };
+        screen.session_migration(ScreenRequest::InputDrained {
+            operation: operation.clone(),
+            result: Ok(vec![(terminal, address.clone())]),
+        });
+        screen.session_migration(ScreenRequest::Released {
+            operation: operation.clone(),
+            results: vec![(
+                terminal,
+                Ok(yinz_bus::warp::ReleasedPaneForWarp {
+                    pane: address,
+                    run_command: RunCommand::default(),
+                }),
+            )],
+        });
+        let mut snapshot = released.try_recv().unwrap().unwrap();
+        let (reply, adopted) = crossbeam::channel::bounded(1);
+        screen.session_migration(ScreenRequest::Adopt {
+            operation: operation.clone(),
+            snapshot: path.clone(),
+            client,
+            reply: reply.clone(),
+        });
+        let pane = &mut snapshot.tabs[0].payload.tiled_panes[0];
+        pane.held = Some(held.clone());
+        pane.host_id = Default::default();
+        pane.control_socket = Default::default();
+        let layout = snapshot.tabs[0].payload.tiled_layout.clone();
+        screen.session_migration(ScreenRequest::Adopted {
+            snapshot: Box::new(snapshot),
+            result: Ok(vec![AdoptedTabPanes {
+                tiled: vec![AdoptedPane {
+                    terminal_id: terminal,
+                    cmd: RunCommand::default(),
+                    buffered: vec![],
+                    child_exit_status: Some(held.exit_status),
+                }],
+                floating: vec![],
+            }]),
+            client,
+            path,
+            reply,
+        });
+        screen
+            .apply_layout(
+                layout,
+                vec![],
+                vec![(terminal, None)],
+                vec![],
+                HashMap::new(),
+                tab,
+                true,
+                client,
+                None,
+            )
+            .unwrap();
+        screen.session_migration(ScreenRequest::TabReplayed {
+            operation: operation.clone(),
+            tab,
+        });
+        adopted.try_recv().unwrap().unwrap();
+        assert!(
+            !screen_rx
+                .try_iter()
+                .any(|(event, _)| matches!(event, ScreenInstruction::HoldPane(..))),
+            "the exit must wait for the commit"
+        );
+        let (reply, finished) = crossbeam::channel::bounded(1);
+        screen.session_migration(ScreenRequest::Finish {
+            operation: operation.clone(),
+            reply,
+        });
+        screen.session_migration(ScreenRequest::PluginsResumed {
+            operation,
+            result: Ok(()),
+        });
+        finished.try_recv().unwrap().unwrap();
+        let mut state = EventLoopState::default();
+        let mut exits = vec![];
+        while let Some(event) = screen.next_migration_event() {
+            if let ScreenInstruction::HoldPane(_, status, _)
+            | ScreenInstruction::ClosePane(_, _, _, status) = &event
+            {
+                exits.push((<&'static str>::from(&event), *status));
+            }
+            assert!(process_instruction(&mut screen, &mut state, event)
+                .unwrap()
+                .is_continue());
+        }
+        assert_eq!(exits, expected);
+        let pane = screen
+            .core
+            .tabs
+            .get_mut(&tab)
+            .unwrap()
+            .get_terminal_mut(id)
+            .unwrap();
+        assert!(pane.is_held());
+    }
+}
+
 #[test]
 fn migration_mixed_slots_restore_by_source_id() {
     check_mixed_slot_placement(None);

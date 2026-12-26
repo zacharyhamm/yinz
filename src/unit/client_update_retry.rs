@@ -233,7 +233,7 @@ fn coordinator_keeps_backups_after_client_startup_failure_and_repeated_recovery(
     let fixture = Fixture::new();
     fs::write(
         fixture.root.path().join("config.kdl"),
-        "detachable_panes true\nload_plugins clear-defaults=true\ndefault_mode \"locked\"\n",
+        "detachable_panes true\nload_plugins clear-defaults=true\ndefault_mode \"locked\"\nscreensaver false\n",
     )
     .unwrap();
     fixture.start();

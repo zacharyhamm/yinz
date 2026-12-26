@@ -64,7 +64,15 @@ machine is asleep or its link is dead, is detached and left out in the same way.
 A save of the session that is still being written, on a busy disk for example, holds the transfer
 up for as long as two minutes before the update is rolled back.
 A rollback returns the clients that stayed attached to their tabs, focused panes and modes, at the
-size their terminals have by then.
+size their terminals have by then. If the process that supervises a local pane died during the
+transfer, only that pane is lost: it returns in its place as an exited pane with the screen it last
+showed, a notice and its command, and every other pane goes on running. If a supervisor still runs
+but cannot be reached, or a remote pane's host cannot, nothing is given up. The session stays paused
+and the update stays recoverable: run `yinz update --recover --session SESSION` once it can be
+reached again, as often as needed. A new server that crashes before it has taken over the session is
+rolled back by the same update, without a recovery command. The exception is a crash while it was
+taking over a pane: the pane's latest output may be lost then, so the update stops and keeps
+everything for recovery.
 Other structural changes are checked again when the coordinator pauses the session for
 the transfer. A remote pane whose connection is down stops the update until it is back or
 closed (see
@@ -153,6 +161,13 @@ commit, and artifacts. An uncertain pane launch is not automatically repeated.
 Keep journals and artifacts while recovery is pending. After successful commitment,
 the server removes its operation-owned source checkout and staged archives while
 retaining the build record and log.
+
+During the transfer, `snapshot.json` in the same directory holds the contents of every
+terminal, scrollback included. It is kept only while the update is unfinished, because
+recovery needs it, and is removed when the update completes or has been rolled back. If it
+cannot be removed, the update's outcome stays the same and the log says so. The next update
+of any session with the same data directory removes what earlier finished updates left
+behind, including those of older versions. `journal.json` stays.
 
 A new server can start only from a coherent executable and builtin generation
 while an update claim is active. If startup reports a missing journal for the

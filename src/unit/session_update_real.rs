@@ -2142,6 +2142,221 @@ fn server_pid(peer: &mut Peer, operation: &str) -> u32 {
         .unwrap()
 }
 
+/// A pane's supervisor can die while no server owns it. The session keeps everything else: the
+/// pane is shown as exited and the other terminals work as before.
+#[cfg(target_os = "linux")]
+#[test]
+fn rollback_gives_up_only_the_terminal_whose_supervisor_died() {
+    let (session, pids) = setup();
+    let operation = uuid::Uuid::new_v4().to_string();
+    let mut source = Peer::connect(&session.socket());
+    let snapshot = release(&session, &mut source, &operation);
+    kill_supervisor_of(pids[1]);
+
+    let mapping = restore_terminals(&mut source, &operation, snapshot);
+    assert_alive(&pids[..1]);
+    let survivor = mapping.panes[0].1;
+    session.success(&[
+        "--session",
+        NAME,
+        "action",
+        "write-chars",
+        "--pane-id",
+        &survivor.to_string(),
+        "still-usable\n",
+    ]);
+    assert_terminal_output(&session, survivor, "still-usable");
+    let panes = session.wait_for_pane_list("the lost terminal to be shown as exited", |panes| {
+        panes.len() == 2 && panes.iter().filter(|pane| pane["exited"] == true).count() == 1
+    });
+    let lost = panes
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|pane| pane["exited"] == true)
+        .unwrap();
+    assert_ne!(
+        lost["id"].as_u64(),
+        match survivor {
+            yinz_types::pane_id::PaneId::Terminal(id) => Some(id.get().into()),
+            yinz_types::pane_id::PaneId::Plugin(_) => None,
+        },
+        "the terminal that still runs must not be the one shown as exited: {panes}"
+    );
+    // What it last showed is still there to read.
+    let lost = yinz_types::pane_id::PaneId::Terminal(yinz_types::internal_ids::TerminalId::new(
+        lost["id"].as_u64().unwrap().try_into().unwrap(),
+    ));
+    assert_terminal_output(&session, lost, "MIGRATION-CONTENT");
+}
+
+/// Kills the supervisor process that runs `child`, and waits until it is gone.
+#[cfg(target_os = "linux")]
+fn kill_supervisor_of(child: i32) {
+    let stat = fs::read_to_string(format!("/proc/{child}/stat")).unwrap();
+    let parent = stat
+        .rsplit_once(')')
+        .unwrap()
+        .1
+        .split_whitespace()
+        .nth(1)
+        .unwrap();
+    kill_server(parent.parse().unwrap());
+}
+
+#[cfg(target_os = "linux")]
+fn kill_server(pid: u32) {
+    nix::sys::signal::kill(
+        nix::unistd::Pid::from_raw(pid.try_into().unwrap()),
+        nix::sys::signal::Signal::SIGKILL,
+    )
+    .unwrap();
+    assert_server_exited(pid);
+}
+
+/// The replacement refuses the session, and so does the source while another supervisor cannot
+/// be reached. The source's next attempt still gives up only the lost terminal.
+#[cfg(target_os = "linux")]
+#[test]
+fn lost_terminal_is_given_up_only_by_its_source_and_after_a_failed_attempt() {
+    give_up_after_a_failed_attempt(1);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn lost_terminal_stays_given_up_when_a_later_terminal_fails_the_attempt() {
+    give_up_after_a_failed_attempt(0);
+}
+
+#[cfg(target_os = "linux")]
+fn give_up_after_a_failed_attempt(lost: usize) {
+    let (session, pids) = setup();
+    let kept = 1 - lost;
+    let operation = uuid::Uuid::new_v4().to_string();
+    let mut source = Peer::connect(&session.socket());
+    let inventory: Inventory = serde_json::from_value(
+        source
+            .request(&operation, UpdateCommand::Inventory)
+            .unwrap(),
+    )
+    .unwrap();
+    let path = release(&session, &mut source, &operation);
+    kill_supervisor_of(pids[lost]);
+    let (mut destination, _socket) = target(&session, &inventory, &operation);
+    destination
+        .request(
+            &operation,
+            UpdateCommand::AdoptMigration {
+                snapshot: path.clone(),
+            },
+        )
+        .unwrap_err();
+    destination
+        .request(&operation, UpdateCommand::AbortMigration)
+        .unwrap();
+
+    let snapshot: yinz_types::session_migration::SessionMigrationSnapshot =
+        serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert!(snapshot.tabs.iter().all(|tab| tab
+        .payload
+        .tiled_panes
+        .iter()
+        .all(|pane| pane.held.is_none())));
+    let panes: Vec<_> = snapshot
+        .tabs
+        .iter()
+        .flat_map(|tab| &tab.payload.tiled_panes)
+        .collect();
+    assert_eq!(panes.len(), 2);
+    let socket = &panes[kept].control_socket;
+    let hidden = socket.with_extension("temporarily-unreachable");
+    fs::rename(socket, &hidden).unwrap();
+    let failed = source.request(
+        &operation,
+        UpdateCommand::AdoptMigration {
+            snapshot: path.clone(),
+        },
+    );
+    fs::rename(&hidden, socket).unwrap();
+    failed.unwrap_err();
+    assert_alive(&pids[kept..=kept]);
+
+    restore_terminals(&mut source, &operation, path);
+    assert_alive(&pids[kept..=kept]);
+    let panes = session.wait_for_pane_list("the lost terminal to be shown as exited", |panes| {
+        panes.len() == 2 && panes.iter().filter(|pane| pane["exited"] == true).count() == 1
+    });
+    let lost_id = panes
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|pane| pane["exited"] == true)
+        .unwrap()["id"]
+        .to_string();
+    let screen = session.success(&[
+        "--session",
+        NAME,
+        "action",
+        "dump-screen",
+        "--pane-id",
+        &lost_id,
+        "--full",
+    ]);
+    let screen = String::from_utf8_lossy(&screen.stdout).into_owned();
+    assert_eq!(
+        screen
+            .replace('\n', " ")
+            .matches("supervisor ended")
+            .count(),
+        1,
+        "{screen}"
+    );
+}
+
+/// A replacement that refuses a terminal has answered for it. If it dies before it is asked to give
+/// the terminals back, nothing is in doubt.
+#[cfg(target_os = "linux")]
+#[test]
+fn replacement_that_refused_a_terminal_and_died_leaves_no_doubt_about_it() {
+    for lost in [0, 1] {
+        let (session, pids) = setup();
+        let operation = uuid::Uuid::new_v4().to_string();
+        let mut source = Peer::connect(&session.socket());
+        let inventory: Inventory = serde_json::from_value(
+            source
+                .request(&operation, UpdateCommand::Inventory)
+                .unwrap(),
+        )
+        .unwrap();
+        let path = release(&session, &mut source, &operation);
+        kill_supervisor_of(pids[lost]);
+        let (mut destination, _socket) = target(&session, &inventory, &operation);
+        destination
+            .request(
+                &operation,
+                UpdateCommand::AdoptMigration {
+                    snapshot: path.clone(),
+                },
+            )
+            .unwrap_err();
+        let replacement = server_pid(&mut destination, &operation);
+        kill_server(replacement);
+        let snapshot: yinz_types::session_migration::SessionMigrationSnapshot =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert!(
+            snapshot
+                .ownership
+                .iter()
+                .all(|(_, owner)| *owner
+                    == yinz_types::session_migration::MigrationOwnership::Released),
+            "{:?}",
+            snapshot.ownership
+        );
+        restore_terminals(&mut source, &operation, path);
+        assert_alive(&pids[1 - lost..=1 - lost]);
+    }
+}
+
 /// The clients stay attached while an update moves the terminals away and back. The session must
 /// go on drawing for them and taking their input, at the place they had.
 #[test]
