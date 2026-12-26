@@ -733,7 +733,10 @@ fn refused_embed_preserves_fullscreen_and_floating_list_membership() {
     for id in [10, 11] {
         let id = PaneId::Terminal(TerminalId::new(id));
         let pane = tab.build_pane(id, None, None, None).unwrap();
-        assert!(tab.tiled_panes.insert_pane(id, pane, None).is_none());
+        assert!(tab
+            .tiled_panes
+            .insert_pane(id, pane, NewPaneFocus::Shown)
+            .is_none());
     }
     tab.resize_whole_tab(Size { cols: 18, rows: 8 }).unwrap();
     assert!(!tab.tiled_panes.has_room_for_new_pane(None));

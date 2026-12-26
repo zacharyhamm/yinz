@@ -3978,6 +3978,7 @@ impl Screen {
             // No client fallback here on purpose: replacing a pane the caller does not have
             // is not a placement question, it is a request with no subject.
             ClientTabIndexOrPaneId::PaneId(pane_id)
+            | ClientTabIndexOrPaneId::PaneIdNoFocus(pane_id)
             | ClientTabIndexOrPaneId::PaneIdOrClient(pane_id, _) => {
                 match self.tab_containing_pane_mut(pane_id) {
                     Some(tab) => place(tab, pane_id),

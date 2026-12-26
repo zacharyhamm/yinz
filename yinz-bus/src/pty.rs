@@ -71,7 +71,12 @@ pub enum ClientTabIndexOrPaneId {
     TabIndex(TabId),
     TabIndexForClient(TabId, ClientId),
     TabIndexNoFocus(TabId),
+    /// Beside this pane. No client is taken to the new pane, but a stack that it has to join
+    /// opens on it.
     PaneId(PaneId),
+    /// Beside this pane, and a stack that the new pane has to join stays open on the pane that is
+    /// focused there.
+    PaneIdNoFocus(PaneId),
     /// Beside `PaneId`, or - when no tab holds it - in the tab `ClientId` is looking at.
     ///
     /// What a plugin means by "near me". A plugin loaded while no client was attached has no

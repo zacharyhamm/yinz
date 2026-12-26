@@ -12,7 +12,7 @@ use crate::{
     os_input_output::TerminalIo,
     panes::kitty_graphics::KittyImageStore,
     panes::sixel::SixelImageStore,
-    panes::{is_ui_pane, FloatingPanes, TiledPanes},
+    panes::{is_ui_pane, FloatingPanes, NewPaneFocus, TiledPanes},
     panes::{PaneEnvironment, PaneId, PluginPane, TerminalPane},
     plugins::PluginInstruction,
     pty::PtyInstruction,
@@ -67,9 +67,16 @@ pub struct PreparedTiledLayout {
     preserve_focus: bool,
     placements: Vec<(PaneId, PaneGeom, TiledPaneLayout)>,
     remaining: Vec<PaneId>,
+    shown: Option<PaneId>,
 }
 
 impl PreparedTiledLayout {
+    /// The layout makes room for this pane, which was just opened to be seen. If the layout has no
+    /// place for it, a stack that takes it opens on it.
+    pub fn show(&mut self, pane_id: PaneId) {
+        self.shown = Some(pane_id);
+    }
+
     fn place_worker_stacks(
         &mut self,
         workers: &[WorkerLayoutSlot],
@@ -820,6 +827,7 @@ impl<'a> LayoutApplier<'a> {
             preserve_focus,
             placements: vec![],
             remaining: remaining_pane_ids,
+            shown: None,
         };
         let mut positioned = BTreeMap::new();
         for (mut pane, geom, layout) in placements {
@@ -896,11 +904,19 @@ impl<'a> LayoutApplier<'a> {
                 pane_applier.apply_position_and_size_to_tiled_pane(pane, geom, layout);
             }
         }
+        let shown = prepared.shown;
         pane_applier.handle_remaining_tiled_pane_ids(
             prepared.remaining,
             existing_tab_state,
             None,
-            None,
+            // Nobody asked for the other panes, which only moved.
+            |id| {
+                if shown == Some(id) {
+                    NewPaneFocus::Shown
+                } else {
+                    NewPaneFocus::LeftAlone
+                }
+            },
         );
         if let Some(focus) = original_focus {
             let tiled = &mut pane_applier.tiled_panes;
@@ -1023,7 +1039,7 @@ impl<'a> LayoutApplier<'a> {
                 remaining_pane_ids,
                 existing_tab_state,
                 last_logical_position,
-                Some(client_id),
+                |_| NewPaneFocus::Client(client_id),
             );
         }
         pane_applier.finalize_tiled_state();
@@ -2217,11 +2233,11 @@ impl<'a> PaneApplier<'a> {
         remaining_pane_ids: Vec<PaneId>,
         mut existing_tab_state: ExistingTabState,
         mut last_logical_position: Option<usize>,
-        client_id: Option<ClientId>,
+        focus: impl Fn(PaneId) -> NewPaneFocus,
     ) {
         for pane_id in remaining_pane_ids {
             if let Some(pane) = existing_tab_state.remove_pane(&pane_id) {
-                if let Some(pane) = self.tiled_panes.insert_pane(pane.pid(), pane, client_id) {
+                if let Some(pane) = self.tiled_panes.insert_pane(pane_id, pane, focus(pane_id)) {
                     // A pane the tab already holds, for which the layout being
                     // applied has no room. It cannot be parked from here -
                     // `LayoutApplier` is handed the two pane collections and not

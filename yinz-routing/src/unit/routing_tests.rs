@@ -1050,3 +1050,49 @@ fn nothing_arrives_for(period: std::time::Duration) -> bool {
     let (_open, silent) = yinz_runtime::channels::unbounded::<()>();
     silent.recv_timeout(period).is_err()
 }
+
+/// The pane that a command runs in is where its new pane goes, for both flags. Only `--no-focus`
+/// also says that every client stays where it is.
+#[test]
+fn only_no_focus_asks_for_the_focus_to_be_left_alone() {
+    use crate::panes::new_pane_routing;
+    use yinz_bus::pty::ClientTabIndexOrPaneId as Target;
+    use yinz_types::internal_ids::{TabId, TerminalId};
+
+    let client = ClientId::new(1);
+    let tab = TabId::new(3);
+    let caller = PaneId::Terminal(TerminalId::new(7));
+    for (no_focus, near_current_pane, tab_id, pane_id, expected) in [
+        (false, false, None, Some(caller), Target::ClientId(client)),
+        (false, true, None, Some(caller), Target::PaneId(caller)),
+        (
+            true,
+            false,
+            None,
+            Some(caller),
+            Target::PaneIdNoFocus(caller),
+        ),
+        (
+            true,
+            true,
+            None,
+            Some(caller),
+            Target::PaneIdNoFocus(caller),
+        ),
+        (false, true, None, None, Target::ClientId(client)),
+        (true, false, None, None, Target::ClientIdNoFocus(client)),
+        (false, false, Some(tab), Some(caller), Target::TabIndex(tab)),
+        (
+            true,
+            false,
+            Some(tab),
+            Some(caller),
+            Target::TabIndexNoFocus(tab),
+        ),
+    ] {
+        assert_eq!(
+            new_pane_routing(no_focus, near_current_pane, tab_id, pane_id, client),
+            expected
+        );
+    }
+}

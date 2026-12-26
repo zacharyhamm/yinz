@@ -2011,7 +2011,10 @@ fn refused_reveal_restores_parked_pane_tab_children() {
     // A stack list with as many members as fit is all there is, and no pane goes beside it.
     let anchor = PaneId::Terminal(TerminalId::new(2));
     let pane = tab.build_pane(anchor, None, None, None).unwrap();
-    assert!(tab.tiled_panes.insert_pane(anchor, pane, None).is_none());
+    assert!(tab
+        .tiled_panes
+        .insert_pane(anchor, pane, NewPaneFocus::Shown)
+        .is_none());
     for id in (3..).map(|id| PaneId::Terminal(TerminalId::new(id))) {
         let pane = tab.build_pane(id, None, None, None).unwrap();
         let refused = tab

@@ -329,7 +329,7 @@ fn worker(tab: &mut Tab, controller: PaneId, id: PaneId) {
 }
 
 fn ordinary_pane(tab: &mut Tab, id: PaneId) {
-    tab.new_tiled_pane(id, None, None, false, false, None, None, None)
+    tab.new_tiled_pane(id, None, None, false, false, true, None, None, None)
         .unwrap();
 }
 

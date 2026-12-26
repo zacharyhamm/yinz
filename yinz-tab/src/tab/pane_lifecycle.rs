@@ -12,6 +12,7 @@ use super::StandIn;
 use super::SuppressedPane;
 use super::SuppressedPanes;
 use super::Tab;
+use crate::panes::NewPaneFocus;
 use crate::panes::OverlayCarry;
 use crate::panes::PaneId;
 use crate::plugins::PluginInstruction;
@@ -872,13 +873,14 @@ impl Tab {
             && let Some(mut entry) = self.suppressed_panes.remove(&pane_id)
         {
             let in_grid = matches!(placement, TiledPlacement::Grid { .. });
-            match self.apply_tiled_placement(entry.pane, pane_id, placement, None, false) {
+            let focus = NewPaneFocus::Shown;
+            match self.apply_tiled_placement(entry.pane, pane_id, placement, focus, false) {
                 Ok(Some(mut pane)) => {
                     self.retain_pane_tabs_transfer(&mut pane);
                     entry.pane = pane;
                     self.suppressed_panes.insert(pane_id, entry);
                 },
-                // The pane was asked for, so a stack that took it opens on it.
+                // The pane was asked for, so a stack that a swap layout put it in opens on it too.
                 Ok(None) if in_grid => {
                     if !self.make_hidden_stack_list_member_visible(pane_id)
                         && self.pane_is_stacked(pane_id)
@@ -1173,9 +1175,9 @@ impl Tab {
         pane: Box<dyn Pane>,
         pane_id: PaneId,
         without_relayout: bool,
-        client_id: Option<ClientId>,
+        focus: NewPaneFocus,
     ) -> Result<()> {
-        self.add_tiled_pane_with_policy(pane, pane_id, without_relayout, client_id, false)
+        self.add_tiled_pane_with_policy(pane, pane_id, without_relayout, focus, false)
     }
 
     pub fn new_tiled_agent_pane(
@@ -1228,12 +1230,14 @@ impl Tab {
             pane.set_borderless(borderless);
         }
         let focus = if !should_focus {
-            None
+            NewPaneFocus::LeftAlone
         } else if explicit_tiling {
             self.hide_floating_panes();
-            client
+            client.into()
         } else {
-            client.filter(|&client| self.defocus_overlay_pane(client, true))
+            client
+                .filter(|&client| self.defocus_overlay_pane(client, true))
+                .into()
         };
         match self.apply_tiled_placement(pane, id, placement, focus, false) {
             Ok(None) => Ok(()),
@@ -1262,11 +1266,11 @@ impl Tab {
         pane: Box<dyn Pane>,
         pane_id: PaneId,
         without_relayout: bool,
-        client_id: Option<ClientId>,
+        focus: NewPaneFocus,
         separate: bool,
     ) -> Result<()> {
         if let Some(pane) =
-            self.try_add_tiled_pane(pane, pane_id, without_relayout, client_id, separate)?
+            self.try_add_tiled_pane(pane, pane_id, without_relayout, focus, separate)?
         {
             if !self.is_pending && !separate {
                 log::error!("No room for pane {pane_id:?} in the tiled layout, hiding it instead");
@@ -1326,7 +1330,7 @@ impl Tab {
         pane: Box<dyn Pane>,
         pane_id: PaneId,
         without_relayout: bool,
-        client_id: Option<ClientId>,
+        focus: NewPaneFocus,
         separate: bool,
     ) -> Result<Option<Box<dyn Pane>>> {
         let Some(placement) = self.tiled_placement(
@@ -1334,11 +1338,11 @@ impl Tab {
             crate::panes::is_ui_pane(pane.as_ref()),
             without_relayout,
             separate,
-            client_id.is_none(),
+            focus.client().is_none(),
         ) else {
             return Ok(Some(pane));
         };
-        self.apply_tiled_placement(pane, pane_id, placement, client_id, separate)
+        self.apply_tiled_placement(pane, pane_id, placement, focus, separate)
     }
 
     fn apply_tiled_placement(
@@ -1346,9 +1350,10 @@ impl Tab {
         mut pane: Box<dyn Pane>,
         pane_id: PaneId,
         placement: TiledPlacement,
-        client_id: Option<ClientId>,
+        focus: NewPaneFocus,
         separate: bool,
     ) -> Result<Option<Box<dyn Pane>>> {
+        let client_id = focus.client();
         self.agent_tab.cleanup_allowed = false;
         if self.tiled_panes.fullscreen_is_active() {
             self.tiled_panes.unset_fullscreen();
@@ -1365,7 +1370,7 @@ impl Tab {
         self.retain_pane_tabs_transfer(&mut pane);
         let should_auto_layout = match placement {
             TiledPlacement::Swap(prepared) => {
-                self.place_in_prepared_layout(pane, prepared, client_id)?;
+                self.place_in_prepared_layout(pane, prepared, focus)?;
                 return Ok(None);
             },
             TiledPlacement::Reserved => {
@@ -1405,9 +1410,9 @@ impl Tab {
             // no need to relayout here, we'll do it when reapplying the swap layout
             // below
             self.tiled_panes
-                .insert_pane_without_relayout(pane_id, pane, client_id)
+                .insert_pane_without_relayout(pane_id, pane, focus)
         } else {
-            self.tiled_panes.insert_pane(pane_id, pane, client_id)
+            self.tiled_panes.insert_pane(pane_id, pane, focus)
         };
         if let Some(mut pane) = not_placed {
             self.sync_stacked_pane_list_mode();
@@ -1433,10 +1438,12 @@ impl Tab {
             // confusing and not what the user intends
             self.swap_layouts.set_is_tiled_damaged(); // we do this so that we won't skip to the
                                                       // next layout
-            self.relayout_tiled_panes(false)?;
+            self.relayout_tiled_panes_for_new_pane(pane_id, focus)?;
         }
         Ok(None)
     }
+    /// Move a floating pane into the grid. Whoever embeds it wants to see it there, also if no
+    /// `client` is known: a stack that takes it opens on it.
     pub(super) fn embed_floating_pane(
         &mut self,
         id: PaneId,
@@ -1450,7 +1457,9 @@ impl Tab {
         let pane = self
             .extract_pane(id, true)
             .context("extract floating pane for embedding")?;
-        if let Some(mut pane) = self.apply_tiled_placement(pane, id, placement, client, false)? {
+        if let Some(mut pane) =
+            self.apply_tiled_placement(pane, id, placement, client.into(), false)?
+        {
             self.retain_pane_tabs_transfer(&mut pane);
             self.floating_panes.add_pane(id, pane);
             if visible {
@@ -1546,8 +1555,10 @@ impl Tab {
 
     /// Take a pane extracted from another tab, or hand it back if there is no room.
     ///
-    /// Keep focus on the destination's current pane. A tiled transfer can be placed as
-    /// a hidden member of a stack list, but cannot be parked simply for lack of room.
+    /// Keep focus on the destination's current pane, unless the pane has to join the stack that is
+    /// in use: the stack opens on it, and the focus goes along. A swap layout can still place a
+    /// tiled transfer as a hidden member of a stack list, but it cannot be parked simply for lack
+    /// of room.
     pub fn accept_extracted_pane(
         &mut self,
         pane: Box<dyn Pane>,
@@ -1602,7 +1613,8 @@ impl Tab {
                 let Some(prepared) = prepared else {
                     return AcceptedPane::NoRoom(pane);
                 };
-                match self.apply_tiled_placement(pane, pane_id, prepared, None, false) {
+                let focus = NewPaneFocus::Shown;
+                match self.apply_tiled_placement(pane, pane_id, prepared, focus, false) {
                     Ok(Some(pane)) => return AcceptedPane::NoRoom(pane),
                     Ok(None) => {
                         if matches!(placement, ExtractedPanePlacement::TiledStack { .. }) {

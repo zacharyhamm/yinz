@@ -80,6 +80,7 @@ pub(super) fn open_in_place_editor(
             );
         },
         ClientTabIndexOrPaneId::PaneId(pane_id_to_replace)
+        | ClientTabIndexOrPaneId::PaneIdNoFocus(pane_id_to_replace)
         | ClientTabIndexOrPaneId::PaneIdOrClient(pane_id_to_replace, _) => {
             // As in `replace_pane`: there is nothing to edit in place of a pane the
             // caller does not have, so no client fallback here.

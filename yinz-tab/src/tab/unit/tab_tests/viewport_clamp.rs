@@ -100,7 +100,10 @@ fn a_pane_added_beside_only_chrome_fills_the_viewport() {
     let viewport = tab.viewport.get();
     assert!(tab.tiled_panes.has_room_for_new_pane(None));
 
-    assert!(tab.tiled_panes.insert_pane(content, pane, None).is_none());
+    assert!(tab
+        .tiled_panes
+        .insert_pane(content, pane, NewPaneFocus::Shown)
+        .is_none());
     let geom = tab.tiled_panes.get_pane(content).unwrap().current_geom();
     assert_eq!(
         (geom.x, geom.y, geom.cols.as_usize(), geom.rows.as_usize()),
@@ -117,7 +120,10 @@ fn a_pane_added_to_an_empty_tab_fills_the_viewport() {
     // Adopted panes start with default geometry, unlike a pane moved within a session.
     pane.set_geom(PaneGeom::default());
 
-    assert!(tab.tiled_panes.insert_pane(content, pane, None).is_none());
+    assert!(tab
+        .tiled_panes
+        .insert_pane(content, pane, NewPaneFocus::Shown)
+        .is_none());
     let geom = tab.tiled_panes.get_pane(content).unwrap().current_geom();
     assert_eq!(
         (geom.x, geom.y, geom.cols.as_usize(), geom.rows.as_usize()),
@@ -143,7 +149,9 @@ fn chrome_overlapping_the_viewport_does_not_take_the_full_viewport_shortcut() {
     // only pane left is one row of chrome, which is too small to split, so the
     // pane is handed back.
     assert!(
-        tab.tiled_panes.insert_pane(content, pane, None).is_some(),
+        tab.tiled_panes
+            .insert_pane(content, pane, NewPaneFocus::Shown)
+            .is_some(),
         "the pane must not be laid over the chrome"
     );
     assert!(tab.tiled_panes.get_pane(content).is_none());

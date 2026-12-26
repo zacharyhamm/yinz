@@ -359,6 +359,14 @@ impl Screen {
         }
 
         let original_target = client_or_tab_index;
+        // Taken from the request itself. A target without a client does not say this, and neither
+        // does the client that stands in for a plugin's missing pane.
+        let leaves_focus_alone = matches!(
+            original_target,
+            ClientTabIndexOrPaneId::ClientIdNoFocus(_)
+                | ClientTabIndexOrPaneId::TabIndexNoFocus(_)
+                | ClientTabIndexOrPaneId::PaneIdNoFocus(_)
+        );
         let managed_gate = completion_tx.as_ref().and_then(|c| c.launch.clone());
         let captured_source = completion_tx.as_ref().and_then(|c| c.agent_source.as_ref());
         let agent = captured_source.is_some()
@@ -370,7 +378,8 @@ impl Screen {
         let source = captured_source.map(|source| source.pane_id()).or(
             match (original_target, &new_pane_placement) {
                 (
-                    ClientTabIndexOrPaneId::PaneId(source @ PaneId::Terminal(_)),
+                    ClientTabIndexOrPaneId::PaneId(source @ PaneId::Terminal(_))
+                    | ClientTabIndexOrPaneId::PaneIdNoFocus(source @ PaneId::Terminal(_)),
                     NewPanePlacement::Tiled {
                         direction: None, ..
                     },
@@ -569,6 +578,7 @@ impl Screen {
                     client_destination.map(|(_, tab)| tab)
                 },
                 ClientTabIndexOrPaneId::PaneId(id)
+                | ClientTabIndexOrPaneId::PaneIdNoFocus(id)
                 | ClientTabIndexOrPaneId::PaneIdOrClient(id, _) => self.tab_id_containing_pane(id),
             };
             if let Some(tab) = tab_id.and_then(|id| self.core.tabs.get(&id)) {
@@ -661,6 +671,7 @@ impl Screen {
                         invoked_with,
                         start_suppressed,
                         should_focus_pane,
+                        leaves_focus_alone,
                         new_pane_placement,
                         connected_client,
                         &mut blocking_notification,
@@ -730,6 +741,7 @@ impl Screen {
                                 invoked_with,
                                 start_suppressed,
                                 should_focus_pane,
+                                leaves_focus_alone,
                                 new_pane_placement,
                                 client_id,
                                 &mut blocking_notification,
@@ -744,6 +756,7 @@ impl Screen {
                     }
                 },
                 ClientTabIndexOrPaneId::PaneId(pane_id)
+                | ClientTabIndexOrPaneId::PaneIdNoFocus(pane_id)
                 | ClientTabIndexOrPaneId::PaneIdOrClient(pane_id, _) => {
                     // The second spelling cannot reach here - it was resolved above - but
                     // an arm for it keeps the match exhaustive without a catch-all.
@@ -786,6 +799,7 @@ impl Screen {
                                         invoked_with,
                                         start_suppressed,
                                         should_focus_pane,
+                                        leaves_focus_alone,
                                         new_pane_placement,
                                         None,
                                         &mut blocking_notification,
@@ -966,6 +980,7 @@ fn insert_new_pane(
     run: Option<Run>,
     start_suppressed: bool,
     should_focus: bool,
+    leaves_focus_alone: bool,
     placement: NewPanePlacement,
     client: Option<ClientId>,
     blocking: &mut Option<NotificationEnd>,
@@ -1013,12 +1028,13 @@ fn insert_new_pane(
                 });
         }
     }
-    tab.new_pane(
+    tab.new_pane_with_focus(
         pid,
         title,
         run,
         start_suppressed,
         should_focus,
+        leaves_focus_alone,
         placement,
         client,
         blocking.take(),

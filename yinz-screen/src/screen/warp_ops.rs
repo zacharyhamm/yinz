@@ -6,7 +6,7 @@ use yinz_types::internal_ids::TerminalId;
 
 use super::{LayoutPurpose, PreparedTabWarp, Screen, ScreenInstruction, WarpAddress};
 use crate::os_input_output::ReleasedPane;
-use crate::panes::PaneId;
+use crate::panes::{NewPaneFocus, PaneId};
 use crate::plugins::PluginInstruction;
 use crate::pty::{
     held_command_on_exit, terminal_exit_instruction, AdoptedPane, AdoptedTabPanes,
@@ -898,7 +898,7 @@ impl Screen {
                         .tabs
                         .get_mut(&tab_id)
                         .context("missing group recovery tab")?;
-                    source.add_tiled_pane(root, slots[0], true, Some(client_id))?;
+                    source.add_tiled_pane(root, slots[0], true, NewPaneFocus::Client(client_id))?;
                     source.add_suppressed_panes(
                         panes
                             .map(|pane| {

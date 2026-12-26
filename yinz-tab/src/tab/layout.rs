@@ -2,7 +2,7 @@
 
 use super::swap_layouts::{SwapLayouts, TiledLayoutSelection};
 use super::{StackList, StackListId, Tab};
-use crate::panes::{is_ui_pane, PaneId, PaneUpdate};
+use crate::panes::{is_ui_pane, NewPaneFocus, PaneId, PaneUpdate};
 use crate::plugins::PluginId;
 use crate::pty_writer::PtyWriteInstruction;
 use crate::route::NotificationEnd;
@@ -840,16 +840,18 @@ impl Tab {
     pub(super) fn place_in_prepared_layout(
         &mut self,
         mut pane: Box<dyn yinz_panes::pane::Pane>,
-        prepared: PreparedTiledSwap,
-        focus_client: Option<ClientId>,
+        mut prepared: PreparedTiledSwap,
+        focus: NewPaneFocus,
     ) -> Result<()> {
         self.agent_tab.cleanup_allowed = false;
         self.agent_tab.reserved_layout_slot = false;
         let id = pane.pid();
         pane.set_active_at(std::time::Instant::now());
         self.tiled_panes.add_pane_with_existing_geom(id, pane);
-        if let Some(client) = focus_client {
-            self.tiled_panes.focus_pane(id, client);
+        match focus {
+            NewPaneFocus::Client(client) => self.tiled_panes.focus_pane(id, client),
+            NewPaneFocus::Shown => prepared.layout.show(id),
+            NewPaneFocus::LeftAlone => {},
         }
         self.apply_prepared_swap(prepared);
         self.finish_tiled_relayout()
@@ -859,12 +861,31 @@ impl Tab {
         self.relayout_tiled_panes_with_focus(search_backwards, false)
     }
 
+    /// Make room in the layout for a pane that was just put in the grid.
+    pub(super) fn relayout_tiled_panes_for_new_pane(
+        &mut self,
+        pane_id: PaneId,
+        focus: NewPaneFocus,
+    ) -> Result<()> {
+        let shown = (focus == NewPaneFocus::Shown).then_some(pane_id);
+        self.relayout_tiled_panes_showing(false, false, shown)
+    }
+
     /// `preserve_focus` keeps every client on its pane, whatever focus hint the layout has. If
     /// that cannot be, because two clients focus panes of one stack, they share a pane as usual.
     pub(super) fn relayout_tiled_panes_with_focus(
         &mut self,
         search_backwards: bool,
         preserve_focus: bool,
+    ) -> Result<()> {
+        self.relayout_tiled_panes_showing(search_backwards, preserve_focus, None)
+    }
+
+    fn relayout_tiled_panes_showing(
+        &mut self,
+        search_backwards: bool,
+        preserve_focus: bool,
+        shown: Option<PaneId>,
     ) -> Result<()> {
         if self.tiled_panes.has_only_bars() {
             // Every layout has a place for content, which it would give to one of the bars. They
@@ -887,7 +908,10 @@ impl Tab {
         if self.tiled_panes.fullscreen_is_active() {
             self.tiled_panes.unset_fullscreen();
         }
-        if let Some(prepared) = prepared {
+        if let Some(mut prepared) = prepared {
+            if let Some(shown) = shown {
+                prepared.layout.show(shown);
+            }
             self.apply_prepared_swap(prepared);
         } else {
             self.swap_layouts.set_is_tiled_damaged();

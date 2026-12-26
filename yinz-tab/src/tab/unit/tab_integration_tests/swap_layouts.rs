@@ -98,7 +98,7 @@ fn pending_pane_insertion_preserves_title_borderless_and_swap_layout() {
             .build_pane(pane_id, Some("travelling terminal".into()), None, None)
             .unwrap();
         pane.set_borderless(borderless);
-        tab.add_tiled_pane(pane, pane_id, false, Some(client_id))
+        tab.add_tiled_pane(pane, pane_id, false, NewPaneFocus::Client(client_id))
             .unwrap();
 
         let pane = tab.get_pane_with_id(pane_id).unwrap();
@@ -188,7 +188,8 @@ fn pending_tab_retains_two_arrivals_and_replays_their_output() {
                 .build_pane(pane_id, Some(title.into()), None, None)
                 .unwrap();
             pane.set_borderless(borderless);
-            tab.add_tiled_pane(pane, pane_id, false, focus).unwrap();
+            tab.add_tiled_pane(pane, pane_id, false, focus.into())
+                .unwrap();
             tab.handle_pty_bytes(terminal_id, title.as_bytes().to_vec())
                 .unwrap();
             let pane = tab.get_pane_with_id(pane_id).unwrap();
@@ -257,7 +258,7 @@ fn pending_tab_parks_arrivals_when_no_tiled_room_remains() {
     for id in [2, 3] {
         let pane_id = PaneId::Terminal(TerminalId::new(id));
         let pane = tab.build_pane(pane_id, None, None, None).unwrap();
-        tab.add_tiled_pane(pane, pane_id, false, Some(client_id))
+        tab.add_tiled_pane(pane, pane_id, false, NewPaneFocus::Client(client_id))
             .unwrap();
     }
 

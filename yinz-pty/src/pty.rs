@@ -829,6 +829,7 @@ impl Pty {
                 terminal_action.unwrap_or_else(|| self.get_default_terminal(None, None))
             },
             ClientTabIndexOrPaneId::PaneId(pane_id)
+            | ClientTabIndexOrPaneId::PaneIdNoFocus(pane_id)
             | ClientTabIndexOrPaneId::PaneIdOrClient(pane_id, _) => {
                 let mut terminal_action =
                     terminal_action.unwrap_or_else(|| self.get_default_terminal(None, None));

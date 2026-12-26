@@ -4,7 +4,7 @@ use yinz_types::internal_ids::TabId;
 
 use super::{BreakPanesToTabOutcome, Screen};
 use crate::background_jobs::BackgroundJob;
-use crate::panes::{OverlayCarry, PaneId};
+use crate::panes::{NewPaneFocus, OverlayCarry, PaneId};
 use crate::plugins::PluginInstruction;
 use crate::pty::PtyInstruction;
 use crate::tab::{AcceptedPane, ExtractedPanePlacement, Pane};
@@ -253,7 +253,7 @@ impl Screen {
                     active_pane,
                     active_pane_id,
                     without_relayout,
-                    Some(client_id),
+                    NewPaneFocus::Client(client_id),
                 )
                 .non_fatal();
                 if let Some(run) = active_pane_run_instruction {
@@ -383,9 +383,8 @@ impl Screen {
                 let new_geom = PaneGeom::from(&tab_size);
                 pane.set_geom(new_geom);
 
-                // here we pass None instead of the ClientId, because we do not want this pane to be
-                // necessarily focused
-                tab.add_tiled_pane(pane, pane_id, without_relayout, None)
+                // no client, because we do not want this pane to be necessarily focused
+                tab.add_tiled_pane(pane, pane_id, without_relayout, NewPaneFocus::Shown)
                     .non_fatal();
             }
             if let Some(entry) = carried_respawn {

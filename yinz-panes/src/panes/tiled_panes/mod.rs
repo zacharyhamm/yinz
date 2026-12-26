@@ -137,6 +137,36 @@ pub struct TabBarRows {
     pub cutout: usize,
 }
 
+/// What a pane that is put in the grid does to the focus of the clients.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum NewPaneFocus {
+    /// This client is taken to the pane.
+    Client(ClientId),
+    /// The pane is there to be seen, but nobody in particular is taken to it: the request names a
+    /// tab or a pane instead of a client. A stack that takes it opens on it, and the clients
+    /// focused in that stack go along.
+    Shown,
+    /// Nobody asked to see the pane, as with `--no-focus`. A stack that takes it stays open on
+    /// the pane that is focused there.
+    LeftAlone,
+}
+
+impl NewPaneFocus {
+    pub fn client(self) -> Option<ClientId> {
+        match self {
+            NewPaneFocus::Client(client_id) => Some(client_id),
+            NewPaneFocus::Shown | NewPaneFocus::LeftAlone => None,
+        }
+    }
+}
+
+/// Without a client, the pane is shown. Leaving the focus alone has to be asked for.
+impl From<Option<ClientId>> for NewPaneFocus {
+    fn from(client_id: Option<ClientId>) -> Self {
+        client_id.map_or(NewPaneFocus::Shown, NewPaneFocus::Client)
+    }
+}
+
 /// Where a new pane goes in a grid that has no free area.
 enum NewPaneSpot {
     /// Next to this pane, which is divided in this direction.
@@ -354,10 +384,10 @@ impl TiledPanes {
         &mut self,
         pane_id: PaneId,
         pane: Box<dyn Pane>,
-        client_id: Option<ClientId>,
+        focus: NewPaneFocus,
     ) -> Option<Box<dyn Pane>> {
         let should_relayout = true;
-        self.add_pane(pane_id, pane, should_relayout, client_id)
+        self.add_pane(pane_id, pane, should_relayout, focus)
     }
     /// Run insertion against empty pane contents and private geometry/focus state. The supplied
     /// panes have no terminal output or focus reports, and all thread sends stay disconnected:
@@ -374,7 +404,7 @@ impl TiledPanes {
         for pane in remaining {
             let id = pane.pid();
             let logical_position = pane.position_and_size().logical_position;
-            if scratch.insert_pane(id, pane, client_id).is_some() {
+            if scratch.insert_pane(id, pane, client_id.into()).is_some() {
                 return Err(anyhow!("not enough room for retained pane {id:?}"));
             }
             if let Some(position) = logical_position {
@@ -447,10 +477,10 @@ impl TiledPanes {
         &mut self,
         pane_id: PaneId,
         pane: Box<dyn Pane>,
-        client_id: Option<ClientId>,
+        focus: NewPaneFocus,
     ) -> Option<Box<dyn Pane>> {
         let should_relayout = false;
-        self.add_pane(pane_id, pane, should_relayout, client_id)
+        self.add_pane(pane_id, pane, should_relayout, focus)
     }
     /// Only UI panes that do not touch the viewport remain, such as the UI panes a warp leaves
     /// behind when it takes a tab's last content pane, or the tab and status bars of a new tab
@@ -630,9 +660,13 @@ impl TiledPanes {
                 },
                 Err(_e) => {
                     let should_relayout = false;
-                    if let Some(pane) =
-                        self.add_pane_at_spot(pane.pid(), pane, should_relayout, None, true)
-                    {
+                    if let Some(pane) = self.add_pane_at_spot(
+                        pane.pid(),
+                        pane,
+                        should_relayout,
+                        NewPaneFocus::Shown,
+                        true,
+                    ) {
                         not_placed.push(pane);
                     }
                 },
@@ -646,7 +680,7 @@ impl TiledPanes {
         pane_id: PaneId,
         mut pane: Box<dyn Pane>,
         should_relayout: bool,
-        client_id: Option<ClientId>,
+        focus: NewPaneFocus,
     ) -> Option<Box<dyn Pane>> {
         if let Some(area) = self.free_area() {
             // A warp can leave an empty tab or only UI panes outside the viewport.
@@ -655,7 +689,7 @@ impl TiledPanes {
             self.panes.insert(pane_id, pane);
             return None;
         }
-        self.add_pane_at_spot(pane_id, pane, should_relayout, client_id, true)
+        self.add_pane_at_spot(pane_id, pane, should_relayout, focus, true)
     }
     /// Insert in a separate tiled region, without falling back to an existing stack.
     pub fn insert_pane_separate(
@@ -664,9 +698,9 @@ impl TiledPanes {
         pane: Box<dyn Pane>,
     ) -> Option<Box<dyn Pane>> {
         if self.free_area().is_some() {
-            return self.add_pane(pane_id, pane, true, None);
+            return self.add_pane(pane_id, pane, true, NewPaneFocus::LeftAlone);
         }
-        self.add_pane_at_spot(pane_id, pane, true, None, false)
+        self.add_pane_at_spot(pane_id, pane, true, NewPaneFocus::LeftAlone, false)
     }
 
     /// Put `pane` where [`spot_for_new_pane`](Self::spot_for_new_pane) says. Whenever that does
@@ -677,11 +711,11 @@ impl TiledPanes {
         pane_id: PaneId,
         mut pane: Box<dyn Pane>,
         should_relayout: bool,
-        client_id: Option<ClientId>,
+        focus: NewPaneFocus,
         allow_stack: bool,
     ) -> Option<Box<dyn Pane>> {
         let lists_are_folded = false;
-        match self.spot_for_new_pane(client_id, allow_stack, lists_are_folded) {
+        match self.spot_for_new_pane(focus.client(), allow_stack, lists_are_folded) {
             Some(NewPaneSpot::Beside(id, direction)) => {
                 let Some((divided, (first_geom, second_geom))) =
                     self.panes.get_mut(&id).and_then(|divided| {
@@ -718,13 +752,18 @@ impl TiledPanes {
                     Ok(new_pane_geom) => {
                         pane.set_geom(new_pane_geom);
                         self.add_pane_with_existing_geom(pane_id, pane);
-                        // Only a client that opens a pane is taken to it. Clients in the stack of a
-                        // pane that opens for nobody keep theirs open, and the new one is collapsed.
-                        let focused = match client_id {
-                            Some(_) => None,
-                            None => self.focused_pane_in_stack_of(&pane_id),
+                        let stays_open = match focus {
+                            NewPaneFocus::Client(_) | NewPaneFocus::Shown => None,
+                            NewPaneFocus::LeftAlone => self.focused_pane_in_stack_of(&pane_id),
                         };
-                        self.expand_pane_in_stack(focused.unwrap_or(pane_id));
+                        let members = self.expand_pane_in_stack(stays_open.unwrap_or(pane_id));
+                        if focus == NewPaneFocus::Shown {
+                            // Only the clients that look at the tab went along. Those that are
+                            // away would open their old pane again when they come back.
+                            for member in members {
+                                self.active_panes.retarget_unseen(member, pane_id);
+                            }
+                        }
                         None
                     },
                     Err(error) => {

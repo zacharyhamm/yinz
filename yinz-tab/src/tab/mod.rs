@@ -86,6 +86,7 @@ use crate::panes::nested_session_modal::GuestModalShortcuts;
 use crate::panes::sixel::SixelImageStore;
 use crate::panes::FloatingPanes;
 use crate::panes::LinkHandler;
+use crate::panes::NewPaneFocus;
 use crate::panes::OverlayCarry;
 use crate::panes::OverlayPanes;
 use crate::panes::PaneCollection;
@@ -4254,7 +4255,12 @@ impl Tab {
                             Ok(())
                         } else {
                             self.hide_floating_panes();
-                            self.add_tiled_pane(pane, pane_id, false, Some(client_id))
+                            self.add_tiled_pane(
+                                pane,
+                                pane_id,
+                                false,
+                                NewPaneFocus::Client(client_id),
+                            )
                         }
                     },
                     None => Ok(()),

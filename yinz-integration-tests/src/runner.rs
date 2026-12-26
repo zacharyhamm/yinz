@@ -924,6 +924,16 @@ impl TestSession {
         self.run_cli_action_reporting_with_stdin(cli_action, None)
     }
 
+    /// Run a cli action as a program in `pane` would, which the production CLI knows from its
+    /// environment.
+    pub fn run_cli_action_in_pane(&self, cli_action: CliAction, pane: &FakePtyHandle) -> i32 {
+        let what = format!("{cli_action:?}");
+        let actions = self.actions_from_cli(cli_action);
+        let (handle, client_screen) =
+            self.spawn_cli_client_with_actions(actions, None, Some(pane.terminal_id));
+        join_cli_client(handle, &what, Some(&client_screen))
+    }
+
     /// `Some` supplies nonterminal stdin, including an empty stream that immediately reaches EOF.
     pub fn run_cli_action_reporting_with_stdin(
         &self,
@@ -960,15 +970,19 @@ impl TestSession {
             CliAction::Notify { pane_id, .. } => pane_id.map(TerminalId::new),
             _ => None,
         };
-        let actions = yinz_cli::actions::actions_from_cli(
+        let actions = self.actions_from_cli(cli_action);
+        self.spawn_cli_client_with_actions(actions, stdin, caller)
+    }
+
+    fn actions_from_cli(&self, cli_action: CliAction) -> Vec<Action> {
+        yinz_cli::actions::actions_from_cli(
             cli_action,
             yinz_cli::actions::PathResolution::Local(Box::new(|| {
                 std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"))
             })),
             Some(self.config.clone()),
         )
-        .expect("failed to build cli actions");
-        self.spawn_cli_client_with_actions(actions, stdin, caller)
+        .expect("failed to build cli actions")
     }
 
     fn spawn_cli_client_with_actions(

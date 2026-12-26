@@ -3,6 +3,7 @@
 use super::{overlay_placement_for, run_awaits_placement, Tab};
 use crate::background_jobs::BackgroundJob;
 use crate::panes::floating_panes::floating_pane_grid::half_size_middle_geom;
+use crate::panes::NewPaneFocus;
 use crate::panes::OverlayCarry;
 use crate::panes::PaneId;
 use crate::panes::PluginPane;
@@ -65,6 +66,8 @@ impl Tab {
     fn only_bars_around_free_area(&self) -> bool {
         self.tiled_panes.has_only_bars() && self.tiled_panes.free_area().is_some()
     }
+    /// Open a pane, which `client_id` is taken to if `should_focus_pane` is set. Without it, every
+    /// client stays where it is.
     pub fn new_pane(
         &mut self,
         pid: PaneId,
@@ -72,6 +75,34 @@ impl Tab {
         invoked_with: Option<Run>,
         start_suppressed: bool,
         should_focus_pane: bool,
+        new_pane_placement: NewPanePlacement,
+        client_id: Option<ClientId>,
+        blocking_notification: Option<NotificationEnd>,
+    ) -> Result<()> {
+        let leaves_focus_alone = !should_focus_pane;
+        self.new_pane_with_focus(
+            pid,
+            initial_pane_title,
+            invoked_with,
+            start_suppressed,
+            should_focus_pane,
+            leaves_focus_alone,
+            new_pane_placement,
+            client_id,
+            blocking_notification,
+        )
+    }
+    /// As [`new_pane`](Self::new_pane), for a request that can do without both: a pane opened
+    /// near another one takes no client along, but it is there to be seen. A stack that it has to
+    /// join opens on it, unless the request `leaves_focus_alone`.
+    pub fn new_pane_with_focus(
+        &mut self,
+        pid: PaneId,
+        initial_pane_title: Option<String>,
+        invoked_with: Option<Run>,
+        start_suppressed: bool,
+        should_focus_pane: bool,
+        leaves_focus_alone: bool,
         new_pane_placement: NewPanePlacement,
         client_id: Option<ClientId>,
         blocking_notification: Option<NotificationEnd>,
@@ -95,6 +126,7 @@ impl Tab {
                 invoked_with,
                 start_suppressed,
                 should_focus_pane,
+                leaves_focus_alone,
                 client_id,
                 blocking_notification,
                 borderless,
@@ -108,6 +140,7 @@ impl Tab {
                 invoked_with,
                 start_suppressed,
                 should_focus_pane,
+                leaves_focus_alone,
                 client_id,
                 blocking_notification,
                 borderless,
@@ -245,6 +278,7 @@ impl Tab {
         invoked_with: Option<Run>,
         start_suppressed: bool,
         should_focus_pane: bool,
+        leaves_focus_alone: bool,
         client_id: Option<ClientId>,
         blocking_notification: Option<NotificationEnd>,
         borderless: Option<bool>,
@@ -284,17 +318,15 @@ impl Tab {
                 // gives the keyboard up here and a modal keeps it - see
                 // `defocus_pane_if_dismissible` for why the two differ. When the modal keeps it,
                 // the new pane opens tiled but unfocused behind it.
-                let keyboard_is_free =
-                    client_id.is_none_or(|client_id| self.defocus_overlay_pane(client_id, true));
-                if keyboard_is_free {
-                    self.add_tiled_pane(new_pane, pid, false, client_id)
-                } else {
-                    self.add_tiled_pane(new_pane, pid, false, None)
-                }
+                let focused_client =
+                    client_id.filter(|client_id| self.defocus_overlay_pane(*client_id, true));
+                self.add_tiled_pane(new_pane, pid, false, focused_client.into())
             } else if should_add_floating {
                 self.add_new_floating_pane(new_pane, pid, None, false, client_id)
+            } else if leaves_focus_alone {
+                self.add_tiled_pane(new_pane, pid, false, NewPaneFocus::LeftAlone)
             } else {
-                self.add_tiled_pane(new_pane, pid, false, None)
+                self.add_tiled_pane(new_pane, pid, false, NewPaneFocus::Shown)
             }
         }
     }
@@ -305,6 +337,7 @@ impl Tab {
         invoked_with: Option<Run>,
         start_suppressed: bool,
         should_focus_pane: bool,
+        leaves_focus_alone: bool,
         client_id: Option<ClientId>,
         blocking_notification: Option<NotificationEnd>,
         borderless: Option<bool>,
@@ -327,8 +360,12 @@ impl Tab {
         if start_suppressed {
             self.park_new_pane(new_pane).with_context(err_context)
         } else {
-            let focus_client_id = if should_focus_pane { client_id } else { None };
-            self.add_tiled_pane(new_pane, pid, false, focus_client_id)
+            let focus = if leaves_focus_alone {
+                NewPaneFocus::LeftAlone
+            } else {
+                client_id.filter(|_| should_focus_pane).into()
+            };
+            self.add_tiled_pane(new_pane, pid, false, focus)
         }
     }
     pub fn worker_split_anchor(&mut self) -> Option<PaneId> {
@@ -451,7 +488,7 @@ impl Tab {
             let pane = self
                 .build_pane(pid, title, run, None)
                 .map_err(|_| LaunchReason::InvalidRequest)?;
-            self.add_tiled_pane_with_policy(pane, pid, false, None, true)
+            self.add_tiled_pane_with_policy(pane, pid, false, NewPaneFocus::LeftAlone, true)
                 .map_err(|_| LaunchReason::PlacementRevoked)?;
             self.swap_layouts.set_is_tiled_damaged();
             return Ok(());
@@ -540,7 +577,7 @@ impl Tab {
         let pane = self
             .build_pane(pid, title, run, None)
             .map_err(|_| LaunchReason::InvalidRequest)?;
-        self.place_in_prepared_layout(pane, prepared, None)
+        self.place_in_prepared_layout(pane, prepared, NewPaneFocus::LeftAlone)
             .context("finish resizing admitted agent pane")
             .non_fatal();
         Ok(LayoutAdmission::Placed)
@@ -608,7 +645,7 @@ impl Tab {
     ) -> Result<()> {
         self.ensure_worker_pane_capacity()?;
         let pane = self.build_pane(pid, initial_pane_title, invoked_with, blocking_notification)?;
-        self.add_tiled_pane_with_policy(pane, pid, false, None, true)
+        self.add_tiled_pane_with_policy(pane, pid, false, NewPaneFocus::LeftAlone, true)
     }
 
     /// Reject worker insertion at capacity without closing existing panes.
@@ -992,6 +1029,7 @@ impl Tab {
                 invoked_with,
                 start_suppressed,
                 should_focus_pane,
+                !should_focus_pane,
                 client_id,
                 blocking_notification,
                 borderless,
@@ -1596,6 +1634,7 @@ impl Tab {
                 invoked_with,
                 false,
                 false,
+                true,
                 None,
                 completion_tx,
                 borderless,

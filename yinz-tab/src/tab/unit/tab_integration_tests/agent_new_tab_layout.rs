@@ -263,7 +263,8 @@ fn only_tabs_opened_for_an_agent_reserve_a_layout_slot() {
     let pane = tab
         .build_pane(AGENT, None, Some(agent_run()), None)
         .unwrap();
-    tab.add_tiled_pane(pane, AGENT, false, None).unwrap();
+    tab.add_tiled_pane(pane, AGENT, false, NewPaneFocus::Shown)
+        .unwrap();
     land_layout(&mut tab, &layout, &Some(agent_run()));
     assert!(!tab.agent_tab.layout_slot_expected);
     assert!(!tab.has_reserved_layout_slot());
@@ -280,13 +281,15 @@ fn a_tiled_pane_without_room_is_parked_rather_than_dropped() {
         assert!(next < 100, "the tab never ran out of room");
         let id = PaneId::Terminal(TerminalId::new(next));
         let pane = tab.build_pane(id, None, None, None).unwrap();
-        tab.add_tiled_pane(pane, id, false, None).unwrap();
+        tab.add_tiled_pane(pane, id, false, NewPaneFocus::Shown)
+            .unwrap();
         next += 1;
     }
     assert_eq!(tab.get_suppressed_panes().count(), 0);
     let id = PaneId::Terminal(TerminalId::new(next));
     let pane = tab.build_pane(id, None, None, None).unwrap();
-    tab.add_tiled_pane(pane, id, false, None).unwrap();
+    tab.add_tiled_pane(pane, id, false, NewPaneFocus::Shown)
+        .unwrap();
 
     assert!(!tab.get_tiled_panes().any(|(pane_id, _)| *pane_id == id));
     assert!(tab
@@ -350,7 +353,8 @@ fn borderless_plugin_panes_are_never_split_targets() {
     let plugin_before = geom(&tab, TAB_BAR);
     let id = PaneId::Terminal(TerminalId::new(2));
     let pane = tab.build_pane(id, None, None, None).unwrap();
-    tab.add_tiled_pane(pane, id, true, None).unwrap();
+    tab.add_tiled_pane(pane, id, true, NewPaneFocus::Shown)
+        .unwrap();
     assert_eq!(geom(&tab, TAB_BAR), plugin_before);
     assert!(tab.get_tiled_panes().any(|(pane_id, _)| *pane_id == id));
 

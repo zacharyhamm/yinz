@@ -1,6 +1,6 @@
 use super::*;
 use yinz_test_support::Watched;
-use yinz_types::internal_ids::TabId;
+use yinz_types::internal_ids::{TabId, TabNumber};
 
 /// A plugin that has a pane is still the anchor: "near me" means beside it, and the fallback
 /// must not quietly take over the case it was not written for.
@@ -461,4 +461,148 @@ fn settled_query_and_pending_placement_have_distinct_writer_traffic() {
         "{messages:?}"
     );
     assert!(turn(&mut screen, &mut state, true).is_empty());
+}
+
+const STACK_TAB: TabId = TabId::new(0);
+const OTHER_TAB: TabId = TabId::new(1);
+const CLIENT: ClientId = ClientId::new(1);
+const TYPING_IN: PaneId = PaneId::Terminal(TerminalId::new(1));
+const NEW: PaneId = PaneId::Terminal(TerminalId::new(9));
+
+/// A tab with nothing but a stack of terminals 1 and 2, and the user in terminal 1. A new tiled
+/// pane has to join the stack.
+fn screen_with_only_a_stack(lists: bool) -> Screen {
+    let mut screen = create_new_screen(Size { cols: 80, rows: 20 }, false, false);
+    screen.core.stacked_pane_list.set(lists);
+    let (layout, _) = yinz_config::layout::from_str(
+        "layout { pane stacked=true { pane; pane; }; }",
+        "layout".into(),
+        None,
+        None,
+    )
+    .unwrap()
+    .new_tab();
+    screen
+        .new_tab(STACK_TAB, (vec![], vec![]), None, Some(CLIENT))
+        .unwrap();
+    screen
+        .apply_layout(
+            layout,
+            vec![],
+            vec![(TerminalId::new(1), None), (TerminalId::new(2), None)],
+            vec![],
+            HashMap::new(),
+            STACK_TAB,
+            true,
+            CLIENT,
+            None,
+        )
+        .unwrap();
+    let tab = screen.core.tabs.get_mut(&STACK_TAB).unwrap();
+    tab.focus_pane_with_id(TYPING_IN, false, false, CLIENT)
+        .unwrap();
+    tab.sync_stacked_pane_list_mode();
+    screen
+}
+
+/// Whether the content of the pane is on screen, not just its title in the stack.
+fn is_open(screen: &Screen, id: PaneId) -> bool {
+    let tab = &screen.core.tabs[&STACK_TAB];
+    let geom = tab.get_pane_with_id(id).unwrap().position_and_size();
+    // The open member of a stack list is an ordinary pane in the grid, and the others are hidden.
+    tab.has_non_suppressed_pane_with_pid(&id) && (!geom.is_stacked() || geom.is_expanded_in_stack())
+}
+
+/// Only a request that asks to leave the focus alone arrives closed in the stack in use. One that
+/// merely names no client, such as `--tab-id` or `--near-current-pane`, is there to be seen.
+#[test]
+fn a_new_pane_arrives_closed_in_the_stack_in_use_only_if_the_focus_is_to_be_left_alone() {
+    use ClientTabIndexOrPaneId as Target;
+    let missing = PaneId::Plugin(crate::PluginId::new(999));
+    for lists in [false, true] {
+        for (target, opens) in [
+            (Target::ClientId(CLIENT), true),
+            (Target::TabIndex(STACK_TAB), true),
+            (Target::TabIndexForClient(STACK_TAB, CLIENT), true),
+            (Target::PaneId(TYPING_IN), true),
+            (Target::PaneIdOrClient(TYPING_IN, CLIENT), true),
+            (Target::PaneIdOrClient(missing, CLIENT), true),
+            (Target::ClientIdNoFocus(CLIENT), false),
+            (Target::TabIndexNoFocus(STACK_TAB), false),
+            (Target::PaneIdNoFocus(TYPING_IN), false),
+        ] {
+            for placement in [
+                NewPanePlacement::default(),
+                NewPanePlacement::Tiled {
+                    direction: None,
+                    borderless: None,
+                },
+            ] {
+                let context = format!("{target:?}, {placement:?}, lists={lists}");
+                let mut screen = screen_with_only_a_stack(lists);
+                screen
+                    .place_new_pane(
+                        NEW,
+                        None,
+                        None,
+                        None,
+                        placement,
+                        false,
+                        target,
+                        None,
+                        false,
+                        &mut crate::screen::thread_main::PendingEvents::default(),
+                    )
+                    .unwrap();
+                let tab = screen.core.tabs.get_mut(&STACK_TAB).unwrap();
+                tab.sync_stacked_pane_list_mode();
+                let expected = if opens { NEW } else { TYPING_IN };
+                assert_eq!(tab.get_active_pane_id(CLIENT), Some(expected), "{context}");
+                assert_eq!(is_open(&screen, NEW), opens, "{context}");
+                assert_eq!(is_open(&screen, TYPING_IN), !opens, "{context}");
+            }
+        }
+    }
+}
+
+/// `pane-move-to-tab`, from the tab that the user is in or into it.
+#[test]
+fn a_pane_moved_to_a_tab_with_only_a_stack_is_open_there() {
+    for lists in [false, true] {
+        for user_is_in_the_stack in [false, true] {
+            let context = format!("lists={lists}, in the stack: {user_is_in_the_stack}");
+            let mut screen = screen_with_only_a_stack(lists);
+            new_tab(&mut screen, 9, OTHER_TAB);
+            // The tab that the pane leaves must not close with it.
+            let staying = PaneId::Terminal(TerminalId::new(8));
+            let other = screen.core.tabs.get_mut(&OTHER_TAB).unwrap();
+            other
+                .new_pane(
+                    staying,
+                    None,
+                    None,
+                    false,
+                    true,
+                    NewPanePlacement::default(),
+                    Some(CLIENT),
+                    None,
+                )
+                .unwrap();
+            if user_is_in_the_stack {
+                screen.go_to_tab(TabNumber::new(1), CLIENT).unwrap();
+                assert_eq!(screen.core.active_tab_ids[&CLIENT], STACK_TAB);
+            }
+            let outcome = screen
+                .break_multiple_panes_to_tab_with_id(vec![NEW], STACK_TAB, false, CLIENT)
+                .unwrap();
+            assert_eq!(outcome.moved, vec![NEW], "{context}");
+            if !user_is_in_the_stack {
+                screen.go_to_tab(TabNumber::new(1), CLIENT).unwrap();
+            }
+            let tab = screen.core.tabs.get_mut(&STACK_TAB).unwrap();
+            tab.sync_stacked_pane_list_mode();
+            assert_eq!(tab.get_active_pane_id(CLIENT), Some(NEW), "{context}");
+            assert!(is_open(&screen, NEW), "{context}");
+        }
+    }
 }

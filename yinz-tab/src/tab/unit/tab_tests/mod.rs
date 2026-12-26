@@ -1,7 +1,7 @@
 use super::test_tab::{test_tab_senders, TestTab, TEST_TAB_CLIENT};
 use super::{AcceptedPane, ExtractedPanePlacement, Tab};
 use crate::pty_writer::PtyWriteInstruction;
-use crate::{panes::PaneId, thread_bus::ThreadSenders, ClientId};
+use crate::{panes::NewPaneFocus, panes::PaneId, thread_bus::ThreadSenders, ClientId};
 use std::path::PathBuf;
 use yinz_bus::os_input_output::{
     ClientTransport, RemotePanes, ServerEnvironment, SupervisorThemeHooks, TerminalIo,

@@ -22,8 +22,8 @@ fn tab_with(layout: &str, display: Size, focused: u32) -> Tab {
     tab
 }
 
-/// Alt n opens a pane for a client, which starts from its active pane, and `yinz run` from
-/// outside opens one for none.
+/// Alt n opens a pane for a client, which starts from its active pane, and a request with
+/// `--no-focus` opens one for none.
 fn open(tab: &mut Tab, client: Option<ClientId>) {
     tab.new_pane(
         NEW,
@@ -100,7 +100,8 @@ fn a_tab_reports_room_only_if_a_pane_fits() {
     while tab.tiled_panes.has_room_for_new_pane(None) {
         let id = terminal(next);
         let pane = tab.build_pane(id, None, None, None).unwrap();
-        tab.add_tiled_pane(pane, id, false, None).unwrap();
+        tab.add_tiled_pane(pane, id, false, NewPaneFocus::Shown)
+            .unwrap();
         assert!(
             tab.tiled_panes.panes_contain(&id),
             "the tab has room for {id}, but hides it"
@@ -293,6 +294,15 @@ fn stack_of(tab: &mut Tab, member: PaneId) -> (PaneId, Vec<PaneId>) {
     (result, members)
 }
 
+/// The panes of a tab's only stack, which is still a classic one.
+fn stacked_panes(tab: &Tab) -> Vec<PaneId> {
+    tab.tiled_panes
+        .get_panes()
+        .filter(|(_, pane)| pane.position_and_size().is_stacked())
+        .map(|(id, _)| *id)
+        .collect()
+}
+
 /// `yinz action new-pane --no-focus`, while the user types in the stack that the pane has to join.
 #[test]
 fn a_pane_that_opens_for_no_client_leaves_the_focus_in_the_stack_it_joins() {
@@ -315,14 +325,10 @@ fn a_pane_that_opens_for_no_client_leaves_the_focus_in_the_stack_it_joins() {
                     // Alt n on a pane that cannot be divided makes the stack.
                     let id = terminal(200);
                     let pane = tab.build_pane(id, None, None, None).unwrap();
-                    tab.add_tiled_pane(pane, id, false, Some(CLIENT)).unwrap();
+                    tab.add_tiled_pane(pane, id, false, NewPaneFocus::Client(CLIENT))
+                        .unwrap();
                 }
-                let stack: Vec<_> = tab
-                    .tiled_panes
-                    .get_panes()
-                    .filter(|(_, pane)| pane.position_and_size().is_stacked())
-                    .map(|(id, _)| *id)
-                    .collect();
+                let stack = stacked_panes(&tab);
                 assert_eq!(stack.len(), 2, "{layout}");
                 let typing_in = stack[member];
                 let context = format!("{layout}, lists={lists}, typing in {typing_in}");
@@ -348,6 +354,170 @@ fn a_pane_that_opens_for_no_client_leaves_the_focus_in_the_stack_it_joins() {
                 tab.assert_invariants();
             }
         }
+    }
+}
+
+/// The ways to put a pane in a tab without naming a client, none of which asks to leave the focus
+/// alone.
+#[derive(Clone, Copy, Debug)]
+enum Request {
+    /// `new-pane --tab-id`.
+    InTab,
+    /// `new-pane --near-current-pane`.
+    NearPane,
+    /// A floating pane is embedded by its ID, with the focus on it or not.
+    Embed { focused: bool },
+    /// `pane-move-to-tab`.
+    Move,
+}
+
+const REQUESTS: [Request; 5] = [
+    Request::InTab,
+    Request::NearPane,
+    Request::Embed { focused: true },
+    Request::Embed { focused: false },
+    Request::Move,
+];
+
+impl Request {
+    fn open(self, tab: &mut Tab) {
+        match self {
+            Request::InTab => tab
+                .new_pane(
+                    NEW,
+                    None,
+                    None,
+                    false,
+                    true,
+                    NewPanePlacement::default(),
+                    None,
+                    None,
+                )
+                .unwrap(),
+            Request::NearPane => {
+                let (should_focus, leaves_focus_alone) = (false, false);
+                tab.new_pane_with_focus(
+                    NEW,
+                    None,
+                    None,
+                    false,
+                    should_focus,
+                    leaves_focus_alone,
+                    NewPanePlacement::default(),
+                    None,
+                    None,
+                )
+                .unwrap();
+            },
+            Request::Embed { focused } => {
+                let pane = tab.build_pane(NEW, None, None, None).unwrap();
+                tab.show_floating_panes();
+                tab.add_floating_pane(pane, NEW, None, focused, None)
+                    .unwrap();
+                if !focused {
+                    tab.hide_floating_panes();
+                }
+                if focused {
+                    assert_eq!(tab.get_active_pane_id(CLIENT), Some(NEW));
+                }
+                tab.toggle_pane_embed_or_floating_for_pane_id(NEW, None)
+                    .unwrap();
+                tab.hide_floating_panes();
+            },
+            Request::Move => {
+                let pane = tab.build_pane(NEW, None, None, None).unwrap();
+                assert!(matches!(
+                    tab.accept_extracted_pane(pane, ExtractedPanePlacement::Tiled),
+                    AcceptedPane::Accepted
+                ));
+            },
+        }
+    }
+}
+
+/// Without `--no-focus`, a pane that has to join the stack in use is the open one, and takes what
+/// the user types.
+#[test]
+fn a_pane_that_is_to_be_seen_opens_the_stack_it_joins() {
+    let wide = Size {
+        cols: 120,
+        rows: 26,
+    };
+    for request in REQUESTS {
+        for lists in [false, true] {
+            for (layout, display) in [
+                (STACK_BESIDE_SHORT_PANES, wide),
+                (ONLY_A_STACK, Size { cols: 80, rows: 24 }),
+            ] {
+                for member in [0, 1] {
+                    let mut tab = tab_with(layout, display, 0);
+                    let stack = stacked_panes(&tab);
+                    assert_eq!(stack.len(), 2, "{layout}");
+                    let typing_in = stack[member];
+                    let context =
+                        format!("{request:?} in {layout}, lists={lists}, typing in {typing_in}");
+                    tab.stacked_pane_list.set(lists);
+                    tab.sync_stacked_pane_list_mode();
+                    tab.focus_pane_with_id(typing_in, false, false, CLIENT)
+                        .unwrap();
+
+                    request.open(&mut tab);
+                    tab.sync_stacked_pane_list_mode();
+                    assert_eq!(tab.get_active_pane_id(CLIENT), Some(NEW), "{context}");
+                    let (open_pane, stack) = stack_of(&mut tab, NEW);
+                    assert_eq!(open_pane, NEW, "{context}");
+                    assert!(stack.contains(&typing_in), "{context}: {stack:?}");
+                    tab.assert_invariants();
+                }
+            }
+        }
+    }
+}
+
+/// The user is in another tab, and finds the new pane when they come back.
+#[test]
+fn a_pane_that_is_to_be_seen_is_open_when_a_client_comes_back_to_the_tab() {
+    for request in REQUESTS {
+        if matches!(request, Request::Embed { focused: true }) {
+            continue;
+        }
+        for lists in [false, true] {
+            let mut tab = tab_with(ONLY_A_STACK, Size { cols: 80, rows: 24 }, 0);
+            tab.stacked_pane_list.set(lists);
+            tab.sync_stacked_pane_list_mode();
+            let away = tab.drain_connected_clients(None);
+            request.open(&mut tab);
+            tab.sync_stacked_pane_list_mode();
+            assert_eq!(stack_of(&mut tab, NEW).0, NEW, "{request:?}, lists={lists}");
+            for (client, mode_info) in away {
+                tab.add_client(client, Some(mode_info)).unwrap();
+            }
+            tab.sync_stacked_pane_list_mode();
+            assert_eq!(stack_of(&mut tab, NEW).0, NEW, "{request:?}, lists={lists}");
+            assert_eq!(
+                tab.get_active_pane_id(CLIENT),
+                Some(NEW),
+                "{request:?}, lists={lists}"
+            );
+            tab.assert_invariants();
+        }
+    }
+}
+
+/// In a tab with room, the same requests leave the focus where it is and show the pane beside it.
+#[test]
+fn a_pane_that_is_to_be_seen_leaves_the_focus_if_a_pane_can_be_divided() {
+    for request in REQUESTS {
+        let mut tab = tab_with("layout { pane; }", Size { cols: 80, rows: 24 }, 0);
+        request.open(&mut tab);
+        assert_eq!(
+            tab.get_active_pane_id(CLIENT),
+            Some(terminal(0)),
+            "{request:?}"
+        );
+        assert!(!shape(&tab, NEW).2, "{request:?}");
+        assert!(!shape(&tab, terminal(0)).2, "{request:?}");
+        tab.assert_invariants();
     }
 }
 
@@ -495,7 +665,10 @@ fn the_check_for_room_agrees_with_the_insertion() {
                     }
                 }
                 let pane = tab.build_pane(NEW, None, None, None).unwrap();
-                let placed = tab.tiled_panes.insert_pane(NEW, pane, client).is_none();
+                let placed = tab
+                    .tiled_panes
+                    .insert_pane(NEW, pane, client.into())
+                    .is_none();
                 assert_eq!(room, placed, "{what}");
                 assert_eq!(tab.tiled_panes.panes_contain(&NEW), placed, "{what}");
                 answers.insert((client.is_some(), folded, room));
@@ -503,4 +676,50 @@ fn the_check_for_room_agrees_with_the_insertion() {
         }
     }
     assert_eq!(answers.len(), 8, "a kind of tab is missing: {answers:?}");
+}
+
+/// A swap layout with fewer places than panes puts the rest in its stack. The new pane is one of
+/// them, although the grid had room beside the active pane before.
+#[test]
+fn a_swap_layout_without_a_place_for_the_new_pane_opens_its_stack_on_it_only_if_it_is_to_be_seen() {
+    let layout = r#"layout {
+        pane stacked=true { pane; pane; }
+        swap_tiled_layout name="stack" { tab { pane stacked=true { pane; pane; }; }; }
+    }"#;
+    let display = Size { cols: 80, rows: 24 };
+    for (leaves_focus_alone, expected) in [(false, NEW), (true, terminal(0))] {
+        for lists in [false, true] {
+            let parsed =
+                yinz_config::layout::from_str(layout, "layout".into(), None, None).unwrap();
+            let mut tab = tab_with("layout { pane; pane; }", display, 0);
+            tab.swap_layouts = crate::tab::swap_layouts::SwapLayouts::new(
+                (
+                    parsed.swap_tiled_layouts.clone(),
+                    parsed.swap_floating_layouts.clone(),
+                ),
+                tab.display_area.clone(),
+            );
+            tab.auto_layout = true;
+            tab.stacked_pane_list.set(lists);
+            tab.new_pane_with_focus(
+                NEW,
+                None,
+                None,
+                false,
+                false,
+                leaves_focus_alone,
+                NewPanePlacement::default(),
+                None,
+                None,
+            )
+            .unwrap();
+            tab.sync_stacked_pane_list_mode();
+            let context = format!("leaves_focus_alone={leaves_focus_alone}, lists={lists}");
+            let (open_pane, members) = stack_of(&mut tab, NEW);
+            assert_eq!(members.len(), 3, "{context}");
+            assert_eq!(open_pane, expected, "{context}");
+            assert_eq!(tab.get_active_pane_id(CLIENT), Some(expected), "{context}");
+            tab.assert_invariants();
+        }
+    }
 }

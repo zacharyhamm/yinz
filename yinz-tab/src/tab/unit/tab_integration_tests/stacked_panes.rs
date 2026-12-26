@@ -3336,8 +3336,18 @@ fn a_pane_stacked_onto_an_existing_stack_is_inset_and_its_pty_resized() {
     let loose = PaneId::Terminal(crate::TerminalId::new(3));
     // The loose pane first and unfocused: a tiled pane opened while a stack member is
     // focused would join that stack.
-    tab.new_tiled_pane(loose, None, None, false, false, Some(client_id), None, None)
-        .unwrap();
+    tab.new_tiled_pane(
+        loose,
+        None,
+        None,
+        false,
+        false,
+        true,
+        Some(client_id),
+        None,
+        None,
+    )
+    .unwrap();
     tab.new_stacked_pane(
         member,
         None,

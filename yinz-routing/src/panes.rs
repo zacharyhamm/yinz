@@ -23,7 +23,9 @@ pub(super) fn new_pane_routing(
         } else {
             ClientTabIndexOrPaneId::TabIndex(tab_id)
         }
-    } else if let Some(pane_id) = pane_id.filter(|_| no_focus || near_current_pane) {
+    } else if let Some(pane_id) = pane_id.filter(|_| no_focus) {
+        ClientTabIndexOrPaneId::PaneIdNoFocus(pane_id)
+    } else if let Some(pane_id) = pane_id.filter(|_| near_current_pane) {
         ClientTabIndexOrPaneId::PaneId(pane_id)
     } else if no_focus {
         ClientTabIndexOrPaneId::ClientIdNoFocus(client_id)
@@ -276,7 +278,8 @@ pub(super) fn new_stacked_pane(
     // Stacked under the pane it was routed to, if it was routed to one.
     let pane_placement = NewPanePlacement::Stacked {
         pane_id_to_stack_under: match client_tab_index_or_paneid {
-            ClientTabIndexOrPaneId::PaneId(pane_id) => Some(pane_id),
+            ClientTabIndexOrPaneId::PaneId(pane_id)
+            | ClientTabIndexOrPaneId::PaneIdNoFocus(pane_id) => Some(pane_id),
             _ => None,
         },
         borderless: None,

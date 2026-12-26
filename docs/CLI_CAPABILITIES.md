@@ -110,6 +110,11 @@ columns into rows.
 - Otherwise the largest pane that can be divided is. If there is none, the new
   pane joins a stack that has room.
 
+A pane that joins the stack you are working in opens there, and the focus goes to
+it. This also holds with `--tab-id` and `--near-current-pane`, which otherwise leave
+the focus on your pane, and for a pane that is embedded by its ID or moved to the tab
+with `action pane-move-to-tab`.
+
 With `--no-focus`, a new pane that joins the stack you are working in does not open
 it. Your pane stays open and keeps the focus, and the new one is a closed member of
 the stack.
