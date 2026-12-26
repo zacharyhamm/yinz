@@ -1477,6 +1477,29 @@ fn command_palette_adopts_folders_from_the_root_and_both_project_pickers() {
 }
 
 #[test]
+fn command_palette_shows_the_adoption_name_and_defaults_at_60_columns() {
+    let mut yinz = TestRunner::new(yinz_integration_tests::Size {
+        cols: 60,
+        ..TERMINAL_SIZE
+    })
+    .with_config("load_plugins clear-defaults=true {}")
+    .with_layout(LayoutInfo::Stringified("layout { pane; }".into()))
+    .start();
+    let shell = yinz.expect_pty_spawn();
+    shell.output(PROMPT);
+    yinz.wait_until("shell ready", |s| s.contains("$"));
+    palette_query(&yinz, "Adopt existing project…");
+    yinz.wait_until("adoption defaults", |s| {
+        s.contains("registered name") && s.contains("folder name")
+    });
+    yinz.send_stdin(b"/projects/app\tapp-2");
+    yinz.wait_until("visible name before submission", |s| {
+        s.contains("Project name: app-2█")
+    });
+    yinz.quit();
+}
+
+#[test]
 fn command_palette_rejects_a_replaced_project_before_opening_a_terminal() {
     let parent = tempfile::tempdir().unwrap();
     let destination = parent.path().canonicalize().unwrap().join("new-app");

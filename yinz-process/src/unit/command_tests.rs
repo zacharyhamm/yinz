@@ -67,6 +67,31 @@ fn require_cwd_refuses_an_unavailable_directory_and_names_it() {
 }
 
 #[test]
+fn project_terminal_checks_the_directory_entered_after_preparation() {
+    use std::fs;
+    use yinz_types::input::command::ProjectDirectory;
+
+    let parent = tempfile::tempdir().unwrap();
+    let root = parent.path().canonicalize().unwrap().join("app");
+    fs::create_dir(&root).unwrap();
+    let mut prepared = prepare_command(&RunCommand {
+        command: "/usr/bin/true".into(),
+        cwd: Some(root.clone()),
+        require_cwd: true,
+        project_directory: Some(ProjectDirectory(fs::File::open(&root).unwrap().into())),
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(prepared.status().unwrap().success());
+    fs::rename(&root, parent.path().join("original")).unwrap();
+    fs::create_dir(&root).unwrap();
+    assert_eq!(
+        prepared.status().unwrap_err().raw_os_error(),
+        Some(libc::ESTALE)
+    );
+}
+
+#[test]
 fn agent_launchers_use_the_execution_hosts_binary_outside_path() {
     let root = tempfile::tempdir().unwrap();
     let host_bin = root.path().join("host yinz");

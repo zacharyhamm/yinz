@@ -344,7 +344,7 @@ pub(crate) fn execute(
                         }
                         .into(),
                         if adopt {
-                            "Project name (blank keeps registered name or uses folder name)"
+                            "Project name"
                         } else {
                             "Project name (default: folder name)"
                         }

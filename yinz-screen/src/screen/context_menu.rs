@@ -30,6 +30,7 @@ use yinz_types::internal_ids::PluginId;
 
 use yinz_runtime::errors::prelude::*;
 use yinz_types::input::actions::Action;
+use yinz_types::input::command::TerminalAction;
 use yinz_types::keys::KeyWithModifier;
 use yinz_types::mouse::{MouseEvent, MouseEventType};
 use yinz_types::pane_size::Viewport;
@@ -467,7 +468,7 @@ impl Screen {
         actions: Vec<Action>,
         client_id: ClientId,
         palette_tab: Option<(yinz_types::internal_ids::TabId, String)>,
-        default_shell: Option<yinz_types::input::command::TerminalAction>,
+        default_shell: Option<TerminalAction>,
     ) {
         let senders = self.core.bus.senders.clone();
         // `UserInput` calls this a terminal id, and the only other place the two are related -
@@ -611,7 +612,11 @@ impl Screen {
                         log::error!("overlay action '{name}' failed: {error}");
                         senders
                             .send_to_screen(ScreenInstruction::Notify(
-                                if palette_tab.is_some() {
+                                if matches!(&default_shell, Some(TerminalAction::RunCommand(cmd))
+                                    if cmd.project_directory.is_some())
+                                {
+                                    "Could not open terminal. Select the project again.".into()
+                                } else if palette_tab.is_some() {
                                     format!("{name}: action failed (see logs)")
                                 } else {
                                     format!("{name}: {error}")

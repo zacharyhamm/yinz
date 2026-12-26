@@ -534,7 +534,7 @@ fn palette_adopts_a_plain_folder_without_changing_files_or_replacing_projects() 
     let mut adopt = request(&root, AgentAction::AdoptProject { kind: None });
     let (reply, _) = run(&adopt, &data);
     assert!(
-        matches!(reply.unwrap(), AgentReply::Form { labels, .. } if labels[0].contains("current directory") && labels[1].contains("keeps registered name or uses folder name"))
+        matches!(reply.unwrap(), AgentReply::Form { labels, .. } if labels[0].contains("current directory") && labels[1] == "Project name")
     );
     for (path, name, error) in [
         (file.clone(), "", "folder"),

@@ -280,7 +280,7 @@ impl PtyHostHandle {
 ///
 /// Any failure leaves nothing behind: the half-started supervisor is killed and
 /// the caller is free to fall back to opening the pty in-process.
-pub fn spawn(params: SpawnParams<'_>) -> Result<PendingHost> {
+pub fn spawn(mut params: SpawnParams<'_>) -> Result<PendingHost> {
     let err_context = || {
         format!(
             "failed to start a pty-host for '{}'",
@@ -320,6 +320,7 @@ pub fn spawn(params: SpawnParams<'_>) -> Result<PendingHost> {
 
     let (child_pid, master, host_id, host_pid, control_socket) =
         handshake_and_spawn(&server_end, &params).with_context(err_context)?;
+    params.cmd.project_directory = None;
 
     // Back to blocking reads now the handshake is done; the reader thread should
     // sit on this socket indefinitely.
@@ -405,6 +406,12 @@ fn handshake_and_spawn(
         ));
     }
 
+    if let Some(directory) = &params.cmd.project_directory {
+        write_msg(&mut stream, &ServerToHostMsg::ProjectDirectory)
+            .context("announce project directory")?;
+        super::fdpass::send_fd(control, directory.0.as_raw_fd())
+            .context("send project directory")?;
+    }
     write_msg(
         &mut stream,
         &ServerToHostMsg::Spawn {
@@ -438,6 +445,13 @@ fn handshake_and_spawn(
                 command: params.cmd.command.to_string_lossy().to_string(),
             }
             .into()),
+            SpawnFailureKind::Other if params.cmd.project_directory.is_some() => {
+                Err(YinzError::PaneStartFailed {
+                    terminal_id: params.terminal_id,
+                    message,
+                }
+                .into())
+            },
             SpawnFailureKind::Other => Err(anyhow!("pty-host failed to spawn: {message}")),
         },
         other => Err(anyhow!("expected Spawned, got {other:?}")),

@@ -2269,6 +2269,7 @@ fn run_command_from_protobuf(
         remote_default_shell: cmd.remote_default_shell,
         target: pane_target_from_protobuf(cmd.target).ok()?,
         require_cwd: false,
+        project_directory: None,
     })
 }
 
@@ -6415,6 +6416,7 @@ impl TryFrom<crate::client_server_contract::client_server_contract::Run>
                     remote_default_shell: cmd.remote_default_shell,
                     target: pane_target_from_protobuf(cmd.target)?,
                     require_cwd: false,
+                    project_directory: None,
                 },
             )),
             RunType::EditFile(edit) => Ok(yinz_types::input::layout::Run::EditFile(

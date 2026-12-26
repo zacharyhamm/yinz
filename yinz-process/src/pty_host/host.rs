@@ -358,9 +358,19 @@ pub fn serve(mut control: UnixStream, config: ServeConfig) -> Result<()> {
     }
 
     // --- initial spawn ---
-    let spawn: ServerToHostMsg = read_msg(&mut control)
+    let mut spawn: ServerToHostMsg = read_msg(&mut control)
         .context("failed to read Spawn")?
         .ok_or_else(|| anyhow!("control channel closed before Spawn"))?;
+    let mut project_directory = None;
+    if matches!(spawn, ServerToHostMsg::ProjectDirectory) {
+        let fd = super::fdpass::recv_fd(&control).context("receive project directory")?;
+        project_directory = Some(yinz_types::input::command::ProjectDirectory(
+            std::fs::File::from(fd).into(),
+        ));
+        spawn = read_msg(&mut control)
+            .context("read project Spawn")?
+            .context("control channel closed before project Spawn")?;
+    }
     let ServerToHostMsg::Spawn {
         terminal_id,
         session_name,
@@ -403,6 +413,7 @@ pub fn serve(mut control: UnixStream, config: ServeConfig) -> Result<()> {
 
     // Spawn starts a new run; an adopted command may still carry its previous palette.
     ctx.cmd.agent_theme = None;
+    ctx.cmd.project_directory = project_directory;
     let mut env = env;
     env.push(("YINZ_AGENT_THEME_REF".into(), ctx.host_id.to_string()));
     match start_session(
@@ -425,6 +436,7 @@ pub fn serve(mut control: UnixStream, config: ServeConfig) -> Result<()> {
         &wake_tx,
     ) {
         Ok(session) => {
+            ctx.cmd.project_directory = None;
             let child_pid = session.child_pid;
             ctx.session = Some(session);
             write_msg(&mut control, &HostToServerMsg::Spawned { child_pid })
@@ -798,7 +810,9 @@ fn handle_server_msg(
             }
             Ok(ControlOutcome::Continue)
         },
-        ServerToHostMsg::Hello { .. } | ServerToHostMsg::Spawn { .. } => {
+        ServerToHostMsg::Hello { .. }
+        | ServerToHostMsg::ProjectDirectory
+        | ServerToHostMsg::Spawn { .. } => {
             log::warn!("pty-host {} got a duplicate handshake message", ctx.host_id);
             Ok(ControlOutcome::Continue)
         },

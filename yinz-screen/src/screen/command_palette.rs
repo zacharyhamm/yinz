@@ -17,7 +17,7 @@ use yinz_runtime::errors::prelude::*;
 use yinz_types::data::{InputMode, KeybindsVec, NewPanePlacement, PaneId, PaneInfo};
 use yinz_types::geometry::Direction;
 use yinz_types::input::actions::Action;
-use yinz_types::input::command::{RunCommandAction, TerminalAction};
+use yinz_types::input::command::{ProjectDirectory, RunCommand, RunCommandAction, TerminalAction};
 use yinz_types::input::keybinds::shortcut_for_action;
 use yinz_types::internal_ids::{SessionName, TabId, TabNumber};
 use yinz_types::keys::KeyWithModifier;
@@ -1943,7 +1943,11 @@ impl Screen {
     }
 
     /// Opens a local shell in a registered project, whatever the palette was opened from.
-    pub(super) fn open_palette_terminal(&mut self, client: ClientId, cwd: std::path::PathBuf) {
+    pub(super) fn open_palette_terminal(
+        &mut self,
+        client: ClientId,
+        project: yinz_bus::command_palette::SavedProject,
+    ) {
         let Some(state) = self.palette.command_palettes.get(&client) else {
             return;
         };
@@ -1963,7 +1967,8 @@ impl Screen {
             return;
         }
         // Route as the shell for this one action so RunCommandAction cannot drop require_cwd.
-        let mut command = yinz_types::input::command::RunCommand::from(self.shell_command_in(cwd));
+        let mut command = RunCommand::from(self.shell_command_in(project.root));
+        command.project_directory = Some(ProjectDirectory(project.directory));
         command.target = yinz_types::command::PaneTarget::Local;
         command.require_cwd = true;
         self.close_command_palette(client);

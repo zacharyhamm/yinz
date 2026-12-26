@@ -102,7 +102,21 @@ pub struct RunCommand {
     /// directory inherited from the session. Applies to one launch; saved layouts drop it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub require_cwd: bool,
+    /// Only for the initial local launch. The PTY host receives the descriptor separately.
+    #[serde(skip)]
+    pub project_directory: Option<ProjectDirectory>,
 }
+
+#[derive(Clone, Debug)]
+pub struct ProjectDirectory(pub std::sync::Arc<std::fs::File>);
+
+impl PartialEq for ProjectDirectory {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for ProjectDirectory {}
 
 impl std::fmt::Debug for RunCommand {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -205,6 +219,7 @@ impl From<RunCommandAction> for RunCommand {
             target: action.target,
             remote_default_shell: action.remote_default_shell,
             require_cwd: false,
+            project_directory: None,
         }
     }
 }

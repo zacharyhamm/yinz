@@ -45,6 +45,9 @@ pub enum ServerToHostMsg {
         protocol_version: u32,
         yinz_version: String,
     },
+    /// A directory descriptor follows, then Spawn. Older hosts must reject this
+    /// handshake so the server falls back to checking the directory in-process.
+    ProjectDirectory,
     Spawn {
         terminal_id: u32,
         session_name: Option<SessionName>,

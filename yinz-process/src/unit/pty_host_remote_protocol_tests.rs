@@ -32,6 +32,7 @@ fn sample_run_command() -> RunCommand {
         target: Default::default(),
         remote_default_shell: false,
         require_cwd: false,
+        project_directory: None,
     }
 }
 

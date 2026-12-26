@@ -94,6 +94,23 @@ pub fn prepare_command(cmd: &RunCommand) -> Result<std::process::Command> {
             );
         }
     }
+    if let Some(directory) = &cmd.project_directory {
+        use nix::sys::stat::{fstat, stat};
+        use std::os::unix::process::CommandExt;
+
+        let directory = directory.0.clone();
+        // SAFETY: after chdir, use only async-signal-safe syscalls and return errno on failure.
+        unsafe {
+            command.pre_exec(move || {
+                let expected = fstat(&*directory)?;
+                let actual = stat(c".")?;
+                if (actual.st_dev, actual.st_ino) != (expected.st_dev, expected.st_ino) {
+                    return Err(std::io::Error::from_raw_os_error(libc::ESTALE));
+                }
+                Ok(())
+            });
+        }
+    }
     Ok(command)
 }
 

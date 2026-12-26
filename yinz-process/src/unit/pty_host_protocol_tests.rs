@@ -22,6 +22,7 @@ fn sample_run_command() -> RunCommand {
         target: Default::default(),
         remote_default_shell: false,
         require_cwd: false,
+        project_directory: None,
     }
 }
 
@@ -32,6 +33,7 @@ fn framed_messages_round_trip() {
             protocol_version: PROTOCOL_VERSION,
             yinz_version: yinz_runtime::consts::VERSION.to_owned(),
         },
+        ServerToHostMsg::ProjectDirectory,
         ServerToHostMsg::Spawn {
             job_control: true,
             terminal_id: 7,
@@ -265,6 +267,7 @@ fn run_commands(tc: &hegel::TestCase) -> RunCommand {
         target: Default::default(),
         remote_default_shell: false,
         require_cwd: false,
+        project_directory: None,
     }
 }
 
@@ -751,6 +754,7 @@ fn a_full_ring_fits_in_one_frame() {
             target: Default::default(),
             remote_default_shell: false,
             require_cwd: false,
+            project_directory: None,
         },
         status: HostStatus {
             supports_relabel: true,

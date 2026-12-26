@@ -189,6 +189,7 @@ fn sh(script: &str) -> RunCommand {
         target: Default::default(),
         remote_default_shell: false,
         require_cwd: false,
+        project_directory: None,
     }
 }
 
@@ -1051,6 +1052,7 @@ fn a_missing_command_is_reported_rather_than_panicking() {
             target: Default::default(),
             remote_default_shell: false,
             require_cwd: false,
+            project_directory: None,
         },
         termios: None,
         initial_size: None,

@@ -5353,6 +5353,48 @@ fn local_commands_wait_for_placement_and_ignore_stale_or_invalid_acknowledgments
 }
 
 #[test]
+fn project_terminal_rejects_replacement_during_placement() {
+    use std::fs;
+    use yinz_types::input::command::ProjectDirectory;
+
+    let parent = tempfile::tempdir().unwrap();
+    let root = parent.path().canonicalize().unwrap().join("project");
+    fs::create_dir(&root).unwrap();
+    let command = RunCommand {
+        command: "/bin/sh".into(),
+        cwd: Some(root.clone()),
+        require_cwd: true,
+        project_directory: Some(ProjectDirectory(fs::File::open(&root).unwrap().into())),
+        ..Default::default()
+    };
+    let os = MockOsApi::new();
+    let (mut pty, _, screen) = make_pty_with_screen_receiver(os.clone());
+    let (tx, rx) = channels::unbounded();
+    pty.bus.senders.to_pty = Some(SenderWithContext::new(tx));
+    pty.spawn_pane(
+        Some(TerminalAction::RunCommand(command.clone())),
+        in_place_spawn(Some(command), None),
+    )
+    .unwrap();
+    assert_eq!(pty.awaiting_placement.len(), 1);
+    fs::rename(&root, parent.path().join("original")).unwrap();
+    fs::create_dir(&root).unwrap();
+    place_launches(&mut pty);
+    let (event, _) = rx.recv_timeout(Duration::from_secs(30)).unwrap();
+    let PtyInstruction::SpawnResolved(PendingSpawn::Terminal(pending, spawned)) = event else {
+        panic!("expected terminal result");
+    };
+    assert!(spawned
+        .as_ref()
+        .is_err_and(|error| error.to_string().contains("Project folder changed")));
+    pty.handle_terminal_spawned(pending, spawned).unwrap();
+    assert!(os.resolved_spawns.lock().unwrap().is_empty());
+    assert!(screen
+        .try_iter()
+        .any(|(event, _)| matches!(event, ScreenInstruction::ClosePane(..))));
+}
+
+#[test]
 fn rejected_or_zero_sized_placement_cancels_a_local_launch() {
     for placement in [
         None,

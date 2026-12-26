@@ -178,7 +178,7 @@ fn wait_reporting_stops(
 
 fn handle_openpty(
     open_pty_res: OpenptyResult,
-    cmd: RunCommand,
+    mut cmd: RunCommand,
     quit_cb: Box<dyn Fn(PaneId, Option<i32>, RunCommand) + Send>,
     child_state_cb: Option<ChildStateCb>,
     terminal_id: TerminalId,
@@ -228,6 +228,7 @@ fn handle_openpty(
             .with_context(|| err_context(&cmd))?
     };
 
+    cmd.project_directory = None;
     let child_id = ProcessId::new(child.id());
     thread::spawn(move || {
         // `Child::wait` is `waitpid` without `WUNTRACED`, so it cannot tell a

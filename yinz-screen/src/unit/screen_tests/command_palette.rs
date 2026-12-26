@@ -10254,6 +10254,7 @@ fn created_project_choices_replace_the_form_and_open_a_local_terminal() {
     assert_eq!(project.name, "new-app");
     assert!(Arc::ptr_eq(&project.directory, &directory));
     assert!(commands.is_empty());
+    let notifications = palette_actions_receiver(&mut screen);
     screen.plugin_palette_instruction(Instruction::AgentReply {
         client: CLIENT,
         opening: request.opening,
@@ -10261,14 +10262,34 @@ fn created_project_choices_replace_the_form_and_open_a_local_terminal() {
         reply: Ok(AgentReply::OpenTerminal(project)),
     });
     assert!(screen.palette.command_palettes.is_empty());
-    let yinz_bus::pty::PtyInstruction::SpawnTerminal(Some(TerminalAction::RunCommand(command)), ..) =
-        commands.recv_timeout(Duration::from_secs(5)).unwrap().0
+    let yinz_bus::pty::PtyInstruction::SpawnTerminal(
+        Some(TerminalAction::RunCommand(command)),
+        ..,
+        Some(mut completion),
+        _,
+    ) = commands.recv_timeout(Duration::from_secs(5)).unwrap().0
     else {
         panic!("expected a shell");
     };
     assert!(command.require_cwd);
+    assert!(Arc::ptr_eq(
+        &command.project_directory.unwrap().0,
+        &directory
+    ));
     assert_eq!(command.cwd, Some(root));
     assert_eq!(command.target, PaneTarget::Local);
+    completion.set_error_message("Project folder changed".into());
+    drop(completion);
+    loop {
+        if let ScreenInstruction::Notify(message, ..) = notifications
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .0
+        {
+            assert!(message.contains("Select the project again"), "{message}");
+            break;
+        }
+    }
 }
 
 #[test]

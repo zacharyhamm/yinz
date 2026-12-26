@@ -700,9 +700,7 @@ impl Screen {
                 state.agents.submitted = None;
                 show_choices(state, step, title, choices);
             },
-            Ok(AgentReply::OpenTerminal(project)) => {
-                self.open_palette_terminal(client, project.root)
-            },
+            Ok(AgentReply::OpenTerminal(project)) => self.open_palette_terminal(client, project),
             Ok(AgentReply::ProjectSaved(project)) => {
                 let name = &project.name;
                 state.agents.submitted = None;
@@ -737,6 +735,11 @@ impl Screen {
             }) => {
                 state.agents.submitted = None;
                 state.widget.push_view(FIRST_VIEW + step, title.clone());
+                if matches!(action, AgentAction::AdoptProject { .. }) {
+                    state.widget.set_description(
+                        "Leave the name blank to keep the registered name. For an unregistered project, Yinz uses the folder name.".into(),
+                    );
+                }
                 let id = format!("native-agent:{step}:form");
                 state.agents.actions.insert(id.clone(), action.clone());
                 state.widget.open_form(Form::new(

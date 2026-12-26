@@ -3205,6 +3205,7 @@ fn test_client_messages() {
                     target: Default::default(),
                     remote_default_shell: false,
                     require_cwd: false,
+                    project_directory: None,
                 })),
                 ..Default::default()
             }),
@@ -3243,6 +3244,7 @@ fn test_client_messages() {
                     target: Default::default(),
                     remote_default_shell: false,
                     require_cwd: false,
+                    project_directory: None,
                 })),
                 ..Default::default()
             }),

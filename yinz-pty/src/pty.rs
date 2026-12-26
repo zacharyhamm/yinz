@@ -391,6 +391,17 @@ fn spawn_placed_terminal(
                 "pane closed before command startup"
             );
             if let TerminalAction::RunCommand(command) = &terminal_action {
+                if let Some(directory) = &command.project_directory {
+                    use std::os::unix::fs::MetadataExt;
+                    let expected = directory.0.metadata().context("inspect selected project")?;
+                    let cwd = command.cwd.as_ref().context("missing project path")?;
+                    anyhow::ensure!(
+                        cwd.symlink_metadata()
+                            .is_ok_and(|current| current.dev() == expected.dev()
+                                && current.ino() == expected.ino()),
+                        "Project folder changed. Select the project again."
+                    );
+                }
                 send_remote_status(
                     senders,
                     pending.terminal_id,
@@ -1078,9 +1089,12 @@ impl Pty {
 
     fn handle_terminal_spawned(
         &mut self,
-        pending: PendingTerminalSpawn,
+        mut pending: PendingTerminalSpawn,
         spawned: Result<SpawnedTerminal>,
     ) -> Result<()> {
+        if let TerminalAction::RunCommand(command) = &mut pending.terminal_action {
+            command.project_directory = None;
+        }
         let terminal_id = pending.terminal_id;
         if let Some(gate) = self.bus.senders.launches.gate(terminal_id) {
             if spawned.as_ref().err().is_some_and(|error| {
@@ -1623,6 +1637,9 @@ impl Pty {
             // its process is running. The action retains both plugin reply targets.
             pending.run_command = None;
             pending.open_file_payload = None;
+            if let Some(Run::Command(command)) = &mut pending.invoked_with {
+                command.project_directory = None;
+            }
         }
         if wait_for_start && let Some(completion) = pending.completion_tx.take() {
             let (placement, startup) = completion.split_for_startup();

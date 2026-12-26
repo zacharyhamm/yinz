@@ -344,11 +344,7 @@ fn a_process_that_is_still_running_leaves_shutdown_unconfirmed() {
     );
 }
 
-#[test]
-fn both_local_pane_paths_use_current_session_without_mutating_parent_environment() {
-    let inherited_name = std::env::var_os("YINZ_SESSION_NAME");
-    let inherited_yinz = std::env::var_os("YINZ");
-    let dir = tempfile::tempdir().unwrap();
+fn test_supervisor(dir: &tempfile::TempDir) -> PathBuf {
     let supervisor = dir.path().join("supervisor");
     let exe = std::env::current_exe().unwrap();
     yinz_test_support::write_warm_script(&supervisor, &format!(
@@ -356,6 +352,68 @@ fn both_local_pane_paths_use_current_session_without_mutating_parent_environment
         dir.path().join("sock").display(),
         exe.display().to_string().replace('\'', "'\"'\"'")
     ));
+    supervisor
+}
+
+#[test]
+fn project_terminal_rejects_a_changed_folder_on_both_local_backends() {
+    use yinz_types::input::command::ProjectDirectory;
+
+    let dir = tempfile::tempdir().unwrap();
+    let supervisor = test_supervisor(&dir);
+    let root = dir.path().canonicalize().unwrap();
+    let other = root.join("replacement");
+    std::fs::create_dir(&other).unwrap();
+    let selected = Arc::new(File::open(&root).unwrap());
+    for detachable in [false, true] {
+        let mut backend = UnixPtyBackend::with_termios(None).unwrap();
+        backend.host_bin = Some(supervisor.clone());
+        backend.pty_host_enabled.store(detachable, Ordering::SeqCst);
+        let id = TerminalId::new(0);
+        let launch = |cwd| {
+            backend.spawn_terminal(
+                RunCommand {
+                    command: "/usr/bin/true".into(),
+                    cwd: Some(cwd),
+                    require_cwd: true,
+                    project_directory: Some(ProjectDirectory(selected.clone())),
+                    ..Default::default()
+                },
+                Box::new(|_, _, _| {}),
+                id,
+                None,
+            )
+        };
+        let Err(error) = launch(other.clone()) else {
+            panic!("started in an unrelated folder");
+        };
+        assert!(
+            matches!(
+                error.downcast_ref::<YinzError>(),
+                Some(YinzError::PaneStartFailed { .. })
+            ),
+            "{error:#}"
+        );
+        backend.clear_terminal_id(id).unwrap();
+        let (_reader, _) = launch(root.clone()).unwrap();
+        assert_eq!(
+            backend
+                .terminal_id_to_host
+                .lock()
+                .unwrap()
+                .contains_key(&id),
+            detachable
+        );
+        backend.clear_terminal_id(id).unwrap();
+    }
+}
+
+#[test]
+fn both_local_pane_paths_use_current_session_without_mutating_parent_environment() {
+    let inherited_name = std::env::var_os("YINZ_SESSION_NAME");
+    let inherited_yinz = std::env::var_os("YINZ");
+    let dir = tempfile::tempdir().unwrap();
+    let supervisor = test_supervisor(&dir);
     let data_dir = dir.path().join("data");
     for (detachable, configured) in [(false, false), (false, true), (true, false), (true, true)] {
         let mut backend = UnixPtyBackend::with_termios(None).unwrap();
