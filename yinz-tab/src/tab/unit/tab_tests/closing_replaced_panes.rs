@@ -314,6 +314,63 @@ fn two_panes_behind_one_stand_in_both_come_back() {
     assert_eq!(shown, [terminal(1), terminal(5)]);
 }
 
+/// As above, but the stand-in exits as a hidden member of a stack list, where only one of the two
+/// can take its place.
+#[test]
+fn two_panes_behind_a_hidden_stack_member_both_come_back() {
+    for lent in [ReplacedPane::Suppress, ReplacedPane::Lend] {
+        let mut tab = create_new_tab(SIZE, true);
+        let [shell, stand_in, front, other_shell, moved, open] =
+            [1, 101, 102, 103, 104, 105].map(terminal);
+        stack_list(&mut tab, shell, &[open], shell);
+        replace(&mut tab, shell, stand_in, lent);
+        replace(&mut tab, stand_in, front, ReplacedPane::Suppress);
+        tab.new_pane(
+            other_shell,
+            None,
+            None,
+            false,
+            true,
+            NewPanePlacement::Floating(None),
+            Some(CLIENT),
+            None,
+        )
+        .unwrap();
+        replace(&mut tab, other_shell, moved, lent);
+        let pane = tab.extract_pane(moved, true).unwrap();
+        tab.close_pane_and_replace_with_other_pane(front, pane, None);
+        for hidden in [shell, other_shell] {
+            let link = tab.suppressed_panes[&hidden].restored_by.unwrap();
+            assert_eq!(link.pane_id, stand_in, "{hidden}");
+        }
+
+        tab.focus_pane_with_id(open, false, false, CLIENT).unwrap();
+        for exits in [moved, stand_in] {
+            assert!(tab.pane_is_hidden_stack_list_member(&exits));
+            tab.close_pane(exits, false, Some(0));
+            for (id, hidden) in &tab.suppressed_panes {
+                if let Some(link) = hidden.restored_by {
+                    assert!(
+                        tab.has_pane_with_pid(&link.pane_id),
+                        "{id} waits for {}, which is gone",
+                        link.pane_id
+                    );
+                }
+            }
+            tab.assert_invariants();
+        }
+
+        let mut shown = vec![];
+        for _ in 0..2 {
+            tab.close_pane(tab.get_active_pane_id(CLIENT).unwrap(), false, Some(0));
+            shown.extend(tab.get_active_pane_id(CLIENT));
+            tab.assert_invariants();
+        }
+        shown.sort_unstable();
+        assert_eq!(shown, [shell, other_shell], "{lent:?}");
+    }
+}
+
 /// A layout of one pane with a command that none of the panes here runs, so that none of them is
 /// taken for it.
 fn layout_of_a_new_pane() -> TiledPaneLayout {

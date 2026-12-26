@@ -242,7 +242,7 @@ impl Tab {
 
     /// Let every pane that waits for `old` wait for `new`. Only a pane that would then wait for
     /// itself keeps its link.
-    fn move_restoration_links(&mut self, old: PaneId, new: PaneId) {
+    pub(super) fn move_restoration_links(&mut self, old: PaneId, new: PaneId) {
         for (id, hidden) in &mut self.suppressed_panes {
             if let Some(stand_in) = &mut hidden.restored_by
                 && stand_in.pane_id == old
@@ -871,11 +871,20 @@ impl Tab {
         } else if let Some(placement) = self.placement_to_embed(pane_id, None)
             && let Some(mut entry) = self.suppressed_panes.remove(&pane_id)
         {
+            let in_grid = matches!(placement, TiledPlacement::Grid { .. });
             match self.apply_tiled_placement(entry.pane, pane_id, placement, None, false) {
                 Ok(Some(mut pane)) => {
                     self.retain_pane_tabs_transfer(&mut pane);
                     entry.pane = pane;
                     self.suppressed_panes.insert(pane_id, entry);
+                },
+                // The pane was asked for, so a stack that took it opens on it.
+                Ok(None) if in_grid => {
+                    if !self.make_hidden_stack_list_member_visible(pane_id)
+                        && self.pane_is_stacked(pane_id)
+                    {
+                        self.tiled_panes.expand_pane_in_stack(pane_id);
+                    }
                 },
                 Ok(None) => {},
                 Err(error) => Err::<(), _>(error).non_fatal(),

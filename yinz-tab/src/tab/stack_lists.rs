@@ -473,13 +473,14 @@ impl Tab {
         } else {
             // A member with something suppressed behind it hands its place in the
             // list to that pane rather than taking it down with it - the member was
-            // only ever standing in for it.
+            // only ever standing in for it. Any other pane behind the member waits for that one.
             let substitute_member = self.hidden_behind(id);
             let removed = self.suppressed_panes.remove(&id).map(|s| s.pane);
             if let Some(substitute_member) = substitute_member
                 && let Some(suppressed) = self.suppressed_panes.get_mut(&substitute_member)
             {
                 suppressed.restored_by = None;
+                self.move_restoration_links(id, substitute_member);
             }
             self.stack_list_of_member.remove(&id);
             self.tiled_panes.clear_reserved_top_rows(&id);

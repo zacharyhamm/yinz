@@ -265,6 +265,147 @@ fn a_stack_made_from_a_pane_of_fixed_height_keeps_that_height() {
     }
 }
 
+/// Three panes too short to divide, in a column of fixed width, beside a stack of two.
+const STACK_BESIDE_SHORT_PANES: &str = r#"layout {
+    pane split_direction="vertical" {
+        pane size=30 { pane; pane; pane; }
+        pane stacked=true { pane; pane; }
+    }
+}"#;
+const ONLY_A_STACK: &str = "layout { pane stacked=true { pane; pane; }; }";
+
+/// The open pane of the stack that `member` is in, and all of its panes, for a classic stack and
+/// for a stack list.
+fn stack_of(tab: &mut Tab, member: PaneId) -> (PaneId, Vec<PaneId>) {
+    if let Some(list) = tab
+        .stack_list_id_of_member(&member)
+        .map(|id| &tab.stack_lists[&id])
+    {
+        return (list.visible, list.members.clone());
+    }
+    let members = tab.tiled_panes.pane_ids_in_stack_of_pane_id(&member);
+    let mut open = members.iter().copied().filter(|id| {
+        let pane = tab.tiled_panes.get_pane(*id).unwrap();
+        pane.position_and_size().is_expanded_in_stack()
+    });
+    let result = open.next().expect("no pane of the stack is open");
+    assert_eq!(open.next(), None);
+    (result, members)
+}
+
+/// `yinz action new-pane --no-focus`, while the user types in the stack that the pane has to join.
+#[test]
+fn a_pane_that_opens_for_no_client_leaves_the_focus_in_the_stack_it_joins() {
+    let (wide, small) = (
+        Size {
+            cols: 120,
+            rows: 26,
+        },
+        Size { cols: 80, rows: 24 },
+    );
+    for lists in [false, true] {
+        for (layout, display) in [
+            (STACK_BESIDE_SHORT_PANES, wide),
+            (FOUR_FIXED_PANES, small),
+            (ONLY_A_STACK, small),
+        ] {
+            for member in [0, 1] {
+                let mut tab = tab_with(layout, display, 0);
+                if layout == FOUR_FIXED_PANES {
+                    // Alt n on a pane that cannot be divided makes the stack.
+                    let id = terminal(200);
+                    let pane = tab.build_pane(id, None, None, None).unwrap();
+                    tab.add_tiled_pane(pane, id, false, Some(CLIENT)).unwrap();
+                }
+                let stack: Vec<_> = tab
+                    .tiled_panes
+                    .get_panes()
+                    .filter(|(_, pane)| pane.position_and_size().is_stacked())
+                    .map(|(id, _)| *id)
+                    .collect();
+                assert_eq!(stack.len(), 2, "{layout}");
+                let typing_in = stack[member];
+                let context = format!("{layout}, lists={lists}, typing in {typing_in}");
+                tab.stacked_pane_list.set(lists);
+                tab.sync_stacked_pane_list_mode();
+                tab.focus_pane_with_id(typing_in, false, false, CLIENT)
+                    .unwrap();
+
+                open(&mut tab, None);
+                // As every render does.
+                tab.sync_stacked_pane_list_mode();
+                assert_eq!(tab.get_active_pane_id(CLIENT), Some(typing_in), "{context}");
+                let (open_pane, members) = stack_of(&mut tab, typing_in);
+                assert_eq!(open_pane, typing_in, "{context}");
+                assert!(members.contains(&NEW), "{context}: {members:?}");
+                assert_eq!(tab.pane_is_hidden_stack_list_member(&NEW), lists);
+                tab.assert_invariants();
+
+                // The user can go to it.
+                tab.focus_pane_with_id(NEW, false, false, CLIENT).unwrap();
+                assert_eq!(tab.get_active_pane_id(CLIENT), Some(NEW), "{context}");
+                assert_eq!(stack_of(&mut tab, NEW).0, NEW, "{context}");
+                tab.assert_invariants();
+            }
+        }
+    }
+}
+
+/// The user went to another tab, which remembers the pane they will come back to.
+#[test]
+fn a_pane_that_opens_for_no_client_leaves_the_focus_of_a_client_in_another_tab() {
+    for lists in [false, true] {
+        let mut tab = tab_with(ONLY_A_STACK, Size { cols: 80, rows: 24 }, 0);
+        tab.stacked_pane_list.set(lists);
+        tab.sync_stacked_pane_list_mode();
+        let away = tab.drain_connected_clients(None);
+        open(&mut tab, None);
+        tab.sync_stacked_pane_list_mode();
+        assert_eq!(stack_of(&mut tab, terminal(0)).0, terminal(0));
+        for (client, mode_info) in away {
+            tab.add_client(client, Some(mode_info)).unwrap();
+        }
+        assert_eq!(tab.get_active_pane_id(CLIENT), Some(terminal(0)));
+        assert_eq!(stack_of(&mut tab, NEW).0, terminal(0), "lists={lists}");
+        tab.assert_invariants();
+    }
+}
+
+#[test]
+fn a_pane_that_opens_for_no_client_is_on_top_of_a_stack_that_nobody_types_in() {
+    let display = Size {
+        cols: 120,
+        rows: 26,
+    };
+    for lists in [false, true] {
+        let mut tab = tab_with(STACK_BESIDE_SHORT_PANES, display, 0);
+        tab.stacked_pane_list.set(lists);
+        tab.sync_stacked_pane_list_mode();
+        open(&mut tab, None);
+        tab.sync_stacked_pane_list_mode();
+        assert_eq!(tab.get_active_pane_id(CLIENT), Some(terminal(0)));
+        assert_eq!(stack_of(&mut tab, NEW).0, NEW, "lists={lists}");
+        tab.assert_invariants();
+    }
+}
+
+/// A plugin that shows a hidden pane asks to see it, so the stack that takes it opens on it.
+#[test]
+fn a_hidden_pane_that_is_shown_opens_the_stack_it_joins() {
+    for lists in [false, true] {
+        let mut tab = tab_with(ONLY_A_STACK, Size { cols: 80, rows: 24 }, 0);
+        tab.stacked_pane_list.set(lists);
+        tab.sync_stacked_pane_list_mode();
+        let pane = tab.build_pane(NEW, None, None, None).unwrap();
+        tab.park_new_pane(pane).unwrap();
+        tab.unsuppress_or_expand_pane(NEW, false);
+        tab.sync_stacked_pane_list_mode();
+        assert_eq!(stack_of(&mut tab, terminal(0)).0, NEW, "lists={lists}");
+        assert!(tab.has_non_suppressed_pane_with_pid(&NEW));
+        tab.assert_invariants();
+    }
+}
+
 /// Whether a pane that no stack holds could be divided above the smallest size of a terminal,
 /// read from the geometry alone.
 fn a_pane_can_be_divided(tab: &Tab) -> bool {

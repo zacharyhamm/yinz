@@ -718,7 +718,13 @@ impl TiledPanes {
                     Ok(new_pane_geom) => {
                         pane.set_geom(new_pane_geom);
                         self.add_pane_with_existing_geom(pane_id, pane);
-                        self.expand_pane_in_stack(pane_id);
+                        // Only a client that opens a pane is taken to it. Clients in the stack of a
+                        // pane that opens for nobody keep theirs open, and the new one is collapsed.
+                        let focused = match client_id {
+                            Some(_) => None,
+                            None => self.focused_pane_in_stack_of(&pane_id),
+                        };
+                        self.expand_pane_in_stack(focused.unwrap_or(pane_id));
                         None
                     },
                     Err(error) => {
@@ -729,6 +735,23 @@ impl TiledPanes {
             },
             None => Some(pane),
         }
+    }
+    /// The pane that is focused in the stack of `pane_id`. A client that looks at this tab goes
+    /// before one that is away and only has its place here remembered.
+    fn focused_pane_in_stack_of(&mut self, pane_id: &PaneId) -> Option<PaneId> {
+        let members = self.pane_ids_in_stack_of_pane_id(pane_id);
+        self.context
+            .connected_clients
+            .to_vec()
+            .iter()
+            .filter_map(|client_id| self.active_panes.get(client_id).copied())
+            .find(|focused| members.contains(focused))
+            .or_else(|| {
+                members
+                    .iter()
+                    .copied()
+                    .find(|member| self.pane_id_is_focused(member))
+            })
     }
     /// Put `pane` in the stack of `client_id`'s active pane, making a stack of that pane
     /// if it is not in one, or hand the pane back if there is no room for it.

@@ -3,8 +3,35 @@
 use std::time::Instant;
 use yinz_cli::args::CliAction;
 use yinz_integration_tests::{
-    claim_first_terminal_and_wait_for_prompt, default_timeout, start_yinz, FakePtyHandle, PROMPT,
+    claim_first_terminal_and_wait_for_prompt, default_timeout, start_yinz, FakePtyHandle,
+    LayoutInfo, TestRunner, PROMPT, TERMINAL_SIZE,
 };
+use yinz_types::input::command::TerminalAction;
+
+/// The panes on the left are too short to divide, and their width is fixed. A new pane can only
+/// join the stack.
+const STACK_BESIDE_FIXED_PANES: &str = r#"
+layout {
+    default_tab_template {
+        pane size=1 borderless=true {
+            plugin location="tab-bar"
+        }
+        children
+        pane size=1 borderless=true {
+            plugin location="status-bar"
+        }
+    }
+    tab {
+        pane split_direction="vertical" {
+            pane size=30 { pane; pane; pane; }
+            pane stacked=true {
+                pane command="typed-into" focus=true
+                pane command="other-member"
+            }
+        }
+    }
+}
+"#;
 
 fn no_focus_new_pane_action(command: &[&str]) -> CliAction {
     CliAction::NewPane {
@@ -108,6 +135,54 @@ fn new_pane_no_focus_leaves_input_on_the_original_pane() {
         "input leaked into the pane that was opened with --no-focus"
     );
     yinz.quit();
+}
+
+#[test]
+fn new_pane_no_focus_leaves_input_in_the_stack_that_takes_the_pane() {
+    for stacked_pane_list in [true, false] {
+        let mut yinz = TestRunner::new(TERMINAL_SIZE)
+            .with_config(&format!("stacked_pane_list {stacked_pane_list}"))
+            .with_layout(LayoutInfo::Stringified(
+                STACK_BESIDE_FIXED_PANES.to_string(),
+            ))
+            .start();
+        let panes: Vec<_> = (0..5).map(|_| yinz.expect_pty_spawn()).collect();
+        let runs = |pane: &FakePtyHandle, name: &str| {
+            matches!(
+                pane.terminal_action(),
+                Some(TerminalAction::RunCommand(run)) if run.command.ends_with(name)
+            )
+        };
+        let typed_into = panes
+            .iter()
+            .find(|pane| runs(pane, "typed-into"))
+            .expect("the layout runs the command");
+        typed_into.output(b"ready to type");
+        yinz.wait_until("the stack is open on the focused pane", |grid_snapshot| {
+            grid_snapshot.status_bar_appears()
+                && grid_snapshot.contains("ready to type")
+                && grid_snapshot.contains("other-member")
+        });
+
+        yinz.run_cli_action(no_focus_new_pane_action(&["unfocused-command"]));
+        let unfocused_pane = yinz.expect_pty_spawn();
+        unfocused_pane.output(b"output of the new pane");
+        yinz.wait_until("the new pane is a closed member", |grid_snapshot| {
+            grid_snapshot.contains("unfocused-command")
+                && grid_snapshot.contains("other-member")
+                && grid_snapshot.contains("ready to type")
+                && !grid_snapshot.contains("output of the new pane")
+        });
+
+        let probe = b"nofocusprobe";
+        yinz.send_stdin(probe);
+        wait_until_stdin_contains(typed_into, probe);
+        assert!(
+            !stdin_contains(&unfocused_pane, probe),
+            "input leaked into the pane that was opened with --no-focus"
+        );
+        yinz.quit();
+    }
 }
 
 #[test]

@@ -110,6 +110,10 @@ columns into rows.
 - Otherwise the largest pane that can be divided is. If there is none, the new
   pane joins a stack that has room.
 
+With `--no-focus`, a new pane that joins the stack you are working in does not open
+it. Your pane stays open and keeps the focus, and the new one is a closed member of
+the stack.
+
 A new pane is hidden only if none of this is possible. It keeps running, and can be
 shown by its ID.
 
