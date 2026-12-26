@@ -159,17 +159,23 @@ impl BarPlace<'_> {
         // With nothing of the pane below the band, every row is in it.
         let inside = if edge == end { self.rows } else { inside };
         let column = |col: usize| self.origin.0 + (col as u32 * self.normal.width) as i32;
+        let mut parts: Vec<_> = self.part(content.y..edge, 0..inside).into_iter().collect();
+        // Outside a notch each group or tab row has its own frame row. Centring
+        // them together puts all spare pixels above the groups and below the tabs.
+        if end - edge == self.rows - inside && self.own.height < self.normal.height {
+            parts.extend(
+                (edge..end)
+                    .zip(inside..self.rows)
+                    .filter_map(|(base, row)| self.part(base..base + 1, row..row + 1)),
+            );
+        } else {
+            parts.extend(self.part(edge..end, inside..self.rows));
+        }
         BarRows {
             left: column(content.x),
             right: column(content.x + content.cols),
             cell: self.own.height.max(1),
-            parts: [
-                self.part(content.y..edge, 0..inside),
-                self.part(edge..end, inside..self.rows),
-            ]
-            .into_iter()
-            .flatten()
-            .collect(),
+            parts,
         }
     }
 }

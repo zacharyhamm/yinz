@@ -82,7 +82,7 @@ fn bar_rows_are_centred_in_the_height_of_the_frames_rows() {
     assert_eq!(one.parts[0].regions, [region(5, 7, 645, 27)]);
     assert_eq!(
         slots(&place(2, None, vec![], false)),
-        [(0..2, 7 + 4, 16, 0)]
+        [(0..1, 9, 16, 0), (1..2, 29, 16, 0)]
     );
     // Padding that continues the bar's colours belongs to it.
     let extended = place(1, None, vec![], true);

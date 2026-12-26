@@ -4186,6 +4186,37 @@ fn compact_titles_beside_a_notch_are_in_the_middle_of_their_buttons() {
     });
 }
 
+#[test]
+fn group_and_tab_arrows_are_centred_in_their_own_rows() {
+    use crate::testing::painter::Painter;
+    use yinz_types::structured_render::WireColor;
+    with_renderer(|renderer| {
+        let mut scene = CompactPaneScene::sized(crate::text::font::FontOptions::default().size);
+        let (normal, compact) = (scene.normal.metrics(), scene.compact.metrics());
+        let cols = (14 * normal.width / compact.width) as usize;
+        let bar = Painter::state(2, cols, |p| {
+            for row in 0..2 {
+                p.styled(row, 2, "\u{e0b0}", |cell| {
+                    cell.fg = WireColor::Rgb(250, 0, 0).pack();
+                });
+            }
+        });
+        let (picture, _) = tab_bar_drawn(renderer, &mut scene, &bar, 2, None, false);
+        let ink = rows_of_colour(&picture, |[r, g, _]| r > g.saturating_add(60));
+        for row in 0..2 {
+            let top = row * normal.height;
+            let bottom = top + normal.height;
+            let mut arrow = ink.iter().filter(|(y, _)| (top..bottom).contains(y));
+            let above = arrow.next().unwrap().0 - top;
+            let below = bottom - 1 - arrow.next_back().unwrap().0;
+            assert!(
+                above.abs_diff(below) <= 1,
+                "row {row}: {above} above, {below} below"
+            );
+        }
+    });
+}
+
 /// The compact rows of a group and of the tabs below it are centred on their own, and what moves out
 /// of them is not cut.
 #[test]
@@ -4218,7 +4249,12 @@ fn compact_titles_of_single_rows_beside_a_notch_are_whole() {
             let mut shown = |band| {
                 let (picture, rows) = tab_bar_drawn(renderer, &mut scene, &bar, 2, band, false);
                 assert_eq!(rows.parts[0].pitch, compact.height);
-                let first = rows.parts[0].first as u32 + row as u32 * compact.height;
+                let part = rows
+                    .parts
+                    .iter()
+                    .find(|part| part.rows.contains(&row))
+                    .unwrap();
+                let first = part.first as u32 + (row - part.rows.start) as u32 * compact.height;
                 // Also where the letters are over the edges of the button, which are grey.
                 let ink = rows_of_colour(&picture, |[r, g, _]| r > g.saturating_add(60));
                 let counts: Vec<_> = ink.iter().map(|(_, count)| *count).collect();

@@ -61,3 +61,23 @@ fn group_shortcuts_accept_kitty_and_legacy_input_without_a_prefix() {
     });
     yinz.quit();
 }
+
+#[test]
+fn group_names_appear_above_tabs_without_a_cutout() {
+    let mut yinz = TestRunner::new(TERMINAL_SIZE).start();
+    let _first = yinz.expect_pty_spawn();
+    yinz.wait_until("initial tab", |grid| grid.tab_bar_appears());
+    yinz.send_stdin(b"\x14g");
+    let second = yinz.expect_pty_spawn();
+    second.output(b"SECOND_GROUP");
+    yinz.wait_until("group names above the current tab", |grid| {
+        let mut lines = grid.text.lines();
+        let groups = lines.next().unwrap_or_default();
+        let tabs = lines.next().unwrap_or_default();
+        groups.contains("Default")
+            && groups.contains("Group 1")
+            && tabs.contains("Tab #")
+            && grid.contains("SECOND_GROUP")
+    });
+    yinz.quit();
+}
