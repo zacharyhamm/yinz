@@ -33,9 +33,8 @@ impl Whole {
         };
         let [gone, new] = whole.changes();
         let changed = new.into_iter().filter_map(|new| {
-            let mut origin = origins.of(new).iter();
-            let old = origin.find(|old| gone.contains(old))?;
-            Some([old.clone(), new.clone()])
+            let old = origins.of(&whole.destination, new)?;
+            gone.contains(&old).then(|| [old.clone(), new.clone()])
         });
         whole.changed = changed.collect();
         whole
@@ -219,7 +218,7 @@ impl Opened {
             let mut write = Write::new(draft.clone(), destination.clone(), opened.to, changed);
             write.place = place;
             let site = opened.site.clone();
-            write.done = Rc::new(move |draft, written| site.remember(draft, written));
+            write.done = Rc::new(move |write, written| site.remember(write, written));
             let mut others = vec![];
             if !certain {
                 others = opened.removed(host);

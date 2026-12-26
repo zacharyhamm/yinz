@@ -221,11 +221,11 @@ impl Site {
         self.kept.drafts.borrow_mut().remove(&key);
     }
 
-    /// Keep what the entries that this draft changed were before.
-    pub fn remember(&self, draft: &Draft, written: &ConfigurationSnapshot) {
+    /// Keep what the entries that this write changed were before.
+    pub fn remember(&self, write: &Write, written: &ConfigurationSnapshot) {
         if self.section.name == REPEATS {
             let mut origins = self.kept.origins.borrow_mut();
-            origins.add(draft, written);
+            origins.add(&write.draft, &write.destination, written);
         }
     }
 
@@ -391,7 +391,7 @@ impl Opened {
         let mut write = Write::new(draft, destination, self.to, changed_text);
         write.first = changed.question.into_iter().collect();
         let site = self.site.clone();
-        write.done = Rc::new(move |draft, written| site.remember(draft, written));
+        write.done = Rc::new(move |write, written| site.remember(write, written));
         self.finish_renames(host, &mut write)?;
         Ok(Some(write))
     }
@@ -653,10 +653,13 @@ impl Opened {
 
     fn save_form(&self, changes: &[DraftChange], to: u64) -> Form {
         let (draft, label) = (self.draft.clone(), self.site.section.label);
+        let site = self.site.clone();
         let prepare: Prepare = Rc::new(move |_, _: &Values, destination| {
             let changed = Rc::new(move |_: &ConfigurationSnapshot| label.to_owned());
             let mut write = Write::new(draft.clone(), destination, to, changed);
             write.named = vec![vec![draft.name().to_owned()]];
+            let site = site.clone();
+            write.done = Rc::new(move |write, written| site.remember(write, written));
             Ok(Some(write))
         });
         let title = self.site.title(&["save session changes"]);

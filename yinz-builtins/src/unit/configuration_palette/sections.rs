@@ -637,10 +637,15 @@ fn saving_one_of_several_background_entries_keeps_the_others() {
         editor.question(),
         "This change also replaces these values. Continue?"
     );
+    // It names the one that comes back.
+    let line = "{ example x }; { example z } \
+                (after applying: { example x }; { example y }; { example z })";
+    assert_eq!(editor.description(), for_both("yinz:link", line));
     assert!(editor.writes.is_empty());
     editor.approve();
     editor.written();
     assert_eq!(saved(&editor), [x.clone(), y.clone(), z.clone()]);
+    assert_eq!(entries(&editor), saved(&editor));
 
     // The session has one more, and which entry it came from is not known.
     let (editor, line) = save(state(&[&x, &z], &[&x]), "plugin:2:yinz:link", "example z");
@@ -1047,6 +1052,217 @@ fn a_changed_background_entry_goes_back_beside_an_added_one() {
         add_speed(&mut editor, "speed 3", button);
         assert_eq!(removed(&mut editor), ["x (speed 1)"]);
     }
+}
+
+/// A question has a line for each client.
+fn for_both(name: &str, line: &str) -> String {
+    ["1", "2"]
+        .map(|client| format!("{name}, client {client}: {line}"))
+        .join("\n")
+}
+
+/// Give the entry of this row other options.
+fn change_speed(editor: &mut Editor, row: &str, options: &str, button: &str) {
+    editor.choose(row);
+    editor.write(button, json!({"folder": "", "options": options}));
+    while editor.view["confirmation"] == true {
+        editor.approve();
+    }
+    editor.writes.clear();
+}
+
+/// Take back what one kind of edit did to the entry of this row. Returns the message.
+fn take_back(editor: &mut Editor, row: &str, id: &str) -> String {
+    editor.choose(row);
+    editor.act(id, json!({}));
+    while editor.view["confirmation"] == true {
+        editor.approve();
+    }
+    editor.writes.clear();
+    editor.notice()
+}
+
+const UNDONE: &str = "file:///x/plugin.kdl (session change undone)";
+const FORGOTTEN: &str = "file:///x/plugin.kdl (saved change forgotten)";
+
+/// The session and the saved configuration each know what their own entry was.
+#[test]
+fn a_saved_background_entry_that_gets_its_old_options_back_in_the_session_stays_the_same_entry() {
+    let [x, y, z] = speeds(["1", "2", "3"]);
+    let made = || {
+        let mut editor = background(&[&x, &y]);
+        change_speed(&mut editor, FIRST, "speed 3", PERMANENT);
+        change_speed(&mut editor, FIRST, "speed 1", SESSION);
+        assert_eq!(entries(&editor), [x.clone(), y.clone()]);
+        assert_eq!(saved(&editor), [z.clone(), y.clone()]);
+        assert_eq!(removed(&mut editor), [""; 0]);
+        editor
+    };
+    let mut editor = made();
+    editor.choose(FIRST);
+    assert!(editor.description().ends_with("\nSaved: { speed 3 }"));
+    editor.esc();
+    assert_eq!(take_back(&mut editor, FIRST, "undo"), UNDONE);
+    assert_eq!(entries(&editor), [z.clone(), y.clone()]);
+    assert!(editor.state.overrides.is_empty());
+    // The saved change is still known, too.
+    assert_eq!(removed(&mut editor), [""; 0]);
+    assert_eq!(take_back(&mut editor, FIRST, "forget"), FORGOTTEN);
+    assert_eq!(saved(&editor), [x.clone(), y.clone()]);
+    assert!(editor.state.managed.is_empty());
+
+    // The saved change can also go first.
+    let mut editor = made();
+    assert_eq!(take_back(&mut editor, FIRST, "forget"), FORGOTTEN);
+    assert_eq!(saved(&editor), [x.clone(), y.clone()]);
+    assert_eq!(entries(&editor), [x.clone(), y.clone()]);
+
+    // A save puts it in the place of the saved one, and not beside it.
+    let mut editor = made();
+    editor.choose(FIRST);
+    editor.write(PERMANENT, json!({"folder": "", "options": "speed 1"}));
+    assert_eq!(
+        editor.question(),
+        "x is saved with other options. Replace them?"
+    );
+    assert_eq!(editor.description(), "Saved: speed 3");
+    editor.approve();
+    editor.written();
+    assert_eq!(saved(&editor), [x.clone(), y.clone()]);
+    assert_eq!(entries(&editor), [x, y]);
+    assert_eq!(removed(&mut editor), [""; 0]);
+}
+
+#[test]
+fn a_saved_background_entry_goes_back_beside_a_session_entry_with_its_old_options() {
+    let [x, y, z] = speeds(["1", "2", "3"]);
+    let mut editor = background(&[&x, &y]);
+    change_speed(&mut editor, FIRST, "speed 3", PERMANENT);
+    add_speed(&mut editor, "speed 1", SESSION);
+    assert_eq!(entries(&editor), [z.clone(), y.clone(), x.clone()]);
+    assert_eq!(removed(&mut editor), [""; 0]);
+    editor.choose("plugin:3:file:///x/plugin.kdl");
+    let only = "\nOnly this session has it. It is not saved.";
+    assert!(editor.description().ends_with(only));
+    editor.esc();
+    assert_eq!(take_back(&mut editor, FIRST, "forget"), FORGOTTEN);
+    assert_eq!(saved(&editor), [x.clone(), y.clone()]);
+    assert_eq!(sorted(entries(&editor)), [x.clone(), y.clone()]);
+    assert_eq!(removed(&mut editor), [""; 0]);
+
+    // One with the old options in the same list is the entry of the file.
+    let mut editor = background(&[&x, &y]);
+    change_speed(&mut editor, FIRST, "speed 3", PERMANENT);
+    add_speed(&mut editor, "speed 1", PERMANENT);
+    assert_eq!(take_back(&mut editor, FIRST, "forget"), FORGOTTEN);
+    assert_eq!(sorted(saved(&editor)), [x, y]);
+}
+
+/// Another entry can get the options that the first one had before.
+#[test]
+fn a_background_entry_that_takes_over_earlier_options_leaves_no_entry_unknown() {
+    let [x, y, z] = speeds(["1", "2", "3"]);
+    for (button, id, message) in [(SESSION, "undo", UNDONE), (PERMANENT, "forget", FORGOTTEN)] {
+        let mut editor = background(&[&x, &y]);
+        change_speed(&mut editor, FIRST, "speed 3", button);
+        change_speed(&mut editor, SECOND, "speed 1", button);
+        assert_eq!(entries(&editor), [z.clone(), x.clone()]);
+        assert_eq!(removed(&mut editor), [""; 0]);
+        // Only one entry differs from the list below.
+        editor.choose(SECOND);
+        assert!(!editor.offers("undo") && !editor.offers("forget"));
+        editor.esc();
+        assert_eq!(take_back(&mut editor, FIRST, id), message);
+        assert_eq!(sorted(entries(&editor)), [x.clone(), y.clone()]);
+        assert_eq!(sorted(saved(&editor)), [x.clone(), y.clone()]);
+        assert!(editor.state.overrides.is_empty() && editor.state.managed.is_empty());
+    }
+}
+
+/// A save of the whole section, or of another entry, takes in what the session changed before.
+#[test]
+fn a_background_entry_goes_back_after_its_session_change_was_saved() {
+    let [w, x, y, z] = speeds(["0", "1", "2", "3"]);
+    for whole in [true, false] {
+        let mut editor = background(&[&x, &y]);
+        change_speed(&mut editor, FIRST, "speed 3", SESSION);
+        let expected = if whole {
+            editor.choose("keep");
+            editor.apply(PERMANENT);
+            editor.approve();
+            editor.writes.clear();
+            [z.clone(), y.clone()]
+        } else {
+            change_speed(&mut editor, SECOND, "speed 0", PERMANENT);
+            [z.clone(), w.clone()]
+        };
+        assert_eq!(saved(&editor), expected);
+        assert_eq!(removed(&mut editor), [""; 0]);
+        assert_eq!(take_back(&mut editor, FIRST, "forget"), FORGOTTEN);
+        assert_eq!(saved(&editor), [x.clone(), expected[1].clone()]);
+    }
+}
+
+/// The session gets the saved list, so a save can bring back what the session removed.
+#[test]
+fn a_save_names_the_background_entries_that_come_back_in_the_session() {
+    let question = "This change also replaces these values. Continue?";
+    let [x, y] = speeds(["1", "2"]);
+    let mut editor = background(&[&x, &y]);
+    remove_row(&mut editor, FIRST, SESSION);
+    add_speed(&mut editor, "speed 3", SESSION);
+    editor.choose(SECOND);
+    editor.write(PERMANENT, json!({"folder": "", "options": "speed 3"}));
+    assert_eq!(editor.question(), question);
+    let line = "{ speed 2 }; { speed 3 } (after applying: { speed 1 }; { speed 2 }; { speed 3 })";
+    assert_eq!(editor.description(), for_both(FILE, line));
+    assert!(editor.writes.is_empty());
+    editor.approve();
+    editor.written();
+    assert_eq!(saved(&editor).len(), 3);
+    assert_eq!(entries(&editor), saved(&editor));
+
+    // The same for another plugin.
+    let mut editor = background(&[&x, &y, &leaf("mine")]);
+    remove_row(&mut editor, "plugin:mine", SESSION);
+    add_speed(&mut editor, "speed 3", SESSION);
+    editor.choose("plugin:3:file:///x/plugin.kdl");
+    editor.write(PERMANENT, json!({"folder": "", "options": "speed 3"}));
+    assert_eq!(editor.question(), question);
+    let line = "not set (after applying: present)";
+    assert_eq!(editor.description(), for_both("mine", line));
+
+    // Pages that have not seen the change cannot tell which saved entry it was.
+    let mut editor = background(&[&x, &y]);
+    change_speed(&mut editor, SECOND, "speed 5", SESSION);
+    let mut editor = reloaded(&editor);
+    editor.choose(SECOND);
+    editor.write(PERMANENT, json!({"folder": "", "options": "speed 5"}));
+    assert_eq!(editor.question(), question);
+    let line = "{ speed 1 }; { speed 5 } (after applying: { speed 1 }; { speed 2 }; { speed 5 })";
+    assert_eq!(editor.description(), for_both(FILE, line));
+}
+
+/// The line about what someone else did meanwhile already says what comes instead.
+#[test]
+fn a_question_about_a_newer_background_entry_names_it_once() {
+    let [x] = speeds(["1"]);
+    let mut editor = background(&[&x, &leaf("mine")]);
+    editor.choose(FIRST);
+    editor.state.clients = with("load_plugins", vec![leaf("mine")]).clients;
+    editor.state.overrides = vec![set(&["load_plugins", FILE], None)];
+    editor.state.revision = "newer".into();
+    editor.write(SESSION, json!({"folder": "", "options": "speed 3"}));
+    assert_eq!(
+        editor.question(),
+        "Someone else changed these values. Replace them with yours?"
+    );
+    let own = "client 1: not set (yours: { speed 3 })";
+    let other = "client 2: not set (after applying: { speed 3 })";
+    assert_eq!(
+        editor.description(),
+        format!("{FILE}, {own}\n{FILE}, {other}")
+    );
 }
 
 /// The host stores the options of an entry in an order of its own.

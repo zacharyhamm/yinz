@@ -875,6 +875,10 @@ to, so the palette remembers that until the session ends or the configuration pl
 After that, the entry from before the change is in the list as **Removed**. Taking back the change
 then removes the changed entry, and the message names the earlier entries that you can restore.
 
+If a plugin is in the list several times, saving one of its entries also gives the session the saved
+list. An entry that you removed only from the session then comes back. The question before the save
+shows what the session has now and what it has afterwards.
+
 **Undo session changes…** and **Forget saved changes…** take back all changes to a section. The
 question before them names the entries that this deletes, what still uses them, and what comes back
 or changes. Forgetting the saved changes to a section also drops the changes of the session there.

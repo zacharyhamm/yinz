@@ -142,8 +142,9 @@ pub struct Replacement {
     pub path: Vec<String>,
     /// The layer's value before the edit. Empty if it is not set, longer than one if repeated.
     pub current: Vec<Node>,
-    /// Effective values to show when a shortcut differs from the draft or a plugin
-    /// save can include session changes omitted from the initial review.
+    /// Effective values to show when a shortcut differs from the draft. Background plugins always
+    /// have them, because a save can take in what the session changed or give the session back
+    /// what it removed.
     pub effective: Option<Vec<Node>>,
     /// The edit changes the section's own values or the order of its entries. Entries with
     /// changed values have their own replacements.
@@ -558,7 +559,7 @@ impl Comparison<'_> {
             layer: self.layer.clone(),
             path: path.to_vec(),
             current: values.observed.iter().map(|&node| node.clone()).collect(),
-            effective: (self.draft.name == "load_plugins" && self.layer == Layer::Saved
+            effective: (self.draft.name == "load_plugins"
                 || binding && !same(path, &values.after, &values.edited))
             .then(|| values.after.iter().map(|&node| node.clone()).collect()),
             section,

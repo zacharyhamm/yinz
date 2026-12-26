@@ -748,6 +748,69 @@ fn configuration_pages_keep_an_added_background_entry_apart_from_a_removed_one()
     assert_eq!(pages.host.borrow().inspect().overrides, []);
 }
 
+/// The saved configuration and the session differ from the layer below by a change of their own.
+#[test]
+fn configuration_pages_know_a_saved_background_entry_that_got_its_old_options_back() {
+    let file = "file:///x/plugin.kdl";
+    let config = format!(
+        r#"{NO_BINDINGS}; load_plugins {{ "{file}" {{ a "1"; b "1"; }}; "{file}" {{ a "2"; b "2"; }}; }}"#
+    );
+    let mut pages = Pages::new(Host::new(&config, ""));
+    let before = layers(&pages);
+    let [first, second] = ["", "2:"].map(|place| format!("plugin:{place}{file}"));
+    open_entry(&mut pages, "load_plugins", &[&first]);
+    press_with(&mut pages, PERMANENT, Some(("options", "b 3\na 3")));
+    let changed = layers(&pages);
+    // The editor sorts the entries, so the changed one is the second now.
+    open_entry(&mut pages, "load_plugins", &[&second]);
+    press_with(&mut pages, SESSION, Some(("options", "b 1\na 1")));
+    assert_eq!(removed_background(&mut pages), [""; 0]);
+    open_entry(&mut pages, "load_plugins", &[&first]);
+    let description = pages.form().description.clone();
+    assert!(description.contains("Saved: { a 3; b 3 }"), "{description}");
+    press_with(&mut pages, "Undo session change", None);
+    assert!(!pages.notice.contains("Still removed"), "{}", pages.notice);
+    assert_eq!(layers(&pages), changed);
+    assert_eq!(pages.host.borrow().inspect().overrides, []);
+
+    open_entry(&mut pages, "load_plugins", &[&second]);
+    press_with(&mut pages, "Forget saved change", None);
+    assert!(!pages.notice.contains("Still removed"), "{}", pages.notice);
+    assert_eq!(layers(&pages), before);
+    assert_eq!(pages.host.borrow().inspect().managed, [[""; 0]; 0]);
+}
+
+/// The session gets the saved list, with what it had removed.
+#[test]
+fn configuration_pages_name_a_background_entry_that_a_save_brings_back() {
+    let file = "file:///x/plugin.kdl";
+    let config = format!(
+        r#"{NO_BINDINGS}; load_plugins {{ "{file}" {{ a "1"; }}; "{file}" {{ a "2"; }}; }}"#
+    );
+    let mut pages = Pages::new(Host::new(&config, ""));
+    open_entry(&mut pages, "load_plugins", &[&format!("plugin:{file}")]);
+    press_with(&mut pages, "Remove background plugin…", None);
+    press_with(&mut pages, SESSION, None);
+    open_entry(&mut pages, "load_plugins", &["add", "file"]);
+    press_with(&mut pages, "Continue", Some(("file", "/x/plugin.kdl")));
+    press_with(&mut pages, SESSION, Some(("options", "a 3")));
+    open_entry(&mut pages, "load_plugins", &[&format!("plugin:2:{file}")]);
+    press_with(&mut pages, PERMANENT, None);
+    let question = pages.form();
+    assert!(question.confirmation);
+    let line = "client 1: { a 2 }; { a 3 } (after applying: { a 1 }; { a 2 }; { a 3 })";
+    assert!(
+        question.description.contains(line),
+        "{}",
+        question.description
+    );
+    pages.press(&question.submit_label, Values::new());
+    assert_eq!(removed_background(&mut pages), [""; 0]);
+    let list = |nodes: Vec<Node>| nodes.into_iter().find(|it| it.name == "load_plugins");
+    let lists: Vec<_> = layers(&pages).into_iter().map(list).collect();
+    assert!(lists.iter().all(|list| list == &lists[0]), "{lists:?}");
+}
+
 /// `yinz options` and `yinz action reconfigure` change a client without a file or a record.
 #[test]
 fn configuration_pages_show_values_that_only_the_session_has() {

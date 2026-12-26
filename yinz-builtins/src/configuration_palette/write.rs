@@ -39,8 +39,8 @@ const QUESTION_CHARS: usize = 40;
 pub(super) type Changed = Rc<dyn Fn(&ConfigurationSnapshot) -> String>;
 /// What else to say about the result, if there is anything.
 pub(super) type More = Rc<dyn Fn(&ConfigurationSnapshot) -> Option<String>>;
-/// What else to do once the change is written.
-pub(super) type Done = Rc<dyn Fn(&Draft, &ConfigurationSnapshot)>;
+/// What else to do once the change is written, with what the host then holds.
+pub(super) type Done = Rc<dyn Fn(&Write, &ConfigurationSnapshot)>;
 /// Patches for other entries that the change needs, from the configuration that it applies to.
 pub(super) type Also =
     Rc<dyn Fn(&mut Host<'_>, &ConfigurationSnapshot) -> Result<Vec<Patch>, Error>>;
@@ -193,14 +193,14 @@ impl Write {
             add_patch(&mut edit, patch);
         }
         if edit.patches.is_empty() && edit.reset.is_empty() {
-            (self.done)(&self.draft, self.draft.snapshot());
+            (self.done)(self, self.draft.snapshot());
             return Ok(back(self.to, NO_CHANGE));
         }
         if let Some(question) = warning(host, &self.draft, &edit)?.filter(open) {
             return show(self.ask(question, None));
         }
         let written = send(host, edit)?;
-        (self.done)(&self.draft, &written);
+        (self.done)(self, &written);
         Ok(back(self.to, &self.report(&written, &overridden)))
     }
 
@@ -248,7 +248,12 @@ impl Write {
         let replaces = replaces.filter(|value| {
             let named = || self.named.iter().any(|path| value.path.starts_with(path));
             let known = value.layer == Layer::Saved && (forgets || named());
-            value.effective.is_some() || !known && !asked(&value.layer, &value.path)
+            let asked = asked(&value.layer, &value.path);
+            match &value.effective {
+                // The line about the newer value has the user's own one as well.
+                Some(after) => !asked || *after != self.mine(&value.path),
+                None => !known && !asked,
+            }
         });
         let mut lines: Vec<_> = match self.draft.setting() {
             Some(setting) => replaces
@@ -305,13 +310,16 @@ impl Write {
         Question::new(&title, lines)
     }
 
+    /// What the draft has at this path.
+    fn mine(&self, path: &[String]) -> Vec<Node> {
+        let mine = self.draft.root().map(|root| root.node());
+        let mine = entries_at(mine.as_ref(), path).into_iter();
+        mine.cloned().collect()
+    }
+
     /// `plugins / a, client 1: location=theirs (yours: location=mine)`
     fn newer_line(&self, newer: &Newer) -> String {
-        let mine = self.draft.root().map(|root| root.node());
-        let mine: Vec<_> = entries_at(mine.as_ref(), &newer.path)
-            .into_iter()
-            .cloned()
-            .collect();
+        let mine = self.mine(&newer.path);
         let [now, mine] =
             [&newer.now, &mine].map(|nodes| describe_values(nodes, &newer.path, false));
         format!(
