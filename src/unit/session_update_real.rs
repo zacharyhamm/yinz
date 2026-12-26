@@ -245,7 +245,10 @@ fn target_at(
     operation: &str,
     size: Option<yinz_types::pane_size::Size>,
 ) -> (Peer, PathBuf) {
-    let socket = session.socket().with_file_name("private-update");
+    // The name that the coordinator gives it.
+    let socket = session
+        .socket()
+        .with_file_name(yinz_types::session_update::replacement_name(operation));
     let mut cmd = session.command();
     assert!(cmd.arg("--server").arg(&socket).status().unwrap().success());
     let mut peer = Peer::connect(&socket);
@@ -2601,4 +2604,86 @@ fn replacement_that_took_the_session_name_gives_it_back_to_its_source() {
     assert_terminal_output(&session, pane, "usable-after-rollback");
     // The replacement ended on purpose, which says nothing about the session it gave back.
     assert_eq!(offered_once_ended(&session, server, true), [NAME]);
+}
+
+/// Hands the session's terminals and its name to a replacement that then crashes. Returns the
+/// snapshot as the rollback of an update leaves it once it knows that the process is gone.
+#[cfg(target_os = "linux")]
+fn crash_with_the_name(session: &Session, source: &mut Peer, operation: &str) -> PathBuf {
+    use yinz_types::session_migration::{
+        MigrationOwnership, MigrationPhase, SessionMigrationSnapshot,
+    };
+    let (mut destination, _, path) = publish_replacement(session, source, operation);
+    kill_server(server_pid(&mut destination, operation));
+    let mut snapshot: SessionMigrationSnapshot =
+        serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    snapshot.phase = MigrationPhase::Released;
+    snapshot.mapping = Default::default();
+    for (_, owner) in &mut snapshot.ownership {
+        *owner = MigrationOwnership::Released;
+    }
+    yinz_bus::migration::save_snapshot(&path, &snapshot).unwrap();
+    path
+}
+
+#[cfg(target_os = "linux")]
+fn take_name_back(source: &mut Peer, operation: &str) -> Result<serde_json::Value, String> {
+    source.request(
+        operation,
+        UpdateCommand::RenameSession { name: NAME.into() },
+    )
+}
+
+/// A replacement that crashed cannot give the session's name back, and what it saved under that
+/// name must not keep the source from taking it.
+#[cfg(target_os = "linux")]
+#[test]
+fn source_takes_its_name_back_from_a_replacement_that_died_with_it() {
+    let (session, pids) = setup();
+    let operation = uuid::Uuid::new_v4().to_string();
+    let mut source = Peer::connect(&session.socket());
+    let server = server_pid(&mut source, &operation);
+    let snapshot = crash_with_the_name(&session, &mut source, &operation);
+    assert!(session.folder().exists());
+
+    source
+        .request(&operation, UpdateCommand::AdoptMigration { snapshot })
+        .unwrap();
+    take_name_back(&mut source, &operation)
+        .unwrap_or_else(|error| panic!("the source could not take its name back: {error}"));
+    source
+        .request(&operation, UpdateCommand::FinishMigration)
+        .unwrap();
+    assert_alive(&pids);
+    assert_eq!(offered_once_ended(&session, server, true), [NAME]);
+}
+
+/// While a failed update waits for its recovery, the user can start another session under the
+/// name. What that one saved can be resurrected, so only the user may delete it.
+#[cfg(target_os = "linux")]
+#[test]
+fn source_does_not_take_its_name_from_a_session_started_since() {
+    let (session, pids) = setup();
+    let operation = uuid::Uuid::new_v4().to_string();
+    let mut source = Peer::connect(&session.socket());
+    let snapshot = crash_with_the_name(&session, &mut source, &operation);
+    session.success(&["attach", "--create-background", NAME]);
+    kill_server(server_pid(
+        &mut Peer::connect(&session.socket()),
+        &operation,
+    ));
+
+    source
+        .request(&operation, UpdateCommand::AdoptMigration { snapshot })
+        .unwrap();
+    let error = take_name_back(&mut source, &operation).unwrap_err();
+    assert!(error.contains("resurrectable session"), "{error}");
+    assert!(session.folder().exists());
+
+    session.success(&["delete-session", NAME]);
+    take_name_back(&mut source, &operation).unwrap();
+    source
+        .request(&operation, UpdateCommand::FinishMigration)
+        .unwrap();
+    assert_alive(&pids);
 }

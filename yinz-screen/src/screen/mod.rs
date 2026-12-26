@@ -695,6 +695,7 @@ struct MigrationController {
         yinz_types::session_migration::SessionMigrationMap,
     )>,
     migration_deferred: std::collections::VecDeque<ScreenInstruction>,
+    given_up_name: Option<migration::GivenUpName>,
     /// Destination client -> (operation, original client), completed after its restored frame.
     pending_update_client_ready: HashMap<ClientId, (String, ClientId)>,
 }
@@ -1580,6 +1581,7 @@ impl Screen {
                 native_capture: None,
                 completed_migration: None,
                 migration_deferred: Default::default(),
+                given_up_name: None,
                 pending_update_client_ready: HashMap::new(),
             },
             agents: AgentController::default(),

@@ -3,7 +3,7 @@
 use super::{PreparedTabWarp, Screen};
 use std::{
     collections::{HashMap, HashSet},
-    path::PathBuf,
+    path::{Path, PathBuf},
     time::Instant,
 };
 use yinz_bus::{
@@ -16,7 +16,7 @@ use yinz_runtime::errors::prelude::*;
 use yinz_types::{
     data::{HeldTerminal, WarpedPane, WarpedTab},
     input::layout::Run,
-    internal_ids::{ClientId, PluginId, TabId, TerminalId},
+    internal_ids::{ClientId, PluginId, SessionName, TabId, TerminalId},
     pane_id::PaneId,
     session_migration::*,
 };
@@ -52,6 +52,58 @@ pub(super) struct MigrationState {
     /// so the snapshot may carry lifecycle tracking.
     forward_agent_reports: bool,
     destination_pane_metadata: bool,
+}
+
+/// The session name that a source gave up to its replacement.
+pub(super) struct GivenUpName {
+    pub(super) name: SessionName,
+    /// The recovery run of the replacement, if it noted one.
+    replacement_run: Option<String>,
+}
+
+impl GivenUpName {
+    /// A source gives its name up while the replacement still has a private one, under which it
+    /// noted its run. The run moves to the session's folder together with the name.
+    pub(super) fn new(
+        name: SessionName,
+        operation: &str,
+        paths: &yinz_runtime::RuntimePaths,
+    ) -> Self {
+        let private = yinz_types::session_update::replacement_name(operation).into();
+        let replacement_run =
+            yinz_runtime::session_recovery::recorded(&paths.session_info_folder(&private))
+                .context("read the recovery run of the replacement")
+                .to_log()
+                .ok()
+                .flatten();
+        Self {
+            name,
+            replacement_run,
+        }
+    }
+
+    /// Removes what the replacement saved in `folder`, the one of this name. A replacement that
+    /// died with the name could not take it along, and it would keep the source from taking the
+    /// name back. The caller holds the claim to the name, so no server is using the folder.
+    ///
+    /// Every server notes a run of its own when it starts. If the folder has another one, a
+    /// session was started under this name since, and what it saved stays. Without a run, the
+    /// replacement died before it moved its own, unless there is a layout to resurrect.
+    pub(super) fn remove_leftovers(&self, folder: &Path) -> Result<()> {
+        let leftover = match yinz_runtime::session_recovery::recorded(folder)? {
+            Some(run) => self.replacement_run.as_ref() == Some(&run),
+            None => yinz_runtime::session_checkpoint::saved_layout(folder)?.is_none(),
+        };
+        if !leftover {
+            return Ok(());
+        }
+        match std::fs::remove_dir_all(folder) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                Err(error).context("remove what the replacement saved under the session's name")
+            },
+            _ => Ok(()),
+        }
+    }
 }
 
 struct ReleaseCompletion {
@@ -1117,6 +1169,13 @@ impl Screen {
                         // supervisors retain the original logical session.
                         // Relabeling or enumerating detached panes here would
                         // alter ownership outside this migration snapshot.
+                        let given_up = if state.stage == Stage::Released {
+                            let paths = &self.core.bus.senders.context()?.paths;
+                            let name = self.core.session_name.clone();
+                            Some(GivenUpName::new(name, &operation, paths))
+                        } else {
+                            None
+                        };
                         let refusal = self
                             .rename_session_with_pty_relabel(name.clone(), false)
                             .context("rename migration session endpoint")?;
@@ -1140,6 +1199,7 @@ impl Screen {
                             }
                             return Err(anyhow!(refusal));
                         }
+                        self.transfer.given_up_name = given_up;
                     }
                     anyhow::ensure!(
                         self.core.session_name == name,

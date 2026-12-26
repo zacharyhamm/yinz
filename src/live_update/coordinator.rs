@@ -6,7 +6,7 @@ use super::{
 use std::{process::Command as Process, time::Instant};
 use yinz_types::{
     data::{ClientId, SessionConnection},
-    session_update::{Command, Inventory, ReleaseChannel},
+    session_update::{replacement_name, Command, Inventory, ReleaseChannel},
     update_client::{ClientReply, ClientRequest, Request},
 };
 
@@ -2684,7 +2684,7 @@ fn recreate_source(paths: &yinz_runtime::RuntimePaths, store: &mut Store) -> Res
                 .ok()
                 .and_then(|mut connection| query_identity(&mut connection, &operation).ok());
             if public_owner.as_ref() == store.journal.replacement_identity.as_ref() {
-                destination.rename(&operation, &format!(".update-{operation}"))?;
+                destination.rename(&operation, &replacement_name(&operation))?;
             }
             destination.request(&operation, Command::AbortMigration)?;
         }
@@ -2748,7 +2748,7 @@ fn release_cold_snapshot(store: &Store) -> Result<()> {
         && snapshot.tabs.len()==snapshot.inventory.tabs.len(),
         "source exited before a full terminal snapshot was durable; use normal session recovery, retaining the update journal");
     anyhow::ensure!(!snapshot.ownership.iter().any(|(_,owner)|matches!(owner,MigrationOwnership::Adopting)),
-        "destination exited during an unacknowledged adoption; consumed terminal output may not be durable, so automatic cold restoration is unsafe");
+        "destination exited during an unacknowledged adoption; consumed terminal output may not be durable, so automatic cold restoration is unsafe. Every recovery of this update is refused. The programs can be taken over from another session: `yinz pty-host list` shows them, and `yinz pty-host adopt ID` takes one. `yinz kill-session` would end them");
     snapshot.phase = MigrationPhase::Released;
     snapshot.mapping = Default::default();
     snapshot.errors.clear();
@@ -3501,7 +3501,7 @@ fn release_destination(store: &Store, destination: &mut Connection, original: &s
     {
         // Release the public endpoint while migration's authority is
         // still active; AbortMigration retires that authority.
-        destination.rename(operation, &format!(".update-{operation}"))?;
+        destination.rename(operation, &replacement_name(operation))?;
     }
     destination
         .request(operation, Command::AbortMigration)

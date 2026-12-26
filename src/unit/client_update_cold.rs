@@ -14,6 +14,8 @@ struct ColdFixture {
     /// The source lives and its replacement died; the source's first attempt cannot reach one
     /// supervisor.
     crashed_replacement: bool,
+    /// The source lives, and its replacement died with the session's name.
+    lost_name: bool,
 }
 
 #[test]
@@ -85,6 +87,9 @@ fn cold_recovery_worker() {
     if request.crashed_replacement {
         return retry_after_unreachable_supervisor(&request, store, source);
     }
+    if request.lost_name {
+        return recover_name_from_dead_replacement(&request, store, source, &original);
+    }
     if request.uncertain_adoption {
         let mut document: yinz_types::session_migration::SessionMigrationSnapshot =
             serde_json::from_slice(&fs::read(&snapshot).unwrap()).unwrap();
@@ -92,45 +97,7 @@ fn cold_recovery_worker() {
         document.ownership[0].1 = yinz_types::session_migration::MigrationOwnership::Adopting;
         crate::live_update::journal::atomic_json(&snapshot, &document).unwrap();
     }
-    nix::sys::signal::kill(
-        nix::unistd::Pid::from_raw(original.server_pid as i32),
-        nix::sys::signal::Signal::SIGKILL,
-    )
-    .unwrap();
-    let gone = Watched::new(Ok(false));
-    std::thread::scope(|scope| {
-        let gone = &gone;
-        scope.spawn(move || {
-            // This server is not our child, so waitpid cannot observe its exit.
-            // There is no portable exit notification for an arbitrary PID; poll
-            // liveness within the existing deadline and publish the actual result.
-            let deadline = Instant::now() + TIMEOUT;
-            loop {
-                let state = yinz_process::liveness::has_exited(original.server_pid)
-                    .map_err(|error| format!("server PID {}: {error}", original.server_pid));
-                let done = !matches!(state, Ok(false));
-                *gone.lock() = state;
-                if done {
-                    return;
-                }
-                if Instant::now() >= deadline {
-                    *gone.lock() = Err(format!(
-                        "timed out waiting for server PID {} to exit; last observed alive",
-                        original.server_pid
-                    ));
-                    return;
-                }
-                std::thread::park_timeout(Duration::from_millis(10));
-            }
-        });
-        gone.wait_until_described(
-            "source process to exit before cold recovery",
-            TIMEOUT,
-            |state| (!matches!(state, Ok(false))).then(|| state.clone()),
-            |state| format!("server PID {}: {state:?}", original.server_pid),
-        )
-        .expect("source process to exit before cold recovery");
-    });
+    kill_server(original.server_pid);
     drop(source);
     drop(store);
     if request.uncertain_adoption {
@@ -141,7 +108,10 @@ fn cold_recovery_worker() {
             &request.operation,
         )
         .unwrap_err();
-        assert!(format!("{error:#}").contains("unacknowledged adoption"));
+        let error = format!("{error:#}");
+        assert!(error.contains("unacknowledged adoption"));
+        // Repeating the recovery cannot help, so the refusal names what does.
+        assert!(error.contains("yinz pty-host adopt"), "{error}");
         assert!(snapshot.exists());
         assert_eq!(
             Transaction::open(&request.binary, &request.data, &request.operation)
@@ -171,6 +141,109 @@ fn cold_recovery_worker() {
         &request.operation,
     )
     .unwrap();
+}
+
+/// Ends a server as a crash does, and waits until its process is gone.
+fn kill_server(pid: u32) {
+    nix::sys::signal::kill(
+        nix::unistd::Pid::from_raw(pid as i32),
+        nix::sys::signal::Signal::SIGKILL,
+    )
+    .unwrap();
+    let gone = Watched::new(Ok(false));
+    std::thread::scope(|scope| {
+        let gone = &gone;
+        scope.spawn(move || {
+            // This server is not our child, so waitpid cannot observe its exit.
+            // There is no portable exit notification for an arbitrary PID; poll
+            // liveness within the existing deadline and publish the actual result.
+            let deadline = Instant::now() + TIMEOUT;
+            loop {
+                let state = yinz_process::liveness::has_exited(pid)
+                    .map_err(|error| format!("server PID {}: {error}", pid));
+                let done = !matches!(state, Ok(false));
+                *gone.lock() = state;
+                if done {
+                    return;
+                }
+                if Instant::now() >= deadline {
+                    *gone.lock() = Err(format!(
+                        "timed out waiting for server PID {} to exit; last observed alive",
+                        pid
+                    ));
+                    return;
+                }
+                std::thread::park_timeout(Duration::from_millis(10));
+            }
+        });
+        gone.wait_until_described(
+            "server process to exit before recovery",
+            TIMEOUT,
+            |state| (!matches!(state, Ok(false))).then(|| state.clone()),
+            |state| format!("server PID {pid}: {state:?}"),
+        )
+        .expect("server process to exit before recovery");
+    });
+}
+
+/// The replacement owns every terminal and the session's name when it crashes, and the handoff is
+/// not recorded yet. One recovery returns both to the source.
+fn recover_name_from_dead_replacement(
+    request: &ColdFixture,
+    mut store: Store,
+    mut source: Connection,
+    original: &Inventory,
+) {
+    use crate::live_update::coordinator::{replacement_assets, run, start_server_at};
+    let operation = &request.operation;
+    let mut replacement =
+        start_server_at(&original.executable, &store.journal.replacement_socket).unwrap();
+    replacement
+        .initialize(replacement_assets(&store.journal).unwrap())
+        .unwrap();
+    let identity: yinz_types::session_update::ServerIdentity = serde_json::from_value(
+        replacement
+            .request(operation, SessionCommand::Identity)
+            .unwrap(),
+    )
+    .unwrap();
+    let pid = identity.server_pid;
+    store.journal.replacement_identity = Some(identity);
+    store.save().unwrap();
+    for command in [
+        SessionCommand::RestoreClients {
+            clients: original.clients.clone(),
+        },
+        SessionCommand::AdoptMigration {
+            snapshot: store.journal.snapshot.clone(),
+        },
+    ] {
+        replacement.request(operation, command).unwrap();
+    }
+    source
+        .rename(operation, &format!(".retired-{operation}"))
+        .unwrap();
+    replacement.rename(operation, &original.session).unwrap();
+    let snapshot = store.journal.snapshot.clone();
+    drop(store);
+    kill_server(pid);
+    drop(replacement);
+    run(
+        &yinz_runtime::RuntimePaths::from_process().unwrap(),
+        &request.socket,
+        &request.data,
+        operation,
+    )
+    .unwrap();
+    assert!(!snapshot.exists());
+    let restored: Inventory = serde_json::from_value(
+        source
+            .request(operation, SessionCommand::Inventory)
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(restored.session, original.session);
+    assert_eq!(restored.server_pid, original.server_pid);
 }
 
 /// The source refuses the first recovery because it cannot reach one supervisor. It has answered
@@ -214,7 +287,16 @@ fn retry_after_unreachable_supervisor(request: &ColdFixture, mut store: Store, s
     assert!(!snapshot.exists());
 }
 
-fn cold_recovery(uncertain_adoption: bool, crashed_replacement: bool) {
+#[derive(Clone, Copy, PartialEq)]
+enum Failure {
+    /// The source died, and nothing had taken its terminals.
+    SourceDied,
+    UncertainAdoption,
+    UnreachableSupervisor,
+    ReplacementDiedWithTheName,
+}
+
+fn cold_recovery(failure: Failure) {
     let fixture = Fixture::new();
     fs::write(
         fixture.root.path().join("config.kdl"),
@@ -250,8 +332,9 @@ fn cold_recovery(uncertain_adoption: bool, crashed_replacement: bool) {
             data: fixture.data.clone(),
             binary: fixture.binary.clone(),
             operation: operation.clone(),
-            uncertain_adoption,
-            crashed_replacement,
+            uncertain_adoption: failure == Failure::UncertainAdoption,
+            crashed_replacement: failure == Failure::UnreachableSupervisor,
+            lost_name: failure == Failure::ReplacementDiedWithTheName,
         })
         .unwrap(),
     )
@@ -373,21 +456,26 @@ fn cold_recovery(uncertain_adoption: bool, crashed_replacement: bool) {
     assert!(journal.source_restored);
     assert_eq!(
         journal.recovery_source_identity.is_some(),
-        !crashed_replacement
+        matches!(failure, Failure::SourceDied | Failure::UncertainAdoption)
     );
 }
 
 #[test]
 fn cold_update_recovers_released_source_after_process_death() {
-    cold_recovery(false, false);
+    cold_recovery(Failure::SourceDied);
 }
 
 #[test]
 fn crashed_replacement_then_unreachable_supervisor_is_retryable() {
-    cold_recovery(false, true);
+    cold_recovery(Failure::UnreachableSupervisor);
 }
 
 #[test]
 fn cold_update_refuses_unacknowledged_adoption_without_deleting_backups() {
-    cold_recovery(true, false);
+    cold_recovery(Failure::UncertainAdoption);
+}
+
+#[test]
+fn replacement_that_died_with_the_session_name_is_rolled_back_by_one_recovery() {
+    cold_recovery(Failure::ReplacementDiedWithTheName);
 }

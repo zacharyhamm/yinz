@@ -85,10 +85,16 @@ impl Screen {
                 {
                     return Err(anyhow!("A session by this name already exists."));
                 }
+                let folder = context.paths.session_info_folder(&name);
+                // Only the ownership claims the name, which keeps other servers out of its folder.
+                if has_ownership
+                    && let Some(given_up) = &self.transfer.given_up_name
+                    && given_up.name == name
+                {
+                    given_up.remove_leftovers(&folder)?;
+                }
                 if self.core.resurrectable_sessions_cache.contains_key(&name)
-                    || context
-                        .paths
-                        .session_info_folder(&name)
+                    || folder
                         .try_exists()
                         .context("check destination session cache")?
                 {

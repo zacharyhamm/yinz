@@ -70,11 +70,18 @@ pub fn acknowledge(directory: &Path, run: &str) -> Result<()> {
     publish(directory, &format!("recovery-ack-{run}"), "")
 }
 
+/// The run of the server that last used `directory`, whether or not it was acknowledged.
+pub fn recorded(directory: &Path) -> Result<Option<String>> {
+    match fs::read_to_string(directory.join("recovery-run")) {
+        Ok(run) => Ok(Some(run)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).context("read recovery run"),
+    }
+}
+
 pub fn pending(directory: &Path) -> Result<Option<String>> {
-    let run = match fs::read_to_string(directory.join("recovery-run")) {
-        Ok(run) => run,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e).context("read recovery run"),
+    let Some(run) = recorded(directory)? else {
+        return Ok(None);
     };
     let ack = match fs::read_to_string(directory.join(format!("recovery-ack-{run}"))) {
         Ok(ack) => Some(ack),

@@ -119,7 +119,8 @@ fn plugin_built_during_adoption_does_not_block_the_next_update() {
     });
     // The plugin thread hears of the build right after that line is logged, and answers a request
     // sent now after it has declared the plugin to the screen.
-    session.run(&["--session", "private-update", "data", "catalog"]);
+    let private = yinz_types::session_update::replacement_name(&operation);
+    session.run(&["--session", &private, "data", "catalog"]);
     for (peer, name) in [(&mut source, "retired-update"), (&mut destination, NAME)] {
         peer.request(
             &operation,

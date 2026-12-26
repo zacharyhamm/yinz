@@ -69,10 +69,24 @@ transfer, only that pane is lost: it returns in its place as an exited pane with
 showed, a notice and its command, and every other pane goes on running. If a supervisor still runs
 but cannot be reached, or a remote pane's host cannot, nothing is given up. The session stays paused
 and the update stays recoverable: run `yinz update --recover --session SESSION` once it can be
-reached again, as often as needed. A new server that crashes before it has taken over the session is
-rolled back by the same update, without a recovery command. The exception is a crash while it was
-taking over a pane: the pane's latest output may be lost then, so the update stops and keeps
-everything for recovery.
+reached again. A remote pane's host has to be back within 30 minutes. It ends a process that no
+session has held for that long, and every later recovery is refused. A new server that crashes
+before it has taken over the session is rolled back by the same update, without a recovery command.
+The exception is a crash while it was taking over a pane. The pane's latest output may be lost then,
+so the update stops, and every recovery is refused.
+
+If recovery is refused for good, the session stays paused, but its remaining programs keep running.
+Take them over from a different session before you end the paused one:
+
+```sh
+yinz pty-host list        # shows them as orphaned
+yinz pty-host adopt ID    # opens one in the session where you run this
+```
+
+For a program on a remote host, add `--host HOST` to both commands, within the same 30 minutes. Do
+not run `yinz kill-session SESSION` first: it ends every local program that no other session has
+taken over.
+
 Other structural changes are checked again when the coordinator pauses the session for
 the transfer. A remote pane whose connection is down stops the update until it is back or
 closed (see

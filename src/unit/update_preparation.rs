@@ -40,6 +40,8 @@ struct Terminals {
     /// What the server does when it is told to give the terminals back, and once it has.
     abort: fn(),
     gave_back: fn(),
+    /// What the server does when it is told to take another name.
+    rename: fn(),
 }
 
 /// Clients that are still attached but no longer read their connection, like one on a machine that
@@ -65,6 +67,7 @@ const UNSETTLED: Terminals = Terminals {
     drops_adoption: false,
     abort: || {},
     gave_back: || {},
+    rename: || {},
 };
 
 fn transferable() -> SessionMigrationInventory {
@@ -237,6 +240,7 @@ impl Server {
                                         Ok(serde_json::Value::Null)
                                     },
                                     Command::RenameSession { name } => {
+                                        (terminals.rename)();
                                         *renamed.lock().unwrap() = Some(name);
                                         Ok(serde_json::Value::Null)
                                     },
@@ -2151,6 +2155,8 @@ enum Replacement {
     CrashesAfterGivingBack,
     /// It crashes while it takes a terminal, so nobody can tell what it read from it.
     CrashesWhileAdopting,
+    /// It takes every terminal and crashes while it takes the session's name.
+    CrashesWhileTakingTheName,
     /// Its connection breaks while it takes the terminals, but it goes on running.
     LosesItsConnection,
     TakesOver,
@@ -2178,6 +2184,7 @@ const TRANSFERABLE: Terminals = Terminals {
     drops_adoption: false,
     abort: || {},
     gave_back: || {},
+    rename: || {},
 };
 
 /// The staged release's server, run in a process of its own by the executable that
@@ -2211,6 +2218,10 @@ fn replacement_server_worker() {
                 record_adoption(snapshot, MigrationOwnership::Adopting);
                 std::process::exit(101)
             },
+            ..TRANSFERABLE
+        },
+        Replacement::CrashesWhileTakingTheName => Terminals {
+            rename: || std::process::exit(101),
             ..TRANSFERABLE
         },
         Replacement::LosesItsConnection => Terminals {
@@ -2368,6 +2379,32 @@ fn replacement_that_crashes_while_it_gives_the_terminals_back_is_rolled_back() {
 #[test]
 fn replacement_that_crashes_once_it_gave_the_terminals_back_is_rolled_back() {
     assert_only_the_journal_remains(Replacement::CrashesAfterGivingBack, Phase::Failed);
+}
+
+/// The source has given its name up by then, and gets it back after its terminals.
+#[test]
+fn replacement_that_crashes_while_it_takes_the_session_name_is_rolled_back() {
+    let update = update_with(Replacement::CrashesWhileTakingTheName);
+    update.result.unwrap_err();
+    assert_eq!(
+        update.store.journal.phase,
+        Phase::Failed,
+        "{:#?}",
+        update.store.journal.errors
+    );
+    assert!(update.store.journal.source_restored);
+    let retired = format!(".retired-{}", update.store.journal.operation);
+    let restored: Vec<_> = update
+        .asked
+        .iter()
+        .filter_map(|command| match command {
+            Command::RenameSession { name } => Some(name.as_str()),
+            Command::AdoptMigration { .. } => Some("adopt"),
+            Command::FinishMigration => Some("finish"),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(restored, [&retired, "adopt", "session", "finish"]);
 }
 
 #[test]

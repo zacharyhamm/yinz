@@ -1,7 +1,7 @@
 use super::*;
 use yinz_bus::migration::{self, ScreenRequest};
 use yinz_types::{
-    internal_ids::{PluginId, SupervisorId},
+    internal_ids::{PluginId, SessionName, SupervisorId},
     session_migration::MigrationPhase,
 };
 
@@ -2841,4 +2841,46 @@ fn only_a_whole_session_is_saved_as_it_ends() {
 
     screen.core.session_serialization = false;
     assert!(!saves(&mut screen));
+}
+
+/// A source takes its name back over what its replacement saved there, and over nothing else.
+#[test]
+fn migration_source_removes_only_what_its_replacement_left_under_its_name() {
+    use crate::screen::migration::GivenUpName;
+    use yinz_runtime::{session_checkpoint::write_checkpoint, session_recovery};
+    let root = tempfile::tempdir().unwrap();
+    let paths =
+        yinz_runtime::RuntimePaths::resolve(&yinz_runtime::PathInputs::for_root(root.path()))
+            .unwrap();
+    let operation = operation();
+    let private = yinz_types::session_update::replacement_name(&operation).into();
+    let private = paths.session_info_folder(&private);
+    let name = SessionName::new("session");
+    let folder = paths.session_info_folder(&name);
+    let save_layout =
+        || write_checkpoint(&folder, "metadata", &("layout".into(), Default::default())).unwrap();
+    session_recovery::begin(&private).unwrap();
+    let given_up = GivenUpName::new(name, &operation, &paths);
+    let remains = || {
+        given_up.remove_leftovers(&folder).unwrap();
+        folder.exists()
+    };
+
+    assert!(!remains(), "there was no folder to begin with");
+    // The replacement crashed before it could move its run.
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join(".recovery-unfinished"), "").unwrap();
+    assert!(!remains());
+    // It crashed after it had moved its run and saved the session.
+    session_recovery::relocate(&private, &folder).unwrap();
+    save_layout();
+    assert!(!remains());
+    // Another session was started under the name since.
+    session_recovery::begin(&folder).unwrap();
+    assert!(remains());
+    save_layout();
+    assert!(remains());
+    // Nothing says who saved this layout.
+    std::fs::remove_file(folder.join("recovery-run")).unwrap();
+    assert!(remains());
 }

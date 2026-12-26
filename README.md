@@ -282,9 +282,13 @@ Failures before session handoff restore the previous installation, even if the n
 server crashed. A local pane whose supervisor process died during the transfer returns as
 an exited pane with its last screen and its command, and the other panes keep running. If a
 supervisor or a remote host is only unreachable, the session stays paused; run the recovery
-command above once it is back. After handoff, recovery finishes the committed update to
-preserve work entered in the new session. The saved terminal contents are deleted once the
-update completes or is rolled back.
+command above once it is back, within 30 minutes for a remote host. Recovery is refused
+after that, or if the new server crashed while it was taking over a pane. The programs that
+still run can then be taken over from another session with `yinz pty-host list` and
+`yinz pty-host adopt ID`. Do that first, because `yinz kill-session` ends them. See
+[the update guide](docs/SOURCE_UPDATES.md). After handoff, recovery finishes the committed
+update to preserve work entered in the new session. The saved terminal contents are deleted
+once the update completes or is rolled back.
 If the replacement has exited and the source is retired or exited, recovery finalizes
 the local installation without restoring an old session snapshot.
 Disconnected remote participants may still require recovery on their host.

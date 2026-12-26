@@ -7,6 +7,12 @@ pub const PROTOCOL_VERSION: u32 = 1;
 pub const COORDINATOR_ARG: &str = "--session-update";
 pub const CAPABILITIES_ARG: &str = "--update-capabilities";
 
+/// The private name of the server that replaces a session's own during `operation`. It takes the
+/// session's name only once it has adopted the terminals.
+pub fn replacement_name(operation: &str) -> String {
+    format!(".update-{operation}")
+}
+
 /// Applies to one update operation, including its recovery attempts.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ReleaseChannel {

@@ -391,7 +391,9 @@ impl Store {
                 phase: Phase::Discover,
                 finished_at: None,
                 source_socket: socket.clone(),
-                replacement_socket: socket.with_file_name(format!(".update-{}", actual_operation)),
+                replacement_socket: socket.with_file_name(
+                    yinz_types::session_update::replacement_name(&actual_operation),
+                ),
                 source: None,
                 replacement: None,
                 replacement_identity: None,
