@@ -11643,6 +11643,41 @@ fn quic_contact_restoration_delivered_after_sleep_does_not_confirm_a_reply() {
 
 #[cfg(unix)]
 #[test]
+fn quic_contact_warns_on_wake_after_a_backward_clock_step() {
+    use crate::prepared_tests::{stub_ssh, Mode};
+    const TEST: &str = "window::tests::quic_contact_warns_on_wake_after_a_backward_clock_step";
+    if stub_ssh() {
+        return;
+    }
+    let (mut window, _) = RemoteWindow::attach_over(
+        Mode::DefaultTunnel,
+        TEST,
+        true,
+        &Replacements::default(),
+        |_| {},
+    );
+    Clocks::start().lose_contact(&mut window);
+    let restored = Clocks::start();
+    restored.restore_contact(&mut window);
+    let mut corrected = restored.awake(Duration::from_secs(10));
+    corrected.wall -= Duration::from_secs(45);
+    corrected.tick(&mut window);
+    let idle = corrected.awake(Duration::from_secs(110));
+    idle.tick(&mut window);
+    assert_eq!(window.overlay(), None);
+
+    // The window wakes before the helper can report CheckingContact.
+    let wake = idle.asleep(Duration::from_secs(605));
+    wake.tick(&mut window);
+    assert_eq!(
+        window.overlay(),
+        Some(window.notice("Checking connection…\nTyping may be lost."))
+    );
+    window.finish();
+}
+
+#[cfg(unix)]
+#[test]
 fn quic_contact_notice_warns_before_a_direct_timeout_after_wake() {
     use crate::prepared_tests::{stub_ssh, Fixture, Mode};
     use yinz_client::remote_sessions::TunnelStatus;

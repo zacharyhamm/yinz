@@ -70,6 +70,65 @@ fn quic_contact_restored_before_sleep_ends_only_the_previous_outage() {
 }
 
 #[test]
+fn quic_contact_counts_sleep_after_a_backward_clock_step() {
+    let start = Instant::now();
+    let wall = SystemTime::UNIX_EPOCH + Duration::from_secs(1000);
+    let restored = TunnelReport {
+        status: TunnelStatus::InContact,
+        restored_at: Some((wall, start)),
+    };
+    let correction = Duration::from_secs(30);
+    let sleep = Duration::from_secs(60);
+    for (ticks, seconds) in [(15, 68), (65, 93)] {
+        let delay = SUSPEND_POLL * ticks;
+        let mut detector = SuspendDetector::default();
+        let mut silence = Silence::default();
+        // Healthy traffic leaves the same restoration in the helper snapshot.
+        assert_eq!(detector.sample(wall, start), None);
+        silence.read(restored, delay, start);
+        let awake = Duration::from_secs(10);
+        for elapsed in [Duration::from_secs(1), awake] {
+            let time = wall + elapsed - correction;
+            assert_eq!(detector.sample(time, start + elapsed), None);
+            silence.read(restored, delay, start + elapsed);
+        }
+
+        let wake = start + awake;
+        let time = wall + awake - correction + sleep;
+        let slept = detector.sample(time, wake).unwrap();
+        assert_eq!(slept, sleep);
+        silence.add_sleep(slept, time, wake);
+        for tick in 0..ticks {
+            silence.read(restored, delay, wake + SUSPEND_POLL * tick);
+        }
+        let lost = wake + delay;
+        silence.read(tunnel_report(TunnelStatus::ContactLost), delay, lost);
+        assert_eq!(silence.duration(lost), Some(Duration::from_secs(seconds)));
+    }
+}
+
+#[test]
+fn quic_contact_restoration_after_the_clock_sample_can_confirm_the_next_wake() {
+    let mut silence = Silence::default();
+    let delay = Duration::from_millis(7500);
+    let sample = Instant::now();
+    let sleep = Duration::from_secs(605);
+    let wall = SystemTime::UNIX_EPOCH + sleep;
+    let reply = Duration::from_millis(750);
+    let restored = TunnelReport {
+        status: TunnelStatus::InContact,
+        restored_at: Some((wall + reply, sample + reply)),
+    };
+    // Suspend between sampling the clocks and reading the helper. Contact
+    // returns before that read, but the next tick detects the sleep.
+    silence.read(restored, delay, sample);
+    let next = Duration::from_secs(1);
+    silence.add_sleep(sleep, wall + next, sample + next);
+    silence.read(restored, delay, sample + next);
+    assert_eq!(silence.slept, Duration::ZERO);
+}
+
+#[test]
 fn quic_contact_restoration_must_be_from_after_the_latest_sleep() {
     let mut silence = Silence::default();
     let delay = Duration::from_millis(32500);

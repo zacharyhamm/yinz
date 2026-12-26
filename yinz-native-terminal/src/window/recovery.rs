@@ -99,6 +99,8 @@ impl SuspendDetector {
 #[derive(Default)]
 pub(super) struct Silence {
     last_contact: Option<Instant>,
+    /// The helper reports transitions, so healthy polls can repeat this stamp indefinitely.
+    last_restoration: Option<(SystemTime, Instant)>,
     /// Awake silence already counted by the helper when it reported the loss.
     lost: Option<Duration>,
     /// The helper is checking for a fresh datagram after a long sleep.
@@ -137,6 +139,12 @@ impl Silence {
                 self.last_contact = Some(now);
             },
         }
+        // Remember restorations even while awake. Comparing an old stamp to a
+        // later wake would count intervening clock corrections against that sleep.
+        let new_restoration = report.restored_at != self.last_restoration;
+        // A report newer than this tick's clock sample can already be from
+        // after a sleep the detector will only see on the next tick.
+        self.last_restoration = report.restored_at.filter(|&(_, at)| at <= now);
         let Some(wake) = self.slept_at else {
             return;
         };
@@ -144,7 +152,7 @@ impl Silence {
         // confirmed contact, even if both transitions fell between polls.
         if now.saturating_duration_since(wake.1) > delay + SUSPEND_POLL {
             self.slept = Duration::ZERO;
-        } else if let Some(restored) = report.restored_at {
+        } else if new_restoration && let Some(restored) = report.restored_at {
             let since = SuspendDetector::sleep_between(restored, wake).unwrap_or_default();
             self.slept = self.slept.min(since);
         }
