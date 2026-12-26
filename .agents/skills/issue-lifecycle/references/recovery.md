@@ -369,6 +369,22 @@ Waiting for the repository lock is not a FIFO queue. Let the current integration
 finish; never remove another process's lock or move `main` manually while it
 runs. Per-issue locking does not replace the shared integration boundary.
 
+Verification probes outside the lock. By default, a new queued merge probes
+current local `main` again after acquiring the lock and before reserving build
+slots, even with focused checks or a CI waiver. Cancelling during the probe or
+slot wait leaves the same attempt available for an explicit `merge` retry.
+
+If the probe reports conflicts, read the failed receipt or the `blocked`
+handoff's attempt summary. No gate ran, so there is no CI log. The summary
+names both commits, quotes paths from the first conflicting commit and counts
+distinct additional paths omitted. Unusual names use escaped byte strings
+as described in [merge-gate evidence](../../../../docs/ISSUE_LIFECYCLE.md#merge-gate-evidence).
+The issue branch stays attached and clean. Run `repair` without input to give
+the implementation worker the recorded conflict. Rebase the retained branch
+onto local `main` and resolve each conflict deliberately. Earlier verification
+stays in event history. Obtain fresh technical and UX reviews, verification
+and merge authorization for the repaired commit.
+
 On merge-gate failure, show the attempt summary, failed phases/tests and log path
 from launcher output or the blocked handoff. Read the reported log
 (`ci-check.log` for full CI, or `focused-check-<n>.log` for a focused check) and
@@ -379,8 +395,9 @@ a defect. Fix the cause in this branch and obtain current review/verification
 before retrying. Earlier attempts remain in `mergeFailures` and the next
 receipt's `previousAttempts`; retry must not hide them.
 
-Verification's rebase probe reports conflicts with local `main` before the merge
-gate; the gate's own rebase under the lock stays authoritative. For conflicts,
+If the probe is clean, unavailable or disabled in the control checkout
+(`verification.rebaseProbe` set to `false`), the actual rebase under the lock remains
+authoritative and can leave the worktree mid-rebase. For conflicts,
 dirty worktrees, changed targets or interrupted integration, inspect Git and the
 exact persisted run to determine whether rebase, verification or merge completed.
 Resolve conflicts deliberately in the retained worktree, record the repair and

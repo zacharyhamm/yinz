@@ -245,8 +245,8 @@ Supported kinds are `claude`, `codex`, `muse`, `pi` and `agy`. Model and effort
 are provider-defined strings; omit them for provider defaults. Unknown fields,
 unsupported kinds, empty strings and malformed configuration are errors. The file
 is always read from `--control`, even when invoked in another worktree: `start`
-reads `agent`, and every verification reads `verification` live through the Git
-helper.
+reads `agent`, and the Git helper reads `verification` at verification time
+and again when a new merge attempt acquires the repository lock.
 
 The optional `verification` object configures checks every verification runs
 before the plan's checks:
@@ -254,7 +254,7 @@ before the plan's checks:
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `baselineChecks` | `format` (`cargo x format --check`), `dependency-boundaries` (`cargo x test -p xtask --no-tests=warn -E 'test(=metadata::tests::current_workspace_respects_dependency_boundaries)'`), `lint` (`cargo x lint`) | Up to 16 `{id, command}` argv checks; `[]` opts out. |
-| `rebaseProbe` | `true` | Run the read-only rebase-conflict probe against local `main`. |
+| `rebaseProbe` | `true` | Probe for conflicts with local `main` during verification and again under the merge lock before reserving build slots. Set to `false` to disable both probes. |
 
 The boundary check passes `--no-tests=warn` through to nextest: a branch based
 before that test existed matches no test, which nextest otherwise fails with
@@ -950,15 +950,18 @@ the outer reservation. Guarded legacy bootstrap keeps its own execution path.
 Workers whose sandbox cannot run the wrapper or write its lock files run the
 command directly.
 
-Participating worktrees share three development slots per user. Before its rebase
-and under the repository merge lock, a merge registers intent, closes two slots
+Participating worktrees share three development slots per user. A new merge
+attempt first checks for rebase conflicts under the repository merge lock.
+A confirmed conflict stops the attempt before it reserves any slots.
+Otherwise, a merge running a gate registers intent, closes two slots
 to new development work and waits up to 30 minutes for their current commands
 to finish. After that it logs a `timeout` event naming the busy locks and, on
 Linux, the processes holding them, then runs the gate beside those commands.
 It holds the slots it has for one full CI run or the entire ordered focused gate. The
-third slot stays available throughout. A waiver uses no slots.
-Cancelling a merge during this wait changes nothing: run `merge` again to
-continue the same attempt. Once the rebase starts, cancelling fails the attempt.
+third slot stays available throughout. A waiver skips slots and CI. The probe
+still runs when enabled. If you cancel during the probe or slot wait, run
+`merge` again to continue the same attempt. Once the rebase starts, cancelling
+fails the attempt.
 Lock files in `/tmp/yinz-lifecycle-resources-<uid>/` are permanent. The directory must be
 owned by the user with mode 0700 and its regular files with mode 0600.
 Slots are released when the command finishes, even if it leaves a daemon running.
@@ -1020,8 +1023,9 @@ A configuration error stops verification before anything runs. Before each check
 the Git helper requires a clean issue branch at the reviewed commit with its own
 real `target/`. Each check records exit code, duration and output. Verification
 passes only when every baseline and plan check passes and the probe found no
-conflicts. An unavailable probe is not a failure: the merge gate rebases under
-its lock and stays authoritative, since `main` can move after the probe.
+conflicts. An unavailable probe lets verification proceed. Since `main` can
+move after verification, [integration](#parallel-development-and-serialized-integration)
+checks again under the lock. The actual rebase remains authoritative.
 
 Baseline checks run at the un-rebased reviewed commit. Full merge CI runs
 the same phases after rebasing. A baseline failure can therefore come from the
@@ -1101,6 +1105,14 @@ Each attempt retains evidence in the shared Git directory:
 | `yinz-lifecycle/merges/<attemptId>/ci-check.log` | Complete CI stdout/stderr, surviving terminal and Swamp output. |
 | `yinz-lifecycle/merges/<attemptId>/focused-check-<n>.log` | Output of the nth approved check at the receipt's rebased commit. |
 
+For a conflict detected before rebase, read the receipt's `failure` or the
+blocked handoff's attempt summary. There is no gate log. The message names
+both full commit IDs and lists up to 100 distinct paths from the first
+conflicting commit, followed by the number of additional distinct paths omitted.
+Ordinary paths appear in double quotes. Names with control characters, invalid
+UTF-8, leading or trailing whitespace, quotes or backslashes appear as Python
+bytes literals, such as `b'one\ntwo'` for a name containing a newline.
+
 Focused receipts record the approval request, reviewed verification ID, ordered
 commands and outcomes with their exit codes and log paths.
 
@@ -1117,9 +1129,10 @@ optional `ci.recurringTests` and named in the summary suffix
 `recurring: <test> (also failed in N earlier attempts: ...)`.
 State `mergeFailures` survives repair, rollback and eventual merge, exposing the
 failed-then-passed sequence. A later pass cannot hide a flake. Failure output and
-blocked presentation include phases, failed tests, summary, log and attempt
-history. `repair` appends summary/log to `lastFailure` for the next implementation
-worker, with or without a reason. Retrying does not overwrite evidence.
+blocked presentation include the summary and attempt history, plus any phases,
+failed tests and log. `repair` appends the summary and any log to `lastFailure`
+for the next implementation worker, with or without a reason. Retrying does
+not overwrite evidence.
 
 ### Legacy scoped merge bootstrap
 
@@ -1380,10 +1393,23 @@ serializes methods per issue. `yinz-issue-merge` uses the shared
 additional OS lock protects the common Git repository. These are distinct from
 per-issue locking.
 
-The repository lock spans rebase, the selected gate and fast-forward merge.
-A second issue waits, then rebases against `main` as it exists on acquisition.
-Waiting is not FIFO. Independent Git commands do not participate; manual `main` movement during
-integration would bypass protection.
+The repository lock spans the fresh probe, slot wait, rebase, selected gate
+and fast-forward merge. Waiting order is not FIFO. Independent Git commands
+can still move `main` outside this lock.
+
+When a queued attempt acquires the lock, it first reconciles any existing
+receipt. For a new attempt, after validating the issue and checkouts, it probes
+the reviewed commit against current local `main` by default. A conflict stops
+the attempt with the issue branch attached and the worktree clean. Inspect the
+[failed receipt](#merge-gate-evidence) and run `repair` without input to pass the
+conflict to the implementation worker. Resolve conflicts deliberately when
+rebasing the retained branch onto local `main`. Earlier verification stays in
+event history. The repair needs fresh technical and UX reviews, verification
+and merge authorization.
+
+With a clean, disabled or unavailable probe, the attempt proceeds to the usual
+slot wait and revalidation before the real rebase. That rebase can still stop
+mid-conflict. Inspect the retained worktree before proceeding.
 
 The lifecycle advances local `main` only. Fetch, push, PR creation, remote merge,
 deployment and notifications to others are outside its scope and require their

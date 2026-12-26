@@ -172,7 +172,7 @@ def child_environment():
     return environment
 
 
-def command(args, cwd, *, check=True, capture=True, reap_group=False, timeout=None):
+def command(args, cwd, *, check=True, capture=True, reap_group=False, timeout=None, raw_stdout=False):
     if _scoped_command is not None:
         return _scoped_command(args, cwd, check=check, capture=capture, reap_group=reap_group, timeout=timeout)
     check_cancelled()
@@ -183,7 +183,7 @@ def command(args, cwd, *, check=True, capture=True, reap_group=False, timeout=No
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE if capture else sys.stderr,
         stderr=subprocess.PIPE if capture else sys.stderr,
-        text=True,
+        text=not raw_stdout,
         start_new_session=True,
         pass_fds=tuple(_lock_fds),
         env=child_environment(),
@@ -209,10 +209,16 @@ def command(args, cwd, *, check=True, capture=True, reap_group=False, timeout=No
             os.killpg(process.pid, signal.SIGKILL)
         except ProcessLookupError:
             pass
+    if raw_stdout and capture:
+        # NUL-delimited Git paths can contain CR, LF and arbitrary non-UTF-8 bytes.
+        stdout = stdout.decode("utf-8", "surrogateescape")
+        stderr = stderr.decode("utf-8", "backslashreplace")
     if check and process.returncode:
         detail = (stderr or stdout or "see command output").strip()
         raise LifecycleError(f"{' '.join(args)} failed ({process.returncode}): {detail}")
-    return process.returncode, (stdout or "").strip(), (stderr or "").strip()
+    if not (raw_stdout and capture):
+        stdout = (stdout or "").strip()
+    return process.returncode, stdout, (stderr or "").strip()
 
 
 def copy_output(source, log, log_errors):
@@ -1219,22 +1225,21 @@ def receipt_action(request):
     directory.mkdir(exist_ok=True)
     require_unfenced(directory, request)
     path = attempt_path(directory, request)
-    if request.get("failedOnly") is True:
-        # A failed receipt is terminal and replaced atomically, so it needs no
-        # lock. Waiting for one would block on the next queued merge's gate.
-        if not path.is_file():
-            return {"status": "missing", "attemptId": request["attemptId"]}
+    failed_only = request.get("failedOnly") is True
+    # Terminal receipts are published atomically. Neither drive nor repair
+    # should wait for the next queued merge's gate to read one.
+    if path.is_file():
         receipt = json.loads(path.read_text())
         validate_receipt(receipt)
-        if receipt["status"] != "failed":
+        if receipt["status"] == "failed":
+            return receipt
+        if failed_only:
             return {"status": "not_failed", "attemptId": request["attemptId"]}
-        return receipt
-    # A merged receipt is terminal too: nothing rewrites it, and reconcile only
-    # checks that local main still contains it. Reading it without the lock
-    # keeps completion after a merge from waiting on the next merge's CI gate.
-    # Only the verified-to-merged upgrade writes, so that path takes the lock.
-    if path.is_file() and json.loads(path.read_text()).get("status") == "merged":
-        return reconcile(repo, path)
+        if receipt["status"] == "merged":
+            return reconcile(repo, path)  # Check containment in local main.
+    elif failed_only:
+        return {"status": "missing", "attemptId": request["attemptId"]}
+    # Re-read under the lock before reporting absence or upgrading verified to merged.
     with merge_lock(common, busy_stage=busy_stage):
         if not path.is_file():
             return {"status": "missing", "attemptId": request["attemptId"]}
@@ -1249,9 +1254,30 @@ def check_verified_worktree(worktree, receipt):
         raise LifecycleError("Issue HEAD changed during integration")
 
 
-def check_base(repo, receipt):
-    if git(repo, "rev-parse", "refs/heads/main")[1] != receipt["baseCommit"]:
+def require_same_base(main, receipt):
+    if main != receipt["baseCommit"]:
         raise LifecycleError("Local main changed during integration; rebase and verify a new attempt")
+
+
+def check_base(repo, receipt):
+    require_same_base(git(repo, "rev-parse", "refs/heads/main")[1], receipt)
+
+
+def check_merge_probe(request, receipt):
+    probe = rebase_probe(request)
+    check_cancelled()
+    if probe["status"] != "conflicts":
+        return
+    require_same_base(probe["main"], receipt)
+    paths = ", ".join(
+        path if path.startswith(("b'", 'b"')) else json.dumps(path, ensure_ascii=False)
+        for path in probe["paths"]
+    )
+    location = f" in {paths}" if paths else ""
+    raise LifecycleError(
+        f"Issue {receipt['originalCommit']} has rebase conflicts with local main {probe['main']}"
+        f"{location} ({probe.get('pathsTruncated', 0)} paths omitted)"
+    )
 
 
 def finish_merge(request, repo, worktree, path, receipt):
@@ -1369,12 +1395,16 @@ def integrate(request):
             clean(worktree)
             main_worktree(repo)
             check_issue(request, repo)
+            # Another issue may have landed since verification. Check before reserving slots.
+            if configured_verification(repo)["rebaseProbe"]:
+                check_merge_probe(request, result)
             # Wait for slots before the rebase, so cancelling the wait changes nothing.
             with nullcontext() if skip else resources.scheduled("merge", check_cancelled, _lock_fds):
                 # Any of these may change while the merge waits.
                 check_issue(request, repo)
                 check_base(repo, result)
                 check_verified_worktree(worktree, {**result, "rebasedCommit": expected})
+                check_cancelled()
                 rebasing = True
                 git(worktree, "rebase", "--no-autostash", result["baseCommit"])
                 result["rebasedCommit"] = git(worktree, "rev-parse", "HEAD")[1]
@@ -1504,16 +1534,25 @@ class ProbeUnavailable(Exception):
 
 def probe_git(repo, *args, what):
     try:
-        code, out, err = command(["git", "-C", str(repo), *args], repo, check=False)
+        return command(["git", "-C", str(repo), *args], repo, check=False,
+                       raw_stdout=args[0] == "merge-tree" and "-z" in args)
     except OSError as error:
         raise ProbeUnavailable(f"Cannot run git {what}: {error}") from error
-    return code, out, err
 
 
 def probe_failure(what, code, out, err, hint=""):
     lines = (err or out or f"exit {code}").strip().splitlines()
     detail = lines[0] if lines else f"exit {code}"
+    detail = detail.encode("utf-8", "surrogateescape").decode("utf-8", "backslashreplace")
     return ProbeUnavailable(f"git {what} failed (exit {code}{hint}): {detail}")
+
+
+def probe_path(path):
+    # Reserve both bytes literal forms for escaped names, even for a filename
+    # that itself looks like a bytes literal. Keep ordinary paths readable.
+    if path.isprintable() and path == path.strip() and not any(c in path for c in "'\"\\"):
+        return path
+    return repr(path.encode("utf-8", "surrogateescape"))
 
 
 def replay_commit(repo, current, current_tree, commit):
@@ -1600,7 +1639,8 @@ def rebase_probe(request):
         return {"main": main, "status": "unavailable", "reason": str(error)[:400]}
     if paths is None:
         return {"main": main, "status": "clean"}
-    result = {"main": main, "status": "conflicts", "paths": paths[:REBASE_PROBE_PATH_LIMIT]}
+    result = {"main": main, "status": "conflicts",
+              "paths": [probe_path(path) for path in paths[:REBASE_PROBE_PATH_LIMIT]]}
     if len(paths) > REBASE_PROBE_PATH_LIMIT:
         result["pathsTruncated"] = len(paths) - REBASE_PROBE_PATH_LIMIT
     return result

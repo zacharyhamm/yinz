@@ -2462,21 +2462,36 @@ if sys.argv[4:6] == ["item", "add"]:
         result["status"] = "verified"
         result.pop("mergedCommit")
         path.write_text(json.dumps(result))
+        # Unlike a terminal receipt, this read can publish a merged receipt.
+        with (self.repo / ".git/yinz-lifecycle/merge.lock").open() as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            busy = self.run_request({**request, "action": "receipt", "failIfBusy": True}, success=False)
+            self.assertEqual(busy["code"], "lock_busy")
+            self.assertEqual(json.loads(path.read_text()), result)
         reconciled = self.receipt(request)
         self.assertEqual(reconciled["status"], "merged")
         self.assertEqual(reconciled["mergedCommit"], self.git(self.repo, "rev-parse", "HEAD"))
         self.assertFalse(self.events.exists())
+
+    def disable_control_probe(self, worktree):
+        (self.repo / ".yinz").mkdir(exist_ok=True)
+        self.commit_file(self.repo, ".yinz/issue-lifecycle.json",
+                         '{"verification":{"rebaseProbe":false}}', "disable probe on main")
+        self.assertFalse(git_ops.configured_verification(self.repo)["rebaseProbe"])
+        self.assertTrue(git_ops.configured_verification(worktree)["rebaseProbe"])
+        for root in (self.repo, worktree):
+            self.assertEqual(self.git(root, "status", "--porcelain"), "")
 
     def test_rebase_conflict_preserves_worktree_for_repair(self):
         worktree = self.branch("issue-a")
         (worktree / "base.txt").write_text("issue edit")
         self.git(worktree, "add", "base.txt")
         self.git(worktree, "commit", "-m", "issue conflict")
+        request = self.request(worktree)
         (self.repo / "base.txt").write_text("main edit")
         self.git(self.repo, "add", "base.txt")
-        self.git(self.repo, "commit", "-m", "main conflict")
+        self.disable_control_probe(worktree)
         base = self.git(self.repo, "rev-parse", "HEAD")
-        request = self.request(worktree)
         self.run_request(request, success=False)
         self.assertEqual(self.receipt(request)["status"], "failed")
         self.assertEqual(self.git(self.repo, "rev-parse", "HEAD"), base)
@@ -2505,6 +2520,204 @@ if sys.argv[4:6] == ["item", "add"]:
             "issue branch": self.git(worktree, "branch", "--show-current"),
             "worktrees": self.git(self.repo, "worktree", "list", "--porcelain"),
         }
+
+    def assert_before_slots_failure(self, request, main, message, ci=None):
+        worktree = Path(request["worktree"])
+        before = self.repository_snapshot(worktree)
+        events = self.event_rows()
+        with (self.local_scheduler() as report,
+              mock.patch.object(git_ops.resources, "scheduled", wraps=git_ops.resources.scheduled) as scheduled,
+              mock.patch.object(git_ops, "git", wraps=git_ops.git) as git,
+              self.assertRaises(git_ops.LifecycleError) as raised):
+            git_ops.integrate(request)
+        scheduled.assert_not_called()
+        report.assert_not_called()
+        self.assertFalse(any(call.args[1] == "rebase" for call in git.call_args_list))
+        self.assertEqual(self.event_rows(), events)
+        self.assertEqual(self.repository_snapshot(worktree), before)
+        self.assertIsNone(git_ops.unfinished_operation(worktree))
+        self.assertEqual((before["main status"], before["issue status"]), ("", ""))
+        self.assertEqual((before["issue branch"], before["issue head"]),
+                         (request["expectedBranch"], request["expectedHead"]))
+        receipt = self.run_request({**request, "action": "receipt", "failedOnly": True})
+        self.assertEqual(receipt["status"], "failed")
+        self.assertEqual(receipt["originalCommit"], request["expectedHead"])
+        self.assertEqual(receipt["baseCommit"], main)
+        self.assertIsNone(receipt["rebasedCommit"])
+        self.assertEqual(receipt["ci"], ci or {"status": "not_run", "command": git_ops.CI_COMMAND})
+        self.assertFalse((self.repo / ".git/yinz-lifecycle/merges" / request["attemptId"]).exists())
+        self.assertEqual(receipt["failure"], str(raised.exception))
+        self.assertEqual(receipt["failure"], message)
+        return receipt
+
+    def test_queued_merge_conflict_before_slots(self):
+        first, second, clean = (self.branch(name) for name in ("first", "second", "clean"))
+        for worktree in (first, second):
+            for name in ("base.txt", "one\rtwo", "one\ntwo", "sp ace.txt"):
+                (worktree / name).write_text(worktree.name)
+            self.git(worktree, "add", ".")
+            self.git(worktree, "commit", "-m", "competing edits")
+        winner, queued, sibling = map(self.request, (first, second, clean))
+        self.assertEqual(self.run_request(self.probe_request(second))["status"], "clean")
+        main = self.run_request(winner)["mergedCommit"]
+        probe = git_ops.rebase_probe
+
+        def under_lock(request):
+            with (self.repo / ".git/yinz-lifecycle/merge.lock").open() as lock:
+                self.assertFalse(git_ops.resources.try_lock(lock.fileno()))
+            return probe(request)
+
+        conflict = f"Issue {queued['expectedHead']} has rebase conflicts with local main {main}"
+        names = r'''"base.txt", b'one\ntwo', b'one\rtwo', "sp ace.txt"'''
+        with mock.patch.object(git_ops, "rebase_probe", side_effect=under_lock) as observed:
+            failed = self.assert_before_slots_failure(queued, main, f"{conflict} in {names} (0 paths omitted)")
+            observed.assert_called_once_with(queued)
+
+        focused = {"request": "Run the fixture", "verificationId": str(uuid.uuid4()),
+                   "checks": [{"id": "gate", "command": ["false"], "covers": ["marker"]}]}
+        waiver = "Skip CI for this fixture."
+        with mock.patch.object(git_ops, "REBASE_PROBE_PATH_LIMIT", 1):
+            truncated = self.assert_before_slots_failure(
+                self.request(second, focusedGate=focused), main, f'{conflict} in "base.txt" (3 paths omitted)',
+                {"mode": "focused", "status": "not_run", "outcomes": [], **focused})
+        self.assertEqual(truncated["previousAttempts"][0]["failure"], failed["failure"])
+        # The next sibling can hold the lock before drive or repair reads the failure.
+        with (self.repo / ".git/yinz-lifecycle/merge.lock").open() as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            query = {"action": "receipt", "repoPath": str(self.repo), "attemptId": queued["attemptId"]}
+            self.assertEqual(self.run_request({**query, "failIfBusy": True}), failed)
+            self.assertEqual(self.receipt(queued), failed)
+        self.assert_before_slots_failure(
+            self.request(second, skipCiRequest=waiver), main, f"{conflict} in {names} (0 paths omitted)",
+            {"status": "skipped", "command": git_ops.CI_COMMAND, "request": waiver})
+
+        # An independent writer can change main between inspect and the probe.
+        with mock.patch.object(git_ops, "rebase_probe", return_value={
+            "status": "conflicts", "main": self.git(self.repo, "rev-parse", "main^"), "paths": ["base.txt"],
+        }):
+            mismatch = self.assert_before_slots_failure(
+                self.request(second), main, "Local main changed during integration; rebase and verify a new attempt")
+            self.assertNotIn("conflicts with local main", mismatch["failure"])
+
+        with self.local_scheduler() as report:
+            landed = git_ops.integrate(sibling)
+        self.assertEqual([call.kwargs["phase"] for call in report.call_args_list], ["start", "finish"])
+        self.assertEqual((landed["status"], landed["baseCommit"]), ("merged", main))
+        self.assertEqual(self.git(self.repo, "rev-parse", "main^"), main)
+        self.assertEqual(self.git(self.repo, "rev-parse", "main"), landed["mergedCommit"])
+        self.assertEqual([(row["branch"], row["event"]) for row in self.event_rows()],
+                         [("first", "start"), ("first", "end"), ("clean", "start"), ("clean", "end")])
+
+    def test_queued_merge_probe_path_bytes(self):
+        worktree = self.branch("bytes")
+        main = self.commit_file(self.repo, "other", "main", "advance main")
+        tree = self.git(self.repo, "rev-parse", "main^{tree}").encode()
+        names = [b"one\rtwo", b"one\ntwo", b"\xff", br"\xff", b"\xff",
+                 "sp ace café".encode(), b" end ", b"b'file'"]
+        output = b"\0".join([tree, *names, b"", b"ignored", b""])
+        diagnostic = b""
+        expected = [r"b'one\rtwo'", r"b'one\ntwo'", r"b'\xff'", r"b'\\xff'",
+                    "sp ace café", "b' end '", '''b"b'file'"''']
+        command = git_ops.command
+
+        def produce_bytes(args, cwd, **options):
+            if "merge-tree" in args:
+                args = [sys.executable, "-c", f"import sys; sys.stdout.buffer.write({output!r}); "
+                        f"sys.stderr.buffer.write({diagnostic!r}); sys.exit(1)"]
+            return command(args, cwd, **options)
+
+        with mock.patch.object(git_ops, "command", produce_bytes):
+            probe = git_ops.rebase_probe(self.probe_request(worktree))
+            encoded = json.dumps(probe, ensure_ascii=False).encode("utf-8")
+            self.assertEqual(json.loads(encoded), {"status": "conflicts", "main": main, "paths": expected})
+            quoted = [*expected[:4], '"sp ace café"', *expected[5:]]
+            for limit in (100, 3, 0):
+                with self.subTest(limit=limit), mock.patch.object(git_ops, "REBASE_PROBE_PATH_LIMIT", limit):
+                    request = self.request(worktree)
+                    conflict = f"Issue {request['expectedHead']} has rebase conflicts with local main {main}"
+                    location = " in " + ", ".join(quoted[:limit]) if limit else ""
+                    message = f"{conflict}{location} ({len(quoted[limit:])} paths omitted)"
+                    self.assert_before_slots_failure(request, main, message)
+            output = b"invalid tree \xff"
+            for diagnostic, detail in ((b"", r"invalid tree \xff"), (b"error \xfe", r"error \xfe")):
+                unavailable = git_ops.rebase_probe(self.probe_request(worktree))
+                self.assertEqual(unavailable["status"], "unavailable")
+                self.assertIn(detail, unavailable["reason"])
+
+    def test_queued_merge_probe_fallbacks(self):
+        original = git_ops.command
+
+        def old_git(args, cwd, **options):
+            if "merge-tree" in args:
+                return 129, "", "unsupported merge-tree"
+            return original(args, cwd, **options)
+
+        for name in ("unavailable", "disabled"):
+            with self.subTest(name=name), self.local_scheduler() as report:
+                worktree = self.branch(name)
+                request = self.request(worktree)
+                if name == "disabled":
+                    self.disable_control_probe(worktree)
+                else:
+                    self.commit_file(self.repo, "other", "main", "advance main")
+                main = self.git(self.repo, "rev-parse", "main")
+                probe = git_ops.rebase_probe
+
+                def observe(value):
+                    self.assertEqual(name, "unavailable")
+                    result = probe(value)
+                    self.assertEqual(result["status"], "unavailable")
+                    self.assertIn("unsupported merge-tree", result["reason"])
+                    return result
+
+                with (mock.patch.object(git_ops, "command", old_git),
+                      mock.patch.object(git_ops, "rebase_probe", side_effect=observe) as observed):
+                    receipt = git_ops.integrate(request)
+                self.assertEqual(observed.call_count, int(name == "unavailable"))
+                self.assertEqual([call.kwargs["phase"] for call in report.call_args_list], ["start", "finish"])
+                self.assertEqual((receipt["status"], receipt["ci"]["status"]), ("merged", "passed"))
+                self.assertNotEqual(receipt["rebasedCommit"], request["expectedHead"])
+                self.assertEqual(self.git(self.repo, "rev-parse", "main^"), main)
+                self.assertEqual(self.git(self.repo, "rev-parse", "main"), receipt["rebasedCommit"])
+                self.assertEqual([row["event"] for row in self.event_rows() if row["branch"] == name], ["start", "end"])
+
+    def test_queued_merge_probe_cancel_and_retry(self):
+        worktree = self.branch("retry")
+        request = self.request(worktree)
+        main = self.commit_file(self.repo, "other", "main", "advance main")
+        before = self.repository_snapshot(worktree)
+
+        def interrupt(_request):
+            git_ops.cancel(signal.SIGINT, None)
+            return {"status": "conflicts", "main": main, "paths": []}
+
+        with self.local_scheduler() as report:
+            with (mock.patch.object(git_ops, "_cancelled", False),
+                  mock.patch.object(git_ops, "rebase_probe", interrupt),
+                  mock.patch.object(git_ops.resources, "scheduled") as scheduled,
+                  self.assertRaises(git_ops.Cancelled)):
+                git_ops.integrate(request)
+            scheduled.assert_not_called()
+            report.assert_not_called()
+            self.assertEqual(self.receipt(request)["status"], "missing")
+            self.assertEqual(self.event_rows(), [])
+            self.assertEqual(self.repository_snapshot(worktree), before)
+            receipt = git_ops.integrate(request)
+        self.assertEqual((receipt["status"], receipt["baseCommit"]), ("merged", main))
+        self.assertEqual([row["event"] for row in self.event_rows()], ["start", "end"])
+
+    def test_queued_merge_landed_replay(self):
+        worktree = self.branch("landed")
+        request = self.request(worktree)
+        landed = self.run_request(request)
+        self.commit_file(self.repo, "other", "main", "advance main")
+        before = self.repository_snapshot(worktree)
+        with (self.local_scheduler(),
+              mock.patch.object(git_ops, "rebase_probe", side_effect=AssertionError("repeated probe")),
+              mock.patch.object(git_ops.resources, "scheduled", side_effect=AssertionError("repeated reservation"))):
+            self.assertEqual(git_ops.integrate(request), landed)
+        self.assertEqual(self.repository_snapshot(worktree), before)
+        self.assertEqual([row["event"] for row in self.event_rows()], ["start", "end"])
 
     def test_rebase_probe_reports_clean_and_touches_nothing(self):
         worktree = self.branch("issue-a")
