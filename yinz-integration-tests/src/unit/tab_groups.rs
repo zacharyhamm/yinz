@@ -76,7 +76,8 @@ fn group_names_appear_above_tabs_without_a_cutout() {
         let tabs = lines.next().unwrap_or_default();
         groups.contains("Default")
             && groups.contains("Group 1")
-            && tabs.contains("Tab #")
+            && tabs.contains("Tab #2")
+            && !tabs.contains("Tab #1")
             && grid.contains("SECOND_GROUP")
     });
     yinz.quit();

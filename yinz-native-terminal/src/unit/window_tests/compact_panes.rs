@@ -804,11 +804,12 @@ fn compact_pane_chord_chooses_a_size_or_zooms() {
     }
 }
 
-/// The tab bar's row is centred in a higher one of the frame, and all of that height is its.
+/// Each tab bar row takes its whole frame row unless extra compact rows share the space.
 #[test]
 fn compact_tab_bar_takes_the_pointer_over_its_whole_height() {
     let mut fixture = Fixture::new();
-    for rows in [1, 2] {
+    // Five frame rows leave room for an extra compact row at the default size.
+    for rows in [1, 2, 5] {
         fixture.geometry.panes = vec![
             PaneRect {
                 cols: 20,
@@ -859,14 +860,22 @@ fn compact_tab_bar_takes_the_pointer_over_its_whole_height() {
         let part = &bar.parts[0];
         let (first, pitch) = (part.first - origin.1, part.pitch as i32);
         let count = fixture.size().1 as i32;
-        let height = i32::from(rows * fixture.grids.metrics.normal.1);
-        assert!(height > count * pitch, "the bar has space to spread");
+        let frame_height = i32::from(fixture.grids.metrics.normal.1);
+        let height = i32::from(rows) * frame_height;
+        assert!(frame_height > pitch, "compact cells are shorter");
+        if rows == 5 {
+            assert!(count > i32::from(rows));
+        }
         for y in 0..height {
             fixture.point(0, y);
-            let row = (y - first).div_euclid(pitch).clamp(0, count - 1) as usize;
+            let row = if count == i32::from(rows) {
+                y / frame_height
+            } else {
+                (y - first).div_euclid(pitch).clamp(0, count - 1)
+            };
             assert_eq!(
                 fixture.app.pointer_target(),
-                PointerTarget::Pane(id, row, 0),
+                PointerTarget::Pane(id, row as usize, 0),
                 "{rows} {y}"
             );
         }
