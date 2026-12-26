@@ -219,14 +219,18 @@ fn renamed_session_keeps_the_update_it_started() {
     }
 }
 
-/// A build of a source update, recorded by the server `source`, and a session that asks for a
-/// release. A coordinator that is asked to settle the first does it with `phase`. `coordinated` if
-/// one already runs.
-fn start_release_after_build(
-    phase: &str,
+const STILL_RUNNING: &str = "the source build is still running as process 7; its log is at /log";
+
+/// A build of a source update, recorded by the server `source`, and a session that asks for
+/// `command`. A coordinator that is asked to settle the first does it with `phase`, or fails with
+/// [`STILL_RUNNING`] if that is `None`. `coordinated` if one already runs. Returns the operation
+/// that the session asked for, the answer, and the operation on record afterwards.
+fn start_after_build(
+    command: session_update::Command,
+    phase: Option<&str>,
     source: &str,
     coordinated: bool,
-) -> (String, Result<serde_json::Value, String>) {
+) -> (String, Result<serde_json::Value, String>, String) {
     let root = tempfile::tempdir().unwrap();
     let data_dir = root.path().join("data");
     let mut session = crate::session_shutdown_tests::empty_session();
@@ -260,7 +264,8 @@ fn start_release_after_build(
         &coordinator,
         &format!(
             "#!/bin/sh\n[ \"$1\" = {} ] || exit 0\n\
-             if [ \"$5\" = {} ]; then phase={phase}; else phase=Failed; fi\n\
+             if [ \"$5\" = {} ]; then phase={}; else phase=Failed; fi\n\
+             if [ -z \"$phase\" ]; then echo 'Error: {STILL_RUNNING}' >&2; exit 1; fi\n\
              mkdir -p \"$3/updates/$4\"\ncd \"$3/updates/$4\"\n\
              printf '{{\"operation\":\"%s\",\"phase\":\"%s\",\"source_build\":%s}}' \\\n\
              \"$4\" \"$phase\" \"$([ \"$5\" = {} ] && echo true || echo false)\" > journal.new\n\
@@ -268,6 +273,7 @@ fn start_release_after_build(
              printf '\"%s\"' \"$4\" > '{}.new'\nmv '{}.new' '{}'\n",
             session_update::COORDINATOR_ARG,
             session_update::SETTLE_ARG,
+            phase.unwrap_or_default(),
             session_update::SETTLE_ARG,
             record.display(),
             record.display(),
@@ -285,30 +291,47 @@ fn start_release_after_build(
         session_update::Request {
             token: "token".into(),
             operation: requested.clone(),
-            command: session_update::Command::Start,
+            command,
         },
         ClientId::new(1),
         &Arc::new(RwLock::new(state)),
         &Arc::new(RwLock::new(Some(session))),
     );
-    (requested, reply.result)
+    let recorded = serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
+    (requested, reply.result, recorded)
 }
 
 #[test]
 fn an_abandoned_source_build_is_settled_before_a_release_update_is_refused() {
-    let (requested, started) = start_release_after_build("Failed", "gone", false);
+    use session_update::Command::Start;
+    let (requested, started, _) = start_after_build(Start, Some("Failed"), "gone", false);
     assert_eq!(started.unwrap()["operation"], requested);
 
     let own = identity().server_instance;
     for (phase, source, coordinated) in [
-        // The build may still run, so its update goes on refusing.
+        // Its session turns out to be alive.
         ("Discover", "gone", false),
         // Nobody is asked to settle what is not abandoned.
         ("Failed", own.as_str(), false),
         ("Failed", "gone", true),
     ] {
-        let (_, refused) = start_release_after_build(phase, source, coordinated);
+        let (_, refused, _) = start_after_build(Start, Some(phase), source, coordinated);
         let error = refused.unwrap_err();
         assert!(error.contains("already in progress"), "{error}");
+    }
+}
+
+/// There is nothing to cancel, and nothing starts. The session has to say what it waits for.
+#[test]
+fn a_request_to_update_says_why_an_abandoned_source_build_cannot_be_settled() {
+    use session_update::Command;
+    for command in [
+        Command::Start,
+        Command::StartPrerelease,
+        Command::StartSource,
+    ] {
+        let (requested, refused, recorded) = start_after_build(command, None, "gone", false);
+        assert_eq!(refused.unwrap_err(), STILL_RUNNING);
+        assert_ne!(recorded, requested);
     }
 }

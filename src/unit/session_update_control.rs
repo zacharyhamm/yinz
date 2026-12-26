@@ -331,13 +331,9 @@ fn active_stable_update_rejects_prerelease_and_source_starts_even_during_launch(
     assert_alive(&pids);
 }
 
-/// The session that started the update is gone, and one with the same name asks for another kind.
-#[test]
-fn update_of_a_dead_source_in_discovery_gives_way_to_one_of_another_kind() {
-    let (session, pids) = setup();
-    let mut source = Peer::connect(&session.socket());
-    let data = session.0.path().join("data/yinz");
-    let abandoned = record_interrupted_update(&session.socket(), &mut source, &data, "Discover");
+/// Record an update in Discover whose session is gone. Returns its operation and its journal.
+fn record_abandoned_update(session: &Session, source: &mut Peer, data: &Path) -> (String, PathBuf) {
+    let abandoned = record_interrupted_update(&session.socket(), source, data, "Discover");
     let mut child = Command::new("/usr/bin/true").spawn().unwrap();
     let pid = child.id();
     child.wait().unwrap();
@@ -346,6 +342,16 @@ fn update_of_a_dead_source_in_discovery_gives_way_to_one_of_another_kind() {
     journal["source"]["server_pid"] = pid.into();
     journal["source"]["server_instance"] = "gone".into();
     fs::write(&path, serde_json::to_vec(&journal).unwrap()).unwrap();
+    (abandoned, path)
+}
+
+/// The session that started the update is gone, and one with the same name asks for another kind.
+#[test]
+fn update_of_a_dead_source_in_discovery_gives_way_to_one_of_another_kind() {
+    let (session, pids) = setup();
+    let mut source = Peer::connect(&session.socket());
+    let data = session.0.path().join("data/yinz");
+    let (_, path) = record_abandoned_update(&session, &mut source, &data);
     let operation = uuid::Uuid::new_v4().to_string();
     let started = source
         .request(&operation, UpdateCommand::StartSource)
@@ -354,5 +360,68 @@ fn update_of_a_dead_source_in_discovery_gives_way_to_one_of_another_kind() {
     assert_eq!(started["source_build"], true);
     let settled: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     assert_eq!(settled["phase"], "Failed");
+    assert_alive(&pids);
+}
+
+/// The compiler of a source build can outlive the session that started it.
+#[test]
+fn a_build_that_outlives_its_session_is_named_to_whoever_asks_for_an_update() {
+    let (session, pids) = setup();
+    let mut source = Peer::connect(&session.socket());
+    let data = session.0.path().join("data/yinz");
+    let (abandoned, path) = record_abandoned_update(&session, &mut source, &data);
+    let read =
+        || -> serde_json::Value { serde_json::from_slice(&fs::read(&path).unwrap()).unwrap() };
+    let mut journal = read();
+    journal["source_build"] = true.into();
+    fs::write(&path, serde_json::to_vec(&journal).unwrap()).unwrap();
+    let build = path.with_file_name("source");
+    fs::create_dir_all(build.join("checkout")).unwrap();
+    fs::write(build.join("launch.json"), "{}").unwrap();
+    // Reads until this test has ended, however it ends.
+    let mut compiler = Command::new("cat")
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let started = yinz_process::liveness::incarnation(compiler.id())
+        .unwrap()
+        .started;
+    fs::write(
+        build.join("process.json"),
+        serde_json::json!({"pid": compiler.id(), "start": started.to_string()}).to_string(),
+    )
+    .unwrap();
+
+    for command in [
+        UpdateCommand::Start,
+        UpdateCommand::StartPrerelease,
+        UpdateCommand::StartSource,
+    ] {
+        let error = source
+            .request(&uuid::Uuid::new_v4().to_string(), command)
+            .unwrap_err();
+        let running = format!("is still running as process {}", compiler.id());
+        assert!(error.contains(&running), "{error}");
+        assert!(
+            error.contains(build.join("build.log").to_str().unwrap()),
+            "{error}"
+        );
+        let journal = read();
+        assert_eq!(journal["phase"], "Discover");
+        let updates = fs::read_dir(data.join("updates")).unwrap();
+        let started = updates
+            .filter(|entry| entry.as_ref().unwrap().path().is_dir())
+            .count();
+        assert_eq!(started, 1, "only {abandoned} is recorded");
+    }
+
+    compiler.kill().unwrap();
+    compiler.wait().unwrap();
+    let operation = uuid::Uuid::new_v4().to_string();
+    let started = source
+        .request(&operation, UpdateCommand::StartSource)
+        .unwrap();
+    assert_eq!(started["operation"], operation);
+    assert_eq!(read()["phase"], "Failed");
     assert_alive(&pids);
 }

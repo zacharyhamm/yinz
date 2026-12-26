@@ -582,9 +582,16 @@ fn coordinator_lock(record: &std::path::Path) -> Result<std::fs::File> {
         .context("open update coordinator lock")
 }
 
+/// How long a request to update waits for the end of an update whose session died.
+const SETTLE_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// An update whose session died before anything was staged would restrict the next one to its own
 /// kind, and only a coordinator can prove that nothing of it is left. The caller holds the launch
 /// lock, and decides by what is recorded afterwards.
+///
+/// `Err` says why such an update cannot end yet, usually because its build still runs. No request
+/// can go on then: one of its kind would join an update that does nothing, and one of another would
+/// be told to cancel what no command can.
 fn settle_abandoned(
     executable: &std::path::Path,
     data_dir: &std::path::Path,
@@ -624,20 +631,21 @@ fn settle_abandoned(
         .arg(session_update::SETTLE_ARG)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
         .process_group(0)
         .spawn()
         .context("settle an abandoned session update")?;
-    let deadline = Instant::now() + Duration::from_secs(10);
-    // One that takes longer keeps the coordinator lock, so nothing is started beside it.
-    while child
-        .try_wait()
-        .context("inspect the end of an abandoned session update")?
-        .is_none()
-    {
+    let deadline = Instant::now() + SETTLE_TIMEOUT;
+    let status = loop {
+        if let Some(status) = child
+            .try_wait()
+            .context("inspect the end of an abandoned session update")?
+        {
+            break status;
+        }
         // It tidies up after it has ended the update, which nobody needs to wait for.
-        let settled = unsettled()?.as_ref() != Some(&operation) && !coordinated()?;
-        if settled || Instant::now() >= deadline {
+        let ended = unsettled()?.as_ref() != Some(&operation);
+        if (ended && !coordinated()?) || Instant::now() >= deadline {
             thread::Builder::new()
                 .name("update-settle-wait".into())
                 .spawn(move || {
@@ -647,11 +655,33 @@ fn settle_abandoned(
                         .non_fatal();
                 })
                 .context("watch the end of an abandoned session update")?;
-            break;
+            anyhow::ensure!(
+                ended,
+                "still checking whether anything is left of update {operation}, whose session has \
+                 died; try again in a moment"
+            );
+            return Ok(());
         }
         std::thread::park_timeout(Duration::from_millis(10));
+    };
+    // Another coordinator can have taken the update over meanwhile.
+    if status.success() || unsettled()?.as_ref() != Some(&operation) || coordinated()? {
+        return Ok(());
     }
-    Ok(())
+    // It has exited, and says little enough for the pipe to have held it.
+    let mut reason = String::new();
+    if let Some(mut stderr) = child.stderr.take() {
+        std::io::Read::read_to_string(&mut stderr, &mut reason)
+            .context("read why an abandoned session update has not ended")?;
+    }
+    let reason = reason.trim();
+    let reason = reason.strip_prefix("Error: ").unwrap_or(reason);
+    if reason.is_empty() {
+        return Err(anyhow!(
+            "update {operation}, whose session has died, could not be ended: {status}"
+        ));
+    }
+    Err(anyhow!("{reason}"))
 }
 
 fn start(

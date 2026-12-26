@@ -188,7 +188,8 @@ directory of the update can remain there. The outcome names it, and
 
 If the session dies during the build, nothing was installed. The next update of a session with that
 name, of any kind, first ends the old one. It cannot do that while the build's worker or compiler
-still runs, and then names the process and the build log.
+still runs. Then no update starts, and the session names the process and the build log. Nothing has
+to be cancelled: request the update again once the build has ended.
 
 ## Native windows
 
