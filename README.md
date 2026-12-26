@@ -287,15 +287,30 @@ server crashed. A local pane whose supervisor process died during the transfer r
 an exited pane with its last screen and its command, and the other panes keep running. If a
 supervisor or a remote host is only unreachable, the session stays paused; run the recovery
 command above once it is back, within 30 minutes for a remote host. Recovery is refused
-after that, or if the new server crashed while it was taking over a pane. The programs that
-still run can then be taken over from another session with `yinz pty-host list` and
-`yinz pty-host adopt ID`. Do that first, because `yinz kill-session` ends them. See
-[the update guide](docs/SOURCE_UPDATES.md). After handoff, recovery finishes the committed
-update to preserve work entered in the new session. The saved terminal contents are deleted
-once the update completes or is rolled back.
-If the replacement has exited and the source is retired or exited, recovery finalizes
-the local installation without restoring an old session snapshot.
-Disconnected remote participants may still require recovery on their host.
+after that. It is also refused while a program still runs if the new server crashed while it was
+taking over a pane, or the old one stopped at the very start of the move. Those programs can be
+taken over from another session with `yinz pty-host list` and `yinz pty-host adopt ID`. Do that
+first, because `yinz kill-session` ends them.
+
+If the session's server has died and none of its programs runs any more, recovery restores the
+previous installation and ends the update as failed. `yinz attach SESSION` then resurrects the
+session from its saved layout, and a new update can start. Finished panes are not restored if
+another session has taken the name. If programs still run and another session has the name, rename
+that session with `yinz --session NAME action rename-session NEW_NAME` and recover at once. Until
+recovery has succeeded, do not run `yinz kill-session` on it under either name: it would end the
+interrupted programs too.
+
+After handoff, recovery finishes the committed update to preserve work entered in the new session,
+even if the new session has ended since. The saved terminal contents are deleted once the update
+completes or is rolled back.
+
+An installation on another host that cannot be reached does not keep an update open. If it was only
+staged, its next update or `yinz update --recover` there discards that. If it already has the
+release, its next update in the session accepts or undoes it. To do that sooner, run
+`yinz update --recover --session SESSION` on the server host. It prints the command for each such
+installation, with `--committed OPERATION` or `--rolled-back OPERATION`. Run it on that host as
+printed, and do not guess which of the two is right. See
+[the update guide](docs/SOURCE_UPDATES.md#recover-an-interrupted-update).
 
 Use `yinz update --prerelease` to select the highest published semantic version,
 including prereleases and stable releases. The Sessions palette offers

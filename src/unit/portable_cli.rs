@@ -4250,7 +4250,7 @@ plugins {{ {ALIAS} location="yinz:%74est-fixture" {{ test-control {control:?}; }
     let gate = fs::OpenOptions::new().write(true).open(&control).unwrap();
     gate.lock().unwrap();
     reload(&pane, "fail-reload");
-    let socket = socket_dir(&root)
+    let socket = socket_dir(root)
         .join(yinz_runtime::consts::CLIENT_SERVER_CONTRACT_DIR.as_str())
         .join("portable-test");
     let stream = yinz_ipc::consts::ipc_connect(&socket).unwrap();

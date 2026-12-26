@@ -624,11 +624,15 @@ Input typed or pasted into a pane opened with `--remote-host` before its host ha
 
 A pane opened with `--remote-host` in a local session keeps its process running on that host while the connection is lost. The pane says that it is disconnected and tries again after 0.25 seconds, then waits up to 10 seconds between tries. It does not end, and its command is not run again. Input typed while it is disconnected is discarded.
 
+The connection to a host goes through a broker process there. If the broker crashes, the panes go on running, and the next connection to the host starts a new broker that finds them again. Output that the old broker had not delivered can be missing then. The pane says so, with the least that was lost.
+
 After 30 minutes the pane stops trying by itself and shows the last error. Press Enter to start over. The key only starts the reconnect and is not sent to the process.
 
-The host ends a process that no session has held for 30 minutes. If that has happened when the pane reconnects, or the host restarted, the pane says that the host no longer has it and ends like a pane whose command exited.
+The host ends a process that no session has held for 30 minutes, also when no broker runs there. If that has happened when the pane reconnects, or the host restarted, the pane says that the host no longer has it and ends like a pane whose command exited.
 
 Closing a disconnected pane leaves the process running on the host until those 30 minutes are over. `yinz pty-host list --host HOST` shows it, and `yinz pty-host adopt --host HOST TOKEN` puts it back on screen. If the lost connection still counts as attached on the host, `adopt` first asks the session behind it for an answer, and takes the pane over after 15 seconds without one. This check needs a current Yinz on both machines.
+
+A program that does not read its input leaves what you type or paste waiting on the way. That input does not hold up closing the pane or moving it to another session. It is discarded, and after a move the session that had the pane says how much. After a lost connection, the pane says how much input may not have arrived.
 
 A session whose pane was adopted by another one does not take it back, for example when a laptop wakes up after its pane was moved to a desktop. Its pane says that it was adopted, stops trying, and can be closed without ending the process. If the other session is gone as well, use `adopt` to recover the process. This needs a current Yinz on the host and in the session that lost the pane. With an older one, that session can get the pane back while the other one is disconnected.
 

@@ -73,25 +73,14 @@ reached again. A remote pane's host has to be back within 30 minutes. It ends a 
 session has held for that long, and every later recovery is refused. A new server that crashes
 before it has taken over the session is rolled back by the same update, without a recovery command.
 The exception is a crash while it was taking over a pane. The pane's latest output may be lost then,
-so the update stops, and every recovery is refused.
+so the update stops, and recovery is refused while a program of the session still runs. See
+[Recover an interrupted update](#recover-an-interrupted-update).
 
 Project assignments and registered agent kinds follow a session through an update and a rollback.
 Up to v0.1.4 they were stored by the session's name. The first update from such a version copies
 them for the panes and tabs that are open, and leaves the old records as they are. An update to a
 version that stores them by name does not carry later changes back: the session may show the ones
 from before its update to this version, or none.
-
-If recovery is refused for good, the session stays paused, but its remaining programs keep running.
-Take them over from a different session before you end the paused one:
-
-```sh
-yinz pty-host list        # shows them as orphaned
-yinz pty-host adopt ID    # opens one in the session where you run this
-```
-
-For a program on a remote host, add `--host HOST` to both commands, within the same 30 minutes. Do
-not run `yinz kill-session SESSION` first: it ends every local program that no other session has
-taken over.
 
 Other structural changes are checked again when the coordinator pauses the session for
 the transfer. A remote pane whose connection is down stops the update until it is back or
@@ -104,6 +93,102 @@ triggers a fresh participant check. The coordinator records the departure
 and continues only if the same server confirms that the client is gone.
 A connected client's failure still stops the update. This exception applies
 only to inventory. The saved bookmark number remains available.
+
+## Recover an interrupted update
+
+Run `yinz update --recover --session SESSION` on the server host, with the name that the session had
+when the update started. Recovery restores the session if it can, and finishes an update whose new
+session has already taken over. It never ends a program to get there.
+
+### When nothing is left to restore
+
+If the session's server has died and no program of the session runs any more, recovery puts the
+previous installation back, ends the update as failed and says why. A new update of any kind can
+start then. `yinz attach SESSION` resurrects the session from its saved layout, as after any crash.
+If the layout is saved under another name, because the server died while it was giving its name to
+the new one, recovery moves it back. If it cannot, because that name is in use or has a saved layout
+of its own, the message names the one to attach to.
+
+A session with only finished panes is restored with them. If another session has taken its name
+meanwhile, or the update stopped before all of their contents were saved, they are given up and the
+update ends in the same way.
+
+A session that an earlier recovery has given back to you is never ended by a later one. It goes on
+while the update waits for a client that is still missing. Once that session has ended, the next
+recovery ends the update too.
+
+### When recovery is refused
+
+A program that still runs, or one whose state is not known, keeps the update open. Recovery is
+refused for as long as such a program is there if:
+
+- the server stopped at the very start of the transfer, before the contents of every pane were saved
+- the new server crashed while it was taking over a pane
+
+Take the programs over from a different session:
+
+```sh
+yinz pty-host list        # shows them as orphaned
+yinz pty-host adopt ID    # opens one in the session where you run this
+```
+
+For a program on a remote host, add `--host HOST` to both commands, within the 30 minutes that the
+host keeps it. Do not run `yinz kill-session SESSION` first: it ends every local program that no
+other session has taken over. Once the local programs have ended, run the recovery command again to
+end the update. An update with a pane on a remote host stays open, because this host cannot tell
+whether its program has ended.
+
+### When another session has the name
+
+A session whose programs still run cannot be restored while another session has its name. Rename the
+other one and recover at once:
+
+```sh
+yinz --session NAME action rename-session NEW_NAME
+yinz update --recover --session NAME
+```
+
+Until that recovery has succeeded, do not run `yinz kill-session` on the other session, under either
+name. The interrupted programs that no server holds are still labelled with the session's name. They
+get the new one when the other session is renamed, and `yinz kill-session` ends every such program
+with the session.
+
+### Installations on other hosts
+
+An update does not wait for an installation that its server host cannot reach any more:
+
+- **It was only staged.** Nothing changed there. The next update of that installation discards what
+  was staged, and so does `yinz update --recover` there. This also holds for an SSH host that is gone.
+- **It has the release, and the update was committed.** The update completes. That installation still
+  has to accept it.
+- **It has the release, and the update failed.** This happens to a client's machine that was already
+  updated when the server host crashed. That installation still has to go back to its old release.
+
+The next update of the session with that client or SSH host attached does what is missing by itself.
+To do it sooner, run `yinz update --recover --session SESSION` on the server host. It lists every such
+installation with the command to run on its host, also after newer updates of the session:
+
+```sh
+yinz --data-dir DATA_DIR update --recover --committed OPERATION      # accept it
+yinz --data-dir DATA_DIR update --recover --rolled-back OPERATION    # undo it
+```
+
+Copy the command as it is printed. Only the server host knows whether the update was committed, so
+do not guess. Accepting an update that failed removes the backup of the old release, and undoing one
+that was committed leaves the client on a release that differs from the session's. A plain
+`yinz update --recover` on that host therefore changes nothing and says where to look. The server host
+does not notice that you have run the command, and goes on listing it until the next update of that
+installation. A client's host is identified by the id in `.update-host-id` in its data directory.
+
+An SSH host that is offline when an update finishes does not keep it open either. The temporary
+directory of the update can remain there. The outcome names it, and
+`yinz update --recover --session SESSION` tries again to remove it.
+
+### Source builds that died with their session
+
+If the session dies during the build, nothing was installed. The next update of a session with that
+name, of any kind, first ends the old one. It cannot do that while the build's worker or compiler
+still runs, and then names the process and the build log.
 
 ## Native windows
 
