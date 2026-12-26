@@ -415,14 +415,15 @@ impl SessionConfiguration {
     }
 }
 
-struct StagedEdit {
+struct StagedEdit<'a> {
     state: SessionConfiguration,
-    write: Option<PendingWrite>,
+    write: Option<PendingWrite<'a>>,
     changes: Vec<(ClientId, Config)>,
     notice: String,
 }
 
-struct PendingWrite {
+struct PendingWrite<'a> {
+    disk: &'a Disk,
     fragment: String,
     saved: Config,
     underlay: Config,
@@ -440,11 +441,9 @@ impl SessionMetaData {
         if !self.senders.session.owns_attachment(client) {
             return Err("Theme selection was cancelled".into());
         }
-        let disk = Disk::read(
-            self.config_file_path.as_deref(),
-            self.config_dir.as_deref(),
-            &self.config_search().map_err(|error| format!("{error:#}"))?,
-        )?;
+        // A session-only selection uses the live theme library. A drop-in may
+        // have replaced a primary theme directory that the editor cannot load.
+        let disk = permanent.then(|| self.editor_disk()).transpose()?;
         let mut current = self.session_configuration.get_client_configuration(&client);
         // A dark/light pair in the session theme outranks the static theme, so saving a
         // theme replaces it too, even when this client's own config has no pair.
@@ -471,7 +470,9 @@ impl SessionMetaData {
             .collect();
         let place = if permanent { "saved" } else { "this session" };
         let mut message = format!("Theme: {name} ({place})");
-        if permanent && let Some(theme) = self.unsaved_theme(&disk, &current, name)? {
+        if let Some(disk) = &disk
+            && let Some(theme) = self.unsaved_theme(disk, &current, name)?
+        {
             patches.push(theme);
             message.push_str(&format!(". The theme {name} is saved too."));
         }
@@ -488,7 +489,7 @@ impl SessionMetaData {
             preview: false,
         };
         let reply = Some((client, request, message));
-        self.apply_configuration_edit(&disk, edit, Some(cancelled), reply)?;
+        self.apply_configuration_edit(disk.as_ref(), edit, Some(cancelled), reply)?;
         Ok(())
     }
 
@@ -551,7 +552,7 @@ impl SessionMetaData {
         if edit.preview {
             return self.preview_configuration_edit(&disk, edit);
         }
-        let notice = self.apply_configuration_edit(&disk, edit, None, None)?;
+        let notice = self.apply_configuration_edit(Some(&disk), edit, None, None)?;
         let disk = self.editor_disk()?;
         self.session_configuration
             .editor_snapshot(&disk, &notice, None)
@@ -564,7 +565,7 @@ impl SessionMetaData {
         edit: Edit,
     ) -> Result<ConfigurationSnapshot, String> {
         let revision = edit.revision.clone();
-        let staged = self.stage_configuration_edit(disk, edit, false)?;
+        let staged = self.stage_configuration_edit(Some(disk), edit, false)?;
         let (saved, managed) = match staged.write {
             Some(write) => (write.saved, managed_after(disk, &write.fragment)?),
             None => (disk.preview(&[], &[])?.1, disk.managed()?),
@@ -595,12 +596,12 @@ impl SessionMetaData {
     }
 
     /// Check an edit and compute its result on a copy of the session state.
-    fn stage_configuration_edit(
+    fn stage_configuration_edit<'a>(
         &self,
-        disk: &Disk,
+        disk: Option<&'a Disk>,
         mut edit: Edit,
         theme_picker: bool,
-    ) -> Result<StagedEdit, String> {
+    ) -> Result<StagedEdit<'a>, String> {
         if edit.patches.len() + edit.reset.len() > 1024 {
             return Err("Too many configuration edits".into());
         }
@@ -654,6 +655,7 @@ impl SessionMetaData {
         }
         let mut notice = "Applied to this session, including future clients".to_owned();
         let write = if edit.destination == Destination::Permanent {
+            let disk = disk.ok_or("Permanent edits require the saved configuration")?;
             let (fragment, saved, underlay) = disk.preview(&edit.patches, &edit.reset)?;
             // Keep client-specific values; only the submitted paths are reconciled with disk.
             let saved_nodes = nodes_at(&saved, &touched)?;
@@ -715,6 +717,7 @@ impl SessionMetaData {
                 }
             }
             Some(PendingWrite {
+                disk,
                 fragment,
                 saved,
                 underlay,
@@ -777,7 +780,7 @@ impl SessionMetaData {
 
     fn apply_configuration_edit(
         &mut self,
-        disk: &Disk,
+        disk: Option<&Disk>,
         edit: Edit,
         cancelled: Option<&std::sync::atomic::AtomicBool>,
         theme_reply: Option<(ClientId, uuid::Uuid, String)>,
@@ -798,6 +801,7 @@ impl SessionMetaData {
                 return Err("Theme selection was cancelled".into());
             }
             if let Some(write) = write {
+                let disk = write.disk;
                 Config::try_write_editor_fragment(
                     &disk.overlay,
                     &write.fragment,

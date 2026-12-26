@@ -1529,6 +1529,62 @@ fn loaded_theme_config(dir: &Path) -> Config {
 }
 
 #[test]
+fn palette_theme_transaction_uses_live_themes_when_a_drop_in_overrides_a_missing_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let active = root.join("active-themes");
+    std::fs::create_dir(&active).unwrap();
+    std::fs::create_dir(root.join("config.d")).unwrap();
+    for (file, folder) in [
+        ("config.kdl", root.join("missing-primary-themes")),
+        ("config.d/10.kdl", active.clone()),
+    ] {
+        std::fs::write(root.join(file), format!("theme_dir {folder:?}\n")).unwrap();
+    }
+    let base = loaded_theme_config(root);
+    assert_eq!(base.options.theme_dir.as_ref(), Some(&active));
+    assert!(base.themes.get_theme("dracula").is_some());
+    let (mut session, screen) = session(root);
+    let client = ClientId::new(1);
+    session
+        .session_configuration
+        .set_saved_configuration(base.clone());
+    session
+        .session_configuration
+        .set_client_runtime_configuration(client, base);
+
+    let request = uuid::Uuid::new_v4();
+    session
+        .apply_palette_theme(client, request, "dracula", false, &Default::default())
+        .unwrap();
+    let current = session
+        .session_configuration
+        .get_client_configuration(&client);
+    assert_eq!(current.options.theme.as_deref(), Some("dracula"));
+    assert!(screen.try_iter().any(|(instruction, _)| matches!(
+        instruction,
+        ScreenInstruction::PaletteThemeSaved { request: actual, result: Ok(_), .. } if actual == request
+    )));
+
+    // Drafts and permanent saves still need the primary themes before replaying drop-ins.
+    let error = session.configuration_revision().unwrap_err();
+    assert!(error.contains("missing-primary-themes"), "{error}");
+    assert_eq!(
+        session
+            .apply_palette_theme(
+                client,
+                uuid::Uuid::new_v4(),
+                "dracula",
+                true,
+                &Default::default()
+            )
+            .unwrap_err(),
+        error
+    );
+    assert!(!root.join("config.d/yinz-managed.kdl").exists());
+}
+
+#[test]
 fn palette_theme_transaction_preserves_overrides_variants_and_future_clients() {
     for permanent in [false, true] {
         for variants in ["", "theme_dark \"nightfox\"\ntheme_light \"dayfox\"\n"] {
@@ -1965,7 +2021,7 @@ fn configuration_transaction_rechecks_disk_before_writing_without_a_snapshot() {
     std::fs::write(&path, changed).unwrap();
     let error = session
         .apply_configuration_edit(
-            &disk,
+            Some(&disk),
             Edit {
                 revision: revision.clone(),
                 destination: Destination::Permanent,
