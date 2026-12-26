@@ -1259,7 +1259,7 @@ fn confirmed_close_deletes_rows_after_failed_refresh() {
     assert_eq!(stored(&db, &other), [1, 0]);
 }
 
-/// The rows of a server up to v0.1.3, as it writes them.
+/// The rows of a server up to v0.1.4, as it writes them.
 pub(crate) fn old_kind(owner: &Owner, pane: u32, kind: &str) -> Mutation {
     Mutation::put("agent_latch")
         .uid(format!(

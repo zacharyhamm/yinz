@@ -76,7 +76,7 @@ The exception is a crash while it was taking over a pane. The pane's latest outp
 so the update stops, and every recovery is refused.
 
 Project assignments and registered agent kinds follow a session through an update and a rollback.
-Up to v0.1.3 they were stored by the session's name. The first update from such a version copies
+Up to v0.1.4 they were stored by the session's name. The first update from such a version copies
 them for the panes and tabs that are open, and leaves the old records as they are. An update to a
 version that stores them by name does not carry later changes back: the session may show the ones
 from before its update to this version, or none.

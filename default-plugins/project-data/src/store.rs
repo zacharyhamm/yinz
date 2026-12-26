@@ -454,7 +454,7 @@ pub fn session_tab_project_def() -> EntityDef {
         .attr(AttrDef::text("project").required())
 }
 
-/// The tab projects of servers up to v0.1.3, keyed by host, session name and tab id.
+/// The tab projects of servers up to v0.1.4, keyed by host, session name and tab id.
 ///
 /// Only read, by the import of a session that an update takes over ([`SessionRows::read_tab_projects`]).
 /// Released servers share this store, so the definition must stay as they declare it.
@@ -467,7 +467,7 @@ pub fn agent_assignment_def() -> EntityDef {
         .attr(AttrDef::text("project").required())
 }
 
-/// The registered kinds of servers up to v0.1.3, keyed by host, session name and pane id. Only
+/// The registered kinds of servers up to v0.1.4, keyed by host, session name and pane id. Only
 /// read, and as fixed as [`agent_assignment_def`].
 ///
 /// The row of a session that ended with the pane open stays, so a later session with that name
