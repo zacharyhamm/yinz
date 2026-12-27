@@ -1094,6 +1094,57 @@ fn framed_agent_shares_its_outer_width_with_a_borderless_stack_member() {
 }
 
 #[test]
+fn floating_stack_frame_changes_preserve_hidden_agent_columns_on_first_draw() {
+    let size = Size {
+        cols: 480,
+        rows: 40,
+    };
+    let mut tab = super::stack_list_headers::stack_tab(size, true, PaneFrameStyle::Full);
+    let list = tab.stack_lists.values().next().unwrap();
+    let shell = list.visible;
+    let agent = *list.members.iter().find(|&&id| id != shell).unwrap();
+    tab.set_max_agent_width(80);
+    mark_agent(&mut tab, agent);
+    tab.set_pane_density(agent, Some(DOUBLE_SIZE)).unwrap();
+    tab.set_pane_borderless(&shell, true).unwrap();
+    draw(&mut tab);
+    assert_eq!(tab.get_pane_with_id(agent).unwrap().logical_size().0, 80);
+
+    let (sender, writes) = channels::unbounded();
+    tab.senders.to_pty_writer = Some(SenderWithContext::new(sender));
+    for (borderless, outer) in [(false, 162), (true, 160)] {
+        tab.set_pane_borderless(&shell, borderless).unwrap();
+        draw(&mut tab);
+        let hidden = tab.get_pane_with_id(agent).unwrap();
+        let visible = tab.get_pane_with_id(shell).unwrap();
+        assert_eq!(hidden.logical_size().0, 80);
+        assert_eq!(hidden.max_content_width(), 160);
+        assert_eq!(hidden.get_content_columns(), 160);
+        assert_eq!(hidden.render_geom().cols.as_usize(), outer);
+        assert_eq!(hidden.render_geom(), visible.render_geom());
+        assert_eq!(hidden.get_content_offset(), visible.get_content_offset());
+        let rows = hidden.logical_size().1;
+        let terminal = tab.get_terminal_mut(agent).unwrap();
+        terminal.handle_pty_bytes(b"\x1b[18t".to_vec());
+        assert_eq!(
+            terminal.drain_messages_to_pty(),
+            [format!("\x1b[8;{rows};80t").into_bytes()]
+        );
+        // The bottom border changes the height. Every resize must retain the width.
+        let mut resized = false;
+        for (write, _) in writes.try_iter() {
+            if let PtyWriteInstruction::ResizePty(id, cols, _, pixels, _) = write
+                && PaneId::Terminal(id) == agent
+            {
+                assert_eq!((cols, pixels), (80, Some(1280)));
+                resized = true;
+            }
+        }
+        assert!(resized);
+    }
+}
+
+#[test]
 fn tiled_and_floating_stack_lists_share_the_agents_scaled_limit() {
     let size = Size {
         cols: 480,

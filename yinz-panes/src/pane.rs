@@ -788,18 +788,24 @@ pub trait Pane: TiledGridPane {
         false
     }
     fn set_render_width(&mut self, width: Option<(usize, usize)>) -> bool {
-        self.apply_render_width(width, self.render_geom())
+        self.apply_render_width(width, self.get_content_offset(), self.render_geom())
     }
     /// Returns whether the displayed rectangle changed.
     fn set_max_content_width(&mut self, width: usize) -> bool {
         let before = self.render_geom();
         self.request_max_content_width(width);
-        self.apply_render_width(self.render_width(), before)
+        self.apply_render_width(self.render_width(), self.get_content_offset(), before)
     }
     /// Make the limit available to the layout solver without resizing the grid yet.
     fn request_max_content_width(&mut self, width: usize);
-    /// Apply the solved width, comparing against the geometry before the limit changed.
-    fn apply_render_width(&mut self, width: Option<(usize, usize)>, before: PaneGeom) -> bool;
+    /// Apply the solved width and frame together so a shared pane never reflows
+    /// at the new width with its old insets.
+    fn apply_render_width(
+        &mut self,
+        width: Option<(usize, usize)>,
+        offset: Offset,
+        before: PaneGeom,
+    ) -> bool;
     fn should_render(&self) -> bool;
     fn set_should_render(&mut self, should_render: bool);
     fn set_selectable(&mut self, selectable: bool);

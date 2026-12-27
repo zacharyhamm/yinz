@@ -20,7 +20,7 @@ use yinz_panes::resize_pty;
 use yinz_panes::ui::{boundaries::Boundaries, pane_boundaries_frame::PaneFrame};
 use yinz_runtime::errors::prelude::*;
 use yinz_types::internal_ids::PluginId;
-use yinz_types::pane_size::{PaneGeom, TerminalSize};
+use yinz_types::pane_size::{Offset, PaneGeom, TerminalSize};
 use yinz_types::structured_render::{CellDensity, PaneRect, TextScale};
 
 /// A density change can resize the grid inside a fixed rectangle, move the rectangle, or both.
@@ -114,11 +114,21 @@ impl Tab {
         Ok(())
     }
 
+    // Floating list headers copy the visible pane's frame after packing. A hidden
+    // member can still have the previous frame when the shell's border changes.
+    fn floating_stack_frame(&self, id: PaneId) -> Option<Offset> {
+        let stack = self.stack_list_id_of_member(&id)?;
+        let visible = self.stack_lists.get(&stack)?.visible;
+        self.floating_panes
+            .get_pane(visible)
+            .map(|pane| pane.get_content_offset())
+    }
+
     fn agent_outer_width_limits(&self, ids: &[PaneId]) -> HashMap<PaneId, usize> {
         if self.max_agent_width < 80 {
             return HashMap::new();
         }
-        // The solver shares outer rectangles. Include each agent's own frame before
+        // The solver shares outer rectangles. Include each agent's frame before
         // comparing widths, then convert back to content limits for each member.
         let mut limits: HashMap<_, _> = ids
             .iter()
@@ -126,7 +136,9 @@ impl Tab {
                 let pane = self.get_pane_with_id(id)?;
                 let term = pane.terminal()?;
                 (self.pane_is_agent(id) || term.is_detected_agent()).then(|| {
-                    let offset = pane.get_content_offset();
+                    let offset = self
+                        .floating_stack_frame(id)
+                        .unwrap_or_else(|| pane.get_content_offset());
                     let content = agent_width_limit(self.max_agent_width, term.density_for_width());
                     (
                         id,
@@ -210,16 +222,23 @@ impl Tab {
         let shared = *self.character_cell_size.borrow();
         let mut before = Vec::with_capacity(ids.len());
         for id in ids {
+            let outer = outer_limits.get(&id).copied();
+            let frame = outer.and_then(|_| self.floating_stack_frame(id));
             if let Some(pane) = self.get_pane_with_id_mut(id) {
                 let size = previous_sizes
                     .get(&id)
                     .copied()
                     .unwrap_or_else(|| pane.pty_size(shared));
-                before.push((id, pane.render_geom(), size));
-                let offset = pane.get_content_offset();
-                let outer = outer_limits.get(&id).copied().unwrap_or(0);
+                let mut offset = pane.get_content_offset();
+                if let Some(frame) = frame {
+                    // Header reservation still owns the vertical offsets.
+                    offset.left = frame.left;
+                    offset.right = frame.right;
+                }
+                before.push((id, pane.render_geom(), size, offset));
                 pane.request_max_content_width(
                     outer
+                        .unwrap_or(0)
                         .saturating_sub(offset.left)
                         .saturating_sub(offset.right),
                 );
@@ -266,13 +285,13 @@ impl Tab {
         }
         let mut changes = PaneDensityChanges::default();
         let mut repaint = false;
-        for (id, geom, size) in before {
+        for (id, geom, size, offset) in before {
             let Some(pane) = self.get_pane_with_id_mut(id) else {
                 continue;
             };
             let width = widths.get(&id).copied();
             repaint |= pane.render_width() != width;
-            if pane.apply_render_width(width, geom) {
+            if pane.apply_render_width(width, offset, geom) {
                 changes.geometry_changed = true;
             } else if previous_sizes.contains_key(&id) && pane.apply_density() {
                 changes.grid_changed = true;

@@ -2122,11 +2122,17 @@ impl Pane for TerminalPane {
     fn request_max_content_width(&mut self, width: usize) {
         self.max_content_width = width;
     }
-    fn apply_render_width(&mut self, width: Option<(usize, usize)>, before: PaneGeom) -> bool {
+    fn apply_render_width(
+        &mut self,
+        width: Option<(usize, usize)>,
+        offset: Offset,
+        before: PaneGeom,
+    ) -> bool {
         self.render_width = width;
-        if before == self.render_geom() {
+        if self.content_offset == offset && before == self.render_geom() {
             return false;
         }
+        self.content_offset = offset;
         self.fit_grid_to_presentation();
         true
     }
