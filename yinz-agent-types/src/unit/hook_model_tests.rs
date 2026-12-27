@@ -150,11 +150,21 @@ fn the_conversion_does_not_change_what_hookevent_reads() {
     }
 }
 
+#[test]
+fn structured_or_invalid_settings_do_not_discard_a_hook_or_become_display_text() {
+    let flat = json!({"hook_event_name":"SessionStart","model":{"id":"m"},"effort":"line\nbreak"});
+    assert_eq!(round_trip(&flat), flat);
+    let hook = AgentHook::from_json(&flat.to_string()).unwrap();
+    assert!(hook.settings().is_empty());
+}
+
 /// Built as a struct literal with no base, so a field added to `HookEvent` stops this from
 /// compiling until it is given a value here and an owner in the model.
 #[test]
 fn every_hookevent_key_has_exactly_one_owner() {
     let every_field = HookEvent {
+        model: Some("opus".into()),
+        effort: Some("high".into()),
         hook_event_name: "Stop".into(),
         session_id: "session".into(),
         turn_id: Some("turn".into()),
@@ -235,7 +245,7 @@ fn every_hookevent_key_has_exactly_one_owner() {
         panic!("a hook serializes as an object")
     };
     // Every field is set to a value its skip_serializing_if keeps.
-    assert_eq!(flat.len(), 46);
+    assert_eq!(flat.len(), 48);
     let hook = AgentHook::from_flat(flat.clone()).unwrap();
     assert!(hook.unrecognised.is_empty(), "{:?}", hook.unrecognised);
 

@@ -799,6 +799,7 @@ fn live_header_deduplicates_details_and_stays_above_scrolled_history() {
             title: "task".into(),
             process: PaneInfoProcess {
                 target: yinz_types::command::PaneTarget::ssh("user@host").unwrap(),
+                agent_settings: yinz_types::agent::AgentSettings::new(Some("gpt-5"), Some("high")),
                 agent: Some(AgentInfo {
                     kind: "codex".into(),
                     state,
@@ -837,7 +838,15 @@ fn live_header_deduplicates_details_and_stays_above_scrolled_history() {
             .map(|line| line.text.as_str())
             .collect::<Vec<_>>()
             .join("\n");
-        for label in ["project", "branch", "codex", "[0]", "@user@host"] {
+        for label in [
+            "project",
+            "branch",
+            "codex",
+            "[0]",
+            "@user@host",
+            "Model: gpt-5",
+            "Effort: high",
+        ] {
             assert_eq!(text.matches(label).count(), 1, "{label}: {text}");
         }
         assert_eq!(text.matches("Task:").count(), 1, "{text}");
@@ -1752,6 +1761,7 @@ fn palette_messages_match_panel_text_spacing_and_styles() {
         start_cwd: None,
         cwd: None,
         host: None,
+        settings: Default::default(),
         bubblewrap: None,
         ended_at_ms: None,
         outcome: Default::default(),

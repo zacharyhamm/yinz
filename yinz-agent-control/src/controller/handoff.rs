@@ -5,13 +5,22 @@ use yinz_types::agent::tracking::AgentTrackingHandoff;
 impl super::AgentController {
     fn restore_tracking(
         &mut self,
-        host: &impl AgentHost,
+        host: &mut impl AgentHost,
         pane: PaneId,
         mut tracking: AgentTrackingHandoff,
     ) {
-        let valid = host
+        let same_agent = host
             .pane_info(pane)
-            .is_some_and(|info| info.process.agent.as_ref() == Some(&tracking.agent))
+            .is_some_and(|info| info.process.agent.as_ref() == Some(&tracking.agent));
+        // A shell-launched agent can report display settings without owning the pane's command.
+        if same_agent {
+            host.restore_agent_settings(
+                pane,
+                std::mem::take(&mut tracking.launch_settings),
+                &tracking.agent_settings,
+            );
+        }
+        let valid = same_agent
             && host.agent_process_matches(pane, &tracking.agent.kind)
             && tracking.lifecycle.as_ref().is_none_or(|l| {
                 l.kind == tracking.agent.kind
@@ -164,7 +173,8 @@ impl super::AgentController {
         pane: PaneId,
         partial: bool,
     ) -> Option<AgentTrackingHandoff> {
-        let agent = host.pane_info(pane)?.process.agent?;
+        let process = host.pane_info(pane)?.process;
+        let agent = process.agent?;
         let mut lifecycle = self.agent_lifecycle.get(&pane).map(Lifecycle::handoff);
         if partial && let Some(lifecycle) = &mut lifecycle {
             lifecycle.input_revision = None;
@@ -191,6 +201,8 @@ impl super::AgentController {
             input_consumed,
             agent,
             agent_start_cwd: host.agent_start_cwd(pane),
+            launch_settings: host.agent_launch_settings(pane),
+            agent_settings: process.agent_settings,
             input_revision: host.agent_input_revision(pane),
             lifecycle,
             dialog_input: self.agent_dialog_inputs.get(&pane).cloned(),

@@ -6849,7 +6849,8 @@ fn saved_agent_layout_command_roundtrips() {
         command: "claude".into(),
         resume_agent: Some(
             serde_json::from_value(serde_json::json!({
-                "kind": "claude", "state": "Exited", "session_id": "saved"
+                "kind": "claude", "state": "Exited", "session_id": "saved",
+                "launch_settings": {"model": "opus", "effort": "high"}
             }))
             .unwrap(),
         ),
@@ -6922,6 +6923,8 @@ fn warp_agent_tracking_roundtrip_preserves_provider_evidence() {
             events: EventTrackingHandoff::default(),
             agent: agent.clone(),
             agent_start_cwd: Some("/work".into()),
+            launch_settings: yinz_types::agent::AgentSettings::new(Some("opus"), Some("high")),
+            agent_settings: yinz_types::agent::AgentSettings::new(Some("opus"), Some("low")),
             input_revision: 91,
             input_consumed: None,
             lifecycle: Some(LifecycleState {

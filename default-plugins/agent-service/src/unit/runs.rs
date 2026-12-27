@@ -1187,6 +1187,18 @@ fn rerunning_the_named_pane_does_not_end_a_run_in_a_suppressed_pane() {
 }
 
 #[test]
+fn agent_settings_survive_in_the_run_header() {
+    let db = Db::new();
+    db.save(&stored_run("x", 7));
+    let mut pane = agent(7, "x");
+    let settings = yinz_types::agent::AgentSettings::new(Some("opus"), Some("high"));
+    pane.process.agent_settings = settings.clone();
+    let (mut server, _) = Server::started(&db, vec![pane]);
+    server.persist().unwrap();
+    assert_eq!(db.header(X).header().settings, settings);
+}
+
+#[test]
 fn run_location_follows_only_a_pane_that_is_on_the_run() {
     let db = Db::new();
     db.save(&stored_run("x", 7));

@@ -7,6 +7,7 @@ pub struct AgentPresentation {
     pub project: String,
     pub branch: String,
     pub provider: String,
+    pub settings: String,
     pub state: AgentState,
     pub host: Option<String>,
     pub bubblewrap: Option<String>,
@@ -45,6 +46,7 @@ impl AgentPresentation {
             } else {
                 provider
             },
+            settings: one_line(&pane.process.agent_settings.summary()),
             state,
             host: pane.process.target.display().map(|host| one_line(&host)),
             bubblewrap: pane
@@ -151,6 +153,18 @@ impl AgentPresentation {
                     &location,
                     MdStyle {
                         color: Some(3),
+                        ..Default::default()
+                    },
+                ),
+            );
+        }
+        if !self.settings.is_empty() {
+            append(
+                &mut main,
+                &styled(
+                    &format!(" · {}", self.settings),
+                    MdStyle {
+                        dim: true,
                         ..Default::default()
                     },
                 ),

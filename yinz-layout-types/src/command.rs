@@ -59,13 +59,35 @@ impl OpenFilePayload {
     }
 }
 
+/// Keep saved layouts and IPC compatible with the original flat AgentInfo record.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct ResumableAgent {
+    #[serde(flatten)]
+    pub agent: yinz_agent_types::AgentInfo,
+    #[serde(
+        default,
+        skip_serializing_if = "yinz_agent_types::AgentSettings::is_empty"
+    )]
+    pub launch_settings: yinz_agent_types::AgentSettings,
+}
+
+impl From<yinz_agent_types::AgentInfo> for ResumableAgent {
+    fn from(agent: yinz_agent_types::AgentInfo) -> Self {
+        Self {
+            agent,
+            launch_settings: Default::default(),
+        }
+    }
+}
+
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Deserialize, Default, Serialize, PartialEq, Eq)]
 pub struct RunCommand {
     /// Conversation to restore when launching a saved agent pane.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "schema", schemars(required))]
-    pub resume_agent: Option<yinz_agent_types::AgentInfo>,
+    pub resume_agent: Option<ResumableAgent>,
     /// Launch-time palette retained by the supervisor across adoption.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "schema", schemars(required))]

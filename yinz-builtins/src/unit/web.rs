@@ -370,9 +370,14 @@ fn every_enriched_route_renders_the_standard_markup() {
     let html = |html: Result<web_render::Html>| Value::String(html.unwrap().into_string());
 
     let row = json!({"id":"live:main:7","pane":"7","provider":"claude","state":"waiting",
+        "model":"<opus>","effort":"high",
         "status":"needs input","glyph":"?","title":"<b>","project":"yinz","branch":"main"});
     let mut decorated = row.clone();
     decorated["html"] = html(web_render::row(&row));
+    assert!(decorated["html"]
+        .as_str()
+        .unwrap()
+        .contains("claude · &lt;opus&gt; · high"));
     app.answer(
         1,
         "list",
@@ -398,6 +403,9 @@ fn every_enriched_route_renders_the_standard_markup() {
         event["html"] = html(Ok(rendered.html));
     }
     enriched["header_html"] = html(web_render::header(&page));
+    let fields = enriched["header_html"].as_str().unwrap();
+    assert!(fields.contains("<dt>Model</dt><dd>&lt;opus&gt;</dd>"));
+    assert!(fields.contains("<dt>Effort</dt><dd>high</dd>"));
     enriched["details_html"] = html(web_render::details(&header));
     assert_eq!(
         enriched["details_html"],

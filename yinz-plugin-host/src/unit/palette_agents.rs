@@ -1477,6 +1477,7 @@ fn recorded_run(root: &Path) -> agent_proto::agents::AgentRun {
         kind: "codex".into(),
         cwd: Some(root.to_string_lossy().into_owned()),
         host: None,
+        settings: Default::default(),
         bubblewrap: None,
         started_at_ms: 100,
         ended_at_ms: Some(200),
@@ -1799,7 +1800,8 @@ fn palette_history_before_header_persistence_can_be_polled_again() {
 fn palette_history_search_exact_event_predecessor_and_resume() {
     use yinz_bus::command_palette::{HistoryAction, HistoryReply};
     let (temp, data) = repository();
-    let recorded = recorded_run(temp.path());
+    let mut recorded = recorded_run(temp.path());
+    recorded.settings = yinz_types::agent::AgentSettings::new(Some("gpt-5"), Some("high"));
     let revision = std::cell::Cell::new(REV_ABSENT);
     let write = |recorded: &agent_proto::agents::AgentRun| {
         data.plugin_data()
@@ -1824,10 +1826,18 @@ fn palette_history_search_exact_event_predecessor_and_resume() {
     };
     assert_eq!(rows.len(), 1);
     assert!(commands.is_empty());
+    assert!(rows[0].description.contains("codex · gpt-5 · high"));
     let (reply, _) = execute(rows[0].action.clone());
-    let AgentReply::History(HistoryReply::Run { rows, events, .. }) = reply.unwrap() else {
+    let AgentReply::History(HistoryReply::Run {
+        header,
+        rows,
+        events,
+        ..
+    }) = reply.unwrap()
+    else {
         panic!("expected timeline")
     };
+    assert_eq!(header.settings(), &recorded.settings);
     assert!(events[0].markdown.starts_with("needle\n"));
     assert!(events[0].truncated);
     assert!(events[0].markdown.chars().count() <= agent_proto::run_history::ENTRY_TEXT_CHARS + 1);

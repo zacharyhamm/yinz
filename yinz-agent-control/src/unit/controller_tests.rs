@@ -10,7 +10,7 @@ use yinz_types::agent::{
 use yinz_types::{
     agent::{
         control::{AgentOutcome, AgentRequest, AgentResponse, AgentRestartSession, RestartedAgent},
-        AgentInfo, AgentSource, AgentState,
+        AgentInfo, AgentSettings, AgentSource, AgentState,
     },
     data::{OriginatingPlugin, PaneContents, PaneInfo, PaneInfoProcess},
     input::command::RunCommand,
@@ -80,6 +80,16 @@ impl RecordingHost {
     }
 }
 impl AgentHost for RecordingHost {
+    fn agent_launch_settings(&self, _pane: PaneId) -> AgentSettings {
+        AgentSettings::default()
+    }
+    fn restore_agent_settings(
+        &mut self,
+        _pane: PaneId,
+        _launch: AgentSettings,
+        _current: &AgentSettings,
+    ) {
+    }
     fn agent_start_cwd(&self, _pane: PaneId) -> Option<String> {
         self.start_cwd.clone()
     }

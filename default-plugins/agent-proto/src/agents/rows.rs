@@ -480,6 +480,7 @@ fn stored_payload(run: &AgentRun) -> String {
         previous_run_id: run.previous_run_id.clone(),
         session_id: run.session_id.clone(),
         kind: run.kind.clone(),
+        settings: run.settings.clone(),
         cwd: run.cwd.clone(),
         start_cwd: run.start_cwd.clone(),
         host: run.host.clone(),

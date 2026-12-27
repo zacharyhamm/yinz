@@ -1,5 +1,6 @@
 //! Private host routing for native and Deno palettes. Guests cannot supply host requests.
 use std::sync::{atomic::AtomicBool, Arc};
+use yinz_types::agent::AgentSettings;
 use yinz_types::command_palette::{Command, Message, Scope};
 use yinz_types::internal_ids::{ClientId, PluginId};
 
@@ -352,6 +353,7 @@ pub struct HistoryHeader {
     /// The Yinz session owning a live peer pane, distinct from a provider conversation ID.
     pub peer_session: Option<String>,
     pub live: Option<yinz_types::data::PaneInfo>,
+    pub settings: AgentSettings,
     pub branch: String,
     pub name: String,
     pub status: String,
@@ -362,6 +364,35 @@ pub struct HistoryHeader {
     pub project: String,
     pub session_id: String,
     pub usage: Option<yinz_types::agent::control::ProviderUsage>,
+}
+
+impl HistoryHeader {
+    pub fn settings(&self) -> &AgentSettings {
+        self.live
+            .as_ref()
+            .map_or(&self.settings, |pane| &pane.process.agent_settings)
+    }
+
+    pub fn settings_text(&self, separator: &str) -> String {
+        let settings = self.settings();
+        let mut labels = Vec::new();
+        if let Some(model) = &settings.model {
+            labels.push(format!("Model: {model}"));
+        }
+        if let Some(effort) = &settings.effort {
+            labels.push(format!("Effort: {effort}"));
+        }
+        labels.join(separator)
+    }
+
+    pub fn details_text(&self) -> String {
+        let mut text = self.settings_text("\n");
+        if !text.is_empty() && !self.details.is_empty() {
+            text.push('\n');
+        }
+        text.push_str(&self.details);
+        text
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

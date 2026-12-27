@@ -34,6 +34,10 @@ struct Snapshot {
     /// Older servers do not know it.
     #[serde(default)]
     agent_start_cwd: Option<String>,
+    #[serde(default)]
+    launch_settings: AgentSettings,
+    #[serde(default)]
+    agent_settings: AgentSettings,
     last_hook_at_ms: Option<i64>,
     borderless: bool,
     exclude_from_sync: bool,
@@ -101,6 +105,8 @@ impl TerminalPane {
             last_agent_cwd: self.last_agent_cwd.clone(),
             last_agent_session_id: self.last_agent_session_id.clone(),
             agent_start_cwd: self.agent_start_cwd.clone(),
+            launch_settings: self.launch_settings.clone(),
+            agent_settings: self.agent_settings.clone(),
             last_hook_at_ms: self.last_hook_at_ms,
             borderless: self.borderless,
             exclude_from_sync: self.exclude_from_sync,
@@ -166,6 +172,8 @@ impl TerminalPane {
         self.last_agent_cwd = state.last_agent_cwd;
         self.last_agent_session_id = state.last_agent_session_id;
         self.agent_start_cwd = state.agent_start_cwd;
+        self.launch_settings = state.launch_settings;
+        self.agent_settings = state.agent_settings;
         self.last_hook_at_ms = state.last_hook_at_ms;
         self.exclude_from_sync = state.exclude_from_sync;
         self.search_term = state.search_term;

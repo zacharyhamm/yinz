@@ -300,6 +300,8 @@ fn cli_new_project_spawn_creates_an_agent_at_the_root_and_preserves_focus() {
                 destination: root.clone(),
                 spec: AgentSpawnSpec {
                     kind: Some("claude".into()),
+                    model: Some("opus".into()),
+                    effort: Some("high".into()),
                     ..Default::default()
                 },
                 placement: AgentPlacement::NewTab(Some("new-app".into())),
@@ -342,6 +344,12 @@ fn cli_new_project_spawn_creates_an_agent_at_the_root_and_preserves_focus() {
         "ref: refs/heads/main\n"
     );
     assert!(!root.join(".git/refs/heads/main").exists());
+    // Launch choices are visible before the provider sends its first hook.
+    yinz.send_stdin(b"\x05a");
+    let list = yinz.wait_until("spawned agent in the Agents picker", |screen| {
+        screen.contains("Agent filters…") && screen.contains("claude")
+    });
+    assert!(list.contains("opus · high"), "{}", list.text);
     drop(sender);
     drop(receiver);
     yinz.quit();

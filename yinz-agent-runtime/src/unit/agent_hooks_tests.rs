@@ -26,6 +26,19 @@ fn fixture(contents: &str) -> (tempfile::NamedTempFile, Value) {
 }
 
 #[test]
+fn codex_settings_follow_only_the_reported_turn_and_survive_pruning() {
+    let (_file, mut hook) = fixture(&format!(
+        "{META}{}\n{}\n",
+        json!({"type":"turn_context", "payload":{"turn_id":"turn", "model":"gpt-5", "effort":"high"}}),
+        json!({"type":"turn_context", "payload":{"turn_id":"other", "model":"other", "effort":"low"}}),
+    ));
+    hook["tool_input"]["command"] = "x".repeat(OVERSIZE_CHARS * 3).into();
+    let (_, raw) = parse_hook_event("codex", hook.to_string()).unwrap();
+    let event = AgentHook::from_json(&raw).unwrap();
+    assert_eq!(event.settings().summary(), "gpt-5 · high");
+}
+
+#[test]
 fn codex_permission_uses_the_newest_matching_turn_and_preserves_the_payload() {
     for reviewer in ["auto_review", "user", "future_reviewer"] {
         let contents = format!(

@@ -117,13 +117,15 @@ impl WireShape {
                 Some(expected) => {
                     actual.compare(expected, scope.field(key), &field, nonzero_nanos)?
                 },
-                None if scope == Scope::Pane && key == "program_status" => {
-                    actual.compare(
-                        &serde_json::json!({"records": [], "current": null}),
-                        Scope::Plain,
-                        &field,
-                        nonzero_nanos,
-                    )?;
+                None if scope == Scope::Pane
+                    && matches!(key, "program_status" | "agent_settings") =>
+                {
+                    let empty = if key == "program_status" {
+                        serde_json::json!({"records": [], "current": null})
+                    } else {
+                        serde_json::json!({"model": null, "effort": null})
+                    };
+                    actual.compare(&empty, Scope::Plain, &field, nonzero_nanos)?;
                 },
                 None => ensure!(
                     scope.accepts_omitted_output(key, actual),

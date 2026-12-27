@@ -23,6 +23,8 @@ fn adoption_remaps_consumption_and_permission_thresholds_independently() {
                     run_id: None,
                 },
                 agent_start_cwd: None,
+                launch_settings: Default::default(),
+                agent_settings: Default::default(),
                 input_revision: 7,
                 input_consumed: None,
                 events: EventTrackingHandoff::default(),

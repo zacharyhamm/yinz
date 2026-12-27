@@ -462,10 +462,15 @@ pub(super) fn launch_with_preflight<'a>(
     }
     let placement = request.placement;
     let new_project = request.new_project.is_some();
-    let gate = Arc::new(LaunchGate::new(
+    let mut gate = LaunchGate::new(
         id.clone(),
         matches!(placement, AgentPlacement::Suppressed(_)),
-    ));
+    );
+    gate.settings = yinz_types::agent::AgentSettings::new(
+        request.spec.model.as_deref(),
+        request.spec.effort.as_deref(),
+    );
+    let gate = Arc::new(gate);
     let progress = RefCell::new((initial, revision));
     let publish = |phase,
                    resources: Option<yinz_types::agent::AgentLaunchResources>|

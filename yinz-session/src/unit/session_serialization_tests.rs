@@ -1849,7 +1849,10 @@ fn saved_agent_roundtrips_and_starts_automatically() {
     .unwrap();
     let command = RunCommand {
         command: "claude".into(),
-        resume_agent: Some(agent.clone()),
+        resume_agent: Some(yinz_types::input::command::ResumableAgent {
+            agent,
+            launch_settings: yinz_types::agent::AgentSettings::new(Some("opus"), Some("high")),
+        }),
         ..Default::default()
     };
     for floating in [false, true] {
@@ -1887,7 +1890,7 @@ fn saved_agent_roundtrips_and_starts_automatically() {
         let Some(Run::Command(restored)) = run else {
             panic!("missing command")
         };
-        assert_eq!(restored.resume_agent, Some(agent.clone()));
+        assert_eq!(restored.resume_agent, command.resume_agent);
         assert!(!restored.hold_on_start);
         assert!(restored.hold_on_close);
     }

@@ -2453,6 +2453,16 @@ fn check_nested_pane_shapes(mut check: impl FnMut(Value, Option<PaneInfo>, Value
     };
     let mut canonical = base.clone();
     canonical["agent"] = fields.clone();
+    let mut expected = native.clone();
+    expected.process.agent = Some(defaulted.clone());
+    let mut raw = canonical.clone();
+    raw["agent_settings"] = json!({"model":null,"effort":null});
+    check(raw.clone(), Some(expected.clone()), canonical.clone());
+    raw["agent_settings"]["model"] = json!("gpt-5");
+    expected.process.agent_settings.model = Some("gpt-5".into());
+    check(raw.clone(), Some(expected), raw.clone());
+    raw["agent_settings"]["extra"] = json!(true);
+    check(raw, None, Value::Null);
     for agent in [
         json!({"kind":"codex","state":"Busy"}),
         json!({

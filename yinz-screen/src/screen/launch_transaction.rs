@@ -47,13 +47,14 @@ impl Screen {
             }
         }
         let size = self.validate_launch_slot(terminal).ok()?;
+        let gate = self.core.bus.senders.launches.gate(terminal)?;
         let pane_id = PaneId::Terminal(terminal);
         let pane = self
             .tab_containing_pane_mut(pane_id)?
             .get_pane_with_id_mut(pane_id)?;
         let previous = pane.terminal().and_then(|term| term.agent_info()).cloned();
         if let Some(term) = pane.terminal_mut() {
-            term.set_launch_command(command);
+            term.set_launch_command(command, gate.settings.clone());
         }
         let current = pane.terminal().and_then(|term| term.agent_info()).cloned();
         self.fire_agent_state_hooks(pane_id, previous.as_ref(), current.as_ref());

@@ -687,6 +687,11 @@ impl Conversations {
             "session_id": id,
             "source": source,
         });
+        for (key, field) in [("model", "model"), ("effort", "reasoningEffort")] {
+            if let Some(value) = value["result"][field].as_str() {
+                hook[key] = value.into();
+            }
+        }
         // Missing or active status must never grant bootstrap readiness.
         hook["_yinz_codex_hooks_ready"] = (thread["status"]["type"] == "idle").into();
         if let Some(cwd) = thread["cwd"].as_str() {

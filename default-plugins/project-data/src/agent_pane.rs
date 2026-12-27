@@ -9,8 +9,8 @@ use crate::location::Location;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use yinz_tile::prelude::{
-    kind_from_command, program, provider, AgentInfo, AgentSource, AgentState, PaneInfo, TabId,
-    KINDS, SHELLS,
+    kind_from_command, program, provider, AgentInfo, AgentSettings, AgentSource, AgentState,
+    PaneInfo, TabId, KINDS, SHELLS,
 };
 
 /// What a pane is doing, as far as Yinz will say. `Held` is a command pane that
@@ -72,6 +72,8 @@ pub struct AgentPane {
     /// Accepted provider record, without OSC presentation overrides. Used for hook feeds.
     #[serde(default)]
     pub provider_agent: Option<AgentInfo>,
+    #[serde(default, skip_serializing_if = "AgentSettings::is_empty")]
+    pub settings: AgentSettings,
     /// When the host last accepted a live hook for this pane, in Unix milliseconds.
     /// `None` until a hook arrives; pane updates and screen activity do not advance it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -210,6 +212,7 @@ pub fn agent_pane(pane: &PaneInfo, tab: Option<(TabId, String)>) -> AgentPane {
         // Only the daemon knows that, and it writes it back on afterwards.
         detected: None,
         provider_agent: pane.process.agent.clone(),
+        settings: pane.process.agent_settings.clone(),
         agent: pane.process.agent.clone().map(|mut agent| {
             agent.state = pane.process.program_status.agent_state(agent.state);
             // This model is a presentation copy, never the host identity/control record.

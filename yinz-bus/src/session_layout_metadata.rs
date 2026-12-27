@@ -11,11 +11,16 @@ use {
     yinz_session::session_serialization::extract_command_and_args,
     yinz_session::session_serialization::extract_edit_and_line_number,
     yinz_session::session_serialization::extract_plugin_and_config,
-    yinz_types::data::LayoutMetadata, yinz_types::data::PaneMetadata,
-    yinz_types::data::TabMetadata, yinz_types::input::command::RunCommand,
-    yinz_types::input::layout::Layout, yinz_types::input::layout::Run,
-    yinz_types::input::layout::RunPlugin, yinz_types::input::layout::RunPluginOrAlias,
-    yinz_types::input::plugins::PluginAliases, yinz_types::session_manifest::GlobalLayoutManifest,
+    yinz_types::data::LayoutMetadata,
+    yinz_types::data::PaneMetadata,
+    yinz_types::data::TabMetadata,
+    yinz_types::input::command::{ResumableAgent, RunCommand},
+    yinz_types::input::layout::Layout,
+    yinz_types::input::layout::Run,
+    yinz_types::input::layout::RunPlugin,
+    yinz_types::input::layout::RunPluginOrAlias,
+    yinz_types::input::plugins::PluginAliases,
+    yinz_types::session_manifest::GlobalLayoutManifest,
     yinz_types::session_manifest::PaneLayoutManifest,
     yinz_types::session_manifest::TabLayoutManifest,
 };
@@ -700,16 +705,17 @@ impl PaneLayoutMetadata {
     /// about whether that agent is still alive, so it goes first. A pane left without a record
     /// keeps the ordinary suspended-command restore, as does an agent with no session, which has
     /// no conversation to resume.
-    pub fn with_resumable_agent(mut self, agent: Option<&yinz_types::agent::AgentInfo>) -> Self {
+    pub fn with_resumable_agent(mut self, saved: Option<ResumableAgent>) -> Self {
         self = self.without_resume_agent();
-        let agent = agent.filter(|agent| {
+        let saved = saved.filter(|saved| {
+            let agent = &saved.agent;
             agent.state != yinz_types::agent::AgentState::Exited
                 && agent
                     .session_id
                     .as_deref()
                     .is_some_and(|id| !id.trim().is_empty())
         });
-        if let Some(agent) = agent {
+        if let Some(saved) = saved {
             let mut command = match self.run.take() {
                 Some(Run::Command(command)) => command,
                 run => yinz_types::input::command::RunCommand {
@@ -718,11 +724,11 @@ impl PaneLayoutMetadata {
                 },
             };
             if command.command.as_os_str().is_empty() {
-                command.command = yinz_agent_runtime::launch::binary_for(&agent.kind).into();
+                command.command = yinz_agent_runtime::launch::binary_for(&saved.agent.kind).into();
                 // Otherwise the serializer would still omit the command just chosen.
                 command.remote_default_shell = false;
             }
-            command.resume_agent = Some(agent.clone());
+            command.resume_agent = Some(saved);
             self.run = Some(Run::Command(command));
         }
         self

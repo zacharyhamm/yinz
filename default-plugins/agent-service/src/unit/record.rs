@@ -234,6 +234,31 @@ fn end_of_an_unknown_conversation_is_recorded_only_if_it_has_text() {
     assert_eq!(server.held(X).run.ended_at_ms, Some(50));
 }
 
+#[test]
+fn only_a_matching_main_agent_end_updates_archived_settings_after_the_record_clears() {
+    use yinz_types::agent::AgentSettings;
+    for (session, mut fields, effort) in [
+        ("x", json!({}), "low"),
+        ("x", json!({"agent_id": "worker"}), "high"),
+        ("x", json!({"archive_only": true}), "high"),
+        ("y", json!({}), "high"),
+    ] {
+        let db = Db::new();
+        let mut server = on_x(&db);
+        let mut pane = agent(7, "x");
+        pane.process.agent_settings = AgentSettings::new(Some("opus"), Some("high"));
+        server.update(vec![pane, shell(9)]);
+        server.update(vec![shell(7), shell(9)]);
+        fields["effort"] = json!("low");
+        server.hook(7, event("SessionEnd", session, fields));
+        server.persist().unwrap();
+        assert_eq!(
+            db.header(X).header().settings,
+            AgentSettings::new(Some("opus"), Some(effort))
+        );
+    }
+}
+
 /// The host clears a pane's record when its conversation ends, so only the binding can tell that a
 /// delayed end is not about the run the pane is on.
 #[test]
@@ -709,7 +734,11 @@ fn moved_run_belongs_to_the_server_that_took_it() {
 fn run_owned_elsewhere_takes_entries_and_keeps_its_header() {
     type Event = fn() -> Value;
     let events: [(&str, Event); 3] = [
-        ("end", || end("x", &["new"])),
+        ("end", || {
+            let mut hook = end("x", &["new"]);
+            hook["effort"] = json!("high");
+            hook
+        }),
         ("completion", || {
             event(
                 "Stop",

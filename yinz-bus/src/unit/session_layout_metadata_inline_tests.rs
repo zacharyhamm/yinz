@@ -439,7 +439,7 @@ mod props {
 #[test]
 fn shell_launched_cursor_metadata_restores_conversation() {
     let cwd = tempfile::tempdir().unwrap();
-    let agent = serde_json::from_value(serde_json::json!({
+    let agent: ResumableAgent = serde_json::from_value(serde_json::json!({
         "kind": "cursor", "state": "Busy", "session_id": "conversation"
     }))
     .unwrap();
@@ -447,7 +447,7 @@ fn shell_launched_cursor_metadata_restores_conversation() {
         let expected_cwd = run.as_ref().and_then(Run::get_cwd);
         let mut pane = make_command_pane(TerminalId::new(1), "", vec![]);
         pane.run = run;
-        let pane = pane.with_resumable_agent(Some(&agent));
+        let pane = pane.with_resumable_agent(Some(agent.clone()));
         let Some(Run::Command(mut command)) = pane.run else {
             panic!("expected saved command")
         };
@@ -468,19 +468,19 @@ fn shell_launched_cursor_metadata_restores_conversation() {
 #[test]
 fn agent_without_a_session_keeps_the_saved_command() {
     for session in [serde_json::Value::Null, serde_json::json!("  ")] {
-        let agent = serde_json::from_value(serde_json::json!({
+        let agent: ResumableAgent = serde_json::from_value(serde_json::json!({
             "kind": "claude", "state": "Busy", "session_id": session
         }))
         .unwrap();
         let pane = make_command_pane(TerminalId::new(1), "claude", vec!["task"]);
         let expected = pane.run.clone();
-        assert_eq!(pane.with_resumable_agent(Some(&agent)).run, expected);
+        assert_eq!(pane.with_resumable_agent(Some(agent)).run, expected);
     }
 }
 
 #[test]
 fn remote_shell_agent_metadata_serializes_its_command() {
-    let agent = serde_json::from_value(serde_json::json!({
+    let agent: ResumableAgent = serde_json::from_value(serde_json::json!({
         "kind": "cursor", "state": "Busy", "session_id": "conversation"
     }))
     .unwrap();
@@ -492,14 +492,14 @@ fn remote_shell_agent_metadata_serializes_its_command() {
         remote_default_shell: true,
         ..Default::default()
     }));
-    let Some(Run::Command(command)) = pane.with_resumable_agent(Some(&agent)).run else {
+    let Some(Run::Command(command)) = pane.with_resumable_agent(Some(agent)).run else {
         panic!("expected saved command")
     };
     assert_eq!(command.command, PathBuf::from("cursor-agent"));
     assert!(!command.is_remote_default_shell());
 }
 
-fn agent_in_state(state: &str) -> yinz_types::agent::AgentInfo {
+fn agent_in_state(state: &str) -> ResumableAgent {
     serde_json::from_value(serde_json::json!({
         "kind": "claude", "state": state, "session_id": "conversation"
     }))
@@ -514,7 +514,7 @@ fn restored_agent_pane() -> PaneLayoutMetadata {
     pane
 }
 
-fn resume_agent_of(pane: PaneLayoutMetadata) -> Option<yinz_types::agent::AgentInfo> {
+fn resume_agent_of(pane: PaneLayoutMetadata) -> Option<ResumableAgent> {
     match pane.run {
         Some(Run::Command(command)) => command.resume_agent,
         run => panic!("expected a command, got {run:?}"),
@@ -527,7 +527,7 @@ fn only_a_running_agent_is_saved_for_resume() {
         let agent = agent_in_state(state);
         let pane = make_command_pane(TerminalId::new(1), "claude", vec![]);
         assert_eq!(
-            resume_agent_of(pane.with_resumable_agent(Some(&agent))),
+            resume_agent_of(pane.with_resumable_agent(Some(agent.clone()))),
             Some(agent),
             "{state}"
         );
@@ -535,7 +535,7 @@ fn only_a_running_agent_is_saved_for_resume() {
     let agent = agent_in_state("Exited");
     let pane = make_command_pane(TerminalId::new(1), "claude", vec![]);
     assert_eq!(
-        resume_agent_of(pane.with_resumable_agent(Some(&agent))),
+        resume_agent_of(pane.with_resumable_agent(Some(agent))),
         None
     );
 }
@@ -544,7 +544,7 @@ fn only_a_running_agent_is_saved_for_resume() {
 fn restored_pane_whose_agent_stopped_forgets_the_record_it_started_from() {
     let exited = agent_in_state("Exited");
     assert_eq!(
-        resume_agent_of(restored_agent_pane().with_resumable_agent(Some(&exited))),
+        resume_agent_of(restored_agent_pane().with_resumable_agent(Some(exited))),
         None
     );
     assert_eq!(
@@ -556,9 +556,9 @@ fn restored_pane_whose_agent_stopped_forgets_the_record_it_started_from() {
 #[test]
 fn restored_pane_follows_the_conversation_its_agent_moved_to() {
     let mut moved = agent_in_state("Idle");
-    moved.session_id = Some("new".to_owned());
+    moved.agent.session_id = Some("new".to_owned());
     assert_eq!(
-        resume_agent_of(restored_agent_pane().with_resumable_agent(Some(&moved))),
+        resume_agent_of(restored_agent_pane().with_resumable_agent(Some(moved.clone()))),
         Some(moved)
     );
 }

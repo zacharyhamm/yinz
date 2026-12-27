@@ -1340,7 +1340,10 @@ fn layout_omissions() {
     );
     origin.generation = Some(0);
     command.originating_plugin = Some(origin);
-    command.resume_agent = Some(fixtures::tracking().agent);
+    command.resume_agent = Some(yinz_types::input::command::ResumableAgent {
+        agent: fixtures::tracking().agent,
+        launch_settings: yinz_types::agent::AgentSettings::new(Some("opus"), Some("high")),
+    });
     command.agent_theme = Some(AgentThemeLaunch {
         launch_id: "launch".into(),
         snapshot: AgentThemeSnapshot {
@@ -1462,6 +1465,8 @@ fn tracking_omissions() {
         })
     };
     let empty = encode(tracking.clone());
+    tracking.launch_settings = yinz_types::agent::AgentSettings::new(Some("opus"), Some("high"));
+    tracking.agent_settings = yinz_types::agent::AgentSettings::new(Some("opus"), Some("low"));
     tracking.launch = Some(SpawnedAgent {
         tab_id: Some(TabId::new(1)),
         created_tab_id: Some(TabId::new(2)),

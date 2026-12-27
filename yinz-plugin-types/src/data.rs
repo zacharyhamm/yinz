@@ -1265,7 +1265,7 @@ impl SessionInfo {
     }
 }
 
-use crate::agent::{AgentInfo, AgentState};
+use crate::agent::{AgentInfo, AgentSettings, AgentState};
 
 /// Contains all the information for a currently opened tab.
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -1463,6 +1463,8 @@ pub struct PaneInfoProcess {
     pub target: PaneTarget,
     /// The agent running in this pane, if the session knows of one. See [`AgentInfo`].
     pub agent: Option<AgentInfo>,
+    /// Launch settings updated by reports from the main agent.
+    pub agent_settings: AgentSettings,
     /// OSC presentation only; never a correlated completion or identity proof.
     pub program_status: crate::program_status::ProgramStatusView,
     /// Last reported conversation, retained after SessionEnd until a fresh restart,
@@ -1549,6 +1551,8 @@ struct PaneInfoWire {
     target: PaneTarget,
     #[serde(default)]
     agent: Option<AgentInfo>,
+    #[serde(default, skip_serializing_if = "AgentSettings::is_empty")]
+    agent_settings: AgentSettings,
     #[serde(
         default,
         skip_serializing_if = "crate::program_status::ProgramStatusView::is_empty"
@@ -1599,6 +1603,7 @@ impl From<PaneInfoWire> for PaneInfo {
             host,
             target,
             agent,
+            agent_settings,
             program_status,
             last_hook_at_ms,
         } = wire;
@@ -1641,6 +1646,7 @@ impl From<PaneInfoWire> for PaneInfo {
                 host,
                 target,
                 agent,
+                agent_settings,
                 program_status,
                 last_agent_session_id,
                 process_serial,
@@ -1701,6 +1707,7 @@ impl From<PaneInfo> for PaneInfoWire {
                     host,
                     target,
                     agent,
+                    agent_settings,
                     program_status,
                     last_agent_session_id,
                     process_serial,
@@ -1749,6 +1756,7 @@ impl From<PaneInfo> for PaneInfoWire {
             host,
             target,
             agent,
+            agent_settings,
             program_status,
             last_hook_at_ms,
         }

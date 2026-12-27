@@ -44,6 +44,18 @@ pub(crate) struct HookEvent {
     /// from one that merely went quiet.
     #[serde(default)]
     pub session_id: String,
+    #[serde(
+        default,
+        deserialize_with = "setting",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub model: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "setting",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub effort: Option<String>,
     /// Provider turn identity, preserved even when prose is pruned.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn_id: Option<String>,
@@ -238,6 +250,13 @@ pub(crate) struct HookEvent {
     pub messages_omitted: bool,
 }
 
+// A provider using structured model metadata must still be able to report its state.
+fn setting<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
+    Ok(Value::deserialize(deserializer)?
+        .as_str()
+        .and_then(super::AgentSettings::label))
+}
+
 impl Serialize for AgentHook {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         HookEvent::from(self).serialize(serializer)
@@ -351,6 +370,8 @@ impl From<&HookEvent> for AgentHook {
         let HookEvent {
             hook_event_name,
             session_id,
+            model,
+            effort,
             turn_id,
             prompt_id,
             transcript_path,
@@ -400,6 +421,8 @@ impl From<&HookEvent> for AgentHook {
             envelope: HookEnvelope {
                 hook_event_name: hook_event_name.clone(),
                 session_id: Some(session_id.clone()),
+                model: model.clone().map(Value::String).into(),
+                effort: effort.clone().map(Value::String).into(),
                 turn_id: skipped(turn_id),
                 prompt_id: skipped(prompt_id),
                 transcript_path: skipped(transcript_path),
@@ -478,6 +501,7 @@ impl From<&AgentHook> for HookEvent {
         let (claude, agy) = (ClaudeEvidence::default(), AgyEvidence::default());
         let (codex, muse) = (CodexEvidence::default(), MuseEvidence::default());
         let envelope = &hook.envelope;
+        let settings = hook.settings();
         let tool = hook.tool.as_ref().unwrap_or(&tool);
         let prompt = hook.prompt.as_ref().unwrap_or(&prompt);
         let message = hook.message.as_ref().unwrap_or(&message);
@@ -490,6 +514,8 @@ impl From<&AgentHook> for HookEvent {
         HookEvent {
             hook_event_name: envelope.hook_event_name.clone(),
             session_id: envelope.session_id.clone().unwrap_or_default(),
+            model: settings.model,
+            effort: settings.effort,
             turn_id: envelope.turn_id.get().cloned(),
             prompt_id: envelope.prompt_id.get().cloned(),
             transcript_path: envelope.transcript_path.get().cloned(),

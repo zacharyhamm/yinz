@@ -329,6 +329,7 @@ impl Runs {
             origin_run_id: None,
             previous_run_id: None,
             kind: event.kind.clone(),
+            settings: Default::default(),
             cwd: event.hook.cwd().map(str::to_owned),
             start_cwd: event.start_cwd(),
             host: pane.and_then(|pane| pane.host.clone()),
@@ -564,6 +565,16 @@ impl Runs {
         });
         if let Some(pane) = update.panes.get(&event.pane) {
             held.relocate(&self.owner, pane);
+        }
+        // SessionEnd can report a final change after the pane has lost its agent record.
+        if event.is(agents::HOOK_SESSION_END)
+            && event.names(&held.run)
+            && !event.hook.is_worker()
+            && !event.hook.archive_only()
+        {
+            held.edit_header(&self.owner, Pending::Edit, |run| {
+                run.settings.update(&event.hook.settings());
+            });
         }
     }
 

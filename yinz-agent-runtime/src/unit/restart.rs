@@ -874,7 +874,7 @@ fn resurrection_resumes_exact_session_and_rejects_missing_context() {
     let mut command = RunCommand {
         command: "claude".into(),
         args: strings(&["--resume", "old-session", "original task"]),
-        resume_agent: Some(agent.clone()),
+        resume_agent: Some(agent.clone().into()),
         ..Default::default()
     };
     crate::restart::restore_command(&mut command, &test_env()).unwrap();
@@ -883,16 +883,17 @@ fn resurrection_resumes_exact_session_and_rejects_missing_context() {
     assert!(!command.args.contains(&"original task".to_owned()));
     assert!(command.hold_on_close);
     assert_eq!(
-        command.resume_agent.as_ref().unwrap().state,
+        command.resume_agent.as_ref().unwrap().agent.state,
         AgentState::Exited
     );
 
-    command.resume_agent.as_mut().unwrap().session_id = None;
+    command.resume_agent.as_mut().unwrap().agent.session_id = None;
     assert!(crate::restart::restore_command(&mut command, &test_env())
         .unwrap_err()
         .contains("no session ID"));
-    command.resume_agent = Some(agent);
-    command.resume_agent.as_mut().unwrap().cwd = Some("/nonexistent-yinz-resurrection-test".into());
+    command.resume_agent = Some(agent.into());
+    command.resume_agent.as_mut().unwrap().agent.cwd =
+        Some("/nonexistent-yinz-resurrection-test".into());
     assert!(crate::restart::restore_command(&mut command, &test_env())
         .unwrap_err()
         .contains("working directory does not exist"));
@@ -1086,7 +1087,7 @@ fn retired_provider_saved_shell_exact_kind() {
             assert_eq!(cmd.resume_agent, shell.resume_agent);
             if !providers.is_empty() {
                 assert_eq!(crate::kind_of("opencode").as_deref(), Some("helper"));
-                cmd.resume_agent.as_mut().unwrap().kind = "helper".into();
+                cmd.resume_agent.as_mut().unwrap().agent.kind = "helper".into();
                 restore(&mut cmd).unwrap();
             }
         });

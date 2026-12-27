@@ -10,6 +10,46 @@ fn project(kind: CommandType, reply: Result<TypedReply>) -> crate::response::Dec
 }
 
 #[test]
+fn pane_and_session_replies_only_send_agent_settings_to_builtins() {
+    use super::super::queries::pane_info_reply;
+    let mut pane = yinz_types::data::PaneInfo::default();
+    pane.process.agent_settings = yinz_types::agent::AgentSettings::new(Some("opus"), Some("high"));
+    for builtin in [false, true] {
+        let mut session = SessionInfo::new("live".into());
+        session
+            .panes
+            .panes
+            .insert(TabPosition::new(0), vec![pane.clone()]);
+        let direct = project(
+            CommandType::GetPaneInfo,
+            pane_info_reply(Some(pane.clone()), builtin),
+        )
+        .expect_json();
+        let list = project(
+            CommandType::GetSessionList,
+            session_list_reply(
+                SessionListSnapshot {
+                    live_sessions: vec![session],
+                    ..Default::default()
+                },
+                builtin,
+            ),
+        )
+        .expect_json();
+        let mut expected = serde_json::json!(pane);
+        if !builtin {
+            expected
+                .as_object_mut()
+                .unwrap()
+                .remove("agent_settings")
+                .unwrap();
+        }
+        assert_eq!(direct, expected);
+        assert_eq!(list["live_sessions"][0]["panes"]["panes"]["0"][0], expected);
+    }
+}
+
+#[test]
 fn pane_paths_that_are_not_utf8_are_readable_in_pane_and_session_replies() {
     use super::super::queries::pane_info_reply;
     use std::ffi::OsStr;
@@ -52,7 +92,7 @@ fn pane_paths_that_are_not_utf8_are_readable_in_pane_and_session_replies() {
         assert_eq!(
             project(
                 CommandType::GetPaneInfo,
-                pane_info_reply(Some(pane.clone()))
+                pane_info_reply(Some(pane.clone()), false)
             )
             .expect_json(),
             serde_json::json!(expected)
@@ -68,10 +108,13 @@ fn pane_paths_that_are_not_utf8_are_readable_in_pane_and_session_replies() {
     };
     let reply = project(
         CommandType::GetSessionList,
-        session_list_reply(SessionListSnapshot {
-            live_sessions: sessions(raw).into(),
-            ..Default::default()
-        }),
+        session_list_reply(
+            SessionListSnapshot {
+                live_sessions: sessions(raw).into(),
+                ..Default::default()
+            },
+            false,
+        ),
     )
     .expect_json();
     let expected = sessions(readable);
@@ -96,10 +139,13 @@ fn session_list_projects_each_age_independently_and_skips_unrepresentable_peers(
     }
     let reply = project(
         CommandType::GetSessionList,
-        session_list_reply(SessionListSnapshot {
-            live_sessions,
-            resurrectable_sessions: vec![("dead".into(), Duration::new(41, 999))],
-        }),
+        session_list_reply(
+            SessionListSnapshot {
+                live_sessions,
+                resurrectable_sessions: vec![("dead".into(), Duration::new(41, 999))],
+            },
+            false,
+        ),
     )
     .expect_json();
     assert_eq!(reply["live_sessions"].as_array().unwrap().len(), 1);

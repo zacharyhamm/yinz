@@ -602,6 +602,7 @@ fn row(live: &WebLiveAgent, label: Option<&palette::AgentLabels>) -> Value {
     };
     let mut row = json!({"id":live.id,"ref":identity,"session":live.session,"current_session":live.current_session,
         "pane_id":live.pane.id.to_string(),"pane":live.pane_label,"provider":live.provider,
+        "model":live.pane.process.agent_settings.model,"effort":live.pane.process.agent_settings.effort,
         "state":live.metadata.get("state"),"glyph":live.glyph,"status":live.status,"host":live.host,
         "title":live.pane.title,"activity":live.activity,"project":label.map(|l| l.project.as_str()).unwrap_or_default(),
         "branch":label.map(|l| l.branch.as_str()).unwrap_or_default(),"last_reply":label.and_then(|l| l.last_reply.as_ref())
@@ -1124,6 +1125,9 @@ fn adapt(
             status,
         } => {
             if let Some(live) = live {
+                header
+                    .settings
+                    .clone_from(&live.pane.process.agent_settings);
                 header.name.clone_from(&live.header.name);
                 header.status.clone_from(&live.header.status);
                 header.location.clone_from(&live.header.location);
@@ -1177,7 +1181,8 @@ fn adapt(
             Ok(
                 json!({"run":run,"retargeted":retargeted,"agent_gone":requested_agent.is_some() && live.is_none(),"live":live.map(|a| row(a,label)),
                 "header":{"name":header.name,"status":header.status,"location":header.location,"started":header.started,
-                    "task":header.task,"project":header.project,"branch":header.branch,"session_id":header.session_id,"details":header.details},
+                    "task":header.task,"project":header.project,"branch":header.branch,"session_id":header.session_id,
+                    "model":header.settings.model,"effort":header.settings.effort,"details":header.details_text()},
                 "events":events,"earlier":action("earlier").is_some(),"next_from":next_from,
                 "previous_run":run_id("previous"),"origin_run":run_id("origin"),"resumable":false,
                 "suppressed_result_revisions":suppressed_result_revisions,

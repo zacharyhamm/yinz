@@ -1027,6 +1027,7 @@ interface PaneInfo {
   cursor_coordinates_in_pane: CellCoordinates | null; terminal_command: string | null; plugin_url: string | null;
   is_selectable: boolean; index_in_pane_group: Record<string, Integer>; default_fg: string | null; default_bg: string | null;
   cwd: string | null; host: string | null; target: PaneTarget; agent: AgentInfo | null;
+  agent_settings?: { model: string | null; effort: string | null };
 }
 
 interface ProgramStatusView {records: ProgramStatusRecord[]; current: ProgramStatusRecord | null;}
@@ -1736,7 +1737,10 @@ The direct tab query and `GetSessionList` tab entries accept absent or null
 `group` and `incarnation`, and absent or empty `other_focused_client_slots`. Each populated
 slot is null or an integer from 1 through 10. The direct and session pane
 paths accept absent or null `pane_tabs`, `multipane`, `display_title`,
-`last_agent_session_id`, and signed `last_hook_at_ms`. The optional unsigned
+`last_agent_session_id`, and signed `last_hook_at_ms`. The optional
+`agent_settings` carries the main agent's model and reasoning effort. Only builtin
+SDK readers receive it in pane and session-list replies, and only when at least
+one value is known. The optional unsigned
 `process_serial` identifies successful reruns in local session manifests. It is
 absent before the first rerun and is not stored in peer checkpoints. A populated pane-tabs
 group at either pane path or in the direct `PaneTabs` reply accepts absent or
@@ -2321,13 +2325,15 @@ an older peer that cannot verify Focus, or a timeout returns recoverable
 `unavailable`. A confirmed identity mismatch returns `target_changed`.
 
 Rows contain `id`, `ref`, `session`, `current_session`, `pane_id` (canonical),
-`pane` (display number), `provider`, `state`, `glyph`, `status`, `host`, `title`,
+`pane` (display number), `provider`, `model`, `effort`, `state`, `glyph`, `status`, `host`, `title`,
 `activity`, `project`, `branch`, `last_reply` (`{revision,text,truncated}` or null),
 `last_hook_at_ms`, `focused`, `selectable`, `suppressed`, `directory`, `run`,
 `wait_needs_a_person`, `source`, `can_prompt`, `prompt_unavailable` and
-`usage_unavailable`. Population, labels, presentation, live headers and
-quota reasons reuse the terminal palette. The list orders rows by owning session
-and pane ID so reports leave agents in place. A web row previews the last reply in the
+`usage_unavailable`. Each row and history header carries `model` and `effort` as
+strings, with null for each unknown value. Population, labels, presentation,
+live headers and quota reasons reuse the terminal palette. The list orders rows
+by owning session and pane ID so reports leave agents in place.
+A web row previews the last reply in the
 main conversation. Its revision identifies the archive entry even when the preview
 is truncated. Web List associates labels with individual
 snapshot rows even when their public row IDs coincide. Exited panes and Exited agent records

@@ -769,11 +769,14 @@ pub(super) fn scan_session_list(
 }
 
 pub(super) fn get_session_list(env: &mut PluginEnv) -> Result<TypedReply> {
-    session_list_reply(session_list_snapshot(env)?)
+    session_list_reply(session_list_snapshot(env)?, env.builtin_sdk)
 }
 
 /// Plugin snapshots expose whole-second ages and 32-bit tab positions and IDs.
-fn session_list_reply(mut snapshot: yinz_types::data::SessionListSnapshot) -> Result<TypedReply> {
+fn session_list_reply(
+    mut snapshot: yinz_types::data::SessionListSnapshot,
+    builtin_sdk: bool,
+) -> Result<TypedReply> {
     snapshot.live_sessions.retain_mut(|session| {
         session.creation_time = Duration::from_secs(session.creation_time.as_secs());
         session.connected_clients = session.connected_clients as u32 as usize;
@@ -783,7 +786,7 @@ fn session_list_reply(mut snapshot: yinz_types::data::SessionListSnapshot) -> Re
                 .panes
                 .values_mut()
                 .flatten()
-                .all(super::queries::project_pane)
+                .all(|pane| super::queries::project_pane(pane, builtin_sdk))
             && session
                 .tab_history
                 .values()

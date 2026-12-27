@@ -555,9 +555,12 @@ impl LayoutPurpose {
                     if let Some(start) = term.agent_start_cwd() {
                         agent.cwd = Some(start.to_owned());
                     }
-                    Some(agent)
+                    Some(yinz_types::input::command::ResumableAgent {
+                        agent,
+                        launch_settings: term.launch_settings().clone(),
+                    })
                 });
-                pane.with_resumable_agent(agent.as_ref())
+                pane.with_resumable_agent(agent)
             },
             LayoutPurpose::Dump => pane.without_resume_agent(),
             LayoutPurpose::Warp => pane,

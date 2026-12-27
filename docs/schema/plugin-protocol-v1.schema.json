@@ -4346,6 +4346,28 @@
       ],
       "type": "string"
     },
+    "AgentSettings": {
+      "additionalProperties": false,
+      "properties": {
+        "effort": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "model": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "model",
+        "effort"
+      ],
+      "type": "object"
+    },
     "AgentSource": {
       "oneOf": [
         {
@@ -4621,6 +4643,9 @@
         "agent": {
           "$ref": "#/definitions/AgentInfo"
         },
+        "agent_settings": {
+          "$ref": "#/definitions/AgentSettings"
+        },
         "agent_start_cwd": {
           "type": [
             "string",
@@ -4661,6 +4686,9 @@
               "type": "null"
             }
           ]
+        },
+        "launch_settings": {
+          "$ref": "#/definitions/AgentSettings"
         },
         "lifecycle": {
           "anyOf": [
@@ -14084,6 +14112,9 @@
               "type": "null"
             }
           ]
+        },
+        "agent_settings": {
+          "$ref": "#/definitions/AgentSettings"
         },
         "cursor_coordinates_in_pane": {
           "anyOf": [
@@ -26874,6 +26905,9 @@
             },
             "kind": {
               "type": "string"
+            },
+            "launch_settings": {
+              "$ref": "#/definitions/AgentSettings"
             },
             "run_id": {
               "type": [

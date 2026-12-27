@@ -434,6 +434,7 @@ fn ctrl_r_recalls_a_past_prompt_from_the_archive_into_the_draft() {
         kind: "codex".into(),
         cwd: Some(root.join("cwd").to_string_lossy().into_owned()),
         host: None,
+        settings: Default::default(),
         bubblewrap: None,
         started_at_ms: 100,
         ended_at_ms: None,
@@ -1598,6 +1599,7 @@ fn command_palette_agent_history_event_back_focus_and_archive_resume() {
         kind: "codex".into(),
         cwd: Some(root.join("cwd").to_string_lossy().into_owned()),
         host: None,
+        settings: yinz_types::agent::AgentSettings::new(Some("gpt-5"), Some("high")),
         bubblewrap: None,
         started_at_ms: 100,
         ended_at_ms: Some(200),
@@ -1680,17 +1682,23 @@ fn command_palette_agent_history_event_back_focus_and_archive_resume() {
     yinz.wait_until("archive browser", |s| s.contains("Ended runs"));
     yinz.send_stdin(b"Unique retained palette conversation");
     // The query can render with old rows before the debounced search completes.
-    yinz.wait_until("archive search hit", |s| {
+    let hit = yinz.wait_until("archive search hit", |s| {
         s.contains("> Unique retained palette conversation")
             && s.contains("Completed")
             && !s.contains("Loading")
     });
+    assert!(hit.contains("gpt-5 · high"), "{}", hit.text);
     yinz.send_stdin(b"\x1b[B"); // Filters, then the matching run.
     yinz.wait_until("archive run selected", |s| s.contains("› agent run"));
     yinz.send_stdin(b"\r");
-    yinz.wait_until("archived info", |s| {
+    let info = yinz.wait_until("archived info", |s| {
         s.contains("Resume") && s.contains("Latest / Refresh")
     });
+    assert!(
+        info.contains("gpt-5") && info.contains("high"),
+        "{}",
+        info.text
+    );
     yinz.send_stdin(&keys::ESC);
     yinz.wait_until("archive query restored", |s| {
         s.contains("> Unique retained palette conversation")

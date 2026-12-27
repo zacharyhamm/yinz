@@ -443,7 +443,13 @@ pub fn row(row: &Value) -> Result<Html> {
     out.element(">", status, "</span></div><div class=\"agent-meta\">")?;
     joined(
         &mut out,
-        &[provider, text(row, "project"), text(row, "branch")],
+        &[
+            provider,
+            text(row, "model").trim(),
+            text(row, "effort").trim(),
+            text(row, "project"),
+            text(row, "branch"),
+        ],
     )?;
     out.push("</div>")?;
     if let Some(badges) = row["badges"].as_array().filter(|badges| !badges.is_empty()) {
@@ -533,6 +539,7 @@ pub fn header(context: &Value) -> Result<Html> {
             "</p>",
         )?;
     }
+    let settings = if live.is_object() { live } else { header };
     let activity = cell("activity");
     let task = if activity.is_empty() {
         field("task")
@@ -550,6 +557,8 @@ pub fn header(context: &Value) -> Result<Html> {
     out.push("<dl class=\"agent-header-fields\">")?;
     for (class, name, fields) in [
         ("task", "Task", [dash(task), ""]),
+        ("model", "Model", [text(settings, "model").trim(), ""]),
+        ("effort", "Effort", [text(settings, "effort").trim(), ""]),
         (
             "project",
             "Project",
@@ -566,6 +575,9 @@ pub fn header(context: &Value) -> Result<Html> {
         ("started", "Started", [dash(field("started")), ""]),
         ("id", label, [dash(id.trim()), ""]),
     ] {
+        if fields.iter().all(|s| s.is_empty()) {
+            continue;
+        }
         out.push("<div class=\"agent-header-")?;
         out.push(class)?;
         out.element("\"><dt>", name, "</dt><dd>")?;

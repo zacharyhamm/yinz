@@ -4353,8 +4353,9 @@ fn saved_agent_defaults_to_its_binary_and_is_inherited_from_templates() {
             panic!("expected command in {source}")
         };
         assert_eq!(run.command, PathBuf::from("cursor-agent"), "{source}");
+        assert!(run.resume_agent.as_ref().unwrap().launch_settings.is_empty());
         assert_eq!(
-            run.resume_agent.as_ref().unwrap().session_id.as_deref(),
+            run.resume_agent.as_ref().unwrap().agent.session_id.as_deref(),
             Some("saved"),
             "{source}"
         );

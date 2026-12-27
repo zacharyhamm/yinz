@@ -1995,11 +1995,17 @@ export function DetailView({ env, route, implicit, listed, showBack, wide = fals
   const headerMarkup = () => html`<${headerKey ? LiveHeaderHtml : ServerHtml} key=${headerKey}
     html=${headerHtml} class="header-html" id="detail-header-html" />`;
   const noRecordedRun = !store && Array.isArray(listRows) && !listRow?.run;
+  const unrecorded = noRecordedRun && html`<div class="header-html">
+    ${listRow?.model ? html`<p>Model: ${listRow.model}</p>` : null}
+    ${listRow?.effort ? html`<p>Effort: ${listRow.effort}</p>` : null}
+    <p class="information-empty">No recorded run.</p>
+  </div>`;
   // Until the first answer, an empty card says it is loading, or that the read failed.
   const unread = store ? !store.confirmed : pending;
   const [followingLatest, latest] = usePressed(followLatest);
   const runDetails = () => html`
     ${store && store.meta.details_html ? html`<${ServerHtml} html=${store.meta.details_html} class="details-html" id="details" />`
+      : !wide && noRecordedRun ? unrecorded
       : unread && !stale ? html`<${Loading} label="Loading run details…" />`
       : html`<p class="empty">${unread ? 'Could not load the run details.' : 'No details yet.'}</p>`}
     <div class="details-nav">
@@ -2015,7 +2021,7 @@ export function DetailView({ env, route, implicit, listed, showBack, wide = fals
     </section>` : null}
     ${headerHtml || noRecordedRun || connecting ? html`<section class="inspector-card inspector-agent" aria-labelledby="inspector-agent-heading">
       <h2 class="inspector-heading" id="inspector-agent-heading">Agent information</h2>
-      ${headerHtml ? headerMarkup() : noRecordedRun ? html`<p class="information-empty">No recorded run.</p>`
+      ${headerHtml ? headerMarkup() : noRecordedRun ? unrecorded
         : html`<${Loading} label="Loading agent information…" />`}
     </section>` : null}
     <section class="inspector-card inspector-run" aria-labelledby="inspector-run-heading">
@@ -2230,8 +2236,7 @@ export function DetailView({ env, route, implicit, listed, showBack, wide = fals
         : wide && connecting ? html`<${ToolbarPlaceholder} row=${shown} peer=${scoped} />` : null}
       ${inspector ? null : html`<section id="detail-information" class="detail-information" aria-label="Agent information" tabindex="0" hidden=${!informationOpen}>
         <div class="information-body">
-          ${headerHtml ? headerMarkup()
-            : noRecordedRun ? html`<p class="information-empty">No recorded run.</p>` : null}
+          ${headerHtml ? headerMarkup() : unrecorded}
           ${usageColumn()}
         </div>
       </section>`}

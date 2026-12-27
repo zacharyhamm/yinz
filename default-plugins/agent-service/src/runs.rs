@@ -101,6 +101,13 @@ impl Held {
         self.edit_header(owner, Pending::Edit, |run| {
             run.host.clone_from(&pane.host);
             run.bubblewrap.clone_from(&pane.bubblewrap);
+            // A queued event can still belong to the conversation this pane just replaced.
+            if pane.provider_agent.as_ref().is_some_and(|agent| {
+                agent.kind == run.kind
+                    && agent.session_id.as_deref().unwrap_or_default() == run.session_id
+            }) {
+                run.settings.update(&pane.settings);
+            }
         });
     }
 

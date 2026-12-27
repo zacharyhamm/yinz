@@ -229,6 +229,51 @@ impl AgentSource {
     }
 }
 
+/// Display settings for the main agent. Providers can report either value independently.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct AgentSettings {
+    pub model: Option<String>,
+    pub effort: Option<String>,
+}
+
+impl AgentSettings {
+    fn label(value: &str) -> Option<String> {
+        let value = value.trim();
+        (!value.is_empty() && value.len() <= 256 && !value.contains(char::is_control))
+            .then(|| value.to_owned())
+    }
+
+    pub fn new(model: Option<&str>, effort: Option<&str>) -> Self {
+        Self {
+            model: model.and_then(Self::label),
+            effort: effort.and_then(Self::label),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.model.is_none() && self.effort.is_none()
+    }
+
+    pub fn update(&mut self, reported: &Self) {
+        if reported.model.is_some() {
+            self.model.clone_from(&reported.model);
+        }
+        if reported.effort.is_some() {
+            self.effort.clone_from(&reported.effort);
+        }
+    }
+
+    pub fn summary(&self) -> String {
+        match (&self.model, &self.effort) {
+            (Some(model), Some(effort)) => format!("{model} · {effort}"),
+            (Some(model), None) => model.clone(),
+            (None, Some(effort)) => format!("{effort} effort"),
+            (None, None) => String::new(),
+        }
+    }
+}
+
 /// Everything it takes to start a coding agent, in terms every caller has: agent's
 /// `agent_spawn` tool, the `new-agent` modal, and plugin commands.
 ///

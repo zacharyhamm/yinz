@@ -5,7 +5,7 @@ use super::{question_text, rename_title, rows, submitted_prompt, Summary};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::borrow::Cow;
-use yinz_tile::prelude::{AgentInfo, HostId};
+use yinz_tile::prelude::{AgentInfo, AgentSettings, HostId};
 use yinz_types::internal_ids::SessionName;
 
 // ---------------------------------------------------------------------------
@@ -160,6 +160,8 @@ pub struct AgentRun {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub previous_run_id: Option<String>,
     pub kind: String,
+    #[serde(default, skip_serializing_if = "AgentSettings::is_empty")]
+    pub settings: AgentSettings,
     #[serde(default)]
     pub cwd: Option<String>,
     /// The folder of the first event that named `session_id`. The agent can move `cwd` to another
@@ -250,6 +252,7 @@ impl AgentRun {
             previous_run_id: self.previous_run_id.clone(),
             session_id: self.session_id.clone(),
             kind: self.kind.clone(),
+            settings: self.settings.clone(),
             cwd: self.cwd.clone(),
             start_cwd: self.start_cwd.clone(),
             host: self.host.clone(),
@@ -282,6 +285,8 @@ pub struct AgentRunHeader {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub previous_run_id: Option<String>,
     pub kind: String,
+    #[serde(default, skip_serializing_if = "AgentSettings::is_empty")]
+    pub settings: AgentSettings,
     #[serde(default)]
     pub cwd: Option<String>,
     /// The folder the conversation started in. See [`AgentRun::start_cwd`].

@@ -16,7 +16,7 @@ use yinz_types::internal_ids::ClientId;
 use yinz_types::position::Position;
 use yinz_types::style::{Palette, Style};
 use yinz_types::{
-    agent::{AgentInfo, AgentSource, AgentState},
+    agent::{AgentInfo, AgentSettings, AgentSource, AgentState},
     pane_size::{Offset, PaneGeom, SizeInPixels},
 };
 use {
@@ -3536,7 +3536,9 @@ fn starting_an_agent_reservation_clears_the_banner_and_preserves_output_on_resiz
         command: "codex".into(),
         ..Default::default()
     };
-    pane.set_launch_command(command.clone());
+    let settings = AgentSettings::new(Some("gpt-5"), Some("high"));
+    pane.set_launch_command(command.clone(), settings.clone());
+    assert_eq!(pane.agent_settings(), &settings);
     assert!(!pane.is_held());
     assert_eq!(pane.invoked_with, Some(super::Run::Command(command)));
     assert!(pane.grid.dump_screen(false).trim().is_empty());
@@ -3574,7 +3576,7 @@ fn installing_an_agent_launch_remembers_identity_for_restart_without_reports() {
         hold_on_close: true,
         ..Default::default()
     };
-    pane.set_launch_command(command.clone());
+    pane.set_launch_command(command.clone(), Default::default());
     assert!(pane.was_an_agent());
     assert_eq!(pane.last_agent_kind(), Some("codex"));
     assert_eq!(pane.last_agent_cwd(), Some("/work"));
@@ -4126,18 +4128,21 @@ fn resurrected_agent_retry_preserves_session_but_explicit_fresh_clears_it() {
     let command = RunCommand {
         command: "claude".into(),
         hold_on_close: true,
-        resume_agent: Some(AgentInfo {
-            kind: "claude".into(),
-            state: AgentState::Exited,
-            source: AgentSource::Reported,
-            detail: None,
-            waiting_on: None,
-            wait_reason: None,
-            wait_needs_a_person: false,
-            cwd: None,
-            session_id: Some("saved".into()),
-            run_id: None,
-        }),
+        resume_agent: Some(
+            AgentInfo {
+                kind: "claude".into(),
+                state: AgentState::Exited,
+                source: AgentSource::Reported,
+                detail: None,
+                waiting_on: None,
+                wait_reason: None,
+                wait_needs_a_person: false,
+                cwd: None,
+                session_id: Some("saved".into()),
+                run_id: None,
+            }
+            .into(),
+        ),
         ..Default::default()
     };
     let mut pane = agent_pane_with_run(Some(super::Run::Command(command.clone())));
@@ -4156,7 +4161,7 @@ fn resurrected_agent_retry_preserves_session_but_explicit_fresh_clears_it() {
     pane.hold(Some(1), false, command);
     let retried = pane.respawn(None, true).unwrap();
     assert_eq!(
-        retried.resume_agent.unwrap().session_id.as_deref(),
+        retried.resume_agent.unwrap().agent.session_id.as_deref(),
         Some("rotated")
     );
 }
@@ -4166,7 +4171,7 @@ fn restored_agent(session: &str, cwd: &str) -> (TerminalPane, RunCommand) {
     let command = RunCommand {
         command: "claude".into(),
         hold_on_close: true,
-        resume_agent: Some(agent_at(session, cwd)),
+        resume_agent: Some(agent_at(session, cwd).into()),
         ..Default::default()
     };
     let run = super::Run::Command(command.clone());
@@ -4189,6 +4194,38 @@ fn agent_at(session: &str, cwd: &str) -> AgentInfo {
 }
 
 #[test]
+fn restored_launch_settings_survive_conversation_changes_but_not_replacement() {
+    let (_, mut command) = restored_agent("saved", "/work");
+    let settings = AgentSettings::new(Some("opus"), Some("high"));
+    command.resume_agent.as_mut().unwrap().launch_settings = settings.clone();
+    let mut pane = agent_pane_with_run(Some(super::Run::Command(command.clone())));
+    assert_eq!(pane.agent_settings(), &settings);
+    pane.update_agent_settings(&AgentSettings::new(None, Some("low")));
+    pane.set_agent_info(Some(agent_at("new", "/work")));
+    assert_eq!(pane.agent_settings(), &settings);
+    pane.hold(Some(0), false, command);
+    let other = RunCommand {
+        command: "bash".into(),
+        ..Default::default()
+    };
+    pane.respawn(Some(other), false).unwrap();
+    assert!(pane.agent_settings().is_empty());
+    assert!(pane.launch_settings().is_empty());
+}
+
+#[test]
+fn agent_settings_follow_the_conversation_across_partial_reports() {
+    let mut pane = agent_pane();
+    pane.set_agent_info(Some(agent_at("first", "/work")));
+    pane.update_agent_settings(&AgentSettings::new(Some("opus"), None));
+    pane.set_agent_info(Some(agent_at("first", "/other")));
+    pane.update_agent_settings(&AgentSettings::new(None, Some("high")));
+    assert_eq!(pane.agent_settings().summary(), "opus · high");
+    pane.set_agent_info(Some(agent_at("second", "/work")));
+    assert!(pane.agent_settings().is_empty());
+}
+
+#[test]
 fn a_rerun_resumes_in_the_folder_where_the_conversation_started() {
     let (mut pane, mut command) = restored_agent("saved", "/work");
     for (session, cwd, expected) in [
@@ -4202,7 +4239,7 @@ fn a_rerun_resumes_in_the_folder_where_the_conversation_started() {
         assert_eq!(pane.last_agent_cwd(), Some(cwd));
         pane.hold(Some(1), false, command);
         command = pane.respawn(None, true).unwrap();
-        let resumed = command.resume_agent.clone().unwrap();
+        let resumed = command.resume_agent.clone().unwrap().agent;
         assert_eq!(resumed.session_id.as_deref(), Some(session));
         assert_eq!(resumed.cwd.as_deref(), Some(expected), "{session} {cwd}");
     }

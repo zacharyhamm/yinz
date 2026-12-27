@@ -1,6 +1,6 @@
 //! Pane-owned agent tracking transferred between sessions. Live requests never travel.
 use super::control::{AgentOutcome, PromptDelivery, PromptObservation};
-use super::{AgentInfo, AgentState, AgentWaitReason, SpawnedAgent};
+use super::{AgentInfo, AgentSettings, AgentState, AgentWaitReason, SpawnedAgent};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -14,6 +14,10 @@ pub struct AgentTrackingHandoff {
     /// folder that it works in now.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_start_cwd: Option<String>,
+    #[serde(default, skip_serializing_if = "AgentSettings::is_empty")]
+    pub launch_settings: AgentSettings,
+    #[serde(default, skip_serializing_if = "AgentSettings::is_empty")]
+    pub agent_settings: AgentSettings,
     pub input_revision: u64,
     /// Consumption can be unknown even when the source composer revision is zero.
     pub input_consumed: Option<bool>,

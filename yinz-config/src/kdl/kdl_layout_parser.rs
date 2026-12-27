@@ -685,16 +685,16 @@ impl<'a> KdlLayoutParser<'a> {
     ) -> Result<Option<Run>, ConfigError> {
         let resume_agent = kdl_get_string_property_or_child_value_with_error!(pane_node, "agent")
             .map(|value| {
-                serde_json::from_str::<yinz_types::agent::AgentInfo>(value).map_err(|error| {
-                    kdl_parsing_error!(format!("invalid agent record: {error}"), pane_node)
-                })
+                serde_json::from_str::<yinz_types::input::command::ResumableAgent>(value).map_err(
+                    |error| kdl_parsing_error!(format!("invalid agent record: {error}"), pane_node),
+                )
             })
             .transpose()?;
         let command = self.parse_path(pane_node, "command")?;
         let command = command.or_else(|| {
             resume_agent
                 .as_ref()
-                .map(|agent| yinz_agent_runtime::launch::binary_for(&agent.kind).into())
+                .map(|saved| yinz_agent_runtime::launch::binary_for(&saved.agent.kind).into())
         });
         let edit = self.parse_path(pane_node, "edit")?;
         let line_number = self.parse_line_number(pane_node)?;

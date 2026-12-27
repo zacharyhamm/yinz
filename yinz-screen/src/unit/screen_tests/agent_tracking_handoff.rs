@@ -353,6 +353,38 @@ fn warp_tracking_arrival_hooks_fire_once_after_restoring_waiting_identity() {
 }
 
 #[test]
+fn warp_tracking_preserves_launch_defaults_and_current_agent_settings() {
+    use yinz_types::agent::AgentSettings;
+    for path in ["pane", "tab", "companion"] {
+        let (mut source, _held1, _held2) = setup("codex");
+        report(&mut source, hook("SessionStart"));
+        let launch = AgentSettings::new(Some("gpt-5"), Some("high"));
+        let term = source
+            .tab_containing_pane_mut(PANE)
+            .unwrap()
+            .get_terminal_mut(PANE)
+            .unwrap();
+        term.set_launch_settings(launch.clone());
+        term.update_agent_settings(&AgentSettings::new(None, Some("low")));
+
+        let (mut destination, _plugins) = adopt_tracking(&mut source, path, false, true);
+        let info = destination.get_pane_info(PANE).unwrap();
+        assert_eq!(
+            info.process.agent_settings.summary(),
+            "gpt-5 · low",
+            "{path}"
+        );
+        let term = destination
+            .tab_containing_pane_mut(PANE)
+            .unwrap()
+            .get_terminal_mut(PANE)
+            .unwrap();
+        term.clear_agent_session_id();
+        assert_eq!(term.agent_settings(), &launch, "{path}");
+    }
+}
+
+#[test]
 fn warp_tracking_explicit_held_agent_records_survive_all_adoption_paths() {
     for path in ["pane", "tab", "companion"] {
         for fail_layout in [false, true]

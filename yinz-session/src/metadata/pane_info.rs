@@ -158,6 +158,9 @@ pub fn decode_from_kdl(
                 .unwrap_or_default(),
             agent: optional_string_node!("agent")
                 .and_then(|encoded| serde_json::from_str(&encoded).ok()),
+            agent_settings: optional_string_node!("agent_settings")
+                .and_then(|encoded| serde_json::from_str(&encoded).ok())
+                .unwrap_or_default(),
             program_status: optional_string_node!("program_status")
                 .and_then(|encoded| serde_json::from_str(&encoded).ok())
                 .unwrap_or_default(),
@@ -228,6 +231,12 @@ pub fn encode_to_kdl(value: &PaneInfo) -> anyhow::Result<KdlDocument> {
     }
     if let Some(agent) = &value.process.agent {
         string_node!("agent", serde_json::to_string(agent)?);
+    }
+    if !value.process.agent_settings.is_empty() {
+        string_node!(
+            "agent_settings",
+            serde_json::to_string(&value.process.agent_settings)?
+        );
     }
     if !value.process.program_status.is_empty() {
         string_node!(

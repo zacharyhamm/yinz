@@ -66,7 +66,8 @@ export default function (pi: ExtensionAPI): void {
   }
 
   function base(hook_event_name: string, ctx: ExtensionContext): Record<string, unknown> {
-    return { hook_event_name, session_id: ctx.sessionManager.getSessionId(), cwd: ctx.cwd, turn_id };
+    return { hook_event_name, session_id: ctx.sessionManager.getSessionId(), cwd: ctx.cwd, turn_id,
+      model: ctx.model?.id, effort: pi.getThinkingLevel?.() };
   }
   function restore(hook: string, ctx: ExtensionContext, idle = !busy && ctx.isIdle()): void {
     report(ctx, { ...base(hook, ctx), source: idle ? "idle" : "busy" });

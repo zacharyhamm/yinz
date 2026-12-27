@@ -568,6 +568,18 @@ pub(super) fn execute(
         | HistoryAction::Workers { .. }
         | HistoryAction::Tools { .. } => unreachable!("handled above"),
         HistoryAction::Search(query) => {
+            let description = |h: &AgentRunHeader, text: &str| {
+                let mut provider = h.kind.clone();
+                if !h.settings.is_empty() {
+                    provider.push_str(" · ");
+                    provider.push_str(&h.settings.summary());
+                }
+                format!(
+                    "{provider} · {} · {} · {text}",
+                    h.yinz_session_name,
+                    sessions.outcome(h)
+                )
+            };
             let keeps = |h: &AgentRunHeader| {
                 let mut metadata: BTreeMap<String, String> = BTreeMap::from([
                     ("provider".into(), h.kind.clone()),
@@ -617,13 +629,7 @@ pub(super) fn execute(
                         rows.push(row(
                             h.id.clone(),
                             &h.title,
-                            format!(
-                                "{} · {} · {} · {}",
-                                h.kind,
-                                h.yinz_session_name,
-                                sessions.outcome(h),
-                                h.cwd.as_deref().unwrap_or("Directory unavailable")
-                            ),
+                            description(h, h.cwd.as_deref().unwrap_or("Directory unavailable")),
                             run_action(&h.id, None),
                         ));
                     }
@@ -641,13 +647,7 @@ pub(super) fn execute(
                         rows.push(row(
                             h.id.clone(),
                             &h.title,
-                            format!(
-                                "{} · {} · {} · {}",
-                                h.kind,
-                                h.yinz_session_name,
-                                sessions.outcome(h),
-                                hit.snippet
-                            ),
+                            description(h, &hit.snippet),
                             HistoryAction::Hit {
                                 id: h.id.clone(),
                                 revision: hit.revision,
@@ -751,6 +751,7 @@ pub(super) fn execute(
                     } else {
                         h.title.clone()
                     },
+                    settings: h.settings.clone(),
                     status: format!("{} · {}", h.kind, sessions.outcome(&h)),
                     location: format!(
                         "{} · {}",
@@ -1142,6 +1143,7 @@ fn conversation_view<B: store::Backend>(
             name: worker
                 .map(|w| format!("Worker {w}"))
                 .unwrap_or_else(|| h.title.clone()),
+            settings: h.settings.clone(),
             status: format!("{} · {}", h.kind, run.outcome),
             location: format!(
                 "{} · {}",

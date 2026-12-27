@@ -378,6 +378,22 @@ fn agent_divider_is_never_selected_or_orphaned_in_short_and_scrolled_views() {
 }
 
 #[test]
+fn agent_settings_fit_beside_the_provider_and_preserve_the_pane_id() {
+    let mut live = pane(AgentState::Busy);
+    live.process.agent_settings =
+        yinz_types::agent::AgentSettings::new(Some("gpt-5"), Some("high"));
+    let presentation = AgentPresentation::from_pane(&live).unwrap();
+    let lines = presentation.lines(80, 1);
+    assert!(lines[0].text.contains("gpt-5 · high"));
+    assert!(presentation.lines(25, 1)[0].text.ends_with("[42]"));
+    live.process.agent_settings.model = None;
+    assert_eq!(
+        AgentPresentation::from_pane(&live).unwrap().settings,
+        "high effort"
+    );
+}
+
+#[test]
 fn live_agent_activity_follows_state_and_falls_back_to_literal_title() {
     for (state, expected) in [
         (AgentState::Busy, "`tool` [arg] **literal**"),

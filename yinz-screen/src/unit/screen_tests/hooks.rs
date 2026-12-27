@@ -1637,9 +1637,17 @@ fn agent_restart_keeps_flags_and_session_while_suppressed_then_fires_exit_again(
         let plugin_id = yinz_types::internal_ids::PluginId::new(42);
         let original = RunCommand {
             command: "claude".into(),
-            args: ["--model", "X", "--permission-mode", "Y", "task"]
-                .map(str::to_owned)
-                .into(),
+            args: [
+                "--model",
+                "X",
+                "--effort",
+                "high",
+                "--permission-mode",
+                "Y",
+                "task",
+            ]
+            .map(str::to_owned)
+            .into(),
             cwd: Some("/tmp/worktree".into()),
             hold_on_close: true,
             ..Default::default()
@@ -1650,6 +1658,16 @@ fn agent_restart_keeps_flags_and_session_while_suppressed_then_fires_exit_again(
             Some(report(AgentState::Busy, Some("sid"))),
         )
         .unwrap();
+        let settings = yinz_types::agent::AgentSettings::new(Some("X"), Some("high"));
+        let term = screen
+            .core
+            .tabs
+            .get_mut(&tab_id)
+            .unwrap()
+            .get_terminal_mut(pane_id)
+            .unwrap();
+        term.set_launch_settings(settings.clone());
+        term.update_agent_settings(&yinz_types::agent::AgentSettings::new(None, Some("low")));
         // SessionEnd clears the live record before the process exit.
         apply_pane_agent_report(&mut screen, pane_id, None).unwrap();
         super::super::replay_pending_plugin_events(&mut screen, vec![hold(2, original.clone())])
@@ -1700,6 +1718,8 @@ fn agent_restart_keeps_flags_and_session_while_suppressed_then_fires_exit_again(
             vec![
                 "--model",
                 "X",
+                "--effort",
+                "high",
                 "--permission-mode",
                 "Y",
                 "--resume",
@@ -1707,7 +1727,15 @@ fn agent_restart_keeps_flags_and_session_while_suppressed_then_fires_exit_again(
                 "P",
             ]
         } else {
-            vec!["--model", "X", "--permission-mode", "Y", "P"]
+            vec![
+                "--model",
+                "X",
+                "--effort",
+                "high",
+                "--permission-mode",
+                "Y",
+                "P",
+            ]
         }
         .into_iter()
         .map(str::to_owned)
@@ -1717,6 +1745,7 @@ fn agent_restart_keeps_flags_and_session_while_suppressed_then_fires_exit_again(
         assert_eq!(command.originating_plugin, Some(origin));
         assert_eq!(restarted.command[1..], command.args);
         let info = screen.get_pane_info(pane_id).unwrap();
+        assert_eq!(info.process.agent_settings, settings);
         assert!(info.focus.is_suppressed && !info.process.is_held && !info.process.exited);
         let agent = info.process.agent.unwrap();
         assert_eq!(agent.state, AgentState::Busy);

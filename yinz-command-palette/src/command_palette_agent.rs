@@ -578,7 +578,7 @@ impl AgentView {
     fn activate_action(&mut self, index: usize) -> Outcome {
         if let Some(action) = self.actions.get(index) {
             if action.id == "history-details" {
-                self.reader("Details".into(), self.header.details.clone(), String::new());
+                self.reader("Details".into(), self.header.details_text(), String::new());
             } else {
                 return Outcome::Activate(action.id.clone());
             }
@@ -1402,11 +1402,18 @@ fn agent_header(
         .map(|usage| agent_proto::quota::Display::new(usage, now));
     let full = full && width >= 44 && budget >= 6;
     let left_width = if full { width - 21 } else { width };
+    let settings = header.settings();
+    let usage_rows = usize::from(quota.is_some())
+        + usize::from(quota.as_ref().is_some_and(|q| !q.reset.is_empty()));
+    let show_settings = !settings.is_empty() && budget >= if full { 7 } else { 3 + usage_rows };
     let live = header
         .live
         .as_ref()
         .and_then(AgentPresentation::from_pane)
         .map(|mut live| {
+            if show_settings {
+                live.settings.clear();
+            }
             live.hook_flash = hook_flash;
             live.peer_session.clone_from(&header.peer_session);
             live
@@ -1461,9 +1468,21 @@ fn agent_header(
         };
         details[1].text.chars().count()
     ];
+    if show_settings {
+        let text = header.settings_text(" · ");
+        details.insert(
+            2,
+            MdLine::plain(
+                if text.width() <= left_width {
+                    text
+                } else {
+                    settings.summary()
+                }
+                .replace(char::is_control, " "),
+            ),
+        );
+    }
     if !full {
-        let usage_rows = usize::from(quota.is_some())
-            + usize::from(quota.as_ref().is_some_and(|q| !q.reset.is_empty()));
         details.truncate(budget.saturating_sub(usage_rows).max(1).min(budget));
         if let Some(q) = quota {
             for text in [&q.compact, &q.reset].into_iter().filter(|s| !s.is_empty()) {
@@ -1527,11 +1546,11 @@ fn agent_header(
     let height = graphical_right
         .as_ref()
         .map_or(right.len(), Vec::len)
-        .max(6)
+        .max(details.len())
         .min(budget);
     // Extra windows can use extra detail rows for long tasks and locations.
-    let mut extra = height - 6;
-    for index in [3, 1] {
+    let mut extra = height - details.len();
+    for index in [details.len() - 3, 1] {
         if extra == 0 {
             break;
         }

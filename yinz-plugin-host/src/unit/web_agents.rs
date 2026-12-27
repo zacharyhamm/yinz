@@ -133,6 +133,7 @@ fn run_file_preview_requires_a_checkout_directory_for_bubblewrap() {
             kind: "codex".into(),
             cwd: Some(cwd.to_str().unwrap().into()),
             host: None,
+            settings: Default::default(),
             bubblewrap: Some(environment.into()),
             started_at_ms: 100,
             ended_at_ms: Some(200),
@@ -1436,6 +1437,7 @@ fn history_navigation_data() -> (tempfile::TempDir, DataAccess) {
             kind: "codex".into(),
             cwd: None,
             host: None,
+            settings: yinz_types::agent::AgentSettings::new(Some("gpt-5"), Some("low")),
             bubblewrap: None,
             started_at_ms: 100,
             ended_at_ms: None,
@@ -1508,6 +1510,19 @@ fn history_navigation_page(
         assert!(event["request"].get("agent").is_none());
     }
     page
+}
+
+#[test]
+fn agent_settings_are_available_in_archived_web_details() {
+    let (_dir, data) = history_navigation_data();
+    let page = history_navigation_page(json!({"op":"history","run":"run"}), None, &data);
+    let header = &page["header"];
+    assert_eq!(header["model"], "gpt-5");
+    assert_eq!(header["effort"], "low");
+    assert!(header["details"]
+        .as_str()
+        .unwrap()
+        .contains("Model: gpt-5\nEffort: low"));
 }
 
 #[test]
@@ -2228,6 +2243,7 @@ fn web_agents_archive_adapter_pages_ties_nulls_workers_search_tools_and_live_del
         kind: "codex".into(),
         cwd: None,
         host: None,
+        settings: Default::default(),
         bubblewrap: None,
         started_at_ms: 100,
         ended_at_ms: Some(200),

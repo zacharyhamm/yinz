@@ -30,7 +30,7 @@ use vte;
 use yinz_runtime::errors::prelude::*;
 use yinz_runtime::shared::make_terminal_title;
 use yinz_types::agent::control::TerminalFrame;
-use yinz_types::agent::{AgentInfo, AgentSource, AgentState};
+use yinz_types::agent::{AgentInfo, AgentSettings, AgentSource, AgentState};
 use yinz_types::animation::Easing;
 use yinz_types::data::PaneContents;
 use yinz_types::data::AGENT_PANE_CONTEXT;
@@ -301,6 +301,8 @@ pub struct TerminalPane {
     last_agent_session_id: Option<String>,
     /// Goes with `last_agent_session_id`: whatever clears or replaces one does so to the other.
     agent_start_cwd: Option<String>,
+    launch_settings: AgentSettings,
+    agent_settings: AgentSettings,
     last_hook_at_ms: Option<i64>,
     pending_agent_escape_clients: HashSet<ClientId>,
     frame: HashMap<ClientId, PaneFrame>,
@@ -587,9 +589,10 @@ impl TerminalPaneOps for TerminalPane {
         })
     }
 
-    fn set_launch_command(&mut self, command: RunCommand) {
+    fn set_launch_command(&mut self, command: RunCommand, settings: AgentSettings) {
         self.invoked_with = Some(Run::Command(command));
         self.set_agent_info(agent_from_run(self.invoked_with.as_ref()));
+        self.set_launch_settings(settings);
         self.is_held = None;
         self.remove_banner();
     }
@@ -622,13 +625,14 @@ impl TerminalPaneOps for TerminalPane {
         run_command.agent_theme = None;
         // A resumed agent can move to another conversation while it runs; a rerun follows it.
         if let (Some(saved), Some(agent)) = (run_command.resume_agent.as_mut(), self.agent.as_ref())
-            && yinz_agent_runtime::launch::normalize_kind(&saved.kind)
+            && yinz_agent_runtime::launch::normalize_kind(&saved.agent.kind)
                 == yinz_agent_runtime::launch::normalize_kind(&agent.kind)
             && agent
                 .session_id
                 .as_deref()
                 .is_some_and(|id| !id.trim().is_empty())
         {
+            let saved = &mut saved.agent;
             saved.session_id = agent.session_id.clone();
             saved.cwd = self
                 .agent_start_cwd
@@ -819,6 +823,7 @@ impl TerminalPaneOps for TerminalPane {
         })
     }
     fn clear_agent_session_id(&mut self) {
+        self.agent_settings.clone_from(&self.launch_settings);
         self.last_hook_at_ms = None;
         self.last_agent_session_id = None;
         self.agent_start_cwd = None;
@@ -848,12 +853,14 @@ impl TerminalPaneOps for TerminalPane {
         {
             self.web_terminal = None;
             self.last_hook_at_ms = None;
+            self.agent_settings.clone_from(&self.launch_settings);
             if self.agent.is_some() || agent.is_none() {
                 self.grid.clear_applicable_program_status();
             }
         }
         if let Some(agent) = &agent {
             if self.last_agent_kind.as_deref() != Some(agent.kind.as_str()) {
+                self.set_launch_settings(AgentSettings::default());
                 self.last_agent_session_id = None;
                 self.agent_start_cwd = None;
             }
@@ -895,6 +902,19 @@ impl TerminalPaneOps for TerminalPane {
     }
     fn set_detected_agent(&mut self, detected: bool) {
         self.detected_agent = detected;
+    }
+    fn launch_settings(&self) -> &AgentSettings {
+        &self.launch_settings
+    }
+    fn set_launch_settings(&mut self, settings: AgentSettings) {
+        self.agent_settings.clone_from(&settings);
+        self.launch_settings = settings;
+    }
+    fn agent_settings(&self) -> &AgentSettings {
+        &self.agent_settings
+    }
+    fn update_agent_settings(&mut self, settings: &AgentSettings) {
+        self.agent_settings.update(settings);
     }
     fn last_hook_at_ms(&self) -> Option<i64> {
         self.last_hook_at_ms
@@ -2501,7 +2521,7 @@ fn agent_from_run(invoked_with: Option<&Run>) -> Option<AgentInfo> {
         return None;
     };
     if let Some(saved) = &run_command.resume_agent {
-        let mut agent = saved.clone();
+        let mut agent = saved.agent.clone();
         agent.state = AgentState::Busy;
         agent.wait_reason = None;
         agent.source = AgentSource::Spawned;
@@ -2658,6 +2678,7 @@ impl TerminalPane {
     }
     fn clear_agent_identity(&mut self) {
         self.set_agent_info(None);
+        self.set_launch_settings(AgentSettings::default());
         self.was_an_agent = false;
         self.last_agent_kind = None;
         self.last_agent_cwd = None;
@@ -2706,7 +2727,7 @@ impl TerminalPane {
                 .ok_or("Missing agent identity")?,
         )?;
         if let Some(saved) = &command.resume_agent {
-            if recorded_kind(&saved.kind)? != kind {
+            if recorded_kind(&saved.agent.kind)? != kind {
                 return Err("saved command and agent provider disagree".into());
             }
             if saved_retry {
@@ -2784,6 +2805,14 @@ impl TerminalPane {
             _ => format!("Pane #{}", pane_index),
         });
         let agent = agent_from_run(invoked_with.as_ref());
+        let launch_settings = match &invoked_with {
+            Some(Run::Command(command)) => command
+                .resume_agent
+                .as_ref()
+                .map(|saved| saved.launch_settings.clone()),
+            _ => None,
+        }
+        .unwrap_or_default();
         let mut grid = Grid::new(
             position_and_size.rows.as_usize(),
             position_and_size.cols.as_usize(),
@@ -2856,6 +2885,8 @@ impl TerminalPane {
             was_an_agent: agent.is_some(),
             last_agent_kind: agent.as_ref().map(|agent| agent.kind.clone()),
             last_agent_cwd: agent.as_ref().and_then(|agent| agent.cwd.clone()),
+            agent_settings: launch_settings.clone(),
+            launch_settings,
             last_hook_at_ms: None,
             last_agent_session_id: agent.as_ref().and_then(|agent| agent.session_id.clone()),
             agent_start_cwd: agent

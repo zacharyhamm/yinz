@@ -21,7 +21,7 @@ use std::path::PathBuf;
 use std::time::Instant;
 use yinz_ipc::nested_session::NestedSessionMessage;
 use yinz_runtime::errors::prelude::*;
-use yinz_types::agent::AgentInfo;
+use yinz_types::agent::{AgentInfo, AgentSettings};
 use yinz_types::data::{
     InputMode, PaletteColor, PaneContents, PaneInfo, PaneInfoFocus, PaneInfoGeometry, PaneInfoRect,
     RegexHighlight,
@@ -346,7 +346,7 @@ pub trait TerminalPaneOps: TerminalPaneIo {
     fn held_for_warp(&self) -> Option<yinz_types::data::HeldTerminal>;
 
     // Process lifecycle
-    fn set_launch_command(&mut self, command: RunCommand);
+    fn set_launch_command(&mut self, command: RunCommand, settings: AgentSettings);
     fn set_running_program(&mut self, program: Option<String>);
     fn set_remote_host(&mut self, host: Option<String>);
     fn hold(&mut self, exit_status: Option<i32>, is_first_run: bool, run_command: RunCommand);
@@ -386,6 +386,10 @@ pub trait TerminalPaneOps: TerminalPaneIo {
     fn was_an_agent(&self) -> bool;
     fn is_detected_agent(&self) -> bool;
     fn set_detected_agent(&mut self, detected: bool);
+    fn launch_settings(&self) -> &AgentSettings;
+    fn set_launch_settings(&mut self, settings: AgentSettings);
+    fn agent_settings(&self) -> &AgentSettings;
+    fn update_agent_settings(&mut self, settings: &AgentSettings);
     fn last_hook_at_ms(&self) -> Option<i64>;
     fn set_last_hook_at_ms(&mut self, at: i64);
     fn last_agent_cwd(&self) -> Option<&str>;
@@ -1229,6 +1233,9 @@ pub fn pane_info_for_pane(
             terminal.last_agent_session_id().map(str::to_owned);
         pane_info.process.last_hook_at_ms = terminal.last_hook_at_ms();
         pane_info.process.agent = terminal.agent_info().cloned();
+        if pane_info.process.agent.is_some() {
+            pane_info.process.agent_settings = terminal.agent_settings().clone();
+        }
         pane_info.process.program_status = terminal.program_status();
     }
     match pane_id {

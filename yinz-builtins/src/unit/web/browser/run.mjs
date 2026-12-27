@@ -172,7 +172,7 @@ function row(fx, id, state, extra = {}) {
   const stateMarker = defaultStatus && r.status === defaultStatus ? ` data-redundant-state="${esc(state)}"` : '';
   const name = r.title.trim() ? r.title : r.provider;
   const title = r.pane ? `[${r.pane}] ${name}` : name;
-  r.html = `<div class="agent-row" data-state="${esc(r.state)}"><div class="agent-row-heading"><span class="agent-glyph" aria-hidden="true">${esc(r.glyph)}</span><strong class="agent-title">${esc(title)}</strong><span class="agent-status"${stateMarker}>${esc(r.status)}</span></div><div class="agent-meta">${[r.provider, r.project, r.branch].filter((s) => s && s.trim()).map(esc).join(' · ')}</div>${badges ? `<div class="badges">${badges}</div>` : ''}${source.trim() ? `<p class="agent-reply">${esc(preview)}</p>` : ''}</div>`;
+  r.html = `<div class="agent-row" data-state="${esc(r.state)}"><div class="agent-row-heading"><span class="agent-glyph" aria-hidden="true">${esc(r.glyph)}</span><strong class="agent-title">${esc(title)}</strong><span class="agent-status"${stateMarker}>${esc(r.status)}</span></div><div class="agent-meta">${[r.provider, r.model, r.effort, r.project, r.branch].filter((s) => s && s.trim()).map(esc).join(' · ')}</div>${badges ? `<div class="badges">${badges}</div>` : ''}${source.trim() ? `<p class="agent-reply">${esc(preview)}</p>` : ''}</div>`;
   if (r.wrapper) r.html = `<div class="custom-row">${r.html}</div>`;
   return r;
 }
@@ -251,7 +251,11 @@ function headerHtml(fx, header, live) {
   const [idLabel, id] = sessionId.startsWith('run ') ? ['Run', sessionId.slice(4)]
     : ['Session', sessionId.startsWith('session ') ? sessionId.slice(8) : sessionId];
   const branch = trim(header.branch) === 'no branch' ? '' : trim(header.branch);
-  const markup = `<header class="agent-header">${identity}<dl class="agent-header-fields">${field('agent-header-task', 'Task', trim(live?.activity) || trim(header.task))}${field('agent-header-project', 'Project', [trim(header.project), branch].filter(Boolean).join(' · '))}${field('agent-header-location', 'Location', trim(header.location))}${field('agent-header-started', 'Started', trim(header.started))}${field('agent-header-id', idLabel, id.trim())}</dl></header>`;
+  const settings = ['model', 'effort'].map((key) => {
+    const value = trim((live ?? header)[key]);
+    return value ? field(`agent-header-${key}`, key === 'model' ? 'Model' : 'Effort', value) : '';
+  }).join('');
+  const markup = `<header class="agent-header">${identity}<dl class="agent-header-fields">${field('agent-header-task', 'Task', trim(live?.activity) || trim(header.task))}${settings}${field('agent-header-project', 'Project', [trim(header.project), branch].filter(Boolean).join(' · '))}${field('agent-header-location', 'Location', trim(header.location))}${field('agent-header-started', 'Started', trim(header.started))}${field('agent-header-id', idLabel, id.trim())}</dl></header>`;
   if (fx.header === 'wrapped') return `<section class="custom-header">${markup}<a href="#custom-information" id="custom-information">Custom information link</a></section>`;
   if (fx.header === 'issue' && live) return `${markup}<a href="${esc(fx.issueHref ?? detailHash(live.run, 'timeline', live.id))}">SW-347</a>`;
   if (fx.header === 'custom') return `<section class="custom-header"><h2>Custom hook output</h2><p>${esc(FILLER.repeat(12))}</p><button type="button" class="button" id="custom-information">Custom information action</button></section>`;
@@ -2292,7 +2296,7 @@ async function detailFallbacks(open) {
     await detailContrast(page, `state ${state}`);
   }
   fx.header = 'short';
-  fx.live = { title: '', state: 'paused', host: 'remote host', current_session: false, session: 'peer', focused: true };
+  fx.live = { title: '', model: 'gpt-5', effort: 'high', state: 'paused', host: 'remote host', current_session: false, session: 'peer', focused: true };
   await fixturePoll(page, fx);
   check((await textOf(page, '.detail-summary .state-text')) === 'paused', 'unknown state lost label');
   check((await textOf(page, '.detail-summary .header-title')) === `[7] ${headerFields(fx, 'run-7').name}`, 'header name fallback lost');
@@ -2302,6 +2306,8 @@ async function detailFallbacks(open) {
   const identity = await textOf(page, '#detail-header-html .agent-header-identity');
   for (const part of ['codex', 'needs input', '[7]']) check(identity.includes(part), `identity missing ${part}`);
   check((await textOf(page, '#detail-header-html .agent-header-task')) === 'Taskediting', 'task does not prefer live activity');
+  await textUntil(page, '#detail-header-html .agent-header-model', 'gpt-5', 'live model');
+  await textUntil(page, '#detail-header-html .agent-header-effort', 'high', 'live effort');
   for (const status of ['unavailable', 'unsupported', 'expired', 'error']) {
     fx.usage = {
       usage: { provider: 'codex', status, windows: [], message: 'Fixture usage explanation' },
@@ -2331,12 +2337,18 @@ async function detailFallbacks(open) {
   await page.evaluate(() => { location.hash = '#/'; });
   await until('list after stored view', () => exists(page, '.list-main'));
   fx.gone = false;
-  fx.rows = [row(fx, AGENT_ID, 'waiting', { run: '', title: 'No recorded run' })];
+  fx.rows = [row(fx, AGENT_ID, 'waiting', { run: '', title: 'No recorded run', model: 'gpt-5', effort: 'high' })];
+  await domClick(page, '#list-refresh');
+  await textUntil(page, '.agent-card .agent-meta', 'codex · gpt-5 · high', 'agent settings on card');
+  const label = await page.getAttribute('.agent-open-area', 'aria-label');
+  check(label.includes('Model gpt-5, Effort high'), 'card label omits agent settings');
   await page.evaluate((h) => { location.hash = h; }, `#/a/${encodeURIComponent(AGENT_ID)}`);
   await until('waiting no-run screen', () => exists(page, '.xterm-rows'));
   check(await page.getAttribute('#detail-information-toggle', 'aria-expanded') === 'false', 'no-run view not collapsed');
   await disclosure(page, true);
   check(await textOf(page, '#detail-information .information-empty') === 'No recorded run.', 'no-run placeholder missing');
+  await textUntil(page, '#detail-information', 'Model: gpt-5', 'unrecorded agent model');
+  await textUntil(page, '#detail-information', 'Effort: high', 'unrecorded agent effort');
   check(await exists(page, '#composer-input'), 'no-run live composer missing');
 }
 

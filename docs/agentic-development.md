@@ -152,6 +152,13 @@ The choices come from the existing launch planner and change with the selected a
 The default choice preserves the agent's own configuration. Selecting an agent does not carry another agent's permission override forward.
 Cursor requires an explicit model when an effort is selected. Unsupported combinations produce a launch error.
 
+The web app and the Agents command palette show the model and reasoning effort
+in the agent list and details. Yinz starts with your launch choices and updates
+each value when the main agent reports it. Moving a running pane or tab to another
+session keeps the current values. Managed restarts and session resurrection start
+with the original launch choices. Recorded runs keep the last known values,
+including changes reported at shutdown. Unknown settings are omitted.
+
 Duplicate and fork still start fresh conversations in the source pane's location.
 They now use the shared launch planner, which supplies Claude's state hooks on local and SSH launches.
 

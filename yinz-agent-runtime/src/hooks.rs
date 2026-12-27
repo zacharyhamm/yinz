@@ -5,6 +5,7 @@ use std::{
     io::{BufRead, BufReader, Read, Seek, SeekFrom},
 };
 use yinz_types::agent::hook_model::{AgentHook, HookField};
+use yinz_types::agent::{AgentSettings, CapturedMessage};
 
 #[path = "claude_notifications.rs"]
 mod claude_notifications;
@@ -148,7 +149,17 @@ fn parse_provider_hook_event(
         event.notification_mut().approvals_reviewer = HookField::Set(reviewer);
         changed = true;
     }
-    let messages = transcript_messages(event.session_id(), start, &tail);
+    let (messages, settings) = transcript_turn(&event, start, &tail);
+    if let Some(model) = settings.model {
+        raw["model"] = model.clone().into();
+        event.envelope.model = HookField::Set(model.into());
+        changed = true;
+    }
+    if let Some(effort) = settings.effort {
+        raw["effort"] = effort.clone().into();
+        event.envelope.effort = HookField::Set(effort.into());
+        changed = true;
+    }
     if !messages.is_empty() {
         raw["assistant_messages"] = serde_json::to_value(&messages)?;
         event.message_mut().assistant_messages = Some(messages.into());
@@ -281,11 +292,13 @@ fn transcript_reviewer(hook: &Value, start: u64, tail: &[u8], file: &mut File) -
 }
 
 /// The JSONL format is best-effort: only explicit turn boundaries and assistant output_text.
-fn transcript_messages(
-    session: &str,
+fn transcript_turn(
+    hook: &AgentHook,
     start: u64,
     tail: &[u8],
-) -> Vec<yinz_types::agent::CapturedMessage> {
+) -> (Vec<CapturedMessage>, AgentSettings) {
+    let session = hook.session_id();
+    let mut settings = AgentSettings::default();
     let mut messages = Vec::new();
     let mut turn = None;
     let mut offset = start;
@@ -306,6 +319,10 @@ fn transcript_messages(
                     .as_str()
                     .filter(|id| !id.is_empty())
                     .map(str::to_owned);
+                if turn.is_some() && turn.as_deref() == hook.turn_id() {
+                    settings =
+                        AgentSettings::new(payload["model"].as_str(), payload["effort"].as_str());
+                }
             },
             Some("event_msg") => match payload["type"].as_str() {
                 Some("task_started") => {
@@ -352,7 +369,7 @@ fn transcript_messages(
                     .filter(|id| !id.is_empty())
                     .map(str::to_owned)
                     .unwrap_or_else(|| format!("offset:{record_offset}"));
-                messages.push(yinz_types::agent::CapturedMessage {
+                messages.push(CapturedMessage {
                     source_id: format!("{session}:{id}"),
                     worker_id: None,
                     created_at_ms: None,
@@ -364,7 +381,7 @@ fn transcript_messages(
             _ => {},
         }
     }
-    messages
+    (messages, settings)
 }
 
 fn enrich_agy_transcript(event: &mut AgentHook, path: &str) {

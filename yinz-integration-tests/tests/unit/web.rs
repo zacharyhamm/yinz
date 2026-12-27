@@ -540,6 +540,7 @@ fn seed_run(
         kind: "codex".into(),
         cwd: cwd.map(|path| path.to_str().unwrap().to_owned()),
         host: None,
+        settings: Default::default(),
         bubblewrap: None,
         started_at_ms: 100,
         ended_at_ms: Some(200),
@@ -597,6 +598,8 @@ fn report_session_start_in(
     let hook = flat_hook(json!({
         "hook_event_name": "SessionStart",
         "session_id": conversation,
+        "model": "gpt-5",
+        "effort": "high",
         "cwd": cwd.map(|path| path.to_str().unwrap().to_owned()),
         "source": "startup",
     }));
@@ -1166,6 +1169,12 @@ fn web_builtin_production_http() {
         agent["html"].as_str().unwrap().contains("agent-row"),
         "{agent}"
     );
+    assert_eq!(agent["model"], "gpt-5");
+    assert_eq!(agent["effort"], "high");
+    assert!(agent["html"]
+        .as_str()
+        .unwrap()
+        .contains("codex · gpt-5 · high"));
     let reference = agent["ref"].clone();
     let agent_id = agent["id"].as_str().unwrap().to_owned();
     assert_eq!(agent["tab_group_session"], session.session_name());
@@ -1209,6 +1218,10 @@ fn web_builtin_production_http() {
     // The fixture run is the live agent's run, so history stays bound to it.
     assert_eq!(history["retargeted"], false, "{history}");
     assert_eq!(history["live"]["ref"], reference, "{history}");
+    for key in ["header_html", "details_html"] {
+        let html = history[key].as_str().unwrap();
+        assert!(html.contains("gpt-5") && html.contains("high"), "{html}");
+    }
     assert!(history["live"].get("tab_group").is_none(), "{history}");
     assert!(
         history["live"].get("tab_group_session").is_none(),

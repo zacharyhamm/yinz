@@ -592,6 +592,8 @@ pub(super) fn tracking() -> AgentTrackingHandoff {
             run_id: None,
         },
         agent_start_cwd: None,
+        launch_settings: Default::default(),
+        agent_settings: Default::default(),
         input_revision: 42,
         input_consumed: Some(true),
         lifecycle: None,

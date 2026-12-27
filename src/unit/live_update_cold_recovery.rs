@@ -135,6 +135,8 @@ fn idle_codex_tracking() -> yinz_types::agent::tracking::AgentTrackingHandoff {
     AgentTrackingHandoff {
         agent: idle_codex(),
         agent_start_cwd: None,
+        launch_settings: Default::default(),
+        agent_settings: Default::default(),
         input_revision: 0,
         input_consumed: Some(true),
         lifecycle: Some(LifecycleState {

@@ -1378,12 +1378,14 @@ fn daemon_conversations_follow_their_uis_not_the_daemons_pane() {
         )
         .unwrap();
     assert!(binding_for(root.path(), "worker").unwrap().is_none());
-    connection
+    let hooks = connection
         .response(
-            &json!({"id":1,"result":{"thread":{"id":"thread-a"}}}),
+            &json!({"id":1,"result":{"thread":{"id":"thread-a"}, "model":"gpt-5", "reasoningEffort":"high"}}),
             &first,
         )
         .unwrap();
+    assert_eq!(hooks[0]["model"], "gpt-5");
+    assert_eq!(hooks[0]["effort"], "high");
     second.select("thread-b").unwrap();
     assert_eq!(
         binding_for(root.path(), "thread-a").unwrap().unwrap().env["YINZ_PANE_REF"],

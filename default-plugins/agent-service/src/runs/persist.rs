@@ -284,6 +284,12 @@ fn merge(held: &Held, owner: &Owner, backend: &impl Backend) -> Result<Held> {
         if run.previous_run_id != base.previous_run_id {
             target.previous_run_id.clone_from(&run.previous_run_id);
         }
+        if run.settings.model != base.settings.model {
+            target.settings.model.clone_from(&run.settings.model);
+        }
+        if run.settings.effort != base.settings.effort {
+            target.settings.effort.clone_from(&run.settings.effort);
+        }
         if run.cwd != base.cwd {
             target.cwd.clone_from(&run.cwd);
         }

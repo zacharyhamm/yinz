@@ -39,9 +39,23 @@ fn serialized(metadata: crate::session_layout_metadata::SessionLayoutMetadata) -
 
 #[test]
 fn only_a_saved_session_carries_a_running_agent() {
-    let screen = screen_with_agent("Busy");
-    assert!(serialized(screen.session_save_layout_metadata(None)).contains("conversation"));
-    assert!(!serialized(screen.get_layout_metadata(None, None)).contains("conversation"));
+    use yinz_types::agent::AgentSettings;
+    let mut screen = screen_with_agent("Busy");
+    let term = screen
+        .core
+        .tabs
+        .get_mut(&TAB)
+        .unwrap()
+        .get_terminal_mut(PANE)
+        .unwrap();
+    term.set_launch_settings(AgentSettings::new(Some("opus"), Some("high")));
+    term.update_agent_settings(&AgentSettings::new(None, Some("low")));
+    let saved = saved_agent(&screen).unwrap();
+    assert_eq!(saved.agent.session_id.as_deref(), Some("conversation"));
+    assert_eq!(saved.launch_settings.summary(), "opus · high");
+    let dump = serialized(screen.get_layout_metadata(None, None));
+    assert!(!dump.contains("launch_settings"));
+    assert!(!dump.contains("conversation"));
     assert!(!serialized(screen.get_layout_metadata(None, Some(TAB))).contains("conversation"));
 }
 
@@ -163,8 +177,7 @@ fn record(session: &str, cwd: &str) -> AgentInfo {
     .unwrap()
 }
 
-/// The folder in which a resurrection would resume the agent of [`PANE`].
-fn saved_cwd(screen: &Screen) -> Option<String> {
+fn saved_agent(screen: &Screen) -> Option<yinz_types::input::command::ResumableAgent> {
     let saved = serialized(screen.session_save_layout_metadata(None));
     let layout = yinz_config::kdl::layout::from_kdl(&saved, None, None, None).unwrap();
     layout
@@ -172,9 +185,14 @@ fn saved_cwd(screen: &Screen) -> Option<String> {
         .iter()
         .flat_map(|(_, tiled, _)| tiled.extract_run_instructions())
         .find_map(|run| match run {
-            Some(Run::Command(command)) => command.resume_agent?.cwd,
+            Some(Run::Command(command)) => command.resume_agent,
             _ => None,
         })
+}
+
+/// The folder in which a resurrection would resume the agent of [`PANE`].
+fn saved_cwd(screen: &Screen) -> Option<String> {
+    saved_agent(screen)?.agent.cwd
 }
 
 fn restarted(
@@ -279,11 +297,17 @@ fn a_warped_agent_is_saved_with_the_folder_where_its_conversation_started() {
         let tab = source.core.tabs.get_mut(&TAB).unwrap();
         tab.set_pane_agent(PANE, Some(record("started", "/proj")));
         tab.set_pane_agent(PANE, Some(record("started", "/proj/sub")));
+        let settings = yinz_types::agent::AgentSettings::new(Some("opus"), None);
+        tab.get_terminal_mut(PANE)
+            .unwrap()
+            .update_agent_settings(&settings);
         let handoff = source.capture_agent_tracking(PANE).unwrap();
         let mut sent = serde_json::to_value(&handoff).unwrap();
         assert_eq!(sent["agent_start_cwd"], "/proj");
         if !knows_the_field {
-            sent.as_object_mut().unwrap().remove("agent_start_cwd");
+            let fields = sent.as_object_mut().unwrap();
+            fields.remove("agent_start_cwd");
+            fields.remove("agent_settings");
         }
         let received = serde_json::from_value(sent).unwrap();
 
@@ -291,6 +315,18 @@ fn a_warped_agent_is_saved_with_the_folder_where_its_conversation_started() {
         let staged = (Some(handoff.agent), Some(received));
         destination.agents.stage_transfer_identity(PANE, staged);
         assert!(destination.restore_staged_transfer_state(PANE));
+        assert_eq!(
+            destination
+                .get_pane_info(PANE)
+                .unwrap()
+                .process
+                .agent_settings,
+            if knows_the_field {
+                settings
+            } else {
+                Default::default()
+            }
+        );
         // Without the field the start is unknown, and the saved folder follows the hooks.
         for (cwd, followed) in [("/proj/sub", "/proj/sub"), ("/proj/deeper", "/proj/deeper")] {
             let tab = destination.core.tabs.get_mut(&TAB).unwrap();

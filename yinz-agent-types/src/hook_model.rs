@@ -190,6 +190,9 @@ pub enum HookModelError {
 pub struct HookEnvelope {
     pub hook_event_name: String,
     pub session_id: Option<String>,
+    // Preserve provider-specific shapes on a flat round trip. Only names are displayable.
+    pub model: HookField<Value>,
+    pub effort: HookField<Value>,
     pub turn_id: HookField<String>,
     pub prompt_id: HookField<String>,
     pub transcript_path: HookField<String>,
@@ -350,6 +353,8 @@ impl AgentHook {
         let envelope = HookEnvelope {
             hook_event_name: fields.required("hook_event_name")?,
             session_id: fields.non_null("session_id")?,
+            model: fields.nullable("model")?,
+            effort: fields.nullable("effort")?,
             turn_id: fields.nullable("turn_id")?,
             prompt_id: fields.nullable("prompt_id")?,
             transcript_path: fields.nullable("transcript_path")?,
@@ -470,6 +475,13 @@ impl AgentHook {
     /// `""` when the hook carries none.
     pub fn session_id(&self) -> &str {
         self.envelope.session_id.as_deref().unwrap_or_default()
+    }
+
+    pub fn settings(&self) -> super::AgentSettings {
+        super::AgentSettings::new(
+            self.envelope.model.get().and_then(Value::as_str),
+            self.envelope.effort.get().and_then(Value::as_str),
+        )
     }
 
     pub fn archive_only(&self) -> bool {
@@ -697,6 +709,8 @@ impl HookEnvelope {
             Value::String(self.hook_event_name.clone()),
         );
         put_option(flat, "session_id", &self.session_id);
+        put(flat, "model", &self.model);
+        put(flat, "effort", &self.effort);
         put(flat, "turn_id", &self.turn_id);
         put(flat, "prompt_id", &self.prompt_id);
         put(flat, "transcript_path", &self.transcript_path);

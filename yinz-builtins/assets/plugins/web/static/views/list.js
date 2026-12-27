@@ -427,6 +427,7 @@ function AgentCard({ row, session, href, identity, current, desktop, env, onKeys
   const waiting = row.state === 'waiting';
   const badgeText = Array.isArray(row.badges) ? row.badges.map((badge) => badge?.text).filter(nonblank) : [];
   const openLabel = [`Open ${paneTitle(row, row.title || row.id)}`, finished ? 'Finished' : stateLabel(row.state),
+    ...(nonblank(row.model) ? [`Model ${row.model}`] : []), ...(nonblank(row.effort) ? [`Effort ${row.effort}`] : []),
     ...(age ? [age.spoken] : []), ...(unsentLabel(unsent) ? [unsentLabel(unsent)] : []), ...badgeText].join(', ');
   const onOpen = reopenRejected && ((event) => {
     if (plainClick(event)) reopenRejected();

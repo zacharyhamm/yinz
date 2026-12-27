@@ -92,6 +92,7 @@ fn serialize_and_deserialize_session_info_with_data() {
                 restart_error: None,
                 last_agent_session_id: None,
                 process_serial: None,
+                agent_settings: Default::default(),
                 last_hook_at_ms: None,
                 is_held: false,
                 terminal_command: Some("foo".to_owned()),
@@ -142,6 +143,7 @@ fn serialize_and_deserialize_session_info_with_data() {
                 restart_error: None,
                 last_agent_session_id: None,
                 process_serial: None,
+                agent_settings: Default::default(),
                 last_hook_at_ms: None,
                 is_held: false,
                 terminal_command: None,
@@ -419,6 +421,10 @@ fn pane_hook_recency_survives_peer_metadata_and_is_optional_for_old_peers() {
             process: PaneInfoProcess {
                 process_serial: Some(42),
                 last_hook_at_ms: stamp,
+                agent_settings: yinz_types::agent::AgentSettings::new(
+                    stamp.map(|_| "sonnet"),
+                    stamp.map(|_| "max"),
+                ),
                 ..Default::default()
             },
             ..Default::default()
@@ -435,6 +441,7 @@ fn pane_hook_recency_survives_peer_metadata_and_is_optional_for_old_peers() {
             .process_serial = None;
         assert_eq!(decoded.panes, session.panes);
         assert_eq!(encoded.contains("last_hook_at_ms"), stamp.is_some());
+        assert_eq!(encoded.contains("agent_settings"), stamp.is_some());
     }
 }
 

@@ -105,6 +105,7 @@ pub(super) fn run(id: &str, kind: &str, session: &str, started_at_ms: i64) -> Ag
         kind: kind.to_owned(),
         cwd: Some("/work/agent".to_owned()),
         host: None,
+        settings: Default::default(),
         bubblewrap: None,
         started_at_ms,
         ended_at_ms: None,

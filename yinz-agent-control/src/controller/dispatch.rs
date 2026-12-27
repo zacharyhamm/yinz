@@ -14,7 +14,7 @@ pub trait AgentSession {
     fn enqueue_event(&mut self, event: AgentEvent) -> Result<()>;
     fn frame_now(&self) -> Instant;
     fn retire_program_status(&mut self, pane: PaneId);
-    fn set_last_hook(&mut self, pane: PaneId, at: i64);
+    fn set_last_hook(&mut self, pane: PaneId, at: i64, settings: yinz_types::agent::AgentSettings);
 }
 
 pub fn request(
@@ -374,7 +374,16 @@ pub fn apply_queued_agent_report(
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis() as i64;
-        session.set_last_hook(pane_id, at);
+        let settings = if !hook.is_worker()
+            && current.as_ref().is_some_and(|agent| {
+                agent.kind == report.kind
+                    && agent.session_id.as_deref().unwrap_or_default() == hook.session_id()
+            }) {
+            hook.settings()
+        } else {
+            Default::default()
+        };
+        session.set_last_hook(pane_id, at, settings);
     }
     if previous != current || hook.as_ref().is_some_and(|hook| !hook.archive_only()) {
         // Publish even identical or stateless hooks, before the corresponding AgentEvent.

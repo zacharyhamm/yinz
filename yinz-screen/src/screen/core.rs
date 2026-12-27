@@ -1,6 +1,7 @@
 use super::*;
 use crate::plugins::HookFiring;
 use yinz_agent_control::host::{AgentHost, PaneInput, PreparedRestart};
+use yinz_types::agent::AgentSettings;
 use yinz_types::data::HookPayload;
 use yinz_types::input::hooks::HookPoint;
 
@@ -99,6 +100,26 @@ impl AgentHost for ScreenCore {
     }
     fn instance_id(&self) -> uuid::Uuid {
         self.instance_id
+    }
+    fn agent_launch_settings(&self, pane: PaneId) -> AgentSettings {
+        self.tab_containing_pane(pane)
+            .and_then(|tab| tab.get_terminal(pane))
+            .map(|term| term.launch_settings().clone())
+            .unwrap_or_default()
+    }
+    fn restore_agent_settings(
+        &mut self,
+        pane: PaneId,
+        launch: AgentSettings,
+        current: &AgentSettings,
+    ) {
+        if let Some(term) = self
+            .tab_containing_pane_mut(pane)
+            .and_then(|tab| tab.get_terminal_mut(pane))
+        {
+            term.set_launch_settings(launch);
+            term.update_agent_settings(current);
+        }
     }
     fn agent_start_cwd(&self, pane: PaneId) -> Option<String> {
         self.tab_containing_pane(pane)?
@@ -480,21 +501,21 @@ impl AgentHost for ScreenCore {
         // The replacement makes the pane forget the conversation that a resume continues, and the
         // new record names the folder of the command.
         let start = self.agent_start_cwd(pane_id);
+        let launch_settings = self.agent_launch_settings(pane_id);
         let tab = self
             .tab_containing_pane_mut(pane_id)
             .ok_or("target pane does not exist")?;
         if !tab.run_command_in_pane_with_id(terminal_id, command, false) {
             return Err("agent pane could not accept the restart".into());
         }
-        if fresh
-            && let Some(pane) = tab.get_pane_with_id_mut(pane_id)
-            && let Some(term) = pane.terminal_mut()
-        {
-            term.clear_agent_session_id();
-        }
         tab.set_pane_agent(pane_id, Some(current.clone()));
-        if !fresh {
-            self.set_agent_start_cwd(pane_id, start);
+        if let Some(term) = tab.get_terminal_mut(pane_id) {
+            if fresh {
+                term.clear_agent_session_id();
+            } else {
+                term.set_agent_start_cwd(start);
+            }
+            term.set_launch_settings(launch_settings);
         }
         Ok(())
     }

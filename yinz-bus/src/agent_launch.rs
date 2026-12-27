@@ -19,6 +19,7 @@ pub fn server_instance() -> &'static str {
 pub struct LaunchGate {
     pub launch_id: String,
     pub suppressed: bool,
+    pub settings: yinz_types::agent::AgentSettings,
     state: Mutex<GateState>,
     changed: std::sync::Condvar,
 }
@@ -50,6 +51,7 @@ impl LaunchGate {
         Self {
             launch_id,
             suppressed,
+            settings: Default::default(),
             state: Mutex::default(),
             changed: std::sync::Condvar::new(),
         }

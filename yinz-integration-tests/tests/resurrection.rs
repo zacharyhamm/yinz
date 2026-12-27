@@ -110,7 +110,8 @@ fn saved_agent_identity_survives_repeated_resurrection() {
 layout {
     tab name="agents" {
         pane command="claude" {
-            agent "{\"kind\":\"claude\",\"state\":\"Idle\",\"session_id\":\"saved-conversation\",\"cwd\":\"/tmp\"}"
+            args "--model" "opus" "--effort" "high"
+            agent "{\"kind\":\"claude\",\"state\":\"Idle\",\"session_id\":\"saved-conversation\",\"cwd\":\"/tmp\",\"launch_settings\":{\"model\":\"opus\",\"effort\":\"high\"}}"
         }
     }
 }
@@ -122,10 +123,12 @@ layout {
     for generation in 0..3 {
         let pane = yinz.expect_pty_spawn();
         let command = pane.run_command();
+        let saved = command.resume_agent.as_ref().unwrap();
         assert_eq!(
-            command.resume_agent.as_ref().unwrap().session_id.as_deref(),
+            saved.agent.session_id.as_deref(),
             Some("saved-conversation")
         );
+        assert_eq!(saved.launch_settings.summary(), "opus · high");
         assert!(!command.hold_on_start);
         let marker = format!("RESTORED_AGENT_{generation}");
         pane.output(marker.as_bytes());

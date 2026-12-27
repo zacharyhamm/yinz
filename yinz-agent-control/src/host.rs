@@ -2,7 +2,7 @@ use std::time::Instant;
 use yinz_types::{
     agent::{
         control::{AgentRestartSession, RestartedAgent},
-        AgentInfo,
+        AgentInfo, AgentSettings,
     },
     data::{OriginatingPlugin, PaneContents, PaneInfo},
     input::command::RunCommand,
@@ -128,6 +128,13 @@ pub trait AgentHost {
     /// The folder that the pane's agent conversation started in, if it is known.
     fn agent_start_cwd(&self, pane: PaneId) -> Option<String>;
     fn set_agent_start_cwd(&mut self, pane: PaneId, cwd: Option<String>);
+    fn agent_launch_settings(&self, pane: PaneId) -> AgentSettings;
+    fn restore_agent_settings(
+        &mut self,
+        pane: PaneId,
+        launch: AgentSettings,
+        current: &AgentSettings,
+    );
     fn write_key(
         &mut self,
         pane: PaneId,

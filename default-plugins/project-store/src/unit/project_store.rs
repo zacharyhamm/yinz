@@ -483,6 +483,7 @@ pub(crate) fn archived(id: &str, host: &str, session: &str, started_at_ms: i64) 
         kind: "codex".into(),
         cwd: Some("/work/tree".into()),
         host: None,
+        settings: Default::default(),
         bubblewrap: None,
         started_at_ms,
         ended_at_ms: Some(started_at_ms + 1),

@@ -765,7 +765,11 @@ pub fn restore_command(
     command: &mut yinz_types::input::command::RunCommand,
     env: &super::AgentEnvironment,
 ) -> Result<(), String> {
-    let Some(agent) = command.resume_agent.clone() else {
+    let Some(agent) = command
+        .resume_agent
+        .as_ref()
+        .map(|saved| saved.agent.clone())
+    else {
         return Ok(());
     };
     let prepare = || -> Result<(), String> {

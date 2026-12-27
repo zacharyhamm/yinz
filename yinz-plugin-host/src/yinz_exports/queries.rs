@@ -73,7 +73,11 @@ pub(super) fn get_focused_pane_info(env: &mut PluginEnv) -> Result<TypedReply> {
 }
 
 /// Guest pane snapshots use 32-bit sizes, and paths that are not UTF-8 in their readable form.
-pub(super) fn project_pane(pane: &mut PaneInfo) -> bool {
+pub(super) fn project_pane(pane: &mut PaneInfo, builtin_sdk: bool) -> bool {
+    // Older v1 reply readers reject unknown fields, even inside a session list.
+    if !builtin_sdk {
+        pane.process.agent_settings = Default::default();
+    }
     for index in pane.index_in_pane_group.values_mut() {
         *index = *index as u32 as usize;
     }
@@ -155,11 +159,16 @@ pub(super) fn get_pane_info(
         },
     };
 
-    pane_info_reply(pane_info)
+    pane_info_reply(pane_info, env.builtin_sdk)
 }
 
-pub(super) fn pane_info_reply(mut pane_info: Option<PaneInfo>) -> Result<TypedReply> {
-    Ok(TypedReply::PaneInfo(pane_info.take_if(project_pane)))
+pub(super) fn pane_info_reply(
+    mut pane_info: Option<PaneInfo>,
+    builtin_sdk: bool,
+) -> Result<TypedReply> {
+    Ok(TypedReply::PaneInfo(
+        pane_info.take_if(|pane| project_pane(pane, builtin_sdk)),
+    ))
 }
 
 pub(super) fn get_tab_info(env: &mut PluginEnv, tab_id: TabId) -> Result<TypedReply> {
