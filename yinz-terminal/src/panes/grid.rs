@@ -48,6 +48,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use yinz_runtime::errors::prelude::*;
+use yinz_types::input::actions::SearchDirection;
 use yinz_types::internal_ids::PluginId;
 
 use yinz_types::data::HighlightLayer;
@@ -467,24 +468,6 @@ struct RowsFromLinesBelow {
 impl RowsFromLinesBelow {
     fn is_empty(&self) -> bool {
         self.rows.is_empty()
-    }
-
-    /// The first rows still below the viewport merged into one row, the way
-    /// `return_to_lines_below` would merge all of them, holding at least `cells` cells if there
-    /// are that many. A search that starts on the bottom row of the viewport reads no further
-    /// into the rows after it than its needle is long, plus one character of lookahead, so this
-    /// row stands in for the whole merged remainder without copying it.
-    fn merged_head(&self, cells: usize) -> Option<Row> {
-        let mut head = Vec::new();
-        let mut held = 0;
-        for row in self.rows.iter().rev() {
-            if held >= cells && !head.is_empty() {
-                break;
-            }
-            held += row.columns.len();
-            head.push(row.clone());
-        }
-        (!head.is_empty()).then(|| Row::from_rows(head))
     }
 
     /// An empty row in place of the one `return_to_lines_below` would put at the front of
@@ -1718,10 +1701,17 @@ impl Grid {
             if let Some(command_output_flash) = self.command_output_flash.as_mut() {
                 command_output_flash.move_down(1);
             }
-            // Move all search-selections down one line as well
-            scrolled.found_search_match =
-                self.search_results
-                    .move_down(1, &self.viewport, self.height, self.width);
+            scrolled.found_search_match = self.search_results.scroll(
+                SearchDirection::Up,
+                &self.viewport,
+                rows_above
+                    .rows
+                    .iter()
+                    .rev()
+                    .chain(self.lines_above.iter().rev()),
+                self.lines_below.iter(),
+                self.width,
+            );
             scrolled.steps += 1;
             if stop_at_search_match && scrolled.found_search_match {
                 break;
@@ -1840,19 +1830,11 @@ impl Grid {
             if let Some(command_output_flash) = self.command_output_flash.as_mut() {
                 command_output_flash.move_up(1);
             }
-            // Move all search-selections up one line as well. A match can run on into the rows
-            // that are still split below the viewport, which a single-row scroll would have left
-            // merged at the front of lines_below.
-            let merged_rows_below = if self.search_results.needle.is_empty() {
-                None
-            } else {
-                rows_below.merged_head(self.search_results.needle.chars().count() + 1)
-            };
-            scrolled.found_search_match = self.search_results.move_up(
-                1,
+            scrolled.found_search_match = self.search_results.scroll(
+                SearchDirection::Down,
                 &self.viewport,
-                merged_rows_below.iter().chain(self.lines_below.iter()),
-                self.height,
+                self.lines_above.iter().rev(),
+                rows_below.rows.iter().rev().chain(self.lines_below.iter()),
                 self.width,
             );
             self.output_buffer.update_all_lines();
@@ -2016,6 +1998,11 @@ impl Grid {
             // is in control now...
             self.height = new_rows;
             self.width = new_columns;
+            if !self.search_results.needle.is_empty() {
+                self.search_results.selections.clear();
+                self.search_viewport();
+                self.search_results.unset_active_selection_if_nonexistent();
+            }
             self.set_scroll_region_to_viewport_size();
             self.output_buffer.update_all_lines();
             return;
@@ -4384,6 +4371,39 @@ impl Grid {
     pub fn title(&self) -> Option<&str> {
         self.title.as_deref()
     }
+
+    // A match can extend into scrollback. Keep its full coordinates for navigation,
+    // but only repaint rows in the pane, including when computing Sixel damage.
+    pub(super) fn invalidate_search_highlight(&mut self, selection: &Selection) {
+        let visible_rows = self.viewport.len().min(self.height);
+        let start = selection.start.line().max(0);
+        let end = selection.end.line().min(visible_rows as isize - 1);
+        if start <= end {
+            self.output_buffer
+                .update_lines(start as usize, end as usize);
+        }
+    }
+
+    pub fn search_viewport(&mut self) {
+        // A full-screen program can retain the hidden parts of its previous, larger grid.
+        let visible_rows = self.viewport.len().min(self.height);
+        for ridx in 0..visible_rows {
+            let selections = self.search_results.search_row(
+                ridx,
+                &self.viewport,
+                self.lines_above.iter().rev(),
+                self.lines_below.iter(),
+                self.width,
+                visible_rows,
+            );
+            for selection in &selections {
+                self.invalidate_search_highlight(selection);
+            }
+
+            self.search_results.selections.extend(selections);
+        }
+    }
+
     pub fn search_results(&self) -> &SearchResult {
         &self.search_results
     }

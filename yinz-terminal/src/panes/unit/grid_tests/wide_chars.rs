@@ -833,3 +833,12 @@ fn output_cut_inside_a_character_loses_nothing() {
         }
     }
 }
+
+#[test]
+fn column_lookup_stays_on_the_cell_under_either_half_of_adjacent_wide_characters() {
+    let grid = create_grid_with_content("一二三四!");
+    let row = &grid.viewport[0];
+    for (column, index) in [0, 0, 1, 1, 2, 2, 3, 3, 4, 5, 6].into_iter().enumerate() {
+        assert_eq!(row.absolute_character_index(column), index);
+    }
+}

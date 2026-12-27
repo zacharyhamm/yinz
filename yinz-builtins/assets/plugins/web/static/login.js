@@ -2,14 +2,14 @@
 // form submission). The password is cleared after every attempt, except when the
 // host was too busy to finish one, and is never logged, stored or placed in a URL.
 import {
-  readBootstrapConfig, safeStorage, createTokenStore, createApi, describeError, takeReturn, takeNotice, setNotice,
+  readBootstrapConfig, safeStorage, createTokenStore, createApi, describeError, takeReturn, takeNotice, setNotice, utf8Length,
 } from './api.js';
 
 const config = readBootstrapConfig(document);
 const local = safeStorage(() => window.localStorage);
 const session = safeStorage(() => window.sessionStorage);
-const tokens = createTokenStore({ local, session });
-const api = createApi({ fetch: (url, init) => window.fetch(url, init), tokens, config });
+const fetch = (url, init) => window.fetch(url, init);
+const api = createApi({ fetch, config });
 
 const form = document.getElementById('login-form');
 const password = document.getElementById('password');
@@ -73,9 +73,15 @@ function failureText(result) {
 async function signIn(event) {
   event.preventDefault();
   if (busy || countdown !== null || !password) return;
+  const device = label?.value.trim() || '';
+  if (utf8Length(device) > 128) {
+    show('Shorten the device name to 128 UTF-8 bytes or fewer.', 'error');
+    label.focus();
+    return;
+  }
   const body = {
     password: password.value,
-    label: label && label.value.trim() ? label.value.trim().slice(0, 128) : '',
+    label: device,
     remember: !!(remember && remember.checked),
   };
   // Clear the secret from the field and drop local references to it.
@@ -86,8 +92,8 @@ async function signIn(event) {
   // A busy host said nothing about the password, so it need not be typed again.
   if (!result.ok && result.code === 'session_store_busy' && !password.value) password.value = body.password;
   body.password = '';
-  setBusy(false);
   if (!result.ok) {
+    setBusy(false);
     if (result.retryAfterMs != null && (result.status === 429 || result.status === 503)) {
       startCountdown(result.retryAfterMs, failureText(result));
     } else show(failureText(result), 'error');
@@ -95,11 +101,15 @@ async function signIn(event) {
     return;
   }
   const data = result.data || {};
-  const stored = tokens.set(data.token, body.remember);
+  const stored = createTokenStore({ local, session }).set(data.token, body.remember);
   if (!stored.ok) {
-    // The token cannot reach the app page; revoke it rather than leave it dangling.
-    await api.post('/api/logout', {}, { handleUnauthenticated: false });
-    tokens.clear();
+    if (stored.revoke) {
+      // A failed write can leave an older token in storage. Revoke only the
+      // sign-in we just received, without touching any other tab's token.
+      const cleanup = createApi({ fetch, config, tokens: { get: () => data.token } });
+      await cleanup.post('/api/logout', {}, { handleUnauthenticated: false });
+    }
+    setBusy(false);
     show(stored.warning, 'error');
     return;
   }

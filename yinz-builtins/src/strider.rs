@@ -1,7 +1,7 @@
 //! The file browser. It opens files and terminals, and answers folder and file picks.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     ops::Range,
     path::{Path, PathBuf},
 };
@@ -26,11 +26,14 @@ const ENTER: &str = "<ENTER>";
 
 #[derive(Default)]
 pub struct Strider {
+    /// Where / returns. A structured pick can start in a different folder from its caller.
     initial_cwd: String,
     /// The folder on screen, or the file that was just chosen from it.
     current: String,
     file_chosen: bool,
     hide_hidden: bool,
+    /// A structured pick toggles hidden files only when its refreshed listing arrives.
+    toggle_hidden: bool,
     close_on_selection: bool,
     entries: Vec<Entry>,
     selected: Option<usize>,
@@ -49,7 +52,7 @@ pub struct Strider {
     loading: bool,
     /// Whether a pick has listed a folder.
     ready: bool,
-    /// Why a pick could not open a folder.
+    /// Why the last open or pick failed.
     error: String,
     /// A pick that could not start. It can only be answered with `error`.
     failed: bool,
@@ -110,6 +113,13 @@ impl Plugin for Strider {
 
     fn update(&mut self, event: Event, host: &mut Host<'_>) -> bool {
         if self.answered {
+            if !self.structured
+                && !self.error.is_empty()
+                && matches!(&event, Event::Key(key) if is_escape(key))
+            {
+                self.close_after_answer(host);
+                return true;
+            }
             return false;
         }
         if self.failed {
@@ -262,6 +272,7 @@ impl Strider {
 
     fn show_folder(&mut self, path: String) {
         self.current = path;
+        self.error.clear();
         self.file_chosen = false;
         self.entries.clear();
         self.selected = None;
@@ -271,6 +282,9 @@ impl Strider {
     fn folder_changed(&mut self, path: &Path, host: &mut Host<'_>) -> bool {
         if self.structured {
             self.show_folder(path.to_string_lossy().into_owned());
+            if !self.ready {
+                self.initial_cwd.clone_from(&self.current);
+            }
         } else if Path::new(&self.current) != path {
             // The user has already moved on from this folder.
             return false;
@@ -288,6 +302,7 @@ impl Strider {
     }
 
     fn folder_refused(&mut self, reason: String, host: &mut Host<'_>) {
+        self.toggle_hidden = false;
         if self.ready {
             self.loading = false;
             self.error = reason;
@@ -314,6 +329,9 @@ impl Strider {
         }
         let first = self.entries.is_empty();
         self.drawn = None;
+        if std::mem::take(&mut self.toggle_hidden) {
+            self.hide_hidden = !self.hide_hidden;
+        }
         self.entries = paths
             .into_iter()
             .filter_map(|(path, metadata)| self.entry(&path, metadata.unwrap_or_default()))
@@ -391,14 +409,20 @@ impl Strider {
         if self.loading {
             return false;
         }
-        if key.key_modifiers == BTreeSet::from([KeyModifier::Ctrl]) {
+        if key.has_only_modifiers(&[KeyModifier::Ctrl]) {
             return self.control_pressed(key.bare_key, host);
         }
-        if !key.key_modifiers.is_empty() {
-            return false;
-        }
         match key.bare_key {
-            BareKey::Char(character) => self.type_character(character, host),
+            // A terminal without alternate key reporting may send Shift+/ for a question
+            // mark. An unresolved chord must never activate a folder shortcut.
+            BareKey::Char('/' | '.') if !key.has_no_modifiers() => return false,
+            // Native keys can retain Shift alongside the character produced by the layout.
+            BareKey::Char(character)
+                if key.has_no_modifiers() || key.has_only_modifiers(&[KeyModifier::Shift]) =>
+            {
+                self.type_character(character, host)
+            },
+            _ if !key.has_no_modifiers() => return false,
             BareKey::Backspace => {
                 if self.search.pop().is_some() {
                     self.refilter();
@@ -437,9 +461,17 @@ impl Strider {
                 false
             },
             BareKey::Char('e') => {
-                self.hide_hidden = !self.hide_hidden;
-                if !self.change_folder(self.current.clone(), host) {
-                    self.hide_hidden = !self.hide_hidden;
+                let folder = if self.file_chosen {
+                    parent(&self.current)
+                } else {
+                    self.current.clone()
+                };
+                if self.change_folder(folder, host) {
+                    if self.structured {
+                        self.toggle_hidden = true;
+                    } else {
+                        self.hide_hidden = !self.hide_hidden;
+                    }
                 }
                 true
             },
@@ -591,75 +623,100 @@ impl Strider {
                 _ => return,
             }
         }
-        match selected {
+        // Keep the listing and selection until the host accepts the file. This also lets the
+        // user choose a different entry if a picker answer is refused.
+        let (path, file_chosen) = match selected {
             Some((path, true)) => {
                 self.change_folder(path, host);
                 return;
             },
-            Some((path, false)) => {
-                self.show_folder(path);
-                self.file_chosen = true;
+            Some((path, false)) => (path, true),
+            None => {
+                self.clear_search();
+                (self.current.clone(), self.file_chosen)
             },
-            None => self.clear_search(),
-        }
-        self.open_current(host);
-    }
-
-    fn open_current(&mut self, host: &mut Host<'_>) {
+        };
         if self.structured {
-            if self.file_chosen {
-                self.complete(Ok(Some(self.current.clone())), host);
+            if file_chosen {
+                self.complete(Ok(Some(path)), host);
             }
             return;
         }
         if let Some(request) = self.request.clone() {
-            self.answer(request, host);
+            self.answer(request, path, host);
             return;
         }
         let file = FileToOpen {
-            path: real_path(&self.current),
+            path: real_path(&path),
             line_number: None,
-            cwd: self.file_chosen.then(|| real_path(&parent(&self.current))),
+            cwd: file_chosen.then(|| real_path(&parent(&path))),
         };
         let context = BTreeMap::new();
-        let command = match (self.file_chosen, self.close_on_selection) {
+        let command = match (file_chosen, self.close_on_selection) {
             (false, false) => PluginCommand::OpenTerminal(file),
             (false, true) => PluginCommand::OpenTerminalInPlaceOfPlugin(file, true),
             (true, false) => PluginCommand::OpenFile(file, context),
             (true, true) => PluginCommand::OpenFileInPlaceOfPlugin(file, true, context),
         };
-        send(host, command);
+        if let Err(error) = host.command(command) {
+            self.error = refusal(error, host);
+        } else if file_chosen {
+            self.show_folder(path);
+            self.file_chosen = true;
+        } else {
+            self.error.clear();
+        }
     }
 
     /// Send the current path to the plugin or command line that asked for it, then close.
-    fn answer(&mut self, request: PipeMessage, host: &mut Host<'_>) {
+    fn answer(&mut self, request: PipeMessage, path: String, host: &mut Host<'_>) {
         match request.source {
             PipeSource::Plugin(plugin) => {
                 let message = MessageToPlugin {
                     destination_plugin_id: Some(plugin),
                     message_name: "filepicker_result".into(),
-                    message_payload: Some(self.current.clone()),
+                    message_payload: Some(path),
                     message_args: request.args,
                     ..Default::default()
                 };
                 // The caller still needs its path, so a refusal leaves the browser open.
-                if !send(host, PluginCommand::MessageToPlugin(message)) {
+                if let Err(error) = host.command(PluginCommand::MessageToPlugin(message)) {
+                    self.error = refusal(error, host);
                     return;
                 }
             },
             PipeSource::Cli(pipe) => {
-                let output = PluginCommand::CliPipeOutput(pipe.clone(), self.current.clone());
+                let output = PluginCommand::CliPipeOutput(pipe.clone(), path);
                 send(host, output);
                 send(host, PluginCommand::UnblockCliPipeInput(pipe));
             },
             PipeSource::Keybind => return,
         }
-        self.answered = send(host, PluginCommand::CloseSelf);
+        self.answered = true;
+        self.close_after_answer(host);
+    }
+
+    fn close_after_answer(&mut self, host: &mut Host<'_>) {
+        // A failed close does not undo delivery. Esc can retry just the close.
+        self.error = match host.command(PluginCommand::CloseSelf) {
+            Ok(_) => String::new(),
+            Err(error) => format!("Esc to retry closing. {}", refusal(error, host)),
+        };
     }
 
     fn complete(&mut self, result: Result<Option<String>, String>, host: &mut Host<'_>) {
         let command = PluginCommand::Pick(PickCommand::Complete { result });
-        self.answered = send(host, command);
+        match host.command(command) {
+            Ok(_) => {
+                if !self.failed {
+                    self.error.clear();
+                }
+                self.answered = true;
+            },
+            // Preserve the setup error so Esc retries the original response.
+            Err(error) if self.failed => host.log(&error.to_string()),
+            Err(error) => self.error = refusal(error, host),
+        }
     }
 }
 
@@ -848,14 +905,10 @@ impl Frame {
     }
 }
 
-/// Send a command, log a refusal, and report whether the host accepted it.
-fn send(host: &mut Host<'_>, command: PluginCommand) -> bool {
-    match host.command(command) {
-        Ok(_) => true,
-        Err(error) => {
-            refusal(error, host);
-            false
-        },
+/// Send a command and log a refusal.
+fn send(host: &mut Host<'_>, command: PluginCommand) {
+    if let Err(error) = host.command(command) {
+        refusal(error, host);
     }
 }
 

@@ -307,7 +307,7 @@ impl Row {
             })
     }
     /// How many of the row's cells a pane `columns` wide shows, and how wide they are.
-    pub(super) fn cells_within(&self, columns: usize) -> (usize, usize) {
+    pub(in crate::panes) fn cells_within(&self, columns: usize) -> (usize, usize) {
         if let Some(width) = self.width.map(|width| width as usize)
             && width <= columns
         {
@@ -324,7 +324,7 @@ impl Row {
     }
     /// Whether the text at the right edge of a pane `columns` wide is not where the program left
     /// the row, because the pane has another width since.
-    pub(super) fn is_cut_within(&self, columns: usize) -> bool {
+    pub(in crate::panes) fn is_cut_within(&self, columns: usize) -> bool {
         let (cells, width) = self.cells_within(columns);
         let hides_cells = cells < self.columns.len();
         self.printed_width.map_or(hides_cells, |printed| {
@@ -351,17 +351,7 @@ impl Row {
         acc
     }
     pub fn absolute_character_index(&self, x: usize) -> usize {
-        // return x's width aware index
-        let mut absolute_index = x;
-        for (i, terminal_character) in self.columns.iter().enumerate().take(x) {
-            if i == absolute_index {
-                break;
-            }
-            if terminal_character.width() > 1 {
-                absolute_index = absolute_index.saturating_sub(1);
-            }
-        }
-        absolute_index
+        self.character_index_and_start_column(x).0
     }
     /// The index of the cell covering screen column `column`, or `None` past the row's end.
     pub fn cell_index_at_column(&mut self, column: usize) -> Option<usize> {
@@ -968,10 +958,10 @@ impl Row {
         index: usize,
         word_separators: &str,
     ) -> Option<(usize, usize)> {
-        let absolute_character_index = self.absolute_character_index(index);
+        let (absolute_character_index, start) = self.character_index_and_start_column(index);
         let character_at_index = self.columns.get(absolute_character_index)?;
         if is_selection_boundary_character(character_at_index.character, word_separators) {
-            return Some((index, index + 1));
+            return Some((start, start + character_at_index.width()));
         }
         let mut end_position = self
             .columns
@@ -994,7 +984,7 @@ impl Row {
             .rev()
             .find_map(|(i, t_c)| {
                 if is_selection_boundary_character(t_c.character, word_separators) {
-                    Some(i + 1 + self.excess_width_until(i))
+                    Some(i + 1 + self.excess_width_until(i + 1))
                 } else {
                     None
                 }
@@ -1025,6 +1015,6 @@ impl Row {
     }
 }
 
-fn is_selection_boundary_character(character: char, word_separators: &str) -> bool {
+pub(super) fn is_selection_boundary_character(character: char, word_separators: &str) -> bool {
     character.is_ascii_whitespace() || word_separators.contains(character)
 }

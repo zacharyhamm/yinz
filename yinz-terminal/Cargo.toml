@@ -23,6 +23,7 @@ log = { workspace = true }
 serde_json = { workspace = true }
 serde = { workspace = true, features = ["rc"] }
 regex = { workspace = true, features = ["unicode-bool"] }
+unicase = "2.9"
 unicode-segmentation = { workspace = true }
 unicode-width = { workspace = true }
 vte = { workspace = true }

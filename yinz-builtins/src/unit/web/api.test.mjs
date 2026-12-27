@@ -988,7 +988,7 @@ test('waiting age uses the server clock and only adds time since the response', 
 });
 
 test('an agent is marked as finished until it is opened, works again or leaves', async () => {
-  const { trackFinished, isFinished } = await import(staticUrl('views/list.js'));
+  const { finishKey, trackFinished, isFinished } = await import(staticUrl('views/list.js'));
   const row = (id, state, session_id = 'conv-1') => ({ id, state, ref: { id, kind: 'codex', session_id } });
   const marks = (seen, rows) => rows.filter((item) => isFinished(seen, item)).map(({ id }) => id).join();
   // The first list only sets the baseline.
@@ -997,7 +997,8 @@ test('an agent is marked as finished until it is opened, works again or leaves',
   assert.equal(marks(seen, rows), '');
   // The open agent, one that was interrupted and one that was waiting are not marked.
   rows = [row('a', 'idle'), row('b', 'idle'), row('c', 'idle'), row('d', 'idle'), row('e', 'idle')];
-  seen = trackFinished(seen, rows, { open: rows[2], stopped: ({ id }) => id === 'e' });
+  const interruptions = new Map([[finishKey(rows[4]), { at: 0, requestId: 1 }]]);
+  seen = trackFinished(seen, rows, { open: rows[2], interruptions, updatedAt: 1000, dataRequestId: 2 });
   assert.equal(marks(seen, rows), 'b');
   // A list that changes nothing keeps the same value, so nothing renders again.
   assert.equal(trackFinished(seen, rows, { open: rows[2] }), seen);
@@ -1010,4 +1011,120 @@ test('an agent is marked as finished until it is opened, works again or leaves',
   // Another conversation in the pane has not finished.
   const replaced = [row('b', 'idle', 'conv-2')];
   assert.equal(marks(trackFinished(again, replaced), replaced), '');
+});
+
+test('Finished belongs to the scoped agent, even with duplicate public IDs and shared conversations', async () => {
+  const { trackFinished, isFinished } = await import(staticUrl('views/list.js'));
+  const agent = { id: 'live:dev:7', state: 'idle', ref: { id: 'live:dev:7', kind: 'codex', session_id: 'shared' } };
+  const detail_id = `peer-detail:v1:${'a'.repeat(64)}`;
+  const peer = { ...agent, detail_id, current_session: false, ref: { ...agent.ref, id: detail_id } };
+  const before = trackFinished(null, [agent, { ...peer, state: 'busy' }]);
+  const seen = trackFinished(before, [agent, peer], { open: agent });
+  assert.equal(isFinished(seen, peer), true);
+  assert.equal(isFinished(seen, agent), false);
+  const replacement = { ...agent, ref: { ...agent.ref, kind: 'claude' } };
+  const working = trackFinished(null, [{ ...agent, state: 'busy' }]);
+  assert.equal(isFinished(trackFinished(working, [replacement]), replacement), false);
+});
+
+test('incomplete peer identities do not share Finished badges', async () => {
+  const { trackFinished, isFinished } = await import(staticUrl('views/list.js'));
+  for (const ref of [{ id: '', kind: 'codex', session_id: 'shared' }, { id: 'ambiguous', kind: 'codex', session_id: '' }]) {
+    const first = { id: 'live:dev:1', state: 'idle', ref };
+    const second = { id: 'live:dev:2', state: 'idle', ref };
+    const before = trackFinished(null, [first, { ...second, state: 'busy' }]);
+    const seen = trackFinished(before, [first, second]);
+    assert.equal(isFinished(seen, first), false);
+    assert.equal(isFinished(seen, second), true);
+  }
+});
+
+test('an interruption does not suppress Finished on the next conversation in the same pane', async () => {
+  const { finishKey, trackFinished, isFinished } = await import(staticUrl('views/list.js'));
+  const ref = { id: 'live:dev:7', kind: 'codex', session_id: 'first' };
+  const interrupted = finishKey({ ref });
+  const row = { id: ref.id, state: 'idle', ref: { ...ref, session_id: 'second' } };
+  const before = trackFinished(null, [{ ...row, state: 'busy' }]);
+  const interruptions = new Map([[interrupted, { at: 0, requestId: 1 }]]);
+  const seen = trackFinished(before, [row], { interruptions, updatedAt: 1000, dataRequestId: 2 });
+  assert.equal(isFinished(seen, row), true);
+  assert.equal(interruptions.size, 0);
+});
+
+test('a cached list and a late read across a visibility change cannot clear a newer interruption', async () => {
+  const { finishKey, trackFinished, isFinished } = await import(staticUrl('views/list.js'));
+  const row = { id: 'pane', ref: { id: 'pane', kind: 'codex', session_id: 'one' }, state: 'idle' };
+  const busy = { ...row, state: 'busy' };
+  const { fetch, client, clock } = setup();
+  const { p, setHidden } = poller(client, clock, fetch);
+  const interruptions = new Map();
+  let seen = null;
+  function track(open = false) {
+    const { data, updatedAt, dataRequestId } = p.state;
+    seen = trackFinished(seen, data.agents, {
+      open: open ? data.agents[0] : null, interruptions, updatedAt, dataRequestId,
+    });
+  }
+  fetch.push(response(200, { agents: [row] }));
+  await p.start();
+  track(true);
+  const held = fetch.hold();
+  const pending = p.refresh();
+  await flush();
+  interruptions.set(finishKey(row), { at: clock.now(), requestId: p.requestId });
+  setHidden(true);
+  p.visibilityChanged();
+  track();
+  assert.equal(interruptions.size, 1);
+
+  await clock.advance(500);
+  held.resolve(response(200, { agents: [row] }));
+  await pending;
+  track();
+  assert.equal(interruptions.size, 1);
+
+  fetch.push(response(200, { agents: [busy] }), response(200, { agents: [row] }));
+  setHidden(false);
+  p.visibilityChanged();
+  track(true);
+  assert.equal(interruptions.size, 1);
+  await flush();
+  assert.equal(p.state.data.agents[0].state, 'busy');
+  track();
+  assert.equal(interruptions.size, 1);
+  await p.refresh();
+  track();
+  assert.equal(isFinished(seen, row), false);
+  assert.equal(interruptions.size, 0);
+  p.stop();
+});
+
+test('only the interrupted task loses its Finished badge', async () => {
+  const { finishKey, trackFinished, isFinished } = await import(staticUrl('views/list.js'));
+  const row = { id: 'pane', ref: { id: 'pane', kind: 'codex', session_id: 'one' }, state: 'idle' };
+  const busy = { ...row, state: 'busy' };
+  const interruptions = new Map([[finishKey(row), { at: 500, requestId: 2 }]]);
+  let seen = trackFinished(null, [busy]);
+  // A delayed busy response cannot prove that work continued after Esc.
+  seen = trackFinished(seen, [busy], { interruptions, updatedAt: 10500, dataRequestId: 2 });
+  assert.equal(interruptions.size, 1);
+  seen = trackFinished(seen, [row], { interruptions, updatedAt: 11000, dataRequestId: 3 });
+  assert.equal(isFinished(seen, row), false);
+  seen = trackFinished(seen, [busy], { interruptions, updatedAt: 14000, dataRequestId: 4 });
+  seen = trackFinished(seen, [row], { interruptions, updatedAt: 17000, dataRequestId: 5 });
+  assert.equal(isFinished(seen, row), true);
+});
+
+test('only a fresh busy list can expire an interruption after ten seconds', async () => {
+  const { finishKey, trackFinished, isFinished } = await import(staticUrl('views/list.js'));
+  const row = { id: 'pane', ref: { id: 'pane', kind: 'codex', session_id: 'one' }, state: 'idle' };
+  const busy = { ...row, state: 'busy' };
+  const interruptions = new Map([[finishKey(row), { at: 500, requestId: 2 }]]);
+  let seen = trackFinished(null, [busy]);
+  seen = trackFinished(seen, [busy], { interruptions, updatedAt: 10499, dataRequestId: 3 });
+  assert.equal(interruptions.size, 1);
+  seen = trackFinished(seen, [busy], { interruptions, updatedAt: 10500, dataRequestId: 4 });
+  assert.equal(interruptions.size, 0);
+  seen = trackFinished(seen, [row], { interruptions, updatedAt: 10501, dataRequestId: 5 });
+  assert.equal(isFinished(seen, row), true);
 });

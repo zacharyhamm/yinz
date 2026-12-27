@@ -47,6 +47,15 @@ export function createPush({ api, nav = navigator, win = window, register = () =
     const result = await api.post('/api/push', subscription.toJSON());
     if (!result.ok) throw new Error('Could not save notifications on the server. Try again.');
   }
+  async function serverKey() {
+    const result = await api.get('/api/push');
+    if (!result.ok || !result.data?.public_key) throw new Error('Could not prepare notifications on the server. Try again.');
+    return publicKeyBytes(result.data.public_key);
+  }
+  function matchesKey(subscription, key) {
+    const previous = subscription.options?.applicationServerKey;
+    return !previous || new Uint8Array(previous).join() === key.join();
+  }
   async function readSubscription(registration) {
     const registered = await registration;
     return registered.pushManager.getSubscription();
@@ -57,6 +66,9 @@ export function createPush({ api, nav = navigator, win = window, register = () =
       if (pushSupport(win, nav)) return false;
       const subscription = await readSubscription(worker());
       if (!subscription || win.Notification.permission !== 'granted') return false;
+      // A host replacement can change the key for this origin. Only an
+      // explicit Enable may replace a subscription bound to the old key.
+      if (subscription.options?.applicationServerKey && !matchesKey(subscription, await serverKey())) return false;
       await save(subscription);
       return true;
     },
@@ -71,12 +83,9 @@ export function createPush({ api, nav = navigator, win = window, register = () =
       if (permission !== 'granted') throw new PushPermissionError();
       await worker();
       const active = await activeWorker();
-      const result = await api.get('/api/push');
-      if (!result.ok || !result.data.public_key) throw new Error('Could not prepare notifications on the server. Try again.');
-      const key = publicKeyBytes(result.data.public_key);
+      const key = await serverKey();
       let subscription = await active.pushManager.getSubscription();
-      if (subscription && subscription.options.applicationServerKey
-          && Array.from(new Uint8Array(subscription.options.applicationServerKey)).join() !== Array.from(key).join()) {
+      if (subscription && !matchesKey(subscription, key)) {
         await subscription.unsubscribe();
         subscription = null;
       }

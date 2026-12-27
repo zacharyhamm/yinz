@@ -140,6 +140,28 @@ test('persists the safety record before the prompt fetch, with the exact body', 
   assert.equal(session.map.has(key), false);
 });
 
+test('a browser without randomUUID can still send and retry the same prompt', async () => {
+  const { session, fetch, api } = setup();
+  const subs = createSubmissions({ storage: safeStorage(() => session), api });
+  subs.setDraft(A, 'send this');
+  const crypto = globalThis.crypto;
+  const previous = Object.getOwnPropertyDescriptor(crypto, 'randomUUID');
+  Object.defineProperty(crypto, 'randomUUID', { configurable: true, value: undefined });
+  try {
+    fetch.push(new TypeError('offline'));
+    await subs.send(A);
+  } finally {
+    if (previous) Object.defineProperty(crypto, 'randomUUID', previous);
+    else delete crypto.randomUUID;
+  }
+  const id = fetch.calls[0].body.submission_id;
+  assert.match(id, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+  fetch.push(ok('submitted', id));
+  await subs.retry(A);
+  assert.deepEqual(fetch.calls[1].body, fetch.calls[0].body);
+  assert.equal(subs.view(A).state, 'idle');
+});
+
 test('persistence failure blocks Send and keeps the draft in memory', async () => {
   const { fetch, subs } = setup({ fail: 'quota' });
   const d = subs.setDraft(A, 'keep me');
@@ -784,6 +806,22 @@ test('scoped peers: a refused text is discarded on its own', async () => {
   }
 });
 
+test('discarding the final refused peer prompt clears the disabled record after a target change', async () => {
+  const t = await inFlight({ target: PEER });
+  await t.finish(refusedReply('uuid-1'));
+  t.fetch.push(response(409, { error: { code: 'target_changed' } }));
+  await t.subs.send(PEER);
+  t.subs.discardUnavailable(PEER, 'shared');
+  assert.deepEqual(t.subs.staleRecords(PEER.id).map(savedText), ['first']);
+  const legacy = { ...t.subs.get(PEER), lastFailure: null };
+  t.subs.discardUnavailable(PEER, 'refused');
+  assert.deepEqual(t.subs.staleRecords(PEER.id), []);
+  assert.equal(t.session.map.has(targetKey(PEER)), false);
+  t.session.setItem(targetKey(PEER), JSON.stringify(legacy));
+  assert.equal(reload(t).subs.view(PEER).state, 'idle');
+  assert.equal(t.session.map.has(targetKey(PEER)), false);
+});
+
 // A draft follows its pane to a new conversation (/clear, /new, or a change in the terminal).
 
 test('a draft follows a conversation replaced elsewhere, and its first send is held', async () => {
@@ -866,6 +904,17 @@ test('only the last send counts, and only if it was not refused', async () => {
   await refused.subs.send(A);
   refused.subs.followDraft(A, A2);
   assert.equal(refused.subs.get(A2).moved, true);
+});
+
+test('a failed or uncertain slash command cannot waive confirmation after discarding it', async () => {
+  for (const reply of [response(409, { error: { code: 'target_changed' } }), new TypeError('offline')]) {
+    const t = await inFlight({ text: '/clear', typed: 'next message' });
+    await t.finish(reply);
+    t.subs.discard(A);
+    assert.equal(t.subs.followDraft(A, A2), true);
+    assert.equal((await t.subs.send(A2)).held, true);
+    assert.deepEqual(texts(t), ['/clear']);
+  }
 });
 
 test('text typed while a prompt is on its way follows, and the prompt does not', async () => {
@@ -1071,5 +1120,18 @@ test('an outcome names an agent that is not on screen, and only a failure looks 
   assert.deepEqual(outcomeNotice({ state: 'steered' }, '[7] Tests'), { text: `[7] Tests: ${STEERED_TEXT}`, failed: false });
   for (const classification of [undefined, { state: 'submitted' }, { state: 'command_sent' }]) {
     assert.equal(outcomeNotice(classification, '[7] Tests'), null);
+  }
+});
+
+test('discarding a slash command before its reply restores the next conversation hold', async () => {
+  for (const discard of ['discard', 'discardSaved']) {
+    const t = await inFlight({ text: '/clear', typed: 'next task' });
+    t.subs.markIncompatible(A, { reason: 'changed' });
+    t.subs[discard](A);
+    if (discard === 'discardSaved') t.subs.setDraft(A, 'next task');
+    await t.finish(new TypeError('offline'));
+    assert.equal(t.subs.followDraft(A, A2), true);
+    assert.equal((await t.subs.send(A2)).held, true);
+    assert.deepEqual(texts(t), ['/clear']);
   }
 });

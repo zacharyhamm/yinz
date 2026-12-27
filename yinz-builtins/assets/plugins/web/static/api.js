@@ -222,9 +222,12 @@ export function createTokenStore({ local, session }) {
       memory = token;
       const primary = remember ? local : session;
       const other = remember ? session : local;
-      other.remove(KEYS.token);
-      if (primary.set(KEYS.token, token).ok) return { ok: true, persisted: true, remembered: !!remember };
+      if (primary.set(KEYS.token, token).ok) {
+        other.remove(KEYS.token);
+        return { ok: true, persisted: true, remembered: !!remember };
+      }
       if (remember && session.set(KEYS.token, token).ok) {
+        local.remove(KEYS.token);
         return {
           ok: true,
           persisted: true,
@@ -234,6 +237,7 @@ export function createTokenStore({ local, session }) {
       }
       return {
         ok: false,
+        revoke: true,
         persisted: false,
         remembered: false,
         warning: 'This browser is blocking site storage, so the sign-in cannot be kept. Allow site data and try again.',

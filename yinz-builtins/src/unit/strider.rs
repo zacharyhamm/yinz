@@ -527,6 +527,25 @@ fn searches_by_name_and_edits_unicode() {
 }
 
 #[test]
+fn searches_accept_the_character_produced_by_shifted_keys() {
+    let mut browser = Browser::open(&[]);
+    browser.event(listing(&["A_B", "other"]), []);
+    for character in ['/', '.', '.'] {
+        let key = KeyWithModifier::new(BareKey::Char(character)).with_shift_modifier();
+        browser.ignored(Event::Key(key));
+    }
+    for character in ['A', '_'] {
+        let key = KeyWithModifier::new(BareKey::Char(character)).with_shift_modifier();
+        browser.event(Event::Key(key), []);
+    }
+    browser.ignored(Event::Key("Shift Enter".parse().unwrap()));
+    browser.ignored(Event::Key("Ctrl Shift a".parse().unwrap()));
+    browser.shows("FIND: A__");
+    assert_eq!(browser.names(), ["A_B"]);
+    browser.key("Enter", [open_file("/work/A_B", "/work")]);
+}
+
+#[test]
 fn the_pointer_works_after_ctrl_c_clears_a_search() {
     for mut browser in [Browser::listed(), Browser::picked(json!({"kind": "file"}))] {
         browser.type_text("alpha");
@@ -578,6 +597,23 @@ fn a_search_typed_before_the_listing_finds_names_when_it_arrives() {
 }
 
 #[test]
+fn refusing_an_editor_keeps_the_list_available_for_another_choice() {
+    let mut browser = Browser::listed();
+    browser.type_text("alpha");
+    browser.refuse(open_file("/work/alpha.rs", "/work"));
+    browser.key("Enter", []);
+    browser.shows("denied");
+    browser.shows("FIND: alpha_");
+    assert_eq!(browser.path(), "/work");
+    assert_eq!(browser.selected().as_deref(), Some("alpha.rs"));
+    browser.key("Esc", []);
+    browser.type_text("zebra");
+    browser.key("Enter", [open_file("/work/zebra.txt", "/work")]);
+    assert_eq!(browser.path(), "/work/zebra.txt");
+    assert!(!browser.screen().contains("denied"));
+}
+
+#[test]
 fn close_on_selection_replaces_the_browser_every_time() {
     let mut browser = Browser::open(&[("close_on_selection", "true")]);
     let terminal = || PluginCommand::OpenTerminalInPlaceOfPlugin(opened("/work", None), true);
@@ -616,6 +652,8 @@ fn a_plugin_that_asks_for_a_path_is_answered_once() {
     // A refused message keeps the browser open, so the caller can still get its path.
     browser.refuse(result_message(9, "/work/alpha.rs"));
     browser.key("Enter", []);
+    browser.shows("denied");
+    assert_eq!(browser.selected().as_deref(), Some("alpha.rs"));
     browser.key(
         "Enter",
         [
@@ -624,6 +662,21 @@ fn a_plugin_that_asks_for_a_path_is_answered_once() {
         ],
     );
     browser.assert_inert();
+}
+
+#[test]
+fn closing_a_picker_can_be_retried_without_sending_a_second_answer() {
+    let mut browser = Browser::listed();
+    let caller = PipeSource::Plugin(PluginId::new(9));
+    browser.pipe(filepicker(caller, &[("request", "abc")], true), []);
+    browser.type_text("alpha");
+    browser.accept([result_message(9, "/work/alpha.rs")]);
+    browser.refuse(PluginCommand::CloseSelf);
+    browser.key("Enter", []);
+    browser.shows("Esc to retry closing");
+    browser.assert_inert();
+    browser.key("Esc", [PluginCommand::CloseSelf]);
+    browser.ignored(Event::Key("Esc".parse().unwrap()));
 }
 
 #[test]
@@ -725,16 +778,18 @@ fn a_scan_that_never_answers_does_not_hide_a_later_stale_listing() {
     browser.event(listing(&["late"]), [scan()]);
     browser.event(usual_listing(), []);
     assert_eq!(browser.names().len(), 5);
+}
 
-    // Ctrl+E on an opened file asks the host to scan the file itself.
+#[test]
+fn toggling_hidden_after_opening_a_file_scans_its_folder() {
     let mut browser = Browser::listed();
     browser.type_text("alpha");
     browser.key("Enter", [open_file("/work/alpha.rs", "/work")]);
     browser.ignored(listing(&["late"]));
-    browser.key("Ctrl e", [change("/work/alpha.rs")]);
-    browser.event(changed("/work/alpha.rs"), [scan()]);
-    browser.key("Left", [change("/work")]);
+    browser.key("Ctrl e", [change("/work")]);
     browser.enter("/work", usual_listing());
+    assert_eq!(browser.path(), "/work");
+    assert!(browser.names().contains(&".env".into()));
     browser.event(listing(&["late"]), [scan()]);
     browser.event(usual_listing(), []);
     assert_eq!(browser.names().len(), 6, "hidden files are shown");
@@ -1088,6 +1143,19 @@ fn a_folder_pick_browses_then_selects_the_current_folder() {
 }
 
 #[test]
+fn slash_returns_to_the_resolved_start_of_a_structured_pick() {
+    let options = json!({"kind":"directory","roots":["docs"]});
+    let mut browser = Browser::picking(options, "/work/docs");
+    browser.enter("/real/docs", listing(&["sub/"]));
+    browser.key("Down", []);
+    browser.key("Enter", [change("/real/docs/sub")]);
+    browser.enter("/real/docs/sub", listing(&[]));
+    browser.key("/", [change("/real/docs")]);
+    browser.enter("/real/docs", listing(&["sub/"]));
+    browser.key("Ctrl Enter", [complete(Ok(Some("/real/docs")))]);
+}
+
+#[test]
 fn a_file_pick_filters_extensions_and_searches_each_listing_again() {
     let mut browser = Browser::picked(json!({"kind":"file","extensions":["RS"]}));
     assert_eq!(browser.names(), ["docs/", "alpha.rs"]);
@@ -1097,6 +1165,8 @@ fn a_file_pick_filters_extensions_and_searches_each_listing_again() {
     // A refused answer leaves the pick open for another try.
     browser.refuse(complete(Ok(Some("/work/alphabet.rs"))));
     browser.key("Enter", []);
+    browser.shows("denied");
+    assert_eq!(browser.selected().as_deref(), Some("alphabet.rs"));
     browser.key("Enter", [complete(Ok(Some("/work/alphabet.rs")))]);
     browser.assert_inert();
 
@@ -1119,6 +1189,19 @@ fn a_pick_is_cancelled_while_loading_searching_or_browsing() {
         browser.key("Esc", [complete(Ok(None))]);
         browser.assert_inert();
     }
+}
+
+#[test]
+fn a_refused_refresh_does_not_consume_the_hidden_file_toggle() {
+    let mut browser = Browser::picked(json!({"kind":"file"}));
+    assert!(!browser.names().contains(&".env".into()));
+    browser.key("Ctrl e", [change("/work")]);
+    browser.event(refused_folder("Temporarily unavailable"), []);
+    browser.shows("Temporarily unavailable");
+    assert!(!browser.names().contains(&".env".into()));
+    browser.key("Ctrl e", [change("/work")]);
+    browser.enter("/work", usual_listing());
+    assert!(browser.names().contains(&".env".into()));
 }
 
 #[test]

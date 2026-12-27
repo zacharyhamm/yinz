@@ -1929,7 +1929,7 @@ export function DetailView({ env, route, implicit, listed, showBack, wide = fals
     if (!actions) return;
     const agent = currentRef;
     setEscTarget(agent);
-    env.interrupted(agent.id);
+    env.interrupted(agent, agentsRequestId());
     const r = await env.api.post('/api/agent/keys', { agent, keys: ['esc'] }).finally(() => {
       if (mounted.current) setEscTarget((value) => value === agent ? null : value);
     });

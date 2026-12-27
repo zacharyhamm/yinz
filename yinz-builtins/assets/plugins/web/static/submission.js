@@ -150,6 +150,9 @@ function normalize(raw, target) {
     };
   }
   if (validTarget(raw.adopted)) rec.adopted = targetOf(raw.adopted);
+  // Older pages could leave an empty disabled peer record with no remaining
+  // discard button after the last refused message was removed.
+  if (isScopedPeer(target.id) && rec.incompatible && !rec.pending && !rec.draft && !rec.lastFailure) return null;
   return rec;
 }
 
@@ -288,11 +291,22 @@ export function awaitingPrompt(messages, prompts) {
   return waiting;
 }
 
-export function createSubmissions({ storage, api, uuid = () => globalThis.crypto.randomUUID(), now = () => Date.now() }) {
+// randomUUID requires a secure context. A configured HTTP origin can still
+// generate a v4 ID with getRandomValues, as the launch form does for its nonce.
+function promptUuid() {
+  if (crypto.randomUUID) return crypto.randomUUID();
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  bytes[6] = (bytes[6] & 0x0f) | 0x40;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  const hex = Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('');
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
+export function createSubmissions({ storage, api, uuid = promptUuid, now = () => Date.now() }) {
   const memory = new Map();
   const listeners = new Set();
   const persistErrors = new Map();
-  // The last text this page sent to each target, unless it was refused, and when: { text, at }.
+  // A null timestamp is only valid while the corresponding request is still pending.
   const lastSent = new Map();
   // Messages delivered but not in the timeline yet, for display only.
   const queued = new Map();
@@ -340,7 +354,7 @@ export function createSubmissions({ storage, api, uuid = () => globalThis.crypto
   async function dispatch(target, attempt, { retry = false, seen = null } = {}) {
     const { submission_id: id, text } = attempt;
     const key = targetKey(target);
-    lastSent.set(key, { text, at: now() });
+    lastSent.set(key, { text, at: null });
     const result = await api.post('/api/agent/prompt', { agent: targetOf(target), submission_id: id, text });
     const current = load(target);
     // Discarded, retried or replaced meanwhile: a late reply cannot touch another attempt.
@@ -353,8 +367,8 @@ export function createSubmissions({ storage, api, uuid = () => globalThis.crypto
       : retry && result?.kind === 'http' && DEFINITE_HTTP.has(result.status)
         ? { state: 'unknown', message: `${UNKNOWN_TEXT}. The retry was not sent: ${describeError(result)}` }
         : classifyPromptResult(result, id);
-    if (c.state === 'failed') lastSent.delete(key);
-    else if (DELIVERED.has(c.state) && lastSent.has(key)) lastSent.set(key, { text, at: now() });
+    if (!DELIVERED.has(c.state)) lastSent.delete(key);
+    else if (lastSent.has(key)) lastSent.set(key, { text, at: now() });
     if (c.state === 'steered' || c.state === 'submitted') {
       queued.set(key, [...(queued.get(key) ?? []), { submission_id: id, text, seen, taken: c.state === 'submitted', at: performance.now() }]);
     }
@@ -488,7 +502,9 @@ export function createSubmissions({ storage, api, uuid = () => globalThis.crypto
     /** As above for one text of a scoped peer: 'draft', 'attempt', 'shared' (both are one text) or 'refused'. */
     discardUnavailable(target, field) {
       const rec = load(target);
-      if (field === 'refused') return update(target, (r) => ({ ...r, lastFailure: null }));
+      if (field === 'refused') {
+        return update(target, (r) => r.pending || r.draft ? { ...r, lastFailure: null } : emptyRecord(target));
+      }
       if (field === 'draft') {
         if (rec.pending?.text === rec.draft) return rec;
         return update(target, (r) => r.pending || r.lastFailure?.text ? { ...r, draft: '', moved: false } : emptyRecord(target));
@@ -552,7 +568,7 @@ export function createSubmissions({ storage, api, uuid = () => globalThis.crypto
       if (!old.draft.trim() || old.incompatible || (attempt && (attempt.state !== 'sending' || attempt.attempts > 1))) return false;
       const key = targetKey(oldTarget);
       const last = lastSent.get(key);
-      const moved = !last?.text.startsWith('/') || (!attempt && now() - last.at > COMMAND_FOLLOW_MS);
+      const moved = !last?.text.startsWith('/') || (!attempt && (last.at === null || now() - last.at > COMMAND_FOLLOW_MS));
       const next = load(newTarget);
       if (next.draft.trim() || next.pending || next.incompatible || next.lastFailure?.text) return false;
       if (!write({ ...next, draft: old.draft, moved, lastFailure: keptFailure(old.lastFailure) })) {

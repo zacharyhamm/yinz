@@ -1354,6 +1354,7 @@ mod redraw_scrollback;
 mod resize_after_clear;
 mod row_shifts;
 mod scroll_region_and_forwarding;
+mod search;
 mod sixel_and_ui;
 mod synchronized_output;
 mod vttest;
@@ -1448,8 +1449,7 @@ fn unicode_search_uses_character_indexes_and_terminal_columns() {
 
 #[test]
 fn dense_ascii_search_finds_every_cell_in_a_large_grid() {
-    let mut grid = create_grid_with_content("");
-    grid.width = 640;
+    let mut grid = create_grid_with_size_and_raw(100, 640, b"");
     grid.viewport = (0..100)
         .map(|_| {
             Row::from_columns(

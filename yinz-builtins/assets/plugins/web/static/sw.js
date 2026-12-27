@@ -10,7 +10,7 @@ self.addEventListener('fetch', (event) => {
 });
 self.addEventListener('push', (event) => {
   let data = {};
-  try { data = event.data ? event.data.json() : {}; } catch { /* Still display every push. */ }
+  try { data = event.data?.json() ?? {}; } catch { /* Still display every push. */ }
   event.waitUntil(self.registration.showNotification(
     typeof data.title === 'string' && data.title ? data.title : 'Yinz',
     {
@@ -27,10 +27,12 @@ self.addEventListener('notificationclick', (event) => {
     const windows = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
     const existing = windows.find((client) => new URL(client.url).origin === self.location.origin);
     if (existing) {
-      await existing.navigate('/');
-      await existing.focus();
-    } else {
-      await self.clients.openWindow('/');
+      try {
+        // A full navigation replaces the original client.
+        const home = await existing.navigate('/');
+        if (home) return await home.focus();
+      } catch { /* The app window may have closed since matchAll. */ }
     }
+    await self.clients.openWindow('/');
   })());
 });

@@ -68,23 +68,39 @@ function groupWaiting(group) {
   return group.rows.filter((row) => row.state === 'waiting').length;
 }
 
-// A conversation that starts in a pane is another agent as far as finishing goes.
-const finishKey = (row) => JSON.stringify([row.id, row.ref?.session_id ?? null]);
+// Peers can share a public ID and conversation. Track the full scoped identity
+// when available. Older or ambiguous peers can have a ref with empty fields.
+export function finishKey(row) {
+  const ref = row.ref;
+  return JSON.stringify(ref?.id && ref.kind && ref.session_id
+    ? [ref.id, ref.kind, ref.session_id]
+    : [row.detail_id ?? row.id, row.run, row.tab_group_session ?? row.session, ref?.kind, ref?.session_id]);
+}
+
+// An agent that still works this long after Esc went on, so a later end is its own.
+const INTERRUPTED_MS = 10000;
 
 /**
  * Which agents went from working to idle while the user looked at another one. `seen` is
  * what this returned for the last list, or null before the first, which only sets the
  * baseline. A mark lasts until its agent is the `open` row, stops being idle or leaves.
- * `stopped` says whether the user has just interrupted a row's agent.
+ * An interruption applies only until this task ends or the agent keeps working.
  */
-export function trackFinished(seen, rows, { open = null, stopped = () => false } = {}) {
+export function trackFinished(seen, rows, { open = null, interruptions = new Map(), updatedAt, dataRequestId } = {}) {
   const next = new Map(rows.map((row) => {
     const key = finishKey(row);
     const before = seen?.get(key);
     const finished = row.state === 'idle' && row !== open && !!before
-      && (before.finished || (before.state === 'busy' && !stopped(row)));
+      && (before.finished || (before.state === 'busy' && !interruptions.has(key)));
     return [key, { state: row.state, finished }];
   }));
+  // Suppress the transition above before retiring its interruption. A visibility
+  // change can replay cached data, and a read started before Esc can finish later.
+  for (const [key, { at, requestId }] of interruptions) {
+    if (dataRequestId > requestId && (next.get(key)?.state !== 'busy' || updatedAt - at >= INTERRUPTED_MS)) {
+      interruptions.delete(key);
+    }
+  }
   const same = seen?.size === next.size && [...next].every(([key, value]) => {
     const before = seen.get(key);
     return before?.state === value.state && before.finished === value.finished;
@@ -724,7 +740,7 @@ export function ListView({ env, state, refresh, agentsRequestId, setWaitingForLa
   async function sendKey(row, key) {
     const { target, binding: identity } = cards.get(row);
     if (!identity || bindings.get(identity) !== 1 || peerStatus.has(target.id)) return;
-    if (key === 'esc') env.interrupted(target.id);
+    if (key === 'esc') env.interrupted(target, agentsRequestId());
     setBusyKeys((b) => ({ ...b, [identity]: true }));
     const r = await env.api.post('/api/agent/keys', { agent: target, keys: [key] });
     setBusyKeys((b) => {

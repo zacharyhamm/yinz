@@ -6,7 +6,7 @@ import {
 import { createSubmissions, outcomeNotice } from './submission.js';
 import { cardDetail, controlTarget, detailCardRow, detailHash, peerRow, parseHash, entryState, groupHash, validSectionPath } from './app-route.js';
 import { html, render, useState, useEffect, useLayoutEffect, useMemo, useRef, useCallback, useNow, usePoller, usePressed, Loading, paneTitle, cx, FAILED } from './views/ui.js';
-import { groupAgents, isFinished, trackFinished, visibleListCardControl, visibleListPosition, waitingAfter, ListView } from './views/list.js';
+import { finishKey, groupAgents, isFinished, trackFinished, visibleListCardControl, visibleListPosition, waitingAfter, ListView } from './views/list.js';
 import { DetailView } from './views/detail.js';
 import { Inspector } from './views/inspector.js';
 import { StartSheet, takeLeftStart, useSubmitLock } from './views/manage.js';
@@ -83,8 +83,6 @@ const NAME_LENGTH = 60;
 // section page replaces the Agents pages, which find both here when they return.
 let seenAgents = null;
 const interruptions = new Map();
-// An agent that still works this long after Esc went on, so a later end is its own.
-const INTERRUPTED_MS = 10000;
 const documentId = crypto.getRandomValues(new Uint32Array(4)).join('-');
 let lastEntry = null;
 let lastHash = window.location.hash;
@@ -413,13 +411,12 @@ function AgentPages({ route, env }) {
   // Before paint, so an agent that finished never shows Idle first.
   useLayoutEffect(() => {
     if (!data) return;
-    for (const row of agents) {
-      const id = row.ref?.id;
-      if (row.state === 'busy' && listState.updatedAt - interruptions.get(id) >= INTERRUPTED_MS) interruptions.delete(id);
-    }
-    seenAgents = trackFinished(seenAgents, agents, { open: hidden ? null : currentRow, stopped: (row) => interruptions.has(row.ref?.id) });
+    seenAgents = trackFinished(seenAgents, agents, {
+      open: hidden ? null : currentRow, interruptions,
+      updatedAt: listState.updatedAt, dataRequestId: listState.dataRequestId,
+    });
     setSeen(seenAgents);
-  }, [agents, currentRow, hidden]);
+  }, [agents, currentRow, hidden, listState?.dataRequestId]);
   // An implicit preview picks the first openable card, even for duplicate public IDs.
   const storedRow = detail && !detail.bind && (explicit ? currentRow : detailCardRow(agents, detail, session));
   const storedSource = storedRow && peerRow(storedRow, session) && detail.id === storedRow.id
@@ -647,7 +644,7 @@ function App({ initialNotice }) {
     /** Whether this agent's prompt box is on screen. */
     onScreen: (id) => openAgent === id,
     /** Records that the user has just sent Esc to this agent. */
-    interrupted: (id) => interruptions.set(id, Date.now()),
+    interrupted: (ref, requestId) => interruptions.set(finishKey({ ref }), { at: Date.now(), requestId }),
     /** `fallback`: only for an agent that no list has named. */
     named(id, row, { fallback = false } = {}) {
       if (fallback && agentNames.has(id)) return;

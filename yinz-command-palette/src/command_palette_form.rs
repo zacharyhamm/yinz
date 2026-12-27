@@ -95,8 +95,24 @@ impl Field {
             .is_some_and(|options| options.kind == kind)
     }
 
-    fn prompt(&self) -> MdLine {
-        let mut prompt = inline(&self.label);
+    /// Keep the value editable even when the label is wider than the dialog.
+    /// Reserve room for both arrows and a value, or for text and its cursor.
+    fn prompt(&self, width: usize) -> MdLine {
+        let reserve = match &self.value {
+            FieldValue::Choice { options, selected } => {
+                4 + options
+                    .get(*selected)
+                    .map_or(0, |s| terminal_width(s).min(4))
+            },
+            FieldValue::Text(input) => {
+                1 + terminal_width(&take_columns(input.get_text(), 4)).min(3)
+            },
+        };
+        let label_width = width.saturating_sub(reserve + 2);
+        if label_width == 0 {
+            return MdLine::blank();
+        }
+        let mut prompt = clip_line(inline(&self.label), label_width);
         append(&mut prompt, &MdLine::plain(": "));
         prompt
     }
@@ -407,7 +423,7 @@ impl Form {
                 && key.has_only_modifiers(&[KeyModifier::Shift])
                 && let FieldValue::Text(input) = &mut field.value
             {
-                insert_multiline(input, "\n");
+                input.insert_text("\n");
             } else if field.is_kind("key") && !recorded {
                 self.capturing = true;
             } else {
@@ -502,7 +518,7 @@ impl Form {
         let lines = field.is_kind("multiline") || field.is_kind("text");
         if let FieldValue::Text(input) = &mut field.value {
             if lines {
-                insert_multiline(input, text);
+                input.insert_text(text);
             } else {
                 let text = text
                     .strip_suffix("\r\n")
@@ -537,20 +553,24 @@ impl Form {
             return None;
         };
         (!self.capturing).then(|| {
-            viewport(
-                &field.prompt().text,
-                input.get_text(),
-                input.get_cursor_position(),
-                width,
-            )
-            .1
+            // The palette lays out styled labels one character at a time. A joined emoji
+            // can therefore occupy more columns here than in a plain string.
+            let start = terminal_width(&field.prompt(width).text);
+            start
+                + viewport(
+                    "",
+                    input.get_text(),
+                    input.get_cursor_position(),
+                    width.saturating_sub(start),
+                )
+                .1
         })
     }
 
     /// Whether a press at column `x` acts at once instead of starting a text selection.
-    pub(super) fn mouse_control(&self, row: usize, x: usize) -> bool {
+    pub(super) fn mouse_control(&self, row: usize, x: usize, width: usize) -> bool {
         self.fields.get(row).is_some_and(|field| {
-            let start = terminal_width(&field.prompt().text);
+            let start = terminal_width(&field.prompt(width).text);
             match &field.value {
                 FieldValue::Text(_) => x >= start,
                 FieldValue::Choice { .. } => {
@@ -565,16 +585,16 @@ impl Form {
             self.focus(row);
             return self.activate();
         };
-        let prompt = field.prompt().text;
+        let prompt = field.prompt(width).text;
         let start = terminal_width(&prompt);
         let shown = match &field.value {
             FieldValue::Text(input) => {
                 let cursor = column_to_cursor(
-                    &prompt,
+                    "",
                     input.get_text(),
                     self.window_cursor(row, input),
-                    width,
-                    x,
+                    width.saturating_sub(start),
+                    x.saturating_sub(start),
                 );
                 self.focus(row);
                 if x >= start
@@ -583,7 +603,7 @@ impl Form {
                         ..
                     }) = self.fields.get_mut(row)
                 {
-                    input.set_cursor_position(cursor);
+                    input.move_to_position(cursor);
                 }
                 return FormEvent::None;
             },
@@ -614,7 +634,7 @@ impl Form {
 
     fn field_line(&self, row: usize, field: &Field, width: usize) -> MdLine {
         let focused = row == self.selected;
-        let mut line = field.prompt();
+        let mut line = field.prompt(width);
         let start = terminal_width(&line.text);
         match &field.value {
             FieldValue::Text(_) if focused && self.capturing => {
@@ -623,7 +643,8 @@ impl Form {
             FieldValue::Text(input) if focused => {
                 let text = show_breaks(input.get_text());
                 let cursor = self.window_cursor(row, input);
-                line.text = viewport(&line.text, &text, cursor, width).0;
+                line.text
+                    .push_str(&viewport("", &text, cursor, width.saturating_sub(start)).0);
                 dim_breaks(&mut line);
             },
             FieldValue::Text(input) => {
@@ -781,20 +802,4 @@ fn dim_breaks(line: &mut MdLine) {
     for (style, c) in line.styles.iter_mut().zip(line.text.chars()) {
         style.dim |= c == LINE_BREAK;
     }
-}
-
-fn insert_multiline(input: &mut TextInput, text: &str) {
-    let text: String = text
-        .chars()
-        .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
-        .collect();
-    let cursor = input.get_cursor_position();
-    let mut value = input.get_text().to_owned();
-    let byte = value
-        .char_indices()
-        .nth(cursor)
-        .map(|(i, _)| i)
-        .unwrap_or(value.len());
-    value.insert_str(byte, &text);
-    input.replace_text(value, cursor + text.chars().count());
 }

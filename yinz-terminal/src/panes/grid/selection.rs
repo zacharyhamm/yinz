@@ -400,6 +400,14 @@ impl Grid {
 
         let mut position_start = Position::new(position.line.get() as i32, index_start as u16);
         let mut position_end = Position::new(position.line.get() as i32, index_end as u16);
+        // A separator is its own selection even when it touches a soft wrap.
+        if (index_start == 0 || index_end == position_row.width())
+            && position_row.character_at(index_start).is_some_and(|cell| {
+                super::row::is_selection_boundary_character(cell.character, &self.word_separators)
+            })
+        {
+            return Some((position_start, position_end));
+        }
         let mut found_line_start = position_row.starts_line();
 
         while !found_line_start && position_start.column.get() == 0 {

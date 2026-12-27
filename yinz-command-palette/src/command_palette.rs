@@ -583,7 +583,7 @@ impl CommandPalette {
         if let Some(form) = self.frame.form() {
             return layout
                 .form_row_at(form, y)
-                .is_some_and(|row| form.mouse_control(row, x));
+                .is_some_and(|row| form.mouse_control(row, x, layout.content_width()));
         }
         self.frame.text().is_none() && y == layout.input_y && x >= QUERY_PROMPT.len()
     }
@@ -3206,7 +3206,7 @@ impl CommandPalette {
                     layout.content_width(),
                     x,
                 );
-                input.set_cursor_position(cursor);
+                input.move_to_position(cursor);
             }
             return Outcome::None;
         }

@@ -121,6 +121,16 @@ impl TextInput {
         self.cursor_position = pos.min(text_len);
     }
 
+    /// Move the caret for a user action such as a click. As with the arrow
+    /// keys, typing after a move starts a fresh undo group.
+    pub fn move_to_position(&mut self, pos: usize) {
+        let previous = self.cursor_position;
+        self.set_cursor_position(pos);
+        if self.cursor_position != previous {
+            self.break_coalescing();
+        }
+    }
+
     pub fn replace_text(&mut self, text: String, cursor: usize) {
         self.buffer = text;
         self.cursor_position = cursor.min(self.buffer.chars().count());

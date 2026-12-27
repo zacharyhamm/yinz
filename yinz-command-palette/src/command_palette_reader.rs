@@ -64,26 +64,12 @@ impl Find {
     }
 
     pub(super) fn field(&self, width: usize) -> (MdLine, Option<usize>) {
-        if let Some(label) = Self::label(width) {
-            input_line(label, &self.input, "Type to find…", width)
-        } else {
-            let (text, cursor) = viewport(
-                "/",
-                self.input.get_text(),
-                self.input.get_cursor_position(),
-                width,
-            );
-            (MdLine::plain(text), Some(cursor))
-        }
+        input_line(Self::label(width), &self.input, "Type to find…", width)
     }
 
     pub(super) fn place_cursor(&mut self, width: usize, column: usize) {
-        let (prefix, cols) = if let Some(label) = Self::label(width) {
-            (format!("{label}: [ "), width - 2)
-        } else {
-            ("/".into(), width)
-        };
-        self.input.set_cursor_position(column_to_cursor(
+        let (prefix, cols) = input_window(Self::label(width), width);
+        self.input.move_to_position(column_to_cursor(
             &prefix,
             self.input.get_text(),
             self.input.get_cursor_position(),

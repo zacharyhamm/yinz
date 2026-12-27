@@ -403,6 +403,54 @@ fn agent_search_shows_the_cursor_end_of_a_long_unicode_query() {
 }
 
 #[test]
+fn refreshing_agent_actions_never_substitutes_another_button_for_enter() {
+    let mut view = view(2);
+    view.focus = Focus::Action(0);
+    view.update(
+        header(),
+        events(2),
+        vec![action("Resume"), action("Focus")],
+        String::new(),
+    );
+    layout(&mut view, 80, 20);
+    assert_eq!(
+        key(&mut view, BareKey::Enter),
+        Outcome::Activate("Focus".into())
+    );
+    view.update(header(), events(2), vec![action("Resume")], String::new());
+    layout(&mut view, 80, 20);
+    assert_eq!(key(&mut view, BareKey::Enter), Outcome::None);
+}
+
+#[test]
+fn focused_run_search_keeps_the_query_and_click_target_on_small_surfaces() {
+    let mut view = view(1);
+    key(&mut view, BareKey::Char('/'));
+    for (cols, rows) in [(40, 1), (12, 3), (12, 20), (18, 20)] {
+        let mut input = TextInput::new("some long query 界ab".into());
+        let shown = view.layout(
+            CellRect {
+                x: 0,
+                y: 0,
+                cols,
+                rows,
+            },
+            0,
+            &input,
+            &[],
+            false,
+            true,
+        );
+        assert!(shown.lines.len() <= rows);
+        let (x, y) = shown.cursor.expect("editing search needs a caret");
+        assert!(shown.lines[y].text.contains("ab"), "{cols}x{rows}");
+        view.click(&shown, x - 1, y, &mut input);
+        input.insert_char('!');
+        assert_eq!(input.get_text(), "some long query 界a!b");
+    }
+}
+
+#[test]
 fn a_single_available_row_shows_event_content_instead_of_a_separator() {
     let mut view = view(1);
     let shown = layout(&mut view, 30, 1);

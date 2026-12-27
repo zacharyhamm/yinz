@@ -653,6 +653,84 @@ fn a_click_changes_choices_and_places_the_cursor() {
 }
 
 #[test]
+fn multiline_form_pastes_preserve_terminal_breaks_and_undo_history() {
+    for kind in ["multiline", "text"] {
+        let mut palette = setting_page(vec![input(kind, "Value", "", "")]);
+        press(&mut palette, BareKey::Char('a'));
+        palette.insert_text("\rb\r\n界\t\u{1b}");
+        assert_eq!(values(&palette), ["a\nb\n界\t"]);
+        let undo = KeyWithModifier::new(BareKey::Char('z')).with_ctrl_modifier();
+        if kind == "multiline" {
+            palette.handle_key(KeyWithModifier::new(BareKey::Enter).with_shift_modifier());
+            assert_eq!(values(&palette), ["a\nb\n界\t\n"]);
+            palette.handle_key(undo.clone());
+            assert_eq!(values(&palette), ["a\nb\n界\t"]);
+        }
+        palette.handle_key(undo.clone());
+        assert_eq!(values(&palette), ["a"]);
+        palette.handle_key(undo);
+        assert!(!palette.holds_edits());
+    }
+}
+
+#[test]
+fn undo_after_a_mouse_edit_keeps_the_word_typed_before_the_click() {
+    let mut palette = CommandPalette::default();
+    for form in [false, true] {
+        if form {
+            palette = setting_page(vec![Field::text("Name", "")]);
+        }
+        for c in "abc".chars() {
+            key(&mut palette, BareKey::Char(c));
+        }
+        click_on(&mut palette, SURFACE, "bc");
+        key(&mut palette, BareKey::Char('界'));
+        let value = |p: &CommandPalette| {
+            if form {
+                values(p).remove(0)
+            } else {
+                p.query().to_owned()
+            }
+        };
+        assert_eq!(value(&palette), "a界bc");
+        palette.handle_key(KeyWithModifier::new(BareKey::Char('z')).with_ctrl_modifier());
+        assert_eq!(value(&palette), "abc");
+    }
+}
+
+#[test]
+fn short_labels_stay_visible_when_the_field_fits_a_narrow_form() {
+    let mut palette = setting_page(vec![
+        Field::text("A", "x"),
+        Field::choice("B", &["On", "Off"]),
+    ]);
+    let shown = text(&mut palette, surface(12, 20));
+    assert!(shown.contains("B: ‹ On ›"), "{shown}");
+    let shown = text(&mut palette, surface(8, 20));
+    assert!(shown.contains("A: x"), "{shown}");
+}
+
+#[test]
+fn a_long_field_label_leaves_the_value_and_both_arrows_clickable() {
+    let narrow = surface(24, 20);
+    let label = "**Long field label with wide characters 界界**";
+    let mut palette = setting_page(vec![
+        Field::text(label, "abc"),
+        Field::choice(label, &["On", "Off"]),
+    ]);
+    let shown = text(&mut palette, narrow);
+    assert!(shown.contains("…: abc"), "{shown}");
+    assert!(shown.contains("…: ‹ On ›"), "{shown}");
+    click_on(&mut palette, narrow, "bc");
+    key(&mut palette, BareKey::Char('!'));
+    assert_eq!(values(&palette)[0], "a!bc");
+    click_on(&mut palette, narrow, "›");
+    assert_eq!(values(&palette)[1], "Off");
+    click_on(&mut palette, narrow, "‹");
+    assert_eq!(values(&palette)[1], "On");
+}
+
+#[test]
 fn the_wheel_moves_through_form_rows_and_scrolls_a_long_question() {
     let mut palette = setting_page(vec![Field::choice("Mode", &["On", "Off"])]);
     for row in [1, 2, 3, 3] {
@@ -1052,4 +1130,12 @@ fn a_refused_form_does_not_repeat_its_title() {
     palette.set_execution_error(&label, "The file is read-only".into(), request());
     let shown = text(&mut palette, SURFACE);
     assert!(shown.contains("Save: The file is read-only"), "{shown}");
+}
+
+#[test]
+fn a_joined_emoji_label_uses_the_drawn_columns_for_mouse_placement() {
+    let mut palette = setting_page(vec![Field::text("👩‍💻 long label", "abcd")]);
+    click_on(&mut palette, SURFACE, "abcd");
+    key(&mut palette, BareKey::Char('!'));
+    assert_eq!(values(&palette), ["!abcd"]);
 }

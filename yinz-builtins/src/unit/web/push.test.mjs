@@ -7,7 +7,15 @@ function fixture() {
   const calls = [];
   const subscription = { endpoint: 'https://web.push.apple.com/test', toJSON() { return { endpoint: this.endpoint, keys: {} }; }, async unsubscribe() { calls.push('unsubscribe'); } };
   let current = null;
-  const worker = { pushManager: { async getSubscription() { return current; }, async subscribe(options) { calls.push(['subscribe', options]); current = subscription; return current; } } };
+  const worker = { pushManager: {
+    async getSubscription() { return current; },
+    async subscribe(options) {
+      calls.push(['subscribe', options]);
+      subscription.options = { applicationServerKey: options.applicationServerKey.buffer };
+      current = subscription;
+      return current;
+    },
+  } };
   const win = { isSecureContext: true, PushManager: {}, matchMedia: () => ({ matches: true }), Notification: { permission: 'granted', requestPermission() { calls.push('permission'); return Promise.resolve('granted'); } } };
   const nav = { userAgent: 'iPhone', standalone: true, serviceWorker: { ready: Promise.resolve(worker) } };
   const api = { async get() { calls.push('get'); return { ok: true, data: { public_key: 'BAUG' } }; }, async post(path, body) { calls.push(['save', path, body]); return { ok: true }; } };
@@ -45,6 +53,20 @@ test('denied permission and failed server registration are shown as failures', a
   await assert.rejects(createPush(f).enable(), /Could not save/);
 });
 
+test('a browser subscription for a different server key stays off until explicitly re-enabled', async () => {
+  const f = fixture();
+  const push = createPush(f);
+  await push.enable();
+  f.api.get = async () => ({ ok: true, data: { public_key: 'BwgJ' } });
+  f.calls.length = 0;
+  assert.equal(await push.sync(), false);
+  assert.deepEqual(f.calls, []);
+  await push.enable();
+  assert.equal(f.calls[1], 'unsubscribe');
+  assert.deepEqual([...f.calls[2][1].applicationServerKey], [7, 8, 9]);
+  assert.equal(await push.sync(), true);
+});
+
 test('reading browser Push status leaves permission and server ownership alone', async () => {
   const f = fixture();
   let registrations = 0;
@@ -65,7 +87,10 @@ test('service worker displays every push and focuses an existing app on notifica
   const handlers = {};
   const displayed = [];
   const opened = [];
-  const client = { url: 'https://yinz.test/#/', async navigate(url) { opened.push(url); }, async focus() { opened.push('focus'); } };
+  const client = {
+    url: 'https://yinz.test/#/',
+    async navigate(url) { opened.push(url); return { async focus() { opened.push('focus'); } }; },
+  };
   const self = {
     addEventListener: (type, handler) => { handlers[type] = handler; },
     registration: { async showNotification(title, options) { displayed.push({ title, options }); } },
@@ -81,7 +106,14 @@ test('service worker displays every push and focuses an existing app on notifica
   handlers.push({ data: { json() { throw new Error('invalid'); } }, waitUntil: (promise) => { waiting = promise; } });
   await waiting;
   assert.equal(displayed[1].title, 'Yinz');
+  handlers.push({ data: { json: () => null }, waitUntil: (promise) => { waiting = promise; } });
+  await waiting;
+  assert.equal(displayed[2].title, 'Yinz');
   handlers.notificationclick({ notification: { close() { opened.push('close'); } }, waitUntil: (promise) => { waiting = promise; } });
   await waiting;
   assert.deepEqual(opened, ['close', '/', 'focus']);
+  client.navigate = async () => { throw new Error('window closed'); };
+  handlers.notificationclick({ notification: { close() {} }, waitUntil: (promise) => { waiting = promise; } });
+  await waiting;
+  assert.deepEqual(opened, ['close', '/', 'focus', '/']);
 });

@@ -364,6 +364,9 @@ fn another_clients_group_keeps_the_overlay_open() {
     overlay.event(marked(2), true, [rename()]);
     let other: &[Marked<'_>] = &[(10, &[(2, 0)]), (11, &[])];
     overlay.event(manifest(Some(0), &[other]), true, [rename()]);
+    for key in ["b", "l", "r", "s", "f", "e", "c"] {
+        overlay.press(key, []);
+    }
     assert!(overlay
         .render(20, 60)
         .contains(&Text::new(OTHER_CLIENT).color_all(2).serialize()));
@@ -382,6 +385,24 @@ fn another_clients_group_keeps_the_overlay_open() {
         );
         overlay.assert_closed();
     }
+}
+
+#[test]
+fn side_keys_wait_for_the_overlays_current_tab() {
+    let mut overlay = Overlay::open();
+    let group: &[Marked<'_>] = &[(10, &[(1, 0)])];
+    overlay.event(manifest(Some(1), &[group, &[]]), true, [rename()]);
+    overlay.event(manifest(None, &[group, &[]]), true, []);
+    overlay.press("l", []);
+    overlay.press("r", []);
+    overlay.event(manifest(Some(0), &[group, &[]]), true, []);
+    overlay.press(
+        "r",
+        [
+            PluginCommand::BreakPanesToTabWithIndex(terminals(&[10]), TabPosition::new(1), true),
+            PluginCommand::CloseSelf,
+        ],
+    );
 }
 
 #[test]

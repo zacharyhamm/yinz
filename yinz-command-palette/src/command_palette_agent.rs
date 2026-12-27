@@ -415,11 +415,12 @@ impl AgentView {
             .filter(|a| a.id != "history-prompt")
             .collect();
         if let Focus::Action(index) = self.focus {
+            // A refresh can remove the focused button. Don't let the next
+            // Enter invoke a different action in its place.
             self.focus = self
                 .actions
                 .get(index)
                 .and_then(|old| actions.iter().position(|new| new.id == old.id))
-                .or_else(|| (!actions.is_empty()).then_some(0))
                 .map(Focus::Action)
                 .unwrap_or(Focus::Search);
         } else if self.focus == Focus::Prompt && !self.prompt_available {
@@ -765,11 +766,13 @@ impl AgentView {
                 self.focus = Focus::Search;
                 self.search_expanded = true;
                 if let Some(widget) = widget {
-                    input.set_cursor_position(yinz_types::text_input::viewport::column_to_cursor(
-                        "Search: [ ",
+                    let width = widget.rect.cols;
+                    let (prefix, cols) = input_window(search_label(width), width);
+                    input.move_to_position(column_to_cursor(
+                        &prefix,
                         input.get_text(),
                         input.get_cursor_position(),
-                        widget.rect.cols.saturating_sub(2),
+                        cols,
                         column.saturating_sub(widget.rect.x),
                     ));
                 }
@@ -819,7 +822,8 @@ impl AgentView {
         let width = inner.saturating_sub(padding * 2);
         let reader = self.reader.is_some();
         let footer = usize::from(has_footer(height));
-        let search_rows = usize::from(!reader && height >= 4);
+        let editing_search = self.focus == Focus::Search && self.search_expanded;
+        let search_rows = usize::from(!reader && (height >= 4 || (height > 0 && editing_search)));
         // Never type into a hidden composer, even when the window shrinks.
         let show_prompt = !reader && (height >= 5 || (height > 0 && self.focus == Focus::Prompt));
         let prompt =
@@ -1026,7 +1030,7 @@ impl AgentView {
             let focused = self.focus == Focus::Search;
             let row = layout.lines.len();
             let (line, cursor) = if self.search_expanded {
-                input_line("Search", input, "Search this run…", width)
+                input_line(search_label(width), input, "Search this run…", width)
             } else {
                 (MdLine::plain("[ Search ]"), None)
             };
@@ -1247,22 +1251,33 @@ pub(super) fn padding(inner: usize) -> usize {
     usize::from(inner >= 6)
 }
 
+fn search_label(width: usize) -> Option<&'static str> {
+    (width >= 16).then_some("Search")
+}
+
+/// Both search fields drop the frame on narrow screens. Use the same
+/// viewport when placing the cursor by mouse as when drawing it.
+fn input_window(label: Option<&str>, width: usize) -> (String, usize) {
+    match label {
+        Some(label) => (format!("{label}: [ "), width.saturating_sub(2)),
+        None => ("/".into(), width),
+    }
+}
+
 fn input_line(
-    label: &str,
+    label: Option<&str>,
     input: &TextInput,
     placeholder: &str,
     width: usize,
 ) -> (MdLine, Option<usize>) {
-    let prefix = format!("{label}: [ ");
+    let (prefix, cols) = input_window(label, width);
     // One char for one char, so the cursor's char index still holds.
     let visible = form::show_breaks(input.get_text());
-    let (text, cursor) = viewport(
-        &prefix,
-        &visible,
-        input.get_cursor_position(),
-        width.saturating_sub(2),
-    );
+    let (text, cursor) = viewport(&prefix, &visible, input.get_cursor_position(), cols);
     let mut line = MdLine::plain(text);
+    if label.is_none() {
+        return (line, Some(cursor));
+    }
     if input.is_empty() {
         let room = width.saturating_sub(2 + line.text.width());
         append(&mut line, &dim(take_columns(placeholder, room)));

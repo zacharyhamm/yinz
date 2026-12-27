@@ -4,70 +4,11 @@ use crate::panes::terminal_character::TerminalCharacter;
 use crate::panes::{Grid, Row};
 use std::borrow::Cow;
 use std::collections::VecDeque;
-use std::fmt::Debug;
 use yinz_types::input::actions::SearchDirection;
 use yinz_types::position::Position;
 
-// If char is neither alphanumeric nor an underscore do we consider it a word-boundary
-fn is_word_boundary(x: &Option<char>) -> bool {
-    x.is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_')
-}
-
-#[derive(Debug)]
-enum SearchSource<'a> {
-    Main(&'a Row),
-    Tail(&'a Row),
-}
-
-impl<'a> SearchSource<'a> {
-    /// Returns true, if a new source was found, false otherwise (reached the end of the tail).
-    /// If we are in the middle of a line, nothing will be changed.
-    /// Only, when we have to switch to a new line, will the source update itself,
-    /// as well as the corresponding indices.
-    fn get_next_source(
-        &mut self,
-        ridx: &mut usize,
-        hidx: &mut usize,
-        tailit: &mut std::slice::Iter<&'a Row>,
-        start: &Option<Position>,
-    ) -> bool {
-        loop {
-            let (SearchSource::Main(row) | SearchSource::Tail(row)) = self;
-            if *hidx < row.columns.len() {
-                return true;
-            }
-            if matches!(self, SearchSource::Main(_)) && start.is_none() {
-                return false;
-            }
-            let Some(next_row) = tailit.next() else {
-                return false;
-            };
-            *ridx += 1;
-            *hidx = 0;
-            *self = SearchSource::Tail(next_row);
-        }
-    }
-
-    // Get the char at hidx and, if existing, the following char as well
-    fn get_next_two_chars(&self, hidx: usize, whole_word_search: bool) -> (char, Option<char>) {
-        // Get the current haystack character
-        let haystack_char = match self {
-            SearchSource::Main(row) => row.columns[hidx].character,
-            SearchSource::Tail(tail) => tail.columns[hidx].character,
-        };
-
-        // Get the next haystack character (relevant for whole-word search only)
-        let next_haystack_char = if whole_word_search {
-            // Everything (incl. end of line) that is not [a-zA-Z0-9_] is considered a word boundary
-            match self {
-                SearchSource::Main(row) => row.columns.get(hidx + 1).map(|c| c.character),
-                SearchSource::Tail(tail) => tail.columns.get(hidx + 1).map(|c| c.character),
-            }
-        } else {
-            None // Doesn't get used, when not doing whole-word search
-        };
-        (haystack_char, next_haystack_char)
-    }
+fn is_word_boundary(c: Option<char>) -> bool {
+    c.is_none_or(|c| !c.is_alphanumeric() && c != '_')
 }
 
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
@@ -131,191 +72,134 @@ impl SearchResult {
         self.wrap_search || self.whole_word_only || self.case_insensitive
     }
 
-    fn check_if_haystack_char_matches_needle(
-        &self,
-        nidx: usize,
-        needle_char: char,
-        haystack_char: char,
-        prev_haystack_char: Option<char>,
-    ) -> bool {
-        let mut chars_match = if self.case_insensitive {
-            // Case insensitive search
-            // Currently only ascii, as this whole search-function is very sub-optimal anyways
-            haystack_char.eq_ignore_ascii_case(&needle_char)
-        } else {
-            // Case sensitive search
-            haystack_char == needle_char
-        };
-
-        // Whole-word search
-        // It's a match only, if the first haystack char that is _not_ a hit, is a word-boundary
-        if chars_match
-            && self.whole_word_only
-            && nidx == 0
-            && !is_word_boundary(&prev_haystack_char)
-        {
-            // Start of the match is not a word boundary, so this is not a hit
-            chars_match = false;
+    fn matches(&self, a: char, b: char) -> bool {
+        if a == b || !self.case_insensitive {
+            return a == b;
         }
-
-        chars_match
+        if a.is_ascii() && b.is_ascii() {
+            return a.eq_ignore_ascii_case(&b);
+        }
+        // Fold per cell so a Unicode case variant keeps its original terminal coordinates.
+        unicase::eq(a.encode_utf8(&mut [0; 4]), b.encode_utf8(&mut [0; 4]))
     }
 
-    /// Search a row and its tail.
-    /// The tail are all the non-canonical lines below `row`, with `row` not necessarily being canonical itself.
-    pub(crate) fn search_row(
+    /// Find matches starting on one display row. Rows outside the viewport are nearest first.
+    /// A soft wrap is neither a word boundary nor a reason to stop matching.
+    pub(super) fn search_row<'a>(
         &self,
-        mut ridx: usize,
-        row: &Row,
-        tail: &[&Row],
+        ridx: usize,
+        viewport: &'a VecDeque<Row>,
+        rows_above: impl Iterator<Item = &'a Row>,
+        rows_below: impl Iterator<Item = &'a Row> + Clone,
         grid_width: usize,
+        visible_rows: usize,
     ) -> Vec<Selection> {
         let mut res = Vec::new();
+        let row = &viewport[ridx];
         if self.needle.is_empty() || row.columns.is_empty() {
             return res;
         }
 
-        // The haystack is each cell's base character, so drop from the needle the code points
-        // the grid attaches to a cell (combining marks, joiners, variation selectors): copied
-        // text then finds the cells it was copied from.
+        // Match base characters, so a copied string with combining marks still finds its cells.
         let needle: Vec<char> = self
             .needle
             .chars()
             .filter(|c| !attaches_to_preceding_cell(*c))
             .collect();
-        if needle.is_empty() {
+        let Some((&first, rest)) = needle.split_first() else {
             return res;
+        };
+
+        // A repainted alternate screen can still store cells past the new margin.
+        // Only a cut edge breaks a wrap. Scrollback keeps its full logical rows,
+        // and a wide character alone in a one-column pane occupies its own row.
+        let search_cells = |row: &'a Row, visible: bool| {
+            if !visible || (grid_width == 1 && row.columns.len() == 1) {
+                return (row.columns.iter(), false);
+            }
+            let (shown, _) = row.cells_within(grid_width);
+            (row.columns.range(..shown), row.is_cut_within(grid_width))
+        };
+        let mut previous = None;
+        if self.whole_word_only && !row.starts_line() {
+            for (distance, above) in viewport.range(..ridx).rev().chain(rows_above).enumerate() {
+                let (mut cells, cut) = search_cells(above, distance < ridx);
+                if cut {
+                    break;
+                }
+                previous = cells.next_back().map(|cell| cell.character);
+                if previous.is_some() || above.starts_line() {
+                    break;
+                }
+            }
         }
-        let mut tailit = tail.iter();
-        let mut source = SearchSource::Main(row); // Where we currently get the haystack-characters from
-        let orig_ridx = ridx;
-        let mut start = None; // If we find a hit, this is where it starts
-        let mut nidx = 0; // Needle index
-        let mut hidx = 0; // Haystack index
-        let mut prev_haystack_char: Option<char> = None;
-        loop {
-            // Get the current and next haystack character
-            let (mut haystack_char, next_haystack_char) =
-                source.get_next_two_chars(hidx, self.whole_word_only);
-
-            // Get current needle character
-            let needle_char = needle[nidx];
-
-            // Check if needle and haystack match (with search-options)
-            let chars_match = self.check_if_haystack_char_matches_needle(
-                nidx,
-                needle_char,
-                haystack_char,
-                prev_haystack_char,
-            );
-
-            if chars_match {
-                // If the needle is only 1 long, the next `if` could also happen, so we are not merging it into one big if-else
-                if nidx == 0 {
-                    start = Some(Position::new(ridx as i32, hidx as u16));
+        let (mut starts, cut) = search_cells(row, true);
+        let tail = viewport
+            .range(ridx + 1..visible_rows)
+            .chain(rows_below)
+            .enumerate()
+            .scan(cut, |previous_cut, (offset, row)| {
+                if *previous_cut || row.starts_line() {
+                    return None;
                 }
-                if nidx == needle.len() - 1 {
-                    let mut end_found = true;
-                    // If we search whole-word-only, the next non-needle char needs to be a word-boundary,
-                    // otherwise its not a hit (e.g. some occurrence inside a longer word).
-                    if self.whole_word_only && !is_word_boundary(&next_haystack_char) {
-                        // The end of the match is not a word boundary, so this is not a hit!
-                        // We have to jump back from where we started (plus one char)
-                        nidx = 0;
-                        ridx = start.unwrap().line() as usize;
-                        hidx = start.unwrap().column(); // Will be incremented below
-                        if start.unwrap().line() as usize == orig_ridx {
-                            source = SearchSource::Main(row);
-                            tailit = tail.iter();
-                            haystack_char = row.columns[hidx].character; // so that prev_char gets set correctly
-                        } else {
-                            // The -1 comes from the main row
-                            let tail_idx = start.unwrap().line() as usize - orig_ridx - 1;
-                            // We have to reset the tail-iterator as well.
-                            tailit = tail[tail_idx..].iter();
-                            let trow = tailit.next().unwrap();
-                            haystack_char = trow.columns[hidx].character; // so that prev_char gets set correctly
-                            source = SearchSource::Tail(trow);
-                        }
-                        start = None;
-                        end_found = false;
-                    }
-                    if end_found {
-                        let mut selection = Selection::default();
-                        selection.start(start.take().unwrap());
-                        selection.end(Position::new(ridx as i32, (hidx + 1) as u16));
-                        res.push(selection);
-                        nidx = 0;
-                        if matches!(source, SearchSource::Tail(..)) {
-                            // When searching the tail, we can only find one additional selection, so stopping here
-                            break;
-                        }
-                    }
-                } else {
-                    nidx += 1;
-                }
-            } else {
-                // Retry immediately after the failed start: the matched prefix can contain
-                // another start ("aab" in "aaab"), even when the mismatch is in a wrapped row.
-                if let Some(failed_start) = start.take() {
-                    ridx = orig_ridx;
-                    hidx = failed_start.column();
-                    source = SearchSource::Main(row);
-                    tailit = tail.iter();
-                    haystack_char = row.columns[hidx].character;
-                }
-                nidx = 0;
+                let (cells, cut) = search_cells(row, ridx + 1 + offset < visible_rows);
+                *previous_cut = cut;
+                Some(cells)
+            });
+        let mut column = 0;
+        let mut resume = 0;
+        // Probe each possible start independently. A failed prefix can itself contain a hit.
+        'starts: while let Some(cell) = starts.next() {
+            let start = column;
+            column += cell.width();
+            let before = previous.replace(cell.character);
+            if start < resume
+                || !self.matches(cell.character, first)
+                || (self.whole_word_only && !is_word_boundary(before))
+            {
+                continue;
             }
 
-            hidx += 1;
-            prev_haystack_char = Some(haystack_char);
-            // We might need to switch to a new line in the tail
-            if !source.get_next_source(&mut ridx, &mut hidx, &mut tailit, &start) {
+            let mut following = tail.clone();
+            let mut cells = starts.clone();
+            let mut end_line = ridx;
+            let mut end = column;
+            for &expected in rest {
+                while cells.len() == 0 {
+                    let Some(next) = following.next() else {
+                        break 'starts;
+                    };
+                    cells = next;
+                    end_line += 1;
+                    end = 0;
+                }
+                let Some(next) = cells.next() else {
+                    break 'starts;
+                };
+                if !self.matches(next.character, expected) {
+                    continue 'starts;
+                }
+                // Only stored rows below the viewport need reflow.
+                if end_line >= visible_rows && end > 0 && end + next.width() > grid_width {
+                    end_line += 1;
+                    end = 0;
+                }
+                end += next.width();
+            }
+            if self.whole_word_only {
+                let after = cells.next().or_else(|| following.flatten().next());
+                if !is_word_boundary(after.map(|c| c.character)) {
+                    continue;
+                }
+            }
+            let mut selection = Selection::default();
+            selection.start(Position::new(ridx as i32, start as u16));
+            selection.end(Position::new(end_line as i32, end as u16));
+            res.push(selection);
+            if end_line != ridx {
                 break;
             }
-        }
-
-        // Matching uses character indexes; selections use terminal columns. The tail may
-        // also not have been wrapped yet (when coming from lines_below), so a position can
-        // sit past the grid width on its row. Both are settled in one pass that wraps the
-        // way `Row::split_to_rows_of_length` does, measured against the grid width rather
-        // than the main row: a wide character that did not fit leaves the main row short of
-        // the grid width, and a tail row is wrapped by the grid, not by the row above it.
-        let mut source_line = None;
-        let mut character_index = 0;
-        let mut line_offset = 0;
-        let mut column = 0;
-        for s in res.iter_mut() {
-            for position in [&mut s.start, &mut s.end] {
-                let position_line = position.line() as usize;
-                let source_row = if position_line == orig_ridx {
-                    row
-                } else {
-                    tail[position_line - orig_ridx - 1]
-                };
-                if source_line != Some(position_line) {
-                    source_line = Some(position_line);
-                    character_index = 0;
-                    line_offset = 0;
-                    column = 0;
-                }
-                for character in source_row
-                    .columns
-                    .iter()
-                    .skip(character_index)
-                    .take(position.column() - character_index)
-                {
-                    let width = character.width();
-                    if grid_width > 0 && column + width > grid_width {
-                        line_offset += 1;
-                        column = 0;
-                    }
-                    column += width;
-                }
-                character_index = position.column();
-                position.change_line(position.line.get() + line_offset);
-                position.change_column(column);
-            }
+            resume = end;
         }
         res
     }
@@ -355,76 +239,45 @@ impl SearchResult {
         }
     }
 
-    pub(crate) fn move_down(
+    /// Move existing highlights with the text, then search the newly exposed row.
+    pub(crate) fn scroll<'a>(
         &mut self,
-        amount: usize,
-        viewport: &VecDeque<Row>,
-        grid_height: usize,
+        direction: SearchDirection,
+        viewport: &'a VecDeque<Row>,
+        rows_above: impl Iterator<Item = &'a Row>,
+        rows_below: impl Iterator<Item = &'a Row> + Clone,
         grid_width: usize,
     ) -> bool {
-        let mut found_something = false;
-        self.selections
-            .iter_mut()
-            .chain(self.active.iter_mut())
-            .for_each(|x| x.move_down(amount));
-
-        // Throw out all search-results outside of the new viewport
-        self.adjust_selections_to_moved_viewport(grid_height);
-
-        // Search the new line for our needle
-        if !self.needle.is_empty()
-            && let Some(row) = viewport.front()
-        {
-            let mut tail = Vec::new();
-            loop {
-                let tail_idx = 1 + tail.len();
-                if tail_idx < viewport.len() && !viewport[tail_idx].starts_line() {
-                    tail.push(&viewport[tail_idx]);
-                } else {
-                    break;
-                }
-            }
-            let selections = self.search_row(0, row, &tail, grid_width);
-            for selection in selections.iter().rev() {
-                self.selections.insert(0, *selection);
-                found_something = true;
+        for selection in self.selections.iter_mut().chain(self.active.iter_mut()) {
+            match direction {
+                SearchDirection::Up => selection.move_down(1),
+                SearchDirection::Down => selection.move_up(1),
             }
         }
-        found_something
-    }
-
-    /// `rows_below` are the rows after the viewport, top first.
-    pub(crate) fn move_up<'a>(
-        &mut self,
-        amount: usize,
-        viewport: &VecDeque<Row>,
-        rows_below: impl Iterator<Item = &'a Row>,
-        grid_height: usize,
-        grid_width: usize,
-    ) -> bool {
-        let mut found_something = false;
-        self.selections
-            .iter_mut()
-            .chain(self.active.iter_mut())
-            .for_each(|x| x.move_up(amount));
-        // Throw out all search-results outside of the new viewport
-        self.adjust_selections_to_moved_viewport(grid_height);
-
-        // Search the new line for our needle
-        if !self.needle.is_empty()
-            && let Some(row) = viewport.back()
-        {
-            let tail: Vec<&Row> = rows_below.take_while(|r| !r.starts_line()).collect();
-            let selections = self.search_row(viewport.len() - 1, row, &tail, grid_width);
-            for selection in selections {
-                // We are only interested in results that start in the this new row
-                if selection.start.line() as usize == viewport.len() - 1 {
-                    self.selections.push(selection);
-                    found_something = true;
-                }
-            }
+        self.adjust_selections_to_moved_viewport(viewport.len());
+        if self.needle.is_empty() || viewport.is_empty() {
+            return false;
         }
-        found_something
+        let ridx = match direction {
+            SearchDirection::Up => 0,
+            SearchDirection::Down => viewport.len() - 1,
+        };
+        let found = self.search_row(
+            ridx,
+            viewport,
+            rows_above,
+            rows_below,
+            grid_width,
+            viewport.len(),
+        );
+        if found.is_empty() {
+            return false;
+        }
+        match direction {
+            SearchDirection::Up => drop(self.selections.splice(..0, found)),
+            SearchDirection::Down => self.selections.extend(found),
+        }
+        true
     }
 
     fn adjust_selections_to_moved_viewport(&mut self, grid_height: usize) {
@@ -454,10 +307,8 @@ impl Grid {
     }
 
     fn clear_search_highlights(&mut self) {
-        // Clearing all previous highlights
-        for res in self.search_results.selections.drain(..) {
-            self.output_buffer
-                .update_lines(res.start.line() as usize, res.end.line() as usize);
+        while let Some(selection) = self.search_results.selections.pop() {
+            self.invalidate_search_highlight(&selection);
         }
     }
 
@@ -483,31 +334,6 @@ impl Grid {
         self.is_scrolled = true;
     }
 
-    pub fn search_viewport(&mut self) {
-        for ridx in 0..self.viewport.len() {
-            let row = &self.viewport[ridx];
-            let mut tail = Vec::new();
-            loop {
-                let tail_idx = ridx + tail.len() + 1;
-                if tail_idx < self.viewport.len() && !self.viewport[tail_idx].starts_line() {
-                    tail.push(&self.viewport[tail_idx]);
-                } else {
-                    break;
-                }
-            }
-            let selections = self.search_results.search_row(ridx, row, &tail, self.width);
-            for sel in &selections {
-                // Cast works because we can' be negative here
-                self.output_buffer
-                    .update_lines(sel.start.line() as usize, sel.end.line() as usize);
-            }
-
-            for selection in selections {
-                self.search_results.selections.push(selection);
-            }
-        }
-    }
-
     pub fn toggle_search_case_sensitivity(&mut self) {
         self.search_results.case_insensitive = !self.search_results.case_insensitive;
         self.clear_search_highlights();
@@ -530,149 +356,90 @@ impl Grid {
     }
 
     fn search_scrollbuffer(&mut self, dir: SearchDirection) {
-        let first_sel = self.search_results.selections.first();
-        let last_sel = self.search_results.selections.last();
-
-        let search_viewport_for_the_first_time =
-            self.search_results.active.is_none() && !self.search_results.selections.is_empty();
-
-        // We are not at the end yet, so we can iterate to the next search-result within the current viewport
-        let search_viewport_again = !self.search_results.selections.is_empty()
-            && self.search_results.active.is_some()
-            && match dir {
-                SearchDirection::Up => self.search_results.active.as_ref() != first_sel,
-                SearchDirection::Down => self.search_results.active.as_ref() != last_sel,
-            };
-
-        if search_viewport_for_the_first_time || search_viewport_again {
-            // We can stay in the viewport and just move the active selection
-            self.search_viewport_again(search_viewport_for_the_first_time, dir);
+        let previous_active = self.search_results.active;
+        let was_scrolled = self.is_scrolled;
+        if self.search_viewport_again(dir)
+            || self.search_viewport_move(dir)
+            || (self.search_results.wrap_search && self.search_viewport_wrap(dir))
+        {
+            self.reveal_active_match();
         } else {
-            // Need to move the viewport
-            let found_something = self.search_viewport_move(dir);
-
-            // We haven't found anything, but we are allowed to wrap around
-            if !found_something && self.search_results.wrap_search {
-                self.search_viewport_wrap(dir);
-            }
+            // Scrolling back restores the text, but can drop the active match or
+            // clear the scroll flag when the original viewport was at the bottom.
+            self.search_results.active = previous_active;
+            self.is_scrolled = was_scrolled;
         }
     }
 
-    fn search_viewport_again(
-        &mut self,
-        search_viewport_for_the_first_time: bool,
-        dir: SearchDirection,
-    ) {
-        let new_active = match dir {
-            SearchDirection::Up => self.search_results.selections.last().cloned().unwrap(),
-            SearchDirection::Down => self.search_results.selections.first().cloned().unwrap(),
+    fn search_viewport_again(&mut self, dir: SearchDirection) -> bool {
+        let edge = match dir {
+            SearchDirection::Up => self.search_results.selections.first(),
+            SearchDirection::Down => self.search_results.selections.last(),
         };
-        // We can stay in the viewport and just move the active selection
-        let active_idx = self.search_results.active.get_or_insert(new_active);
-        self.output_buffer.update_lines(
-            active_idx.start.line() as usize,
-            active_idx.end.line() as usize,
-        );
-        if !search_viewport_for_the_first_time {
-            match dir {
-                SearchDirection::Up => self.search_results.move_active_selection_to_prev(),
-                SearchDirection::Down => self.search_results.move_active_selection_to_next(),
-            };
-            if let Some(new_active) = self.search_results.active {
-                self.output_buffer.update_lines(
-                    new_active.start.line() as usize,
-                    new_active.end.line() as usize,
-                );
+        if edge.is_none() || self.search_results.active.as_ref() == edge {
+            return false;
+        }
+        if let Some(active) = self.search_results.active {
+            self.invalidate_search_highlight(&active);
+        }
+        match dir {
+            SearchDirection::Up => self.search_results.move_active_selection_to_prev(),
+            SearchDirection::Down => self.search_results.move_active_selection_to_next(),
+        }
+        if let Some(active) = self.search_results.active {
+            self.invalidate_search_highlight(&active);
+        }
+        self.search_results.active.is_some()
+    }
+
+    fn reveal_active_match(&mut self) {
+        // A match can begin on screen and continue below it. Reveal as much as fits while
+        // keeping the start on screen. Scrolling moves the active highlight along with it.
+        if let Some(active) = self.search_results.active {
+            let hidden = (active.end.line() as usize + 1).saturating_sub(self.height);
+            let rows = hidden.min(active.start.line() as usize);
+            if rows > 0 {
+                self.scroll_down_rows(rows, false);
             }
         }
     }
 
     fn search_viewport_move(&mut self, dir: SearchDirection) -> bool {
-        // We need to move the viewport
-        // We might loose the current selection, if we can't find anything
-        let current_active_selection = self.search_results.active;
         // Scroll row by row until a row brings a match or the scrollback ends, in one run so a
         // long line is split once.
         let scrolled = match dir {
             SearchDirection::Up => self.scroll_up_rows(usize::MAX, true),
             SearchDirection::Down => self.scroll_down_rows(usize::MAX, true),
         };
-        let found_something = scrolled.found_search_match;
-
-        if found_something {
-            self.search_adjust_to_new_selection(dir);
-        } else {
-            // We didn't find something, so we scroll back to the start
-            match dir {
-                SearchDirection::Up => self.scroll_down_rows(scrolled.steps, false),
-                SearchDirection::Down => self.scroll_up_rows(scrolled.steps, false),
-            };
-            self.search_results.active = current_active_selection;
+        if scrolled.found_search_match && self.search_viewport_again(dir) {
+            return true;
         }
-        found_something
-    }
-
-    fn search_adjust_to_new_selection(&mut self, dir: SearchDirection) {
         match dir {
-            SearchDirection::Up => {
-                self.search_results.move_active_selection_to_prev();
-            },
-            SearchDirection::Down => {
-                // We may need to scroll a bit further, because we are at the beginning of the
-                // search result, but the end might be invisible
-                if let Some(last) = self.search_results.selections.last() {
-                    let distance = (last.end.line() - last.start.line()) as usize;
-                    if distance < self.height {
-                        self.scroll_down_rows(distance, false);
-                    }
-                }
-                self.search_results.move_active_selection_to_next();
-            },
-        }
-        self.output_buffer.update_all_lines();
+            SearchDirection::Up => self.scroll_down_rows(scrolled.steps, false),
+            SearchDirection::Down => self.scroll_up_rows(scrolled.steps, false),
+        };
+        false
     }
 
-    fn search_viewport_wrap(&mut self, dir: SearchDirection) {
-        // We might loose the current selection, if we can't find anything
-        let current_active_selection = self.search_results.active;
-        // UP
-        // Go to the opposite end (bottom when searching up and top when searching down)
+    fn search_viewport_wrap(&mut self, dir: SearchDirection) -> bool {
         let rows = self.move_viewport_to_opposite_end(dir);
-
-        // We are at the bottom or top. Maybe we found already something there
-        // If not, scroll back again, until we find something
-        let mut found_something = match dir {
-            SearchDirection::Up => self.search_results.selections.last().is_some(),
-            SearchDirection::Down => !self.search_results.selections.is_empty(),
-        };
-
-        // We didn't find anything at the opposing end of the scrollbuffer, so we scroll back until we find something
-        if !found_something {
-            // Up to rows + 1 rows, stopping at the first that brings a match.
-            let rows = rows.saturating_add(1);
-            found_something = match dir {
+        if self.search_results.selections.is_empty() {
+            // The original viewport has already been searched. A miss must stop there.
+            match dir {
                 SearchDirection::Up => self.scroll_up_rows(rows, true),
                 SearchDirection::Down => self.scroll_down_rows(rows, true),
-            }
-            .found_search_match;
-        }
-        if found_something {
-            self.search_results.active = match dir {
-                SearchDirection::Up => self.search_results.selections.last().cloned(),
-                SearchDirection::Down => {
-                    // We need to scroll until the found item is at the top
-                    if let Some(first) = self.search_results.selections.first() {
-                        let rows = usize::try_from(first.start.line()).unwrap_or_default();
-                        self.scroll_down_rows(rows, false);
-                    }
-                    self.search_results.selections.first().cloned()
-                },
             };
-            self.output_buffer.update_all_lines();
-        } else {
-            // We didn't find anything, so we reset the old active selection
-            self.search_results.active = current_active_selection;
         }
+        if let SearchDirection::Down = dir
+            && let Some(first) = self.search_results.selections.first()
+        {
+            // Align the first match with the top when wrapping forward.
+            let rows = usize::try_from(first.start.line()).unwrap_or_default();
+            self.scroll_down_rows(rows, false);
+        }
+        // Start at the opposite end even if the old match is still visible.
+        self.search_results.active = None;
+        self.search_viewport_again(dir)
     }
 
     fn move_viewport_to_opposite_end(&mut self, dir: SearchDirection) -> usize {

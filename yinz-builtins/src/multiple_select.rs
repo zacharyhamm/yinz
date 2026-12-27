@@ -111,6 +111,7 @@ impl MultipleSelect {
         let tabs: BTreeMap<_, _> = manifest.panes.into_iter().collect();
         let mut own_group = vec![];
         self.all_groups.clear();
+        self.own_tab = None;
         self.total_tabs = tabs.len();
         for (tab, panes) in tabs {
             for pane in panes {
@@ -161,6 +162,11 @@ impl MultipleSelect {
 
     fn key_pressed(&mut self, key: &KeyWithModifier, host: &mut Host<'_>) {
         if !key.key_modifiers.is_empty() {
+            return;
+        }
+        // The overlay can open before our first pane update, or stay up for another client.
+        // Sending an empty action can still close the overlay and ungroup their panes.
+        if self.grouped.is_empty() && !matches!(key.bare_key, BareKey::Esc | BareKey::Tab) {
             return;
         }
         let panes = || self.grouped.clone();

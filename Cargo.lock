@@ -8020,6 +8020,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+ "unicase",
  "unicode-segmentation",
  "unicode-width 0.2.2",
  "vte 0.15.0",

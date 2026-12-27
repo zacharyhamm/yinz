@@ -460,6 +460,22 @@ fn test_undo_redo_basic() {
 }
 
 #[test]
+fn clicking_another_character_starts_a_new_undo_group() {
+    let mut input = TextInput::empty();
+    input.insert_char('界');
+    input.move_to_position(99); // Clamped to the current caret.
+    input.insert_char('b');
+    input.move_to_position(1);
+    input.insert_char('a');
+    assert_eq!(input.get_text(), "界ab");
+    assert!(input.undo());
+    assert_eq!(input.get_text(), "界b");
+    assert_eq!(input.get_cursor_position(), 1);
+    assert!(input.undo());
+    assert!(input.is_empty());
+}
+
+#[test]
 fn test_undo_coalescing_breaks_on_cursor_move() {
     let mut input = TextInput::empty();
 

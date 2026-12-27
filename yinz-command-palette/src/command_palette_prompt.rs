@@ -146,9 +146,7 @@ impl PromptLayout {
         if let Some(next) = self.rows.get(index + 1) {
             pos = pos.min(next.start.saturating_sub(1));
         }
-        // Stop coalescing typed text across the jump.
-        input.move_to_start();
-        input.set_cursor_position(pos);
+        input.move_to_position(pos);
     }
 
     pub(super) fn line(&self, index: usize, visible: &Range<usize>) -> MdLine {

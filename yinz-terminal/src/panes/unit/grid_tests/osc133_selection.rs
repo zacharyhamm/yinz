@@ -599,3 +599,33 @@ fn osc_11_set_bg_produces_ansi_in_render_output() {
         );
     }
 }
+
+#[test]
+fn double_clicking_a_separator_at_a_wrap_selects_only_the_separator() {
+    for (text, line, column) in [("abc:def", 0, 3), ("abcd:ef", 1, 0)] {
+        let mut grid = create_grid_with_size_and_raw(3, 4, text.as_bytes());
+        grid.set_selection_options(true, ":");
+        assert_eq!(
+            select_with_click_count(&mut grid, Position::new(line, column), 2),
+            ":"
+        );
+    }
+}
+
+#[test]
+fn double_clicking_either_half_of_a_wide_separator_or_the_following_word() {
+    for (text, column, expected) in [
+        ("a、xyz", 1, "、"),
+        ("a、xyz", 2, "、"),
+        ("a、xyz", 3, "xyz"),
+        ("界、界", 3, "、"),
+        ("界、界", 5, "界"),
+    ] {
+        let mut grid = create_grid_with_content(text);
+        grid.set_selection_options(true, "、");
+        assert_eq!(
+            select_with_click_count(&mut grid, Position::new(0, column), 2),
+            expected
+        );
+    }
+}
