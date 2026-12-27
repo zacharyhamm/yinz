@@ -3351,6 +3351,7 @@ fn test_client_messages() {
                     y: Some(PercentOrFixed::Percent(40)),
                     pinned: Some(true),
                     borderless: None,
+                    exclude_from_sync: Some(true),
                     run: Some(Run::Cwd(PathBuf::from("/path/to/cwd"))),
                     focus: Some(true),
                     already_running: true,
@@ -5955,7 +5956,10 @@ fn override_layout_positions_survive_ipc_round_trip() {
                 borderless: Some(false),
                 ..Default::default()
             },
-            floating_layouts: vec![],
+            floating_layouts: vec![FloatingPaneLayout {
+                exclude_from_sync: Some(true),
+                ..Default::default()
+            }],
             swap_tiled_layouts: None,
             swap_floating_layouts: None,
         })

@@ -279,10 +279,6 @@ impl Screen {
         if outside {
             overlay_event.position.change_line(-1);
         }
-        // Read ahead of the surfaces. One that passes the event on leaves the client's focus
-        // and scroll as they were.
-        let active_pane_id_before = self.active_pane_id(client_id);
-        let active_pane_was_scrolled = self.active_pane_is_scrolled(client_id);
         if self.screen_surface_takes_mouse_event(&event, &overlay_event, client_id) {
             // The surface owns the event and the Tab never sees it. A left release it took
             // was the end of whatever drag the client had going there, which must not stay
@@ -309,6 +305,8 @@ impl Screen {
         }
         // A client descended into a nested guest has handed that pane its keys; alt+mouse
         // belongs to the guest too, rather than to the host's pane-grouping gestures.
+        let before = self.scroll_viewers();
+        let active_pane_id_before = self.active_pane_id(client_id);
         let passthrough_pane_id = active_pane_id_before
             .filter(|pane_id| self.should_route_keys_to_pane(client_id, *pane_id));
         match self
@@ -341,22 +339,10 @@ impl Screen {
                     if !is_bare_motion {
                         let _ = self.log_and_report_session_state();
                     }
-                    let active_pane_id_after = self
-                        .get_active_tab(client_id)
-                        .ok()
-                        .and_then(|tab| tab.get_active_pane_id(client_id));
                     if active_pane_id_before.is_some()
-                        && active_pane_id_before != active_pane_id_after
+                        && active_pane_id_before != self.active_pane_id(client_id)
                     {
                         self.clear_bell_for_focused_pane(client_id);
-                        if let (Some(old), Some(new)) =
-                            (active_pane_id_before, active_pane_id_after)
-                        {
-                            self.report_key_passthrough_state(client_id, old, new);
-                        }
-                        // A mouse focus change (click, click-through, focus-follows-mouse)
-                        // syncs the scroll mode too, same as a keyboard focus move.
-                        self.sync_scroll_mode_on_focus(client_id).non_fatal();
                     }
                     should_render = true;
                 }
@@ -364,12 +350,7 @@ impl Screen {
                     self.notify_plugins_of_input(client_id);
                     should_render = true;
                 }
-                // A focus change alone did not change the new pane's viewport
-                // for its other viewers.
-                if self.active_pane_id(client_id) == active_pane_id_before {
-                    self.sync_scroll_mode_if_scroll_changed(client_id, active_pane_was_scrolled)
-                        .non_fatal();
-                }
+                self.sync_changed_viewers(before).non_fatal();
                 if should_render {
                     self.render().non_fatal();
                 }

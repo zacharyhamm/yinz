@@ -1367,6 +1367,7 @@ fn layout_omissions() {
         },
         FloatingPaneLayout {
             pane_tabs: Some(group),
+            exclude_from_sync: Some(true),
             ..Default::default()
         },
     );
@@ -1377,6 +1378,7 @@ fn layout_omissions() {
         &[
             ("tiled_layout/pane_tabs", Value::Null),
             ("floating_layouts/0/pane_tabs", Value::Null),
+            ("floating_layouts/0/exclude_from_sync", Value::Null),
             ("tiled_layout/tab_group", Value::Null),
             ("tiled_layout/group_focused", json!(false)),
             ("tiled_layout/run/command/resume_agent", Value::Null),

@@ -730,6 +730,11 @@ fn serialize_floating_pane(
         &mut floating_pane_node,
     );
     serialize_target_attributes(&layout.run, &mut floating_pane_node);
+    if let Some(excluded) = layout.exclude_from_sync {
+        floating_pane_node
+            .entries_mut()
+            .push(KdlEntry::new_prop("exclude_from_sync", excluded));
+    }
     if let Some(ref fg) = layout.default_fg {
         floating_pane_node
             .entries_mut()
@@ -1302,6 +1307,7 @@ pub(crate) fn get_floating_panes_layout_from_panegeoms(
                 x: Some(PercentOrFixed::Fixed(m.geom.x)),
                 y: Some(PercentOrFixed::Fixed(m.geom.y)),
                 pinned: Some(m.geom.is_pinned),
+                exclude_from_sync: m.exclude_from_sync.then_some(true),
                 run,
                 focus: Some(m.is_focused),
                 already_running: false,

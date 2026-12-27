@@ -83,6 +83,9 @@ pub(super) fn open_initial_tabs(
         return Ok(());
     }
     if origin == InitialTabOrigin::Startup {
+        // The host adds this prefix to working copies. Keep the original base for
+        // saving relative template paths even if the terminals later change cwd.
+        screen.core.layout_start_cwd.clone_from(&cwd);
         // A peer can reconfigure the fallback while the opening layout is still loading.
         let mode_info = screen
             .core

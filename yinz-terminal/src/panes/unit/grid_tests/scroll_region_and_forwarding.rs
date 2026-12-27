@@ -1825,3 +1825,17 @@ fn disabled_autowrap_erases_at_the_visible_margin() {
         assert_eq!(grid.cursor_coordinates(), Some((3, 0, true)));
     }
 }
+
+#[test]
+fn right_margin_edits_use_the_visible_cell_during_pending_wrap() {
+    for edit in ["X", "P", "@", "K", "J"] {
+        let mut grid = create_grid_with_size_and_raw(3, 4, b"abcd\x1b[6n");
+        assert_eq!(grid.pending_messages_to_pty, [b"\x1b[1;4R".to_vec()]);
+        feed_bytes(&mut grid, "\u{0301}".as_bytes());
+        assert_eq!(grid.dump_screen(false), "abcd\u{0301}");
+        feed_bytes(&mut grid, format!("\x1b[{edit}").as_bytes());
+        assert_eq!(grid.dump_screen(false).trim_end(), "abc", "{edit}");
+        feed_bytes(&mut grid, b"Z");
+        assert_eq!(grid.dump_screen(false), "abcZ", "{edit}");
+    }
+}

@@ -55,6 +55,7 @@ impl PublicationScreen {
                 None,
                 None,
                 Box::default(),
+                Default::default(),
             )
         });
         let screen = Self {

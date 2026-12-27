@@ -855,6 +855,9 @@ pub struct FloatingPaneLayout {
     pub y: Option<PercentOrFixed>,
     pub pinned: Option<bool>,
     pub borderless: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(required))]
+    pub exclude_from_sync: Option<bool>,
     pub run: Option<Run>,
     pub focus: Option<bool>,
     pub already_running: bool,
@@ -943,6 +946,7 @@ impl FloatingPaneLayout {
             y: None,
             pinned: None,
             borderless: None,
+            exclude_from_sync: None,
             run: None,
             focus: None,
             already_running: false,
@@ -984,6 +988,7 @@ impl From<&TiledPaneLayout> for FloatingPaneLayout {
     fn from(pane_layout: &TiledPaneLayout) -> Self {
         FloatingPaneLayout {
             pane_tabs: pane_layout.pane_tabs.clone(),
+            exclude_from_sync: pane_layout.exclude_from_sync,
             metadata: pane_layout.metadata.clone(),
             name: pane_layout.name.clone(),
             run: pane_layout.run.clone(),

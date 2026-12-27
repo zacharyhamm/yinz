@@ -581,6 +581,7 @@ fn floating_pane_layouts(tc: &hegel::TestCase) -> FloatingPaneLayout {
         y: optional_percents_or_fixed(tc),
         pinned: optional_booleans(tc),
         borderless: optional_booleans(tc),
+        exclude_from_sync: optional_booleans(tc),
         run: optional_runs(tc),
         focus: optional_booleans(tc),
         already_running: booleans(tc),

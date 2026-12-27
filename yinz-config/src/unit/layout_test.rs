@@ -4581,3 +4581,103 @@ fn default_template_keeps_floating_plugins_for_new_tabs() {
         assert_eq!(plugin.get_initial_cwd(), Some("work/files".into()));
     }
 }
+
+#[test]
+fn tab_template_cwd_is_the_fallback_for_both_pane_layers() {
+    for (declaration, consumer) in [
+        ("default_tab_template", "tab"),
+        (r#"tab_template name="mine""#, "mine"),
+    ] {
+        let source = format!(
+            r#"layout cwd="/base" {{
+                {declaration} cwd="project" {{
+                    pane {{ plugin location="strider" cwd="files"; }}
+                    children
+                    floating_panes {{ pane {{ plugin location="yinz:strider" cwd="float"; }}; }}
+                }}
+                {consumer}
+                {consumer} cwd="override"
+                {consumer} cwd="/absolute"
+            }}"#
+        );
+        let layout = crate::kdl::layout::from_kdl(&source, None, None, None).unwrap();
+        let check = |tiled: &TiledPaneLayout, floating: &[FloatingPaneLayout], root: &str| {
+            for (run, child) in [
+                (&tiled.children[0].run, "files"),
+                (&floating[0].run, "float"),
+            ] {
+                let Some(Run::Plugin(plugin)) = run else {
+                    panic!("expected plugin");
+                };
+                assert_eq!(
+                    plugin.get_initial_cwd(),
+                    Some(PathBuf::from(root).join(child))
+                );
+            }
+        };
+        assert_eq!(layout.tabs.len(), 3);
+        for ((_, tiled, floating), root) in
+            layout
+                .tabs
+                .iter()
+                .zip(["/base/project", "/base/override", "/absolute"])
+        {
+            check(tiled, floating, root);
+        }
+        if consumer == "tab" {
+            let (tiled, floating) = layout.new_tab();
+            check(&tiled, &floating, "/base/project");
+        }
+    }
+}
+
+#[test]
+fn implicit_first_tab_prefers_explicit_new_tab_template_on_repeat() {
+    let source = r#"layout cwd="/work" {
+        default_tab_template {
+            children
+            floating_panes { pane { plugin location="strider" cwd="default"; }; }
+        }
+        new_tab_template {
+            pane name="next"
+            floating_panes { pane { plugin location="strider" cwd="new"; }; }
+        }
+        pane name="first"
+    }"#;
+    let layout = crate::kdl::layout::from_kdl(source, None, None, None).unwrap();
+    assert_eq!(layout.tabs[0].1.children[0].name.as_deref(), Some("first"));
+    let (tiled, floating) = layout.new_tab();
+    assert_eq!(tiled.children[0].name.as_deref(), Some("next"));
+    assert_eq!(floating.len(), 1);
+    let Some(Run::Plugin(plugin)) = &floating[0].run else {
+        panic!("expected floating plugin");
+    };
+    assert_eq!(plugin.get_initial_cwd(), Some("/work/new".into()));
+}
+
+#[test]
+fn floating_sync_exclusions_can_be_inherited_and_overridden() {
+    let source = r#"layout {
+        pane_template name="excluded" exclude_from_sync=true
+        pane_template name="wide" width=40 exclude_from_sync=true
+        tab {
+            pane
+            floating_panes {
+                excluded
+                excluded exclude_from_sync=false
+                wide
+                wide exclude_from_sync=false
+                pane
+            }
+        }
+    }"#;
+    let layout = crate::kdl::layout::from_kdl(source, None, None, None).unwrap();
+    assert_eq!(
+        layout.tabs[0]
+            .2
+            .iter()
+            .map(|p| p.exclude_from_sync)
+            .collect::<Vec<_>>(),
+        [Some(true), Some(false), Some(true), Some(false), None]
+    );
+}

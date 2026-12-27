@@ -5650,3 +5650,17 @@ fn respawn_discards_incomplete_escape_sequences() {
         assert_eq!(pane.dump_screen(true, None).contains("old"), keep);
     }
 }
+
+#[test]
+fn held_escape_discards_incomplete_escape_sequences_before_shell_output() {
+    let mut pane = make_web_terminal_pane(40, 10);
+    pane.handle_pty_bytes(b"old\x1b[3".to_vec());
+    pane.hold(Some(0), false, RunCommand::default());
+    assert!(matches!(
+        pane.adjust_input_to_terminal(&None, vec![27], false, Some(ClientId::new(1))),
+        Some(crate::pane::AdjustedInput::DropToShellInThisPane { .. })
+    ));
+    assert!(pane.parser_boundary.is_ground());
+    pane.handle_pty_bytes(b"GREET".to_vec());
+    assert_eq!(pane.dump_screen(true, None).trim_end(), "GREET");
+}

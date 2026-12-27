@@ -6147,6 +6147,20 @@ fn shared_scroll_and_focus_cycles_sync_only_affected_viewers() {
     tab.show_floating_panes();
     tab.focus_pane_with_id(scrolled, true, false, viewer)
         .unwrap();
+    // Leave the bottom pane exposed so the ordinary click hits its content.
+    for (id, x) in [(2, 0), (3, 50)] {
+        tab.change_floating_pane_coordinates(
+            &PaneId::Terminal(TerminalId::new(id)),
+            FloatingPaneCoordinates {
+                x: Some(PercentOrFixed::Fixed(x)),
+                y: Some(PercentOrFixed::Fixed(0)),
+                width: Some(PercentOrFixed::Fixed(40)),
+                ..Default::default()
+            },
+            false,
+        )
+        .unwrap();
+    }
     let mut state = EventLoopState::default();
     for (event, expected) in [
         (
@@ -6159,6 +6173,18 @@ fn shared_scroll_and_focus_cycles_sync_only_affected_viewers() {
         ),
         (
             ScreenInstruction::FocusNextPane(cli, None),
+            InputMode::Normal,
+        ),
+        (
+            ScreenInstruction::FocusPreviousPane(viewer, None),
+            InputMode::Scroll,
+        ),
+        (
+            ScreenInstruction::MouseEvent(
+                MouseEvent::new_left_press_event(Position::new(3, 4)),
+                viewer,
+                None,
+            ),
             InputMode::Normal,
         ),
         (
@@ -6231,4 +6257,50 @@ fn clear_screen_leaves_scroll_mode_only_when_history_was_scrolled() {
             );
         }
     }
+}
+
+#[test]
+fn mouse_wheel_updates_the_viewer_of_the_target_pane() {
+    use crate::screen::thread_main::{process_instruction, EventLoopState};
+
+    let viewer = ClientId::new(1);
+    let other = ClientId::new(2);
+    let (mut screen, _held, server) = create_new_screen_with_capture(
+        Size {
+            cols: 100,
+            rows: 30,
+        },
+        false,
+        false,
+        true,
+        false,
+    );
+    new_tab(&mut screen, 1, TAB_0);
+    let tab = screen.get_active_tab_mut(viewer).unwrap();
+    let bottom = PaneId::Terminal(TerminalId::new(2));
+    tab.horizontal_split(bottom, None, None, viewer, None, None)
+        .unwrap();
+    tab.add_client(other, Some(ModeInfo::default())).unwrap();
+    tab.focus_pane_with_id(bottom, false, false, other).unwrap();
+    tab.move_focus_up(viewer).unwrap();
+    tab.handle_pty_bytes(TerminalId::new(2), b"line\r\n".repeat(60))
+        .unwrap();
+    screen.core.active_tab_ids.insert(other, TAB_0);
+    for client in [viewer, other] {
+        screen.core.mode_info.insert(client, ModeInfo::default());
+    }
+    assert_eq!(screen.active_pane_id(other), Some(bottom));
+    assert_ne!(screen.active_pane_id(viewer), Some(bottom));
+    server.try_iter().for_each(drop);
+    let event = MouseEvent::new_scroll_up_event(Position::new(23, 10));
+    assert!(process_instruction(
+        &mut screen,
+        &mut EventLoopState::default(),
+        ScreenInstruction::MouseEvent(event, viewer, None),
+    )
+    .unwrap()
+    .is_continue());
+    assert!(screen.active_pane_is_scrolled(other));
+    assert!(!screen.active_pane_is_scrolled(viewer));
+    assert_eq!(take_mode_changes(&server), [(other, InputMode::Scroll)]);
 }

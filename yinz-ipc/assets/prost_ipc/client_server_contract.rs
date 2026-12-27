@@ -2227,6 +2227,8 @@ pub struct TiledPaneLayout {
 #[allow(clippy::derive_partial_eq_without_eq)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct FloatingPaneLayout {
+    #[prost(bool, optional, tag="17")]
+    pub exclude_from_sync: ::core::option::Option<bool>,
     #[prost(string, optional, tag="16")]
     pub metadata_json: ::core::option::Option<::prost::alloc::string::String>,
     #[prost(string, optional, tag="15")]

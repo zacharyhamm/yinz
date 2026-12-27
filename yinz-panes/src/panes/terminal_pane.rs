@@ -734,20 +734,7 @@ impl TerminalPaneOps for TerminalPane {
                     agent.source = AgentSource::Spawned;
                 }
             }
-            // A new process starts a new byte stream, even when it inherits history.
-            self.vte_parser = vte::Parser::new();
-            self.parser_boundary = Default::default();
-            self.kitty_interceptor = KittyApcInterceptor::new();
-            self.pending_pty_input.clear();
-            self.forward_paused = false;
-            if keep_scrollback {
-                self.grid.reset_terminal_state_preserving_scrollback();
-            } else {
-                self.grid.reset_terminal_state();
-            }
-            self.grid.begin_agent_run();
-            self.set_should_render(true);
-            self.remove_banner();
+            self.reset_for_new_process(keep_scrollback);
             match replacement {
                 Some(mut replacement) => {
                     replacement.agent_theme = None;
@@ -3123,6 +3110,22 @@ impl TerminalPane {
             .as_ref()
             .map(|_| AdjustedInput::ReRunCommandInThisPane)
     }
+    fn reset_for_new_process(&mut self, keep_scrollback: bool) {
+        // A new process starts a new byte stream, even when it inherits history.
+        self.vte_parser = vte::Parser::new();
+        self.parser_boundary = Default::default();
+        self.kitty_interceptor = KittyApcInterceptor::new();
+        self.pending_pty_input.clear();
+        self.forward_paused = false;
+        if keep_scrollback {
+            self.grid.reset_terminal_state_preserving_scrollback();
+        } else {
+            self.grid.reset_terminal_state();
+        }
+        self.grid.begin_agent_run();
+        self.set_should_render(true);
+        self.remove_banner();
+    }
     fn handle_held_drop_to_shell(&mut self) -> Option<AdjustedInput> {
         if self.warp_pending {
             return None;
@@ -3133,10 +3136,7 @@ impl TerminalPane {
             self.is_held = None;
             self.clear_agent_identity();
             self.invoked_with = None;
-            self.grid.reset_terminal_state();
-            self.grid.begin_agent_run();
-            self.set_should_render(true);
-            self.remove_banner();
+            self.reset_for_new_process(false);
             AdjustedInput::DropToShellInThisPane { working_dir }
         })
     }

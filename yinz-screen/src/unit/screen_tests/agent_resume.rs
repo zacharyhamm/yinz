@@ -333,3 +333,167 @@ fn saved_and_dumped_layouts_keep_tiled_panes_excluded_from_sync() {
         );
     }
 }
+
+#[test]
+fn restored_hidden_floating_exclusion_blocks_synchronized_keys_and_paste() {
+    let size = Size {
+        cols: 120,
+        rows: 40,
+    };
+    let client = ClientId::new(1);
+    let mut screen = create_new_screen(size, true, true);
+    new_tab(&mut screen, 1, TAB);
+    let tab = screen.get_active_tab_mut(client).unwrap();
+    let excluded = PaneId::Terminal(TerminalId::new(2));
+    tab.horizontal_split(excluded, None, None, client, None, None)
+        .unwrap();
+    tab.get_pane_with_id_mut(excluded)
+        .unwrap()
+        .set_exclude_from_sync(true);
+    tab.toggle_pane_embed_or_floating(client).unwrap();
+    assert!(tab.pane_id_is_floating(&excluded));
+    tab.hide_floating_panes();
+
+    for metadata in [
+        screen.session_save_layout_metadata(None),
+        screen.get_layout_metadata(None, None),
+    ] {
+        let source = serialized(metadata);
+        let mut layout = yinz_config::kdl::layout::from_kdl(&source, None, None, None).unwrap();
+        let (_, tiled, floating) = layout.tabs.remove(0);
+        assert_eq!(floating.len(), 1);
+        assert_eq!(floating[0].exclude_from_sync, Some(true), "{source}");
+        let (mut restored, capture) = create_new_screen_with_forward_capture(size);
+        restored
+            .new_tab(TAB, (vec![], vec![]), None, Some(client))
+            .unwrap();
+        restored
+            .apply_layout(
+                tiled,
+                floating,
+                vec![(TerminalId::new(10), None)],
+                vec![(TerminalId::new(11), None)],
+                HashMap::new(),
+                TAB,
+                true,
+                client,
+                None,
+            )
+            .unwrap();
+        let tab = restored.get_active_tab_mut(client).unwrap();
+        tab.hide_floating_panes();
+        let hidden = PaneId::Terminal(TerminalId::new(11));
+        assert!(tab.pane_id_is_floating(&hidden));
+        assert!(tab.get_pane_with_id(hidden).unwrap().exclude_from_sync());
+        tab.toggle_sync_panes_is_active();
+        capture.pty_writer_rx.try_iter().for_each(drop);
+        restored
+            .write_character(None, b"k".to_vec(), false, client, &HashMap::new(), None)
+            .unwrap();
+        restored
+            .paste_from_client("paste".into(), client, None)
+            .unwrap();
+        let writes: Vec<_> = capture
+            .pty_writer_rx
+            .try_iter()
+            .filter_map(|(event, _)| match event {
+                PtyWriteInstruction::Write(bytes, id, _) => Some((id, bytes)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            writes,
+            [
+                (TerminalId::new(10), b"k".to_vec()),
+                (TerminalId::new(10), b"paste".to_vec())
+            ]
+        );
+    }
+}
+
+#[test]
+fn restored_template_uses_startup_base_once_for_the_next_tab() {
+    for cwd in [None, Some("/base"), Some("base")] {
+        check_restored_template(cwd.map(Path::new));
+    }
+}
+
+fn check_restored_template(cwd: Option<&Path>) {
+    use crate::screen::thread_main::{process_instruction, EventLoopState};
+    use yinz_bus::screen::{InitialTab, InitialTabOrigin};
+
+    let source = r#"layout cwd="work" {
+        default_tab_template {
+            children
+            floating_panes { pane { plugin location="yinz:strider" cwd="files"; }; }
+        }
+        tab
+    }"#;
+    let (mut screen, _capture) = create_new_screen_with_theme_capture(Size {
+        cols: 120,
+        rows: 40,
+    });
+    let client = ClientId::new(1);
+    let mut layout = yinz_config::kdl::layout::from_kdl(source, None, None, None).unwrap();
+    *screen.core.default_layout = layout.clone();
+    screen.core.server_cwd = if cwd.is_some() { "/" } else { "/base" }.into();
+    let (_, tiled, floating) = &layout.tabs[0];
+    let start = ScreenInstruction::OpenInitialTabs {
+        origin: InitialTabOrigin::Startup,
+        cwd: cwd.map(Path::to_owned),
+        default_shell: None,
+        tabs: vec![InitialTab {
+            name: None,
+            tiled: Some(tiled.clone()),
+            floating: floating.clone(),
+            completion: None,
+        }],
+        swap_tiled: vec![],
+        swap_floating: vec![],
+        focused: TabPosition::new(0),
+        client_id: client,
+    };
+    assert!(
+        process_instruction(&mut screen, &mut EventLoopState::default(), start)
+            .unwrap()
+            .is_continue()
+    );
+    // The host prefixes the working copies sent to ApplyLayout.
+    if let Some(cwd) = cwd {
+        layout.add_cwd_to_layout(cwd);
+    }
+    let (_, tiled, floating) = layout.tabs.remove(0);
+    let Some(Run::Plugin(plugin)) = floating[0].run.clone() else {
+        panic!("expected plugin")
+    };
+    screen
+        .apply_layout(
+            tiled,
+            floating,
+            vec![(TerminalId::new(1), None)],
+            vec![],
+            HashMap::from([(plugin, vec![crate::PluginId::new(7)])]),
+            TAB,
+            true,
+            client,
+            None,
+        )
+        .unwrap();
+    let mut metadata = screen.session_save_layout_metadata(None);
+    metadata.update_terminal_cwds(HashMap::from([(TerminalId::new(1), "/base/work".into())]));
+    let saved = serialized(metadata);
+    let mut restored = yinz_config::kdl::layout::from_kdl(&saved, None, None, None).unwrap();
+    if let Some(cwd) = cwd {
+        restored.add_cwd_to_layout(cwd);
+    }
+    for panes in [&restored.tabs[0].2, &restored.new_tab().1] {
+        let Some(Run::Plugin(plugin)) = &panes[0].run else {
+            panic!("{saved}")
+        };
+        assert_eq!(
+            plugin.get_initial_cwd(),
+            Some("/base/work/files".into()),
+            "{saved}"
+        );
+    }
+}

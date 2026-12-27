@@ -1250,6 +1250,7 @@ interface TiledPaneLayout {
 }
 
 interface FloatingPaneLayout extends FloatingPaneCoordinates {
+  exclude_from_sync?: boolean;
   name: string | null; run: Run | null; focus: boolean | null; already_running: boolean; pane_initial_contents: string | null;
   logical_position: Integer | null; default_fg: string | null; default_bg: string | null;
 }

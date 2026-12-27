@@ -4495,7 +4495,9 @@ fn init_session(
         "startup: spawning screen thread at {:?}",
         startup_started.elapsed()
     );
+    let yinz_cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
     session.screen_thread = Some(spawn_session_worker("screen", {
+        let server_cwd = yinz_cwd.clone();
         let mut screen_bus = Bus::new(
             vec![screen_receiver, bounded_screen_receiver],
             Some(&to_screen), // there are certain occasions (eg. caching) where the screen
@@ -4540,12 +4542,12 @@ fn init_session(
                 config_dir,
                 Some(screen_data_dir),
                 layout,
+                server_cwd,
             )
             .fatal();
         }
     })?);
 
-    let yinz_cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
     let mut session_env_vars: std::collections::BTreeMap<String, String> = std::env::vars_os()
         .filter_map(|(key, value)| Some((key.into_string().ok()?, value.into_string().ok()?)))
         .collect();

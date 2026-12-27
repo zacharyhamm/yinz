@@ -690,6 +690,7 @@ impl MockScreen {
                     config_dir,
                     None,
                     default_layout,
+                    Default::default(),
                 )
                 .expect("TEST")
             })
@@ -804,6 +805,7 @@ impl MockScreen {
                     config_dir,
                     None,
                     Box::default(),
+                    Default::default(),
                 )
                 .expect("TEST")
             })

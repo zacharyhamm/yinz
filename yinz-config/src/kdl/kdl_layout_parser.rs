@@ -232,6 +232,7 @@ impl<'a> KdlLayoutParser<'a> {
             || property_name == "width"
             || property_name == "height"
             || property_name == "pinned"
+            || property_name == "exclude_from_sync"
             || property_name == "contents_file"
             || property_name == "metadata"
             || property_name == "default_fg"
@@ -1057,6 +1058,10 @@ impl<'a> KdlLayoutParser<'a> {
         let pane_initial_contents = self.read_pane_contents(contents_file)?;
         Ok(FloatingPaneLayout {
             pane_tabs: tabbed.pane_tabs,
+            exclude_from_sync: kdl_get_bool_property_or_child_value_with_error!(
+                kdl_node,
+                "exclude_from_sync"
+            ),
             name,
             height,
             width,
@@ -1235,6 +1240,8 @@ impl<'a> KdlLayoutParser<'a> {
     ) -> Result<FloatingPaneLayout, ConfigError> {
         // Floating template consumers do not insert child panes.
         Self::reject_metadata_child(kdl_node)?;
+        let exclude_from_sync =
+            kdl_get_bool_property_or_child_value_with_error!(kdl_node, "exclude_from_sync");
         match pane_template {
             PaneOrFloatingPane::Pane(_) => {
                 let pane_template_name = kdl_get_string_property_or_child_value_with_error!(
@@ -1299,6 +1306,8 @@ impl<'a> KdlLayoutParser<'a> {
                 if let Some(x) = x {
                     pane_template.x = Some(x);
                 }
+                pane_template.exclude_from_sync =
+                    exclude_from_sync.or(pane_template.exclude_from_sync);
                 if let Some(pinned) = pinned {
                     pane_template.pinned = Some(pinned);
                 }
@@ -1344,6 +1353,8 @@ impl<'a> KdlLayoutParser<'a> {
                 let y = self.parse_percent_or_fixed(kdl_node, "y", true)?;
                 let pinned = kdl_get_bool_property_or_child_value_with_error!(kdl_node, "pinned");
                 let mut floating_pane = FloatingPaneLayout::from(&pane_template);
+                floating_pane.exclude_from_sync =
+                    exclude_from_sync.or(pane_template.exclude_from_sync);
                 if let Some(height) = height {
                     floating_pane.height = Some(height);
                 }
@@ -1511,6 +1522,8 @@ impl<'a> KdlLayoutParser<'a> {
         let focus = kdl_get_bool_property_or_child_value_with_error!(kdl_node, "focus");
         let run = self.parse_command_plugin_or_edit_block(kdl_node)?;
 
+        let exclude_from_sync =
+            kdl_get_bool_property_or_child_value_with_error!(kdl_node, "exclude_from_sync");
         let is_floating = self.differentiate_pane_and_floating_pane_template(kdl_node)?;
         let can_be_either_floating_or_tiled =
             self.has_only_neutral_pane_template_properties(kdl_node)?;
@@ -1521,6 +1534,7 @@ impl<'a> KdlLayoutParser<'a> {
                 (
                     PaneOrFloatingPane::Either(TiledPaneLayout {
                         metadata: self.parse_pane_metadata(kdl_node)?,
+                        exclude_from_sync,
                         focus,
                         run,
                         ..Default::default()
@@ -1541,6 +1555,7 @@ impl<'a> KdlLayoutParser<'a> {
                 (
                     PaneOrFloatingPane::FloatingPane(FloatingPaneLayout {
                         metadata: self.parse_pane_metadata(kdl_node)?,
+                        exclude_from_sync,
                         focus,
                         run,
                         height,
@@ -1579,6 +1594,7 @@ impl<'a> KdlLayoutParser<'a> {
                     PaneOrFloatingPane::Pane(TiledPaneLayout {
                         borderless,
                         metadata: self.parse_pane_metadata(kdl_node)?,
+                        exclude_from_sync,
                         focus,
                         split_size,
                         run,
@@ -2069,7 +2085,9 @@ impl<'a> KdlLayoutParser<'a> {
         // (is_focused, Option<tab_name>, PaneLayout, Vec<FloatingPaneLayout>)
         let tab_name =
             kdl_get_string_property_or_child_value!(kdl_node, "name").map(|s| s.to_string());
-        let tab_cwd = self.parse_path(kdl_node, "cwd")?;
+        let tab_cwd = self
+            .parse_path(kdl_node, "cwd")?
+            .or(self.parse_path(tab_layout_kdl_node, "cwd")?);
         let is_focused = kdl_get_bool_property_or_child_value!(kdl_node, "focus").unwrap_or(false);
         let children_split_direction = self.parse_split_direction(kdl_node)?;
         match kdl_children_nodes!(kdl_node) {
@@ -2224,27 +2242,24 @@ impl<'a> KdlLayoutParser<'a> {
             tab_floating_children,
         ))
     }
-    fn default_template(&self) -> Option<(TiledPaneLayout, Vec<FloatingPaneLayout>)> {
-        match &self.default_tab_template {
-            Some((template, floating, _kdl_node)) => {
-                let mut floating = floating.clone();
-                let mut template = template.clone();
-                if let Some(children_index) = template.external_children_index {
-                    template
-                        .children
-                        .insert(children_index, TiledPaneLayout::default())
-                }
-                template.external_children_index = None;
-                if let Some(cwd) = &self.global_cwd {
-                    template.add_cwd_to_layout(cwd);
-                    for pane in &mut floating {
-                        pane.add_cwd_to_layout(cwd);
-                    }
-                }
-                Some((template, floating))
-            },
-            None => None,
+    fn default_template(
+        &self,
+    ) -> Result<Option<(TiledPaneLayout, Vec<FloatingPaneLayout>)>, ConfigError> {
+        let Some((template, floating, node)) = &self.default_tab_template else {
+            return Ok(None);
+        };
+        let mut floating = floating.clone();
+        let mut template = template.clone();
+        if let Some(index) = template.external_children_index.take() {
+            template.children.insert(index, TiledPaneLayout::default());
         }
+        if let Some(cwd) = self.cwd_prefix(self.parse_path(node, "cwd")?.as_ref())? {
+            template.add_cwd_to_layout(&cwd);
+            for pane in &mut floating {
+                pane.add_cwd_to_layout(&cwd);
+            }
+        }
+        Ok(Some((template, floating)))
     }
     pub fn get_pane_template_dependency_tree(
         &self,
@@ -2631,7 +2646,7 @@ impl<'a> KdlLayoutParser<'a> {
         let template = if let Some(new_tab_template) = &self.new_tab_template {
             Some(new_tab_template.clone())
         } else {
-            Some(self.default_template().unwrap_or_default())
+            Some(self.default_template()?.unwrap_or_default())
         };
 
         Ok(Layout {
@@ -2670,28 +2685,29 @@ impl<'a> KdlLayoutParser<'a> {
                 floating_pane.add_cwd_to_layout(cwd_prefix);
             }
         }
-        let default_template = self.default_template();
         // Check if any tab properties are specified that would require creating an explicit tab
         let has_tab_properties = tab_name.is_some()
             || split_direction != SplitDirection::default()
             || hide_floating_panes
             || has_layout_cwd;
-        let tabs =
-            if default_template.is_none() && self.new_tab_template.is_none() && !has_tab_properties
-            {
-                // in this case, the layout will be created as the default template and we don't need
-                // to explicitly place it in the first tab
-                vec![]
-            } else {
-                vec![(tab_name, main_tab_layout.clone(), floating_panes.clone())]
-            };
-        let template = default_template
-            .map(|(tiled, mut floating)| {
-                floating.extend(floating_panes.iter().cloned());
-                (tiled, floating)
-            })
-            .or_else(|| self.new_tab_template.clone())
-            .unwrap_or_else(|| (main_tab_layout.clone(), floating_panes.clone()));
+        let tabs = if self.default_tab_template.is_none()
+            && self.new_tab_template.is_none()
+            && !has_tab_properties
+        {
+            // in this case, the layout will be created as the default template and we don't need
+            // to explicitly place it in the first tab
+            vec![]
+        } else {
+            vec![(tab_name, main_tab_layout.clone(), floating_panes.clone())]
+        };
+        let template = if let Some(new_tab) = &self.new_tab_template {
+            new_tab.clone()
+        } else if let Some((tiled, mut floating)) = self.default_template()? {
+            floating.extend(floating_panes);
+            (tiled, floating)
+        } else {
+            (main_tab_layout, floating_panes)
+        };
         // create a layout with one tab that has these child panes
         Ok(Layout {
             tabs,
@@ -2717,7 +2733,7 @@ impl<'a> KdlLayoutParser<'a> {
             Some(new_tab_template.clone())
         } else {
             let (mut default_tab_tiled_panes_template, mut floating) =
-                self.default_template().unwrap_or_default();
+                self.default_template()?.unwrap_or_default();
 
             default_tab_tiled_panes_template.children_split_direction = split_direction;
             default_tab_tiled_panes_template.hide_floating_panes = hide_floating_panes;

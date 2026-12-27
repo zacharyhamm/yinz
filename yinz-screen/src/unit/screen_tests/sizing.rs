@@ -2252,6 +2252,7 @@ fn recompute_tab_size_instruction_survives_resize_failure_and_schedules_recovery
             None,
             None,
             Box::default(),
+            Default::default(),
         )
         .expect("the screen thread must survive a failed resize");
     });

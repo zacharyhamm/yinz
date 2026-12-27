@@ -9547,6 +9547,9 @@
             "null"
           ]
         },
+        "exclude_from_sync": {
+          "type": "boolean"
+        },
         "focus": {
           "type": [
             "boolean",

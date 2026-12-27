@@ -2,7 +2,7 @@ use crate::ClientId;
 use crate::PaneId;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 use yinz_runtime::common_path::common_path_all;
 use yinz_types::internal_ids::{PluginId, TerminalId};
@@ -23,6 +23,7 @@ use {
 #[derive(Default, Debug, Clone)]
 pub struct SessionLayoutMetadata {
     default_layout: Box<Layout>,
+    server_cwd: PathBuf,
     global_cwd: Option<PathBuf>,
     pub default_shell: Option<PathBuf>,
     pub default_editor: Option<PathBuf>,
@@ -41,6 +42,43 @@ impl SessionLayoutMetadata {
         SessionLayoutMetadata {
             default_layout,
             ..Default::default()
+        }
+    }
+    /// The saved global cwd comes from live terminals. Anchor explicit template
+    /// paths to their startup base first, leaving unspecified paths inheritable.
+    pub fn set_layout_dirs(&mut self, server_cwd: &Path, startup_cwd: Option<&Path>) {
+        self.server_cwd = server_cwd.to_owned();
+        let base = startup_cwd.map(|cwd| server_cwd.join(cwd));
+        let base = base.as_deref().unwrap_or(server_cwd);
+        let Some((tiled, floating)) = &mut self.default_layout.template else {
+            return;
+        };
+        let tiled = tiled
+            .warp_slots_mut()
+            .into_iter()
+            .map(|p| (&mut p.run, &mut p.pane_tabs));
+        let floating = floating.iter_mut().map(|p| (&mut p.run, &mut p.pane_tabs));
+        for (run, tabs) in tiled.chain(floating) {
+            if let Some(run) = run {
+                let cwd = match &*run {
+                    Run::Plugin(plugin) => plugin.get_initial_cwd(),
+                    other => other.get_cwd(),
+                };
+                if cwd.is_some_and(|path| path.is_relative()) {
+                    run.add_cwd(base);
+                }
+            }
+            if let Some(tabs) = tabs {
+                for tab in &mut tabs.tabs {
+                    if tab
+                        .initial_cwd
+                        .as_ref()
+                        .is_some_and(|path| path.is_relative())
+                    {
+                        tab.add_cwd(base);
+                    }
+                }
+            }
         }
     }
     pub fn update_default_shell(&mut self, default_shell: PathBuf) {
@@ -535,7 +573,19 @@ impl SessionLayoutMetadata {
 }
 
 impl From<SessionLayoutMetadata> for GlobalLayoutManifest {
-    fn from(val: SessionLayoutMetadata) -> Self {
+    fn from(mut val: SessionLayoutMetadata) -> Self {
+        // Live plugins have already received the startup prefix. Any remaining
+        // relative directory is relative to the server, not the saved terminals.
+        for tab in &mut val.tabs {
+            for pane in tab.tiled_panes.iter_mut().chain(&mut tab.floating_panes) {
+                if let Some(Run::Plugin(plugin)) = &mut pane.run
+                    && let Some(cwd) = plugin.get_initial_cwd()
+                    && cwd.is_relative()
+                {
+                    plugin.add_initial_cwd(&val.server_cwd.join(cwd));
+                }
+            }
+        }
         GlobalLayoutManifest {
             default_layout: val.default_layout,
             default_shell: val.default_shell,

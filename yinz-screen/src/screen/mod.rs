@@ -881,6 +881,8 @@ struct ScreenCore {
     resurrectable_sessions_cache: BTreeMap<SessionName, Duration>, // String is the session name,
     // duration is its creation time
     default_layout: Box<Layout>,
+    server_cwd: PathBuf,
+    layout_start_cwd: Option<PathBuf>,
     default_shell: PathBuf,
     /// Same shell as `default_shell`, in the `route_action`-ready shape (command plus
     /// `default_cwd`), for menu-triggered pane creation to route with the real configured
@@ -1683,6 +1685,8 @@ impl Screen {
                 config_dir: None,
                 peer_sessions_cache,
                 default_layout,
+                server_cwd: PathBuf::new(),
+                layout_start_cwd: None,
                 default_layout_name,
                 default_shell,
                 default_shell_action,
@@ -4566,6 +4570,8 @@ impl Screen {
     ) -> SessionLayoutMetadata {
         let mut session_layout_metadata =
             SessionLayoutMetadata::new(self.core.default_layout.clone());
+        session_layout_metadata
+            .set_layout_dirs(&self.core.server_cwd, self.core.layout_start_cwd.as_deref());
         if let Some(default_shell) = default_shell {
             session_layout_metadata.update_default_shell(default_shell);
         }
@@ -4828,6 +4834,7 @@ impl Screen {
                     default_fg,
                     default_bg,
                 )
+                .with_sync_exclusion(p.exclude_from_sync())
                 .with_pane_state(
                     p.metadata(),
                     p.pane_tabs()

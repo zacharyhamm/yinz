@@ -87,6 +87,7 @@ pub fn screen_thread_main(
     config_dir: Option<PathBuf>,
     data_dir: Option<PathBuf>,
     default_layout: Box<Layout>,
+    server_cwd: PathBuf,
 ) -> Result<()> {
     let mut screen_config = ScreenConfig::from_config(&config);
     screen_config.layout_dir = bus
@@ -121,6 +122,7 @@ pub fn screen_thread_main(
         default_layout,
         screen_config,
     );
+    screen.core.server_cwd = server_cwd;
     screen.core.restored_observer = observer;
     screen.core.config_file_path = config_file_path;
     screen.core.config_dir = config_dir;

@@ -1361,6 +1361,7 @@ message TiledPaneLayout {
 }
 
 message FloatingPaneLayout {
+  optional bool exclude_from_sync = 17;
   optional string metadata_json = 16;
   optional string pane_tabs_json = 15;
   optional string name = 1;

@@ -1348,6 +1348,9 @@ impl<'a> LayoutApplier<'a> {
             &floating_pane_layout.metadata,
             floating_pane_layout.pane_tabs.clone(),
         )?;
+        if let Some(excluded) = floating_pane_layout.exclude_from_sync {
+            new_pane.set_exclude_from_sync(excluded);
+        }
         if let Some(pane_initial_contents) = &floating_pane_layout.pane_initial_contents {
             new_pane.set_initial_contents(pane_initial_contents);
         }
@@ -1392,6 +1395,9 @@ impl<'a> LayoutApplier<'a> {
         new_pane
             .metadata_mut()
             .clone_from(&floating_pane_layout.metadata);
+        if let Some(excluded) = floating_pane_layout.exclude_from_sync {
+            new_pane.set_exclude_from_sync(excluded);
+        }
         if let Some(pane_initial_contents) = &floating_pane_layout.pane_initial_contents {
             new_pane.set_initial_contents(pane_initial_contents);
         }
