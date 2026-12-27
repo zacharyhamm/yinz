@@ -318,6 +318,7 @@ fn apply_layout(env: &mut PluginEnv, layout: Layout) -> Result<TypedReply> {
     };
     let action = Action::NewTab {
         layout_source: None,
+        unresolved_layout_dir: None,
         tiled_layout,
         floating_layouts,
         swap_tiled_layouts: Some(layout.swap_tiled_layouts),
@@ -348,6 +349,7 @@ pub(super) fn new_tab(
     let cwd = cwd.map(|c| translate_plugin_path(env, PathBuf::from(c)));
     let action = Action::NewTab {
         layout_source: None,
+        unresolved_layout_dir: None,
         tiled_layout: None,
         floating_layouts: vec![],
         swap_tiled_layouts: None,
@@ -376,6 +378,7 @@ pub(super) fn new_tab_unfocused(
     let cwd = cwd.map(|c| translate_plugin_path(env, PathBuf::from(c)));
     let action = Action::NewTab {
         layout_source: None,
+        unresolved_layout_dir: None,
         tiled_layout: None,
         floating_layouts: vec![],
         swap_tiled_layouts: None,

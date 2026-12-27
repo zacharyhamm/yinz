@@ -913,7 +913,9 @@ actions of the same key are skipped, except `SwitchToMode`.
 A change that brings such a binding is applied, and a notification names its
 layout. `yinz action reconfigure` also prints the layout file and the reason to
 stderr and exits with status 2, with or without an attached client. The rest of
-the fragment stays applied, and saved with `--write`.
+the fragment stays applied, and saved with `--write`. If clients look up the
+same name in different folders, the command and session log report each
+distinct failure.
 
 `yinz setup --check` reports broken themes and layouts, one line for each theme
 file and for each key or menu item with its layout. A key that is bound in
@@ -927,7 +929,10 @@ session log also reports the bindings of session layouts.
 ```
 
 When a missing or broken layout file is repaired, the session reloads its saved
-configuration and the binding works. Repair does not reach a binding that was
+configuration and the binding works. It retries the folder used when reading
+the binding, even if a later layer changes `layout_dir`. Restoring read access
+or repairing a pane contents file also triggers recovery.
+Repair does not reach a binding that was
 applied without saving, or one from a session layout. Apply such a binding again.
 In every other case a refused binding stays refused until the configuration is
 reloaded or the binding is set again: through edits of other settings, a live

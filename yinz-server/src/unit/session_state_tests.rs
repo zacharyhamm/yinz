@@ -842,6 +842,7 @@ fn plugin_keys_show_an_action_that_json_refuses_by_name() {
     let client = ClientId::new(1);
     let refused = Action::NewTab {
         layout_source: None,
+        unresolved_layout_dir: None,
         tiled_layout: None,
         floating_layouts: vec![],
         swap_tiled_layouts: None,

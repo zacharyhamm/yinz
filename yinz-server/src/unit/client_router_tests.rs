@@ -1686,6 +1686,7 @@ fn legacy_scheme_git_alias_and_legacy_scheme_layout_alias_only_reply_to_sender()
         } else {
             Action::NewTab {
                 layout_source: None,
+                unresolved_layout_dir: None,
                 tiled_layout: Some(TiledPaneLayout {
                     run: Some(Run::Plugin(plugin)),
                     ..Default::default()
@@ -3172,6 +3173,7 @@ fn readiness_probe() -> Action {
 fn blocking_new_tab() -> Action {
     Action::NewTab {
         layout_source: None,
+        unresolved_layout_dir: None,
         tiled_layout: None,
         floating_layouts: vec![],
         swap_tiled_layouts: None,
@@ -3427,7 +3429,8 @@ fn press_layout_binding(actions: &str, dev: Dev) -> (Vec<String>, Vec<&'static s
         Some(dir.path()),
     )
     .unwrap();
-    config.options.layout_dir = Some(dir.path().into());
+    // The next layer changes the directory after reading the binding.
+    config.options.layout_dir = Some(dir.path().join("other"));
     if dev == Dev::Later {
         write();
     }

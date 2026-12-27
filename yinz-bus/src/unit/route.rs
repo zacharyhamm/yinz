@@ -277,6 +277,7 @@ fn an_action_whose_layout_did_not_load_is_refused() {
         retain_existing_plugin_panes: false,
         apply_only_to_active_tab: false,
         unresolved_layout: Some(UnresolvedLayout {
+            layout_dir: None,
             layout: "dev".into(),
             name: None,
             cwd: None,

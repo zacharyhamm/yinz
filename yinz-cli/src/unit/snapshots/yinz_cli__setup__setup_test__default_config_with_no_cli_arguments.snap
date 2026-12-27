@@ -2284,6 +2284,7 @@ Config {
             }: [
                 NewTab {
                     layout_source: None,
+                    unresolved_layout_dir: None,
                     tiled_layout: None,
                     floating_layouts: [],
                     swap_tiled_layouts: None,
@@ -6958,6 +6959,7 @@ Config {
             }: [
                 NewTab {
                     layout_source: None,
+                    unresolved_layout_dir: None,
                     tiled_layout: None,
                     floating_layouts: [],
                     swap_tiled_layouts: None,

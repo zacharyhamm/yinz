@@ -613,6 +613,10 @@ fn the_documented_revision_is_the_one_whose_version_the_host_knows() {
         ("DEPENDENCIES.md", include_str!("../../DEPENDENCIES.md")),
     ] {
         let named = if name == "PLUGIN_SDK.md" {
+            let (_, dev) = text.split_once("[dev-dependencies]\n").unwrap();
+            let dependency = dev.lines().next().unwrap();
+            assert!(dependency.contains(revision));
+            assert!(dependency.contains(r#"features = ["test-support"]"#));
             text.split_once("yinz\", rev = \"")
         } else {
             text.split_once("pins local revision\n`")

@@ -981,8 +981,7 @@ impl SessionConfiguration {
                     // `NoOp` stands for any action that JSON refuses, so it does not tell which.
                     Cow::Owned(Action::NoOp) => return None,
                     Cow::Owned(received) => received,
-                    // An SDK that does not know the field drops it.
-                    Cow::Borrowed(_) => action.without_unresolved_layout()?,
+                    Cow::Borrowed(_) => return None,
                 };
                 let received = serde_json::to_value(received).ok()?;
                 let edited = unbound.iter().any(|slot| (&slot.0, &slot.1) == (mode, key))
@@ -990,17 +989,32 @@ impl SessionConfiguration {
                 Some((edited, received, action.clone()))
             })
             .collect();
-        if incomplete.is_empty() {
-            return;
-        }
-        // Of bindings that look alike, the one that the request moves is the more likely source.
         incomplete.sort_by_key(|(edited, ..)| !edited);
-        for action in rebound.iter_mut().flat_map(|(_, _, actions)| actions) {
-            let Ok(sent) = serde_json::to_value(&*action) else {
-                continue;
-            };
-            if let Some((_, _, source)) = incomplete.iter().find(|(_, form, _)| *form == sent) {
-                *action = source.clone();
+        for (mode, key, actions) in rebound {
+            let same = live.keybinds.get_actions_for_key_in_mode(mode, key);
+            let moved = unbound
+                .iter()
+                .filter_map(|(mode, key)| live.keybinds.get_actions_for_key_in_mode(mode, key));
+            // A bare override can be intentional. Recover missing fields only from the
+            // same live key or a key explicitly removed in this request.
+            let sources = same.into_iter().chain(moved).flatten();
+            for action in actions {
+                let Ok(sent) = serde_json::to_value(&*action) else {
+                    continue;
+                };
+                if let Some(source) = sources.clone().find(|source| {
+                    source.unresolved_layout().is_some()
+                        && (serde_json::to_value(source).is_ok_and(|form| form == sent)
+                            || source.without_unresolved_layout().is_some_and(|bare| {
+                                serde_json::to_value(bare).is_ok_and(|form| form == sent)
+                            }))
+                }) {
+                    *action = source.clone();
+                } else if let Some((_, _, source)) =
+                    incomplete.iter().find(|(_, form, _)| *form == sent)
+                {
+                    *action = source.clone();
+                }
             }
         }
     }
@@ -2388,14 +2402,12 @@ fn layout_problems_where<F: Fn(&UnresolvedLayout) -> bool>(
     let mut problems = vec![];
     for (client, (now, layout_dir)) in unresolved_layouts(session_data) {
         let picked = select(client, layout_dir.as_deref());
-        let found = now
-            .into_iter()
-            .filter(|unresolved| picked(unresolved) && seen.insert(unresolved.clone()))
-            .collect();
-        problems.extend(yinz_config::layout_problems::explain(
-            found,
-            layout_dir.as_deref(),
-        ));
+        let found = now.into_iter().filter(picked).collect();
+        for problem in yinz_config::layout_problems::explain(found, layout_dir.as_deref()) {
+            if seen.insert((problem.binding.clone(), problem.message.clone())) {
+                problems.push(problem);
+            }
+        }
     }
     problems
 }
@@ -3220,7 +3232,11 @@ fn keybinds_by_slot(
 /// The plugin wire drops some native-only action metadata and what JSON cannot carry, and a plugin
 /// with an older SDK receives `NoOp` for an action that it does not know. Actions that differ only
 /// there are the same binding to a plugin.
-fn same_actions(ours: &[Action], theirs: &[Action]) -> bool {
+fn same_actions(
+    ours: &[Action],
+    theirs: &[Action],
+    withheld: &[yinz_types::input::actions::ActionKind],
+) -> bool {
     let wire = |action: &Action| serde_json::to_value(action.for_plugin_event());
     let without_field = |action: &Action| action.without_unresolved_layout().map(|a| wire(&a));
     ours == theirs
@@ -3230,7 +3246,7 @@ fn same_actions(ours: &[Action], theirs: &[Action]) -> bool {
                 .zip(theirs)
                 .all(|(ours, theirs)| match (wire(ours), wire(theirs)) {
                     _ if *theirs == Action::NoOp
-                        && yinz_plugin_protocol::action_added_in(ours).is_some() =>
+                        && yinz_plugin_protocol::action_is_withheld(ours, withheld) =>
                     {
                         true
                     },
@@ -3294,6 +3310,7 @@ impl SessionMetaData {
         &self,
         client_id: ClientId,
         expected: &yinz_types::data::ExpectedBindings,
+        withheld: &[yinz_types::input::actions::ActionKind],
     ) -> Option<&'static str> {
         let configuration = &self.session_configuration;
         if expected.session_name.as_ref() != Some(&self.senders.session.current()) {
@@ -3322,7 +3339,7 @@ impl SessionMetaData {
             && live.iter().all(|(slot, actions)| {
                 expected
                     .get(slot)
-                    .is_some_and(|expected| same_actions(actions, expected))
+                    .is_some_and(|expected| same_actions(actions, expected, withheld))
             });
         (!same).then_some("the key bindings changed")
     }
@@ -3338,7 +3355,9 @@ impl SessionMetaData {
         use yinz_config::editor;
         use yinz_types::input::keybinds::can_leave_locked;
 
-        if let Some(reason) = self.expected_bindings_conflict(client_id, &rebind.expected) {
+        if let Some(reason) =
+            self.expected_bindings_conflict(client_id, &rebind.expected, &rebind.withheld_actions)
+        {
             return Err(reason.into());
         }
         let yinz_bus::server_instruction::GuardedRebind {

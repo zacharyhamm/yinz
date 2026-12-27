@@ -100,14 +100,20 @@ Use `Source::on_close` to release resources. A choice can return a
 `Page::Actions` with columns, cells and a nested source, a `Page::Form`
 with a submit closure, or a `Page::Text` inside `Outcome::View`. Form actions
 and submissions receive `request.values`. Return `Outcome::Complete` for a
-notification with an optional page. Return `Outcome::Return` to go back to an open
-page after a form: `to` is the `view` of that page's `request.scope()`. The pages above
+notification with an optional page.
+
+The pinned SDK (0.1.3) has no `Outcome::Return`, `Reply::Return` or
+`Column::explains`. With that pin, use `Outcome::Complete` after a form
+and specify only `header`, `width` and `max_lines` for each column.
+
+With the SDK and host in this checkout, return `Outcome::Return` to go back to an open
+page after a form. Set `to` to the `view` of that page's `request.scope()`. The pages above
 it close, and it refreshes with its search and selection kept. Add a `notification`, or
 a `view` to open on top of it. A source can answer a new query from rows that it read
 earlier, but must read again when it gets the same query again. After `Outcome::Return`
 the palette asks twice for a new query and shows only the second answer.
 
-Set `explains` on the last `Column` of a table if it describes the rows. A narrow palette then
+With this checkout, set `explains` on the last `Column` of a table if it describes the rows. A narrow palette then
 leaves that column out and shows the highlighted row's text below the rows. Every table with rows
 leaves out the columns that have no text in any of them.
 
@@ -161,7 +167,7 @@ Answer `Discover` and `Execute` with `host.palette_reply(scope, Ok(reply))` or
 `host.palette_reply(scope, Err(reason))` using the delivered scope.
 Only a pending `Execute` supports `host.palette_suspend(scope, suspended)`
 and `host.palette_close(scope)`. During discovery these calls can succeed
-without affecting the palette. `Reply::Return { to, notification, view }` closes the
+without affecting the palette. In this checkout, `Reply::Return { to, notification, view }` closes the
 pages above the open view `to` and refreshes it. To close early, call `host.palette_close(scope.clone())`.
 When work finishes, send the final reply with the original scope. The host
 uses it for completion or failure feedback and ignores any returned view.
@@ -501,16 +507,17 @@ before launching it. See the [clock staging steps](PLUGINS.md#rust-clock).
 Use `cargo test` in a standalone package. This test needs no installed
 runner, terminal or Yinz server.
 
-On SDK revisions with a feature-gated Harness, add the same SDK source to
-`[dev-dependencies]` with `features = ["test-support"]`. This example uses a local checkout.
+The pinned SDK and this checkout both require `test-support` to import
+`testing::Harness` in a consumer test. Add the same SDK source to
+`[dev-dependencies]` and enable that feature.
 
 ```toml
 [dev-dependencies]
-yinz-plugin-sdk = { path = "../yinz/yinz-plugin-sdk", features = ["test-support"] }
+yinz-plugin-sdk = { git = "https://github.com/zacharyhamm/yinz", rev = "7aa908c1fa5fc98b49c4f8ace2b27bfba0640511", features = ["test-support"] }
 ```
 
-For a Git dependency, use the same Git URL and revision as your normal
-dependency. The historical revision above exports the Harness by default.
+For a local dependency, replace `git` and `rev` with the same `path` as
+your normal dependency and keep `features = ["test-support"]`.
 
 For the form example in the `yinz_plugin_sdk::ui` rustdoc, enable `ui` on
 the normal SDK dependency and `test-support` on the SDK dev-dependency.

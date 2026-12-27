@@ -1733,3 +1733,54 @@ terminal {{ padding 1; }}"#
         std::fs::remove_file(root.join("config.d/zz.kdl")).unwrap();
     }
 }
+
+#[test]
+fn a_binding_heals_in_its_original_folder_after_only_pane_contents_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let main = root.join("config.kdl");
+    let first = root.join("first");
+    let second = root.join("second");
+    for folder in [&first, &second, &root.join("config.d")] {
+        std::fs::create_dir(folder).unwrap();
+    }
+    std::fs::write(
+        &main,
+        format!(
+            r#"layout_dir {first:?}
+keybinds {{ normal {{ bind "Alt d" {{ NewTab {{ layout "dev"; }}; }}; }}; }}"#
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("config.d/zz.kdl"),
+        format!("layout_dir {second:?}"),
+    )
+    .unwrap();
+    let preview = first.join("preview.txt");
+    std::fs::create_dir(&preview).unwrap();
+    std::fs::write(
+        first.join("dev.kdl"),
+        r#"layout { pane contents_file="preview.txt"; }"#,
+    )
+    .unwrap();
+    let dirs = ConfigWatchDirs::Session {
+        config_dir: Some(root),
+        search: ConfigSearch::empty(),
+    };
+    let seed = dirs.observe(Some(&main)).unwrap();
+    assert_eq!(seed.resolved.unresolved_layouts().len(), 1);
+    let watching = Watching::start_seeded(main, dirs, Some(Some(seed)), |_| {});
+    std::fs::remove_dir(&preview).unwrap();
+    std::fs::write(&preview, "ready").unwrap();
+    watching.changes.wait_until(
+        "the repaired contents file in the first folder",
+        WAIT,
+        |changes| {
+            let config = &changes.last()?.config;
+            (config.unresolved_layouts().is_empty()
+                && config.options.layout_dir.as_ref() == Some(&second))
+            .then_some(())
+        },
+    );
+}

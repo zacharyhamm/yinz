@@ -1451,7 +1451,8 @@ omit what JSON cannot carry. `swap_tiled_layouts` or `swap_floating_layouts` of 
 count. The action that Yinz runs keeps them. An action that still has no JSON
 form, such as one with a path that is not UTF-8, arrives as `"NoOp"`, and its key
 stays bound. `yinz plugins keys` names that action. `RebindKeysGuarded` accepts
-the received form as `expected`.
+the received form as `expected`. A real `"NoOp"` in a draft conflicts with a
+replacement action that the runner can see.
 
 `"NoOp"` also stands for an action that is newer than the plugin's SDK, alone or
 inside `SkipConfirm`, because an SDK that does not know an action cannot read the
@@ -1464,7 +1465,9 @@ oldest.
 `unresolved_layout` is present in an `OverrideLayout` whose layout could not be
 loaded. `layout` is the reference as the configuration names it. `tabs` is then
 empty, and running the action opens nothing. A runner that drops the field can
-still move the binding and use it as `expected`.
+still move the binding and use it as `expected`. Yinz restores the missing
+field when the runner sends the binding back on the same key or unbinds the
+original key in the same request. A bare override on an unrelated key stays bare.
 
 A received action whose swap layouts are null is not a full copy. When a
 `RebindKeys` or `RebindKeysGuarded` request binds an action that equals the

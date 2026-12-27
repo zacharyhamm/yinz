@@ -694,12 +694,8 @@ impl SessionMetaData {
         let mut notice = "Applied to this session, including future clients".to_owned();
         if edit.destination == Destination::Session {
             editor::refuse_held_edits(&self.session_configuration.saved_config, &edit.patches)?;
-            let source = staged
-                .override_source
-                .as_ref()
-                .unwrap_or(&staged.saved_config);
-            let source = editor::apply_in(source, &edit.patches, layout_dir)?;
-            staged.override_source = Some(source);
+            // Existing overrides keep their actions, but a permanent edit may have changed layout_dir.
+            staged.override_source = Some(editor::apply_in(&now, &edit.patches, layout_dir)?);
         }
         if staged.editor_overrides.is_empty() {
             staged.override_source = None;

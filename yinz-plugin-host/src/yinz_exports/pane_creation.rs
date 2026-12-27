@@ -184,6 +184,7 @@ pub(super) fn open_command_pane_in_new_tab(
     let initial_panes = Some(vec![CommandOrPlugin::Command(run_command_action)]);
     let action = Action::NewTab {
         layout_source: None,
+        unresolved_layout_dir: None,
         tiled_layout: None,
         floating_layouts: vec![],
         swap_tiled_layouts: None,
@@ -227,6 +228,7 @@ pub(super) fn open_plugin_pane_in_new_tab(
     let initial_panes = Some(vec![CommandOrPlugin::Plugin(run_plugin_or_alias)]);
     let action = Action::NewTab {
         layout_source: None,
+        unresolved_layout_dir: None,
         tiled_layout: None,
         floating_layouts: vec![],
         swap_tiled_layouts: None,
@@ -306,6 +308,7 @@ pub(super) fn open_editor_pane_in_new_tab(
     let initial_panes = Some(vec![CommandOrPlugin::File(file_to_open)]);
     let action = Action::NewTab {
         layout_source: None,
+        unresolved_layout_dir: None,
         tiled_layout: None,
         floating_layouts: vec![],
         swap_tiled_layouts: None,

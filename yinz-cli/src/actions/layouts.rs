@@ -109,6 +109,7 @@ pub(super) fn new_tab(
         let should_change_focus_to_new_tab = !no_focus;
         return Ok(vec![Action::NewTab {
             layout_source: None,
+            unresolved_layout_dir: None,
             tiled_layout: None,
             floating_layouts: vec![],
             swap_tiled_layouts: None,
@@ -144,6 +145,7 @@ pub(super) fn new_tab(
                 });
             new_tab_actions.push(Action::NewTab {
                 layout_source: None,
+                unresolved_layout_dir: None,
                 tiled_layout: Some(layout),
                 floating_layouts: floating_panes_layout,
                 swap_tiled_layouts: swap_tiled_layouts.clone(),
@@ -164,6 +166,7 @@ pub(super) fn new_tab(
         let should_change_focus_to_new_tab = !no_focus;
         Ok(vec![Action::NewTab {
             layout_source: None,
+            unresolved_layout_dir: None,
             tiled_layout: Some(layout),
             floating_layouts: floating_panes_layout,
             swap_tiled_layouts,

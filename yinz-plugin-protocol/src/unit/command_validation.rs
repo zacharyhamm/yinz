@@ -375,6 +375,7 @@ pub(super) fn new_tab(layout: Option<TabLayoutInfo>) -> Action {
     };
     Action::NewTab {
         layout_source: None,
+        unresolved_layout_dir: None,
         tiled_layout,
         floating_layouts,
         swap_tiled_layouts,

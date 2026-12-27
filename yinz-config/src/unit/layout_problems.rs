@@ -523,6 +523,7 @@ fn a_notice_names_every_layout_in_the_rows_that_it_has() {
     let problem = |binding: &str, layout: &str| LayoutProblem {
         binding: binding.into(),
         layout: layout.into(),
+        layout_dir: None,
         message: format!("/a/long/path/to/the/folder/of/{layout}.kdl: The layout was not found"),
     };
     assert_eq!(notice(&[]), None);
@@ -615,4 +616,69 @@ fn awaited_layouts_heal_once_and_then_only_after_a_change() {
     assert!(awaited.can_heal());
     let mut again = AwaitedLayouts::of(&config, layouts, &awaited);
     assert!(!again.can_heal());
+}
+
+#[test]
+fn diagnostics_and_transfer_keep_the_directory_of_the_failed_layer() {
+    for action in NAMED {
+        let dir = Dir::new();
+        dir.write("layouts/dev.kdl", TAB_LAYOUT);
+        let text = format!(
+            "{}{}configuration_edits {{ set \"layout_dir\" {{ layout_dir {:?}; }}; }}",
+            dir.configured(),
+            bound_to(action),
+            dir.layouts()
+        );
+        let config = dir.parse(&text);
+        assert_eq!(config.options.layout_dir, Some(dir.layouts()));
+        let sent = config.to_transfer_string(Some(&dir.layouts())).unwrap();
+        for config in [config, dir.parse(&sent)] {
+            let problems = config.layout_problems(Some(&dir.layouts()));
+            assert_eq!(problems.len(), 2);
+            for problem in problems {
+                assert!(
+                    problem
+                        .message
+                        .contains("other/dev.kdl: The layout was not found"),
+                    "{problem}"
+                );
+            }
+            assert!(!config.to_string(false).unwrap().contains("other"));
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_transfer_skips_a_fifo_in_the_unused_session_folder() {
+    use std::os::unix::ffi::OsStrExt;
+    let dir = Dir::new();
+    dir.write("other/dev.kdl", TAB_LAYOUT);
+    let config = dir.parse(&format!("{}{}", dir.configured(), bound_to(NAMED[0])));
+    let pipe = std::ffi::CString::new(dir.path("layouts/dev.kdl").as_os_str().as_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(pipe.as_ptr(), 0o600) }, 0);
+    let sent = config.to_transfer_string(Some(&dir.layouts())).unwrap();
+    assert_eq!(dir.parse(&sent).keybinds, config.keybinds);
+}
+
+#[cfg(unix)]
+#[test]
+fn restored_read_permission_heals_without_rewriting_the_layout() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = Dir::new();
+    let path = dir.path("layouts/dev.kdl");
+    dir.write("layouts/dev.kdl", TAB_LAYOUT);
+    let chmod =
+        |mode| std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+    chmod(0);
+    if std::fs::File::open(&path).is_ok() {
+        return; // A privileged test process can still read this file.
+    }
+    let config = dir.parse(&bound_to(NAMED[0]));
+    let mut awaited = AwaitedLayouts::of(&config, Some(dir.layouts()), &AwaitedLayouts::default());
+    assert!(!awaited.can_heal());
+    chmod(0o600);
+    assert!(awaited.can_heal());
+    assert!(!awaited.can_heal());
 }

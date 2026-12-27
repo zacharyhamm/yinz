@@ -52,9 +52,12 @@ fn only_actions_that_need_a_newer_version_are_withheld() {
         ]
     };
     for (event, withheld) in events(new).into_iter().zip(events(Action::NoOp)) {
-        assert_eq!(*withhold_actions(&event, |_| false), withheld);
+        assert_eq!(
+            *withhold_actions(&event, &withheld_action_kinds(|_| false)),
+            withheld
+        );
         assert!(matches!(
-            withhold_actions(&event, |version| version == "0.1.3"),
+            withhold_actions(&event, &withheld_action_kinds(|version| version == "0.1.3")),
             Cow::Borrowed(_)
         ));
     }

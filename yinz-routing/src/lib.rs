@@ -1077,6 +1077,7 @@ pub fn route_action_with_key_origin(
         },
         Action::NewTab {
             layout_source: _,
+            unresolved_layout_dir: _,
             tiled_layout: tab_layout,
             floating_layouts: floating_panes_layout,
             swap_tiled_layouts,

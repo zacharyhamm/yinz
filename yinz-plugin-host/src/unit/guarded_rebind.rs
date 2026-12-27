@@ -32,6 +32,15 @@ fn dispatch(
     answer: Option<RebindOutcome>,
 ) -> Result<serde_json::Value, String> {
     let mut env = crate::test_env::test_env();
+    env.runner = Some(yinz_plugin_protocol::v1::Ready {
+        exchange_id: 1,
+        version: 1,
+        runner: yinz_plugin_protocol::v1::Identity {
+            name: yinz_plugin_protocol::SDK_RUNNER.into(),
+            version: "0.1.2".into(),
+        },
+        capabilities: vec![],
+    });
     *env.permissions.lock().unwrap() = Some([PermissionType::Reconfigure].into());
     let (to_server, server) = channels::unbounded();
     env.senders.to_server = Some(SenderWithContext::new(to_server));
@@ -50,6 +59,10 @@ fn dispatch(
             panic!("expected a guarded rebinding, got {instruction:?}");
         };
         assert_eq!(client_id, client);
+        assert_eq!(
+            rebind.withheld_actions,
+            [yinz_types::input::actions::ActionKind::OpenSessions]
+        );
         let sent = PluginCommand::RebindKeysGuarded {
             keys_to_rebind: rebind.keys_to_rebind,
             keys_to_unbind: rebind.keys_to_unbind,

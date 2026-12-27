@@ -111,6 +111,9 @@ impl FromStr for SearchOption {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, Default)]
 pub struct UnresolvedLayout {
+    /// Local lookup directory at parse time. Never send host paths to plugins.
+    #[serde(skip)]
+    pub layout_dir: Option<PathBuf>,
     /// The reference as the configuration names it.
     pub layout: PathBuf,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -400,6 +403,9 @@ pub enum Action {
         /// `tiled_layout`, the layout could not be loaded and the action is refused when it runs.
         #[serde(default)]
         layout_source: Option<PathBuf>,
+        /// Local lookup directory for a failed named layout.
+        #[serde(skip)]
+        unresolved_layout_dir: Option<PathBuf>,
         tiled_layout: Option<TiledPaneLayout>,
         floating_layouts: Vec<FloatingPaneLayout>,
         swap_tiled_layouts: Option<Vec<SwapTiledLayout>>,
@@ -967,6 +973,22 @@ impl Action {
                 unresolved_layout: Some(unresolved),
                 ..
             } => Some(&unresolved.layout),
+            _ => None,
+        }
+    }
+
+    /// A later configuration layer can change the directory for subsequent bindings.
+    pub fn unresolved_layout_dir(&self) -> Option<&Path> {
+        match self {
+            Action::SkipConfirm { action } => action.unresolved_layout_dir(),
+            Action::NewTab {
+                unresolved_layout_dir,
+                ..
+            } => unresolved_layout_dir.as_deref(),
+            Action::OverrideLayout {
+                unresolved_layout: Some(unresolved),
+                ..
+            } => unresolved.layout_dir.as_deref(),
             _ => None,
         }
     }

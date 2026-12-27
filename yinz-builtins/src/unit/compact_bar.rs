@@ -323,6 +323,7 @@ fn compact_shortcuts_admit_default_panes_and_tabs_before_collecting_custom_bindi
     };
     let tab = |tab_name| Action::NewTab {
         layout_source: None,
+        unresolved_layout_dir: None,
         tiled_layout: None,
         floating_layouts: vec![],
         swap_tiled_layouts: None,

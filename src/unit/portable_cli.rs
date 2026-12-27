@@ -5057,6 +5057,7 @@ fn refuse_nested_plugin(git: bool) {
         } else {
             Action::NewTab {
                 layout_source: None,
+                unresolved_layout_dir: None,
                 tiled_layout: Some(TiledPaneLayout {
                     run: Some(Run::Plugin(plugin)),
                     ..Default::default()
@@ -5303,6 +5304,15 @@ fn a_check_names_each_binding_whose_layout_does_not_load() {
     let layouts = dir.path().join("layouts");
     std::fs::create_dir(&layouts).unwrap();
     std::fs::write(layouts.join("broken.kdl"), "layout {\n    pane {\n").unwrap();
+    let later = dir.path().join("other");
+    std::fs::create_dir(&later).unwrap();
+    std::fs::write(later.join("gone.kdl"), "layout { pane; }").unwrap();
+    std::fs::create_dir(dir.path().join("config.d")).unwrap();
+    std::fs::write(
+        dir.path().join("config.d/zz.kdl"),
+        format!("layout_dir {later:?}"),
+    )
+    .unwrap();
     std::fs::write(
         dir.path().join("config.kdl"),
         r#"keybinds { normal {

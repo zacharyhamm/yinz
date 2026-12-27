@@ -887,6 +887,7 @@ pub fn action_of_kind(tc: &hegel::TestCase, kind: ActionKind) -> Action {
         ActionKind::UndoRenamePane => Action::UndoRenamePane,
         ActionKind::NewTab => Action::NewTab {
             layout_source: optional_paths(tc),
+            unresolved_layout_dir: None,
             tiled_layout: booleans(tc).then(|| tiled_pane_layouts(tc)),
             floating_layouts: up_to(tc, 2, floating_pane_layouts),
             swap_tiled_layouts: optional_non_empty(tc, swap_tiled_layouts),
@@ -1048,6 +1049,7 @@ pub fn action_of_kind(tc: &hegel::TestCase, kind: ActionKind) -> Action {
                 retain_existing_plugin_panes: booleans(tc),
                 apply_only_to_active_tab: booleans(tc),
                 unresolved_layout: unresolved.then(|| crate::input::actions::UnresolvedLayout {
+                    layout_dir: None,
                     layout: paths(tc),
                     name: optional_strings(tc),
                     // The loader makes the folder absolute.

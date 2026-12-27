@@ -838,6 +838,7 @@ fn test_new_tab_with_layout_string() {
     match &actions[0] {
         Action::NewTab {
             layout_source: None,
+            unresolved_layout_dir: None,
             tiled_layout,
             floating_layouts,
             ..

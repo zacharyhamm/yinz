@@ -2198,6 +2198,7 @@ fn new_pane(
 fn new_tab(tab_name: Option<String>, cwd: Option<std::path::PathBuf>) -> Action {
     Action::NewTab {
         layout_source: None,
+        unresolved_layout_dir: None,
         tiled_layout: None,
         floating_layouts: vec![],
         swap_tiled_layouts: None,

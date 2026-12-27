@@ -30,7 +30,10 @@ mod reply_validation;
 ))]
 pub mod supervisor;
 
-pub use action_versions::{action_added_in, withhold_actions, DOCUMENTED_SDK, SDK_RUNNER};
+pub use action_versions::{
+    action_added_in, action_is_withheld, withheld_action_kinds, withhold_actions, DOCUMENTED_SDK,
+    SDK_RUNNER,
+};
 pub use command::decode_command;
 pub use command_validation::validate_command_native_metadata;
 pub use encode::encode_command;

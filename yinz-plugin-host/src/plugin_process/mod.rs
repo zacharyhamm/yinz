@@ -25,6 +25,7 @@ use yinz_runtime::errors::prelude::*;
 use yinz_types::data::{
     CommandType, Event, EventType, PermissionStatus, PipeMessage, PluginCommand,
 };
+use yinz_types::input::actions::ActionKind;
 
 use crate::plugin_map::{PluginEnv, CANCELLED_BY_HOST};
 use crate::response::DecodedResponse;
@@ -179,30 +180,26 @@ pub struct PluginProcess {
     // The tab bar measures ribbon edges using its last delivered mode, even for shared renders.
     pub(crate) ribbon_arrows: Option<bool>,
     skipped_events: SkippedEvents,
-    /// The SDK of an external plugin that was built with one. See [`encode_for`].
-    sdk: Option<semver::Version>,
+    withheld_actions: Vec<ActionKind>,
 }
 
-/// The version of the SDK in an external plugin. One that cannot be read counts as the oldest.
-fn sdk_version(env: &PluginEnv) -> Option<semver::Version> {
-    let runner = &env.runner.as_ref()?.runner;
-    let is_sdk = !env.builtin_sdk && runner.name == yinz_plugin_protocol::SDK_RUNNER;
-    is_sdk.then(|| {
-        semver::Version::parse(&runner.version).unwrap_or(semver::Version {
-            pre: semver::Prerelease::new("0").unwrap_or_default(),
-            ..semver::Version::new(0, 0, 0)
-        })
+pub(crate) fn withheld_actions(env: &PluginEnv) -> Vec<ActionKind> {
+    let Some(ready) = &env.runner else {
+        return vec![];
+    };
+    if env.builtin_sdk || ready.runner.name != yinz_plugin_protocol::SDK_RUNNER {
+        return vec![];
+    }
+    // An unreadable SDK version counts as the oldest.
+    let sdk = semver::Version::parse(&ready.runner.version).ok();
+    yinz_plugin_protocol::withheld_action_kinds(|added| {
+        sdk.as_ref()
+            .is_some_and(|sdk| semver::Version::parse(added).is_ok_and(|added| *sdk >= added))
     })
 }
 
-/// Encode an event for a plugin. An SDK reads the actions in it into its own type, and one that
-/// does not know an action refuses the whole event, so it gets `NoOp` instead.
-fn encode_for(sdk: Option<&semver::Version>, event: &Event) -> Result<Value> {
-    let Some(sdk) = sdk else {
-        return crate::event::event_to_json(event);
-    };
-    let knows = |added: &str| semver::Version::parse(added).is_ok_and(|added| *sdk >= added);
-    crate::event::event_to_json(&yinz_plugin_protocol::withhold_actions(event, knows))
+fn encode_for(withheld: &[ActionKind], event: &Event) -> Result<Value> {
+    crate::event::event_to_json(&yinz_plugin_protocol::withhold_actions(event, withheld))
 }
 
 /// The types of the events that could not be sent. Each is logged once: a lasting cause would
@@ -678,7 +675,7 @@ impl PluginProcess {
         );
         let runtime = runtime?;
         env.runner = runtime.ready().cloned();
-        let sdk = sdk_version(&env);
+        let withheld_actions = withheld_actions(&env);
         for capability in required {
             env.require_startup_capability(capability)?;
         }
@@ -797,7 +794,7 @@ impl PluginProcess {
             first_render_started: Some(started),
             ribbon_arrows,
             skipped_events: SkippedEvents::default(),
-            sdk,
+            withheld_actions,
         };
         if plugin.env().require_capability("web").is_ok()
             && plugin
@@ -1071,7 +1068,7 @@ impl PluginProcess {
             yinz_types::data::EventType::from(event)
         ));
         // Encode before the permission results are taken, so that a skip cannot lose them.
-        let encoded = match encode_for(self.sdk.as_ref(), event) {
+        let encoded = match encode_for(&self.withheld_actions, event) {
             Ok(encoded) => encoded,
             Err(error) => {
                 self.skip_event(event, &error);
@@ -1147,7 +1144,7 @@ impl PluginProcess {
     /// Send an event to a named worker, and return whether the worker is busy after it. `None`
     /// means that the worker is disposed.
     fn worker_event(&mut self, event: &Event, busy: bool) -> Result<Option<bool>> {
-        let encoded = match encode_for(self.sdk.as_ref(), event) {
+        let encoded = match encode_for(&self.withheld_actions, event) {
             Ok(encoded) => encoded,
             Err(error) => {
                 self.skip_event(event, &error);
@@ -1363,7 +1360,7 @@ impl PluginProcess {
             };
             let log_tag = self.log_tag();
             let mut skipped = std::mem::take(&mut self.skipped_events);
-            let sdk = self.sdk.clone();
+            let withheld = self.withheld_actions.clone();
             let cleanup = self.with_runtime(true, |runtime| {
                 runtime.unload()?;
                 loop {
@@ -1383,7 +1380,7 @@ impl PluginProcess {
                     if let Ok((client, event)) =
                         replies.recv_timeout(remaining.min(Duration::from_millis(10)))
                     {
-                        let sent = match encode_for(sdk.as_ref(), &event) {
+                        let sent = match encode_for(&withheld, &event) {
                             Ok(event) => runtime
                                 .event(client, true, Op::Update(v::Event { event }))?
                                 .map_err(anyhow::Error::from),

@@ -1559,6 +1559,7 @@ pub fn run_plugin_command(env: &mut PluginEnv, command: PluginCommand) -> Result
                 return finish(rebind_keys_guarded(
                     env,
                     yinz_bus::server_instruction::GuardedRebind {
+                        withheld_actions: crate::plugin_process::withheld_actions(env),
                         keys_to_rebind,
                         keys_to_unbind,
                         write_config_to_disk,

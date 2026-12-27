@@ -559,7 +559,12 @@ impl Screen {
                         );
                     let focus_toggled_pane = palette_tab.is_some()
                         && matches!(action, Action::TogglePaneEmbedOrFloatingByPaneId { .. });
-                    let unresolved = action.unresolved_layout().map(Path::to_path_buf);
+                    let unresolved = action.unresolved_layout().map(|layout| {
+                        (
+                            layout.to_owned(),
+                            action.unresolved_layout_dir().map(Path::to_path_buf),
+                        )
+                    });
                     let result = route_action(
                         action,
                         client_id,
@@ -614,11 +619,13 @@ impl Screen {
                         _ => None,
                     };
                     let error = match (error, unresolved) {
-                        (Some(error), Some(layout)) => Some(explain_unresolved_layout(
-                            error,
-                            &layout,
-                            layout_dir.as_deref(),
-                        )),
+                        (Some(error), Some((layout, original_dir))) => {
+                            Some(explain_unresolved_layout(
+                                error,
+                                &layout,
+                                original_dir.as_deref().or(layout_dir.as_deref()),
+                            ))
+                        },
                         (error, _) => error,
                     };
                     if let Some(error) = error {

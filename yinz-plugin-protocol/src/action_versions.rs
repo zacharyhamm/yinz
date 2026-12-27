@@ -36,9 +36,28 @@ pub fn action_added_in(action: &Action) -> Option<&'static str> {
         .map(|(_, version)| *version)
 }
 
-/// `event` with `NoOp` in place of each action that needs a version which `knows` refuses.
-pub fn withhold_actions<'a>(event: &'a Event, knows: impl Fn(&str) -> bool) -> Cow<'a, Event> {
-    let unknown = |action: &Action| action_added_in(action).is_some_and(|version| !knows(version));
+/// Action kinds hidden from this runner in events and guarded binding comparisons.
+pub fn withheld_action_kinds(knows: impl Fn(&str) -> bool) -> Vec<ActionKind> {
+    ADDED
+        .iter()
+        .filter(|(_, version)| !knows(version))
+        .map(|(kind, _)| *kind)
+        .collect()
+}
+
+pub fn action_is_withheld(action: &Action, withheld: &[ActionKind]) -> bool {
+    match action {
+        Action::SkipConfirm { action } => action_is_withheld(action, withheld),
+        _ => withheld.contains(&ActionKind::from(action)),
+    }
+}
+
+/// `event` with `NoOp` in place of each action hidden from this runner.
+pub fn withhold_actions<'a>(event: &'a Event, withheld: &[ActionKind]) -> Cow<'a, Event> {
+    if withheld.is_empty() {
+        return Cow::Borrowed(event);
+    }
+    let unknown = |action: &Action| action_is_withheld(action, withheld);
     let any_unknown = |keybinds: &KeybindsVec| {
         let mut keys = keybinds.iter().flat_map(|(_, keys)| keys);
         keys.any(|(_, actions)| actions.iter().any(unknown))

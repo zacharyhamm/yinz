@@ -666,6 +666,7 @@ fn spell(value: &Action) -> Result<KdlNode, NotWritable> {
         )),
         Action::NewTab {
             layout_source,
+            unresolved_layout_dir: _,
             tiled_layout,
             floating_layouts: _,
             swap_tiled_layouts: _,
@@ -1465,6 +1466,7 @@ pub(crate) fn from_kdl_with(
             let Some(line) = action_children.first() else {
                 return Ok(Action::NewTab {
                     layout_source: None,
+                    unresolved_layout_dir: None,
                     tiled_layout: None,
                     floating_layouts: vec![],
                     swap_tiled_layouts: None,
@@ -1494,6 +1496,9 @@ pub(crate) fn from_kdl_with(
             let Some(mut layout) = layout else {
                 // Without a layout of its own, this is the line that opens the session's default.
                 return Ok(Action::NewTab {
+                    unresolved_layout_dir: layout_source
+                        .as_deref()
+                        .and_then(|layout| action_layout::lookup_dir(line, layout, config_options)),
                     layout_source,
                     tiled_layout: None,
                     floating_layouts: vec![],
@@ -1513,6 +1518,7 @@ pub(crate) fn from_kdl_with(
                 focus_override.or(layout.tiled.focus).unwrap_or(true);
             Ok(Action::NewTab {
                 layout_source,
+                unresolved_layout_dir: None,
                 tiled_layout: Some(layout.tiled),
                 floating_layouts: layout.floating,
                 swap_tiled_layouts: Some(layout.swap_tiled),
@@ -1559,10 +1565,12 @@ pub(crate) fn from_kdl_with(
                     (vec![tab], None)
                 },
                 None => {
+                    let layout = reference
+                        .or_else(|| config_options.default_layout.clone())
+                        .unwrap_or_else(|| PathBuf::from("default"));
                     let unresolved = UnresolvedLayout {
-                        layout: reference
-                            .or_else(|| config_options.default_layout.clone())
-                            .unwrap_or_else(|| PathBuf::from("default")),
+                        layout_dir: action_layout::lookup_dir(line, &layout, config_options),
+                        layout,
                         name,
                         cwd,
                     };

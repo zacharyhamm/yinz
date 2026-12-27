@@ -637,6 +637,7 @@ fn legacy_scheme_layout_alias_refused_before_dispatch() {
     });
     let action = Action::NewTab {
         layout_source: None,
+        unresolved_layout_dir: None,
         tiled_layout: Some(TiledPaneLayout {
             run: Some(Run::Plugin(plugin)),
             ..Default::default()
@@ -758,6 +759,7 @@ fn a_blocking_new_tab_is_sent_an_exit_only_for_an_exit_status() {
             route_action(
                 Action::NewTab {
                     layout_source: None,
+                    unresolved_layout_dir: None,
                     tiled_layout: None,
                     floating_layouts: vec![],
                     swap_tiled_layouts: None,
@@ -953,6 +955,7 @@ fn route_and_hold(action: Action, caller: ActionCaller) -> HeldRoute {
 fn new_tab(first_pane_unblock_condition: Option<yinz_types::data::UnblockCondition>) -> Action {
     Action::NewTab {
         layout_source: None,
+        unresolved_layout_dir: None,
         tiled_layout: None,
         floating_layouts: vec![],
         swap_tiled_layouts: None,

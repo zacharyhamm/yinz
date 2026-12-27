@@ -207,6 +207,8 @@ pub enum ServerInstruction {
 /// `PluginCommand::RebindKeysGuarded`.
 #[derive(Debug, Clone)]
 pub struct GuardedRebind {
+    /// From the runner handshake, never from the command.
+    pub withheld_actions: Vec<yinz_types::input::actions::ActionKind>,
     pub keys_to_rebind: Vec<(InputMode, KeyWithModifier, Vec<Action>)>,
     pub keys_to_unbind: Vec<(InputMode, KeyWithModifier)>,
     pub write_config_to_disk: bool,

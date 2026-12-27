@@ -8873,9 +8873,21 @@ plugin_runners { sibling "R"; }"#,
             save: bool,
             expected: yinz_types::data::ExpectedBindings,
         ) -> RebindOutcome {
+            self.guarded_with_projection(client, (rebind, unbind), save, expected, vec![])
+        }
+
+        fn guarded_with_projection(
+            &self,
+            client: ClientId,
+            (rebind, unbind): (Rebind, Unbind),
+            save: bool,
+            expected: yinz_types::data::ExpectedBindings,
+            withheld_actions: Vec<yinz_types::input::actions::ActionKind>,
+        ) -> RebindOutcome {
             rebind_client_keys_guarded(
                 client,
                 yinz_bus::server_instruction::GuardedRebind {
+                    withheld_actions,
                     keys_to_rebind: rebind,
                     keys_to_unbind: unbind,
                     write_config_to_disk: save,
@@ -9029,6 +9041,30 @@ plugin_runners { sibling "R"; }"#,
         );
     }
 
+    #[test]
+    fn guarded_rebind_rejects_a_real_noop_replaced_by_a_visible_action() {
+        let f = Fixture::new(&[CLIENT]);
+        let binding = |action| vec![(InputMode::Normal, key("Alt d"), vec![action])];
+        f.rebind(CLIENT, binding(Action::NoOp), vec![], false)
+            .unwrap();
+        let expected = f.expected(CLIENT);
+        f.rebind(CLIENT, binding(Action::OpenSessions), vec![], false)
+            .unwrap();
+        let before = f.untouched();
+        for save in [false, true] {
+            assert_conflict(
+                f.guarded(
+                    CLIENT,
+                    (binding(Action::Quit), vec![]),
+                    save,
+                    expected.clone(),
+                ),
+                "bindings",
+            );
+            assert_eq!(f.untouched(), before);
+        }
+    }
+
     /// A plugin with an older SDK receives `NoOp` for an action that it does not know.
     #[test]
     fn guarded_rebind_accepts_the_bindings_an_older_sdk_received() {
@@ -9059,8 +9095,26 @@ plugin_runners { sibling "R"; }"#,
             "bindings",
         );
         let received = received(&["Ctrl Alt o", "Ctrl Alt u"]);
+        let before = f.untouched();
+        assert_conflict(
+            f.guarded_with_projection(
+                CLIENT,
+                quit_edit(),
+                true,
+                received.clone(),
+                yinz_plugin_protocol::withheld_action_kinds(|version| version == "0.1.2"),
+            ),
+            "bindings",
+        );
+        assert_eq!(f.untouched(), before);
         assert_eq!(
-            f.guarded(CLIENT, quit_edit(), false, received),
+            f.guarded_with_projection(
+                CLIENT,
+                quit_edit(),
+                false,
+                received,
+                yinz_plugin_protocol::withheld_action_kinds(|_| false)
+            ),
             RebindOutcome::Applied
         );
         let live = f.client_config(CLIENT).keybinds;

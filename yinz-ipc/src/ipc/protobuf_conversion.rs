@@ -2901,6 +2901,7 @@ impl TryFrom<yinz_types::input::actions::Action>
             },
             yinz_types::input::actions::Action::NewTab {
                 layout_source,
+                unresolved_layout_dir: _,
                 tiled_layout,
                 floating_layouts,
                 swap_tiled_layouts,
@@ -4032,6 +4033,7 @@ impl TryFrom<crate::client_server_contract::client_server_contract::Action>
             ActionType::UndoRenamePane(_) => Ok(yinz_types::input::actions::Action::UndoRenamePane),
             ActionType::NewTab(new_tab_action) => Ok(yinz_types::input::actions::Action::NewTab {
                 layout_source: new_tab_action.layout_source.map(PathBuf::from),
+                unresolved_layout_dir: None,
                 tiled_layout: new_tab_action
                     .tiled_layout
                     .map(|l| l.try_into())
@@ -4309,6 +4311,7 @@ impl TryFrom<crate::client_server_contract::client_server_contract::Action>
                     apply_only_to_active_tab: override_layout_action.apply_only_to_active_tab,
                     unresolved_layout: override_layout_action.unresolved_layout.map(|unresolved| {
                         yinz_types::input::actions::UnresolvedLayout {
+                            layout_dir: None,
                             layout: PathBuf::from(unresolved.layout),
                             name: unresolved.name,
                             cwd: unresolved.cwd.map(PathBuf::from),

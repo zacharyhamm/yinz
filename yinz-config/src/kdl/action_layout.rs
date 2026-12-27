@@ -36,6 +36,11 @@ impl LayoutNotes<'_> {
         if action.unresolved_layout().is_some() {
             let children = node.ensure_children();
             children.nodes_mut().push(child(UNRESOLVED, true));
+            if let Some(dir) = action.unresolved_layout_dir() {
+                children
+                    .nodes_mut()
+                    .push(child(FOUND_IN, dir.display().to_string()));
+            }
             return node;
         }
         let Action::NewTab {
@@ -58,7 +63,7 @@ impl LayoutNotes<'_> {
         children
             .nodes_mut()
             .push(child(FOUND_IN, layout_dir.display().to_string()));
-        let reread = action::from_kdl((&noted, options));
+        let reread = action::from_kdl_with(&noted, options, ConfigRead::Checked);
         if reread.is_ok_and(|reread| &reread == action) {
             noted
         } else {
@@ -75,6 +80,19 @@ pub(super) struct LoadedLayout {
     pub(super) swap_floating: Vec<SwapFloatingLayout>,
 }
 
+pub(super) fn lookup_dir(
+    line: &KdlDocument,
+    reference: &Path,
+    options: &Options,
+) -> Option<PathBuf> {
+    if crate::layout::is_layout_path(reference) {
+        return None;
+    }
+    kdl_child_string_value_for_entry(line, FOUND_IN)
+        .map(PathBuf::from)
+        .or_else(|| options.layout_dir.clone())
+}
+
 /// The layout for the action whose children are `line`: the one it names, else the default
 /// layout. `None` when it does not load. A save fails instead when the file cannot be read, so
 /// that it does not write over a configuration it could not check.
@@ -88,15 +106,9 @@ pub(super) fn load(
     if kdl_child_bool_value_for_entry(line, UNRESOLVED) == Some(true) {
         return Ok(None);
     }
-    let found_in = kdl_child_string_value_for_entry(line, FOUND_IN).map(PathBuf::from);
-    // The config loader fills in the discovered layout dir for parsing.
-    let layout_dir = found_in.or_else(|| options.layout_dir.clone());
-    match read(
-        reference.or(options.default_layout.as_deref()),
-        layout_dir,
-        cwd,
-        mode,
-    ) {
+    let reference = reference.or(options.default_layout.as_deref());
+    let layout_dir = lookup_dir(line, reference.unwrap_or(Path::new("default")), options);
+    match read(reference, layout_dir, cwd, mode) {
         Ok((_, layout)) => Ok(Some(layout)),
         Err(error) if mode == ConfigRead::Saved && cannot_be_checked(&error) => Err(error),
         Err(_) => Ok(None),
@@ -181,23 +193,27 @@ pub(crate) fn diagnose(reference: &Path, layout_dir: Option<&Path>) -> Result<St
     };
     let missing = matches!(&error, ConfigError::IoPath(io, _)
         if io.kind() == std::io::ErrorKind::NotFound);
-    Ok(match candidates(reference, layout_dir).get(1) {
-        Some(file) if missing => format!("{}: The layout was not found", file.display()),
-        _ => error.diagnostic_message(),
-    })
+    if missing && let Some(path) = layout_path(reference, layout_dir) {
+        return Ok(format!("{}: The layout was not found", path.display()));
+    }
+    Ok(error.diagnostic_message())
 }
 
-/// The files that decide whether `reference` loads: as named, with the extension, and the swap
-/// layouts beside it.
-pub(crate) fn candidates(reference: &Path, layout_dir: Option<&Path>) -> Vec<PathBuf> {
-    let path = match layout_dir {
-        _ if crate::layout::is_layout_path(reference) => locate(reference),
-        Some(dir) => dir.join(reference),
-        None => return vec![],
+pub(crate) fn layout_path(reference: &Path, layout_dir: Option<&Path>) -> Option<PathBuf> {
+    let path = if crate::layout::is_layout_path(reference) {
+        locate(reference)
+    } else {
+        layout_dir?.join(reference)
     };
-    vec![
-        path.clone(),
-        path.with_extension("kdl"),
-        path.with_extension("swap.kdl"),
-    ]
+    Some(path.with_extension("kdl"))
+}
+
+pub(crate) fn can_load(reference: &Path, layout_dir: Option<&Path>) -> bool {
+    read(
+        Some(reference),
+        layout_dir.map(Path::to_owned),
+        None,
+        ConfigRead::Checked,
+    )
+    .is_ok()
 }

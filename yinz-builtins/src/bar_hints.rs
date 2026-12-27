@@ -214,6 +214,7 @@ pub fn hints_for_mode(mi: &ModeInfo, show_group_navigation: bool) -> Vec<Hint> {
     let new_tab = || {
         doing(NewTab {
             layout_source: None,
+            unresolved_layout_dir: None,
             tiled_layout: None,
             floating_layouts: vec![],
             swap_tiled_layouts: None,

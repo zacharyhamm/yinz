@@ -497,3 +497,91 @@ fn a_binding_sent_back_by_an_older_plugin_keeps_its_layout() {
     assert_eq!(f.action(CLIENT, "Alt d"), before);
     assert_eq!(f.action(CLIENT, "Alt e"), Action::Quit);
 }
+
+#[test]
+fn session_bindings_use_the_current_folder_and_keep_earlier_actions() {
+    let (f, _) = Fixture::binding(&[CLIENT], "Quit", Layout::Loaded);
+    let action = loaded(&f, ACTIONS[0]);
+    change(&f, "session option");
+    f.edit(Destination::Session, bind("Alt d", action.clone()));
+    change(&f, "permanent folder");
+    f.remove_dev();
+    std::fs::write(f.folder("changed/dev.kdl"), DEV).unwrap();
+    f.edit(Destination::Session, bind("Alt e", action.clone()));
+    assert_eq!(f.action(CLIENT, "Alt d"), action);
+    assert_eq!(f.action(CLIENT, "Alt e"), action);
+    assert_eq!(f.client_config(CLIENT).options.mouse_mode, Some(false));
+}
+
+#[test]
+fn a_bare_override_inherits_a_missing_layout_only_when_moved_or_echoed() {
+    for guarded in [false, true] {
+        for moved in [false, true] {
+            let (f, _) = Fixture::binding(
+                &[CLIENT],
+                r#"OverrideLayout { layout "gone"; }"#,
+                Layout::Loaded,
+            );
+            let original = f.action(CLIENT, "Alt d");
+            let bare = original.without_unresolved_layout().unwrap();
+            let bind = vec![(InputMode::Normal, key("Alt e"), vec![bare.clone()])];
+            let unbind = if moved {
+                vec![(InputMode::Normal, key("Alt d"))]
+            } else {
+                vec![]
+            };
+            if guarded {
+                assert_eq!(
+                    f.guarded(CLIENT, (bind, unbind), true, f.expected(CLIENT)),
+                    RebindOutcome::Saved
+                );
+            } else {
+                f.rebind(CLIENT, bind, unbind, true).unwrap();
+            }
+            let expected = if moved { original } else { bare };
+            assert_eq!(f.action(CLIENT, "Alt e"), expected);
+            assert_eq!(
+                bound(&f.reload().keybinds, InputMode::Normal, "Alt e"),
+                Some(vec![expected])
+            );
+        }
+    }
+}
+
+#[test]
+fn a_reconfigure_reports_distinct_failures_for_the_same_key_on_two_clients() {
+    let peer = ClientId::new(2);
+    let (f, _) = Fixture::binding(&[CLIENT, peer], "Quit", Layout::Loaded);
+    f.remove_dev();
+    std::fs::write(f.folder("other/dev.kdl"), "layout {\n pane {\n").unwrap();
+    f.apply(
+        peer,
+        &format!("layout_dir {:?}", f.folder("other")),
+        false,
+        false,
+    )
+    .unwrap();
+    f.drain();
+    let fragment = r#"keybinds { normal { bind "Alt d" { NewTab { layout "dev"; }; }; }; }"#;
+    for repeat in [false, true] {
+        let error = f
+            .apply(CLIENT, fragment, false, true)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(error.matches("Alt d in normal mode").count(), 2, "{error}");
+        assert!(
+            error.contains("layouts/dev.kdl: The layout was not found"),
+            "{error}"
+        );
+        assert!(error.contains("other/dev.kdl:"), "{error}");
+        let notices = f.notices();
+        if repeat {
+            assert!(notices.is_empty());
+        } else {
+            assert_eq!(notices.len(), 1);
+            for folder in ["layouts", "other"] {
+                assert!(notices[0].contains(&format!("{folder}/dev")), "{notices:?}");
+            }
+        }
+    }
+}

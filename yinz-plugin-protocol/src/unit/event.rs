@@ -324,6 +324,7 @@ fn swaps(constraints: &[LayoutConstraint]) -> Swaps {
 fn new_tab((swap_tiled_layouts, swap_floating_layouts): Swaps) -> Action {
     Action::NewTab {
         layout_source: Some("compact".into()),
+        unresolved_layout_dir: None,
         tiled_layout: Some(TiledPaneLayout {
             name: Some("pane".into()),
             ..Default::default()

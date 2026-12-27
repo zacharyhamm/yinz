@@ -218,6 +218,7 @@ impl Predicate {
                 Self::NewTab,
                 Action::NewTab {
                     layout_source: None,
+                    unresolved_layout_dir: None,
                     tiled_layout: None,
                     swap_tiled_layouts: None,
                     swap_floating_layouts: None,

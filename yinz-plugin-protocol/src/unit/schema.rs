@@ -857,6 +857,7 @@ fn tabs() -> PaneTabsInfo {
 fn new_tab(tiled: TiledPaneLayout, floating: FloatingPaneLayout) -> Value {
     action(Action::NewTab {
         layout_source: None,
+        unresolved_layout_dir: None,
         tiled_layout: Some(tiled),
         floating_layouts: vec![floating],
         swap_tiled_layouts: Some(vec![(

@@ -1312,9 +1312,9 @@ pub(crate) fn route_thread_main(
                                         {
                                             continue;
                                         }
-                                        let unresolved_layout = action
-                                            .unresolved_layout()
-                                            .map(std::path::Path::to_path_buf);
+                                        let unresolved_layout = action.unresolved_layout().map(|layout| {
+                                            (layout.to_owned(), action.unresolved_layout_dir().map(std::path::Path::to_path_buf))
+                                        });
                                         // Send user input to plugin thread for logging
                                         senders.send_to_plugin(PluginInstruction::UserInput {
                                                 client_id,
@@ -1346,7 +1346,7 @@ pub(crate) fn route_thread_main(
                                                 if route_action_should_break {
                                                     should_break = true;
                                                 }
-                                                if let Some(layout) = unresolved_layout {
+                                                if let Some((layout, original_dir)) = unresolved_layout {
                                                     layout_refused = true;
                                                     // Nothing else reads a key's completion.
                                                     if let Some(error) =
@@ -1367,7 +1367,7 @@ pub(crate) fn route_thread_main(
                                                         let reason = explain_unresolved_layout(
                                                             error,
                                                             &layout,
-                                                            layout_dir.as_deref(),
+                                                            original_dir.as_deref().or(layout_dir.as_deref()),
                                                         );
                                                         senders.send_to_screen(ScreenInstruction::Notify(
                                                             reason, None, None, None,
