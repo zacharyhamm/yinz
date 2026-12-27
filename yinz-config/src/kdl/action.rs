@@ -1387,7 +1387,9 @@ pub(crate) fn from_kdl_with(
                 // The config loader fills in the discovered layout dir for parsing.
                 let layout_dir = config_options.layout_dir.clone();
                 let metadata_mode = match mode {
-                    ConfigRead::Ordinary | ConfigRead::Checked => ConfigRead::Checked,
+                    ConfigRead::Ordinary | ConfigRead::Checked | ConfigRead::Transfer => {
+                        ConfigRead::Checked
+                    },
                     ConfigRead::Saved => ConfigRead::Saved,
                 };
                 crate::layout::layout_info_from_config_with(

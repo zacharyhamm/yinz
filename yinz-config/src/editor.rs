@@ -1686,7 +1686,7 @@ impl Disk {
             )
             .map(|(_, config)| config)
             .map_err(|e| disk_failure(mode, "layout", &self.overlay, e)),
-            ConfigRead::Checked | ConfigRead::Saved => crate::config::load_default_layout_config(
+            ConfigRead::Checked | ConfigRead::Saved | ConfigRead::Transfer => crate::config::load_default_layout_config(
                 config,
                 config_dir.clone(),
                 self.primary.as_deref(),

@@ -422,6 +422,21 @@ fn a_transfer_keeps_what_was_loaded_and_what_was_not() {
 }
 
 #[test]
+fn a_transfer_keeps_the_source_when_the_optional_swap_is_a_directory() {
+    let dir = Dir::new();
+    dir.write("layouts/dev.kdl", TAB_LAYOUT);
+    std::fs::create_dir(dir.path("layouts/dev.swap.kdl")).unwrap();
+    dir.write("other/dev.kdl", "layout { pane; pane; }");
+    let mut config = dir.parse(&bound_to(NAMED[0]));
+    assert!(is_loaded(&key(&config, 'd').unwrap()));
+    config.options.layout_dir = Some(dir.path("other"));
+    let sent = config.to_transfer_string(Some(&dir.layouts())).unwrap();
+    let received = dir.parse(&sent);
+    assert_eq!(received.keybinds, config.keybinds, "{sent}");
+    assert_eq!(received.context_menu, config.context_menu, "{sent}");
+}
+
+#[test]
 fn a_transfer_does_not_take_another_layout_of_the_same_name() {
     let dir = Dir::new();
     dir.write(
@@ -605,17 +620,41 @@ fn awaited_layouts_heal_once_and_then_only_after_a_change() {
     let dir = Dir::new();
     let config = dir.parse(&bound_to(NAMED[0]));
     let layouts = Some(dir.layouts());
-    let mut awaited = AwaitedLayouts::of(&config, layouts.clone(), &AwaitedLayouts::default());
+    let mut awaited = AwaitedLayouts::of(&config, layouts.clone());
     assert!(!awaited.can_heal());
     dir.write("layouts/dev.kdl", BROKEN);
     assert!(!awaited.can_heal(), "a broken layout does not reload");
     dir.write("layouts/dev.kdl", TAB_LAYOUT);
     assert!(awaited.can_heal());
     // Repaired between the parse and the record: one read, and no more without a change.
-    let mut awaited = AwaitedLayouts::of(&config, layouts.clone(), &AwaitedLayouts::default());
+    let mut awaited = AwaitedLayouts::of(&config, layouts.clone());
     assert!(awaited.can_heal());
-    let mut again = AwaitedLayouts::of(&config, layouts, &awaited);
+    assert!(!awaited.can_heal());
+    let mut again = AwaitedLayouts::of(&dir.parse(&bound_to(NAMED[0])), layouts);
     assert!(!again.can_heal());
+}
+
+#[test]
+fn a_failed_settled_read_rearms_the_next_layout_repair() {
+    for missing in [true, false] {
+        let dir = Dir::new();
+        let binding = bound_to(NAMED[0]);
+        let mut awaited = AwaitedLayouts::of(&dir.parse(&binding), Some(dir.layouts()));
+        dir.write("layouts/dev.kdl", TAB_LAYOUT);
+        assert!(awaited.can_heal());
+        // A second save starts before the settled read and finishes before the next tick.
+        if missing {
+            dir.remove("layouts/dev.kdl");
+        } else {
+            dir.write("layouts/dev.kdl", BROKEN);
+        }
+        let settled = dir.parse(&binding);
+        assert!(is_unresolved(&key(&settled, 'd').unwrap()));
+        let mut again = AwaitedLayouts::of(&settled, Some(dir.layouts()));
+        dir.write("layouts/dev.kdl", TAB_LAYOUT);
+        assert!(again.can_heal(), "missing={missing}");
+        assert!(!again.can_heal());
+    }
 }
 
 #[test]
@@ -652,13 +691,20 @@ fn diagnostics_and_transfer_keep_the_directory_of_the_failed_layer() {
 #[test]
 fn a_transfer_skips_a_fifo_in_the_unused_session_folder() {
     use std::os::unix::ffi::OsStrExt;
-    let dir = Dir::new();
-    dir.write("other/dev.kdl", TAB_LAYOUT);
-    let config = dir.parse(&format!("{}{}", dir.configured(), bound_to(NAMED[0])));
-    let pipe = std::ffi::CString::new(dir.path("layouts/dev.kdl").as_os_str().as_bytes()).unwrap();
-    assert_eq!(unsafe { libc::mkfifo(pipe.as_ptr(), 0o600) }, 0);
-    let sent = config.to_transfer_string(Some(&dir.layouts())).unwrap();
-    assert_eq!(dir.parse(&sent).keybinds, config.keybinds);
+    for path in ["layouts/dev.kdl", "layouts/dev.swap.kdl"] {
+        let dir = Dir::new();
+        dir.write("other/dev.kdl", TAB_LAYOUT);
+        if path.ends_with(".swap.kdl") {
+            dir.write("layouts/dev.kdl", TAB_LAYOUT);
+        }
+        let config = dir.parse(&format!("{}{}", dir.configured(), bound_to(NAMED[0])));
+        let pipe = std::ffi::CString::new(dir.path(path).as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(pipe.as_ptr(), 0o600) }, 0);
+        let sent = config.to_transfer_string(Some(&dir.layouts())).unwrap();
+        // Directing the ordinary reader to the FIFO would block the receiver.
+        assert_eq!(sent, config.to_string(false).unwrap());
+        assert_eq!(dir.parse(&sent).keybinds, config.keybinds);
+    }
 }
 
 #[cfg(unix)]
@@ -676,7 +722,7 @@ fn restored_read_permission_heals_without_rewriting_the_layout() {
         return; // A privileged test process can still read this file.
     }
     let config = dir.parse(&bound_to(NAMED[0]));
-    let mut awaited = AwaitedLayouts::of(&config, Some(dir.layouts()), &AwaitedLayouts::default());
+    let mut awaited = AwaitedLayouts::of(&config, Some(dir.layouts()));
     assert!(!awaited.can_heal());
     chmod(0o600);
     assert!(awaited.can_heal());

@@ -451,6 +451,28 @@ fn a_reconfigure_with_a_mistyped_layout_fails_for_its_caller() {
     }
 }
 
+#[test]
+fn a_reconfigure_reports_the_original_folder_on_repeat_with_a_session_override() {
+    let (f, _) = Fixture::binding(&[CLIENT], "Quit", Layout::Loaded);
+    f.remove_dev();
+    change(&f, "session folder");
+    let fragment = r#"keybinds { normal { bind "Alt d" { NewTab { layout "dev"; }; }; }; }"#;
+    for attempt in 0..3 {
+        if attempt == 2 {
+            std::fs::write(f.folder("changed/dev.kdl"), DEV).unwrap();
+        }
+        let error = f
+            .apply(CLIENT, fragment, false, true)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("layouts/dev.kdl: The layout was not found"),
+            "{error}"
+        );
+        assert_eq!(f.notices().len(), usize::from(attempt == 0));
+    }
+}
+
 /// A key of a `shared` block is bound in many modes, and must not push the next layout out of
 /// the notification.
 #[test]

@@ -200,14 +200,13 @@ pub(crate) struct AwaitedLayouts {
 }
 
 impl AwaitedLayouts {
-    pub(crate) fn of(config: &Config, layout_dir: Option<PathBuf>, last: &Self) -> Self {
+    pub(crate) fn of(config: &Config, layout_dir: Option<PathBuf>) -> Self {
         let fallback = config.options.layout_dir.as_ref().or(layout_dir.as_ref());
         let mut layouts = BTreeMap::new();
         for unresolved in config.unresolved_layouts() {
             let dir = unresolved.layout_dir.or_else(|| fallback.cloned());
-            let key = (unresolved.layout, dir);
-            let loaded = last.layouts.get(&key).copied().unwrap_or(false);
-            layouts.insert(key, loaded);
+            // This read failed after any successful probe that scheduled it.
+            layouts.insert((unresolved.layout, dir), false);
         }
         Self { layouts }
     }

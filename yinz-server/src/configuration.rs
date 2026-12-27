@@ -427,8 +427,15 @@ struct PendingRunnerSave {
     superseded: bool,
 }
 
-/// The bindings of each client that have no layout, with the folder for its layouts.
-type UnresolvedByClient = BTreeMap<ClientId, (Vec<UnresolvedLayout>, Option<PathBuf>)>;
+struct ClientLayoutProblems {
+    bindings: Vec<UnresolvedLayout>,
+    // Fragments resolve against the base before session editor overrides are applied.
+    fragment_dir: Option<PathBuf>,
+    // Only actions without their own lookup directory need this fallback.
+    effective_dir: Option<PathBuf>,
+}
+
+type UnresolvedByClient = BTreeMap<ClientId, ClientLayoutProblems>;
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct SessionConfiguration {
@@ -503,22 +510,31 @@ impl SessionConfiguration {
     /// clients, those of the settings that the session keeps for the next one.
     fn unresolved_layouts(&self) -> UnresolvedByClient {
         let session_dir = self.layout_dir();
-        let of = |config: &Config| {
-            let layout_dir = config.options.layout_dir.clone();
-            (
-                config.unresolved_layouts(),
-                layout_dir.or_else(|| session_dir.clone()),
-            )
+        let dir = |config: &Config| {
+            config
+                .options
+                .layout_dir
+                .clone()
+                .or_else(|| session_dir.clone())
+        };
+        let of = |config: &Config, base: &Config| ClientLayoutProblems {
+            bindings: config.unresolved_layouts(),
+            fragment_dir: dir(base),
+            effective_dir: dir(config),
         };
         if self.runtime_config.is_empty() {
             let detached = self.get_client_configuration(&ClientId::NONE);
-            return BTreeMap::from([(ClientId::NONE, of(&detached))]);
+            let base = self
+                .detached_runtime_config
+                .as_ref()
+                .unwrap_or(&self.saved_config);
+            return BTreeMap::from([(ClientId::NONE, of(&detached, base))]);
         }
         self.runtime_config
-            .keys()
-            .map(|client| match self.editor_effective.get(client) {
-                Some(config) => (*client, of(config)),
-                None => (*client, of(&self.get_client_configuration(client))),
+            .iter()
+            .map(|(client, base)| match self.editor_effective.get(client) {
+                Some(config) => (*client, of(config, base)),
+                None => (*client, of(&self.get_client_configuration(client), base)),
             })
             .collect()
     }
@@ -2362,9 +2378,8 @@ fn with_new_layout_problems<T>(
     let before = unresolved_layouts(session_data);
     let result = change();
     let problems = layout_problems_where(session_data, |client, _| {
-        let known = before.get(&client).map(|(known, _)| known.clone());
-        let known = known.unwrap_or_default();
-        move |unresolved| !known.contains(unresolved)
+        let known = before.get(&client);
+        move |unresolved| !known.is_some_and(|known| known.bindings.contains(unresolved))
     });
     for problem in &problems {
         log::error!("A layout could not be loaded. {problem}");
@@ -2392,7 +2407,7 @@ fn unresolved_layouts(session_data: &Arc<RwLock<Option<SessionMetaData>>>) -> Un
     .unwrap_or_default()
 }
 
-/// The bindings without a layout that `select` picks for a client and the folder of its layouts.
+/// The bindings without a layout that `select` picks for a client and its fragment directory.
 /// One that several clients have is given once.
 fn layout_problems_where<F: Fn(&UnresolvedLayout) -> bool>(
     session_data: &Arc<RwLock<Option<SessionMetaData>>>,
@@ -2400,10 +2415,10 @@ fn layout_problems_where<F: Fn(&UnresolvedLayout) -> bool>(
 ) -> Vec<LayoutProblem> {
     let mut seen = HashSet::new();
     let mut problems = vec![];
-    for (client, (now, layout_dir)) in unresolved_layouts(session_data) {
-        let picked = select(client, layout_dir.as_deref());
-        let found = now.into_iter().filter(picked).collect();
-        for problem in yinz_config::layout_problems::explain(found, layout_dir.as_deref()) {
+    for (client, now) in unresolved_layouts(session_data) {
+        let picked = select(client, now.fragment_dir.as_deref());
+        let found = now.bindings.into_iter().filter(picked).collect();
+        for problem in yinz_config::layout_problems::explain(found, now.effective_dir.as_deref()) {
             if seen.insert((problem.binding.clone(), problem.message.clone())) {
                 problems.push(problem);
             }

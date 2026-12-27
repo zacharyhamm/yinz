@@ -897,6 +897,8 @@ pub(crate) enum ConfigRead {
     Ordinary,
     Checked,
     Saved,
+    /// Compare a loaded action using nonblocking reads and ordinary optional-file fallbacks.
+    Transfer,
 }
 
 fn named_input_exists(path: &Path) -> Result<bool, ConfigError> {
@@ -911,7 +913,7 @@ impl ConfigRead {
     pub(crate) fn reader(self) -> fn(&Path) -> io::Result<String> {
         match self {
             Self::Ordinary => |path| std::fs::read_to_string(path),
-            Self::Checked | Self::Saved => read_regular_config,
+            Self::Checked | Self::Saved | Self::Transfer => read_regular_config,
         }
     }
 
@@ -926,6 +928,10 @@ impl ConfigRead {
             Err(error) if layout_open_can_fall_back(path, &error) => return Ok(None),
             Err(error) => return Err(path_error(error)),
         };
+        // An ordinary read ignores a directory in place of optional text. Keep rejecting FIFOs.
+        if self == Self::Transfer && file.metadata().map_err(path_error)?.is_dir() {
+            return Ok(None);
+        }
         require_regular_file(&file).map_err(path_error)?;
         Ok(io::read_to_string(file).ok())
     }
@@ -933,7 +939,7 @@ impl ConfigRead {
     pub(crate) fn exists(self, path: &Path) -> Result<bool, ConfigError> {
         match self {
             Self::Ordinary => Ok(path.exists()),
-            Self::Checked | Self::Saved => path
+            Self::Checked | Self::Saved | Self::Transfer => path
                 .try_exists()
                 .map_err(|error| ConfigError::IoPath(error, path.into())),
         }
@@ -2741,11 +2747,7 @@ async fn watch_config_file_changes_inner<F, Fut>(
         let watched_theme_dir = initial_main.as_ref().ok().and_then(|main| {
             match load_config_and_theme_dir(&config_file_path, &dirs, &main.text) {
                 Ok((observation, theme_dir)) => {
-                    awaited_layouts = AwaitedLayouts::of(
-                        &observation.resolved,
-                        dirs.layout_dir(),
-                        &awaited_layouts,
-                    );
+                    awaited_layouts = AwaitedLayouts::of(&observation.resolved, dirs.layout_dir());
                     if seeded || disk_history.previous.is_some() {
                         // Main text alone (e.g. a comment) isn't a change to the seed.
                         recover_on_registration |=
@@ -2899,8 +2901,7 @@ async fn watch_config_file_changes_inner<F, Fut>(
                 };
             dependency_retry_pending = false;
             last_retry_diagnostic = None;
-            awaited_layouts =
-                AwaitedLayouts::of(&config.resolved, dirs.layout_dir(), &awaited_layouts);
+            awaited_layouts = AwaitedLayouts::of(&config.resolved, dirs.layout_dir());
             // A reload replaces the unsaved settings of every client, so publish the return of a
             // layout only if a binding has it now.
             let unchanged = disk_history.previous.as_ref().is_some_and(|previous| {

@@ -63,7 +63,7 @@ impl LayoutNotes<'_> {
         children
             .nodes_mut()
             .push(child(FOUND_IN, layout_dir.display().to_string()));
-        let reread = action::from_kdl_with(&noted, options, ConfigRead::Checked);
+        let reread = action::from_kdl_with(&noted, options, ConfigRead::Transfer);
         if reread.is_ok_and(|reread| &reread == action) {
             noted
         } else {
