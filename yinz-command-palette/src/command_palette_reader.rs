@@ -273,7 +273,8 @@ impl Passage {
         let first = starts.get(block).map_or(0, |start| start.line);
         // Anchor the leftmost cell with content on this band of a grid.
         // Prefer the value on a shared "label: value" line so widening
-        // back to a grid keeps the record. A label alone anchors the heading.
+        // back to a grid keeps the record. A standalone label also carries
+        // the row using that heading.
         let cell = starts.get(block).and_then(|start| {
             start
                 .cells
@@ -302,22 +303,27 @@ impl Passage {
         };
         let mut characters = match self.position {
             PositionInBlock::Cell(saved) => {
-                // Keep the same occurrence of a repeated label. Across layouts,
-                // a heading maps to its first visible label and vice versa.
+                // The grid heading corresponds to the first record's label.
+                // Later labels only exist in the record layout. If one disappears,
+                // return to the start of its value, even for a wrapped label.
+                let (row, offset) = match saved.label_for {
+                    Some(row) if row > 1 && !start.cells.iter().any(|c| c.label_for.is_some()) => {
+                        (row, 0)
+                    },
+                    _ => (saved.row, saved.offset),
+                };
                 return start.line
                     + start
                         .cells
                         .iter()
                         .filter(|cell| {
-                            cell.row == saved.row
-                                && cell.column == saved.column
-                                && cell.offset <= saved.offset
+                            cell.row == row && cell.column == saved.column && cell.offset <= offset
                         })
                         .min_by_key(|cell| {
                             (
                                 cell.label_for != saved.label_for,
                                 cell.label_for,
-                                saved.offset - cell.offset,
+                                offset - cell.offset,
                             )
                         })
                         .map_or(0, |cell| cell.line);

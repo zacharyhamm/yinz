@@ -468,7 +468,7 @@ fn pinned_details_and_quota_leave_room_for_chat_at_small_sizes() {
                 height / 2,
                 width >= 44 && height >= 10,
                 false,
-                ""
+                HeaderWarning::None
             )
             .lines
             .iter()
@@ -477,10 +477,12 @@ fn pinned_details_and_quota_leave_room_for_chat_at_small_sizes() {
         }
     }
     view.header.usage.as_mut().unwrap().status = ProviderUsageStatus::Error;
-    assert!(agent_header(&view.header, 90, 8, true, false, "")
-        .lines
-        .iter()
-        .any(|l| l.text.contains("stale")));
+    assert!(
+        agent_header(&view.header, 90, 8, true, false, HeaderWarning::None)
+            .lines
+            .iter()
+            .any(|l| l.text.contains("stale"))
+    );
 }
 
 #[test]
@@ -821,7 +823,7 @@ fn live_header_deduplicates_details_and_stays_above_scrolled_history() {
                 _ => "idle",
             }
         );
-        let expected = agent_header(&view.header, 88, 20, true, false, "").lines;
+        let expected = agent_header(&view.header, 88, 20, true, false, HeaderWarning::None).lines;
         let first = layout(&mut view, 90, 30);
         for (actual, expected) in first.lines.iter().zip(&expected) {
             assert_eq!(actual, expected);
@@ -942,11 +944,74 @@ fn narrow_offline_header_keeps_the_peer_and_complete_pane_number() {
                     .collect::<Vec<_>>()
                     .join("\n");
                 assert!(text.contains(&format!("{session} [{number}]")), "{text}");
-                assert_eq!(text.contains("Offline · Retrying"), lost, "{text}");
+                let warning = if shown.border == 0 {
+                    "Offline ↻"
+                } else {
+                    "Offline · Retrying"
+                };
+                assert_eq!(text.contains(warning), lost, "{text}");
+                assert_eq!(text.contains("Offline"), lost, "{text}");
                 if worker.is_some() && shown.border > 0 {
                     assert!(text.contains("Worker bravo · Read only"), "{text}");
                 }
             }
+        }
+    }
+}
+
+#[test]
+fn offline_navigation_keeps_the_selected_message_readable_and_actionable() {
+    use yinz_types::agent::AgentState;
+
+    for rows in [1, 2, 3] {
+        let mut palette = CommandPalette::default();
+        let messages = ["First message", "Second message", "Third message"];
+        let mut history = events(3);
+        for (event, text) in history.iter_mut().zip(messages) {
+            event.markdown = text.into();
+        }
+        palette.set_agent_history(
+            HistoryHeader {
+                live: Some(live_header_pane(42, AgentState::Busy)),
+                peer_session: Some("dev".into()),
+                ..header()
+            },
+            history,
+            vec![],
+            String::new(),
+        );
+        let surface = Viewport {
+            cols: 27,
+            rows,
+            ..Default::default()
+        };
+        palette.layout(surface);
+        palette.set_agent_target_lost(true);
+        for (key, revision) in [(BareKey::Up, 2), (BareKey::Up, 1), (BareKey::Down, 2)] {
+            press(&mut palette, key);
+            let shown = palette.layout(surface);
+            let painted = palette
+                .chunks(&shown, &Style::default())
+                .iter()
+                .map(|row| {
+                    row.terminal_characters
+                        .iter()
+                        .map(|c| c.character)
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>();
+            let selected = painted.iter().find(|line| line.contains('┃')).unwrap();
+            assert!(selected.contains(messages[revision - 1]), "{painted:?}");
+            if rows > 1 {
+                assert!(painted[0].contains("dev [42]"), "{painted:?}");
+                assert!(painted[0].contains("Offline ↻"), "{painted:?}");
+            } else {
+                assert!(selected.contains('↻'), "{painted:?}");
+            }
+            assert_eq!(
+                press(&mut palette, BareKey::Enter),
+                Outcome::Activate(format!("history:0:event:{revision}"))
+            );
         }
     }
 }
@@ -1245,7 +1310,15 @@ fn long_custom_quota_labels_stay_within_the_header() {
     });
     for width in [1, 12, 28, 44, 90] {
         for full in [false, true] {
-            let lines = agent_header(&header, width, 10, full && width >= 44, false, "").lines;
+            let lines = agent_header(
+                &header,
+                width,
+                10,
+                full && width >= 44,
+                false,
+                HeaderWarning::None,
+            )
+            .lines;
             assert!(lines.iter().all(|line| line.text.width() <= width));
             assert!(lines
                 .iter()
@@ -1855,7 +1928,7 @@ fn balanced_header_keeps_usage_in_one_column_with_no_duplicate_values() {
             },
         ],
     });
-    let grid = agent_header(&data, 78, 12, true, false, "");
+    let grid = agent_header(&data, 78, 12, true, false, HeaderWarning::None);
     assert_eq!(grid.lines.len(), 6);
     let graphical = grid.graphical.as_ref().unwrap();
     assert_eq!(graphical.len(), 6);
@@ -1920,7 +1993,7 @@ fn balanced_header_missing_fields_and_unicode_stay_bounded() {
     ] {
         for width in [0, 1, 12, 43, 44, 78] {
             for budget in [0, 1, 3, 6, 10] {
-                let grid = agent_header(&data, width, budget, true, false, "");
+                let grid = agent_header(&data, width, budget, true, false, HeaderWarning::None);
                 assert!(grid.lines.len() <= budget);
                 assert!(grid.quota.is_none());
                 for line in &grid.lines {
@@ -2362,6 +2435,60 @@ fn find_restores_table_record_across_grid_and_labelled_layouts() {
             shown.lines[2].text.starts_with(after),
             "{:?}",
             shown.lines[2].text
+        );
+    }
+}
+
+#[test]
+fn find_restores_a_later_standalone_label_to_its_grid_record() {
+    let mut items = String::from("Label|B|C\n-|-|-\n");
+    for row in 1..=40 {
+        items.push_str(&format!("item{row:02}|x|y\n"));
+    }
+    let mut questions =
+        String::from("Restart required after move|B|C|D|E|F|G|H|I\n-|-|-|-|-|-|-|-|-\n");
+    for row in 1..=30 {
+        questions.push_str(&format!("R{row:02}|1|2|3|4|5|6|7|8\n"));
+    }
+    for (table, from, to, offset, label, expected) in [
+        (items, 12, 30, 100, "Label:", "item21"),
+        (
+            questions,
+            32,
+            80,
+            110,
+            "Restart required after move:",
+            "R11",
+        ),
+    ] {
+        let surface = |cols| Viewport {
+            cols,
+            rows: 13,
+            ..Default::default()
+        };
+        let mut palette = CommandPalette::default();
+        palette.open_agent_reader("message".into(), table + "\nneedle", String::new());
+        palette.layout(surface(from));
+        for _ in 0..offset {
+            press(&mut palette, BareKey::Down);
+        }
+        let before = palette.layout(surface(from)).agent.unwrap();
+        assert_eq!(before.lines[2].text, label);
+        assert_eq!(before.lines[3].text, expected);
+        press(&mut palette, BareKey::Char('/'));
+        palette.insert_text("needle");
+        assert!(palette
+            .layout(surface(to))
+            .agent
+            .unwrap()
+            .selected
+            .contains(&true));
+        press(&mut palette, BareKey::Esc);
+        let restored = palette.layout(surface(to)).agent.unwrap();
+        assert!(
+            restored.lines[2].text.starts_with(expected),
+            "{:?}",
+            restored.lines[2].text
         );
     }
 }

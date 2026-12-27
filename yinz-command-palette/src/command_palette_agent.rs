@@ -17,6 +17,16 @@ mod prompt;
 use prompt::PromptLayout;
 
 const OFFLINE: &str = "Offline · Retrying";
+const OFFLINE_PREFIX: &str = "Offline · Retrying · ";
+
+// Borderless views share a row with the pane tag or, at one row, an event.
+// Shorten the warning before taking space away from either.
+fn offline_prefix(room: usize) -> &'static str {
+    [OFFLINE_PREFIX, "Offline ↻ ", "Offline ", "↻ ", "↻"]
+        .into_iter()
+        .find(|prefix| prefix.width() <= room)
+        .unwrap_or("")
+}
 
 struct Document {
     blocks: Vec<MdBlock>,
@@ -852,7 +862,7 @@ impl AgentView {
         }
     }
 
-    fn header_layout(&self, plan: &Plan) -> HeaderLayout {
+    fn header_layout(&self, plan: &Plan, border: usize) -> HeaderLayout {
         let available = plan
             .height
             .saturating_sub(plan.bottom_rows + plan.search_rows + plan.separator);
@@ -864,19 +874,19 @@ impl AgentView {
                 .saturating_sub(plan.message_rows)
                 .min(plan.height / 2)
         };
-        // Without a divider, try the identity row first.
-        let prefix = if self.target_lost && plan.separator == 0 {
-            format!("{OFFLINE} · ")
-        } else {
-            String::new()
-        };
         agent_header(
             &self.header,
             plan.width,
             budget,
             full,
             self.hook_flash,
-            &prefix,
+            if !self.target_lost || plan.separator > 0 {
+                HeaderWarning::None
+            } else if border == 0 {
+                HeaderWarning::Inline
+            } else {
+                HeaderWarning::CanUseBorder
+            },
         )
     }
 
@@ -887,7 +897,7 @@ impl AgentView {
         if plan.height == 0 || plan.width == 0 || plan.reader {
             return false;
         }
-        self.header_layout(&plan)
+        self.header_layout(&plan, border)
             .lines
             .first()
             .is_some_and(|line| line.text.starts_with('●'))
@@ -934,7 +944,7 @@ impl AgentView {
             layout.hits.push(hit);
             layout.selected.push(selected);
         };
-        let header = (!plan.reader).then(|| self.header_layout(&plan));
+        let header = (!plan.reader).then(|| self.header_layout(&plan, border));
         let Plan {
             height,
             width,
@@ -1129,8 +1139,14 @@ impl AgentView {
             let selected = matches!(hit, Some(Hit::Event(i)) if i == self.selected && self.focus == Focus::Messages);
             if warn_on_timeline {
                 warn_on_timeline = false;
-                line = line.prepend(&format!("{OFFLINE} · "), MdStyle::default());
-                line = clipped(&line, width.saturating_sub(usize::from(hit.is_some())));
+                let room = width.saturating_sub(usize::from(hit.is_some()));
+                let prefix = if hit.is_some() {
+                    offline_prefix(room.saturating_sub(terminal_width(&line.text)).max(1))
+                } else {
+                    OFFLINE_PREFIX
+                };
+                line = line.prepend(prefix, MdStyle::default());
+                line = clipped(&line, room);
             }
             if hit.is_some() {
                 line = line.prepend(if selected { "┃" } else { " " }, MdStyle::default());
@@ -1305,6 +1321,64 @@ pub(super) fn clipped(line: &MdLine, width: usize) -> MdLine {
     MdLine { text, styles }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HeaderWarning {
+    None,
+    Inline,
+    CanUseBorder,
+}
+
+impl HeaderWarning {
+    // Return the identity and whether the warning still needs another row.
+    fn identity(
+        self,
+        live: Option<&AgentPresentation>,
+        status: &str,
+        width: usize,
+        budget: usize,
+    ) -> (MdLine, bool) {
+        if budget == 0 {
+            return (MdLine::blank(), self != Self::None);
+        }
+        let bold = MdStyle {
+            bold: true,
+            ..Default::default()
+        };
+        let prefix = if self == Self::None {
+            ""
+        } else {
+            OFFLINE_PREFIX
+        };
+        let remaining = width.saturating_sub(prefix.width());
+        let Some(pane) = live else {
+            let status = if status.is_empty() {
+                "Agent · —"
+            } else {
+                status
+            };
+            return (MdLine::plain(status).prepend(prefix, bold), false);
+        };
+        if self != Self::None {
+            let tag = pane.pane_tag(width);
+            let tag_width = terminal_width(&tag.text);
+            if tag_width > remaining || tag.text != pane.pane_tag(remaining).text {
+                // Keep the original tag. With no border, replace the cached
+                // agent status so the visible event keeps its entire row.
+                if self == Self::Inline && tag_width < width {
+                    let room = width - tag_width;
+                    let short = offline_prefix(room);
+                    return (tag.indent(room - short.width()).prepend(short, bold), false);
+                }
+                return (pane.lines(width, 1).remove(0), true);
+            }
+        }
+        (
+            pane.lines(remaining, 1).remove(0).prepend(prefix, bold),
+            false,
+        )
+    }
+}
+
 struct HeaderLayout {
     lines: Vec<MdLine>,
     deferred_warning: bool,
@@ -1319,7 +1393,7 @@ fn agent_header(
     budget: usize,
     full: bool,
     hook_flash: bool,
-    identity_prefix: &str,
+    warning: HeaderWarning,
 ) -> HeaderLayout {
     let now = agent_proto::agents::now_ms().max(0) as u64;
     let quota = header
@@ -1344,40 +1418,8 @@ fn agent_header(
             if value.is_empty() { "—" } else { &value }
         ))
     };
-    // Move the warning to the border or first timeline row if it would
-    // shorten the session tag or cut into the pane number.
-    let remaining = left_width.saturating_sub(identity_prefix.width());
-    let deferred_warning = !identity_prefix.is_empty()
-        && (budget == 0
-            || live.as_ref().is_some_and(|p| {
-                let tag = p.pane_tag(left_width);
-                terminal_width(&tag.text) > remaining || tag.text != p.pane_tag(remaining).text
-            }));
-    let identity_prefix = if deferred_warning {
-        ""
-    } else {
-        identity_prefix
-    };
-    let identity = live
-        .as_ref()
-        .map(|p| {
-            p.lines(left_width.saturating_sub(identity_prefix.width()), 1)
-                .remove(0)
-        })
-        .unwrap_or_else(|| {
-            MdLine::plain(if header.status.is_empty() {
-                "Agent · —".into()
-            } else {
-                header.status.clone()
-            })
-        })
-        .prepend(
-            identity_prefix,
-            MdStyle {
-                bold: true,
-                ..Default::default()
-            },
-        );
+    let (identity, deferred_warning) =
+        warning.identity(live.as_ref(), &header.status, left_width, budget);
     let activity = live
         .as_ref()
         .map(|p| p.activity.as_str())
