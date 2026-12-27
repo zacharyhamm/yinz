@@ -656,17 +656,34 @@ fn host_with_process_group(member_script: &str) -> (TestHost, PathBuf, GroupProc
 
 #[test]
 fn termination_continues_and_hangs_up_a_stopped_descendant() {
-    let (mut host, _socket, leader, mut member) = host_with_process_group(
+    const DESCENDANT: &str = "YINZ_TEST_STOPPED_DESCENDANT";
+    if std::env::var_os(DESCENDANT).is_some() {
+        // A shell can defer a HUP trap until its blocking read returns. Queue HUP before stopping.
+        let mut signals = signal_hook::iterator::Signals::new([libc::SIGHUP]).unwrap();
+        println!("\ndescendant={}", std::process::id());
+        nix::sys::signal::raise(Signal::SIGSTOP).unwrap();
+        assert_eq!(signals.forever().next(), Some(libc::SIGHUP));
+        println!("descendant-hung-up");
+        return;
+    }
+
+    let executable = std::env::current_exe().unwrap();
+    let test = concat!(
+        module_path!(),
+        "::termination_continues_and_hangs_up_a_stopped_descendant"
+    )
+    .strip_prefix("yinz_process::")
+    .unwrap();
+    let (mut host, _socket, leader, mut member) = host_with_process_group(&format!(
         r#"
-        exec 3<&0
-        /bin/sh -c 'trap "echo descendant-hung-up; exit 0" HUP
-                    echo descendant=$$; kill -STOP $$; read line' <&3 &
+        {DESCENDANT}=1 {} --exact {test} --nocapture &
         child=$!
-        trap 'wait "$child"; exit 0' HUP
+        trap '' HUP
         echo ready
         wait "$child"
         "#,
-    );
+        crate::ssh::shell_argument(executable.to_str().unwrap()).unwrap(),
+    ));
     let descendant = member
         .output
         .wait_until("descendant readiness", TEST_TIMEOUT, |output| {
