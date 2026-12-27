@@ -3806,6 +3806,7 @@ fn warp_peer(screen: &mut Screen, name: &str) -> SessionName {
     let name = SessionName::new(name);
     let mut peer = screen.core.peer_sessions_cache[&screen.core.session_name].clone();
     peer.name = name.clone();
+    peer.web_peer_instance = Some(uuid::Uuid::new_v4().to_string());
     peer.is_current_session = false;
     peer.tabs[0].tab_id = TabId::new(42);
     peer.tabs[0].name = "Remote tab".into();
@@ -10078,9 +10079,154 @@ fn live_agent_order_appends_arrivals_before_the_first_labels() {
     assert_eq!(visible_agents(&mut screen), [late, b, a]);
 }
 
+fn inspected_run(rx: &Receiver<(PluginInstruction, ErrorContext)>) -> String {
+    use yinz_bus::command_palette::{AgentAction, HistoryAction};
+
+    loop {
+        let (instruction, _) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        if let PluginInstruction::PaletteAgent(request) = instruction
+            && let AgentAction::History(HistoryAction::Run { id, .. }) = request.action
+        {
+            return id;
+        }
+    }
+}
+
+#[test]
+fn live_agent_selection_and_inspect_follow_the_peer_after_socket_reuse() {
+    let mut screen = screen_with_peer_agents();
+    for socket in ["older", "newer"] {
+        let peer = screen.core.peer_sessions_cache.get_mut(socket).unwrap();
+        let pane = peer.panes.panes.values_mut().flatten().next().unwrap();
+        pane.process.agent.as_mut().unwrap().run_id = Some(socket.into());
+    }
+    let (tx, rx) = channels::unbounded();
+    screen.core.bus.senders.to_plugin = Some(SenderWithContext::new(tx));
+    screen.open_agents(CLIENT);
+    let initial = visible_agents(&mut screen);
+    select_older_peer(&mut screen);
+    reuse_peer_socket(&mut screen, false);
+    assert_eq!(visible_agents(&mut screen), initial);
+    palette_key(&mut screen, BareKey::Enter);
+    assert_eq!(inspected_run(&rx), "older");
+}
+
+fn select_older_peer(screen: &mut Screen) {
+    let widget = screen
+        .palette
+        .command_palettes
+        .get_mut(&CLIENT)
+        .unwrap()
+        .widget_mut();
+    let id = widget
+        .agent_metadata()
+        .iter()
+        .find(|(_, metadata)| metadata["session"] == "older")
+        .unwrap()
+        .0
+        .clone();
+    widget.select_id(&id);
+    assert_eq!(widget.held_id(), Some(id.as_str()));
+}
+
+fn reuse_peer_socket(screen: &mut Screen, published: bool) {
+    let mut peers = screen.core.peer_sessions_cache.clone();
+    let mut original = peers.remove("older").unwrap();
+    if published {
+        original.name = "renamed".into();
+    }
+    peers.insert("renamed".into(), original);
+    let replacement = peers.remove("newer").unwrap();
+    peers.insert("older".into(), replacement);
+    screen
+        .update_session_infos(peers, Default::default())
+        .unwrap();
+}
+
+#[test]
+fn live_agent_info_focus_uses_the_current_socket_without_conversation_or_run_ids() {
+    for disappeared in [false, true] {
+        let mut screen = screen_with_peer_agents();
+        let renders = screen_wired_to_server(&mut screen);
+        screen.open_agents(CLIENT);
+        select_older_peer(&mut screen);
+        palette_key(&mut screen, BareKey::Enter);
+        reuse_peer_socket(&mut screen, true);
+        if disappeared {
+            screen.core.peer_sessions_cache.remove("renamed");
+        }
+        let focus = palette_text_position(&mut screen, CLIENT, "Focus");
+        screen.handle_mouse_event(MouseEvent::new_left_press_event(focus), CLIENT);
+        if disappeared {
+            let mut grid = grid_for_render_snapshot(SIZE);
+            let frame = render_frame_into(&mut screen, &renders, CLIENT, &mut grid);
+            assert!(frame.contains("changed identity"), "{frame}");
+        } else {
+            loop {
+                if let ServerInstruction::SwitchSession(target, client, _) =
+                    renders.recv_timeout(Duration::from_secs(5)).unwrap().0
+                {
+                    assert_eq!(client, CLIENT);
+                    assert_eq!(target.name, Some("renamed".into()));
+                    assert_eq!(target.pane_id, Some(PaneId::Terminal(TerminalId::new(1))));
+                    break;
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn live_agent_selection_requires_a_new_choice_for_missing_or_ambiguous_peers() {
+    for case in ["replaced", "legacy", "duplicate"] {
+        let mut screen = screen_with_peer_agents();
+        if case != "replaced" {
+            let instance = screen.core.peer_sessions_cache["newer"]
+                .web_peer_instance
+                .clone();
+            screen
+                .core
+                .peer_sessions_cache
+                .get_mut("older")
+                .unwrap()
+                .web_peer_instance = if case == "legacy" { None } else { instance };
+        }
+        screen.open_agents(CLIENT);
+        select_older_peer(&mut screen);
+        let retained = screen
+            .live_palette_agents()
+            .into_iter()
+            .find(|agent| agent.session.as_str() == "older")
+            .unwrap();
+        let mut peers = screen.core.peer_sessions_cache.clone();
+        if case == "replaced" {
+            peers.get_mut("older").unwrap().web_peer_instance =
+                Some(uuid::Uuid::new_v4().to_string());
+        }
+        screen
+            .update_session_infos(peers, Default::default())
+            .unwrap();
+        screen.prepare_command_palette_render();
+        assert!(screen.live_agent_focus_action(&retained).is_err(), "{case}");
+        let widget = screen.palette.command_palettes[&CLIENT].widget();
+        assert!(widget.selected_entry().is_none(), "{case}");
+        screen.command_palette_handles_input(
+            &Some(KeyWithModifier::new(BareKey::Enter).with_ctrl_modifier()),
+            &[],
+            false,
+            CLIENT,
+        );
+        palette_key(&mut screen, BareKey::Enter);
+        assert!(screen.palette.command_palettes[&CLIENT]
+            .widget()
+            .agent_picker());
+        select_older_peer(&mut screen);
+    }
+}
+
 #[test]
 fn live_agent_order_and_inspect_use_distinct_replies_for_aliased_peer_panes() {
-    use yinz_bus::command_palette::{AgentAction, HistoryAction, Instruction};
+    use yinz_bus::command_palette::Instruction;
 
     let mut screen = screen_with_peer_agents();
     for socket in ["newer", "older"] {
@@ -10146,15 +10292,7 @@ fn live_agent_order_and_inspect_use_distinct_replies_for_aliased_peer_panes() {
             .widget_mut()
             .select_id(&ids[index]);
         palette_key(&mut screen, BareKey::Enter);
-        loop {
-            let (instruction, _) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
-            if let PluginInstruction::PaletteAgent(request) = instruction
-                && let AgentAction::History(HistoryAction::Run { id, .. }) = request.action
-            {
-                assert_eq!(id, expected);
-                break;
-            }
-        }
+        assert_eq!(inspected_run(&rx), expected);
         screen.open_agents(CLIENT);
     }
     screen

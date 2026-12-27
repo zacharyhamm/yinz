@@ -642,6 +642,7 @@ struct NotificationController {
 }
 
 struct CommandPaletteController {
+    peer_scan: u64,
     command_palettes: HashMap<ClientId, command_palette::CommandPaletteState>,
     command_palette_mouse_captures: HashSet<ClientId>,
     palette_providers: command_palette::plugins::Registry,
@@ -1568,6 +1569,7 @@ impl Screen {
                 last_notification_fill: HashMap::new(),
             },
             palette: CommandPaletteController {
+                peer_scan: 0,
                 command_palettes: HashMap::new(),
                 command_palette_mouse_captures: HashSet::new(),
                 palette_providers: command_palette::plugins::Registry::default(),

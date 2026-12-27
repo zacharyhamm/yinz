@@ -1207,7 +1207,7 @@ impl Screen {
         }
         state.widget.set_agent_metadata(
             live.iter()
-                .map(|a| (a.palette_id(), a.metadata.clone()))
+                .map(|a| (a.entry_id(), a.metadata.clone()))
                 .collect(),
         );
         let focused_pane = self.get_active_pane_id(&client);
@@ -1223,20 +1223,19 @@ impl Screen {
                             && self
                                 .agents
                                 .agent_hook_is_flashing(&agent.pane, self.frame_now());
-                        let id = agent.palette_id();
-                        if let Some(labels) = state.agents.labels.get(&id) {
+                        if let Some(labels) = state.agents.labels.get(&agent.palette_id()) {
                             presentation.project.clone_from(&labels.project);
                             presentation.branch.clone_from(&labels.branch);
                             presentation.last_reply.clone_from(&labels.last_reply);
                         }
-                        (id, presentation)
+                        (agent.entry_id(), presentation)
                     })
                 })
                 .collect(),
         );
         state.agents.order_live(&mut live);
         entries.extend(live.into_iter().map(|agent| {
-            let id = agent.palette_id();
+            let id = agent.entry_id();
             let presentation = state.widget.agent_presentations().get(&id);
             (
                 Entry {

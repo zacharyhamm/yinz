@@ -43,6 +43,8 @@ use yinz_terminal::panes::terminal_character::{
 };
 use yinz_terminal::ui::damage::CellRect;
 
+pub const PEER_AGENT_PREFIX: &str = "live-agent:peer:";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EntryKind {
     Agent,
@@ -193,6 +195,8 @@ struct PaletteFrame {
     selected: usize,
     selected_status: Option<usize>,
     selection_explicit: bool,
+    /// The query when the held row disappeared. Wait for a choice or a query edit.
+    selection_required: Option<String>,
     browsing: bool,
     entries: Vec<Entry>,
     entry_sections: Vec<Option<usize>>,
@@ -237,9 +241,6 @@ struct SourceRows {
     answered: Option<String>,
     /// The highlighted entry last painted for the user.
     drawn: Option<String>,
-    /// The query when the held row disappeared. No row is highlighted until the user selects
-    /// one or edits the query.
-    selection_required: Option<String>,
     /// The highlight moved by itself from a status row to a destination that is not painted yet.
     await_draw: bool,
     /// An action finished after the provider read these rows, so they can hold what it removed.
@@ -994,12 +995,14 @@ impl CommandPalette {
     /// the user chose it, or has seen it among the results of the current query.
     pub fn held_id(&self) -> Option<&str> {
         let frame = &self.frame;
+        if self.selection_required() {
+            return None;
+        }
         let id = frame
             .matches
             .get(frame.selected)
             .map(|i| frame.entries[*i].id.as_str())?;
         let seen = match &frame.source {
-            Some(source) if source.selection_required.is_some() => return None,
             Some(source) => {
                 source.answered.as_deref() == Some(self.query())
                     && source.drawn.as_deref() == Some(id)
@@ -1035,10 +1038,7 @@ impl CommandPalette {
     }
 
     fn selection_required(&self) -> bool {
-        self.frame
-            .source
-            .as_ref()
-            .is_some_and(|source| source.selection_required.is_some())
+        self.frame.selection_required.is_some()
     }
 
     /// The best match, passing over rows that are not destinations.
@@ -1092,7 +1092,11 @@ impl CommandPalette {
             self.frame.selected = index;
         } else {
             let chosen = std::mem::take(&mut self.frame.selection_explicit);
-            if held.is_some() && (self.frame.returned || (self.outdated() && !chosen)) {
+            let held_peer = held
+                .as_deref()
+                .is_some_and(|id| id.starts_with(PEER_AGENT_PREFIX));
+            if !held_peer && held.is_some() && (self.frame.returned || (self.outdated() && !chosen))
+            {
                 // The action that the user came back from removed the row. Stay beside it.
                 self.frame.returned = false;
                 if let Some(source) = &mut self.frame.source {
@@ -1106,10 +1110,8 @@ impl CommandPalette {
                 }
                 return;
             }
-            if held.is_some()
-                && let Some(source) = &mut self.frame.source
-            {
-                source.selection_required = Some(self.frame.input.get_text().to_owned());
+            if held_peer || (held.is_some() && self.frame.source.is_some()) {
+                self.frame.selection_required = Some(self.frame.input.get_text().to_owned());
                 // An earlier message must not hide the request to select again.
                 self.frame.error = None;
             }
@@ -1624,6 +1626,7 @@ impl CommandPalette {
             selected,
         ));
         self.frame.picker = Some(kind);
+        self.frame.selection_required = None;
         self.frame.selection_explicit = false;
         self.frame.selected = 0;
         self.frame.top_entry = None;
@@ -1855,6 +1858,7 @@ impl CommandPalette {
             return Outcome::None;
         }
         if let Some((picker, input, selected)) = self.frame.saved_search.pop() {
+            self.frame.selection_required = None;
             self.frame.input = input;
             self.frame.picker = picker;
             self.frame.top_entry = None;
@@ -2145,10 +2149,8 @@ impl CommandPalette {
         self.frame.selection_explicit = false;
         self.frame.error = None;
         let query = self.frame.input.get_text();
-        if let Some(source) = &mut self.frame.source
-            && source.selection_required.as_deref() != Some(query)
-        {
-            source.selection_required = None;
+        if self.frame.selection_required.as_deref() != Some(query) {
+            self.frame.selection_required = None;
         }
         if !self.selection_required() {
             self.frame.selected = 0;
@@ -2186,9 +2188,7 @@ impl CommandPalette {
     fn select_row(&mut self, row: &ResultRow) {
         match row {
             ResultRow::Entry(index, _) => {
-                if let Some(source) = &mut self.frame.source {
-                    source.selection_required = None;
-                }
+                self.frame.selection_required = None;
                 self.frame.selection_explicit = true;
                 self.frame.selected = *index;
                 self.frame.selected_status = None;

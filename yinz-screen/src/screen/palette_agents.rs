@@ -18,8 +18,8 @@ use yinz_bus::plugins::PluginInstruction;
 use yinz_runtime::errors::prelude::*;
 use yinz_types::{
     agent::control::{AgentOutcome, AgentPlacement},
-    data::{PaneId, PaneInfo},
-    internal_ids::{ClientId, SessionName},
+    data::PaneInfo,
+    internal_ids::ClientId,
 };
 
 static OPENING: AtomicU64 = AtomicU64::new(1);
@@ -143,7 +143,7 @@ pub(super) struct State {
     submitted: Option<Submission>,
     pub(super) values: HashMap<String, Vec<String>>,
     pub(super) labels: BTreeMap<String, AgentLabels>,
-    pub(super) list_positions: Option<HashMap<(SessionName, PaneId), usize>>,
+    pub(super) list_positions: Option<HashMap<String, usize>>,
     labels_loaded: bool,
     pending_opening_rows: usize,
     prompt_picker: Option<PromptPicker>,
@@ -180,10 +180,13 @@ impl State {
     pub(super) fn order_live(&mut self, live: &mut [LiveAgent]) {
         let by_reply =
             |a: &LiveAgent, b: &LiveAgent| a.order(&self.labels).cmp(&b.order(&self.labels));
-        let key = |agent: &LiveAgent| (agent.owner().clone(), agent.pane.id);
         if let Some(positions) = &self.list_positions {
-            let position =
-                |agent: &LiveAgent| positions.get(&key(agent)).copied().unwrap_or(usize::MAX);
+            let position = |agent: &LiveAgent| {
+                positions
+                    .get(&agent.palette_id())
+                    .copied()
+                    .unwrap_or(usize::MAX)
+            };
             live.sort_by_cached_key(position);
             // Only surviving opening rows may move when the first labels arrive.
             if self.pending_opening_rows > 0 {
@@ -201,7 +204,7 @@ impl State {
         self.list_positions = Some(
             live.iter()
                 .enumerate()
-                .map(|(i, agent)| (key(agent), i))
+                .map(|(i, agent)| (agent.palette_id(), i))
                 .collect(),
         );
     }

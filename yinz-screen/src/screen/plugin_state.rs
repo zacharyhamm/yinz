@@ -600,6 +600,7 @@ impl Screen {
             new_session_infos.insert(self.core.session_name.clone(), current);
         }
         self.core.peer_sessions_cache = new_session_infos;
+        self.palette.peer_scan += 1;
         self.core.resurrectable_sessions_cache = resurrectable_sessions;
         self.core
             .bus

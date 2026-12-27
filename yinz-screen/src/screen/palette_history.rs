@@ -1,7 +1,7 @@
 use super::{Builtin, Screen};
 use crate::ui::command_palette::{
     escape_literal, Entry, EntryKind, Field, Form, FormAction, Outcome, PluginSection,
-    PROMPT_LIBRARY_ACTION,
+    PEER_AGENT_PREFIX, PROMPT_LIBRARY_ACTION,
 };
 use crate::ui::prompt_picker;
 use std::collections::{BTreeMap, HashMap};
@@ -30,6 +30,8 @@ pub(in crate::screen) struct LiveAgent {
     pub(in crate::screen) session: SessionName,
     pub(in crate::screen) current_session: bool,
     peer_socket: Option<SessionName>,
+    peer_instance: Option<String>,
+    unverified_scan: Option<u64>,
     host_id: Option<HostId>,
     pub(in crate::screen) pane: PaneInfo,
     pub(in crate::screen) metadata: BTreeMap<String, String>,
@@ -49,12 +51,30 @@ impl LiveAgent {
     pub(in crate::screen) fn id(&self) -> String {
         self.id_for(&self.session)
     }
-    pub(super) fn owner(&self) -> &SessionName {
+    fn owner(&self) -> &SessionName {
         self.peer_socket.as_ref().unwrap_or(&self.session)
     }
-    // Peer sockets can advertise the same checkpoint name until a rename is published.
+    // A socket can change hands between scans, even before either checkpoint is renamed.
     pub(super) fn palette_id(&self) -> String {
-        self.id_for(self.owner())
+        match &self.peer_instance {
+            Some(key) => {
+                let host = self.host_id.as_ref().map_or("", HostId::as_str);
+                format!(
+                    "{PEER_AGENT_PREFIX}{}:{host}:{key}:{}",
+                    host.len(),
+                    self.pane.id
+                )
+            },
+            None => self.id_for(self.owner()),
+        }
+    }
+    // Keep preview and position keys stable, but never carry an unverified choice across scans.
+    pub(super) fn entry_id(&self) -> String {
+        let id = self.palette_id();
+        match self.unverified_scan {
+            Some(scan) => format!("{PEER_AGENT_PREFIX}scan:{scan}:{id}"),
+            None => id,
+        }
     }
     fn id_for(&self, session: &SessionName) -> String {
         let host = self.host_id.as_ref().map_or("", HostId::as_str);
@@ -193,7 +213,7 @@ impl LiveAgent {
             .join(" · ")
     }
     fn same(&self, other: &Self) -> bool {
-        self.palette_id() == other.palette_id()
+        self.entry_id() == other.entry_id()
             && self.pane.process.target == other.pane.process.target
             && self
                 .pane
@@ -312,6 +332,7 @@ impl Browser {
         let live = self.live.as_ref()?;
         if let Some(prompt) = &self.prompt
             && prompt.live.same(live)
+            && prompt.live.owner() == live.owner()
             && prompt.values == values
         {
             return Some(prompt.action.clone());
@@ -400,6 +421,12 @@ impl Screen {
                 return agents;
             },
         };
+        let mut instances = HashMap::new();
+        for peer in self.core.peer_sessions_cache.values() {
+            if let Some(instance) = &peer.web_peer_instance {
+                *instances.entry(instance).or_insert(0) += 1;
+            }
+        }
         let mut add = |session: &SessionName, pane: PaneInfo, tab: LiveAgentTab<'a>| {
             let Some(a) = &pane.process.agent else {
                 return;
@@ -407,13 +434,24 @@ impl Screen {
             if pane.process.exited || a.state == yinz_types::agent::AgentState::Exited {
                 return;
             }
-            let (host_id, peer_socket) = match &tab {
-                LiveAgentTab::Local(_) => (Some(local_host), None),
+            let (host_id, peer_socket, peer_instance) = match &tab {
+                LiveAgentTab::Local(_) => (Some(local_host), None, None),
                 LiveAgentTab::Peer {
                     session,
                     socket_name,
                     ..
-                } => (session.host_id.as_ref(), Some((*socket_name).clone())),
+                } => {
+                    let instance = session
+                        .web_peer_instance
+                        .as_ref()
+                        .filter(|id| instances.get(*id) == Some(&1))
+                        .cloned();
+                    (
+                        session.host_id.as_ref(),
+                        Some((*socket_name).clone()),
+                        instance,
+                    )
+                },
             };
             let mut metadata = BTreeMap::from([
                 ("title".into(), pane.title.clone()),
@@ -463,7 +501,10 @@ impl Screen {
                 LiveAgent {
                     session: session.clone(),
                     current_session: matches!(tab, LiveAgentTab::Local(_)),
+                    unverified_scan: (peer_socket.is_some() && peer_instance.is_none())
+                        .then_some(self.palette.peer_scan),
                     peer_socket,
+                    peer_instance,
                     host_id: host_id.cloned(),
                     pane,
                     metadata,
@@ -1192,20 +1233,20 @@ impl Screen {
         &self,
         target: &LiveAgent,
     ) -> Result<Action, &'static str> {
-        if !self
+        let Some(current) = self
             .live_palette_agents()
-            .iter()
-            .any(|a| target.same(a) && a.pane.focus.is_selectable && !a.pane.focus.is_suppressed)
-        {
+            .into_iter()
+            .find(|a| target.same(a) && a.pane.focus.is_selectable && !a.pane.focus.is_suppressed)
+        else {
             return Err("Agent disappeared or changed identity; Focus is unavailable");
-        }
-        Ok(if target.owner() == &self.core.session_name {
+        };
+        Ok(if current.current_session {
             Action::FocusPaneByPaneId {
                 pane_id: target.pane.id,
             }
         } else {
             Action::SwitchSession {
-                name: target.owner().clone(),
+                name: current.owner().clone(),
                 pane_id: Some(target.pane.id),
                 tab_position: None,
                 layout: None,
