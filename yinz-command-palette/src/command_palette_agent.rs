@@ -203,6 +203,7 @@ pub(super) struct AgentLayout {
     pub(super) cursor: Option<(usize, usize)>,
     pub(super) padding: usize,
     title: String,
+    bottom_label: &'static str,
     pub(super) quota: Option<super::QuotaPlacement>,
     pub(super) graphical_header: Option<Vec<MdLine>>,
 }
@@ -863,8 +864,7 @@ impl AgentView {
                 .saturating_sub(plan.message_rows)
                 .min(plan.height / 2)
         };
-        // Without a divider, reserve space on the identity row for the
-        // warning before fitting the provider and right-aligned pane ID.
+        // Without a divider, try the identity row first.
         let prefix = if self.target_lost && plan.separator == 0 {
             format!("{OFFLINE} · ")
         } else {
@@ -913,6 +913,7 @@ impl AgentView {
             padding: plan.padding,
             quota: None,
             graphical_header: None,
+            bottom_label: "",
             title: if self.reader.is_some() {
                 " Agent info · Reader ".into()
             } else if let Some(worker) = &self.header.worker {
@@ -950,6 +951,7 @@ impl AgentView {
             ..
         } = plan;
 
+        let mut warn_on_timeline = false;
         if let Some(find) = self.reader.as_ref().and_then(|r| r.find.as_ref()) {
             let (line, cursor) = find.field(width);
             layout.cursor = cursor.map(|x| (x, 0));
@@ -977,8 +979,21 @@ impl AgentView {
                 false,
             );
         } else if let Some(header) = header {
-            if self.target_lost && separator == 0 && header.lines.is_empty() {
-                layout.title = format!(" {OFFLINE} ·{}", layout.title);
+            if header.deferred_warning {
+                if border == 0 {
+                    warn_on_timeline = true;
+                } else {
+                    let title = format!(" {OFFLINE} ·{}", layout.title);
+                    let room = rect.cols.saturating_sub(2 * border);
+                    // Preserve the title, including the worker's name and read-only state.
+                    if terminal_width(&title) <= room {
+                        layout.title = title;
+                    } else if OFFLINE.width() <= room {
+                        layout.bottom_label = OFFLINE;
+                    } else {
+                        layout.bottom_label = "Offline";
+                    }
+                }
             }
             for line in header.lines {
                 add(&mut layout, line, None, false);
@@ -1112,8 +1127,8 @@ impl AgentView {
         }
         for (mut line, hit) in lines.into_iter().skip(self.offset).take(page) {
             let selected = matches!(hit, Some(Hit::Event(i)) if i == self.selected && self.focus == Focus::Messages);
-            // A single timeline row has neither a border title nor a header.
-            if self.target_lost && border == 0 && layout.lines.is_empty() {
+            if warn_on_timeline {
+                warn_on_timeline = false;
                 line = line.prepend(&format!("{OFFLINE} · "), MdStyle::default());
                 line = clipped(&line, width.saturating_sub(usize::from(hit.is_some())));
             }
@@ -1292,6 +1307,7 @@ pub(super) fn clipped(line: &MdLine, width: usize) -> MdLine {
 
 struct HeaderLayout {
     lines: Vec<MdLine>,
+    deferred_warning: bool,
     graphical: Option<Vec<MdLine>>,
     quota: Option<agent_proto::quota::Display>,
 }
@@ -1327,6 +1343,20 @@ fn agent_header(
             "{label}: {}",
             if value.is_empty() { "—" } else { &value }
         ))
+    };
+    // Move the warning to the border or first timeline row if it would
+    // shorten the session tag or cut into the pane number.
+    let remaining = left_width.saturating_sub(identity_prefix.width());
+    let deferred_warning = !identity_prefix.is_empty()
+        && (budget == 0
+            || live.as_ref().is_some_and(|p| {
+                let tag = p.pane_tag(left_width);
+                terminal_width(&tag.text) > remaining || tag.text != p.pane_tag(remaining).text
+            }));
+    let identity_prefix = if deferred_warning {
+        ""
+    } else {
+        identity_prefix
     };
     let identity = live
         .as_ref()
@@ -1405,6 +1435,7 @@ fn agent_header(
         }
         return HeaderLayout {
             lines: details.iter().map(|line| ellipsized(line, width)).collect(),
+            deferred_warning,
             graphical: None,
             quota: None,
         };
@@ -1510,6 +1541,7 @@ fn agent_header(
     };
     HeaderLayout {
         lines: compose(&right),
+        deferred_warning,
         graphical: graphical_right.as_ref().map(|right| compose(right)),
         quota: quota.filter(|q| q.value.is_some()),
     }
@@ -1562,7 +1594,7 @@ pub(super) fn chunks(
                 let text = if row == 0 {
                     format!("╭{}╮", fit(&agent.title, rect.cols - 2, '─'))
                 } else {
-                    format!("╰{}╯", "─".repeat(rect.cols - 2))
+                    format!("╰{}╯", fit(agent.bottom_label, rect.cols - 2, '─'))
                 };
                 chars.extend(
                     text.chars()

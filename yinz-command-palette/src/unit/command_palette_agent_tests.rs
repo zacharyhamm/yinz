@@ -871,12 +871,90 @@ fn live_header_deduplicates_details_and_stays_above_scrolled_history() {
     }
 }
 
-#[test]
-fn constrained_live_header_keeps_provider_state_and_pane_id() {
-    use yinz_types::agent::{AgentInfo, AgentSource, AgentState};
-    use yinz_types::command::PaneTarget;
+fn live_header_pane(
+    number: u32,
+    state: yinz_types::agent::AgentState,
+) -> yinz_types::data::PaneInfo {
+    use yinz_types::agent::{AgentInfo, AgentSource};
     use yinz_types::data::{PaneId, PaneInfo, PaneInfoProcess};
     use yinz_types::internal_ids::TerminalId;
+
+    PaneInfo {
+        id: PaneId::Terminal(TerminalId::new(number)),
+        title: "agent activity".into(),
+        process: PaneInfoProcess {
+            agent: Some(AgentInfo {
+                kind: "codex".into(),
+                state,
+                source: AgentSource::Reported,
+                detail: None,
+                waiting_on: None,
+                wait_reason: None,
+                wait_needs_a_person: false,
+                cwd: None,
+                session_id: None,
+                run_id: None,
+            }),
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
+#[test]
+fn narrow_offline_header_keeps_the_peer_and_complete_pane_number() {
+    use yinz_types::agent::AgentState;
+
+    for (session, number, worker) in [
+        ("dev", 42, None),
+        ("ops", 49, None),
+        ("雪山", 142, Some("bravo")),
+    ] {
+        let mut palette = CommandPalette::default();
+        palette.set_agent_history(
+            HistoryHeader {
+                live: Some(live_header_pane(number, AgentState::Busy)),
+                peer_session: Some(session.into()),
+                worker: worker.map(str::to_owned),
+                ..header()
+            },
+            events(1),
+            vec![],
+            String::new(),
+        );
+        for (cols, rows) in [(27, 10), (27, 3), (36, 10), (80, 10)] {
+            for lost in [false, true, false] {
+                palette.set_agent_target_lost(lost);
+                let shown = palette.layout(Viewport {
+                    cols,
+                    rows,
+                    ..Default::default()
+                });
+                let text = palette
+                    .chunks(&shown, &Style::default())
+                    .iter()
+                    .map(|row| {
+                        row.terminal_characters
+                            .iter()
+                            .map(|c| c.character)
+                            .collect::<String>()
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                assert!(text.contains(&format!("{session} [{number}]")), "{text}");
+                assert_eq!(text.contains("Offline · Retrying"), lost, "{text}");
+                if worker.is_some() && shown.border > 0 {
+                    assert!(text.contains("Worker bravo · Read only"), "{text}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn constrained_live_header_keeps_provider_state_and_pane_id() {
+    use yinz_types::agent::AgentState;
+    use yinz_types::command::PaneTarget;
 
     for (state, status) in [
         (AgentState::Busy, "working"),
@@ -888,26 +966,7 @@ fn constrained_live_header_keeps_provider_state_and_pane_id() {
             HistoryHeader {
                 project: "project".into(),
                 branch: "branch".into(),
-                live: Some(PaneInfo {
-                    id: PaneId::Terminal(TerminalId::new(42)),
-                    title: "agent activity".into(),
-                    process: PaneInfoProcess {
-                        agent: Some(AgentInfo {
-                            kind: "codex".into(),
-                            state,
-                            source: AgentSource::Reported,
-                            detail: None,
-                            waiting_on: None,
-                            wait_reason: None,
-                            wait_needs_a_person: false,
-                            cwd: None,
-                            session_id: None,
-                            run_id: None,
-                        }),
-                        ..Default::default()
-                    },
-                    ..Default::default()
-                }),
+                live: Some(live_header_pane(42, state)),
                 ..Default::default()
             },
             events(1),
@@ -2304,6 +2363,74 @@ fn find_restores_table_record_across_grid_and_labelled_layouts() {
             "{:?}",
             shown.lines[2].text
         );
+    }
+}
+
+#[test]
+fn find_restores_wrapped_table_headings_and_repeated_labels() {
+    let heading = format!(
+        "{}HERE{}|B|C\n-|-|-\nx|y|z\n\n{}needle",
+        "a".repeat(80),
+        "b".repeat(24),
+        "z".repeat(240),
+    );
+    let question = "Restart required after move|B|C|D|E|F|G|H|I\n\
+                    -|-|-|-|-|-|-|-|-\n\
+                    No|1|2|3|4|5|6|7|8\n\
+                    Yes|9|10|11|12|13|14|15|needle";
+    for (source, from, to, offset, expected, answer) in [
+        (heading.as_str(), 16, 12, 20, "HERE", None),
+        (heading.as_str(), 12, 16, 10, "HERE", None),
+        (heading.as_str(), 12, 9, 10, "HERE", None),
+        (
+            question,
+            32,
+            34,
+            0,
+            "Restart required after move:",
+            Some("No"),
+        ),
+        (
+            question,
+            34,
+            32,
+            11,
+            "Restart required after move:",
+            Some("Yes"),
+        ),
+    ] {
+        let mut palette = CommandPalette::default();
+        palette.open_agent_reader("message".into(), source.into(), String::new());
+        let surface = |cols| Viewport {
+            cols,
+            rows: 13,
+            ..Default::default()
+        };
+        palette.layout(surface(from));
+        for _ in 0..offset {
+            press(&mut palette, BareKey::Down);
+        }
+        let before = palette.layout(surface(from)).agent.unwrap();
+        assert!(
+            before.lines[2].text.contains(expected),
+            "{:?}",
+            before.lines[2].text
+        );
+        press(&mut palette, BareKey::Char('/'));
+        palette.insert_text("needle");
+        let find = palette.layout(surface(to)).agent.unwrap();
+        // At five content columns the footer only fits Esc.
+        assert!(find.selected.contains(&true));
+        press(&mut palette, BareKey::Esc);
+        let restored = palette.layout(surface(to)).agent.unwrap();
+        assert!(
+            restored.lines[2].text.contains(expected),
+            "{from} to {to}: {:?}",
+            restored.lines[2].text
+        );
+        if let Some(answer) = answer {
+            assert_eq!(restored.lines[3].text, answer);
+        }
     }
 }
 

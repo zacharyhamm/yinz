@@ -63,7 +63,7 @@ impl AgentPresentation {
 
     /// Pane numbers are local to their Yinz session, independent of the SSH host.
     /// Keep the number intact and shorten the session before clipping the status glyph.
-    fn pane_tag(&self, width: usize) -> MdLine {
+    pub(super) fn pane_tag(&self, width: usize) -> MdLine {
         let style = MdStyle {
             color: Some(3),
             ..Default::default()

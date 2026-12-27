@@ -309,6 +309,39 @@ fn a_table_too_narrow_for_its_columns_falls_back_to_records() {
 }
 
 #[test]
+fn record_labels_track_heading_offsets_and_their_own_data_rows() {
+    let blocks = parse("A|界界界界HERE|C\n-|-|-\nx|y|z\nx|w|z");
+    for width in [8, 12] {
+        let (lines, cells) = render_block_with_cells(&blocks[0], width);
+        assert_eq!(lines, render_block(&blocks[0], width));
+        let here: Vec<_> = cells
+            .iter()
+            .filter(|cell| {
+                cell.row == 0 && cell.column == 1 && lines[cell.line].text.contains("HERE")
+            })
+            .map(|cell| (cell.label_for, cell.offset))
+            .collect();
+        if width == 8 {
+            assert_eq!(here, [(Some(1), 4), (Some(2), 4)]);
+            // Both labels end on the same line as the start of their value.
+            for label in cells
+                .iter()
+                .filter(|cell| cell.column == 1 && cell.offset == 4)
+            {
+                assert!(cells.iter().any(|value| {
+                    value.line == label.line
+                        && Some(value.row) == label.label_for
+                        && value.column == label.column
+                        && value.offset == 0
+                }));
+            }
+        } else {
+            assert_eq!(here, [(None, 4)]);
+        }
+    }
+}
+
+#[test]
 fn table_cell_positions_exclude_labels_gaps_and_padding() {
     let blocks = parse("> |A|Long label|C|\n> |-|-|-|\n> |x|first|y|\n> ||界界界界HERE|z|");
     let block = &blocks[0];

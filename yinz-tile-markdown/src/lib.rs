@@ -1115,7 +1115,9 @@ pub struct TableCellLine {
     /// Source row, with zero reserved for the header.
     pub row: usize,
     pub column: usize,
-    /// Non-space characters preceding this fragment within the value.
+    /// Data row using this header as a label, if rendered as records.
+    pub label_for: Option<usize>,
+    /// Non-space characters preceding this fragment within the source cell.
     pub offset: usize,
 }
 
@@ -1127,20 +1129,31 @@ fn cell_lines(
     label: &[StyledChar],
     wrapped: &[Vec<StyledChar>],
 ) {
-    // Soft wrapping drops spaces. Discount the repeated label and colon
-    // even if they wrap onto separate lines before the value.
+    // Soft wrapping drops spaces. A single line can contain fragments of
+    // both the heading and the value, each with its own source offset.
     let count = |chars: &[StyledChar]| chars.iter().filter(|c| c.ch != ' ').count();
     let prefix = count(label);
     let mut seen = 0usize;
     for (band, fragment) in wrapped.iter().enumerate() {
-        let offset = seen.saturating_sub(prefix);
+        let line = first + band;
+        let start = seen;
         seen += count(fragment);
+        if start < prefix && seen > start {
+            positions.push(TableCellLine {
+                line,
+                row: 0,
+                column,
+                label_for: Some(row),
+                offset: start,
+            });
+        }
         if seen > prefix {
             positions.push(TableCellLine {
-                line: first + band,
+                line,
                 row,
                 column,
-                offset,
+                label_for: None,
+                offset: start.saturating_sub(prefix),
             });
         }
     }

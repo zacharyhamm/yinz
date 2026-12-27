@@ -272,13 +272,14 @@ impl Passage {
             .saturating_sub(1);
         let first = starts.get(block).map_or(0, |start| start.line);
         // Anchor the leftmost cell with content on this band of a grid.
-        // A separator or a wrapped label belongs to the following value.
+        // Prefer the value on a shared "label: value" line so widening
+        // back to a grid keeps the record. A label alone anchors the heading.
         let cell = starts.get(block).and_then(|start| {
             start
                 .cells
                 .iter()
                 .filter(|cell| first + cell.line >= offset)
-                .min_by_key(|cell| (cell.line, cell.column))
+                .min_by_key(|cell| (cell.line, cell.column, cell.label_for.is_some()))
         });
         let position = if let Some(cell) = cell {
             PositionInBlock::Cell(*cell)
@@ -301,15 +302,23 @@ impl Passage {
         };
         let mut characters = match self.position {
             PositionInBlock::Cell(saved) => {
-                // The standalone header disappears in the labelled layout.
+                // Keep the same occurrence of a repeated label. Across layouts,
+                // a heading maps to its first visible label and vice versa.
                 return start.line
                     + start
                         .cells
                         .iter()
-                        .rfind(|cell| {
+                        .filter(|cell| {
                             cell.row == saved.row
                                 && cell.column == saved.column
                                 && cell.offset <= saved.offset
+                        })
+                        .min_by_key(|cell| {
+                            (
+                                cell.label_for != saved.label_for,
+                                cell.label_for,
+                                saved.offset - cell.offset,
+                            )
                         })
                         .map_or(0, |cell| cell.line);
             },
