@@ -870,6 +870,16 @@ fn claude_early_interruption_uses_the_registry_without_a_transcript_boundary() {
     );
 }
 
+thread_local! {
+    static IDLE_AFTER_BUSY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(super) fn after_busy_sample(path: &Path) {
+    if IDLE_AFTER_BUSY.take() {
+        std::fs::write(path, registry("idle", now_ms())).unwrap();
+    }
+}
+
 #[test]
 fn a_transcript_ended_turn_reports_registry_background_work() {
     let dir = tempfile::tempdir().unwrap();
@@ -939,15 +949,9 @@ fn a_transcript_ended_turn_reports_registry_background_work() {
         after_ms: now_ms(),
     });
     std::fs::write(&status_path, registry("busy", now_ms())).unwrap();
-    let writer = {
-        let status_path = status_path.clone();
-        std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(200));
-            std::fs::write(&status_path, registry("idle", now_ms())).unwrap();
-        })
-    };
+    // Rewrite between polls so neither a partial record nor a late writer can win the race.
+    IDLE_AFTER_BUSY.set(true);
     assert_eq!(background(&observation), Some(false));
-    writer.join().unwrap();
 }
 
 #[test]

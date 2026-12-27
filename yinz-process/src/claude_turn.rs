@@ -1153,7 +1153,10 @@ fn settle_background(observation: &Observation) -> Option<bool> {
         let settled = Instant::now() >= deadline;
         match status.current(pid, since, observation.hook.session_id()) {
             Some(current) if current != "busy" || settled => return working(&current),
-            Some(_) => {},
+            Some(_) => {
+                #[cfg(test)]
+                tests::after_busy_sample(&status.path);
+            },
             // A missing registry is no signal, but an existing record can be read mid-rewrite;
             // a confirmation without a signal would replace an older turn's background status.
             None if settled || !status.path.exists() => return None,
