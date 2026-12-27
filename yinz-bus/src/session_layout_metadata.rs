@@ -728,7 +728,7 @@ impl PaneLayoutMetadata {
                 // Otherwise the serializer would still omit the command just chosen.
                 command.remote_default_shell = false;
             }
-            command.resume_agent = Some(saved);
+            command.resume_agent = Some(Box::new(saved));
             self.run = Some(Run::Command(command));
         }
         self

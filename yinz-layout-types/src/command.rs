@@ -72,12 +72,12 @@ pub struct ResumableAgent {
     pub launch_settings: yinz_agent_types::AgentSettings,
 }
 
-impl From<yinz_agent_types::AgentInfo> for ResumableAgent {
+impl From<yinz_agent_types::AgentInfo> for Box<ResumableAgent> {
     fn from(agent: yinz_agent_types::AgentInfo) -> Self {
-        Self {
+        Box::new(ResumableAgent {
             agent,
             launch_settings: Default::default(),
-        }
+        })
     }
 }
 
@@ -85,9 +85,10 @@ impl From<yinz_agent_types::AgentInfo> for ResumableAgent {
 #[derive(Clone, Deserialize, Default, Serialize, PartialEq, Eq)]
 pub struct RunCommand {
     /// Conversation to restore when launching a saved agent pane.
+    /// Boxed to keep saved metadata off the stack in recursive Action decoding.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "schema", schemars(required))]
-    pub resume_agent: Option<ResumableAgent>,
+    pub resume_agent: Option<Box<ResumableAgent>>,
     /// Launch-time palette retained by the supervisor across adoption.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "schema", schemars(required))]

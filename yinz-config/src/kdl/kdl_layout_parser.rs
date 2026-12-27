@@ -742,7 +742,7 @@ impl<'a> KdlLayoutParser<'a> {
             (None, None, Some(cwd), None) => Ok(Some(Run::Cwd(cwd))),
             (Some(command), None, cwd, target) => Ok(Some(Run::Command(RunCommand {
                 command,
-                resume_agent,
+                resume_agent: resume_agent.map(Box::new),
                 args: args.unwrap_or_default(),
                 cwd,
                 hold_on_close,

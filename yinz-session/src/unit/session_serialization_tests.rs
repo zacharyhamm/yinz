@@ -1849,10 +1849,10 @@ fn saved_agent_roundtrips_and_starts_automatically() {
     .unwrap();
     let command = RunCommand {
         command: "claude".into(),
-        resume_agent: Some(yinz_types::input::command::ResumableAgent {
+        resume_agent: Some(Box::new(yinz_types::input::command::ResumableAgent {
             agent,
             launch_settings: yinz_types::agent::AgentSettings::new(Some("opus"), Some("high")),
-        }),
+        })),
         ..Default::default()
     };
     for floating in [false, true] {

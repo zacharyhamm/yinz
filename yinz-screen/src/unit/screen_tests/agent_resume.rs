@@ -177,7 +177,7 @@ fn record(session: &str, cwd: &str) -> AgentInfo {
     .unwrap()
 }
 
-fn saved_agent(screen: &Screen) -> Option<yinz_types::input::command::ResumableAgent> {
+fn saved_agent(screen: &Screen) -> Option<Box<yinz_types::input::command::ResumableAgent>> {
     let saved = serialized(screen.session_save_layout_metadata(None));
     let layout = yinz_config::kdl::layout::from_kdl(&saved, None, None, None).unwrap();
     layout

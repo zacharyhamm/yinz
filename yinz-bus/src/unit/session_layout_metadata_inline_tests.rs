@@ -453,7 +453,7 @@ fn shell_launched_cursor_metadata_restores_conversation() {
         };
         assert_eq!(command.command, PathBuf::from("cursor-agent"));
         assert_eq!(command.cwd, expected_cwd);
-        assert_eq!(command.resume_agent, Some(agent.clone()));
+        assert_eq!(command.resume_agent.as_deref(), Some(&agent));
         yinz_agent_runtime::restart::restore_command(
             &mut command,
             &yinz_runtime::RuntimePaths::from_process()
@@ -509,14 +509,14 @@ fn agent_in_state(state: &str) -> ResumableAgent {
 fn restored_agent_pane() -> PaneLayoutMetadata {
     let mut pane = make_command_pane(TerminalId::new(1), "claude", vec!["--resume", "old"]);
     if let Some(Run::Command(command)) = pane.run.as_mut() {
-        command.resume_agent = Some(agent_in_state("Busy"));
+        command.resume_agent = Some(Box::new(agent_in_state("Busy")));
     }
     pane
 }
 
 fn resume_agent_of(pane: PaneLayoutMetadata) -> Option<ResumableAgent> {
     match pane.run {
-        Some(Run::Command(command)) => command.resume_agent,
+        Some(Run::Command(command)) => command.resume_agent.map(|saved| *saved),
         run => panic!("expected a command, got {run:?}"),
     }
 }

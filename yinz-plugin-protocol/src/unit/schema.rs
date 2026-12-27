@@ -1340,10 +1340,10 @@ fn layout_omissions() {
     );
     origin.generation = Some(0);
     command.originating_plugin = Some(origin);
-    command.resume_agent = Some(yinz_types::input::command::ResumableAgent {
+    command.resume_agent = Some(Box::new(yinz_types::input::command::ResumableAgent {
         agent: fixtures::tracking().agent,
         launch_settings: yinz_types::agent::AgentSettings::new(Some("opus"), Some("high")),
-    });
+    }));
     command.agent_theme = Some(AgentThemeLaunch {
         launch_id: "launch".into(),
         snapshot: AgentThemeSnapshot {
