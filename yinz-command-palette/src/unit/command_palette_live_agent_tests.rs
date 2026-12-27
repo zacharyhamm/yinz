@@ -392,6 +392,7 @@ fn agent_settings_fit_beside_the_provider_and_preserve_the_pane_id() {
     short.host = None;
     short.last_reply = Some(yinz_bus::command_palette::AgentReplyPreview {
         revision: 1,
+        created_at_ms: None,
         text: "reply".into(),
         truncated: false,
     });
