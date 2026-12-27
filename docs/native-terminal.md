@@ -998,8 +998,8 @@ press **Enter** to restore it. Only running sessions show a numbered shortcut.
 The number alone never starts a new session.
 
 An interactive window checks bookmarks in the background at startup, when you
-open the manager or **Switch session**, after a failed jump, when a background
-attachment ends and every 15 minutes while focused. It removes a shortcut only
+open the manager or **Switch session**, after a failed jump, when a bookmarked
+session disconnects and every 15 minutes while focused. It removes a shortcut only
 after two checks at least five seconds apart confirm that the session is
 neither running nor saved. The window briefly
 shows which shortcuts it removed. Other shortcuts keep their numbers. A session

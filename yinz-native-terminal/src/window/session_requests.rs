@@ -926,11 +926,26 @@ impl App {
         if self.parked.is_empty() {
             return false;
         }
+        // A queued check must not use the lost connection while we try other readers.
+        if matches!(self.endpoint, session::Endpoint::Forwarded(_)) {
+            self.bookmark_checks.revoke_ssh();
+        }
         let notice = self.disconnect_notice(ended);
+        if let Some(name) = &self.args.session_name {
+            self.bookmark_checks
+                .reader_ended(self.endpoint.machine(), name);
+        }
         while let Some(parked) = self.parked.pop() {
+            // Like take_parked, withdraw the host from queued checks before confirmation.
+            if parked.pending.remote.is_some() {
+                self.bookmark_checks.revoke_ssh();
+            }
             match self.show_parked(parked, None, Confirmation::Fallback) {
                 Ok(false) => continue,
                 Ok(true) => {
+                    if notice.is_some() {
+                        self.bookmark_checks.notice = None;
+                    }
                     self.switch_notice = notice;
                     return true;
                 },
@@ -978,6 +993,8 @@ impl App {
                         self.stop_if_cancelled();
                         return Ok(true);
                     }
+                    self.bookmark_checks
+                        .reader_ended(pending.endpoint().machine(), &pending.destination);
                     log::debug!("releasing stale bookmark: {error:#}");
                     return Ok(false);
                 },

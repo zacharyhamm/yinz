@@ -352,6 +352,43 @@ fn tick(source: &mut Source) {
 }
 
 #[test]
+fn disconnect_rechecks_the_departed_session_and_shows_its_error_before_cleanup() {
+    let mut source = local_source();
+    let next = LocalSession::start(&source, "next");
+    assign(&mut source, local(1, "source"), None);
+    assign(&mut source, local(2, "next"), None);
+    manager(&mut source, true);
+    finish_checks(&mut source);
+    let mut original = move_to_session(&mut source, &next);
+    fs::remove_file(source.app.paths.socket_dir().join("next")).unwrap();
+    source.app.bookmark_checks.notice = Some((
+        "Earlier cleanup".into(),
+        Instant::now() + Duration::from_secs(5),
+    ));
+    source.peer.send(ServerToClientMsg::Exit {
+        exit_reason: ExitReason::Error("worker stopped".into()),
+    });
+    source.pump("automatic return", |app| app.session_label() == "source");
+    assert_eq!(
+        original.recv(),
+        ClientToServerMsg::HostTerminalFocusChanged { focused: true }
+    );
+    source.follow(original);
+    source.escape();
+    present_fallback(&mut source);
+    assert_eq!(manager(&mut source, false).entries[1].status, "Checking…");
+    let notice = source.app.switch_notice.clone().unwrap();
+    assert!(notice.contains("worker stopped"));
+    source.assert_notice(&notice);
+    source.escape();
+    assert!(source.overlay().is_none());
+    source.app.bookmark_tick(Instant::now());
+    finish_checks(&mut source);
+    assert_eq!(manager(&mut source, false).entries[1].status, "Offline");
+    source.finish();
+}
+
+#[test]
 fn visible_manager_rechecks_a_parked_session_after_exit() {
     for saved in [true, false] {
         let mut source = local_source();
@@ -883,6 +920,52 @@ fn queued_verification_cannot_use_a_departed_current_or_parked_host() {
         assert_eq!(list(&source), [host(2, "work")]);
         source.finish();
     }
+}
+
+#[test]
+fn disconnect_skipping_a_dead_remote_reader_revokes_queued_verification() {
+    if stub_ssh() {
+        return;
+    }
+    let thread = std::thread::current();
+    let (mut source, mut remote_peer) = parked_remote(thread.name().unwrap(), Mode::Relay);
+    let dir = stub_checks(&mut source);
+    assign(
+        &mut source,
+        Bookmark {
+            destination: Destination::Remote("host".into()),
+            ..remote(2, "another")
+        },
+        None,
+    );
+    source.app.finish_remembering_host();
+    fs::write(source.app.paths.cache_dir().join("remote-hosts.json"), "[]").unwrap();
+    bookmark_key(&mut source, "b");
+    let _survivor = move_to_next(&mut source);
+    // Try the remote reader first, then the still-connected local session.
+    source.app.parked.swap(0, 1);
+    let remote_id = source.app.parked[1].pending.id;
+    with_ssh_slots_held(
+        &mut source,
+        yinz_client::session_discovery::MAX_CONCURRENT_HOSTS,
+        |source| {
+            source.app.request_bookmark_check();
+            assert!(source.app.bookmark_checks.checking());
+            remote_peer.send(ServerToClientMsg::Exit {
+                exit_reason: ExitReason::Normal,
+            });
+            // Process the foreground loss before delivering the remote exit wake.
+            while source.wakes.recv_timeout(default_timeout()).unwrap() != remote_id {}
+            source
+                .app
+                .fail_with(Lost.into(), || panic!("the window exited"));
+            assert_eq!(source.app.session_label(), "work");
+            assert!(source.app.parked.is_empty());
+        },
+    );
+    finish_checks(&mut source);
+    assert!(!dir.path().join("calls").exists());
+    source.finish();
 }
 
 #[test]

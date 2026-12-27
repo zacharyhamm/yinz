@@ -176,7 +176,7 @@ impl App {
     }
 
     fn release_ended_parked(&mut self, parked: Parked) {
-        self.bookmark_checks.parked_ended(
+        self.bookmark_checks.reader_ended(
             parked.pending.endpoint().machine(),
             &parked.pending.destination,
         );

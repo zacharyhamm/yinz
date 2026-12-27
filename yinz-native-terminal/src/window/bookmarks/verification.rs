@@ -51,7 +51,7 @@ impl Checks {
     }
 
     /// A queued SSH check may rely on a connection that is no longer live.
-    pub(super) fn revoke_ssh(&mut self) {
+    pub(in crate::window) fn revoke_ssh(&mut self) {
         if let Some(batch) = &mut self.batch {
             batch.revoked.store(true, Ordering::Release);
             let before = batch.targets.len();
@@ -87,7 +87,7 @@ impl Checks {
     }
 
     /// Losing a reader invalidates its live status but cannot prove absence.
-    pub(super) fn parked_ended(&mut self, machine: Destination, name: &str) {
+    pub(in crate::window) fn reader_ended(&mut self, machine: Destination, name: &str) {
         if self
             .snapshot
             .bookmarks()
