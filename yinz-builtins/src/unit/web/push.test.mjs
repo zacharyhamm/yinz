@@ -5,8 +5,12 @@ const { pushSupport, createPush, PushPermissionError } = await import(staticUrl(
 
 function fixture() {
   const calls = [];
-  const subscription = { endpoint: 'https://web.push.apple.com/test', toJSON() { return { endpoint: this.endpoint, keys: {} }; }, async unsubscribe() { calls.push('unsubscribe'); } };
   let current = null;
+  const subscription = {
+    endpoint: 'https://web.push.apple.com/test',
+    toJSON() { return { endpoint: this.endpoint, keys: {} }; },
+    async unsubscribe() { calls.push('unsubscribe'); current = null; },
+  };
   const worker = { pushManager: {
     async getSubscription() { return current; },
     async subscribe(options) {
@@ -65,6 +69,51 @@ test('a browser subscription for a different server key stays off until explicit
   assert.equal(f.calls[1], 'unsubscribe');
   assert.deepEqual([...f.calls[2][1].applicationServerKey], [7, 8, 9]);
   assert.equal(await push.sync(), true);
+});
+
+test('sync does not restore a subscription disabled in another tab during the key request', async () => {
+  const f = fixture();
+  const push = createPush(f);
+  const otherTab = createPush(f);
+  await push.enable();
+  f.calls.length = 0;
+  f.api.get = async () => {
+    await otherTab.disable();
+    return { ok: true, data: { public_key: 'BAUG' } };
+  };
+  assert.equal(await push.sync(), false);
+  assert.deepEqual(f.calls, [['save', '/api/push', { endpoint: f.subscription.endpoint }], 'unsubscribe']);
+});
+
+test('sync saves a replacement subscription only if it matches the server key', async () => {
+  for (const compatible of [true, false]) {
+    const f = fixture();
+    const push = createPush(f);
+    await push.enable();
+    const { pushManager } = await f.register();
+    const replacement = { ...f.subscription, endpoint: 'https://web.push.apple.com/new' };
+    if (!compatible) replacement.options = { applicationServerKey: new Uint8Array([7, 8, 9]).buffer };
+    f.api.get = async () => {
+      pushManager.getSubscription = async () => replacement;
+      return { ok: true, data: { public_key: 'BAUG' } };
+    };
+    f.calls.length = 0;
+    assert.equal(await push.sync(), compatible);
+    assert.deepEqual(f.calls, compatible ? [['save', '/api/push', replacement.toJSON()]] : []);
+  }
+});
+
+test('sync stops if permission is revoked during the key request', async () => {
+  const f = fixture();
+  const push = createPush(f);
+  await push.enable();
+  f.api.get = async () => {
+    f.win.Notification.permission = 'denied';
+    return { ok: true, data: { public_key: 'BAUG' } };
+  };
+  f.calls.length = 0;
+  assert.equal(await push.sync(), false);
+  assert.deepEqual(f.calls, []);
 });
 
 test('reading browser Push status leaves permission and server ownership alone', async () => {

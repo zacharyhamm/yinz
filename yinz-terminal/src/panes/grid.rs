@@ -220,7 +220,7 @@ use crate::output::OutputBuffer;
 use crate::output::SixelImageChunk;
 use crate::panes::alacritty_functions::xparse_color;
 use crate::panes::link_handler::{DetectedLinks, LinkHandler};
-use crate::panes::search::SearchResult;
+use crate::panes::search::{RowSearch, SearchResult};
 use crate::panes::terminal_character::attaches_to_preceding_cell;
 use crate::panes::terminal_character::AnsiCode;
 use crate::panes::terminal_character::CharsetIndex;
@@ -1673,6 +1673,7 @@ impl Grid {
     ) -> RowsScrolled {
         let mut scrolled = RowsScrolled::default();
         let mut rows_above = RowsFromLinesAbove::default();
+        let search = RowSearch::new(self);
         while scrolled.steps < count
             && (!self.lines_above.is_empty() || !rows_above.is_empty())
             && self.viewport.len() == self.height
@@ -1710,7 +1711,7 @@ impl Grid {
                     .rev()
                     .chain(self.lines_above.iter().rev()),
                 self.lines_below.iter(),
-                self.width,
+                &search,
             );
             scrolled.steps += 1;
             if stop_at_search_match && scrolled.found_search_match {
@@ -1744,6 +1745,7 @@ impl Grid {
     ) -> RowsScrolled {
         let mut scrolled = RowsScrolled::default();
         let mut rows_below = RowsFromLinesBelow::default();
+        let search = RowSearch::new(self);
         if self.viewport.len() < self.height && !self.lines_below.is_empty() {
             // Older servers left a pane like this that grew while it was scrolled to the top.
             let missing = self.height - self.viewport.len();
@@ -1835,7 +1837,7 @@ impl Grid {
                 &self.viewport,
                 self.lines_above.iter().rev(),
                 rows_below.rows.iter().rev().chain(self.lines_below.iter()),
-                self.width,
+                &search,
             );
             self.output_buffer.update_all_lines();
             scrolled.steps += 1;
@@ -4387,13 +4389,13 @@ impl Grid {
     pub fn search_viewport(&mut self) {
         // A full-screen program can retain the hidden parts of its previous, larger grid.
         let visible_rows = self.viewport.len().min(self.height);
+        let search = RowSearch::new(self);
         for ridx in 0..visible_rows {
-            let selections = self.search_results.search_row(
+            let selections = search.search_row(
                 ridx,
                 &self.viewport,
                 self.lines_above.iter().rev(),
                 self.lines_below.iter(),
-                self.width,
                 visible_rows,
             );
             for selection in &selections {

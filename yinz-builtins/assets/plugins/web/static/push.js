@@ -64,11 +64,16 @@ export function createPush({ api, nav = navigator, win = window, register = () =
     register: worker,
     async sync() {
       if (pushSupport(win, nav)) return false;
-      const subscription = await readSubscription(worker());
+      let subscription = await readSubscription(worker());
       if (!subscription || win.Notification.permission !== 'granted') return false;
       // A host replacement can change the key for this origin. Only an
       // explicit Enable may replace a subscription bound to the old key.
-      if (subscription.options?.applicationServerKey && !matchesKey(subscription, await serverKey())) return false;
+      if (subscription.options?.applicationServerKey) {
+        const key = await serverKey();
+        // Another tab may have disabled or replaced it while the request was pending.
+        subscription = await readSubscription(worker());
+        if (!subscription || win.Notification.permission !== 'granted' || !matchesKey(subscription, key)) return false;
+      }
       await save(subscription);
       return true;
     },

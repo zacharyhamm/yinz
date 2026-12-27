@@ -71,6 +71,53 @@ impl SearchResult {
     pub fn has_modifiers_set(&self) -> bool {
         self.wrap_search || self.whole_word_only || self.case_insensitive
     }
+}
+
+/// Prepared once for a viewport scan or a run of scroll steps.
+pub(super) struct RowSearch {
+    needle: Vec<char>,
+    prefix: Vec<usize>,
+    case_insensitive: bool,
+    whole_word_only: bool,
+    width: usize,
+    alternate_screen: bool,
+}
+
+impl RowSearch {
+    pub(super) fn new(grid: &Grid) -> Self {
+        let search = &grid.search_results;
+        // Match base characters, so a copied string with combining marks still finds its cells.
+        let needle: Vec<char> = search
+            .needle
+            .chars()
+            .filter(|c| !attaches_to_preceding_cell(*c))
+            .collect();
+        let mut pattern = Self {
+            prefix: vec![0; needle.len()],
+            needle,
+            case_insensitive: search.case_insensitive,
+            whole_word_only: search.whole_word_only,
+            width: grid.width,
+            alternate_screen: grid.is_alternate_mode_active(),
+        };
+        // KMP: prefix[i] is the longest proper prefix that also ends at i.
+        for i in 1..pattern.needle.len() {
+            pattern.prefix[i] = pattern.advance(pattern.prefix[i - 1], pattern.needle[i]);
+        }
+        pattern
+    }
+
+    fn advance(&self, mut matched: usize, character: char) -> usize {
+        loop {
+            if self.matches(character, self.needle[matched]) {
+                return matched + 1;
+            }
+            if matched == 0 {
+                return 0;
+            }
+            matched = self.prefix[matched - 1];
+        }
+    }
 
     fn matches(&self, a: char, b: char) -> bool {
         if a == b || !self.case_insensitive {
@@ -91,7 +138,6 @@ impl SearchResult {
         viewport: &'a VecDeque<Row>,
         rows_above: impl Iterator<Item = &'a Row>,
         rows_below: impl Iterator<Item = &'a Row> + Clone,
-        grid_width: usize,
         visible_rows: usize,
     ) -> Vec<Selection> {
         let mut res = Vec::new();
@@ -100,25 +146,15 @@ impl SearchResult {
             return res;
         }
 
-        // Match base characters, so a copied string with combining marks still finds its cells.
-        let needle: Vec<char> = self
-            .needle
-            .chars()
-            .filter(|c| !attaches_to_preceding_cell(*c))
-            .collect();
-        let Some((&first, rest)) = needle.split_first() else {
-            return res;
-        };
-
         // A repainted alternate screen can still store cells past the new margin.
         // Only a cut edge breaks a wrap. Scrollback keeps its full logical rows,
-        // and a wide character alone in a one-column pane occupies its own row.
+        // and on the primary screen a wide cell can occupy a one-column row.
         let search_cells = |row: &'a Row, visible: bool| {
-            if !visible || (grid_width == 1 && row.columns.len() == 1) {
+            if !visible || (!self.alternate_screen && self.width == 1 && row.columns.len() == 1) {
                 return (row.columns.iter(), false);
             }
-            let (shown, _) = row.cells_within(grid_width);
-            (row.columns.range(..shown), row.is_cut_within(grid_width))
+            let (shown, _) = row.cells_within(self.width);
+            (row.columns.range(..shown), row.is_cut_within(self.width))
         };
         let mut previous = None;
         if self.whole_word_only && !row.starts_line() {
@@ -133,7 +169,7 @@ impl SearchResult {
                 }
             }
         }
-        let (mut starts, cut) = search_cells(row, true);
+        let (starts, cut) = search_cells(row, true);
         let tail = viewport
             .range(ridx + 1..visible_rows)
             .chain(rows_below)
@@ -146,64 +182,70 @@ impl SearchResult {
                 *previous_cut = cut;
                 Some(cells)
             });
-        let mut column = 0;
-        let mut resume = 0;
-        // Probe each possible start independently. A failed prefix can itself contain a hit.
-        'starts: while let Some(cell) = starts.next() {
-            let start = column;
-            column += cell.width();
-            let before = previous.replace(cell.character);
-            if start < resume
-                || !self.matches(cell.character, first)
-                || (self.whole_word_only && !is_word_boundary(before))
-            {
-                continue;
-            }
-
-            let mut following = tail.clone();
-            let mut cells = starts.clone();
-            let mut end_line = ridx;
-            let mut end = column;
-            for &expected in rest {
-                while cells.len() == 0 {
-                    let Some(next) = following.next() else {
-                        break 'starts;
-                    };
-                    cells = next;
-                    end_line += 1;
-                    end = 0;
-                }
-                let Some(next) = cells.next() else {
-                    break 'starts;
-                };
-                if !self.matches(next.character, expected) {
-                    continue 'starts;
-                }
+        let start_count = starts.len();
+        let mut rows = std::iter::once(starts).chain(tail);
+        let mut end_line = ridx;
+        let mut seen = 0;
+        let mut matched = 0;
+        let mut start_index = 0;
+        let mut start_column = 0;
+        while let Some(mut cells) = rows.next() {
+            let mut end = 0;
+            while let Some(cell) = cells.next() {
                 // Only stored rows below the viewport need reflow.
-                if end_line >= visible_rows && end > 0 && end + next.width() > grid_width {
+                if end_line >= visible_rows && end > 0 && end + cell.width() > self.width {
                     end_line += 1;
                     end = 0;
                 }
-                end += next.width();
-            }
-            if self.whole_word_only {
-                let after = cells.next().or_else(|| following.flatten().next());
-                if !is_word_boundary(after.map(|c| c.character)) {
+                end += cell.width();
+                seen += 1;
+                matched = self.advance(matched, cell.character);
+                // Even the longest surviving prefix must start on the requested row.
+                let start = seen - matched;
+                if start >= start_count {
+                    return res;
+                }
+                if matched < self.needle.len() {
                     continue;
                 }
+
+                // Starts advance monotonically, so each cell's width is counted just once.
+                for skipped in row.columns.range(start_index..start) {
+                    start_column += skipped.width();
+                    previous = Some(skipped.character);
+                }
+                start_index = start;
+                if self.whole_word_only {
+                    let after = cells
+                        .clone()
+                        .next()
+                        .or_else(|| rows.clone().flatten().next());
+                    if !is_word_boundary(previous) || !is_word_boundary(after.map(|c| c.character))
+                    {
+                        matched = self.prefix[matched - 1];
+                        continue;
+                    }
+                }
+                let mut selection = Selection::default();
+                selection.start(Position::new(ridx as i32, start_column as u16));
+                selection.end(Position::new(end_line as i32, end as u16));
+                res.push(selection);
+                // Accepted matches on a row do not overlap.
+                matched = 0;
+                if end_line != ridx {
+                    return res;
+                }
             }
-            let mut selection = Selection::default();
-            selection.start(Position::new(ridx as i32, start as u16));
-            selection.end(Position::new(end_line as i32, end as u16));
-            res.push(selection);
-            if end_line != ridx {
+            if seen - matched >= start_count {
                 break;
             }
-            resume = end;
+            end_line += 1;
         }
         res
     }
+}
 
+impl SearchResult {
     pub(crate) fn move_active_selection_to_next(&mut self) {
         if let Some(active_idx) = self.active {
             self.active = self
@@ -240,13 +282,13 @@ impl SearchResult {
     }
 
     /// Move existing highlights with the text, then search the newly exposed row.
-    pub(crate) fn scroll<'a>(
+    pub(super) fn scroll<'a>(
         &mut self,
         direction: SearchDirection,
         viewport: &'a VecDeque<Row>,
         rows_above: impl Iterator<Item = &'a Row>,
         rows_below: impl Iterator<Item = &'a Row> + Clone,
-        grid_width: usize,
+        search: &RowSearch,
     ) -> bool {
         for selection in self.selections.iter_mut().chain(self.active.iter_mut()) {
             match direction {
@@ -262,14 +304,7 @@ impl SearchResult {
             SearchDirection::Up => 0,
             SearchDirection::Down => viewport.len() - 1,
         };
-        let found = self.search_row(
-            ridx,
-            viewport,
-            rows_above,
-            rows_below,
-            grid_width,
-            viewport.len(),
-        );
+        let found = search.search_row(ridx, viewport, rows_above, rows_below, viewport.len());
         if found.is_empty() {
             return false;
         }
@@ -356,7 +391,6 @@ impl Grid {
     }
 
     fn search_scrollbuffer(&mut self, dir: SearchDirection) {
-        let previous_active = self.search_results.active;
         let was_scrolled = self.is_scrolled;
         if self.search_viewport_again(dir)
             || self.search_viewport_move(dir)
@@ -364,9 +398,7 @@ impl Grid {
         {
             self.reveal_active_match();
         } else {
-            // Scrolling back restores the text, but can drop the active match or
-            // clear the scroll flag when the original viewport was at the bottom.
-            self.search_results.active = previous_active;
+            // Scrolling back to the bottom can clear the scroll flag.
             self.is_scrolled = was_scrolled;
         }
     }
@@ -392,9 +424,53 @@ impl Grid {
         self.search_results.active.is_some()
     }
 
+    // Reflow preserves the number of columns before a hit, even if its start changes rows.
+    fn search_start_offset(&self, start: Position, first_row: usize) -> usize {
+        start.column()
+            + self
+                .viewport
+                .iter()
+                .take(start.line() as usize)
+                .skip(first_row)
+                .map(Row::width)
+                .sum::<usize>()
+    }
+
+    fn refresh_search_at(&mut self, mut offset: usize) {
+        // Scrolling already invalidated the whole viewport.
+        self.search_results.selections.clear();
+        self.search_viewport();
+        let start = self.viewport.iter().enumerate().find_map(|(line, row)| {
+            let width = row.width();
+            if offset < width {
+                return Some(Position::new(line as i32, offset as u16));
+            }
+            offset -= width;
+            None
+        });
+        self.search_results.active = self
+            .search_results
+            .selections
+            .iter()
+            .find(|hit| Some(hit.start) == start)
+            .copied();
+    }
+
     fn reveal_active_match(&mut self) {
-        // A match can begin on screen and continue below it. Reveal as much as fits while
-        // keeping the start on screen. Scrolling moves the active highlight along with it.
+        let Some(active) = self.search_results.active else {
+            return;
+        };
+        if active.start.line() <= 0 || active.end.line() < self.height as isize {
+            return;
+        }
+        // The first step joins the bottom line to its continuations and wraps it again.
+        let offset = self.search_start_offset(active.start, 1);
+        if self.scroll_down_rows(1, false).steps == 0 {
+            return;
+        }
+        self.refresh_search_at(offset);
+
+        // The line now fits the current width. Reveal the rest while keeping the start visible.
         if let Some(active) = self.search_results.active {
             let hidden = (active.end.line() as usize + 1).saturating_sub(self.height);
             let rows = hidden.min(active.start.line() as usize);
@@ -405,6 +481,10 @@ impl Grid {
     }
 
     fn search_viewport_move(&mut self, dir: SearchDirection) -> bool {
+        let active = self
+            .search_results
+            .active
+            .map(|hit| self.search_start_offset(hit.start, 0));
         // Scroll row by row until a row brings a match or the scrollback ends, in one run so a
         // long line is split once.
         let scrolled = match dir {
@@ -414,10 +494,20 @@ impl Grid {
         if scrolled.found_search_match && self.search_viewport_again(dir) {
             return true;
         }
+        if scrolled.steps == 0 {
+            return false;
+        }
+        // On a miss, skip searching the same rows again on the way back. Only an
+        // existing hit needs its coordinates refreshed in case the text rewrapped.
+        let search = std::mem::take(&mut self.search_results);
         match dir {
             SearchDirection::Up => self.scroll_down_rows(scrolled.steps, false),
             SearchDirection::Down => self.scroll_up_rows(scrolled.steps, false),
         };
+        self.search_results = search;
+        if let Some(offset) = active {
+            self.refresh_search_at(offset);
+        }
         false
     }
 

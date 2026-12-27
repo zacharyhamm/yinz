@@ -52,6 +52,76 @@ fn search_reveals_a_match_that_starts_in_the_last_visible_row() {
 }
 
 #[test]
+fn search_recomputes_the_highlight_when_revealing_a_rewrapped_line() {
+    // Overwriting the wide glyph leaves room for 'x' on the preceding row at reflow.
+    for (height, text, needle, start, end) in [
+        (3, "abc界ef\rxy", "cxy", (1, 2), (2, 1)),
+        (4, "abc界efg\x1b[A\rxy", "yefg", (2, 0), (2, 4)),
+    ] {
+        let content = format!("old1\r\nold2\r\n{text}");
+        let mut grid = create_grid_with_size_and_raw(height, 4, content.as_bytes());
+        grid.set_search_string(needle);
+        grid.scroll_up_one_line();
+        grid.search_down();
+
+        let active = grid.search_results.active.expect("revealed match");
+        assert_eq!(grid.text_for_selection(&active).as_deref(), Some(needle));
+        assert_eq!(active.start, Position::new(start.0, start.1));
+        assert_eq!(active.end, Position::new(end.0, end.1));
+        assert_eq!(grid.search_results.selections, [active]);
+    }
+}
+
+#[test]
+fn search_miss_restores_the_active_match_after_reflow() {
+    let mut grid = create_grid_with_size_and_raw(3, 4, "old1\r\nold2\r\nabc界ef\rxy".as_bytes());
+    grid.set_search_string("cxy");
+    grid.search_down();
+    grid.scroll_up_one_line();
+    grid.search_down();
+
+    let active = grid.search_results.active.expect("original match");
+    assert_eq!(active.start, Position::new(2, 2));
+    assert_eq!(grid.text_for_selection(&active).as_deref(), Some("cxy"));
+    assert_eq!(grid.search_results.selections, [active]);
+}
+
+#[test]
+fn search_misses_a_long_repeated_prefix_and_restores_the_viewport() {
+    let mut grid = create_grid_with_size_and_raw(24, 80, &vec![b'x'; 30_000]);
+    let original = viewport_texts(&grid);
+    let needle = format!("{}y", "x".repeat(7_000));
+    grid.set_search_string(&needle);
+    assert!(grid.search_results.selections.is_empty());
+    assert_eq!(viewport_texts(&grid), original);
+    assert!(grid.lines_below.is_empty());
+}
+
+#[test]
+fn search_reads_each_offscreen_row_once_when_retrying_a_prefix() {
+    let mut grid = create_grid_with_size_and_raw(1, 4, b"xxxxxxxxxxyxmore");
+    grid.move_viewport_up(usize::MAX);
+    grid.search_results.needle = "xxxxxxxy".to_owned();
+    // The first three starts fail. The fourth reaches the 'y' in the second row below.
+    let visits = std::cell::Cell::new(0);
+    let below = grid
+        .lines_below
+        .iter()
+        .inspect(|_| visits.set(visits.get() + 1));
+    let hits = crate::panes::search::RowSearch::new(&grid).search_row(
+        0,
+        &grid.viewport,
+        std::iter::empty(),
+        below,
+        1,
+    );
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].start, Position::new(0, 3));
+    assert_eq!(hits[0].end, Position::new(2, 3));
+    assert_eq!(visits.get(), 2);
+}
+
+#[test]
 fn wrapped_search_highlight_does_not_redraw_an_offscreen_sixel() {
     let mut grid = create_grid_with_size_and_raw(3, 4, b"one\r\ntwo\r\nabcdef");
     *grid.character_cell_size.borrow_mut() = Some(SizeInPixels {
@@ -222,6 +292,19 @@ fn search_follows_a_repainted_wrap_on_a_narrower_alternate_screen() {
     }
     grid.set_search_string("foobarXYZ");
     assert_eq!(grid.search_results.selections.len(), 1);
+}
+
+#[test]
+fn whole_word_search_ignores_a_wide_glyph_clipped_by_an_alternate_screen_resize() {
+    let mut grid = create_grid_with_size_and_raw(2, 2, "\x1b[?1049h界x".as_bytes());
+    grid.change_size(2, 1);
+    grid.toggle_search_whole_words();
+    grid.set_search_string("x");
+    assert_eq!(grid.search_results.selections.len(), 1);
+    assert_eq!(grid.search_results.selections[0].start, Position::new(1, 0));
+    grid.toggle_search_whole_words();
+    grid.set_search_string("界");
+    assert!(grid.search_results.selections.is_empty());
 }
 
 #[test]
