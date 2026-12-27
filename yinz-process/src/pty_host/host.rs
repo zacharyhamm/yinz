@@ -462,8 +462,14 @@ pub fn serve(mut control: UnixStream, config: ServeConfig) -> Result<()> {
             ctx.cmd.project_directory = None;
             let child_pid = session.child_pid;
             ctx.session = Some(session);
-            write_msg(&mut control, &HostToServerMsg::Spawned { child_pid })
-                .context("failed to report the spawned child")?;
+            write_msg(
+                &mut control,
+                &HostToServerMsg::Spawned {
+                    child_pid,
+                    tracks_orphans: ctx.broker_pane.is_some(),
+                },
+            )
+            .context("failed to report the spawned child")?;
             let master_fd = ctx
                 .session
                 .as_ref()
@@ -517,7 +523,7 @@ struct HostContext {
     /// See `ServerToHostMsg::Spawn::broker_pane`.
     broker_pane: Option<String>,
     orphan_timeout: Duration,
-    /// `None` while a server is attached.
+    /// A broker can hold the master without a session. Keep the age across broker deaths.
     detached_at: Option<Instant>,
 }
 
@@ -594,6 +600,9 @@ impl HostContext {
     /// When to end a pane that its broker lost and nobody has picked up. A local session's pane
     /// has no such limit: it stays until somebody adopts or kills it.
     fn orphan_deadline(&self) -> Option<Instant> {
+        if self.state == State::Attached {
+            return None; // The broker reaps while it holds the master.
+        }
         self.broker_pane.as_ref()?;
         self.detached_at?.checked_add(self.orphan_timeout)
     }
@@ -894,6 +903,12 @@ fn handle_server_msg(
                 .context("failed to answer Query")?;
             Ok(ControlOutcome::Continue)
         },
+        ServerToHostMsg::BrokerSession { attached } => {
+            if ctx.broker_pane.is_some() {
+                ctx.detached_at = (!attached).then(Instant::now);
+            }
+            Ok(ControlOutcome::Continue)
+        },
         ServerToHostMsg::Release => {
             log::info!(
                 "pty-host {} ({}) released by its server",
@@ -1043,7 +1058,7 @@ fn enter_detached(ctx: &mut HostContext) -> Result<()> {
     }
     ctx.requested_themes.clear();
     ctx.state = State::Detached;
-    ctx.detached_at = Some(Instant::now());
+    ctx.detached_at.get_or_insert_with(Instant::now);
     if let Some(session) = ctx.session.as_ref() {
         // The server's RawFdAsyncReader may already have set O_NONBLOCK — that
         // flag lives on the shared open file description — but say so explicitly
@@ -1347,6 +1362,10 @@ fn attach(
         status,
         buffered_base64: protocol::encode_buffered(ctx.ring.buf.make_contiguous()),
         dropped_bytes,
+        orphaned_for: broker_pane
+            .as_ref()
+            .and(ctx.detached_at)
+            .map(|since| since.elapsed()),
     };
     if let Err(e) = write_msg(&mut stream, &ack) {
         log::warn!(
@@ -1373,7 +1392,9 @@ fn attach(
     };
     ctx.state = State::Attached;
     ctx.broker_pane = broker_pane;
-    ctx.detached_at = None;
+    if ctx.broker_pane.is_none() {
+        ctx.detached_at = None;
+    }
     ctx.ring.take();
     if dropped_bytes > 0 {
         log::warn!(

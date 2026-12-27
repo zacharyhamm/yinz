@@ -143,8 +143,12 @@ fn broker_messages() -> Vec<BrokerToServerMsg> {
             foreground_argv: None,
         },
         BrokerToServerMsg::Released,
-        BrokerToServerMsg::PaneList { entries: vec![] },
         BrokerToServerMsg::PaneList {
+            entries: vec![],
+            incomplete: false,
+        },
+        BrokerToServerMsg::PaneList {
+            incomplete: true,
             entries: vec![
                 RemotePaneEntry {
                     pane_token: "abc123".to_owned(),
@@ -215,7 +219,11 @@ fn pane_list_argv_is_compatible_with_legacy_readers_and_writers() {
         .unwrap()
         .decode_control()
         .unwrap();
-    let BrokerToServerMsg::PaneList { mut entries } = decoded else {
+    let BrokerToServerMsg::PaneList {
+        mut entries,
+        incomplete: false,
+    } = decoded
+    else {
         panic!("expected a pane list")
     };
     assert_eq!(entries[0].argv, None);
@@ -228,7 +236,10 @@ fn pane_list_argv_is_compatible_with_legacy_readers_and_writers() {
         "".to_owned(),
         "one two".to_owned(),
     ]);
-    let message = BrokerToServerMsg::PaneList { entries };
+    let message = BrokerToServerMsg::PaneList {
+        entries,
+        incomplete: true,
+    };
     let mut bytes = vec![];
     write_control(&mut bytes, &message).unwrap();
     let frame = read_frame(&mut Cursor::new(bytes)).unwrap().unwrap();

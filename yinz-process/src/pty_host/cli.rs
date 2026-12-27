@@ -368,12 +368,19 @@ pub fn adopt_payload(sockets: &Path, host_id: &str) -> Result<WarpedPane> {
 
 /// `yinz pty-host list --host <machine>` — what a broker over there is holding.
 ///
-/// A remote pane's supervisor is on the far machine, so it leaves nothing in
-/// this one's runtime directory for `collect` to find. The broker's registry is
-/// the only record, and asking it is the only way to see a pane that a failed
-/// handoff left with no server.
+/// The broker may still be finding panes left by its predecessor. Keep partial
+/// results visible to people without passing them off as a complete JSON array.
 pub fn remote_list(sockets: &Path, host: &str, as_json: bool) -> Result<()> {
-    let entries = remote_entries(sockets, host)?;
+    let (entries, incomplete) = remote_hosts(sockets)
+        .pane_listing(host)
+        .with_context(|| format!("failed to ask {host} what panes it is holding"))?;
+    if incomplete {
+        let warning = incomplete_listing(host);
+        if entries.is_empty() || as_json {
+            return Err(warning);
+        }
+        eprintln!("Warning: {warning}");
+    }
 
     if as_json {
         println!(
@@ -426,14 +433,8 @@ fn remote_hosts(sockets: &Path) -> std::sync::Arc<super::remote::ssh::RemoteHost
     std::sync::Arc::new(super::remote::ssh::RemoteHosts::new(sockets.to_path_buf()))
 }
 
-/// The panes a host's broker is holding.
-fn remote_entries(
-    sockets: &Path,
-    host: &str,
-) -> Result<Vec<super::remote::protocol::RemotePaneEntry>> {
-    remote_hosts(sockets)
-        .list_panes(host)
-        .with_context(|| format!("failed to ask {host} what panes it is holding"))
+fn incomplete_listing(host: &str) -> anyhow::Error {
+    anyhow!("the pane list on {host} is incomplete. Some panes may still be running. Try `yinz pty-host list --host {host}` again")
 }
 
 /// `yinz pty-host adopt --host <machine> <token>` — recover a stranded remote
@@ -466,12 +467,16 @@ pub fn remote_adopt_request(
 /// The remote pane a token names, ready to be adopted.
 pub fn remote_adopt_payload(sockets: &Path, host: &str, pane_token: &str) -> Result<WarpedPane> {
     let hosts = remote_hosts(sockets);
-    let mut entry = hosts
-        .list_panes(host)
-        .with_context(|| format!("failed to ask {host} what panes it is holding"))?
+    let (entries, incomplete) = hosts
+        .pane_listing(host)
+        .with_context(|| format!("failed to ask {host} what panes it is holding"))?;
+    let mut entry = entries
         .into_iter()
         .find(|entry| entry.pane_token == pane_token)
         .ok_or_else(|| {
+            if incomplete {
+                return incomplete_listing(host);
+            }
             anyhow!(
                 "{host} is not holding a pane called '{pane_token}'. \
                  `yinz pty-host list --host {host}` says what it does have"

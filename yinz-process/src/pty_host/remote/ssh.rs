@@ -481,17 +481,22 @@ impl RemoteHosts {
         })
     }
 
-    /// Ask a host's broker what panes it is holding.
-    ///
-    /// For finding a pane a failed handoff stranded: it is running, and nothing
-    /// on this machine records its token, because the only two places a token
-    /// ever lived were the releasing server's memory and the broker's registry.
-    /// The broker is therefore the only thing that can answer, which is why this
-    /// is a question rather than a lookup.
-    ///
-    /// Starts a broker if none is running, exactly as opening a pane does — a
-    /// host with no broker has no panes, and the empty answer is the true one.
+    /// Ask for a complete list, starting a broker to recover surviving panes if needed.
     pub fn list_panes(self: &Arc<Self>, host: &str) -> Result<Vec<RemotePaneEntry>> {
+        let (entries, incomplete) = self.pane_listing(host)?;
+        if incomplete {
+            bail!(
+                "the pane list on {host} is incomplete while the broker recovers panes. Try again"
+            );
+        }
+        Ok(entries)
+    }
+
+    /// A known pane can still be adopted while another supervisor is unavailable.
+    pub(in crate::pty_host) fn pane_listing(
+        &self,
+        host: &str,
+    ) -> Result<(Vec<RemotePaneEntry>, bool)> {
         let socket = self
             .connect(&SshTarget::new(host, SshOptions::default()))?
             .socket;
@@ -505,7 +510,10 @@ impl RemoteHosts {
         say_hello(&mut write_half, &mut read_half, host)?;
         protocol::write_control(&mut write_half, &ServerToBrokerMsg::ListPanes)?;
         match read_broker_msg(&mut read_half)? {
-            BrokerToServerMsg::PaneList { entries } => Ok(entries),
+            BrokerToServerMsg::PaneList {
+                entries,
+                incomplete,
+            } => Ok((entries, incomplete)),
             other => Err(anyhow!("expected a pane list from {host}, got {other:?}")),
         }
     }

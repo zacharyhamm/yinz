@@ -349,19 +349,24 @@ impl PaneSession {
     }
 
     /// A pane that an earlier broker started, taken over from its supervisor. Nobody is attached,
-    /// so the orphan timer runs from now.
-    pub fn recovered(
+    /// so only legacy supervisors without an orphan clock start the timer here.
+    pub(super) fn recovered(
         token: String,
         argv: Vec<String>,
-        handle: PtyHostHandle,
-        master: OwnedFd,
-        child_pid: ProcessId,
-        buffered: &[u8],
-        dropped: u64,
+        attached: crate::pty_host::client::AttachedHost,
     ) -> Self {
-        let ring = OutputRing::recovered(REPLAY_CAPACITY, buffered, dropped);
-        let since = Some(Instant::now());
-        Self::with_output(token, argv, handle, master, child_pid, ring, since)
+        let ring =
+            OutputRing::recovered(REPLAY_CAPACITY, &attached.buffered, attached.dropped_bytes);
+        let since = attached.orphaned_since.unwrap_or_else(Instant::now);
+        Self::with_output(
+            token,
+            argv,
+            attached.handle,
+            attached.master,
+            attached.child_pid,
+            ring,
+            Some(since),
+        )
     }
 
     fn with_output(
@@ -520,6 +525,8 @@ impl PaneSession {
         *slot = WireState::Attaching(Holder::new(generation, owner, wire));
         // Asking for the pane is a sign of life, also to a check of the connection it replaces.
         self.note_heard(generation);
+        drop(slot);
+        self.report_session();
         Ok(generation)
     }
 
@@ -628,6 +635,8 @@ impl PaneSession {
                     *slot = WireState::Detached {
                         since: Some(Instant::now()),
                     };
+                    drop(slot);
+                    self.report_session();
                 }
                 HolderCheck::Free
             },
@@ -689,6 +698,20 @@ impl PaneSession {
             *slot = WireState::Detached {
                 since: Some(Instant::now()),
             };
+            drop(slot);
+            self.report_session();
+        }
+    }
+
+    /// Serialize reports before sampling the wire, so a late disconnect cannot undo a resume.
+    fn report_session(&self) {
+        if let Ok(mut handle) = self.handle.lock()
+            && let Err(e) = handle.broker_session(self.is_attached())
+        {
+            log::warn!(
+                "could not update the orphan clock for pane {}: {e:#}",
+                self.token
+            );
         }
     }
 
@@ -852,12 +875,20 @@ impl PaneSession {
 /// Every pane this broker holds.
 #[derive(Default)]
 pub struct PaneRegistry {
+    pub(super) recovery: Option<super::recovery::Recovery>,
     panes: Mutex<HashMap<String, Arc<PaneSession>>>,
 }
 
 impl PaneRegistry {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub(super) fn with_recovery(recovery: Option<super::recovery::Recovery>) -> Self {
+        Self {
+            recovery,
+            ..Self::default()
+        }
     }
 
     /// Add a pane unless one with its token is there.

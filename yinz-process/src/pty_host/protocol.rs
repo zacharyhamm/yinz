@@ -120,6 +120,10 @@ pub enum ServerToHostMsg {
         expected_session: SessionName,
     },
     Query,
+    /// Only on a broker control channel whose supervisor advertises orphan tracking.
+    BrokerSession {
+        attached: bool,
+    },
     /// Change ownership labels without releasing the master or consuming output.
     /// Callers must first check `HostStatus::supports_relabel`.
     Relabel {
@@ -173,6 +177,8 @@ pub enum HostToServerMsg {
     /// Sent with the pty master fd as `SCM_RIGHTS` ancillary data.
     Spawned {
         child_pid: ProcessId,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        tracks_orphans: bool,
     },
     SpawnFailed {
         kind: SpawnFailureKind,
@@ -237,6 +243,9 @@ pub enum HostToServerMsg {
         /// hidden: the adopting pane is missing the *middle* of its output, and
         /// that is worth a warning rather than a silently mangled screen.
         dropped_bytes: u64,
+        /// Age without a session. Presence also enables `BrokerSession` after takeover.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        orphaned_for: Option<std::time::Duration>,
     },
     AttachRefused {
         reason: AttachRefusal,

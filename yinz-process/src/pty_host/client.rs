@@ -75,6 +75,7 @@ pub struct SpawnParams<'a> {
 /// owns the callback and can fall back to opening the pty in-process. Dropping a
 /// `PendingHost` without calling `finish` kills the supervisor.
 pub struct PendingHost {
+    tracks_orphans: bool,
     control: Option<UnixStream>,
     reader_stream: Option<UnixStream>,
     host_child: Option<Child>,
@@ -131,6 +132,7 @@ impl PendingHost {
                 reported,
                 released,
                 watched,
+                tracks_orphans: self.tracks_orphans,
             },
             master: self.master.take().expect("master taken twice"),
             child_pid: self.child_pid,
@@ -172,6 +174,7 @@ pub struct PtyHostHandle {
     /// Whether a thread is reading the supervisor's messages. Without one, nobody hears of the
     /// child's exit.
     watched: bool,
+    tracks_orphans: bool,
 }
 
 #[cfg(test)]
@@ -194,6 +197,7 @@ impl PtyHostHandle {
             reported: Arc::new(AtomicBool::new(false)),
             released: Arc::new(AtomicBool::new(false)),
             watched: true,
+            tracks_orphans: false,
         }
     }
 }
@@ -205,6 +209,20 @@ impl PtyHostHandle {
 
     pub(super) fn take_resolved_launch(&self) -> Option<AgentThemeLaunch> {
         self.resolved_theme.lock().ok()?.take_launch()
+    }
+
+    pub(super) fn broker_session(&mut self, attached: bool) -> Result<()> {
+        if !self.tracks_orphans {
+            return Ok(());
+        }
+        self.control
+            .set_write_timeout(Some(HANDSHAKE_TIMEOUT))
+            .context("bound broker session update")?;
+        write_msg(
+            &mut self.control,
+            &ServerToHostMsg::BrokerSession { attached },
+        )
+        .context("report remote session ownership to supervisor")
     }
 
     pub fn is_watched(&self) -> bool {
@@ -354,7 +372,7 @@ pub fn spawn(mut params: SpawnParams<'_>) -> Result<PendingHost> {
         child: Some(host_child),
     };
 
-    let (child_pid, master, host_id, host_pid, control_socket) =
+    let (child_pid, master, host_id, host_pid, control_socket, tracks_orphans) =
         handshake_and_spawn(&server_end, &params).with_context(err_context)?;
     params.cmd.project_directory = None;
 
@@ -365,6 +383,7 @@ pub fn spawn(mut params: SpawnParams<'_>) -> Result<PendingHost> {
     let reader_stream = server_end.try_clone().with_context(err_context)?;
 
     Ok(PendingHost {
+        tracks_orphans,
         control: Some(server_end),
         reader_stream: Some(reader_stream),
         host_child: Some(guard.take()),
@@ -402,7 +421,14 @@ impl Drop for HostGuard {
 fn handshake_and_spawn(
     control: &UnixStream,
     params: &SpawnParams<'_>,
-) -> Result<(ProcessId, OwnedFd, SupervisorId, ProcessId, Option<PathBuf>)> {
+) -> Result<(
+    ProcessId,
+    OwnedFd,
+    SupervisorId,
+    ProcessId,
+    Option<PathBuf>,
+    bool,
+)> {
     control
         .set_read_timeout(Some(HANDSHAKE_TIMEOUT))
         .context("failed to bound the handshake")?;
@@ -470,9 +496,19 @@ fn handshake_and_spawn(
         .context("failed to read the spawn result")?
         .ok_or_else(|| anyhow!("pty-host closed the control channel during spawn"))?;
     match reply {
-        HostToServerMsg::Spawned { child_pid } => {
+        HostToServerMsg::Spawned {
+            child_pid,
+            tracks_orphans,
+        } => {
             let master = recv_fd(control).context("failed to take the pty master")?;
-            Ok((child_pid, master, host_id, host_pid, control_socket))
+            Ok((
+                child_pid,
+                master,
+                host_id,
+                host_pid,
+                control_socket,
+                tracks_orphans,
+            ))
         },
         HostToServerMsg::SpawnFailed { kind, message } => match kind {
             // Preserves the exact error eight call sites in pty.rs downcast for.
@@ -516,6 +552,7 @@ pub struct AttachParams<'a> {
 /// A supervisor that has handed its pty over to us, but whose lifecycle messages
 /// nobody is listening to yet. The attach-side mirror of `PendingHost`.
 pub struct PendingAttach {
+    orphaned_since: Option<Instant>,
     control: Option<UnixStream>,
     reader_stream: Option<UnixStream>,
     host_id: SupervisorId,
@@ -561,8 +598,10 @@ impl PendingAttach {
             released.clone(),
         );
         AttachedHost {
+            orphaned_since: self.orphaned_since,
             handle: PtyHostHandle {
                 resolved_theme,
+                tracks_orphans: self.orphaned_since.is_some(),
                 host_id: std::mem::take(&mut self.host_id),
                 host_pid: self.host_pid,
                 child_pid: self.child_pid,
@@ -596,6 +635,7 @@ impl Drop for PendingAttach {
 }
 
 pub struct AttachedHost {
+    pub(super) orphaned_since: Option<Instant>,
     pub handle: PtyHostHandle,
     pub master: OwnedFd,
     pub child_pid: ProcessId,
@@ -710,38 +750,30 @@ fn try_attach(params: &AttachParams<'_>) -> Result<PendingAttach> {
     let reply: HostToServerMsg = read_msg(&mut stream)
         .context("failed to read the attach result")?
         .ok_or_else(|| anyhow!("pty-host closed the connection during the attach"))?;
-    let (host_id, host_pid, child_pid, cmd, status, buffered_base64, dropped_bytes) = match reply {
-        HostToServerMsg::AttachAck {
-            protocol_version,
-            host_id,
-            host_pid,
-            child_pid,
-            cmd,
-            status,
-            buffered_base64,
-            dropped_bytes,
-            ..
-        } => {
-            if protocol_version != PROTOCOL_VERSION {
-                return Err(anyhow!(
-                    "pty-host speaks protocol v{protocol_version}, we speak v{PROTOCOL_VERSION}"
-                ));
-            }
-            (
-                host_id,
-                host_pid,
-                child_pid,
-                cmd,
-                status,
-                buffered_base64,
-                dropped_bytes,
-            )
-        },
-        HostToServerMsg::AttachRefused { reason, message } => {
+    let HostToServerMsg::AttachAck {
+        protocol_version,
+        host_id,
+        host_pid,
+        child_pid,
+        cmd,
+        status,
+        buffered_base64,
+        dropped_bytes,
+        orphaned_for,
+        ..
+    } = reply
+    else {
+        if let HostToServerMsg::AttachRefused { reason, message } = reply {
             return Err(AttachRefusedError { reason, message }.into());
-        },
-        other => return Err(anyhow!("expected AttachAck, got {other:?}")),
+        }
+        return Err(anyhow!("expected AttachAck, got {reply:?}"));
     };
+    if protocol_version != PROTOCOL_VERSION {
+        return Err(anyhow!(
+            "pty-host speaks protocol v{protocol_version}, we speak v{PROTOCOL_VERSION}"
+        ));
+    }
+    let orphaned_since = orphaned_for.and_then(|age| Instant::now().checked_sub(age));
 
     let master = recv_fd(&control).context("failed to take the pty master")?;
     let buffered = protocol::decode_buffered(&buffered_base64)?;
@@ -761,6 +793,7 @@ fn try_attach(params: &AttachParams<'_>) -> Result<PendingAttach> {
         .context("failed to clone the control channel")?;
 
     Ok(PendingAttach {
+        orphaned_since,
         control: Some(control),
         reader_stream: Some(reader_stream),
         host_id,

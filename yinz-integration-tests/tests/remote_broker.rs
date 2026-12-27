@@ -12,8 +12,8 @@ use nix::unistd::Pid;
 use yinz_server::pty_host::client;
 use yinz_server::pty_host::remote::broker::broker_socket_path;
 use yinz_server::pty_host::remote::protocol::{
-    read_frame, write_control, write_input, BrokerToServerMsg, Frame, ServerToBrokerMsg,
-    REMOTE_PROTOCOL_VERSION,
+    read_frame, write_control, write_input, BrokerToServerMsg, Frame, RemotePaneEntry,
+    ServerToBrokerMsg, REMOTE_PROTOCOL_VERSION,
 };
 use yinz_server::pty_host::remote::session::ORPHAN_TIMEOUT_ENV;
 use yinz_types::input::command::RunCommand;
@@ -75,6 +75,19 @@ impl Machine {
         let mut broker = self.broker.take().unwrap();
         broker.kill().unwrap();
         broker.wait().unwrap();
+    }
+
+    fn list(&self) -> Vec<RemotePaneEntry> {
+        let mut peer = Pane::connect(&self.broker_socket());
+        write_control(&mut peer.socket, &ServerToBrokerMsg::ListPanes).unwrap();
+        let BrokerToServerMsg::PaneList {
+            entries,
+            incomplete: false,
+        } = peer.message()
+        else {
+            panic!("expected a complete list");
+        };
+        entries
     }
 
     fn supervisors(&self) -> Vec<PathBuf> {
@@ -254,6 +267,70 @@ fn panes_go_on_under_a_new_broker_after_theirs_is_killed() {
         write_control(&mut again.socket, &ServerToBrokerMsg::Terminate).unwrap();
         wait_for("the pane to end", || !is_alive(*pid));
     }
+}
+
+#[test]
+fn listing_after_a_crash_keeps_the_original_orphan_clock() {
+    let mut machine = Machine::new("8");
+    let mut pane = Pane::open(&machine, ECHO);
+    let pid = pane.pid();
+    let supervisor = machine.supervisors().pop().unwrap();
+    machine.kill_broker();
+    wait_for("the supervisor to notice the crash", || {
+        !client::query(&supervisor).unwrap().attached
+    });
+    let detached = Instant::now();
+    wait_for("half the orphan allowance to pass", || {
+        detached.elapsed() >= Duration::from_secs(4)
+    });
+
+    for _ in 0..2 {
+        if machine.broker.is_some() {
+            machine.kill_broker();
+        }
+        machine.start_broker();
+        let entries = machine.list();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].pane_token, pane.token);
+        assert!(entries[0].unattached_secs.unwrap() >= 4, "{entries:?}");
+    }
+    // Allow for the two-second reaper interval and two seconds of termination grace.
+    wait_for("the child to exit", || !is_alive(pid));
+    assert!(detached.elapsed() < Duration::from_secs(14));
+    assert!(machine.list().is_empty());
+}
+
+#[test]
+fn only_a_session_resuming_the_pane_resets_its_age() {
+    let mut machine = Machine::new("600");
+    let mut pane = Pane::open(&machine, ECHO);
+    pane.pid();
+    write_control(&mut pane.socket, &ServerToBrokerMsg::Release).unwrap();
+    wait_for("the broker to release the pane", || {
+        matches!(pane.message(), BrokerToServerMsg::Released)
+    });
+    // A query follows any pending control messages in the supervisor's event loop.
+    assert!(client::query(&machine.supervisors()[0]).unwrap().attached);
+    let detached = Instant::now();
+    wait_for("a measurable age before the crash", || {
+        detached.elapsed() >= Duration::from_secs(2)
+    });
+
+    machine.kill_broker();
+    machine.start_broker();
+    assert!(machine.list()[0].unattached_secs.unwrap() >= 2);
+    let (mut resumed, _) = pane.resume(&machine);
+    resumed.type_line("back");
+    resumed.read_until("got:back.");
+
+    let crash = Instant::now();
+    machine.kill_broker();
+    machine.start_broker();
+    let age = machine.list()[0].unattached_secs.unwrap();
+    assert!(
+        age <= crash.elapsed().as_secs(),
+        "still unattended for {age}s"
+    );
 }
 
 /// No other broker may ever be started on the machine.

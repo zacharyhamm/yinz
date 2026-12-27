@@ -628,9 +628,11 @@ The connection to a host goes through a broker process there. If the broker cras
 
 After 30 minutes the pane stops trying by itself and shows the last error. Press Enter to start over. The key only starts the reconnect and is not sent to the process.
 
-The host ends a process that no session has held for 30 minutes, also when no broker runs there. If that has happened when the pane reconnects, or the host restarted, the pane says that the host no longer has it and ends like a pane whose command exited.
+The host ends a process that no session has held for 30 minutes, also when no broker runs there. Listing panes or restarting the broker does not restart the 30 minutes. If the process has ended when the pane reconnects, or the host restarted, the pane says that the host no longer has it and ends like a pane whose command exited.
 
 Closing a disconnected pane leaves the process running on the host until those 30 minutes are over. `yinz pty-host list --host HOST` shows it, and `yinz pty-host adopt --host HOST TOKEN` puts it back on screen. If the lost connection still counts as attached on the host, `adopt` first asks the session behind it for an answer, and takes the pane over after 15 seconds without one. This check needs a current Yinz on both machines.
+
+If the broker cannot reach every pane supervisor, the list may be incomplete. You can still adopt a listed pane. If yours is missing, repeat `list` or `adopt` to retry discovery before starting the job again.
 
 A program that does not read its input leaves what you type or paste waiting on the way. That input does not hold up closing the pane or moving it to another session. It is discarded, and after a move the session that had the pane says how much. After a lost connection, the pane says how much input may not have arrived.
 

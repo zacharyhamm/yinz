@@ -25,6 +25,10 @@ struct Started {
 impl FakeSsh {
     /// Changes this process's `PATH`, so call it only where `reexec_test` returned false.
     fn install() -> Self {
+        Self::install_with_broker(None)
+    }
+
+    fn install_with_broker(broker: Option<PathBuf>) -> Self {
         let dir = tempfile::Builder::new()
             .prefix("yfwd-")
             .tempdir_in("/tmp")
@@ -76,7 +80,11 @@ echo '{endpoint}'"#,
             for line in BufReader::new(reader).lines().map_while(Result::ok) {
                 let fields: Vec<_> = line.split(' ').collect();
                 if fields[0] == "forward" {
-                    serve_empty_broker(UnixListener::bind(fields[3]).unwrap());
+                    if let Some(socket) = &broker {
+                        std::os::unix::fs::symlink(socket, fields[3]).unwrap();
+                    } else {
+                        serve_empty_broker(UnixListener::bind(fields[3]).unwrap());
+                    }
                 }
                 let _ = started_tx.send(Started {
                     kind: fields[0].to_owned(),
@@ -130,8 +138,9 @@ fn serve_empty_broker(listener: UnixListener) {
                             yinz_version: "0.0.0-test".to_owned(),
                             checks_holders: true,
                         },
-                        ServerToBrokerMsg::ListPanes => {
-                            BrokerToServerMsg::PaneList { entries: vec![] }
+                        ServerToBrokerMsg::ListPanes => BrokerToServerMsg::PaneList {
+                            entries: vec![],
+                            incomplete: false,
                         },
                         ServerToBrokerMsg::Resume { .. } => BrokerToServerMsg::ResumeRefused {
                             kind: ResumeRefusal::Unknown,
@@ -167,6 +176,42 @@ const PROMPTLY: Duration = Duration::from_secs(10);
 
 fn is_running(pid: i32) -> bool {
     nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None).is_ok()
+}
+
+#[test]
+fn list_and_adopt_retry_an_incomplete_search_without_a_resume() {
+    use crate::pty_host::cli::{remote_adopt_payload, remote_list};
+    use crate::pty_host::remote::recovery::pty_host_remote_recovery_tests::{
+        Machine, StartedBy, ECHO,
+    };
+
+    if yinz_test_support::reexec_test() {
+        return;
+    }
+    let machine = Machine::new();
+    let token = "0123456789ab";
+    let (held, _) = machine.start(StartedBy::Broker(token), ECHO);
+    let ssh = FakeSsh::install_with_broker(Some(machine.broker()));
+    let sockets = ssh.dir.path().join("s");
+    for error in [
+        remote_list(&sockets, "build", false).unwrap_err(),
+        remote_adopt_payload(&sockets, "build", token).unwrap_err(),
+    ] {
+        assert!(format!("{error:#}").contains("incomplete"), "{error:#}");
+    }
+    let other = "abcdeffedcba";
+    machine.abandoned(StartedBy::Broker(other), ECHO);
+    let pane = remote_adopt_payload(&sockets, "build", other).unwrap();
+    assert_eq!(pane.remote.unwrap().pane_token, other);
+    assert!(remote_list(&sockets, "build", true)
+        .unwrap_err()
+        .to_string()
+        .contains("incomplete"));
+
+    held.release();
+    remote_list(&sockets, "build", false).unwrap();
+    let pane = remote_adopt_payload(&sockets, "build", token).unwrap();
+    assert_eq!(pane.remote.unwrap().pane_token, token);
 }
 
 #[test]

@@ -236,13 +236,7 @@ fn broker_on_a_pair() -> (UnixStream, std::thread::JoinHandle<Result<()>>) {
     let handle = std::thread::spawn(move || {
         // No pane is ever spawned in these tests, so the path is never used.
         let registry = Arc::new(PaneRegistry::new());
-        serve_connection(
-            theirs,
-            &PathBuf::from("/nonexistent"),
-            &registry,
-            None,
-            None,
-        )
+        serve_connection(theirs, &PathBuf::from("/nonexistent"), &registry, None)
     });
     (ours, handle)
 }
@@ -418,13 +412,7 @@ fn a_command_that_the_broker_cannot_prepare_is_refused_with_an_answer() {
     // An `env` wrapper names the launcher in an argument, which has to be UTF-8.
     let host_bin = PathBuf::from(std::ffi::OsStr::from_bytes(b"/opt/\xff/yinz"));
     let handle = std::thread::spawn(move || {
-        serve_connection(
-            theirs,
-            &host_bin,
-            &Arc::new(PaneRegistry::new()),
-            None,
-            None,
-        )
+        serve_connection(theirs, &host_bin, &Arc::new(PaneRegistry::new()), None)
     });
     say_hello(&mut peer, REMOTE_PROTOCOL_VERSION);
     let _ = read_reply(&mut peer);
@@ -687,7 +675,6 @@ fn an_agent_report_is_relayed_on_the_named_panes_channel() {
                 stream,
                 std::path::Path::new("/bin/false"),
                 &broker_registry,
-                None,
                 None,
             );
         }
@@ -1182,7 +1169,7 @@ fn stalled_remote_output_detaches_keeps_draining_and_replays_on_resume() {
         .unwrap();
     let resuming = thread::spawn(move || {
         let wire = Arc::new(Mutex::new(socket));
-        let (session, generation) = claim_pane(&registry, None, &wire, "token", None)?;
+        let (session, generation) = claim_pane(&registry, &wire, "token", None)?;
         catch_up_and_attach(&session, &wire, 0, generation)?;
         anyhow::Ok((session, generation))
     });
@@ -1364,7 +1351,7 @@ fn a_resume_says_whether_waiting_could_help() {
     let (ours, theirs) = UnixStream::pair().expect("socketpair failed");
     let wire: Wire = Arc::new(Mutex::new(theirs));
 
-    let refused = claim_pane(&registry, None, &wire, "never-heard-of-it", None);
+    let refused = claim_pane(&registry, &wire, "never-heard-of-it", None);
     assert!(refused.is_err());
     let mut ours = ours;
     match read_reply(&mut ours).expect("no refusal was sent") {
@@ -1400,7 +1387,7 @@ fn a_resume_for_a_pane_someone_still_holds_is_worth_waiting_for() {
     // A second server asking for the pane the pump is still speaking for.
     let (mut asker, asker_peer) = UnixStream::pair().expect("socketpair failed");
     let wire: Wire = Arc::new(Mutex::new(asker_peer));
-    let refused = claim_pane(&registry, None, &wire, "token", None);
+    let refused = claim_pane(&registry, &wire, "token", None);
     assert!(refused.is_err());
     match read_reply(&mut asker).expect("no refusal was sent") {
         BrokerToServerMsg::ResumeRefused { kind, .. } => assert_eq!(
@@ -1428,7 +1415,10 @@ fn listing_panes_says_which_have_no_server() {
 
     write_control(&mut ours, &ServerToBrokerMsg::ListPanes).expect("write failed");
     let attached = match read_reply(&mut ours).expect("no answer to ListPanes") {
-        BrokerToServerMsg::PaneList { entries } => entries,
+        BrokerToServerMsg::PaneList {
+            entries,
+            incomplete: false,
+        } => entries,
         other => panic!("expected a pane list, got {other:?}"),
     };
     assert_eq!(attached.len(), 1);
@@ -1847,7 +1837,6 @@ mod silent_link_loss {
                     theirs,
                     std::path::Path::new("/nonexistent"),
                     &registry,
-                    None,
                     None,
                 )
             });

@@ -189,7 +189,6 @@ pub(super) fn serve_connection(
     socket: UnixStream,
     host_bin: &std::path::Path,
     registry: &Arc<PaneRegistry>,
-    recovery: Option<&Recovery>,
     report_log: Option<&ReportLog>,
 ) -> Result<()> {
     socket
@@ -228,7 +227,7 @@ pub(super) fn serve_connection(
             owner,
         } => {
             resumed_from = Some(received);
-            claim_pane(registry, recovery, &wire, &pane_token, owner)?
+            claim_pane(registry, &wire, &pane_token, owner)?
         },
         ServerToBrokerMsg::CheckHolder { pane_token } => {
             let holder = registry
@@ -243,12 +242,7 @@ pub(super) fn serve_connection(
         // about are the ones no connection is speaking for, so requiring a pane
         // first would exclude exactly the case this serves.
         ServerToBrokerMsg::ListPanes => {
-            send(
-                &wire,
-                &BrokerToServerMsg::PaneList {
-                    entries: registry.entries(),
-                },
-            )?;
+            send_pane_list(&wire, registry)?;
             return Ok(());
         },
         // From a hook inside one of this broker's panes, on a connection of its
@@ -286,6 +280,20 @@ pub(super) fn serve_connection(
         }
         serve_pane(&mut reader, &session, generation, &wire, registry, windowed)
     })
+}
+
+fn send_pane_list(wire: &Wire, registry: &Arc<PaneRegistry>) -> Result<()> {
+    let incomplete = registry
+        .recovery
+        .as_ref()
+        .is_some_and(|recovery| recovery.list_incomplete(registry));
+    send(
+        wire,
+        &BrokerToServerMsg::PaneList {
+            entries: registry.entries(),
+            incomplete,
+        },
+    )
 }
 
 /// Do what the session attached to a pane asks for, until its connection ends.
@@ -736,7 +744,6 @@ pub(super) fn argv_of(cmd: &yinz_types::input::command::RunCommand) -> Vec<Strin
 /// having had its orphan clock cleared, never be reclaimed either.
 fn claim_pane(
     registry: &Arc<PaneRegistry>,
-    recovery: Option<&Recovery>,
     wire: &Wire,
     token: &str,
     owner: Option<String>,
@@ -744,7 +751,7 @@ fn claim_pane(
     let known = registry.get(token);
     // Not known may only mean not found yet: the broker that had the pane can have died a moment
     // ago, or its supervisor was too busy to answer when this one looked.
-    let missing = match (&known, recovery) {
+    let missing = match (&known, &registry.recovery) {
         (None, Some(recovery)) => recovery.look_for(registry, token),
         _ => Missing::Gone,
     };
@@ -1291,12 +1298,7 @@ fn pump_frames(
                     ServerToBrokerMsg::Terminate => return Ok(Outcome::Terminated),
                     ServerToBrokerMsg::Release => return Ok(Outcome::Released),
                     ServerToBrokerMsg::ListPanes => {
-                        send(
-                            wire,
-                            &BrokerToServerMsg::PaneList {
-                                entries: registry.entries(),
-                            },
-                        )?;
+                        send_pane_list(wire, registry)?;
                     },
                     // Being heard is the whole answer.
                     ServerToBrokerMsg::Pong => {},
@@ -1723,7 +1725,7 @@ fn serve_with(
     report_log: Option<ReportLog>,
     start_thread: impl Fn(ConnectionWork) -> std::io::Result<()>,
 ) -> Result<()> {
-    let registry = Arc::new(PaneRegistry::new());
+    let registry = Arc::new(PaneRegistry::with_recovery(recovery));
 
     let reaper_registry = registry.clone();
     thread::Builder::new()
@@ -1742,10 +1744,9 @@ fn serve_with(
 
     // Before anybody is answered, or the first to ask would be told that its pane is gone.
     // Connections wait in the backlog meanwhile.
-    if let Some(recovery) = &recovery {
+    if let Some(recovery) = &registry.recovery {
         recovery.pick_up_panes(&registry);
     }
-    let recovery = Arc::new(recovery);
 
     // Every pane of every session on this machine hangs on this loop, so nothing that goes wrong
     // with one connection may end it.
@@ -1760,16 +1761,9 @@ fn serve_with(
         };
         let host_bin = host_bin.clone();
         let registry = registry.clone();
-        let recovery = recovery.clone();
         let report_log = report_log.clone();
         let started = start_thread(Box::new(move || {
-            if let Err(e) = serve_connection(
-                stream,
-                &host_bin,
-                &registry,
-                Option::as_ref(&recovery),
-                report_log.as_ref(),
-            ) {
+            if let Err(e) = serve_connection(stream, &host_bin, &registry, report_log.as_ref()) {
                 log::warn!("remote pane connection ended: {e:#}");
             }
         }));

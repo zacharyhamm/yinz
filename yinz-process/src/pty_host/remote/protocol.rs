@@ -336,6 +336,9 @@ pub enum BrokerToServerMsg {
     /// The panes this broker is holding, in answer to `ListPanes`.
     PaneList {
         entries: Vec<RemotePaneEntry>,
+        /// Some supervisors may still have panes missing from this list.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        incomplete: bool,
     },
     SpawnFailed {
         kind: SpawnFailureKind,

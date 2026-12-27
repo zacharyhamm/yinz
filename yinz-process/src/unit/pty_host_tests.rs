@@ -188,7 +188,7 @@ impl TestHost {
     fn spawn_as(&mut self, spawn: &ServerToHostMsg) -> (ProcessId, std::fs::File) {
         self.send(spawn);
         let child_pid = match self.recv() {
-            HostToServerMsg::Spawned { child_pid } => child_pid,
+            HostToServerMsg::Spawned { child_pid, .. } => child_pid,
             other => panic!("expected Spawned, got {other:?}"),
         };
         let master = recv_fd(&self.control).expect("fd handoff failed");

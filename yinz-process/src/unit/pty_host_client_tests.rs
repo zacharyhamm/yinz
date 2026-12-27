@@ -138,16 +138,18 @@ fn the_handshake_hands_the_server_a_working_pty_master() {
     let (server_end, host_end) = preloaded(&[
         hello_ack(),
         HostToServerMsg::Spawned {
+            tracks_orphans: false,
             child_pid: ProcessId::new(991),
         },
     ]);
     send_fd(&host_end, pty.master.as_fd().as_raw_fd()).expect("send_fd failed");
 
     let cmd = sh("echo hi");
-    let (child_pid, master, host_id, host_pid, control_socket) =
+    let (child_pid, master, host_id, host_pid, control_socket, tracks_orphans) =
         handshake_and_spawn(&server_end, &params(Path::new("/nonexistent"), &cmd))
             .expect("the handshake should have succeeded");
 
+    assert!(!tracks_orphans);
     assert_eq!(child_pid, ProcessId::new(991));
     assert_eq!(host_id, SupervisorId::new("abcdef012345"));
     assert_eq!(host_pid, ProcessId::new(4242));
@@ -291,6 +293,7 @@ fn a_host_that_does_not_follow_the_handshake_is_refused() {
 
     // A first message that is not a HelloAck.
     let (server_end, _host_end) = preloaded(&[HostToServerMsg::Spawned {
+        tracks_orphans: false,
         child_pid: ProcessId::new(1),
     }]);
     let err = handshake_and_spawn(&server_end, &params(host_bin, &cmd))
@@ -383,6 +386,7 @@ fn pending_host(control: UnixStream, host_child: Child) -> PendingHost {
     let reader_stream = control.try_clone().expect("try_clone failed");
     let host_pid = ProcessId::new(host_child.id());
     PendingHost {
+        tracks_orphans: false,
         control: Some(control),
         reader_stream: Some(reader_stream),
         host_child: Some(host_child),
@@ -549,6 +553,7 @@ fn a_supervisor_that_will_not_take_a_message_is_killed() {
     let mut handle = PtyHostHandle {
         resolved_theme: Default::default(),
         watched: true,
+        tracks_orphans: false,
         child_pid: host_pid,
         host_id: SupervisorId::new("abcdef012345".to_owned()),
         host_pid,
@@ -721,6 +726,7 @@ fn attach_reports_replay_loss_in_the_pane_and_keeps_retained_output() {
                     status: a_status(),
                     buffered_base64: protocol::encode_buffered(retained),
                     dropped_bytes,
+                    orphaned_for: None,
                 },
             )
             .unwrap();

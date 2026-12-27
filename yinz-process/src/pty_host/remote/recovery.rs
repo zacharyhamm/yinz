@@ -72,7 +72,7 @@ impl Recovery {
 
     /// Take over what an earlier broker left, for a broker that starts.
     pub(super) fn pick_up_panes(&self, registry: &Arc<PaneRegistry>) {
-        self.search_since(registry, Instant::now());
+        self.discover(registry, false);
         let found = registry.len();
         if found > 0 {
             log::info!("picked up {found} panes that an earlier broker left");
@@ -81,7 +81,7 @@ impl Recovery {
 
     /// Look for one pane that `registry` does not have. If it is found, `registry` has it.
     pub(super) fn look_for(&self, registry: &Arc<PaneRegistry>, token: &str) -> Missing {
-        let unclear = self.search_since(registry, Instant::now());
+        let unclear = self.discover(registry, false);
         let concerns_it = unclear.iter().any(|unclear| match unclear {
             Unclear::Pane(other) => other == token,
             Unclear::Unknown => true,
@@ -93,14 +93,20 @@ impl Recovery {
         }
     }
 
-    /// Search, unless somebody else has begun to since `asked`.
-    fn search_since(&self, registry: &Arc<PaneRegistry>, asked: Instant) -> Vec<Unclear> {
+    /// Listings can reuse a complete search. A token miss still forces a fresh search.
+    pub(super) fn list_incomplete(&self, registry: &Arc<PaneRegistry>) -> bool {
+        !self.discover(registry, true).is_empty()
+    }
+
+    /// Concurrent requests share a search begun after they arrived.
+    fn discover(&self, registry: &Arc<PaneRegistry>, reuse_complete: bool) -> Vec<Unclear> {
+        let asked = Instant::now();
         let mut last = self
             .last
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(search) = last.as_ref()
-            && search.started >= asked
+            && (search.started >= asked || (reuse_complete && search.unclear.is_empty()))
         {
             return search.unclear.clone();
         }
@@ -303,15 +309,7 @@ fn take_over(
         attached.handle.let_go();
         return Err(anyhow!("no thread left to watch its process"));
     }
-    let session = Arc::new(PaneSession::recovered(
-        token.to_owned(),
-        argv,
-        attached.handle,
-        attached.master,
-        attached.child_pid,
-        &attached.buffered,
-        attached.dropped_bytes,
-    ));
+    let session = Arc::new(PaneSession::recovered(token.to_owned(), argv, attached));
     if !registry.insert_new(&session) {
         session.abandon();
         return Err(anyhow!("this broker already has a pane with that token"));

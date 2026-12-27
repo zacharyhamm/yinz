@@ -123,7 +123,7 @@ impl Machine {
     }
 
     /// Run a broker, and return where it listens.
-    fn broker(&self) -> PathBuf {
+    pub(in crate::pty_host) fn broker(&self) -> PathBuf {
         let (listener, socket) = self.listen("broker");
         let (host_bin, recovery) = (self.host_bin.clone(), self.recovery());
         std::thread::spawn(move || serve(listener, host_bin, Some(recovery), None));
@@ -218,10 +218,19 @@ impl Peer {
 }
 
 fn panes(broker: &Path) -> Vec<RemotePaneEntry> {
+    let (entries, incomplete) = listing(broker);
+    assert!(!incomplete);
+    entries
+}
+
+fn listing(broker: &Path) -> (Vec<RemotePaneEntry>, bool) {
     let mut peer = Peer::connect(broker);
     write_control(&mut peer.socket, &ServerToBrokerMsg::ListPanes).unwrap();
     match peer.message() {
-        BrokerToServerMsg::PaneList { entries } => entries,
+        BrokerToServerMsg::PaneList {
+            entries,
+            incomplete,
+        } => (entries, incomplete),
         other => panic!("{other:?}"),
     }
 }
@@ -378,7 +387,7 @@ fn a_pane_that_the_dying_broker_still_holds_is_found_when_it_is_asked_for() {
     let machine = Machine::new();
     let (held, _) = machine.start(StartedBy::Broker(TOKEN), ECHO);
     let broker = machine.broker();
-    assert!(panes(&broker).is_empty());
+    assert_eq!(listing(&broker), (vec![], true));
     let answer = Peer::connect(&broker).resume(TOKEN, 0);
     assert_eq!(refusal(&answer), ResumeRefusal::AlreadyAttached);
     let answer = Peer::connect(&broker).resume("ba9876543210", 0);
@@ -389,6 +398,10 @@ fn a_pane_that_the_dying_broker_still_holds_is_found_when_it_is_asked_for() {
     );
 
     held.release();
+    let listed = panes(&broker);
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].pane_token, TOKEN);
+    assert!(!listed[0].attached);
     let mut peer = Peer::connect(&broker);
     let answer = peer.resume(TOKEN, 0);
     assert!(
