@@ -264,6 +264,10 @@ function attemptedCheckout({ checkout }) {
   return checkout.type === 'new' ? 'new' : checkout.path;
 }
 
+function worktreeLabel({ branch, path }) {
+  return `${branch ?? 'Detached HEAD'} · ${path}`;
+}
+
 /**
  * Start, Check launch, and Dupe/Fork with a saved launch. It is the stateful
  * root of its slot at every width: `host` picks a modal sheet or an inspector
@@ -312,7 +316,8 @@ export function StartSheet({ env, groupKey, operation = 'launch', agent, host = 
   const [provider, setProvider] = useState(attempted?.kind ?? '');
   const [project, setProject] = useState(attempted?.project ?? '');
   const [checkout, setCheckout] = useState(attempted ? attemptedCheckout(attempted) : '');
-  const [branch, setBranch] = useState(attempted?.checkout.branch ?? '');
+  const [treeFilter, setTreeFilter] = useState(attempted?.treeFilter ?? '');
+  const [branchInput, setBranchInput] = useState(attempted?.checkout.branch);
   const initial = useRef(null);
   const [choices, retry] = useChoices(project, async (signal) => {
     if (!project) return launchChoices(env, signal);
@@ -329,9 +334,18 @@ export function StartSheet({ env, groupKey, operation = 'launch', agent, host = 
   const projects = initial.current?.projects || [];
   const providers = initial.current?.providers || [];
   const trees = choices?.data?.worktrees || [];
+  const query = treeFilter.trim().toLowerCase();
+  const matches = query ? trees.filter((tree) => worktreeLabel(tree).toLowerCase().includes(query)) : trees;
+  const exact = query && matches.some((tree) => {
+    const path = tree.path.toLowerCase();
+    return tree.branch?.toLowerCase() === query || path === query || path.split('/').pop() === query;
+  });
+  // Follow the filter until the user edits the branch, even if they clear it.
+  const branch = branchInput ?? (exact ? '' : treeFilter.trim());
   const create = checkout === 'new';
+  const existing = !create && matches.some((w) => w.path === checkout);
   const ready = choices?.ok && providers.includes(provider) && projects.includes(project)
-    && (create ? !!branch.trim() : trees.some((w) => w.path === checkout));
+    && (create ? !!branch.trim() : existing);
   const entry = useRef(window.history.state?.yinzIndex);
   const fence = current ?? (() => window.history.state?.yinzIndex === entry.current);
   const panel = host === 'panel';
@@ -359,8 +373,8 @@ export function StartSheet({ env, groupKey, operation = 'launch', agent, host = 
   const leave = useRef(null);
   leave.current = () => {
     if (operation !== 'launch' || !edited.current || pending || lock.locked()) return;
-    leftStart = { form: formId, attempted: { kind: provider, project,
-      checkout: create ? { type: 'new', branch } : { type: 'existing', path: checkout } } };
+    leftStart = { form: formId, attempted: { kind: provider, project, treeFilter,
+      checkout: create ? { type: 'new', branch: branchInput } : { type: 'existing', path: checkout } } };
   };
   useLayoutEffect(() => () => leave.current(), []);
 
@@ -390,6 +404,16 @@ export function StartSheet({ env, groupKey, operation = 'launch', agent, host = 
   const focusRejected = useRef(false);
   const ownRejection = !!rejected && rejected.operation === operation && (!agent || sameTarget(rejected.body.agent, agent));
   const mountedWith = useRef(rejection);
+  // Run before scheduling retry below so only the refreshed picker determines the scroll position.
+  useLayoutEffect(() => {
+    if (!focusRejected.current || lock.busy || !choices) return;
+    focusRejected.current = false;
+    const container = document.querySelector(START_HOSTS);
+    const active = document.activeElement;
+    if (active && active !== document.body && !container?.contains(active)) return;
+    (container?.querySelector('[name="branch"]:not([disabled])') ?? formRef.current?.querySelector(CONTROLS))?.focus({ preventScroll: true });
+    if (operation === 'launch') formRef.current?.querySelector(':scope > [role="alert"]')?.scrollIntoView({ block: 'nearest' });
+  }, [choices, lock.busy]);
   useLayoutEffect(() => {
     if (!rejection || applied.current === rejection) return;
     applied.current = rejection;
@@ -398,22 +422,15 @@ export function StartSheet({ env, groupKey, operation = 'launch', agent, host = 
       if (operation !== 'dupe') setProvider(body.kind);
       if (operation === 'launch') {
         setProject(body.project);
+        setTreeFilter('');
         setCheckout(attemptedCheckout(body));
-        setBranch(body.checkout.branch ?? '');
+        setBranchInput(body.checkout.branch);
       }
     }
     if (mountedWith.current === rejection) return;
     focusRejected.current = true;
     retry();
   }, [rejection]);
-  useLayoutEffect(() => {
-    if (!focusRejected.current || lock.busy) return;
-    focusRejected.current = false;
-    const container = document.querySelector(START_HOSTS);
-    const active = document.activeElement;
-    if (active && active !== document.body && !container?.contains(active)) return;
-    (container?.querySelector('[name="branch"]:not([disabled])') ?? formRef.current?.querySelector(CONTROLS))?.focus({ preventScroll: true });
-  });
 
   // The owner's one-shot submits a first Dupe as soon as it can. Taking it here,
   // just before the submit, means no refresh, Retry or remount submits again; a
@@ -591,16 +608,38 @@ export function StartSheet({ env, groupKey, operation = 'launch', agent, host = 
     </select></label>
     <label>Project<select name="project" required value=${project} onChange=${edit((value) => {
       setProject(value);
-      if (!create || projects.includes(project)) setCheckout('');
+      setTreeFilter('');
+      if (create && !projects.includes(project)) {
+        setBranchInput(branch);
+      } else {
+        setCheckout('');
+        setBranchInput(undefined);
+      }
     })}>
       <option value="">${noChoicesYet ? 'Loading projects…' : 'Choose a project'}</option>${projects.map((p) => html`<option key=${p} value=${p}>${p}</option>`)}
     </select></label>
     ${choices?.ok && !projects.length ? html`<p>Register a project in Yinz to start an agent.</p>` : null}
-    ${project && choices?.ok ? html`<label>Worktree<select name="worktree" required value=${checkout} onChange=${edit(setCheckout)}>
-      <option value="">Choose a worktree</option>
-      ${trees.map((w) => html`<option key=${w.path} value=${w.path}>${w.branch ?? 'Detached HEAD'} · ${w.path}</option>`)}
-      <option value="new">Create new worktree</option></select></label>` : null}
-    ${create ? html`<label>Branch name<input name="branch" required value=${branch} onInput=${edit(setBranch)} /></label>` : null}
+    ${project && choices?.ok ? html`<div class="worktree-picker">
+      <label for="start-worktree">Worktree</label>
+      <input type="search" name="worktree-filter" placeholder="Filter by branch or path" aria-label="Filter by branch or path"
+        autocomplete="off" autocapitalize="off" spellcheck="false" value=${treeFilter} onInput=${edit((value) => {
+          setTreeFilter(value);
+          if (!create) setCheckout('');
+        })} onKeyDown=${(e) => {
+          if (e.key === 'Enter' && !e.isComposing) {
+            e.preventDefault();
+            e.currentTarget.form.elements.worktree.focus();
+          }
+        }} />
+      <select key=${query} id="start-worktree" name="worktree" required size=${Math.max(2, Math.min(4, matches.length + 1))}
+        value=${checkout} onChange=${edit(setCheckout)} aria-describedby=${existing ? 'start-worktree-path' : null}>
+        <option value="new">Create new worktree</option>
+        ${matches.map((w) => html`<option key=${w.path} value=${w.path}>${worktreeLabel(w)}</option>`)}
+        ${!matches.length ? html`<option disabled>No matching worktrees</option>` : null}
+      </select>
+      ${existing ? html`<p id="start-worktree-path">${checkout}</p>` : null}
+    </div>` : null}
+    ${create ? html`<label>Branch name<input name="branch" required value=${branch} onInput=${edit(setBranchInput)} /></label>` : null}
     <${LoadStatus} reply=${choices} retry=${retry} />`);
 }
 

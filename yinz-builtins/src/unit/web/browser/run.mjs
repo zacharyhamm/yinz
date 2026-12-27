@@ -113,6 +113,7 @@ class Fixture {
     this.prompt = 'submitted';
     this.launchInstance = 'browser-instance';
     this.launchProject = 'Review';
+    this.launchTrees = [{ path: '/review', branch: null }];
     this.revokeOnPrompt = false;
     this.screenTick = 0;
     this.rows = null; // optional successful list payload, including [] for the empty state
@@ -362,8 +363,8 @@ function agentRoute(fx, entry) {
     if (entry.query.has('project') && entry.query.get('project') !== fx.launchProject) {
       return [400, { error: { code: 'invalid', message: 'Project no longer exists' } }];
     }
-    return [200, { server_instance: fx.launchInstance, session: 'browser-check', providers: [...launchPanes.keys()], projects: [fx.launchProject], worktrees: entry.query.has('project')
-      ? [{ path: '/review', branch: null }] : [] }];
+    return [200, { server_instance: fx.launchInstance, session: 'browser-check', providers: [...launchPanes.keys()],
+      projects: [fx.launchProject], worktrees: entry.query.has('project') ? fx.launchTrees : [] }];
   }
   if (entry.method !== 'POST') return [405, { error: { code: 'method_not_allowed' } }];
   if (p === '/api/agent/launch') {
@@ -373,7 +374,7 @@ function agentRoute(fx, entry) {
     }
     const paneId = launchPanes.get(body.kind);
     const { checkout } = body;
-    const existing = exactKeys(checkout, ['type', 'path']) && checkout.type === 'existing' && checkout.path === '/review';
+    const existing = exactKeys(checkout, ['type', 'path']) && checkout.type === 'existing' && fx.launchTrees.some((tree) => tree.path === checkout.path);
     const created = exactKeys(checkout, ['type', 'branch']) && checkout.type === 'new' && typeof checkout.branch === 'string' && !!checkout.branch.trim();
     if (!paneId || body.project !== fx.launchProject || !(existing || created)) return invalid('checkout');
     return [200, { session: 'browser-check', pane_id: paneId, kind: body.kind }];
@@ -9831,6 +9832,88 @@ async function fillStart(task, worktree = '/review') {
   await task.getByLabel('Worktree').selectOption(worktree);
 }
 
+async function startWorktreeFilter(open, width) {
+  const { page, fx } = await open({ viewport: { width, height: 720 } });
+  await openList(page);
+  await page.click('#start-agent');
+  const form = page.locator(launchHost(width));
+  await form.getByLabel('Provider').selectOption('codex');
+  const paths = ['alpha', 'beta'].map((name) => '/home/developer/projects/yinz/.worktrees/' + name);
+  fx.launchTrees.push(...paths.map((path) => ({ path, branch: null })), { path: '/repo/wip', branch: 'feature/one' },
+    ...['main', 'docs', 'fix', 'tests'].map((branch) => ({ path: '/repo/' + branch, branch })));
+  await form.getByLabel('Project').selectOption('Review');
+  const filter = form.getByRole('searchbox');
+  const list = form.getByLabel('Worktree');
+  const branch = form.getByLabel('Branch name');
+  const submit = form.getByRole('button', { name: 'Start agent', exact: true });
+  const options = async () => list.evaluate((el) => [...el.options].filter((o) => !o.disabled).map((o) => o.value).join());
+  const all = ['new', ...fx.launchTrees.map((t) => t.path)].join();
+  await list.waitFor();
+  check(await options() === all, 'creation is not first in the worktree list');
+  for (const path of paths) {
+    await list.selectOption(path);
+    check(await list.evaluate((el, path) => {
+      const preview = document.getElementById(el.getAttribute('aria-describedby'));
+      return preview?.textContent === path && preview.clientWidth > 0 && preview.clientWidth <= el.clientWidth + 2
+        && preview.scrollWidth <= preview.clientWidth && preview.scrollHeight <= preview.clientHeight;
+    }, path), 'the selected checkout path is missing or clipped');
+  }
+  await list.evaluate((el) => { el.scrollTop = el.scrollHeight; });
+  await filter.fill('repo');
+  check(!await list.getAttribute('aria-describedby'), 'filtering kept the previous path preview');
+  check(await list.evaluate((el) => el.scrollTop === 0 && el.options[0].value === 'new'), 'creation stayed scrolled out of view');
+  await filter.fill('ViEw');
+  check(await options() === 'new,/review', 'path filtering lost the detached checkout or creation');
+  await list.selectOption('/review');
+  check(await submit.isEnabled(), 'a filtered existing worktree cannot be used');
+  await filter.fill('FEATURE/one');
+  check(await options() === 'new,/repo/wip' && await submit.isDisabled(), 'branch filtering kept a hidden checkout');
+  await list.selectOption('new');
+  check(await branch.inputValue() === '', 'an existing branch was offered for creation');
+  await filter.fill('wip');
+  check(await branch.inputValue() === '', 'an existing worktree directory was offered for creation');
+  await filter.fill('feature');
+  check(await branch.inputValue() === 'feature', 'a partial match blocked a new branch name');
+  await filter.press('Enter');
+  check(await isFocused(list) && launchPosts(fx) === 0, 'Enter in the filter did not move to the list safely');
+  await filter.fill('');
+  check(await options() === all && await branch.inputValue() === '', 'clearing the filter did not reset the list and default');
+  await list.selectOption('/review');
+  await filter.fill('  Topic/New  ');
+  check(await options() === 'new' && await submit.isDisabled(), 'no-match filtering hid creation or selected a checkout');
+  await list.selectOption('new');
+  check(await branch.inputValue() === 'Topic/New', 'the typed name was not offered for creation');
+  await branch.fill('Topic/Edited');
+  await filter.fill('other');
+  check(await branch.inputValue() === 'Topic/Edited', 'filtering overwrote an edited branch');
+  await submit.click();
+  await until('the chosen new worktree was submitted', () => fx.count('/api/agent/launch') === 1);
+  const { checkout } = fx.bodies('/api/agent/launch')[0];
+  check(checkout.type === 'new' && checkout.branch === 'Topic/Edited', 'Start sent the filter instead of the edited branch');
+}
+
+async function startSuggestedBranch(open) {
+  const { page, fx } = await open({ viewport: { width: 390, height: 800 } });
+  await openList(page);
+  await page.click('#start-agent');
+  const form = page.locator('#sheet-start');
+  await form.getByLabel('Provider').selectOption('codex');
+  await form.getByLabel('Project').selectOption('Review');
+  await form.getByRole('searchbox').fill('feature/next');
+  await form.getByLabel('Worktree').selectOption('new');
+  await form.getByLabel('Worktree').press('Escape');
+  await form.waitFor({ state: 'hidden' });
+  fx.launchProject = 'Replacement';
+  await page.click('#start-agent');
+  await form.getByLabel('Project').selectOption(fx.launchProject);
+  await form.getByLabel('Worktree').waitFor();
+  check(await form.getByLabel('Branch name').inputValue() === 'feature/next', 'replacing a missing project lost the suggested branch');
+  await form.getByRole('button', { name: 'Start agent', exact: true }).click();
+  await until('the restored draft was submitted', () => launchPosts(fx) === 1);
+  const [body] = fx.bodies('/api/agent/launch');
+  check(body.project === fx.launchProject && body.checkout.branch === 'feature/next', 'Start sent the wrong project or branch');
+}
+
 async function inspectorTasksStart(open) {
   const { page, fx } = await open({ viewport: { width: 1280, height: 800 } });
   await noModalEver(page);
@@ -10545,8 +10628,8 @@ async function correctedLaunch(page, fx, form, rejectedIds, where) {
   return body;
 }
 
-async function rejectedStart(open, width) {
-  const { page, fx } = await open({ viewport: { width, height: 800 } });
+async function rejectedStart(open, width, height) {
+  const { page, fx } = await open({ viewport: { width, height } });
   const container = launchHost(width);
   if (width >= 1100) await noModalEver(page);
   agentElsewhere(fx);
@@ -10555,7 +10638,11 @@ async function rejectedStart(open, width) {
   await page.click('#start-agent');
   const form = page.locator(container);
   const start = form.getByRole('button', { name: 'Start agent', exact: true });
-  await fillNewBranch(form);
+  fx.launchTrees.push({ path: '/repo/main', branch: 'main' }, { path: '/repo/fix', branch: 'fix' });
+  await form.getByLabel('Provider').selectOption('codex');
+  await form.getByLabel('Project').selectOption('Review');
+  await form.getByRole('searchbox').fill(ATTEMPTED.branch);
+  await form.getByLabel('Worktree').selectOption('new');
 
   // First POSTs: the checkout failed, then the body itself was refused.
   const ids = [];
@@ -10568,7 +10655,14 @@ async function rejectedStart(open, width) {
     check(await savedPendingLaunch(page) === null, `${text}: the rejected launch stayed saved`);
     await nothingMoreSent(page, fx, container, choices, ids.length, text);
     await attemptedFields(form, text);
-    check(await focusInside(page, container.slice(1)), `${text}: focus left the form`);
+    check(await isFocused(form.getByLabel('Branch name')), `${text}: focus did not return to the branch`);
+    if (width < 1100) check(await form.locator('.sheet-body').evaluate((sheet) => {
+      const bounds = sheet.getBoundingClientRect();
+      return ['[name=branch]', '[role=alert]'].every((selector) => {
+        const rect = sheet.querySelector(selector).getBoundingClientRect();
+        return rect.top >= bounds.top - 1 && rect.bottom <= bounds.bottom + 1;
+      });
+    }), 'the refreshed worktree list pushed the branch or rejection out of view');
     check(await form.getByRole('button', { name: 'Check launch' }).count() === 0 && await start.isEnabled(), `${text}: the form stayed locked`);
   }
   check(new Set(ids).size === ids.length, 'a retry reused the rejected submission ID');
@@ -15573,6 +15667,10 @@ async function main() {
   await scenario('Agents peer focus across republication: quick key', (open) => peerFocusAcrossRepublication(open, '.quick-key[data-key="1"]'));
   await scenario('Agents peer Detail routing and draft isolation', scopedPeerDetails);
   await scenario('Agents start, move and close on a phone', manageAgent);
+  for (const width of [390, 1280]) {
+    await scenario(`Start agent filters worktrees at ${width}px`, (open) => startWorktreeFilter(open, width));
+  }
+  await scenario('Start agent keeps a suggested branch when replacing a missing project', startSuggestedBranch);
   await scenario('Agents start, move and close on a phone: deleted launch group', (open) => manageClosedLaunchGroup(open, false));
   await scenario('Agents start, move and close on a phone: reopen after deleted launch group', (open) => manageClosedLaunchGroup(open, true));
   await scenario('Agents start, move and close on a phone: late launch with new sheet', (open) => manageLateLaunch(open, false));
@@ -15583,8 +15681,10 @@ async function main() {
   for (const op of ['dupe', 'fork']) {
     await scenario('Agents ' + op + ' on a phone', (open) => launchFromAgent(open, op));
   }
+  for (const [width, height] of [[320, 640], [375, 667], [1280, 800]]) {
+    await scenario(`launch rejection: Start corrected and retried at ${width}px`, (open) => rejectedStart(open, width, height));
+  }
   for (const width of [320, 1280]) {
-    await scenario(`launch rejection: Start corrected and retried at ${width}px`, (open) => rejectedStart(open, width));
     await scenario(`launch rejection: lost Start reply then Check launch at ${width}px`, (open) => recheckedStart(open, width));
     await scenario(`launch rejection: saved Dupe at ${width}px`, (open) => rejectedSavedDupe(open, width));
     await scenario(`launch rejection: saved Start from an agent page at ${width}px`, (open) => rejectedSavedStartOnAgent(open, width));

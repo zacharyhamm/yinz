@@ -588,10 +588,12 @@ plugin configuration or secrets.
   Agents does. If a section cannot load, the page says so and offers
   **Back to Agents** and **Reload**; the cause is in the browser console.
 - Choose **+ Start agent** in the command bar or **+** in the Agents header,
-  even when the list is empty. Choose a provider,
-  a registered project, and a checkout by branch and path. A detached checkout
-  appears as **Detached HEAD**. **Create new worktree** asks for a branch and
-  uses the same directory and base as the command palette. Each agent opens in a fresh
+  even when the list is empty. Choose a provider and a registered project.
+  Under **Worktree**, type to filter by branch or path. A detached checkout
+  appears as **Detached HEAD**. **Create new worktree** stays first as you filter.
+  If you type a new name and choose that option, **Branch name** starts with
+  what you typed. You can edit it before starting the agent. Yinz uses the same
+  directory and base as the command palette. Each agent opens in a fresh
   Yinz tab in the group displayed on the Agents page. After Yinz confirms a start, the
   browser remembers its provider, project and existing checkout, and later forms open
   with those that are still offered. They are kept as long as the sign-in: on the
