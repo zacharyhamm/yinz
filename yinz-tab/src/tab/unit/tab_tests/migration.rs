@@ -197,8 +197,10 @@ fn floating_a_scrolled_pane_keeps_its_scroll_and_queued_output() {
 #[test]
 fn migration_drops_queued_output_of_a_pane_that_has_left() {
     let mut tab = create_new_tab(Size { cols: 80, rows: 10 }, false);
-    tab.pending_vte_events
-        .insert(TerminalId::new(9), vec![b"orphan".to_vec()]);
+    tab.pending_vte_events.insert(
+        TerminalId::new(9),
+        vec![crate::tab::TerminalEvent::Bytes(b"orphan".to_vec())],
+    );
     assert!(tab.migration_state().is_err());
     tab.prepare_migration().unwrap();
     assert!(tab.pending_vte_events.is_empty());

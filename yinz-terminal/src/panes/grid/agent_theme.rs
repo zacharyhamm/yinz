@@ -33,7 +33,8 @@ pub(super) struct AgentThemeTracker {
     /// Most recent direct interval installed or superseded by a managed launch.
     /// A later report for that same ID cannot revive a displaced run.
     pub(super) detected_interval: Option<String>,
-    // A new foreground observation can overtake a managed end in the scroll queue.
+    // A poll can reach the screen before the PTY read containing a managed
+    // exit. While stopped, the last paused owner is the one we await.
     pub(super) deferred_detection: Option<DetectedAgentTheme>,
     /// Theme events to report to the server, oldest first.
     pub(super) pending_updates: Vec<AgentThemeEvent>,
@@ -63,7 +64,6 @@ impl AgentThemeTracker {
                 self.paused.remove(0);
             }
             self.paused.push((launch, self.active.clone()));
-            self.deferred_detection = None;
             self.install_palette(None, style);
         }
     }
@@ -98,6 +98,12 @@ impl AgentThemeTracker {
                 self.remember_ended(&event.launch_id, Rc::downgrade(&palette));
             }
             self.pending_updates.push(event);
+            if self.launch.is_none()
+                && index == self.paused.len()
+                && let Some(next) = self.deferred_detection.take()
+            {
+                return self.update_detected(Some(next), style);
+            }
             return false;
         }
         let previous = self.launch.as_ref().map(|a| a.launch_id.clone());
@@ -230,39 +236,21 @@ impl AgentThemeTracker {
                 self.resolve_pending(&reply.launch_id, snapshot.clone(), style)
             });
         }
-        let managed = self
-            .launch
-            .as_ref()
-            .is_some_and(|launch| !launch.launch_id.starts_with(DETECTED_LAUNCH_PREFIX));
-        if managed {
-            // Keep the ID displaced by the managed start in detected_interval.
-            // A later, distinct interval may already have resolved by the time
-            // parsing catches up. An empty poll withdraws that observation.
-            if state.is_none() {
-                if let Some(withdrawn) = self.deferred_detection.take() {
-                    self.detected_interval = Some(withdrawn.launch_id);
-                }
-            } else if let Some(next) = state
-                && self.detected_interval.as_ref() != Some(&next.launch_id)
-                && matches!(next.provider.as_str(), "claude" | "codex")
-            {
-                self.deferred_detection = Some(next);
-            }
-            return false;
-        }
-        let previous_interval = self.detected_interval.clone();
-        self.detected_interval = state.as_ref().map(|s| s.launch_id.clone());
         let Some(state) = state else {
-            if let Some(launch) = self
-                .launch
-                .clone()
-                .filter(|a| a.launch_id.starts_with(DETECTED_LAUNCH_PREFIX))
+            // Withdraw even if the pending owner has just stopped. Keep the
+            // withdrawn ID so a delayed resolution cannot start it again.
+            if let Some(withdrawn) = self.deferred_detection.take() {
+                self.detected_interval = Some(withdrawn.launch_id);
+            }
+            if let Some(launch) = &self.launch
+                && launch.launch_id.starts_with(DETECTED_LAUNCH_PREFIX)
             {
                 let event = AgentThemeEvent {
                     version: EVENT_VERSION,
-                    launch_id: launch.launch_id,
+                    launch_id: launch.launch_id.clone(),
                     snapshot: None,
                 };
+                self.detected_interval = Some(event.launch_id.clone());
                 self.apply_event(event.clone(), style);
                 self.pending_updates.push(event);
             }
@@ -275,11 +263,21 @@ impl AgentThemeTracker {
             .launch
             .as_ref()
             .is_some_and(|a| a.launch_id == state.launch_id);
-        // A managed launch took precedence over this interval. Its eventual end
-        // must not let a delayed detection result reactivate that same run.
-        if !same && previous_interval.as_ref() == Some(&state.launch_id) {
+        if !same && self.detected_interval.as_ref() == Some(&state.launch_id) {
             return false;
         }
+        if self
+            .launch
+            .as_ref()
+            .is_some_and(|a| !a.launch_id.starts_with(DETECTED_LAUNCH_PREFIX))
+        {
+            // Keep the displaced interval ID until the managed job yields.
+            self.deferred_detection = Some(state);
+            return false;
+        }
+        // A new observation during a pause supersedes any waiting report.
+        self.deferred_detection = None;
+        self.detected_interval = Some(state.launch_id.clone());
         if same {
             return state
                 .snapshot

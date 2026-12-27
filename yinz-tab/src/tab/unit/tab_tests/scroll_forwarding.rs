@@ -821,3 +821,126 @@ fn a_full_dump_of_a_scrolled_pane_includes_its_queued_output() {
         assert_eq!(dump(&mut tab), first, "{name}: at the bottom");
     }
 }
+
+#[test]
+fn queued_theme_observations_follow_shell_bytes_and_own_only_direct_output() {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use yinz_types::agent::theme::*;
+    use yinz_types::codex_terminal_colors::terminal_colors;
+
+    let managed = r#"{"version":1,"provider":"claude","provider_version":"fixture","theme":"dark",
+        "provenance":[],"availability":"Available","collisions":[],"definitions":[]}"#;
+    let marker = |suffix: &str, snapshot: &str| {
+        let encoded = STANDARD.encode(format!(
+            r#"{{"version":1,"launch_id":"managed","snapshot":{snapshot}}}"#
+        ));
+        format!("\x1b]777;yinz-agent-theme{suffix};{encoded}\x1b\\").into_bytes()
+    };
+    let direct = |resolved: bool| {
+        let mut snapshot = AgentThemeSnapshot::pending("codex");
+        snapshot.availability = Availability::Available;
+        snapshot.theme = "direct".into();
+        Some(DetectedAgentTheme {
+            launch_id: "detected:next".into(),
+            provider: "codex".into(),
+            snapshot: resolved.then_some(snapshot),
+        })
+    };
+    for pause in [false, true] {
+        for forward in [false, true] {
+            for early in [false, true] {
+                let mut tab = tab_with_prompt_history();
+                let rx = install_pty_writer_capture(&mut tab);
+                tab.handle_pty_bytes(QUEUE_TERMINAL, marker("", managed))
+                    .unwrap();
+                tab.scroll_active_terminal_up(QUEUE_CLIENT);
+                if pause {
+                    tab.handle_pty_bytes(QUEUE_TERMINAL, marker("-pause", managed))
+                        .unwrap();
+                }
+                tab.handle_pty_bytes(QUEUE_TERMINAL, marker("", "null"))
+                    .unwrap();
+                if forward {
+                    tab.handle_pty_bytes(QUEUE_TERMINAL, b"\x1b[?996n".to_vec())
+                        .unwrap();
+                }
+                tab.handle_pty_bytes(QUEUE_TERMINAL, b"\r\n\x1b[32mSHELL\x1b]10;?;?\x07".to_vec())
+                    .unwrap();
+                tab.handle_detected_agent_theme(QUEUE_TERMINAL, direct(false))
+                    .unwrap();
+                tab.handle_pty_bytes(
+                    QUEUE_TERMINAL,
+                    b"\x1b]10;#112233;#445566\x07\x1b]10;?;?\x07EARLY".to_vec(),
+                )
+                .unwrap();
+                if early {
+                    tab.handle_detected_agent_theme(QUEUE_TERMINAL, direct(true))
+                        .unwrap();
+                }
+                assert_queued(&tab, "before replay");
+                assert!(tab
+                    .get_dump_terminal_screen(QUEUE_PANE, true)
+                    .unwrap()
+                    .contains("SHELLEARLY"));
+                tab.scroll_active_terminal_to_bottom(QUEUE_CLIENT).unwrap();
+                if forward {
+                    assert!(tab.get_terminal(QUEUE_PANE).unwrap().is_forward_paused());
+                    tab.resume_pane_after_forward(QUEUE_TERMINAL, vec![])
+                        .unwrap();
+                }
+                if !early {
+                    tab.handle_detected_agent_theme(QUEUE_TERMINAL, direct(true))
+                        .unwrap();
+                }
+                tab.handle_pty_bytes(QUEUE_TERMINAL, b"LATE".to_vec())
+                    .unwrap();
+                let (text, handoff) = tab
+                    .get_terminal(QUEUE_PANE)
+                    .unwrap()
+                    .serialize_handoff(None, 100_000)
+                    .unwrap();
+                let handoff = handoff.unwrap();
+                let active = handoff.active.unwrap();
+                assert_eq!(active.launch_id, "detected:next");
+                let snapshot = &handoff.snapshots[active.palette];
+                assert_eq!(snapshot.theme, "direct");
+                assert_eq!(
+                    terminal_colors(snapshot),
+                    [(10, Some((17, 34, 51))), (11, Some((68, 85, 102)))]
+                );
+                let palette = |label: &str| {
+                    let offset = text.find(label).unwrap();
+                    handoff
+                        .associations
+                        .iter()
+                        .rev()
+                        .find(|a| a.offset <= offset)
+                        .and_then(|a| a.palette)
+                };
+                assert_eq!(palette("SHELL"), None);
+                assert_eq!(palette("EARLY"), Some(active.palette));
+                assert_eq!(palette("LATE"), Some(active.palette));
+                assert!(drain_pty_writer(&rx).iter().any(|msg| matches!(msg,
+                    PtyWriteInstruction::RetainAgentTheme(_, event) if event.snapshot.as_ref() == Some(snapshot)
+                )));
+
+                tab.scroll_active_terminal_up(QUEUE_CLIENT);
+                tab.handle_pty_bytes(QUEUE_TERMINAL, b"LAST".to_vec())
+                    .unwrap();
+                tab.handle_detected_agent_theme(QUEUE_TERMINAL, None)
+                    .unwrap();
+                tab.handle_detected_agent_theme(QUEUE_TERMINAL, direct(true))
+                    .unwrap();
+                tab.handle_pty_bytes(QUEUE_TERMINAL, b"AFTER".to_vec())
+                    .unwrap();
+                tab.scroll_active_terminal_to_bottom(QUEUE_CLIENT).unwrap();
+                let (_, handoff) = tab
+                    .get_terminal(QUEUE_PANE)
+                    .unwrap()
+                    .serialize_handoff(None, 100_000)
+                    .unwrap();
+                assert!(handoff.unwrap().active.is_none());
+            }
+        }
+    }
+}

@@ -12,9 +12,9 @@ pub struct ParserBoundary {
     // the interrupted command or replay the bytes as ordinary shell output.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) paused_bytes: Vec<u8>,
-    // Only enough to recognize color queries across reads and migration.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    osc_prefix: Vec<u8>,
+    // Reuse the short command prefix buffer for CSI reports and OSC colors.
+    #[serde(rename = "osc_prefix", default, skip_serializing_if = "Vec::is_empty")]
+    command_prefix: Vec<u8>,
 }
 
 #[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
@@ -30,12 +30,43 @@ enum State {
     DcsIntermediate,
     DcsIgnore,
     Dcs,
+    Sixel,
     String,
 }
 
 impl ParserBoundary {
     pub fn is_ground(&self) -> bool {
         matches!(self.state, State::Ground) && self.utf8.is_empty()
+    }
+
+    /// A Kitty upload can contain a full 4096-byte base64 chunk after
+    /// its control fields. Extend the window only for an APC with a payload.
+    pub(super) fn continuation_limit(
+        &self,
+        bytes: &[u8],
+        interceptor: &super::kitty_graphics::KittyApcInterceptor,
+    ) -> usize {
+        const KITTY_CHUNK: usize = 4096;
+        if bytes.len() < MAX_CONTINUATION {
+            return MAX_CONTINUATION;
+        }
+        let start = &bytes[..MAX_CONTINUATION];
+        if let Some(prefix) = interceptor.partial_capture() {
+            if prefix[..prefix.len().min(MAX_CONTINUATION)].contains(&b';') {
+                return KITTY_CHUNK + 2;
+            }
+        } else if !self.is_ground()
+            || !matches!(
+                (interceptor.pending_prefix(), start),
+                (b"\x1b", [b'_', b'G', ..]) | (b"\x1b_", [b'G', ..])
+            )
+        {
+            return MAX_CONTINUATION;
+        }
+        start
+            .iter()
+            .position(|&b| b == b';')
+            .map_or(MAX_CONTINUATION, |i| i + 1 + KITTY_CHUNK + 2)
     }
 
     pub(super) fn continuation(
@@ -54,29 +85,33 @@ impl ParserBoundary {
                     Abandon
                 };
             }
-            return kitty_suffix(bytes, payload.is_empty() || payload.ends_with(b","));
+            return kitty_suffix(bytes, payload);
         }
         // The interceptor can hold either the first ESC or the ESC of ST.
         // Neither byte has reached the VTE boundary tracker yet.
         if !held.is_empty() {
             return match self.state {
-                State::Osc => color_query(&self.osc_prefix, &[held, bytes].concat()),
-                State::Dcs if held == b"\x1b" && bytes.starts_with(b"\\") => Complete,
+                State::Osc => color_query(&self.command_prefix, &[held, bytes].concat()),
+                State::Dcs | State::Sixel if held == b"\x1b" && bytes.starts_with(b"\\") => {
+                    Complete
+                },
                 State::Ground => match [held, bytes].concat().as_slice() {
                     [0x1b, b']', rest @ ..] => color_query(&[], rest),
-                    [0x1b, b'[', rest @ ..] => sgr_suffix(rest),
-                    [0x1b, b'P', rest @ ..] => capability_suffix(rest, b"+q"),
+                    [0x1b, b'[', rest @ ..] => csi_suffix(&[], rest),
+                    [0x1b, b'P', rest @ ..] => dcs_entry(rest),
                     [0x1b, b'_'] => More,
-                    [0x1b, b'_', b'G', rest @ ..] => kitty_suffix(rest, true),
+                    [0x1b, b'_', b'G', rest @ ..] => kitty_suffix(rest, &[]),
                     _ => Abandon,
                 },
                 _ => Abandon,
             };
         }
         match self.state {
-            State::Osc => color_query(&self.osc_prefix, bytes),
-            State::Csi => sgr_suffix(bytes),
-            State::DcsEntry => capability_suffix(bytes, b"+q"),
+            State::Osc => color_query(&self.command_prefix, bytes),
+            State::Csi => csi_suffix(&self.command_prefix, bytes),
+            State::DcsEntry => dcs_entry(bytes),
+            State::DcsParam => sixel_header(bytes),
+            State::Sixel => sixel_suffix(bytes),
             State::DcsIntermediate => capability_suffix(bytes, b"q"),
             State::Dcs if xtgettcap => capability_suffix(bytes, b""),
             State::Dcs => string_suffix(bytes, |_| false),
@@ -121,12 +156,12 @@ impl ParserBoundary {
             return;
         }
         if byte == 0x1b {
-            self.osc_prefix.clear();
+            self.command_prefix.clear();
             self.state = State::Escape;
             return;
         }
         if matches!(byte, 0x18 | 0x1a) {
-            self.osc_prefix.clear();
+            self.command_prefix.clear();
             self.state = State::Ground;
             return;
         }
@@ -140,7 +175,7 @@ impl ParserBoundary {
             State::Escape => match byte {
                 b'[' => State::Csi,
                 b']' => {
-                    self.osc_prefix.clear();
+                    self.command_prefix.clear();
                     State::Osc
                 },
                 b'P' => State::DcsEntry,
@@ -154,28 +189,39 @@ impl ParserBoundary {
                 _ => State::EscapeIntermediate,
             },
             State::Csi => match byte {
-                0x40..=0x7e => State::Ground,
-                _ => State::Csi,
+                0x40..=0x7e => {
+                    self.command_prefix.clear();
+                    State::Ground
+                },
+                _ => {
+                    // A longer prefix cannot be one of the supported reports.
+                    if self.command_prefix.len() <= b"?996".len() {
+                        self.command_prefix.push(byte);
+                    }
+                    State::Csi
+                },
             },
             State::Osc if byte == 7 => {
-                self.osc_prefix.clear();
+                self.command_prefix.clear();
                 State::Ground
             },
             State::Osc => {
-                if self.osc_prefix.len() <= MAX_CONTINUATION {
-                    self.osc_prefix.push(byte);
+                if self.command_prefix.len() <= MAX_CONTINUATION {
+                    self.command_prefix.push(byte);
                 }
                 State::Osc
             },
             State::DcsEntry => match byte {
                 0x20..=0x2f => State::DcsIntermediate,
                 0x30..=0x3f => State::DcsParam,
+                b'q' => State::Sixel,
                 0x40..=0x7e => State::Dcs,
                 _ => State::DcsEntry,
             },
             State::DcsParam => match byte {
                 0x20..=0x2f => State::DcsIntermediate,
                 0x3c..=0x3f => State::DcsIgnore,
+                b'q' => State::Sixel,
                 0x40..=0x7e => State::Dcs,
                 _ => State::DcsParam,
             },
@@ -185,7 +231,8 @@ impl ParserBoundary {
                 _ => State::DcsIntermediate,
             },
             State::DcsIgnore => State::DcsIgnore,
-            State::Dcs if byte == 0x9c => State::Ground,
+            State::Dcs | State::Sixel if byte == 0x9c => State::Ground,
+            State::Sixel => State::Sixel,
             State::Dcs => State::Dcs,
             State::String => State::String,
         };
@@ -194,7 +241,7 @@ impl ParserBoundary {
 
 // PTY bytes carry no writer ID. Only continue recognizable commands, with
 // bounded lookahead, so an open string cannot swallow a subsequent prompt.
-pub(super) const MAX_CONTINUATION: usize = 256;
+const MAX_CONTINUATION: usize = 256;
 
 pub(super) enum Continuation {
     More,
@@ -203,15 +250,48 @@ pub(super) enum Continuation {
     Abandon,
 }
 
-fn sgr_suffix(bytes: &[u8]) -> Continuation {
-    match bytes
+fn csi_suffix(prefix: &[u8], bytes: &[u8]) -> Continuation {
+    let n = bytes
         .iter()
-        .find(|&&b| !matches!(b, b'0'..=b'9' | b';' | b':'))
-    {
-        None => Continuation::More,
-        Some(b'm') => Continuation::Complete,
+        .take_while(|&&b| matches!(b, b'0'..=b'9' | b';' | b':' | b'?'))
+        .count();
+    let params = [prefix, &bytes[..n]].concat();
+    let report = [b"5".as_slice(), b"6", b"?996"].contains(&params.as_slice());
+    match bytes.get(n) {
+        Some(b'n') if report => Continuation::Complete,
+        Some(b'm') if !params.contains(&b'?') => Continuation::Complete,
+        None if !params.contains(&b'?') || b"?996".starts_with(&params) => Continuation::More,
         _ => Continuation::Abandon,
     }
+}
+
+fn dcs_entry(bytes: &[u8]) -> Continuation {
+    if bytes.starts_with(b"+") {
+        capability_suffix(bytes, b"+q")
+    } else {
+        sixel_header(bytes)
+    }
+}
+
+fn sixel_header(bytes: &[u8]) -> Continuation {
+    let n = bytes
+        .iter()
+        .take_while(|&&b| b.is_ascii_digit() || b == b';')
+        .count();
+    match &bytes[n..] {
+        [] => Continuation::More,
+        [b'q', payload @ ..] => sixel_suffix(payload),
+        _ => Continuation::Abandon,
+    }
+}
+
+fn sixel_suffix(bytes: &[u8]) -> Continuation {
+    // Require the terminator as well as Sixel data, repeat, raster, color
+    // and cursor commands. A prompt or a fresh escape abandons the image.
+    string_suffix(
+        bytes,
+        |b| matches!(b, b'?'..=b'~' | b'0'..=b'9' | b';' | b'!'..=b'$' | b'-'),
+    )
 }
 
 fn capability_suffix(bytes: &[u8], header: &[u8]) -> Continuation {
@@ -224,22 +304,27 @@ fn capability_suffix(bytes: &[u8], header: &[u8]) -> Continuation {
     }
 }
 
-fn kitty_suffix(bytes: &[u8], at_key: bool) -> Continuation {
+fn kitty_suffix(bytes: &[u8], prefix: &[u8]) -> Continuation {
     // Kitty control keys are one letter followed by '='. Ordinary words
     // following a comma are shell output, even without a trailing space.
-    if at_key
+    if (prefix.is_empty() || prefix.ends_with(b","))
         && let [first, second, ..] = bytes
         && first.is_ascii_alphabetic()
         && *second != b'='
     {
         return Continuation::Abandon;
     }
+    let mut payload = prefix[..prefix.len().min(MAX_CONTINUATION)].contains(&b';');
     string_suffix(bytes, |b| {
-        b.is_ascii_alphanumeric() || b",=;/+-".contains(&b)
+        if payload {
+            return b.is_ascii_alphanumeric() || b"=+/".contains(&b);
+        }
+        payload = b == b';';
+        b.is_ascii_alphanumeric() || b",=;+-".contains(&b)
     })
 }
 
-fn string_suffix(bytes: &[u8], accepts: impl Fn(u8) -> bool) -> Continuation {
+fn string_suffix(bytes: &[u8], mut accepts: impl FnMut(u8) -> bool) -> Continuation {
     let n = bytes.iter().take_while(|&&b| accepts(b)).count();
     match &bytes[n..] {
         [0x1b, b'\\', ..] | [0x9c, ..] => Continuation::Complete,
@@ -274,37 +359,46 @@ fn color_query(prefix: &[u8], bytes: &[u8]) -> Continuation {
             };
         }
     }
-    // OSC 4 accepts multiple index/query pairs in one command.
-    let Some(mut rest) = body.strip_prefix(b"4") else {
-        return Abandon;
-    };
-    loop {
-        if rest.is_empty() {
-            return if terminated { Abandon } else { More };
-        }
-        let Some(index) = rest.strip_prefix(b";") else {
-            return Abandon;
+    // OSC 4 can mix assignments with queries. Check completed pairs
+    // with the same parsers as dispatch_osc, including the last pair at ST.
+    use super::alacritty_functions::{parse_number, xparse_color};
+    let Some(pairs) = body.strip_prefix(b"4;") else {
+        return if !terminated && b"4;".starts_with(&body) {
+            More
+        } else {
+            Abandon
         };
-        if index.is_empty() && !terminated {
+    };
+    let mut fields = pairs.split(|&b| b == b';').peekable();
+    while let Some(index) = fields.next() {
+        if fields.peek().is_none() && !terminated && index.is_empty() {
             return More;
         }
-        let digits = index.iter().take_while(|b| b.is_ascii_digit()).count();
-        if super::alacritty_functions::parse_number(&index[..digits]).is_none() {
+        if parse_number(index).is_none() {
             return Abandon;
         }
-        let tail = &index[digits..];
-        let Some(after) = tail.strip_prefix(b";?") else {
-            return if !terminated && b";?".starts_with(tail) {
+        let Some(value) = fields.next() else {
+            return if terminated { Abandon } else { More };
+        };
+        if !terminated && fields.peek().is_none() {
+            return if b"?".starts_with(value)
+                || b"rgb:".starts_with(value)
+                || value
+                    .strip_prefix(b"#")
+                    .is_some_and(|v| v.len() <= 12 && v.iter().all(u8::is_ascii_hexdigit))
+                || value.strip_prefix(b"rgb:").is_some_and(|v| {
+                    v.len() <= 14 && v.iter().all(|b| b.is_ascii_hexdigit() || *b == b'/')
+                }) {
                 More
             } else {
                 Abandon
             };
-        };
-        if after.is_empty() && terminated {
-            return Complete;
         }
-        rest = after;
+        if value != b"?" && xparse_color(value).is_none() {
+            return Abandon;
+        }
     }
+    Complete
 }
 
 #[cfg(test)]

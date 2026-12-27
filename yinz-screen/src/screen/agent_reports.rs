@@ -161,20 +161,9 @@ pub(super) fn apply_detected_agent_theme(
     terminal_id: TerminalId,
     state: Option<yinz_types::agent::theme::DetectedAgentTheme>,
 ) -> Result<bool> {
-    let updates = screen.with_pane(PaneId::Terminal(terminal_id), |pane| {
-        let Some(terminal) = pane.terminal_mut() else {
-            return vec![];
-        };
-        terminal.update_detected_agent_theme(state);
-        terminal.drain_agent_theme_updates()
-    });
-    let Some(updates) = updates else {
+    let Some(tab) = screen.tab_containing_pane_mut(PaneId::Terminal(terminal_id)) else {
         return Ok(false);
     };
-    for event in updates {
-        screen.core.bus.senders.send_to_pty_writer(
-            yinz_bus::pty_writer::PtyWriteInstruction::RetainAgentTheme(terminal_id, event),
-        )?;
-    }
+    tab.handle_detected_agent_theme(terminal_id, state)?;
     Ok(true)
 }

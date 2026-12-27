@@ -67,7 +67,15 @@ impl Tab {
                 PaneId::Terminal(pid) => self.pending_vte_events.get(&pid),
                 PaneId::Plugin(_) => None,
             };
-            let dump = term.full_dump(queued.map_or(&[], Vec::as_slice), ansi);
+            // Dumps preserve application colors and never consume observations.
+            let mut bytes = queued
+                .into_iter()
+                .flatten()
+                .filter_map(|event| match event {
+                    super::TerminalEvent::Bytes(bytes) => Some(bytes.as_slice()),
+                    super::TerminalEvent::Detection(_) => None,
+                });
+            let dump = term.full_dump_from(&mut bytes, ansi);
             (dump.text, Some(dump.line))
         } else if ansi {
             (String::new(), None)

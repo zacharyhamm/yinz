@@ -1794,7 +1794,7 @@ fn deferred_managed_theme_reply_only_repaints_matching_retained_rows() {
 
 #[test]
 fn queued_managed_end_releases_new_direct_theme_even_if_already_resolved() {
-    for resolve_early in [false, true] {
+    for (resolve_early, pause) in [(false, false), (true, false), (false, true), (true, true)] {
         let mut grid = create_grid_with_content("");
         grid.update_theme(style().colors);
         event(&mut grid, "managed", Some(source("claude", Role::Error)));
@@ -1810,8 +1810,16 @@ fn queued_managed_end_releases_new_direct_theme_even_if_already_resolved() {
             restored.restore_migration_state(state).unwrap();
             grid = restored;
         }
-        // Polls run while a scroll queue still holds the managed end.
+        // A foreground poll can arrive before the PTY read with the exit.
         feed_bytes(&mut grid, b"A");
+        if pause {
+            tagged_event(
+                &mut grid,
+                "yinz-agent-theme-pause",
+                "managed",
+                Some(AgentThemeSnapshot::pending("claude")),
+            );
+        }
         event(&mut grid, "stale", None);
         event(&mut grid, "managed", None);
         feed_bytes(&mut grid, b"B");
@@ -1830,10 +1838,18 @@ fn queued_managed_end_releases_new_direct_theme_even_if_already_resolved() {
 
 #[test]
 fn queued_managed_end_does_not_restore_withdrawn_or_replaced_detection() {
-    for withdrawn in [false, true] {
+    for (withdrawn, pause) in [(false, false), (true, false), (false, true), (true, true)] {
         let mut grid = create_grid_with_content("");
         event(&mut grid, "managed", Some(source("claude", Role::Error)));
         grid.update_detected_agent_theme(Some(detected("new", None)));
+        if pause {
+            tagged_event(
+                &mut grid,
+                "yinz-agent-theme-pause",
+                "managed",
+                Some(AgentThemeSnapshot::pending("claude")),
+            );
+        }
         if withdrawn {
             grid.update_detected_agent_theme(None);
         } else {

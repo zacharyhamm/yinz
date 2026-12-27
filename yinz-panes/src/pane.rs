@@ -541,7 +541,14 @@ pub trait TerminalPaneOps: TerminalPaneIo {
     /// bottom. That can be more than the pane has parsed: `queued` is output that is held back
     /// while the pane is scrolled, and the pane itself holds some while it waits for the answer to
     /// a query. The pane stays as it is, and is still to be given `queued`.
-    fn full_dump(&self, queued: &[VteBytes], ansi: bool) -> FullDump;
+    fn full_dump(&self, queued: &[VteBytes], ansi: bool) -> FullDump {
+        self.full_dump_from(&mut queued.iter().map(Vec::as_slice), ansi)
+    }
+    fn full_dump_from<'a>(
+        &'a self,
+        queued: &mut dyn Iterator<Item = &'a [u8]>,
+        ansi: bool,
+    ) -> FullDump;
     fn update_agent_theme_mapping(&mut self, mapping: yinz_types::agent::theme::AgentThemeMapping);
     fn update_terminal_theme(&mut self, theme: Option<yinz_types::style::TerminalTheme>);
     /// The server-owned colors shared applications are told about (OSC 10/11/4).

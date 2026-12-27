@@ -2,6 +2,7 @@
 
 use super::BufferedTabInstruction;
 use super::Tab;
+use super::TerminalEvent;
 use super::MAX_PENDING_VTE_EVENTS;
 use crate::panes::PaneId;
 use crate::plugins::PluginId;
@@ -19,6 +20,7 @@ use std::time::Instant;
 use yinz_panes::pane::AdjustedInput;
 use yinz_panes::resize_pty;
 use yinz_runtime::errors::prelude::*;
+use yinz_types::agent::theme::{DetectedAgentTheme, DETECTED_LAUNCH_PREFIX};
 use yinz_types::data::Event;
 use yinz_types::internal_ids::TerminalId;
 use yinz_types::keys::KeyWithModifier;
@@ -32,35 +34,83 @@ impl Tab {
     }
 
     pub fn handle_pty_bytes(&mut self, pid: TerminalId, bytes: VteBytes) -> Result<()> {
+        self.handle_terminal_event(pid, TerminalEvent::Bytes(bytes))
+    }
+
+    pub fn handle_detected_agent_theme(
+        &mut self,
+        pid: TerminalId,
+        state: Option<DetectedAgentTheme>,
+    ) -> Result<()> {
+        // A managed reply only fills an existing palette. It can repaint
+        // visible rows even while later output waits for the bottom.
+        if state
+            .as_ref()
+            .is_some_and(|s| !s.launch_id.starts_with(DETECTED_LAUNCH_PREFIX))
+        {
+            return self.apply_detected_agent_theme(pid, state);
+        }
+        self.handle_terminal_event(pid, TerminalEvent::Detection(state.map(Box::new)))
+    }
+
+    fn apply_detected_agent_theme(
+        &mut self,
+        pid: TerminalId,
+        state: Option<DetectedAgentTheme>,
+    ) -> Result<()> {
+        if let Some(terminal) = self.get_terminal_mut(PaneId::Terminal(pid)) {
+            terminal.update_detected_agent_theme(state);
+            for event in terminal.drain_agent_theme_updates() {
+                self.senders
+                    .send_to_pty_writer(PtyWriteInstruction::RetainAgentTheme(pid, event))
+                    .context("retain detected agent theme")?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn handle_terminal_event(
+        &mut self,
+        pid: TerminalId,
+        event: TerminalEvent,
+    ) -> Result<()> {
         if self.is_pending {
             self.pending_instructions
-                .push(BufferedTabInstruction::HandlePtyBytes(pid, bytes));
+                .push(BufferedTabInstruction::TerminalEvent(pid, event));
             return Ok(());
         }
-        let err_context = || format!("failed to handle pty bytes from fd {pid}");
         let pane_id = PaneId::Terminal(pid);
-        // A scrolled pane buffers its vte events, so what the user is reading stays put
-        let pane_is_scrolled = self
-            .get_terminal(pane_id)
-            .is_some_and(|term| term.is_scrolled());
-        if pane_is_scrolled {
+        let terminal = self.get_terminal(pane_id);
+        let scrolled = terminal.is_some_and(|term| term.is_scrolled());
+        let waiting = terminal.is_some_and(|term| term.is_forward_paused());
+        // Ordinary bytes can wait inside the pane for a host reply. Once
+        // a detection is queued, later bytes must stay behind it here.
+        let hold = match event {
+            TerminalEvent::Bytes(_) => scrolled,
+            TerminalEvent::Detection(_) => waiting,
+        };
+        if hold || self.pending_vte_events.contains_key(&pid) {
             let pending = self.pending_vte_events.entry(pid).or_default();
-            pending.push(bytes);
-            // Reset scroll - and process all pending events for this pane
-            if pending.len() >= MAX_PENDING_VTE_EVENTS {
+            pending.push(event);
+            if scrolled && pending.len() >= MAX_PENDING_VTE_EVENTS {
                 if let Some(term) = self.get_terminal_mut(pane_id) {
                     term.clear_scroll();
                 }
-                self.process_pending_vte_events(pid)
-                    .with_context(err_context)?;
+            } else if scrolled || waiting {
+                return Ok(());
             }
-            return Ok(());
+            return self.process_pending_vte_events(pid);
         }
-        // Every action that ends the scroll feeds the queue itself, so that it shows at once.
-        // Should one leave it behind, what is queued is still older than these bytes.
-        self.process_pending_vte_events(pid)
-            .with_context(err_context)?;
-        self.process_pty_bytes(pid, bytes).with_context(err_context)
+        self.process_terminal_event(pid, event)
+    }
+
+    fn process_terminal_event(&mut self, pid: TerminalId, event: TerminalEvent) -> Result<()> {
+        match event {
+            TerminalEvent::Bytes(bytes) => self.process_pty_bytes(pid, bytes),
+            TerminalEvent::Detection(state) => {
+                self.apply_detected_agent_theme(pid, state.map(|s| *s))
+            },
+        }
     }
     pub fn remote_pane_ready(&mut self, pid: TerminalId) -> Result<()> {
         // Anything buffered for this pane is loading-screen progress the clear
@@ -123,8 +173,20 @@ impl Tab {
     }
     pub fn process_pending_vte_events(&mut self, pid: TerminalId) -> Result<()> {
         if let Some(vte_events) = self.pending_vte_events.remove(&pid) {
-            for vte_event in vte_events {
-                self.process_pty_bytes(pid, vte_event)
+            let mut events = vte_events.into_iter();
+            while let Some(event) = events.next() {
+                // A query can stop a read midway. The pane must finish
+                // that read before the next foreground observation.
+                if matches!(event, TerminalEvent::Detection(_))
+                    && self
+                        .get_terminal(PaneId::Terminal(pid))
+                        .is_some_and(|t| t.is_forward_paused())
+                {
+                    self.pending_vte_events
+                        .insert(pid, std::iter::once(event).chain(events).collect());
+                    break;
+                }
+                self.process_terminal_event(pid, event)
                     .context("failed to process pending vte events")?;
             }
         }
@@ -232,9 +294,13 @@ impl Tab {
             self.pending_vte_events
                 .entry(pid)
                 .or_default()
-                .insert(0, buffered);
+                .insert(0, TerminalEvent::Bytes(buffered));
         } else if !buffered.is_empty() {
             self.process_pty_bytes(pid, buffered)
+                .with_context(err_context)?;
+        }
+        if !pane_is_scrolled {
+            self.process_pending_vte_events(pid)
                 .with_context(err_context)?;
         }
         Ok(())

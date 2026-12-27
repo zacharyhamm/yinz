@@ -163,7 +163,7 @@ pub struct OverlayTransfer {
     container: crate::panes::OverlayPane,
     suppressed: SuppressedPanes,
     respawns: HashMap<PaneId, (RunCommand, bool)>,
-    pending_output: HashMap<TerminalId, Vec<VteBytes>>,
+    pending_output: HashMap<TerminalId, Vec<TerminalEvent>>,
     waiting_resize: HashSet<TerminalId>,
 }
 impl OverlayTransfer {
@@ -270,10 +270,17 @@ pub enum ExtractedPanePlacement {
     Overlay(OverlayPlacement, OverlayCarry),
 }
 
+// Foreground observations change ownership at a position in the output
+// stream. They must never be encoded as application bytes.
+enum TerminalEvent {
+    Bytes(VteBytes),
+    Detection(Option<Box<yinz_types::agent::theme::DetectedAgentTheme>>),
+}
+
 enum BufferedTabInstruction {
     RequestPaneRedraw(TerminalId),
     SetPaneSelectable(PaneId, bool),
-    HandlePtyBytes(TerminalId, VteBytes),
+    TerminalEvent(TerminalId, TerminalEvent),
     HoldPane(PaneId, Option<i32>, bool, RunCommand), // Option<i32> is the exit status, bool is is_first_run
 }
 
@@ -501,7 +508,7 @@ pub struct Tab {
     cutout_rows: usize,
     /// Clients that may still report a cutout. Until they do, they need the rows the bar has.
     cutouts_awaited: HashSet<ClientId>,
-    pending_vte_events: HashMap<TerminalId, Vec<VteBytes>>,
+    pending_vte_events: HashMap<TerminalId, Vec<TerminalEvent>>,
     /// The pane each client's left-button gesture started in, until that client releases. Keyed
     /// by client so one client's drag can neither move nor end another's. Tests read it through
     /// the `selecting_with_mouse_in_pane` accessor, which only test-support builds compile.
@@ -902,8 +909,8 @@ impl Tab {
                 BufferedTabInstruction::SetPaneSelectable(pane_id, selectable) => {
                     self.set_pane_selectable(pane_id, selectable);
                 },
-                BufferedTabInstruction::HandlePtyBytes(terminal_id, bytes) => {
-                    self.handle_pty_bytes(terminal_id, bytes)?;
+                BufferedTabInstruction::TerminalEvent(terminal_id, event) => {
+                    self.handle_terminal_event(terminal_id, event)?;
                 },
                 BufferedTabInstruction::HoldPane(
                     terminal_id,

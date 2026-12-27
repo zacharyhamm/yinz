@@ -3,7 +3,7 @@
 //! ownership and resolution OSCs in stream order, outside the application parsers.
 use super::Grid;
 use crate::panes::kitty_graphics::KittyApcInterceptor;
-use crate::panes::parser_boundary::{Continuation, ParserBoundary, MAX_CONTINUATION};
+use crate::panes::parser_boundary::{Continuation, ParserBoundary};
 use std::borrow::Cow;
 use yinz_types::agent::theme::{AgentThemeEvent, MAX_SNAPSHOT_BYTES};
 
@@ -209,9 +209,10 @@ impl Grid {
         if boundary.paused_launch.is_none() {
             return (input, false);
         }
-        let lookahead = &input[..input.len().min(MAX_CONTINUATION)];
+        let limit = boundary.continuation_limit(&input, interceptor);
+        let lookahead = &input[..input.len().min(limit)];
         match boundary.continuation(lookahead, interceptor, self.xtgettcap_bytes.is_some()) {
-            Continuation::More if input.len() < MAX_CONTINUATION => {
+            Continuation::More if input.len() < limit => {
                 boundary.paused_bytes = input.into_owned();
                 return (Cow::Borrowed(&[]), false);
             },

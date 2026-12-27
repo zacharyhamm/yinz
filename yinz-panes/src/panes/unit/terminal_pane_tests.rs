@@ -5376,6 +5376,8 @@ fn theme_paused_color_replies_survive_every_query_split() {
         ("11;?", &["11"]),
         ("10;?;?", &["10", "11"]),
         ("4;2;?", &["4;2"]),
+        ("4;5;rgb:ffff/0000/0000;6;rgb:0000/ffff/0000;7;?", &["4;7"]),
+        ("4;5;#123456;5;?", &["4;5"]),
         ("4;12;?;255;?", &["4;12", "4;255"]),
     ] {
         for term in ["\x07", "\x1b\\"] {
@@ -5408,6 +5410,12 @@ fn theme_paused_color_replies_survive_every_query_split() {
                     for (reply, code) in replies.iter().zip(expected) {
                         assert!(reply.starts_with(format!("\x1b]{code};rgb:").as_bytes()));
                         assert!(reply.ends_with(term.as_bytes()));
+                        if body.contains('#') {
+                            assert_eq!(
+                                reply,
+                                format!("\x1b]4;5;rgb:1212/3434/5656{term}").as_bytes()
+                            );
+                        }
                     }
                 }
             }
@@ -5456,6 +5464,8 @@ fn theme_job_markers_protect_the_shell_before_a_paused_job_ends() {
         b"\x1bP+q544e".as_slice(),
         b"\x1bPq#0",
         b"\x1b_Gq=2,a=d,",
+        b"\x1b_Ga=t,f=24,s=8,v=9,i=7;",
+        b"\x1b[?99",
         b"\x1b[31",
         b"\x1b]11;?\x1b",
         b"\x1b]2;title",
@@ -5534,6 +5544,93 @@ fn theme_paused_strings_can_finish_immediately_in_the_background() {
                 assert_eq!(
                     pane.drain_messages_to_pty(),
                     [b"\x1bP0+r544e\x1b\\".to_vec()]
+                );
+            }
+        }
+    }
+}
+
+fn replay_paused_theme_command(
+    command: &[u8],
+    split: usize,
+    size: usize,
+    expected: &str,
+) -> TerminalPane {
+    use JobMarker::*;
+    let stream = [
+        theme_marker("job", Start),
+        b"AGENT".to_vec(),
+        command[..split].to_vec(),
+        theme_marker("job", Pause),
+        command[split..].to_vec(),
+        b"DONE".to_vec(),
+        theme_marker("job", End),
+    ]
+    .concat();
+    let queued: Vec<_> = stream.chunks(size).map(<[u8]>::to_vec).collect();
+    let mut pane = make_pane_for_ingest();
+    let dump = pane.full_dump(&queued, false);
+    assert_eq!(dump.text.trim(), expected, "split {split}, read {size}");
+    for bytes in queued {
+        pane.handle_pty_bytes(bytes);
+    }
+    assert_eq!(pane.full_dump(&[], false), dump);
+    pane
+}
+
+#[test]
+fn theme_paused_csi_reports_dispatch_without_printing_the_suffix() {
+    use crate::host_query::HostQuery;
+    for query in ["\x1b[?996n", "\x1b[6n", "\x1b[5n"] {
+        for split in 1..query.len() {
+            for size in [1, 3, 7, 1024] {
+                let mut pane =
+                    replay_paused_theme_command(query.as_bytes(), split, size, "AGENTDONE");
+                let forwards = pane.drain_forwarded_queries();
+                if query.contains('?') {
+                    assert!(matches!(forwards.as_slice(), [HostQuery::ColorPaletteMode]));
+                    assert!(pane.drain_messages_to_pty().is_empty());
+                    let rest = pane.drain_pending_pty_input();
+                    pane.handle_pty_bytes(rest);
+                } else {
+                    assert!(forwards.is_empty());
+                    let reply = if query.ends_with("6n") {
+                        "\x1b[1;6R"
+                    } else {
+                        "\x1b[0n"
+                    };
+                    assert_eq!(pane.drain_messages_to_pty(), [reply.as_bytes()]);
+                }
+                assert_eq!(pane.grid.dump_screen(false).trim(), "AGENTDONE");
+            }
+        }
+    }
+}
+
+#[test]
+fn theme_paused_sixel_keeps_image_and_cursor_across_every_split() {
+    let command = b"\x1bPq#0;2;100;0;0~~~~\x1b\\";
+    for split in 1..command.len() {
+        for size in [1, 3, 7, 1024] {
+            let mut pane = replay_paused_theme_command(command, split, size, "AGENT\n     DONE");
+            assert_eq!(pane.render(None).unwrap().unwrap().2.len(), 1);
+        }
+    }
+}
+
+#[test]
+fn theme_paused_kitty_upload_keeps_payload_and_acknowledgement() {
+    for (height, width) in [(9, 8), (32, 32)] {
+        let header = format!("\x1b_Ga=t,f=24,s={width},v={height},i=7;");
+        let upload = format!("{header}{}\x1b\\", "A".repeat(width * height * 4));
+        for split in [1, 3, header.len(), header.len() + 17, upload.len() - 1] {
+            for size in [1, 3, 7, upload.len() + 1024] {
+                let mut pane =
+                    replay_paused_theme_command(upload.as_bytes(), split, size, "AGENTDONE");
+                assert_eq!(pane.grid.kitty_commands_handled(), 1);
+                assert_eq!(
+                    pane.drain_messages_to_pty(),
+                    [b"\x1b_Gi=7;OK\x1b\\".to_vec()]
                 );
             }
         }

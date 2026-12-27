@@ -1595,12 +1595,16 @@ impl TerminalPaneOps for TerminalPane {
     fn dump_screen_with_ansi(&self, full: bool, _client_id: Option<ClientId>) -> String {
         self.grid.dump_screen_with_ansi(full)
     }
-    fn full_dump(&self, queued: &[VteBytes], ansi: bool) -> FullDump {
-        if queued.is_empty() && self.pending_pty_input.is_empty() {
+    fn full_dump_from<'a>(
+        &'a self,
+        queued: &mut dyn Iterator<Item = &'a [u8]>,
+        ansi: bool,
+    ) -> FullDump {
+        let mut queued = queued.peekable();
+        if queued.peek().is_none() && self.pending_pty_input.is_empty() {
             return self.grid.full_dump(ansi);
         }
         let (first, second) = self.pending_pty_input.as_slices();
-        let queued = queued.iter().map(Vec::as_slice);
         let output = [self.partial_theme_marker.as_slice(), first, second]
             .into_iter()
             .chain(queued);
