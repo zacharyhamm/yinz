@@ -106,7 +106,7 @@ fn adjust_coordinates_keeps_the_geom_inside_the_viewport(tc: hegel::TestCase) {
 
 #[test]
 fn adjust_coordinates_keeps_panes_visible_at_the_exclusive_edge() {
-    for (x, y, percent) in [(0, 0, true), (10, 4, false), (10, 2, true)] {
+    for (x, y, percent) in [(0, 0, true), (10, 4, false), (10, 2, true), (10, 6, true)] {
         let viewport = Viewport {
             x,
             y,

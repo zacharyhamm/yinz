@@ -3184,9 +3184,9 @@ fn warp_mixed_floating_slots_preserve_repeated_plugin_id_order() {
             HashMap::from([(
                 plugin,
                 vec![
-                    crate::PluginId::new(22),
-                    crate::PluginId::new(21),
                     crate::PluginId::new(20),
+                    crate::PluginId::new(21),
+                    crate::PluginId::new(22),
                 ],
             )]),
             tab_id,

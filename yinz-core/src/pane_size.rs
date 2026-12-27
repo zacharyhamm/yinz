@@ -373,16 +373,25 @@ impl PaneGeom {
         // large
         let max_x = viewport.x.saturating_add(viewport.cols);
         let max_y = viewport.y.saturating_add(viewport.rows);
-        // Move inward before clipping, even when the origin is just inside
-        // an offset viewport. Only oversized panes need to shrink.
-        self.x = self
-            .x
-            .min(max_x.saturating_sub(self.cols.as_usize()))
-            .max(viewport.x);
-        self.y = self
-            .y
-            .min(max_y.saturating_sub(self.rows.as_usize()))
-            .max(viewport.y);
+        // Preserve a fixed anchor and clip the far edge when there is
+        // usable space (e.g. a plugin overlay). Move inward if clipping would
+        // leave only a frame or a sliver. Percentage placements always fit.
+        if matches!(
+            floating_pane_coordinates.x,
+            Some(PercentOrFixed::Percent(_))
+        ) || max_x.saturating_sub(self.x) < MIN_TERMINAL_WIDTH
+        {
+            self.x = self.x.min(max_x.saturating_sub(self.cols.as_usize()));
+        }
+        if matches!(
+            floating_pane_coordinates.y,
+            Some(PercentOrFixed::Percent(_))
+        ) || max_y.saturating_sub(self.y) < MIN_TERMINAL_HEIGHT
+        {
+            self.y = self.y.min(max_y.saturating_sub(self.rows.as_usize()));
+        }
+        self.x = self.x.max(viewport.x);
+        self.y = self.y.max(viewport.y);
         if self.x.saturating_add(self.cols.as_usize()) > max_x {
             self.cols.set_inner(max_x.saturating_sub(self.x));
         }

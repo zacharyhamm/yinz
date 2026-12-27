@@ -70,12 +70,12 @@ fn copy_provenance_survives_wrapping_scrollback_and_reflow() {
         Some("old  \n   \nnew")
     );
 
-    // An implicit gap at a wrap boundary stays interior to the logical line.
+    // Cursor forward stops on the last cell. The gap before it stays interior after wrapping.
     let grid = create_grid_with_size_and_raw(2, 8, b"a\x1b[K\x1b[7Cb  ");
     assert_eq!(
         grid.text_in_range(Position::new(0, 0), Position::new(1, 8))
             .as_deref(),
-        Some("a       b  ")
+        Some("a      b  ")
     );
 }
 
@@ -105,8 +105,8 @@ fn serialization_preserves_copy_whitespace_through_replay_and_resize() {
         (20, "hello\x1b[41m  \x1b[K\x1b[0m", "hello  "),
         (20, "a\x1b[3Cb  ", "a   b  "),
         (20, "界\x1b[3Cb  ", "界   b  "),
-        (8, "a\x1b[K\x1b[7Cb  ", "a       b  "),
-        (8, "1234567\x1b[K\x1b[C界  ", "1234567 界  "),
+        (8, "a\x1b[K\x1b[7Cb  ", "a      b  "),
+        (8, "1234567\x1b[K\x1b[C界  ", "1234567界  "),
         (
             8,
             "1234567界\x1b[3Cz  \r\nnext\r\nlast",
@@ -116,9 +116,9 @@ fn serialization_preserves_copy_whitespace_through_replay_and_resize() {
         (
             8,
             "a\x1b[K\x1b[7Cb  \r\nnext\r\nlast",
-            "a       b  \nnext\nlast",
+            "a      b  \nnext\nlast",
         ),
-        (1, "x\r\n\x1b[K\x1b[Cy", "x\n y"),
+        (1, "x\r\n\x1b[K\x1b[Cy", "x\ny"),
     ] {
         for scrollback in [false, true] {
             let rows = if scrollback { 2 } else { 8 };

@@ -1827,8 +1827,17 @@ fn disabled_autowrap_erases_at_the_visible_margin() {
 }
 
 #[test]
+fn erase_to_end_of_full_row_preserves_pending_wrap() {
+    for erase in ["K", "0K", "99K", "99J", "3J"] {
+        let mut grid = create_grid_with_size_and_raw(3, 4, b"abcd");
+        feed_bytes(&mut grid, format!("\x1b[{erase}Z").as_bytes());
+        assert_eq!(viewport_texts(&grid), ["abcd", "Z"], "{erase}");
+    }
+}
+
+#[test]
 fn right_margin_edits_use_the_visible_cell_during_pending_wrap() {
-    for edit in ["X", "P", "@", "K", "J"] {
+    for edit in ["X", "P", "@", "J"] {
         let mut grid = create_grid_with_size_and_raw(3, 4, b"abcd\x1b[6n");
         assert_eq!(grid.pending_messages_to_pty, [b"\x1b[1;4R".to_vec()]);
         feed_bytes(&mut grid, "\u{0301}".as_bytes());

@@ -60,7 +60,7 @@ impl Grid {
         let mut params_iter = params.iter();
         // Printing retains the position past the last cell for combining
         // marks. Editing acts on the visible cell and cancels a pending wrap.
-        if matches!(c, 'X' | 'P' | '@' | 'J' | 'K') {
+        if matches!(c, 'X' | 'P' | '@') {
             self.cursor.x = self.cursor_column();
         }
         match c {
@@ -294,6 +294,14 @@ impl Grid {
     fn csi_erase_in_line(&mut self, params: &Params) {
         let mut params_iter = params.iter();
         if let Some(clear_type) = params_iter.next().map(|param| param[0]) {
+            // A full row has no trailing cells to fill. Bar renderers finish
+            // even full-width lines with EL, using the current background.
+            if clear_type == 0 && !self.disable_linewrap && self.cursor.x == self.width {
+                return;
+            }
+            if clear_type <= 2 {
+                self.cursor.x = self.cursor_column();
+            }
             let mut char_to_replace = EMPTY_TERMINAL_CHARACTER;
             if let Some(background_color) = self.cursor.pending_styles.background {
                 char_to_replace
@@ -325,6 +333,9 @@ impl Grid {
                 .update(|styles| styles.background = Some(background_color));
         }
         if let Some(clear_type) = params_iter.next().map(|param| param[0]) {
+            if clear_type <= 2 {
+                self.cursor.x = self.cursor_column();
+            }
             if clear_type == 0 {
                 if (self.cursor.x, self.cursor.y) == (0, 0) {
                     self.note_screen_replaced();

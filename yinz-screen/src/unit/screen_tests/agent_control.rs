@@ -3417,6 +3417,12 @@ fn clear_tracking_is_discarded_on_unrelated_lifecycle_or_cleanup() {
                     },
                     false,
                 );
+                // The new process must enable bracketed paste for itself.
+                screen
+                    .tab_containing_pane_mut(PANE)
+                    .unwrap()
+                    .handle_pty_bytes(TerminalId::new(7), b"\x1b[?2004h".to_vec())
+                    .unwrap();
             },
             "held" => {
                 let tab = screen.tab_containing_pane_mut(PANE).unwrap();

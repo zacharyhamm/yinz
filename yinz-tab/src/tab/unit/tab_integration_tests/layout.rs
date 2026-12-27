@@ -34,7 +34,7 @@ fn initial_contents_reach_tiled_and_floating_terminal_and_plugin_panes() {
             vec![(TerminalId::new(2), None)]
         };
         let plugin_ids = if is_plugin {
-            HashMap::from([(plugin, vec![PluginId::new(2), PluginId::new(1)])])
+            HashMap::from([(plugin, vec![PluginId::new(1), PluginId::new(2)])])
         } else {
             HashMap::new()
         };

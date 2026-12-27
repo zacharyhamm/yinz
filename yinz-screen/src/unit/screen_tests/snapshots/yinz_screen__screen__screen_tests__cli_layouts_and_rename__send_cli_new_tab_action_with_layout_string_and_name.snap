@@ -19,7 +19,7 @@ NewTab(
                     split_size: None,
                     run: Some(
                         Cwd(
-                            "./.",
+                            ".",
                         ),
                     ),
                     borderless: None,
@@ -46,7 +46,7 @@ NewTab(
                     split_size: None,
                     run: Some(
                         Cwd(
-                            "./.",
+                            ".",
                         ),
                     ),
                     borderless: None,
@@ -73,7 +73,7 @@ NewTab(
                     split_size: None,
                     run: Some(
                         Cwd(
-                            "./.",
+                            ".",
                         ),
                     ),
                     borderless: None,

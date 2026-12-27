@@ -2239,7 +2239,11 @@ impl Screen {
             let warp_slots = if self.warp.pending_warp_relationships.contains_key(&tab_id)
                 || self.transfer.migration_tab_pending(tab_id)
             {
-                let mut plugins = new_plugin_ids.clone();
+                // Warp relationships use the host's launch order, just like layout placement.
+                let mut plugins: HashMap<_, _> = new_plugin_ids
+                    .iter()
+                    .map(|(plugin, ids)| (plugin, ids.iter().copied()))
+                    .collect();
                 let mut tiled = new_terminal_ids.iter();
                 let mut floating = new_floating_terminal_ids.iter();
                 let mut slots = vec![];
@@ -2257,7 +2261,7 @@ impl Screen {
                         let id = match run {
                             Some(Run::Plugin(plugin)) => plugins
                                 .get_mut(&plugin)
-                                .and_then(|ids| ids.pop())
+                                .and_then(Iterator::next)
                                 .map(PaneId::Plugin),
                             _ => terminals.next().map(|(id, _)| PaneId::Terminal(*id)),
                         }
@@ -2314,7 +2318,7 @@ impl Screen {
                 new_floating_terminal_ids
                     .retain(|(id, _)| !hidden_ids.contains(&PaneId::Terminal(*id)));
                 for ids in new_plugin_ids.values_mut() {
-                    // Keep pop order for repeated configurations across tiled and floating slots.
+                    // Keep launch order for repeated configurations across tiled and floating slots.
                     ids.retain(|id| !hidden_ids.contains(&PaneId::Plugin(*id)));
                 }
             }
