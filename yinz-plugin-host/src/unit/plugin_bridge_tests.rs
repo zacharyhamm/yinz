@@ -10283,6 +10283,7 @@ fn on_executor<T: Send + 'static>(
 #[test]
 fn v1_an_older_sdk_is_not_sent_actions_that_it_does_not_know() {
     use yinz_types::data::{InputMode, ModeInfo};
+    use yinz_types::geometry::Direction;
     use yinz_types::input::actions::Action;
 
     let confirmed = |action: Action| Action::SkipConfirm {
@@ -10290,30 +10291,33 @@ fn v1_an_older_sdk_is_not_sent_actions_that_it_does_not_know() {
     };
     let actions = [
         Action::Copy,
+        Action::PanPane {
+            direction: Direction::Left,
+        },
         Action::FollowPaneCursor,
         Action::OpenSessions,
         confirmed(Action::Copy),
         confirmed(confirmed(Action::OpenSessions)),
     ];
-    // How many of `actions` the runner knows, by the place in this list: old, 0.1.2, 0.1.3.
-    let received = |knows: [bool; 5]| {
+    let received = |knows: [bool; 6]| {
         let pairs = actions.iter().zip(knows);
         let received = pairs.map(|(action, known)| if known { action } else { &Action::NoOp });
         received.cloned().collect::<Vec<_>>()
     };
-    let old = received([true, false, false, true, false]);
-    let all = received([true; 5]);
+    let old = received([true, false, false, false, true, false]);
+    let all = actions.to_vec();
     for (id, runner, expected) in [
         (1, "yinz-plugin-sdk@0.1.2-alpha.40", old.clone()),
         (2, "yinz-plugin-sdk@unreadable", old),
         (
             3,
             "yinz-plugin-sdk@0.1.2",
-            received([true, true, false, true, false]),
+            received([true, true, true, false, true, false]),
         ),
         (4, "yinz-plugin-sdk@0.1.3", all.clone()),
-        (5, "yinz-plugin-sdk@0.2.0-alpha.1", all.clone()),
-        (6, "another-sdk@0.1.0", all),
+        (5, "yinz-plugin-sdk@0.1.4", all.clone()),
+        (6, "yinz-plugin-sdk@0.2.0-alpha.1", all.clone()),
+        (7, "another-sdk@0.1.0", all),
     ] {
         let mut test = TestBridge::new();
         let client = probe_client();
@@ -10330,10 +10334,13 @@ fn v1_an_older_sdk_is_not_sent_actions_that_it_does_not_know() {
             )]
         };
         let events = |actions: &[Action]| {
-            let mut events = vec![Event::ModeUpdate(ModeInfo {
-                keybinds: keys(actions),
-                ..Default::default()
-            })];
+            let mut events = vec![
+                Event::InitialKeybinds(keys(actions)),
+                Event::ModeUpdate(ModeInfo {
+                    keybinds: keys(actions),
+                    ..Default::default()
+                }),
+            ];
             for action in actions {
                 events.push(Event::UserAction(action.clone(), client, None, None));
                 events.push(Event::ActionComplete(
@@ -10346,6 +10353,12 @@ fn v1_an_older_sdk_is_not_sent_actions_that_it_does_not_know() {
         };
         let sent = events(&actions);
         on_executor(&test, plugin, move |running| {
+            running
+                .env()
+                .subscriptions
+                .lock()
+                .unwrap()
+                .insert(EventType::InitialKeybinds);
             for event in &sent {
                 running.update(event).unwrap();
             }

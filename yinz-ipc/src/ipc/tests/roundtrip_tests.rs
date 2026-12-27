@@ -6603,6 +6603,9 @@ fn legacy_completion_request_does_not_opt_into_progress() {
 #[test]
 fn command_line_options_roundtrip_and_default_to_none() {
     use crate::client_server_contract::client_server_contract::CliAssets as WireCliAssets;
+    // A client advertising session management (field 36) may send no command-line options.
+    let management = WireCliAssets::decode([0xa0, 0x02, 0x01].as_slice()).unwrap();
+    assert_eq!(management.command_line_options, None);
     let options = |theme: &str| Options {
         theme: Some(theme.into()),
         ..Default::default()

@@ -40,7 +40,7 @@ impl Fixture {
         layout: Layout,
     ) -> (Self, DiskConfigObservation) {
         let f = Fixture::new(clients);
-        for name in ["layouts", "other", "config.d"] {
+        for name in ["layouts", "other", "changed", "config.d"] {
             std::fs::create_dir(f.folder(name)).unwrap();
         }
         let mut text = format!(
@@ -109,17 +109,21 @@ impl Fixture {
     }
 }
 
-fn mouse_off() -> Vec<Patch> {
+fn set(path: &[&str], value: serde_json::Value) -> Vec<Patch> {
     vec![Patch {
         reset: false,
-        path: vec!["mouse_mode".into()],
+        path: path.iter().map(|part| part.to_string()).collect(),
         node: Some(Node {
-            name: "mouse_mode".into(),
-            arguments: vec![serde_json::json!(false)],
+            name: path.last().unwrap().to_string(),
+            arguments: vec![value],
             properties: Default::default(),
             children: vec![],
         }),
     }]
+}
+
+fn mouse_off() -> Vec<Patch> {
+    set(&["mouse_mode"], serde_json::json!(false))
 }
 
 fn bind(chord: &str, action: Action) -> Vec<Patch> {
@@ -148,9 +152,14 @@ fn is_loaded(action: &Action) -> bool {
     }
 }
 
-const CHANGES: [&str; 6] = [
+const CHANGES: [&str; 9] = [
     "permanent option",
     "session option",
+    // The editor checks a folder before it takes it. This one has no layouts.
+    "permanent folder",
+    "session folder",
+    // Runners are saved into every copy of the configuration on a path of their own.
+    "permanent runner",
     "permanent binding",
     "session binding",
     "saved rebind",
@@ -160,9 +169,16 @@ const CHANGES: [&str; 6] = [
 /// Make one of `CHANGES`, none of which concerns Alt d.
 fn change(f: &Fixture, name: &str) {
     let rebind = vec![(InputMode::Normal, key("Alt e"), vec![Action::Quit])];
+    let folder = || set(&["layout_dir"], serde_json::json!(f.folder("changed")));
     match name {
         "permanent option" => drop(f.edit(Destination::Permanent, mouse_off())),
         "session option" => drop(f.edit(Destination::Session, mouse_off())),
+        "permanent folder" => drop(f.edit(Destination::Permanent, folder())),
+        "session folder" => drop(f.edit(Destination::Session, folder())),
+        "permanent runner" => {
+            let runner = set(&["plugin_runners", "demo"], serde_json::json!("program"));
+            drop(f.edit(Destination::Permanent, runner));
+        },
         "permanent binding" => {
             drop(f.edit(Destination::Permanent, bind("Alt e", Action::Quit)));
         },
@@ -175,11 +191,20 @@ fn change(f: &Fixture, name: &str) {
         },
         _ => unreachable!(),
     }
-    let config = f.client_config(CLIENT);
-    if name.ends_with("option") {
-        assert_eq!(config.options.mouse_mode, Some(false), "{name}");
-    } else {
-        assert_eq!(f.action(CLIENT, "Alt e"), Action::Quit, "{name}");
+    assert!(has_change(f, name, &f.client_config(CLIENT)), "{name}");
+}
+
+fn has_change(f: &Fixture, name: &str, config: &Config) -> bool {
+    match name {
+        "permanent option" | "session option" => config.options.mouse_mode == Some(false),
+        "permanent folder" | "session folder" => {
+            config.options.layout_dir == Some(f.folder("changed"))
+        },
+        "permanent runner" => config
+            .plugin_runners
+            .get("demo")
+            .is_some_and(|runner| runner.program == "program"),
+        _ => bound(&config.keybinds, InputMode::Normal, "Alt e") == Some(vec![Action::Quit]),
     }
 }
 
@@ -196,9 +221,9 @@ fn check_changes(action: &str, layout: Layout) {
         };
         let on_disk = bound(&f.reload().keybinds, InputMode::Normal, "Alt d").unwrap();
         let snapshot = || f.with(|s| s.configuration_editor(None));
-        assert_eq!(snapshot().is_ok(), has_text(&on_disk[0]), "{context}");
-        if !has_text(&on_disk[0]) {
-            let error = snapshot().unwrap_err();
+        let initial = snapshot();
+        assert_eq!(initial.is_ok(), has_text(&on_disk[0]), "{context}");
+        if let Err(error) = initial {
             assert!(error.contains("cannot be written here"), "{error}");
             if !name.ends_with("rebind") {
                 continue;
@@ -221,13 +246,7 @@ fn check_changes(action: &str, layout: Layout) {
         }
 
         if !name.starts_with("session") {
-            let echo = f.observe_change(seed, |config| {
-                if name.ends_with("option") {
-                    config.options.mouse_mode == Some(false)
-                } else {
-                    bound(&config.keybinds, InputMode::Normal, "Alt e") == Some(vec![Action::Quit])
-                }
-            });
+            let echo = f.observe_change(seed, |config| has_change(&f, name, config));
             f.drain();
             handle_disk_change(&f.session, echo).unwrap();
             let echoes = f.with(|s| s.session_configuration.matched_echoes);
@@ -235,6 +254,9 @@ fn check_changes(action: &str, layout: Layout) {
             assert_eq!(echoes, usize::from(layout != Layout::Returned), "{context}");
             let after = f.action(CLIENT, "Alt d");
             assert_eq!(is_loaded(&after), layout != Layout::Elsewhere, "{context}");
+            if layout != Layout::Returned {
+                assert_eq!(after, before, "{context}");
+            }
         }
         assert_eq!(snapshot().is_ok(), has_text(&on_disk[0]), "{context}");
         let rebind = vec![(InputMode::Normal, key("Alt x"), vec![Action::Quit])];
