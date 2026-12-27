@@ -19,7 +19,8 @@ use yinz_plugin_sdk::{
         data::{ConnectToSession, PaneId, PaneInfo, SessionInfo, SessionListSnapshot, TabInfo},
         internal_ids::{SessionName, TabId, TabPosition},
         session_destination::{
-            Destination, Entry, Inventory, SwitchRequest, SwitchTarget, LOADING, NO_SESSIONS,
+            Bookmark, Destination, Entry, Inventory, SwitchRequest, SwitchTarget, LOADING,
+            NO_SESSIONS,
         },
     },
     Actor, PluginCommand,
@@ -73,6 +74,23 @@ struct Picker {
     registration: String,
     opening: u64,
     kind: Kind,
+    assignment: Option<Assignment>,
+}
+
+#[derive(Clone, Debug)]
+struct Assignment {
+    manager: u64,
+    slot: u8,
+    expected: Option<Bookmark>,
+}
+
+impl Picker {
+    fn title(&self) -> String {
+        match &self.assignment {
+            Some(assignment) => format!("Choose session for bookmark {}", assignment.slot),
+            None => self.kind.title().into(),
+        }
+    }
 }
 
 /// The rows that one list shows: a window into everything that matches its query.
@@ -168,6 +186,7 @@ impl Observation<'_> {
 #[derive(Debug, PartialEq)]
 pub enum Intent {
     AlreadyAttached,
+    AssignBookmark(Bookmark),
     FocusTab(TabId),
     FocusPane(PaneId),
     ServerSwitch(ConnectToSession),
@@ -302,11 +321,22 @@ impl Pickers {
         scope: &Scope,
         kind: Kind,
     ) -> (Source, Option<ScopedCommand>) {
+        self.open_for(actor, scope, kind, None)
+    }
+
+    fn open_for(
+        &mut self,
+        actor: &Actor,
+        scope: &Scope,
+        kind: Kind,
+        assignment: Option<Assignment>,
+    ) -> (Source, Option<ScopedCommand>) {
         let picker = Rc::new(Picker {
             actor: actor.clone(),
             registration: scope.registration.clone(),
             opening: scope.opening,
             kind,
+            assignment,
         });
         let request_id = self.next_request();
         let replaced = self.active.insert(
@@ -425,7 +455,11 @@ impl Pickers {
                         replacement,
                     })
                 });
-                inventory_rows(&active.keep_unanswered(inventory), observation.sessions)
+                inventory_rows(
+                    &active.keep_unanswered(inventory),
+                    observation.sessions,
+                    source.picker.assignment.is_some(),
+                )
             },
             Kind::RemoteHosts => remote_hosts(observation.inventory()?)
                 .into_iter()
@@ -541,7 +575,7 @@ impl Pickers {
         let query = link.query.clone();
         Reply::View {
             view: View::Actions {
-                title: link.picker.kind.title().into(),
+                title: link.picker.title(),
                 description: String::new(),
                 actions: vec![],
                 columns: vec![],
@@ -580,6 +614,11 @@ impl Pickers {
                 machine,
                 legacy,
             } => {
+                if selection.picker.assignment.is_some()
+                    && (*legacy || *machine == Destination::CurrentServer)
+                {
+                    return Err("A bookmark needs a known machine".into());
+                }
                 let intent = resolve_named(
                     observation.inventory()?,
                     observation.sessions,
@@ -587,6 +626,18 @@ impl Pickers {
                     machine,
                     *legacy,
                 );
+                if let Some(assignment) = &selection.picker.assignment
+                    && matches!(
+                        intent,
+                        Ok(Intent::AlreadyAttached | Intent::PrepareCandidate(_))
+                    )
+                {
+                    return Ok(Intent::AssignBookmark(Bookmark {
+                        destination: machine.clone(),
+                        name: target.name.clone(),
+                        slot: assignment.slot,
+                    }));
+                }
                 active.waiting = match &intent {
                     Ok(Intent::DiscoverAgain(message)) => Some(message),
                     Err(message) if message == STILL_LOADING => Some(message),
@@ -904,7 +955,11 @@ fn new_remote_row(host: &str, empty: bool) -> Row {
     }
 }
 
-fn inventory_rows(inventory: &Inventory, snapshot: &SessionListSnapshot) -> Vec<Row> {
+fn inventory_rows(
+    inventory: &Inventory,
+    snapshot: &SessionListSnapshot,
+    assigning: bool,
+) -> Vec<Row> {
     let running: HashSet<_> = inventory
         .entries
         .iter()
@@ -954,7 +1009,7 @@ fn inventory_rows(inventory: &Inventory, snapshot: &SessionListSnapshot) -> Vec<
                     && entry.status == NO_SESSIONS
                     && let Destination::Remote(alias) = &entry.destination
                 {
-                    return Some(new_remote_row(alias, true));
+                    return (!assigning).then(|| new_remote_row(alias, true));
                 }
                 return Some(Row {
                     key: RowKey::Host(machine.clone()),
@@ -968,6 +1023,7 @@ fn inventory_rows(inventory: &Inventory, snapshot: &SessionListSnapshot) -> Vec<
             };
             let slot = shortcut(entry);
             let mut description = match slot {
+                Some(slot) if entry.saved && assigning => format!("{SAVED} · Bookmark {slot}"),
                 Some(slot) if entry.saved => {
                     format!("{SAVED} · Enter to restore · Bookmark {slot}")
                 },

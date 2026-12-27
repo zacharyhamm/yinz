@@ -25,6 +25,7 @@ use super::{
 };
 use anyhow::{anyhow, ensure, Context, Result};
 use std::{
+    collections::HashSet,
     io::{self, Write},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -77,8 +78,64 @@ fn bounded(mut inventory: Inventory) -> Outcome {
         }
         inventory.bookmarks.clear();
     }
+    checked_inventory(inventory)
+}
+
+fn checked_inventory(inventory: Inventory) -> Outcome {
     serde_json::to_writer(Budget(LIMIT), &inventory).map_err(|_| TOO_LARGE.to_owned())?;
     Ok(ClientReply::Inventory(inventory))
+}
+
+/// Keep the last visible availability for each session. The shared slots may
+/// still change while the manager is open in a background attachment.
+pub(super) struct ParkedManager(Vec<Entry>);
+
+impl ParkedManager {
+    pub(super) fn new(mut entries: Vec<Entry>) -> Self {
+        if serde_json::to_writer(Budget(LIMIT), &entries).is_err() {
+            entries.clear();
+        }
+        Self(entries)
+    }
+
+    pub(super) fn poll(
+        &self,
+        machine: Destination,
+        name: &str,
+        bookmarks: Vec<Bookmark>,
+    ) -> Outcome {
+        let entries = bookmarks
+            .iter()
+            .map(|b| {
+                let current = b.destination == machine && b.name == name;
+                let status = if current {
+                    "Current"
+                } else {
+                    self.0
+                        .iter()
+                        .find(|e| {
+                            !e.current
+                                && e.destination == b.destination
+                                && e.name.as_ref() == Some(&b.name)
+                        })
+                        .map_or("Offline", |e| e.status.as_str())
+                };
+                Entry {
+                    destination: b.destination.clone(),
+                    name: Some(b.name.clone()),
+                    status: status.into(),
+                    current,
+                    saved: status == "Saved",
+                }
+            })
+            .collect();
+        checked_inventory(Inventory {
+            current_machine: machine,
+            entries,
+            bookmarks,
+            current_server_only: false,
+        })
+    }
 }
 
 pub(super) fn with_bookmarks(outcome: Outcome, bookmarks: Result<Vec<Bookmark>>) -> Outcome {
@@ -170,6 +227,8 @@ struct Admissions {
 pub(crate) struct Shutdown {
     state: Mutex<Admissions>,
     drained: Condvar,
+    /// Bookmark checks belong to the window, across picker and attachment changes.
+    pub(super) checks_cancelled: AtomicBool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -248,11 +307,19 @@ impl Shutdown {
     fn cancel(&self) {
         if let Some(flag) = lock(&self.state).current.take() {
             flag.store(true, Ordering::Release);
+            self.drained.notify_all();
         }
     }
 
     fn admit(&self, cancelled: &AtomicBool) -> Result<Query<'_>> {
-        let mut state = lock(&self.state);
+        let mut state = self
+            .drained
+            .wait_while(lock(&self.state), |state| {
+                !state.sealed
+                    && !cancelled.load(Ordering::Acquire)
+                    && state.queries >= session_discovery::MAX_CONCURRENT_HOSTS
+            })
+            .unwrap_or_else(|error| error.into_inner());
         anyhow::ensure!(
             !state.sealed && !cancelled.load(Ordering::Acquire),
             "Inventory cancelled"
@@ -261,7 +328,11 @@ impl Shutdown {
         Ok(Query(self))
     }
 
-    fn run_ssh<T>(&self, cancelled: &AtomicBool, query: impl FnOnce() -> Result<T>) -> Result<T> {
+    pub(super) fn run_ssh<T>(
+        &self,
+        cancelled: &AtomicBool,
+        query: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
         let _guard = self.admit(cancelled)?;
         query()
     }
@@ -269,6 +340,8 @@ impl Shutdown {
     pub(crate) fn drain(&self, interrupt_source: bool) {
         let mut state = lock(&self.state);
         state.sealed = true;
+        self.checks_cancelled.store(true, Ordering::Release);
+        self.drained.notify_all();
         if let Some(flag) = state.current.take() {
             flag.store(true, Ordering::Release);
         }
@@ -303,9 +376,7 @@ impl Drop for Query<'_> {
     fn drop(&mut self) {
         let mut state = lock(&self.0.state);
         state.queries -= 1;
-        if state.queries == 0 {
-            self.0.drained.notify_all();
-        }
+        self.0.drained.notify_all();
     }
 }
 
@@ -407,6 +478,9 @@ pub(super) struct Requests {
     pub(super) hooks: Hooks,
     pub(super) shutdown: Arc<Shutdown>,
     current: Option<(String, Slot)>,
+    // Discovery publishes one complete reply per machine, then keeps those rows
+    // in every subsequent snapshot of the same request.
+    observed: HashSet<Destination>,
     pending: Option<Scan>,
     // Set only after the coordinator has dropped Discovery and joined its workers.
     retired: Option<Arc<AtomicBool>>,
@@ -434,6 +508,7 @@ impl Requests {
         self.shutdown.cancel();
         self.pending = None;
         self.current = None;
+        self.observed.clear();
     }
 
     /// Retire the search or the failure that belongs to the request `id`.
@@ -497,6 +572,21 @@ impl Requests {
     pub(super) fn parked_inventory(&self) -> Option<(String, Arc<Outcome>)> {
         let (id, slot) = self.current.as_ref()?;
         Some((id.clone(), lock(slot).clone()))
+    }
+
+    fn observe_inventory(&mut self, inventory: &Inventory, checks: &mut bookmarks::Checks) {
+        checks.observe_running(|bookmark| {
+            !self.observed.contains(&bookmark.destination)
+                && inventory.entries.iter().any(|entry| {
+                    entry.destination == bookmark.destination
+                        && entry.name.as_ref() == Some(&bookmark.name)
+                })
+        });
+        for entry in &inventory.entries {
+            if entry.name.is_some() && !self.observed.contains(&entry.destination) {
+                self.observed.insert(entry.destination.clone());
+            }
+        }
     }
 
     fn inventory(
@@ -579,6 +669,14 @@ impl App {
     ) -> Result<Option<Outcome>> {
         Ok(Some(match request {
             ClientRequest::Inventory(id) => {
+                if self
+                    .requests
+                    .current
+                    .as_ref()
+                    .is_none_or(|(current, _)| *current != id)
+                {
+                    self.request_bookmark_check();
+                }
                 let snapshot = self.requests.inventory(
                     id,
                     &self.inventory_source,
@@ -586,6 +684,10 @@ impl App {
                     &self.inventory_env,
                     &self.wake_reader,
                 );
+                if let Ok(ClientReply::Inventory(inventory)) = &snapshot {
+                    self.requests
+                        .observe_inventory(inventory, &mut self.bookmark_checks);
+                }
                 with_bookmarks(snapshot, self.load_bookmarks())
             },
             ClientRequest::CancelAll => {
@@ -604,22 +706,33 @@ impl App {
             ClientRequest::Switch(SwitchRequest::NewRemote { id, host, name }) => self
                 .prepare_new_remote(id, host, name)
                 .map_err(|error| format!("{error:#}")),
-            ClientRequest::Switch(SwitchRequest::ListBookmarks) => self
+            ClientRequest::Switch(
+                operation @ (SwitchRequest::ListBookmarks | SwitchRequest::ManageBookmarks { .. }),
+            ) => self
                 .load_bookmarks()
                 .map_err(|error| format!("{error:#}"))
                 .and_then(|bookmarks| {
                     let inventory = Inventory {
                         current_machine: self.endpoint.machine(),
-                        entries: Vec::new(),
+                        entries: if let SwitchRequest::ManageBookmarks { refresh } = operation {
+                            if refresh || self.bookmark_checks.needs_refresh(&bookmarks) {
+                                self.request_bookmark_check();
+                            }
+                            self.bookmark_entries(&bookmarks)
+                        } else {
+                            Vec::new()
+                        },
                         bookmarks,
                         current_server_only: false,
                     };
-                    serde_json::to_writer(Budget(LIMIT), &inventory)
-                        .map_err(|_| TOO_LARGE.to_owned())?;
-                    Ok(ClientReply::Inventory(inventory))
+                    checked_inventory(inventory)
                 }),
-            ClientRequest::Switch(SwitchRequest::RemoveBookmark(bookmark)) => self
-                .remove_bookmark(&bookmark)
+            ClientRequest::Switch(
+                operation @ (SwitchRequest::RemoveBookmark(_)
+                | SwitchRequest::AssignBookmark { .. }
+                | SwitchRequest::MoveBookmark { .. }),
+            ) => self
+                .edit_bookmark(operation)
                 .map(|()| ClientReply::Complete)
                 .map_err(|error| format!("{error:#}")),
             ClientRequest::Switch(SwitchRequest::Status(id)) => self.preparation_status(&id),
@@ -765,12 +878,18 @@ impl App {
         if self.resume_parked(&destination, &name, Some(entry))? || self.stop_if_cancelled() {
             return Ok(());
         }
-        match self.open_destination(destination, name.clone(), false) {
+        match self
+            .check_bookmark_host(&destination)
+            .and_then(|()| self.open_destination(destination, name.clone(), false))
+        {
             Ok(mut pending) => {
                 pending.bookmark = true;
                 self.pending_switch = Some(pending);
             },
-            Err(error) => self.show_bookmark_failure(&name, &error),
+            Err(error) => {
+                self.request_bookmark_check();
+                self.show_bookmark_failure(&name, &error);
+            },
         }
         Ok(())
     }
@@ -1086,9 +1205,13 @@ impl App {
                 deadline.is_none_or(|end| Instant::now() < end),
                 "bookmarked session is too busy to resume"
             );
-            if let Some(list) =
-                first.receive_background(pending, &self.paints, self.paths.data_dir(), deadline)?
-            {
+            if let Some(list) = first.receive_background(
+                pending,
+                &self.paints,
+                &self.paths,
+                &mut self.bookmark_renames,
+                deadline,
+            )? {
                 self.retain_bookmarks(&list);
             }
         }

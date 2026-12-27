@@ -178,7 +178,11 @@ pub(crate) fn switch(env: &mut PluginEnv, mut operation: SwitchRequest) -> Resul
             }
             id
         },
-        SwitchRequest::ListBookmarks | SwitchRequest::RemoveBookmark(_) => {
+        SwitchRequest::ListBookmarks
+        | SwitchRequest::RemoveBookmark(_)
+        | SwitchRequest::ManageBookmarks { .. }
+        | SwitchRequest::AssignBookmark { .. }
+        | SwitchRequest::MoveBookmark { .. } => {
             return request(env, ClientRequest::Switch(operation)).map(TypedReply::SessionSwitch);
         },
         SwitchRequest::NewRemote { id, .. }

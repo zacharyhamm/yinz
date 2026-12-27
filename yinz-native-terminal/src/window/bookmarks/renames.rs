@@ -1,0 +1,105 @@
+//! A rename arrives only once. While another writer has the file locked, the
+//! attachment already has its new name but its shortcut still has the old one.
+use super::{load, recovery, store, Bookmark, Destination};
+use std::time::{Duration, Instant};
+use yinz_runtime::RuntimePaths;
+
+const RETRY: Duration = Duration::from_millis(50);
+
+struct Rename {
+    machine: Destination,
+    old: String,
+    new: String,
+}
+
+impl Rename {
+    // Renumbering the shortcut in another window keeps the session identity.
+    fn matches(&self, b: &Bookmark) -> bool {
+        self.machine == b.destination && self.old == b.name
+    }
+
+    fn finished(&self, paths: &RuntimePaths) -> bool {
+        match store::rename(paths, &self.machine, &self.old, &self.new) {
+            Ok(()) => true,
+            Err(error)
+                if matches!(
+                    error.downcast_ref::<std::fs::TryLockError>(),
+                    Some(std::fs::TryLockError::WouldBlock)
+                ) =>
+            {
+                false
+            },
+            Err(error) => {
+                log::warn!("follow session bookmark rename: {error:#}");
+                true
+            },
+        }
+    }
+}
+
+#[derive(Default)]
+pub(in crate::window) struct Renames {
+    pending: Vec<Rename>,
+    pub(super) retry_at: Option<Instant>,
+}
+
+impl Renames {
+    pub(super) fn name<'a>(&'a self, bookmark: &'a Bookmark) -> &'a str {
+        self.pending
+            .iter()
+            .find(|r| r.matches(bookmark))
+            .map_or(&bookmark.name, |r| &r.new)
+    }
+
+    pub(in crate::window) fn follow(
+        &mut self,
+        paths: &RuntimePaths,
+        machine: &Destination,
+        old: &str,
+        new: &str,
+    ) {
+        // A replacement server keeps the original name through an in-place update.
+        if old == new || recovery::retired_name(new) || recovery::retired_name(old) {
+            return;
+        }
+        let Ok(list) = load(paths.data_dir())
+            .inspect_err(|error| log::warn!("read session bookmarks for rename: {error:#}"))
+        else {
+            return;
+        };
+        self.pending.retain(|r| list.iter().any(|b| r.matches(b)));
+        // Follow a chain even when no intermediate name made it to disk.
+        let Some(original) = list
+            .iter()
+            .find(|b| b.destination == *machine && self.name(b) == old)
+        else {
+            return;
+        };
+        self.pending.retain(|r| !r.matches(original));
+        if list
+            .iter()
+            .any(|b| b.destination == *machine && b.name == new)
+        {
+            return;
+        }
+        let rename = Rename {
+            machine: machine.clone(),
+            old: original.name.clone(),
+            new: new.into(),
+        };
+        if !rename.finished(paths) {
+            self.pending.push(rename);
+            self.retry_at.get_or_insert_with(|| Instant::now() + RETRY);
+        }
+    }
+
+    pub(super) fn retry(&mut self, paths: &RuntimePaths, now: Instant) -> bool {
+        if self.retry_at.is_none_or(|at| now < at) {
+            return false;
+        }
+        let before = self.pending.len();
+        self.pending.retain(|r| !r.finished(paths));
+        self.retry_at = (!self.pending.is_empty()).then_some(now + RETRY);
+        self.pending.len() != before
+    }
+}

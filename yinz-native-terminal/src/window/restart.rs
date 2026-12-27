@@ -1427,6 +1427,9 @@ impl App {
     /// take the attachment out of the window. Its forward still has to carry what was written, so
     /// the caller releases both. Without a forward the attachment is dropped, which detaches it.
     pub(super) fn detach_source(&mut self, limit: Instant) -> Option<Departing> {
+        if matches!(self.endpoint, session::Endpoint::Forwarded(_)) {
+            self.bookmark_checks.invalidate_remote();
+        }
         let messages = self.messages.take();
         let sender = self.sender.take();
         let forward = self.prepared.take()?;

@@ -669,8 +669,18 @@ pub(crate) fn list(
     bootstrap: usize,
     recovery: bool,
     dismiss: Option<&str>,
+    check_names: Option<&str>,
 ) -> Result<()> {
     check_versions(client_version, contract, bootstrap)?;
+    if let Some(encoded) = check_names {
+        let names: Vec<String> = serde_json::from_str(encoded).context("decode session names")?;
+        let checks = yinz_client::remote_sessions::check_local_names(paths, &names)?;
+        println!(
+            "{}",
+            serde_json::to_string(&checks).context("encode session checks")?
+        );
+        return Ok(());
+    }
     if let Some(dismiss) = dismiss {
         let candidates =
             serde_json::from_str::<Vec<yinz_runtime::session_recovery::Candidate>>(dismiss)

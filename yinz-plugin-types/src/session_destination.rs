@@ -99,17 +99,41 @@ pub enum SwitchRequest {
     /// Include shortcuts even when the corresponding session cannot be discovered.
     ListBookmarks,
     RemoveBookmark(Bookmark),
+    /// The full list plus one availability entry per bookmark. Only the opening poll
+    /// requests a fresh check. Later polls read the latest results without waiting.
+    ManageBookmarks {
+        refresh: bool,
+    },
+    /// Replace the contents of `bookmark.slot`. None means the slot was empty.
+    AssignBookmark {
+        bookmark: Bookmark,
+        expected: Option<Bookmark>,
+    },
+    /// Move the exact source bookmark, swapping with the expected occupant of `slot`.
+    MoveBookmark {
+        bookmark: Bookmark,
+        slot: u8,
+        expected: Option<Bookmark>,
+    },
     Status(String),
     Commit(String),
     Cancel(String),
 }
 
 impl SwitchRequest {
-    pub fn requires_session_management(&self) -> bool {
+    pub fn requires_bookmark_manager(&self) -> bool {
         matches!(
             self,
-            Self::NewRemote { .. } | Self::ListBookmarks | Self::RemoveBookmark(_)
+            Self::ManageBookmarks { .. } | Self::AssignBookmark { .. } | Self::MoveBookmark { .. }
         )
+    }
+
+    pub fn requires_session_management(&self) -> bool {
+        self.requires_bookmark_manager()
+            || matches!(
+                self,
+                Self::NewRemote { .. } | Self::ListBookmarks | Self::RemoveBookmark(_)
+            )
     }
 }
 

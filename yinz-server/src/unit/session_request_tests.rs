@@ -70,6 +70,57 @@ fn session_requests_reach_only_attached_clients_that_advertise_them() {
 }
 
 #[test]
+fn bookmark_manager_requires_a_newer_client_than_standalone_removal() {
+    use yinz_types::session_destination::SwitchRequest;
+    let state = Arc::new(RwLock::new(SessionState::new()));
+    let client = {
+        let mut state = state.write().unwrap();
+        let client = state.new_client().unwrap();
+        state.attach_interactive(client, true);
+        state.update_client_assets.insert(
+            client,
+            CliAssets {
+                supports_session_management: true,
+                ..Default::default()
+            },
+        );
+        client
+    };
+    let data = Arc::new(RwLock::new(None));
+    let capture = CapturingOs::default();
+    let mut os: Box<dyn ServerOsApi> = Box::new(capture.clone());
+    let mut send = |token: &str, operation| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let request = Request {
+            token: token.into(),
+            request: ClientRequest::Switch(operation),
+        };
+        route_session_request(client, request, tx, &mut os, &state, &data);
+        rx
+    };
+    assert!(send("list", SwitchRequest::ListBookmarks)
+        .try_recv()
+        .is_err());
+    let manager = SwitchRequest::ManageBookmarks { refresh: true };
+    assert!(send("old", manager.clone())
+        .try_recv()
+        .unwrap()
+        .unwrap_err()
+        .contains("Reattach"));
+    state
+        .write()
+        .unwrap()
+        .update_client_assets
+        .get_mut(&client)
+        .unwrap()
+        .supports_bookmark_manager = true;
+    assert!(send("new", manager).try_recv().is_err());
+    let sent = capture.server_to_client_messages.lock();
+    assert_eq!(sent[&client].len(), 2);
+    assert!(matches!(&sent[&client][1], ServerToClientMsg::SessionRequest(r) if r.token == "new"));
+}
+
+#[test]
 fn leaving_or_watching_forgets_session_request_support() {
     let mut state = SessionState::new();
     let client = state.new_client().unwrap();

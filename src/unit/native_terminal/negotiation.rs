@@ -2028,6 +2028,7 @@ fn cli_switch_waits_for_fresh_window_adoption() {
             retains_source_on_switch: true,
             supports_session_requests: true,
             supports_session_management: true,
+            supports_bookmark_manager: true,
             defer_cli_switch: true,
             ..Default::default()
         },

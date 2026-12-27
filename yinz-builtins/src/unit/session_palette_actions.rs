@@ -23,12 +23,13 @@ use yinz_plugin_sdk::{
 const UNAVAILABLE: &str = "Palette callback is no longer available";
 const SHELL: PaneId = PaneId::Terminal(TerminalId::new(4));
 const PLUGIN: PaneId = PaneId::Plugin(PluginId::new(4));
-const ROOTS: [(&str, &str); 19] = [
+const ROOTS: [(&str, &str); 20] = [
     ("switch-session", "Switch session…"),
     ("find-tab", "Find tab…"),
     ("find-pane", "Find pane…"),
     ("new-session", "New session…"),
     ("new-remote-session", "New remote session…"),
+    ("manage-bookmarks", "Manage session bookmarks…"),
     ("remove-bookmark", "Remove bookmark…"),
     ("resurrect", "Resurrect session…"),
     ("rename", "Rename current session…"),
@@ -2268,4 +2269,186 @@ fn callbacks_belong_to_one_client_and_one_opening() {
     t.actor = actor(1);
     t.poll(1);
     t.find(&view, "", switchable());
+}
+
+fn bookmark_actions(title: &str, actions: Vec<Row>) -> Reply {
+    view(View::Actions {
+        title: escape_literal(title),
+        description: String::new(),
+        actions,
+        columns: vec![],
+        source: None,
+        initial_query: String::new(),
+    })
+}
+
+fn back_to_bookmarks(notification: &str) -> Reply {
+    Reply::Return {
+        to: 1,
+        notification: notification.into(),
+        view: None,
+    }
+}
+
+#[test]
+fn bookmark_manager_lists_all_slots_and_assigns_the_current_session_without_switching() {
+    use yinz_plugin_sdk::types::session_destination::Bookmark;
+    let mut t = Test::start();
+    let manager = t.open("manage-bookmarks", "Manage session bookmarks");
+    let mut inventory = places(&SessionListSnapshot::default());
+    let empty = |slot: u8| item(&slot.to_string(), &format!("{slot} · Empty"), "");
+    t.change(
+        SwitchRequest::ManageBookmarks { refresh: true },
+        ClientReply::Inventory(inventory.clone()),
+    );
+    let rows = t.find(&manager, "", (1u8..=9).map(empty).collect());
+    let menu = t.run(
+        &rows,
+        "7",
+        &[],
+        bookmark_actions("Bookmark 7", vec![item("assign", "Assign session…", "")]),
+    );
+    let picker = t.run(
+        &menu,
+        "assign",
+        &[],
+        listing("Choose session for bookmark 7", ""),
+    );
+    let mut places = places(&t.sessions);
+    places.entries.push(Place {
+        destination: Destination::Remote("empty".into()),
+        name: None,
+        status: super::super::NO_SESSIONS.into(),
+        saved: false,
+        current: false,
+    });
+    t.inventory = Some(places);
+    t.poll(1);
+    let rows = t.find(&picker, "", switchable());
+    t.poll(1);
+    let bookmark = Bookmark {
+        destination: Destination::Local,
+        name: "current".into(),
+        slot: 7,
+    };
+    t.change(
+        SwitchRequest::AssignBookmark {
+            bookmark: bookmark.clone(),
+            expected: None,
+        },
+        ClientReply::Complete,
+    );
+    t.run(&rows, "row:1", &[], back_to_bookmarks("Bookmark saved"));
+    inventory.bookmarks.push(bookmark);
+    inventory.entries.push(Place {
+        destination: Destination::Local,
+        name: Some("current".into()),
+        status: "Current".into(),
+        current: true,
+        saved: false,
+    });
+    t.change(
+        SwitchRequest::ManageBookmarks { refresh: false },
+        ClientReply::Inventory(inventory),
+    );
+    t.find(
+        &manager,
+        "7",
+        vec![item("7", "7 · Local / current", "Current")],
+    );
+}
+
+#[test]
+fn bookmark_manager_swaps_offline_targets_and_confirms_removal_before_returning() {
+    use yinz_plugin_sdk::types::session_destination::Bookmark;
+    let mut t = Test::start();
+    let manager = t.open("manage-bookmarks", "Manage session bookmarks");
+    let mut inventory = places(&SessionListSnapshot::default());
+    let remote = Bookmark {
+        destination: Destination::Remote("box".into()),
+        name: "old".into(),
+        slot: 3,
+    };
+    let local = Bookmark {
+        destination: Destination::Local,
+        name: "saved".into(),
+        slot: 8,
+    };
+    inventory.bookmarks = vec![local.clone(), remote.clone()];
+    inventory.entries.push(Place {
+        destination: Destination::Local,
+        name: Some("saved".into()),
+        status: "Saved".into(),
+        current: false,
+        saved: true,
+    });
+    t.change(
+        SwitchRequest::ManageBookmarks { refresh: true },
+        ClientReply::Inventory(inventory.clone()),
+    );
+    let rows = t.find(
+        &manager,
+        "",
+        (1..=9)
+            .map(|slot| match slot {
+                3 => item("3", "3 · box / old", "Offline"),
+                8 => item("8", "8 · Local / saved", "Saved"),
+                _ => item(&slot.to_string(), &format!("{slot} · Empty"), ""),
+            })
+            .collect(),
+    );
+    let actions = |slot| {
+        bookmark_actions(
+            &format!("{slot} · box / old"),
+            vec![
+                item("assign", "Change session…", ""),
+                item("move", "Move to…", ""),
+                item("remove", "Remove…", ""),
+            ],
+        )
+    };
+    let menu = t.run(&rows, "3", &[], actions(3));
+    let slots = (1..=9)
+        .filter(|slot| *slot != 3)
+        .map(|slot| match slot {
+            8 => item("8", "8 · Local / saved", "Swap with bookmark 3"),
+            _ => item(&slot.to_string(), &format!("{slot} · Empty"), ""),
+        })
+        .collect();
+    let moves = t.run(
+        &menu,
+        "move",
+        &[],
+        bookmark_actions("Move bookmark 3 to", slots),
+    );
+    t.change(
+        SwitchRequest::MoveBookmark {
+            bookmark: remote,
+            slot: 8,
+            expected: Some(local),
+        },
+        ClientReply::Complete,
+    );
+    t.run(&moves, "8", &[], back_to_bookmarks("Bookmarks swapped"));
+    inventory.bookmarks[0].slot = 3;
+    inventory.bookmarks[1].slot = 8;
+    let moved = inventory.bookmarks[1].clone();
+    t.change(
+        SwitchRequest::ManageBookmarks { refresh: false },
+        ClientReply::Inventory(inventory),
+    );
+    let rows = t.find(
+        &manager,
+        "offline",
+        vec![item("8", "8 · box / old", "Offline")],
+    );
+    let menu = t.run(&rows, "8", &[], actions(8));
+    let confirm = t.run(
+        &menu,
+        "remove",
+        &[],
+        confirmation(r"Remove bookmark 8 · box \/ old?", "Remove bookmark"),
+    );
+    t.change(SwitchRequest::RemoveBookmark(moved), ClientReply::Complete);
+    t.run(&confirm, "", &[], back_to_bookmarks("Bookmark removed"));
 }

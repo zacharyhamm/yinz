@@ -629,6 +629,9 @@ pub enum Command {
     /// Internal read-only SSH session discovery.
     #[clap(hide = true)]
     RemoteSessions {
+        /// JSON array of exact session names, including saved sessions.
+        #[clap(long, conflicts_with_all = ["recovery", "dismiss_recovery"])]
+        check_names: Option<String>,
         #[clap(long)]
         recovery: bool,
         #[clap(long)]

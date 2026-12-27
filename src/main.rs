@@ -426,6 +426,7 @@ fn main() {
         return;
     }
     if let Some(Command::RemoteSessions {
+        check_names,
         recovery,
         dismiss_recovery,
         client_version,
@@ -440,6 +441,7 @@ fn main() {
             *bootstrap_version,
             *recovery,
             dismiss_recovery.as_deref(),
+            check_names.as_deref(),
         ) {
             eprintln!("Error: {error:#}");
             remote_commands::exit(1);

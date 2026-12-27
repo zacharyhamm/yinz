@@ -337,6 +337,24 @@ fn only_bundled_plugins_can_manage_client_sessions_and_bookmarks() {
     env.builtin_sdk = false;
     for operation in [
         SwitchRequest::ListBookmarks,
+        SwitchRequest::ManageBookmarks { refresh: true },
+        SwitchRequest::AssignBookmark {
+            bookmark: Bookmark {
+                destination: Destination::Local,
+                name: "work".into(),
+                slot: 1,
+            },
+            expected: None,
+        },
+        SwitchRequest::MoveBookmark {
+            bookmark: Bookmark {
+                destination: Destination::Local,
+                name: "work".into(),
+                slot: 1,
+            },
+            slot: 2,
+            expected: None,
+        },
         SwitchRequest::RemoveBookmark(Bookmark {
             destination: Destination::Local,
             name: "work".into(),

@@ -963,10 +963,23 @@ Bookmark a second session the same way, then press **Ctrl+Shift+1** or
 **Ctrl+Shift+2** to jump between them. **Switch session** puts available
 bookmarks first in number order. Type `bookmark` to filter the list.
 
-To clear a shortcut from the command palette, choose **Remove bookmark…**.
-The list shows each bookmark’s number, machine and session, including stopped
-sessions and offline hosts. Select the bookmark and confirm. This releases any
-background attachment in this window and leaves running sessions alone.
+Choose **Manage session bookmarks…** in the command palette to see all nine
+numbers, including empty slots. Each occupied slot shows its machine, session
+and status. Choose a number to edit it.
+
+- **Assign session…** or **Change session…** opens the session picker. You can
+  choose the current session. Choosing a session here saves the shortcut and
+  leaves the window on the session you were using.
+- **Move to…** changes a shortcut’s number. Choosing an occupied number swaps
+  the two shortcuts, even when all nine numbers are in use. Each session can
+  have one shortcut, so use this action to renumber an existing bookmark.
+- **Remove…** asks for confirmation and leaves that number empty.
+
+The manager stays open after each edit. You can move and remove offline
+bookmarks. **Remove bookmark…** in the main palette still offers a direct way
+to clear a shortcut. Reordering keeps background connections open. Removing
+or replacing a bookmark releases its background attachment in this window
+and leaves the session running.
 
 | Shortcut | Action |
 |---|---|
@@ -976,11 +989,27 @@ background attachment in this window and leaves running sessions alone.
 
 Bookmarks keep their numbers across window restarts. Windows sharing the same
 Yinz data directory share `session-bookmarks.json`. Each bookmark identifies
-a session by its name and local machine or SSH alias. After a rename, clear the
-old number and bookmark the new name. A bookmark stores no terminal contents.
+a session by its name and local machine or SSH alias. When a window sees a
+session rename, its bookmark follows the new name if that destination has no
+other bookmark. A bookmark stores no terminal contents.
 If the session has stopped, select its saved entry in **Switch session** and
 press **Enter** to restore it. Only running sessions show a numbered shortcut.
 The number alone never starts a new session.
+
+An interactive window checks bookmarks in the background at startup, when you
+open the manager or **Switch session**, after a failed jump and every 15 minutes
+while focused. It removes a shortcut only after two checks at least five seconds
+apart confirm that the session is neither running nor saved. The window briefly
+shows which shortcuts it removed. Other shortcuts keep their numbers. A session
+that reappears or cannot be checked resets the confirmation. Offline hosts,
+older remotes that cannot check names and unresponsive sessions keep their
+bookmarks.
+
+For a local bookmark, the window records the socket and session-info directories
+when you assign the shortcut. A window can remove it automatically only if
+both directories match. Older shortcuts without this information
+remain usable. Assign the session again to enable automatic cleanup.
+SSH checks use the same environment as a jump to that host.
 
 Once you visit a bookmarked session, the window keeps its client connected
 when you switch away. Returning can show its latest screen immediately, including
@@ -999,6 +1028,10 @@ when this window next reads the shared list successfully. After system sleep,
 the window drops parked SSH forwards and lets QUIC tunnels resume.
 Recording, timed runs or a held mouse button can also require a fresh
 attachment.
+
+If you leave the bookmark manager open in a background session, it reads
+changes to the shared slots but keeps the last visible availability results
+until you return.
 
 A numbered shortcut to a session that stayed connected slides it in from the
 side while the current one slides out: from the right for a higher number, from

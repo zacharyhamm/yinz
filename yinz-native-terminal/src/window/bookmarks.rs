@@ -1,9 +1,9 @@
 //! Numbered sessions belong to the window's user. Only a visited bookmark owns a live reader.
 use super::*;
 use anyhow::ensure;
-use std::path::Path;
-use yinz_client::remote_sessions::{validate_host, validate_name, CONNECT_BUDGET};
-use yinz_types::session_destination::{Bookmark, ClientRequest, Destination, Reply};
+use yinz_client::remote_sessions::CONNECT_BUDGET;
+use yinz_runtime::RuntimePaths;
+use yinz_types::session_destination::{Bookmark, ClientRequest, Destination, Reply, SwitchRequest};
 
 const FILE: &str = "session-bookmarks.json";
 pub(super) const DISMISS_HINT: &str = " · Esc dismisses";
@@ -13,94 +13,13 @@ pub(super) const RESTART_PENDING: &str =
 const INPUT_PENDING: &str =
     "Try switching again after the paste finishes or you finish composing text.";
 
-pub(super) fn load(dir: &Path) -> Result<Vec<Bookmark>> {
-    let bytes = match std::fs::read(dir.join(FILE)) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(error) => return Err(error).context("read session bookmarks"),
-    };
-    let list: Vec<Bookmark> = serde_json::from_slice(&bytes).context("decode session bookmarks")?;
-    let mut slots = HashSet::new();
-    let mut sessions = HashSet::new();
-    for bookmark in &list {
-        validate_name(&bookmark.name)?;
-        match &bookmark.destination {
-            Destination::Remote(host) => validate_host(host)?,
-            Destination::Local => {},
-            Destination::CurrentServer => bail!("A bookmark needs a known machine"),
-        }
-        ensure!(
-            SLOTS.contains(&bookmark.slot)
-                && slots.insert(bookmark.slot)
-                && sessions.insert((&bookmark.destination, &bookmark.name)),
-            "Invalid or duplicate session bookmark"
-        );
-    }
-    Ok(list)
-}
-
-enum Edit<'a> {
-    Toggle(Destination, &'a str),
-    Clear(u8),
-    Remove(&'a Bookmark),
-}
-
-fn edit(dir: &Path, edit: Edit<'_>) -> Result<(Vec<Bookmark>, String)> {
-    std::fs::create_dir_all(dir).context("create session bookmark directory")?;
-    let lock = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(dir.join(".session-bookmarks.lock"))
-        .context("open session bookmark lock")?;
-    lock.try_lock().context("lock session bookmarks")?;
-    let mut list = load(dir)?;
-    let notice = if let Some(index) = list.iter().position(|b| match &edit {
-        Edit::Clear(slot) => b.slot == *slot,
-        Edit::Toggle(machine, name) => b.destination == *machine && b.name == *name,
-        // Another window may have reused this slot since the palette listed it.
-        Edit::Remove(expected) => b == *expected,
-    }) {
-        let old = list.remove(index);
-        format!(
-            "Removed bookmark {} for {} / {}",
-            old.slot,
-            old.destination.label(),
-            old.name
-        )
-    } else {
-        let (machine, name) = match edit {
-            Edit::Toggle(machine, name) => (machine, name),
-            Edit::Clear(_) => bail!("That bookmark is empty"),
-            Edit::Remove(_) => bail!("Bookmark changed. Select it again."),
-        };
-        ensure!(
-            machine != Destination::CurrentServer,
-            "The SSH host of this session is unknown"
-        );
-        validate_name(name)?;
-        let slot = SLOTS
-            .into_iter()
-            .find(|slot| !list.iter().any(|b| b.slot == *slot))
-            .context("All nine bookmarks are in use. Ctrl+Shift+Alt+1–9 clears a slot.")?;
-        list.push(Bookmark {
-            destination: machine,
-            name: name.into(),
-            slot,
-        });
-        format!("Saved bookmark {slot} · Ctrl+Shift+{slot} returns to {name}")
-    };
-    let mut staged = tempfile::NamedTempFile::new_in(dir).context("stage session bookmarks")?;
-    serde_json::to_writer(&mut staged, &list).context("encode session bookmarks")?;
-    staged
-        .as_file()
-        .sync_all()
-        .context("sync session bookmarks")?;
-    staged
-        .persist(dir.join(FILE))
-        .context("save session bookmarks")?;
-    Ok((list, notice))
-}
+mod renames;
+mod store;
+mod verification;
+pub(super) use renames::Renames;
+pub(super) use store::load;
+use store::{edit, Edit};
+pub(super) use verification::Checks;
 
 pub(super) struct Parked {
     pub(super) pending: PendingSwitch,
@@ -119,7 +38,8 @@ impl SwitchFrame {
         &mut self,
         pending: &mut PendingSwitch,
         paints: &Paints,
-        data_dir: &Path,
+        paths: &RuntimePaths,
+        renames: &mut Renames,
         deadline: Option<Instant>,
     ) -> Result<Option<Vec<Bookmark>>> {
         let Some(message) = receive_message(Some(&pending.messages))? else {
@@ -181,21 +101,28 @@ impl SwitchFrame {
             },
             ServerToClientMsg::SessionRequest(request) if !request.token.is_empty() => {
                 // An open picker keeps polling. Freeze its discovery without starting hidden scans.
+                let mut read =
+                    || load(paths.data_dir()).inspect(|list| refreshed = Some(list.clone()));
                 let result = match (&self.origin, request.request) {
                     (FrameOrigin::Live { inventory, .. }, ClientRequest::Inventory(id)) => {
                         inventory
                             .as_ref()
                             .filter(|(current, _)| *current == id)
                             .map(|(_, snapshot)| {
-                                session_requests::with_bookmarks(
-                                    snapshot.as_ref().clone(),
-                                    load(data_dir).inspect(|list| refreshed = Some(list.clone())),
-                                )
+                                session_requests::with_bookmarks(snapshot.as_ref().clone(), read())
                             })
                             .unwrap_or_else(|| {
                                 session_requests::loading(&pending.endpoint().machine())
                             })
                     },
+                    (
+                        FrameOrigin::Live { manager, .. },
+                        ClientRequest::Switch(SwitchRequest::ManageBookmarks { .. }),
+                    ) => read()
+                        .map_err(|error| format!("{error:#}"))
+                        .and_then(|list| {
+                            manager.poll(pending.endpoint().machine(), &pending.destination, list)
+                        }),
                     _ => Err("This session is in the background".into()),
                 };
                 ClientToServerMsg::SessionReply(Reply {
@@ -205,9 +132,17 @@ impl SwitchFrame {
             },
             // The coordinator can skip a departed client, but a connected refusal aborts the update.
             ServerToClientMsg::UpdateRequest(_) => bail!("releasing bookmark for session update"),
-            ServerToClientMsg::RenamedSession { .. } | ServerToClientMsg::Exit { .. } => {
-                bail!("Bookmarked session ended or changed name")
+            ServerToClientMsg::RenamedSession { name } => {
+                renames.follow(
+                    paths,
+                    &pending.endpoint().machine(),
+                    &pending.destination,
+                    name.as_str(),
+                );
+                pending.destination = name.into_string();
+                return load(paths.data_dir()).map(Some);
             },
+            ServerToClientMsg::Exit { .. } => bail!("Bookmarked session ended"),
             // A background session cannot open links, write the clipboard or switch the window.
             _ => return Ok(None),
         };
@@ -233,13 +168,26 @@ impl App {
     }
 
     fn release_parked(&mut self, parked: Parked, deadline: Instant, reserved: usize) {
+        if parked.pending.remote.is_some() {
+            self.bookmark_checks.revoke_ssh();
+        }
         self.retire_updates(parked.pending.id);
         parked.pending.dispose(deadline, reserved);
     }
 
     pub(super) fn retain_bookmarks(&mut self, list: &[Bookmark]) {
+        let remove: Vec<_> = self
+            .parked
+            .iter()
+            .filter(|p| {
+                !list
+                    .iter()
+                    .any(|b| p.matches(&b.destination, self.bookmark_renames.name(b)))
+            })
+            .map(|p| p.pending.id)
+            .collect();
         self.evict_bookmarks(
-            |p| !list.iter().any(|b| p.matches(&b.destination, &b.name)),
+            |p| remove.contains(&p.pending.id),
             Instant::now() + restart::DETACH_WRITE_LIMIT,
             0,
         );
@@ -250,7 +198,7 @@ impl App {
             .inspect_err(|e| log::warn!("loading session bookmarks: {e:#}"))
             .is_ok_and(|list| {
                 list.iter()
-                    .any(|b| b.destination == *machine && b.name == name)
+                    .any(|b| b.destination == *machine && self.bookmark_renames.name(b) == name)
             })
     }
 
@@ -333,12 +281,44 @@ impl App {
         Ok(list)
     }
 
-    pub(super) fn remove_bookmark(&mut self, bookmark: &Bookmark) -> Result<()> {
+    fn parked_host(&self, machine: &Destination) -> bool {
+        self.parked
+            .iter()
+            .any(|p| p.pending.endpoint().machine() == *machine)
+    }
+
+    pub(super) fn check_bookmark_host(&self, machine: &Destination) -> Result<()> {
+        if let Destination::Remote(host) = machine
+            && !self.parked_host(machine)
+        {
+            yinz_client::session_discovery::check_remote(
+                &self.paths,
+                &self.endpoint.machine(),
+                host,
+            )?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn edit_bookmark(&mut self, request: SwitchRequest) -> Result<()> {
         ensure!(
             self.pending_switch.is_none() && self.restart.is_none(),
             "Wait for the session switch or restart to finish"
         );
-        let (list, _) = edit(self.paths.data_dir(), Edit::Remove(bookmark))?;
+        let change = match request {
+            SwitchRequest::RemoveBookmark(ref bookmark) => Edit::Remove(bookmark),
+            SwitchRequest::AssignBookmark { bookmark, expected } => {
+                self.check_bookmark_host(&bookmark.destination)?;
+                Edit::Assign(bookmark, expected)
+            },
+            SwitchRequest::MoveBookmark {
+                bookmark,
+                slot,
+                expected,
+            } => Edit::Move(bookmark, slot, expected),
+            _ => bail!("Expected a bookmark edit"),
+        };
+        let (list, _) = edit(&self.paths, change)?;
         self.retain_bookmarks(&list);
         Ok(())
     }
@@ -375,11 +355,22 @@ impl App {
                 .and_then(|list| {
                     let from = list
                         .iter()
-                        .find(|b| b.destination == machine && b.name == self.session_label())
+                        .find(|b| {
+                            b.destination == machine
+                                && self.bookmark_renames.name(b) == self.session_label()
+                        })
                         .map(|b| b.slot);
                     list.iter()
                         .find(|b| b.slot == slot)
-                        .map(|b| (b.clone(), from))
+                        .map(|b| {
+                            (
+                                Bookmark {
+                                    name: self.bookmark_renames.name(b).to_owned(),
+                                    ..b.clone()
+                                },
+                                from,
+                            )
+                        })
                         .with_context(|| {
                             let hint = match from {
                                 Some(slot) => format!("This session is already bookmark {slot}."),
@@ -392,9 +383,13 @@ impl App {
         } else {
             let change = match slot {
                 Some(slot) => Edit::Clear(slot),
-                None => Edit::Toggle(machine.clone(), self.session_label()),
+                None => Edit::Toggle(
+                    machine.clone(),
+                    self.session_label(),
+                    &self.bookmark_renames,
+                ),
             };
-            edit(self.paths.data_dir(), change).map(|(list, notice)| {
+            edit(&self.paths, change).map(|(list, notice)| {
                 self.retain_bookmarks(&list);
                 self.switch_notice = Some(format!("{notice}{DISMISS_HINT}"));
                 None
@@ -439,7 +434,7 @@ impl App {
         };
         if !list
             .iter()
-            .any(|b| b.destination == machine && b.name == name)
+            .any(|b| b.destination == machine && self.bookmark_renames.name(b) == name)
         {
             return false;
         }
@@ -463,6 +458,7 @@ impl App {
         let Some(messages) = self.messages.take() else {
             return false;
         };
+        let manager = session_requests::ParkedManager::new(self.bookmark_entries(&list));
         let pending = PendingSwitch {
             id: self.connection_id,
             destination: name,
@@ -491,6 +487,7 @@ impl App {
                 prediction: self.prediction.take().map(Box::new),
                 input_ack: None,
                 inventory: self.requests.parked_inventory(),
+                manager,
             },
         });
         self.parked.push(Parked { pending, frame });
@@ -499,6 +496,9 @@ impl App {
 
     pub(super) fn take_parked(&mut self, machine: &Destination, name: &str) -> Option<Parked> {
         let index = self.parked.iter().position(|p| p.matches(machine, name))?;
+        if self.parked[index].pending.remote.is_some() {
+            self.bookmark_checks.revoke_ssh();
+        }
         let mut parked = self.parked.swap_remove(index);
         if parked.pending.messages.ended(Duration::ZERO).is_some() {
             self.release_parked(parked, Instant::now() + restart::DETACH_WRITE_LIMIT, 0);
@@ -518,7 +518,13 @@ impl App {
             return false;
         };
         let Parked { pending, frame } = &mut self.parked[index];
-        let received = frame.receive_background(pending, &self.paints, self.paths.data_dir(), None);
+        let received = frame.receive_background(
+            pending,
+            &self.paints,
+            &self.paths,
+            &mut self.bookmark_renames,
+            None,
+        );
         let attention = std::mem::take(&mut pending.attention);
         match received {
             Ok(Some(list)) => self.retain_bookmarks(&list),

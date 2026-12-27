@@ -1184,12 +1184,16 @@ interface ProjectConfig {default_branch: string | null; sections: Record<string,
 
 type SessionDestination = "CurrentServer" | "Local" | {Remote: string};
 interface SessionInventoryEntry {destination: SessionDestination; name: string | null; status: string; current: boolean; saved: boolean;}
-interface SessionInventory {current_machine: SessionDestination; entries: SessionInventoryEntry[]; bookmarks?: {destination: SessionDestination; name: string; slot: number}[]; current_server_only: boolean;}
+interface SessionBookmark {destination: SessionDestination; name: string; slot: number;}
+interface SessionInventory {current_machine: SessionDestination; entries: SessionInventoryEntry[]; bookmarks?: SessionBookmark[]; current_server_only: boolean;}
 interface SessionSwitchTarget {destination: SessionDestination; name: string; saved: boolean;}
 type SessionSwitchRequest = {Prepare: {id: string; target: SessionSwitchTarget}} | {Status: string} | {Commit: string} | {Cancel: string}
   // Bundled plugins only
   | {NewRemote: {id: string; host: string; name: string | null}}
-  | "ListBookmarks" | {RemoveBookmark: {destination: SessionDestination; name: string; slot: number}};
+  | "ListBookmarks" | {RemoveBookmark: SessionBookmark}
+  | {ManageBookmarks: {refresh: boolean}}
+  | {AssignBookmark: {bookmark: SessionBookmark; expected: SessionBookmark | null}}
+  | {MoveBookmark: {bookmark: SessionBookmark; slot: number; expected: SessionBookmark | null}};
 type SessionSwitchReply = "Pending" | "Ready" | "Complete" | {Inventory: SessionInventory};
 
 type DataValue = 'Null' | {Int: Integer} | {Real: number} | {Text: string} | {Bool: boolean} | {Blob: Bytes};
@@ -1546,7 +1550,7 @@ its tag. Stock clients use `"Pending"`, `"Ready"` and `"Complete"` for switches.
 A successful client reply carrying an inventory keeps the `{"Inventory": ...}`
 tag.
 
-The host reserves three operations for bundled plugins and sends them only
+The host reserves session management operations for bundled plugins and sends them only
 to clients advertising `supports_session_management`. `NewRemote` prepares
 a new session on a remembered SSH host and uses the usual status, commit and
 cancel requests. A null name lets the host choose. In a native window,
@@ -1554,6 +1558,17 @@ cancel requests. A null name lets the host choose. In a native window,
 bookmarks, including those for offline machines. `RemoveBookmark` returns
 `"Complete"` only when the slot still holds the specified machine and name
 and the window has saved the change.
+
+The following requests also require `supports_bookmark_manager` on the acting
+native window. `ManageBookmarks` returns all occupied slots and a matching
+availability entry for each machine and name. The opening request sets
+`refresh` to true to start background checks. Polls set it to false.
+`AssignBookmark` replaces the contents of `bookmark.slot`. `MoveBookmark`
+moves the exact source bookmark to `slot`, swapping with its occupant. Both
+requests include the destination slot’s previous contents in `expected`, or
+null for an empty slot. The window checks both sides of a move under the file
+lock and returns `"Complete"` after saving. An intervening edit to either slot
+fails the operation. External plugins have no access to these requests.
 
 #### Confirmed session switches
 

@@ -1003,7 +1003,7 @@ impl App {
     /// The SSH environment and transport for a new connection to `host`. For the window's own host
     /// they are those the window connected with, which its later reconnects and its restart record
     /// use too. For any other they are those its configuration has now.
-    fn settings_for(&self, host: &str) -> crate::RemoteSettings {
+    pub(super) fn settings_for(&self, host: &str) -> crate::RemoteSettings {
         let own = matches!(&self.endpoint,
             session::Endpoint::Forwarded(Some(current)) if current == host);
         self.remote_updates
@@ -1128,16 +1128,18 @@ impl App {
         if let Some(recovery) = &mut self.recovery {
             recovery.typing_lost |= lost;
         }
+        self.bookmark_checks.invalidate_remote();
         self.lost.borrow_mut().take();
         // Retire the reader before releasing the forward. A rename or detach may already
         // be queued when a write fails or the machine wakes from sleep. A queued rename keeps
         // the name it replaced, as a delivered one does, so recovery can tell a retired source.
-        let before = self.args.session_name.clone();
         if let Some(messages) = self.messages.take() {
-            let ended = queued_attachment_end(&messages, &mut self.args.session_name);
-            if self.args.session_name != before {
-                self.capture_pending = None;
-                self.renamed_from = before;
+            let mut renamed = None;
+            let ended = queued_attachment_end(&messages, &mut renamed);
+            if let Some(name) = renamed
+                && self.args.session_name.as_ref() != Some(&name)
+            {
+                self.session_renamed(name);
             }
             if let Some(outcome) = ended {
                 drop(messages);
@@ -1488,17 +1490,28 @@ impl App {
     /// as does a result still on its way after a write on it failed with `error`.
     fn take_failed_switch(&mut self, error: Option<&anyhow::Error>) -> Option<PendingSwitch> {
         let pending = self.pending_switch.as_ref()?;
-        if pending.attempt.is_some()
-            && let Some(outcome) = error
+        if pending.attempt.is_some() {
+            let mut renamed = None;
+            let ended = error
                 .and_then(|error| {
                     closing::end_after_failed_write(&pending.messages, error, |name| {
-                        self.args.session_name = Some(name);
+                        renamed = Some(name);
                     })
                 })
-                .or_else(|| queued_attachment_end(&pending.messages, &mut self.args.session_name))
-        {
-            self.finish_recovery_end(outcome);
-            return None;
+                .or_else(|| queued_attachment_end(&pending.messages, &mut renamed));
+            if let Some(name) = renamed {
+                self.bookmark_renames.follow(
+                    &self.paths,
+                    &pending.endpoint().machine(),
+                    &pending.destination,
+                    &name,
+                );
+                self.args.session_name = Some(name);
+            }
+            if let Some(outcome) = ended {
+                self.finish_recovery_end(outcome);
+                return None;
+            }
         }
         self.retire_updates(pending.id);
         self.pending_switch.take()
@@ -1540,6 +1553,9 @@ impl App {
     /// next status request, any other in a notice.
     fn switch_failed(&mut self, pending: PendingSwitch, error: &anyhow::Error) {
         let label = pending.label();
+        if pending.bookmark {
+            self.request_bookmark_check();
+        }
         match &pending.prepare {
             Some(preparation) => {
                 log::error!("could not prepare a switch to {label}: {error:#}");

@@ -1302,12 +1302,18 @@ fn route_session_request(
             && !state
                 .update_client_assets
                 .get(&client)
-                .is_some_and(|assets| assets.supports_session_management)
+                .is_some_and(|assets| {
+                    assets.supports_session_management
+                        && (!operation.requires_bookmark_manager()
+                            || assets.supports_bookmark_manager)
+                })
         {
-            let _ = reply.send(Err(
+            let message = if operation.requires_bookmark_manager() {
+                "Reattach with a current native Yinz window to manage session bookmarks"
+            } else {
                 "Reattach with a current Yinz client to manage remote sessions and bookmarks"
-                    .into(),
-            ));
+            };
+            let _ = reply.send(Err(message.into()));
             return;
         }
         state

@@ -1,6 +1,8 @@
 //! The palette's actions, lists and forms. Nothing here is cached: callbacks keep names and IDs,
 //! and look them up again when they run.
 
+mod bookmarks;
+
 use super::{
     page_turns, single_line, subsequence, switch, Action, Choice as Row, Intent, Invocation, Kind,
     Observation, Pickers, Position, ScopedCommand, Selection, Source as PickerSource, STALE_PICKER,
@@ -23,7 +25,7 @@ use yinz_plugin_sdk::{
             PaneInfo, Pred, SessionInfo, SessionListSnapshot,
         },
         internal_ids::SessionName,
-        session_destination::{ClientReply, Destination, SwitchRequest},
+        session_destination::{ClientReply, SwitchRequest},
     },
     Capabilities, Error, Host, Plugin, PluginCommand, TypedReply,
 };
@@ -93,7 +95,7 @@ fn root_actions(pickers: &Model) -> Vec<Choice> {
     );
     new_remote.aliases = vec!["create remote session".into()];
     let mut remove_bookmark = action("remove-bookmark", "Remove bookmark…", |_, _| {
-        Ok(list("Remove bookmark", Rc::new(bookmarks)))
+        Ok(list("Remove bookmark", Rc::new(bookmarks::removable)))
     });
     remove_bookmark.aliases = vec!["drop bookmark".into()];
     let updates = [
@@ -122,6 +124,7 @@ fn root_actions(pickers: &Model) -> Vec<Choice> {
         find_pane,
         action("new-session", "New session…", |_, _| new_session()),
         new_remote,
+        bookmarks::manage(pickers),
         remove_bookmark,
         picker("resurrect", "Resurrect session…", Kind::Saved),
         action("rename", "Rename current session…", |host, _| {
@@ -210,7 +213,7 @@ fn open_picker(host: &mut Host<'_>, request: &Request, pickers: &Model, kind: Ki
 }
 
 fn destinations(pickers: &Model, picker: PickerSource, query: &str) -> ActionList {
-    let title = picker.picker.kind.title().into();
+    let title = picker.picker.title();
     let description = match picker.picker.kind {
         Kind::RemoteHosts => {
             "Choose a remembered SSH host. To add one, connect with `yinz attach --remote HOST`."
@@ -341,6 +344,14 @@ fn activate(
         |model, invocation, observation| model.resolve(invocation, selection, observation),
     )?;
     match intent {
+        Intent::AssignBookmark(bookmark) => {
+            let assignment = selection
+                .picker
+                .assignment
+                .as_ref()
+                .ok_or_else(|| message(STALE_PICKER))?;
+            bookmarks::assign(host, assignment, bookmark)
+        },
         Intent::AlreadyAttached => complete("Already attached to this session"),
         Intent::FocusTab(tab) => {
             acknowledge(host, PluginCommand::GoToTabWithId(tab))?;
@@ -483,57 +494,6 @@ fn name_id(name: &SessionName) -> String {
         }
     }
     id
-}
-
-fn bookmarks(host: &mut Host<'_>) -> Result<Vec<Entry>, Error> {
-    let ClientReply::Inventory(mut inventory) = switch::send(host, SwitchRequest::ListBookmarks)?
-    else {
-        return Err(message("Unexpected bookmark list result"));
-    };
-    inventory.bookmarks.sort_by_key(|bookmark| bookmark.slot);
-    let hosts = super::excerpt::excerpts(
-        inventory
-            .bookmarks
-            .iter()
-            .filter_map(|bookmark| {
-                let Destination::Remote(alias) = &bookmark.destination else {
-                    return None;
-                };
-                let host = super::ssh_display_alias(alias);
-                (super::excerpt::cost(host) > super::HOST_COST).then(|| host.to_owned())
-            })
-            .collect(),
-        super::HOST_COST,
-    );
-    Ok(inventory
-        .bookmarks
-        .into_iter()
-        .map(|bookmark| {
-            let machine = match &bookmark.destination {
-                Destination::Remote(alias) => super::ssh_display_alias(alias),
-                other => other.label(),
-            };
-            let slot = bookmark.slot;
-            let full = format!("{slot} · {machine} / {}", bookmark.name);
-            let title = format!("Remove bookmark {}?", escape_literal(&single_line(&full)));
-            let host = hosts.get(machine).map_or(machine, String::as_str);
-            let label = format!("{slot} · {host} / {}", bookmark.name);
-            let mut row = entry(&slot.to_string(), &label, move |_| {
-                let expected = bookmark.clone();
-                let mut form = form(&title, vec![], "Remove bookmark", move |host, _| {
-                    let request = SwitchRequest::RemoveBookmark(expected.clone());
-                    match switch::send(host, request)? {
-                        ClientReply::Complete => complete("Bookmark removed"),
-                        _ => Err(message("Unexpected bookmark removal result")),
-                    }
-                });
-                form.confirmation = true;
-                Ok(Outcome::View(Page::Form(form)))
-            });
-            row.search = full;
-            row
-        })
-        .collect())
 }
 
 fn killable(host: &mut Host<'_>) -> Result<Vec<Entry>, Error> {

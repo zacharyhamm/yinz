@@ -21,6 +21,9 @@ use yinz_types::input::native_terminal::RemoteTransport;
 use yinz_types::session_destination::{ClientReply, ClientRequest, Destination, SwitchRequest};
 use yinz_types::update_client::{NativeClaim, NativeGrant, NATIVE_RESUME_REVISION};
 
+#[path = "bookmarks.rs"]
+mod bookmark_manager;
+
 const CLOSED_BEFORE_USE: &str = "the session closed the connection before the window could use it";
 
 /// The grid and cell every window here last measured.

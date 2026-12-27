@@ -795,6 +795,9 @@ windows, the list also has the running sessions of remembered SSH hosts. See
 [Native terminal](native-terminal.md#configuration-and-input). Selecting a saved session resurrects it.
 In `yinz terminal`, **Ctrl+Shift+B** toggles a bookmark for the current session. The list shows
 [available bookmarks](native-terminal.md#session-bookmarks-and-switching) first in number order.
+**Manage session bookmarks…** shows all nine slots. Choose one to assign or change its
+session, move it to another number, swap it with another bookmark or remove it. Choosing
+a session here keeps you in the current session. Offline shortcuts can be moved or removed.
 **Remove bookmark…** lists every saved shortcut, even for offline hosts.
 Choose a bookmark and confirm to free its number. The session keeps running.
 **Find tab…** and **Find pane…** search all running sessions on the current server.

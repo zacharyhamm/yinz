@@ -1,0 +1,910 @@
+use super::*;
+use std::fs;
+use yinz_types::session_destination::{Bookmark, Inventory};
+
+fn local(slot: u8, name: &str) -> Bookmark {
+    Bookmark {
+        slot,
+        destination: Destination::Local,
+        name: name.into(),
+    }
+}
+
+fn request(source: &mut Source, operation: SwitchRequest) -> Answer {
+    ask(source, ClientRequest::Switch(operation))
+}
+
+fn assign(source: &mut Source, bookmark: Bookmark, expected: Option<Bookmark>) {
+    assert_eq!(
+        request(source, SwitchRequest::AssignBookmark { bookmark, expected }),
+        Ok(ClientReply::Complete)
+    );
+}
+
+fn manager(source: &mut Source, refresh: bool) -> Inventory {
+    let ClientReply::Inventory(inventory) =
+        request(source, SwitchRequest::ManageBookmarks { refresh }).unwrap()
+    else {
+        panic!("expected the manager inventory")
+    };
+    inventory
+}
+
+fn finish_checks(source: &mut Source) {
+    source.pump("bookmark checks", |app| !app.bookmark_checks.checking());
+}
+
+fn list(source: &Source) -> Vec<Bookmark> {
+    let mut list = bookmarks::load(source.app.paths.data_dir()).unwrap();
+    list.sort_by_key(|b| b.slot);
+    list
+}
+
+#[test]
+fn full_list_swaps_atomically_and_stale_windows_cannot_overwrite_either_end() {
+    let mut first = Source::local();
+    let mut second = Source::local();
+    second.app.paths = first.app.paths.clone();
+    let one = local(1, "source");
+    assign(&mut first, one.clone(), None);
+    let stale = manager(&mut second, false).bookmarks.remove(0);
+    let move_to = |slot, expected| SwitchRequest::MoveBookmark {
+        bookmark: stale.clone(),
+        slot,
+        expected,
+    };
+    let replaced = local(1, "replacement");
+    assign(&mut first, replaced.clone(), Some(one.clone()));
+    assert!(request(&mut second, move_to(5, None))
+        .unwrap_err()
+        .contains("changed"));
+    assert!(request(
+        &mut second,
+        SwitchRequest::AssignBookmark {
+            bookmark: local(1, "mine"),
+            expected: Some(one.clone())
+        }
+    )
+    .is_err());
+    assert_eq!(
+        request(
+            &mut first,
+            SwitchRequest::MoveBookmark {
+                bookmark: replaced,
+                slot: 5,
+                expected: None
+            }
+        ),
+        Ok(ClientReply::Complete)
+    );
+    assert_eq!(list(&first), [local(5, "replacement")]);
+    assign(&mut first, one.clone(), None);
+    for slot in (2..=9).filter(|slot| *slot != 5) {
+        assign(&mut first, local(slot, &format!("session-{slot}")), None);
+    }
+    let mut all = list(&first);
+    assert_eq!(all.len(), 9);
+    assert!(request(&mut second, move_to(9, None)).is_err());
+    assert!(request(&mut second, move_to(9, Some(local(9, "wrong")))).is_err());
+    assert!(request(
+        &mut second,
+        SwitchRequest::AssignBookmark {
+            bookmark: local(2, "source"),
+            expected: Some(all[1].clone())
+        }
+    )
+    .is_err());
+    assert_eq!(list(&first), all);
+    assert_eq!(
+        request(&mut first, move_to(9, Some(all[8].clone()))),
+        Ok(ClientReply::Complete)
+    );
+    all.swap(0, 8);
+    all[0].slot = 1;
+    all[8].slot = 9;
+    let mut reopened = Source::local();
+    reopened.app.paths = first.app.paths.clone();
+    assert_eq!(list(&reopened), all);
+    let inventory = poll_picker(&mut reopened);
+    assert_eq!(
+        inventory
+            .bookmarks
+            .iter()
+            .find(|b| b.name == "source")
+            .unwrap()
+            .slot,
+        9
+    );
+    reopened.finish();
+    second.finish();
+    first.finish();
+}
+
+#[test]
+fn moving_and_renaming_a_parked_bookmark_keeps_its_reader_until_replacement() {
+    let (mut source, mut old) = parked_local();
+    let id = source.app.parked[0].pending.id;
+    let stored = list(&source).remove(0);
+    assert_eq!(
+        request(
+            &mut source,
+            SwitchRequest::MoveBookmark {
+                bookmark: stored,
+                slot: 6,
+                expected: None
+            }
+        ),
+        Ok(ClientReply::Complete)
+    );
+    assert_eq!(source.app.parked[0].pending.id, id);
+    old.send(ServerToClientMsg::RenamedSession {
+        name: "renamed".into(),
+    });
+    source.pump("parked rename", |app| app.parked_match("renamed"));
+    let renamed = local(6, "renamed");
+    assert_eq!(list(&source), std::slice::from_ref(&renamed));
+    let next = local(6, "next");
+    assign(&mut source, next, Some(renamed));
+    assert!(source.app.parked.is_empty());
+    assert_eq!(old.recv(), ClientToServerMsg::ClientExited);
+    source
+        .peer
+        .send(ServerToClientMsg::RenamedSession { name: "new".into() });
+    source.pump("active rename", |app| app.session_label() == "new");
+    assert_eq!(list(&source), [local(6, "new")]);
+    assign(&mut source, local(7, "taken"), None);
+    source.peer.send(ServerToClientMsg::RenamedSession {
+        name: "taken".into(),
+    });
+    source.pump("ambiguous rename", |app| app.session_label() == "taken");
+    assert_eq!(list(&source), [local(6, "new"), local(7, "taken")]);
+    source.finish();
+}
+
+fn hold_lock(source: &Source) -> fs::File {
+    let lock = fs::OpenOptions::new()
+        .write(true)
+        .open(source.app.paths.data_dir().join(".session-bookmarks.lock"))
+        .unwrap();
+    lock.try_lock().unwrap();
+    lock
+}
+
+#[test]
+fn active_and_parked_renames_survive_a_busy_lock_and_an_unrelated_edit() {
+    let mut source = local_source();
+    bookmark_key(&mut source, "b");
+    let mut old = move_to_next(&mut source);
+    bookmark_key(&mut source, "b");
+    let lock = hold_lock(&source);
+    source.peer.send(ServerToClientMsg::RenamedSession {
+        name: "visible".into(),
+    });
+    old.send(ServerToClientMsg::RenamedSession {
+        name: "intermediate".into(),
+    });
+    old.send(ServerToClientMsg::RenamedSession {
+        name: "background".into(),
+    });
+    source.pump("both renames", |app| {
+        app.session_label() == "visible" && app.parked_match("background")
+    });
+    source.assert_live();
+    manager(&mut source, true);
+    finish_checks(&mut source);
+    tick(&mut source);
+    assert_eq!(list(&source), [local(1, "source"), local(2, "next")]);
+    assert!(source.app.parked_match("background"));
+    drop(lock);
+    assign(&mut source, local(3, "extra"), None);
+    assert_eq!(
+        request(
+            &mut source,
+            SwitchRequest::MoveBookmark {
+                bookmark: local(1, "source"),
+                slot: 5,
+                expected: None,
+            }
+        ),
+        Ok(ClientReply::Complete)
+    );
+    assert!(source.app.parked_match("background"));
+    tick(&mut source);
+    assert_eq!(
+        list(&source),
+        [
+            local(2, "visible"),
+            local(3, "extra"),
+            local(5, "background")
+        ]
+    );
+    assert!(source.app.parked_match("background"));
+    source.finish();
+}
+
+#[test]
+fn toggling_before_a_rename_retry_removes_the_original_slot() {
+    let mut source = local_source();
+    bookmark_key(&mut source, "b");
+    let lock = hold_lock(&source);
+    source
+        .peer
+        .send(ServerToClientMsg::RenamedSession { name: "new".into() });
+    source.pump("active rename", |app| app.session_label() == "new");
+    let entries = manager(&mut source, true).entries;
+    assert_eq!(entries[0].status, "Current");
+    drop(lock);
+    bookmark_key(&mut source, "b");
+    assert!(list(&source).is_empty());
+    tick(&mut source);
+    assert!(list(&source).is_empty());
+    source.finish();
+}
+
+#[test]
+fn rename_retry_respects_replacements_and_a_newly_occupied_destination() {
+    let mut source = local_source();
+    let mut other = Source::local();
+    other.app.paths = source.app.paths.clone();
+    bookmark_key(&mut source, "b");
+    let mut old = move_to_next(&mut source);
+    bookmark_key(&mut source, "b");
+    let lock = hold_lock(&source);
+    old.send(ServerToClientMsg::RenamedSession {
+        name: "renamed".into(),
+    });
+    source.peer.send(ServerToClientMsg::RenamedSession {
+        name: "taken".into(),
+    });
+    source.pump("pending renames", |app| {
+        app.parked_match("renamed") && app.session_label() == "taken"
+    });
+    drop(lock);
+    assign(&mut other, local(1, "other"), Some(local(1, "source")));
+    assign(&mut other, local(3, "taken"), None);
+    tick(&mut source);
+    assert_eq!(
+        list(&source),
+        [local(1, "other"), local(2, "next"), local(3, "taken")]
+    );
+    assert!(source.app.parked.is_empty());
+    assert_eq!(old.recv(), ClientToServerMsg::ClientExited);
+    source.finish();
+    other.finish();
+}
+
+#[test]
+fn parked_and_prepared_managers_poll_frozen_statuses_and_live_slots_without_scanning() {
+    use yinz_types::session_destination::Request;
+    let mut source = local_source();
+    let mut other = Source::local();
+    other.app.paths = source.app.paths.clone();
+    let _live = LocalSession::start(&source, "live");
+    bookmark_key(&mut source, "b");
+    assign(&mut source, local(3, "live"), None);
+    manager(&mut source, true);
+    finish_checks(&mut source);
+    let mut old = move_to_next(&mut source);
+    let socket = source.app.paths.socket_dir().join("live");
+    fs::rename(&socket, socket.with_file_name("stopped")).unwrap();
+    assign(&mut other, local(8, "extra"), None);
+    let id = source.app.parked[0].pending.id;
+    for prepared in [false, true] {
+        if prepared {
+            prepare_return(&mut source);
+        }
+        let mut ask_hidden = |operation| {
+            old.send(ServerToClientMsg::SessionRequest(Request {
+                token: "poll".into(),
+                request: ClientRequest::Switch(operation),
+            }));
+            while source.wakes.recv_timeout(default_timeout()).unwrap() != id {}
+            deliver_wake(&mut source.app, id);
+            let ClientToServerMsg::SessionReply(reply) = old.recv() else {
+                panic!("missing background reply")
+            };
+            reply.result
+        };
+        let Ok(ClientReply::Inventory(inventory)) =
+            ask_hidden(SwitchRequest::ManageBookmarks { refresh: prepared })
+        else {
+            panic!("hidden manager failed")
+        };
+        assert_eq!(
+            inventory.bookmarks,
+            [local(1, "source"), local(3, "live"), local(8, "extra")]
+        );
+        assert_eq!(inventory.entries[0].status, "Current");
+        assert_eq!(inventory.entries[1].status, "Running");
+        assert_eq!(inventory.entries[2].status, "Offline");
+        assert!(ask_hidden(SwitchRequest::RemoveBookmark(local(8, "extra"))).is_err());
+        assert!(!source.app.bookmark_checks.checking());
+        assert!(source.app.requests.is_idle());
+    }
+    assert_eq!(commit(&mut source, "back"), Ok(ClientReply::Complete));
+    assert_eq!(source.app.session_label(), "source");
+    source.finish();
+    other.finish();
+}
+
+fn seed(source: &Source, entries: &[Bookmark]) {
+    let dir = source.app.paths.data_dir();
+    fs::create_dir_all(dir).unwrap();
+    fs::write(
+        dir.join("session-bookmarks.json"),
+        serde_json::to_vec(entries).unwrap(),
+    )
+    .unwrap();
+}
+
+fn local_source() -> Source {
+    let source = Source::local();
+    fs::create_dir_all(source.app.paths.socket_dir()).unwrap();
+    fs::create_dir_all(source.app.paths.session_info_dir()).unwrap();
+    source
+}
+
+fn tick(source: &mut Source) {
+    source
+        .app
+        .bookmark_tick(source.app.bookmark_wake().unwrap());
+    finish_checks(source);
+}
+
+#[test]
+fn only_the_assigning_socket_and_session_info_roots_can_confirm_local_deletion() {
+    let mut owner = local_source();
+    let mut other = local_source();
+    let paths = owner.app.paths.clone();
+    let other_paths = other.app.paths.clone();
+    assign(&mut owner, local(1, "gone"), None);
+    // Change each root independently while sharing the shortcut file.
+    for foreign in [
+        (*other_paths)
+            .clone()
+            .with_data_dir(paths.data_dir().to_owned())
+            .with_session_info_dir(paths.session_info_dir().to_owned()),
+        (*paths)
+            .clone()
+            .with_session_info_dir(other_paths.session_info_dir().to_owned()),
+    ] {
+        other.app.paths = Arc::new(foreign);
+        manager(&mut other, true);
+        finish_checks(&mut other);
+        assert!(other.app.bookmark_wake().unwrap() > Instant::now() + Duration::from_secs(800));
+        tick(&mut other);
+        assert_eq!(list(&other), [local(1, "gone")]);
+    }
+
+    // A move from another namespace preserves the original authority.
+    assert_eq!(
+        request(
+            &mut other,
+            SwitchRequest::MoveBookmark {
+                bookmark: local(1, "gone"),
+                slot: 2,
+                expected: None,
+            }
+        ),
+        Ok(ClientReply::Complete)
+    );
+    let alias = paths.data_dir().join("info-alias");
+    std::os::unix::fs::symlink(paths.session_info_dir(), &alias).unwrap();
+    owner.app.paths = Arc::new((*paths).clone().with_session_info_dir(alias));
+    manager(&mut owner, true);
+    finish_checks(&mut owner);
+    assert_eq!(list(&owner), [local(2, "gone")]);
+    tick(&mut owner);
+    assert!(list(&owner).is_empty());
+    owner.finish();
+    other.finish();
+}
+
+#[test]
+fn legacy_local_bookmarks_need_reassignment_and_both_roots_must_remain_verifiable() {
+    let mut source = local_source();
+    let old = local(3, "old");
+    seed(&source, std::slice::from_ref(&old));
+    bookmark_key(&mut source, "b");
+    manager(&mut source, true);
+    finish_checks(&mut source);
+    tick(&mut source);
+    assert_eq!(list(&source), [local(1, "source"), old.clone()]);
+    assign(&mut source, old.clone(), Some(old.clone()));
+    manager(&mut source, true);
+    finish_checks(&mut source);
+    let info = source.app.paths.session_info_dir();
+    let hidden = info.with_file_name("hidden");
+    fs::rename(info, &hidden).unwrap();
+    tick(&mut source);
+    assert_eq!(list(&source), [local(1, "source"), old]);
+    fs::rename(hidden, source.app.paths.session_info_dir()).unwrap();
+    manager(&mut source, true);
+    finish_checks(&mut source);
+    tick(&mut source);
+    assert_eq!(list(&source), [local(1, "source")]);
+    source.finish();
+}
+
+#[test]
+fn confirmation_after_an_edit_checks_new_live_sessions_and_restarts_absence_evidence() {
+    let mut source = local_source();
+    let mut other = Source::local();
+    other.app.paths = source.app.paths.clone();
+    assign(&mut source, local(2, "gone"), None);
+    manager(&mut source, true);
+    finish_checks(&mut source);
+    let _live = LocalSession::start(&source, "new");
+    assign(&mut other, local(3, "new"), None);
+    tick(&mut source);
+    let inventory = manager(&mut source, false);
+    assert_eq!(inventory.bookmarks, [local(2, "gone"), local(3, "new")]);
+    assert_eq!(inventory.entries[1].status, "Running");
+    tick(&mut source);
+    assert_eq!(list(&source), [local(3, "new")]);
+    source.finish();
+    other.finish();
+}
+
+#[test]
+fn repeated_picker_polls_do_not_override_a_failed_jump_check() {
+    let mut source = local_source();
+    let _live = LocalSession::start(&source, "short");
+    assign(&mut source, local(2, "short"), None);
+    poll_picker(&mut source);
+    source.pump("switcher discovery", |app| {
+        app.requests
+            .parked_inventory()
+            .is_some_and(|(_, snapshot)| {
+                matches!(snapshot.as_ref(), Ok(ClientReply::Inventory(inventory))
+                if inventory.entries.iter().any(|entry| entry.name.as_deref() == Some("short")))
+            })
+    });
+    poll_picker(&mut source);
+    finish_checks(&mut source);
+    assert_eq!(manager(&mut source, false).entries[0].status, "Running");
+    let socket = source.app.paths.socket_dir().join("short");
+    fs::rename(&socket, socket.with_file_name("departed")).unwrap();
+    bookmark_key(&mut source, "2");
+    source.pump("failed jump", |app| app.switch_notice.is_some());
+    finish_checks(&mut source);
+    let cached = poll_picker(&mut source);
+    assert!(cached
+        .entries
+        .iter()
+        .any(|entry| entry.name.as_deref() == Some("short")));
+    assert_eq!(manager(&mut source, false).entries[0].status, "Offline");
+    tick(&mut source);
+    assert!(list(&source).is_empty());
+    source.finish();
+}
+
+#[test]
+fn a_failed_jump_checks_for_deletion_and_a_new_attachment_resets_the_confirmation() {
+    let mut source = local_source();
+    assign(&mut source, local(1, "source"), None);
+    assign(&mut source, local(2, "next"), None);
+    bookmark_key(&mut source, "2");
+    source.pump("failed bookmark jump", |app| app.switch_notice.is_some());
+    finish_checks(&mut source);
+    let confirm = source.app.bookmark_wake().unwrap();
+    source.assert_unswitched();
+    let _old = move_to_next(&mut source);
+    assert_eq!(source.app.session_label(), "next");
+    assert!(source.app.bookmark_wake().unwrap() > confirm + Duration::from_secs(800));
+    assert_eq!(list(&source), [local(1, "source"), local(2, "next")]);
+    source.finish();
+}
+
+#[test]
+fn opening_the_switcher_starts_checks_and_a_removal_notice_is_visible_after_a_failure() {
+    let mut source = local_source();
+    assign(&mut source, local(8, "gone"), None);
+    assert_eq!(poll_picker(&mut source).bookmarks, [local(8, "gone")]);
+    finish_checks(&mut source);
+    source.app.switch_notice = Some("Still on the source".into());
+    tick(&mut source);
+    assert!(list(&source).is_empty());
+    source.assert_notice("Removed deleted session bookmarks: 8 · Local / gone");
+    source
+        .app
+        .bookmark_tick(source.app.bookmark_wake().unwrap());
+    source.assert_notice("Still on the source");
+    source.finish();
+}
+
+#[test]
+fn startup_and_focused_checks_require_two_absences_and_preserve_saved_and_uncertain_sessions() {
+    let mut source = local_source();
+    let paths = source.app.paths.clone();
+    let _live = LocalSession::start(&source, "live");
+    let _unresponsive =
+        std::os::unix::net::UnixListener::bind(paths.socket_dir().join("busy")).unwrap();
+    fs::write(paths.socket_dir().join("blocked"), "not a socket").unwrap();
+    yinz_runtime::session_checkpoint::write_checkpoint(
+        &paths.session_info_folder(&"saved".into()),
+        "",
+        &("layout {}".into(), Default::default()),
+    )
+    .unwrap();
+    let all = ["source", "live", "gone", "busy", "saved", "blocked"]
+        .into_iter()
+        .zip(1..)
+        .map(|(name, slot)| local(slot, name))
+        .collect::<Vec<_>>();
+    for bookmark in &all {
+        assign(&mut source, bookmark.clone(), None);
+    }
+    let now = Instant::now();
+    source.app.bookmark_tick(now);
+    assert!(source.app.bookmark_checks.checking());
+    source.assert_live();
+    finish_checks(&mut source);
+    let inventory = manager(&mut source, false);
+    assert_eq!(
+        inventory
+            .entries
+            .iter()
+            .map(|e| e.status.as_str())
+            .collect::<Vec<_>>(),
+        ["Current", "Running", "Offline", "Offline", "Saved", "Offline"]
+    );
+    assert_eq!(list(&source), all);
+    let confirm = source.app.bookmark_wake().unwrap();
+    assert!(confirm >= now + Duration::from_secs(5));
+    source.app.bookmark_tick(confirm - Duration::from_millis(1));
+    assert!(!source.app.bookmark_checks.checking());
+    source.app.bookmark_tick(confirm);
+    finish_checks(&mut source);
+    let mut kept = all;
+    kept.remove(2);
+    assert_eq!(list(&source), kept);
+    let (text, expires) = source.app.bookmark_checks.notice.as_ref().unwrap();
+    assert!(text.contains("3 · Local / gone"));
+    source.app.bookmark_tick(*expires);
+    assert!(source.app.bookmark_checks.notice.is_none());
+    assert_eq!(
+        source.app.bookmark_wake(),
+        Some(now + Duration::from_secs(900))
+    );
+    source.app.focused = false;
+    assert_eq!(source.app.bookmark_wake(), None);
+    source.app.bookmark_tick(now + Duration::from_secs(901));
+    assert!(!source.app.bookmark_checks.checking());
+    source.app.focused = true;
+    source.app.bookmark_tick(now + Duration::from_secs(901));
+    assert!(source.app.bookmark_checks.checking());
+    finish_checks(&mut source);
+    source.finish();
+}
+
+fn remote(slot: u8, name: &str) -> Bookmark {
+    Bookmark {
+        destination: Destination::Remote("box".into()),
+        slot,
+        name: name.into(),
+    }
+}
+
+fn stub_checks(source: &mut Source) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    yinz_test_support::write_warm_script(
+        &dir.path().join("ssh"),
+        r#"
+printf '%s\n' "$*" >> "$INPUT/calls"
+if [ -p "$INPUT/started" ]; then
+    echo $$ > "$INPUT/started"
+    exec /bin/cat "$INPUT/held"
+fi
+[ -f "$INPUT/response" ] || exit 255
+exec /bin/cat "$INPUT/response"
+"#,
+    );
+    let path = dir.path().to_str().unwrap().to_string();
+    source.app.inventory_env = Arc::new(yinz_types::envs::EnvironmentVariables::from_data(
+        [("PATH".into(), path.clone()), ("INPUT".into(), path)].into(),
+    ));
+    yinz_runtime::remote_hosts::remember(source.app.paths.cache_dir(), "box").unwrap();
+    dir
+}
+
+fn checks(results: &[(&str, &str)]) -> String {
+    serde_json::json!({
+        "yinz_version": "test", "contract_version": yinz_runtime::consts::CLIENT_SERVER_CONTRACT_VERSION,
+        "bootstrap_version": yinz_runtime::consts::REMOTE_BOOTSTRAP_VERSION, "checks": results
+    }).to_string()
+}
+
+#[test]
+fn verification_uses_retained_ssh_settings_for_the_attached_host_only() {
+    const TEST: &str = "window::tests::session_commit::bookmark_manager::verification_uses_retained_ssh_settings_for_the_attached_host_only";
+    if stub_ssh() {
+        return;
+    }
+    let mut source = Source::on_host(TEST, Mode::Relay, &Replacements::default());
+    let retained = stub_checks(&mut source);
+    source.app.remote_updates = Some(Arc::new(std::sync::OnceLock::from(
+        source.app.remote_settings(),
+    )));
+    let reloaded = stub_checks(&mut source);
+    fs::write(
+        retained.path().join("response"),
+        checks(&[("work", "Running")]),
+    )
+    .unwrap();
+    fs::write(
+        reloaded.path().join("response"),
+        checks(&[("work", "Absent")]),
+    )
+    .unwrap();
+    let same_host = Bookmark {
+        destination: Destination::Remote("host".into()),
+        ..remote(1, "work")
+    };
+    seed(&source, &[same_host.clone(), remote(2, "work")]);
+    manager(&mut source, true);
+    finish_checks(&mut source);
+    let entries = manager(&mut source, false).entries;
+    assert_eq!(entries[0].status, "Running");
+    assert_eq!(entries[1].status, "Offline");
+    tick(&mut source);
+    assert_eq!(list(&source), [same_host]);
+    source.finish();
+}
+
+// Occupy all admissions on the test thread. Only the verification worker waits.
+fn with_ssh_slots_held(source: &mut Source, count: usize, action: impl FnOnce(&mut Source)) {
+    if count == 0 {
+        action(source);
+        return;
+    }
+    let shutdown = source.app.requests.shutdown.clone();
+    shutdown
+        .run_ssh(&shutdown.checks_cancelled, || {
+            with_ssh_slots_held(source, count - 1, action);
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn queued_verification_cannot_use_a_departed_current_or_parked_host() {
+    const TEST: &str = "window::tests::session_commit::bookmark_manager::queued_verification_cannot_use_a_departed_current_or_parked_host";
+    if stub_ssh() {
+        return;
+    }
+    for parked in [false, true] {
+        let mut source = Source::on_host(TEST, Mode::Relay, &Replacements::default());
+        let dir = stub_checks(&mut source);
+        source.app.remote_updates = Some(Arc::new(std::sync::OnceLock::from(
+            source.app.remote_settings(),
+        )));
+        let host = |slot, name| Bookmark {
+            destination: Destination::Remote("host".into()),
+            ..remote(slot, name)
+        };
+        seed(&source, &[host(2, "work")]);
+        if parked {
+            bookmark_key(&mut source, "b");
+        }
+        let mut next = Next::prepare(&mut source, Move::SshToLocal, TEST);
+        source.app.finish_remembering_host();
+        fs::write(source.app.paths.cache_dir().join("remote-hosts.json"), "[]").unwrap();
+        with_ssh_slots_held(
+            &mut source,
+            yinz_client::session_discovery::MAX_CONCURRENT_HOSTS,
+            |source| {
+                if !parked {
+                    manager(source, true);
+                }
+                assert_eq!(commit(source, "a"), Ok(ClientReply::Complete));
+                next.assert_confirmed(MEASURED);
+                let mut old = source.follow(next.peer);
+                if parked {
+                    assert_eq!(old.recv(), ClientToServerMsg::HostTerminalParked);
+                    manager(source, true);
+                    assert_eq!(
+                        request(source, SwitchRequest::RemoveBookmark(host(1, "old"))),
+                        Ok(ClientReply::Complete)
+                    );
+                    assert!(source.app.parked.is_empty());
+                }
+                assert!(source.app.bookmark_checks.checking());
+            },
+        );
+        finish_checks(&mut source);
+        assert!(!dir.path().join("calls").exists());
+        assert_eq!(list(&source), [host(2, "work")]);
+        source.finish();
+    }
+}
+
+#[test]
+fn one_ssh_check_per_remembered_host_preserves_saved_and_forgotten_targets() {
+    let mut source = Source::local();
+    let dir = stub_checks(&mut source);
+    let file = dir.path().join("response");
+    let saved = remote(2, "saved");
+    let forgotten = Bookmark {
+        destination: Destination::Remote("forgotten".into()),
+        ..remote(6, "unknown")
+    };
+    seed(
+        &source,
+        &[remote(1, "gone"), saved.clone(), forgotten.clone()],
+    );
+    fs::write(&file, checks(&[("gone", "Absent"), ("saved", "Saved")])).unwrap();
+    manager(&mut source, true);
+    finish_checks(&mut source);
+    let inventory = manager(&mut source, false);
+    assert_eq!(inventory.entries[1].status, "Saved");
+    assert_eq!(inventory.entries[2].status, "Offline");
+    fs::write(&file, checks(&[("gone", "Absent")])).unwrap();
+    source
+        .app
+        .bookmark_tick(source.app.bookmark_wake().unwrap());
+    finish_checks(&mut source);
+    assert_eq!(list(&source), [saved, forgotten]);
+    assert!(source
+        .app
+        .bookmark_checks
+        .notice
+        .as_ref()
+        .unwrap()
+        .0
+        .contains("1 · box / gone"));
+    let calls = fs::read_to_string(dir.path().join("calls")).unwrap();
+    assert_eq!(calls.lines().count(), 2);
+    assert!(calls
+        .lines()
+        .all(|line| line.contains("--check-names") && !line.contains("forgotten")));
+    assert!(calls.contains(r#"["gone","saved"]"#));
+    source.finish();
+}
+
+#[test]
+fn outage_unsupported_or_recovered_host_resets_the_confirmation() {
+    for reply in [
+        None,
+        Some("{}".into()),
+        Some(checks(&[("work", "Unknown")])),
+        Some(checks(&[("work", "Running")])),
+        Some(checks(&[("work", "Saved")])),
+    ] {
+        let mut source = Source::local();
+        let dir = stub_checks(&mut source);
+        let response = dir.path().join("response");
+        let absent = checks(&[("work", "Absent")]);
+        seed(&source, &[remote(2, "work")]);
+        fs::write(&response, &absent).unwrap();
+        manager(&mut source, true);
+        finish_checks(&mut source);
+        let confirm = source.app.bookmark_wake().unwrap();
+        if let Some(reply) = reply {
+            fs::write(&response, reply).unwrap();
+        } else {
+            fs::rename(&response, dir.path().join("unavailable")).unwrap();
+        }
+        source.app.bookmark_tick(confirm);
+        finish_checks(&mut source);
+        let periodic = source.app.bookmark_wake().unwrap();
+        assert!(periodic > confirm + Duration::from_secs(800));
+        fs::write(&response, &absent).unwrap();
+        source.app.bookmark_tick(periodic);
+        finish_checks(&mut source);
+        assert_eq!(list(&source), [remote(2, "work")]);
+        assert!(source.app.bookmark_wake().unwrap() >= periodic + Duration::from_secs(5));
+        source.finish();
+    }
+}
+
+fn hold_checks(dir: &tempfile::TempDir) -> Receiver<i32> {
+    let started = dir.path().join("started");
+    let held = dir.path().join("held");
+    for pipe in [&started, &held] {
+        nix::unistd::mkfifo(pipe, nix::sys::stat::Mode::S_IRWXU).unwrap();
+    }
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let pid = fs::read_to_string(started).unwrap().trim().parse().unwrap();
+        tx.send(pid).unwrap();
+    });
+    rx
+}
+
+#[test]
+fn refresh_requests_during_an_inconclusive_confirmation_trigger_one_full_check() {
+    let mut source = Source::local();
+    let dir = stub_checks(&mut source);
+    let response = dir.path().join("response");
+    seed(&source, &[remote(1, "missing"), remote(2, "work")]);
+    fs::write(
+        &response,
+        checks(&[("missing", "Absent"), ("work", "Running")]),
+    )
+    .unwrap();
+    manager(&mut source, true);
+    finish_checks(&mut source);
+    let started = hold_checks(&dir);
+    source
+        .app
+        .bookmark_tick(source.app.bookmark_wake().unwrap());
+    started.recv_timeout(default_timeout()).unwrap();
+    assert_eq!(manager(&mut source, true).entries[1].status, "Running");
+    source.app.request_bookmark_check();
+    fs::rename(dir.path().join("started"), dir.path().join("first")).unwrap();
+    fs::write(
+        &response,
+        checks(&[("missing", "Unknown"), ("work", "Saved")]),
+    )
+    .unwrap();
+    let held = dir.path().join("held");
+    let release =
+        std::thread::spawn(move || fs::write(held, checks(&[("missing", "Unknown")])).unwrap());
+    finish_checks(&mut source);
+    release.join().unwrap();
+    assert_eq!(manager(&mut source, false).entries[1].status, "Saved");
+    let calls = fs::read_to_string(dir.path().join("calls")).unwrap();
+    assert_eq!(calls.lines().count(), 3);
+    assert!(calls.lines().nth(1).unwrap().contains(r#"["missing"]"#));
+    source.finish();
+}
+
+#[test]
+fn closing_the_window_cancels_and_reaps_a_blocked_ssh_check() {
+    let mut source = Source::local();
+    let dir = stub_checks(&mut source);
+    let started = hold_checks(&dir);
+    seed(&source, &[remote(4, "old")]);
+    manager(&mut source, true);
+    let pid = started.recv_timeout(default_timeout()).unwrap();
+    assert!(
+        source.app.requests.is_idle(),
+        "checking bookmarks started a full inventory"
+    );
+    source.assert_live();
+    source.finish();
+    assert_eq!(
+        nix::sys::wait::waitpid(
+            nix::unistd::Pid::from_raw(pid),
+            Some(nix::sys::wait::WaitPidFlag::WNOHANG)
+        ),
+        Err(nix::errno::Errno::ECHILD)
+    );
+}
+
+#[test]
+fn delayed_confirmation_keeps_the_palette_responsive_and_discards_an_identical_replacement() {
+    let mut source = Source::local();
+    let mut other = Source::local();
+    other.app.paths = source.app.paths.clone();
+    let dir = stub_checks(&mut source);
+    let absent = checks(&[("old", "Absent")]);
+    let old = remote(4, "old");
+    seed(&source, std::slice::from_ref(&old));
+    fs::write(dir.path().join("response"), &absent).unwrap();
+    manager(&mut source, true);
+    finish_checks(&mut source);
+    let started = hold_checks(&dir);
+    source
+        .app
+        .bookmark_tick(source.app.bookmark_wake().unwrap());
+    started.recv_timeout(default_timeout()).unwrap();
+    source.assert_live();
+    assert_eq!(
+        manager(&mut source, false).bookmarks,
+        std::slice::from_ref(&old)
+    );
+    assert_eq!(
+        request(&mut other, SwitchRequest::RemoveBookmark(old.clone())),
+        Ok(ClientReply::Complete)
+    );
+    assign(&mut other, old.clone(), None);
+    let held = dir.path().join("held");
+    std::thread::spawn(move || fs::write(held, absent).unwrap());
+    finish_checks(&mut source);
+    assert_eq!(list(&source), [old]);
+    assert!(source.app.bookmark_checks.notice.is_none());
+    source.finish();
+    other.finish();
+}

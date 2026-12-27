@@ -713,6 +713,7 @@ pub(crate) fn forwarded(
             supports_open_url: true,
             supports_session_requests: interactive(args),
             supports_session_management: interactive(args),
+            supports_bookmark_manager: interactive(args),
             native_participant: participant
                 .then_some(yinz_types::update_client::NATIVE_PARTICIPANT_REVISION),
             supports_source_update: participant,
@@ -1148,6 +1149,7 @@ fn prepare_selected(
     {
         cli_assets.supports_session_requests = interactive(args);
         cli_assets.supports_session_management = interactive(args);
+        cli_assets.supports_bookmark_manager = interactive(args);
         cli_assets.defer_cli_switch |= target.is_some();
     }
     if let (

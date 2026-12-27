@@ -1674,6 +1674,9 @@ pub struct CliAssets {
     /// Older clients omit it.
     #[prost(message, optional, tag="37")]
     pub command_line_options: ::core::option::Option<Options>,
+    /// ManageBookmarks, AssignBookmark and MoveBookmark require independent opt-in.
+    #[prost(bool, tag="38")]
+    pub supports_bookmark_manager: bool,
 }
 #[allow(clippy::derive_partial_eq_without_eq)]
 #[derive(Clone, PartialEq, ::prost::Message)]

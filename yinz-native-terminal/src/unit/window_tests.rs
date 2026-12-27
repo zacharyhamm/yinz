@@ -10335,9 +10335,23 @@ fn remote_recovery_honors_a_queued_exit_when_staged_confirmation_fails() {
 #[cfg(unix)]
 #[test]
 fn remote_recovery_honors_queued_rename_and_exit_at_the_attempt_deadline() {
+    use yinz_types::session_destination::{Bookmark, Destination, SwitchRequest};
     let (mut app, _peer, _queue) = connection_lost_app(true);
+    let (_root, paths) = own_paths();
+    app.paths = paths;
+    app.endpoint = session::Endpoint::Forwarded(Some("box".into()));
     let replacements = Replacements::default();
-    app.recovery = Some(Recovery::new("build host".into(), replacements.reattach()));
+    app.recovery = Some(Recovery::new("box".into(), replacements.reattach()));
+    let bookmark = |name: &str| Bookmark {
+        destination: Destination::Remote("box".into()),
+        slot: 5,
+        name: name.into(),
+    };
+    app.edit_bookmark(SwitchRequest::AssignBookmark {
+        bookmark: bookmark("work"),
+        expected: None,
+    })
+    .unwrap();
     let now = Instant::now();
     app.lose_connection("lost".into(), now);
     app.recovery_tick(now, SystemTime::now());
@@ -10359,6 +10373,10 @@ fn remote_recovery_honors_queued_rename_and_exit_at_the_attempt_deadline() {
 
     app.recovery_tick(deadline, SystemTime::now());
     assert_eq!(app.session_label(), "renamed");
+    assert_eq!(
+        bookmarks::load(app.paths.data_dir()).unwrap(),
+        [bookmark("renamed")]
+    );
     assert!(!app.exit_requested && app.recovery.is_none() && app.pending_switch.is_none());
     assert!(app.startup_error.as_ref().unwrap().contains("ended"));
     assert_eq!(app.error.unwrap().to_string(), "ended");

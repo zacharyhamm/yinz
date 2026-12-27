@@ -207,6 +207,8 @@ struct App {
     connection_id: u64,
     next_connection_id: u64,
     parked: Vec<bookmarks::Parked>,
+    bookmark_checks: bookmarks::Checks,
+    bookmark_renames: bookmarks::Renames,
     pending_switch: Option<PendingSwitch>,
     switch_notice: Option<String>,
     /// The switch that the loss of its source dropped, as its messages name it, until the window
@@ -618,6 +620,7 @@ enum FrameOrigin {
         prediction: Option<Box<prediction::ConnectionPrediction>>,
         input_ack: Option<u64>,
         inventory: Option<(String, Arc<session_requests::Outcome>)>,
+        manager: session_requests::ParkedManager,
     },
 }
 
@@ -875,12 +878,7 @@ impl PendingSwitch {
                 })))
             },
             ServerToClientMsg::RenamedSession { name } => {
-                self.destination = name.as_str().to_owned();
-                if self.attempt.is_some() {
-                    Ok(StagedUpdate::Renamed(self.destination.clone()))
-                } else {
-                    Ok(StagedUpdate::Waiting)
-                }
+                Ok(StagedUpdate::Renamed(name.into_string()))
             },
             ServerToClientMsg::Exit { exit_reason } if self.attempt.is_some() => {
                 Ok(StagedUpdate::Exit(exit_reason))
@@ -2602,6 +2600,8 @@ impl App {
             parked: Vec::new(),
             pending_switch: None,
             switch_notice: None,
+            bookmark_checks: Default::default(),
+            bookmark_renames: Default::default(),
             dropped_switch: None,
             canceled_switch_escape: false,
             overlay_consumed_keys: HashSet::new(),
@@ -2967,6 +2967,7 @@ impl App {
 
     /// Detach, then release the forward: the session hears the detach before it goes away.
     fn release_attachment(&mut self) {
+        self.bookmark_checks.invalidate_remote();
         self.requests.detach();
         let end = Instant::now() + restart::DETACH_WRITE_LIMIT;
         let active = usize::from(self.sender.is_some());
@@ -4435,7 +4436,10 @@ impl App {
         let had_trail = self.cursor_trail.is_active();
         let previous_cursor = self.cursor_options();
         let previous_scroll = self.scroll_settings();
-        self.inventory_env = Arc::new(reload.env.clone());
+        if *self.inventory_env != reload.env {
+            self.bookmark_checks.invalidate_remote();
+            self.inventory_env = Arc::new(reload.env.clone());
+        }
         self.middle_click_target = reload.middle_click_target;
         if !matches!(reload.update, FontUpdate::Unchanged)
             && let Some(splash) = &mut self.splash
@@ -4643,6 +4647,13 @@ impl App {
     }
 
     fn session_renamed(&mut self, name: String) {
+        let machine = self.endpoint.machine();
+        if let Some(old) = &self.args.session_name {
+            self.bookmark_renames
+                .follow(&self.paths, &machine, old, &name);
+        }
+        self.bookmark_checks
+            .observe_running(|b| b.destination == machine && b.name == name);
         self.capture_pending = None;
         self.renamed_from = self.args.session_name.replace(name);
     }
@@ -4954,9 +4965,13 @@ impl App {
             && let Some(mut preparation) = pending.prepare.take_if(|p| p.ready())
         {
             let result = match &mut preparation.first {
-                Some(first) if first.needs_ack().is_none() => {
-                    first.receive_background(pending, &self.paints, self.paths.data_dir(), None)
-                },
+                Some(first) if first.needs_ack().is_none() => first.receive_background(
+                    pending,
+                    &self.paints,
+                    &self.paths,
+                    &mut self.bookmark_renames,
+                    None,
+                ),
                 _ => Ok(None),
             };
             pending.prepare = Some(preparation);
@@ -5008,9 +5023,17 @@ impl App {
                 None => *first,
             },
             Ok(StagedUpdate::Renamed(name)) => {
+                self.bookmark_renames.follow(
+                    &self.paths,
+                    &pending.endpoint().machine(),
+                    &pending.destination,
+                    &name,
+                );
                 pending.destination.clone_from(&name);
-                self.args.session_name = Some(name);
-                self.pacer.schedule();
+                if pending.attempt.is_some() {
+                    self.args.session_name = Some(name);
+                    self.pacer.schedule();
+                }
                 return Ok(());
             },
             Ok(StagedUpdate::Exit(reason)) => {
@@ -5104,6 +5127,9 @@ impl App {
         let parked = pending.attempt.is_none()
             && pending.restart.is_none()
             && self.park_source(&pending, previous, now);
+        if pending.remote.is_some() {
+            self.bookmark_checks.invalidate_remote();
+        }
         if self.switch_cancelled() {
             self.pending_switch = Some(pending);
             self.stop_if_cancelled();
@@ -5144,6 +5170,9 @@ impl App {
         self.handshake = pending.handshake;
         self.indexed_startup = None;
         self.renamed_from = None;
+        let machine = self.endpoint.machine();
+        self.bookmark_checks
+            .observe_running(|b| b.destination == machine && b.name == pending.destination);
         self.args.session_name = Some(pending.destination);
         if let Some(attempt) = &pending.attempt {
             self.adopted_recovery(attempt, now);
@@ -5264,6 +5293,11 @@ impl App {
                 .as_deref()
                 .and_then(|text| text.strip_suffix(bookmarks::DISMISS_HINT));
             Notice::Contact(contact, bookmark)
+        } else if let Some((text, _)) = &self.bookmark_checks.notice
+            && self.pending_switch.is_none()
+            && self.connection_geometry.received_frame
+        {
+            Notice::Text(text)
         } else if let Some(text) = self.switch_notice.as_deref() {
             Notice::Text(text)
         } else if let Some(failed) = self
@@ -6357,6 +6391,7 @@ impl App {
         };
         [
             self.next_blink,
+            self.bookmark_wake(),
             future(self.splash.as_ref().and_then(splash::Splash::wake_at)),
             future(self.cache.retry_at()),
             future(self.pane_glyphs_retry_at()),
@@ -6462,6 +6497,7 @@ impl App {
         }
         if id == INVENTORY_WAKE {
             self.requests.advance(&self.wake_reader);
+            self.receive_bookmark_checks(Instant::now());
             return;
         }
         if id == PASTE_WAKE {
@@ -6587,6 +6623,7 @@ impl ApplicationHandler<u64> for App {
             return;
         }
         self.advance_scroll_animations(now);
+        self.bookmark_tick(now);
         self.blink_tick(now);
         self.schedule_due_redraws(now);
         if let Some(connecting) = &self.connecting {

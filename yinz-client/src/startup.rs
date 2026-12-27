@@ -173,6 +173,7 @@ impl<'a> StartupContext<'a> {
             timezone: yinz_runtime::client_time::capture_timezone(),
             supports_session_requests: true,
             supports_session_management: true,
+            supports_bookmark_manager: false,
             supports_open_url: true,
             supports_in_place_update: true,
             supports_source_update: true,
@@ -390,6 +391,7 @@ pub fn native_first_message(
     // sets this on the returned message.
     cli_assets.supports_session_requests = false;
     cli_assets.supports_session_management = false;
+    cli_assets.supports_bookmark_manager = false;
     cli_assets.native_participant =
         participant.then_some(yinz_types::update_client::NATIVE_PARTICIPANT_REVISION);
     cli_assets.checked_native_layout = checked_native_layout;

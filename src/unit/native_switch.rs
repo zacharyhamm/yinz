@@ -186,6 +186,10 @@ impl Machines {
     }
 
     fn with_empty_a() -> Self {
+        Self::configured("")
+    }
+
+    fn configured(bindings: &str) -> Self {
         let (a, b) = (Machine::new("box-a", ""), Machine::new("box-b", ""));
         let [host_a, host_b] = [&a, &b].map(|host| StubHost::new(&host.command(), "127.0.0.1"));
         let bin = host_a.root().join("bin");
@@ -206,7 +210,7 @@ impl Machines {
             bin.display(),
             std::env::var("PATH").unwrap_or_default()
         );
-        let local = Machine::new("local", &format!("env {{ PATH {path:?}; }}\n"));
+        let local = Machine::new("local", &format!("{bindings}env {{ PATH {path:?}; }}\n"));
         for host in ["box-a", "box-b"] {
             yinz_runtime::remote_hosts::remember(&local.cache(), host).unwrap();
         }
@@ -351,6 +355,53 @@ fn native_switch_lists_other_machines_and_moves_between_them() {
     assert_eq!(machines.local.typed(WORK), ["first", "fourth"]);
     assert_eq!(machines.a.typed(WORK), ["second"]);
     assert_eq!(machines.b.typed(WORK), ["third"]);
+}
+
+#[test]
+fn native_bookmark_manager_checks_remote_saved_and_deleted_names_and_assigns_without_switching() {
+    use yinz_types::session_destination::{Bookmark, Destination};
+    let mut machines =
+        Machines::configured("keybinds { locked { bind \"Esc\" { ToggleCommandPalette; }; }; }\n");
+    machines.a.seed_saved(KEPT);
+    let file = machines.local.fixture.data.join("session-bookmarks.json");
+    let remote = |slot, host: &str, name: &str| Bookmark {
+        destination: Destination::Remote(host.into()),
+        name: name.into(),
+        slot,
+    };
+    fs::write(
+        &file,
+        serde_json::to_vec(&[remote(2, "box-a", KEPT), remote(3, "box-a", "deleted")]).unwrap(),
+    )
+    .unwrap();
+    machines.open(None);
+    let window = machines.window();
+    window.press("escape");
+    window.screen_until("the command palette", |screen| {
+        screen.contains("Do · Project")
+    });
+    window.type_field("Manage session bookmarks");
+    window.screen_until("the manager action", |screen| {
+        screen.contains("Manage session bookmarks…")
+    });
+    window.press("enter");
+    window.screen_until("remote saved session and confirmed deletion", |screen| {
+        screen.contains("box-a / kept") && screen.contains("Saved") && screen.contains("3 · Empty")
+    });
+    window.press("enter");
+    window.screen_until("an empty slot", |screen| screen.contains("Assign session…"));
+    window.press("enter");
+    choose(window, &[ON_B, ON_LOCAL]);
+    window.screen_until("the refreshed manager", |screen| {
+        screen.contains("1 · box-b / work")
+            && screen.contains("Running")
+            && screen.contains("box-a / kept")
+    });
+    let mut list: Vec<Bookmark> = serde_json::from_slice(&fs::read(file).unwrap()).unwrap();
+    list.sort_by_key(|b| b.slot);
+    assert_eq!(list, [remote(1, "box-b", WORK), remote(2, "box-a", KEPT)]);
+    assert_eq!(machines.local.clients(WORK).len(), 1);
+    assert!(machines.b.clients(WORK).is_empty());
 }
 
 #[test]

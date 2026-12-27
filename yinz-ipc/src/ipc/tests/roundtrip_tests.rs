@@ -1010,6 +1010,7 @@ fn test_client_messages() {
             timezone: Some("America/Chicago".into()),
             supports_session_requests: true,
             supports_session_management: true,
+            supports_bookmark_manager: true,
             supports_open_url: true,
             supports_in_place_update: true,
             supports_source_update: true,
@@ -1053,6 +1054,7 @@ fn test_client_messages() {
             timezone: Some("America/Chicago".into()),
             supports_session_requests: true,
             supports_session_management: true,
+            supports_bookmark_manager: true,
             supports_open_url: true,
             supports_in_place_update: true,
             supports_source_update: true,
@@ -1170,6 +1172,7 @@ fn test_client_messages() {
             timezone: Some("America/Chicago".into()),
             supports_session_requests: true,
             supports_session_management: true,
+            supports_bookmark_manager: true,
             supports_open_url: true,
             supports_in_place_update: true,
             supports_source_update: true,
@@ -5359,6 +5362,28 @@ fn test_server_messages() {
             name: None,
         }),
         ClientRequest::Switch(SwitchRequest::ListBookmarks),
+        ClientRequest::Switch(SwitchRequest::ManageBookmarks { refresh: true }),
+        ClientRequest::Switch(SwitchRequest::AssignBookmark {
+            bookmark: Bookmark {
+                destination: Destination::Local,
+                name: "current".into(),
+                slot: 2,
+            },
+            expected: None,
+        }),
+        ClientRequest::Switch(SwitchRequest::MoveBookmark {
+            bookmark: Bookmark {
+                destination: Destination::Local,
+                name: "current".into(),
+                slot: 2,
+            },
+            slot: 9,
+            expected: Some(Bookmark {
+                destination: Destination::Remote("box".into()),
+                name: "work".into(),
+                slot: 9,
+            }),
+        }),
         ClientRequest::Switch(SwitchRequest::RemoveBookmark(Bookmark {
             destination: Destination::Local,
             name: "work".into(),
@@ -6645,11 +6670,18 @@ fn command_line_options_roundtrip_and_default_to_none() {
     // A client advertising session management (field 36) may send no command-line options.
     let management = WireCliAssets::decode([0xa0, 0x02, 0x01].as_slice()).unwrap();
     assert!(management.supports_session_management);
+    assert!(!management.supports_bookmark_manager);
     assert_eq!(management.command_line_options, None);
     // Field 37 is a length-delimited Options message, independent of the capability.
     let options_only = WireCliAssets::decode([0xaa, 0x02, 0x00].as_slice()).unwrap();
     assert!(!options_only.supports_session_management);
+    assert!(!options_only.supports_bookmark_manager);
     assert_eq!(options_only.command_line_options, Some(Default::default()));
+    // Field 38 advertises the bookmark manager independently of fields 36 and 37.
+    let bookmarks_only = WireCliAssets::decode([0xb0, 0x02, 0x01].as_slice()).unwrap();
+    assert!(bookmarks_only.supports_bookmark_manager);
+    assert!(!bookmarks_only.supports_session_management);
+    assert_eq!(bookmarks_only.command_line_options, None);
     let options = |theme: &str| Options {
         theme: Some(theme.into()),
         ..Default::default()
@@ -6659,6 +6691,7 @@ fn command_line_options_roundtrip_and_default_to_none() {
             configuration_options: Some(options("merged")),
             command_line_options,
             supports_session_management: true,
+            supports_bookmark_manager: true,
             ..Default::default()
         };
         let wire = WireCliAssets::from(assets.clone()).encode_to_vec();
@@ -6712,6 +6745,7 @@ fn attach_without_session_request_capability_decodes_as_unsupported() {
             terminal_window_size: Size { rows: 24, cols: 80 },
             supports_session_requests,
             supports_session_management: supports_session_requests,
+            supports_bookmark_manager: supports_session_requests,
             supports_open_url: supports_session_requests,
             ..Default::default()
         },
@@ -6736,6 +6770,7 @@ fn attach_without_session_request_capability_decodes_as_unsupported() {
     let older = CliAssets::try_from(decoded).unwrap();
     assert!(!older.supports_session_requests);
     assert!(!older.supports_session_management);
+    assert!(!older.supports_bookmark_manager);
     assert!(!older.supports_open_url);
     assert!(!older.supports_source_update);
     assert!(older.native_update.is_none() && older.native_resume.is_none());
@@ -6743,6 +6778,7 @@ fn attach_without_session_request_capability_decodes_as_unsupported() {
         cli_assets: CliAssets {
             supports_session_requests: true,
             supports_session_management: true,
+            supports_bookmark_manager: true,
             supports_in_place_update: true,
             supports_source_update: true,
             update_target: None,
@@ -6763,6 +6799,7 @@ fn attach_without_session_request_capability_decodes_as_unsupported() {
         panic!("expected first client message");
     };
     assert!(cli_assets.supports_session_requests);
+    assert!(cli_assets.supports_bookmark_manager);
     assert!(cli_assets.supports_source_update);
     let json: CliAssets = serde_json::from_str(
         r#"{"config_file_path":null,"config_dir":null,"should_ignore_config":false,
@@ -6773,6 +6810,7 @@ fn attach_without_session_request_capability_decodes_as_unsupported() {
     .unwrap();
     assert!(!json.supports_session_requests);
     assert!(!json.supports_session_management);
+    assert!(!json.supports_bookmark_manager);
     assert!(!json.supports_open_url);
     assert!(!json.supports_in_place_update);
     assert!(!json.supports_source_update);

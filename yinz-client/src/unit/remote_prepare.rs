@@ -161,6 +161,55 @@ fn later() -> Instant {
 }
 
 #[test]
+fn bookmark_checks_batch_exact_names_and_refuse_partial_or_old_replies() {
+    let stub = Stub::new("exit 98");
+    let names = vec!["one two".to_owned(), "saved".to_owned(), "gone".to_owned()];
+    let response = SessionChecks {
+        yinz_version: VERSION.into(),
+        contract_version: CLIENT_SERVER_CONTRACT_VERSION,
+        bootstrap_version: REMOTE_BOOTSTRAP_VERSION,
+        checks: names
+            .iter()
+            .cloned()
+            .zip([
+                Availability::Running,
+                Availability::Saved,
+                Availability::Absent,
+            ])
+            .collect(),
+    };
+    std::fs::write(
+        stub.root().join("sessions.json"),
+        serde_json::to_vec(&response).unwrap(),
+    )
+    .unwrap();
+    let idle = AtomicBool::new(false);
+    let result = check_remote_names(HOST, &names, &idle, &stub.env).unwrap();
+    assert_eq!(result.checks, response.checks);
+    let calls = stub.calls();
+    assert_eq!(calls.len(), 1);
+    assert!(
+        calls[0].contains(r#"'--check-names' '["one two","saved","gone"]'"#),
+        "{calls:?}"
+    );
+    assert!(check_remote_names(HOST, &names, &AtomicBool::new(true), &stub.env).is_err());
+    assert!(check_remote_names(HOST, &["bad/name".into()], &idle, &stub.env).is_err());
+    assert_eq!(stub.calls(), calls);
+    let mut response = response;
+    response.bootstrap_version += 1;
+    let parse = |value: &SessionChecks| parse_checks(&names, &serde_json::to_vec(value).unwrap());
+    assert!(parse(&response).is_err());
+    response.bootstrap_version -= 1;
+    response.checks.swap(0, 2);
+    assert!(parse(&response).is_err());
+    response.checks.pop();
+    assert!(parse(&response).is_err());
+    stub.sessions(&[]);
+    assert!(check_remote_names(HOST, &names, &idle, &stub.env).is_err());
+    assert!(stub.bootstraps().is_empty());
+}
+
+#[test]
 fn discovery_selects_only_a_single_running_session() {
     for sessions in [
         vec![("work", Running)],

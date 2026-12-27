@@ -139,6 +139,14 @@ The directory is usually `~/.cache/yinz` on Linux and
   this machine and of every remembered host. A new host must first be remembered: open a window
   there with `yinz terminal --remote HOST`.
 
+[**Manage session bookmarks…**](native-terminal.md#session-bookmarks-and-switching)
+also shows shortcuts for offline hosts. To check for deleted sessions the window
+asks only remembered or connected hosts, batching names for each host in a
+read-only `yinz remote-sessions --check-names` request. This checks saved
+layouts as well as running sessions. The normal session list cannot confirm a
+deletion. A host that rejects the option or sends an incomplete reply keeps
+its bookmarks. You can still move or remove them manually.
+
 Run the terminal client on your machine and keep the session server on an SSH host:
 
 ```sh

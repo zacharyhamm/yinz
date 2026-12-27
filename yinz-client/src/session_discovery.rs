@@ -7,6 +7,8 @@ use yinz_cli::{session_picker::PickerRow, sessions::SessionListing};
 use yinz_runtime::RuntimePaths;
 use yinz_types::session_destination::{Destination, Entry, Inventory, LOADING, NO_SESSIONS};
 
+pub const MAX_CONCURRENT_HOSTS: usize = 4;
+
 pub fn source_alias(host: &str) -> Option<Destination> {
     yinz_process::ssh::validate_ssh_host(host)
         .ok()
@@ -114,7 +116,7 @@ impl Discovery {
     fn empty(hosts: &[String], cancelled: Arc<AtomicBool>) -> Self {
         Self {
             cancelled,
-            workers: Vec::with_capacity(hosts.len().min(4)),
+            workers: Vec::with_capacity(hosts.len().min(MAX_CONCURRENT_HOSTS)),
             replies: mpsc::channel().1,
             hosts: hosts
                 .iter()
@@ -191,7 +193,7 @@ impl Discovery {
         let query = Arc::new(query);
         let (send, replies) = mpsc::channel();
         self.replies = replies;
-        let count = hosts.len().min(4);
+        let count = hosts.len().min(MAX_CONCURRENT_HOSTS);
         let pending = Arc::new(Mutex::new(hosts.into_iter().enumerate()));
         for index in 0..count {
             before_spawn(index).context("start discovery worker")?;

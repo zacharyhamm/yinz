@@ -28190,6 +28190,98 @@
         {
           "additionalProperties": false,
           "properties": {
+            "ManageBookmarks": {
+              "additionalProperties": false,
+              "properties": {
+                "refresh": {
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "refresh"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "ManageBookmarks"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "AssignBookmark": {
+              "additionalProperties": false,
+              "properties": {
+                "bookmark": {
+                  "$ref": "#/definitions/SessionBookmark"
+                },
+                "expected": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/definitions/SessionBookmark"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                }
+              },
+              "required": [
+                "bookmark",
+                "expected"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "AssignBookmark"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "MoveBookmark": {
+              "additionalProperties": false,
+              "properties": {
+                "bookmark": {
+                  "$ref": "#/definitions/SessionBookmark"
+                },
+                "expected": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/definitions/SessionBookmark"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "slot": {
+                  "format": "uint8",
+                  "maximum": 255,
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "bookmark",
+                "slot",
+                "expected"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "MoveBookmark"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
             "Status": {
               "type": "string"
             }

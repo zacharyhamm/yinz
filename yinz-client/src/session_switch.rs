@@ -370,7 +370,11 @@ impl<'a> Sessions<'a> {
                 Ok(ClientReply::Complete)
             },
             ClientRequest::Switch(
-                SwitchRequest::ListBookmarks | SwitchRequest::RemoveBookmark(_),
+                SwitchRequest::ListBookmarks
+                | SwitchRequest::RemoveBookmark(_)
+                | SwitchRequest::ManageBookmarks { .. }
+                | SwitchRequest::AssignBookmark { .. }
+                | SwitchRequest::MoveBookmark { .. },
             ) => {
                 bail!("Session bookmarks are available in native Yinz windows")
             },

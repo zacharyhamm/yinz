@@ -497,6 +497,7 @@ fn drive(
         app.restart_tick(now);
         app.successor_tick(now);
         app.recovery_tick(now, SystemTime::now());
+        app.bookmark_tick(now);
         observe_and_type(app, &mut shown)?;
         if !app.restart_failures.is_empty() {
             let mut failures = failures.lock().unwrap_or_else(|e| e.into_inner());

@@ -30,6 +30,9 @@ pub struct CliAssets {
     /// The client understands remote creation and bookmark requests in the session palette.
     #[serde(default)]
     pub supports_session_management: bool,
+    /// The native client accepts the guarded bookmark manager requests.
+    #[serde(default)]
+    pub supports_bookmark_manager: bool,
     /// The client handles `ServerToClientMsg::OpenUrl`. An older native window would end its
     /// attachment on that message.
     #[serde(default)]

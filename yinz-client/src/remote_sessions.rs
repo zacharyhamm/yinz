@@ -712,17 +712,33 @@ pub fn discover_until(
     deadline: Instant,
     env: &EnvironmentVariables,
 ) -> Result<Vec<yinz_cli::session_picker::PickerRow>> {
+    let bytes = session_query(host, cancelled, deadline, env, None)?;
+    parse_sessions(host, &bytes)
+}
+
+fn session_query(
+    host: &str,
+    cancelled: &AtomicBool,
+    deadline: Instant,
+    env: &EnvironmentVariables,
+    names: Option<&str>,
+) -> Result<Vec<u8>> {
     remaining(deadline).with_context(|| format!("discover sessions on {host}"))?;
-    let args = [
+    let contract = CLIENT_SERVER_CONTRACT_VERSION.to_string();
+    let bootstrap = REMOTE_BOOTSTRAP_VERSION.to_string();
+    let mut args = vec![
         "yinz",
         "remote-sessions",
         "--client-version",
         VERSION,
         "--contract-version",
-        &CLIENT_SERVER_CONTRACT_VERSION.to_string(),
+        &contract,
         "--bootstrap-version",
-        &REMOTE_BOOTSTRAP_VERSION.to_string(),
+        &bootstrap,
     ];
+    if let Some(names) = names {
+        args.extend(["--check-names", names]);
+    }
     let output = compatible_bootstrap(host, &args, env, cancelled, deadline)
         .with_context(|| format!("discover sessions on {host}"))?;
     if !output.status.success()
@@ -733,7 +749,104 @@ pub fn discover_until(
     if !output.status.success() {
         return Err(ssh_failure("discovery", host, &output));
     }
-    parse_sessions(host, &output.stdout)
+    Ok(output.stdout)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Availability {
+    Running,
+    Saved,
+    Absent,
+    Unknown,
+}
+
+/// An ordinary discovery reply, including an empty list, cannot prove absence.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct SessionChecks {
+    yinz_version: String,
+    contract_version: usize,
+    bootstrap_version: usize,
+    pub checks: Vec<(String, Availability)>,
+}
+
+fn validate_names(names: &[String]) -> Result<()> {
+    anyhow::ensure!(
+        (1..=9).contains(&names.len()),
+        "Expected one to nine session names"
+    );
+    for name in names {
+        validate_name(name)?;
+    }
+    Ok(())
+}
+
+/// Use the same strict socket and checkpoint reads here and in the SSH bootstrap.
+/// A refused connection, an unreadable checkpoint or a busy writer is inconclusive.
+fn availability(paths: &yinz_runtime::RuntimePaths, name: &SessionName) -> Availability {
+    use yinz_ipc::probe::SessionProbe;
+    use yinz_runtime::session_checkpoint::SessionCheckpoint;
+    match yinz_session::sessions::named_socket_status(paths, name, None) {
+        Ok(SessionProbe::Alive) => Availability::Running,
+        Ok(SessionProbe::Absent) => {
+            match SessionCheckpoint::read_named(&paths.session_info_folder(name))
+                .and_then(|checkpoint| checkpoint.existing_layout_path())
+            {
+                Ok(Some(_)) => Availability::Saved,
+                Ok(None) => Availability::Absent,
+                Err(_) => Availability::Unknown,
+            }
+        },
+        _ => Availability::Unknown,
+    }
+}
+
+pub fn check_local_names(
+    paths: &yinz_runtime::RuntimePaths,
+    names: &[String],
+) -> Result<SessionChecks> {
+    validate_names(names)?;
+    Ok(SessionChecks {
+        yinz_version: VERSION.into(),
+        contract_version: CLIENT_SERVER_CONTRACT_VERSION,
+        bootstrap_version: REMOTE_BOOTSTRAP_VERSION,
+        checks: names
+            .iter()
+            .map(|name| (name.clone(), availability(paths, &SessionName::new(name))))
+            .collect(),
+    })
+}
+
+pub fn check_remote_names(
+    host: &str,
+    names: &[String],
+    cancelled: &AtomicBool,
+    env: &EnvironmentVariables,
+) -> Result<SessionChecks> {
+    validate_names(names)?;
+    let encoded = serde_json::to_string(names).context("encode session names")?;
+    let bytes = session_query(
+        host,
+        cancelled,
+        Instant::now() + DISCOVERY_BUDGET,
+        env,
+        Some(&encoded),
+    )?;
+    ssh::check_cancelled(Some(cancelled))?;
+    parse_checks(names, &bytes)
+}
+
+fn parse_checks(names: &[String], bytes: &[u8]) -> Result<SessionChecks> {
+    let response: SessionChecks = serde_json::from_slice(bytes).context("decode session checks")?;
+    check_versions(
+        &response.yinz_version,
+        response.contract_version,
+        response.bootstrap_version,
+    )?;
+    anyhow::ensure!(
+        response.checks.iter().map(|(name, _)| name).eq(names),
+        "Remote session checks did not match the requested names"
+    );
+    Ok(response)
 }
 
 pub fn parse_sessions(
