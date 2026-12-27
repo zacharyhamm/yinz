@@ -1543,11 +1543,10 @@ fn the_dropped_byte_count_never_decreases(tc: hegel::TestCase) {
 
 // ---- attach ----
 
-#[test]
-fn failed_attach_preserves_owner_output_and_loss_count_for_retry() {
+fn detached_host() -> HostContext {
     let pty = openpty(None, None).unwrap();
     let (_reaped_tx, child_reaped) = mpsc::channel();
-    let mut ctx = HostContext {
+    HostContext {
         theme_replies: false,
         paused_themes: Default::default(),
         completed_themes: Default::default(),
@@ -1579,7 +1578,64 @@ fn failed_attach_preserves_owner_output_and_loss_count_for_retry() {
             exit_status: None,
             drained: false,
         }),
-    };
+    }
+}
+
+#[test]
+fn attaching_in_the_same_poll_as_output_leaves_the_master_to_the_broker() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("host");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let mut ctx = detached_host();
+    ctx.state = State::Attached;
+    ctx.session_name = None;
+    ctx.broker_pane = Some("0123456789ab".into());
+    let session = ctx.session.as_ref().unwrap();
+    let slave = session.slave.as_ref().unwrap().try_clone().unwrap();
+    nix::unistd::write(&slave, b"prompt").unwrap();
+    let mut ready = [PollFd::new(session.master.as_fd(), PollFlags::POLLIN)];
+    assert_eq!(poll(&mut ready, 5000_u16).unwrap(), 1);
+
+    // First poll handles Release and Query. The next has both Attach and the readable master.
+    let (mut owner, control) = UnixStream::pair().unwrap();
+    write_msg(&mut owner, &ServerToHostMsg::Release).unwrap();
+    let mut query = UnixStream::connect(&socket).unwrap();
+    write_msg(&mut query, &ServerToHostMsg::Query).unwrap();
+    let mut broker = UnixStream::connect(&socket).unwrap();
+    write_msg(
+        &mut broker,
+        &ServerToHostMsg::Attach {
+            theme_replies: true,
+            protocol_version: PROTOCOL_VERSION,
+            yinz_version: VERSION.to_owned(),
+            terminal_id: 7,
+            session_name: None,
+            broker_pane: ctx.broker_pane.clone(),
+        },
+    )
+    .unwrap();
+    write_msg(&mut broker, &ServerToHostMsg::Terminate).unwrap();
+    let (_wake, wake_rx) = UnixStream::pair().unwrap();
+    event_loop(
+        &mut ctx,
+        control,
+        Some(listener),
+        mpsc::channel().1,
+        wake_rx,
+    )
+    .unwrap();
+    assert_eq!(ctx.ring.len(), 0);
+    assert!(matches!(
+        read_msg(&mut broker).unwrap(),
+        Some(HostToServerMsg::AttachAck { .. })
+    ));
+    let mut master = std::fs::File::from(recv_fd(&broker).unwrap());
+    assert_eq!(read_until(&mut master, "prompt"), "prompt");
+}
+
+#[test]
+fn failed_attach_preserves_owner_output_and_loss_count_for_retry() {
+    let mut ctx = detached_host();
     ctx.ring.push(&vec![b'x'; RING_CAPACITY]);
     ctx.ring.push(b"tail");
     let expected_output: Vec<_> = ctx.ring.buf.iter().copied().collect();
@@ -4083,6 +4139,8 @@ fn a_local_session_that_adopts_a_brokers_pane_takes_it_out_of_the_brokers_reach(
     drop(master);
     host.send(&ServerToHostMsg::Release);
     wait_until(|| !query_status(&socket).attached, "the detachment");
+    let (wrong, _, _) = attach_for(&socket, TerminalId::new(0), None, Some("ba9876543210"));
+    assert!(matches!(wrong, HostToServerMsg::AttachRefused { .. }));
     let (reply, _) = attach_over_socket(
         &socket,
         yinz_types::internal_ids::TerminalId::new(3),
@@ -4093,6 +4151,10 @@ fn a_local_session_that_adopts_a_brokers_pane_takes_it_out_of_the_brokers_reach(
     };
     assert_eq!(status.broker_pane, None);
     wait_until(|| !query_status(&socket).attached, "the second detachment");
+    // A recovery scan read the original token before local adoption and retries after release.
+    let (stale, _, _) = attach_for(&socket, TerminalId::new(0), None, Some("0123456789ab"));
+    assert!(matches!(stale, HostToServerMsg::AttachRefused { .. }));
+    assert_eq!(query_status(&socket).session_name, Some("local".into()));
     std::thread::sleep(Duration::from_millis(1500));
     assert!(process_alive(child), "a local session's pane has no limit");
     assert_eq!(query_status(&socket).broker_pane, None);

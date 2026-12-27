@@ -169,10 +169,10 @@ pub enum HostToServerMsg {
         host_id: SupervisorId,
         host_pid: ProcessId,
         /// Where the supervisor bound its named socket, or `None` if binding
-        /// failed. Binding is not fatal: it only powers `pty-host list|kill` and
-        /// (later) re-attach, so a long socket path or an unwritable runtime dir
-        /// degrades those rather than breaking pane creation.
+        /// failed. Local panes can still start, but a broker needs it for recovery.
         control_socket: Option<PathBuf>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        control_socket_error: Option<String>,
     },
     /// Sent with the pty master fd as `SCM_RIGHTS` ancillary data.
     Spawned {
@@ -258,6 +258,8 @@ pub enum AttachRefusal {
     /// Someone else is already holding this supervisor's control channel. Two
     /// servers reading the same master would each get half the output.
     AlreadyAttached,
+    /// Only sent to a broker that supplied a stale pane token.
+    OwnerChanged,
     ProtocolMismatch,
     /// The supervisor never got as far as spawning a child, so there is no pty
     /// to hand over.

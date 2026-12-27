@@ -6,8 +6,27 @@ use yinz_types::session_migration::ProcessIncarnation;
 /// reused PID is deliberately indistinguishable from the original owner here:
 /// callers must inspect its process incarnation before taking any action.
 pub fn has_exited(pid: u32) -> Result<bool> {
+    has_exited_since(pid, None, probe_pid)
+}
+
+fn has_exited_since(
+    pid: u32,
+    recorded_boot: Option<&str>,
+    probe: impl FnOnce(i32) -> Result<bool>,
+) -> Result<bool> {
     let raw = i32::try_from(pid).context("invalid process id")?;
     anyhow::ensure!(raw > 1, "invalid process id");
+    // A different boot proves exit even if another user now owns this PID.
+    if let Some(then) = recorded_boot
+        && let Ok(Some(now)) = boot()
+        && then != now
+    {
+        return Ok(true);
+    }
+    probe(raw)
+}
+
+fn probe_pid(raw: i32) -> Result<bool> {
     let signal_probe = || match nix::sys::signal::kill(nix::unistd::Pid::from_raw(raw), None) {
         Err(nix::errno::Errno::ESRCH) => Ok(false),
         Err(error) => Err(error).context("inspect process liveness"),
@@ -52,7 +71,7 @@ fn boot() -> Result<Option<String>> {
 /// [`has_exited`] for the process that had `pid` when `recorded` was read: another process that
 /// has the pid now proves that one gone. Without a record, any live process counts as it.
 pub fn incarnation_has_exited(pid: u32, recorded: Option<&ProcessIncarnation>) -> Result<bool> {
-    if has_exited(pid)? {
+    if has_exited_since(pid, recorded.and_then(|id| id.boot.as_deref()), probe_pid)? {
         return Ok(true);
     }
     let Some(recorded) = recorded else {

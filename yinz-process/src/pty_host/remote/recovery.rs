@@ -264,6 +264,11 @@ fn broker_pane(status: &HostStatus) -> BrokerPane {
     })
 }
 
+/// Repeat discovery at the point of transfer, including the legacy environment check.
+pub(in crate::pty_host) fn owns_pane(status: &HostStatus, expected: &str) -> bool {
+    matches!(broker_pane(status), BrokerPane::Token(token) if token == expected)
+}
+
 #[cfg(target_os = "linux")]
 fn token_of_process(pid: u32) -> Result<Option<String>> {
     let path = format!("/proc/{pid}/environ");
@@ -296,12 +301,19 @@ fn take_over(
     token: &str,
     registry: &Arc<PaneRegistry>,
 ) -> Result<()> {
-    let pending = client::attach(AttachParams {
+    let params = AttachParams {
         control_socket: socket,
         terminal_id: TerminalId::new(status.terminal_id),
         session_name: None,
         broker_pane: Some(token.to_owned()),
-    })?;
+    };
+    let pending = if status.broker_pane.is_none() {
+        // Old supervisors cannot check ownership at attach. Retry only through a fresh scan.
+        anyhow::ensure!(!status.attached, "the legacy pane is still attached");
+        client::try_attach(&params)?
+    } else {
+        client::attach(params)?
+    };
     let argv = argv_of(pending.cmd());
     let exit = ExitSlot::default();
     let mut attached = pending.finish(exit.quit_cb(), None);

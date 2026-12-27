@@ -759,8 +759,9 @@ fn claim_pane(
         Some(session) if !session.is_terminated() => session,
         _ if matches!(missing, Missing::Unclear) => {
             let reason = format!(
-                "it is not known yet whether pane {token} is still running here, because not \
-                 every pane's supervisor on this machine has answered"
+                "the broker cannot yet tell whether pane {token} is still running. Older \
+                 supervisors may require local recovery. In a Yinz session on the remote host, \
+                 run `yinz pty-host list`, then `yinz pty-host adopt ID` with the listed ID"
             );
             // The refusal that means `ask again`, to every version. Without an answer the peer
             // would take the link for broken and rebuild it under its other panes.

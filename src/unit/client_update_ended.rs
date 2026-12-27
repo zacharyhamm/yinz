@@ -321,7 +321,13 @@ fn dead_transfer_is_ended_without_a_client_of_another_host() {
     // The adoption that the replacement did not acknowledge protects nothing any more.
     transfer.edit_snapshot(|snapshot| snapshot.ownership[0].1 = MigrationOwnership::Adopting);
     kill_server(transfer.source);
-    transfer.refuse("unacknowledged adoption");
+    let refusal = transfer.refuse("unacknowledged adoption");
+    assert!(refusal.contains("local programs have ended"), "{refusal}");
+    assert!(
+        refusal.contains("yinz update --recover --session"),
+        "{refusal}"
+    );
+    assert!(!refusal.contains("Every recovery"), "{refusal}");
     transfer.assert_still_published();
     transfer.assert_programs_run();
     transfer.kill_supervisors();

@@ -485,9 +485,7 @@ impl RemoteHosts {
     pub fn list_panes(self: &Arc<Self>, host: &str) -> Result<Vec<RemotePaneEntry>> {
         let (entries, incomplete) = self.pane_listing(host)?;
         if incomplete {
-            bail!(
-                "the pane list on {host} is incomplete while the broker recovers panes. Try again"
-            );
+            return Err(crate::pty_host::cli::incomplete_listing(host));
         }
         Ok(entries)
     }

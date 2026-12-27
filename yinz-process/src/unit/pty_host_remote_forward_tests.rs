@@ -197,7 +197,16 @@ fn list_and_adopt_retry_an_incomplete_search_without_a_resume() {
         remote_list(&sockets, "build", false).unwrap_err(),
         remote_adopt_payload(&sockets, "build", token).unwrap_err(),
     ] {
-        assert!(format!("{error:#}").contains("incomplete"), "{error:#}");
+        let message = format!("{error:#}");
+        for hint in [
+            "incomplete",
+            "yinz pty-host list --host build",
+            "on build",
+            "yinz pty-host list`",
+            "yinz pty-host adopt ID",
+        ] {
+            assert!(message.contains(hint), "{message}");
+        }
     }
     let other = "abcdeffedcba";
     machine.abandoned(StartedBy::Broker(other), ECHO);

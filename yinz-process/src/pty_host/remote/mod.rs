@@ -40,3 +40,4 @@ pub mod status;
 
 pub use conn::{RemoteConn, RemoteStatus};
 pub use reader::RemoteReader;
+pub(super) use recovery::owns_pane;

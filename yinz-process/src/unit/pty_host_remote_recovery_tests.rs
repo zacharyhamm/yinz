@@ -14,12 +14,17 @@ use crate::pty_host::remote::protocol::{
     ResumeRefusal, ServerToBrokerMsg, REMOTE_PROTOCOL_VERSION,
 };
 
+use crate::pty_host::remote::session::ORPHAN_TIMEOUT_ENV;
+
+#[path = "broker_fixture.rs"]
+mod broker_fixture;
+
 const TOKEN: &str = "0123456789ab";
 
 /// A machine with a socket directory of its own. Ends every pane there when it is dropped, because
 /// supervisors outlive whoever started them.
 pub(in crate::pty_host) struct Machine {
-    root: tempfile::TempDir,
+    root: broker_fixture::Fixture,
     pub(in crate::pty_host) host_bin: PathBuf,
 }
 
@@ -35,7 +40,7 @@ pub(in crate::pty_host) enum StartedBy {
 
 impl Machine {
     pub(in crate::pty_host) fn new() -> Self {
-        let root = tempfile::tempdir().unwrap();
+        let root = broker_fixture::Fixture::new();
         let host_bin =
             pty_host_client_tests::write_host_wrapper_with_socket_dir(root.path(), root.path());
         Self { root, host_bin }
@@ -128,14 +133,6 @@ impl Machine {
         let (host_bin, recovery) = (self.host_bin.clone(), self.recovery());
         std::thread::spawn(move || serve(listener, host_bin, Some(recovery), None));
         socket
-    }
-}
-
-impl Drop for Machine {
-    fn drop(&mut self) {
-        for socket in supervisor_sockets(&protocol::socket_dir(&self.sockets())).unwrap() {
-            let _ = client::terminate_via_socket(&socket);
-        }
     }
 }
 
@@ -294,15 +291,12 @@ fn a_broker_picks_up_the_panes_of_the_one_before_it() {
     wait_for(|| client::socket_is_dead(&socket));
 }
 
-#[test]
-fn a_pane_that_a_broker_starts_names_the_token_it_goes_by() {
-    let machine = Machine::new();
-    let broker = machine.broker();
-    let mut peer = Peer::connect(&broker);
+fn spawn_reply(machine: &Machine, script: &str) -> BrokerToServerMsg {
+    let mut peer = Peer::connect(&machine.broker());
     let spawn = ServerToBrokerMsg::Spawn {
         cmd: RunCommand {
             command: "/bin/sh".into(),
-            args: vec!["-c".to_owned(), ECHO.to_owned()],
+            args: vec!["-c".to_owned(), script.to_owned()],
             ..RunCommand::default()
         },
         initial_size: None,
@@ -311,7 +305,32 @@ fn a_pane_that_a_broker_starts_names_the_token_it_goes_by() {
         owner: None,
     };
     write_control(&mut peer.socket, &spawn).unwrap();
-    let BrokerToServerMsg::Spawned { pane_token } = peer.message() else {
+    peer.message()
+}
+
+#[test]
+fn a_broker_reports_a_supervisor_socket_path_that_does_not_fit() {
+    let mut machine = Machine::new();
+    let root = machine.root.path();
+    let sockets = root.join("s".repeat(yinz_runtime::consts::YINZ_SOCK_MAX_LENGTH));
+    let wrapper = root.join("wrapper");
+    std::fs::create_dir(&wrapper).unwrap();
+    machine.host_bin =
+        pty_host_client_tests::write_host_wrapper_with_socket_dir(&wrapper, &sockets);
+    let reply = spawn_reply(&machine, "exit 0");
+    let BrokerToServerMsg::SpawnFailed { message, .. } = reply else {
+        panic!("{reply:?}")
+    };
+    assert!(
+        message.contains("control socket") && message.contains("byte limit"),
+        "{message}"
+    );
+}
+
+#[test]
+fn a_pane_that_a_broker_starts_names_the_token_it_goes_by() {
+    let machine = Machine::new();
+    let BrokerToServerMsg::Spawned { pane_token } = spawn_reply(&machine, ECHO) else {
         panic!("the pane did not start");
     };
     let sockets = supervisor_sockets(&protocol::socket_dir(&machine.sockets())).unwrap();
@@ -326,9 +345,21 @@ fn a_pane_that_a_broker_starts_names_the_token_it_goes_by() {
 #[test]
 fn a_pane_of_an_older_broker_is_known_by_its_process() {
     let machine = Machine::new();
-    let socket = machine.abandoned(StartedBy::OldBroker(TOKEN), ECHO);
+    let (held, socket) = machine.start(StartedBy::OldBroker(TOKEN), ECHO);
     let registry = Arc::new(PaneRegistry::new());
-    machine.recovery().pick_up_panes(&registry);
+    let recovery = machine.recovery();
+    wait_for(|| {
+        matches!(
+            broker_pane(&client::query(&socket).unwrap()),
+            BrokerPane::Token(_)
+        )
+    });
+    assert_eq!(recovery.look_for(&registry, TOKEN), Missing::Unclear);
+    held.release();
+    wait_for(|| !client::query(&socket).unwrap().attached);
+    let status = client::query(&socket).unwrap();
+    assert!(take_over(&socket, &status, "ba9876543210", &registry).is_err());
+    recovery.pick_up_panes(&registry);
     assert!(registry.get(TOKEN).is_some());
     let status = client::query(&socket).unwrap();
     assert_eq!(status.broker_pane.as_deref(), Some(TOKEN));
@@ -373,6 +404,13 @@ fn a_pane_is_not_given_up_while_a_supervisor_does_not_answer() {
     let asked = Instant::now();
     let answer = Peer::connect(&broker).resume(TOKEN, 0);
     assert_eq!(refusal(&answer), ResumeRefusal::AlreadyAttached);
+    let BrokerToServerMsg::ResumeRefused { reason, .. } = answer else {
+        unreachable!()
+    };
+    assert!(
+        reason.contains("yinz pty-host list") && reason.contains("yinz pty-host adopt ID"),
+        "{reason}"
+    );
     // A session waits five seconds. Before this, the broker has searched once for itself.
     assert!(asked.elapsed() < Duration::from_secs(5));
 
@@ -455,5 +493,14 @@ fn a_pane_that_is_found_after_the_search_gave_up_is_still_there() {
             );
         }
         registry.get(TOKEN).is_some()
+    });
+}
+
+#[test]
+fn killing_a_recovery_test_ends_its_detached_local_pane() {
+    broker_fixture::assert_cleanup(|| {
+        let machine = Machine::new();
+        let socket = machine.abandoned(StartedBy::Session, ECHO);
+        (machine, socket)
     });
 }

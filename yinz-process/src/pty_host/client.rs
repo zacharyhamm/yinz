@@ -455,6 +455,7 @@ fn handshake_and_spawn(
         host_id,
         host_pid,
         control_socket,
+        control_socket_error,
         ..
     } = ack
     else {
@@ -467,6 +468,13 @@ fn handshake_and_spawn(
         return Err(anyhow!(
             "pty-host speaks protocol v{protocol_version}, we speak v{PROTOCOL_VERSION}"
         ));
+    }
+
+    if params.broker_pane.is_some() && control_socket.is_none() {
+        bail!(
+            "cannot start a remote pane without a supervisor control socket. Check YINZ_SOCKET_DIR on the host. {}",
+            control_socket_error.as_deref().unwrap_or("The supervisor could not bind its socket.")
+        );
     }
 
     if let Some(directory) = &params.cmd.project_directory {
@@ -723,7 +731,7 @@ impl std::fmt::Display for AttachRefusedError {
 
 impl std::error::Error for AttachRefusedError {}
 
-fn try_attach(params: &AttachParams<'_>) -> Result<PendingAttach> {
+pub(super) fn try_attach(params: &AttachParams<'_>) -> Result<PendingAttach> {
     let control = UnixStream::connect(params.control_socket)
         .with_context(|| format!("failed to connect to {}", params.control_socket.display()))?;
     control

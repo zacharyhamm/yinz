@@ -330,15 +330,9 @@ pub fn serve(mut control: UnixStream, config: ServeConfig) -> Result<()> {
     };
 
     let host_id = protocol::new_host_id();
-    // A bind failure is not fatal: pane creation can proceed without CLI
-    // access, re-attachment or named palette delivery.
-    let listener = match bind_listener(&sockets, &host_id) {
-        Ok(listener) => Some(listener),
-        Err(e) => {
-            log::warn!("pty-host {host_id} could not bind its control socket: {e:#}");
-            None
-        },
-    };
+    let listener = bind_listener(&sockets, &host_id).inspect_err(|e| {
+        log::warn!("pty-host {host_id} could not bind its control socket: {e:#}");
+    });
     write_msg(
         &mut control,
         &HostToServerMsg::HelloAck {
@@ -348,10 +342,13 @@ pub fn serve(mut control: UnixStream, config: ServeConfig) -> Result<()> {
             host_pid,
             control_socket: listener
                 .as_ref()
+                .ok()
                 .map(|_| protocol::socket_path(&sockets, &host_id)),
+            control_socket_error: listener.as_ref().err().map(|e| format!("{e:#}")),
         },
     )
     .context("failed to send HelloAck")?;
+    let listener = listener.ok();
 
     if protocol_version != PROTOCOL_VERSION {
         // The server re-execs whatever binary is on disk *now*, so an upgrade
@@ -849,9 +846,9 @@ fn event_loop(
                         }
                     }
                 },
-                PollSource::Master => {
-                    drain_master(ctx);
-                },
+                // A listener ready in this same poll may already have handed the master over.
+                PollSource::Master if ctx.state == State::Detached => drain_master(ctx),
+                PollSource::Master => {},
             }
         }
     }
@@ -1301,6 +1298,17 @@ fn attach(
             format!(
                 "this supervisor speaks v{PROTOCOL_VERSION}, the caller speaks v{protocol_version}"
             ),
+        );
+    }
+    // A local adoption can land between the broker's Query and any Attach retry.
+    if let Some(token) = &broker_pane
+        && !super::remote::owns_pane(&ctx.status(), token)
+    {
+        return refuse_attach(
+            ctx,
+            &mut stream,
+            AttachRefusal::OwnerChanged,
+            "this supervisor no longer belongs to that broker pane".to_owned(),
         );
     }
     if ctx.state == State::Attached {

@@ -154,3 +154,14 @@ fn another_process_with_the_pid_proves_the_recorded_one_gone() {
     };
     assert!(!incarnation_has_exited(pid, Some(&without_a_boot)).unwrap());
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_new_boot_proves_exit_even_when_the_reused_pid_denies_probes() {
+    let pid = std::process::id();
+    let denied = |_| Err(nix::errno::Errno::EPERM).context("probe denied");
+    assert!(has_exited_since(pid, boot().unwrap().as_deref(), denied).is_err());
+    assert!(has_exited_since(pid, None, denied).is_err());
+    assert!(has_exited_since(pid, Some("previous boot"), denied).unwrap());
+    assert!(has_exited_since(0, Some("previous boot"), denied).is_err());
+}

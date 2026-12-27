@@ -2951,8 +2951,13 @@ fn ensure_replayable(
     anyhow::ensure!(snapshot.phase!=MigrationPhase::Prepared
         && snapshot.tabs.len()==snapshot.inventory.tabs.len(),
         "source exited before a full terminal snapshot was durable, so its panes cannot be restored. The programs can be taken over from another session: `yinz pty-host list` shows them, and `yinz pty-host adopt ID` takes one. `yinz kill-session` would end them");
-    anyhow::ensure!(!snapshot.ownership.iter().any(|(_,owner)|matches!(owner,MigrationOwnership::Adopting)),
-        "destination exited during an unacknowledged adoption; consumed terminal output may not be durable, so automatic cold restoration is unsafe. Every recovery of this update is refused. The programs can be taken over from another session: `yinz pty-host list` shows them, and `yinz pty-host adopt ID` takes one. `yinz kill-session` would end them");
+    anyhow::ensure!(
+        !snapshot.ownership.iter().any(|(_, owner)| matches!(owner, MigrationOwnership::Adopting)),
+        "destination exited during an unacknowledged adoption. Some terminal output may be missing, \
+         so the saved screen cannot be replayed safely. From another session, run `yinz pty-host list` \
+         and `yinz pty-host adopt ID` to take over a program. `yinz kill-session` would end the programs. \
+         If all panes were local, run `yinz update --recover --session SESSION` again once the local programs have ended."
+    );
     Ok(())
 }
 

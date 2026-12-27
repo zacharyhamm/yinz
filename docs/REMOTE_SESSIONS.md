@@ -624,7 +624,9 @@ Input typed or pasted into a pane opened with `--remote-host` before its host ha
 
 A pane opened with `--remote-host` in a local session keeps its process running on that host while the connection is lost. The pane says that it is disconnected and tries again after 0.25 seconds, then waits up to 10 seconds between tries. It does not end, and its command is not run again. Input typed while it is disconnected is discarded.
 
-The connection to a host goes through a broker process there. If the broker crashes, the panes go on running, and the next connection to the host starts a new broker that finds them again. Output that the old broker had not delivered can be missing then. The pane says so, with the least that was lost.
+The connection to a host goes through a broker process there. A new remote pane needs a supervisor control socket so the broker can find it after a crash. If the socket cannot be created, the command does not start. Check that `YINZ_SOCKET_DIR` on the host is writable and its path is short enough.
+
+If the broker crashes, the panes go on running, and the next connection to the host starts a new broker that finds them again. Output that the old broker had not delivered can be missing then. The pane says so, with the least that was lost.
 
 After 30 minutes the pane stops trying by itself and shows the last error. Press Enter to start over. The key only starts the reconnect and is not sent to the process.
 
@@ -632,7 +634,9 @@ The host ends a process that no session has held for 30 minutes, also when no br
 
 Closing a disconnected pane leaves the process running on the host until those 30 minutes are over. `yinz pty-host list --host HOST` shows it, and `yinz pty-host adopt --host HOST TOKEN` puts it back on screen. If the lost connection still counts as attached on the host, `adopt` first asks the session behind it for an answer, and takes the pane over after 15 seconds without one. This check needs a current Yinz on both machines.
 
-If the broker cannot reach every pane supervisor, the list may be incomplete. You can still adopt a listed pane. If yours is missing, repeat `list` or `adopt` to retry discovery before starting the job again.
+If the broker cannot reach every pane supervisor, the list may be incomplete. You can still adopt a listed pane. If yours is missing, retry discovery with `list` or `adopt` and check the host before starting the job again.
+
+**Panes started by v0.1.2 or v0.1.3** have no broker token on the supervisor. After a broker crash, a new broker can recover them on Linux if it can read the token from the running program's environment. On macOS or when that environment is unreadable, remote discovery can stay incomplete. The old supervisor has no 30-minute expiry of its own. Log in to the host, open a Yinz session there and run `yinz pty-host list`. Use the local ID it shows in `yinz pty-host adopt ID` to take over the pane.
 
 A program that does not read its input leaves what you type or paste waiting on the way. That input does not hold up closing the pane or moving it to another session. It is discarded, and after a move the session that had the pane says how much. After a lost connection, the pane says how much input may not have arrived.
 

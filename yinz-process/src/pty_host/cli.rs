@@ -433,8 +433,12 @@ fn remote_hosts(sockets: &Path) -> std::sync::Arc<super::remote::ssh::RemoteHost
     std::sync::Arc::new(super::remote::ssh::RemoteHosts::new(sockets.to_path_buf()))
 }
 
-fn incomplete_listing(host: &str) -> anyhow::Error {
-    anyhow!("the pane list on {host} is incomplete. Some panes may still be running. Try `yinz pty-host list --host {host}` again")
+pub(super) fn incomplete_listing(host: &str) -> anyhow::Error {
+    anyhow!(
+        "the pane list on {host} is incomplete. Try `yinz pty-host list --host {host}` again. \
+         Older supervisors may be reachable only on {host}. In a Yinz session there, run \
+         `yinz pty-host list`, then `yinz pty-host adopt ID` with the listed ID"
+    )
 }
 
 /// `yinz pty-host adopt --host <machine> <token>` — recover a stranded remote

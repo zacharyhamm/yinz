@@ -4,7 +4,8 @@
 
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+#[path = "../../yinz-process/src/unit/broker_fixture.rs"]
+mod broker_fixture;
 use std::time::{Duration, Instant};
 
 use nix::sys::signal::kill;
@@ -23,17 +24,14 @@ const ECHO: &str = "stty -echo; echo pid=$$.; while read -r line; do echo \"got:
 
 /// A remote machine. Everything on it ends with the test.
 struct Machine {
-    root: tempfile::TempDir,
-    broker: Option<Child>,
+    root: broker_fixture::Fixture,
     orphan_timeout: &'static str,
 }
 
 impl Machine {
     fn new(orphan_timeout: &'static str) -> Self {
         let mut machine = Self {
-            // Short enough for a socket's path.
-            root: tempfile::Builder::new().prefix("rb").tempdir().unwrap(),
-            broker: None,
+            root: broker_fixture::Fixture::new(),
             orphan_timeout,
         };
         machine.start_broker();
@@ -47,20 +45,7 @@ impl Machine {
     }
 
     fn start_broker(&mut self) {
-        let home = self.root.path();
-        let broker = Command::new(std::env::var_os("YINZ_TEST_WORKER_BINARY").unwrap())
-            .args(["--pty-broker", "serve"])
-            .env_clear()
-            .env("PATH", std::env::var_os("PATH").unwrap())
-            .env("SHELL", "/bin/sh")
-            .env("HOME", home)
-            .env("TMPDIR", home)
-            .env("YINZ_SOCKET_DIR", home)
-            .env(ORPHAN_TIMEOUT_ENV, self.orphan_timeout)
-            .stdin(Stdio::null())
-            .spawn()
-            .unwrap();
-        self.broker = Some(broker);
+        self.root.request(self.orphan_timeout);
         wait_for("the broker", || {
             UnixStream::connect(self.broker_socket()).is_ok()
         });
@@ -72,9 +57,7 @@ impl Machine {
 
     /// End the broker with no chance to say goodbye.
     fn kill_broker(&mut self) {
-        let mut broker = self.broker.take().unwrap();
-        broker.kill().unwrap();
-        broker.wait().unwrap();
+        self.root.request("stop");
     }
 
     fn list(&self) -> Vec<RemotePaneEntry> {
@@ -100,18 +83,6 @@ impl Machine {
                     .is_some_and(|extension| extension == "sock")
             })
             .collect()
-    }
-}
-
-impl Drop for Machine {
-    fn drop(&mut self) {
-        if let Some(mut broker) = self.broker.take() {
-            let _ = broker.kill();
-            let _ = broker.wait();
-        }
-        for socket in self.supervisors() {
-            let _ = client::terminate_via_socket(&socket);
-        }
     }
 }
 
@@ -284,8 +255,8 @@ fn listing_after_a_crash_keeps_the_original_orphan_clock() {
         detached.elapsed() >= Duration::from_secs(4)
     });
 
-    for _ in 0..2 {
-        if machine.broker.is_some() {
+    for restart in 0..2 {
+        if restart > 0 {
             machine.kill_broker();
         }
         machine.start_broker();
@@ -365,4 +336,15 @@ fn a_pane_that_does_not_read_can_be_resized_and_closed() {
     pane.read_until("45 123");
     write_control(&mut pane.socket, &ServerToBrokerMsg::Terminate).unwrap();
     wait_for("the pane to end", || !is_alive(pid));
+}
+
+#[test]
+fn killing_a_broker_test_ends_its_remote_pane() {
+    broker_fixture::assert_cleanup(|| {
+        let machine = Machine::new("600");
+        let mut pane = Pane::open(&machine, ECHO);
+        pane.pid();
+        let socket = machine.supervisors().pop().unwrap();
+        ((machine, pane), socket)
+    });
 }

@@ -119,6 +119,7 @@ fn preloaded(replies: &[HostToServerMsg]) -> (UnixStream, UnixStream) {
 
 fn hello_ack() -> HostToServerMsg {
     HostToServerMsg::HelloAck {
+        control_socket_error: None,
         protocol_version: PROTOCOL_VERSION,
         yinz_version: VERSION.to_owned(),
         host_id: SupervisorId::new("abcdef012345".to_owned()),
@@ -128,6 +129,28 @@ fn hello_ack() -> HostToServerMsg {
 }
 
 // ---- the handshake ----
+
+#[test]
+fn a_broker_requires_a_control_socket_before_sending_spawn() {
+    let mut ack = hello_ack();
+    let HostToServerMsg::HelloAck { control_socket, .. } = &mut ack else {
+        unreachable!()
+    };
+    *control_socket = None;
+    let (server, mut host) = preloaded(&[ack]);
+    host.shutdown(Shutdown::Write).unwrap();
+    let mut request = params(Path::new("/nonexistent"), &sh("true"));
+    request.session_name = None;
+    request.broker_pane = Some("0123456789ab".into());
+    let err = handshake_and_spawn(&server, &request).unwrap_err();
+    drop(server);
+    assert!(matches!(
+        read_msg(&mut host).unwrap(),
+        Some(ServerToHostMsg::Hello { .. })
+    ));
+    assert!(read_msg::<ServerToHostMsg, _>(&mut host).unwrap().is_none());
+    assert!(format!("{err:#}").contains("control socket"), "{err:#}");
+}
 
 /// The happy path, end to end over the control channel: the server has to come
 /// away with the supervisor's identity and a descriptor that really is the pty
@@ -202,6 +225,7 @@ fn the_handshake_hands_the_server_a_working_pty_master() {
 #[test]
 fn a_host_speaking_a_different_protocol_version_is_a_fallback_not_a_pane_failure() {
     let (server_end, _host_end) = preloaded(&[HostToServerMsg::HelloAck {
+        control_socket_error: None,
         protocol_version: PROTOCOL_VERSION + 1,
         yinz_version: "99.0.0".to_owned(),
         host_id: SupervisorId::new("abcdef012345".to_owned()),

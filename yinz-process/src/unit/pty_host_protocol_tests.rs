@@ -399,14 +399,16 @@ fn host_to_server_msgs(tc: &hegel::TestCase) -> HostToServerMsg {
             dropped_bytes: tc.draw(generators::integers::<u64>()),
         },
         6 => HostToServerMsg::AttachRefused {
-            reason: match tc.draw(generators::integers::<u8>().max_value(2)) {
+            reason: match tc.draw(generators::integers::<u8>().max_value(3)) {
                 0 => AttachRefusal::AlreadyAttached,
                 1 => AttachRefusal::ProtocolMismatch,
+                2 => AttachRefusal::OwnerChanged,
                 _ => AttachRefusal::NoSession,
             },
             message: tc.draw(generators::text()),
         },
         0 => HostToServerMsg::HelloAck {
+            control_socket_error: tc.draw(generators::optional(generators::text())),
             protocol_version: tc.draw(generators::integers::<u32>()),
             yinz_version: tc.draw(generators::text()),
             host_id: SupervisorId::new(tc.draw(generators::text())),
