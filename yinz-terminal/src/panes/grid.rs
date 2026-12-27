@@ -10,6 +10,7 @@ mod osc;
 mod read_ahead;
 mod row;
 mod selection;
+pub mod theme_input;
 mod vt;
 mod web_terminal;
 mod xtgettcap;

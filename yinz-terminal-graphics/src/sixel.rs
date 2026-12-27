@@ -237,6 +237,11 @@ impl SixelGrid {
     pub fn is_parsing(&self) -> bool {
         self.sixel_parser.is_some()
     }
+    /// Abandon the open DCS without displaying a truncated image.
+    pub fn cancel_image(&mut self) {
+        self.sixel_parser = None;
+        self.currently_parsing = None;
+    }
     pub fn start_image(
         &mut self,
         max_height_in_pixels: Option<usize>,

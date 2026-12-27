@@ -1604,11 +1604,10 @@ impl TerminalPaneOps for TerminalPane {
         let output = [self.partial_theme_marker.as_slice(), first, second]
             .into_iter()
             .chain(queued);
-        let filtered = theme_input::application_output(output);
         self.grid.full_dump_after(
             self.vte_parser.clone(),
             self.kitty_interceptor.clone(),
-            filtered.iter().map(AsRef::as_ref),
+            output,
             ansi,
         )
     }

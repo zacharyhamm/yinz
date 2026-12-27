@@ -2197,24 +2197,43 @@ fn host_query_pause_and_replay_preserve_every_input_split() {
     }
 }
 
-#[test]
-fn theme_job_markers_preserve_application_parser_and_replay_order() {
+enum JobMarker {
+    Start,
+    Pause,
+    End,
+}
+
+fn theme_marker(id: &str, action: JobMarker) -> Vec<u8> {
     use base64::{engine::general_purpose::STANDARD, Engine};
     use yinz_types::agent::theme::{AgentThemeEvent, AgentThemeSnapshot, EVENT_VERSION};
     let event = AgentThemeEvent {
         version: EVENT_VERSION,
-        launch_id: "shell-job".into(),
-        snapshot: Some(AgentThemeSnapshot::pending("claude")),
+        launch_id: id.into(),
+        snapshot: match action {
+            JobMarker::Start | JobMarker::Pause => Some(AgentThemeSnapshot::pending("claude")),
+            JobMarker::End => None,
+        },
     };
     let encoded = STANDARD.encode(serde_json::to_vec(&event).unwrap());
-    let resume = format!("\x1b]777;yinz-agent-theme;{encoded}\x1b\\").into_bytes();
-    let pause = format!("\x1b]777;yinz-agent-theme-pause;{encoded}\x1b\\").into_bytes();
+    let suffix = if matches!(action, JobMarker::Pause) {
+        "-pause"
+    } else {
+        ""
+    };
+    format!("\x1b]777;yinz-agent-theme{suffix};{encoded}\x1b\\").into_bytes()
+}
+
+#[test]
+fn theme_job_markers_preserve_application_parser_and_replay_order() {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    let resume = theme_marker("shell-job", JobMarker::Start);
+    let pause = theme_marker("shell-job", JobMarker::Pause);
     let mut pane = make_pane_for_ingest();
     pane.handle_pty_bytes(resume.clone());
-    assert_eq!(
-        pane.drain_agent_theme_updates(),
-        std::slice::from_ref(&event)
-    );
+    let updates = pane.drain_agent_theme_updates();
+    assert_eq!(updates.len(), 1);
+    assert_eq!(updates[0].launch_id, "shell-job");
+    assert!(updates[0].snapshot.as_ref().unwrap().is_detection_pending());
     let initial = pane.web_terminal_frame(None).unwrap();
     // A stop interrupts a UTF-8 code point. The later foreground change
     // interrupts a CSI while the shell's OSC 52 query is outstanding.
@@ -2240,10 +2259,7 @@ fn theme_job_markers_preserve_application_parser_and_replay_order() {
         for chunk in &tail {
             terminal.handle_pty_bytes(chunk.clone());
         }
-        assert_eq!(
-            terminal.drain_agent_theme_updates(),
-            std::slice::from_ref(&event)
-        );
+        assert_eq!(terminal.drain_agent_theme_updates(), updates);
         assert_eq!(terminal.grid.dump_screen(false).trim(), "éTEXT");
         assert_eq!(
             terminal
@@ -2259,6 +2275,107 @@ fn theme_job_markers_preserve_application_parser_and_replay_order() {
     assert_eq!(
         STANDARD.decode(delta.data).unwrap(),
         b"\xc3\xa9\x1b]52;c;?\x07\x1b[38;5;42mTEXT"
+    );
+}
+
+#[test]
+fn theme_job_markers_end_abandoned_sequences_before_shell_output() {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    for partial in [
+        &b"\x1b]2;unfinished"[..],
+        b"\x1b[38;",
+        b"\xc3",
+        b"\x1b_Ga=T,f=32;",
+        b"\x1bP+q544e",
+        b"\x1bPq#0",
+    ] {
+        let mut pane = make_pane_for_ingest();
+        let initial = pane.web_terminal_frame(None).unwrap();
+        pane.handle_pty_bytes(theme_marker("job", JobMarker::Start));
+        pane.handle_pty_bytes(b"AGENT".to_vec());
+        pane.handle_pty_bytes(partial.to_vec());
+        let interrupted = pane.web_terminal_frame(Some(&initial.cursor)).unwrap();
+        let end = theme_marker("job", JobMarker::End);
+        pane.handle_pty_bytes(end[..10].to_vec());
+        let queued = [end[10..].to_vec(), b"PROMPT> echo ok\r\nok".to_vec()];
+        let ahead = pane.full_dump(&queued, false);
+        assert_eq!(ahead.text.trim(), "AGENTPROMPT> echo ok\nok", "{partial:?}");
+        assert_eq!(pane.grid.dump_screen(false).trim(), "AGENT");
+        for &byte in queued.iter().flatten() {
+            pane.handle_pty_bytes(vec![byte]);
+        }
+        assert_eq!(pane.full_dump(&[], false), ahead);
+        assert_eq!(pane.grid.title(), None);
+        let updates = pane.drain_agent_theme_updates();
+        assert_eq!(updates.len(), 2);
+        assert!(updates[1].snapshot.is_none());
+        pane.terminal_state().unwrap();
+        for after in [Some(interrupted.cursor.as_str()), None] {
+            let frame = pane.web_terminal_frame(after).unwrap();
+            if !partial.starts_with(b"\x1b_G") {
+                assert!(frame.snapshot);
+            }
+            let data = String::from_utf8(STANDARD.decode(frame.data).unwrap()).unwrap();
+            assert!(data.contains("PROMPT> echo ok"), "{data:?}");
+            assert!(!data.contains("yinz-agent-theme"));
+        }
+    }
+}
+
+#[test]
+fn theme_job_markers_ignore_stale_and_paused_exits_during_a_live_command() {
+    use JobMarker::*;
+    let mut pane = make_pane_for_ingest();
+    let queued = [
+        theme_marker("old", Start),
+        theme_marker("old", Pause),
+        theme_marker("live", Start),
+        b"\x1b[38;".to_vec(),
+        theme_marker("old", End),
+        theme_marker("other", End),
+        b"5;42mTEXT\x1b]2;unfinished".to_vec(),
+        theme_marker("live", End),
+        b"PROMPT>".to_vec(),
+    ];
+    let ahead = pane.full_dump(&queued, true);
+    assert!(pane.drain_agent_theme_updates().is_empty());
+    pane.handle_pty_bytes(queued.concat());
+    assert_eq!(pane.grid.dump_screen(false).trim(), "TEXTPROMPT>");
+    assert_eq!(pane.full_dump(&[], true), ahead);
+    assert_eq!(
+        pane.grid.get_character_at(0, 0).unwrap().styles.foreground,
+        Some(crate::panes::AnsiCode::ColorIndex(42))
+    );
+}
+
+#[test]
+fn theme_job_markers_clean_exit_keeps_web_deltas_and_waits_for_host_reply() {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    let mut pane = make_pane_for_ingest();
+    let initial = pane.web_terminal_frame(None).unwrap();
+    pane.handle_pty_bytes(
+        [
+            theme_marker("job", JobMarker::Start),
+            b"AGENT\x1b]52;c;?\x07".to_vec(),
+            theme_marker("job", JobMarker::End),
+            b"PROMPT>".to_vec(),
+        ]
+        .concat(),
+    );
+    assert_eq!(pane.drain_forwarded_queries().len(), 1);
+    assert_eq!(pane.full_dump(&[], false).text.trim(), "AGENTPROMPT>");
+    assert_eq!(pane.grid.dump_screen(false).trim(), "AGENT");
+    assert_eq!(pane.drain_agent_theme_updates().len(), 1);
+    let pending = pane.drain_pending_pty_input();
+    pane.handle_pty_bytes(pending);
+    let updates = pane.drain_agent_theme_updates();
+    assert_eq!(updates.len(), 1);
+    assert!(updates[0].snapshot.is_none());
+    let delta = pane.web_terminal_frame(Some(&initial.cursor)).unwrap();
+    assert!(!delta.snapshot);
+    assert_eq!(
+        STANDARD.decode(delta.data).unwrap(),
+        b"AGENT\x1b]52;c;?\x07PROMPT>"
     );
 }
 

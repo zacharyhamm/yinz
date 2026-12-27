@@ -4,7 +4,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use super::kitty::KittyState;
-use super::{AlternateScreenState, Grid};
+use super::{theme_input, AlternateScreenState, Grid};
 use crate::panes::kitty_graphics::{KittyApcInterceptor, Piece};
 use crate::panes::link_handler::LinkHandler;
 
@@ -43,19 +43,29 @@ impl Grid {
     ) -> FullDump {
         let mut ahead = self.read_ahead();
         ahead.reset_viewport();
-        for bytes in output {
-            // Not `advance_until_terminated`: a query stops a pane until its answer comes, but
-            // the answer goes to the program and changes nothing here.
-            for piece in interceptor.split(bytes) {
-                match piece {
-                    Piece::Run(run) => parser.advance(&mut ahead, run),
-                    Piece::Forward(bytes) => parser.advance(&mut ahead, bytes.as_slice()),
-                    Piece::CaptureStarted => {},
-                    Piece::Captured(command) => {
-                        ahead.handle_kitty_apc(&command);
-                    },
+        // End markers depend on the active launch. Never share mutable
+        // palettes or consume updates from the live grid while reading ahead.
+        ahead.agent_theme.launch = self.agent_theme.launch.clone();
+        let mut partial = Vec::new();
+        'reads: for bytes in output {
+            let mut joined;
+            let mut rest = if partial.is_empty() {
+                bytes
+            } else {
+                joined = std::mem::take(&mut partial);
+                joined.extend_from_slice(bytes);
+                &joined
+            };
+            while let Some(marker) = theme_input::next_marker(rest) {
+                ahead.read_application_bytes(&mut parser, &mut interceptor, marker.before);
+                if marker.frame.is_empty() {
+                    partial.extend_from_slice(marker.after);
+                    continue 'reads;
                 }
+                marker.apply(&mut ahead, &mut parser, &mut interceptor);
+                rest = marker.after;
             }
+            ahead.read_application_bytes(&mut parser, &mut interceptor, rest);
         }
         let mut dump = ahead.full_dump(ansi);
         // Each screen has lines of its own.
@@ -67,6 +77,26 @@ impl Grid {
             dump.line = shown.clamp(1, ahead.lines_in_dump());
         }
         dump
+    }
+
+    fn read_application_bytes(
+        &mut self,
+        parser: &mut vte::Parser,
+        interceptor: &mut KittyApcInterceptor,
+        bytes: &[u8],
+    ) {
+        // A query stops a pane until its answer comes, but the answer goes
+        // to the program and changes nothing here.
+        for piece in interceptor.split(bytes) {
+            match piece {
+                Piece::Run(run) => parser.advance(self, run),
+                Piece::Forward(bytes) => parser.advance(self, bytes.as_slice()),
+                Piece::CaptureStarted => {},
+                Piece::Captured(command) => {
+                    self.handle_kitty_apc(&command);
+                },
+            }
+        }
     }
 
     /// A copy to parse output with that this grid is yet to parse as well. It has all that decides

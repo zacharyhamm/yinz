@@ -408,6 +408,84 @@ kill -TERM $$
     }
 }
 
+fn replay_terminal(output: &[u8]) -> yinz_panes::panes::TerminalPane {
+    use yinz_panes::pane::TerminalPaneOps;
+    use yinz_panes::panes::{PaneEnvironment, TerminalPane};
+    let mut size = yinz_types::pane_size::PaneGeom::default();
+    size.cols.set_inner(160);
+    size.rows.set_inner(20);
+    let mut pane = TerminalPane::new(
+        yinz_panes::TerminalId::new(1),
+        size,
+        Default::default(),
+        0,
+        String::new(),
+        None,
+        None,
+        None,
+        &PaneEnvironment::default(),
+    );
+    for bytes in output.chunks(7) {
+        pane.handle_pty_bytes(bytes.to_vec());
+    }
+    pane
+}
+
+#[test]
+fn killed_provider_leaves_shell_status_prompt_and_web_snapshot_readable() {
+    use yinz_panes::pane::TerminalPaneOps;
+    let root = tempfile::tempdir().unwrap();
+    let provider = root.path().join("provider");
+    yinz_test_support::write_warm_script(
+        &provider,
+        r#"
+if [ "$1" = --version ]; then exit 1; fi
+printf 'AGENT\033]2;unfinished'
+kill -KILL $$
+"#,
+    );
+    // A missing listener leaves the final marker as the only boundary.
+    let mut shell = isolated_command_at(root.path(), Path::new("/bin/bash"));
+    shell
+        .env("YINZ_PANE_ID", "99")
+        .env("YINZ_AGENT_THEME_REF", "abcdef012345")
+        .env_remove("YINZ_AGENT_THEME_HOST_PID")
+        .env_remove("YINZ_REMOTE_PANE_TOKEN")
+        .env("YINZ_LAUNCHER", env!("CARGO_BIN_EXE_yinz"))
+        .env("PROVIDER", &provider)
+        .args([
+            "-c",
+            r#"
+"$YINZ_LAUNCHER" agent claude --command "$PROVIDER"
+printf '\r\nSHELL_STATUS=%s\r\nPROMPT> echo ok\r\nok' "$?"
+"#,
+        ]);
+    let output = terminal_output(&mut shell);
+    assert!(output.status.success(), "{output:?}");
+    let launches = events(&output.stdout);
+    assert_eq!(launches.len(), 2);
+    assert_eq!(launches[0].launch_id, launches[1].launch_id);
+    assert!(launches[1].snapshot.is_none());
+    let raw = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        raw.contains("AGENT\x1b]2;unfinished\x1b]777;yinz-agent-theme;"),
+        "{raw:?}"
+    );
+    let mut pane = replay_terminal(&output.stdout);
+    let screen = pane.grid().dump_screen(false);
+    assert!(screen.contains("AGENT"), "{screen:?}");
+    assert!(
+        screen.contains("SHELL_STATUS=137\nPROMPT> echo ok\nok"),
+        "{screen:?}"
+    );
+    let frame = pane.web_terminal_frame(None).unwrap();
+    assert!(frame.snapshot);
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(frame.data)
+        .unwrap();
+    assert!(String::from_utf8_lossy(&bytes).contains("PROMPT> echo ok"));
+}
+
 #[test]
 fn shell_launches_have_distinct_lifetimes_and_stop_resume_preserves_terminal_input() {
     let root = tempfile::tempdir().unwrap();
@@ -522,28 +600,11 @@ fg >/dev/null 2>&1
         let resume = stdout[shell..].find("yinz-agent-theme;").unwrap() + shell;
         assert!(pause < shell && resume < stdout.find("AFTER_RESUME").unwrap());
         if busy == "yes" {
-            use yinz_panes::pane::TerminalPaneOps;
-            use yinz_panes::panes::{AnsiCode, PaneEnvironment, TerminalPane};
+            use yinz_panes::panes::AnsiCode;
             let prefix = stdout.rfind("\x1b[38;").unwrap();
             let suffix = stdout.find("5;42mTEXT").unwrap();
             assert!(prefix < resume && resume < suffix, "{stdout:?}");
-            let mut size = yinz_types::pane_size::PaneGeom::default();
-            size.cols.set_inner(160);
-            size.rows.set_inner(20);
-            let mut pane = TerminalPane::new(
-                yinz_panes::TerminalId::new(1),
-                size,
-                Default::default(),
-                0,
-                String::new(),
-                None,
-                None,
-                None,
-                &PaneEnvironment::default(),
-            );
-            for bytes in output.stdout.chunks(7) {
-                pane.handle_pty_bytes(bytes.to_vec());
-            }
+            let pane = replay_terminal(&output.stdout);
             let screen = pane.grid().dump_screen(false);
             assert!(
                 screen.contains("SHELL_TEXTTEXTAFTER_RESUME:terminal-input"),
