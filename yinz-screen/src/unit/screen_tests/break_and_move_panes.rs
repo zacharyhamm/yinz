@@ -202,6 +202,49 @@ pub fn screen_can_suppress_pane() {
     assert_snapshot!(format!("{}", snapshot_count));
 }
 
+// Each test waits for the initial layout, then for each of the three tab views before
+// advancing. This keeps the four snapshot renders from coalescing.
+fn check_breakout_tabs(
+    screen: &MockScreen,
+    events: &Watched<Vec<ServerInstruction>>,
+    size: Size,
+    moved: &str,
+    stayed: &str,
+) {
+    let new_tab = |frame: &str| frame.contains(moved) && !frame.contains(stayed);
+    wait_for_settled_render(events, size, "broken panes in the new tab", new_tab);
+    let checkpoint = events.lock().len();
+    screen
+        .to_screen
+        .send(ScreenInstruction::MoveFocusLeftOrPreviousTab(
+            screen.main_client_id,
+            None,
+        ))
+        .unwrap();
+    wait_for_render_after(
+        events,
+        size,
+        checkpoint,
+        "original tab after breaking",
+        |_, frame| frame.contains(stayed) && !frame.contains(moved),
+    );
+    let checkpoint = events.lock().len();
+    screen
+        .to_screen
+        .send(ScreenInstruction::MoveFocusRightOrNextTab(
+            screen.main_client_id,
+            None,
+        ))
+        .unwrap();
+    wait_for_render_after(
+        events,
+        size,
+        checkpoint,
+        "return to the new tab",
+        |_, frame| new_tab(frame),
+    );
+}
+
 #[test]
 pub fn screen_can_break_pane_to_a_new_tab() {
     let size = Size { cols: 80, rows: 20 };
@@ -219,9 +262,7 @@ pub fn screen_can_break_pane_to_a_new_tab() {
         ..Default::default()
     };
     let mut mock_screen = MockScreen::new(size);
-    std::thread::sleep(std::time::Duration::from_millis(100)); // give time for the async render
     let screen_thread = mock_screen.run(Some(initial_layout), vec![]);
-    std::thread::sleep(std::time::Duration::from_millis(100)); // give time for the async render
     let received_server_instructions = Watched::new(vec![]);
     let server_receiver = mock_screen.server_receiver.take().unwrap();
     let server_thread = log_actions_in_thread!(
@@ -230,12 +271,17 @@ pub fn screen_can_break_pane_to_a_new_tab() {
         server_receiver
     );
 
+    wait_for_settled_render(
+        &received_server_instructions,
+        size,
+        "all panes before breaking",
+        |frame| frame.contains("pane_to_break_free") && frame.contains("pane_to_stay"),
+    );
     let _ = mock_screen.to_screen.send(ScreenInstruction::BreakPane(
         Default::default(),
         crate::ClientId::new(1),
         None,
     ));
-    std::thread::sleep(std::time::Duration::from_millis(100));
     // we send ApplyLayout, because in prod this is eventually received after the message traverses
     // through the plugin and pty threads (to open extra stuff we need in the layout, eg. the
     // default plugins)
@@ -256,24 +302,13 @@ pub fn screen_can_break_pane_to_a_new_tab() {
                 blocking_terminal: None,
             },
         )));
-    std::thread::sleep(std::time::Duration::from_millis(100));
-    // move back to make sure the other pane is in the previous tab
-    let _ = mock_screen
-        .to_screen
-        .send(ScreenInstruction::MoveFocusLeftOrPreviousTab(
-            crate::ClientId::new(1),
-            None,
-        ));
-    std::thread::sleep(std::time::Duration::from_millis(100));
-    // move forward to make sure the broken pane is in the previous tab
-    let _ = mock_screen
-        .to_screen
-        .send(ScreenInstruction::MoveFocusRightOrNextTab(
-            crate::ClientId::new(1),
-            None,
-        ));
-    std::thread::sleep(std::time::Duration::from_millis(100));
-
+    check_breakout_tabs(
+        &mock_screen,
+        &received_server_instructions,
+        size,
+        "pane_to_break_free",
+        "pane_to_stay",
+    );
     mock_screen.teardown(vec![server_thread, screen_thread]);
 
     let snapshots = take_snapshots_and_cursor_coordinates_from_render_events(
@@ -579,9 +614,7 @@ pub fn screen_can_break_floating_pane_to_a_new_tab() {
         ..Default::default()
     };
     let mut mock_screen = MockScreen::new(size);
-    std::thread::sleep(std::time::Duration::from_millis(100)); // give time for the async render
     let screen_thread = mock_screen.run(Some(initial_layout), floating_panes_layout.clone());
-    std::thread::sleep(std::time::Duration::from_millis(100)); // give time for the async render
     let received_server_instructions = Watched::new(vec![]);
     let server_receiver = mock_screen.server_receiver.take().unwrap();
     let server_thread = log_actions_in_thread!(
@@ -590,12 +623,17 @@ pub fn screen_can_break_floating_pane_to_a_new_tab() {
         server_receiver
     );
 
+    wait_for_settled_render(
+        &received_server_instructions,
+        size,
+        "all panes before breaking",
+        |frame| frame.contains("floating_pane_to_eject") && frame.contains("tiled_pane"),
+    );
     let _ = mock_screen.to_screen.send(ScreenInstruction::BreakPane(
         Default::default(),
         crate::ClientId::new(1),
         None,
     ));
-    std::thread::sleep(std::time::Duration::from_millis(100));
     // we send ApplyLayout, because in prod this is eventually received after the message traverses
     // through the plugin and pty threads (to open extra stuff we need in the layout, eg. the
     // default plugins)
@@ -617,24 +655,13 @@ pub fn screen_can_break_floating_pane_to_a_new_tab() {
                 blocking_terminal: None,
             },
         )));
-    std::thread::sleep(std::time::Duration::from_millis(200));
-    // move back to make sure the other pane is in the previous tab
-    let _ = mock_screen
-        .to_screen
-        .send(ScreenInstruction::MoveFocusLeftOrPreviousTab(
-            crate::ClientId::new(1),
-            None,
-        ));
-    std::thread::sleep(std::time::Duration::from_millis(200));
-    // move forward to make sure the broken pane is in the previous tab
-    let _ = mock_screen
-        .to_screen
-        .send(ScreenInstruction::MoveFocusRightOrNextTab(
-            crate::ClientId::new(1),
-            None,
-        ));
-    std::thread::sleep(std::time::Duration::from_millis(200));
-
+    check_breakout_tabs(
+        &mock_screen,
+        &received_server_instructions,
+        size,
+        "floating_pane_to_eject",
+        "tiled_pane",
+    );
     mock_screen.teardown(vec![server_thread, screen_thread]);
 
     let snapshots = take_snapshots_and_cursor_coordinates_from_render_events(
@@ -675,9 +702,7 @@ pub fn screen_can_break_multiple_stacked_panes_to_a_new_tab() {
     };
 
     let mut mock_screen = MockScreen::new(size);
-    std::thread::sleep(std::time::Duration::from_millis(100)); // give time for the async render
     let screen_thread = mock_screen.run(Some(initial_layout), vec![]);
-    std::thread::sleep(std::time::Duration::from_millis(100)); // give time for the async render
 
     let received_server_instructions = Watched::new(vec![]);
     let server_receiver = mock_screen.server_receiver.take().unwrap();
@@ -687,6 +712,16 @@ pub fn screen_can_break_multiple_stacked_panes_to_a_new_tab() {
         server_receiver
     );
 
+    wait_for_settled_render(
+        &received_server_instructions,
+        size,
+        "all panes before breaking",
+        |frame| {
+            frame.contains("pane_to_break_1")
+                && frame.contains("pane_to_stay")
+                && frame.contains("pane_to_break_2")
+        },
+    );
     let _ = mock_screen
         .to_screen
         .send(ScreenInstruction::BreakPanesToNewTab {
@@ -700,7 +735,6 @@ pub fn screen_can_break_multiple_stacked_panes_to_a_new_tab() {
             client_id: crate::ClientId::new(1),
             completion_tx: None,
         });
-    std::thread::sleep(std::time::Duration::from_millis(100));
     // we send ApplyLayout, because in prod this is eventually received after the message traverses
     // through the plugin and pty threads (to open extra stuff we need in the layout, eg. the
     // default plugins)
@@ -721,24 +755,13 @@ pub fn screen_can_break_multiple_stacked_panes_to_a_new_tab() {
                 blocking_terminal: None,
             },
         )));
-    std::thread::sleep(std::time::Duration::from_millis(100));
-    // move back to make sure the other pane is in the previous tab
-    let _ = mock_screen
-        .to_screen
-        .send(ScreenInstruction::MoveFocusLeftOrPreviousTab(
-            crate::ClientId::new(1),
-            None,
-        ));
-    std::thread::sleep(std::time::Duration::from_millis(100));
-    // move forward to make sure the broken panes are in the next tab
-    let _ = mock_screen
-        .to_screen
-        .send(ScreenInstruction::MoveFocusRightOrNextTab(
-            crate::ClientId::new(1),
-            None,
-        ));
-    std::thread::sleep(std::time::Duration::from_millis(100));
-
+    check_breakout_tabs(
+        &mock_screen,
+        &received_server_instructions,
+        size,
+        "pane_to_break_1",
+        "pane_to_stay",
+    );
     mock_screen.teardown(vec![server_thread, screen_thread]);
 
     let snapshots = take_snapshots_and_cursor_coordinates_from_render_events(

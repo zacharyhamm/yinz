@@ -1225,11 +1225,13 @@ fn opacity_mode_watcher_reloads_saved_edits_and_keeps_settings_after_invalid_edi
     Config::write_managed_fragment(&drop_ins, "terminal { opacity_mode \"everything\"; }").unwrap();
     expect(0.6, Some(OpacityMode::Everything));
 
-    std::fs::write(
-        &main,
-        "terminal { opacity 0.4; opacity_mode \"sideways\"; }",
-    )
-    .unwrap();
+    // An empty file between truncate and write would be a valid third configuration.
+    let publish = |contents: &str| {
+        let staged = root.join("replacement");
+        std::fs::write(&staged, contents).unwrap();
+        std::fs::rename(staged, &main).unwrap();
+    };
+    publish("terminal { opacity 0.4; opacity_mode \"sideways\"; }");
     logs.wait_until(
         "watcher diagnostic for invalid opacity_mode",
         WAIT,
@@ -1257,7 +1259,7 @@ fn opacity_mode_watcher_reloads_saved_edits_and_keeps_settings_after_invalid_edi
         "an invalid edit keeps the working settings"
     );
 
-    std::fs::write(&main, "terminal { opacity 0.4; }").unwrap();
+    publish("terminal { opacity 0.4; }");
     expect(0.4, Some(OpacityMode::Everything));
     Config::write_managed_fragment(&drop_ins, "terminal { opacity_mode \"BACKGROUND\"; }").unwrap();
     expect(0.4, Some(OpacityMode::Background));

@@ -208,7 +208,16 @@ fn a_rename_keeps_them_and_frees_the_name() {
     assert_eq!([rows[0].len(), rows[1].len()], [1, 1]);
     let watch = Watch::start(&session, NAME);
 
-    session.success(&["--session", NAME, "action", "rename-session", "renamed"]);
+    eventually("rename after the checkpoint", || {
+        let out = session.run(&["--session", NAME, "action", "rename-session", "renamed"]);
+        if out.status.success() {
+            return Ok(());
+        }
+        let error = String::from_utf8(out.stderr).unwrap();
+        let busy = yinz_bus::background_jobs::CheckpointBusy;
+        assert_eq!(error.trim(), format!("Failed to rename session: {busy}"));
+        Err(error)
+    });
     assert_assigned(&session, "renamed");
     assert_eq!(stored(&session), rows);
     report(&session, "renamed", "busy");

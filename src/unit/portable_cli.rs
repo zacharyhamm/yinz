@@ -1864,7 +1864,11 @@ fn local_git_plugin_cli_reload_preserves_dirty_sources_and_configuration() {
     );
     assert!(!session.0.path().join("yinz/plugin-repositories").exists());
 
-    std::fs::write(session.0.path().join("config.d/plugins.kdl"), format!("plugins {{ nested repo=\"{}\" entrypoint=\"plugin.kdl\" {{ greeting \"REFRESHED\"; }}; }}\n", fixture.directory.path().display())).unwrap();
+    // Never let the watcher see a truncated drop-in without the nested alias.
+    let plugins = session.0.path().join("config.d/plugins.kdl");
+    let staged = plugins.with_extension("tmp");
+    std::fs::write(&staged, format!("plugins {{ nested repo=\"{}\" entrypoint=\"plugin.kdl\" {{ greeting \"REFRESHED\"; }}; }}\n", fixture.directory.path().display())).unwrap();
+    std::fs::rename(staged, plugins).unwrap();
     assert!(session
         .plugin_cli(&["plugins", "status", "nested"])
         .contains("entrypoint=plugin.kdl"));
