@@ -44,6 +44,7 @@ use yinz_types::mouse::{MouseEvent, MouseEventType};
 use yinz_types::pane_size::Offset;
 use yinz_types::pane_size::PaneGeom;
 use yinz_types::pane_size::SizeInPixels;
+use yinz_types::pane_size::TerminalSize;
 use yinz_types::position::Position;
 use yinz_types::structured_render::CellDensity;
 use yinz_types::style::{Style, Styling};
@@ -483,6 +484,15 @@ impl TiledGridPane for TerminalPane {
 }
 
 impl TerminalPaneOps for TerminalPane {
+    fn density_for_width(&self) -> Option<CellDensity> {
+        // A collapsed title can leave zero or one content row depending on the frame.
+        // Reserve the width the agent will need when expanded in either case.
+        if self.current_geom().is_collapsed_in_stack() {
+            self.density
+        } else {
+            self.fitting_density()
+        }
+    }
     fn terminal_state(&self) -> Result<String, String> {
         self.check_migration()?;
         if !self.partial_theme_marker.is_empty()
@@ -1675,24 +1685,21 @@ impl Pane for TerminalPane {
     fn pty_cell(&self, shared: Option<SizeInPixels>) -> Option<SizeInPixels> {
         self.fitting_density().map(density_cell).or(shared)
     }
-    fn set_density(&mut self, density: Option<CellDensity>) -> bool {
+    fn request_density(&mut self, density: Option<CellDensity>) -> Option<TerminalSize> {
         if self.density == density {
-            return false;
+            return None;
         }
+        let previous = self.pty_size(*self.shared_cell_size.borrow());
         self.density = density;
+        Some(previous)
+    }
+    fn apply_density(&mut self) -> bool {
         // Kept for a pane with more room. Until then the grid has the cells it had, and a reflow
         // would only lose its selection and tab stops.
         if self.fitting_density() == self.grid_density {
             return false;
         }
-        self.adopt_density();
-        // As many cells of another size change the pixels alone, and a reflow would lose the same.
-        if self.logical_size() == (self.grid.width(), self.grid.height()) {
-            self.set_should_render(true);
-        } else {
-            self.reflow_lines();
-        }
-        self.render_full_viewport();
+        self.fit_grid_to_presentation();
         true
     }
     fn character_cell_size_possibly_changed(&mut self) {
@@ -2112,24 +2119,15 @@ impl Pane for TerminalPane {
     fn invalidate_all_frames(&mut self) {
         self.frame.clear();
     }
-    fn set_render_width(&mut self, width: Option<(usize, usize)>) -> bool {
-        let before = self.render_geom();
+    fn request_max_content_width(&mut self, width: usize) {
+        self.max_content_width = width;
+    }
+    fn apply_render_width(&mut self, width: Option<(usize, usize)>, before: PaneGeom) -> bool {
         self.render_width = width;
         if before == self.render_geom() {
             return false;
         }
-        self.reflow_lines();
-        self.render_full_viewport();
-        true
-    }
-    fn set_max_content_width(&mut self, width: usize) -> bool {
-        let before = self.render_geom();
-        self.max_content_width = width;
-        if before == self.render_geom() {
-            return false;
-        }
-        self.reflow_lines();
-        self.render_full_viewport();
+        self.fit_grid_to_presentation();
         true
     }
     fn set_content_offset(&mut self, offset: Offset) {
@@ -2911,6 +2909,17 @@ impl TerminalPane {
                 None => self.shared_cell_size.clone(),
             });
         }
+    }
+    /// A wider pane can hold the same grid in larger cells. In that case only the pixels
+    /// change, and reflowing would lose the selection and tab stops.
+    fn fit_grid_to_presentation(&mut self) {
+        if self.logical_size() == (self.grid.width(), self.grid.height()) {
+            self.adopt_density();
+            self.set_should_render(true);
+        } else {
+            self.reflow_lines();
+        }
+        self.render_full_viewport();
     }
     /// Resizes the grid to the pane's logical size, and only the grid. The pty gets its size
     /// separately: the pane's container or the tab sends `resize_pty!` through the pty writer,

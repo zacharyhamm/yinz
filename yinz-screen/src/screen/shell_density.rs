@@ -2,6 +2,7 @@
 
 use super::{PaneId, Screen};
 use crate::ClientId;
+use std::collections::HashMap;
 use yinz_runtime::errors::prelude::*;
 use yinz_types::internal_ids::TabId;
 use yinz_types::structured_render::{CellDensity, TextScale};
@@ -56,7 +57,7 @@ impl Screen {
             return Ok(());
         }
         let mut entries = std::mem::take(&mut self.core.shell_density);
-        let mut changed = false;
+        let mut by_tab = HashMap::<TabId, Vec<_>>::new();
         entries.retain(|&pane_id, entry| {
             let Some(tab_id) = self.tab_id_containing_pane(pane_id) else {
                 // A pane in transit between tabs keeps its size; a closed one never returns.
@@ -82,26 +83,45 @@ impl Screen {
                 .and_then(usable)
                 .or_else(|| entry.requests.iter().find_map(usable));
             (entry.owner, entry.applied) = settled.unzip();
-            if let Some(tab) = self.core.tabs.get_mut(&tab_id) {
+            if let Some(tab) = self.core.tabs.get(&tab_id) {
                 // An overlay has no text size of its own. The request waits until it is none.
                 if tab.pane_is_overlay(pane_id) {
                     entry.applied = None;
                 }
-                match tab.set_pane_density(pane_id, entry.applied) {
-                    Ok(resized) => changed |= resized,
-                    Err(error) => {
-                        // The grid already has its new size, so draw it whatever the PTY said.
-                        changed = true;
-                        Err::<(), _>(error)
-                            .with_context(|| format!("failed to size shell {pane_id:?}"))
-                            .non_fatal();
-                    },
-                }
+                by_tab
+                    .entry(tab_id)
+                    .or_default()
+                    .push((pane_id, entry.applied));
             }
             !entry.requests.is_empty()
         });
         self.core.shell_density = entries;
-        if changed {
+        let mut grid_changed = false;
+        let mut geometry_changed = false;
+        for (tab_id, requests) in by_tab {
+            let Some(tab) = self.core.tabs.get_mut(&tab_id) else {
+                continue;
+            };
+            match tab.set_pane_densities(requests) {
+                Ok(changes) => {
+                    grid_changed |= changes.grid_changed;
+                    geometry_changed |= changes.geometry_changed;
+                },
+                Err(error) => {
+                    // The grids may already have changed despite a failed PTY send.
+                    grid_changed = true;
+                    Err::<(), _>(error)
+                        .with_context(|| format!("failed to size shells in tab {tab_id}"))
+                        .non_fatal();
+                },
+            }
+        }
+        if geometry_changed {
+            self.report_pane_state()
+                .context("publish pane geometry after sizing shells")
+                .non_fatal();
+        }
+        if grid_changed || geometry_changed {
             self.schedule_render()
                 .context("failed to render a resized shell")?;
         }

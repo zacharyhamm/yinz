@@ -314,6 +314,9 @@ pub trait TiledGridPane: PaneGeometry {
 
 /// Operations backed by a terminal emulator or its process.
 pub trait TerminalPaneOps: TerminalPaneIo {
+    /// The density to reserve space for when packing an agent pane.
+    fn density_for_width(&self) -> Option<CellDensity>;
+
     // Semantic state and migration
     /// Emulator state only: destination identity and geometry remain local.
     fn terminal_state(&self) -> Result<String, String>;
@@ -616,7 +619,16 @@ pub trait Pane: TiledGridPane {
     }
     /// Size a terminal pane's grid by `density` instead of by its visible rectangle, or return
     /// it to ordinary sizing. Returns whether that changed anything; the caller resizes the PTY.
-    fn set_density(&mut self, _density: Option<CellDensity>) -> bool {
+    fn set_density(&mut self, density: Option<CellDensity>) -> bool {
+        self.request_density(density).is_some() && self.apply_density()
+    }
+    /// Record a changed request and return the PTY size before it. Defer grid sizing until
+    /// the pane has its final width so the emulator never reflows in the old rectangle.
+    fn request_density(&mut self, _density: Option<CellDensity>) -> Option<TerminalSize> {
+        None
+    }
+    /// Update the grid if the layout didn't already do so. The caller resizes the PTY.
+    fn apply_density(&mut self) -> bool {
         false
     }
     /// Rows drawn below the content offset's top and above the content: the subtitle, plus
@@ -775,9 +787,19 @@ pub trait Pane: TiledGridPane {
     fn expire_sync_output(&mut self, _now: Instant) -> bool {
         false
     }
-    fn set_render_width(&mut self, width: Option<(usize, usize)>) -> bool;
+    fn set_render_width(&mut self, width: Option<(usize, usize)>) -> bool {
+        self.apply_render_width(width, self.render_geom())
+    }
     /// Returns whether the displayed rectangle changed.
-    fn set_max_content_width(&mut self, width: usize) -> bool;
+    fn set_max_content_width(&mut self, width: usize) -> bool {
+        let before = self.render_geom();
+        self.request_max_content_width(width);
+        self.apply_render_width(self.render_width(), before)
+    }
+    /// Make the limit available to the layout solver without resizing the grid yet.
+    fn request_max_content_width(&mut self, width: usize);
+    /// Apply the solved width, comparing against the geometry before the limit changed.
+    fn apply_render_width(&mut self, width: Option<(usize, usize)>, before: PaneGeom) -> bool;
     fn should_render(&self) -> bool;
     fn set_should_render(&mut self, should_render: bool);
     fn set_selectable(&mut self, selectable: bool);

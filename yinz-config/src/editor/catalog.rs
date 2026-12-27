@@ -408,7 +408,7 @@ const CATALOG: &[(&str, &[Entry])] = &[
         AGENTS,
         &[
             entry("max_agent_width", "Agent width (columns)", Number(Some(0), None), "0",
-                "Center agent panes at this width. Values below 80 mean no limit."),
+                "Larger text widens the limit. Smaller text keeps the normal width. Values below 80 mean no limit."),
             entry("agent_theme_mapping", "Agent colors", Choice(&["semantic", "off"]), "semantic",
                 "Semantic recolors Claude and Codex to match the theme. Off keeps their own colors."),
             off("agent_double_escape", "Double Escape",

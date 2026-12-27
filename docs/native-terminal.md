@@ -1433,12 +1433,15 @@ clients never receive it.
 
 A window can show a single pane, tiled or floating, with smaller or larger text than the rest. The
 sizes are 50, 60, 70, 80, 90, 100, 110, 125, 150, 175, 200, 250 and 300% of the window's
-font size. The pane keeps its place, and its program gets more or fewer columns and rows.
-Borders, titles and the other panes do not change with it. Zooming the window scales every pane
-and keeps their proportions.
+font size. Usually the pane keeps its place and its program gets more or fewer columns and
+rows. Borders and titles keep their text size. Zooming the window scales every pane and
+keeps their proportions.
 
-`max_agent_width` limits an agent pane's width on screen, in columns of normal text. With a
-limit of 100, an agent has up to 200 columns at 50% and 50 at 200%.
+With `max_agent_width` set to 80 or more, an agent pane can widen as its text gets larger
+so the same number of columns still fits. Smaller text keeps the width limit at its 100%
+value. For example, with `max_agent_width 100` and enough space, the agent gets 100 columns
+at both 100% and 200%, and 200 columns at 50%. The window that sizes the shell sets this
+limit for everyone. Neighbouring panes can use any space the agent leaves free.
 
 The pixels past a pane's last whole cell belong to no cell. A click there focuses the pane and
 the wheel scrolls it, but a program that tracks the mouse hears of neither.
@@ -1501,8 +1504,8 @@ own size. A shell runs one program for everybody:
   gives them up when it returns to 100%, resets, detaches or goes to another tab. Then the
   earliest other window in the tab that chose a size for the shell takes over. If there is
   none, the shell returns to its normal size.
-- **Larger text makes the shell smaller for everybody.** Its program gets fewer columns and
-  rows, and clients that show it with smaller text see blanks to the right and below.
+- Larger text fits fewer rows and, unless the pane widens, fewer columns. Clients that show
+  the shell with smaller text can see blanks to the right and below.
 - If everybody leaves the tab, the shell keeps its last size.
 - A client with fewer cells than the shell sees part of it. This applies to ordinary
   terminals and to windows that show the shell with larger text. The part follows the

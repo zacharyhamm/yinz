@@ -311,9 +311,9 @@ plugins {
 //
 // user_plugin_dir "/path/to/my/plugins"
 
-// Limit agent panes in all layouts to the width of this many columns of normal
-// text, excluding frames. A pane with another text size keeps that width, and
-// fits more or fewer columns.
+// Limit agent panes to this many columns, excluding frames. Larger text widens
+// the limit to fit the same number of columns. Smaller text keeps the normal
+// width limit and fits more columns.
 // Center the grid when it cannot fill the screen.
 // Values below 80 leave the width unrestricted (default: 0).
 // max_agent_width 100

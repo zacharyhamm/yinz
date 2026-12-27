@@ -243,6 +243,15 @@ impl Rig {
         self.pane(pane).position_and_size()
     }
 
+    fn cap_agents(&mut self, width: usize, agents: &[PaneId]) {
+        let tab = self.screen.tab_containing_pane_mut(SHELL).unwrap();
+        tab.set_max_agent_width(width);
+        for &id in agents {
+            tab.get_terminal_mut(id).unwrap().set_detected_agent(true);
+        }
+        self.run(ScreenInstruction::RenderToClients);
+    }
+
     /// The grid, the process and the emulator's reply all have the size `cell` gives the pane.
     #[track_caller]
     fn assert_sized(&mut self, pane: PaneId, cell: (u16, u16)) {
@@ -550,6 +559,189 @@ fn a_shell_steps_through_every_text_size_and_back() {
     }
     assert_eq!(rig.choose(FIRST, PaneTextSize::Smaller), []);
     assert_eq!((rig.outer(SHELL), rig.outer(NEIGHBOUR)), outer);
+}
+
+#[test]
+fn disconnecting_the_compact_owner_recenters_agents_and_restores_the_pty() {
+    let mut rig = Rig::new();
+    rig.viewer(FIRST, SIXTEEN);
+    rig.run(ScreenInstruction::RecomputeTabSize(
+        FIRST,
+        Size { cols: 240, ..SIZE },
+    ));
+    rig.attach(SECOND, Size { cols: 400, ..SIZE });
+    rig.cap_agents(80, &[SHELL, NEIGHBOUR]);
+    rig.compact(FIRST, true);
+    rig.assert_sized(SHELL, SIXTEEN);
+    let x = rig.pane(SHELL).get_content_x();
+
+    rig.run(ScreenInstruction::RemoveClient(FIRST));
+    assert_ne!(rig.pane(SHELL).get_content_x(), x);
+    assert_eq!(rig.visible(SHELL), (80, 24));
+    rig.assert_sized(SHELL, NORMAL);
+}
+
+#[test]
+fn zoom_publishes_the_agent_and_its_neighbour_only_when_their_geometry_changes() {
+    let mut rig = Rig::new();
+    rig.scaled_viewer(FIRST);
+    rig.run(ScreenInstruction::RecomputeTabSize(
+        FIRST,
+        Size { cols: 400, ..SIZE },
+    ));
+    rig.cap_agents(81, &[SHELL]);
+    rig.choose(FIRST, PaneTextSize::Reset);
+    // The fixture sets the agent flag directly. Publish its starting geometry before zooming.
+    rig.screen.report_pane_state().unwrap();
+    let neighbour = rig.visible(NEIGHBOUR).0;
+    let (sender, plugins) = channels::unbounded();
+    rig.screen.core.bus.senders.to_plugin = Some(SenderWithContext::new(sender));
+    rig.screen.core.cli_event_subscribers_present = true;
+    let updates = || {
+        plugins
+            .try_iter()
+            .filter_map(|(instruction, _)| match instruction {
+                PluginInstruction::Update(events) => Some(events),
+                _ => None,
+            })
+            .flatten()
+            .filter_map(|(_, _, event)| match event {
+                Event::PaneUpdate(manifest) => Some(manifest),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    // At 110% only the cell height changes. At 125% the agent needs 21 more columns.
+    rig.run(ScreenInstruction::PaneTextSize(FIRST, PaneTextSize::Larger));
+    assert_eq!(rig.visible(SHELL).0, 81);
+    let core = &rig.screen.core;
+    let position = core.tabs[&HOME].position();
+    let published = &core.peer_sessions_cache[&core.session_name].panes.panes[&position];
+    let agent = published.iter().find(|pane| pane.id == SHELL).unwrap();
+    assert_eq!(agent.geometry.content.columns.get(), 81);
+    assert!(updates().is_empty());
+    rig.run(ScreenInstruction::PaneTextSize(FIRST, PaneTextSize::Larger));
+    let manifests = updates();
+    assert_eq!(manifests.len(), 1);
+    let panes = &manifests[0].panes[&position];
+    for (id, width) in [(SHELL, 102), (NEIGHBOUR, neighbour - 21)] {
+        let content = &panes
+            .iter()
+            .find(|pane| pane.id == id)
+            .unwrap()
+            .geometry
+            .content;
+        assert_eq!(content.columns.get(), width);
+        assert_eq!(content.x.get(), rig.pane(id).get_content_x());
+    }
+    let core = &rig.screen.core;
+    assert_eq!(
+        core.peer_sessions_cache[&core.session_name].panes,
+        manifests[0]
+    );
+    rig.assert_sized(NEIGHBOUR, NORMAL);
+    rig.run(ScreenInstruction::RenderToClients);
+    assert!(updates().is_empty());
+}
+
+#[test]
+fn one_measurement_widens_both_stacked_agents_without_reflowing_either_grid() {
+    let mut rig = Rig::new();
+    rig.scaled_viewer(FIRST);
+    rig.run(ScreenInstruction::RecomputeTabSize(
+        FIRST,
+        Size {
+            cols: 240,
+            rows: 27,
+        },
+    ));
+    rig.screen.core.stacked_pane_list.set(true);
+    rig.screen.stack_panes(vec![SHELL, NEIGHBOUR]).unwrap();
+    rig.screen
+        .tab_containing_pane_mut(SHELL)
+        .unwrap()
+        .sync_stacked_pane_list_mode();
+    rig.cap_agents(80, &[SHELL, NEIGHBOUR]);
+    let cells = |width| {
+        ScaledCells::measure(|scale| {
+            if scale.percent() == 150 {
+                (width, 30)
+            } else {
+                scaled_cell(scale)
+            }
+        })
+    };
+    for id in [SHELL, NEIGHBOUR] {
+        rig.run(ScreenInstruction::FocusPaneWithId(
+            id, false, false, FIRST, None,
+        ));
+        assert_eq!(rig.screen.get_active_pane_id(&FIRST), Some(id));
+        for _ in 0..3 {
+            rig.run(ScreenInstruction::PaneTextSize(FIRST, PaneTextSize::Larger));
+        }
+    }
+    for id in [SHELL, NEIGHBOUR] {
+        let pane = rig.pane(id);
+        assert_eq!(pane.logical_size(), (80, 16));
+        pane.terminal_mut()
+            .unwrap()
+            .handle_pty_bytes(b"\x1b[3g\x1b[4G\x1bHmarked".to_vec());
+        pane.start_selection(&Position::new(0, 3), FIRST);
+        pane.end_selection(&Position::new(0, 7), FIRST);
+        assert_eq!(pane.get_selected_text(FIRST).as_deref(), Some("mark"));
+    }
+    for width in [14, 12] {
+        rig.measure_cells(FIRST, cells(width));
+        for id in [SHELL, NEIGHBOUR] {
+            rig.assert_sized(id, (width, 30));
+            let pane = rig.pane(id);
+            assert_eq!(pane.logical_size(), (80, 16));
+            assert_eq!(pane.get_selected_text(FIRST).as_deref(), Some("mark"));
+            pane.terminal_mut()
+                .unwrap()
+                .handle_pty_bytes(b"\r\t".to_vec());
+            assert_eq!(pane.cursor_coordinates(None).unwrap().0, 3);
+        }
+    }
+}
+
+#[test]
+fn agent_width_follows_the_shells_measured_cell_width_down_to_normal() {
+    let mut rig = Rig::new();
+    rig.scaled_viewer(FIRST);
+    rig.run(ScreenInstruction::RecomputeTabSize(
+        FIRST,
+        Size {
+            cols: 400,
+            rows: 24,
+        },
+    ));
+    rig.cap_agents(81, &[SHELL]);
+    let requested = (rig.outer(SHELL), rig.outer(NEIGHBOUR));
+    let neighbour = rig.visible(NEIGHBOUR).0;
+    assert_eq!(rig.visible(SHELL).0, 81);
+    for (choice, percent, width, columns) in [
+        // At 110% only the height changes. At 125% the cap rounds up to fit all 81 cells.
+        (PaneTextSize::Larger, 110, 81, 81),
+        (PaneTextSize::Larger, 125, 102, 81),
+        (PaneTextSize::Larger, 150, 122, 81),
+        (PaneTextSize::Smaller, 125, 102, 81),
+        (PaneTextSize::Reset, 100, 81, 81),
+        (PaneTextSize::Compact, 80, 81, 108),
+        (PaneTextSize::Reset, 100, 81, 81),
+    ] {
+        rig.choose(FIRST, choice);
+        // The process gets the new width in the same resize batch as the new text size.
+        assert_eq!(rig.visible(SHELL).0, width, "{percent}%");
+        assert_eq!(rig.visible(NEIGHBOUR).0, neighbour + 81 - width);
+        assert_eq!(rig.pane(SHELL).logical_size().0, columns);
+        rig.assert_sized(
+            SHELL,
+            scaled_cell(TextScale::from_percent(percent).unwrap()),
+        );
+        assert_eq!((rig.outer(SHELL), rig.outer(NEIGHBOUR)), requested);
+        assert!(rig.run(ScreenInstruction::RenderToClients).is_empty());
+    }
 }
 
 #[test]

@@ -20,8 +20,45 @@ use yinz_panes::resize_pty;
 use yinz_panes::ui::{boundaries::Boundaries, pane_boundaries_frame::PaneFrame};
 use yinz_runtime::errors::prelude::*;
 use yinz_types::internal_ids::PluginId;
-use yinz_types::pane_size::PaneGeom;
-use yinz_types::structured_render::{PaneRect, TextScale};
+use yinz_types::pane_size::{PaneGeom, TerminalSize};
+use yinz_types::structured_render::{CellDensity, PaneRect, TextScale};
+
+/// A density change can resize the grid inside a fixed rectangle, move the rectangle, or both.
+#[derive(Default)]
+pub struct PaneDensityChanges {
+    pub grid_changed: bool,
+    pub geometry_changed: bool,
+}
+
+/// The normal columns needed for `limit` whole agent cells. Smaller text uses the same
+/// rectangle as normal text and fits more columns in it.
+fn agent_width_limit(limit: usize, density: Option<CellDensity>) -> usize {
+    let Some(density) = density.filter(|d| d.normal.0 > 0 && d.cell.0 > d.normal.0) else {
+        return limit;
+    };
+    let pixels = limit as u128 * u128::from(density.cell.0);
+    usize::try_from(pixels.div_ceil(u128::from(density.normal.0))).unwrap_or(usize::MAX)
+}
+
+/// Panes sharing a rectangle need room for the widest agent in it.
+fn share_agent_width(
+    limits: &mut HashMap<PaneId, usize>,
+    members: impl Iterator<Item = PaneId> + Clone,
+) -> bool {
+    let Some(limit) = members
+        .clone()
+        .filter_map(|id| limits.get(&id))
+        .copied()
+        .max()
+    else {
+        return false;
+    };
+    let mut changed = false;
+    for id in members {
+        changed |= limits.insert(id, limit) != Some(limit);
+    }
+    changed
+}
 
 /// The frames a cursor pass places cursors in.
 #[derive(Clone, Copy)]
@@ -77,66 +114,112 @@ impl Tab {
         Ok(())
     }
 
-    pub(super) fn update_agent_pane_widths(&mut self) -> Result<()> {
-        let candidates: HashSet<PaneId> = self.get_all_pane_ids().into_iter().collect();
-        let mut eligible: HashSet<PaneId> = candidates
-            .iter()
-            .copied()
-            .filter(|id| {
-                self.pane_is_agent(*id)
-                    || self
-                        .get_terminal(*id)
-                        .is_some_and(|term| term.is_detected_agent())
-            })
-            .collect();
-        // A pane tab's plugin view shares the agent terminal's presentation.
-        for tabs in self.pane_tabs.values() {
-            if candidates.contains(&tabs.info.pane_id)
-                && tabs
-                    .info
-                    .tabs
-                    .iter()
-                    .filter_map(|tab| tab.pane_id())
-                    .any(|id| eligible.contains(&id))
-            {
-                eligible.insert(tabs.info.pane_id);
-                eligible.extend(tabs.info.tabs.iter().filter_map(|tab| tab.pane_id()));
-            }
+    fn agent_width_limits(&self, ids: &[PaneId]) -> HashMap<PaneId, usize> {
+        if self.max_agent_width < 80 {
+            return HashMap::new();
         }
-        for list in self.stack_lists.values() {
-            if list.members.iter().any(|id| eligible.contains(id)) {
-                eligible.extend(list.members.iter().copied());
-            }
-        }
-        let ids = self.get_all_pane_ids();
-        let before: HashMap<_, _> = ids
+        let mut limits: HashMap<_, _> = ids
             .iter()
-            .filter_map(|id| {
-                self.get_pane_with_id(*id).map(|pane| {
+            .filter_map(|&id| {
+                let term = self.get_terminal(id)?;
+                (self.pane_is_agent(id) || term.is_detected_agent()).then(|| {
                     (
-                        *id,
-                        (
-                            pane.render_geom(),
-                            pane.get_content_columns(),
-                            pane.get_content_rows(),
-                        ),
+                        id,
+                        agent_width_limit(self.max_agent_width, term.density_for_width()),
                     )
                 })
             })
             .collect();
-        for id in &ids {
-            let width = if eligible.contains(id) && self.max_agent_width >= 80 {
-                self.max_agent_width
-            } else {
-                0
-            };
-            if let Some(pane) = self.get_pane_with_id_mut(*id) {
-                pane.set_max_content_width(width);
+        let enlarged = limits.values().any(|&limit| limit > self.max_agent_width);
+        // A stack member can itself have pane tabs. Each pass only adds a member or
+        // raises a limit, so even overlapping groups settle on their widest agent.
+        loop {
+            let mut changed = false;
+            for tabs in self.pane_tabs.values() {
+                if self.get_pane_with_id(tabs.info.pane_id).is_some() {
+                    let members = tabs.info.tabs.iter().filter_map(|tab| tab.pane_id());
+                    changed |= share_agent_width(&mut limits, members.chain([tabs.info.pane_id]));
+                }
+            }
+            for list in self.stack_lists.values() {
+                changed |= share_agent_width(&mut limits, list.members.iter().copied());
+            }
+            if enlarged {
+                // Ordinary members of classic stacks follow the solver's shared width
+                // without taking on a cap of their own.
+                let mut stacks: HashMap<_, Vec<_>> = HashMap::new();
+                for (id, pane) in self.tiled_panes.get_panes() {
+                    if let Some(stack) = pane.current_geom().stacked
+                        && limits.contains_key(id)
+                    {
+                        stacks.entry(stack).or_default().push(*id);
+                    }
+                }
+                for members in stacks.values() {
+                    changed |= share_agent_width(&mut limits, members.iter().copied());
+                }
+            }
+            if !changed {
+                return limits;
             }
         }
-        let mut widths = self.tiled_panes.agent_widths()?;
+    }
+
+    /// Record every new measurement before packing shared rectangles. A pane's PTY size
+    /// already reflects a requested density, even before its emulator adopts it.
+    pub fn set_pane_densities(
+        &mut self,
+        requests: impl IntoIterator<Item = (PaneId, Option<CellDensity>)>,
+    ) -> Result<PaneDensityChanges> {
+        let mut previous_sizes = HashMap::new();
+        for (id, density) in requests {
+            if let Some(pane) = self.get_pane_with_id_mut(id)
+                && let Some(previous) = pane.request_density(density)
+            {
+                previous_sizes.entry(id).or_insert(previous);
+            }
+        }
+        if previous_sizes.is_empty() {
+            return Ok(PaneDensityChanges::default());
+        }
+        self.apply_agent_pane_widths(&previous_sizes)
+    }
+
+    pub(super) fn update_agent_pane_widths(&mut self) -> Result<()> {
+        self.apply_agent_pane_widths(&HashMap::new()).map(drop)
+    }
+
+    fn apply_agent_pane_widths(
+        &mut self,
+        previous_sizes: &HashMap<PaneId, TerminalSize>,
+    ) -> Result<PaneDensityChanges> {
+        let ids = self.get_all_pane_ids();
+        let limits = self.agent_width_limits(&ids);
+        let shared = *self.character_cell_size.borrow();
+        let mut before = Vec::with_capacity(ids.len());
+        for id in ids {
+            if let Some(pane) = self.get_pane_with_id_mut(id) {
+                let size = previous_sizes
+                    .get(&id)
+                    .copied()
+                    .unwrap_or_else(|| pane.pty_size(shared));
+                before.push((id, pane.render_geom(), size));
+                pane.request_max_content_width(limits.get(&id).copied().unwrap_or(0));
+            }
+        }
+        // Even on a solver error, apply the pending limits and densities to the grids.
+        let (mut widths, mut result) = match self.tiled_panes.agent_widths() {
+            Ok(widths) => (widths, Ok(())),
+            Err(error) => (HashMap::new(), Err(error)),
+        };
         widths.extend(self.floating_panes.agent_widths());
         widths.extend(self.overlay_panes.agent_widths());
+        // A hidden stack member may in turn have suppressed pane-tab siblings.
+        for list in self.stack_lists.values() {
+            if let Some(width) = widths.get(&list.visible).copied() {
+                widths.extend(list.members.iter().map(|id| (*id, width)));
+            }
+        }
         for tabs in self.pane_tabs.values() {
             if let Some(width) = widths.get(&tabs.info.pane_id).copied() {
                 widths.extend(
@@ -148,32 +231,37 @@ impl Tab {
                 );
             }
         }
-        for list in self.stack_lists.values() {
-            if let Some(width) = widths.get(&list.visible).copied() {
-                widths.extend(list.members.iter().map(|id| (*id, width)));
+        let mut changes = PaneDensityChanges::default();
+        let mut repaint = false;
+        for (id, geom, size) in before {
+            let Some(pane) = self.get_pane_with_id_mut(id) else {
+                continue;
+            };
+            let width = widths.get(&id).copied();
+            repaint |= pane.render_width() != width;
+            if pane.apply_render_width(width, geom) {
+                changes.geometry_changed = true;
+            } else if previous_sizes.contains_key(&id) && pane.apply_density() {
+                changes.grid_changed = true;
+            } else {
+                continue;
             }
-        }
-        let mut changed = false;
-        for id in ids {
-            if let Some(pane) = self.get_pane_with_id_mut(id) {
-                changed |= pane.render_width() != widths.get(&id).copied();
-                pane.set_render_width(widths.get(&id).copied());
-            }
-            if let Some(pane) = self.get_pane_with_id(id)
-                && let Some((geom, cols, rows)) = before.get(&id)
+            if size != pane.pty_size(shared)
+                && let Some(pane) = self.get_pane_with_id(id)
             {
-                changed |= *geom != pane.render_geom();
-                if (*cols, *rows) != (pane.get_content_columns(), pane.get_content_rows()) {
+                changes.grid_changed = true;
+                // Finish the other panes even if one process cannot be reached.
+                result = result.and(
                     resize_pty!(pane, self.senders, self.character_cell_size)
-                        .context("failed to resize agent pane")?;
-                }
+                        .with_context(|| format!("failed to resize pane {id:?}")),
+                );
             }
         }
-        if changed {
+        if repaint || changes.geometry_changed {
             self.set_should_clear_display_before_rendering();
             self.set_force_render();
         }
-        Ok(())
+        result.map(|()| changes)
     }
 
     pub fn expire_pending_agent_escapes(&mut self, now: Instant) {

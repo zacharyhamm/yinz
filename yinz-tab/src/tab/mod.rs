@@ -33,7 +33,7 @@ use copy_command::CopyCommand;
 pub use mouse_handler::{
     MouseButton, MouseEffect, MouseHandler, PaneResizeState, ResizeDragTarget,
 };
-pub use render::ChromeReplay;
+pub use render::{ChromeReplay, PaneDensityChanges};
 
 use std::path::PathBuf;
 use unicode_width::UnicodeWidthStr;
@@ -3144,25 +3144,14 @@ impl Tab {
         Ok(false)
     }
 
-    /// Size one terminal's grid and PTY by `density`, leaving its frame and neighbours alone.
-    /// Returns whether the pane changed.
+    /// Size one terminal and its PTY, including any change to the layout around it.
     pub fn set_pane_density(
         &mut self,
         pane_id: PaneId,
         density: Option<CellDensity>,
     ) -> Result<bool> {
-        let Some(pane) = self.get_pane_with_id_mut(pane_id) else {
-            return Ok(false);
-        };
-        if !pane.set_density(density) {
-            return Ok(false);
-        }
-        let Some(pane) = self.get_pane_with_id(pane_id) else {
-            return Ok(true);
-        };
-        resize_pty!(pane, self.senders, self.character_cell_size)
-            .context("failed to resize the PTY of a compact pane")?;
-        Ok(true)
+        let changes = self.set_pane_densities([(pane_id, density)])?;
+        Ok(changes.grid_changed || changes.geometry_changed)
     }
 
     pub fn resize_pty_all_panes(&mut self) -> Result<()> {

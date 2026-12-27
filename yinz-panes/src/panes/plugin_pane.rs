@@ -1110,19 +1110,11 @@ impl Pane for PluginPane {
     fn invalidate_all_frames(&mut self) {
         self.frame.clear();
     }
-    fn set_render_width(&mut self, width: Option<(usize, usize)>) -> bool {
-        let before = self.render_geom();
-        self.render_width = width;
-        if before == self.render_geom() {
-            return false;
-        }
-        self.resize_grids();
-        self.render_full_viewport();
-        true
-    }
-    fn set_max_content_width(&mut self, width: usize) -> bool {
-        let before = self.render_geom();
+    fn request_max_content_width(&mut self, width: usize) {
         self.max_content_width = width;
+    }
+    fn apply_render_width(&mut self, width: Option<(usize, usize)>, before: PaneGeom) -> bool {
+        self.render_width = width;
         if before == self.render_geom() {
             return false;
         }

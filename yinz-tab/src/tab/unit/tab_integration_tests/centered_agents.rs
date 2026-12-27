@@ -2,6 +2,13 @@ use super::*;
 use yinz_terminal::panes::terminal_character::AnsiCode;
 use yinz_types::agent::{AgentInfo, AgentSource, AgentState};
 use yinz_types::colors::PaletteColor;
+use yinz_types::pane_tabs::PaneTabsId;
+use yinz_types::structured_render::CellDensity;
+
+const DOUBLE_SIZE: CellDensity = CellDensity {
+    normal: (8, 16),
+    cell: (16, 32),
+};
 
 fn host_grid(size: Size) -> Grid {
     Grid::new(
@@ -624,6 +631,72 @@ fn centered_agent_limit_tracks_identity_config_and_screen_size() {
 }
 
 #[test]
+fn enlarged_agent_limit_respects_available_space_and_disabled_values() {
+    let size = Size {
+        cols: 240,
+        rows: 24,
+    };
+    let mut tab = create_new_tab(size, ModeInfo::default());
+    let agent = PaneId::Terminal(TerminalId::new(1));
+    tab.set_pane_density(agent, Some(DOUBLE_SIZE)).unwrap();
+    mark_agent(&mut tab, agent);
+    for (limit, width) in [
+        (79, 238),
+        (80, 160),
+        (100, 200),
+        (usize::MAX, 238),
+        (80, 160),
+    ] {
+        tab.set_max_agent_width(limit);
+        draw(&mut tab);
+        let pane = tab.get_pane_with_id(agent).unwrap();
+        assert_eq!(pane.get_content_columns(), width);
+        assert_eq!(pane.get_content_x(), (size.cols - width) / 2);
+        assert_eq!(pane.logical_size().0, width / 2);
+    }
+    tab.resize_whole_tab(Size { cols: 120, ..size }).unwrap();
+    draw(&mut tab);
+    assert_eq!(tab.get_pane_with_id(agent).unwrap().logical_size().0, 59);
+    tab.resize_whole_tab(size).unwrap();
+    draw(&mut tab);
+    assert_eq!(tab.get_pane_with_id(agent).unwrap().logical_size().0, 80);
+}
+
+#[test]
+fn widening_for_larger_cells_keeps_a_selection_when_the_grid_size_is_unchanged() {
+    let mut tab = create_new_tab(
+        Size {
+            cols: 240,
+            rows: 24,
+        },
+        ModeInfo::default(),
+    );
+    let agent = PaneId::Terminal(TerminalId::new(1));
+    tab.set_max_agent_width(80);
+    mark_agent(&mut tab, agent);
+    draw(&mut tab);
+    tab.handle_pty_bytes(TerminalId::new(1), b"marked".to_vec())
+        .unwrap();
+    let pane = tab.get_pane_with_id_mut(agent).unwrap();
+    let grid = pane.logical_size();
+    pane.start_selection(&Position::new(0, 0), TEST_TAB_CLIENT);
+    pane.end_selection(&Position::new(0, 4), TEST_TAB_CLIENT);
+    let wider = CellDensity {
+        normal: (8, 16),
+        cell: (10, 16),
+    };
+    for density in [Some(wider), None] {
+        tab.set_pane_density(agent, density).unwrap();
+        let pane = tab.get_pane_with_id(agent).unwrap();
+        assert_eq!(pane.logical_size(), grid);
+        assert_eq!(
+            pane.get_selected_text(TEST_TAB_CLIENT).as_deref(),
+            Some("mark")
+        );
+    }
+}
+
+#[test]
 fn centered_agent_split_fullscreen_and_close_preserve_layout() {
     let size = Size {
         cols: 241,
@@ -932,22 +1005,92 @@ fn centered_agent_stack_shares_the_limit() {
         tab.get_pane_with_id(agent).unwrap().get_content_columns(),
         80
     );
+    let other = PaneId::Terminal(TerminalId::new(2));
+    // The solver gives an ordinary member the stack's width without capping it.
+    tab.set_pane_density(agent, Some(DOUBLE_SIZE)).unwrap();
+    let ordinary = tab.get_pane_with_id(other).unwrap();
+    assert_eq!(ordinary.get_content_columns(), 160);
+    assert_eq!(ordinary.max_content_width(), 0);
+    tab.set_pane_density(agent, None).unwrap();
+    mark_agent(&mut tab, other);
+    tab.set_pane_density(other, Some(DOUBLE_SIZE)).unwrap();
+    draw(&mut tab);
+    for id in [agent, other] {
+        assert_eq!(tab.get_pane_with_id(id).unwrap().get_content_columns(), 160);
+    }
 }
 
 #[test]
-fn pane_surround_plugin_tabs_share_the_limit_and_restore_it() {
+fn collapsed_agent_keeps_its_enlarged_limit_across_focus_changes() {
+    let size = Size {
+        cols: 240,
+        rows: 24,
+    };
+    let [agent, other] = [0, 1].map(|id| PaneId::Terminal(TerminalId::new(id)));
+    for style in [
+        PaneFrameStyle::Full,
+        PaneFrameStyle::Titles,
+        PaneFrameStyle::None,
+    ] {
+        let mut tab = create_new_tab_with_layout(
+            size,
+            ModeInfo::default(),
+            "layout { pane stacked=true { pane; pane; }; }",
+        );
+        tab.set_pane_frames(style);
+        tab.set_max_agent_width(80);
+        for id in [agent, other] {
+            mark_agent(&mut tab, id);
+        }
+        tab.focus_pane_with_id(agent, false, false, TEST_TAB_CLIENT)
+            .unwrap();
+        draw(&mut tab);
+        tab.set_pane_density(agent, Some(DOUBLE_SIZE)).unwrap();
+        for focused in [other, agent] {
+            tab.focus_pane_with_id(focused, false, false, TEST_TAB_CLIENT)
+                .unwrap();
+            draw(&mut tab);
+            for id in [agent, other] {
+                let pane = tab.get_pane_with_id(id).unwrap();
+                assert_eq!(pane.current_geom().is_collapsed_in_stack(), id != focused);
+                assert_eq!(pane.get_content_columns(), 160, "{style:?} {id:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn tiled_and_floating_stack_lists_share_the_agents_scaled_limit() {
+    let size = Size {
+        cols: 480,
+        rows: 40,
+    };
+    for floating in [false, true] {
+        let mut tab = super::stack_list_headers::stack_tab(size, floating, PaneFrameStyle::Full);
+        let list = tab.stack_lists.values().next().unwrap();
+        let (agent, members) = (list.visible, list.members.clone());
+        tab.set_max_agent_width(80);
+        mark_agent(&mut tab, agent);
+        draw(&mut tab);
+        for (density, width) in [(Some(DOUBLE_SIZE), 160), (None, 80)] {
+            tab.set_pane_density(agent, density).unwrap();
+            draw(&mut tab);
+            for &id in &members {
+                let pane = tab.get_pane_with_id(id).unwrap();
+                assert_eq!(pane.max_content_width(), width);
+                assert_eq!(pane.get_content_columns(), width);
+            }
+        }
+    }
+}
+
+fn mount_plugin_tab(
+    tab: &mut Tab,
+    agent: PaneId,
+    receiver: &Receiver<(PluginInstruction, ErrorContext)>,
+) -> (PaneTabsId, crate::PluginId) {
     use yinz_types::pane_tabs::{PaneTabDescriptor, PaneTabsLayout};
-    let (mut tab, receiver) = create_new_tab_with_plugin_receiver(
-        Size {
-            cols: 241,
-            rows: 20,
-        },
-        ModeInfo::default(),
-    );
-    let client = ClientId::new(1);
-    let agent = PaneId::Terminal(TerminalId::new(1));
-    tab.max_agent_width = 80;
-    mark_agent(&mut tab, agent);
+    let client = TEST_TAB_CLIENT;
     let layout = PaneTabsLayout {
         active: 0,
         tabs: ["Conversation", "Overview"]
@@ -961,7 +1104,7 @@ fn pane_surround_plugin_tabs_share_the_limit_and_restore_it() {
             .to_vec(),
     };
     let info = tab.mount_pane_tabs(agent, layout, 0, client).unwrap();
-    draw(&mut tab);
+    draw(tab);
     tab.select_pane_tab(info.id, 1, client).unwrap();
     let generation = receiver
         .try_iter()
@@ -980,6 +1123,67 @@ fn pane_surround_plugin_tabs_share_the_limit_and_restore_it() {
     .unwrap();
     tab.pane_tab_loaded(info.id, 1, generation, Ok((plugin, run)))
         .unwrap();
+    (info.id, plugin)
+}
+
+#[test]
+fn widened_stack_includes_the_suppressed_sibling_when_switching_pane_tabs() {
+    let (mut tab, receiver) = create_new_tab_with_plugin_receiver(
+        Size {
+            cols: 241,
+            rows: 20,
+        },
+        ModeInfo::default(),
+    );
+    let [agent, other] = [1, 2].map(|id| PaneId::Terminal(TerminalId::new(id)));
+    tab.set_max_agent_width(80);
+    mark_agent(&mut tab, agent);
+    let (tabs, plugin) = mount_plugin_tab(&mut tab, agent, &receiver);
+    let panel = PaneId::Plugin(plugin);
+    tab.new_stacked_pane(
+        other,
+        None,
+        None,
+        false,
+        true,
+        Some(panel),
+        Some(TEST_TAB_CLIENT),
+        None,
+        None,
+    )
+    .unwrap();
+    mark_agent(&mut tab, other);
+    draw(&mut tab);
+    tab.set_pane_density(other, Some(DOUBLE_SIZE)).unwrap();
+    for slot in [0, 1] {
+        tab.select_pane_tab(tabs, slot, TEST_TAB_CLIENT).unwrap();
+        draw(&mut tab);
+        assert_eq!(
+            tab.pane_tabs_info(tabs).unwrap().pane_id,
+            [agent, panel][slot]
+        );
+        for id in [agent, panel, other] {
+            let pane = tab.get_pane_with_id(id).unwrap();
+            assert_eq!(pane.max_content_width(), 160, "slot {slot}, {id:?}");
+            assert_eq!(pane.get_content_columns(), 160, "slot {slot}, {id:?}");
+        }
+    }
+}
+
+#[test]
+fn pane_surround_plugin_tabs_share_the_limit_and_restore_it() {
+    let (mut tab, receiver) = create_new_tab_with_plugin_receiver(
+        Size {
+            cols: 241,
+            rows: 20,
+        },
+        ModeInfo::default(),
+    );
+    let client = TEST_TAB_CLIENT;
+    let agent = PaneId::Terminal(TerminalId::new(1));
+    tab.max_agent_width = 80;
+    mark_agent(&mut tab, agent);
+    let (tabs, plugin) = mount_plugin_tab(&mut tab, agent, &receiver);
     let mut grid = host_grid(Size {
         cols: 241,
         rows: 20,
@@ -997,8 +1201,15 @@ fn pane_surround_plugin_tabs_share_the_limit_and_restore_it() {
     let panel = tab.get_pane_with_id(PaneId::Plugin(plugin)).unwrap();
     assert_eq!(panel.get_content_columns(), 80);
     assert_eq!(panel.render_geom().x, 79);
-    tab.select_pane_tab(info.id, 0, client).unwrap();
+    tab.set_pane_density(agent, Some(DOUBLE_SIZE)).unwrap();
     draw(&mut tab);
+    let panel = tab.get_pane_with_id(PaneId::Plugin(plugin)).unwrap();
+    assert_eq!(panel.get_content_columns(), 160);
+    assert_eq!(panel.render_geom().x, 39);
+    tab.select_pane_tab(tabs, 0, client).unwrap();
+    draw(&mut tab);
+    assert_eq!(tab.get_pane_with_id(agent).unwrap().logical_size().0, 80);
+    tab.set_pane_density(agent, None).unwrap();
     assert_eq!(
         tab.get_pane_with_id(agent).unwrap().get_content_columns(),
         80

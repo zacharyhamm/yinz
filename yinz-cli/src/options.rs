@@ -119,7 +119,7 @@ pub struct CliOptions {
     pub on_force_close: Option<OnForceClose>,
     #[clap(long, value_parser)]
     pub scroll_buffer_size: Option<usize>,
-    /// Maximum width of any agent pane, in columns of normal text size (values below 80 disable the limit).
+    /// Maximum agent width in columns. Larger text widens the limit. Smaller text keeps the normal width limit. Values below 80 disable the limit.
     #[clap(long, value_parser)]
     #[serde(default)]
     pub max_agent_width: Option<usize>,
