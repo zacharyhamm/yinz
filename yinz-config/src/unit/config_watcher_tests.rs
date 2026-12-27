@@ -4,6 +4,13 @@ use yinz_test_support::Watched;
 
 const WAIT: Duration = Duration::from_secs(30);
 
+fn publish_config(main: &std::path::Path, contents: &str) {
+    // An empty file between truncate and write would be a valid third configuration.
+    let staged = main.with_file_name("replacement");
+    std::fs::write(&staged, contents).unwrap();
+    std::fs::rename(staged, main).unwrap();
+}
+
 struct Watching {
     runtime: tokio::runtime::Runtime,
     task: tokio::task::JoinHandle<()>,
@@ -1225,13 +1232,10 @@ fn opacity_mode_watcher_reloads_saved_edits_and_keeps_settings_after_invalid_edi
     Config::write_managed_fragment(&drop_ins, "terminal { opacity_mode \"everything\"; }").unwrap();
     expect(0.6, Some(OpacityMode::Everything));
 
-    // An empty file between truncate and write would be a valid third configuration.
-    let publish = |contents: &str| {
-        let staged = root.join("replacement");
-        std::fs::write(&staged, contents).unwrap();
-        std::fs::rename(staged, &main).unwrap();
-    };
-    publish("terminal { opacity 0.4; opacity_mode \"sideways\"; }");
+    publish_config(
+        &main,
+        "terminal { opacity 0.4; opacity_mode \"sideways\"; }",
+    );
     logs.wait_until(
         "watcher diagnostic for invalid opacity_mode",
         WAIT,
@@ -1259,7 +1263,7 @@ fn opacity_mode_watcher_reloads_saved_edits_and_keeps_settings_after_invalid_edi
         "an invalid edit keeps the working settings"
     );
 
-    publish("terminal { opacity 0.4; }");
+    publish_config(&main, "terminal { opacity 0.4; }");
     expect(0.4, Some(OpacityMode::Everything));
     Config::write_managed_fragment(&drop_ins, "terminal { opacity_mode \"BACKGROUND\"; }").unwrap();
     expect(0.4, Some(OpacityMode::Background));
@@ -1503,7 +1507,7 @@ fn plugin_runners_watcher_layers() {
 
     let logs = captured_config_logs();
     let log_start = logs.lock().len();
-    std::fs::write(&main, "plugin_runners {").unwrap();
+    publish_config(&main, "plugin_runners {");
     let error = dirs
         .observe(Some(&main))
         .expect_err("incomplete plugin_runners block");
@@ -1532,7 +1536,7 @@ fn plugin_runners_watcher_layers() {
         }
         changes.len()
     };
-    std::fs::write(&main, "plugin_runners {}").unwrap();
+    publish_config(&main, "plugin_runners {}");
     watcher.changes.wait_until(
         "live empty runner table after correction",
         WAIT,
