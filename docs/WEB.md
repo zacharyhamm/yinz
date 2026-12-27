@@ -712,7 +712,10 @@ plugin configuration or secrets.
   that it could not load the conversation, and offers **Retry** and your saved text.
   - **Timeline** keeps the newest message at the bottom unless you scroll up,
     in which case a **Latest** button appears, or **New messages** once there are
-    some. Sending a message also moves to the end and shows it there as
+    some. If a new reply on the agent card has an earlier timestamp and lands
+    out of view, **Jump to new reply** takes you directly to it when the end of
+    the Timeline would miss it. Your reading position stays put until you jump.
+    Sending a message also moves to the end and shows it there as
     **You · Sending…** until Yinz reports the outcome. A delivered message stays as
     **You · Sent** until the timeline has been read again. A message delivered to a
     working agent instead stays as **You · Queued** until the timeline has a new prompt
@@ -1033,8 +1036,10 @@ sent and refresh the view; focus does the same for `target_changed`.
 
 Each resource has one poller with at most one request in flight; **Refresh**
 joins it. When an agent card shows a reply ahead of the open Timeline for the same
-run, Timeline refreshes as soon as any current read finishes. Polling pauses
-while the page is hidden and refreshes on return.
+run, Timeline checks the gap after any current read finishes. It follows
+successive history pages while delivery advances toward the reply. If a page
+makes no progress, normal polling resumes. Card updates respect retry delays.
+Polling pauses while the page is hidden and refreshes on return.
 Network errors, timeouts, unreadable replies and `429`/`502`/`503`/`504` back
 off from 2 to 30 seconds, or follow `Retry-After` (at least one second, at
 most ten minutes). Manual refresh waits out a pending `Retry-After`. Other

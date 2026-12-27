@@ -338,7 +338,7 @@ function OutgoingItem({ message }) {
  * and a "New messages" control appears. More than a screen from the end, a quieter
  * "Latest" control returns there.
  */
-function Timeline({ items: events, full = null, live, draft, changeDraft, submit, stale, memory, earlier, loadingEarlier, onEarlier, onTools, onEvent, onRespondInTerminal, loaded, failed = false, waitingForAgent, layoutKey, beforeResize, activeReader = null, readerBlocked = false, answerFocus = null, outgoing = NO_ITEMS }) {
+function Timeline({ items: events, cardRevision, full = null, live, draft, changeDraft, submit, stale, memory, earlier, loadingEarlier, onEarlier, onTools, onEvent, onRespondInTerminal, loaded, failed = false, waitingForAgent, layoutKey, beforeResize, activeReader = null, readerBlocked = false, answerFocus = null, outgoing = NO_ITEMS }) {
   const group = live?.pending_question;
   const permission = live?.pending_permission;
   // Today's name changes at midnight. An opened or closed message makes a new list too, so
@@ -347,6 +347,7 @@ function Timeline({ items: events, full = null, live, draft, changeDraft, submit
   const items = useMemo(() => timelineRows(events, today), [events, today, full?.version]);
   const ref = useRef(null);
   const [fresh, setFresh] = useState(false);
+  const [hiddenReply, setHiddenReply] = useState(null);
   const [answerHidden, setAnswerHidden] = useState(false);
   const [far, setFar] = useState(false);
   const lastKey = useRef(memory.lastKey);
@@ -356,6 +357,13 @@ function Timeline({ items: events, full = null, live, draft, changeDraft, submit
     if (memory.atBottom) setFresh(false);
     setFar(below > el.clientHeight);
     const top = el.scrollTop;
+    // A late reply can be outside both this viewport and the one at the end.
+    const reply = cardRevision > memory.seenThrough
+      && el.querySelector(`.event[data-key="e${cardRevision}"]`);
+    const end = reply && reply.offsetTop + reply.offsetHeight;
+    const visible = reply && end > top && reply.offsetTop < top + el.clientHeight;
+    if (visible) memory.seenThrough = cardRevision;
+    setHiddenReply(reply && !visible && end <= el.scrollHeight - el.clientHeight ? reply : null);
     const card = el.querySelector('[data-answer-card]');
     setAnswerHidden(!!card && (card.offsetTop > top + el.clientHeight - ANSWER_EDGE
       || card.offsetTop + card.offsetHeight < top + ANSWER_EDGE));
@@ -370,7 +378,7 @@ function Timeline({ items: events, full = null, live, draft, changeDraft, submit
         break;
       }
     }
-  }, [memory]);
+  }, [memory, cardRevision]);
   const restore = useCallback((el) => {
     // Write only when the position must change: assigning scrollTop during a touch
     // drag or fling can stop momentum scrolling.
@@ -409,6 +417,13 @@ function Timeline({ items: events, full = null, live, draft, changeDraft, submit
     memory.atBottom = true;
     setFresh(false);
     setFar(false);
+  };
+  const toReply = () => {
+    const el = ref.current;
+    el.scrollTop = hiddenReply.offsetTop;
+    capture(el);
+    hiddenReply.tabIndex = -1;
+    hiddenReply.focus({ preventScroll: true });
   };
   // An opened message keeps its start in place, like any item. One that is closed from its
   // end keeps the end, with the pressed button and what follows. A keyboard can also close
@@ -454,7 +469,7 @@ function Timeline({ items: events, full = null, live, draft, changeDraft, submit
   // Its focus moves to what replaced it: an answer card, or else the selected view's tab.
   // A submitted answer removes the card before the next poll closes the prompt.
   const answerButton = answerHidden && !!draft && draft.phase !== 'submitted';
-  const jump = answerButton ? 'answer' : fresh ? 'new' : far ? 'latest' : null;
+  const jump = answerButton ? 'answer' : hiddenReply ? 'reply' : fresh ? 'new' : far ? 'latest' : null;
   const active = document.activeElement;
   const cardHadFocus = !!active?.closest?.('[data-answer-card]');
   const answerHadFocus = cardHadFocus || active?.id === 'timeline-answer';
@@ -498,6 +513,7 @@ function Timeline({ items: events, full = null, live, draft, changeDraft, submit
       ` : null}</div>
     </div>
     ${jump === 'answer' ? html`<button key="answer" type="button" class="new-messages new-messages-answer" id="timeline-answer" onClick=${toAnswer}>Needs your answer</button>`
+    : jump === 'reply' ? html`<button key="reply" type="button" class="new-messages" id="timeline-reply" onClick=${toReply}>Jump to new reply</button>`
     : jump === 'new' ? html`<button key="end" type="button" class="new-messages" id="timeline-new" onClick=${toBottom}>↓ New messages</button>`
     : jump === 'latest' ? html`<button key="end" type="button" class="new-messages new-messages-latest" id="timeline-latest" onClick=${toBottom}>↓ Latest</button>` : null}
   </div>`;
@@ -1203,7 +1219,7 @@ export function DetailView({ env, route, implicit, listed, showBack, wide = fals
   const [retargetNotice, setRetargetNotice] = useState(false);
   const [loadingEarlier, setLoadingEarlier] = useState(false);
   const earlierController = useRef(null);
-  const memory = useRef({ atBottom: true, anchor: null, lastKey: null }).current;
+  const memory = useRef({ atBottom: true, anchor: null, lastKey: null, seenThrough: (store?.received?.after_revision ?? 1) - 1 }).current;
   const lastRef = useRef(null);
   const liveRow = useRef(null);
   const [sending, setSending] = useState(null);
@@ -1243,7 +1259,9 @@ export function DetailView({ env, route, implicit, listed, showBack, wide = fals
     else observePeerActivity(row);
   }
 
-  // When the last read that this store took in began.
+  const revision = listed?.last_reply?.revision;
+  const cardRevision = listed?.run === store?.run && Number.isSafeInteger(revision) ? revision : null;
+  // Keep the cursor and card as they were when the last successful read began.
   const lastRead = useRef(null);
   const [tail, refreshTail] = usePoller({
     key: identity,
@@ -1268,7 +1286,9 @@ export function DetailView({ env, route, implicit, listed, showBack, wide = fals
               bump();
               continue; // Read the recreated archive from its initial page now.
             }
-            lastRead.current = { store, startedAt };
+            lastRead.current = { store, startedAt, cardRevision, ticket };
+            // The opening snapshot is history, even when the card loads later.
+            if (ticket.kind === 'latest' || applied.retargeted) memory.seenThrough = (store.received?.after_revision ?? 1) - 1;
             if (confirmation && !row?.question_unavailable && promptIdentity(row) === confirmation.key) {
               setQuestionDraft(current => current === confirmation ? { ...current, phase: 'editing' } : current);
             }
@@ -1284,12 +1304,14 @@ export function DetailView({ env, route, implicit, listed, showBack, wide = fals
     },
   });
 
-  // The list can get ahead of an in-flight history read. The delivery cursor is inclusive.
-  const cardRevision = listed?.run === store?.run ? listed?.last_reply?.revision : null;
-  const missingReply = store?.confirmed && cardRevision >= (store.received?.after_revision ?? 1) ? cardRevision : null;
-  useEffect(() => {
-    if (missingReply && !env.visibility.isHidden()) refreshTail({ afterInflight: true });
-  }, [missingReply, refreshTail]);
+  // Recheck after each successful page. A repeated inclusive cursor waits for normal polling.
+  const after = store?.received?.after_revision;
+  const ready = store?.confirmed && tail?.status === 'ok' && !tail.loading && !tail.paused;
+  useLayoutEffect(() => {
+    if (!ready || !cardRevision || cardRevision < (after ?? 1) || env.visibility.isHidden()) return;
+    const read = lastRead.current;
+    if (read?.cardRevision !== cardRevision || read.ticket.run !== store.run || after > (read.ticket.after ?? 0)) refreshTail();
+  }, [ready, store?.run, cardRevision, after, refreshTail]);
 
   const usesList = !route.run && route.bind;
   // A scoped peer visit must verify its identity with a read started on this visit.
@@ -2247,7 +2269,7 @@ export function DetailView({ env, route, implicit, listed, showBack, wide = fals
       <div id=${`panel-${centerTab}`} role="tabpanel" aria-labelledby=${`tab-${centerTab}`}
         class=${cx('panel', centerTab === 'split' && 'panel-split')} ref=${centerPanel}>
         ${centerTab === 'timeline' || centerTab === 'split' ? html`<${Timeline} items=${undecided ? NO_ITEMS : items} stale=${stale} live=${timelineLive} draft=${questionDraft?.key === questionKey ? questionDraft : null} changeDraft=${setQuestionDraft} submit=${submitQuestion} memory=${memory} loaded=${!undecided && (store ? store.loaded || store.confirmed : !pending)} failed=${stale} waitingForAgent=${waitingForAgent} layoutKey=${`${informationOpen}:${columnOpen}:${centerTab === 'split'}`} beforeResize=${beforeResize}
-          earlier=${!undecided && store && !!store.earlierRequest()} loadingEarlier=${loadingEarlier} onEarlier=${loadEarlier}
+          cardRevision=${cardRevision} earlier=${!undecided && store && !!store.earlierRequest()} loadingEarlier=${loadingEarlier} onEarlier=${loadEarlier}
           onRespondInTerminal=${needsTerminal ? respondInTerminal : null}
           onTools=${(item) => openReader('tools', item)} onEvent=${(item) => openReader('event', item)} full=${tier === 'desktop' ? fullMessages : null}
           activeReader=${inspector ? inspectorReader : null} readerBlocked=${tabsBlocked}

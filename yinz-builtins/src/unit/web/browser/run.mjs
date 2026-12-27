@@ -5574,8 +5574,8 @@ async function delayedTimelineFont(open) {
   }
 }
 
-async function listAheadOfTimeline(open) {
-  const { page, fx } = await open({ viewport: { width: 1280, height: 800 } });
+async function openCardTimeline(open, clock = false) {
+  const { page, fx, context } = await open({ viewport: { width: 1280, height: 800 }, clock });
   await useSlowPolling(page, { list_ms: 600000, tail_ms: 600000 });
   const publish = (revision) => {
     fx.latest = revision;
@@ -5585,14 +5585,26 @@ async function listAheadOfTimeline(open) {
   publish(46);
   await openDetail(page);
   await idle(page);
+  return { page, fx, context, publish };
+}
+
+async function listAheadOfTimeline(open, hidden = false) {
+  const { page, fx, publish } = await openCardTimeline(open);
   await holdResponse(page, '/api/history');
   await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
   await waitForHeldResponse(page);
   await until('only the old history response remains', () => page.evaluate(() => window.__yinzOpen === 1));
   const before = fx.count('/api/history');
   publish(47);
+  if (hidden) fx.fail.set('/api/agents', { mode: 'hold', times: 1 });
   await domClick(page, '#list-refresh');
+  if (hidden) {
+    await until('held list response', () => fx.held.length === 1);
+    await setDocumentHidden(page, true);
+    await fx.held.shift().fulfill({ json: agents(fx) });
+  }
   await textUntil(page, '.agent-reply', 'Message 47', 'new reply on the agent card');
+  if (hidden) await setDocumentHidden(page, false);
   check(fx.count('/api/history') === before, 'history reads overlapped');
   await releaseResponse(page);
   await textUntil(page, '#timeline', 'Message 47', 'Timeline catches up to the card without waiting for the next poll');
@@ -5600,6 +5612,81 @@ async function listAheadOfTimeline(open) {
   const read = fx.log.findLast((e) => e.path === '/api/history');
   check(read.query.get('after_revision') === '47', 'catch-up skipped the next unread revision');
   check((await scrollState(page)).atBottom, 'the new reply is out of view');
+}
+
+async function cardDuringBackoff(open) {
+  const { page, fx, context, publish } = await openCardTimeline(open, true);
+  await pauseClock(context, page);
+  fx.fail.set('/api/history', { mode: 'hold', times: 1 });
+  await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+  await until('held history and settled list', async () => fx.held.length === 1 && await page.evaluate(() => window.__yinzOpen === 1));
+  const before = fx.count('/api/history');
+  const update = async (revision) => {
+    publish(revision);
+    await domClick(page, '#list-refresh');
+    await textUntil(page, '.agent-reply', `Message ${revision}`, 'card advances during outage');
+    await context.clock.runFor(100);
+  };
+  await update(47);
+  await fx.held.shift().fulfill({ status: 502, json: { error: { code: 'unavailable' } } });
+  await until('history retry banner', () => exists(page, '#banner-offline'));
+  await update(48);
+  await context.clock.runFor(1800);
+  check(await fetchCount(page, '/api/history') === before, 'a card update bypassed history backoff');
+  await context.clock.runFor(100);
+  await textUntil(page, '#timeline', 'Message 48', 'scheduled retry catches up after two seconds');
+  check(fx.count('/api/history') === before + 1, 'more than one retry');
+}
+
+async function pagedCardReply(open) {
+  const { page, fx, publish } = await openCardTimeline(open);
+  await page.fill('#composer-input', 'Keep this draft');
+  await page.locator('#timeline').evaluate(el => { el.scrollTop = el.querySelector('[data-key="e31"]').offsetTop; });
+  await nextFrame(page);
+  const anchor = await timelineAnchor(page);
+  const cursors = [];
+  await editHistory(page, fx, (reply, query) => {
+    const after = Number(query.get('after_revision'));
+    cursors.push(after);
+    // Bounded delivery plus a separate chronological tail that doesn't include the late reply.
+    const delivered = reply.events.slice(0, 30);
+    const late = delivered.find(e => e.revision >= 131);
+    if (late) Object.assign(late, { created_at_ms: 21 * 60000, time: time(21) });
+    reply.events = delivered.concat(Array.from({ length: 30 }, (_, i) => runEvent(reply.run, 101 + i)));
+    reply.navigation.received.after_revision = after + delivered.length;
+  });
+  publish(131);
+  await domClick(page, '#list-refresh');
+  await until('jump to the late reply', () => exists(page, '#timeline-reply'));
+  check(cursors.join() === '47,77,107', `unexpected delivery cursors: ${cursors}`);
+  await sameAnchor(page, anchor, 'late reply above the viewport');
+  check(await activeId(page) === 'composer-input' && await valueOf(page, '#composer-input') === 'Keep this draft', 'delivery disturbed the draft');
+  const place = await messagePlace(page, 'e131');
+  check(place.top + place.height < 0, 'late reply did not sort above the viewport');
+  await page.locator('#timeline-reply').press('Enter');
+  await until('late reply visible and focused', async () => {
+    const { top, view } = await messagePlace(page, 'e131');
+    return top >= -1 && top < view && await exists(page, '[data-key="e131"]:focus');
+  });
+  check(!await exists(page, '#timeline-reply'), 'jump remained after reading the reply');
+  await domClick(page, '#timeline-new');
+  await until('ordinary jump still reaches the end', async () => (await scrollState(page)).atBottom);
+
+  publish(132);
+  fx.latest = 131;
+  await domClick(page, '#list-refresh');
+  await until('unchanged delivery cursor', () => cursors.length >= 4);
+  await idle(page);
+  await nextFrame(page);
+  check(cursors.join() === '47,77,107,132', 'unchanged cursor triggered another read');
+
+  // This time the chronological end stays at 130 and the reader is pinned there.
+  fx.latest = 132;
+  await fixturePoll(page, fx);
+  await until('jump offered without a new chronological end', () => exists(page, '#timeline-reply'));
+  check((await scrollState(page)).atBottom, 'an older timestamp moved the reader away from the end');
+  await page.locator('#timeline-reply').press('Enter');
+  check(await exists(page, '[data-key="e132"]:focus'), 'jump targeted the previous reply');
 }
 
 async function newMessages(open) {
@@ -15606,6 +15693,9 @@ async function main() {
   await scenario('cached timeline renders while a reopened chat catches up', cachedTimelineRevisit);
   await scenario('delayed font swap preserves timeline position', delayedTimelineFont);
   await scenario('new-message catch-up when the agent card updates first', listAheadOfTimeline);
+  await scenario('new-message card update while hidden with history pending', open => listAheadOfTimeline(open, true));
+  await scenario('new-message card updates respect history backoff', cardDuringBackoff);
+  await scenario('new-message paged delivery and keyboard jump to a late reply', pagedCardReply);
   await scenario('new-message anchoring (pinned vs reading)', newMessages);
   await scenario('hidden document pauses polling; foreground refreshes immediately', hiddenForeground);
   await scenario('offline banner, backoff and Retry-After without request storms', offlineRetryAfter);
