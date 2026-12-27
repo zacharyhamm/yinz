@@ -2323,6 +2323,34 @@ fn theme_job_markers_end_abandoned_sequences_before_shell_output() {
 }
 
 #[test]
+fn theme_job_markers_render_native_prompt_after_interrupted_sixel() {
+    // Try both an incomplete color selection and an image with pixels ready to display.
+    for payload in ["#0", "#1;2;100;0;0#1!20~-!20~"] {
+        let mut pane = make_pane_for_ingest();
+        pane.handle_pty_bytes(theme_marker("job", JobMarker::Start));
+        pane.render(None).unwrap().expect("initial native render");
+
+        // A second read or a newline would independently request a redraw.
+        pane.handle_pty_bytes(
+            [
+                format!("AGENT\x1bPq{payload}").into_bytes(),
+                theme_marker("job", JobMarker::End),
+                b"\x1b[32mPROMPT>\x1b[0m".to_vec(),
+            ]
+            .concat(),
+        );
+        let (chunks, _, images, _) = pane.render(None).unwrap().expect("native prompt redraw");
+        assert!(images.is_empty());
+        let text: String = chunks
+            .iter()
+            .flat_map(|chunk| &chunk.terminal_characters)
+            .map(|cell| cell.character)
+            .collect();
+        assert!(text.contains("AGENTPROMPT>"), "{text:?}");
+    }
+}
+
+#[test]
 fn theme_job_markers_ignore_stale_and_paused_exits_during_a_live_command() {
     use JobMarker::*;
     let mut pane = make_pane_for_ingest();

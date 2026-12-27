@@ -93,7 +93,11 @@ impl Marker<'_> {
         grid.ui_component_bytes = None;
         grid.nested_frame_bytes = None;
         grid.xtgettcap_bytes = None;
-        grid.sixel_grid.cancel_image();
+        if grid.sixel_grid.is_parsing() {
+            grid.sixel_grid.cancel_image();
+            // Sixel payload bytes suppress rendering until unhook, which cancellation skips.
+            grid.mark_for_rerender();
+        }
         true
     }
 }
