@@ -112,7 +112,8 @@ On Linux, `Ctrl+Shift+V` always uses the regular clipboard. To copy inside
 Yinz and paste from PRIMARY with the middle button, set
 `copy_clipboard "primary"` on both the session host and the machine
 displaying the window. To turn off middle-click paste, set
-`middle_click_paste false`.
+`middle_click_paste false` inside the `terminal` block. Yinz ignores it
+anywhere else without a warning.
 
 Yinz saves [copies made inside the session](workspace.md#select-text)
 in clipboard history. On Linux, the optional

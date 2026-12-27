@@ -104,13 +104,15 @@ configuration plugin or ending the session discards them.
 
 ### Try a setting from the shell
 
-To try full pane borders for this session, run this inside Yinz.
+To try full pane borders, run this inside Yinz.
 
 ```sh
 yinz action reconfigure --kdl 'pane_frame_style "full"'
 ```
 
-To keep the change, repeat the command with `--write`.
+The change lasts until the session ends or any saved setting changes,
+even an unrelated one. **Apply to this session** in the palette survives
+those edits. To keep the change, repeat the command with `--write`.
 
 ```sh
 yinz action reconfigure --write --kdl 'pane_frame_style "full"'

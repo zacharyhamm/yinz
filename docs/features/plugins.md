@@ -82,8 +82,9 @@ yinz action set-hook agent_waiting agent-policy
 ```
 
 To remove the binding, run `yinz action set-hook agent_waiting`.
-Add `--write` to either command to save the change. You can also edit
-**Configuration → Hooks**.
+Without `--write`, either change is lost when the session ends or any
+saved setting changes, even an unrelated one. Add `--write` to keep it.
+You can also edit **Configuration → Hooks**.
 
 | Hook | When it runs |
 | --- | --- |

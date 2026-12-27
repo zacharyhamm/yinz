@@ -271,10 +271,21 @@ The `agent-service` plugin can summarize idle panes and finished runs.
 With an API key (`OPENAI_API_KEY` by default), it can send conversation
 excerpts or terminal text to the configured OpenAI-compatible endpoint.
 Without a key, Yinz can derive a local summary from a reported message.
-Turn off **Agent summaries** in **Configuration…** or set
-`summaries "false"` in the
-[`agent-service` configuration](../../yinz-config/assets/config/default.kdl)
-to disable both. Plugin completions use a separate `plugin_completions` setting.
+Turn off **Agent summaries** in **Configuration…** or add this alias to
+`config.kdl` to disable both.
+
+```kdl
+plugins {
+    agent-service location="yinz:agent-service" {
+        shared true
+        summaries "false"
+    }
+}
+```
+
+Your alias replaces the [default one](../../yinz-config/assets/config/default.kdl).
+Keep `shared true` so the session runs one agent service instead of one per
+client. Plugin completions use a separate `plugin_completions` setting.
 
 ### Close an exited agent
 
