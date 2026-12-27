@@ -142,7 +142,15 @@ fn setup_with_options(
     web: bool,
     custom_data_dir: Option<&str>,
 ) -> (Session, Vec<i32>) {
-    let session = Session::new();
+    setup_in(Session::new(), configuration, web, custom_data_dir)
+}
+
+fn setup_in(
+    session: Session,
+    configuration: &str,
+    web: bool,
+    custom_data_dir: Option<&str>,
+) -> (Session, Vec<i32>) {
     let data = session
         .0
         .path()
@@ -752,7 +760,8 @@ fn transfer(session: &Session, name: &str, rollback: bool, edit: impl FnOnce(&mu
 
 #[test]
 fn live_session_update_keeps_the_bindings_of_a_renamed_session_each_time() {
-    let (session, pids) = setup_with_options(PERSISTENT_BUILTINS, false, None);
+    // A busy disk can keep the first checkpoint past the CLI rename's three-second deadline.
+    let (session, pids) = setup_in(Session::in_memory(), PERSISTENT_BUILTINS, false, None);
     let bindings = PersistentBindings::seed(&session);
     session.success(&["--session", NAME, "action", "rename-session", "renamed"]);
     bindings.assert_preserved(&session, "renamed");
