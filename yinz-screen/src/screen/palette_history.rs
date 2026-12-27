@@ -58,9 +58,13 @@ impl LiveAgent {
     pub(super) fn order<'a>(
         &'a self,
         labels: &'a BTreeMap<String, yinz_bus::command_palette::AgentLabels>,
-    ) -> yinz_types::agent::LiveAgentOrder<'a> {
+    ) -> (
+        std::cmp::Reverse<Option<i64>>,
+        yinz_types::agent::LiveAgentOrder<'a>,
+    ) {
         let labels = labels.get(&self.id());
-        yinz_types::agent::LiveAgentOrder::new(
+        let replied = labels.and_then(|label| label.last_reply_at_ms());
+        let fallback = yinz_types::agent::LiveAgentOrder::new(
             self.pane
                 .process
                 .agent
@@ -71,7 +75,8 @@ impl LiveAgent {
             labels.map(|labels| labels.branch.as_str()),
             self.pane.id,
             self.session.as_str(),
-        )
+        );
+        (std::cmp::Reverse(replied), fallback)
     }
     pub(in crate::screen) fn label_source(&self) -> yinz_bus::command_palette::AgentLabelSource {
         yinz_bus::command_palette::AgentLabelSource {

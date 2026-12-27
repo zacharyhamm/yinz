@@ -353,8 +353,8 @@ const HOLD_MS = 30000;
 /**
  * From 720 px: while the mouse moves over the list, a poll cannot reorder the cards,
  * so a click lands on the agent it was aimed at. New agents join at the end. The
- * waiting agents above the cards keep their rows, because a row more or less would
- * shift every card; newly waiting ones join when the hold ends.
+ * waiting agents above the cards keep their order as their ages change. While
+ * pointing, defer adding or removing their rows so the cards don't shift.
  * Returns the shown group's rows in display order, a function that holds the waiting
  * agents, and the list's pointer handlers.
  */
@@ -383,14 +383,25 @@ function useSteadyOrder({ enabled, pageKey, rows, idOf }) {
   const slots = useRef(null);
   let shownAgents = null;
   useLayoutEffect(() => {
-    const places = shownAgents.map(({ slot, identity }) => ({ slot, identity }));
+    const places = shownAgents.map(({ slot, scoped, identity }) => ({ slot, scoped, identity }));
     slots.current = new Set(places.map(({ slot }) => slot)).size === places.length ? { pageKey, places } : null;
   });
   const holdAgents = (agents) => {
-    shownAgents = agents.map((agent) => ({ ...agent, slot: idOf(agent.row) }));
-    if (holding && slots.current?.pageKey === pageKey) {
-      const present = new Map(shownAgents.map((agent) => [agent.slot, agent]));
-      shownAgents = slots.current.places.map((place) => present.get(place.slot) ?? place);
+    shownAgents = agents;
+    if (slots.current && slots.current.pageKey === pageKey) {
+      // Follow a known peer across a rename, even if its old session name is reused.
+      // A new conversation in the same pane can still match by owner and pane ID.
+      const peers = new Set(slots.current.places.map((place) => place.scoped).filter(Boolean));
+      const matchKey = ({ slot, scoped }) => peers.has(scoped) ? scoped : slot;
+      const present = new Map(shownAgents.map((agent) => [matchKey(agent), agent]));
+      if (present.size !== shownAgents.length) return shownAgents;
+      shownAgents = [];
+      for (const place of slots.current.places) {
+        const agent = present.get(place.scoped) ?? present.get(place.slot);
+        if (agent || holding) shownAgents.push(agent ?? place);
+        if (agent) present.delete(matchKey(agent));
+      }
+      if (!holding) shownAgents.push(...present.values());
     }
     return shownAgents;
   };
@@ -501,7 +512,8 @@ export function ListView({ env, state, refresh, agentsRequestId, setWaitingForLa
   const ageOf = (row) => row.state === 'waiting' ? waitingAge(row, data.now_ms, state.updatedAt, now) : null;
   const reportedAt = ({ row, age }) => age ? row.last_hook_at_ms : Infinity;
   const waitingElsewhere = holdAgents(waitingAgents.filter((agent) => agent.key !== pageKey)
-    .map((agent) => ({ ...agent, age: ageOf(agent.row), unsent: unsent.get(agent.row) }))
+    .map((agent) => ({ ...agent, age: ageOf(agent.row), unsent: unsent.get(agent.row),
+      slot: JSON.stringify([agent.group.session, agent.row.pane_id]), scoped: cards.get(agent.row).scoped }))
     .sort((a, b) => (reportedAt(a) === reportedAt(b) ? 0 : reportedAt(a) - reportedAt(b))));
   const singleSession = desktop && groups.length > 0 && markers.size === 0
     && groups.every((group) => group.session === data.session && !group.showId);

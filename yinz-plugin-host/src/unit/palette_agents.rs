@@ -1554,6 +1554,7 @@ fn live_agent_last_reply_selects_assistant_prose_and_bounds_literal_previews() {
     }
     let reply = preview(false).unwrap();
     assert_eq!(reply.text, "final answer");
+    assert_eq!(reply.created_at_ms, Some(2));
     assert!(!reply.truncated);
     append(
         30,

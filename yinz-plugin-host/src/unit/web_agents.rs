@@ -711,7 +711,28 @@ fn web_agents_validation_rejects_bad_operations_and_bounds_without_dispatch() {
     }
 }
 #[test]
-fn web_agents_list_uses_shared_order_and_peer_usage_without_local_collection() {
+fn web_agents_list_keeps_pane_order_across_reports() {
+    let (_dir, data) = data();
+    let first = live("local", AgentState::Busy, true);
+    let mut second = first.clone();
+    second.id = "live:local:8".into();
+    second.pane.id = PaneId::Terminal(TerminalId::new(8));
+    for stamp in [None, Some(300)] {
+        second.pane.process.last_hook_at_ms = stamp;
+        let response = with_snapshot(
+            json!({"op":"list"}),
+            vec![second.clone(), first.clone()],
+            &data,
+        );
+        let rows = &response["ok"]["agents"];
+        assert_eq!(rows[0]["id"], first.id);
+        assert_eq!(rows[1]["id"], second.id);
+        assert_eq!(rows[1]["last_hook_at_ms"], json!(stamp));
+    }
+}
+
+#[test]
+fn web_agents_list_uses_session_order_and_peer_usage_without_local_collection() {
     let (_dir, data) = data();
     let mut peer = live("peer", AgentState::Waiting, false);
     peer.tab_group_session = "renamed-peer".into();
@@ -725,18 +746,18 @@ fn web_agents_list_uses_shared_order_and_peer_usage_without_local_collection() {
         json!({"waiting":1,"busy":1,"idle":1})
     );
     for (index, session, owner, group) in [
+        (0, "busy", "busy", Value::Null),
         (
-            0,
-            "peer",
-            "renamed-peer",
-            json!({"id":0,"name":"Group for peer"}),
-        ),
-        (1, "busy", "busy", Value::Null),
-        (
-            2,
+            1,
             "local",
             "local",
             json!({"id":0,"name":"Group for local"}),
+        ),
+        (
+            2,
+            "peer",
+            "renamed-peer",
+            json!({"id":0,"name":"Group for peer"}),
         ),
     ] {
         let row = &response["ok"]["agents"][index];
@@ -753,7 +774,7 @@ fn web_agents_list_uses_shared_order_and_peer_usage_without_local_collection() {
             json!({"id":id,"kind":"codex","session_id":"conversation"})
         );
     }
-    assert_eq!(response["ok"]["agents"][0]["can_prompt"], true);
+    assert_eq!(response["ok"]["agents"][2]["can_prompt"], true);
     let response = with_snapshot(json!({"op":"usage","agent":peer_id}), agents, &data);
     assert_eq!(response["ok"]["usage"]["status"], "unavailable");
     assert_eq!(

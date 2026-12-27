@@ -276,6 +276,7 @@ pub(super) fn last_reply(
         let mut chars = normalized.chars();
         yinz_bus::command_palette::AgentReplyPreview {
             revision: reply.revision,
+            created_at_ms: reply.created_at_ms,
             text: chars.by_ref().take(512).collect(),
             truncated: chars.next().is_some(),
         }
@@ -296,6 +297,8 @@ pub(crate) struct ReplyFilter {
 #[derive(serde::Serialize)]
 pub(crate) struct AssistantReply {
     revision: u64,
+    #[serde(skip)]
+    created_at_ms: Option<i64>,
     text: String,
 }
 
@@ -324,7 +327,7 @@ pub(crate) fn assistant_reply(
         .filter(Pred::eq("run_id", source.id.clone()))
         .filter(host)
         .filter(Pred::is_in("kind", ["message", "result"]))
-        .select(["run_id", "kind", "revision", "text"])
+        .select(["run_id", "kind", "revision", "text", "created_at_ms"])
         .sort_by("revision", SortDir::Desc)
         .limit(1);
     let main_only = filter.main_only || filter.turn.is_some();
@@ -368,6 +371,7 @@ pub(crate) fn assistant_reply(
         {
             return Ok(Some(AssistantReply {
                 revision: entry.revision,
+                created_at_ms: entry.created_at_ms,
                 text: entry.text,
             }));
         }

@@ -2325,8 +2325,9 @@ Rows contain `id`, `ref`, `session`, `current_session`, `pane_id` (canonical),
 `activity`, `project`, `branch`, `last_reply` (`{revision,text,truncated}` or null),
 `last_hook_at_ms`, `focused`, `selectable`, `suppressed`, `directory`, `run`,
 `wait_needs_a_person`, `source`, `can_prompt`, `prompt_unavailable` and
-`usage_unavailable`. Population, ordering, labels, presentation, live headers and
-quota reasons reuse the terminal palette. A web row previews the last reply in the
+`usage_unavailable`. Population, labels, presentation, live headers and
+quota reasons reuse the terminal palette. The list orders rows by owning session
+and pane ID so reports leave agents in place. A web row previews the last reply in the
 main conversation. Its revision identifies the archive entry even when the preview
 is truncated. Web List associates labels with individual
 snapshot rows even when their public row IDs coincide. Exited panes and Exited agent records

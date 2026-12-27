@@ -15,6 +15,9 @@ With the default bindings, press `Ctrl+e`, then `a` for **Agents**. Use
 `Ctrl+e`, then `n` for **New agent**. You can also open the palette with
 `Ctrl+Alt+p` and search for **Agents…**, **Archived agents…** or **Spawn**.
 
+In the command palette, **Agents** opens with the most recent replies first.
+Replies and status changes update rows in place. Reopen **Agents** to refresh the order.
+
 To give an agent its own tab, open the command palette with `Ctrl Alt p` and
 search for the provider and destination. For example, `codex new tab` launches
 Codex in a new tab in the current group. `codex new tab group` starts it in

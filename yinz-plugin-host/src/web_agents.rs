@@ -30,7 +30,6 @@ use yinz_types::{
             ProviderUsageStatus, WebAgentAction, WebTerminalInput, PEER_DETAIL_PREFIX,
         },
         history::{Cursor, Range},
-        LiveAgentOrder,
     },
     internal_ids::ClientId,
 };
@@ -584,16 +583,6 @@ fn labels(
 ) -> Result<BTreeMap<String, palette::AgentLabels>> {
     // A card opens the main conversation. Worker replies belong to separate timelines.
     palette_agents::compute_labels(sources, data, true).map_err(|e| error("failed", e))
-}
-fn order<'a>(a: &'a WebLiveAgent, label: Option<&'a palette::AgentLabels>) -> LiveAgentOrder<'a> {
-    LiveAgentOrder::new(
-        a.pane.process.agent.as_ref().map(|a| a.state),
-        a.pane.process.last_hook_at_ms,
-        label.map(|l| l.project.as_str()),
-        label.map(|l| l.branch.as_str()),
-        a.pane.id,
-        a.session.as_str(),
-    )
 }
 fn row(live: &WebLiveAgent, label: Option<&palette::AgentLabels>) -> Value {
     let agent = live.pane.process.agent.as_ref();
@@ -1744,7 +1733,10 @@ fn execute(
             pane_annotation_keys,
         } => {
             refresh_web_peers(senders);
-            let live = snapshot(senders)?;
+            let mut live = snapshot(senders)?;
+            live.sort_by(|a, b| {
+                (&a.tab_group_session, a.pane.id).cmp(&(&b.tab_group_session, b.pane.id))
+            });
             let sources = live
                 .iter()
                 .enumerate()
@@ -1755,14 +1747,11 @@ fn execute(
                 })
                 .collect();
             let mut labels = labels(sources, data)?;
-            let mut live: Vec<_> = live
+            let live: Vec<_> = live
                 .into_iter()
                 .enumerate()
                 .map(|(slot, row)| (row, labels.remove(&slot.to_string())))
                 .collect();
-            live.sort_by(|(a, a_label), (b, b_label)| {
-                order(a, a_label.as_ref()).cmp(&order(b, b_label.as_ref()))
-            });
             let count = |state: &str| {
                 live.iter()
                     .filter(|(a, _)| a.metadata.get("state").is_some_and(|s| s == state))

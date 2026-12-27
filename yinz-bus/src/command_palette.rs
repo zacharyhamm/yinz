@@ -108,9 +108,16 @@ pub struct AgentLabels {
     pub last_reply: Option<AgentReplyPreview>,
 }
 
+impl AgentLabels {
+    pub fn last_reply_at_ms(&self) -> Option<i64> {
+        self.last_reply.as_ref()?.created_at_ms
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AgentReplyPreview {
     pub revision: u64,
+    pub created_at_ms: Option<i64>,
     /// Literal single-line assistant text, at most 512 Unicode scalar values.
     pub text: String,
     /// The archived text exceeded the preview bound before terminal-width fitting.

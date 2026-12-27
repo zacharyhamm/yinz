@@ -450,6 +450,7 @@ fn waiting_question_precedes_reply_and_survives_compact_cards() {
     waiting.host = Some("long-host-name".repeat(6));
     waiting.last_reply = Some(yinz_bus::command_palette::AgentReplyPreview {
         revision: 1,
+        created_at_ms: None,
         text: "earlier reply".into(),
         truncated: false,
     });
@@ -485,6 +486,7 @@ fn live_agent_last_reply_is_literal_single_line_and_reserves_its_height() {
         "activity with enough words to wrap over all remaining rows ".repeat(20);
     presentation.last_reply = Some(AgentReplyPreview {
         revision: 1,
+        created_at_ms: None,
         text: "  **literal**\n\t`code` [link] 雪e\u{301}山  ".into(),
         truncated: false,
     });
@@ -532,12 +534,14 @@ fn live_agent_last_reply_is_literal_single_line_and_reserves_its_height() {
     }
     presentation.last_reply = Some(AgentReplyPreview {
         revision: 2,
+        created_at_ms: None,
         text: "short".into(),
         truncated: true,
     });
     assert_eq!(presentation.lines(80, 5).last().unwrap().text, "↳ short…");
     presentation.last_reply = Some(AgentReplyPreview {
         revision: 3,
+        created_at_ms: None,
         text: " \n\t".into(),
         truncated: false,
     });
@@ -563,6 +567,7 @@ fn live_agent_last_reply_coexists_with_activity_focus_and_selection_in_both_list
             presentation.focused = id == "agent:1";
             presentation.last_reply = Some(AgentReplyPreview {
                 revision: 1,
+                created_at_ms: None,
                 text: "**reply** 雪".into(),
                 truncated: false,
             });

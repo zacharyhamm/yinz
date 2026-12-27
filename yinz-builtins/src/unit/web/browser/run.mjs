@@ -3826,6 +3826,43 @@ const peerRegion = (page, name, owner) => page.getByRole('region', {
   name: `${name} · 1 agent Session ${owner}`, exact: true,
 });
 
+async function peerWaitingOrder(open) {
+  const { page, fx } = await open({ viewport: { width: 390, height: 700 } });
+  const { renamed, replacement, published } = peerDetailRows(fx);
+  const home = row(fx, 'live:dev:8', 'idle');
+  const ago = (minutes) => Date.now() - minutes * 60000;
+  const other = row(fx, 'live:dev:9', 'waiting', { tab_group: { id: 1, name: 'Other' }, last_hook_at_ms: ago(30) });
+  const original = { ...renamed, tab_group_session: 'old-peer', last_hook_at_ms: ago(60) };
+  fx.rows = [home, original, other];
+  await openList(page);
+  const titles = () => page.locator('.waiting-row-title').allTextContents();
+  const first = page.locator('a.waiting-row').first();
+  await textUntil(page, '.waiting-row-title', original.title, 'the oldest wait is first');
+  await first.focus();
+
+  // The replacement shares the old public ID, but is not waiting.
+  const idle = { ...replacement, state: 'idle' };
+  const recent = { ...renamed, last_hook_at_ms: ago(5) };
+  fx.rows = [home, other, idle, recent];
+  await refreshFixture(page, fx, '/api/agents');
+  await textUntil(page, '#waiting-elsewhere', 'new-peer', 'the waiting group follows the rename');
+  check((await titles())[0].includes(original.title) && await isFocused(first), 'the name collision moved the waiting peer');
+  fx.rows = [home, other, idle, { ...published, last_hook_at_ms: ago(4) }];
+  await refreshFixture(page, fx, '/api/agents');
+  await textUntil(page, '#waiting-elsewhere', '4m', 'the renamed peer publishes its new ID');
+  check((await titles())[0].includes(original.title) && await isFocused(first), 'republication moved the waiting peer');
+
+  const detail_id = peerSelector('d');
+  const restarted = { ...published, detail_id, ref: { ...published.ref, id: detail_id, session_id: 'conv-2' }, last_hook_at_ms: ago(3) };
+  fx.rows = [home, other, { ...replacement, last_hook_at_ms: ago(90) }, restarted];
+  await refreshFixture(page, fx, '/api/agents');
+  await textUntil(page, '#waiting-elsewhere', replacement.title, 'the replacement starts waiting');
+  const order = await titles();
+  check(order[0].includes(original.title) && order[1].includes(other.title) && order[2].includes(replacement.title),
+    `the new conversation or wait displaced an existing row: ${order}`);
+  check(decodeURIComponent(await first.getAttribute('href')).includes(detail_id), 'the waiting row kept the previous conversation');
+}
+
 async function peerFocusAcrossRepublication(open, control) {
   const { page, fx } = await open({ viewport: { width: 320, height: 640 } });
   const { renamed, replacement, published } = peerDetailRows(fx);
@@ -11899,17 +11936,18 @@ async function desktopUxElsewhere(open) {
   await nextFrame(page);
   await desktopCheck(page, 'waiting agents at 1100px');
   await page.setViewportSize({ width: 1280, height: 800 });
-  // A new report sorts the focused row lower; it keeps the focus. The mouse holds no rows.
+  // A new report updates the age in place, even with the mouse off the list.
   await page.mouse.move(700, 400);
   const fresh = { ...waits[1], last_hook_at_ms: now - 50 * 60000 };
   await page.locator('.waiting-row').first().focus();
   fx.rows = [idle, waits[0], fresh, ...waits.slice(2), closed];
   await refreshFixture(page, fx, '/api/agents');
-  await until('the new report reorders the list', async () => await numbers() === '22,21,23,24,25,20');
-  check(await isFocused(page.locator('.waiting-row').nth(1)), 'reordering the waiting list dropped focus');
+  await until('the new report updates the first row', async () => await textOf(page, '.waiting-row-age') === '50m');
+  check(await numbers() === '21,22,23,24,25,20', 'the new report moved waiting agents');
+  check(await isFocused(page.locator('.waiting-row').first()), 'the new report dropped focus');
   fx.rows = [idle, ...waits, closed];
   await refreshFixture(page, fx, '/api/agents');
-  await until('the first order returns', async () => (await numbers()).startsWith('21,22'));
+  await until('the original age returns', async () => await textOf(page, '.waiting-row-age') === '3h');
   await page.locator('.waiting-row').nth(1).focus();
   // A new run changes the link's address, not the agent.
   fx.rows = [idle, ...waits.map((r) => r === waits[2] ? { ...r, run: 'run-later' } : r), closed];
@@ -15487,6 +15525,7 @@ async function main() {
   await scenario('Agents group heading stays pinned', pinnedGroupHeading);
   await scenario('Agents group dialog focus through polls and history', groupDialogFocus);
   await scenario('Agents peer group ownership during session name reuse', peerGroupOwnership);
+  await scenario('Agents peer waiting order during session name reuse', peerWaitingOrder);
   await scenario('Agents peer focus across republication: card area', (open) => peerFocusAcrossRepublication(open, '.agent-open-area'));
   await scenario('Agents peer focus across republication: Open', (open) => peerFocusAcrossRepublication(open, '.agent-open'));
   await scenario('Agents peer focus across republication: quick key', (open) => peerFocusAcrossRepublication(open, '.quick-key[data-key="1"]'));

@@ -1,3 +1,4 @@
+use super::history::{LiveAgent, LiveAgentTab};
 use super::Screen;
 use crate::ui::command_palette::{
     escape_literal, Entry, EntryKind, Field, Form, Outcome, PluginSection,
@@ -17,8 +18,8 @@ use yinz_bus::plugins::PluginInstruction;
 use yinz_runtime::errors::prelude::*;
 use yinz_types::{
     agent::control::{AgentOutcome, AgentPlacement},
-    data::PaneInfo,
-    internal_ids::ClientId,
+    data::{PaneId, PaneInfo},
+    internal_ids::{ClientId, SessionName},
 };
 
 static OPENING: AtomicU64 = AtomicU64::new(1);
@@ -142,6 +143,9 @@ pub(super) struct State {
     submitted: Option<Submission>,
     pub(super) values: HashMap<String, Vec<String>>,
     pub(super) labels: BTreeMap<String, AgentLabels>,
+    pub(super) list_positions: HashMap<(SessionName, PaneId), usize>,
+    labels_loaded: bool,
+    sort_on_labels: bool,
     prompt_picker: Option<PromptPicker>,
     label_sources: Vec<AgentLabelSource>,
     label_revision: u64,
@@ -162,6 +166,9 @@ impl State {
             submitted: None,
             values: HashMap::new(),
             labels: BTreeMap::new(),
+            list_positions: HashMap::new(),
+            labels_loaded: false,
+            sort_on_labels: false,
             prompt_picker: None,
             label_sources: Vec::new(),
             label_revision: 0,
@@ -169,6 +176,35 @@ impl State {
             labels_inflight: None,
         }
     }
+
+    pub(super) fn order_live(&mut self, live: &mut [(LiveAgent, LiveAgentTab<'_>)]) {
+        // Two peer sockets can advertise the same checkpoint name during a rename.
+        let key = |(agent, tab): &(LiveAgent, LiveAgentTab<'_>)| {
+            let owner = match tab {
+                LiveAgentTab::Local(_) => &agent.session,
+                LiveAgentTab::Peer { socket_name, .. } => socket_name,
+            };
+            (owner.clone(), agent.pane.id)
+        };
+        if self.list_positions.is_empty() {
+            self.sort_on_labels = !self.labels_loaded;
+            live.sort_by(|(a, _), (b, _)| a.order(&self.labels).cmp(&b.order(&self.labels)));
+        } else {
+            // Keep existing rows in place and append newly discovered agents.
+            live.sort_by_cached_key(|row| {
+                self.list_positions
+                    .get(&key(row))
+                    .copied()
+                    .unwrap_or(usize::MAX)
+            });
+        }
+        self.list_positions = live
+            .iter()
+            .enumerate()
+            .map(|(i, row)| (key(row), i))
+            .collect();
+    }
+
     pub(super) fn refresh_labels(
         &mut self,
         sources: Vec<AgentLabelSource>,
@@ -178,6 +214,7 @@ impl State {
         if self.label_sources != sources {
             self.label_sources = sources;
             self.labels.clear();
+            self.labels_loaded = false;
             self.invalidate_labels();
         }
         if self.labels_dirty && self.labels_inflight.is_none() {
@@ -217,7 +254,14 @@ impl State {
         self.labels_inflight = None;
         if self.label_revision == revision {
             match labels {
-                Ok(labels) => self.labels = labels,
+                Ok(labels) => {
+                    // Even an empty result completes the opening sort for these sources.
+                    if std::mem::take(&mut self.sort_on_labels) {
+                        self.list_positions.clear();
+                    }
+                    self.labels = labels;
+                    self.labels_loaded = true;
+                },
                 Err(error) => log::error!("Could not read palette agent labels: {error}"),
             }
         }

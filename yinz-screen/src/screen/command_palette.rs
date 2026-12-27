@@ -107,6 +107,13 @@ impl CommandPaletteState {
         self.plugins.end_launch();
         self.widget = CommandPalette::default();
     }
+
+    fn open_picker(&mut self, kind: EntryKind) {
+        if kind == EntryKind::Agent {
+            self.agents.list_positions.clear();
+        }
+        self.widget.open_picker(kind);
+    }
 }
 
 #[cfg(test)]
@@ -277,7 +284,7 @@ impl Screen {
         }
         if let Some(state) = self.palette.command_palettes.get_mut(&client_id) {
             state.restart();
-            state.widget.open_picker(EntryKind::Agent);
+            state.open_picker(EntryKind::Agent);
         }
         self.refresh_command_palettes();
         if let Some(state) = self.palette.command_palettes.get_mut(&client_id)
@@ -1185,24 +1192,26 @@ impl Screen {
                 Builtin::Agent(action),
             ));
         }
-        let mut live = self.live_palette_agents();
+        let mut live = self.live_agents_with_tabs();
         state.agents.refresh_labels(
-            live.iter().map(|agent| agent.label_source()).collect(),
+            live.iter().map(|(agent, _)| agent.label_source()).collect(),
             client,
             &self.core.bus.senders,
         );
-        for agent in &mut live {
+        for (agent, _) in &mut live {
             if let Some(labels) = state.agents.labels.get(&agent.id()) {
                 agent.apply_labels(labels);
             }
         }
-        state
-            .widget
-            .set_agent_metadata(live.iter().map(|a| (a.id(), a.metadata.clone())).collect());
+        state.widget.set_agent_metadata(
+            live.iter()
+                .map(|(a, _)| (a.id(), a.metadata.clone()))
+                .collect(),
+        );
         let focused_pane = self.get_active_pane_id(&client);
         state.widget.set_agent_presentations(
             live.iter()
-                .filter_map(|agent| {
+                .filter_map(|(agent, _)| {
                     agent.presentation().map(|mut presentation| {
                         presentation.peer_session =
                             (!agent.current_session).then(|| agent.session.to_string());
@@ -1222,11 +1231,8 @@ impl Screen {
                 })
                 .collect(),
         );
-        live.sort_by(|left, right| {
-            left.order(&state.agents.labels)
-                .cmp(&right.order(&state.agents.labels))
-        });
-        entries.extend(live.into_iter().map(|agent| {
+        state.agents.order_live(&mut live);
+        entries.extend(live.into_iter().map(|(agent, _)| {
             let id = agent.id();
             let presentation = state.widget.agent_presentations().get(&id);
             (
@@ -1774,7 +1780,7 @@ impl Screen {
             },
             Builtin::Picker(kind) => {
                 if let Some(state) = self.palette.command_palettes.get_mut(&client) {
-                    state.widget.open_picker(kind);
+                    state.open_picker(kind);
                 }
                 self.refresh_plugin_palette(client, false);
                 return;

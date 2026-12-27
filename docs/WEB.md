@@ -399,13 +399,12 @@ plugin configuration or secrets.
   also shows its stable group ID. If distinct session names differ only in
   whitespace, their headings preserve the original spelling and show an
   ordinal such as **1 of 2**. Sections appear in the order their first
-  agent appears in the list returned by the hooks,
-  and cards in each section keep their relative order. At 1100 CSS pixels and
-  wider, cards also keep their order while the mouse is over the list, so a
-  refresh does not swap another agent under the pointer: new agents join at the
-  end, and the current order returns when the pointer leaves or has been still
-  for 30 seconds. A card without usable
-  group information appears under **Tab group unavailable** for its session.
+  agent appears in the list returned by the hooks. By default, cards within
+  a group follow pane ID order. Replies and state changes update them in place.
+  At 720 CSS pixels and wider, new agents join at the end while the mouse
+  moves over the list. Cards return to the server's order when the pointer
+  leaves or has been still for 30 seconds. A card without usable group
+  information appears under **Tab group unavailable** for its session.
   If the owning session is also missing, the heading says **Owning session unknown**.
   Stored membership still applies when `tab_groups` is off in the terminal.
   Local moves and renames appear on the next successful list update, and peer
@@ -424,9 +423,11 @@ plugin configuration or secrets.
   agent's card, so repeating either reaches every waiting agent in turn.
   Waiting agents show an approximate age such as **5m**, the time since the agent
   last reported. Above the group, **Needs you in other groups** lists the waiting
-  agents the current group does not show, longest wait first: four (three on
-  phones), then **Show more**. Select one to open it. The list omits agents without
-  live controls. Quick keys that an update has just moved or added ignore presses for
+  agents the current group does not show. When you open a group, the longest waits
+  come first. Ages update in place and new waits join at the end. The list shows
+  four agents (three on phones), then **Show more**. Select one to open it.
+  The list omits agents without live controls. Quick keys that an update has
+  just moved or added ignore presses for
   0.4 seconds and say so, so that a tap aimed at one agent does not answer another.
   A double-click on a quick key sends it once.
   A card says **Not sent** when a message to its agent failed, **Check message** when its
