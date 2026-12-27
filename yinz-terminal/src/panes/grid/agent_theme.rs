@@ -11,6 +11,10 @@ use yinz_types::style::Style;
 
 use crate::agent_theme::SourcePalette;
 
+// At the event size limit, 16 suspended jobs account for up to 2 MiB
+// of source events. Older rows still hold their own palettes.
+pub(super) const MAX_PAUSED_THEMES: usize = 16;
+
 pub(super) struct AgentThemeTracker {
     /// The palette new output is drawn with. Rows keep the palette they were written with.
     pub(super) active: Rc<SourcePalette>,
@@ -44,6 +48,9 @@ impl AgentThemeTracker {
 
     pub(super) fn pause(&mut self, id: &str, style: Style) {
         if let Some(launch) = self.launch.take_if(|launch| launch.launch_id == id) {
+            if self.paused.len() == MAX_PAUSED_THEMES {
+                self.paused.remove(0);
+            }
             self.paused.push((launch, self.active.clone()));
             self.install_palette(None, style);
         }
@@ -66,7 +73,7 @@ impl AgentThemeTracker {
                 .iter()
                 .position(|(a, _)| a.launch_id == event.launch_id)
         {
-            self.paused.swap_remove(index);
+            self.paused.remove(index);
             self.pending_updates.push(event);
             return false;
         }
@@ -90,7 +97,7 @@ impl AgentThemeTracker {
                     .as_ref()
                     .is_some_and(|a| a.launch_id == paused.launch_id)
             }) {
-                let (launch, palette) = self.paused.swap_remove(index);
+                let (launch, palette) = self.paused.remove(index);
                 self.launch = Some(launch);
                 self.active = palette;
             } else {

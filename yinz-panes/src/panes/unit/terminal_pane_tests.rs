@@ -2198,6 +2198,71 @@ fn host_query_pause_and_replay_preserve_every_input_split() {
 }
 
 #[test]
+fn theme_job_markers_preserve_application_parser_and_replay_order() {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use yinz_types::agent::theme::{AgentThemeEvent, AgentThemeSnapshot, EVENT_VERSION};
+    let event = AgentThemeEvent {
+        version: EVENT_VERSION,
+        launch_id: "shell-job".into(),
+        snapshot: Some(AgentThemeSnapshot::pending("claude")),
+    };
+    let encoded = STANDARD.encode(serde_json::to_vec(&event).unwrap());
+    let resume = format!("\x1b]777;yinz-agent-theme;{encoded}\x1b\\").into_bytes();
+    let pause = format!("\x1b]777;yinz-agent-theme-pause;{encoded}\x1b\\").into_bytes();
+    let mut pane = make_pane_for_ingest();
+    pane.handle_pty_bytes(resume.clone());
+    assert_eq!(
+        pane.drain_agent_theme_updates(),
+        std::slice::from_ref(&event)
+    );
+    let initial = pane.web_terminal_frame(None).unwrap();
+    // A stop interrupts a UTF-8 code point. The later foreground change
+    // interrupts a CSI while the shell's OSC 52 query is outstanding.
+    pane.handle_pty_bytes(vec![0xc3]);
+    for &byte in &pause {
+        pane.handle_pty_bytes(vec![byte]);
+    }
+    pane.handle_pty_bytes(b"\xa9\x1b]52;c;?\x07\x1b[38;".to_vec());
+    assert_eq!(pane.drain_forwarded_queries().len(), 1);
+    pane.arm_forward_pause();
+    pane.handle_pty_bytes(resume[..20].to_vec());
+    let tail = [resume[20..].to_vec(), b"5;42mTEXT".to_vec()];
+    assert_eq!(pane.full_dump(&tail, false).text.trim(), "éTEXT");
+    assert!(pane.drain_agent_theme_updates().is_empty());
+    let pending = pane.drain_pending_pty_input();
+    pane.clear_forward_pause();
+    pane.handle_pty_bytes(pending);
+    let mut restored = make_pane_for_ingest();
+    restored
+        .restore_migration_state(pane.migration_state().unwrap())
+        .unwrap();
+    for terminal in [&mut pane, &mut restored] {
+        for chunk in &tail {
+            terminal.handle_pty_bytes(chunk.clone());
+        }
+        assert_eq!(
+            terminal.drain_agent_theme_updates(),
+            std::slice::from_ref(&event)
+        );
+        assert_eq!(terminal.grid.dump_screen(false).trim(), "éTEXT");
+        assert_eq!(
+            terminal
+                .grid
+                .get_character_at(1, 0)
+                .unwrap()
+                .styles
+                .foreground,
+            Some(crate::panes::AnsiCode::ColorIndex(42))
+        );
+    }
+    let delta = pane.web_terminal_frame(Some(&initial.cursor)).unwrap();
+    assert_eq!(
+        STANDARD.decode(delta.data).unwrap(),
+        b"\xc3\xa9\x1b]52;c;?\x07\x1b[38;5;42mTEXT"
+    );
+}
+
+#[test]
 fn mixed_sgr_and_kitty_output_flushes_only_at_capture_boundaries() {
     let mut pane = make_pane_for_ingest();
     let mut stream = b"\x1b[31ma\x1b[m\x1b[2;3H".to_vec();

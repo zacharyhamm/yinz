@@ -58,10 +58,12 @@ If that shell still uses an older launcher, start the agent again with the
 updated binary.
 
 Suspending a managed shell job pauses ownership. Running it with `bg`
-leaves shell text unchanged. Returning it to the foreground restores its
-palette, even after another job has run. A dedicated command pane keeps
-ownership across a stop, so continuing the command with Enter leaves split
-terminal sequences intact.
+leaves shell text unchanged. Yinz keeps the 16 most recently suspended
+jobs ready to resume with their original palettes. Older rows keep their
+colors even when a job leaves this list. The pane reads ownership markers
+separately from application bytes, so foregrounding a running job in the
+middle of a color command leaves that command intact. A dedicated command
+pane keeps ownership across a stop and resumes with Enter.
 A matching end or pane teardown clears active metadata. Remote palette observation and retention use
 broker protocol version 9, requiring matching local and remote Yinz versions.
 
@@ -71,9 +73,11 @@ and alternate screens retain their associations. Ordinary ANSI captures contain
 original SGR and no palette metadata. Pane and tab warps include optional version 1
 metadata with a deduplicated snapshot table, associations to the serialized ANSI
 bytes, and the active and suspended launches. Content and metadata share the transfer budget and
-are trimmed together. Historical ownership is restored before the current launch
-and buffered output. Missing metadata uses legacy replay; invalid metadata is
-ignored.
+are trimmed together. Live palettes stay separate from equal historical snapshots
+so later terminal replies cannot recolor ended jobs. Historical ownership is
+restored before the current launch and buffered output. If the metadata would
+leave no room for text, Yinz transfers the text within budget using legacy replay.
+Missing or invalid metadata also uses legacy replay.
 
 ## Supported descriptors
 

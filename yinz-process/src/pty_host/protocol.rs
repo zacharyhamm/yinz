@@ -135,7 +135,7 @@ pub enum ServerToHostMsg {
     /// message.
     Attach {
         /// Opt in per connection. Legacy v2 grids also send pending observations.
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         theme_replies: bool,
         protocol_version: u32,
         yinz_version: String,

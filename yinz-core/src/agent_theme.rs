@@ -136,8 +136,17 @@ impl Default for AgentThemeHandoff {
 }
 
 impl AgentThemeHandoff {
+    /// Deduplicate history only. Active and suspended jobs may still learn
+    /// terminal colors, even after their provider snapshots have resolved.
     pub fn intern(&mut self, snapshot: &AgentThemeSnapshot) -> usize {
-        if let Some(index) = self.snapshots.iter().position(|s| s == snapshot) {
+        if let Some((index, _)) = self.snapshots.iter().enumerate().find(|(index, s)| {
+            *s == snapshot
+                && !self
+                    .active
+                    .iter()
+                    .chain(&self.paused)
+                    .any(|a| a.palette == *index)
+        }) {
             return index;
         }
         self.snapshots.push(snapshot.clone());

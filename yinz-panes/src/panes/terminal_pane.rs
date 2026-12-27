@@ -1,4 +1,5 @@
 mod migration;
+mod theme_input;
 mod view;
 use crate::output::{CharacterChunk, KittyImageChunk, SixelImageChunk};
 use crate::pane::{
@@ -236,6 +237,7 @@ pub struct TerminalPane {
     active_at: Instant,
     style: Style,
     vte_parser: vte::Parser,
+    partial_theme_marker: Vec<u8>,
     parser_boundary: yinz_terminal::panes::parser_boundary::ParserBoundary,
     #[cfg(test)]
     vte_batches: usize,
@@ -483,7 +485,8 @@ impl TiledGridPane for TerminalPane {
 impl TerminalPaneOps for TerminalPane {
     fn terminal_state(&self) -> Result<String, String> {
         self.check_migration()?;
-        if !self.parser_boundary.is_ground()
+        if !self.partial_theme_marker.is_empty()
+            || !self.parser_boundary.is_ground()
             || !self.kitty_interceptor.is_in_ground_state()
             || self.grid.is_mid_frame()
         {
@@ -511,6 +514,7 @@ impl TerminalPaneOps for TerminalPane {
         self.fit_restored_grid();
         self.set_should_render(true);
         self.vte_parser = vte::Parser::new();
+        self.partial_theme_marker.clear();
         self.parser_boundary = Default::default();
         self.frame.clear();
         self.fake_cursor_locations.clear();
@@ -1050,80 +1054,7 @@ impl TerminalPaneOps for TerminalPane {
         }
         // Output moves the text a jump on the live screen pointed at.
         self.end_jump_unless_scrolled();
-        let mut forwarded: Cow<'_, [u8]> = Cow::Borrowed(&[]);
-        let mut pieces = self.kitty_interceptor.split(&bytes);
-        while let Some(piece) = pieces.next() {
-            match piece {
-                Piece::Run(run) if forwarded.is_empty() => forwarded = Cow::Borrowed(run),
-                Piece::Run(run) => forwarded.to_mut().extend_from_slice(run),
-                Piece::Forward(fwd) => forwarded.to_mut().extend_from_slice(fwd.as_slice()),
-                Piece::CaptureStarted => {
-                    // Only an actual Kitty APC needs a flush. Ordinary escape sequences stay
-                    // batched together, even when the same read also contains image commands.
-                    if !forwarded.is_empty() {
-                        #[cfg(test)]
-                        {
-                            self.vte_batches += 1;
-                        }
-                        let consumed = self
-                            .vte_parser
-                            .advance_until_terminated(&mut self.grid, &forwarded);
-                        WebTerminalLog::record_pty_batch(
-                            &mut self.web_terminal,
-                            &mut self.grid,
-                            &forwarded[..consumed],
-                        );
-                        self.parser_boundary.advance(&forwarded[..consumed]);
-                        if self.grid.has_pending_forwarded_queries() {
-                            self.pending_pty_input.extend(&forwarded[consumed..]);
-                            // The prefix may have spanned reads, so reconstruct it explicitly.
-                            self.pending_pty_input.extend(b"\x1b_G");
-                            self.pending_pty_input.extend(&bytes[pieces.position()..]);
-                            pieces.reset_interceptor();
-                            return;
-                        }
-                        forwarded = Cow::Borrowed(&[]);
-                    }
-                },
-                Piece::Captured(cmd) => {
-                    if matches!(
-                        self.grid.handle_kitty_apc(&cmd),
-                        Some(Ok(KittyApcEffect::CursorOrTextChanged))
-                    ) {
-                        // Kitty bytes stay out of web replay. A replacement snapshot carries
-                        // the cursor and text changes from the placement.
-                        self.web_terminal = None;
-                    }
-                    if self.grid.has_pending_forwarded_queries() {
-                        // Grid produced a forward. Stop feeding; queue the
-                        // un-fed remainder so Tab can replay it after the
-                        // reply.
-                        self.pending_pty_input.extend(&bytes[pieces.position()..]);
-                        return;
-                    }
-                },
-            }
-        }
-        if !forwarded.is_empty() {
-            #[cfg(test)]
-            {
-                self.vte_batches += 1;
-            }
-            let consumed = self
-                .vte_parser
-                .advance_until_terminated(&mut self.grid, &forwarded);
-            WebTerminalLog::record_pty_batch(
-                &mut self.web_terminal,
-                &mut self.grid,
-                &forwarded[..consumed],
-            );
-            self.parser_boundary.advance(&forwarded[..consumed]);
-            if self.grid.has_pending_forwarded_queries() {
-                self.pending_pty_input.extend(&forwarded[consumed..]);
-                self.pending_pty_input
-                    .extend(self.kitty_interceptor.take_pending_prefix());
-            }
-        }
+        self.ingest_with_theme_markers(bytes);
     }
     fn adjust_input_to_terminal(
         &mut self,
@@ -1670,10 +1601,14 @@ impl TerminalPaneOps for TerminalPane {
         }
         let (first, second) = self.pending_pty_input.as_slices();
         let queued = queued.iter().map(Vec::as_slice);
+        let output = [self.partial_theme_marker.as_slice(), first, second]
+            .into_iter()
+            .chain(queued);
+        let filtered = theme_input::application_output(output);
         self.grid.full_dump_after(
             self.vte_parser.clone(),
             self.kitty_interceptor.clone(),
-            [first, second].into_iter().chain(queued),
+            filtered.iter().map(AsRef::as_ref),
             ansi,
         )
     }
@@ -2623,6 +2558,83 @@ fn density_cell(density: CellDensity) -> SizeInPixels {
 }
 
 impl TerminalPane {
+    fn ingest_application_bytes(&mut self, bytes: &[u8]) {
+        let mut forwarded: Cow<'_, [u8]> = Cow::Borrowed(&[]);
+        let mut pieces = self.kitty_interceptor.split(bytes);
+        while let Some(piece) = pieces.next() {
+            match piece {
+                Piece::Run(run) if forwarded.is_empty() => forwarded = Cow::Borrowed(run),
+                Piece::Run(run) => forwarded.to_mut().extend_from_slice(run),
+                Piece::Forward(fwd) => forwarded.to_mut().extend_from_slice(fwd.as_slice()),
+                Piece::CaptureStarted => {
+                    // Only an actual Kitty APC needs a flush. Ordinary escape sequences stay
+                    // batched together, even when the same read also contains image commands.
+                    if !forwarded.is_empty() {
+                        #[cfg(test)]
+                        {
+                            self.vte_batches += 1;
+                        }
+                        let consumed = self
+                            .vte_parser
+                            .advance_until_terminated(&mut self.grid, &forwarded);
+                        WebTerminalLog::record_pty_batch(
+                            &mut self.web_terminal,
+                            &mut self.grid,
+                            &forwarded[..consumed],
+                        );
+                        self.parser_boundary.advance(&forwarded[..consumed]);
+                        if self.grid.has_pending_forwarded_queries() {
+                            self.pending_pty_input.extend(&forwarded[consumed..]);
+                            // The prefix may have spanned reads, so reconstruct it explicitly.
+                            self.pending_pty_input.extend(b"\x1b_G");
+                            self.pending_pty_input.extend(&bytes[pieces.position()..]);
+                            pieces.reset_interceptor();
+                            return;
+                        }
+                        forwarded = Cow::Borrowed(&[]);
+                    }
+                },
+                Piece::Captured(cmd) => {
+                    if matches!(
+                        self.grid.handle_kitty_apc(&cmd),
+                        Some(Ok(KittyApcEffect::CursorOrTextChanged))
+                    ) {
+                        // Kitty bytes stay out of web replay. A replacement snapshot carries
+                        // the cursor and text changes from the placement.
+                        self.web_terminal = None;
+                    }
+                    if self.grid.has_pending_forwarded_queries() {
+                        // Grid produced a forward. Stop feeding; queue the
+                        // un-fed remainder so Tab can replay it after the
+                        // reply.
+                        self.pending_pty_input.extend(&bytes[pieces.position()..]);
+                        return;
+                    }
+                },
+            }
+        }
+        if !forwarded.is_empty() {
+            #[cfg(test)]
+            {
+                self.vte_batches += 1;
+            }
+            let consumed = self
+                .vte_parser
+                .advance_until_terminated(&mut self.grid, &forwarded);
+            WebTerminalLog::record_pty_batch(
+                &mut self.web_terminal,
+                &mut self.grid,
+                &forwarded[..consumed],
+            );
+            self.parser_boundary.advance(&forwarded[..consumed]);
+            if self.grid.has_pending_forwarded_queries() {
+                self.pending_pty_input.extend(&forwarded[consumed..]);
+                self.pending_pty_input
+                    .extend(self.kitty_interceptor.take_pending_prefix());
+            }
+        }
+    }
+
     /// The emulated terminal behind this pane.
     pub fn grid(&self) -> &Grid {
         &self.grid
@@ -2816,6 +2828,7 @@ impl TerminalPane {
             geom: position_and_size,
             geom_override: None,
             vte_parser: vte::Parser::new(),
+            partial_theme_marker: Vec::new(),
             parser_boundary: Default::default(),
             #[cfg(test)]
             vte_batches: 0,

@@ -421,8 +421,12 @@ if [ "$STOP" = yes ]; then
     kill -STOP $$
     if [ "$BUSY" = yes ]; then
         echo busy > "$HOME/busy"
-        # Keep computing until the launcher hands us the tty.
+        read -r go < "$HOME/go"
+        printf '\033[38;'
+        echo split > "$HOME/busy"
+        # Complete the same color command once the launcher hands us the tty.
         while [ "$(ps -o tpgid= -p $$ | tr -d ' ')" != "$$" ]; do :; done
+        printf '5;42mTEXT'
     fi
     read -r answer
     printf 'AFTER_RESUME:%s' "$answer"
@@ -432,6 +436,7 @@ fi
 "#,
     );
     nix::unistd::mkfifo(&root.path().join("busy"), nix::sys::stat::Mode::S_IRWXU).unwrap();
+    nix::unistd::mkfifo(&root.path().join("go"), nix::sys::stat::Mode::S_IRWXU).unwrap();
     let mut shell = Command::new("/bin/bash");
     shell
         .env("HOME", root.path())
@@ -462,7 +467,7 @@ printf 'SHELL_BETWEEN'
     assert!(String::from_utf8_lossy(&output.stdout)
         .contains("\x1b\\SHELL_BETWEEN\x1b]777;yinz-agent-theme;"));
 
-    for busy in ["no", "yes"] {
+    for (busy, missing_listener) in [("no", false), ("yes", false), ("yes", true)] {
         let mut shell = Command::new("/bin/bash");
         shell
             .env("HOME", root.path())
@@ -487,10 +492,17 @@ if [ "$BUSY" = yes ]; then
     read -r busy < "$HOME/busy"
 fi
 printf 'LAUNCHER_STOPPED\033[38;2;215;119;87mSHELL_TEXT'
-fg
+if [ "$BUSY" = yes ]; then
+    echo go > "$HOME/go"
+    read -r split < "$HOME/busy"
+fi
+fg >/dev/null 2>&1
 "#,
             ]);
         shell.env("BUSY", busy);
+        if missing_listener {
+            shell.env("YINZ_AGENT_THEME_REF", "abcdef012345");
+        }
         let output = terminal_output_with_input(&mut shell, b"terminal-input\n");
         assert!(output.status.success(), "{output:?}");
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -509,6 +521,39 @@ fg
         let shell = stdout.find("SHELL_TEXT").unwrap();
         let resume = stdout[shell..].find("yinz-agent-theme;").unwrap() + shell;
         assert!(pause < shell && resume < stdout.find("AFTER_RESUME").unwrap());
+        if busy == "yes" {
+            use yinz_panes::pane::TerminalPaneOps;
+            use yinz_panes::panes::{AnsiCode, PaneEnvironment, TerminalPane};
+            let prefix = stdout.rfind("\x1b[38;").unwrap();
+            let suffix = stdout.find("5;42mTEXT").unwrap();
+            assert!(prefix < resume && resume < suffix, "{stdout:?}");
+            let mut size = yinz_types::pane_size::PaneGeom::default();
+            size.cols.set_inner(160);
+            size.rows.set_inner(20);
+            let mut pane = TerminalPane::new(
+                yinz_panes::TerminalId::new(1),
+                size,
+                Default::default(),
+                0,
+                String::new(),
+                None,
+                None,
+                None,
+                &PaneEnvironment::default(),
+            );
+            for bytes in output.stdout.chunks(7) {
+                pane.handle_pty_bytes(bytes.to_vec());
+            }
+            let screen = pane.grid().dump_screen(false);
+            assert!(
+                screen.contains("SHELL_TEXTTEXTAFTER_RESUME:terminal-input"),
+                "{screen:?}"
+            );
+            let cells = pane.grid().as_character_lines();
+            assert!(cells.iter().flatten().any(
+                |c| c.character == 'T' && c.styles.foreground == Some(AnsiCode::ColorIndex(42))
+            ));
+        }
     }
 }
 

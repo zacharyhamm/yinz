@@ -1513,6 +1513,89 @@ fn pending_managed_theme_repaints_early_bytes_and_keeps_query_replies() {
 }
 
 #[test]
+fn paused_theme_table_cannot_crowd_out_the_shell_transcript() {
+    let mut grid = create_grid_with_content("");
+    grid.change_size(4, 20);
+    feed_bytes(&mut grid, b"SHELL");
+    let mut snapshot = codex_palette();
+    snapshot.provenance.push("x".repeat(120 * 1024));
+    for n in 0..35 {
+        let id = format!("j{n}");
+        event(&mut grid, &id, Some(snapshot.clone()));
+        tagged_event(&mut grid, "yinz-agent-theme-pause", &id, None);
+    }
+    let budget = 4 * 1024 * 1024;
+    let state = grid.migration_state().unwrap();
+    assert!(serde_json::to_vec(&state).unwrap().len() < budget);
+    let (contents, metadata) = grid.serialize_handoff(Some(0), budget).unwrap();
+    let metadata = metadata.unwrap();
+    assert!(contents.contains("SHELL"));
+    assert!(contents.len() + serde_json::to_vec(&metadata).unwrap().len() <= budget);
+    assert_eq!(metadata.paused.len(), 16);
+    assert_eq!(metadata.paused.first().unwrap().launch_id, "j19");
+    assert_eq!(metadata.paused.last().unwrap().launch_id, "j34");
+    let mut restored = create_grid_with_content("");
+    restored.restore_migration_state(state).unwrap();
+    assert!(restored
+        .agent_theme
+        .paused
+        .iter()
+        .map(|(job, _)| &job.launch_id)
+        .eq(metadata.paused.iter().map(|job| &job.launch_id)));
+
+    // Even one of these owners exceeds a small tab's per-pane allowance.
+    let (contents, metadata) = grid.serialize_handoff(Some(0), 1024).unwrap();
+    assert!(metadata.is_none());
+    assert!(contents.contains("SHELL") && contents.len() <= 1024);
+}
+
+#[test]
+fn text_handoff_keeps_ended_codex_backgrounds_when_an_equal_live_job_learns_colors() {
+    for paused in [true, false] {
+        let mut grid = create_grid_with_content("");
+        for id in ["A", "B", "C"] {
+            event(&mut grid, id, Some(codex_palette()));
+            feed_bytes(&mut grid, format!("\x1b[48;2;46;48;57m{id}").as_bytes());
+            if id != "C" {
+                event(&mut grid, id, None);
+            }
+        }
+        if paused {
+            tagged_event(&mut grid, "yinz-agent-theme-pause", "C", None);
+        }
+        let (contents, metadata) = grid.serialize_handoff(Some(0), 100_000).unwrap();
+        // A and B can share history. C must have its own mutable snapshot.
+        assert_eq!(metadata.as_ref().unwrap().snapshots.len(), 2);
+        let mut restored = create_grid_with_content("");
+        restored.update_theme(terminal_style((220, 220, 220), (18, 20, 30)).colors);
+        feed_bytes(
+            &mut restored,
+            &crate::agent_theme::handoff_replay(contents, metadata),
+        );
+        if paused {
+            event(
+                &mut restored,
+                "C",
+                Some(AgentThemeSnapshot::pending("codex")),
+            );
+        }
+        restored.observe_agent_terminal_color(10, (220, 220, 220));
+        restored.observe_agent_terminal_color(11, (18, 20, 30));
+        let cells = painted(&mut restored);
+        for (ch, expected) in [
+            ('A', (46, 48, 57)),
+            ('B', (46, 48, 57)),
+            ('C', (34, 36, 45)),
+        ] {
+            assert_eq!(
+                cells.iter().find(|c| c.0 == ch).unwrap().2,
+                Some(AnsiCode::RgbCode(expected))
+            );
+        }
+    }
+}
+
+#[test]
 fn text_handoff_keeps_ended_pending_output_separate_from_the_live_run() {
     let mut grid = create_grid_with_content("");
     grid.update_theme(style().colors);

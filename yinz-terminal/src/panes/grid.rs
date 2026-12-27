@@ -2585,17 +2585,21 @@ impl Grid {
             if contents.len() + metadata_bytes <= budget {
                 return Some((contents, Some(metadata)));
             }
-            if contents.is_empty() {
-                return Some((contents, None));
-            }
+            // Cutting rows also frees associations and historical snapshots.
+            // Recheck the smaller table before discarding the newest half.
             let minimum = (contents.len() + metadata_bytes)
                 .saturating_sub(budget)
+                .min(contents.len() / 2)
                 .max(1);
-            let cut = contents
+            let Some(cut) = contents
                 .match_indices("\n\r")
                 .map(|(i, _)| i)
                 .find(|i| *i >= minimum)
-                .unwrap_or(contents.len());
+            else {
+                // The live owner table survives every cut. Prefer a budgeted
+                // capture of the original rows to dropping the last row too.
+                return serialize_legacy();
+            };
             metadata.trim_prefix(cut);
             contents = contents[cut..].to_owned();
         }

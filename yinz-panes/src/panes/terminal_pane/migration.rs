@@ -5,6 +5,8 @@ struct Snapshot {
     version: u32,
     grid: serde_json::Value,
     parser: serde_json::Value,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    partial_theme_marker: Vec<u8>,
     parser_boundary: serde_json::Value,
     interceptor: serde_json::Value,
     selectable: bool,
@@ -69,6 +71,7 @@ impl TerminalPane {
         self.check_migration()?;
         let snapshot = Snapshot {
             version: 2,
+            partial_theme_marker: self.partial_theme_marker.clone(),
             parser_boundary: serde_json::to_value(&self.parser_boundary)
                 .map_err(|e| format!("capture parser boundary: {e}"))?,
             parser: serde_json::to_value(&self.vte_parser)
@@ -122,6 +125,9 @@ impl TerminalPane {
         if !parser.valid_continuation() {
             return Err("invalid terminal parser continuation".into());
         }
+        if !theme_input::valid_partial(&state.partial_theme_marker) {
+            return Err("invalid agent theme marker continuation".into());
+        }
         let boundary = serde_json::from_value(state.parser_boundary)
             .map_err(|e| format!("decode parser boundary: {e}"))?;
         let interceptor = serde_json::from_value(state.interceptor)
@@ -174,6 +180,7 @@ impl TerminalPane {
         self.fake_cursor_locations.clear();
         self.render_width = None;
         self.vte_parser = parser;
+        self.partial_theme_marker = state.partial_theme_marker;
         self.parser_boundary = boundary;
         self.kitty_interceptor = interceptor;
         self.warp_pending = true;

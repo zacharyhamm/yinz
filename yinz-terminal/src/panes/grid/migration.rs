@@ -628,7 +628,11 @@ impl Grid {
             "invalid terminal theme ownership"
         );
         let mut paused = Vec::new();
-        for owner in state.paused_themes {
+        let skip = state
+            .paused_themes
+            .len()
+            .saturating_sub(super::agent_theme::MAX_PAUSED_THEMES);
+        for owner in state.paused_themes.into_iter().skip(skip) {
             let palette = palettes
                 .get(owner.palette)
                 .context("unknown paused terminal palette")?;
