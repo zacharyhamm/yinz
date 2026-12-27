@@ -89,7 +89,10 @@ impl Grid {
             }),
 
             // Get/set Foreground (b"10") or background (b"11") colors
-            b"10" | b"11" => self.osc_dynamic_colors(params, terminator),
+            b"10" | b"11" => {
+                self.osc_dynamic_colors(params, terminator);
+                self.agent_theme.paused_query = None;
+            },
 
             b"12" => {
                 // get/set cursor color currently unimplemented
@@ -164,14 +167,16 @@ impl Grid {
                             self.agent_theme.pause(&event.launch_id, self.style)
                         },
                         b"yinz-agent-theme-resolved" => {
-                            if event.snapshot.is_some()
-                                && self
-                                    .agent_theme
-                                    .launch
-                                    .as_ref()
-                                    .is_some_and(|a| a.launch_id == event.launch_id)
+                            // An unsupervised job can finish under bg. Never treat
+                            // a reply as a start, resume or late post-end update.
+                            if let Some(snapshot) = event.snapshot
+                                && self.agent_theme.resolve_live(
+                                    &event.launch_id,
+                                    snapshot,
+                                    self.style,
+                                )
                             {
-                                self.apply_agent_theme_event(event);
+                                self.repaint_for_agent_theme();
                             }
                         },
                         _ => self.apply_agent_theme_event(event),

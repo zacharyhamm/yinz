@@ -579,7 +579,7 @@ fn host_with_process_group(member_script: &str) -> (TestHost, PathBuf, GroupProc
         paused_themes: Default::default(),
         completed_themes: Default::default(),
         early_colors: VecDeque::new(),
-        requested_theme: None,
+        requested_themes: Default::default(),
         previous_sessions: Some(vec![]),
         sockets: yinz_runtime::RuntimePaths::from_process()
             .unwrap()
@@ -1511,7 +1511,7 @@ fn failed_attach_preserves_owner_output_and_loss_count_for_retry() {
         paused_themes: Default::default(),
         completed_themes: Default::default(),
         early_colors: VecDeque::new(),
-        requested_theme: None,
+        requested_themes: Default::default(),
         previous_sessions: Some(vec![]),
         sockets: yinz_runtime::RuntimePaths::from_process()
             .unwrap()
@@ -3950,4 +3950,64 @@ fn managed_theme_subscribed_after_end_replies_without_reactivating() {
     assert_eq!(Some(launch.snapshot), resolved.snapshot);
     host.send(&ServerToHostMsg::Terminate);
     host.join();
+}
+
+#[test]
+fn paused_theme_subscription_survives_another_job_without_resume() {
+    use yinz_types::agent::theme::*;
+    for resolve_first in [true, false] {
+        let (mut host, _, socket) = TestHost::start();
+        let socket = socket.unwrap();
+        let (_, _master) = host.spawn(sh("read line"));
+        let report = |msg| {
+            let mut stream = UnixStream::connect(&socket).unwrap();
+            stream.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+            write_msg(&mut stream, &msg).unwrap();
+            assert!(matches!(
+                read_msg::<HostToServerMsg, _>(&mut stream).unwrap(),
+                Some(HostToServerMsg::Status(_))
+            ));
+        };
+        let pending = |id: &str| AgentThemeEvent {
+            version: EVENT_VERSION,
+            launch_id: id.into(),
+            snapshot: Some(AgentThemeSnapshot::pending("claude")),
+        };
+        let resolve = |id| {
+            let mut event = pending(id);
+            event.snapshot.as_mut().unwrap().availability = Availability::Available;
+            report(ServerToHostMsg::ResolveAgentTheme(event));
+        };
+        let subscribe = |host: &mut TestHost, id| {
+            report(ServerToHostMsg::AgentTheme(pending(id)));
+            host.send(&ServerToHostMsg::AgentTheme(pending(id)));
+            // The status is a barrier on the control stream before the next named report.
+            host.send(&ServerToHostMsg::Query);
+            assert!(matches!(host.recv(), HostToServerMsg::Status(_)));
+        };
+        let expect_reply = |host: &mut TestHost, id: &str| {
+            host.send(&ServerToHostMsg::Query);
+            assert!(matches!(host.recv(), HostToServerMsg::ResolvedAgentTheme(a)
+                if a.launch_id == id && !a.snapshot.is_detection_pending()));
+            assert!(matches!(host.recv(), HostToServerMsg::Status(_)));
+        };
+        subscribe(&mut host, "a");
+        report(ServerToHostMsg::PauseAgentTheme("a".into()));
+        if !resolve_first {
+            subscribe(&mut host, "b");
+        }
+        resolve("a");
+        expect_reply(&mut host, "a");
+        if resolve_first {
+            subscribe(&mut host, "b");
+        }
+        report(ServerToHostMsg::AgentTheme(AgentThemeEvent {
+            snapshot: None,
+            ..pending("a")
+        }));
+        resolve("b");
+        expect_reply(&mut host, "b");
+        host.send(&ServerToHostMsg::Terminate);
+        host.join();
+    }
 }

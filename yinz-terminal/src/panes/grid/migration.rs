@@ -59,6 +59,8 @@ struct Snapshot {
     selection: Selection,
     agent_launch: Option<yinz_types::agent::theme::AgentThemeLaunch>,
     detected_theme_interval: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    deferred_detection: Option<yinz_types::agent::theme::DetectedAgentTheme>,
     copied_text_selection: Option<Selection>,
     text_selection_active: bool,
     title: Option<String>,
@@ -557,6 +559,7 @@ impl Grid {
             selection: self.selection,
             agent_launch: self.agent_theme.launch.clone(),
             detected_theme_interval: self.agent_theme.detected_interval.clone(),
+            deferred_detection: self.agent_theme.deferred_detection.clone(),
             copied_text_selection: self.copied_text_selection,
             text_selection_active: self.text_selection_active,
             title: self.title.clone(),
@@ -741,6 +744,7 @@ impl Grid {
         self.agent_theme.paused = paused;
         self.agent_theme.request_pending_theme();
         self.agent_theme.detected_interval = state.detected_theme_interval;
+        self.agent_theme.deferred_detection = state.deferred_detection;
         self.copied_text_selection = state.copied_text_selection;
         self.text_selection_active = state.text_selection_active;
         self.program_status =

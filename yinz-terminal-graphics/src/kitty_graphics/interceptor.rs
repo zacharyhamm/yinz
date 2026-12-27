@@ -145,6 +145,21 @@ impl KittyApcInterceptor {
     pub fn is_capturing(&self) -> bool {
         self.state == State::Capturing
     }
+    /// A prefix held back from VTE, or the ESC of a possible graphics terminator.
+    pub fn pending_prefix(&self) -> &'static [u8] {
+        match self.state {
+            State::Esc | State::CapturingEsc => b"\x1b",
+            State::EscUnderscore => b"\x1b_",
+            _ => b"",
+        }
+    }
+
+    /// Payload before a possible terminator, for recognizing interrupted commands.
+    pub fn partial_capture(&self) -> Option<&[u8]> {
+        matches!(self.state, State::Capturing | State::CapturingEsc)
+            .then_some(self.buffer.as_slice())
+    }
+
     /// Return an undecided `ESC` / `ESC _` prefix to the input queue when a host query pauses
     /// parsing before it. Replaying the prefix after the unconsumed bytes preserves stream order.
     pub fn take_pending_prefix(&mut self) -> &'static [u8] {

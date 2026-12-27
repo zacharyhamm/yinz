@@ -3,7 +3,8 @@
 //! ownership and resolution OSCs in stream order, outside the application parsers.
 use super::Grid;
 use crate::panes::kitty_graphics::KittyApcInterceptor;
-use crate::panes::parser_boundary::ParserBoundary;
+use crate::panes::parser_boundary::{Continuation, ParserBoundary, MAX_CONTINUATION};
+use std::borrow::Cow;
 use yinz_types::agent::theme::{AgentThemeEvent, MAX_SNAPSHOT_BYTES};
 
 const START_OR_END: &[u8] = b"\x1b]777;yinz-agent-theme;";
@@ -146,9 +147,12 @@ impl Marker<'_> {
             return false;
         };
         if event.snapshot.is_some() {
-            // A different job cannot continue the suspended job's title.
-            let same_job = boundary.paused_launch.as_ref() == Some(&event.launch_id);
-            let refresh = !same_job && boundary.abandon_paused_osc(parser, &[]);
+            // A different job cannot continue the suspended job's command.
+            let refresh = boundary
+                .paused_launch
+                .as_ref()
+                .is_some_and(|id| id != &event.launch_id)
+                && grid.discard_partial_input(parser, interceptor, boundary, true);
             boundary.paused_launch = None;
             grid.apply_agent_theme_event(event);
             return refresh;
@@ -166,21 +170,83 @@ impl Marker<'_> {
             return false;
         }
 
+        // An ESC held back by the interceptor since the pause belongs
+        // to the next command. VTE has not seen it yet.
+        let shell_escape = paused_end && boundary.paused_bytes == b"\x1b";
+        let refresh = grid.discard_partial_input(
+            parser,
+            interceptor,
+            boundary,
+            !paused_end || boundary.paused_interceptor,
+        );
+        if shell_escape {
+            interceptor.advance(0x1b);
+        }
+        refresh
+    }
+}
+
+impl Grid {
+    /// Live input and read-ahead must make the same decision before either
+    /// the Kitty interceptor or VTE can consume bytes from the shell.
+    pub fn prepare_application_input<'a>(
+        &mut self,
+        parser: &mut vte::Parser,
+        interceptor: &mut KittyApcInterceptor,
+        boundary: &mut ParserBoundary,
+        bytes: &'a [u8],
+    ) -> (Cow<'a, [u8]>, bool) {
+        if bytes.is_empty() {
+            return (Cow::Borrowed(bytes), false);
+        }
+        let input = if boundary.paused_bytes.is_empty() {
+            Cow::Borrowed(bytes)
+        } else {
+            let mut joined = std::mem::take(&mut boundary.paused_bytes);
+            joined.extend_from_slice(bytes);
+            Cow::Owned(joined)
+        };
+        if boundary.paused_launch.is_none() {
+            return (input, false);
+        }
+        let lookahead = &input[..input.len().min(MAX_CONTINUATION)];
+        match boundary.continuation(lookahead, interceptor, self.xtgettcap_bytes.is_some()) {
+            Continuation::More if input.len() < MAX_CONTINUATION => {
+                boundary.paused_bytes = input.into_owned();
+                return (Cow::Borrowed(&[]), false);
+            },
+            Continuation::Abandon | Continuation::More => {
+                let refresh = self.discard_partial_input(parser, interceptor, boundary, true);
+                return (input, refresh);
+            },
+            Continuation::ColorQuery => {
+                self.agent_theme.paused_query = boundary.paused_launch.take();
+            },
+            Continuation::Complete => {},
+        }
+        (input, false)
+    }
+
+    fn discard_partial_input(
+        &mut self,
+        parser: &mut vte::Parser,
+        interceptor: &mut KittyApcInterceptor,
+        boundary: &mut ParserBoundary,
+        reset_interceptor: bool,
+    ) -> bool {
         // A terminator would execute a partial OSC (e.g. clipboard access)
         // or dispatch a truncated DCS payload. Discard the unfinished input.
         *parser = vte::Parser::new();
-        // An ESC held back by the interceptor since the pause belongs
-        // to the next command. VTE has not seen it yet.
-        if !paused_end || boundary.paused_interceptor {
+        if reset_interceptor {
             interceptor.reset();
         }
-        grid.ui_component_bytes = None;
-        grid.nested_frame_bytes = None;
-        grid.xtgettcap_bytes = None;
-        if grid.sixel_grid.is_parsing() {
-            grid.sixel_grid.cancel_image();
+        self.ui_component_bytes = None;
+        self.nested_frame_bytes = None;
+        self.xtgettcap_bytes = None;
+        if self.sixel_grid.is_parsing() {
+            self.sixel_grid.cancel_image();
             // Sixel payload bytes suppress rendering until unhook, which cancellation skips.
-            grid.mark_for_rerender();
+            self.mark_for_rerender();
         }
         let refresh_web = !boundary.is_ground();
         *boundary = ParserBoundary::default();

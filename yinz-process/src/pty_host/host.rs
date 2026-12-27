@@ -395,7 +395,7 @@ pub fn serve(mut control: UnixStream, config: ServeConfig) -> Result<()> {
         paused_themes: BTreeMap::new(),
         completed_themes: Default::default(),
         early_colors: VecDeque::new(),
-        requested_theme: None,
+        requested_themes: Default::default(),
         previous_sessions: Some(vec![]),
         host_id,
         host_pid,
@@ -493,7 +493,7 @@ struct HostContext {
     // A scrolled pane may subscribe only after the launcher has exited.
     completed_themes: super::ThemeReplies,
     early_colors: VecDeque<EarlyColor>,
-    requested_theme: Option<String>,
+    requested_themes: VecDeque<String>,
     previous_sessions: Option<Vec<SessionName>>,
     host_id: SupervisorId,
     host_pid: ProcessId,
@@ -554,21 +554,26 @@ impl HostContext {
     // The terminal's pending marker and the launcher's result travel on different
     // channels. Whichever arrives last completes the request, exactly once.
     fn reply_to_theme_request(&mut self, control: &mut UnixStream) -> Result<()> {
-        if let Some(id) = &self.requested_theme
-            && let Some(active) = self
+        let mut index = 0;
+        while let Some(id) = self.requested_themes.get(index) {
+            let ready = self
                 .cmd
                 .agent_theme
                 .as_ref()
                 .filter(|launch| &launch.launch_id == id)
+                .or_else(|| self.paused_themes.get(id))
                 .or_else(|| self.completed_themes.get(id))
-            && !active.snapshot.is_detection_pending()
-        {
-            self.requested_theme = None;
-            write_msg(
-                control,
-                &HostToServerMsg::ResolvedAgentTheme(active.clone()),
-            )
-            .context("send resolved agent palette")?;
+                .filter(|launch| !launch.snapshot.is_detection_pending());
+            if let Some(launch) = ready {
+                write_msg(
+                    control,
+                    &HostToServerMsg::ResolvedAgentTheme(launch.clone()),
+                )
+                .context("send resolved agent palette")?;
+                self.requested_themes.remove(index);
+            } else {
+                index += 1;
+            }
         }
         Ok(())
     }
@@ -904,7 +909,13 @@ fn handle_server_msg(
                 && let Some(snapshot) = event.snapshot
             {
                 if ctx.theme_replies && snapshot.is_detection_pending() {
-                    ctx.requested_theme = Some(event.launch_id.clone());
+                    // Allow a foreground subscription alongside the grid's 16 paused jobs.
+                    const MAX_REQUESTS: usize = 17;
+                    ctx.requested_themes.retain(|id| id != &event.launch_id);
+                    if ctx.requested_themes.len() == MAX_REQUESTS {
+                        ctx.requested_themes.pop_front();
+                    }
+                    ctx.requested_themes.push_back(event.launch_id.clone());
                 }
                 if let Some(active) = ctx.managed_theme_mut(&event.launch_id) {
                     // Control and the named socket are independent. A still-pending
@@ -940,6 +951,7 @@ fn on_child_exited(
 ) -> Result<()> {
     ctx.cmd.agent_theme = None;
     ctx.paused_themes.clear();
+    ctx.requested_themes.clear();
     ctx.early_colors.clear();
     if let Some(session) = ctx.session.as_mut() {
         if session.exit_status.is_some() {
@@ -986,7 +998,7 @@ fn enter_detached(ctx: &mut HostContext) -> Result<()> {
     if ctx.state == State::Detached {
         return Ok(());
     }
-    ctx.requested_theme = None;
+    ctx.requested_themes.clear();
     ctx.state = State::Detached;
     if let Some(session) = ctx.session.as_ref() {
         // The server's RawFdAsyncReader may already have set O_NONBLOCK — that
@@ -1110,6 +1122,8 @@ fn serve_cli_connection(
                     });
                     if let Some(launch) = ended.filter(|a| !a.snapshot.is_detection_pending()) {
                         ctx.completed_themes.remember(launch);
+                    } else {
+                        ctx.requested_themes.retain(|id| id != &event.launch_id);
                     }
                 } else if let Some(launch) = previous {
                     ctx.cmd.agent_theme = Some(launch);

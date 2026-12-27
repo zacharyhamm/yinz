@@ -2559,13 +2559,16 @@ fn density_cell(density: CellDensity) -> SizeInPixels {
 
 impl TerminalPane {
     fn ingest_application_bytes(&mut self, bytes: &[u8]) {
-        if !bytes.is_empty()
-            && self
-                .parser_boundary
-                .abandon_paused_osc(&mut self.vte_parser, bytes)
-        {
+        let (input, refresh) = self.grid.prepare_application_input(
+            &mut self.vte_parser,
+            &mut self.kitty_interceptor,
+            &mut self.parser_boundary,
+            bytes,
+        );
+        if refresh {
             self.web_terminal = None;
         }
+        let bytes = input.as_ref();
         let mut forwarded: Cow<'_, [u8]> = Cow::Borrowed(&[]);
         let mut pieces = self.kitty_interceptor.split(bytes);
         while let Some(piece) = pieces.next() {

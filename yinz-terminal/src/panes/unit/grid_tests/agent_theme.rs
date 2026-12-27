@@ -1791,3 +1791,91 @@ fn deferred_managed_theme_reply_only_repaints_matching_retained_rows() {
     assert_eq!(cells[2].1, ERROR);
     assert_eq!(cells[3].1, GREEN);
 }
+
+#[test]
+fn queued_managed_end_releases_new_direct_theme_even_if_already_resolved() {
+    for resolve_early in [false, true] {
+        let mut grid = create_grid_with_content("");
+        grid.update_theme(style().colors);
+        event(&mut grid, "managed", Some(source("claude", Role::Error)));
+        feed_bytes(&mut grid, b"\x1b[32mA");
+        grid.update_detected_agent_theme(Some(detected("new", None)));
+        let resolved = || Some(detected("new", Some(source("codex", Role::Success))));
+        if resolve_early {
+            grid.update_detected_agent_theme(resolved());
+        }
+        if resolve_early {
+            let state = grid.migration_state().unwrap();
+            let mut restored = create_grid_with_content("");
+            restored.restore_migration_state(state).unwrap();
+            grid = restored;
+        }
+        // Polls run while a scroll queue still holds the managed end.
+        feed_bytes(&mut grid, b"A");
+        event(&mut grid, "stale", None);
+        event(&mut grid, "managed", None);
+        feed_bytes(&mut grid, b"B");
+        if !resolve_early {
+            assert_eq!(painted(&mut grid)[2].1, GREEN);
+            grid.update_detected_agent_theme(resolved());
+        }
+        feed_bytes(&mut grid, b"B");
+        let cells = painted(&mut grid);
+        assert_eq!(
+            [cells[0].1, cells[1].1, cells[2].1, cells[3].1],
+            [ERROR, ERROR, SUCCESS, SUCCESS]
+        );
+    }
+}
+
+#[test]
+fn queued_managed_end_does_not_restore_withdrawn_or_replaced_detection() {
+    for withdrawn in [false, true] {
+        let mut grid = create_grid_with_content("");
+        event(&mut grid, "managed", Some(source("claude", Role::Error)));
+        grid.update_detected_agent_theme(Some(detected("new", None)));
+        if withdrawn {
+            grid.update_detected_agent_theme(None);
+        } else {
+            event(&mut grid, "next", Some(source("claude", Role::Success)));
+            event(&mut grid, "next", None);
+        }
+        event(&mut grid, "managed", None);
+        assert!(grid.agent_theme.launch.is_none());
+        grid.update_detected_agent_theme(Some(detected(
+            "new",
+            Some(source("codex", Role::Success)),
+        )));
+        assert!(grid.agent_theme.launch.is_none());
+    }
+}
+
+#[test]
+fn paused_theme_exit_osc_repaints_only_the_matching_pending_job() {
+    let mut grid = create_grid_with_content("");
+    grid.update_theme(style().colors);
+    let id = "local:792a73eb-36fd-461d-a4f5-bad5036cbf5e";
+    let pending = || Some(AgentThemeSnapshot::pending("claude"));
+    event(&mut grid, id, pending());
+    feed_bytes(&mut grid, b"\x1b[32mA");
+    tagged_event(&mut grid, "yinz-agent-theme-pause", id, pending());
+    feed_bytes(&mut grid, b"S");
+    let reply = |grid: &mut Grid, snapshot| {
+        tagged_event(grid, "yinz-agent-theme-resolved", id, Some(snapshot));
+    };
+    let mut invalid = source("claude", Role::Error);
+    invalid.version += 1;
+    reply(&mut grid, invalid);
+    reply(&mut grid, source("codex", Role::Error));
+    assert_eq!(painted(&mut grid)[0].1, GREEN);
+    reply(&mut grid, source("claude", Role::Success));
+    assert!(grid.agent_theme.launch.is_none());
+    reply(&mut grid, source("claude", Role::Error));
+    event(&mut grid, id, None);
+    feed_bytes(&mut grid, b"Z");
+    let cells = painted(&mut grid);
+    assert_eq!(
+        [cells[0].1, cells[1].1, cells[2].1],
+        [SUCCESS, GREEN, GREEN]
+    );
+}

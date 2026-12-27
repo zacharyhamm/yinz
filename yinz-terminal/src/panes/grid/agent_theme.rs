@@ -25,12 +25,16 @@ pub(super) struct AgentThemeTracker {
     pub(super) launch: Option<AgentThemeLaunch>,
     // Retain ownership of pre-stop cells, without giving it to shell output.
     pub(super) paused: Vec<(AgentThemeLaunch, Rc<SourcePalette>)>,
+    // Set only for the next complete, validated OSC 10/11 dispatch.
+    pub(super) paused_query: Option<String>,
     // Only retained cells keep these pending palettes alive. A matching
     // supervisor reply can fill them without restoring launch ownership.
     ended_pending: VecDeque<(String, Weak<SourcePalette>)>,
-    /// The launch id of the latest detection report, kept even while a managed launch takes
-    /// precedence, so a late report cannot revive a run that was superseded.
+    /// Most recent direct interval installed or superseded by a managed launch.
+    /// A later report for that same ID cannot revive a displaced run.
     pub(super) detected_interval: Option<String>,
+    // A new foreground observation can overtake a managed end in the scroll queue.
+    pub(super) deferred_detection: Option<DetectedAgentTheme>,
     /// Theme events to report to the server, oldest first.
     pub(super) pending_updates: Vec<AgentThemeEvent>,
     /// The handoff and palettes of a history replay in progress.
@@ -44,8 +48,10 @@ impl AgentThemeTracker {
             palettes: vec![],
             launch: None,
             paused: vec![],
+            paused_query: None,
             ended_pending: VecDeque::new(),
             detected_interval: None,
+            deferred_detection: None,
             pending_updates: vec![],
             history_replay: None,
         }
@@ -57,6 +63,7 @@ impl AgentThemeTracker {
                 self.paused.remove(0);
             }
             self.paused.push((launch, self.active.clone()));
+            self.deferred_detection = None;
             self.install_palette(None, style);
         }
     }
@@ -124,6 +131,13 @@ impl AgentThemeTracker {
                 self.install_palette(snapshot, style);
             }
             self.request_pending_theme();
+            if let Some(next) = self.deferred_detection.take() {
+                if self.launch.is_none() {
+                    return self.update_detected(Some(next), style);
+                }
+                // Another managed start superseded the waiting interval.
+                self.detected_interval = Some(next.launch_id);
+            }
         }
         false
     }
@@ -140,6 +154,21 @@ impl AgentThemeTracker {
                 launch_id: launch.launch_id.clone(),
                 snapshot: Some(launch.snapshot.clone()),
             });
+        }
+    }
+
+    pub(super) fn resolve_live(
+        &mut self,
+        id: &str,
+        snapshot: AgentThemeSnapshot,
+        style: Style,
+    ) -> bool {
+        if self.launch.as_ref().is_some_and(|a| a.launch_id == id)
+            || self.paused.iter().any(|(a, _)| a.launch_id == id)
+        {
+            self.resolve_pending(id, snapshot, style)
+        } else {
+            false
         }
     }
 
@@ -201,15 +230,28 @@ impl AgentThemeTracker {
                 self.resolve_pending(&reply.launch_id, snapshot.clone(), style)
             });
         }
-        let previous_interval = self.detected_interval.clone();
-        self.detected_interval = state.as_ref().map(|s| s.launch_id.clone());
         let managed = self
             .launch
             .as_ref()
             .is_some_and(|launch| !launch.launch_id.starts_with(DETECTED_LAUNCH_PREFIX));
         if managed {
+            // Keep the ID displaced by the managed start in detected_interval.
+            // A later, distinct interval may already have resolved by the time
+            // parsing catches up. An empty poll withdraws that observation.
+            if state.is_none() {
+                if let Some(withdrawn) = self.deferred_detection.take() {
+                    self.detected_interval = Some(withdrawn.launch_id);
+                }
+            } else if let Some(next) = state
+                && self.detected_interval.as_ref() != Some(&next.launch_id)
+                && matches!(next.provider.as_str(), "claude" | "codex")
+            {
+                self.deferred_detection = Some(next);
+            }
             return false;
         }
+        let previous_interval = self.detected_interval.clone();
+        self.detected_interval = state.as_ref().map(|s| s.launch_id.clone());
         let Some(state) = state else {
             if let Some(launch) = self
                 .launch
@@ -273,33 +315,44 @@ impl AgentThemeTracker {
 
     pub(super) fn begin_run(&mut self, style: Style) {
         self.detected_interval = None;
+        self.deferred_detection = None;
         self.paused.clear();
         self.ended_pending.clear();
         self.launch = None;
         self.install_palette(None, style);
     }
 
-    /// Returns whether the color taught the active palette something, so the grid must
-    /// repaint.
+    /// Record the answer on the launch that began the query, even if it
+    /// finished the query in the background.
     pub(super) fn observe_terminal_color(
         &mut self,
         code: u8,
         rgb: (u8, u8, u8),
         style: Style,
     ) -> bool {
-        if self.launch.is_some() && self.active.observe_terminal_color(code, rgb, style) {
-            if let (Some(launch), Some(snapshot)) = (&mut self.launch, self.active.snapshot()) {
-                launch.snapshot = snapshot.clone();
-                self.pending_updates.push(AgentThemeEvent {
-                    version: EVENT_VERSION,
-                    launch_id: launch.launch_id.clone(),
-                    snapshot: Some(launch.snapshot.clone()),
-                });
-            }
-            true
+        let owner = if let Some(id) = &self.paused_query {
+            self.paused
+                .iter_mut()
+                .find(|(a, _)| &a.launch_id == id)
+                .map(|(launch, palette)| (launch, &*palette))
         } else {
-            false
+            self.launch.as_mut().map(|launch| (launch, &self.active))
+        };
+        let Some((launch, palette)) = owner else {
+            return false;
+        };
+        if !palette.observe_terminal_color(code, rgb, style) {
+            return false;
         }
+        if let Some(snapshot) = palette.snapshot() {
+            launch.snapshot = snapshot.clone();
+            self.pending_updates.push(AgentThemeEvent {
+                version: EVENT_VERSION,
+                launch_id: launch.launch_id.clone(),
+                snapshot: Some(launch.snapshot.clone()),
+            });
+        }
+        true
     }
 
     /// Recompile every live palette against `style`. The grid must repaint afterwards.

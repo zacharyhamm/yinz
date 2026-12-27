@@ -95,12 +95,10 @@ impl Grid {
         boundary: &mut ParserBoundary,
         bytes: &[u8],
     ) {
-        if !bytes.is_empty() {
-            boundary.abandon_paused_osc(parser, bytes);
-        }
+        let (bytes, _) = self.prepare_application_input(parser, interceptor, boundary, bytes);
         // A query stops a pane until its answer comes, but the answer goes
         // to the program and changes nothing here.
-        for piece in interceptor.split(bytes) {
+        for piece in interceptor.split(&bytes) {
             match piece {
                 Piece::Run(run) => {
                     parser.advance(self, run);

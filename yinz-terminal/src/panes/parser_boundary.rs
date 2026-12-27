@@ -8,7 +8,11 @@ pub struct ParserBoundary {
     pub(super) paused_launch: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(super) paused_interceptor: bool,
-    // Only enough to recognize OSC 10/11 queries across reads and migration.
+    // A short suffix can span reads. Keep it until we know whether to feed
+    // the interrupted command or replay the bytes as ordinary shell output.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) paused_bytes: Vec<u8>,
+    // Only enough to recognize color queries across reads and migration.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     osc_prefix: Vec<u8>,
 }
@@ -34,34 +38,51 @@ impl ParserBoundary {
         matches!(self.state, State::Ground) && self.utf8.is_empty()
     }
 
-    /// A background job can continue a query without a resume marker. Match
-    /// only a query (possibly still fragmented), never a set or a title.
-    fn continues_color_query(&self, bytes: &[u8]) -> bool {
-        [b"10;?".as_slice(), b"11;?", b"10;?;?"]
-            .iter()
-            .any(|query| {
-                let Some(rest) = query.strip_prefix(self.osc_prefix.as_slice()) else {
-                    return false;
+    pub(super) fn continuation(
+        &self,
+        bytes: &[u8],
+        interceptor: &super::kitty_graphics::KittyApcInterceptor,
+        xtgettcap: bool,
+    ) -> Continuation {
+        use Continuation::*;
+        let held = interceptor.pending_prefix();
+        if let Some(payload) = interceptor.partial_capture() {
+            if held == b"\x1b" {
+                return if bytes.starts_with(b"\\") {
+                    Complete
+                } else {
+                    Abandon
                 };
-                rest.starts_with(bytes)
-                    || bytes
-                        .strip_prefix(rest)
-                        .is_some_and(|tail| tail.starts_with(b"\x07") || tail.starts_with(b"\x1b"))
-            })
-    }
-
-    /// An immediate resume can finish an OSC. Intervening shell output
-    /// must not become title or clipboard data, even before the job exits.
-    pub fn abandon_paused_osc(&mut self, parser: &mut vte::Parser, next: &[u8]) -> bool {
-        if self.paused_launch.is_some()
-            && matches!(self.state, State::Osc)
-            && (next.is_empty() || !self.continues_color_query(next))
-        {
-            *self = Self::default();
-            *parser = vte::Parser::new();
-            return true;
+            }
+            return kitty_suffix(bytes, payload.is_empty() || payload.ends_with(b","));
         }
-        false
+        // The interceptor can hold either the first ESC or the ESC of ST.
+        // Neither byte has reached the VTE boundary tracker yet.
+        if !held.is_empty() {
+            return match self.state {
+                State::Osc => color_query(&self.osc_prefix, &[held, bytes].concat()),
+                State::Dcs if held == b"\x1b" && bytes.starts_with(b"\\") => Complete,
+                State::Ground => match [held, bytes].concat().as_slice() {
+                    [0x1b, b']', rest @ ..] => color_query(&[], rest),
+                    [0x1b, b'[', rest @ ..] => sgr_suffix(rest),
+                    [0x1b, b'P', rest @ ..] => capability_suffix(rest, b"+q"),
+                    [0x1b, b'_'] => More,
+                    [0x1b, b'_', b'G', rest @ ..] => kitty_suffix(rest, true),
+                    _ => Abandon,
+                },
+                _ => Abandon,
+            };
+        }
+        match self.state {
+            State::Osc => color_query(&self.osc_prefix, bytes),
+            State::Csi => sgr_suffix(bytes),
+            State::DcsEntry => capability_suffix(bytes, b"+q"),
+            State::DcsIntermediate => capability_suffix(bytes, b"q"),
+            State::Dcs if xtgettcap => capability_suffix(bytes, b""),
+            State::Dcs => string_suffix(bytes, |_| false),
+            State::Ground if !self.utf8.is_empty() && matches!(bytes[0], 0x80..=0xbf) => Complete,
+            _ => Abandon,
+        }
     }
 
     /// Kitty commands bypass `advance`. If VTE is between commands,
@@ -141,8 +162,7 @@ impl ParserBoundary {
                 State::Ground
             },
             State::Osc => {
-                // One byte longer than the longest recognized query.
-                if self.osc_prefix.len() < 7 {
+                if self.osc_prefix.len() <= MAX_CONTINUATION {
                     self.osc_prefix.push(byte);
                 }
                 State::Osc
@@ -169,6 +189,121 @@ impl ParserBoundary {
             State::Dcs => State::Dcs,
             State::String => State::String,
         };
+    }
+}
+
+// PTY bytes carry no writer ID. Only continue recognizable commands, with
+// bounded lookahead, so an open string cannot swallow a subsequent prompt.
+pub(super) const MAX_CONTINUATION: usize = 256;
+
+pub(super) enum Continuation {
+    More,
+    Complete,
+    ColorQuery,
+    Abandon,
+}
+
+fn sgr_suffix(bytes: &[u8]) -> Continuation {
+    match bytes
+        .iter()
+        .find(|&&b| !matches!(b, b'0'..=b'9' | b';' | b':'))
+    {
+        None => Continuation::More,
+        Some(b'm') => Continuation::Complete,
+        _ => Continuation::Abandon,
+    }
+}
+
+fn capability_suffix(bytes: &[u8], header: &[u8]) -> Continuation {
+    if let Some(payload) = bytes.strip_prefix(header) {
+        string_suffix(payload, |b| b.is_ascii_hexdigit() || b == b';')
+    } else if header.starts_with(bytes) {
+        Continuation::More
+    } else {
+        Continuation::Abandon
+    }
+}
+
+fn kitty_suffix(bytes: &[u8], at_key: bool) -> Continuation {
+    // Kitty control keys are one letter followed by '='. Ordinary words
+    // following a comma are shell output, even without a trailing space.
+    if at_key
+        && let [first, second, ..] = bytes
+        && first.is_ascii_alphabetic()
+        && *second != b'='
+    {
+        return Continuation::Abandon;
+    }
+    string_suffix(bytes, |b| {
+        b.is_ascii_alphanumeric() || b",=;/+-".contains(&b)
+    })
+}
+
+fn string_suffix(bytes: &[u8], accepts: impl Fn(u8) -> bool) -> Continuation {
+    let n = bytes.iter().take_while(|&&b| accepts(b)).count();
+    match &bytes[n..] {
+        [0x1b, b'\\', ..] | [0x9c, ..] => Continuation::Complete,
+        [] | [0x1b] => Continuation::More,
+        _ => Continuation::Abandon,
+    }
+}
+
+fn color_query(prefix: &[u8], bytes: &[u8]) -> Continuation {
+    use Continuation::*;
+    if prefix.len() > MAX_CONTINUATION {
+        return Abandon;
+    }
+    let n = bytes
+        .iter()
+        .position(|b| matches!(b, 7 | 0x1b))
+        .unwrap_or(bytes.len());
+    let body = [prefix, &bytes[..n]].concat();
+    let terminated = match &bytes[n..] {
+        [7, ..] | [0x1b, b'\\', ..] => true,
+        [] | [0x1b] => false,
+        _ => return Abandon,
+    };
+    for query in [b"10;?".as_slice(), b"11;?", b"10;?;?"] {
+        if query.starts_with(&body) {
+            return if !terminated {
+                More
+            } else if body == query {
+                ColorQuery
+            } else {
+                Abandon
+            };
+        }
+    }
+    // OSC 4 accepts multiple index/query pairs in one command.
+    let Some(mut rest) = body.strip_prefix(b"4") else {
+        return Abandon;
+    };
+    loop {
+        if rest.is_empty() {
+            return if terminated { Abandon } else { More };
+        }
+        let Some(index) = rest.strip_prefix(b";") else {
+            return Abandon;
+        };
+        if index.is_empty() && !terminated {
+            return More;
+        }
+        let digits = index.iter().take_while(|b| b.is_ascii_digit()).count();
+        if super::alacritty_functions::parse_number(&index[..digits]).is_none() {
+            return Abandon;
+        }
+        let tail = &index[digits..];
+        let Some(after) = tail.strip_prefix(b";?") else {
+            return if !terminated && b";?".starts_with(tail) {
+                More
+            } else {
+                Abandon
+            };
+        };
+        if after.is_empty() && terminated {
+            return Complete;
+        }
+        rest = after;
     }
 }
 

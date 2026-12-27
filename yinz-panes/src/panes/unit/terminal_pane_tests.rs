@@ -2205,15 +2205,19 @@ enum JobMarker {
 }
 
 fn theme_marker(id: &str, action: JobMarker) -> Vec<u8> {
+    provider_marker(id, action, "claude")
+}
+
+fn provider_marker(id: &str, action: JobMarker, provider: &str) -> Vec<u8> {
     use base64::{engine::general_purpose::STANDARD, Engine};
     use yinz_types::agent::theme::{AgentThemeEvent, AgentThemeSnapshot, EVENT_VERSION};
     let event = AgentThemeEvent {
         version: EVENT_VERSION,
         launch_id: id.into(),
         snapshot: match action {
-            JobMarker::Start | JobMarker::Pause => Some(AgentThemeSnapshot::pending("claude")),
+            JobMarker::Start | JobMarker::Pause => Some(AgentThemeSnapshot::pending(provider)),
             JobMarker::Resolved => {
-                let mut snapshot = AgentThemeSnapshot::pending("claude");
+                let mut snapshot = AgentThemeSnapshot::pending(provider);
                 snapshot.availability = yinz_types::agent::theme::Availability::Available;
                 snapshot.theme = "dark".into();
                 // Real palettes exceed the small ownership marker limit.
@@ -5304,27 +5308,34 @@ fn whoever_waits_for_a_pane_learns_how_its_last_run_ended() {
 #[test]
 fn theme_paused_end_preserves_shell_escape_held_by_interceptor() {
     use JobMarker::*;
-    let output = [
-        theme_marker("job", Start),
-        b"AGENT\x1b[31".to_vec(),
-        theme_marker("job", Pause),
-        b"\x1b".to_vec(),
-        theme_marker("job", End),
-        b"[38;5;42mTEXT".to_vec(),
-    ]
-    .concat();
-    for size in [1, 3, 7, output.len()] {
-        let mut pane = make_pane_for_ingest();
-        let queued: Vec<_> = output.chunks(size).map(<[u8]>::to_vec).collect();
-        assert_eq!(pane.full_dump(&queued, false).text.trim(), "AGENTTEXT");
-        for chunk in queued {
-            pane.handle_pty_bytes(chunk);
+    for prefix in [
+        "AGENT\x1b[31",
+        "AGENT\x1bP+q544e",
+        "AGENT\x1b_Gq=2,a=d,",
+        "AGENT\x1b]10;?",
+    ] {
+        let output = [
+            theme_marker("job", Start),
+            prefix.as_bytes().to_vec(),
+            theme_marker("job", Pause),
+            b"\x1b".to_vec(),
+            theme_marker("job", End),
+            b"[38;5;42mTEXT".to_vec(),
+        ]
+        .concat();
+        for size in [1, 3, 7, output.len()] {
+            let mut pane = make_pane_for_ingest();
+            let queued: Vec<_> = output.chunks(size).map(<[u8]>::to_vec).collect();
+            assert_eq!(pane.full_dump(&queued, false).text.trim(), "AGENTTEXT");
+            for chunk in queued {
+                pane.handle_pty_bytes(chunk);
+            }
+            assert_eq!(pane.grid.dump_screen(false).trim(), "AGENTTEXT");
+            assert_eq!(
+                pane.grid.get_character_at(5, 0).unwrap().styles.foreground,
+                Some(crate::panes::AnsiCode::ColorIndex(42))
+            );
         }
-        assert_eq!(pane.grid.dump_screen(false).trim(), "AGENTTEXT");
-        assert_eq!(
-            pane.grid.get_character_at(5, 0).unwrap().styles.foreground,
-            Some(crate::panes::AnsiCode::ColorIndex(42))
-        );
     }
 }
 
@@ -5353,6 +5364,178 @@ fn theme_paused_color_queries_continue_in_background_or_foreground() {
             assert_eq!(replies.len(), 1);
             assert!(replies[0].starts_with(format!("\x1b]{code};rgb:").as_bytes()));
             assert!(replies[0].ends_with(terminator.as_bytes()));
+        }
+    }
+}
+
+#[test]
+fn theme_paused_color_replies_survive_every_query_split() {
+    use JobMarker::*;
+    for (body, expected) in [
+        ("10;?", &["10"][..]),
+        ("11;?", &["11"]),
+        ("10;?;?", &["10", "11"]),
+        ("4;2;?", &["4;2"]),
+        ("4;12;?;255;?", &["4;12", "4;255"]),
+    ] {
+        for term in ["\x07", "\x1b\\"] {
+            let query = format!("\x1b]{body}{term}").into_bytes();
+            for split in 1..query.len() {
+                let output = [
+                    theme_marker("job", Start),
+                    b"AGENT".to_vec(),
+                    query[..split].to_vec(),
+                    theme_marker("job", Pause),
+                    query[split..].to_vec(),
+                    b"DONE".to_vec(),
+                    theme_marker("job", End),
+                ]
+                .concat();
+                for size in [1, 3, 7, output.len()] {
+                    let mut pane = make_pane_for_ingest();
+                    let queued: Vec<_> = output.chunks(size).map(<[u8]>::to_vec).collect();
+                    assert_eq!(
+                        pane.full_dump(&queued, false).text.trim(),
+                        "AGENTDONE",
+                        "{body} {split} {size}"
+                    );
+                    for chunk in queued {
+                        pane.handle_pty_bytes(chunk);
+                    }
+                    assert_eq!(pane.grid.dump_screen(false).trim(), "AGENTDONE");
+                    let replies = pane.drain_messages_to_pty();
+                    assert_eq!(replies.len(), expected.len(), "{body} {split} {size}");
+                    for (reply, code) in replies.iter().zip(expected) {
+                        assert!(reply.starts_with(format!("\x1b]{code};rgb:").as_bytes()));
+                        assert!(reply.ends_with(term.as_bytes()));
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn theme_paused_codex_keeps_only_the_interrupted_query_samples() {
+    use yinz_types::codex_terminal_colors::terminal_colors;
+    use JobMarker::*;
+    for (suffix, background) in [(";?;?", Some((0, 0, 0))), (";?", None)] {
+        let marker = |action| provider_marker("job", action, "codex");
+        let output = [
+            marker(Start),
+            b"\x1b]10".to_vec(),
+            marker(Pause),
+            format!("{suffix}\x1b\\\x1b]11;?\x07").into_bytes(),
+            marker(Start),
+            marker(Resolved),
+        ]
+        .concat();
+        for size in [1, 3, 7, output.len()] {
+            let mut pane = make_pane_for_ingest();
+            for chunk in output.chunks(size) {
+                pane.handle_pty_bytes(chunk.to_vec());
+            }
+            let replies = pane.drain_messages_to_pty();
+            assert_eq!(replies.len(), if background.is_some() { 3 } else { 2 });
+            let updates = pane.drain_agent_theme_updates();
+            let resolved = updates.last().unwrap().snapshot.as_ref().unwrap();
+            assert_eq!(resolved.theme, "dark");
+            assert_eq!(
+                terminal_colors(resolved),
+                [(10, Some((229, 229, 229))), (11, background)]
+            );
+        }
+    }
+}
+
+#[test]
+fn theme_job_markers_protect_the_shell_before_a_paused_job_ends() {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use JobMarker::*;
+    for partial in [
+        b"\x1bP+q544e".as_slice(),
+        b"\x1bPq#0",
+        b"\x1b_Gq=2,a=d,",
+        b"\x1b[31",
+        b"\x1b]11;?\x1b",
+        b"\x1b]2;title",
+    ] {
+        for prompt in ["PROMPT> echo ok", "$ echo ok", "echo ok"] {
+            for size in [1, 3, 7, 1024] {
+                let mut pane = make_pane_for_ingest();
+                let initial = pane.web_terminal_frame(None).unwrap();
+                pane.handle_pty_bytes(theme_marker("job", Start));
+                pane.handle_pty_bytes(b"AGENT".to_vec());
+                pane.handle_pty_bytes(partial.to_vec());
+                let cursor = pane
+                    .web_terminal_frame(Some(&initial.cursor))
+                    .unwrap()
+                    .cursor;
+                let output = [
+                    theme_marker("job", Pause),
+                    format!("{prompt}\r\nok").into_bytes(),
+                ]
+                .concat();
+                let queued: Vec<_> = output.chunks(size).map(<[u8]>::to_vec).collect();
+                let expected = format!("AGENT{prompt}\nok");
+                assert_eq!(
+                    pane.full_dump(&queued, false).text.trim(),
+                    expected,
+                    "{partial:?} {size}"
+                );
+                for chunk in queued {
+                    pane.handle_pty_bytes(chunk);
+                }
+                assert_eq!(pane.grid.dump_screen(false).trim(), expected);
+                assert!(pane.drain_messages_to_pty().is_empty());
+                assert_eq!(pane.grid.kitty_commands_handled(), 0);
+                assert_eq!(pane.grid.title(), None);
+                let frame = pane.web_terminal_frame(Some(&cursor)).unwrap();
+                if !partial.starts_with(b"\x1b_G") {
+                    assert!(frame.snapshot);
+                }
+                let data = String::from_utf8(STANDARD.decode(frame.data).unwrap()).unwrap();
+                assert!(data.contains(prompt), "{data:?}");
+                assert!(pane.web_terminal_frame(None).is_some());
+                assert!(pane.render(None).unwrap().is_some());
+            }
+        }
+    }
+}
+
+#[test]
+fn theme_paused_strings_can_finish_immediately_in_the_background() {
+    use JobMarker::*;
+    for command in [b"\x1bP+q544e\x1b\\".as_slice(), b"\x1b_Gq=2,a=d,d=A\x1b\\"] {
+        let kitty = command.starts_with(b"\x1b_");
+        for split in 1..command.len() {
+            let mut pane = make_pane_for_ingest();
+            let output = [
+                theme_marker("job", Start),
+                command[..split].to_vec(),
+                theme_marker("job", Pause),
+                command[split..].to_vec(),
+                b"PROMPT>".to_vec(),
+            ]
+            .concat();
+            let queued: Vec<_> = output.into_iter().map(|byte| vec![byte]).collect();
+            assert_eq!(
+                pane.full_dump(&queued, false).text.trim(),
+                "PROMPT>",
+                "{command:?} {split}"
+            );
+            for chunk in queued {
+                pane.handle_pty_bytes(chunk);
+            }
+            assert_eq!(pane.grid.dump_screen(false).trim(), "PROMPT>");
+            if kitty {
+                assert_eq!(pane.grid.kitty_commands_handled(), 1);
+            } else {
+                assert_eq!(
+                    pane.drain_messages_to_pty(),
+                    [b"\x1bP0+r544e\x1b\\".to_vec()]
+                );
+            }
         }
     }
 }
