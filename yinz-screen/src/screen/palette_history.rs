@@ -29,6 +29,7 @@ pub(in crate::screen) enum LiveAgentTab<'a> {
 pub(in crate::screen) struct LiveAgent {
     pub(in crate::screen) session: SessionName,
     pub(in crate::screen) current_session: bool,
+    peer_socket: Option<SessionName>,
     host_id: Option<HostId>,
     pub(in crate::screen) pane: PaneInfo,
     pub(in crate::screen) metadata: BTreeMap<String, String>,
@@ -46,12 +47,22 @@ impl LiveAgent {
     }
 
     pub(in crate::screen) fn id(&self) -> String {
+        self.id_for(&self.session)
+    }
+    pub(super) fn owner(&self) -> &SessionName {
+        self.peer_socket.as_ref().unwrap_or(&self.session)
+    }
+    // Peer sockets can advertise the same checkpoint name until a rename is published.
+    pub(super) fn palette_id(&self) -> String {
+        self.id_for(self.owner())
+    }
+    fn id_for(&self, session: &SessionName) -> String {
         let host = self.host_id.as_ref().map_or("", HostId::as_str);
         format!(
             "live-agent:{}:{}:{}:{}",
             host.len(),
             host,
-            self.session,
+            session,
             self.pane.id
         )
     }
@@ -62,7 +73,7 @@ impl LiveAgent {
         std::cmp::Reverse<Option<i64>>,
         yinz_types::agent::LiveAgentOrder<'a>,
     ) {
-        let labels = labels.get(&self.id());
+        let labels = labels.get(&self.palette_id());
         let replied = labels.and_then(|label| label.last_reply_at_ms());
         let fallback = yinz_types::agent::LiveAgentOrder::new(
             self.pane
@@ -78,9 +89,12 @@ impl LiveAgent {
         );
         (std::cmp::Reverse(replied), fallback)
     }
-    pub(in crate::screen) fn label_source(&self) -> yinz_bus::command_palette::AgentLabelSource {
+    pub(in crate::screen) fn label_source(
+        &self,
+        id: String,
+    ) -> yinz_bus::command_palette::AgentLabelSource {
         yinz_bus::command_palette::AgentLabelSource {
-            id: self.id(),
+            id,
             host: self.pane.process.host.clone(),
             cwd: self
                 .pane
@@ -179,7 +193,7 @@ impl LiveAgent {
             .join(" · ")
     }
     fn same(&self, other: &Self) -> bool {
-        self.id() == other.id()
+        self.palette_id() == other.palette_id()
             && self.pane.process.target == other.pane.process.target
             && self
                 .pane
@@ -310,7 +324,7 @@ impl Browser {
                 .agent
                 .as_ref()
                 .and_then(|a| a.session_id.clone()),
-            target_session: (live.session != *session).then(|| live.session.clone()),
+            target_session: (live.owner() != session).then(|| live.owner().clone()),
             submission_id: uuid::Uuid::new_v4().to_string(),
         };
         self.prompt = Some(PromptSubmission {
@@ -353,7 +367,7 @@ impl Screen {
                 state.widget.set_agent_target_lost(true);
                 continue;
             };
-            let id = current.id();
+            let id = current.palette_id();
             state
                 .widget
                 .set_agent_header_flash(Some(id.clone()), flashing.contains(&id));
@@ -393,9 +407,13 @@ impl Screen {
             if pane.process.exited || a.state == yinz_types::agent::AgentState::Exited {
                 return;
             }
-            let host_id = match &tab {
-                LiveAgentTab::Local(_) => Some(local_host),
-                LiveAgentTab::Peer { session, .. } => session.host_id.as_ref(),
+            let (host_id, peer_socket) = match &tab {
+                LiveAgentTab::Local(_) => (Some(local_host), None),
+                LiveAgentTab::Peer {
+                    session,
+                    socket_name,
+                    ..
+                } => (session.host_id.as_ref(), Some((*socket_name).clone())),
             };
             let mut metadata = BTreeMap::from([
                 ("title".into(), pane.title.clone()),
@@ -445,6 +463,7 @@ impl Screen {
                 LiveAgent {
                     session: session.clone(),
                     current_session: matches!(tab, LiveAgentTab::Local(_)),
+                    peer_socket,
                     host_id: host_id.cloned(),
                     pane,
                     metadata,
@@ -810,7 +829,7 @@ impl Screen {
                     rows.retain(|row| !matches!(row.action, HistoryAction::Resume { .. }));
                 }
                 if let Some(live) = &browser.live {
-                    live.header_overlay(&mut header, state.agents.labels.get(&live.id()));
+                    live.header_overlay(&mut header, state.agents.labels.get(&live.palette_id()));
                     header.usage = browser.usage.clone();
                 }
                 let mut actions = Vec::new();
@@ -1180,13 +1199,13 @@ impl Screen {
         {
             return Err("Agent disappeared or changed identity; Focus is unavailable");
         }
-        Ok(if target.session == self.core.session_name {
+        Ok(if target.owner() == &self.core.session_name {
             Action::FocusPaneByPaneId {
                 pane_id: target.pane.id,
             }
         } else {
             Action::SwitchSession {
-                name: target.session.clone(),
+                name: target.owner().clone(),
                 pane_id: Some(target.pane.id),
                 tab_position: None,
                 layout: None,

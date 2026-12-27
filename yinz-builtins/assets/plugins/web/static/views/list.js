@@ -358,7 +358,7 @@ const HOLD_MS = 30000;
  * Returns the shown group's rows in display order, a function that holds the waiting
  * agents, and the list's pointer handlers.
  */
-function useSteadyOrder({ enabled, pageKey, rows, idOf }) {
+function useSteadyOrder({ enabled, pageKey, rows, idOf, visiblePeers }) {
   const [pointing, setPointing] = useState(false);
   const timer = useRef(0);
   const held = useRef(null);
@@ -383,8 +383,10 @@ function useSteadyOrder({ enabled, pageKey, rows, idOf }) {
   const slots = useRef(null);
   let shownAgents = null;
   useLayoutEffect(() => {
-    const places = shownAgents.map(({ slot, scoped, identity }) => ({ slot, scoped, identity }));
-    slots.current = new Set(places.map(({ slot }) => slot)).size === places.length ? { pageKey, places } : null;
+    // An ended wait reserves space during the hold, but can never match a new wait.
+    const places = shownAgents.map(({ row, slot, scoped, identity }) => row ? { slot, scoped, identity } : { identity });
+    const active = places.filter((place) => place.slot);
+    slots.current = new Set(active.map(({ slot }) => slot)).size === active.length ? { pageKey, places } : null;
   });
   const holdAgents = (agents) => {
     shownAgents = agents;
@@ -397,9 +399,11 @@ function useSteadyOrder({ enabled, pageKey, rows, idOf }) {
       if (present.size !== shownAgents.length) return shownAgents;
       shownAgents = [];
       for (const place of slots.current.places) {
-        const agent = present.get(place.scoped) ?? present.get(place.slot);
+        // A peer still visible elsewhere may have stopped waiting while its old name was reused.
+        const key = visiblePeers.has(place.scoped) ? place.scoped : place.slot;
+        const agent = present.get(key);
         if (agent || holding) shownAgents.push(agent ?? place);
-        if (agent) present.delete(matchKey(agent));
+        present.delete(key);
       }
       if (!holding) shownAgents.push(...present.values());
     }
@@ -482,6 +486,7 @@ export function ListView({ env, state, refresh, agentsRequestId, setWaitingForLa
   const cards = new Map();
   const bindings = new Map();
   const publicIds = new Map();
+  const visiblePeers = new Set();
   for (const row of agents) {
     publicIds.set(row.id, (publicIds.get(row.id) || 0) + 1);
     const route = cardDetail(row, data.session);
@@ -489,7 +494,9 @@ export function ListView({ env, state, refresh, agentsRequestId, setWaitingForLa
     const target = controlTarget(row, data.session);
     const binding = target ? JSON.stringify(target) : null;
     if (binding) bindings.set(binding, (bindings.get(binding) || 0) + 1);
-    cards.set(row, { href, target, binding, scoped: route?.bind && isScopedPeer(route.id) ? route.id : null });
+    const scoped = route?.bind && isScopedPeer(route.id) ? route.id : null;
+    if (scoped) visiblePeers.add(scoped);
+    cards.set(row, { href, target, binding, scoped });
   }
   // The open agent's own prompt box shows its draft. A stored run has no prompt box.
   const summaries = useUnsent(env, agents.map((row) => cards.get(row).target));
@@ -498,7 +505,7 @@ export function ListView({ env, state, refresh, agentsRequestId, setWaitingForLa
   // An agent's binding changes when its conversation starts or restarts, so it only
   // tells apart rows that share a public ID.
   const [selectedRows, holdAgents, holdHandlers] = useSteadyOrder({
-    enabled: wide, pageKey, rows: selected?.rows ?? [],
+    enabled: wide, pageKey, rows: selected?.rows ?? [], visiblePeers,
     idOf: (row) => publicIds.get(row.id) === 1 ? row.id : cards.get(row).binding ?? row.id,
   });
   const identityOf = (row) => {

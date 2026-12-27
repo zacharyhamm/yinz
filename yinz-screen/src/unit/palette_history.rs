@@ -6,6 +6,7 @@ fn live_agent() -> LiveAgent {
     LiveAgent {
         session: "one".into(),
         current_session: true,
+        peer_socket: None,
         host_id: Some("host-a".into()),
         metadata: BTreeMap::new(),
         pane: PaneInfo {
@@ -123,6 +124,14 @@ fn retained_prompt_identity_changes_with_target_but_survives_metadata_and_run_di
         );
         previous = id(changed);
     }
+    let live = browser.live.as_mut().unwrap();
+    live.current_session = false;
+    live.peer_socket = Some("renamed".into());
+    let renamed = browser.prompt_action(&session, &values).unwrap();
+    assert!(
+        matches!(&renamed, AgentAction::Prompt { target_session: Some(peer), .. } if peer.as_str() == "renamed")
+    );
+    assert_ne!(id(renamed), previous);
 }
 
 #[test]

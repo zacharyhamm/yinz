@@ -18819,7 +18819,7 @@ fn web_agents_snapshot_matches_palette_and_supports_detached_peers_and_exited_ex
     assert_eq!(live.len(), palette.len());
     for (row, same) in live.iter().zip(&palette) {
         assert_eq!(row.id, same.id());
-        assert_eq!(row.label_source, same.label_source());
+        assert_eq!(row.label_source, same.label_source(same.id()));
         let presentation = same.presentation().unwrap();
         assert_eq!(row.provider, presentation.provider);
         assert_eq!(row.activity, presentation.activity);

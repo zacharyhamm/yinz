@@ -1,4 +1,4 @@
-use super::history::{LiveAgent, LiveAgentTab};
+use super::history::LiveAgent;
 use super::Screen;
 use crate::ui::command_palette::{
     escape_literal, Entry, EntryKind, Field, Form, Outcome, PluginSection,
@@ -143,9 +143,9 @@ pub(super) struct State {
     submitted: Option<Submission>,
     pub(super) values: HashMap<String, Vec<String>>,
     pub(super) labels: BTreeMap<String, AgentLabels>,
-    pub(super) list_positions: HashMap<(SessionName, PaneId), usize>,
+    pub(super) list_positions: Option<HashMap<(SessionName, PaneId), usize>>,
     labels_loaded: bool,
-    sort_on_labels: bool,
+    pending_opening_rows: usize,
     prompt_picker: Option<PromptPicker>,
     label_sources: Vec<AgentLabelSource>,
     label_revision: u64,
@@ -166,9 +166,9 @@ impl State {
             submitted: None,
             values: HashMap::new(),
             labels: BTreeMap::new(),
-            list_positions: HashMap::new(),
+            list_positions: None,
             labels_loaded: false,
-            sort_on_labels: false,
+            pending_opening_rows: 0,
             prompt_picker: None,
             label_sources: Vec::new(),
             label_revision: 0,
@@ -177,32 +177,33 @@ impl State {
         }
     }
 
-    pub(super) fn order_live(&mut self, live: &mut [(LiveAgent, LiveAgentTab<'_>)]) {
-        // Two peer sockets can advertise the same checkpoint name during a rename.
-        let key = |(agent, tab): &(LiveAgent, LiveAgentTab<'_>)| {
-            let owner = match tab {
-                LiveAgentTab::Local(_) => &agent.session,
-                LiveAgentTab::Peer { socket_name, .. } => socket_name,
-            };
-            (owner.clone(), agent.pane.id)
-        };
-        if self.list_positions.is_empty() {
-            self.sort_on_labels = !self.labels_loaded;
-            live.sort_by(|(a, _), (b, _)| a.order(&self.labels).cmp(&b.order(&self.labels)));
+    pub(super) fn order_live(&mut self, live: &mut [LiveAgent]) {
+        let by_reply =
+            |a: &LiveAgent, b: &LiveAgent| a.order(&self.labels).cmp(&b.order(&self.labels));
+        let key = |agent: &LiveAgent| (agent.owner().clone(), agent.pane.id);
+        if let Some(positions) = &self.list_positions {
+            let position =
+                |agent: &LiveAgent| positions.get(&key(agent)).copied().unwrap_or(usize::MAX);
+            live.sort_by_cached_key(position);
+            // Only surviving opening rows may move when the first labels arrive.
+            if self.pending_opening_rows > 0 {
+                self.pending_opening_rows =
+                    live.partition_point(|a| position(a) < self.pending_opening_rows);
+                if self.labels_loaded {
+                    live[..self.pending_opening_rows].sort_by(by_reply);
+                    self.pending_opening_rows = 0;
+                }
+            }
         } else {
-            // Keep existing rows in place and append newly discovered agents.
-            live.sort_by_cached_key(|row| {
-                self.list_positions
-                    .get(&key(row))
-                    .copied()
-                    .unwrap_or(usize::MAX)
-            });
+            live.sort_by(by_reply);
+            self.pending_opening_rows = if self.labels_loaded { 0 } else { live.len() };
         }
-        self.list_positions = live
-            .iter()
-            .enumerate()
-            .map(|(i, row)| (key(row), i))
-            .collect();
+        self.list_positions = Some(
+            live.iter()
+                .enumerate()
+                .map(|(i, agent)| (key(agent), i))
+                .collect(),
+        );
     }
 
     pub(super) fn refresh_labels(
@@ -255,10 +256,6 @@ impl State {
         if self.label_revision == revision {
             match labels {
                 Ok(labels) => {
-                    // Even an empty result completes the opening sort for these sources.
-                    if std::mem::take(&mut self.sort_on_labels) {
-                        self.list_positions.clear();
-                    }
                     self.labels = labels;
                     self.labels_loaded = true;
                 },

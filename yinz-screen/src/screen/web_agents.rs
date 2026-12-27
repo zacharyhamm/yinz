@@ -71,7 +71,7 @@ impl Screen {
                         current_session,
                         peer_instance,
                         run: live.run(),
-                        label_source: live.label_source(),
+                        label_source: live.label_source(live.id()),
                         provider: presentation.provider,
                         activity: presentation.activity,
                         host: presentation.host,

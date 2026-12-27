@@ -3863,6 +3863,45 @@ async function peerWaitingOrder(open) {
   check(decodeURIComponent(await first.getAttribute('href')).includes(detail_id), 'the waiting row kept the previous conversation');
 }
 
+async function endedWaitingOrder(open, { hold, peer }) {
+  const { page, fx } = await open({ viewport: { width: 940, height: 720 } });
+  const { renamed, replacement } = peerDetailRows(fx);
+  const ago = (minutes) => Date.now() - minutes * 60000;
+  const home = row(fx, 'live:dev:8', 'idle');
+  const other = row(fx, 'live:dev:9', 'waiting', { tab_group: { id: 1, name: 'Other' }, last_hook_at_ms: ago(30) });
+  const original = peer ? { ...renamed, tab_group_session: 'old-peer', last_hook_at_ms: ago(60) }
+    : row(fx, 'live:dev:7', 'waiting', { tab_group: other.tab_group, last_hook_at_ms: ago(60) });
+  const next = { ...(peer ? replacement : original), last_hook_at_ms: ago(1) };
+  fx.rows = [home, original, other];
+  await openList(page);
+  const first = page.locator('.waiting-row').first();
+  await textUntil(page, '.waiting-row-title', original.title, 'the oldest wait is first');
+  await first.focus();
+  if (hold) await first.hover();
+
+  if (peer) {
+    fx.rows = [home, other, { ...renamed, state: 'idle' }, next];
+  } else {
+    fx.rows = [home, other, { ...original, state: 'idle' }];
+    await fixturePoll(page, fx, '/api/agents');
+    await textUntil(page, '#waiting-elsewhere', 'No longer waiting', 'the first wait ends');
+    fx.rows = [home, other, next];
+  }
+  await fixturePoll(page, fx, '/api/agents');
+  if (hold) {
+    check(await first.innerText() === 'No longer waiting' && await page.locator('a.waiting-row').count() === 1,
+      'a new wait took over the held link');
+    await page.mouse.move(850, 400);
+  }
+  await until('the new wait follows the uninterrupted wait', async () => {
+    const titles = await page.locator('.waiting-row-title').allTextContents();
+    return titles.length === 2 && titles[0].includes(other.title) && titles[1].includes(next.title);
+  });
+  check(await activeId(page) === 'main', 'a new wait inherited focus');
+  const href = await page.locator('a.waiting-row').last().getAttribute('href');
+  check(decodeURIComponent(href).includes(next.ref.id), 'the appended wait links to the wrong agent');
+}
+
 async function peerFocusAcrossRepublication(open, control) {
   const { page, fx } = await open({ viewport: { width: 320, height: 640 } });
   const { renamed, replacement, published } = peerDetailRows(fx);
@@ -15526,6 +15565,9 @@ async function main() {
   await scenario('Agents group dialog focus through polls and history', groupDialogFocus);
   await scenario('Agents peer group ownership during session name reuse', peerGroupOwnership);
   await scenario('Agents peer waiting order during session name reuse', peerWaitingOrder);
+  await scenario('Agents waiting order when an idle peer loses its old name', (open) => endedWaitingOrder(open, { hold: false, peer: true }));
+  await scenario('Agents waiting order when a held peer is replaced', (open) => endedWaitingOrder(open, { hold: true, peer: true }));
+  await scenario('Agents waiting order when a held pane waits again', (open) => endedWaitingOrder(open, { hold: true, peer: false }));
   await scenario('Agents peer focus across republication: card area', (open) => peerFocusAcrossRepublication(open, '.agent-open-area'));
   await scenario('Agents peer focus across republication: Open', (open) => peerFocusAcrossRepublication(open, '.agent-open'));
   await scenario('Agents peer focus across republication: quick key', (open) => peerFocusAcrossRepublication(open, '.quick-key[data-key="1"]'));

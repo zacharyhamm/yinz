@@ -110,7 +110,7 @@ impl CommandPaletteState {
 
     fn open_picker(&mut self, kind: EntryKind) {
         if kind == EntryKind::Agent {
-            self.agents.list_positions.clear();
+            self.agents.list_positions = None;
         }
         self.widget.open_picker(kind);
     }
@@ -1192,26 +1192,28 @@ impl Screen {
                 Builtin::Agent(action),
             ));
         }
-        let mut live = self.live_agents_with_tabs();
+        let mut live = self.live_palette_agents();
         state.agents.refresh_labels(
-            live.iter().map(|(agent, _)| agent.label_source()).collect(),
+            live.iter()
+                .map(|agent| agent.label_source(agent.palette_id()))
+                .collect(),
             client,
             &self.core.bus.senders,
         );
-        for (agent, _) in &mut live {
-            if let Some(labels) = state.agents.labels.get(&agent.id()) {
+        for agent in &mut live {
+            if let Some(labels) = state.agents.labels.get(&agent.palette_id()) {
                 agent.apply_labels(labels);
             }
         }
         state.widget.set_agent_metadata(
             live.iter()
-                .map(|(a, _)| (a.id(), a.metadata.clone()))
+                .map(|a| (a.palette_id(), a.metadata.clone()))
                 .collect(),
         );
         let focused_pane = self.get_active_pane_id(&client);
         state.widget.set_agent_presentations(
             live.iter()
-                .filter_map(|(agent, _)| {
+                .filter_map(|agent| {
                     agent.presentation().map(|mut presentation| {
                         presentation.peer_session =
                             (!agent.current_session).then(|| agent.session.to_string());
@@ -1221,19 +1223,20 @@ impl Screen {
                             && self
                                 .agents
                                 .agent_hook_is_flashing(&agent.pane, self.frame_now());
-                        if let Some(labels) = state.agents.labels.get(&agent.id()) {
+                        let id = agent.palette_id();
+                        if let Some(labels) = state.agents.labels.get(&id) {
                             presentation.project.clone_from(&labels.project);
                             presentation.branch.clone_from(&labels.branch);
                             presentation.last_reply.clone_from(&labels.last_reply);
                         }
-                        (agent.id(), presentation)
+                        (id, presentation)
                     })
                 })
                 .collect(),
         );
         state.agents.order_live(&mut live);
-        entries.extend(live.into_iter().map(|(agent, _)| {
-            let id = agent.id();
+        entries.extend(live.into_iter().map(|agent| {
+            let id = agent.palette_id();
             let presentation = state.widget.agent_presentations().get(&id);
             (
                 Entry {
@@ -2231,7 +2234,7 @@ impl Screen {
                 agent.session == self.core.session_name
                     && self.agents.agent_hook_is_flashing(&agent.pane, now)
             })
-            .map(|agent| agent.id())
+            .map(|agent| agent.palette_id())
             .collect()
     }
 

@@ -9953,6 +9953,29 @@ fn visible_agents(screen: &mut Screen) -> Vec<String> {
         .collect()
 }
 
+fn take_agent_labels(
+    rx: &Receiver<(PluginInstruction, ErrorContext)>,
+) -> yinz_bus::command_palette::AgentLabelsRequest {
+    rx.try_iter()
+        .find_map(|(instruction, _)| match instruction {
+            PluginInstruction::PaletteAgentLabels(request) => Some(request),
+            _ => None,
+        })
+        .unwrap()
+}
+
+fn live_reply(text: &str, at: i64) -> yinz_bus::command_palette::AgentLabels {
+    yinz_bus::command_palette::AgentLabels {
+        last_reply: Some(yinz_bus::command_palette::AgentReplyPreview {
+            revision: 1,
+            created_at_ms: Some(at),
+            text: format!("{text} reply"),
+            truncated: false,
+        }),
+        ..Default::default()
+    }
+}
+
 #[test]
 fn live_agent_order_uses_initial_project_and_branch_without_reply_times() {
     use yinz_bus::command_palette::{AgentLabels, Instruction};
@@ -9964,13 +9987,7 @@ fn live_agent_order_uses_initial_project_and_branch_without_reply_times() {
     let initial = visible_agents(&mut screen);
     assert_eq!(initial.len(), 3);
     let respond = |screen: &mut Screen, labels: &[(&str, &str)]| {
-        let request = rx
-            .try_iter()
-            .find_map(|(instruction, _)| match instruction {
-                PluginInstruction::PaletteAgentLabels(request) => Some(request),
-                _ => None,
-            })
-            .unwrap();
+        let request = take_agent_labels(&rx);
         screen.plugin_palette_instruction(Instruction::AgentLabels {
             client: CLIENT,
             opening: request.opening,
@@ -10020,30 +10037,133 @@ fn live_agent_order_uses_initial_project_and_branch_without_reply_times() {
 }
 
 #[test]
-fn live_agent_order_keeps_aliased_peer_panes_on_either_side_of_the_local_pane() {
+fn live_agent_order_appends_arrivals_before_the_first_labels() {
+    use yinz_bus::command_palette::Instruction;
+
     let mut screen = screen_with_peer_agents();
-    for (socket, stamp) in [("newer", 200), ("older", 50)] {
+    let late = screen.core.peer_sessions_cache.remove("newer").unwrap();
+    let (tx, rx) = channels::unbounded();
+    screen.core.bus.senders.to_plugin = Some(SenderWithContext::new(tx));
+    screen.open_agents(CLIENT);
+    let initial = visible_agents(&mut screen);
+    let stale = take_agent_labels(&rx);
+    screen
+        .core
+        .peer_sessions_cache
+        .insert(late.name.clone(), late);
+    let appended = visible_agents(&mut screen);
+    assert_eq!(appended.len(), 3);
+    assert_eq!(appended[..2], initial);
+    screen.plugin_palette_instruction(Instruction::AgentLabels {
+        client: CLIENT,
+        opening: stale.opening,
+        revision: stale.revision,
+        labels: Ok(Default::default()),
+    });
+    assert_eq!(visible_agents(&mut screen), appended);
+    let current = take_agent_labels(&rx);
+    screen.plugin_palette_instruction(Instruction::AgentLabels {
+        client: CLIENT,
+        opening: current.opening,
+        revision: current.revision,
+        labels: Ok(appended
+            .iter()
+            .zip([100, 200, 300])
+            .map(|(id, at)| (id.clone(), live_reply("agent", at)))
+            .collect()),
+    });
+    let [a, b, late] = [0, 1, 2].map(|i| appended[i].as_str());
+    assert_eq!(visible_agents(&mut screen), [b, a, late]);
+    screen.open_agents(CLIENT);
+    assert_eq!(visible_agents(&mut screen), [late, b, a]);
+}
+
+#[test]
+fn live_agent_order_and_inspect_use_distinct_replies_for_aliased_peer_panes() {
+    use yinz_bus::command_palette::{AgentAction, HistoryAction, Instruction};
+
+    let mut screen = screen_with_peer_agents();
+    for socket in ["newer", "older"] {
         let peer = screen.core.peer_sessions_cache.get_mut(socket).unwrap();
         peer.name = "older".into();
         let pane = peer.panes.panes.values_mut().flatten().next().unwrap();
-        pane.process.last_hook_at_ms = Some(stamp);
+        pane.process.agent.as_mut().unwrap().run_id = Some(socket.into());
     }
+    for peer in screen
+        .live_palette_agents()
+        .into_iter()
+        .filter(|a| !a.current_session)
+    {
+        assert!(matches!(screen.live_agent_focus_action(&peer),
+            Ok(Action::SwitchSession { name, .. }) if Some(name.to_string()) == peer.run()));
+    }
+    let (tx, rx) = channels::unbounded();
+    screen.core.bus.senders.to_plugin = Some(SenderWithContext::new(tx));
+    let renders = screen_wired_to_server(&mut screen);
+    let mut grid = grid_for_render_snapshot(SIZE);
     screen.open_agents(CLIENT);
+    let request = take_agent_labels(&rx);
+    let labels = request
+        .sources
+        .iter()
+        .map(|source| {
+            let (text, stamp) = match &source.run {
+                Some(run) => {
+                    assert_eq!(run.session.as_str(), "older");
+                    assert!(!run.include_legacy);
+                    (run.id.as_str(), if run.id == "newer" { 300 } else { 100 })
+                },
+                None => ("local", 200),
+            };
+            (source.id.clone(), live_reply(text, stamp))
+        })
+        .collect();
+    screen.plugin_palette_instruction(Instruction::AgentLabels {
+        client: CLIENT,
+        opening: request.opening,
+        revision: request.revision,
+        labels: Ok(labels),
+    });
+    let frame = render_frame_into(&mut screen, &renders, CLIENT, &mut grid);
+    let positions = ["newer", "local", "older"].map(|name| {
+        frame
+            .find(&format!("↳ {name} reply"))
+            .unwrap_or_else(|| panic!("{frame}"))
+    });
+    assert!(
+        positions[0] < positions[1] && positions[1] < positions[2],
+        "{frame}"
+    );
     let ids = visible_agents(&mut screen);
     assert_eq!(ids.len(), 3);
-    assert_eq!(ids[0], ids[2]);
-    assert_ne!(ids[0], ids[1]);
-    assert_eq!(visible_agents(&mut screen), ids);
-
+    assert_ne!(ids[0], ids[2]);
+    for (index, expected) in [(0, "newer"), (2, "older")] {
+        screen
+            .palette
+            .command_palettes
+            .get_mut(&CLIENT)
+            .unwrap()
+            .widget_mut()
+            .select_id(&ids[index]);
+        palette_key(&mut screen, BareKey::Enter);
+        loop {
+            let (instruction, _) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            if let PluginInstruction::PaletteAgent(request) = instruction
+                && let AgentAction::History(HistoryAction::Run { id, .. }) = request.action
+            {
+                assert_eq!(id, expected);
+                break;
+            }
+        }
+        screen.open_agents(CLIENT);
+    }
     screen
         .core
         .peer_sessions_cache
         .get_mut("newer")
         .unwrap()
         .name = "newer".into();
-    let published = visible_agents(&mut screen);
-    assert_ne!(published[0], ids[0]);
-    assert_eq!(published[1..], ids[1..]);
+    assert_eq!(visible_agents(&mut screen), ids);
 }
 
 #[test]
