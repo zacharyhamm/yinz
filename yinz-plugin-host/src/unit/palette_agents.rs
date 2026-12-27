@@ -1512,7 +1512,8 @@ fn live_agent_last_reply_selects_assistant_prose_and_bounds_literal_previews() {
         session: recorded.yinz_session_name.clone(),
         include_legacy: true,
     };
-    assert_eq!(history::last_reply(&data, &source).unwrap(), None);
+    let preview = |main_only| history::last_reply(&data, &source, main_only).unwrap();
+    assert_eq!(preview(false), None);
     data.plugin_data()
         .apply(
             project_data::store::SHARED,
@@ -1541,7 +1542,7 @@ fn live_agent_last_reply_selects_assistant_prose_and_bounds_literal_previews() {
             .unwrap();
     };
     append(1, RunEntryKind::Prompt, "user prompt");
-    assert_eq!(history::last_reply(&data, &source).unwrap(), None);
+    assert_eq!(preview(false), None);
     append(2, RunEntryKind::Result, "final answer");
     append(3, RunEntryKind::Summary, "generated summary");
     append(4, RunEntryKind::ToolResult, "tool output");
@@ -1551,7 +1552,7 @@ fn live_agent_last_reply_selects_assistant_prose_and_bounds_literal_previews() {
     for revision in 7..30 {
         append(revision, RunEntryKind::Message, " \n\t ");
     }
-    let reply = history::last_reply(&data, &source).unwrap().unwrap();
+    let reply = preview(false).unwrap();
     assert_eq!(reply.text, "final answer");
     assert!(!reply.truncated);
     append(
@@ -1559,17 +1560,30 @@ fn live_agent_last_reply_selects_assistant_prose_and_bounds_literal_previews() {
         RunEntryKind::Message,
         "Progress:\n\t**literal** `code` [link] 雪",
     );
-    let reply = history::last_reply(&data, &source).unwrap().unwrap();
+    let reply = preview(false).unwrap();
     assert_eq!(reply.text, "Progress: **literal** `code` [link] 雪");
     assert!(!reply.truncated);
     append(31, RunEntryKind::Result, "new final answer");
-    assert_eq!(
-        history::last_reply(&data, &source).unwrap().unwrap().text,
-        "new final answer"
-    );
+    assert_eq!(preview(false).unwrap().text, "new final answer");
+    // Before worker_id, a worker was identified only by its message prefix.
+    data.plugin_data()
+        .apply(
+            project_data::store::SHARED,
+            &[yinz_types::plugin_data::Mutation::put(rows::ENTRY_ENTITY)
+                .uid(format!("{}#32", recorded.id))
+                .set("run_id", recorded.id.as_str())
+                .set("host_id", &recorded.host_id)
+                .set("kind", "message")
+                .set("revision", 32_i64)
+                .set("text", "Subagent worker:\nworker reply")
+                .build()],
+        )
+        .unwrap();
+    assert_eq!(preview(true).unwrap().revision, 31);
+    assert_eq!(preview(false).unwrap().revision, 32);
     for count in [512, 513] {
         append(count as u64, RunEntryKind::Message, &"雪".repeat(count));
-        let reply = history::last_reply(&data, &source).unwrap().unwrap();
+        let reply = preview(false).unwrap();
         assert_eq!(reply.text, "雪".repeat(512));
         assert_eq!(reply.truncated, count > 512);
     }
@@ -1625,7 +1639,10 @@ fn live_agent_last_reply_isolates_hosts_sessions_and_runs_and_accepts_legacy_his
         session: recorded.yinz_session_name.clone(),
         include_legacy: true,
     };
-    assert_eq!(history::last_reply(&undefined, &source).unwrap(), None);
+    assert_eq!(
+        history::last_reply(&undefined, &source, false).unwrap(),
+        None
+    );
     data.plugin_data()
         .apply(
             project_data::store::SHARED,
@@ -1646,7 +1663,7 @@ fn live_agent_last_reply_isolates_hosts_sessions_and_runs_and_accepts_legacy_his
             ..source.clone()
         },
     ] {
-        assert_eq!(history::last_reply(&data, &foreign).unwrap(), None);
+        assert_eq!(history::last_reply(&data, &foreign, false).unwrap(), None);
     }
     let mut entry = recorded.entries[0].clone();
     entry.revision = 2;
@@ -1662,7 +1679,10 @@ fn live_agent_last_reply_isolates_hosts_sessions_and_runs_and_accepts_legacy_his
         )
         .unwrap();
     assert_eq!(
-        history::last_reply(&data, &source).unwrap().unwrap().text,
+        history::last_reply(&data, &source, false)
+            .unwrap()
+            .unwrap()
+            .text,
         "owned reply"
     );
     recorded.id = "next-run".into();
@@ -1679,7 +1699,8 @@ fn live_agent_last_reply_isolates_hosts_sessions_and_runs_and_accepts_legacy_his
             &AgentRunSource {
                 id: recorded.id.clone(),
                 ..source.clone()
-            }
+            },
+            false,
         )
         .unwrap(),
         None
@@ -1698,11 +1719,14 @@ fn live_agent_last_reply_isolates_hosts_sessions_and_runs_and_accepts_legacy_his
         ..source
     };
     assert_eq!(
-        history::last_reply(&data, &legacy).unwrap().unwrap().text,
+        history::last_reply(&data, &legacy, false)
+            .unwrap()
+            .unwrap()
+            .text,
         "owned reply"
     );
     legacy.include_legacy = false;
-    assert_eq!(history::last_reply(&data, &legacy).unwrap(), None);
+    assert_eq!(history::last_reply(&data, &legacy, false).unwrap(), None);
 }
 
 #[test]

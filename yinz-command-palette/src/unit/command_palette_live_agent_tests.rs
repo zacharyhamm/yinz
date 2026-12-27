@@ -424,6 +424,7 @@ fn live_agent_last_reply_is_literal_single_line_and_reserves_its_height() {
     presentation.activity =
         "activity with enough words to wrap over all remaining rows ".repeat(20);
     presentation.last_reply = Some(AgentReplyPreview {
+        revision: 1,
         text: "  **literal**\n\t`code` [link] 雪e\u{301}山  ".into(),
         truncated: false,
     });
@@ -470,11 +471,13 @@ fn live_agent_last_reply_is_literal_single_line_and_reserves_its_height() {
         }
     }
     presentation.last_reply = Some(AgentReplyPreview {
+        revision: 2,
         text: "short".into(),
         truncated: true,
     });
     assert_eq!(presentation.lines(80, 5).last().unwrap().text, "↳ short…");
     presentation.last_reply = Some(AgentReplyPreview {
+        revision: 3,
         text: " \n\t".into(),
         truncated: false,
     });
@@ -499,6 +502,7 @@ fn live_agent_last_reply_coexists_with_activity_focus_and_selection_in_both_list
         for (id, presentation) in &mut palette.frame.agent_presentations {
             presentation.focused = id == "agent:1";
             presentation.last_reply = Some(AgentReplyPreview {
+                revision: 1,
                 text: "**reply** 雪".into(),
                 truncated: false,
             });

@@ -436,7 +436,8 @@ plugin configuration or secrets.
   send, discard or dismiss the message on the agent's page.
   Task titles use the theme's accent color, or a bright neutral at 1100 CSS pixels
   and wider, where solid accent marks only primary commands. Replies use the
-  main text color. Default reply previews retain up to 160 Unicode
+  main text color. Each card previews the main conversation that its Timeline
+  opens, excluding worker replies. Default reply previews retain up to 160 Unicode
   characters, with an ellipsis for locally or upstream truncated text, and display
   at most three lines. Blank replies take no space. Open the agent's timeline and
   message reader for longer content. Badges mark peer sessions, the
@@ -1031,7 +1032,9 @@ sent and refresh the view; focus does the same for `target_changed`.
 ### Polling, staleness and Retry-After
 
 Each resource has one poller with at most one request in flight; **Refresh**
-joins it. Polling pauses while the page is hidden and refreshes on return.
+joins it. When an agent card shows a reply ahead of the open Timeline for the same
+run, Timeline refreshes as soon as any current read finishes. Polling pauses
+while the page is hidden and refreshes on return.
 Network errors, timeouts, unreadable replies and `429`/`502`/`503`/`504` back
 off from 2 to 30 seconds, or follow `Retry-After` (at least one second, at
 most ten minutes). Manual refresh waits out a pending `Retry-After`. Other

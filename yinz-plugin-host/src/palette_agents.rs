@@ -29,7 +29,7 @@ pub(crate) fn labels(
     senders: &ThreadSenders,
     data: &DataAccess,
 ) {
-    let labels = compute_labels(request.sources, data);
+    let labels = compute_labels(request.sources, data, false);
     senders
         .send_to_screen(ScreenInstruction::CommandPalette(
             Instruction::AgentLabels {
@@ -46,6 +46,7 @@ pub(crate) fn labels(
 pub(crate) fn compute_labels(
     sources: Vec<yinz_bus::command_palette::AgentLabelSource>,
     data: &DataAccess,
+    main_only: bool,
 ) -> Result<std::collections::BTreeMap<String, yinz_bus::command_palette::AgentLabels>, String> {
     agent_control::projects(data).map(|rows| {
         let mut labels = resolve_labels(
@@ -55,7 +56,7 @@ pub(crate) fn compute_labels(
         );
         for source in &sources {
             if let Some(run) = &source.run {
-                match history::last_reply(data, run) {
+                match history::last_reply(data, run, main_only) {
                     Ok(reply) => labels.entry(source.id.clone()).or_default().last_reply = reply,
                     Err(error) => log::error!("Could not read palette agent reply: {error}"),
                 }

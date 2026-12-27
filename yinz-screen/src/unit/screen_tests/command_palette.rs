@@ -4625,6 +4625,7 @@ fn live_agent_last_replies_refresh_coalesce_and_reject_old_openings_and_runs() {
                             project: "project".into(),
                             branch: "branch".into(),
                             last_reply: Some(AgentReplyPreview {
+                                revision: 1,
                                 text: text.into(),
                                 truncated: false,
                             }),

@@ -5574,6 +5574,34 @@ async function delayedTimelineFont(open) {
   }
 }
 
+async function listAheadOfTimeline(open) {
+  const { page, fx } = await open({ viewport: { width: 1280, height: 800 } });
+  await useSlowPolling(page, { list_ms: 600000, tail_ms: 600000 });
+  const publish = (revision) => {
+    fx.latest = revision;
+    fx.live = { last_reply: { revision, text: runEvent('run-7', revision).markdown, truncated: false } };
+    fx.rows = [row(fx, AGENT_ID, 'busy', fx.live)];
+  };
+  publish(46);
+  await openDetail(page);
+  await idle(page);
+  await holdResponse(page, '/api/history');
+  await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+  await waitForHeldResponse(page);
+  await until('only the old history response remains', () => page.evaluate(() => window.__yinzOpen === 1));
+  const before = fx.count('/api/history');
+  publish(47);
+  await domClick(page, '#list-refresh');
+  await textUntil(page, '.agent-reply', 'Message 47', 'new reply on the agent card');
+  check(fx.count('/api/history') === before, 'history reads overlapped');
+  await releaseResponse(page);
+  await textUntil(page, '#timeline', 'Message 47', 'Timeline catches up to the card without waiting for the next poll');
+  check(fx.count('/api/history') === before + 1, 'one new reply should trigger one read');
+  const read = fx.log.findLast((e) => e.path === '/api/history');
+  check(read.query.get('after_revision') === '47', 'catch-up skipped the next unread revision');
+  check((await scrollState(page)).atBottom, 'the new reply is out of view');
+}
+
 async function newMessages(open) {
   const { page, fx } = await open();
   await openDetail(page);
@@ -15577,6 +15605,7 @@ async function main() {
   await scenario('chat file preview from a reader across retargets', readerFilePreview);
   await scenario('cached timeline renders while a reopened chat catches up', cachedTimelineRevisit);
   await scenario('delayed font swap preserves timeline position', delayedTimelineFont);
+  await scenario('new-message catch-up when the agent card updates first', listAheadOfTimeline);
   await scenario('new-message anchoring (pinned vs reading)', newMessages);
   await scenario('hidden document pauses polling; foreground refreshes immediately', hiddenForeground);
   await scenario('offline banner, backoff and Retry-After without request storms', offlineRetryAfter);

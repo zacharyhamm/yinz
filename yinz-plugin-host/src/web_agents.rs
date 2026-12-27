@@ -579,11 +579,11 @@ fn refresh_web_peers(senders: &ThreadSenders) {
     }
 }
 fn labels(
-    live: &[WebLiveAgent],
+    sources: Vec<palette::AgentLabelSource>,
     data: &DataAccess,
 ) -> Result<BTreeMap<String, palette::AgentLabels>> {
-    palette_agents::compute_labels(live.iter().map(|a| a.label_source.clone()).collect(), data)
-        .map_err(|e| error("failed", e))
+    // A card opens the main conversation. Worker replies belong to separate timelines.
+    palette_agents::compute_labels(sources, data, true).map_err(|e| error("failed", e))
 }
 fn order<'a>(a: &'a WebLiveAgent, label: Option<&'a palette::AgentLabels>) -> LiveAgentOrder<'a> {
     LiveAgentOrder::new(
@@ -616,7 +616,7 @@ fn row(live: &WebLiveAgent, label: Option<&palette::AgentLabels>) -> Value {
         "state":live.metadata.get("state"),"glyph":live.glyph,"status":live.status,"host":live.host,
         "title":live.pane.title,"activity":live.activity,"project":label.map(|l| l.project.as_str()).unwrap_or_default(),
         "branch":label.map(|l| l.branch.as_str()).unwrap_or_default(),"last_reply":label.and_then(|l| l.last_reply.as_ref())
-            .map(|r| json!({"text":r.text,"truncated":r.truncated})),
+            .map(|r| json!({"revision":r.revision,"text":r.text,"truncated":r.truncated})),
         "last_hook_at_ms":live.pane.process.last_hook_at_ms,"focused":live.focused,"selectable":live.selectable,
         "suppressed":live.suppressed,"directory":live.metadata.get("directory"),"run":live.run,
         "wait_needs_a_person":agent.is_some_and(|a| a.wait_needs_a_person),"source":live.metadata.get("source"),
@@ -1741,8 +1741,7 @@ fn execute(
                     source
                 })
                 .collect();
-            let mut labels =
-                palette_agents::compute_labels(sources, data).map_err(|e| error("failed", e))?;
+            let mut labels = labels(sources, data)?;
             let mut live: Vec<_> = live
                 .into_iter()
                 .enumerate()
@@ -2017,7 +2016,7 @@ fn execute(
                 worker = None;
             }
             let labels = if let Some(a) = &live {
-                labels(std::slice::from_ref(a), data)?
+                labels(vec![a.label_source.clone()], data)?
             } else {
                 BTreeMap::new()
             };

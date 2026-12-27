@@ -259,8 +259,13 @@ fn unavailable_history() -> AgentReply {
 pub(super) fn last_reply(
     data: &DataAccess,
     source: &yinz_bus::command_palette::AgentRunSource,
+    main_only: bool,
 ) -> Result<Option<yinz_bus::command_palette::AgentReplyPreview>, String> {
-    let reply = assistant_reply(data, source, &ReplyFilter::default())?;
+    let filter = ReplyFilter {
+        main_only,
+        ..Default::default()
+    };
+    let reply = assistant_reply(data, source, &filter)?;
     Ok(reply.map(|reply| {
         let plain: String = reply
             .text
@@ -270,6 +275,7 @@ pub(super) fn last_reply(
         let normalized = plain.split_whitespace().collect::<Vec<_>>().join(" ");
         let mut chars = normalized.chars();
         yinz_bus::command_palette::AgentReplyPreview {
+            revision: reply.revision,
             text: chars.by_ref().take(512).collect(),
             truncated: chars.next().is_some(),
         }
@@ -289,7 +295,7 @@ pub(crate) struct ReplyFilter {
 
 #[derive(serde::Serialize)]
 pub(crate) struct AssistantReply {
-    revision: i64,
+    revision: u64,
     text: String,
 }
 
@@ -318,11 +324,12 @@ pub(crate) fn assistant_reply(
         .filter(Pred::eq("run_id", source.id.clone()))
         .filter(host)
         .filter(Pred::is_in("kind", ["message", "result"]))
-        .select(["revision", "text"])
+        .select(["run_id", "kind", "revision", "text"])
         .sort_by("revision", SortDir::Desc)
         .limit(1);
-    if filter.main_only || filter.turn.is_some() {
-        request = request.filter(Pred::is_null("worker_id"));
+    let main_only = filter.main_only || filter.turn.is_some();
+    if main_only {
+        request = request.filter(Pred::is_null("worker_id")).select(["tool"]);
     }
     if let Some(query) = &filter.query {
         request = request.filter(Pred::contains("text", query));
@@ -345,30 +352,29 @@ pub(crate) fn assistant_reply(
                 None => request.clone(),
             },
         )?;
-        if page.is_empty() {
+        let Some(entry) = rows::entries_from_rows(&page)
+            .into_values()
+            .flatten()
+            .next()
+        else {
+            return Ok(None);
+        };
+        // Legacy rows can identify a worker in the text or tool alone, as in Timeline.
+        if (!main_only || entry.worker().is_none())
+            && entry
+                .text
+                .chars()
+                .any(|c| !c.is_control() && !c.is_whitespace())
+        {
+            return Ok(Some(AssistantReply {
+                revision: entry.revision,
+                text: entry.text,
+            }));
+        }
+        if !page.truncated {
             return Ok(None);
         }
-        for row in &page.rows {
-            if let (Some(DataValue::Text(text)), Some(DataValue::Int(revision))) =
-                (page.get(row, "text"), page.get(row, "revision"))
-                && text.chars().any(|c| !c.is_control() && !c.is_whitespace())
-            {
-                return Ok(Some(AssistantReply {
-                    revision: *revision,
-                    text: text.clone(),
-                }));
-            }
-        }
-        before = page
-            .rows
-            .last()
-            .and_then(|row| match page.get(row, "revision") {
-                Some(DataValue::Int(revision)) => Some(*revision),
-                _ => None,
-            });
-        if before.is_none() || !page.truncated {
-            return Ok(None);
-        }
+        before = Some(entry.revision);
     }
 }
 

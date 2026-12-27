@@ -110,6 +110,7 @@ pub struct AgentLabels {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AgentReplyPreview {
+    pub revision: u64,
     /// Literal single-line assistant text, at most 512 Unicode scalar values.
     pub text: String,
     /// The archived text exceeded the preview bound before terminal-width fitting.

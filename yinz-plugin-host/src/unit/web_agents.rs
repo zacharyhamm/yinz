@@ -880,7 +880,9 @@ fn web_agents_list_isolates_peer_labels_for_aliased_rows() {
             assert_eq!(rows[0]["tab_group_session"], "renamed");
             assert_eq!(rows[0]["project"], "alpha");
             assert_eq!(rows[0]["branch"], "release");
-            assert_eq!(rows[0]["last_reply"]["text"], "needle run 220");
+            // Revisions 181 through 220 belong to a worker, outside the card's Timeline.
+            assert_eq!(rows[0]["last_reply"]["text"], "needle run 180");
+            assert_eq!(rows[0]["last_reply"]["revision"], 180);
             assert_eq!(rows[1]["project"], "beta");
             assert_eq!(rows[1]["branch"], "develop");
             if owner == Some("stored") {

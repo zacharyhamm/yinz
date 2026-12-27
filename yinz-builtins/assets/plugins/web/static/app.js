@@ -542,7 +542,7 @@ function AgentPages({ route, env }) {
       peerStatus=${peerStatus} rejectPeer=${rejectPeer} reopenPeer=${reopenPeer}
       launch=${launchWait} endLaunch=${() => setLauncher((value) => value?.launch === launchWait ? null : value)}
       start=${start} startActive=${startPanel} finished=${desktop ? (row) => isFinished(seen, row) : undefined} />`}
-    ${detail && html`<${DetailView} key=${visit.key} env=${env} route=${detail} implicit=${!explicit}
+    ${detail && html`<${DetailView} key=${visit.key} env=${env} route=${detail} implicit=${!explicit} listed=${currentRow}
       showBack=${!wide} wide=${wide} sectionReturn=${explicit ? route.sectionReturn : null}
       groupKey=${wide ? selected?.key : detailGroupKey}
       setWaitingForLaunch=${setDetailWait} reportRetarget=${visit.retarget}

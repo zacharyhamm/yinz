@@ -1099,7 +1099,7 @@ function chooseTab(route, live) {
   return live && live.state === 'waiting' && !pendingPrompt(live) ? 'term' : 'timeline';
 }
 
-export function DetailView({ env, route, implicit, showBack, wide = false, sectionReturn, groupKey, reportRetarget, storedSource, peerStatus, rejectPeer, verifiedPeer, list, refreshAgents, agentsRequestId, setWaitingForLaunch, inspector = null, reportBusy, onEditStart, waiting = 0, listJump = null, others = null }) {
+export function DetailView({ env, route, implicit, listed, showBack, wide = false, sectionReturn, groupKey, reportRetarget, storedSource, peerStatus, rejectPeer, verifiedPeer, list, refreshAgents, agentsRequestId, setWaitingForLaunch, inspector = null, reportBusy, onEditStart, waiting = 0, listJump = null, others = null }) {
   const peerRejected = peerStatus === 'rejected';
   const pane = useRef(null);
   const overflowButton = useRef(null);
@@ -1284,6 +1284,13 @@ export function DetailView({ env, route, implicit, showBack, wide = false, secti
     },
   });
 
+  // The list can get ahead of an in-flight history read. The delivery cursor is inclusive.
+  const cardRevision = listed?.run === store?.run ? listed?.last_reply?.revision : null;
+  const missingReply = store?.confirmed && cardRevision >= (store.received?.after_revision ?? 1) ? cardRevision : null;
+  useEffect(() => {
+    if (missingReply && !env.visibility.isHidden()) refreshTail({ afterInflight: true });
+  }, [missingReply, refreshTail]);
+
   const usesList = !route.run && route.bind;
   // A scoped peer visit must verify its identity with a read started on this visit.
   const verifyAfter = useMemo(() => Math.max(agentsRequestId(), list?.dataRequestId ?? 0), [visit]);
@@ -1359,10 +1366,8 @@ export function DetailView({ env, route, implicit, showBack, wide = false, secti
   const pending = route.bind && !actions && !unavailable;
   // Its first read is on its way, so nothing here may say yet that it is unavailable.
   const connecting = pending && !stale;
-  // The card just opened already names the agent. Until a read confirms it, its list row
-  // fills the header, for display only: never a target, an action or a request.
-  const listed = pending && Array.isArray(list?.data?.agents) ? detailListRow(list.data.agents, route.id, list.data.session) : null;
-  const shown = live ?? (listed && (listed.run || '') === ((store ? store.run : route.run) || '') ? listed : null);
+  // A pending header can use the card for display. Only a confirmed read enables actions.
+  const shown = live ?? (pending && listed && (listed.run || '') === ((store ? store.run : route.run) || '') ? listed : null);
   const refreshTarget = store ? refreshTail : refreshAgents;
   const [retrying, retry] = usePressed(refreshTarget);
 
