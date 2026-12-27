@@ -522,7 +522,8 @@ fn failure(out: Output, expected: &str) {
 fn a_check_and_a_start_keep_a_platform_configuration_in_use() {
     use std::fs;
 
-    let root = tempfile::tempdir().unwrap();
+    // Keep shutdown syncs off a busy disk, including the cache that cargo x test overrides.
+    let root = tempfile::tempdir_in(yinz_test_support::synced_fixture_parent()).unwrap();
     let home = root.path().join("home");
     let platform = root.path().join("xdg/yinz");
     fs::create_dir(&home).unwrap();
@@ -533,6 +534,7 @@ fn a_check_and_a_start_keep_a_platform_configuration_in_use() {
             .env("HOME", &home)
             .env("XDG_CONFIG_HOME", root.path().join("xdg"))
             .env("XDG_DATA_HOME", root.path().join("data"))
+            .env("YINZ_TEST_CACHE_DIR", root.path().join("cache"))
             .args(args)
             .output()
             .unwrap();
