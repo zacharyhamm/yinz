@@ -731,6 +731,7 @@ mod controller_tests;
 type PendingAgentTracking = (
     Option<yinz_types::agent::AgentInfo>,
     Option<yinz_types::agent::tracking::AgentTrackingHandoff>,
+    yinz_types::agent::AgentSettings,
 );
 
 #[derive(Default)]

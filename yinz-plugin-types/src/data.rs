@@ -2769,6 +2769,9 @@ pub struct WarpedPane {
     /// Output consumed by a failed destination, prepended on local rollback.
     #[serde(skip)]
     pub recovery_output: Vec<u8>,
+    /// Restart choices for a live command whose agent record has already cleared.
+    #[serde(default, skip_serializing_if = "AgentSettings::is_empty")]
+    pub launch_settings: AgentSettings,
     /// Observed lifecycle state; absent in older transfers.
     #[serde(default)]
     pub agent_tracking: Option<crate::agent::tracking::AgentTrackingHandoff>,

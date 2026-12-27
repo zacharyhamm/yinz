@@ -4219,7 +4219,7 @@ async function releaseResponse(page) {
 }
 
 // At 1100px and wider Start is an inspector task (#task-start); below, the #sheet-start sheet.
-async function manageClosedLaunchGroup(open, reopen, width = 320) {
+async function manageClosedLaunchGroup(open, reopen, width = 320, newBranch = false) {
   const { page, fx } = await open({ viewport: { width, height: 640 } });
   const container = width >= 1100 ? '#task-start' : '#sheet-start';
   if (width >= 1100) await noModalEver(page);
@@ -4241,6 +4241,14 @@ async function manageClosedLaunchGroup(open, reopen, width = 320) {
     await sheet.getByLabel('Worktree').selectOption('/review');
   };
   await fill();
+  const list = sheet.getByLabel('Worktree');
+  const branch = sheet.getByLabel('Branch name');
+  const filter = sheet.getByRole('searchbox');
+  if (newBranch) {
+    await filter.fill('topic-old');
+    await list.selectOption('new');
+    if (newBranch === 'edited') await branch.fill('manual');
+  }
   fx.fail.set('/api/agent/launch', { mode: 'abort', times: 1 });
   await start.click();
   await textUntil(page, `${container} [role=alert]`, 'Cannot reach', 'uncertain launch');
@@ -4265,17 +4273,24 @@ async function manageClosedLaunchGroup(open, reopen, width = 320) {
   await until('home resolves to the fresh group', () => hashOf(page) === groupRoute('browser-check', 4));
   // The form carries over the launch that could not run, not the last one that did.
   await until('the launch being recovered fills the form', async () => await sheet.getByLabel('Provider').inputValue() === 'codex'
-    && await sheet.getByLabel('Worktree').inputValue() === '/review');
+    && await list.inputValue() === (newBranch ? 'new' : '/review'));
   if (reopen) {
     await sheet.getByRole('button', { name: 'Cancel' }).click();
     await page.click('#start-agent');
     fx.fail.set('/api/agent/launch', { mode: 'reply', times: 1, status: 502,
       body: { error: { code: 'launch_failed', message: 'The reserved tab closed.' } } });
   }
-  await fill();
+  if (newBranch) {
+    check(await branch.inputValue() === original.checkout.branch, 'active group lost the attempted branch');
+    await list.selectOption('/review');
+    await filter.fill('topic-new');
+    await list.selectOption('new');
+  } else await fill();
   await start.click();
   await until('fresh launch submitted', () => fx.bodies('/api/agent/launch').length === 3);
   const fresh = fx.bodies('/api/agent/launch')[2];
+  if (newBranch) check(fresh.checkout.branch === (newBranch === 'edited' ? 'manual' : 'topic-new')
+    && !Object.hasOwn(fresh, 'suggested'), 'active group lost the branch edit or reused the old suggestion');
   check(fresh.submission_id !== original.submission_id, 'fresh launch reused the original ID');
   if (reopen) {
     check(fresh.group === 4, 'reopened sheet did not target the fresh group');
@@ -9888,6 +9903,20 @@ async function startWorktreeFilter(open, width) {
   check(await branch.inputValue() === 'feature', 'a partial match blocked a new branch name');
   await filter.press('Enter');
   check(await isFocused(list) && launchPosts(fx) === 0, 'Enter in the filter did not move to the list safely');
+  await branch.fill('');
+  await list.selectOption('/repo/wip');
+  await list.press('Escape');
+  await form.waitFor({ state: 'hidden' });
+  await page.click('#start-agent');
+  await list.waitFor();
+  check(await list.inputValue() === '/repo/wip' && await filter.inputValue() === 'feature', 'draft lost its checkout or filter');
+  await list.selectOption('new');
+  check(await branch.inputValue() === '' && await submit.isDisabled(), 'draft restored an explicitly cleared suggestion');
+  await form.getByRole('button', { name: 'Cancel' }).click();
+  await page.click('#start-agent');
+  await fillStart(form, 'new');
+  await filter.fill('feature');
+  check(await branch.inputValue() === 'feature', 'Cancel kept a discarded branch edit');
   await filter.fill('');
   check(await options() === all && await branch.inputValue() === '', 'clearing the filter did not reset the list and default');
   await list.selectOption('/review');
@@ -15702,6 +15731,8 @@ async function main() {
   await scenario('Agents start, move and close on a phone', manageAgent);
   for (const width of [390, 1280]) {
     await scenario(`Start agent filters worktrees at ${width}px`, (open) => startWorktreeFilter(open, width));
+    await scenario(`Start agent active group branch at ${width}px`,
+      (open) => manageClosedLaunchGroup(open, false, width, width === 390 ? 'suggested' : 'edited'));
   }
   await scenario('Start agent keeps a suggested branch when replacing a missing project', startSuggestedBranch);
   await scenario('Agents start, move and close on a phone: deleted launch group', (open) => manageClosedLaunchGroup(open, false));

@@ -332,8 +332,9 @@ impl Service {
         let mut effects = startup.effects;
         effects.append(self.bootstrap(db, startup.session, startup.lookups));
         self.apply(db, effects);
+        let mut late_settings = runs::LateSettings::new();
         for waiting in startup.observations {
-            if let Some(effects) = self.observe(waiting.event, db) {
+            if let Some(effects) = self.observe(waiting.event, db, &mut late_settings) {
                 self.apply(db, effects);
             }
         }
@@ -417,7 +418,7 @@ impl Service {
                         process: is_reported.then_some(process),
                         view: self.state.settled_pane(pane).cloned(),
                     });
-                } else if let Some(effects) = self.observe(event, db) {
+                } else if let Some(effects) = self.observe(event, db, &mut Default::default()) {
                     logged(db, self.state.apply_cleanup(db));
                     self.part_from_replaced(&effects);
                     if let Some(startup) = &mut self.startup {
@@ -589,7 +590,12 @@ impl Service {
     }
     /// Apply an event about this session's panes to the state. `None` if there is nothing to
     /// publish yet.
-    fn observe(&mut self, event: Event, db: &Db) -> Option<Effects> {
+    fn observe(
+        &mut self,
+        event: Event,
+        db: &Db,
+        late_settings: &mut runs::LateSettings,
+    ) -> Option<Effects> {
         Some(match event {
             Event::PaneUpdate(p) => {
                 self.state.stage_panes(p);
@@ -628,7 +634,9 @@ impl Service {
                     return None;
                 }
                 let e = self.state.observe_event(Observation::Hook(event.clone()));
-                let (cmd, r) = self.runs.record(&self.state, &event, at, db);
+                let (cmd, r) =
+                    self.runs
+                        .record_in_batch(&self.state, &event, at, db, late_settings);
                 send(db, cmd);
                 logged(db, r);
                 e
@@ -643,9 +651,11 @@ impl Service {
         let refresh_remote = matches!(event, Event::CwdChanged(..));
         let mut force = false;
         let e = match event {
-            event if is_observation(&event) => match self.observe(event, db) {
-                Some(e) => e,
-                None => return,
+            event if is_observation(&event) => {
+                match self.observe(event, db, &mut Default::default()) {
+                    Some(e) => e,
+                    None => return,
+                }
             },
             Event::AgentProvidersChanged(v) => {
                 self.need_agents = false;

@@ -1771,6 +1771,10 @@ pub struct WarpPaneAction {
 #[allow(clippy::derive_partial_eq_without_eq)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct AdoptPaneAction {
+    #[prost(string, optional, tag="18")]
+    pub launch_model: ::core::option::Option<::prost::alloc::string::String>,
+    #[prost(string, optional, tag="19")]
+    pub launch_effort: ::core::option::Option<::prost::alloc::string::String>,
     #[prost(string, optional, tag="17")]
     pub metadata_json: ::core::option::Option<::prost::alloc::string::String>,
     #[prost(string, optional, tag="16")]
@@ -1828,6 +1832,10 @@ pub struct WarpedAgentInput {
 #[allow(clippy::derive_partial_eq_without_eq)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct WarpedPane {
+    #[prost(string, optional, tag="17")]
+    pub launch_model: ::core::option::Option<::prost::alloc::string::String>,
+    #[prost(string, optional, tag="18")]
+    pub launch_effort: ::core::option::Option<::prost::alloc::string::String>,
     #[prost(string, optional, tag="16")]
     pub metadata_json: ::core::option::Option<::prost::alloc::string::String>,
     #[prost(string, optional, tag="15")]

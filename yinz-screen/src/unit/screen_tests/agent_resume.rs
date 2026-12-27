@@ -312,7 +312,7 @@ fn a_warped_agent_is_saved_with_the_folder_where_its_conversation_started() {
         let received = serde_json::from_value(sent).unwrap();
 
         let mut destination = screen_with_agent("Busy");
-        let staged = (Some(handoff.agent), Some(received));
+        let staged = (Some(handoff.agent), Some(received), Default::default());
         destination.agents.stage_transfer_identity(PANE, staged);
         assert!(destination.restore_staged_transfer_state(PANE));
         assert_eq!(

@@ -1093,6 +1093,8 @@ message WarpPaneAction {
 // the supervisor over its own socket, so only the terminal's presentation state
 // travels here.
 message AdoptPaneAction {
+  optional string launch_model = 18;
+  optional string launch_effort = 19;
   optional string metadata_json = 17;
   optional string terminal_state = 16;
   optional string agent_tracking_json = 15;
@@ -1128,6 +1130,8 @@ message WarpedAgentInput {
 // pane-sized `AdoptPaneAction`, minus the placement — a pane inside a tab has
 // its place decided by the layout.
 message WarpedPane {
+  optional string launch_model = 17;
+  optional string launch_effort = 18;
   optional string metadata_json = 16;
   optional string terminal_state = 15;
   optional string agent_tracking_json = 14;

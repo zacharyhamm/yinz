@@ -1450,9 +1450,14 @@ fn lifecycle_warp_preserves_turn_observation_without_migrating_subscribers() {
             let handoff = source.capture_agent_tracking(PANE).unwrap();
             assert!(!handoff.events.turns.is_empty());
             let (mut destination, messages, _held) = setup(kind);
-            destination
-                .agents
-                .stage_transfer_identity(PANE, (Some(handoff.agent.clone()), Some(handoff)));
+            destination.agents.stage_transfer_identity(
+                PANE,
+                (
+                    Some(handoff.agent.clone()),
+                    Some(handoff),
+                    Default::default(),
+                ),
+            );
             destination.restore_staged_transfer_state(PANE);
             assert!(events(&mut destination, &messages).is_empty());
             start(&mut destination, &messages, EventSubscription::default());

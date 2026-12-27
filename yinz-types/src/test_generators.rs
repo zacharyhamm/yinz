@@ -662,6 +662,7 @@ fn warped_panes(tc: &hegel::TestCase) -> WarpedPane {
         metadata: Default::default(),
         terminal_state_warning: None,
         recovery_output: vec![],
+        launch_settings: Default::default(),
         agent_tracking: None,
         agent_theme: None,
         bracketed_paste: false,

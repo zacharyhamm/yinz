@@ -112,6 +112,17 @@ impl Runs {
         now_ms: i64,
         backend: &impl Backend,
     ) -> (Vec<PluginCommand>, Result<()>) {
+        self.record_in_batch(state, event, now_ms, backend, &mut LateSettings::new())
+    }
+
+    pub(crate) fn record_in_batch(
+        &mut self,
+        state: &State,
+        event: &AgentEvent,
+        now_ms: i64,
+        backend: &impl Backend,
+        late_settings: &mut LateSettings,
+    ) -> (Vec<PluginCommand>, Result<()>) {
         let Some(event) = Queued::new(state, event, now_ms) else {
             return (Vec::new(), Ok(()));
         };
@@ -121,7 +132,7 @@ impl Runs {
             return (Vec::new(), Ok(()));
         }
         let mut errors = Vec::new();
-        let mut update = Update::new(state, now_ms);
+        let mut update = Update::new(state, now_ms, late_settings);
         self.record_event(&event, &mut update, backend, &mut errors);
         self.end_streams(&update);
         (update.commands, combined(errors))
@@ -151,7 +162,8 @@ impl Runs {
         let Some(pane) = events.first().map(|(event, _)| event.pane) else {
             return;
         };
-        let mut past = Update::new(update.state, update.now_ms);
+        let mut late_settings = LateSettings::new();
+        let mut past = Update::new(update.state, update.now_ms, &mut late_settings);
         for (event, view) in events {
             if let Some(view) = view {
                 past.panes.insert(pane, view);
@@ -505,6 +517,19 @@ impl Runs {
         }
         if !waits {
             self.take_from_others(event.pane, &run, update);
+            // After SessionEnd the settled shell has no settings to supply for earlier hooks.
+            if update.panes[&event.pane].provider_agent.is_none()
+                && let Some(held) = self.held.get_mut(&run)
+                && held.revision == REV_ABSENT
+                && !held.is_unread
+                && held.run.pane_id == event.pane
+                && held.run.ended_at_ms.is_none()
+                && event.reports_settings_for(&held.run)
+            {
+                held.edit_header(&self.owner, Pending::Edit, |run| {
+                    run.settings.update(&event.hook.settings());
+                });
+            }
             self.take(event.pane, &run, found, update);
             self.describe(&run, event, update);
             self.link(&run, event);

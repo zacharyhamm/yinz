@@ -987,7 +987,7 @@ fn failed_new_layout_reports_error_preserves_focus_and_keeps_adopted_terminals()
         if adopted {
             screen.agents.stage_transfer_identity(
                 PaneId::Terminal(transferred),
-                (Some(identity.clone()), None),
+                (Some(identity.clone()), None, Default::default()),
             );
         }
         screen

@@ -322,6 +322,8 @@ fn a_remote_handoff_without_a_command_arrives_as_no_remote_pane() {
         action_type: Some(ActionType::AdoptPane(ProtoAdoptPaneAction {
             metadata_json: None,
             terminal_state: None,
+            launch_model: None,
+            launch_effort: None,
             agent_tracking_json: None,
             agent_theme_json: None,
             bracketed_paste: false,
@@ -1511,6 +1513,7 @@ fn test_client_messages() {
             metadata: Default::default(),
             terminal_state_warning: None,
             recovery_output: vec![],
+            launch_settings: Default::default(),
             agent_tracking: None,
             agent_theme: Some(yinz_types::agent::theme::AgentThemeHandoff {
                 paused: vec![yinz_types::agent::theme::HandoffLaunch {
@@ -1625,6 +1628,7 @@ fn test_client_messages() {
                 metadata: Default::default(),
                 terminal_state_warning: None,
                 recovery_output: vec![],
+                launch_settings: Default::default(),
                 agent_tracking: None,
                 agent_theme: None,
                 bracketed_paste: true,
@@ -1674,6 +1678,7 @@ fn test_client_messages() {
                 metadata: Default::default(),
                 terminal_state_warning: None,
                 recovery_output: vec![],
+                launch_settings: Default::default(),
                 agent_tracking: None,
                 agent_theme: None,
                 bracketed_paste: true,
@@ -1722,6 +1727,7 @@ fn test_client_messages() {
                 metadata: Default::default(),
                 terminal_state_warning: None,
                 recovery_output: vec![],
+                launch_settings: Default::default(),
                 agent_tracking: None,
                 agent_theme: None,
                 bracketed_paste: true,
@@ -1832,6 +1838,7 @@ fn test_client_messages() {
                         metadata: Default::default(),
                         terminal_state_warning: None,
                         recovery_output: vec![],
+                        launch_settings: Default::default(),
                         agent_tracking: None,
                         agent_theme: None,
                         bracketed_paste: true,
@@ -1860,6 +1867,7 @@ fn test_client_messages() {
                         metadata: Default::default(),
                         terminal_state_warning: None,
                         recovery_output: vec![],
+                        launch_settings: Default::default(),
                         agent_tracking: None,
                         agent_theme: None,
                         bracketed_paste: true,
@@ -1899,6 +1907,7 @@ fn test_client_messages() {
                     metadata: Default::default(),
                     terminal_state_warning: None,
                     recovery_output: vec![],
+                    launch_settings: Default::default(),
                     agent_tracking: None,
                     agent_theme: None,
                     bracketed_paste: true,
@@ -7035,6 +7044,7 @@ fn warp_agent_tracking_roundtrip_preserves_provider_evidence() {
 #[test]
 fn warp_terminal_state_and_recovery_roundtrip() {
     let pane = yinz_types::data::WarpedPane {
+        launch_settings: yinz_types::agent::AgentSettings::new(Some("opus"), Some("high")),
         terminal_state: Some(r#"{"format":2,"state":"alternate"}"#.into()),
         ..Default::default()
     };

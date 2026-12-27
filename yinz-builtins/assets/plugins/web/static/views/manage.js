@@ -319,7 +319,7 @@ export function StartSheet({ env, groupKey, operation = 'launch', agent, host = 
   const [project, setProject] = useState(attempted?.project ?? '');
   const [checkout, setCheckout] = useState(attempted ? attemptedCheckout(attempted) : '');
   const [treeFilter, setTreeFilter] = useState(attempted?.treeFilter ?? '');
-  const [branchInput, setBranchInput] = useState(attempted?.checkout.branch);
+  const [branchInput, setBranchInput] = useState(attempted?.branchInput ?? attempted?.checkout.branch);
   const [suggested, setSuggested] = useState(attempted?.suggested ?? false);
   const initial = useRef(null);
   const [choices, retry] = useChoices(project, async (signal) => {
@@ -376,8 +376,8 @@ export function StartSheet({ env, groupKey, operation = 'launch', agent, host = 
   const leave = useRef(null);
   leave.current = () => {
     if (operation !== 'launch' || !edited.current || pending || lock.locked()) return;
-    leftStart = { form: formId, attempted: { kind: provider, project, treeFilter, suggested,
-      checkout: create ? { type: 'new', branch: branchInput } : { type: 'existing', path: checkout } } };
+    leftStart = { form: formId, attempted: { kind: provider, project, treeFilter, branchInput, suggested,
+      checkout: create ? { type: 'new' } : { type: 'existing', path: checkout } } };
   };
   useLayoutEffect(() => () => leave.current(), []);
 
@@ -550,7 +550,7 @@ export function StartSheet({ env, groupKey, operation = 'launch', agent, host = 
     setForgetError('');
     lock.reset();
     if (useActiveGroup) {
-      onUseActiveGroup(pending.body);
+      onUseActiveGroup({ ...pending.body, suggested: pending.suggested });
       return;
     }
     if (agent) { onClose(); return; }

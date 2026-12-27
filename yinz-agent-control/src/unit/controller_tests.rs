@@ -813,6 +813,7 @@ fn expiry_preserves_wait_ownership_and_run_identity_through_handoff() {
             (
                 Some(parent.clone()),
                 Some(serde_json::from_slice(&wire).unwrap()),
+                Default::default(),
             ),
         );
         assert!(destination.restore_transfer_state(&mut host, pane));
@@ -861,7 +862,7 @@ fn a_handoff_sets_the_start_folder_also_when_the_source_does_not_know_it() {
         host.start_cwd = Some("/moved".into());
         let mut destination = AgentController::default();
         let identity = Some(transfer.agent.clone());
-        destination.stage_transfer_identity(pane, (identity, Some(transfer)));
+        destination.stage_transfer_identity(pane, (identity, Some(transfer), Default::default()));
         assert!(destination.restore_transfer_state(&mut host, pane));
         assert_eq!(host.start_cwd, start);
     }

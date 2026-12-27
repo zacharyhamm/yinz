@@ -2275,6 +2275,58 @@ fn a_hook_queued_during_a_load_reaches_only_the_process_that_sent_it() {
     }
 }
 
+#[test]
+fn startup_replay_keeps_the_ended_runs_last_settings() {
+    use yinz_types::agent::AgentSettings;
+
+    for switched in [true, false] {
+        let mut current = session(true);
+        let pane = &mut current.panes.panes.get_mut(&TabPosition::new(0)).unwrap()[0];
+        if switched {
+            let mut agent = agents::registered_agent("claude", pane.process.cwd.clone());
+            agent.session_id = Some("next".into());
+            pane.process.agent = Some(agent);
+            pane.process.agent_settings = AgentSettings::new(Some("other"), None);
+        }
+        let (data, responder) = host(Arc::new(AtomicU64::new(90_000)), current, false);
+        let mut service =
+            Live::load_with_queued_events(BTreeMap::new(), responder.clone(), None, parent());
+        service.update(&hook(
+            "UserPromptSubmit",
+            json!({"prompt":"queued","model":"opus","effort":"high"}),
+        ));
+        service.update(&hook("Stop", json!({"agent_id":"worker","model":"worker"})));
+        service.update(&hook(
+            "Stop",
+            json!({"archive_only":true,"model":"archive"}),
+        ));
+        service.update(&hook("SessionEnd", json!({"effort":"low"})));
+        if switched {
+            let Event::AgentEvent(mut next) = hook(
+                "SessionStart",
+                json!({"session_id":"next","source":"clear"}),
+            ) else {
+                unreachable!()
+            };
+            next.session_id = Some("next".into());
+            service.update(&Event::AgentEvent(next));
+        }
+        service.end_queued_events(&responder);
+        let rows =
+            data.fetch(&FetchRequest::entity(agents::rows::RUN_ENTITY).in_namespace("shared:yinz"));
+        let runs = agents::rows::runs_from_rows(&rows);
+        let run = |session: &str| runs.iter().find(|run| run.session_id == session).unwrap();
+        assert_eq!(
+            run("conversation-1").settings.summary(),
+            "opus · low",
+            "switched={switched}"
+        );
+        if switched {
+            assert_eq!(run("next").settings.summary(), "other");
+        }
+    }
+}
+
 /// What happens to the pane of an agent, in the order in which the host reports it.
 enum Step {
     /// A whole report. The pane's process has this serial and this launch command.

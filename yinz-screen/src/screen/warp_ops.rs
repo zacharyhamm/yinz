@@ -1157,6 +1157,15 @@ impl Screen {
         }
     }
 
+    pub(super) fn untracked_launch_settings(
+        terminal: Option<&dyn yinz_panes::pane::TerminalPaneOps>,
+    ) -> yinz_types::agent::AgentSettings {
+        terminal
+            .filter(|term| term.agent_info().is_none() && !term.is_held())
+            .map(|term| term.launch_settings().clone())
+            .unwrap_or_default()
+    }
+
     /// Serialize an ordinary pane after its reader has stopped. Companion groups
     /// use the batch path below, including during rollback.
     pub(super) fn take_released_pane_for_warp(
@@ -1211,6 +1220,7 @@ impl Screen {
                 .is_some_and(|term| term.supports_bracketed_paste()),
             agent_input,
             agent_tracking,
+            launch_settings: Self::untracked_launch_settings(pane.terminal()),
             agent: pane.terminal().and_then(|term| term.agent_info()).cloned(),
         });
         if let Some(hold) = hold {
@@ -1532,6 +1542,7 @@ impl Screen {
                     .get_terminal(*pane_id)
                     .is_some_and(|term| term.supports_bracketed_paste()),
                 agent_input: tracking.get(pane_id).and_then(|(input, _)| input.clone()),
+                launch_settings: Self::untracked_launch_settings(tab.get_terminal(*pane_id)),
                 agent_tracking: tracking
                     .get(pane_id)
                     .and_then(|(_, tracking)| tracking.clone()),
@@ -1802,7 +1813,11 @@ impl Screen {
         }
         self.agents.stage_transfer_identity(
             pane_id,
-            (payload.agent.take(), payload.agent_tracking.take()),
+            (
+                payload.agent.take(),
+                payload.agent_tracking.take(),
+                payload.launch_settings,
+            ),
         );
         self.core
             .bus
@@ -2247,7 +2262,11 @@ impl Screen {
                 }
                 self.agents.stage_transfer_identity(
                     PaneId::Terminal(adopted.terminal_id),
-                    (pane.agent.take(), pane.agent_tracking.take()),
+                    (
+                        pane.agent.take(),
+                        pane.agent_tracking.take(),
+                        pane.launch_settings,
+                    ),
                 );
                 // The transferred screen first, then whatever the supervisor
                 // caught during the hand-off — the same order a single adopted

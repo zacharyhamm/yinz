@@ -2073,6 +2073,8 @@ fn warped_pane_to_protobuf(
 ) -> crate::client_server_contract::client_server_contract::WarpedPane {
     crate::client_server_contract::client_server_contract::WarpedPane {
         terminal_state: pane.terminal_state.clone(),
+        launch_model: pane.launch_settings.model.clone(),
+        launch_effort: pane.launch_settings.effort.clone(),
         agent_tracking_json: pane
             .agent_tracking
             .as_ref()
@@ -2107,6 +2109,10 @@ fn warped_pane_from_protobuf(
         terminal_state: pane.terminal_state,
         terminal_state_warning: None,
         recovery_output: vec![],
+        launch_settings: yinz_types::agent::AgentSettings::new(
+            pane.launch_model.as_deref(),
+            pane.launch_effort.as_deref(),
+        ),
         agent_tracking: pane
             .agent_tracking_json
             .as_deref()
@@ -3013,6 +3019,8 @@ impl TryFrom<yinz_types::input::actions::Action>
             yinz_types::input::actions::Action::AdoptPane { payload, placement } => {
                 ActionType::AdoptPane(AdoptPaneAction {
                     terminal_state: payload.terminal_state.clone(),
+                    launch_model: payload.launch_settings.model.clone(),
+                    launch_effort: payload.launch_settings.effort.clone(),
                     agent_tracking_json: payload.agent_tracking.as_ref().and_then(|tracking| serde_json::to_string(tracking).ok()),
                     bracketed_paste: payload.bracketed_paste,
                     agent_input: payload
@@ -4164,6 +4172,10 @@ impl TryFrom<crate::client_server_contract::client_server_contract::Action>
                         terminal_state: adopt_pane_action.terminal_state.clone(),
                         terminal_state_warning: None,
                         recovery_output: vec![],
+                        launch_settings: yinz_types::agent::AgentSettings::new(
+                            adopt_pane_action.launch_model.as_deref(),
+                            adopt_pane_action.launch_effort.as_deref(),
+                        ),
                         agent_tracking: adopt_pane_action
                             .agent_tracking_json
                             .as_deref()

@@ -334,24 +334,27 @@ impl super::AgentController {
 
 impl super::AgentController {
     pub fn restore_transfer_state(&mut self, host: &mut impl AgentHost, pane: PaneId) -> bool {
-        let restored = self
-            .pending_agent_tracking
-            .remove(&pane)
-            .and_then(|(agent, tracking)| {
+        let restored = self.pending_agent_tracking.remove(&pane).and_then(
+            |(agent, tracking, launch_settings)| {
                 // Apply identity first: changing it retires the destination's old OSC status.
                 // Absence is part of the snapshot too: SessionEnd may have cleared the source
                 // record while the destination command synthesized a new Busy record.
                 self.claude.permission_waits.remove(&pane);
+                let cleared = agent.is_none();
                 let staged = self.stage_agent(host, pane, agent, false, false);
                 if matches!(staged, super::reports::AgentUpdate::Missing) {
                     return None;
+                }
+                if cleared && !launch_settings.is_empty() {
+                    host.restore_agent_settings(pane, launch_settings, &Default::default());
                 }
                 // The pane took the folder that the agent is in now for the start. Correct that
                 // before anything saves the pane, also when the source does not know the start.
                 let start = tracking.as_ref().and_then(|t| t.agent_start_cwd.clone());
                 host.set_agent_start_cwd(pane, start);
                 Some(tracking)
-            });
+            },
+        );
         // Restore independently of identity/tracking availability or acceptance.
         if let Some(state) = self.pending_terminal_states.remove(&pane) {
             // PTY preflight validated the complete snapshot before attaching any supervisor.

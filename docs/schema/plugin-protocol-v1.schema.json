@@ -29510,6 +29510,13 @@
             }
           ]
         },
+        "launch_settings": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/AgentSettings"
+            }
+          ]
+        },
         "metadata": {
           "additionalProperties": true,
           "minProperties": 1,

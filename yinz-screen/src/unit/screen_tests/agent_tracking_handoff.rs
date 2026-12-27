@@ -33,15 +33,10 @@ fn adopt_with_observer(
         .unwrap()
         .pane_run_command(PANE)
         .unwrap();
-    let held = source
-        .tab_containing_pane(PANE)
-        .unwrap()
-        .get_pane_with_id(PANE)
-        .unwrap()
-        .terminal()
-        .unwrap()
-        .held_for_warp();
+    let terminal = source.tab_containing_pane(PANE).unwrap().get_terminal(PANE);
+    let held = terminal.unwrap().held_for_warp();
     let payload = WarpedPane {
+        launch_settings: Screen::untracked_launch_settings(terminal),
         agent: source.get_pane_info(PANE).unwrap().process.agent,
         agent_tracking: include_tracking
             .then(|| source.capture_agent_tracking(PANE))
@@ -285,6 +280,15 @@ fn arrival_hooks(plugins: &Receiver<(PluginInstruction, ErrorContext)>) -> Vec<H
 
 #[test]
 fn warp_tracking_session_end_stays_absent_in_held_panes_tabs_and_companions() {
+    cleared_restart(true);
+}
+
+#[test]
+fn warp_tracking_session_end_before_live_move_keeps_launch_settings_for_restart() {
+    cleared_restart(false);
+}
+
+fn cleared_restart(held_at_source: bool) {
     use yinz_types::agent::{control::AgentRestartSession, AgentSettings};
     let settings = AgentSettings::new(Some("gpt-5"), Some("high"));
     for path in ["pane", "tab", "companion"] {
@@ -301,13 +305,21 @@ fn warp_tracking_session_end_stays_absent_in_held_panes_tabs_and_companions() {
                 .set_launch_command(command, settings.clone());
             report(&mut source, hook("SessionStart"));
             report(&mut source, hook("SessionEnd"));
-            let tab = source.tab_containing_pane_mut(PANE).unwrap();
-            tab.hold_pane(PANE, Some(0), false, tab.pane_run_command(PANE).unwrap());
+            let hold = |screen: &mut Screen| {
+                let tab = screen.tab_containing_pane_mut(PANE).unwrap();
+                tab.hold_pane(PANE, Some(0), false, tab.pane_run_command(PANE).unwrap());
+            };
+            if held_at_source {
+                hold(&mut source);
+            }
             assert!(source.get_pane_info(PANE).unwrap().process.agent.is_none());
             assert!(source.capture_agent_tracking(PANE).is_none());
             let (mut destination, plugins) = adopt_tracking(&mut source, path, fail_layout, true);
             let info = destination.get_pane_info(PANE).unwrap();
-            assert!(info.process.is_held);
+            assert_eq!(info.process.is_held, held_at_source);
+            if !held_at_source {
+                hold(&mut destination);
+            }
             assert!(
                 info.process.agent.is_none(),
                 "{path}, recovery={fail_layout}"
@@ -474,9 +486,14 @@ fn adopt_handoff(
     assert!(!json.contains("last_report"));
     let decoded = serde_json::from_str(&json).unwrap();
     assert_eq!(handoff, &decoded);
-    destination
-        .agents
-        .stage_transfer_identity(PANE, (Some(handoff.agent.clone()), Some(decoded)));
+    destination.agents.stage_transfer_identity(
+        PANE,
+        (
+            Some(handoff.agent.clone()),
+            Some(decoded),
+            Default::default(),
+        ),
+    );
     assert!(destination.restore_staged_transfer_state(PANE));
 }
 
@@ -537,6 +554,7 @@ fn warp_tracking_restores_osc_status_after_identity_and_without_tracking() {
                 (
                     (mode != "cleared identity").then_some(agent.clone()),
                     matches!(mode, "tracking" | "invalid tracking").then_some(tracking),
+                    Default::default(),
                 ),
             );
         }
@@ -584,9 +602,10 @@ fn warp_tracking_legacy_worker_wait_cannot_be_released_by_a_newer_tool() {
         .remove("worker_wait_tools");
     let decoded = serde_json::from_value(legacy).unwrap();
     let (mut destination, _held1, _held2) = setup_tracking("claude");
-    destination
-        .agents
-        .stage_transfer_identity(PANE, (Some(handoff.agent), Some(decoded)));
+    destination.agents.stage_transfer_identity(
+        PANE,
+        (Some(handoff.agent), Some(decoded), Default::default()),
+    );
     assert!(destination.restore_staged_transfer_state(PANE));
     for event in [
         claude_worker_input("PreToolUse", "worker", Some("new-question")),
@@ -814,9 +833,14 @@ fn warp_tracking_preserves_provisional_muse_and_rejects_mismatched_identity() {
         } else {
             "muse"
         });
-        rejected
-            .agents
-            .stage_transfer_identity(PANE, (Some(handoff.agent.clone()), Some(handoff)));
+        rejected.agents.stage_transfer_identity(
+            PANE,
+            (
+                Some(handoff.agent.clone()),
+                Some(handoff),
+                Default::default(),
+            ),
+        );
         rejected.restore_staged_transfer_state(PANE);
         assert!(
             !reported_lifecycle(&rejected, "muse", "conversation"),
@@ -1257,9 +1281,14 @@ fn warp_tracking_restores_before_a_completion_queued_before_creation() {
             .tab_containing_pane_mut(PANE)
             .unwrap()
             .extract_warp_panes(&[PANE]);
-        destination
-            .agents
-            .stage_transfer_identity(PANE, (Some(handoff.agent.clone()), Some(handoff)));
+        destination.agents.stage_transfer_identity(
+            PANE,
+            (
+                Some(handoff.agent.clone()),
+                Some(handoff),
+                Default::default(),
+            ),
+        );
         let mut pending = crate::screen::thread_main::PendingEvents::default();
         let completed = hook("Stop");
         let HookOutcome::Reported(agent) = hook_outcome(kind, &completed) else {
@@ -2085,9 +2114,10 @@ fn adopt_live_update(snapshot: &yinz_types::session_migration::SessionMigrationS
     let pane = migrated_pane(snapshot).clone();
     let (mut destination, _messages, writes) = setup_tracking("codex");
     super::super::keep_draining(writes);
-    destination
-        .agents
-        .stage_transfer_identity(PANE, (pane.agent, pane.agent_tracking));
+    destination.agents.stage_transfer_identity(
+        PANE,
+        (pane.agent, pane.agent_tracking, pane.launch_settings),
+    );
     assert!(destination.restore_staged_transfer_state(PANE));
     destination
 }

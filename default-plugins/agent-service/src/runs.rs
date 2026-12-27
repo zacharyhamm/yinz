@@ -197,6 +197,9 @@ impl View {
     }
 }
 
+/// Late events may name a new run across several observations of one startup replay.
+pub(crate) type LateSettings = BTreeMap<(u32, String), AgentSettings>;
+
 /// Work in progress while one view settles or one event is recorded.
 struct Update<'a> {
     state: &'a State,
@@ -206,18 +209,18 @@ struct Update<'a> {
     /// Panes whose run another pane took, because no record showed their agent on it.
     displaced: BTreeSet<(u32, String)>,
     /// Only runs first seen through late events in this batch can take their settings.
-    late_settings: BTreeMap<(u32, String), AgentSettings>,
+    late_settings: &'a mut LateSettings,
 }
 
 impl<'a> Update<'a> {
-    fn new(state: &'a State, now_ms: i64) -> Self {
+    fn new(state: &'a State, now_ms: i64, late_settings: &'a mut LateSettings) -> Self {
         Self {
             state,
             panes: state.all_panes().map(|pane| (pane.pane_id, pane)).collect(),
             now_ms,
             commands: Vec::new(),
             displaced: BTreeSet::new(),
-            late_settings: BTreeMap::new(),
+            late_settings,
         }
     }
 
@@ -330,7 +333,8 @@ impl Runs {
             })
             .collect();
         let mut errors = Vec::new();
-        let mut update = Update::new(state, now_ms);
+        let mut late_settings = LateSettings::new();
+        let mut update = Update::new(state, now_ms, &mut late_settings);
         self.observe_published(&update);
         for events in std::mem::take(&mut self.replaced) {
             self.record_replaced(&events, &mut update, backend, &mut errors);
