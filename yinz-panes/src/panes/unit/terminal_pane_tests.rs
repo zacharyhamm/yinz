@@ -5300,3 +5300,59 @@ fn whoever_waits_for_a_pane_learns_how_its_last_run_ended() {
     assert_eq!(status_after(true, false), None, "closed during the rerun");
     assert_eq!(status_after(true, true), None, "rerun ended by a signal");
 }
+
+#[test]
+fn theme_paused_end_preserves_shell_escape_held_by_interceptor() {
+    use JobMarker::*;
+    let output = [
+        theme_marker("job", Start),
+        b"AGENT\x1b[31".to_vec(),
+        theme_marker("job", Pause),
+        b"\x1b".to_vec(),
+        theme_marker("job", End),
+        b"[38;5;42mTEXT".to_vec(),
+    ]
+    .concat();
+    for size in [1, 3, 7, output.len()] {
+        let mut pane = make_pane_for_ingest();
+        let queued: Vec<_> = output.chunks(size).map(<[u8]>::to_vec).collect();
+        assert_eq!(pane.full_dump(&queued, false).text.trim(), "AGENTTEXT");
+        for chunk in queued {
+            pane.handle_pty_bytes(chunk);
+        }
+        assert_eq!(pane.grid.dump_screen(false).trim(), "AGENTTEXT");
+        assert_eq!(
+            pane.grid.get_character_at(5, 0).unwrap().styles.foreground,
+            Some(crate::panes::AnsiCode::ColorIndex(42))
+        );
+    }
+}
+
+#[test]
+fn theme_paused_color_queries_continue_in_background_or_foreground() {
+    use JobMarker::*;
+    for (code, terminator) in [("10", "\x07"), ("11", "\x1b\\")] {
+        for resume in [false, true] {
+            let mut pane = make_pane_for_ingest();
+            let mut queued = vec![
+                theme_marker("job", Start),
+                format!("AGENT\x1b]{code};").into_bytes(),
+                theme_marker("job", Pause),
+            ];
+            if resume {
+                queued.push(theme_marker("job", Start));
+            }
+            queued.extend(format!("?{terminator}DONE").bytes().map(|b| vec![b]));
+            queued.push(theme_marker("job", End));
+            assert_eq!(pane.full_dump(&queued, false).text.trim(), "AGENTDONE");
+            for chunk in queued {
+                pane.handle_pty_bytes(chunk);
+            }
+            assert_eq!(pane.grid.dump_screen(false).trim(), "AGENTDONE");
+            let replies = pane.drain_messages_to_pty();
+            assert_eq!(replies.len(), 1);
+            assert!(replies[0].starts_with(format!("\x1b]{code};rgb:").as_bytes()));
+            assert!(replies[0].ends_with(terminator.as_bytes()));
+        }
+    }
+}

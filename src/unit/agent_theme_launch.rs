@@ -725,12 +725,12 @@ printf 'IGNORED_INT'
 
 #[test]
 fn local_theme_repaints_while_idle_and_keeps_split_csi_intact_through_dedicated_stop() {
-    for legacy in [false, true] {
-        check_local_theme_delivery(legacy);
-    }
+    check_local_theme_delivery(false, false);
+    check_local_theme_delivery(true, false);
+    check_local_theme_delivery(false, true);
 }
 
-fn check_local_theme_delivery(legacy: bool) {
+fn check_local_theme_delivery(legacy: bool, listener_failed: bool) {
     use nix::poll::{poll, PollFd, PollFlags};
     use std::os::fd::AsFd;
     use std::sync::Arc;
@@ -761,6 +761,10 @@ printf '5;42mTEXT'
     nix::sys::termios::tcsetattr(&pty.slave, nix::sys::termios::SetArg::TCSANOW, &attrs).unwrap();
     let mut master = std::fs::File::from(pty.master);
     let mut command = provider_command(root.path(), &executable, "claude");
+    if listener_failed {
+        // The new session leader has a supervisor PID but no named socket.
+        command.env("YINZ_AGENT_THEME_HOST_PID", std::process::id().to_string());
+    }
     if legacy {
         // A v2 supervisor accepts a start and cannot return a resolution.
         command.env("YINZ_AGENT_THEME_REF", "abcdef012345");
@@ -825,7 +829,10 @@ printf '5;42mTEXT'
     let stdout = String::from_utf8_lossy(&bytes);
     assert!(stdout.contains("\x1b[38;5;42mTEXT\x1b]777;"), "{stdout}");
     assert_eq!(events(&bytes).len(), 2);
-    assert_eq!(stdout.contains("yinz-agent-theme-resolved;"), !legacy);
+    assert_eq!(
+        stdout.contains("yinz-agent-theme-resolved;"),
+        !legacy && !listener_failed
+    );
     assert!(std::fs::read_dir(paths.socket_dir().join("pty"))
         .unwrap()
         .next()

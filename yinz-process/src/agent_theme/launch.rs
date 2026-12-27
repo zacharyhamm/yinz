@@ -54,12 +54,13 @@ impl LaunchGuard {
             let host_pid = std::env::var("YINZ_AGENT_THEME_HOST_PID")
                 .ok()
                 .and_then(|pid| pid.parse::<i32>().ok());
-            let current_host = socket.is_some() && host_pid == Some(sid);
+            let current_host = host_pid == Some(sid);
             // login_tty makes a dedicated command its own session leader.
             // With job control, the supervisor is its parent and session leader.
             let dedicated =
                 unsafe { sid == libc::getpid() || (current_host && sid == libc::getppid()) };
-            let local = !current_host && !matches!(context.target, ExecutionTarget::Remote);
+            let local = (socket.is_none() || !current_host)
+                && !matches!(context.target, ExecutionTarget::Remote);
             let id = uuid::Uuid::new_v4();
             let pending = AgentThemeEvent {
                 version: EVENT_VERSION,
@@ -97,7 +98,9 @@ impl LaunchGuard {
                     .map_err(|error| log::warn!("{error:#}"))
                     .ok()
                     .flatten();
-                    let _ = done.send(reply);
+                    // A supervisor without a listener uses the private file
+                    // alone. Only unsupervised PTYs permit an exit OSC.
+                    let _ = done.send(reply.filter(|_| host_pid.is_none()));
                 })
                 .inspect_err(|_| emit("yinz-agent-theme", &end).non_fatal())
                 .context("start agent palette worker")?;

@@ -115,6 +115,7 @@ pub struct RemoteConn {
     unread: Mutex<Vec<u8>>,
     status: Mutex<RemoteStatus>,
     theme_changed: AtomicBool,
+    theme_replies: Mutex<crate::pty_host::ThemeReplies>,
     // The reader may already have consumed the start marker when the
     // subscription is lost. Keep the latest request outside the socket queue.
     pending_theme: Mutex<Option<AgentThemeEvent>>,
@@ -178,6 +179,7 @@ impl RemoteConn {
             unread: Mutex::new(Vec::new()),
             status: Mutex::new(RemoteStatus::default()),
             theme_changed: AtomicBool::new(false),
+            theme_replies: Mutex::default(),
             pending_theme: Mutex::default(),
             child_exit: Mutex::new(None),
             git_probe: Mutex::new(None),
@@ -676,12 +678,19 @@ impl RemoteConn {
         }
     }
 
+    pub(super) fn queue_theme_reply(&self, reply: yinz_types::agent::theme::AgentThemeLaunch) {
+        if let Ok(mut replies) = self.theme_replies.lock() {
+            replies.remember(reply);
+        }
+    }
+
     pub fn take_theme_change(
         &self,
     ) -> Option<Option<yinz_types::agent::theme::DetectedAgentTheme>> {
         self.theme_changed
             .swap(false, Ordering::AcqRel)
             .then(|| self.status().detected_theme)
+            .or_else(|| self.theme_replies.lock().ok()?.take().map(Some))
     }
 
     pub fn status(&self) -> RemoteStatus {

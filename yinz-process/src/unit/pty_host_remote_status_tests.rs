@@ -155,8 +155,9 @@ fn a_probe_becomes_the_report_it_claims_to() {
         shell_argv: Some(vec!["/bin/zsh".to_owned()]),
         foreground_argv: Some(vec!["claude".to_owned()]),
     };
-    match probe.into_report() {
+    match probe.into_report(None) {
         BrokerToServerMsg::StatusReport {
+            resolved_theme: None,
             detected_theme: None,
             child_group_terminated,
             cwd,

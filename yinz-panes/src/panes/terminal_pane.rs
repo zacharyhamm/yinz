@@ -2562,7 +2562,7 @@ impl TerminalPane {
         if !bytes.is_empty()
             && self
                 .parser_boundary
-                .abandon_paused_osc(&mut self.vte_parser)
+                .abandon_paused_osc(&mut self.vte_parser, bytes)
         {
             self.web_terminal = None;
         }

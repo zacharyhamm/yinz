@@ -133,6 +133,7 @@ impl Marker<'_> {
                 && grid.agent_theme.launch.is_none()
                 && (!boundary.is_ground() || !interceptor.is_in_ground_state())
             {
+                boundary.paused_interceptor = !interceptor.is_in_ground_state();
                 boundary.paused_launch = grid
                     .agent_theme
                     .paused
@@ -147,7 +148,7 @@ impl Marker<'_> {
         if event.snapshot.is_some() {
             // A different job cannot continue the suspended job's title.
             let same_job = boundary.paused_launch.as_ref() == Some(&event.launch_id);
-            let refresh = !same_job && boundary.abandon_paused_osc(parser);
+            let refresh = !same_job && boundary.abandon_paused_osc(parser, &[]);
             boundary.paused_launch = None;
             grid.apply_agent_theme_event(event);
             return refresh;
@@ -159,6 +160,7 @@ impl Marker<'_> {
             .map(|a| &a.launch_id)
             .or(boundary.paused_launch.as_ref())
             == Some(&event.launch_id);
+        let paused_end = grid.agent_theme.launch.is_none();
         grid.apply_agent_theme_event(event);
         if !owns_input {
             return false;
@@ -167,7 +169,11 @@ impl Marker<'_> {
         // A terminator would execute a partial OSC (e.g. clipboard access)
         // or dispatch a truncated DCS payload. Discard the unfinished input.
         *parser = vte::Parser::new();
-        interceptor.reset();
+        // An ESC held back by the interceptor since the pause belongs
+        // to the next command. VTE has not seen it yet.
+        if !paused_end || boundary.paused_interceptor {
+            interceptor.reset();
+        }
         grid.ui_component_bytes = None;
         grid.nested_frame_bytes = None;
         grid.xtgettcap_bytes = None;

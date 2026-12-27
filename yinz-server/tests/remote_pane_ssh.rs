@@ -3095,16 +3095,18 @@ read -r finish
     let start = parse(&output).remove(0);
     assert!(start.snapshot.as_ref().unwrap().is_detection_pending());
     pane.conn.retain_agent_theme(start.clone()).unwrap();
-    let status = pane.wait_for_status("resolved remote palette", |status| {
-        status.detected_theme.as_ref().is_some_and(|state| {
-            state.launch_id == start.launch_id
-                && state
-                    .snapshot
-                    .as_ref()
-                    .is_some_and(|s| !s.is_detection_pending())
-        })
+    let mut resolved = None;
+    wait_for_remote("resolved remote palette", || {
+        resolved = pane
+            .conn
+            .take_theme_change()
+            .flatten()
+            .filter(|state| state.launch_id == start.launch_id)
+            .and_then(|state| state.snapshot)
+            .filter(|snapshot| !snapshot.is_detection_pending());
+        resolved.is_some()
     });
-    let snapshot = status.detected_theme.unwrap().snapshot.unwrap();
+    let snapshot = resolved.unwrap();
     pane.send_line("next");
     pane.wait_for_output("SHELL_BETWEEN");
     pane.send_line("finish");

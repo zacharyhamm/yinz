@@ -6,6 +6,11 @@ pub struct ParserBoundary {
     utf8: Vec<u8>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) paused_launch: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) paused_interceptor: bool,
+    // Only enough to recognize OSC 10/11 queries across reads and migration.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    osc_prefix: Vec<u8>,
 }
 
 #[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
@@ -29,10 +34,29 @@ impl ParserBoundary {
         matches!(self.state, State::Ground) && self.utf8.is_empty()
     }
 
+    /// A background job can continue a query without a resume marker. Match
+    /// only a query (possibly still fragmented), never a set or a title.
+    fn continues_color_query(&self, bytes: &[u8]) -> bool {
+        [b"10;?".as_slice(), b"11;?", b"10;?;?"]
+            .iter()
+            .any(|query| {
+                let Some(rest) = query.strip_prefix(self.osc_prefix.as_slice()) else {
+                    return false;
+                };
+                rest.starts_with(bytes)
+                    || bytes
+                        .strip_prefix(rest)
+                        .is_some_and(|tail| tail.starts_with(b"\x07") || tail.starts_with(b"\x1b"))
+            })
+    }
+
     /// An immediate resume can finish an OSC. Intervening shell output
     /// must not become title or clipboard data, even before the job exits.
-    pub fn abandon_paused_osc(&mut self, parser: &mut vte::Parser) -> bool {
-        if self.paused_launch.is_some() && matches!(self.state, State::Osc) {
+    pub fn abandon_paused_osc(&mut self, parser: &mut vte::Parser, next: &[u8]) -> bool {
+        if self.paused_launch.is_some()
+            && matches!(self.state, State::Osc)
+            && (next.is_empty() || !self.continues_color_query(next))
+        {
             *self = Self::default();
             *parser = vte::Parser::new();
             return true;
@@ -76,10 +100,12 @@ impl ParserBoundary {
             return;
         }
         if byte == 0x1b {
+            self.osc_prefix.clear();
             self.state = State::Escape;
             return;
         }
         if matches!(byte, 0x18 | 0x1a) {
+            self.osc_prefix.clear();
             self.state = State::Ground;
             return;
         }
@@ -92,7 +118,10 @@ impl ParserBoundary {
             },
             State::Escape => match byte {
                 b'[' => State::Csi,
-                b']' => State::Osc,
+                b']' => {
+                    self.osc_prefix.clear();
+                    State::Osc
+                },
                 b'P' => State::DcsEntry,
                 b'X' | b'^' | b'_' => State::String,
                 0x20..=0x2f => State::EscapeIntermediate,
@@ -107,8 +136,17 @@ impl ParserBoundary {
                 0x40..=0x7e => State::Ground,
                 _ => State::Csi,
             },
-            State::Osc if byte == 7 => State::Ground,
-            State::Osc => State::Osc,
+            State::Osc if byte == 7 => {
+                self.osc_prefix.clear();
+                State::Ground
+            },
+            State::Osc => {
+                // One byte longer than the longest recognized query.
+                if self.osc_prefix.len() < 7 {
+                    self.osc_prefix.push(byte);
+                }
+                State::Osc
+            },
             State::DcsEntry => match byte {
                 0x20..=0x2f => State::DcsIntermediate,
                 0x30..=0x3f => State::DcsParam,

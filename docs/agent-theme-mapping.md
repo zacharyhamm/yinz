@@ -41,13 +41,20 @@ Start/end events carry protocol version 1 and a unique launch ID. Duplicate star
 are idempotent. A stale end or palette reply cannot replace a newer launch.
 Supervised panes request the resolved palette over the control channel after
 processing the start marker, keeping the reply separate from the application's
-terminal byte stream. Remote panes renew outstanding requests on reconnect.
+terminal byte stream. If the pane is scrolled up, parsing may wait until
+the user returns to the bottom. The supervisor keeps the last 16 completed
+palettes for delayed requests. A matching reply can repaint retained cells
+without giving the ended job ownership of new output. Remote panes renew
+outstanding requests on reconnect and receive managed replies separately
+from foreground detection.
 Each server opts in to palette replies when it spawns or attaches to a
 supervisor. Older servers can still send terminal color samples safely. The
 launcher never waits for a supervisor acknowledgement on exit.
 
 In-process panes and local shells kept across an update from an older
 supervisor use a private, temporary palette file under the socket directory.
+A local supervisor that cannot bind its named socket also uses this file
+for live delivery and keeps completed palettes out of the terminal stream.
 The updated server reads it only for the launch ID in the start marker. This
 allows an idle editor to repaint without a write to its terminal. The
 launcher removes the file on exit. If the runtime directory is inaccessible,
@@ -62,7 +69,8 @@ leaves shell text unchanged. Yinz keeps the 16 most recently suspended
 jobs ready to resume with their original palettes. Older rows keep their
 colors even when a job leaves this list. The pane reads ownership markers
 separately from application bytes, so foregrounding a running job in the
-middle of a color command leaves that command intact. A dedicated command
+middle of a color command leaves that command intact. A background job
+can finish an OSC 10 or 11 color query immediately after a stop. A dedicated command
 pane keeps ownership across a stop and resumes with Enter.
 A matching end or pane teardown clears active metadata. Remote palette observation and retention use
 broker protocol version 9, requiring matching local and remote Yinz versions.

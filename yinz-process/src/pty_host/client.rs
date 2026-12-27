@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use yinz_types::agent::theme::{AgentThemeLaunch, DetectedAgentTheme};
 
-type ResolvedTheme = Arc<Mutex<Option<AgentThemeLaunch>>>;
+type ResolvedTheme = Arc<Mutex<super::ThemeReplies>>;
 use std::time::{Duration, Instant};
 use yinz_types::internal_ids::ProcessId;
 use yinz_types::internal_ids::SessionName;
@@ -193,12 +193,11 @@ impl PtyHostHandle {
 
 impl PtyHostHandle {
     pub fn take_resolved_theme(&self) -> Option<DetectedAgentTheme> {
-        let launch = self.resolved_theme.lock().ok()?.take()?;
-        Some(DetectedAgentTheme {
-            launch_id: launch.launch_id,
-            provider: launch.snapshot.provider.clone(),
-            snapshot: Some(launch.snapshot),
-        })
+        self.resolved_theme.lock().ok()?.take()
+    }
+
+    pub(super) fn take_resolved_launch(&self) -> Option<AgentThemeLaunch> {
+        self.resolved_theme.lock().ok()?.take_launch()
     }
 
     /// Enrich the active launch without starting or ending a launch. The
@@ -785,7 +784,7 @@ fn spawn_reader_thread(
                     },
                     Ok(Some(HostToServerMsg::ResolvedAgentTheme(launch))) => {
                         if let Ok(mut slot) = resolved_theme.lock() {
-                            *slot = Some(launch);
+                            slot.remember(launch);
                         }
                     },
                     Ok(Some(HostToServerMsg::ChildStopped { .. })) => {

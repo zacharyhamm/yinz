@@ -1750,3 +1750,44 @@ fn paused_theme_keeps_its_own_rows_and_samples_across_both_warp_formats() {
         );
     }
 }
+
+#[test]
+fn deferred_managed_theme_reply_only_repaints_matching_retained_rows() {
+    let mut grid = create_grid_with_content("");
+    grid.update_theme(style().colors);
+    // The scrollback drain parses both markers before the first reply.
+    let start = |grid: &mut Grid, id| event(grid, id, Some(AgentThemeSnapshot::pending("claude")));
+    feed_bytes(&mut grid, b"\x1b[32m");
+    start(&mut grid, "first");
+    feed_bytes(&mut grid, b"A");
+    event(&mut grid, "first", None);
+    feed_bytes(&mut grid, b"S");
+    start(&mut grid, "second");
+    feed_bytes(&mut grid, b"B");
+    event(&mut grid, "second", None);
+    let updates = grid.take_pending_agent_theme_updates();
+    assert_eq!(updates.len(), 4);
+    let reply = |id: &str, provider: &str, role| {
+        Some(DetectedAgentTheme {
+            launch_id: id.to_owned(),
+            provider: provider.to_owned(),
+            snapshot: Some(source(provider, role)),
+        })
+    };
+    grid.update_detected_agent_theme(reply("first", "codex", Role::Error));
+    assert_eq!(painted(&mut grid)[0].1, GREEN);
+    grid.update_detected_agent_theme(reply("first", "claude", Role::Success));
+    assert!(grid.agent_theme.launch.is_none());
+    start(&mut grid, "third");
+    feed_bytes(&mut grid, b"C");
+    grid.take_pending_agent_theme_updates();
+    grid.update_detected_agent_theme(reply("second", "claude", Role::Error));
+    grid.update_detected_agent_theme(reply("first", "claude", Role::Error));
+    assert_eq!(grid.agent_theme.launch.as_ref().unwrap().launch_id, "third");
+    assert!(grid.take_pending_agent_theme_updates().is_empty());
+    let cells = painted(&mut grid);
+    assert_eq!(cells[0].1, SUCCESS);
+    assert_eq!(cells[1].1, GREEN);
+    assert_eq!(cells[2].1, ERROR);
+    assert_eq!(cells[3].1, GREEN);
+}

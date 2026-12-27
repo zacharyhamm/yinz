@@ -326,8 +326,8 @@ pub fn serve(mut control: UnixStream, config: ServeConfig) -> Result<()> {
     };
 
     let host_id = protocol::new_host_id();
-    // A bind failure is not fatal: the named socket only powers `pty-host
-    // list|kill` and, later, re-attach. Pane creation must not depend on it.
+    // A bind failure is not fatal: pane creation can proceed without CLI
+    // access, re-attachment or named palette delivery.
     let listener = match bind_listener(&sockets, &host_id) {
         Ok(listener) => Some(listener),
         Err(e) => {
@@ -393,6 +393,7 @@ pub fn serve(mut control: UnixStream, config: ServeConfig) -> Result<()> {
     let mut ctx = HostContext {
         theme_replies,
         paused_themes: BTreeMap::new(),
+        completed_themes: Default::default(),
         early_colors: VecDeque::new(),
         requested_theme: None,
         previous_sessions: Some(vec![]),
@@ -422,7 +423,10 @@ pub fn serve(mut control: UnixStream, config: ServeConfig) -> Result<()> {
     ctx.cmd.agent_theme = None;
     ctx.cmd.project_directory = project_directory;
     let mut env = env;
-    env.push(("YINZ_AGENT_THEME_REF".into(), ctx.host_id.to_string()));
+    env.retain(|(name, _)| name != "YINZ_AGENT_THEME_REF");
+    if listener.is_some() {
+        env.push(("YINZ_AGENT_THEME_REF".into(), ctx.host_id.to_string()));
+    }
     env.push((
         "YINZ_AGENT_THEME_HOST_PID".into(),
         std::process::id().to_string(),
@@ -486,6 +490,8 @@ struct EarlyColor {
 struct HostContext {
     theme_replies: bool,
     paused_themes: BTreeMap<String, AgentThemeLaunch>,
+    // A scrolled pane may subscribe only after the launcher has exited.
+    completed_themes: super::ThemeReplies,
     early_colors: VecDeque<EarlyColor>,
     requested_theme: Option<String>,
     previous_sessions: Option<Vec<SessionName>>,
@@ -548,8 +554,13 @@ impl HostContext {
     // The terminal's pending marker and the launcher's result travel on different
     // channels. Whichever arrives last completes the request, exactly once.
     fn reply_to_theme_request(&mut self, control: &mut UnixStream) -> Result<()> {
-        if let Some(active) = &self.cmd.agent_theme
-            && self.requested_theme.as_ref() == Some(&active.launch_id)
+        if let Some(id) = &self.requested_theme
+            && let Some(active) = self
+                .cmd
+                .agent_theme
+                .as_ref()
+                .filter(|launch| &launch.launch_id == id)
+                .or_else(|| self.completed_themes.get(id))
             && !active.snapshot.is_detection_pending()
         {
             self.requested_theme = None;
@@ -1091,7 +1102,16 @@ fn serve_cli_connection(
                     false
                 });
                 let previous = ctx.paused_themes.remove(&event.launch_id);
-                if let (Some(launch), Some(_)) = (previous, &event.snapshot) {
+                if event.snapshot.is_none() {
+                    let ended = previous.or_else(|| {
+                        ctx.cmd
+                            .agent_theme
+                            .take_if(|a| a.launch_id == event.launch_id)
+                    });
+                    if let Some(launch) = ended.filter(|a| !a.snapshot.is_detection_pending()) {
+                        ctx.completed_themes.remember(launch);
+                    }
+                } else if let Some(launch) = previous {
                     ctx.cmd.agent_theme = Some(launch);
                 } else {
                     event.apply(&mut ctx.cmd.agent_theme);
@@ -1537,6 +1557,7 @@ fn start_session(
     command.env_remove(crate::pty_host::remote::broker::PANE_TOKEN_ENV);
     // A new pane has no inline hooks unless its own launch explicitly supplies them.
     command.env_remove("YINZ_CLAUDE_INLINE_HOOKS");
+    command.env_remove("YINZ_AGENT_THEME_REF");
     for (name, value) in child_env.vars {
         command.env(name, value);
     }

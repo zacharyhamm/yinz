@@ -339,6 +339,9 @@ pub enum BrokerToServerMsg {
     /// the local server would otherwise get from `sysinfo` and `tcgetpgrp`, and
     /// cannot, because the process is not local.
     StatusReport {
+        /// A one-shot supervisor reply, independent of the sampled foreground.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resolved_theme: Option<Box<yinz_types::agent::theme::AgentThemeLaunch>>,
         #[serde(default)]
         detected_theme: Option<yinz_types::agent::theme::DetectedAgentTheme>,
         /// Absent on older brokers; only true verifies cancellation.

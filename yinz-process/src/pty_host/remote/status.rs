@@ -33,8 +33,12 @@ pub struct Probe {
 }
 
 impl Probe {
-    pub fn into_report(self) -> BrokerToServerMsg {
+    pub fn into_report(
+        self,
+        reply: Option<yinz_types::agent::theme::AgentThemeLaunch>,
+    ) -> BrokerToServerMsg {
         BrokerToServerMsg::StatusReport {
+            resolved_theme: reply.map(Box::new),
             detected_theme: self.detected_theme,
             child_group_terminated: self.child_group_terminated,
             cwd: self.cwd,

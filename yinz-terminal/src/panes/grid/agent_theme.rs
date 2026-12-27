@@ -4,6 +4,7 @@
 //! The tracker only keeps the palettes. Its methods return whether the grid must repaint; the
 //! grid then marks its lines, completed text and render flag itself.
 
+use std::collections::VecDeque;
 use std::rc::{Rc, Weak};
 
 use yinz_types::agent::theme::*;
@@ -24,6 +25,9 @@ pub(super) struct AgentThemeTracker {
     pub(super) launch: Option<AgentThemeLaunch>,
     // Retain ownership of pre-stop cells, without giving it to shell output.
     pub(super) paused: Vec<(AgentThemeLaunch, Rc<SourcePalette>)>,
+    // Only retained cells keep these pending palettes alive. A matching
+    // supervisor reply can fill them without restoring launch ownership.
+    ended_pending: VecDeque<(String, Weak<SourcePalette>)>,
     /// The launch id of the latest detection report, kept even while a managed launch takes
     /// precedence, so a late report cannot revive a run that was superseded.
     pub(super) detected_interval: Option<String>,
@@ -40,6 +44,7 @@ impl AgentThemeTracker {
             palettes: vec![],
             launch: None,
             paused: vec![],
+            ended_pending: VecDeque::new(),
             detected_interval: None,
             pending_updates: vec![],
             history_replay: None,
@@ -54,6 +59,14 @@ impl AgentThemeTracker {
             self.paused.push((launch, self.active.clone()));
             self.install_palette(None, style);
         }
+    }
+
+    fn remember_ended(&mut self, id: &str, palette: Weak<SourcePalette>) {
+        // Match the supervisor's completed-reply window.
+        if self.ended_pending.len() == 16 {
+            self.ended_pending.pop_front();
+        }
+        self.ended_pending.push_back((id.to_owned(), palette));
     }
 
     /// Start and end travel in the byte stream. Only the first matching resolution
@@ -73,7 +86,10 @@ impl AgentThemeTracker {
                 .iter()
                 .position(|(a, _)| a.launch_id == event.launch_id)
         {
-            self.paused.remove(index);
+            let (launch, palette) = self.paused.remove(index);
+            if launch.snapshot.is_detection_pending() {
+                self.remember_ended(&event.launch_id, Rc::downgrade(&palette));
+            }
             self.pending_updates.push(event);
             return false;
         }
@@ -86,6 +102,9 @@ impl AgentThemeTracker {
                     .snapshot()
                     .is_some_and(|s| s.is_detection_pending())
             {
+                if event.snapshot.is_none() {
+                    self.remember_ended(&launch_id, Rc::downgrade(&self.active));
+                }
                 self.pending_updates.push(AgentThemeEvent {
                     version: EVENT_VERSION,
                     launch_id,
@@ -125,6 +144,12 @@ impl AgentThemeTracker {
     }
 
     fn resolve_pending(&mut self, id: &str, snapshot: AgentThemeSnapshot, style: Style) -> bool {
+        let matches_pending = |pending: &AgentThemeSnapshot| {
+            pending.is_detection_pending()
+                && !snapshot.is_detection_pending()
+                && pending.provider == snapshot.provider
+                && pending.version == snapshot.version
+        };
         let (launch, palette) = if let Some(launch) = &mut self.launch
             && launch.launch_id == id
         {
@@ -134,13 +159,21 @@ impl AgentThemeTracker {
         {
             (launch, &*palette)
         } else {
-            return false;
+            let Some(index) = self.ended_pending.iter().position(|(ended, _)| ended == id) else {
+                return false;
+            };
+            let Some(palette) = self.ended_pending[index].1.upgrade() else {
+                self.ended_pending.remove(index);
+                return false;
+            };
+            if !palette.snapshot().as_deref().is_some_and(matches_pending) {
+                return false;
+            }
+            self.ended_pending.remove(index);
+            palette.resolve(snapshot, style);
+            return true;
         };
-        if !launch.snapshot.is_detection_pending()
-            || snapshot.is_detection_pending()
-            || snapshot.version != launch.snapshot.version
-            || snapshot.provider != launch.snapshot.provider
-        {
+        if !matches_pending(&launch.snapshot) {
             return false;
         }
         palette.resolve(snapshot, style);
@@ -241,6 +274,7 @@ impl AgentThemeTracker {
     pub(super) fn begin_run(&mut self, style: Style) {
         self.detected_interval = None;
         self.paused.clear();
+        self.ended_pending.clear();
         self.launch = None;
         self.install_palette(None, style);
     }

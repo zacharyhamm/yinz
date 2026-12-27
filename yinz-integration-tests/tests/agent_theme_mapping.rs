@@ -367,25 +367,47 @@ fn codex_composer_and_footer_repaint_on_theme_switch_preview_cancel_and_typing()
 
 #[test]
 fn manually_started_agent_palette_resolves_and_ends_without_pty_activity() {
-    check_late_palette(false);
+    check_late_palette(Launch::Direct);
 }
 
 #[test]
 fn managed_palette_repaints_early_output_without_pty_activity() {
-    check_late_palette(true);
+    check_late_palette(Launch::Managed);
 }
 
-fn check_late_palette(managed: bool) {
+#[test]
+fn scrolled_managed_theme_repaints_after_queued_end() {
+    check_late_palette(Launch::Scrolled);
+}
+
+enum Launch {
+    Direct,
+    Managed,
+    Scrolled,
+}
+
+fn check_late_palette(launch: Launch) {
+    let managed = !matches!(launch, Launch::Direct);
+    let scrolled = matches!(launch, Launch::Scrolled);
     let yinz = TestRunner::new(TERMINAL_SIZE)
         .with_config(
             "load_plugins clear-defaults=true {}\npane_animations false\ntheme \"nightfox\"",
         )
         .start();
     let pane = yinz.expect_pty_spawn();
+    if scrolled {
+        pane.output("previous output\r\n".repeat(60).as_bytes());
+    }
     pane.output(b"\x1b[38;2;18;52;86mSHELL-BEFORE\x1b[0m\r\n");
     yinz.wait_until("shell output is visible", |grid| {
         foreground(grid, "SHELL-BEFORE") == Some(AnsiCode::RgbCode((18, 52, 86)))
     });
+    if scrolled {
+        assert_eq!(yinz.run_actions_reporting(vec![Action::PageScrollUp]).0, 0);
+        yinz.wait_until("reading earlier output", |grid| {
+            grid.contains("previous output") && !grid.contains("SHELL-BEFORE")
+        });
+    }
     let launch_id = if managed {
         "managed"
     } else {
@@ -413,6 +435,37 @@ fn check_late_palette(managed: bool) {
         pane.set_detected_theme(Some(pending.clone()));
     }
     pane.output(b"\x1b[38;2;18;52;86mMANUAL-COLOR\x1b[0m\r\n");
+    if scrolled {
+        mark(None);
+        pane.output(b"\x1b[38;2;18;52;86mPROMPT\x1b[0m\r\n");
+        // A full dump includes unparsed bytes. Wait for the whole command
+        // to reach the scroll queue before asking the screen to drain it.
+        let deadline = std::time::Instant::now() + yinz_test_support::default_timeout();
+        loop {
+            let (code, dump) =
+                yinz.run_cli_action_reporting(yinz_cli::args::CliAction::DumpScreen {
+                    path: None,
+                    full: true,
+                    pane_id: Some(format!("terminal_{}", pane.terminal_id())),
+                    ansi: false,
+                });
+            assert_eq!(code, 0, "{dump}");
+            if dump.contains("PROMPT") {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "missing queued prompt: {dump}"
+            );
+        }
+        assert_eq!(
+            yinz.run_actions_reporting(vec![Action::ScrollToBottom]).0,
+            0
+        );
+        yinz.wait_until("queued end and shell prompt parsed", |grid| {
+            foreground(grid, "PROMPT") == Some(AnsiCode::RgbCode((18, 52, 86)))
+        });
+    }
     yinz.wait_until(
         "pending agent output is visible in original colors",
         |grid| foreground(grid, "MANUAL-COLOR") == Some(AnsiCode::RgbCode((18, 52, 86))),
@@ -434,10 +487,16 @@ fn check_late_palette(managed: bool) {
             target: Some(Role::Success.into()),
         }],
     };
-    pane.set_detected_theme(Some(DetectedAgentTheme {
+    let reply = Some(DetectedAgentTheme {
         snapshot: Some(snapshot),
         ..pending
-    }));
+    });
+    if scrolled {
+        // Historical replies repaint cells without reporting a live launch.
+        pane.publish_detected_theme(reply);
+    } else {
+        pane.set_detected_theme(reply);
+    }
     yinz.wait_until(
         "resolved palette repaints existing agent output without new bytes",
         |grid| {
@@ -445,12 +504,10 @@ fn check_late_palette(managed: bool) {
                 && foreground(grid, "SHELL-BEFORE") == Some(AnsiCode::RgbCode((18, 52, 86)))
         },
     );
-    if managed {
-        // The launcher owns the end marker. The grid only reports the end
-        // back to the supervisor for manually detected intervals.
-        mark(None);
-    } else {
-        pane.set_detected_theme(None);
+    match launch {
+        Launch::Direct => pane.set_detected_theme(None),
+        Launch::Managed => mark(None),
+        Launch::Scrolled => {},
     }
     pane.output(b"\x1b[38;2;18;52;86mSHELL-AFTER\x1b[0m\r\n");
     yinz.wait_until("shell output is no longer mapped", |grid| {

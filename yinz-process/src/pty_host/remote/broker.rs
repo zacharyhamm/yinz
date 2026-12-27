@@ -821,7 +821,7 @@ fn catch_up_and_attach(
         .lock()
         .ok()
         .and_then(|state| state.clone());
-    send(wire, &probe.into_report())?;
+    send(wire, &probe.into_report(None))?;
     // The project a pane belongs to is discovered once, on a cwd change that may
     // have happened long before this reconnect. Replaying it means the pane is
     // attributed straight away rather than at whatever point it next moves.
@@ -987,7 +987,6 @@ fn start_status_pump(session: Arc<PaneSession>) -> Result<()> {
             let mut detector = crate::agent_theme::detected::Detector::default();
             let mut git = GitProbePump::new(git_refresh_interval());
             let mut next_scan = std::time::Instant::now() + STATUS_INTERVAL;
-            let mut managed = None;
             loop {
                 thread::sleep(std::time::Duration::from_millis(100));
                 if session.is_terminated()
@@ -1008,20 +1007,10 @@ fn start_status_pump(session: Arc<PaneSession>) -> Result<()> {
                     next_scan = std::time::Instant::now() + STATUS_INTERVAL;
                 }
                 let mut probe = super::status::probe(session.master_fd(), session.child_pid);
-                // Preserve the supervisor's reply through a reconnect, until
-                // the foreground changes. Only a matching pending grid accepts it.
-                if let Some(reply) = reply {
-                    managed = Some((pid, reply));
-                }
-                if managed.as_ref().is_some_and(|(owner, _)| *owner != pid) {
-                    managed = None;
-                }
-                let detected =
+                // A queued reply may belong to a job that exited before this
+                // poll. Never attach it to the newly sampled process group.
+                probe.detected_theme =
                     detector.poll(Some(pid), crate::agent_theme::ExecutionTarget::Remote);
-                probe.detected_theme = managed
-                    .as_ref()
-                    .map(|(_, reply)| reply.clone())
-                    .or(detected);
                 if let Ok(mut state) = session.detected_theme.lock() {
                     // The server may have enriched this launch with terminal-color
                     // observations. A repeated resolver result cannot erase them.
@@ -1063,11 +1052,11 @@ fn start_status_pump(session: Arc<PaneSession>) -> Result<()> {
 
                 // Only on change: this is a keystroke-free pane's only traffic,
                 // and an idle agent should not keep an ssh channel busy.
-                if last.as_ref() == Some(&probe) {
+                if reply.is_none() && last.as_ref() == Some(&probe) {
                     continue;
                 }
                 if let Some((wire, generation)) = session.wire_and_generation()
-                    && send(&wire, &probe.clone().into_report()).is_err()
+                    && send(&wire, &probe.clone().into_report(reply)).is_err()
                 {
                     session.detach_if(generation);
                     continue;

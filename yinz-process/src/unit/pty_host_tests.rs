@@ -577,6 +577,7 @@ fn host_with_process_group(member_script: &str) -> (TestHost, PathBuf, GroupProc
     let mut ctx = HostContext {
         theme_replies: false,
         paused_themes: Default::default(),
+        completed_themes: Default::default(),
         early_colors: VecDeque::new(),
         requested_theme: None,
         previous_sessions: Some(vec![]),
@@ -1508,6 +1509,7 @@ fn failed_attach_preserves_owner_output_and_loss_count_for_retry() {
     let mut ctx = HostContext {
         theme_replies: false,
         paused_themes: Default::default(),
+        completed_themes: Default::default(),
         early_colors: VecDeque::new(),
         requested_theme: None,
         previous_sessions: Some(vec![]),
@@ -3890,4 +3892,62 @@ fn suspended_theme_survives_an_intervening_launch_and_resolution_in_either_order
         host.send(&ServerToHostMsg::Terminate);
         host.join();
     }
+}
+
+#[test]
+fn theme_supervisor_without_listener_advertises_no_named_route() {
+    let root = tempfile::tempdir().unwrap();
+    let sockets = root.path().join("s".repeat(110));
+    let (mut host, _, socket) = TestHost::start_in(sockets);
+    assert!(socket.is_none());
+    let (_, mut master) = host.spawn_with_env(
+        sh(r#"printf '%s:%s:%s:done\n' "${YINZ_AGENT_THEME_REF-unset}" "${YINZ_PANE_REF-unset}" "${YINZ_AGENT_THEME_HOST_PID-unset}"; read line"#),
+        None, None, None,
+        vec![("YINZ_AGENT_THEME_REF".into(), "abcdef012345".into())], false,
+    );
+    let output = read_until(&mut master, "done");
+    assert!(
+        output.contains(&format!("unset:unset:{}:done", std::process::id())),
+        "{output}"
+    );
+    host.send(&ServerToHostMsg::Terminate);
+    host.join();
+}
+
+#[test]
+fn managed_theme_subscribed_after_end_replies_without_reactivating() {
+    use yinz_types::agent::theme::*;
+    let (mut host, _, socket) = TestHost::start();
+    let socket = socket.unwrap();
+    let (_, _master) = host.spawn(sh("read line"));
+    let report = |msg| {
+        let mut stream = UnixStream::connect(&socket).unwrap();
+        stream.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+        write_msg(&mut stream, &msg).unwrap();
+        assert!(matches!(
+            read_msg::<HostToServerMsg, _>(&mut stream).unwrap(),
+            Some(HostToServerMsg::Status(_))
+        ));
+    };
+    let pending = AgentThemeEvent {
+        version: EVENT_VERSION,
+        launch_id: "buffered".into(),
+        snapshot: Some(AgentThemeSnapshot::pending("claude")),
+    };
+    report(ServerToHostMsg::AgentTheme(pending.clone()));
+    let mut resolved = pending.clone();
+    resolved.snapshot.as_mut().unwrap().availability = Availability::Available;
+    report(ServerToHostMsg::ResolveAgentTheme(resolved.clone()));
+    report(ServerToHostMsg::AgentTheme(AgentThemeEvent {
+        snapshot: None,
+        ..pending.clone()
+    }));
+    host.send(&ServerToHostMsg::AgentTheme(pending));
+    let HostToServerMsg::ResolvedAgentTheme(launch) = host.recv() else {
+        panic!("missing completed palette");
+    };
+    assert_eq!(launch.launch_id, resolved.launch_id);
+    assert_eq!(Some(launch.snapshot), resolved.snapshot);
+    host.send(&ServerToHostMsg::Terminate);
+    host.join();
 }

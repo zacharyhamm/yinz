@@ -841,23 +841,25 @@ impl FakePtyHandle {
         self.shared_ptys.write_output(self.terminal_id, bytes);
     }
 
-    /// Put a program in this pane's tty foreground, the way typing its name at a
-    /// shell prompt would — which is what agent detection reads.
-    ///
-    /// A byte of output goes with it, and has to: the server only re-reads a
-    /// pane's foreground command on a tick where that pane produced output
-    /// (`pane_activity_flags` in `Pty::update_and_report_cwds`), so a silent
-    /// change is a change nothing ever notices. The bytes are an SGR reset, which
-    /// the grid parses and draws nothing for.
     /// Set the execution-host palette observation independently of PTY activity.
-    pub fn set_detected_theme(&self, state: Option<yinz_types::agent::theme::DetectedAgentTheme>) {
-        let expected = state.clone();
+    pub fn publish_detected_theme(
+        &self,
+        state: Option<yinz_types::agent::theme::DetectedAgentTheme>,
+    ) {
         self.shared_ptys.mutate(|registry| {
             if let Some(pty) = registry.fake_pty_states.get_mut(&self.terminal_id) {
                 pty.detected_theme = state;
                 pty.retained_theme = None;
             }
         });
+    }
+
+    /// Active launches acknowledge the reply by retaining the learned palette.
+    pub fn set_detected_theme(
+        &self,
+        expected: Option<yinz_types::agent::theme::DetectedAgentTheme>,
+    ) {
+        self.publish_detected_theme(expected.clone());
         self.shared_ptys.wait_for(
             "detected palette reaches the grid and retention",
             |registry| {
@@ -879,6 +881,14 @@ impl FakePtyHandle {
         );
     }
 
+    /// Put a program in this pane's tty foreground, the way typing its name at a
+    /// shell prompt would — which is what agent detection reads.
+    ///
+    /// A byte of output goes with it, and has to: the server only re-reads a
+    /// pane's foreground command on a tick where that pane produced output
+    /// (`pane_activity_flags` in `Pty::update_and_report_cwds`), so a silent
+    /// change is a change nothing ever notices. The bytes are an SGR reset, which
+    /// the grid parses and draws nothing for.
     pub fn run_foreground(&self, command: &[&str]) {
         self.shared_ptys.set_foreground_command(
             self.terminal_id,

@@ -315,6 +315,7 @@ async fn a_status_report_updates_the_cache_without_disturbing_the_stream() {
     write_control(
         &mut framed,
         &BrokerToServerMsg::StatusReport {
+            resolved_theme: None,
             detected_theme: Some(yinz_types::agent::theme::DetectedAgentTheme {
                 launch_id: "detected:remote".into(),
                 provider: "claude".into(),
@@ -1174,4 +1175,45 @@ async fn managed_theme_subscription_survives_marker_delivery_and_transport_loss(
         conn.answer_ping().unwrap();
         assert_eq!(next(&mut peer), ServerToBrokerMsg::Pong);
     }
+}
+
+#[tokio::test]
+async fn queued_managed_theme_reply_cannot_mask_new_foreground() {
+    use crate::pty_host::remote::status::Probe;
+    use yinz_types::agent::theme::*;
+    let (mut reader, conn, mut peer) = reader_pair();
+    let mut palette = AgentThemeSnapshot::pending("claude");
+    palette.availability = Availability::Available;
+    let mut next = DetectedAgentTheme {
+        launch_id: "detected:next".into(),
+        provider: "claude".into(),
+        snapshot: None,
+    };
+    // The foreground has already changed when the broker polls the
+    // supervisor. The pending and resolved states must both reach the server.
+    for id in ["first", "second"] {
+        let reply = AgentThemeLaunch {
+            launch_id: id.into(),
+            snapshot: palette.clone(),
+        };
+        let probe = Probe {
+            detected_theme: Some(next.clone()),
+            ..Default::default()
+        };
+        let mut framed = Vec::new();
+        write_control(&mut framed, &probe.into_report(Some(reply))).unwrap();
+        write_output(&mut framed, b"B").unwrap();
+        send(&mut peer, &framed);
+        assert_eq!(read_to_string(&mut reader, 1).await, "B");
+        assert_eq!(conn.status().detected_theme, Some(next.clone()));
+        assert_eq!(conn.take_theme_change(), Some(Some(next.clone())));
+        next.snapshot = Some(palette.clone());
+    }
+    for id in ["first", "second"] {
+        let reply = conn.take_theme_change().flatten().unwrap();
+        assert_eq!(reply.launch_id, id);
+        assert_eq!(reply.snapshot.as_ref(), Some(&palette));
+    }
+    assert_eq!(conn.take_theme_change(), None);
+    assert_eq!(conn.status().detected_theme, Some(next));
 }

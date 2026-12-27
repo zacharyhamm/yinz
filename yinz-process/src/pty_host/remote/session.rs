@@ -668,10 +668,8 @@ impl PaneSession {
         self.git_probe.lock().ok().and_then(|p| p.clone())
     }
 
-    pub(super) fn take_resolved_theme(
-        &self,
-    ) -> Option<yinz_types::agent::theme::DetectedAgentTheme> {
-        self.handle.try_lock().ok()?.take_resolved_theme()
+    pub(super) fn take_resolved_theme(&self) -> Option<yinz_types::agent::theme::AgentThemeLaunch> {
+        self.handle.try_lock().ok()?.take_resolved_launch()
     }
 
     pub fn retain_agent_theme(

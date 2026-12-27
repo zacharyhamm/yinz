@@ -96,7 +96,7 @@ impl Grid {
         bytes: &[u8],
     ) {
         if !bytes.is_empty() {
-            boundary.abandon_paused_osc(parser);
+            boundary.abandon_paused_osc(parser, bytes);
         }
         // A query stops a pane until its answer comes, but the answer goes
         // to the program and changes nothing here.

@@ -23,7 +23,40 @@ pub mod remote;
 pub mod terminal;
 
 pub use host::{run_pty_host, serve, ServeConfig};
+use yinz_types::agent::theme::{AgentThemeLaunch, DetectedAgentTheme};
 use yinz_types::internal_ids::ProcessId;
+
+/// Several completed launches can become visible in one scrollback drain.
+/// Bound each queue to 16 distinct replies (at most 2 MiB of source events).
+#[derive(Default)]
+struct ThemeReplies(std::collections::VecDeque<AgentThemeLaunch>);
+
+impl ThemeReplies {
+    fn remember(&mut self, launch: AgentThemeLaunch) {
+        self.0.retain(|a| a.launch_id != launch.launch_id);
+        if self.0.len() == 16 {
+            self.0.pop_front();
+        }
+        self.0.push_back(launch);
+    }
+
+    fn get(&self, id: &str) -> Option<&AgentThemeLaunch> {
+        self.0.iter().find(|a| a.launch_id == id)
+    }
+
+    fn take_launch(&mut self) -> Option<AgentThemeLaunch> {
+        self.0.pop_front()
+    }
+
+    fn take(&mut self) -> Option<DetectedAgentTheme> {
+        let launch = self.take_launch()?;
+        Some(DetectedAgentTheme {
+            launch_id: launch.launch_id,
+            provider: launch.snapshot.provider.clone(),
+            snapshot: Some(launch.snapshot),
+        })
+    }
+}
 
 /// A process identity must not become a kernel process-group selector.
 ///

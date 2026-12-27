@@ -514,12 +514,16 @@ impl RemoteReader {
                 false
             },
             BrokerToServerMsg::StatusReport {
+                resolved_theme,
                 detected_theme,
                 child_group_terminated,
                 cwd,
                 shell_argv,
                 foreground_argv,
             } => {
+                if let Some(reply) = resolved_theme {
+                    self.conn.queue_theme_reply(*reply);
+                }
                 self.conn.set_status(RemoteStatus {
                     detected_theme,
                     child_group_terminated,

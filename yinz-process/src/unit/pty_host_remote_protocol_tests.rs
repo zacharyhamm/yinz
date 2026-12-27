@@ -119,6 +119,7 @@ fn broker_messages() -> Vec<BrokerToServerMsg> {
         BrokerToServerMsg::ChildExited { status: Some(130) },
         BrokerToServerMsg::ChildExited { status: None },
         BrokerToServerMsg::StatusReport {
+            resolved_theme: None,
             detected_theme: None,
             child_group_terminated: false,
             cwd: Some("/home/me/work".to_owned()),
@@ -126,6 +127,7 @@ fn broker_messages() -> Vec<BrokerToServerMsg> {
             foreground_argv: Some(vec!["claude".to_owned(), "--resume".to_owned()]),
         },
         BrokerToServerMsg::StatusReport {
+            resolved_theme: None,
             detected_theme: None,
             child_group_terminated: false,
             cwd: None,
