@@ -75,7 +75,9 @@ impl App {
 
     /// Handle both an explicit exit and one found after a failed write.
     pub(super) fn finish_server_end(&mut self, ended: Result<ExitReason>) -> Result<()> {
-        if ended.is_ok() && self.resume_after_disconnect() {
+        if let Ok(reason) = &ended
+            && self.resume_after_disconnect(Some(reason))
+        {
             return Ok(());
         }
         if self.recovery.is_some() && self.connection_geometry.received_frame {

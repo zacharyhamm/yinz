@@ -132,7 +132,8 @@ impl App {
                 splash.presented(now);
             }
         } else if self.awaiting_live_presentation
-            && notice.is_none()
+            && !showing_splash
+            && (notice.is_none() || self.switch_notice.is_some())
             && self.connection_geometry.received_frame
             && !self.recovery_blocks_input()
         {

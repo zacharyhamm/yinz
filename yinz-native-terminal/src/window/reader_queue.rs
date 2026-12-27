@@ -11,7 +11,7 @@ struct State {
     // Taking the queue closes admission and hands the receiver its final batch atomically.
     messages: Option<VecDeque<ReaderResult>>,
     sender_open: bool,
-    /// How many messages may wait. Only [`ReaderMessages::ended`] lifts it, for a moment.
+    /// A confirmation can briefly admit more messages or pause admission for promotion.
     capacity: usize,
 }
 
@@ -166,7 +166,7 @@ impl ReaderMessages {
     /// queued, in its order. A full queue can hold the reader back in front of the message that
     /// says it, so the reader may then queue what it has, for at most `wait`.
     pub(super) fn ended(&self, wait: Duration) -> Option<anyhow::Error> {
-        self.check(wait, false, || Ok(())).err()
+        self.check(wait, false, false, || Ok(())).err()
     }
 
     // Keep admission locked through the interrupt swap. Live readers must first drain all
@@ -175,6 +175,7 @@ impl ReaderMessages {
         &self,
         wait: Duration,
         live: bool,
+        fallback: bool,
         promote: impl FnOnce() -> anyhow::Result<()>,
     ) -> anyhow::Result<bool> {
         enum End {
@@ -199,7 +200,12 @@ impl ReaderMessages {
             .as_ref()
             .is_some_and(|messages| messages.len() >= state.capacity);
         if full && !wait.is_zero() && over(&state).is_none() {
-            state.capacity = usize::MAX;
+            // A fallback has no picker deadline. Admit the blocked message but keep work bounded.
+            state.capacity = if fallback {
+                READER_QUEUE_CAPACITY + 1
+            } else {
+                usize::MAX
+            };
             self.0.space.notify_one();
             state = self
                 .0
@@ -224,9 +230,17 @@ impl ReaderMessages {
                 .as_ref()
                 .is_some_and(|messages| !messages.is_empty())
         {
+            // Freeze the last background batch. Promotion resumes the reader, failure drops it.
+            if fallback {
+                state.capacity = 0;
+            }
             return Ok(false);
         }
         promote()?;
+        if state.capacity == 0 {
+            state.capacity = READER_QUEUE_CAPACITY;
+            self.0.space.notify_one();
+        }
         Ok(true)
     }
 

@@ -1082,27 +1082,49 @@ impl App {
         }
     }
 
+    /// Capture the source diagnostic before adoption replaces the host and prediction state.
+    pub(super) fn disconnect_notice(&self, reason: Option<&ExitReason>) -> Option<String> {
+        let error = match reason {
+            Some(ExitReason::Error(message)) => Some(session::exit_error(message.clone())),
+            _ => None,
+        };
+        let lost = self.recovery.as_ref().is_some_and(|r| r.typing_lost)
+            || self.contact_overlay(Instant::now()).is_some()
+            || self.has_prediction();
+        if error.is_none() && !lost {
+            return None;
+        }
+        let name = self.session_label();
+        let source = match &self.endpoint {
+            session::Endpoint::Forwarded(Some(host)) => format!("{host} / {name}"),
+            _ => name.to_owned(),
+        };
+        let mut notice = format!("Disconnected from {source}.");
+        if lost {
+            notice.push_str(" Any unsent typing was lost.");
+        }
+        if let Some(error) = error {
+            log::error!("{notice} {error:#}");
+            notice.push_str(&format!("\n{error:#}"));
+            if let Some(command) = self.endpoint.native_attach(name, &self.opts) {
+                notice.push_str(&format!("\nReopen with {command}"));
+            }
+        }
+        notice.push_str(bookmarks::DISMISS_HINT);
+        Some(notice)
+    }
+
     /// Resume a live bookmark if possible. Otherwise keep the last frame on screen and
     /// schedule recovery, using the restart target during a native restart (#260).
     pub(super) fn lose_connection(&mut self, mut diagnostic: String, now: Instant) {
-        if self.stop_if_recovery_cancelled()
-            || !self.recoverable()
-            || self.resume_after_disconnect()
-        {
+        if self.stop_if_recovery_cancelled() || !self.recoverable() {
             return;
-        }
-        // Before anything below can drop it. A switch that an earlier loss dropped stays recorded
-        // until the window has reconnected or ended.
-        if let Some(label) = self.requested_switch().map(PendingSwitch::label) {
-            log::warn!("The switch to {label} is dropped with the connection to its source");
-            self.dropped_switch = Some(label);
         }
         // Never cleared here: a replacement lost before it was presented keeps it.
         let lost = self.contact_overlay(now).is_some() || self.has_prediction();
         if let Some(recovery) = &mut self.recovery {
             recovery.typing_lost |= lost;
         }
-        self.requests.detach();
         self.lost.borrow_mut().take();
         // Retire the reader before releasing the forward. A rename or detach may already
         // be queued when a write fails or the machine wakes from sleep. A queued rename keeps
@@ -1116,10 +1138,20 @@ impl App {
             }
             if let Some(outcome) = ended {
                 drop(messages);
-                self.finish_recovery_end(outcome);
+                self.finish_server_end(outcome).non_fatal();
                 return;
             }
         }
+        if self.resume_after_disconnect(None) {
+            return;
+        }
+        // Before anything below can drop it. A switch that an earlier loss dropped stays recorded
+        // until the window has reconnected or ended.
+        if let Some(label) = self.requested_switch().map(PendingSwitch::label) {
+            log::warn!("The switch to {label} is dropped with the connection to its source");
+            self.dropped_switch = Some(label);
+        }
+        self.requests.detach();
         self.reset_pointer_state();
         // Bounded at 100ms by AttachedSender::drop, so a dead forward cannot block here.
         self.sender = None;

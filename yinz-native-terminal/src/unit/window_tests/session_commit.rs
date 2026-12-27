@@ -1687,6 +1687,213 @@ fn prepare_return(source: &mut Source) {
     );
 }
 
+fn present_fallback(source: &mut Source) {
+    assert!(!source.app.pane_ready());
+    let notice = source.overlay();
+    source
+        .app
+        .frame_presented(Instant::now(), false, notice.as_ref())
+        .unwrap();
+    assert!(source.app.pane_ready());
+    assert!(matches!(
+        source.peer.recv(),
+        ClientToServerMsg::ModifiersHeld { .. }
+    ));
+}
+
+#[test]
+fn disconnect_keeps_a_full_live_reader_past_the_picker_deadline() {
+    let (mut source, mut old) = parked_local();
+    prepare_return(&mut source);
+    let live = source.app.pending_switch.as_ref().unwrap().id;
+    old.send(frame(10));
+    old.send(ServerToClientMsg::SetMouseMode { enabled: false });
+    wait_held(&source, "the full live queue", |messages| {
+        messages.queued() == READER_QUEUE_CAPACITY
+    });
+    // The full-queue probe alone consumes the entire picker budget.
+    source.app.requests.hooks.commit_check =
+        Some(crate::window::session_requests::COMMIT_REPLY_LIMIT);
+    source
+        .app
+        .fail_with(Lost.into(), || panic!("the window exited"));
+    assert_eq!(source.app.connection_id, live);
+    assert_eq!(old.recv(), ClientToServerMsg::RenderFrameAck { seq: 10 });
+    assert_eq!(
+        old.recv(),
+        ClientToServerMsg::HostTerminalFocusChanged { focused: true }
+    );
+    assert!(!source.app.mouse_mode);
+    source.follow(old);
+    present_fallback(&mut source);
+    source.peer.send(frame(11));
+    source.pump("the next foreground frame", |app| first_cell(app) == 'l');
+    assert_eq!(
+        source.peer.recv(),
+        ClientToServerMsg::RenderFrameAck { seq: 11 }
+    );
+    source.finish();
+}
+
+#[test]
+fn disconnect_discards_unseen_input_and_the_previous_composition() {
+    use winit::{event::Ime, keyboard::KeyCode};
+    use yinz_types::data::BareKey;
+    let enter = |source: &mut Source, repeat| {
+        dispatch(
+            source,
+            KeyCode::Enter,
+            Key::Named(NamedKey::Enter),
+            repeat,
+            ModifiersState::empty(),
+        );
+    };
+    for empty in [false, true] {
+        let (mut source, mut old) = parked_local();
+        ime(&mut source, Ime::Preedit("old".into(), None));
+        if empty {
+            ime(&mut source, Ime::Preedit(String::new(), None));
+        }
+        source
+            .app
+            .fail_with(Lost.into(), || panic!("the window exited"));
+        assert_eq!(
+            old.recv(),
+            ClientToServerMsg::HostTerminalFocusChanged { focused: true }
+        );
+        source.follow(old);
+        enter(&mut source, false);
+        source.app.set_clipboard("wrong host".into());
+        source.app.paste().unwrap();
+        present_fallback(&mut source);
+        enter(&mut source, true);
+        if !empty {
+            ime(&mut source, Ime::Preedit(String::new(), None));
+        }
+        ime(&mut source, Ime::Commit("old".into()));
+        ime(&mut source, Ime::Preedit("new".into(), None));
+        ime(&mut source, Ime::Commit("new".into()));
+        assert_eq!(source.peer.recv(), ClientToServerMsg::Text("new".into()));
+        enter(&mut source, false);
+        source.assert_received(BareKey::Enter);
+        source.finish();
+    }
+}
+
+#[test]
+fn disconnect_names_a_prepared_return_that_ended_before_its_wake() {
+    let (mut source, mut old) = parked_local();
+    prepare_return(&mut source);
+    old.send(ServerToClientMsg::Exit {
+        exit_reason: ExitReason::Normal,
+    });
+    Next::wait_ended(&source);
+    let mut exited = false;
+    source.app.fail_with(Lost.into(), || exited = true);
+    assert!(exited);
+    let error = source.app.error.as_ref().unwrap();
+    assert!(
+        format!("{error:#}").contains("switch to source was dropped"),
+        "{error:#}"
+    );
+    source.finish();
+}
+
+#[test]
+fn disconnect_reports_a_failed_live_return_after_recovery() {
+    if stub_ssh() {
+        return;
+    }
+    let thread = std::thread::current();
+    let test = thread.name().unwrap();
+    let (mut source, mut old, _forward, replacements) = two_tunnels(test);
+    while !matches!(source.peer.recv(), ClientToServerMsg::TerminalResize { .. }) {}
+    assert_eq!(
+        prepare(
+            &mut source,
+            "back",
+            target(Destination::Remote("host".into()), "old")
+        ),
+        Ok(ClientReply::Ready)
+    );
+    old.send(ServerToClientMsg::Exit {
+        exit_reason: ExitReason::Normal,
+    });
+    Next::wait_ended(&source);
+    let _replacement = source.reconnect(test, &replacements);
+    let notice = source.app.switch_notice.as_deref().unwrap();
+    assert!(
+        notice.contains("host / old") && notice.contains("was lost"),
+        "{notice}"
+    );
+    source.escape();
+    source.assert_unswitched();
+    source.finish();
+}
+
+#[test]
+fn disconnect_reports_server_errors_on_the_surviving_session() {
+    if stub_ssh() {
+        return;
+    }
+    let thread = std::thread::current();
+    let (mut source, mut old, _forward, _) = two_tunnels(thread.name().unwrap());
+    let live = source.app.parked[0].pending.id;
+    source.peer.send(ServerToClientMsg::Exit {
+        exit_reason: ExitReason::Error("worker stopped".into()),
+    });
+    source.pump("the server error", |app| {
+        app.connection_id == live || app.exit_requested
+    });
+    assert_eq!(source.app.connection_id, live);
+    assert_eq!(
+        old.recv(),
+        ClientToServerMsg::HostTerminalFocusChanged { focused: true }
+    );
+    expect_geometry(&mut old, MEASURED);
+    source.follow(old);
+    present_fallback(&mut source);
+    let notice = source.app.switch_notice.as_deref().unwrap();
+    for detail in [
+        "host / work",
+        "worker stopped",
+        "terminal --remote host -- work",
+        "Esc dismisses",
+    ] {
+        assert!(notice.contains(detail), "{notice}");
+    }
+    source.escape();
+    assert!(source.overlay().is_none());
+    source.assert_unswitched();
+    source.finish();
+}
+
+#[test]
+fn disconnect_reports_a_server_error_received_after_a_failed_write() {
+    let (mut source, mut old) = parked_local();
+    source.peer.raw.shutdown(std::net::Shutdown::Read).unwrap();
+    let error = source.app.type_text("lost".into()).unwrap_err();
+    assert!(error.is::<session::SendFailed>());
+    source.peer.send(ServerToClientMsg::Exit {
+        exit_reason: ExitReason::Error("worker stopped".into()),
+    });
+    source.app.fail_with(error, || panic!("the window exited"));
+    assert_eq!(
+        old.recv(),
+        ClientToServerMsg::HostTerminalFocusChanged { focused: true }
+    );
+    source.follow(old);
+    present_fallback(&mut source);
+    let notice = source.app.switch_notice.as_deref().unwrap();
+    assert!(
+        notice.contains("next") && notice.contains("worker stopped"),
+        "{notice}"
+    );
+    source.escape();
+    source.assert_unswitched();
+    source.finish();
+}
+
 #[test]
 fn disconnect_resumes_the_live_reader_even_during_a_pending_return() {
     for end in ["exit", "eof", "failed write"] {
@@ -1718,6 +1925,7 @@ fn disconnect_resumes_the_live_reader_even_during_a_pending_return() {
             ClientToServerMsg::HostTerminalFocusChanged { focused: true }
         );
         source.follow(old);
+        present_fallback(&mut source);
         source.assert_unswitched();
         source.finish();
     }
@@ -1757,6 +1965,7 @@ fn disconnect_skips_a_queued_background_exit_and_releases_a_fresh_preparation() 
         ClientToServerMsg::HostTerminalFocusChanged { focused: true }
     );
     source.follow(old);
+    present_fallback(&mut source);
     source.assert_unswitched();
     source.finish();
 }
@@ -3671,6 +3880,12 @@ fn disconnect_resumes_a_parked_tunnel_only_when_the_active_tunnel_ends() {
         out_of_contact_since(app).is_some()
     });
     assert_eq!(source.app.connection_id, active);
+    while !matches!(source.peer.recv(), ClientToServerMsg::TerminalResize { .. }) {}
+    source.app.type_text("pending line".into()).unwrap();
+    assert_eq!(
+        source.peer.recv(),
+        ClientToServerMsg::Text("pending line".into())
+    );
     forward.tell("exit");
     tick_until(&mut source.app, "the helper to exit", |app| {
         app.connection_id != active || app.exit_requested
@@ -3685,6 +3900,14 @@ fn disconnect_resumes_a_parked_tunnel_only_when_the_active_tunnel_ends() {
     );
     expect_geometry(&mut old, MEASURED);
     source.follow(old);
+    present_fallback(&mut source);
+    let notice = source.app.switch_notice.as_deref().unwrap();
+    assert!(
+        notice.contains("host / work") && notice.contains("Any unsent typing was lost."),
+        "{notice}"
+    );
+    source.escape();
+    assert!(source.overlay().is_none());
     source.assert_live();
     source.finish();
     assert!(forward.reaped());
@@ -3929,8 +4152,11 @@ fn stalled_live_confirmation_returns_before_the_picker_times_out() {
 
 #[test]
 fn hidden_messages_during_focus_do_not_become_foreground_actions() {
-    for prepared in [false, true] {
+    for (prepared, fallback) in [(false, false), (true, false), (false, true)] {
         for event in ["actions", "poll", "exit", "update"] {
+            if fallback && !matches!(event, "actions" | "poll") {
+                continue;
+            }
             let (mut source, _old) = parked_local();
             source.app.set_clipboard("visible".into());
             source.app.last_measured_geometry = Some(MEASURED);
@@ -3986,9 +4212,15 @@ fn hidden_messages_during_focus_do_not_become_foreground_actions() {
                     }
                     blocked.unblock();
                 });
-                let answer = switch_back(&mut source, prepared);
-                if prepared {
-                    assert_eq!(answer.is_ok(), success);
+                if fallback {
+                    source
+                        .app
+                        .fail_with(Lost.into(), || panic!("the window exited"));
+                } else {
+                    let answer = switch_back(&mut source, prepared);
+                    if prepared {
+                        assert_eq!(answer.is_ok(), success);
+                    }
                 }
             });
             assert_eq!(
@@ -4027,6 +4259,17 @@ fn hidden_messages_during_focus_do_not_become_foreground_actions() {
                     };
                     assert_eq!(reply.token, "hidden");
                     assert!(matches!(reply.result, Ok(ClientReply::Inventory(_))));
+                }
+                // Admission must resume after processing the last hidden batch.
+                if fallback {
+                    blocked
+                        .tx
+                        .as_ref()
+                        .unwrap()
+                        .send(Ok(ServerToClientMsg::SetMouseMode { enabled: false }))
+                        .unwrap();
+                    deliver_wake(&mut source.app, id);
+                    assert!(!source.app.mouse_mode);
                 }
                 // Read the adoption report directly, after all hidden replies.
                 assert!(matches!(

@@ -120,7 +120,7 @@ impl SwitchFrame {
         pending: &mut PendingSwitch,
         paints: &Paints,
         data_dir: &Path,
-        deadline: Instant,
+        deadline: Option<Instant>,
     ) -> Result<Option<Vec<Bookmark>>> {
         let Some(message) = receive_message(Some(&pending.messages))? else {
             return Ok(None);
@@ -211,6 +211,8 @@ impl SwitchFrame {
             // A background session cannot open links, write the clipboard or switch the window.
             _ => return Ok(None),
         };
+        let deadline =
+            deadline.unwrap_or_else(|| Instant::now() + session_requests::COMMIT_REPLY_LIMIT);
         session::send(sender, reply, Some(deadline))?;
         Ok(refreshed)
     }
@@ -516,12 +518,7 @@ impl App {
             return false;
         };
         let Parked { pending, frame } = &mut self.parked[index];
-        let received = frame.receive_background(
-            pending,
-            &self.paints,
-            self.paths.data_dir(),
-            Instant::now() + session_requests::COMMIT_REPLY_LIMIT,
-        );
+        let received = frame.receive_background(pending, &self.paints, self.paths.data_dir(), None);
         let attention = std::mem::take(&mut pending.attention);
         match received {
             Ok(Some(list)) => self.retain_bookmarks(&list),

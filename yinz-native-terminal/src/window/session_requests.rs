@@ -172,6 +172,13 @@ pub(crate) struct Shutdown {
     drained: Condvar,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Confirmation {
+    Opening,
+    Requested,
+    Fallback,
+}
+
 pub(super) struct SwitchInterrupt(Arc<Shutdown>);
 
 impl SwitchInterrupt {
@@ -780,18 +787,25 @@ impl App {
     }
 
     /// Try the requested return first, then other readers already attached to this window.
-    pub(super) fn resume_after_disconnect(&mut self) -> bool {
+    pub(super) fn resume_after_disconnect(&mut self, reason: Option<&super::ExitReason>) -> bool {
         if self.exit_requested || self.switch_cancelled() {
             return false;
         }
         if let Some(parked) = self.take_live_preparation() {
+            self.dropped_switch = Some(parked.pending.label());
             self.parked.push(parked);
         }
-        while let Some(mut parked) = self.parked.pop() {
-            parked.pending.deadline = Instant::now() + COMMIT_REPLY_LIMIT;
-            match self.show_parked(parked, None, true) {
+        if self.parked.is_empty() {
+            return false;
+        }
+        let notice = self.disconnect_notice(reason);
+        while let Some(parked) = self.parked.pop() {
+            match self.show_parked(parked, None, Confirmation::Fallback) {
                 Ok(false) => continue,
-                Ok(true) => return true,
+                Ok(true) => {
+                    self.switch_notice = notice;
+                    return true;
+                },
                 Err(error) => {
                     // Confirmation succeeded. The failure belongs to the new attachment.
                     let mut exit = false;
@@ -814,7 +828,7 @@ impl App {
         let Some(parked) = self.take_parked(destination, name) else {
             return Ok(false);
         };
-        self.show_parked(parked, entry, false)
+        self.show_parked(parked, entry, Confirmation::Requested)
     }
 
     fn show_parked(
@@ -824,22 +838,30 @@ impl App {
             mut frame,
         }: Parked,
         entry: Option<EnterFrom>,
-        disconnected: bool,
+        confirmation: Confirmation,
     ) -> Result<bool> {
-        let (geometry, _interrupt) = match self.confirm_destination(&mut pending, &mut frame) {
-            Ok(confirmed) => confirmed,
-            Err(error) => {
-                self.retire_updates(pending.id);
-                if self.switch_cancelled() {
-                    self.pending_switch = Some(pending);
-                    self.stop_if_cancelled();
-                    return Ok(true);
-                }
-                log::debug!("releasing stale bookmark: {error:#}");
-                return Ok(false);
-            },
-        };
-        if disconnected {
+        let (geometry, _interrupt) =
+            match self.confirm_destination(&mut pending, &mut frame, confirmation) {
+                Ok(confirmed) => confirmed,
+                Err(error) => {
+                    self.retire_updates(pending.id);
+                    if self.switch_cancelled() {
+                        self.pending_switch = Some(pending);
+                        self.stop_if_cancelled();
+                        return Ok(true);
+                    }
+                    log::debug!("releasing stale bookmark: {error:#}");
+                    return Ok(false);
+                },
+            };
+        if confirmation == Confirmation::Fallback {
+            self.dropped_switch = None;
+            self.awaiting_live_presentation = true;
+            self.discard_ime |= self.empty_preedit
+                || self.composition.gate() == crate::input::composition::Gate::Composing;
+            if let Some(surfaces) = &self.surfaces {
+                surfaces.window.set_ime_allowed(false);
+            }
             // Retire the dead reader so adoption cannot park it again.
             self.messages.take();
             if let Some(other) = self.pending_switch.take() {
@@ -903,15 +925,16 @@ impl App {
             .as_mut()
             .and_then(|preparation| preparation.first.take())
             .context("the prepared switch has no first frame")?;
-        let (geometry, _interrupt) = match self.confirm_destination(&mut pending, &mut first) {
-            Ok(geometry) => geometry,
-            Err(error) => {
-                let reason = format!("{error:#}");
-                self.pending_switch = Some(pending);
-                self.pending_failed(error, now);
-                return Ok(Some(reason));
-            },
-        };
+        let (geometry, _interrupt) =
+            match self.confirm_destination(&mut pending, &mut first, Confirmation::Requested) {
+                Ok(geometry) => geometry,
+                Err(error) => {
+                    let reason = format!("{error:#}");
+                    self.pending_switch = Some(pending);
+                    self.pending_failed(error, now);
+                    return Ok(Some(reason));
+                },
+            };
         let held = first.needs_ack().is_some();
         let grid = self.held_grid(&mut first);
         if !self.switch_cancelled() {
@@ -943,9 +966,10 @@ impl App {
         &mut self,
         pending: &mut PendingSwitch,
         first: &mut SwitchFrame,
+        confirmation: Confirmation,
     ) -> Result<(Option<Geometry>, SwitchInterrupt)> {
         let geometry = self.live_geometry()?.or(self.last_measured_geometry);
-        self.confirm_switch(pending, first, geometry, true)
+        self.confirm_switch(pending, first, geometry, confirmation)
             .map(|guard| (geometry, guard))
             .with_context(|| {
                 if first.needs_ack().is_none() {
@@ -961,8 +985,9 @@ impl App {
         pending: &mut PendingSwitch,
         first: &mut SwitchFrame,
         geometry: Option<Geometry>,
-        prepared: bool,
+        confirmation: Confirmation,
     ) -> Result<SwitchInterrupt> {
+        let fallback = confirmation == Confirmation::Fallback;
         let wait = COMMIT_CHECK_LIMIT;
         #[cfg(test)]
         let wait = self.requests.hooks.commit_check.unwrap_or(wait);
@@ -977,8 +1002,9 @@ impl App {
                     != Some(yinz_client::remote_sessions::TunnelStatus::Ended),
                 "the QUIC tunnel's helper exited"
             );
-            // Both drains and the focus and geometry writes must fit inside the picker request.
-            pending.deadline = pending.deadline.min(Instant::now() + COMMIT_REPLY_LIMIT);
+            if !fallback {
+                pending.deadline = pending.deadline.min(Instant::now() + COMMIT_REPLY_LIMIT);
+            }
         }
         let guard = self.requests.shutdown.stage(
             &pending
@@ -987,15 +1013,20 @@ impl App {
                 .context("missing destination sender")?
                 .0,
         )?;
-        if (prepared || pending.bookmark)
-            && let Some(error) = pending
-                .messages
-                .ended(wait.min(pending.deadline.saturating_duration_since(Instant::now())))
-        {
-            return Err(error);
+        if confirmation != Confirmation::Opening || pending.bookmark {
+            let probe = if fallback {
+                wait
+            } else {
+                wait.min(pending.deadline.saturating_duration_since(Instant::now()))
+            };
+            pending.messages.check(probe, false, fallback, || Ok(()))?;
         }
+        let deadline = (live && !fallback).then_some(pending.deadline);
         if live {
-            self.drain_live(pending, first)?;
+            self.drain_live(pending, first, deadline)?;
+        }
+        if fallback {
+            pending.deadline = Instant::now() + COMMIT_REPLY_LIMIT;
         }
         ensure!(!self.switch_cancelled(), "Window is shutting down");
         pending.report_ready(geometry, self.focused, first.needs_ack())?;
@@ -1017,12 +1048,13 @@ impl App {
             } else {
                 wait.min(pending.deadline.saturating_duration_since(Instant::now()))
             };
-            if pending.messages.check(wait, live, || {
-                guard.promote(live.then_some(pending.deadline))
-            })? {
+            if pending
+                .messages
+                .check(wait, live, fallback, || guard.promote(deadline))?
+            {
                 break;
             }
-            self.drain_live(pending, first)?;
+            self.drain_live(pending, first, deadline)?;
             lock(
                 &pending
                     .sender
@@ -1036,12 +1068,19 @@ impl App {
         Ok(guard)
     }
 
-    fn drain_live(&mut self, pending: &mut PendingSwitch, first: &mut SwitchFrame) -> Result<()> {
-        let deadline = pending.deadline;
-        while pending.messages.queued() > 0 {
+    fn drain_live(
+        &mut self,
+        pending: &mut PendingSwitch,
+        first: &mut SwitchFrame,
+        deadline: Option<Instant>,
+    ) -> Result<()> {
+        // A fallback drains one bounded batch before focus and one under backpressure after it.
+        let mut remaining = deadline.map_or_else(|| pending.messages.queued(), |_| usize::MAX);
+        while remaining > 0 && pending.messages.queued() > 0 {
+            remaining -= 1;
             ensure!(!self.switch_cancelled(), "Window is shutting down");
             ensure!(
-                Instant::now() < deadline,
+                deadline.is_none_or(|end| Instant::now() < end),
                 "bookmarked session is too busy to resume"
             );
             if let Some(list) =

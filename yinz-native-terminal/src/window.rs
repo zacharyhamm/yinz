@@ -216,6 +216,7 @@ struct App {
     overlay_consumed_keys: HashSet<PhysicalKey>,
     pane_keys: HashSet<PhysicalKey>,
     empty_preedit: bool,
+    discard_ime: bool,
     recorder: Recorder,
     modifiers: ModifiersState,
     alt_keys: keyboard::AltKeys,
@@ -2606,6 +2607,7 @@ impl App {
             overlay_consumed_keys: HashSet::new(),
             pane_keys: HashSet::new(),
             empty_preedit: false,
+            discard_ime: false,
             recorder,
             clipboard: Arc::new(Mutex::new(clipboard())),
             middle_click_target,
@@ -4539,7 +4541,7 @@ impl App {
             },
             ServerToClientMsg::RenderFrame { frame } => self.handle_frame(&frame, Instant::now)?,
             ServerToClientMsg::Exit { exit_reason } => {
-                if self.resume_after_disconnect() {
+                if self.resume_after_disconnect(Some(&exit_reason)) {
                     return Ok(());
                 }
                 if self.recovery.is_some() && self.connection_geometry.received_frame {
@@ -4951,12 +4953,9 @@ impl App {
             && let Some(mut preparation) = pending.prepare.take_if(|p| p.ready())
         {
             let result = match &mut preparation.first {
-                Some(first) if first.needs_ack().is_none() => first.receive_background(
-                    pending,
-                    &self.paints,
-                    self.paths.data_dir(),
-                    Instant::now() + session_requests::COMMIT_REPLY_LIMIT,
-                ),
+                Some(first) if first.needs_ack().is_none() => {
+                    first.receive_background(pending, &self.paints, self.paths.data_dir(), None)
+                },
                 _ => Ok(None),
             };
             pending.prepare = Some(preparation);
@@ -5041,7 +5040,12 @@ impl App {
                 return Ok(());
             },
         };
-        let _interrupt = match self.confirm_switch(&mut pending, &mut first, geometry, false) {
+        let _interrupt = match self.confirm_switch(
+            &mut pending,
+            &mut first,
+            geometry,
+            session_requests::Confirmation::Opening,
+        ) {
             Ok(guard) => guard,
             Err(error) => {
                 self.pending_switch = Some(pending);
@@ -5643,6 +5647,13 @@ impl App {
                     self.send(ClientToServerMsg::PointerLeft)?;
                 }
             },
+            WindowEvent::Ime(event)
+                if self.discard_ime
+                    || (self.awaiting_live_presentation && self.picker.is_none()) =>
+            {
+                // An empty preedit can precede the old commit, even across a buffer swap.
+                self.discard_ime = matches!(event, winit::event::Ime::Preedit(..));
+            },
             WindowEvent::Ime(event) if pane_ready => {
                 // winit can send an empty preedit immediately before a commit in this batch.
                 self.empty_preedit =
@@ -5938,7 +5949,10 @@ impl App {
                 }
             }
             // Esc stays with the pane while the contact warning is visible.
-            if self.contact_overlay(now).is_none() && self.dismiss_switch_notice() {
+            if !self.awaiting_live_presentation
+                && self.contact_overlay(now).is_none()
+                && self.dismiss_switch_notice()
+            {
                 return Ok(());
             }
         }
@@ -6160,7 +6174,7 @@ impl App {
             && self.recovery_cancelled_status().is_none()
             && !self.recoverable()
         {
-            if self.resume_after_disconnect() {
+            if self.resume_after_disconnect(None) {
                 if self.exit_requested {
                     exit();
                 }
