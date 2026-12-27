@@ -734,6 +734,12 @@ impl TerminalPaneOps for TerminalPane {
                     agent.source = AgentSource::Spawned;
                 }
             }
+            // A new process starts a new byte stream, even when it inherits history.
+            self.vte_parser = vte::Parser::new();
+            self.parser_boundary = Default::default();
+            self.kitty_interceptor = KittyApcInterceptor::new();
+            self.pending_pty_input.clear();
+            self.forward_paused = false;
             if keep_scrollback {
                 self.grid.reset_terminal_state_preserving_scrollback();
             } else {

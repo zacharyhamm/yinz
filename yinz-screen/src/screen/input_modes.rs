@@ -294,6 +294,13 @@ impl Screen {
         client_id: ClientId,
         previous_mode: Option<InputMode>,
     ) -> Result<()> {
+        // Retire only the reply that arrived. A different mode (for example
+        // a manual switch to Search) supersedes automatic scroll tracking.
+        if let Some(pending) = self.core.pending_scroll_modes.get_mut(&client_id)
+            && (pending.pop_front() != Some(new_mode) || pending.is_empty())
+        {
+            self.core.pending_scroll_modes.remove(&client_id);
+        }
         let browser_owned_input = self.notification_browser_owns_input(client_id);
         let new_mode = if self.palette.command_palette_is_open(client_id) {
             InputMode::Locked
@@ -393,6 +400,8 @@ impl Screen {
     pub(super) fn sync_scroll_mode_on_focus(&mut self, client_id: ClientId) -> Result<()> {
         if self.core.restoring_attachment_mode == Some(client_id)
             || self.core.focus_before_web_mutation.contains_key(&client_id)
+            || self.palette.palette_owns_input(client_id)
+            || self.permissions.permission_modal_open(client_id)
         {
             return Ok(());
         }
@@ -405,7 +414,14 @@ impl Screen {
         if default_mode == InputMode::Scroll {
             return Ok(());
         }
-        let current_mode = mode_info.mode;
+        // A second viewport change can precede the server's first reply.
+        let current_mode = self
+            .core
+            .pending_scroll_modes
+            .get(&client_id)
+            .and_then(|pending| pending.back())
+            .copied()
+            .unwrap_or(mode_info.mode);
         let active_pane_is_scrolled = self.active_pane_is_scrolled(client_id);
         let new_mode = match (current_mode, active_pane_is_scrolled) {
             (mode, true) if mode == default_mode => InputMode::Scroll,
@@ -420,7 +436,49 @@ impl Screen {
             .bus
             .senders
             .send_to_server(ServerInstruction::ChangeMode(client_id, new_mode, None))
-            .with_context(|| format!("failed to sync scroll mode on focus for client {client_id}"))
+            .with_context(|| {
+                format!("failed to sync scroll mode on focus for client {client_id}")
+            })?;
+        self.core
+            .pending_scroll_modes
+            .entry(client_id)
+            .or_default()
+            .push_back(new_mode);
+        Ok(())
+    }
+
+    // A floating focus cycle can move several clients, and a wheel event can
+    // scroll a pane focused by a different client. Leave unchanged views alone.
+    pub(super) fn scroll_viewers(&self) -> Vec<(ClientId, Option<PaneId>, bool)> {
+        self.core
+            .active_tab_ids
+            .keys()
+            .map(|&client| {
+                (
+                    client,
+                    self.active_pane_id(client),
+                    self.active_pane_is_scrolled(client),
+                )
+            })
+            .collect()
+    }
+
+    pub(super) fn sync_changed_viewers(
+        &mut self,
+        before: Vec<(ClientId, Option<PaneId>, bool)>,
+    ) -> Result<()> {
+        for (client, old, scrolled) in before {
+            let new = self.active_pane_id(client);
+            if old != new {
+                if let (Some(old), Some(new)) = (old, new) {
+                    self.report_key_passthrough_state(client, old, new);
+                }
+            } else if self.active_pane_is_scrolled(client) == scrolled {
+                continue;
+            }
+            self.sync_scroll_mode_on_focus(client)?;
+        }
+        Ok(())
     }
     // Whether the client's currently focused pane is scrolled.
     pub(super) fn active_pane_is_scrolled(&self, client_id: ClientId) -> bool {
@@ -436,7 +494,10 @@ impl Screen {
         if self.active_pane_is_scrolled(client_id) == was_scrolled {
             return Ok(());
         }
-        self.sync_scroll_mode_on_focus(client_id)
+        if let Some(id) = self.active_pane_id(client_id) {
+            self.sync_scroll_mode_for_pane_id(id)?;
+        }
+        Ok(())
     }
     // Sync the scroll mode for every connected client currently focused on `pane_id`, used when
     // a pane's scroll position changed by pane id rather than by the acting client's own focus

@@ -88,12 +88,7 @@ pub(super) fn write_character(
 }
 
 pub(super) fn switch_focus(screen: &mut Screen, client_id: ClientId) -> Result<()> {
-    let old_pane_id = screen.get_active_pane_id(&client_id);
-    screen.cycle_focus(client_id, true);
-    let new_pane_id = screen.get_active_pane_id(&client_id);
-    if let (Some(old), Some(new)) = (old_pane_id, new_pane_id) {
-        screen.report_key_passthrough_state(client_id, old, new);
-    }
+    screen.cycle_focus(client_id, true)?;
     screen.render()?;
     screen.log_and_report_session_state()?;
     Ok(())
@@ -111,13 +106,7 @@ pub(super) fn focus_next_pane(
             c.set_error_message("No connected clients to change focus for".to_string());
         }
     } else {
-        let old_pane_id = screen.get_active_pane_id(&client_id);
-        screen.cycle_focus(client_id, true);
-        let new_pane_id = screen.get_active_pane_id(&client_id);
-        if let (Some(old), Some(new)) = (old_pane_id, new_pane_id) {
-            screen.report_key_passthrough_state(client_id, old, new);
-        }
-        screen.sync_scroll_mode_on_focus(client_id)?;
+        screen.cycle_focus(client_id, true)?;
         screen.render()?;
         screen.log_and_report_session_state()?;
     }
@@ -136,13 +125,7 @@ pub(super) fn focus_previous_pane(
             c.set_error_message("No connected clients to change focus for".to_string());
         }
     } else {
-        let old_pane_id = screen.get_active_pane_id(&client_id);
-        screen.cycle_focus(client_id, false);
-        let new_pane_id = screen.get_active_pane_id(&client_id);
-        if let (Some(old), Some(new)) = (old_pane_id, new_pane_id) {
-            screen.report_key_passthrough_state(client_id, old, new);
-        }
-        screen.sync_scroll_mode_on_focus(client_id)?;
+        screen.cycle_focus(client_id, false)?;
         screen.render()?;
         screen.log_and_report_session_state()?;
     }
@@ -432,16 +415,16 @@ pub(super) fn scroll_at(
         MouseEvent::new_scroll_down_event(point)
     };
     if !screen.command_palette_handles_mouse(&event, client_id) {
+        let before = screen.scroll_viewers();
         let tab = screen
             .get_active_tab_mut(client_id)
             .context("failed to find tab to scroll")?;
-        let was_scrolled = tab.active_pane_is_scrolled(client_id);
         if up {
             tab.handle_scrollwheel_up(&point, 3, client_id)?;
         } else {
             tab.handle_scrollwheel_down(&point, 3, client_id)?;
         }
-        screen.sync_scroll_mode_if_scroll_changed(client_id, was_scrolled)?;
+        screen.sync_changed_viewers(before)?;
         screen.render()?;
     }
     Ok(())

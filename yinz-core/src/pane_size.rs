@@ -373,22 +373,16 @@ impl PaneGeom {
         // large
         let max_x = viewport.x.saturating_add(viewport.cols);
         let max_y = viewport.y.saturating_add(viewport.rows);
-        // clamp high first, then low: the high clamp subtracts the pane's own size and can
-        // itself land left of / above the viewport
-        // The right and bottom limits are exclusive. Starting exactly there
-        // (for example at 100%) would otherwise leave a zero-sized pane.
-        if self.x >= max_x {
-            self.x = max_x.saturating_sub(self.cols.as_usize());
-        }
-        if self.x < viewport.x {
-            self.x = viewport.x;
-        }
-        if self.y >= max_y {
-            self.y = max_y.saturating_sub(self.rows.as_usize());
-        }
-        if self.y < viewport.y {
-            self.y = viewport.y;
-        }
+        // Move inward before clipping, even when the origin is just inside
+        // an offset viewport. Only oversized panes need to shrink.
+        self.x = self
+            .x
+            .min(max_x.saturating_sub(self.cols.as_usize()))
+            .max(viewport.x);
+        self.y = self
+            .y
+            .min(max_y.saturating_sub(self.rows.as_usize()))
+            .max(viewport.y);
         if self.x.saturating_add(self.cols.as_usize()) > max_x {
             self.cols.set_inner(max_x.saturating_sub(self.x));
         }

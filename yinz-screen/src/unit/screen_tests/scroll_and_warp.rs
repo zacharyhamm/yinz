@@ -20,6 +20,16 @@ fn warp_deadline() -> std::time::Instant {
     std::time::Instant::now() + std::time::Duration::from_secs(30)
 }
 
+fn take_mode_changes(server: &ServerReceiver) -> Vec<(ClientId, InputMode)> {
+    server
+        .try_iter()
+        .filter_map(|(event, _)| match event {
+            ServerInstruction::ChangeMode(client, mode, _) => Some((client, mode)),
+            _ => None,
+        })
+        .collect()
+}
+
 #[test]
 fn focused_cli_scrolling_syncs_the_attached_clients_mode() {
     use crate::screen::thread_main::{process_instruction, EventLoopState};
@@ -83,13 +93,7 @@ fn focused_cli_scrolling_syncs_the_attached_clients_mode() {
         assert!(process_instruction(&mut screen, &mut state, instruction)
             .unwrap()
             .is_continue());
-        let modes = server
-            .try_iter()
-            .filter_map(|(instruction, _)| match instruction {
-                ServerInstruction::ChangeMode(client, mode, _) => Some((client, mode)),
-                _ => None,
-            })
-            .collect::<Vec<_>>();
+        let modes = take_mode_changes(&server);
         assert_eq!(modes, vec![(viewer, after)]);
     }
 }
@@ -6053,5 +6057,178 @@ fn pane_metadata_rollback_reclaims_capacity_for_groups_and_whole_tabs() {
             yinz_types::input::layout::layout_metadata_bytes(&tiled, &floats).unwrap(),
             7
         );
+    }
+}
+
+#[test]
+fn scroll_mode_round_trip_tracks_queued_reversals() {
+    use crate::screen::thread_main::{process_instruction, EventLoopState};
+    let viewer = ClientId::new(1);
+    let (mut screen, _held, server) =
+        create_new_screen_with_capture(Size { cols: 80, rows: 10 }, false, false, true, false);
+    new_tab(&mut screen, 1, TAB_0);
+    screen.core.mode_info.insert(viewer, ModeInfo::default());
+    screen
+        .get_active_tab_mut(viewer)
+        .unwrap()
+        .handle_pty_bytes(TerminalId::new(1), b"line\r\n".repeat(40))
+        .unwrap();
+    let mut state = EventLoopState::default();
+    server.try_iter().for_each(drop);
+    for motion in [ScrollMotion::Up, ScrollMotion::ToBottom] {
+        let event = ScreenInstruction::Scroll {
+            target: PaneTarget::Focused(viewer),
+            motion,
+            completion: None,
+        };
+        assert!(process_instruction(&mut screen, &mut state, event)
+            .unwrap()
+            .is_continue());
+    }
+    let modes = take_mode_changes(&server);
+    assert_eq!(
+        modes,
+        [(viewer, InputMode::Scroll), (viewer, InputMode::Normal)]
+    );
+    for (client, mode) in modes {
+        let reply = ScreenInstruction::ChangeMode(mode, Some(InputMode::Normal), client, None);
+        assert!(process_instruction(&mut screen, &mut state, reply)
+            .unwrap()
+            .is_continue());
+    }
+    assert!(!screen.active_pane_is_scrolled(viewer));
+    assert_eq!(screen.core.mode_info[&viewer].mode, InputMode::Normal);
+    assert!(screen.core.pending_scroll_modes.is_empty());
+}
+
+#[test]
+fn shared_scroll_and_focus_cycles_sync_only_affected_viewers() {
+    use crate::screen::thread_main::{process_instruction, EventLoopState};
+    let viewer = ClientId::new(1);
+    let other = ClientId::new(2);
+    let manual = ClientId::new(3);
+    let cli = ClientId::new(10);
+    let (mut screen, _held, server) = create_new_screen_with_capture(
+        Size {
+            cols: 100,
+            rows: 30,
+        },
+        false,
+        false,
+        true,
+        false,
+    );
+    new_tab(&mut screen, 1, TAB_0);
+    for client in [viewer, other, manual] {
+        let mode = ModeInfo {
+            mode: if client == manual {
+                InputMode::Pane
+            } else {
+                InputMode::Normal
+            },
+            ..Default::default()
+        };
+        if client != viewer {
+            screen
+                .core
+                .tabs
+                .get_mut(&TAB_0)
+                .unwrap()
+                .add_client(client, Some(mode.clone()))
+                .unwrap();
+            screen.core.active_tab_ids.insert(client, TAB_0);
+        }
+        screen.core.mode_info.insert(client, mode);
+    }
+    open_floating_pane(&mut screen, TAB_0, 2, "bottom", false);
+    open_floating_pane(&mut screen, TAB_0, 3, &"line\r\n".repeat(60), false);
+    let scrolled = PaneId::Terminal(TerminalId::new(3));
+    let tab = screen.get_active_tab_mut(viewer).unwrap();
+    tab.show_floating_panes();
+    tab.focus_pane_with_id(scrolled, true, false, viewer)
+        .unwrap();
+    let mut state = EventLoopState::default();
+    for (event, expected) in [
+        (
+            ScreenInstruction::Scroll {
+                target: PaneTarget::Focused(cli),
+                motion: ScrollMotion::Up,
+                completion: None,
+            },
+            InputMode::Scroll,
+        ),
+        (
+            ScreenInstruction::FocusNextPane(cli, None),
+            InputMode::Normal,
+        ),
+        (
+            ScreenInstruction::FocusPreviousPane(viewer, None),
+            InputMode::Scroll,
+        ),
+        (ScreenInstruction::SwitchFocus(cli, None), InputMode::Normal),
+    ] {
+        server.try_iter().for_each(drop);
+        assert!(process_instruction(&mut screen, &mut state, event)
+            .unwrap()
+            .is_continue());
+        let mut modes = take_mode_changes(&server);
+        modes.sort_by_key(|(client, _)| *client);
+        assert_eq!(modes, [(viewer, expected), (other, expected)]);
+        for (client, mode) in modes {
+            assert_eq!(
+                screen.active_pane_id(client) == Some(scrolled),
+                expected == InputMode::Scroll
+            );
+            screen
+                .change_mode(mode, Some(InputMode::Normal), client)
+                .unwrap();
+        }
+        assert_eq!(screen.core.mode_info[&manual].mode, InputMode::Pane);
+    }
+}
+
+#[test]
+fn clear_screen_leaves_scroll_mode_only_when_history_was_scrolled() {
+    use crate::screen::thread_main::{process_instruction, EventLoopState};
+    let viewer = ClientId::new(1);
+    let id = PaneId::Terminal(TerminalId::new(1));
+    for target in [
+        PaneTarget::Focused(ClientId::new(10)),
+        PaneTarget::Pane(id),
+        PaneTarget::PaneUnreported(id),
+    ] {
+        let (mut screen, _held, server) =
+            create_new_screen_with_capture(Size { cols: 80, rows: 10 }, false, false, true, false);
+        new_tab(&mut screen, 1, TAB_0);
+        let mut state = EventLoopState::default();
+        for scrolled in [false, true] {
+            let tab = screen.get_active_tab_mut(viewer).unwrap();
+            tab.handle_pty_bytes(TerminalId::new(1), b"line\r\n".repeat(40))
+                .unwrap();
+            if scrolled {
+                tab.scroll_active_terminal_up(viewer);
+            }
+            screen
+                .change_mode(InputMode::Scroll, Some(InputMode::Normal), viewer)
+                .unwrap();
+            server.try_iter().for_each(drop);
+            let event = ScreenInstruction::ClearScreen {
+                target,
+                completion: None,
+            };
+            assert!(process_instruction(&mut screen, &mut state, event)
+                .unwrap()
+                .is_continue());
+            assert!(!screen.active_pane_is_scrolled(viewer));
+            let modes = take_mode_changes(&server);
+            assert_eq!(
+                modes,
+                if scrolled {
+                    vec![(viewer, InputMode::Normal)]
+                } else {
+                    vec![]
+                }
+            );
+        }
     }
 }

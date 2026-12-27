@@ -1248,38 +1248,37 @@ fn hits_for(
         Some(pred) => request.filter(pred),
         None => request,
     };
-    // No sort on the FTS path: an unsorted search is ordered by relevance, and imposing one
-    // would throw that away.
-    let mut rows = backend.fetch(&scoped(
-        FetchRequest::entity(rows::ENTRY_ENTITY)
-            .search(query)
-            .select([
-                "run_id",
-                "revision",
-                "kind",
-                "text",
-                "created_at_ms",
-                "host_id",
-            ])
-            .limit(want),
-    ))?;
-    if rows.is_empty() {
-        rows = backend.fetch(&scoped(
-            FetchRequest::entity(rows::ENTRY_ENTITY)
-                .filter(Pred::contains("text", query))
-                .select([
-                    "run_id",
-                    "revision",
-                    "kind",
-                    "text",
-                    "created_at_ms",
-                    "host_id",
-                ])
-                .sort_by("created_at_ms", SortDir::Desc)
-                .limit(want),
-        ))?;
+    let text = scoped(FetchRequest::entity(rows::ENTRY_ENTITY).select([
+        "run_id",
+        "revision",
+        "kind",
+        "text",
+        "created_at_ms",
+        "host_id",
+    ]));
+    // Preserve relevance for FTS and recency for the substring fallback. Neither
+    // ordering supports an id cursor, so advance by the rows actually returned.
+    let mut request = text.clone().search(query).limit(want);
+    let mut page = backend.fetch(&request)?;
+    if page.is_empty() && !page.truncated {
+        request = text
+            .filter(Pred::contains("text", query))
+            .sort_by("created_at_ms", SortDir::Desc)
+            .limit(want);
+        page = backend.fetch(&request)?;
     }
-    let mut hits = hits_from_rows(&rows, query, false);
+    let mut hits = Vec::new();
+    let mut offset = 0;
+    loop {
+        hits.extend(hits_from_rows(&page, query, false));
+        offset += page.len() as u32;
+        if !page.truncated || page.is_empty() || offset >= want {
+            break;
+        }
+        request = request.offset(offset).limit(want - offset);
+        page = backend.fetch(&request)?;
+    }
+    let text_cut = page.truncated;
     let request = scoped(
         FetchRequest::entity(rows::ENTRY_ENTITY)
             .filter(Pred::not_null("tool"))
@@ -1320,7 +1319,7 @@ fn hits_for(
             .cmp(&a.created_at_ms)
             .then_with(|| b.revision.cmp(&a.revision))
     });
-    Ok((hits, rows.truncated || scan_cut))
+    Ok((hits, text_cut || scan_cut))
 }
 
 pub fn hits_from_rows(

@@ -125,6 +125,8 @@ pub trait TerminalPaneIo {
 
 /// Plugin input delivery, per-client output, and loading state.
 pub trait PluginPaneControl {
+    /// A missing client grid is different from a rendered blank screen.
+    fn dump_for_client(&self, client: ClientId, full: bool, ansi: bool) -> Option<String>;
     fn restore_layout_metadata(
         &mut self,
         metadata: &yinz_types::data::PaneMetadataMap,

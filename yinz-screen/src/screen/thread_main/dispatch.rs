@@ -169,22 +169,20 @@ pub(super) fn dispatch(
         ScreenInstruction::ClearScreen {
             target,
             mut completion,
-        } => match target {
-            PaneTarget::Focused(client_id) => panes::clear_screen(screen, client_id)?,
-            PaneTarget::PaneUnreported(pane_id) => {
-                if let Some(tab) = screen.tab_containing_pane_mut(pane_id) {
-                    tab.clear_screen_for_pane_id(pane_id);
-                }
-                screen.render()?;
-            },
-            PaneTarget::Pane(pane_id) => {
-                if let Some(tab) = screen.tab_containing_pane_mut(pane_id) {
-                    tab.clear_screen_by_pane_id(pane_id).non_fatal();
-                } else {
-                    Screen::report_pane_not_found(pane_id, &mut completion);
-                }
-                screen.render()?;
-            },
+        } => {
+            let before = screen.scroll_viewers();
+            match target {
+                PaneTarget::Focused(client_id) => panes::clear_screen(screen, client_id)?,
+                PaneTarget::PaneUnreported(id) | PaneTarget::Pane(id) => {
+                    if let Some(tab) = screen.tab_containing_pane_mut(id) {
+                        tab.clear_screen_for_pane_id(id);
+                    } else if matches!(target, PaneTarget::Pane(_)) {
+                        Screen::report_pane_not_found(id, &mut completion);
+                    }
+                },
+            }
+            screen.sync_changed_viewers(before)?;
+            screen.render()?;
         },
         ScreenInstruction::MovePane {
             target,

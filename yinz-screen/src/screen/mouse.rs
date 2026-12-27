@@ -364,8 +364,12 @@ impl Screen {
                     self.notify_plugins_of_input(client_id);
                     should_render = true;
                 }
-                self.sync_scroll_mode_if_scroll_changed(client_id, active_pane_was_scrolled)
-                    .non_fatal();
+                // A focus change alone did not change the new pane's viewport
+                // for its other viewers.
+                if self.active_pane_id(client_id) == active_pane_id_before {
+                    self.sync_scroll_mode_if_scroll_changed(client_id, active_pane_was_scrolled)
+                        .non_fatal();
+                }
                 if should_render {
                     self.render().non_fatal();
                 }

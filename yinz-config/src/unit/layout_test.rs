@@ -4559,3 +4559,25 @@ fn plugin_directory_is_resolved_in_default_and_swap_templates() {
         assert_eq!(plugin.get_initial_cwd(), Some("work/files".into()));
     }
 }
+
+#[test]
+fn default_template_keeps_floating_plugins_for_new_tabs() {
+    for body in ["tab", "pane", ""] {
+        let source = format!(
+            r#"layout cwd="work" {{
+            default_tab_template {{
+                children
+                floating_panes {{ pane {{ plugin location="strider" cwd="files"; }}; }}
+            }}
+            {body}
+        }}"#
+        );
+        let layout = crate::kdl::layout::from_kdl(&source, None, None, None).unwrap();
+        let (_, floating) = layout.new_tab();
+        assert_eq!(floating.len(), 1);
+        let Some(Run::Plugin(plugin)) = &floating[0].run else {
+            panic!("expected floating plugin");
+        };
+        assert_eq!(plugin.get_initial_cwd(), Some("work/files".into()));
+    }
+}

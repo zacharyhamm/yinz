@@ -641,6 +641,14 @@ impl<'a> LayoutApplier<'a> {
         blank
     }
 
+    // The host appends IDs in placement order (tiled then floating), but
+    // placement pops from the end. Equal keys can have distinct launch cwds.
+    fn prepare_plugin_stacks(plugins: &mut HashMap<RunPluginOrAlias, Vec<PluginId>>) {
+        for ids in plugins.values_mut() {
+            ids.reverse();
+        }
+    }
+
     pub fn apply_layout(
         &mut self,
         layout: TiledPaneLayout,
@@ -661,6 +669,7 @@ impl<'a> LayoutApplier<'a> {
             None,
             None,
         )?;
+        Self::prepare_plugin_stacks(&mut new_plugin_ids);
         self.apply_tiled_panes_layout(
             layout,
             new_terminal_ids,
@@ -699,6 +708,7 @@ impl<'a> LayoutApplier<'a> {
             Some((retain_existing_terminal_panes, retain_existing_plugin_panes)),
             Some(client_id),
         )?;
+        Self::prepare_plugin_stacks(&mut new_plugin_ids);
         self.override_tiled_panes(
             prepared.tiled,
             tiled_panes_layout.has_only_bars(),

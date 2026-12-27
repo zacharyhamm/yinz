@@ -264,6 +264,14 @@ impl ClientLoad {
 }
 
 impl PluginPaneControl for PluginPane {
+    fn dump_for_client(&self, client: ClientId, full: bool, ansi: bool) -> Option<String> {
+        let grid = self.grids.get(&client)?;
+        Some(if ansi {
+            grid.dump_screen_with_ansi(full)
+        } else {
+            grid.dump_screen(full)
+        })
+    }
     fn restore_layout_metadata(
         &mut self,
         metadata: &yinz_types::data::PaneMetadataMap,
@@ -992,9 +1000,8 @@ impl Pane for PluginPane {
     }
     fn dump_screen(&self, full: bool, client_id: Option<ClientId>) -> String {
         client_id
-            .and_then(|c| self.grids.get(&c))
-            .map(|g| g.dump_screen(full))
-            .unwrap_or_else(|| "".to_owned())
+            .and_then(|client| self.dump_for_client(client, full, false))
+            .unwrap_or_default()
     }
     fn set_selection_options(&mut self, osc133_command_selection: bool, word_separators: &str) {
         for grid in self.grids.values_mut() {

@@ -778,3 +778,81 @@ fn pane_tabs_lazy_children_subscribe_as_foreground_plugins() {
         ScreenInstruction::UpdateBackgroundPluginSubscriptions(..)
     )));
 }
+
+#[test]
+#[serial(plugin_tests)]
+fn new_tab_prefixes_floating_template_plugin_cwd() {
+    let directory = tempdir().unwrap();
+    let fixture = external_fixture(
+        directory.path(),
+        &[
+            PermissionType::ChangeApplicationState,
+            PermissionType::WriteFiles,
+        ],
+    );
+    let base = directory.path().join("base");
+    let absolute = directory.path().join("other");
+    for child in [PathBuf::from("files"), absolute] {
+        let expected = base.join(&child);
+        std::fs::create_dir_all(&expected).unwrap();
+        let child = child.display();
+        let layout = yinz_config::kdl::layout::from_kdl(
+            &format!(
+                r#"layout {{ new_tab_template {{
+                    pane
+                    floating_panes {{ pane {{ plugin location="file:{}" cwd="{child}"; }}; }}
+                }}; }}"#,
+                fixture.display()
+            ),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let (sender, pty_receiver, screen_receiver, teardown) =
+            owned_pty_and_layout(None, None, None, Box::new(layout));
+        let screen = teardown.screen_log(screen_receiver);
+        let pty = teardown.pty_log(pty_receiver);
+        let client = ClientId::new(1);
+        sender.send(PluginInstruction::AddClient(client)).unwrap();
+        sender
+            .send(PluginInstruction::NewTab(
+                Some(base.clone()),
+                None,
+                None,
+                None,
+                TabId::new(1),
+                None,
+                false,
+                false,
+                client,
+                None,
+            ))
+            .unwrap();
+        observed!(
+            teardown,
+            pty.wait("floating plugin launch", |log| (!log.is_empty())
+                .then_some(()))
+        );
+        let PtyInstruction::NewTab(request) = pty.lock().remove(0) else {
+            panic!("expected new tab");
+        };
+        assert_eq!(request.plugin_ids.len(), 1);
+        let (plugin, ids) = request.plugin_ids.iter().next().unwrap();
+        assert_eq!(plugin.get_initial_cwd().as_ref(), Some(&expected));
+        let id = ids[0].0;
+        sender.send(PluginInstruction::Resize(id, 121, 20)).unwrap();
+        observed!(teardown, screen.render("Received events:"));
+        // The SDK fixture writes /host/hi-from-plugin.txt on Ctrl+8.
+        sender
+            .send(PluginInstruction::Update(vec![(
+                Some(id),
+                Some(client),
+                Event::Key(KeyWithModifier::new(BareKey::Char('8')).with_ctrl_modifier()),
+            )]))
+            .unwrap();
+        observed!(teardown, screen.render(r#""bare_key":{"Char":"8"}"#));
+        teardown.finish();
+        assert!(expected.join("hi-from-plugin.txt").is_file());
+    }
+}

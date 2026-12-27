@@ -130,7 +130,6 @@ pub(super) fn clear_screen(screen: &mut Screen, client_id: ClientId) -> Result<(
         ),
         ?
     );
-    screen.render()?;
     Ok(())
 }
 

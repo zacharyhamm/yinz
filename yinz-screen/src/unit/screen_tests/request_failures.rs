@@ -390,3 +390,57 @@ fn a_rename_during_a_stuck_checkpoint_is_reported_and_shown() {
     drop(lock);
     write.join().unwrap().unwrap();
 }
+
+#[test]
+fn plugin_dumps_use_the_attached_viewers_grid() {
+    let mut harness = Harness::new();
+    let os = FakeInputOutput::default();
+    let files = os.fake_filesystem.clone();
+    harness.screen.core.bus.os_input = Some(Box::new(os));
+    new_tab(&mut harness.screen, 2, SECOND);
+    let (to_server, server) = channels::unbounded();
+    harness.screen.core.bus.senders.to_server = Some(SenderWithContext::new(to_server));
+    let plugin = PluginId::new(7);
+    let id = PaneId::Plugin(plugin);
+    add_pane_to_tab(&mut harness.screen, SECOND, id, false);
+    let tab = harness.screen.get_active_tab_mut(CLIENT).unwrap();
+    tab.handle_plugin_bytes(plugin, CLIENT, b"visible".to_vec())
+        .unwrap();
+    tab.focus_pane_with_id(id, false, false, CLIENT).unwrap();
+    assert_eq!(tab.get_active_pane_id(CLIENT), Some(id));
+    for pane_id in [None, Some(id)] {
+        for ansi in [false, true] {
+            for full in [false, true] {
+                files.lock().unwrap().clear();
+                let result = request(&mut harness, |completion_tx| {
+                    ScreenInstruction::DumpScreen(Box::new(yinz_bus::screen::DumpScreenRequest {
+                        file: Some("dump.txt".into()),
+                        client_id: UNREGISTERED,
+                        full,
+                        pane_id,
+                        completion_tx,
+                        cli_client_id: None,
+                        ansi,
+                    }))
+                });
+                assert!(result.error_message.is_none(), "{result:?}");
+                let captured = files.lock().unwrap()["dump.txt"].clone();
+                assert!(captured.contains("visible"));
+                harness
+                    .screen
+                    .dump_screen(None, CLIENT, full, pane_id, None, Some(UNREGISTERED), ansi)
+                    .unwrap();
+                let output = server
+                    .try_iter()
+                    .find_map(|(event, _)| match event {
+                        ServerInstruction::Log(lines, client, _) if client == UNREGISTERED => {
+                            Some(lines)
+                        },
+                        _ => None,
+                    })
+                    .unwrap();
+                assert_eq!(output, [captured]);
+            }
+        }
+    }
+}

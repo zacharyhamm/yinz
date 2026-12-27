@@ -34,23 +34,47 @@ impl Tab {
             term.clear_screen();
         }
     }
-    /// The text of `pane`, with ANSI styles if `ansi`: what it shows `client_id`, or with `full`
-    /// everything it keeps of what its program has printed.
-    fn dump_of(
+    pub fn capture_screen(
         &self,
-        pane: &dyn Pane,
-        client_id: Option<ClientId>,
+        pane_id: PaneId,
+        viewer: Option<ClientId>,
         full: bool,
         ansi: bool,
-    ) -> String {
+    ) -> Result<String> {
+        let pane = self
+            .get_pane_with_id(pane_id)
+            .context("missing pane for dump")?;
+        if let Some(plugin) = pane.plugin_control() {
+            let client = viewer.context("a plugin dump requires an attached viewer")?;
+            return plugin
+                .dump_for_client(client, full, ansi)
+                .with_context(|| format!("no screen for plugin {pane_id} and client {client}"));
+        }
         if full {
-            return self.full_dump_of(pane, client_id, ansi).0;
+            return Ok(self.full_dump_of(pane, viewer, ansi).0);
         }
-        match pane.terminal() {
-            Some(term) if ansi => term.dump_screen_with_ansi(false, client_id),
-            None if ansi => String::new(),
-            _ => pane.dump_screen(false, client_id),
+        if ansi {
+            let term = pane
+                .terminal()
+                .context("pane does not support ANSI dumps")?;
+            Ok(term.dump_screen_with_ansi(false, viewer))
+        } else {
+            Ok(pane.dump_screen(false, viewer))
         }
+    }
+
+    pub fn write_screen_dump(
+        &mut self,
+        file: Option<String>,
+        pane_id: PaneId,
+        viewer: Option<ClientId>,
+        full: bool,
+        ansi: bool,
+    ) -> Result<()> {
+        let dump = self.capture_screen(pane_id, viewer, full, ansi)?;
+        self.os_api
+            .write_to_file(dump, file)
+            .with_context(|| format!("failed to dump terminal screen for pane {pane_id}"))
     }
     /// A full dump of `pane` and, for a terminal, the line of it to open an editor at.
     ///
@@ -106,11 +130,8 @@ impl Tab {
         full: bool,
         ansi: bool,
     ) -> Result<()> {
-        if let Some(active_pane) = self.get_active_pane(client_id) {
-            let dump = self.dump_of(active_pane, Some(client_id), full, ansi);
-            self.os_api.write_to_file(dump, file).with_context(|| {
-                format!("failed to dump active terminal screen for client {client_id}")
-            })?;
+        if let Some(id) = self.get_active_pane_id(client_id) {
+            self.write_screen_dump(file, id, Some(client_id), full, ansi)?;
         }
         Ok(())
     }
@@ -120,10 +141,8 @@ impl Tab {
         pane_id: PaneId,
         full: bool,
     ) -> Result<()> {
-        if let Some(dump) = self.get_dump_terminal_screen(pane_id, full) {
-            self.os_api
-                .write_to_file(dump, file)
-                .with_context(|| format!("failed to dump terminal screen for pane {pane_id}"))?;
+        if self.get_pane_with_id(pane_id).is_some() {
+            self.write_screen_dump(file, pane_id, None, full, false)?;
         }
         Ok(())
     }
@@ -133,16 +152,14 @@ impl Tab {
         pane_id: PaneId,
         full: bool,
     ) -> Result<()> {
-        if let Some(dump) = self.get_dump_with_ansi_terminal_screen(pane_id, full) {
-            self.os_api
-                .write_to_file(dump, file)
-                .with_context(|| format!("failed to dump terminal screen for pane {pane_id}"))?;
+        if self.get_pane_with_id(pane_id).is_some() {
+            self.write_screen_dump(file, pane_id, None, full, true)?;
         }
         Ok(())
     }
     pub fn get_dump_active_terminal_screen(&mut self, client_id: ClientId, full: bool) -> String {
-        self.get_active_pane(client_id)
-            .map(|pane| self.dump_of(pane, Some(client_id), full, false))
+        self.get_active_pane_id(client_id)
+            .and_then(|id| self.capture_screen(id, Some(client_id), full, false).ok())
             .unwrap_or_default()
     }
     pub fn get_dump_with_ansi_active_terminal_screen(
@@ -150,21 +167,19 @@ impl Tab {
         client_id: ClientId,
         full: bool,
     ) -> String {
-        self.get_active_pane(client_id)
-            .map(|pane| self.dump_of(pane, Some(client_id), full, true))
+        self.get_active_pane_id(client_id)
+            .and_then(|id| self.capture_screen(id, Some(client_id), full, true).ok())
             .unwrap_or_default()
     }
     pub fn get_dump_terminal_screen(&mut self, pane_id: PaneId, full: bool) -> Option<String> {
-        self.get_pane_with_id(pane_id)
-            .map(|pane| self.dump_of(pane, None, full, false))
+        self.capture_screen(pane_id, None, full, false).ok()
     }
     pub fn get_dump_with_ansi_terminal_screen(
         &mut self,
         pane_id: PaneId,
         full: bool,
     ) -> Option<String> {
-        self.get_pane_with_id(pane_id)
-            .map(|pane| self.dump_of(pane, None, full, true))
+        self.capture_screen(pane_id, None, full, true).ok()
     }
     pub fn edit_scrollback(
         &mut self,

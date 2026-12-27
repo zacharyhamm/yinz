@@ -229,51 +229,36 @@ impl Screen {
         cli_client_id: Option<ClientId>,
         ansi: bool,
     ) -> Result<()> {
-        let (tab, viewer) = match pane_id {
+        let viewer = self.client_to_act_for(client_id);
+        let (tab, id) = match pane_id {
             Some(id) => {
                 let Some(tab) = self.tab_containing_pane_mut(id) else {
                     Self::report_pane_not_found(id, &mut completion_tx);
                     return Ok(());
                 };
-                (tab, client_id)
+                (tab, id)
             },
             None => {
-                let viewer = self
-                    .client_to_act_for(client_id)
-                    .context("No connected client to dump a screen for")?;
+                let viewer = viewer.context("No connected client to dump a screen for")?;
                 let tab = self
                     .get_active_tab_mut(viewer)
                     .context("failed to find the active tab for the screen dump")?;
-                tab.get_active_pane_id(viewer)
+                let id = tab
+                    .get_active_pane_id(viewer)
                     .context("No active pane to dump")?;
-                (tab, viewer)
+                (tab, id)
             },
         };
         match file {
             Some(file_path) => {
                 // Propagate write failures to the action waiter via answer_after.
-                let file = Some(file_path.clone());
-                match (pane_id, ansi) {
-                    (Some(id), true) => tab.dump_with_ansi_terminal_screen(file, id, full),
-                    (Some(id), false) => tab.dump_terminal_screen(file, id, full),
-                    (None, true) => tab.dump_with_ansi_active_terminal_screen(file, viewer, full),
-                    (None, false) => tab.dump_active_terminal_screen(file, viewer, full),
-                }
-                .with_context(|| format!("failed to save screen dump to {file_path}"))?;
+                tab.write_screen_dump(Some(file_path.clone()), id, viewer, full, ansi)
+                    .with_context(|| format!("failed to save screen dump to {file_path}"))?;
                 self.render()?;
                 drop(completion_tx);
             },
             None => {
-                let dump = match (pane_id, ansi) {
-                    (Some(id), true) => tab
-                        .get_dump_with_ansi_terminal_screen(id, full)
-                        .context("missing pane for ANSI dump")?,
-                    (Some(id), false) => tab
-                        .get_dump_terminal_screen(id, full)
-                        .context("missing pane for dump")?,
-                    (None, true) => tab.get_dump_with_ansi_active_terminal_screen(viewer, full),
-                    (None, false) => tab.get_dump_active_terminal_screen(viewer, full),
-                };
+                let dump = tab.capture_screen(id, viewer, full, ansi)?;
                 self.core
                     .bus
                     .senders

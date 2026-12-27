@@ -415,6 +415,7 @@ impl Screen {
         // becomes a phantom in every tab created afterwards, since `new_tab` copies this whole map
         // into each new one.
         self.core.mode_info.remove(&client_id);
+        self.core.pending_scroll_modes.remove(&client_id);
         if let Some(prev_tab_id) = previously_active_tab_id {
             result = result.and(
                 self.recompute_tab_size(prev_tab_id)

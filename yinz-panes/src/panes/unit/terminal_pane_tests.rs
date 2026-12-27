@@ -5636,3 +5636,17 @@ fn theme_paused_kitty_upload_keeps_payload_and_acknowledgement() {
         }
     }
 }
+
+#[test]
+fn respawn_discards_incomplete_escape_sequences() {
+    for keep in [false, true] {
+        let mut pane = make_web_terminal_pane(40, 10);
+        pane.handle_pty_bytes(b"old\x1b[3".to_vec());
+        pane.hold(Some(0), false, RunCommand::default());
+        pane.respawn(Some(RunCommand::default()), keep).unwrap();
+        assert!(pane.parser_boundary.is_ground());
+        pane.handle_pty_bytes(b"GREET".to_vec());
+        assert_eq!(pane.dump_screen(false, None).trim_end(), "GREET");
+        assert_eq!(pane.dump_screen(true, None).contains("old"), keep);
+    }
+}

@@ -947,9 +947,12 @@ pub fn plugin_thread_main(
                         t.add_cwd_to_layout(cwd);
                     }
                 }
-                floating_panes_layout.iter_mut().for_each(|f| {
-                    f.populate_plugin_aliases(&plugin_aliases);
-                });
+                for pane in &mut floating_panes_layout {
+                    pane.populate_plugin_aliases(&plugin_aliases);
+                    if let Some(cwd) = cwd.as_ref() {
+                        pane.add_cwd_to_layout(cwd);
+                    }
+                }
                 let extracted_run_instructions = tab_layout
                     .clone()
                     .unwrap_or_else(|| layout.new_tab().0)

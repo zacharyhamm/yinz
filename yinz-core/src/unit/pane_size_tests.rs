@@ -106,7 +106,7 @@ fn adjust_coordinates_keeps_the_geom_inside_the_viewport(tc: hegel::TestCase) {
 
 #[test]
 fn adjust_coordinates_keeps_panes_visible_at_the_exclusive_edge() {
-    for (x, y) in [(0, 0), (10, 4)] {
+    for (x, y, percent) in [(0, 0, true), (10, 4, false), (10, 2, true)] {
         let viewport = Viewport {
             x,
             y,
@@ -115,12 +115,12 @@ fn adjust_coordinates_keeps_panes_visible_at_the_exclusive_edge() {
         };
         let mut geom = PaneGeom::default();
         let coordinates = FloatingPaneCoordinates {
-            x: Some(if x == 0 {
+            x: Some(if percent {
                 PercentOrFixed::Percent(100)
             } else {
                 PercentOrFixed::Fixed(x + viewport.cols)
             }),
-            y: Some(if y == 0 {
+            y: Some(if percent {
                 PercentOrFixed::Percent(100)
             } else {
                 PercentOrFixed::Fixed(y + viewport.rows)

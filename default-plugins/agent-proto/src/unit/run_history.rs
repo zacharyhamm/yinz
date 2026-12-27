@@ -202,6 +202,25 @@ fn search_keeps_matching_runs_across_payload_byte_boundaries() {
 }
 
 #[test]
+fn keyword_search_pages_large_text_and_substring_matches() {
+    let backend = backend();
+    let text = format!("needle {}", "x".repeat(48 * 1024));
+    for i in 0..50 {
+        let mut run = run(&format!("run-{i}"), "codex", "main", i);
+        run.entries = vec![entry(1, RunEntryKind::Prompt, &text, i)];
+        write(&backend, &run);
+    }
+    for query in ["needle", "eedl"] {
+        for limit in [45, 50] {
+            let found = search(&backend, &Filter::default(), None, query, false, limit).unwrap();
+            assert_eq!(found.hits.len(), limit);
+            assert_eq!(found.runs.len(), limit);
+            assert_eq!(found.truncated, limit < 50);
+        }
+    }
+}
+
+#[test]
 fn tool_pages_continue_when_the_store_byte_cap_shortens_a_fetch() {
     let backend = backend();
     let mut run = run("large-tools", "codex", "main", 1);

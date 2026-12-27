@@ -1727,3 +1727,54 @@ fn floating_a_tiled_pane_behind_a_shown_floating_pane_leaves_the_keyboard_there(
     assert!(tab.floating_panes.panes_contain(&second));
     assert_eq!(tab.get_active_pane_id(TEST_TAB_CLIENT), Some(older));
 }
+
+#[test]
+fn repeated_plugin_placement_keeps_launch_order_across_layers() {
+    use yinz_types::input::layout::Run;
+    let source = r#"layout {
+        tab {
+            pane { plugin location="yinz:strider" cwd="/a"; }
+            floating_panes { pane { plugin location="yinz:strider" cwd="/b"; }; }
+        }
+    }"#;
+    let mut layout = yinz_config::kdl::layout::from_kdl(source, None, None, None).unwrap();
+    let (_, tiled, floating) = layout.tabs.remove(0);
+    let mut ids = HashMap::new();
+    for (i, run) in tiled
+        .extract_run_instructions()
+        .into_iter()
+        .chain(floating.iter().map(|pane| pane.run.clone()))
+        .enumerate()
+    {
+        let Some(Run::Plugin(plugin)) = run else {
+            panic!("expected plugin")
+        };
+        ids.entry(plugin)
+            .or_insert_with(Vec::new)
+            .push(crate::PluginId::new(i as u32));
+    }
+    assert_eq!(ids.len(), 1);
+    let mut senders = test_tab_senders();
+    let (tx, _rx) = unbounded();
+    senders.replace_to_plugin(SenderWithContext::new(tx));
+    let mut tab = TestTab::new(
+        Size {
+            cols: 100,
+            rows: 30,
+        },
+        ModeInfo::default(),
+        Box::<FakeInputOutput>::default(),
+        senders,
+    )
+    .build();
+    tab.apply_layout(tiled, floating, vec![], vec![], ids, TEST_TAB_CLIENT, None)
+        .unwrap();
+    for (i, path) in [(0, "/a"), (1, "/b")] {
+        let id = PaneId::Plugin(crate::PluginId::new(i));
+        assert_eq!(tab.pane_id_is_floating(&id), i == 1);
+        let Some(Run::Plugin(run)) = tab.get_pane_with_id(id).unwrap().invoked_with() else {
+            panic!("missing plugin binding");
+        };
+        assert_eq!(run.get_initial_cwd(), Some(path.into()));
+    }
+}

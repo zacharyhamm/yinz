@@ -850,6 +850,8 @@ struct ScreenCore {
     next_tab_group_id: u64,
     pane_history: BTreeMap<ClientId, Vec<PaneId>>,
     mode_info: BTreeMap<ClientId, ModeInfo>,
+    // Server mode changes awaiting their ordered replies on the screen bus.
+    pending_scroll_modes: HashMap<ClientId, VecDeque<InputMode>>,
     // Initial focus must not replace the mode restored by the server with Scroll or the fallback.
     restoring_attachment_mode: Option<ClientId>,
     // Defaults for new clients and readers without a per-client mode entry.
@@ -1667,6 +1669,7 @@ impl Screen {
                 next_tab_group_id: 1,
                 pane_history: BTreeMap::new(),
                 mode_info: BTreeMap::new(),
+                pending_scroll_modes: HashMap::new(),
                 restoring_attachment_mode: None,
                 default_mode_info: mode_info,
                 pane_frame_style,
@@ -3219,11 +3222,12 @@ impl Screen {
             .and_then(|tab| tab.get_active_pane_id(client_id))
     }
 
-    pub(super) fn cycle_focus(&mut self, client_id: ClientId, forward: bool) {
+    pub(super) fn cycle_focus(&mut self, client_id: ClientId, forward: bool) -> Result<()> {
         let Some(client_id) = self.client_to_act_for(client_id) else {
             log::error!("No client ids in screen found");
-            return;
+            return Ok(());
         };
+        let before = self.scroll_viewers();
         if let Ok(tab) = self.get_active_tab_mut(client_id) {
             if forward {
                 tab.focus_next_pane(client_id);
@@ -3231,6 +3235,7 @@ impl Screen {
                 tab.focus_previous_pane(client_id);
             }
         }
+        self.sync_changed_viewers(before)
     }
 
     /// Repaint the tab an overlay is closing on: an overlay is drawn over the tab's own panes, so

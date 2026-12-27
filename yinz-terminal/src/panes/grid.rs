@@ -2909,10 +2909,15 @@ impl Grid {
             // the ends is visible before the next movement key
             return Some((x, y, true));
         }
-        if self.cursor.x >= self.width || self.cursor.y >= self.height {
+        let x = if self.disable_linewrap && self.cursor.x == self.width {
+            self.cursor_column()
+        } else {
+            self.cursor.x
+        };
+        if x >= self.width || self.cursor.y >= self.height {
             None
         } else {
-            Some((self.cursor.x, self.cursor.y, !self.cursor_is_hidden))
+            Some((x, self.cursor.y, !self.cursor_is_hidden))
         }
     }
     /// While a keyboard selection is live, the cell of the end being moved - `None` otherwise.
@@ -2987,7 +2992,7 @@ impl Grid {
             log::warn!("Tried to clear pane with alternate_screen_state");
             return;
         }
-        self.reset_terminal_state();
+        self.clear_screen_buffers();
         self.mark_for_rerender();
     }
     /// Dumps the viewport, or all retained lines including those below a scrolled viewport.
@@ -4392,8 +4397,28 @@ impl Grid {
     pub fn clear_ring_bell(&mut self) {
         self.ring_bell = false;
     }
-    pub fn reset_terminal_state(&mut self) {
+    // A live clear erases the transcript and homes the cursor. The same
+    // application is still running and expects its input and display modes.
+    fn clear_screen_buffers(&mut self) {
+        self.cursor.x = 0;
+        self.cursor.y = 0;
+        self.lines_above.take();
+        self.lines_below = VecDeque::new();
+        self.is_scrolled = false;
+        self.viewport = VecDeque::from(vec![Row::new().canonical()]);
         self.invalidate_scroll_offset();
+        self.clear_viewport_before_rendering = true;
+        self.enter_row(RowEntry::Settled);
+        self.output_buffer.update_all_lines();
+        self.scrollback_buffer_lines = 0;
+        self.search_results = Default::default();
+        if let Some(images_to_reap) = self.sixel_grid.clear() {
+            self.sixel_grid.reap_images(images_to_reap);
+        }
+        self.kitty.grid.teardown();
+        self.kitty.grid = self.new_image_grids().1;
+    }
+    pub fn reset_terminal_state(&mut self) {
         let changed = self.program_status.clear_all();
         let applicable_changed = self.applicable_program_status.clear_all();
         if changed || applicable_changed {
@@ -4402,15 +4427,10 @@ impl Grid {
         if let Some(alternate_screen_state) = self.alternate_screen_state.as_mut() {
             alternate_screen_state.kitty_grid.teardown();
         }
-        self.lines_above.take();
-        self.lines_below = VecDeque::new();
-        self.is_scrolled = false;
-        self.viewport = VecDeque::from(vec![Row::new().canonical()]);
+        self.clear_screen_buffers();
         self.alternate_screen_state = None;
         self.cursor_key_mode = false;
-        self.clear_viewport_before_rendering = true;
         self.cursor = Cursor::new(0, 0, self.styled_underlines);
-        self.enter_row(RowEntry::Settled);
         self.saved_cursor_position = None;
         self.active_charset = Default::default();
         self.preceding_char = None;
@@ -4423,10 +4443,7 @@ impl Grid {
         self.disable_linewrap = false;
         self.new_line_mode = false;
         self.cursor.change_shape(CursorShape::Initial);
-        self.output_buffer.update_all_lines();
         self.changed_colors = None;
-        self.scrollback_buffer_lines = 0;
-        self.search_results = Default::default();
         self.sixel_scrolling = false;
         self.mouse_mode = MouseMode::NoEncoding;
         self.mouse_tracking = MouseTracking::Off;
@@ -4438,11 +4455,6 @@ impl Grid {
         self.application_bg = None;
         self.osc133_markers_seen = false;
         self.osc7_payload = None;
-        if let Some(images_to_reap) = self.sixel_grid.clear() {
-            self.sixel_grid.reap_images(images_to_reap);
-        }
-        self.kitty.grid.teardown();
-        self.kitty.grid = self.new_image_grids().1;
         self.kitty.parser.abort_pending();
         // A reset ends any frame in progress but keeps the capture budget set by
         // migration for the next synchronized frame.

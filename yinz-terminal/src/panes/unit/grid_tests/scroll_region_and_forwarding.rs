@@ -1814,3 +1814,14 @@ fn terminal_theme_repaints_existing_cells_and_blank_backgrounds() {
         && c.pane_default_bg.is_none()
         && c.changed_colors.is_none()));
 }
+
+#[test]
+fn disabled_autowrap_erases_at_the_visible_margin() {
+    for edit in ["X", "P", "@", "K", "J"] {
+        let mut grid = create_grid_with_size_and_raw(3, 4, b"\x1b[?7labcde");
+        assert_eq!(grid.cursor_coordinates(), Some((3, 0, true)));
+        feed_bytes(&mut grid, format!("\x1b[{edit}").as_bytes());
+        assert_eq!(grid.dump_screen(false).trim_end(), "abc", "{edit}");
+        assert_eq!(grid.cursor_coordinates(), Some((3, 0, true)));
+    }
+}

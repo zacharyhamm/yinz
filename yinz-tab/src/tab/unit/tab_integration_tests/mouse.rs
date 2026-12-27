@@ -4561,29 +4561,34 @@ fn plugin_pane_id_scroll_and_terminal_actions() {
     assert!(tab
         .get_dump_active_terminal_screen(client, false)
         .contains("visible plugin text"));
-    assert_eq!(
-        tab.get_dump_with_ansi_active_terminal_screen(client, false),
-        ""
-    );
-    assert_eq!(
-        tab.get_dump_with_ansi_terminal_screen(id, false).as_deref(),
-        Some("")
-    );
+    assert!(tab
+        .get_dump_with_ansi_active_terminal_screen(client, false)
+        .contains("visible plugin text"));
+    assert_eq!(tab.get_dump_with_ansi_terminal_screen(id, false), None);
     let missing = PaneId::Plugin(crate::PluginId::new(99));
     assert_eq!(tab.get_dump_with_ansi_terminal_screen(missing, false), None);
-    tab.dump_with_ansi_terminal_screen(Some("by-id".into()), id, false)
+    tab.write_screen_dump(Some("by-id".into()), id, Some(attaching), true, true)
         .unwrap();
     tab.dump_with_ansi_active_terminal_screen(Some("active".into()), client, false)
         .unwrap();
+    assert!(tab
+        .dump_with_ansi_terminal_screen(Some("by-id".into()), id, false)
+        .is_err());
+    assert!(tab
+        .write_screen_dump(
+            Some("by-id".into()),
+            id,
+            Some(ClientId::new(99)),
+            false,
+            false
+        )
+        .is_err());
     tab.dump_with_ansi_terminal_screen(Some("missing".into()), missing, false)
         .unwrap();
-    assert_eq!(
-        *files.lock().unwrap(),
-        HashMap::from([
-            ("by-id".into(), String::new()),
-            ("active".into(), String::new())
-        ])
-    );
+    let files = files.lock().unwrap();
+    assert_eq!(files.len(), 2);
+    assert!(files["by-id"].contains("second grid"));
+    assert!(files["active"].contains("visible plugin text"));
 }
 
 #[test]

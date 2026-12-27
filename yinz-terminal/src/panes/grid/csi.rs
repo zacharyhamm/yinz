@@ -58,6 +58,11 @@ impl Grid {
         c: char,
     ) {
         let mut params_iter = params.iter();
+        // Printing retains the position past the last cell for combining
+        // marks. With wrapping disabled, edits act on the visible last cell.
+        if self.disable_linewrap && matches!(c, 'X' | 'P' | '@' | 'J' | 'K') {
+            self.cursor.x = self.cursor_column();
+        }
         match c {
             'm' => {
                 if intermediates.is_empty() {
