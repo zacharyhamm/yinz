@@ -449,6 +449,7 @@ fn waiting_question_precedes_reply_and_survives_compact_cards() {
     waiting.project = "work".into();
     waiting.host = Some("long-host-name".repeat(6));
     waiting.last_reply = Some(yinz_bus::command_palette::AgentReplyPreview {
+        revision: 1,
         text: "earlier reply".into(),
         truncated: false,
     });
