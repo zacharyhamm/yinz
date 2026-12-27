@@ -153,7 +153,7 @@ fn killed_test_leaves_no_pane_of_its_plugin_server() {
     const PROBE_ENV: &str = "YINZ_TEST_KILLED_PLUGIN_SERVER_PROBE";
     if let Some(report) = std::env::var_os(PROBE_ENV) {
         let report = PathBuf::from(report);
-        let mut session = TestRunner::new(crate::TERMINAL_SIZE)
+        let session = TestRunner::new(crate::TERMINAL_SIZE)
             .with_config("detachable_panes true\nload_plugins clear-defaults=true {}")
             .with_layout(LayoutInfo::Stringified("layout { pane; }".into()))
             // The parent of the shell is the pane's supervisor.
