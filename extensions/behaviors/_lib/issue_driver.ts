@@ -37,11 +37,13 @@ import {
   AUTO_REPAIR_ROUNDS,
   automaticRepairCount,
   blockingPlanFindings,
+  canReplayReviews,
   codeReviewFingerprint,
   contestedRepairs,
   deferredPlanFindings,
   describeMergeFailure,
   effectivePlanFindings,
+  hasCurrentCodeReview,
   implementationMergeGate,
   implementationReviewFingerprint,
   legacyRevision,
@@ -96,7 +98,11 @@ import {
   unidentifiedBackground,
 } from "./yinz_agent.ts";
 
-import { baselineIdentity, ReviewReplay } from "./review_continuity.ts";
+import {
+  baselineIdentity,
+  type GitBaseline,
+  ReviewReplay,
+} from "./review_continuity.ts";
 
 const Settings = AgentInputSchema.omit({ role: true, request: true });
 const SettingsOverride = Settings.omit({
@@ -122,6 +128,7 @@ export const DriveInputSchema = z.object({
   ]).optional(),
 })
   .strip();
+const LEGACY_AUTO_REPAIR_ROUNDS = 2;
 const AutoRepairSchema = z.object({
   request: UserRequestSchema,
   createdAt: z.iso.datetime(),
@@ -131,6 +138,9 @@ const AutoRepairSchema = z.object({
   planVersion: z.number().int().nonnegative(),
   rollbackId: z.uuid().optional(),
   rounds: z.number().int().nonnegative(),
+  // Binding a pending request must preserve the limit the user authorized.
+  maxRounds: z.literal([LEGACY_AUTO_REPAIR_ROUNDS, AUTO_REPAIR_ROUNDS])
+    .optional(),
 }).strict();
 
 function autoRepairScopeMatches(
@@ -147,6 +157,21 @@ function autoRepairScopeMatches(
       (state.planVersion === 1 && !state.planningContext?.generation);
   }
   return auto.generation === planningGeneration(state);
+}
+
+/** Persisted decisions and the matching driver request both count on renewal. */
+function autoRepairUsage(
+  auto: z.infer<typeof AutoRepairSchema> | undefined,
+  state: LifecycleState,
+) {
+  const bound = auto && auto.planVersion === state.planVersion &&
+      autoRepairScopeMatches(auto, state)
+    ? auto
+    : undefined;
+  return {
+    bound,
+    rounds: Math.max(automaticRepairCount(state), bound?.rounds ?? 0),
+  };
 }
 
 function bindAutoRepair(
@@ -295,16 +320,6 @@ export function handoffAssignmentId(handoff: Handoff): string | undefined {
   return handoff.assignmentRef?.id ?? handoff.assignment?.id;
 }
 
-/** Whether the current reviews can scope a findings decision. */
-function reviewDecisionReady(state: LifecycleState) {
-  try {
-    requireCurrentCodeReview(state);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 /** Every failed merge attempt, so a later pass cannot hide a flake. */
 function mergeAttemptLines(state: LifecycleState, issueName: string) {
   const failures = state.mergeFailures ?? [];
@@ -378,6 +393,7 @@ function present(
   state: LifecycleState,
   issueName: string,
   bootstrap: ReturnType<typeof bootstrapSession>,
+  automaticRounds: number,
 ) {
   const brief = state.plan?.constraints !== undefined;
   const approving = brief && handoff.decision === "approve_plan";
@@ -445,8 +461,10 @@ function present(
     );
   }
   if (state.reviewReplay) {
+    const { from, ux, onto, rebased } = state.reviewReplay;
+    const sources = ux ? `${from} (technical) and ${ux.from} (UX)` : from;
     lines.push(
-      `Git replayed the reviewed changes from ${state.reviewReplay.from} cleanly onto ${state.reviewReplay.onto}. Checks and authorization apply to ${state.reviewReplay.rebased}.`,
+      `Git replayed the reviewed changes from ${sources} cleanly onto ${onto}. Checks and authorization apply to ${rebased}.`,
     );
   }
   if (handoff.decision === "address_review_findings") {
@@ -525,9 +543,13 @@ function present(
   }
   if (state.outcome) lines.push(`Recorded outcome: ${state.outcome.summary}`);
   for (const decision of approving ? [] : state.reviewDecisions ?? []) {
+    const commits = decision.uxReview &&
+        decision.uxReview.commit !== decision.codeReview.commit
+      ? `${decision.codeReview.commit} (technical) and ${decision.uxReview.commit} (UX)`
+      : decision.codeReview.commit;
     lines.push(
       `Review decision ${decision.id}: ${decision.request}`,
-      `Decision scope: ${decision.reviewFingerprint} at ${decision.commit}; historical decisions do not authorize current review evidence.`,
+      `Decision scope: ${decision.reviewFingerprint} at ${commits}. Historical decisions do not authorize current review evidence.`,
       `Selected repairs: ${
         decision.repair.map((f) => `${f.role}/${f.findingId}`).join(", ") ||
         "None"
@@ -835,7 +857,7 @@ function present(
   }
   lines.push(
     "The controlling agent must collect and present this result before ending its turn.",
-    nextStep(handoff, state, bootstrap),
+    nextStep(handoff, state, bootstrap, automaticRounds),
   );
   return lines.join("\n");
 }
@@ -1233,23 +1255,22 @@ async function drive(
    * request, or why the user must decide instead.
    */
   function autoRepairDecision(state: LifecycleState): {
-    decision?: z.input<typeof ActionSchemas.decide_review>;
+    decided?: LifecycleState;
     reason?: string;
   } {
-    const auto = driver.autoRepair;
-    if (!auto) return {};
-    const sameScope = autoRepairScopeMatches(auto, state) &&
-      auto.planVersion === state.planVersion;
-    if (
-      automaticRepairCount(state) >= AUTO_REPAIR_ROUNDS ||
-      (sameScope && auto.rounds >= AUTO_REPAIR_ROUNDS)
-    ) {
+    if (!driver.autoRepair) return {};
+    const { bound, rounds } = autoRepairUsage(driver.autoRepair, state);
+    const limit = bound?.maxRounds ?? LEGACY_AUTO_REPAIR_ROUNDS;
+    if (rounds >= AUTO_REPAIR_ROUNDS || (bound && rounds >= limit)) {
       return {
         reason:
-          `Auto-repair stopped after ${AUTO_REPAIR_ROUNDS} rounds. Present remaining risks and prior attempts. Further repairs need the user's selection for these findings. Do not replay a blanket instruction as a new decision`,
+          `Auto-repair stopped after ${rounds} rounds. Present remaining risks and prior attempts. ` +
+          (rounds < AUTO_REPAIR_ROUNDS
+            ? "The saved request covers two rounds. A third automatic round requires explicit renewal by the user"
+            : "Further repairs need the user's selection for these findings. Do not replay a blanket instruction as a new decision"),
       };
     }
-    if (!sameScope) {
+    if (!bound) {
       return {
         reason:
           "The auto-repair request covered earlier requirements, plan or rollback; renew it with drive --auto-repair",
@@ -1270,15 +1291,20 @@ async function drive(
           "A disputed or unresolved repair needs a decision on scope before another attempt",
       };
     }
+    const decision: z.input<typeof ActionSchemas.decide_review> = {
+      id: dependencies.id(),
+      reviewFingerprint: codeReviewFingerprint(state),
+      request: bound.request,
+      repair: pending.map(({ role, findingId }) => ({ role, findingId })),
+      ignore: [],
+      source: "auto_repair",
+    };
     return {
-      decision: {
-        id: dependencies.id(),
-        reviewFingerprint: codeReviewFingerprint(state),
-        request: auto.request,
-        repair: pending.map(({ role, findingId }) => ({ role, findingId })),
-        ignore: [],
-        source: "auto_repair",
-      },
+      decided: transition(
+        { ...state, automaticRepairRounds: rounds },
+        "decide_review",
+        decision,
+      ),
     };
   }
   // Keep worker evidence at its real source commit. A pure replay changes
@@ -1315,43 +1341,48 @@ async function drive(
           next.uxReview = archived.review;
         }
       }
+      if (!next.codeReview || !next.uxReview) return false;
+      if (source.reviewReplay) next.reviewReplay = source.reviewReplay;
+      next.implementation!.head = reviewedHead(next);
     }
     const code = next.codeReview, ux = next.uxReview;
     if (
-      !code?.baseline || code.baseline.head !== code.commit ||
-      (ux && (code.commit !== ux.commit || ux.baseline?.head !== ux.commit ||
-        code.baseline.mergeBase !== ux.baseline.mergeBase)) ||
-      code.commit === repo.head || !state.plan?.checks
+      !code?.baseline || !canReplayReviews(next) || !state.plan?.checks ||
+      code.commit === repo.head
     ) return false;
-    const { replay } = z.object({ replay: ReviewReplay.optional() }).parse(
-      await dependencies.gitOperation(context, {
-        action: "review-rebase",
-        worktree: binding.worktree,
-        branch: binding.branch,
-        head: repo.head,
-        previous: baselineIdentity(code.baseline),
-      }),
-    );
-    if (
-      !replay || replay.from !== code.commit ||
-      replay.base !== code.baseline.mergeBase ||
-      replay.onto === replay.base || replay.rebased !== repo.head
-    ) return false;
+    const prove = async (baseline: GitBaseline) =>
+      z.object({ replay: ReviewReplay.optional() }).parse(
+        await dependencies.gitOperation(context, {
+          action: "review-rebase",
+          worktree: binding.worktree,
+          branch: binding.branch,
+          head: repo.head,
+          previous: baselineIdentity(baseline),
+        }),
+      ).replay;
+    next.reviewReplay = await prove(code.baseline);
+    if (!next.reviewReplay) return false;
+    if (ux && ux.commit !== code.commit) {
+      const proof = ux.baseline && await prove(ux.baseline);
+      if (!proof) return false;
+      next.reviewReplay.ux = proof;
+    }
+    next.implementation!.head = repo.head;
+    if (!hasCurrentCodeReview(next)) return false;
     requireReviewCheckout(
       await dependencies.inspect(context, binding.worktree),
       binding,
       repo.head,
     );
     await requireUnfenced(context, state, dependencies.gitOperation);
-    next.reviewReplay = replay;
-    next.implementation!.head = repo.head;
-    delete next.repairReviewBase;
+    // A pending UX delta still needs the failed gate and its repair receipt.
+    if (ux) delete next.repairReviewBase;
     delete next.verification;
     delete next.mergeAuthorization;
     next.phase = "implementing";
     if (!state.codeReview || state.phase === "ready") {
       requireCurrentReviews(next, repo.head);
-    } else requireCurrentCodeReview(next, repo.head);
+    }
     handles.push(
       ...(await saveState(context, "review_rebase", next)).dataHandles,
     );
@@ -1405,7 +1436,7 @@ async function drive(
         createdAt: dependencies.now(),
         ...handoffStateFields(state),
         ...(decision !== "blocked" && state.codeReview &&
-            reviewDecisionReady(state)
+            hasCurrentCodeReview(state)
           ? { codeReviewFingerprint: codeReviewFingerprint(state) }
           : {}),
         ...(state.planReview
@@ -1432,7 +1463,13 @@ async function drive(
     }
     const result = HandoffSchema.parse({
       ...value,
-      presentation: present(value, state, context.definition.name, bootstrap),
+      presentation: present(
+        value,
+        state,
+        context.definition.name,
+        bootstrap,
+        autoRepairUsage(driver.autoRepair, state).rounds,
+      ),
     });
     // Publish the handle even when cached so this invocation returns a concrete result.
     handles.push(await context.writeResource("handoff", "handoff", result));
@@ -1717,7 +1754,8 @@ async function drive(
         generation: planningGeneration(state),
         planVersion: 0,
         ...(state.rollbackId ? { rollbackId: state.rollbackId } : {}),
-        rounds: automaticRepairCount(state),
+        rounds: autoRepairUsage(driver.autoRepair, state).rounds,
+        maxRounds: AUTO_REPAIR_ROUNDS,
       };
     }
     bindAutoRepair(driver.autoRepair, state);
@@ -1937,10 +1975,8 @@ async function drive(
           } else if (!state.uxReview) {
             role = "review_ux";
           } else if (pendingReviewFindings(state).length) {
-            const auto = autoRepairDecision(state);
-            if (auto.decision) {
-              // Validate before spending a round of the authorization.
-              const decided = transition(state, "decide_review", auto.decision);
+            const { decided, reason } = autoRepairDecision(state);
+            if (decided) {
               driver = {
                 ...driver,
                 autoRepair: {
@@ -1958,7 +1994,7 @@ async function drive(
             return await handoff(
               "address_review_findings",
               "Present technical and UX findings together and ask which to repair or ignore before continuing" +
-                (auto.reason ? `. ${auto.reason}` : ""),
+                (reason ? `. ${reason}` : ""),
             );
           } else {
             requireCurrentReviews(

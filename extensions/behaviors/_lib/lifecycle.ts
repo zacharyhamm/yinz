@@ -766,6 +766,8 @@ export const CloseoutSchema = z.object({
   failure: z.object({ stage: z.enum(["git", "pane"]), message: Text }).strict()
     .optional(),
 }).strict();
+// A rebase between reviews gives UX its own source for later replays.
+const ReviewReplayPair = ReviewReplay.extend({ ux: ReviewReplay.optional() });
 export const StateSchema = z.object({
   issue: IssueSchema,
   // Absent only in legacy states, which retain implementation/control selection.
@@ -806,10 +808,11 @@ export const StateSchema = z.object({
     replayOnly: z.boolean(),
     review_code: z.string().regex(/^[0-9a-f]{64}$/),
     review_ux: z.string().regex(/^[0-9a-f]{64}$/),
+    reviewReplay: ReviewReplayPair.optional(),
     result: Commit.optional(),
   }).strict().optional(),
   // The accepted reviews retain the commits the workers actually inspected.
-  reviewReplay: ReviewReplay.optional(),
+  reviewReplay: ReviewReplayPair.optional(),
   reviewFollowUps: z.array(ReviewFollowUpSchema).optional(),
   reviewHistory: z.array(
     z.object({
@@ -1597,6 +1600,7 @@ export function rollbackState(
   if (index <= 7) delete state.mergeAuthorization;
   if (index <= 6) {
     delete state.uxReview;
+    delete state.reviewReplay?.ux;
     delete state.verification;
   }
   if (index <= 5) {
@@ -1741,6 +1745,15 @@ export function reviewedHead(state: LifecycleState) {
   return state.reviewReplay?.rebased ?? state.codeReview?.commit;
 }
 
+function replayMatches(
+  review: { commit: string; baseline?: GitBaseline },
+  proof: z.infer<typeof ReviewReplay>,
+) {
+  return proof.from === review.commit && proof.from === review.baseline?.head &&
+    proof.base === review.baseline.mergeBase && proof.onto !== proof.base &&
+    proof.rebased !== proof.from;
+}
+
 /** A UX-only rollback can review the new checkout alongside retained technical evidence. */
 export function requireCurrentCodeReview(
   state: LifecycleState,
@@ -1748,11 +1761,11 @@ export function requireCurrentCodeReview(
 ): void {
   const plan = requirePlan(state);
   const technical = state.codeReview;
+  const replay = state.reviewReplay;
   if (
     !technical || technical.planVersion !== plan.version ||
     state.approval?.planVersion !== plan.version ||
-    (state.reviewReplay && (state.reviewReplay.from !== technical.commit ||
-      state.reviewReplay.base !== technical.baseline?.mergeBase)) ||
+    (replay && !replayMatches(technical, replay)) ||
     state.implementation?.head !== reviewedHead(state) ||
     (commit !== undefined && commit !== reviewedHead(state))
   ) {
@@ -1763,12 +1776,38 @@ export function requireCurrentCodeReview(
   const ux = state.uxReview;
   if (
     ux && (ux.planVersion !== plan.version ||
-      (ux.commit !== technical.commit && ux.commit !== reviewedHead(state)))
+      (replay?.ux
+        ? !replayMatches(ux, replay.ux) || replay.ux.onto !== replay.onto ||
+          replay.ux.rebased !== replay.rebased || replay.ux.tree !== replay.tree
+        : ux.commit !== technical.commit && ux.commit !== reviewedHead(state)))
   ) {
     throw new Error(
       "Current UX review must match the reviewed commit and approved plan; rollback to review_ux and drive, or repair an unlanded active attempt first",
     );
   }
+}
+
+export function hasCurrentCodeReview(state: LifecycleState) {
+  try {
+    requireCurrentCodeReview(state);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Only carry or pin reviews with a known baseline for each source commit. */
+export function canReplayReviews(state: LifecycleState) {
+  const { codeReview: code, uxReview: ux, reviewReplay: replay } = state;
+  if (
+    !code?.baseline || code.baseline.head !== code.commit ||
+    !hasCurrentCodeReview(state)
+  ) return false;
+  if (!ux) return true;
+  if (ux.baseline?.head !== ux.commit) return false;
+  // Independent proofs already bind both merge bases to the same tree.
+  return !!replay?.ux || ux.baseline.mergeBase ===
+      (ux.commit === code.commit ? code.baseline.mergeBase : replay?.onto);
 }
 
 /** All unlanded advancement paths require the same pair of current reviews. */
@@ -1830,15 +1869,19 @@ export function activeReviewFix(state: LifecycleState) {
     ? decision
     : undefined;
 }
+export function decisionReview(
+  decision: z.infer<typeof ReviewFixSchema>,
+  role: "review_code" | "review_ux",
+) {
+  return role === "review_code" ? decision.codeReview : decision.uxReview;
+}
 /** Identity of a finding in the review a decision recorded. */
 function decidedFindingIdentity(
   state: LifecycleState,
   decision: z.infer<typeof ReviewFixSchema>,
   ref: z.infer<typeof FindingRefSchema>,
 ) {
-  const review = ref.role === "review_code"
-    ? decision.codeReview
-    : decision.uxReview;
+  const review = decisionReview(decision, ref.role);
   const finding = review?.findings.find((f) => f.id === ref.findingId);
   if (!review || !finding) return undefined;
   return {
@@ -1950,7 +1993,7 @@ export function activeFollowUps(state: LifecycleState) {
   // A repair selected against the review that reported this form defers it to
   // that repair; a later review that reports it again makes it a follow-up again.
   const repaired = (state.reviewDecisions ?? []).flatMap((d) =>
-    d.repair.map((r) => ({ ...r, commit: d.commit }))
+    d.repair.map((r) => ({ ...r, commit: decisionReview(d, r.role)?.commit }))
   );
   const fixed = new Set(
     priorImplementationFindings(state).filter((r) => r.fixed).map((r) =>
@@ -2061,29 +2104,47 @@ export function reviewScope(
         implementationReviewFingerprint(state, role, prior)
     ) return full;
   }
+  // A rebase between reviews proves the entire repaired result. The UX
+  // baseline independently proves the prefix preceding the repair.
+  const replay = role === "review_ux" && policy === "bounded"
+    ? state.reviewReplay
+    : undefined;
+  if (
+    replay &&
+    (!hasCurrentCodeReview(state) || replay.rebased !== baseline.head ||
+      replay.onto !== baseline.mergeBase)
+  ) return full;
+  const result = replay?.from ?? baseline.head;
+  const base = baseline.replay?.rebased ?? prior.commit;
   if (state.repairReviewBase) {
     if (
       policy !== "bounded" || state.repairReviewBase.replayOnly ||
       !state.lastFailure ||
-      state.repairReviewBase.result !== baseline.head ||
-      state.repairReviewBase[role] !== archived?.fingerprint ||
-      (role === "review_ux" && (state.codeReview?.scope?.kind !== "delta" ||
-        state.codeReview.scope.base !==
-          (baseline.replay?.rebased ?? prior.commit) ||
-        state.codeReview.commit !== baseline.head))
+      state.repairReviewBase.result !== result ||
+      state.repairReviewBase[role] !== archived?.fingerprint
     ) return full;
+    if (role === "review_ux") {
+      const code = state.codeReview;
+      if (code?.scope?.kind !== "delta" || code.commit !== result) return full;
+      // After a replay the two prefixes have different commit IDs. Check
+      // the technical scope against its own captured repair diff.
+      const technicalBase = replay
+        ? code.baseline?.replay?.rebased ?? code.baseline?.previousHead
+        : base;
+      if (code.scope.base !== technicalBase) return full;
+    }
   } else {
     const fix = state.reviewDecisions?.at(-1);
     if (
       !fix?.result || fix.planVersion !== plan.version ||
-      fix.result.commit !== baseline.head
+      fix.result.commit !== result
     ) return full;
     if (policy !== "unmarked") {
-      const source = role === "review_code" ? fix.codeReview : fix.uxReview;
+      const source = decisionReview(fix, role);
       if (
         !source || state.implementation?.head !== baseline.head ||
         fix.generation !== generation || fix.rollbackId !== state.rollbackId ||
-        fix.commit !== prior.commit ||
+        source.commit !== prior.commit ||
         archived?.fingerprint !==
           implementationReviewFingerprint(state, role, source) ||
         fix.reviewFingerprint !==
@@ -2100,7 +2161,7 @@ export function reviewScope(
   }
   return {
     kind: "delta",
-    base: baseline.replay?.rebased ?? prior.commit,
+    base,
     paths: baseline.deltaPaths,
     findings: priorFindingObligations(state, role).map((p) => p.ref),
   };
@@ -2695,6 +2756,7 @@ export function transition(
       validateImplementationReview(state, "review_ux", review, false);
       archiveReviews(state, "UX review superseded", "review_ux");
       state.uxReview = review;
+      delete state.reviewReplay?.ux;
       delete state.repairReviewBase;
       recordFollowUps(state, "review_ux");
       delete state.verification;
@@ -2984,14 +3046,12 @@ export function transition(
       const source = failedCommit ??
         (!evidence && !state.attempt ? reviewedHead(state) : undefined);
       const pair = source && reviewedHead(state) === source &&
-          state.codeReview &&
-          state.uxReview?.commit === state.codeReview.commit &&
-          state.implementation?.head === source &&
-          state.codeReview.baseline && state.uxReview.baseline
+          state.uxReview && canReplayReviews(state)
         ? {
           replayOnly: !failedCommit,
           review_code: implementationReviewFingerprint(state, "review_code"),
           review_ux: implementationReviewFingerprint(state, "review_ux"),
+          ...(state.reviewReplay ? { reviewReplay: state.reviewReplay } : {}),
         }
         : undefined;
       clearReview(state);

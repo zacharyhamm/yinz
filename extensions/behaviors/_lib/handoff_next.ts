@@ -55,6 +55,7 @@ export function nextStep(
     dispatch: string[];
     waiver: string;
   },
+  automaticRounds = automaticRepairCount(state),
 ): string {
   if (bootstrap) {
     const run = displayCommand(bootstrap.dispatch);
@@ -108,7 +109,7 @@ export function nextStep(
     case "address_review_findings": {
       // Findings the user already ignored, directly or carried, need no choice.
       const pending = pendingReviewFindings(state);
-      const remaining = AUTO_REPAIR_ROUNDS - automaticRepairCount(state);
+      const remaining = AUTO_REPAIR_ROUNDS - automaticRounds;
       const findings = pending.map((f) => `${f.role}/${f.findingId}`);
       // Only follow-ups in the current reviews are valid --repair selections.
       const followUps = activeFollowUps(state).filter((f) =>

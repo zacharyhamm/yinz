@@ -7,6 +7,7 @@ import {
   adoptedPlan,
   blockingPlanFindings,
   CorrectnessReviewSchema,
+  decisionReview,
   DetailedPlanSchema,
   DraftSchema,
   FindingsSchema,
@@ -452,7 +453,7 @@ export function assignmentPacket(
     return repair.length || ignore.length
       ? [{
         sourceRef: `assignment.before.reviewDecisions[${index}]`,
-        commit: d.commit,
+        commit: decisionReview(d, role)?.commit,
         request: d.request,
         repair,
         ignore,

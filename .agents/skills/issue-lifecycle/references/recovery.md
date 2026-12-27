@@ -286,7 +286,7 @@ records.
 Address remaining plan blockers at `approve_plan` through supported adjudication
 or the user's explicit deferral. The [authorization rules](../SKILL.md#review-and-authorization)
 also cover the legacy `authorize_plan_revision` handoff.
-Technical and UX reviews run on the same commit before one
+Technical and UX reviews cover the same commit or its proven clean replay before one
 `address_review_findings` handoff for demonstrated medium defects and high or
 critical findings. Low findings are
 follow-ups and never block. Present findings and ask which to repair or ignore;
@@ -304,10 +304,12 @@ finding decisions. If a delta finding lacks a changed path or a supported
 before/after comparison, let the reviewer correct the submission. Leave
 pre-existing concerns for a later full review or follow-up.
 
-Auto-repair hands back after three automatic rounds or earlier on a reopened
-finding, a persistent disputed or unresolved repair, or a changed plan or
-rollback. Show the remaining risk and prior attempts and obtain the user's
-selection for these findings. Never supply the standing request as a new
+Auto-repair hands back after three automatic rounds. A legacy request without
+`maxRounds` stops at two unless the user explicitly renews it. Drive stops
+earlier on a reopened finding, a persistent disputed or unresolved repair,
+or a changed plan or rollback. Show the remaining risk and prior attempts
+and obtain the user's selection for these findings. Never supply the
+standing request as a new
 decision. Renewal cannot reset the count. A failed, unaccepted or stale
 UX assignment never counts as approval; resume its original saved submission. Existing
 code skips planning only through the user-requested `adopt` and still needs real

@@ -629,7 +629,7 @@ export function taskPrompt(
       ? "Make one correctness pass against the issue and relevant source. Correct the pre-filled revisedPlan directly, preserving sound text and step IDs. Keep the outcome, constraints and steps brief. Separately supply focused checks with id, command (argv without a shell) and covers naming final step IDs. Use empty findings unless a correctness blocker remains. Give each blocker a unique id, severity (medium, high or critical), description of the consequence, requirement, failure mechanism and source evidence. If an earlier plan review in the packet raised the same concern, reuse its finding ID. Raise a concern the controller already disposed of only with reopening: a rationale and new source evidence. Omit resolution. Do not approve or implement."
       : "Check the saved detailed plan and its verification commands against the issue and relevant source. Return only planVersion and findings. Support correctness findings with the affected requirement, failure mechanism, consequence and source evidence. Leave resolution unset for a newly reported defect: a proposed fix is not a resolution. Use resolution only for an earlier concern verified fixed in this plan. Do not approve the plan.",
     implement:
-      "Implement the approved plan in this existing issue worktree. Run focused checks following AGENTS.md, investigate failures, and commit the intended changes on the existing feature branch. Return a summary and the full resulting commit hash. Do not merge into main, push, or run the full CI gate here. Do not rebase, except when lastFailure records conflicts with local main, or a failed baseline check that local main (refs/heads/main) already fixes: then rebase this branch onto local main and resolve each conflict deliberately, never discarding either side's intent to make it apply. Baseline checks run at this un-rebased branch, so before fixing a baseline failure in code this branch did not change, check whether it comes from the branch's older base; prefer that rebase over re-fixing main's lines here. If lastFailure records a failed merge gate, read its log first and fix the cause, selecting focused tests that reproduce it; treat a flake or timeout as a defect, not something a rerun resolves.",
+      "Implement the approved plan in this existing issue worktree. Run focused checks following AGENTS.md, investigate failures, and commit the intended changes on the existing feature branch. Return a summary and the full resulting commit hash. Do not merge into main, push, or run the full CI gate here. Do not rebase unless lastFailure records conflicts with local main, a failed baseline check that local main already fixes, or an explicit operator request to rebase onto local main. In those cases rebase this branch onto local main (refs/heads/main) and resolve each conflict deliberately, never discarding either side's intent to make it apply. Baseline checks run at this un-rebased branch, so before fixing a baseline failure in code this branch did not change, check whether it comes from the branch's older base. Prefer that rebase over re-fixing main's lines here. If lastFailure records a failed merge gate, read its log first and fix the cause, selecting focused tests that reproduce it. Treat a flake or timeout as a defect.",
     review_code:
       "Review the committed diff against local main, issue requirements and the approved plan. Independently assess whether the behavior is correct, including incorrect assumptions or defects in the approved approach. Trace affected callers and relevant state transitions, failure paths, cleanup, ownership, concurrency and platform behavior as applicable. Inspect tests for missing cases and assertions that could pass despite incorrect behavior. Prioritize actionable defects introduced or exposed by this change. For each finding identify the trigger, consequence and concrete source locations, explain severity and distinguish demonstrated behavior from assumptions. Avoid speculative concerns and unrelated cleanup. An empty findings array is valid after a real review. Cover each plan step exactly once and justify deviations. Record only preliminary checks actually performed. Preliminary checks are advisory; the lifecycle runs the approved plan checks itself. Do not invent passing checks. Return the supplied full commit hash and planVersion.",
     plan_review_fixes:
@@ -1984,12 +1984,12 @@ async function beginRecovery(
   const id = dependencies.id();
   const repairRestart = restart &&
     ["plan_review_fixes", "implement_review_fixes"].includes(restart.role);
-  const selected = repairRestart
-    ? activeReviewFix(source) ??
-      (task?.role === restart.role
-        ? activeReviewFix((await withBefore(context, task)).before)
-        : undefined)
-    : undefined;
+  let selectionState = source;
+  let selected = repairRestart ? activeReviewFix(source) : undefined;
+  if (repairRestart && !selected && task?.role === restart.role) {
+    selectionState = (await withBefore(context, task)).before;
+    selected = activeReviewFix(selectionState);
+  }
   if (restart?.role === "plan_review_fixes") {
     throw new Error(
       "Repair planning is retired: discard the planner with discard-agent, then run drive to dispatch implement_review_fixes",
@@ -2012,6 +2012,9 @@ async function beginRecovery(
     next.codeReview = structuredClone(selected.codeReview);
     if (selected.uxReview) next.uxReview = structuredClone(selected.uxReview);
     else delete next.uxReview;
+    if (selectionState.reviewReplay) {
+      next.reviewReplay = structuredClone(selectionState.reviewReplay);
+    } else delete next.reviewReplay;
     next.implementation!.head = reviewedHead(next)!;
     next.rollbackId = id;
     const replacement = {

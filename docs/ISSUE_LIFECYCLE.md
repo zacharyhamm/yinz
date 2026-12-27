@@ -20,7 +20,7 @@ flowchart LR
     PR -->|Explicit approval| I[Implement]
     W[Existing committed worktree] -->|adopt| R
     I --> R[Technical code review]
-    R --> U[UX review on the same commit]
+    R --> U[UX review on the same commit or its proven replay]
     U --> D[Consolidate findings]
     D -->|Clean or accepted| C[Deterministic approved checks]
     D -->|Authorized repairs| RF[One repair worker]
@@ -754,12 +754,19 @@ not extend the original requirements.
   re-audit. Saved assignments keep their original scope rules and schema.
 
 **Rebases.** A clean rebase alone preserves completed reviews. Outside the
-locked merge, Git replays the reviewed series onto the new merge base and
-compares the resulting trees to the actual branch, commit by commit. If they
-match through HEAD, `reviewReplay` records the proof. Reviews retain the commits
-the workers inspected. Drive runs verification again and requires merge
-authorization for the new HEAD. If a repair adds commits after that clean
-prefix, both roles review just those edits. This excludes upstream changes.
+locked merge, Git replays every commit from the recorded merge base through
+the reviewed head onto the new base and compares the resulting trees to the
+actual branch. A commit can be skipped only if applying it leaves the tree
+unchanged. An earlier cherry-pick on `main` may since have been reverted.
+
+If the trees match through HEAD, `reviewReplay` records the proof. Reviews
+retain the commits the workers inspected. When a rebase separates technical
+and UX review, later rebases must prove both sources reach the same base,
+commit and tree. The second proof is stored in `reviewReplay.ux`. Drive runs
+verification again and requires merge authorization for the new HEAD.
+If a repair adds commits after a clean prefix, both roles review just those
+edits. A clean rebase after technical review of the repair preserves the
+pending UX delta and its prior findings. This excludes upstream changes.
 Conflict resolution needs fresh technical and UX reviews. If the replay cannot
 be established (for example, missing objects or rewritten edits), drive cannot
 carry approval. Inspect a stale checkout or use full review for the repair.
@@ -844,10 +851,14 @@ rolling back requires a new request. A legacy pending request without a
 planning generation can bind only to version 1 in the initial generation.
 For later versions, renew the request even if earlier plans were drafts.
 Legacy requests already bound to a plan keep their original scope.
+New requests save `maxRounds: 3`. Requests without `maxRounds`, including
+pending requests, retain their original two-round limit. After two rounds
+the user must explicitly renew the instruction to allow a third automatic
+round. An ordinary `drive` cannot extend an existing authorization.
 
 With this instruction, drive records `decide_review` for all pending blocking
 findings with the saved request and `source: "auto_repair"`. It hands back
-after three automatic rounds per plan and rollback, or earlier if the scope
+at the authorized limit per plan and rollback, or earlier if the scope
 changes, a finding reopens or the worker disputed or left a persistent finding
 unresolved. Present the remaining risks and previous attempts to the user.
 Never reuse the standing request as a new manual decision. The user can
@@ -1161,9 +1172,10 @@ rerun by `drive`, and drive never runs `repair` itself. `repair` with no reason
 copies the recorded failure items (probe conflicts, failed baseline and plan
 checks with their log names) into `lastFailure`. The controller copies the failed
 checks' logs into the private assignment directory so the worker can read them
-without querying Swamp or accessing the control checkout. For probe conflicts
-or a failed baseline check that local `main` already fixes, the prompt permits
-a rebase onto local `main`. Environment-only explicit reruns and repair procedures are in
+without querying Swamp or accessing the control checkout. The implementation
+worker may rebase onto local `main` for probe conflicts, a failed baseline check
+already fixed on local `main`, or an explicit operator request for that rebase
+in the repair reason. Environment-only explicit reruns and repair procedures are in
 the recovery reference. Every run remains in event history. The launcher prints
 the checklist (probe line, baseline lines, plan lines) on stderr and JSON on
 stdout, exiting 2 on failure.

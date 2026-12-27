@@ -43,7 +43,9 @@ import { resolveDecisionArgs } from "../_lib/decisions.ts";
 import { CHECK_POLICY_SUMMARY } from "../_lib/check_policy.ts";
 import { RECOVERY_DEADLINE_MS } from "../_lib/worker_recovery.ts";
 import {
+  activeFollowUps,
   blockingPlanFindings,
+  carriedIgnores,
   codeReviewFingerprint,
   createState,
   effectivePlanFindings,
@@ -55,6 +57,7 @@ import {
   priorImplementationFindings,
   recordMergeFailure,
   refreshIssue,
+  reviewScope,
   rollbackState,
   selectedRepairFindings,
   stateDigest,
@@ -349,7 +352,7 @@ function harness(
     // Every Git helper action, in call order.
     gitActions: [] as string[],
     // A repair may follow an exact, clean replay onto a new main.
-    replay: undefined as ReturnType<typeof cleanReplayFixture> | undefined,
+    replays: new Map<string, ReturnType<typeof cleanReplayFixture>>(),
     deltaPaths: undefined as string[] | undefined,
     // The feature diff body review-context captures.
     featureDiff: "fixture full feature diff",
@@ -703,20 +706,20 @@ function harness(
           return Promise.reject(error);
         }
       }
+      const previous = (request.previous as { head?: string } | undefined)
+        ?.head;
+      const proof = previous && controls.replays.get(previous);
       if (request.action === "review-rebase") {
-        const replay = controls.replay;
         return Promise.resolve(
-          replay?.rebased === controls.repo.head ? { replay } : {},
+          proof && proof.rebased === controls.repo.head
+            ? { replay: proof }
+            : {},
         );
       }
       if (request.action === "review-context") {
-        const previous = (request.previous as { head?: string } | undefined)
-          ?.head;
         const delta = controls.deltaPaths && previous &&
           previous !== controls.repo.head;
-        const replay = delta && request.compareReplay
-          ? controls.replay
-          : undefined;
+        const replay = delta && request.compareReplay ? proof : undefined;
         return Promise.resolve({
           main: controls.repo.main,
           mergeBase: controls.repo.main,
@@ -6109,6 +6112,15 @@ function cleanReplayFixture() {
     tree: "e".repeat(40),
   };
 }
+function rebaseCheckout(
+  h: ReturnType<typeof harness>,
+  replay = cleanReplayFixture(),
+) {
+  h.controls.repo.main = replay.onto;
+  h.controls.repo.head = replay.rebased;
+  h.controls.replays.set(replay.from, replay);
+  return replay;
+}
 Deno.test("clean rebase retains the actual reviews but repeats verification and authorization at the new head", async () => {
   const h = harness(adoptedWork());
   h.controls.evidenceForRole = driverEvidence;
@@ -6121,10 +6133,7 @@ Deno.test("clean rebase retains the actual reviews but repeats verification and 
     mergeRequest: "Land this",
   });
   h.resources.set("state", ready);
-  const replay = cleanReplayFixture();
-  h.controls.repo.main = replay.onto;
-  h.controls.repo.head = replay.rebased;
-  h.controls.replay = replay;
+  const replay = rebaseCheckout(h);
   await h.drive.execute({}, h.context);
   const current = result(h);
   equal(current.decision, "authorize_merge");
@@ -6155,18 +6164,19 @@ Deno.test("clean rebase retains the actual reviews but repeats verification and 
   );
 });
 
-Deno.test("a clean rebase between reviews keeps the technical review and still runs UX", async () => {
+async function rebaseBeforeUx() {
   const h = harness(adoptedWork());
   h.controls.evidenceForRole = driverEvidence;
   await h.methods.run_agent.execute(
     { ...options, role: "review_code" },
     h.context,
   );
+  const replay = rebaseCheckout(h);
+  return { h, replay };
+}
+Deno.test("a clean rebase between reviews keeps the technical review and still runs UX", async () => {
+  const { h, replay } = await rebaseBeforeUx();
   const before = await loadState(h.context);
-  const replay = cleanReplayFixture();
-  h.controls.repo.main = replay.onto;
-  h.controls.repo.head = replay.rebased;
-  h.controls.replay = replay;
   await h.drive.execute({ agent: options }, h.context);
   assert(result(h).decision === "authorize_merge", result(h).reason);
   const after = await loadState(h.context);
@@ -6176,6 +6186,216 @@ Deno.test("a clean rebase between reviews keeps the technical review and still r
   equal(dispatchedRoles(h), ["review_code", "review_ux"]);
 });
 
+Deno.test("a second clean rebase requires matching proofs from both review commits", async () => {
+  const { h, replay } = await rebaseBeforeUx();
+  await h.drive.execute({ agent: options }, h.context);
+  const before = await loadState(h.context);
+  const technical = rebaseCheckout(h, {
+    ...replay,
+    onto: "1".repeat(40),
+    rebased: "2".repeat(40),
+    tree: "3".repeat(40),
+  });
+  const ux = { ...technical, from: replay.rebased, base: replay.onto };
+  // Neither a missing proof nor a different target is enough to carry UX.
+  for (
+    const change of [
+      undefined,
+      { tree: replay.tree },
+      { onto: "0".repeat(40) },
+      { base: replay.base },
+    ]
+  ) {
+    if (change) h.controls.replays.set(ux.from, { ...ux, ...change });
+    await h.drive.execute({}, h.context);
+    equal(result(h).decision, "blocked");
+    equal(await loadState(h.context), before);
+  }
+  h.controls.replays.set(ux.from, ux);
+  await h.drive.execute({}, h.context);
+  assert(result(h).decision === "authorize_merge", result(h).reason);
+  const carried = await loadState(h.context);
+  equal(carried.reviewReplay, { ...technical, ux });
+  equal(carried.codeReview, before.codeReview);
+  equal(carried.uxReview, before.uxReview);
+  equal(carried.verification?.commit, technical.rebased);
+  equal(dispatchedRoles(h), ["review_code", "review_ux"]);
+
+  // An operator repair archives the proven pair before the next pure replay.
+  await h.repair.execute({ reason: "Rebase onto main" }, h.context);
+  equal(
+    (await loadState(h.context)).repairReviewBase?.reviewReplay,
+    carried.reviewReplay,
+  );
+  const target = {
+    onto: "4".repeat(40),
+    rebased: "5".repeat(40),
+    tree: "6".repeat(40),
+  };
+  h.controls.evidenceForRole = (task) => {
+    if (task.role === "implement") {
+      rebaseCheckout(h, { ...technical, ...target });
+      h.controls.replays.set(ux.from, { ...ux, ...target });
+    }
+    return { ...driverEvidence(task) as object, commit: target.rebased };
+  };
+  await h.drive.execute({}, h.context);
+  assert(result(h).decision === "authorize_merge", result(h).reason);
+  equal(dispatchedRoles(h), ["review_code", "review_ux", "implement"]);
+  const restored = await loadState(h.context);
+  equal(restored.reviewReplay?.ux, { ...ux, ...target });
+  equal(restored.verification?.commit, target.rebased);
+  const rollback = rollbackState(restored, "review_ux", crypto.randomUUID());
+  equal(rollback.reviewReplay, { ...technical, ...target });
+});
+
+const uxWarning = {
+  id: "warning",
+  severity: "high",
+  description: "The warning hides the retry action",
+  affectedPaths: ["lib.rs"],
+  evidence: ["lib.rs:1"],
+};
+for (const gate of [false, true]) {
+  for (const rebase of [false, true]) {
+    const repair = gate ? "failed verification" : "selected finding";
+    Deno.test(`a clean rebase between reviews keeps UX scope for a ${repair} repair ${rebase ? "with" : "without"} a second rebase`, async () => {
+      const { h, replay } = await rebaseBeforeUx();
+      h.controls.evidenceForRole = (task) => ({
+        ...driverEvidence(task) as object,
+        findings: gate ? [uxWarning] : [uxWarning, {
+          ...uxWarning,
+          id: "label",
+          severity: "low",
+          description: "Unclear label",
+        }],
+      });
+      await h.drive.execute({ agent: options }, h.context);
+      equal(result(h).decision, "address_review_findings");
+      const reviewed = await loadState(h.context);
+      const decided = transition(reviewed, "decide_review", {
+        id: result(h).id,
+        reviewFingerprint: codeReviewFingerprint(reviewed),
+        request: gate
+          ? "Accept warning"
+          : "Fix the label and accept the warning",
+        repair: gate ? [] : [{ role: "review_ux", findingId: "label" }],
+        ignore: [{ role: "review_ux", findingId: "warning" }],
+      });
+      equal(activeFollowUps(decided), []);
+      await saveState(h.context, "decide_review", decided);
+      if (gate) {
+        const pass = h.controls.checkOutcome;
+        h.controls.checkOutcome = () => ({ ...pass({}), exitCode: 1 });
+        await h.drive.execute({}, h.context);
+        equal(result(h).decision, "blocked");
+        await h.repair.execute({}, h.context);
+        equal(
+          (await loadState(h.context)).repairReviewBase?.reviewReplay,
+          replay,
+        );
+        h.controls.checkOutcome = pass;
+      }
+      const repaired = "1".repeat(40);
+      h.controls.deltaPaths = ["lib.rs"];
+      h.controls.evidenceForRole = (task) => {
+        h.controls.repo.head = repaired;
+        return { ...driverEvidence(task) as object, commit: repaired };
+      };
+      await h.methods.run_agent.execute({
+        ...options,
+        role: gate ? "implement" : "implement_review_fixes",
+      }, h.context);
+      await h.methods.run_agent.execute(
+        { ...options, role: "review_code" },
+        h.context,
+      );
+      const technical = (await loadState(h.context)).codeReview!;
+      assert(technical.scope?.kind === "delta");
+      equal(technical.scope.base, replay.rebased);
+      let base = replay.rebased;
+      if (rebase) {
+        const resultProof = rebaseCheckout(h, {
+          from: repaired,
+          base: replay.onto,
+          onto: "2".repeat(40),
+          rebased: "3".repeat(40),
+          tree: "4".repeat(40),
+        });
+        base = "5".repeat(40);
+        h.controls.replays.set(replay.rebased, {
+          ...resultProof,
+          from: replay.rebased,
+          rebased: base,
+          tree: "6".repeat(40),
+        });
+      }
+      h.controls.evidenceForRole = (task) => {
+        const prior = priorFindingObligations(task.before, "review_ux");
+        return {
+          ...driverEvidence(task) as object,
+          findings: [{
+            ...uxWarning,
+            origin: prior.find((p) => p.finding.id === "warning")!.ref,
+          }],
+          priorFindings: prior.map((p) => ({
+            finding: p.ref,
+            outcome: p.finding.id === "warning" ? "persists" : "verified_fixed",
+            rationale: "Checked the repaired interaction",
+            evidence: ["lib.rs:2"],
+          })),
+        };
+      };
+      await h.drive.execute({}, h.context);
+      assert(result(h).decision === "authorize_merge", result(h).reason);
+      const after = await loadState(h.context);
+      equal(after.codeReview, technical);
+      const scope = after.uxReview?.scope;
+      assert(scope?.kind === "delta");
+      equal(scope.base, base);
+      equal(
+        scope.findings.map((f) => f.findingId),
+        gate ? ["warning"] : ["warning", "label"],
+      );
+      equal(carriedIgnores(after).map((f) => f.findingId), ["warning"]);
+      equal(activeFollowUps(after), []);
+      equal(after.verification?.commit, h.controls.repo.head);
+      assert(!after.repairReviewBase);
+      const task = taskView(h.resources);
+      const packet = JSON.parse(assignmentText(h, task, "packet"));
+      equal(packet.dispositions[0].commit, replay.rebased);
+      if (gate) equal(packet.lastFailure, after.lastFailure);
+      if (rebase) {
+        const baseline = task.continuity!.baseline!;
+        // Losing either proof must widen the review to the full feature.
+        equal(
+          reviewScope(
+            { ...task.before, reviewReplay: undefined },
+            "review_ux",
+            baseline,
+          ).kind,
+          "full",
+        );
+        equal(
+          reviewScope(task.before, "review_ux", {
+            ...baseline,
+            replay: undefined,
+          }).kind,
+          "full",
+        );
+        if (gate) {
+          const stale = structuredClone(task.before);
+          stale.codeReview!.scope = {
+            ...technical.scope,
+            base: "0".repeat(40),
+          };
+          equal(reviewScope(stale, "review_ux", baseline).kind, "full");
+        }
+      }
+    });
+  }
+}
+
 Deno.test("an explicit rebase repair carries reviews only for a proven pure replay", async () => {
   for (const pure of [true, false]) {
     const h = harness(adoptedWork());
@@ -6183,9 +6403,23 @@ Deno.test("an explicit rebase repair carries reviews only for a proven pure repl
     await h.drive.execute({ agent: options }, h.context);
     await h.repair.execute({ reason: "Rebase onto main" }, h.context);
     const replay = cleanReplayFixture();
-    h.controls.replay = pure ? replay : undefined;
+    if (pure) h.controls.replays.set(replay.from, replay);
     h.controls.evidenceForRole = (task) => {
       if (task.role === "implement") {
+        assert(
+          task.prompt.includes(
+            "explicit operator request to rebase onto local main",
+          ),
+        );
+        assert(
+          task.prompt.includes(
+            "rebase this branch onto local main (refs/heads/main)",
+          ),
+        );
+        equal(
+          JSON.parse(assignmentText(h, task, "packet")).lastFailure,
+          "Rebase onto main",
+        );
         h.controls.repo.main = replay.onto;
         h.controls.repo.head = replay.rebased;
       }
@@ -6217,11 +6451,9 @@ Deno.test("a clean rebase resolving a failed baseline goes straight to verificat
   await h.repair.execute({}, h.context);
   const replay = cleanReplayFixture();
   h.controls.checkOutcome = pass;
-  h.controls.replay = replay;
   h.controls.evidenceForRole = (task) => {
     if (task.role === "implement") {
-      h.controls.repo.main = replay.onto;
-      h.controls.repo.head = replay.rebased;
+      rebaseCheckout(h, replay);
     }
     return { ...driverEvidence(task) as object, commit: replay.rebased };
   };
@@ -6283,11 +6515,7 @@ for (const gate of ["verification", "merge CI"]) {
       !repair.verification && !repair.mergeAuthorization && !repair.codeReview,
     );
     const next = "f".repeat(40);
-    if (gate === "merge CI") {
-      h.controls.replay = cleanReplayFixture();
-      h.controls.repo.main = h.controls.replay.onto;
-      h.controls.repo.head = h.controls.replay.rebased;
-    }
+    const replay = gate === "merge CI" ? rebaseCheckout(h) : undefined;
     h.controls.deltaPaths = ["src/unit/agent_card.rs"];
     h.controls.evidenceForRole = (task) => {
       if (task.role === "implement") h.controls.repo.head = next;
@@ -6304,11 +6532,11 @@ for (const gate of ["verification", "merge CI"]) {
     for (const review of [state.codeReview, state.uxReview]) {
       equal(review?.scope, {
         kind: "delta",
-        base: h.controls.replay?.rebased ?? head,
+        base: replay?.rebased ?? head,
         paths: h.controls.deltaPaths,
         findings: [],
       });
-      equal(review?.baseline?.replay, h.controls.replay);
+      equal(review?.baseline?.replay, replay);
       equal(review?.commit, next);
     }
     assert(!state.repairReviewBase);
@@ -8599,10 +8827,10 @@ async function reviewRepairHarness(
 }
 Deno.test("a clean rebase preserves the user's repair selection and scopes both reviews to the subsequent edit", async () => {
   const h = await reviewRepairHarness();
-  const replay = { ...cleanReplayFixture(), rebased: "9".repeat(40) };
-  h.controls.repo.main = replay.onto;
-  h.controls.repo.head = replay.rebased;
-  h.controls.replay = replay;
+  const replay = rebaseCheckout(h, {
+    ...cleanReplayFixture(),
+    rebased: "9".repeat(40),
+  });
   h.controls.deltaPaths = ["lib.rs"];
   await h.drive.execute({}, h.context);
   assert(result(h).decision === "address_review_findings", result(h).reason);
@@ -8956,6 +9184,7 @@ for (const start of ["triage", "draft"]) {
     equal(result(h).planVersion, 2);
     const pending = DriverSchema.parse(h.resources.get("driver")).autoRepair!;
     equal(pending.planVersion, 0);
+    equal(pending.maxRounds, 3);
     const approved = await h.approve();
     const bound = DriverSchema.parse(h.resources.get("driver")).autoRepair!;
     equal(bound.planVersion, 2);
@@ -9033,6 +9262,45 @@ Deno.test("a standing auto-repair request repairs blocking findings without aski
   equal(DriverSchema.parse(h.resources.get("driver")).autoRepair?.rounds, 1);
   await h.drive.execute({ autoRepair: { withdraw: true } }, h.context);
   equal(DriverSchema.parse(h.resources.get("driver")).autoRepair, undefined);
+});
+Deno.test("legacy auto-repair stops at two rounds until explicitly renewed for the remaining round", async () => {
+  for (const [rounds, automaticRepairRounds] of [[2, 2], [1, 2], [2, 1]]) {
+    const h = await reviewRepairHarness();
+    const state = await loadState(h.context);
+    await saveState(h.context, "legacy-auto-repair", {
+      ...state,
+      reviewDecisions: [],
+      automaticRepairRounds,
+    });
+    h.resources.set("driver", {
+      ...DriverSchema.parse(h.resources.get("driver")),
+      autoRepair: {
+        request: "Automatically repair blockers for up to two rounds",
+        createdAt: timestamp,
+        issueDigest: state.issue.digest,
+        planVersion: state.planVersion,
+        rounds,
+      },
+    });
+    const launches = h.calls.length;
+    await h.drive.execute({}, h.context);
+    equal(result(h).decision, "address_review_findings");
+    assert(result(h).reason.includes("stopped after 2 rounds"));
+    assert(result(h).presentation.includes("up to 1 more automatic round"));
+    equal(h.calls.length, launches);
+    await h.drive.execute({ autoRepair }, h.context);
+    equal(result(h).decision, "address_review_findings");
+    assert(result(h).reason.includes("stopped after 3 rounds"));
+    const renewed = DriverSchema.parse(h.resources.get("driver")).autoRepair!;
+    equal(renewed.maxRounds, 3);
+    equal(renewed.rounds, 3);
+    await h.drive.execute({}, h.context);
+    equal(dispatchedRoles(h).slice(launches), [
+      "implement_review_fixes",
+      "review_code",
+      "review_ux",
+    ]);
+  }
 });
 Deno.test("auto-repair hands back to the user after its round limit and outside its plan", async () => {
   const h = await reviewRepairHarness();
@@ -9284,6 +9552,51 @@ Deno.test("explicit restart preserves selected repair scope", async () => {
   assert(fix.result);
   await h.drive.execute({}, h.context);
   equal(result(h).decision, "address_review_findings");
+});
+
+Deno.test("explicit repair restart restores the replay from before import without spending another round", async () => {
+  const { h, replay } = await rebaseBeforeUx();
+  const role = "implement_review_fixes" as const;
+  h.controls.evidenceForRole = (task) => {
+    if (task.role === "review_ux") {
+      return { ...driverEvidence(task) as object, findings: [uxWarning] };
+    }
+    h.controls.cleanupError = true;
+    h.controls.repo.head = "1".repeat(40);
+    return { ...driverEvidence(task) as object, commit: h.controls.repo.head };
+  };
+  await h.drive.execute({ agent: options, autoRepair }, h.context);
+  equal(result(h).decision, "blocked");
+  const old = taskView(h.resources);
+  equal(old.role, role);
+  equal(old.cleanup, "pending");
+  const imported = await loadState(h.context);
+  equal(imported.reviewReplay, undefined);
+  equal(imported.automaticRepairRounds, 1);
+  h.controls.cleanupError = false;
+  h.controls.evidenceForRole = (task) => ({
+    ...driverEvidence(task) as object,
+    commit: h.controls.repo.head,
+  });
+  await h.methods.restart_agent.execute({
+    ...options,
+    role,
+    taskId: old.id,
+    request: "Restart this repair worker",
+  }, h.context);
+  const replacement = taskView(h.resources);
+  const restored = replacement.before;
+  equal(restored.reviewReplay, replay);
+  equal(restored.codeReview?.commit, replay.from);
+  equal(restored.uxReview?.commit, replay.rebased);
+  equal(restored.implementation?.head, replay.rebased);
+  equal(
+    restored.reviewDecisions?.at(-1)?.reviewFingerprint,
+    codeReviewFingerprint(restored),
+  );
+  equal(restored.reviewDecisions?.[0], imported.reviewDecisions?.[0]);
+  equal((await loadState(h.context)).automaticRepairRounds, 1);
+  equal(replacement.status, "completed");
 });
 
 Deno.test("explicit repair restart recovers imported scope after cleanup failure", async () => {

@@ -79,9 +79,10 @@ nonempty `assessedPaths` describing user tasks/workflows and source paths, and
 `limitations` (possibly empty). No-impact conclusions require tracing affected
 paths; absence of UI-file changes is insufficient.
 
-Technical review comes first. UX reviews the same commit even when technical
-findings remain. Both must be current at merge. Present the current reviews' pending findings and
-let the user choose which to repair or ignore. Medium or higher findings need
+Technical review comes first. UX reviews the same commit or its proven clean
+replay even when technical findings remain. Both must be current at merge.
+Present the pending findings and let the user choose which to repair or
+ignore. Medium or higher findings need
 that decision; low findings are recorded as follow-ups and start no repair round
 (the user may still select one). Ignored findings remain unresolved, with user
 decisions recorded separately against the exact reviews. Users may explicitly
@@ -90,7 +91,8 @@ repair worker; repairs require fresh, delta-scoped technical and UX reviews and
 verification. No reviewer or controller may infer permission to fix or ignore a
 finding; only the user's own standing `drive --auto-repair` instruction lets
 drive select every blocking finding for repair for up to three automatic rounds
-per plan and rollback. Reopened findings, persistent findings the worker disputed
+per plan and rollback. Legacy requests without `maxRounds` allow two until
+explicit renewal. Reopened findings, persistent findings the worker disputed
 or left unresolved, and subsequent rounds require explicit selection. Never
 reuse a blanket instruction as a new selection. Checks actually performed by either
 reviewer remain advisory for structured plans; the lifecycle runs approved checks.

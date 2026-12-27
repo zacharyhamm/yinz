@@ -256,7 +256,7 @@ Deno.test("contract-3 review prompts retain duties and reference private assignm
   }
 });
 
-Deno.test("implementation prompts allow a rebase only for recorded main conflicts and explain log access", () => {
+Deno.test("implementation prompts limit rebases to recorded failures or explicit requests and explain log access", () => {
   const state = transition(
     transition(
       createState({
@@ -312,12 +312,12 @@ Deno.test("implementation prompts allow a rebase only for recorded main conflict
   assert(!implement.includes("swamp data query"), implement);
   assert(
     implement.includes(
-      "Do not rebase, except when lastFailure records conflicts with local main, or a failed baseline check that local main (refs/heads/main) already fixes: then rebase this branch onto local main",
+      "Do not rebase unless lastFailure records conflicts with local main, a failed baseline check that local main already fixes, or an explicit operator request to rebase onto local main.",
     ),
     "Rebase wording",
   );
   assert(
-    implement.includes("prefer that rebase over re-fixing main's lines here"),
+    implement.includes("Prefer that rebase over re-fixing main's lines here"),
     "Stale-base baseline wording",
   );
   assert(!implement.includes("Do not rebase, merge"), "Old rebase wording");

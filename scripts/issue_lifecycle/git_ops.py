@@ -1593,19 +1593,20 @@ def replay_commit(repo, current, current_tree, commit):
 def replay_branch(repo, main, head, *, base=None, trees=None):
     """Replay the branch and optionally collect each nonempty replay's tree.
 
-    Exclude the reviewed base explicitly when main itself was rewritten, as
-    with rebase --onto. A conflict at any intermediate commit stops the proof.
+    A review proof must replay the entire recorded series, even if main
+    picked a patch and later reverted it. Only the advisory probe predicts
+    which patches Git will skip. A conflict at any commit stops the replay.
     """
-    exclude = [f"^{base}"] if base else []
+    series = f"{base or main}..{head}"
     what = "rev-list"
-    code, out, err = probe_git(repo, "rev-list", "--count", "--min-parents=2", f"{main}..{head}", *exclude, what=what)
+    code, out, err = probe_git(repo, "rev-list", "--count", "--min-parents=2", series, what=what)
     if code or not out.isdigit():
         raise probe_failure(what, code, out, err)
     if int(out):
         raise ProbeUnavailable(f"the branch has {out} merge commit(s); only a linear branch is probed")
-    # The commits `git rebase main` picks: not in main and not patch-equivalent to a main commit.
-    code, out, err = probe_git(repo, "rev-list", "--reverse", "--topo-order", "--no-merges", "--cherry-pick",
-                               "--right-only", "--parents", f"{main}...{head}", *exclude, what=what)
+    picks = [series] if base else ["--cherry-pick", "--right-only", f"{main}...{head}"]
+    code, out, err = probe_git(repo, "rev-list", "--reverse", "--topo-order", "--no-merges",
+                               "--parents", *picks, what=what)
     if code:
         raise probe_failure(what, code, out, err)
     code, current_tree, err = probe_git(repo, "rev-parse", "--verify", f"{main}^{{tree}}", what="rev-parse")

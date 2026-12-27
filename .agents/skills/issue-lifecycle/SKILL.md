@@ -274,8 +274,10 @@ instruction>'`. The instruction covers the current approved plan. Before
 approval it survives draft revisions and binds once to the next plan the user
 explicitly approves. Changed requirements, replacement of the approved plan or
 rollback require a new instruction. Drive repairs blocking findings for up to
-three automatic rounds per plan and rollback. Restarting, renewing or withdrawing
-(`drive --no-auto-repair`) preserves the count. Stop earlier for a reopened
+three automatic rounds per plan and rollback. A saved request without
+`maxRounds` allows only two rounds until the user explicitly renews it.
+Restarting, renewing or withdrawing (`drive --no-auto-repair`) preserves
+the count. Stop earlier for a reopened
 finding or a persistent finding the worker disputed or left unresolved. Show
 the remaining risk and previous attempts. Further rounds need the user's
 selection for the current findings. There is no limit on explicit rounds.

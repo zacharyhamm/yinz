@@ -851,6 +851,33 @@ raise SystemExit(subprocess.run([{real_git!r}, *args]).returncode)
         self.assertNotIn("landed.txt", delta["delta"])
         self.assertIn("issue.txt", delta["featureDiff"])
 
+    def test_review_rebase_only_skips_cherry_picks_that_are_still_present(self):
+        worktree = self.feature_worktree("review-picks")
+        first = self.commit_file(worktree, "first.txt", "first\n", "first change")
+        old = self.commit_file(worktree, "second.txt", "second\n", "second change")
+        request = {"action": "review-context", "worktree": str(worktree), "repoPath": str(self.repo), "head": old}
+        previous = self.run_request(request)
+        self.commit_file(self.repo, "main.txt", "unrelated\n", "advance main")
+        self.git(self.repo, "cherry-pick", first)
+        self.git(worktree, "rebase", "main")
+        replay = {**request, "action": "review-rebase", "previous": previous,
+                  "head": self.git(worktree, "rev-parse", "HEAD"), "branch": "review-picks"}
+        self.assertEqual(self.run_request(replay)["replay"]["rebased"], replay["head"])
+
+        # Rebase the same reviewed series after main reverts the pick. Git
+        # still skips the patch, but the branch has now lost a reviewed edit.
+        self.git(self.repo, "revert", "--no-edit", "HEAD")
+        self.git(worktree, "switch", "-c", "review-reverted", old)
+        self.git(worktree, "rebase", "main")
+        self.assertFalse((worktree / "first.txt").exists())
+        self.assertTrue((worktree / "second.txt").exists())
+        replay.update(branch="review-reverted", head=self.git(worktree, "rev-parse", "HEAD"))
+        self.assertEqual(self.run_request(replay), {})
+        self.commit_file(worktree, "fix.txt", "repair\n", "follow-up edit")
+        delta = self.run_request({**replay, "head": self.git(worktree, "rev-parse", "HEAD"),
+                                  "action": "review-context", "compareReplay": True})
+        self.assertNotIn("replay", delta)
+
     def test_review_rebase_cannot_hide_conflicts_or_amended_changes(self):
         for conflict in (True, False):
             branch = f"review-edits-{conflict}"
