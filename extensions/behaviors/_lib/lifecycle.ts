@@ -8,6 +8,7 @@ import {
   PriorFindingOutcome,
   RepairMapping,
   RepairResponse,
+  ReviewReplay,
   ReviewScope,
 } from "./review_continuity.ts";
 import { WorkerSelectionSchema } from "./worker_selection.ts";
@@ -64,7 +65,18 @@ function findings<T extends z.ZodType<{ id: string }>>(finding: T) {
     "Finding IDs must be unique",
   );
 }
-const FindingsSchema = findings(FindingSchema);
+export const FindingsSchema = findings(FindingSchema);
+// Implementation reviews can compare a repair with its parent and the original
+// issue or working behavior. Plan findings keep their existing contract.
+const ImplementationFinding = FindingSchema.extend({
+  comparison: z.object({
+    path: Text,
+    before: Text,
+    after: Text,
+    issueQuote: Text.optional(),
+    original: Text.optional(),
+  }).strict().optional(),
+});
 export const RevisionSchema = z.object({
   summary: Text,
   responses: z.array(
@@ -309,7 +321,7 @@ const CodeReviewSchema = z.object({
       justification: Text.optional(),
     }).strict(),
   ),
-  findings: FindingsSchema,
+  findings: findings(ImplementationFinding),
   priorFindings: z.array(PriorFindingOutcome).optional(),
   advisoryEvidence: z.array(AdvisoryEvidence).optional(),
   baseline: GitBaseline.optional(),
@@ -399,7 +411,7 @@ export const ReviewFollowUpSchema = z.object({
   issueDigest: z.string().regex(/^[0-9a-f]{64}$/),
   commit: Commit,
   // The latest reported form; a raised severity makes it blocking again.
-  detail: FindingSchema,
+  detail: ImplementationFinding,
   // Separate Agenda item created at summarize; never the issue's own note.
   agendaItem: z.object({
     marker: Text,
@@ -788,6 +800,16 @@ export const StateSchema = z.object({
   uxReview: UxReviewSchema.optional(),
   reviewDecisions: z.array(ReviewFixSchema).optional(),
   automaticRepairRounds: z.number().int().nonnegative().optional(),
+  // Bind a repair to its source reviews and accepted implementation receipt.
+  // An operator reason alone permits only an exact replay of the old work.
+  repairReviewBase: z.object({
+    replayOnly: z.boolean(),
+    review_code: z.string().regex(/^[0-9a-f]{64}$/),
+    review_ux: z.string().regex(/^[0-9a-f]{64}$/),
+    result: Commit.optional(),
+  }).strict().optional(),
+  // The accepted reviews retain the commits the workers actually inspected.
+  reviewReplay: ReviewReplay.optional(),
   reviewFollowUps: z.array(ReviewFollowUpSchema).optional(),
   reviewHistory: z.array(
     z.object({
@@ -937,20 +959,26 @@ export function priorImplementationFindings(state: LifecycleState) {
   for (const role of ["review_code", "review_ux"] as const) {
     const review = role === "review_code" ? state.codeReview : state.uxReview;
     if (review) {
+      const fingerprint = implementationReviewFingerprint(state, role, review);
+      // A gate repair can restore the exact pair archived on failure.
+      if (
+        state.reviewReplay &&
+        history.some((h) => h.role === role && h.fingerprint === fingerprint)
+      ) continue;
       history.push({
         issueDigest: state.issue.digest,
         generation: planningGeneration(state),
         rollbackId: state.rollbackId,
         role,
         review,
-        fingerprint: implementationReviewFingerprint(state, role, review),
+        fingerprint,
         reason: "current review",
       });
     }
   }
   const records = new Map<string, {
     ref: z.infer<typeof FindingIdentity>;
-    finding: z.infer<typeof FindingSchema>;
+    finding: z.infer<typeof ImplementationFinding>;
     fixed: boolean;
     sourceReview: string;
     evidence: string[];
@@ -1112,11 +1140,39 @@ export function priorFindingObligations(
 // Reviewers often cite "./path" or "path:line".
 export const repositoryPath = (path: string) =>
   path.trim().replace(/^\.\//, "").replace(/:\d+(?:[-:]\d+)?$/, "");
+// A shared file is not itself evidence of a regression. Bind the comparison
+// to the repair, and the affected behavior to the issue or pre-feature users.
+function validateRegression(
+  issue: Issue,
+  finding: z.infer<typeof ImplementationFinding>,
+  paths: Set<string>,
+) {
+  const c = finding.comparison;
+  if (
+    !c || !paths.has(c.path) ||
+    !finding.affectedPaths?.some((path) => repositoryPath(path) === c.path) ||
+    !finding.mechanism || !finding.evidence?.length || c.before === c.after
+  ) {
+    throw new Error(
+      `Delta regression ${finding.id} needs comparison.path in the repair diff and affectedPaths, distinct before/after behavior for the same trigger, a mechanism and source evidence`,
+    );
+  }
+  if (
+    c.issueQuote
+      ? !issue.text.includes(c.issueQuote) && !issue.note.includes(c.issueQuote)
+      : !c.original || c.original === c.after
+  ) {
+    throw new Error(
+      `Delta regression ${finding.id} needs a verbatim comparison.issueQuote from the issue title or note, or comparison.original showing working behavior at the feature merge base`,
+    );
+  }
+}
 export function validateImplementationReview(
   state: LifecycleState,
   role: "review_code" | "review_ux",
   review: z.infer<typeof CodeReviewSchema> | z.infer<typeof UxReviewSchema>,
   required: boolean,
+  { bounded = false }: { bounded?: boolean } = {},
 ) {
   const allPrior = priorImplementationFindings(state);
   const prior = allPrior.filter((p) => p.ref.role === role);
@@ -1154,7 +1210,17 @@ export function validateImplementationReview(
   const scope = review.scope;
   if (scope?.kind === "delta") {
     const paths = new Set(scope.paths);
+    const obligations = new Set(scope.findings.map(identityKey));
     for (const finding of review.findings) {
+      // Only the actual outstanding obligations may persist without a new
+      // comparison. An old origin alone cannot reopen a closed/deferred issue.
+      if (
+        bounded && !finding.resolution &&
+        (!finding.origin || finding.reopening ||
+          !obligations.has(identityKey(finding.origin)))
+      ) {
+        validateRegression(state.issue, finding, paths);
+      }
       if (
         !finding.origin &&
         !finding.affectedPaths?.some((path) => paths.has(repositoryPath(path)))
@@ -1472,6 +1538,7 @@ export function rollbackState(
     LifecycleStepSchema.parse(step),
   );
   delete state.automaticRepairRounds;
+  delete state.repairReviewBase;
   const required = [
     state.plan,
     // Adopted work skipped plan review. Only steps past approval accept that.
@@ -1506,7 +1573,7 @@ export function rollbackState(
     step === "review_ux" &&
     (state.codeReview?.planVersion !== state.plan?.version ||
       state.approval?.planVersion !== state.plan?.version ||
-      state.implementation?.head !== state.codeReview?.commit)
+      state.implementation?.head !== reviewedHead(state))
   ) {
     throw new Error(
       "Restart review_code first: technical evidence no longer matches the approved implementation",
@@ -1533,6 +1600,7 @@ export function rollbackState(
     delete state.verification;
   }
   if (index <= 5) {
+    delete state.reviewReplay;
     delete state.codeReview;
     delete state.verification;
     if (state.implementation) delete state.implementation.head;
@@ -1668,10 +1736,12 @@ export function deferredPlanFindings(state: LifecycleState) {
     : undefined;
 }
 
-/**
- * The code review of the current implementation. A UX review, when present,
- * must cover the same commit.
- */
+/** Checks and authorization always target the actual checkout, including after a clean rebase. */
+export function reviewedHead(state: LifecycleState) {
+  return state.reviewReplay?.rebased ?? state.codeReview?.commit;
+}
+
+/** A UX-only rollback can review the new checkout alongside retained technical evidence. */
 export function requireCurrentCodeReview(
   state: LifecycleState,
   commit?: string,
@@ -1681,8 +1751,10 @@ export function requireCurrentCodeReview(
   if (
     !technical || technical.planVersion !== plan.version ||
     state.approval?.planVersion !== plan.version ||
-    state.implementation?.head !== technical.commit ||
-    (commit !== undefined && commit !== technical.commit)
+    (state.reviewReplay && (state.reviewReplay.from !== technical.commit ||
+      state.reviewReplay.base !== technical.baseline?.mergeBase)) ||
+    state.implementation?.head !== reviewedHead(state) ||
+    (commit !== undefined && commit !== reviewedHead(state))
   ) {
     throw new Error(
       "Current code review must match the reviewed commit and approved plan",
@@ -1690,7 +1762,8 @@ export function requireCurrentCodeReview(
   }
   const ux = state.uxReview;
   if (
-    ux && (ux.planVersion !== plan.version || ux.commit !== technical.commit)
+    ux && (ux.planVersion !== plan.version ||
+      (ux.commit !== technical.commit && ux.commit !== reviewedHead(state)))
   ) {
     throw new Error(
       "Current UX review must match the reviewed commit and approved plan; rollback to review_ux and drive, or repair an unlanded active attempt first",
@@ -1742,7 +1815,7 @@ export function blockingReviewFindings(state: LifecycleState) {
     !isFollowUpSeverity(f.finding.severity)
   );
 }
-export const AUTO_REPAIR_ROUNDS = 2;
+export const AUTO_REPAIR_ROUNDS = 3;
 export function automaticRepairCount(state: LifecycleState) {
   return state.automaticRepairRounds ??
     (state.reviewDecisions ?? []).filter((d) =>
@@ -1843,6 +1916,25 @@ export function pendingReviewFindings(state: LifecycleState) {
     )
   );
 }
+/** A standing request cannot settle a repair worker's scope objection. */
+export function contestedRepairs(state: LifecycleState) {
+  const generation = planningGeneration(state);
+  return pendingReviewFindings(state).flatMap(
+    ({ role, findingId, finding }) => {
+      if (!finding.origin) return [];
+      const key = identityKey(finding.origin);
+      const decision = state.reviewDecisions?.findLast((d) =>
+        d.generation === generation && d.planVersion === state.planVersion &&
+        d.rollbackId === state.rollbackId && d.result &&
+        d.repair.some((r) => r.role === role && r.findingId === findingId)
+      );
+      const response = decision?.result?.responses?.find((r) =>
+        identityKey(r.finding) === key
+      );
+      return response && response.status !== "addressed" ? [response] : [];
+    },
+  );
+}
 export function requireReviewAcceptance(state: LifecycleState) {
   requireCurrentReviews(state);
   if (activeReviewFix(state) || pendingReviewFindings(state).length) {
@@ -1917,20 +2009,25 @@ function recordFollowUps(
 }
 /**
  * Delta scope for a re-review after a repair pass: the role's last review in
- * this generation, rollback and plan is the base, the repair result is HEAD,
- * and history descends. Anything else is reviewed in full.
+ * this generation, rollback and plan supplies the base. Git must establish
+ * the repair diff from that commit or its clean replay to the accepted HEAD.
  */
 export function reviewScope(
   state: LifecycleState,
   role: "review_code" | "review_ux",
   baseline: z.infer<typeof GitBaseline> | undefined,
-  legacy = false,
+  policy: "unmarked" | "original" | "bounded" = "bounded",
 ): z.infer<typeof ReviewScope> {
   const full = { kind: "full" as const };
   const plan = state.plan;
   if (
-    !plan || !baseline?.previousHead || baseline.ancestry !== "descendant" ||
-    !baseline.deltaPaths?.length
+    !plan || !baseline?.previousHead || !baseline.deltaPaths?.length ||
+    (baseline.replay
+      ? policy !== "bounded" || baseline.ancestry !== "divergent" ||
+        baseline.replay.from !== baseline.previousHead ||
+        baseline.replay.onto !== baseline.mergeBase ||
+        baseline.replay.rebased === baseline.head
+      : baseline.ancestry !== "descendant")
   ) return full;
   const generation = planningGeneration(state);
   const current = role === "review_code" ? state.codeReview : state.uxReview;
@@ -1939,45 +2036,71 @@ export function reviewScope(
     h.generation === generation && h.rollbackId === state.rollbackId
   );
   const prior = current ?? archived?.review;
-  const fix = state.reviewDecisions?.at(-1);
   if (
     !prior || prior.planVersion !== plan.version ||
-    prior.commit !== baseline.previousHead ||
-    !fix?.result || fix.planVersion !== plan.version ||
-    fix.result.commit !== baseline.head
+    prior.commit !== baseline.previousHead
   ) return full;
-  // Unmarked assignments replay the scope rules in force at dispatch.
-  if (!legacy) {
-    const source = role === "review_code" ? fix.codeReview : fix.uxReview;
+  // Recompute saved assignments with their original dispatch rules.
+  if (policy !== "unmarked") {
+    // The feature diff starts at the merge base. An independent advance of
+    // main cannot change the repair's parent or the code under review.
+    const mainMoved = prior.baseline?.main !== baseline.main;
+    const changed = mainMoved || !!baseline.replay;
     if (
-      current || !source || !archived || !prior.baseline ||
+      current || !archived || !prior.baseline ||
       state.approval?.planVersion !== plan.version ||
       state.planVersion !== plan.version ||
-      state.implementation?.head !== baseline.head ||
-      fix.generation !== generation || fix.rollbackId !== state.rollbackId ||
-      fix.commit !== prior.commit || prior.baseline.head !== prior.commit ||
-      baseline.baselineChanged || baseline.baselineComparison !== "same" ||
-      prior.baseline.main !== baseline.main ||
-      prior.baseline.mergeBase !== baseline.mergeBase ||
+      prior.baseline.head !== prior.commit ||
+      prior.baseline.mergeBase !==
+        (baseline.replay?.base ?? baseline.mergeBase) ||
+      (mainMoved && policy !== "bounded") ||
+      baseline.baselineChanged !== changed ||
+      baseline.baselineComparison !== (changed ? "changed" : "same") ||
       (!baseline.delta && !baseline.deltaRef?.bytes) ||
       archived.fingerprint !==
-        implementationReviewFingerprint(state, role, prior) ||
-      archived.fingerprint !==
-        implementationReviewFingerprint(state, role, source) ||
-      fix.reviewFingerprint !==
-        aliasedFingerprint(
-          state,
-          codeReviewDigest({
-            ...state,
-            codeReview: fix.codeReview,
-            uxReview: fix.uxReview,
-          }),
-        )
+        implementationReviewFingerprint(state, role, prior)
     ) return full;
+  }
+  if (state.repairReviewBase) {
+    if (
+      policy !== "bounded" || state.repairReviewBase.replayOnly ||
+      !state.lastFailure ||
+      state.repairReviewBase.result !== baseline.head ||
+      state.repairReviewBase[role] !== archived?.fingerprint ||
+      (role === "review_ux" && (state.codeReview?.scope?.kind !== "delta" ||
+        state.codeReview.scope.base !==
+          (baseline.replay?.rebased ?? prior.commit) ||
+        state.codeReview.commit !== baseline.head))
+    ) return full;
+  } else {
+    const fix = state.reviewDecisions?.at(-1);
+    if (
+      !fix?.result || fix.planVersion !== plan.version ||
+      fix.result.commit !== baseline.head
+    ) return full;
+    if (policy !== "unmarked") {
+      const source = role === "review_code" ? fix.codeReview : fix.uxReview;
+      if (
+        !source || state.implementation?.head !== baseline.head ||
+        fix.generation !== generation || fix.rollbackId !== state.rollbackId ||
+        fix.commit !== prior.commit ||
+        archived?.fingerprint !==
+          implementationReviewFingerprint(state, role, source) ||
+        fix.reviewFingerprint !==
+          aliasedFingerprint(
+            state,
+            codeReviewDigest({
+              ...state,
+              codeReview: fix.codeReview,
+              uxReview: fix.uxReview,
+            }),
+          )
+      ) return full;
+    }
   }
   return {
     kind: "delta",
-    base: prior.commit,
+    base: baseline.replay?.rebased ?? prior.commit,
     paths: baseline.deltaPaths,
     findings: priorFindingObligations(state, role).map((p) => p.ref),
   };
@@ -2059,16 +2182,17 @@ export function implementationMergeGate(
       (!dispatch || state.verification?.bootstrap?.pin === dispatch.pin)
       ? state.verification
       : undefined;
+  const target = { ...state.codeReview, commit: reviewedHead(state)! };
   const original = mergeGate(
     requirePlan(state),
-    state.codeReview,
+    target,
     verification,
     state.uxReview,
   );
   if (original.kind === "legacy" && original.failedPreliminary) return original;
   return mergeGate(
     verificationPlan(state),
-    state.codeReview,
+    target,
     verification,
     state.uxReview,
   );
@@ -2113,6 +2237,8 @@ export function recordMergeFailure(
 
 function clearReview(state: LifecycleState): void {
   archiveReviews(state, "review invalidated");
+  delete state.repairReviewBase;
+  delete state.reviewReplay;
   delete state.codeReview;
   delete state.uxReview;
   delete state.verification;
@@ -2541,7 +2667,11 @@ export function transition(
         throw new Error("Each plan deviation needs a justification");
       }
       validateImplementationReview(state, "review_code", review, false);
+      const repairBase = state.repairReviewBase;
       clearReview(state);
+      if (repairBase && review.scope?.kind === "delta") {
+        state.repairReviewBase = repairBase;
+      }
       state.codeReview = review;
       state.implementation.head = review.commit;
       recordFollowUps(state, "review_code");
@@ -2554,7 +2684,7 @@ export function transition(
       const plan = requirePlan(state, review.planVersion);
       if (
         !state.codeReview || state.codeReview.planVersion !== plan.version ||
-        state.codeReview.commit !== review.commit ||
+        reviewedHead(state) !== review.commit ||
         state.implementation?.head !== review.commit ||
         state.approval?.planVersion !== plan.version
       ) {
@@ -2565,6 +2695,7 @@ export function transition(
       validateImplementationReview(state, "review_ux", review, false);
       archiveReviews(state, "UX review superseded", "review_ux");
       state.uxReview = review;
+      delete state.repairReviewBase;
       recordFollowUps(state, "review_ux");
       delete state.verification;
       delete state.mergeAuthorization;
@@ -2615,7 +2746,8 @@ export function transition(
         const rounds = automaticRepairCount(state);
         if (
           rounds >= AUTO_REPAIR_ROUNDS ||
-          pendingReviewFindings(state).some((f) => f.finding.reopening)
+          pendingReviewFindings(state).some((f) => f.finding.reopening) ||
+          contestedRepairs(state).length
         ) {
           throw new Error("Explicit review selection required");
         }
@@ -2704,7 +2836,7 @@ export function transition(
         );
       }
       if (
-        verification.commit !== state.codeReview.commit ||
+        verification.commit !== reviewedHead(state) ||
         state.implementation.head !== verification.commit ||
         verification.branch !== state.implementation.branch
       ) {
@@ -2746,7 +2878,7 @@ export function transition(
       const plan = requirePlan(state);
       if (
         !state.codeReview || state.codeReview.planVersion !== plan.version ||
-        state.codeReview.commit !== ready.commit ||
+        reviewedHead(state) !== ready.commit ||
         state.implementation?.head !== ready.commit ||
         state.approval?.planVersion !== plan.version
       ) {
@@ -2843,7 +2975,27 @@ export function transition(
           "repair needs a reason unless a failed verification or merge attempt is recorded",
         );
       }
+      const failedCommit = failure?.ciStatus === "failed"
+        ? failure.originalCommit
+        : gate?.kind === "failed" &&
+            gate.verification.rebaseProbe?.status !== "conflicts"
+        ? gate.verification.commit
+        : undefined;
+      const source = failedCommit ??
+        (!evidence && !state.attempt ? reviewedHead(state) : undefined);
+      const pair = source && reviewedHead(state) === source &&
+          state.codeReview &&
+          state.uxReview?.commit === state.codeReview.commit &&
+          state.implementation?.head === source &&
+          state.codeReview.baseline && state.uxReview.baseline
+        ? {
+          replayOnly: !failedCommit,
+          review_code: implementationReviewFingerprint(state, "review_code"),
+          review_ux: implementationReviewFingerprint(state, "review_ux"),
+        }
+        : undefined;
       clearReview(state);
+      if (pair) state.repairReviewBase = pair;
       state.phase = "implementing";
       state.lastFailure = [reason, evidence].filter(Boolean).join("\n\n");
       break;

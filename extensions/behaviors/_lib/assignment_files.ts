@@ -194,11 +194,13 @@ export function evidenceTemplate(
   const plan = state.plan;
   // A delta code re-review carries plan-step conformance from its base review.
   const scope = task.continuity?.scope;
+  const reviewedBase = task.continuity?.baseline?.replay?.from ??
+    (scope?.kind === "delta" ? scope.base : undefined);
   const base = scope?.kind === "delta"
-    ? (state.codeReview?.commit === scope.base
+    ? (state.codeReview?.commit === reviewedBase
       ? state.codeReview
       : state.reviewHistory?.findLast((h) =>
-        h.role === "review_code" && h.review.commit === scope.base
+        h.role === "review_code" && h.review.commit === reviewedBase
       )?.review)
     : undefined;
   const carried = base && "steps" in base ? base.steps : [];

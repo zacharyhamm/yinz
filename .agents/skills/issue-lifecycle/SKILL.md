@@ -162,7 +162,7 @@ and present the decision and evidence when user direction is needed.
 | `triaging`, `classified` | Resume a saved triage worker if present, then proceed to planning. |
 | `planning` | Draft the desired outcome, required constraints and a few simple implementation steps. One reviewer corrects the draft and selects focused checks. Proceed to `approve_plan` without another planning round. |
 | `approved` | `drive` adopts the recorded worker worktree and its branch (or the implementation a rollback kept), rejecting conflicting paths before Git preparation. `prepare_worktree` appears only after accepted close-out cleanup or for a legacy issue. |
-| `implementing` | `drive` implements and commits (adopted work skips this), checks for rebase conflicts before fresh technical review, then runs technical and UX reviews in sequence on that commit. Both feed one `address_review_findings` decision. One worker handles the selected repairs, then both roles review the delta. Low findings become follow-ups. Verification failure blocks and a pass yields `authorize_merge`. |
+| `implementing` | `drive` implements and commits (adopted work skips this), checks for rebase conflicts before fresh technical review, then runs technical and UX reviews in sequence on that commit. Both feed one `address_review_findings` decision. One worker handles selected repairs, then both roles review the delta. Carry both reviews over a proven clean rebase. Low findings become follow-ups. Verification failure blocks and a pass yields `authorize_merge`. |
 | `ready` | `integrate`, which the launcher merges unless `--no-merge`. An active merge failure blocks: read its log and `repair`. |
 | `merged` | `drive` completes the issue without stopping: it records the outcome from the landed receipt, plan and review evidence, files follow-ups and closes the Agenda item, then returns completion. Only after an explicit rollback to `summarize` does it return `summarize` for a corrected outcome. |
 | `done` | `complete`. When the user requested cleanup, run `scripts/issue-lifecycle --item <id> closeout` from the requesting pane. |
@@ -176,7 +176,7 @@ repair IDs and commits from that exact handoff and rejects it once stale.
 | `authorize_plan_revision` | Legacy detailed plans only. See [legacy states](../../../docs/ISSUE_LIFECYCLE.md#legacy-states). |
 | `approve_plan` | Present the reviewed plan and its checks; `approve --handoff <id> --request '<approval>'` records explicit approval and continues. Existing session authorization within scope suffices; ask only if absent. |
 | `prepare_worktree` | Only after accepted close-out cleanup or for a legacy issue: `implement --input-file <{worktree, branch}>` with a deliberately selected worktree; drive continues. |
-| `address_review_findings` | Present both reviews' blocking findings together and any follow-ups, and ask which to address. Record the actual direction with `decide-review --handoff <id> --request '<direction>'` plus `--repair`/`--ignore <role/id>` per finding (or `--ignore-remaining`); drive continues and selected repairs go straight to a repair worker. Never select or ignore findings on the user's behalf; only the user's own standing instruction enables `drive --auto-repair`. |
+| `address_review_findings` | Present both reviews' blocking findings together and any follow-ups, and ask which to address. Record the actual direction with `decide-review --handoff <id> --request '<direction>'` plus `--repair`/`--ignore <role/id>` per finding (or `--ignore-remaining`); drive continues and selected repairs go straight to a repair worker. Only the user's own standing instruction enables `drive --auto-repair`. Never recycle it as a fresh `decide-review` selection. |
 | `approve_review_fixes` | Legacy only (saved before repair planning was retired). Run `drive`, which dispatches the repair worker without the approval; or, with explicit approval, `approve-review-fixes --handoff <id> --request '<approval>'` keeps the saved plan as guidance. |
 | `authorize_merge` | Show change, technical review, UX assessment/findings and verification; `ready --handoff <id> --request '<merge authorization>'` records explicit merge authorization, including an existing explicit request and acceptance of remaining findings for this commit. Plan approval does not authorize merge. The launcher then runs merge; add `--skip-ci-request` only for the user's explicit waiver. |
 | `integrate` | The launcher runs merge after `ready`/`drive` unless `--no-merge`; other chained commands stop here, so run `merge` (in the background). An existing attempt is never re-run automatically: inspect it, then run `merge` explicitly. Merge serializes rebase onto current local `main`, the selected gate and local fast-forward merge in the control checkout. |
@@ -261,8 +261,10 @@ Selected repairs launch a visible `implement_review_fixes` worker directly; ther
 is no repair plan or approval step. It edits and commits only the selected
 repairs, may add focused checks under the check policy, and reports broader work
 as unresolved. The original approved issue plan remains intact. The next reviews
-are delta re-reviews: they cover the repair diff from the last reviewed commit,
-verify the prior findings and report only regressions in the changed paths
+check the repair diff and outstanding findings. This also applies to fixes for
+failed verification or merge CI. Group variants of the same defect. New or
+reopened findings need a before/after comparison showing how the repair broke
+an issue requirement or previously working behavior in a changed path
 ([review rounds](../../../docs/ISSUE_LIFECYCLE.md#review-rounds)). In a delta
 re-review, an unchanged finding the user already ignored stays ignored. Use
 `rollback` to `review_code` or `review_ux` when the user wants a full re-audit.
@@ -272,9 +274,11 @@ instruction>'`. The instruction covers the current approved plan. Before
 approval it survives draft revisions and binds once to the next plan the user
 explicitly approves. Changed requirements, replacement of the approved plan or
 rollback require a new instruction. Drive repairs blocking findings for up to
-two rounds per plan and rollback. Restarting, renewing or withdrawing
-(`drive --no-auto-repair`) preserves the count. Reopened findings and every
-subsequent round require explicit selection.
+three automatic rounds per plan and rollback. Restarting, renewing or withdrawing
+(`drive --no-auto-repair`) preserves the count. Stop earlier for a reopened
+finding or a persistent finding the worker disputed or left unresolved. Show
+the remaining risk and previous attempts. Further rounds need the user's
+selection for the current findings. There is no limit on explicit rounds.
 
 Both reviews must remain current. Verification requires user acceptance of
 outstanding findings; explicit merge sign-off after presenting them may accept
@@ -282,8 +286,11 @@ all remaining findings. Record that acceptance with `decide-review` before
 checks, then reuse the same explicit merge request with `ready` after they pass;
 do not ask for the same authorization again. `ready` also records acceptance of
 remaining findings. User acceptance never waives failed checks or merge CI.
-New technical evidence invalidates UX;
-code repairs require fresh (delta) technical and UX review plus verification. UX-only
+A clean rebase alone preserves both reviews. Outside the locked merge, drive
+checks the Git replay, reruns verification and needs merge authorization for
+the new commit. Review any additional edits as a delta. Conflict resolutions
+need fresh reviews. If Git cannot prove a clean replay, inspect the checkout
+and use the recovery instructions. New technical evidence invalidates UX. UX-only
 rollback retains matching technical evidence/head and drops UX and downstream
 decisions; ready-only rollback retains the pair and exact-commit verification.
 Historical records parse without fabricated UX. Already-landed durable receipts

@@ -9,6 +9,7 @@ import {
   CorrectnessReviewSchema,
   DetailedPlanSchema,
   DraftSchema,
+  FindingsSchema,
   implementationReviewFingerprint,
   initialPlanning,
   planningGeneration,
@@ -35,6 +36,7 @@ import {
 import {
   ContinuityContext,
   isInlineBaseline,
+  LegacyGitBaseline,
   RoundRecord,
   validateAdvisory,
 } from "./review_continuity.ts";
@@ -175,7 +177,8 @@ const AssignmentCoreSchema = z.object({
   reviewCommit: Commit.optional(),
   // 3 is contract 2 plus private assignment files; the digest core is the same.
   contractVersion: z.literal([2, 3]).optional(),
-  evidencePolicy: z.literal(["medium-defects", "brief-plan"]).optional(),
+  evidencePolicy: z.literal(["medium-defects", "brief-plan", "bounded-review"])
+    .optional(),
   continuity: ContinuityContext.optional(),
   round: RoundRecord.optional(),
 }).strict();
@@ -249,6 +252,19 @@ export function assignmentEvidenceSchema(
       ? ReviewWithRevisionSchema
       : PlanReviewSchema;
     return fillVersion ? schema.partial({ planVersion: true }) : schema;
+  }
+  if (
+    (task.role === "review_code" || task.role === "review_ux") &&
+    task.evidencePolicy !== "bounded-review"
+  ) {
+    // The schema file is hashed into an existing worker's manifest.
+    const schema = fillVersion
+      ? SubmitRoleSchemas[task.role]
+      : RoleSchemas[task.role];
+    return schema.extend({
+      findings: FindingsSchema,
+      baseline: LegacyGitBaseline.optional(),
+    });
   }
   return fillVersion ? SubmitRoleSchemas[task.role] : RoleSchemas[task.role];
 }
@@ -380,16 +396,19 @@ export function assignmentPacket(
   >,
 ) {
   if (!packetFormat) return reviewPacket(state);
-  const fix = state.reviewDecisions?.at(-1);
+  // A failed check is repaired by an implementer, independently of any
+  // earlier review selection. Never attribute an old response to that diff.
+  const gate = state.repairReviewBase;
+  const fix = gate ? undefined : state.reviewDecisions?.at(-1);
   const plan = state.plan;
   if (
     (role !== "review_code" && role !== "review_ux") ||
     scope?.kind !== "delta" ||
-    !plan || !fix?.result || !baseline
+    !plan || !baseline || !(gate?.result || fix?.result)
   ) throw new Error("Invalid delta packet assignment");
   const priorFindings = priorFindingObligations(state, role);
   const ids = new Set(priorFindings.map((p) => p.ref.findingId));
-  const responses = fix.result.responses ?? [];
+  const responses = fix?.result?.responses ?? [];
   const paths = new Set(
     [
       ...scope.paths,
@@ -403,7 +422,7 @@ export function assignmentPacket(
   ]);
   const checks = [
     ...(plan.checks ?? []),
-    ...state.reviewDecisions!.flatMap((d) =>
+    ...(state.reviewDecisions ?? []).flatMap((d) =>
       d.planVersion === plan.version && d.result
         ? [
           ...(d.approval ? d.plan?.checks ?? [] : []),
@@ -420,9 +439,10 @@ export function assignmentPacket(
     !s.files || covered.has(s.id) ||
     s.files.some((f) => paths.has(repositoryPath(f)))
   );
-  const dispositions = state.reviewDecisions!.flatMap((d, index) => {
+  const dispositions = (state.reviewDecisions ?? []).flatMap((d, index) => {
     if (
-      d.generation !== fix.generation || d.rollbackId !== fix.rollbackId ||
+      d.generation !== planningGeneration(state) ||
+      d.rollbackId !== state.rollbackId ||
       d.planVersion !== plan.version
     ) return [];
     const relevant = (r: typeof d.repair[number]) =>
@@ -450,11 +470,12 @@ export function assignmentPacket(
     checks: checks.filter((c) =>
       checkIds.has(c.id) || c.covers.some((id) =>
         steps.some((s) => s.id === id)
-      ) || fix.result?.checks?.includes(c)
+      ) || fix?.result?.checks?.includes(c)
     ),
     priorFindings,
     dispositions,
     responses,
+    ...(gate ? { lastFailure: state.lastFailure } : {}),
     base: scope.base,
     head: baseline.head,
     paths: scope.paths,
@@ -508,7 +529,11 @@ export function validateAssignment(assignment: Assignment) {
                 assignment.before,
                 assignment.role,
                 c.baseline,
-                !c.packetFormat && c.scope.kind === "delta",
+                assignment.evidencePolicy === "bounded-review"
+                  ? "bounded"
+                  : !c.packetFormat && c.scope.kind === "delta"
+                  ? "unmarked"
+                  : "original",
               ),
             )))
     ) {
@@ -593,7 +618,15 @@ export function validateEvidence(assignment: Assignment, raw: unknown) {
       ) throw new Error("Reviewer scope differs from assignment");
       // Controller provenance: the base and paths the reviewer was assigned.
       if (scope) payload.evidence.scope = scope;
-      validateImplementationReview(state, payload.role, payload.evidence, true);
+      validateImplementationReview(
+        state,
+        payload.role,
+        payload.evidence,
+        true,
+        {
+          bounded: assignment.evidencePolicy === "bounded-review",
+        },
+      );
       if (
         payload.evidence.baseline &&
         canonical(payload.evidence.baseline) !==
@@ -688,6 +721,9 @@ export function validateEvidence(assignment: Assignment, raw: unknown) {
     ) && assignment.request
   ) {
     recordFeedback(state, assignment.request, state.planVersion);
+  }
+  if (payload.role === "implement" && state.repairReviewBase) {
+    state.repairReviewBase.result = payload.evidence.commit;
   }
   const next = payload.role === "implement"
     ? state

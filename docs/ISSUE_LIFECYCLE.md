@@ -662,7 +662,8 @@ Implementation review findings of medium
 or higher severity require user direction; users may accept any of them for
 merge. Low implementation findings are follow-ups (`FOLLOW_UP_SEVERITIES`): they
 start no repair round. Empty findings mean a real review found none, never skipped
-review. Each draft gets one correctness pass. Repaired implementations need fresh reviews.
+review. Each draft gets one correctness pass. Review implementation edits
+according to the [repair scope](#review-rounds).
 The user-requested `adopt` skips planning, plan review and implementation for
 existing work, never implementation reviews, verification or merge authorization.
 Requirement changes invalidate affected planning evidence through refresh;
@@ -684,8 +685,9 @@ plans with checks. Approval of the presented plan approves running its checks.
 ### Separate implementation reviews
 
 Drive runs technical review followed by independent UX review even when
-technical findings remain. Both reviews precede repair selection. Both visible workers review the same full commit, issue requirements
-and current approved plan. Technical review independently challenges behavior
+technical findings remain. Both reviews precede repair selection. Both visible
+workers assess the same implementation, issue requirements and approved plan
+within the assigned [review scope](#review-rounds). Technical review independently challenges behavior
 and design assumptions, traces affected callers and lifecycle paths, and inspects
 weak assertions while reporting every plan step. UX review traces affected
 users/tasks through discovery, normal/repeat use, waiting, failure, cancellation
@@ -700,7 +702,7 @@ assessments are valid; no UI-file change alone is not a rationale. Proposed fixe
 must not be marked as resolutions of newly reported defects.
 
 Verification preflight, `ready`, `begin_merge` and resumed unlanded integration
-require both current reviews at the same commit. Verification and integration
+require both current reviews covering the same commit. Verification and integration
 also require recorded user acceptance of pending findings. `ready` can record
 that acceptance through explicit merge sign-off. Technical approval never
 substitutes for UX. New technical evidence or a repaired commit invalidates UX
@@ -720,28 +722,48 @@ The worker repairs only the selected findings from their recorded evidence and
 the user's request, returns a response per finding, and may add focused argv
 `checks` under the check policy. Repairs preserve the original approved plan.
 
-A repair invalidates both reviews. Each role then reviews the delta when
-the following conditions hold.
+The first review by each role covers the feature. On repair, review the changes
+needed to resolve the selected findings or the recorded verification or merge
+CI failure. Group variants with the same cause and fix. A repair request does
+not extend the original requirements.
 
-- Drive binds `scope: {kind: "delta", base, paths, findings}` into the assignment
-  when the role has a prior review in the same requirements generation, rollback
-  and plan version, the last decision's repair commit is the reviewed HEAD, and
-  history descends from that review's commit. Approval, source review fingerprints,
-  captured main and merge base must match. Missing or unknown baselines,
-  ancestry, delta or review identity require full review. `base` is that commit, `paths` the
-  repair diff's changed paths (`git_ops.py review-context` returns `deltaPaths`),
-  and `findings` the role's prior-finding obligations.
-- The reviewer verifies each listed finding (`priorFindings` outcome) and reports
-  only regressions the repair diff introduced. A new finding without `origin`
-  must name an affected path the repair changed, explain the before/after
-  failure mechanism and give comparison evidence. A delta code review's template carries plan-step conformance from
-  its base review.
-- The controller stamps the assignment's `scope` on the review, so the next round
-  knows its base. A worker-supplied scope that differs is rejected.
-- Anything else, including the first review of each role, rollback, requirement
-  or plan changes, verification and merge-gate repairs, and rebased history,
-  gets `{kind: "full"}`. An explicit rollback to `review_code` or `review_ux` is
-  the way to ask for a full re-audit.
+- Drive binds `scope: {kind: "delta", base, paths, findings}` into the assignment.
+  The source review fingerprint, requirements generation, rollback, plan,
+  approval and repair result must match. For a failed gate, `repairReviewBase`
+  pins both source fingerprints and the accepted implementation receipt binds
+  the new HEAD. With only an operator reason, a repair can preserve the pair
+  for a pure rebase. Actual edits in that case still require full review.
+  A moved local `main` alone does not widen a repair diff with
+  an unchanged merge base.
+- `base` is the role's reviewed commit or its clean replay. `paths` comes from
+  Git's diff from that base to the repair result. `findings` lists the role's
+  prior obligations. Return a `priorFindings` outcome for each. Keep the original
+  trigger and consequence for a persistent defect. A delta technical review
+  inherits plan-step conformance from the base review.
+- New `bounded-review` assignments accept new or reopened findings only for
+  regressions the repair introduced. Supply a mechanism, source or check
+  evidence and a `comparison`. Its `path` must be in the repair and in
+  `affectedPaths`. Compare the same trigger working at the base (`before`)
+  and failing at HEAD (`after`). Include the requirement verbatim from the
+  issue title or note (`issueQuote`) or describe working behavior lost since
+  the feature merge base (`original`). The controller checks structure, paths
+  and quotations. Reviewers must establish causation.
+- The controller stamps the assigned scope on the review. Missing evidence,
+  a changed plan or requirements, or a rollback to `review_code` or
+  `review_ux` calls for full review. Use those rollback steps for an explicit
+  re-audit. Saved assignments keep their original scope rules and schema.
+
+**Rebases.** A clean rebase alone preserves completed reviews. Outside the
+locked merge, Git replays the reviewed series onto the new merge base and
+compares the resulting trees to the actual branch, commit by commit. If they
+match through HEAD, `reviewReplay` records the proof. Reviews retain the commits
+the workers inspected. Drive runs verification again and requires merge
+authorization for the new HEAD. If a repair adds commits after that clean
+prefix, both roles review just those edits. This excludes upstream changes.
+Conflict resolution needs fresh technical and UX reviews. If the replay cannot
+be established (for example, missing objects or rewritten edits), drive cannot
+carry approval. Inspect a stale checkout or use full review for the repair.
+The normal locked merge still rebases and runs its selected gate in one attempt.
 
 After a UX repair, a delta code review checks the repair diff for technical
 regressions before the delta UX review verifies the UX findings. The UX delta's
@@ -823,15 +845,17 @@ planning generation can bind only to version 1 in the initial generation.
 For later versions, renew the request even if earlier plans were drafts.
 Legacy requests already bound to a plan keep their original scope.
 
-Where drive would present `address_review_findings`, it records a
-`decide_review` instead: every pending blocking finding is repaired, none
-ignored, with the saved request and `source: "auto_repair"`. It still hands off
-when a pending finding has `reopening`, after two automatic rounds per plan
-and rollback, or when the scope no longer matches. The count is saved with
-the decision and derived from earlier decisions on legacy issues. Restarting a
-worker or renewing the instruction never resets it. Select each subsequent
-repair explicitly. `drive --no-auto-repair` withdraws
-the instruction.
+With this instruction, drive records `decide_review` for all pending blocking
+findings with the saved request and `source: "auto_repair"`. It hands back
+after three automatic rounds per plan and rollback, or earlier if the scope
+changes, a finding reopens or the worker disputed or left a persistent finding
+unresolved. Present the remaining risks and previous attempts to the user.
+Never reuse the standing request as a new manual decision. The user can
+explicitly select further repairs without a round limit.
+
+The count is saved with the decision and derived from earlier decisions on
+legacy issues. Restarting a worker, renewing the instruction or withdrawing
+it with `drive --no-auto-repair` preserves the count.
 
 Existing records need no bulk rewrite. Already-landed receipts remain
 authoritative; integration first reconciles durable landed receipts, and landed
@@ -1830,9 +1854,10 @@ to new assignments; old records are never rewritten or made to reinvestigate.
 Before implementation/review dispatch, the Git helper captures local main,
 merge-base and reviewed HEAD, complete binary-capable feature diff, optional prior
 endpoint delta, ancestry, changed-baseline flag and explicit limitations. UX pins
-the technical review's endpoints even if local main moves. Rebased or divergent
-history is explicitly labelled; missing prior objects disable delta/reuse
-assistance, while missing required current objects block dispatch. Captured diffs
+the technical review's endpoints even if local main moves. On divergent
+history, `baseline.replay` identifies a proven clean prefix for the
+[repair diff](#review-rounds). Missing prior objects disable delta and reuse
+assistance. Missing required current objects block dispatch. Captured diffs
 are untruncated, with explicit base64 encoding for non-UTF-8 diff bytes; the saved assignment is authoritative even if named refs move.
 Each body is stored once by the SHA-256 of its decoded bytes; the baseline keeps
 `featureDiffRef`/`deltaRef` (`sha256`, `bytes`, source `encoding`), and the Git
@@ -1842,8 +1867,8 @@ helper receives only prior commit identities. Baselines saved earlier keep inlin
 `reviewHistory` archives superseded role reviews before ordinary implementation,
 plan change, review replacement, requirements refresh and rollback clear them.
 Archives retain requirements/generation, rollback, role and fingerprint. A UX-only
-rollback archives only UX and retains matching technical evidence. Archives never
-satisfy current gates. Concern identity includes issue, role, origin fingerprint
+rollback archives only UX and retains matching technical evidence. Only the
+exact pair pinned at repair can be restored after a proven clean replay. Concern identity includes issue, role, origin fingerprint
 and stable finding ID. Cross-role links preserve independent obligations. New delta assignments carry `continuity.packetFormat: "delta"`. Their bound
 packet contains the requirements, approved outcome, constraints, steps and
 checks, outstanding role findings and evidence, applicable decisions, repair

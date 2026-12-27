@@ -823,6 +823,51 @@ raise SystemExit(subprocess.run([{real_git!r}, *args]).returncode)
         stale = self.run_request(request, success=False)
         self.assertIn("HEAD changed", stale["error"])
 
+    def test_review_rebase_only_carries_exact_replay_and_isolates_following_repairs(self):
+        worktree = self.feature_worktree("review-replay")
+        self.commit_file(worktree, "issue.txt", "feature\n", "replay fixture")
+        self.git(worktree, "commit", "--allow-empty", "-m", "empty marker")
+        self.commit_file(worktree, "other.txt", "more work\n", "replay fixture")
+        self.git(worktree, "commit", "--allow-empty", "-m", "end marker")
+        request = {"action": "review-context", "worktree": str(worktree), "repoPath": str(self.repo),
+                   "head": self.git(worktree, "rev-parse", "HEAD")}
+        previous = self.run_request(request)
+        self.commit_file(self.repo, "landed.txt", "unrelated change\n", "replay fixture")
+        self.git(worktree, "rebase", "main")
+        rebased = self.git(worktree, "rev-parse", "HEAD")
+        replay = {**request, "action": "review-rebase", "previous": previous,
+                  "head": rebased, "branch": "review-replay"}
+        proof = self.run_request(replay)["replay"]
+        self.assertEqual(proof["rebased"], rebased)
+        self.assertEqual(proof["tree"], self.git(worktree, "rev-parse", "HEAD^{tree}"))
+        self.assertEqual(proof["from"], previous["head"])
+        self.assertEqual(proof["onto"], self.git(self.repo, "rev-parse", "main"))
+        self.commit_file(worktree, "fix.txt", "fixture fix\n", "replay fixture")
+        replay["head"] = self.git(worktree, "rev-parse", "HEAD")
+        self.assertEqual(self.run_request(replay), {})
+        delta = self.run_request({**replay, "action": "review-context", "compareReplay": True})
+        self.assertEqual(delta["replay"], proof)
+        self.assertEqual(delta["deltaPaths"], ["fix.txt"])
+        self.assertNotIn("landed.txt", delta["delta"])
+        self.assertIn("issue.txt", delta["featureDiff"])
+
+    def test_review_rebase_cannot_hide_conflicts_or_amended_changes(self):
+        for conflict in (True, False):
+            branch = f"review-edits-{conflict}"
+            worktree = self.feature_worktree(branch)
+            self.commit_file(worktree, "subject.txt", "feature\n", "replay fixture")
+            request = {"action": "review-context", "worktree": str(worktree), "repoPath": str(self.repo),
+                       "head": self.git(worktree, "rev-parse", "HEAD")}
+            previous = self.run_request(request)
+            self.commit_file(self.repo, "subject.txt" if conflict else "other.txt", "upstream\n", "replay fixture")
+            # Model a manual conflict resolution, or an amended rebase, with
+            # one replacement commit on top of the new main.
+            self.git(worktree, "switch", "-c", branch + "-changed", "main")
+            self.commit_file(worktree, "subject.txt", "feature\n" if conflict else "amended\n", "replay fixture")
+            request.update(head=self.git(worktree, "rev-parse", "HEAD"), previous=previous, compareReplay=True)
+            self.assertNotIn("replay", self.run_request(request))
+            self.assertEqual(self.run_request({**request, "action": "review-rebase", "branch": branch + "-changed"}), {})
+
     def test_review_context_preserves_non_utf8_diff_bytes(self):
         worktree = self.feature_worktree("review-non-utf8")
         (worktree / "latin1.txt").write_bytes(b"caf\xe9\n")

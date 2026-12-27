@@ -151,7 +151,7 @@ function taskOfCall(
 function withUx(state: LifecycleState): LifecycleState {
   return transition(state, "review_ux", {
     planVersion: state.plan!.version,
-    commit: state.codeReview!.commit,
+    commit: state.implementation!.head,
     assessment: {
       impact: "no_material_impact",
       summary: "Fixture caller behavior and command output remain unchanged.",
@@ -348,8 +348,8 @@ function harness(
     verificationLogReads: [] as string[],
     // Every Git helper action, in call order.
     gitActions: [] as string[],
-    // When set, review-context reports a descendant endpoint delta that
-    // changes these paths, as the real helper does after a repair commit.
+    // A repair may follow an exact, clean replay onto a new main.
+    replay: undefined as ReturnType<typeof cleanReplayFixture> | undefined,
     deltaPaths: undefined as string[] | undefined,
     // The feature diff body review-context captures.
     featureDiff: "fixture full feature diff",
@@ -703,11 +703,20 @@ function harness(
           return Promise.reject(error);
         }
       }
+      if (request.action === "review-rebase") {
+        const replay = controls.replay;
+        return Promise.resolve(
+          replay?.rebased === controls.repo.head ? { replay } : {},
+        );
+      }
       if (request.action === "review-context") {
         const previous = (request.previous as { head?: string } | undefined)
           ?.head;
         const delta = controls.deltaPaths && previous &&
           previous !== controls.repo.head;
+        const replay = delta && request.compareReplay
+          ? controls.replay
+          : undefined;
         return Promise.resolve({
           main: controls.repo.main,
           mergeBase: controls.repo.main,
@@ -720,9 +729,10 @@ function harness(
               deltaPaths: controls.deltaPaths,
             }
             : {}),
-          baselineComparison: delta ? "same" : "initial",
-          ancestry: delta ? "descendant" : "initial",
-          baselineChanged: false,
+          ...(replay ? { replay } : {}),
+          baselineComparison: replay ? "changed" : delta ? "same" : "initial",
+          ancestry: replay ? "divergent" : delta ? "descendant" : "initial",
+          baselineChanged: !!replay,
           limitations: [],
         });
       }
@@ -2843,6 +2853,7 @@ for (const role of ["review_code", "review_ux"] as const) {
     equal(Object.keys(finding.properties).sort(), [
       "affectedPaths",
       "checkIds",
+      "comparison",
       "crossRoleLinks",
       "description",
       "evidence",
@@ -2854,6 +2865,7 @@ for (const role of ["review_code", "review_ux"] as const) {
       "resolution",
       "severity",
     ]);
+    equal(finding.properties.comparison.required, ["path", "before", "after"]);
     equal(finding.required, ["id", "severity", "description"]);
     equal(finding.additionalProperties, false);
   });
@@ -4685,7 +4697,9 @@ Deno.test("failed baseline check or rebase conflict blocks drive with repair gui
     equal((await loadState(h.context)).verification?.id, verification.id);
     await h.repair.execute({}, h.context);
     equal(h.controls.settingsReads, 2);
-    assert((await loadState(h.context)).lastFailure?.includes(verification.id));
+    const repairState = await loadState(h.context);
+    assert(repairState.lastFailure?.includes(verification.id));
+    equal(Boolean(repairState.repairReviewBase), kind === "baseline");
   }
 });
 
@@ -6085,6 +6099,230 @@ Deno.test("driver blocks when adopted work changed, then reviews the new commit 
   await h.drive.execute({ agent: options }, h.context);
   equal(dispatchedRoles(h), ["review_code", "review_ux"]);
 });
+
+function cleanReplayFixture() {
+  return {
+    from: head,
+    base: "b".repeat(40),
+    onto: "c".repeat(40),
+    rebased: "d".repeat(40),
+    tree: "e".repeat(40),
+  };
+}
+Deno.test("clean rebase retains the actual reviews but repeats verification and authorization at the new head", async () => {
+  const h = harness(adoptedWork());
+  h.controls.evidenceForRole = driverEvidence;
+  await h.drive.execute({ agent: options }, h.context);
+  const before = await loadState(h.context);
+  const old = result(h);
+  equal(old.decision, "authorize_merge");
+  const ready = transition(before, "ready", {
+    commit: head,
+    mergeRequest: "Land this",
+  });
+  h.resources.set("state", ready);
+  const replay = cleanReplayFixture();
+  h.controls.repo.main = replay.onto;
+  h.controls.repo.head = replay.rebased;
+  h.controls.replay = replay;
+  await h.drive.execute({}, h.context);
+  const current = result(h);
+  equal(current.decision, "authorize_merge");
+  equal(current.commit, replay.rebased);
+  assert(current.presentation.includes(replay.from));
+  const after = await loadState(h.context);
+  equal(after.reviewReplay, replay);
+  equal(after.codeReview, before.codeReview);
+  equal(after.uxReview, before.uxReview);
+  equal(dispatchedRoles(h), ["review_code", "review_ux"]);
+  assert(!after.mergeAuthorization);
+  equal(after.verification?.commit, replay.rebased);
+  assert(after.verification?.id !== before.verification?.id);
+  equal(h.controls.checkCalls.at(-1)?.request.expectedHead, replay.rebased);
+  const merge = transition(after, "ready", {
+    commit: replay.rebased,
+    mergeRequest: "Land the rebase",
+  });
+  equal(
+    transition(merge, "begin_merge", {
+      attempt: {
+        id: crypto.randomUUID(),
+        originalHead: replay.rebased,
+        startedAt: timestamp,
+      },
+    }).attempt?.originalHead,
+    replay.rebased,
+  );
+});
+
+Deno.test("a clean rebase between reviews keeps the technical review and still runs UX", async () => {
+  const h = harness(adoptedWork());
+  h.controls.evidenceForRole = driverEvidence;
+  await h.methods.run_agent.execute(
+    { ...options, role: "review_code" },
+    h.context,
+  );
+  const before = await loadState(h.context);
+  const replay = cleanReplayFixture();
+  h.controls.repo.main = replay.onto;
+  h.controls.repo.head = replay.rebased;
+  h.controls.replay = replay;
+  await h.drive.execute({ agent: options }, h.context);
+  assert(result(h).decision === "authorize_merge", result(h).reason);
+  const after = await loadState(h.context);
+  equal(after.codeReview, before.codeReview);
+  equal(after.uxReview?.commit, replay.rebased);
+  equal(after.verification?.commit, replay.rebased);
+  equal(dispatchedRoles(h), ["review_code", "review_ux"]);
+});
+
+Deno.test("an explicit rebase repair carries reviews only for a proven pure replay", async () => {
+  for (const pure of [true, false]) {
+    const h = harness(adoptedWork());
+    h.controls.evidenceForRole = driverEvidence;
+    await h.drive.execute({ agent: options }, h.context);
+    await h.repair.execute({ reason: "Rebase onto main" }, h.context);
+    const replay = cleanReplayFixture();
+    h.controls.replay = pure ? replay : undefined;
+    h.controls.evidenceForRole = (task) => {
+      if (task.role === "implement") {
+        h.controls.repo.main = replay.onto;
+        h.controls.repo.head = replay.rebased;
+      }
+      return { ...driverEvidence(task) as object, commit: replay.rebased };
+    };
+    await h.drive.execute({}, h.context);
+    equal(result(h).decision, "authorize_merge");
+    equal(
+      dispatchedRoles(h).slice(2),
+      pure ? ["implement"] : ["implement", "review_code", "review_ux"],
+    );
+    const state = await loadState(h.context);
+    if (!pure) equal(state.codeReview?.scope?.kind, "full");
+    equal(state.verification?.commit, replay.rebased);
+  }
+});
+
+Deno.test("a clean rebase resolving a failed baseline goes straight to verification", async () => {
+  const h = harness(adoptedWork());
+  const pass = h.controls.checkOutcome;
+  h.controls.evidenceForRole = driverEvidence;
+  h.controls.checkOutcome = () => ({
+    exitCode: 1,
+    durationMs: 5,
+    worktreeUnchanged: true,
+  });
+  await h.drive.execute({ agent: options }, h.context);
+  equal(result(h).decision, "blocked");
+  await h.repair.execute({}, h.context);
+  const replay = cleanReplayFixture();
+  h.controls.checkOutcome = pass;
+  h.controls.replay = replay;
+  h.controls.evidenceForRole = (task) => {
+    if (task.role === "implement") {
+      h.controls.repo.main = replay.onto;
+      h.controls.repo.head = replay.rebased;
+    }
+    return { ...driverEvidence(task) as object, commit: replay.rebased };
+  };
+  await h.drive.execute({}, h.context);
+  equal(result(h).decision, "authorize_merge");
+  equal(dispatchedRoles(h), ["review_code", "review_ux", "implement"]);
+  const after = await loadState(h.context);
+  equal(after.reviewReplay, replay);
+  equal(after.verification?.commit, replay.rebased);
+  assert(!after.repairReviewBase);
+});
+
+for (const gate of ["verification", "merge CI"]) {
+  Deno.test(`a failed ${gate} repair reviews just the fix and verifies the new commit`, async () => {
+    const h = harness(adoptedWork());
+    h.controls.evidenceForRole = driverEvidence;
+    const pass = h.controls.checkOutcome;
+    if (gate === "verification") {
+      h.controls.checkOutcome = () => ({
+        exitCode: 1,
+        durationMs: 5,
+        worktreeUnchanged: true,
+      });
+    }
+    await h.drive.execute({ agent: options }, h.context);
+    const reviewed = await loadState(h.context);
+    assert(reviewed.uxReview && reviewed.verification);
+    if (gate === "merge CI") {
+      const id = crypto.randomUUID();
+      const ready = transition(reviewed, "ready", {
+        commit: head,
+        mergeRequest: "Merge",
+      });
+      const started = transition(ready, "begin_merge", {
+        attempt: { id, originalHead: head, startedAt: timestamp },
+      });
+      h.resources.set(
+        "state",
+        recordMergeFailure(started, {
+          attemptId: id,
+          at: timestamp,
+          originalCommit: head,
+          summary: "agent card fixture failed",
+          failure: "test failed",
+          ciStatus: "failed",
+          logResource: `merge-log-${id}`,
+          phases: [{ name: "test", status: "failed" }],
+          failedTests: ["agent card"],
+        }),
+      );
+    } else {
+      equal(result(h).decision, "blocked");
+      h.controls.checkOutcome = pass;
+    }
+    await h.repair.execute({}, h.context);
+    const repair = await loadState(h.context);
+    assert(repair.repairReviewBase && !repair.repairReviewBase.result);
+    assert(
+      !repair.verification && !repair.mergeAuthorization && !repair.codeReview,
+    );
+    const next = "f".repeat(40);
+    if (gate === "merge CI") {
+      h.controls.replay = cleanReplayFixture();
+      h.controls.repo.main = h.controls.replay.onto;
+      h.controls.repo.head = h.controls.replay.rebased;
+    }
+    h.controls.deltaPaths = ["src/unit/agent_card.rs"];
+    h.controls.evidenceForRole = (task) => {
+      if (task.role === "implement") h.controls.repo.head = next;
+      return { ...driverEvidence(task) as object, commit: next };
+    };
+    await h.drive.execute({}, h.context);
+    equal(result(h).decision, "authorize_merge");
+    const state = await loadState(h.context);
+    equal(dispatchedRoles(h).slice(-3), [
+      "implement",
+      "review_code",
+      "review_ux",
+    ]);
+    for (const review of [state.codeReview, state.uxReview]) {
+      equal(review?.scope, {
+        kind: "delta",
+        base: h.controls.replay?.rebased ?? head,
+        paths: h.controls.deltaPaths,
+        findings: [],
+      });
+      equal(review?.baseline?.replay, h.controls.replay);
+      equal(review?.commit, next);
+    }
+    assert(!state.repairReviewBase);
+    const packet = JSON.parse(
+      assignmentText(h, taskView(h.resources), "packet"),
+    );
+    equal(result(h).implementationRef?.commit, next);
+    equal(packet.lastFailure, repair.lastFailure);
+    equal(packet.responses, []);
+    equal(state.verification?.commit, next);
+    assert(state.verification?.id !== reviewed.verification.id);
+    assert(!state.mergeAuthorization);
+  });
+}
 
 Deno.test("driver sends failed verification of adopted work to an implementer after repair", async () => {
   const h = harness(adoptedWork());
@@ -8359,6 +8597,28 @@ async function reviewRepairHarness(
   );
   return h;
 }
+Deno.test("a clean rebase preserves the user's repair selection and scopes both reviews to the subsequent edit", async () => {
+  const h = await reviewRepairHarness();
+  const replay = { ...cleanReplayFixture(), rebased: "9".repeat(40) };
+  h.controls.repo.main = replay.onto;
+  h.controls.repo.head = replay.rebased;
+  h.controls.replay = replay;
+  h.controls.deltaPaths = ["lib.rs"];
+  await h.drive.execute({}, h.context);
+  assert(result(h).decision === "address_review_findings", result(h).reason);
+  const state = await loadState(h.context);
+  equal(state.reviewDecisions?.length, 1);
+  equal(dispatchedRoles(h).slice(3), [
+    "implement_review_fixes",
+    "review_code",
+    "review_ux",
+  ]);
+  for (const review of [state.codeReview, state.uxReview]) {
+    assert(review?.scope?.kind === "delta");
+    equal(review.scope.base, replay.rebased);
+  }
+});
+
 Deno.test("review repair workers inherit the issue worker choice", async () => {
   const h = await reviewRepairHarness(savedChoice);
   await h.drive.execute({}, h.context);
@@ -8790,7 +9050,7 @@ Deno.test("auto-repair hands back to the user after its round limit and outside 
       createdAt: timestamp,
       issueDigest: state.issue.digest,
       planVersion: state.planVersion + 1,
-      rounds: 2,
+      rounds: 3,
     },
   });
   await h.drive.execute({}, h.context);
@@ -8814,16 +9074,16 @@ Deno.test("auto-repair hands back to the user after its round limit and outside 
   }, h.context);
   equal(result(h).decision, "address_review_findings");
   assert(
-    result(h).reason.includes("Auto-repair stopped after 2 rounds"),
+    result(h).reason.includes("Auto-repair stopped after 3 rounds"),
     result(h).reason,
   );
   equal(
     dispatchedRoles(h).filter((r) => r === "implement_review_fixes").length,
-    2,
+    3,
   );
   equal(
     (await loadState(h.context)).reviewDecisions!.map((d) => d.source),
-    ["auto_repair", "auto_repair"],
+    ["auto_repair", "auto_repair", "auto_repair"],
   );
   assert(result(h).presentation.includes("Persistent review_code/race"));
   assert(result(h).presentation.includes("Previous repair attempts"));
@@ -8834,7 +9094,7 @@ Deno.test("auto-repair hands back to the user after its round limit and outside 
   }, h.context);
   equal(result(h).decision, "address_review_findings");
   equal(h.calls.length, launches);
-  equal(DriverSchema.parse(h.resources.get("driver")).autoRepair?.rounds, 2);
+  equal(DriverSchema.parse(h.resources.get("driver")).autoRepair?.rounds, 3);
   await h.methods.restart_agent.execute({
     ...options,
     role: "review_ux",
@@ -8843,18 +9103,76 @@ Deno.test("auto-repair hands back to the user after its round limit and outside 
   }, h.context);
   await h.drive.execute({}, h.context);
   equal(result(h).decision, "address_review_findings");
-  assert(result(h).reason.includes("Auto-repair stopped after 2 rounds"));
+  assert(result(h).reason.includes("Auto-repair stopped after 3 rounds"));
   assert(!result(h).reason.includes("drive --auto-repair"));
   await h.drive.execute({
     autoRepair: { request: "Renew after restarting UX review" },
   }, h.context);
   equal(result(h).decision, "address_review_findings");
-  equal((await loadState(h.context)).automaticRepairRounds, 2);
+  equal((await loadState(h.context)).automaticRepairRounds, 3);
   equal(
     dispatchedRoles(h).filter((r) => r === "implement_review_fixes").length,
-    2,
+    3,
   );
+  const current = await loadState(h.context);
+  const fourth = resolveDecisionArgs(
+    "decide_review",
+    {
+      handoffId: result(h).id,
+      request: "Repair the race found on this pass",
+      repair: [{ role: "review_code", findingId: "race" }],
+    },
+    current,
+    () => result(h),
+  );
+  const continued = transition(current, "decide_review", fourth);
+  equal(continued.reviewDecisions?.length, 4);
+  equal(continued.automaticRepairRounds, 3);
 });
+for (const status of ["unresolved", "disputed"]) {
+  Deno.test(`auto-repair asks for direction on a persistent ${status} repair`, async () => {
+    const h = await reviewRepairHarness();
+    const worker = h.controls.evidenceForRole!;
+    h.controls.evidenceForRole = (task) => {
+      const evidence = worker(task) as Record<string, unknown>;
+      if (task.role !== "implement_review_fixes") return evidence;
+      return {
+        ...evidence,
+        responses: (evidence.responses as object[]).map((r) => ({
+          ...r,
+          status,
+          rationale: "Would require replacing input handling",
+        })),
+      };
+    };
+    await h.drive.execute({ autoRepair }, h.context);
+    const handoff = result(h);
+    equal(handoff.decision, "address_review_findings");
+    assert(
+      handoff.presentation.includes("Would require replacing input handling"),
+    );
+    assert(!handoff.presentation.includes("drive --auto-repair"));
+    equal(
+      dispatchedRoles(h).filter((r) => r === "implement_review_fixes").length,
+      1,
+    );
+    const state = await loadState(h.context);
+    const decision = resolveDecisionArgs(
+      "decide_review",
+      {
+        handoffId: handoff.id,
+        request: "Fix only the wake path",
+        repair: [{ role: "review_code", findingId: "race" }],
+      },
+      state,
+      () => handoff,
+    );
+    equal(
+      transition(state, "decide_review", decision).reviewDecisions?.length,
+      2,
+    );
+  });
+}
 Deno.test("reopened defects need human selection even before the first automatic repair", async () => {
   const h = await reviewRepairHarness();
   const state = await loadState(h.context);
@@ -9608,7 +9926,7 @@ Deno.test("new assignments reference private assignment files instead of inlinin
   );
   const task = AgentTaskSchema.parse(h.resources.get("agent-task"));
   equal(task.contractVersion, 3);
-  equal(task.evidencePolicy, "medium-defects");
+  equal(task.evidencePolicy, "bounded-review");
   const files = task.assignmentFiles!;
   equal(files.directory, `/repo/.git/yinz-lifecycle/assignments/${task.id}`);
   equal(files.files.packet.sha256, task.continuity!.packetDigest);

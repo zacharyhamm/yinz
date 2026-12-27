@@ -20,6 +20,7 @@ import {
 } from "../_lib/lifecycle.ts";
 import {
   assignmentCore,
+  assignmentEvidenceSchema,
   assignmentPacket,
   AssignmentSchema,
   canonical,
@@ -350,6 +351,169 @@ Deno.test("continuity: delta scope is controller-bound and stamped on review evi
     "Delta re-review reports only regressions",
   );
 });
+Deno.test("a moved main with the same merge base keeps new reviews scoped and saved assignments replayable", () => {
+  const commit = "e".repeat(40);
+  const state = transition(selected(), "implement_review_fixes", {
+    summary: "Kept failures",
+    commit,
+  });
+  const endpoint = {
+    ...baseline,
+    previousHead: head,
+    head: commit,
+    main: "f".repeat(40),
+    delta: "repair",
+    deltaPaths: ["check.ts"],
+    ancestry: "descendant" as const,
+    baselineComparison: "changed" as const,
+    baselineChanged: true,
+  };
+  for (const role of ["review_code", "review_ux"] as const) {
+    equal(reviewScope(state, role, endpoint).kind, "delta");
+    equal(
+      reviewScope(state, role, { ...endpoint, mergeBase: endpoint.main }).kind,
+      "full",
+    );
+    equal(
+      reviewScope(state, role, { ...endpoint, ancestry: "divergent" }).kind,
+      "full",
+    );
+  }
+  // If the feature itself was replayed, the repair starts at its new tip.
+  const rebased = {
+    ...endpoint,
+    mergeBase: endpoint.main,
+    ancestry: "divergent" as const,
+    replay: {
+      from: head,
+      base: baseline.mergeBase,
+      onto: endpoint.main,
+      rebased: "1".repeat(40),
+      tree: "2".repeat(40),
+    },
+  };
+  const delta = reviewScope(state, "review_code", rebased);
+  assert(delta.kind === "delta");
+  equal(delta.base, rebased.replay.rebased);
+  for (const field of ["from", "base", "onto"]) {
+    equal(
+      reviewScope(state, "review_code", {
+        ...rebased,
+        replay: { ...rebased.replay, [field]: "3".repeat(40) },
+      }).kind,
+      "full",
+    );
+  }
+  // Workers dispatched before bounded reviews received the complete feature.
+  validateAssignment(assignment(state, "review_code", true, 3, {
+    reviewCommit: commit,
+    baseline: endpoint,
+    scope: { kind: "full" },
+  }));
+});
+
+Deno.test("bounded delta reviews require a changed path and a comparison tied to the issue or a net regression", () => {
+  const commit = "e".repeat(40);
+  const state = transition(selected(), "implement_review_fixes", {
+    summary: "Kept failures",
+    commit,
+  });
+  const endpoint = {
+    ...baseline,
+    previousHead: head,
+    head: commit,
+    delta: "repair",
+    deltaPaths: ["check.ts"],
+    ancestry: "descendant" as const,
+    baselineComparison: "same" as const,
+  };
+  const scope = reviewScope(state, "review_code", endpoint);
+  assert(scope.kind === "delta");
+  const old = assignment(state, "review_code", true, 3, {
+    reviewCommit: commit,
+    baseline: endpoint,
+    scope,
+  });
+  const { digest: _digest, promptDigest, ...core } = old;
+  const packet = { packetFormat: "delta" as const, scope, baseline: endpoint };
+  const marked = {
+    ...core,
+    evidencePolicy: "bounded-review" as const,
+    continuity: {
+      ...old.continuity!,
+      ...packet,
+      packetDigest: evidenceDigest(
+        assignmentPacket(state, "review_code", packet),
+      ),
+    },
+  };
+  const task = { ...marked, digest: evidenceDigest(marked), promptDigest };
+  const newFinding = {
+    ...finding,
+    id: "skipped",
+    description: "Last check skipped",
+  };
+  const submit = (
+    comparison?: unknown,
+    target: typeof task | typeof old = task,
+  ) =>
+    validateEvidence(target, {
+      role: "review_code",
+      evidence: {
+        steps: [{ id: "check", status: "implemented" }],
+        findings: [{ ...newFinding, comparison }],
+        priorFindings: scope.findings.map((finding) => ({
+          finding,
+          outcome: "verified_fixed",
+          rationale: "Existing failure retained",
+          evidence: ["check.ts:3"],
+        })),
+      },
+    });
+  const change = {
+    path: "check.ts",
+    before: "Runs all checks",
+    after: "Stops on failure",
+  };
+  submit(undefined, old);
+  rejects(() => submit(), "comparison.path");
+  rejects(() => submit(change), "issueQuote");
+  rejects(
+    () => submit({ ...change, issueQuote: "Add another check" }),
+    "issueQuote",
+  );
+  rejects(
+    () => submit({ ...change, issueQuote: issue.text, path: "README.md" }),
+    "comparison.path",
+  );
+  rejects(
+    () => submit({ ...change, issueQuote: issue.text, after: change.before }),
+    "distinct before/after",
+  );
+  const comparison = { ...change, issueQuote: "All checks execute" };
+  const result = submit(comparison);
+  equal(
+    result.next.codeReview!.findings[0].comparison?.issueQuote,
+    comparison.issueQuote,
+  );
+  submit({ ...change, original: "The original runner completed all checks" });
+  // Workers already holding a manifest must receive the original finding schema.
+  for (const role of ["review_code", "review_ux"] as const) {
+    const evidence = role === "review_code" ? result.payload.evidence : {
+      ...reviewed().uxReview!,
+      findings: result.next.codeReview!.findings,
+    };
+    assert(
+      assignmentEvidenceSchema({ ...task, role }, true).safeParse(evidence)
+        .success,
+    );
+    assert(
+      !assignmentEvidenceSchema({ ...old, role }, true).safeParse(evidence)
+        .success,
+    );
+  }
+});
+
 Deno.test("continuity: role collisions retain separate origins and exact repair coverage", () => {
   const s = selected();
   const selectedFindings = selectedRepairFindings(s);

@@ -48,6 +48,11 @@ own assignment's evidence and inspect its receipt.
 
 ## Implementation review ownership
 
+Apply the following checks across the feature on the first pass. For a
+[delta re-review](#delta-re-review), apply them only to the repair and prior
+obligations. Report related triggers together when they share a cause and fix.
+Do not turn incidental choices or a prior repair request into new requirements.
+
 Technical review independently assesses requirements and behavior, including
 incorrect assumptions in an approved design. Compare the committed change with
 local main, trace affected callers, state transitions, failure/cleanup paths,
@@ -84,8 +89,10 @@ authorize merge with outstanding findings. Selected repairs go straight to a
 repair worker; repairs require fresh, delta-scoped technical and UX reviews and
 verification. No reviewer or controller may infer permission to fix or ignore a
 finding; only the user's own standing `drive --auto-repair` instruction lets
-drive select every blocking finding for repair for up to two rounds per plan and
-rollback. Reopened findings require explicit direction. Checks actually performed by either
+drive select every blocking finding for repair for up to three automatic rounds
+per plan and rollback. Reopened findings, persistent findings the worker disputed
+or left unresolved, and subsequent rounds require explicit selection. Never
+reuse a blanket instruction as a new selection. Checks actually performed by either
 reviewer remain advisory for structured plans; the lifecycle runs approved checks.
 Follow AGENTS.md's focused-test policy; review never authorizes full suites.
 Plan checks are valid command argument arrays executed directly without a shell;
@@ -106,8 +113,9 @@ saved packet. For full reviews also consult source reviews and referenced failur
 The captured `baseline.main`, `mergeBase` and `head` are full object IDs. A full
 review (`continuity.scope.kind` is `full` or absent) covers the feature diff
 across the complete merge-base-to-HEAD scope; the delta is optional endpoint
-assistance there. A delta re-review is bounded instead (see below). A moved local main never changes the technical/UX pair's
-baseline. Divergent/rebased history is not a descendant repair. Missing previous
+assistance there. A moved local main never changes the technical/UX pair's
+baseline. On a clean rebase, Git can identify the reviewed prefix in
+`baseline.replay`. Use the assigned delta from that prefix. Missing previous
 objects explicitly disable delta and reuse assistance; missing required current
 objects block dispatch. Binary diffs are included without silent truncation.
 
@@ -148,18 +156,29 @@ summary, relevant steps and checks, outstanding findings, dispositions, response
 and endpoints. Consult `snapshot.json` and `feature.diff` on demand. Unmarked
 assignments retain the original packet and digest.
 
-After a repair pass, the assignment's `continuity.scope` is
-`{kind: "delta", base, paths, findings}`: `base` is the last commit your role
-reviewed, `paths` the files the repair diff (`delta.diff`) changes, and
-`findings` the prior findings you must account for. Verify each listed finding
-with a `priorFindings` outcome. Report a new finding only for a regression the
-repair diff introduced. Explain the before/after change in `mechanism`, cite
-comparison `evidence` and include a changed path in `affectedPaths`. Do not re-audit unchanged code or raise unrelated or
-pre-existing concerns; the complete feature diff is context only. A delta code
-review's template carries each plan step's status from the base review: change
-one only if the repair changed it. The controller stamps the assigned `scope` on
-the review; do not supply a different one. A rollback to `review_code` or
-`review_ux` returns to a full review.
+For `continuity.scope.kind = "delta"`, `base` is the last commit your role
+reviewed or its clean replay. The same rule applies after fixes for failed
+verification or merge CI. Verify each listed finding with a `priorFindings`
+outcome. Keep the original trigger and consequence for `persists`. Use the
+complete feature diff only as context. Leave unrelated or pre-existing
+concerns out of this review.
+
+For each new or reopened regression, cite the causal edit in `mechanism` and
+source or check results in `evidence`. New `bounded-review` assignments also
+require a `comparison` object with these fields.
+
+- `path` must appear in both the repair's `scope.paths` and your `affectedPaths`.
+- `before` and `after` describe the same trigger working at `scope.base` and
+  failing at HEAD.
+- Quote the affected requirement verbatim from the issue title or note in
+  `issueQuote`, or show what worked at the feature merge base in `original`.
+  Cite evidence for both outcomes. A new edge case that never worked and
+  falls outside the issue is out of scope.
+
+Use the schema saved with older assignments. A delta code review's template
+carries each plan step's status from the base review. Change one only if the
+repair changed it. The controller stamps the assigned `scope` on the review.
+A rollback to `review_code` or `review_ux` returns to a full review.
 
 Historical archives inform review and never satisfy a current approval or review
 gate.

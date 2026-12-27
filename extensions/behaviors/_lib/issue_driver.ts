@@ -38,10 +38,12 @@ import {
   automaticRepairCount,
   blockingPlanFindings,
   codeReviewFingerprint,
+  contestedRepairs,
   deferredPlanFindings,
   describeMergeFailure,
   effectivePlanFindings,
   implementationMergeGate,
+  implementationReviewFingerprint,
   legacyRevision,
   type LifecycleState,
   LifecycleSummarySchema,
@@ -52,6 +54,7 @@ import {
   requireCurrentCodeReview,
   requireCurrentReviews,
   requireReviewAcceptance,
+  reviewedHead,
   reviewFingerprint,
   selectableFollowUp,
   stateDigest,
@@ -92,6 +95,8 @@ import {
   reportedBackground,
   unidentifiedBackground,
 } from "./yinz_agent.ts";
+
+import { baselineIdentity, ReviewReplay } from "./review_continuity.ts";
 
 const Settings = AgentInputSchema.omit({ role: true, request: true });
 const SettingsOverride = Settings.omit({
@@ -439,10 +444,18 @@ function present(
       `Adoption request: ${adopted.request}`,
     );
   }
+  if (state.reviewReplay) {
+    lines.push(
+      `Git replayed the reviewed changes from ${state.reviewReplay.from} cleanly onto ${state.reviewReplay.onto}. Checks and authorization apply to ${state.reviewReplay.rebased}.`,
+    );
+  }
   if (handoff.decision === "address_review_findings") {
     lines.push(
       "Which findings would you like addressed? You may ignore any findings or sign off on merge with findings outstanding.",
-      "Selected findings go straight to a repair worker; the next review checks only the repair diff against them.",
+      "Selected findings go straight to a repair worker. Review the original issue and the evidence below before extending repair scope.",
+      ...contestedRepairs(state).map((r) =>
+        `Repair worker reported ${r.finding.role}/${r.finding.findingId} as ${r.status}: ${r.rationale}`
+      ),
       ...pendingReviewFindings(state).map(({ role, findingId, finding }) => {
         const review = role === "review_code"
           ? state.codeReview
@@ -729,6 +742,14 @@ function present(
           }${finding.resolution ? ` Resolution: ${finding.resolution}` : ""}${
             finding.requirement ? ` Requirement: ${finding.requirement}` : ""
           }${finding.mechanism ? ` Failure: ${finding.mechanism}` : ""}${
+            "comparison" in finding && finding.comparison
+              ? ` Comparison in ${finding.comparison.path}: ${finding.comparison.before} → ${finding.comparison.after}. ${
+                finding.comparison.issueQuote
+                  ? `Issue: ${finding.comparison.issueQuote}`
+                  : `Original behavior: ${finding.comparison.original}`
+              }`
+              : ""
+          }${
             finding.evidence?.length
               ? ` Evidence: ${finding.evidence.join("; ")}`
               : ""
@@ -1085,8 +1106,8 @@ function requirementsChangedReason(
 
 /**
  * The completed implementation report that still describes the current plan,
- * rollback, requirements and worktree, if any. An implementation report imports
- * the state it was dispatched against, so its dispatch snapshot is that state.
+ * rollback, requirements and worktree, if any. The only state an implementer
+ * can change is the endpoint of a recorded repair.
  */
 async function currentImplementation(
   context: IssueAgentContext,
@@ -1097,20 +1118,17 @@ async function currentImplementation(
     candidate.status !== "completed" ||
     candidate.evidence?.payload.role !== "implement"
   ) return undefined;
-  const next = candidate.next ??
-    (taskNextDigest(candidate) === taskBeforeDigest(candidate)
-      ? await withBefore(context, candidate).then(
-        (task) => task.before,
-        () => undefined,
-      )
-      : undefined);
+  const next = candidate.next ?? await withBefore(context, candidate).then(
+    (task) => task.before,
+    () => undefined,
+  );
   if (
     !next || next.plan?.version !== state.plan?.version ||
     next.rollbackId !== state.rollbackId ||
     next.issue.digest !== state.issue.digest ||
     next.implementation?.worktree !== state.implementation?.worktree ||
     (state.codeReview &&
-      implementationEvidence(candidate).commit !== state.codeReview.commit)
+      implementationEvidence(candidate).commit !== reviewedHead(state))
   ) return undefined;
   return candidate;
 }
@@ -1228,7 +1246,7 @@ async function drive(
     ) {
       return {
         reason:
-          `Auto-repair stopped after ${AUTO_REPAIR_ROUNDS} rounds. Select repairs or ignore findings explicitly for each further round`,
+          `Auto-repair stopped after ${AUTO_REPAIR_ROUNDS} rounds. Present remaining risks and prior attempts. Further repairs need the user's selection for these findings. Do not replay a blanket instruction as a new decision`,
       };
     }
     if (!sameScope) {
@@ -1246,6 +1264,12 @@ async function drive(
         }`,
       };
     }
+    if (contestedRepairs(state).length) {
+      return {
+        reason:
+          "A disputed or unresolved repair needs a decision on scope before another attempt",
+      };
+    }
     return {
       decision: {
         id: dependencies.id(),
@@ -1257,6 +1281,83 @@ async function drive(
       },
     };
   }
+  // Keep worker evidence at its real source commit. A pure replay changes
+  // only the checkout we must verify and authorize. Never carry a test pass.
+  async function carryCleanReplay(
+    state: LifecycleState,
+    repo: z.infer<typeof InspectionSchema>,
+  ) {
+    const binding = state.implementation;
+    if (
+      bootstrap || state.attempt || !repo.clean || !binding ||
+      repo.branch !== binding.branch || repo.head === reviewedHead(state) ||
+      state.verification?.status === "failed"
+    ) return false;
+    const next = structuredClone(state);
+    const source = state.repairReviewBase;
+    if (source && !state.codeReview) {
+      if (source.result !== repo.head) return false;
+      for (const role of ["review_code", "review_ux"] as const) {
+        const archived = state.reviewHistory?.findLast((h) =>
+          h.role === role && h.issueDigest === state.issue.digest &&
+          h.generation === planningGeneration(state) &&
+          h.rollbackId === state.rollbackId
+        );
+        if (
+          !archived || archived.fingerprint !== source[role] ||
+          implementationReviewFingerprint(state, role, archived.review) !==
+            source[role]
+        ) return false;
+        if (role === "review_code" && "steps" in archived.review) {
+          next.codeReview = archived.review;
+        }
+        if (role === "review_ux" && "assessment" in archived.review) {
+          next.uxReview = archived.review;
+        }
+      }
+    }
+    const code = next.codeReview, ux = next.uxReview;
+    if (
+      !code?.baseline || code.baseline.head !== code.commit ||
+      (ux && (code.commit !== ux.commit || ux.baseline?.head !== ux.commit ||
+        code.baseline.mergeBase !== ux.baseline.mergeBase)) ||
+      code.commit === repo.head || !state.plan?.checks
+    ) return false;
+    const { replay } = z.object({ replay: ReviewReplay.optional() }).parse(
+      await dependencies.gitOperation(context, {
+        action: "review-rebase",
+        worktree: binding.worktree,
+        branch: binding.branch,
+        head: repo.head,
+        previous: baselineIdentity(code.baseline),
+      }),
+    );
+    if (
+      !replay || replay.from !== code.commit ||
+      replay.base !== code.baseline.mergeBase ||
+      replay.onto === replay.base || replay.rebased !== repo.head
+    ) return false;
+    requireReviewCheckout(
+      await dependencies.inspect(context, binding.worktree),
+      binding,
+      repo.head,
+    );
+    await requireUnfenced(context, state, dependencies.gitOperation);
+    next.reviewReplay = replay;
+    next.implementation!.head = repo.head;
+    delete next.repairReviewBase;
+    delete next.verification;
+    delete next.mergeAuthorization;
+    next.phase = "implementing";
+    if (!state.codeReview || state.phase === "ready") {
+      requireCurrentReviews(next, repo.head);
+    } else requireCurrentCodeReview(next, repo.head);
+    handles.push(
+      ...(await saveState(context, "review_rebase", next)).dataHandles,
+    );
+    return true;
+  }
+
   async function handoff(
     decision: Handoff["decision"],
     reason: string,
@@ -1325,7 +1426,7 @@ async function drive(
           ? { proposedPlanVersion: state.planVersion + 1 }
           : {}),
         ...(state.plan ? { planVersion: state.plan.version } : {}),
-        ...(state.codeReview ? { commit: state.codeReview.commit } : {}),
+        ...(state.codeReview ? { commit: reviewedHead(state) } : {}),
         ...extra,
       };
     }
@@ -1812,7 +1913,8 @@ async function drive(
           throw new Error("Issue worktree branch changed");
         }
         if (state.codeReview) {
-          const atReview = repo.clean && repo.head === state.codeReview.commit;
+          const atReview = repo.clean && repo.head === reviewedHead(state);
+          if (!atReview && await carryCleanReplay(state, repo)) continue;
           const gate = implementationMergeGate(state, { pin: bootstrap?.pin });
           // A check that dirtied or moved the worktree makes the review look
           // stale. Its recorded failure is the actionable explanation.
@@ -1826,7 +1928,7 @@ async function drive(
           }
           requireCurrentCodeReview(
             state,
-            atReview ? repo.head : state.codeReview.commit,
+            atReview ? repo.head : reviewedHead(state),
           );
           // Selected repairs go straight to a worker: legacy repair plans,
           // approved or not, are guidance only.
@@ -1861,7 +1963,7 @@ async function drive(
           } else {
             requireCurrentReviews(
               state,
-              atReview ? repo.head : state.codeReview.commit,
+              atReview ? repo.head : reviewedHead(state),
             );
             requireReviewAcceptance(state);
             if (gate.kind === "legacy" && gate.failedPreliminary) {
@@ -1948,6 +2050,9 @@ async function drive(
               handles.push(
                 await context.writeResource("driver", "driver", driver),
               );
+              if (
+                state.repairReviewBase && await carryCleanReplay(state, repo)
+              ) continue;
             }
             const conflict = await preReviewConflict(
               context,
@@ -1972,6 +2077,21 @@ async function drive(
       } else if (state.phase === "ready") {
         const pin = state.verification?.bootstrap?.pin;
         requireBootstrap(context, pin);
+        if (
+          !state.attempt && state.implementation &&
+          state.codeReview?.baseline && !pin
+        ) {
+          const repo = await dependencies.inspect(
+            context,
+            state.implementation.worktree,
+          );
+          if (await carryCleanReplay(state, repo)) continue;
+          requireReviewCheckout(
+            repo,
+            state.implementation,
+            reviewedHead(state)!,
+          );
+        }
         if (state.attempt) {
           let raw: unknown;
           try {

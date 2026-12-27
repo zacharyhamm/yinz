@@ -42,13 +42,22 @@ export const DiffRef = z.object({
   encoding: z.enum(["utf8", "base64"]),
 }).strict();
 export type DiffRef = z.infer<typeof DiffRef>;
+/** Exact reviewed series replayed on a new base, through its last matching tree. */
+export const ReviewReplay = z.object({
+  from: ObjectId,
+  base: ObjectId,
+  onto: ObjectId,
+  rebased: ObjectId,
+  tree: ObjectId,
+}).strict();
+
 /**
  * Endpoints and diffs a review covers. Records saved before diffs moved out of
  * line carry the bodies inline (`featureDiff`, `delta`); new records carry
  * `featureDiffRef`/`deltaRef`. Existing keys keep their order: review
  * fingerprints hash this object's JSON.
  */
-export const GitBaseline = z.object({
+export const LegacyGitBaseline = z.object({
   main: ObjectId,
   mergeBase: ObjectId,
   head: ObjectId,
@@ -79,6 +88,10 @@ export const GitBaseline = z.object({
       b.deltaEncoding === undefined),
   "A referenced baseline keeps no inline diff fields",
 );
+export const GitBaseline = LegacyGitBaseline.safeExtend({
+  // The original endpoints diverged. The delta starts at the proven replay.
+  replay: ReviewReplay.optional(),
+});
 export type GitBaseline = z.infer<typeof GitBaseline>;
 /** Whether a baseline still embeds its diff bodies (saved before compaction). */
 export function isInlineBaseline(baseline: GitBaseline): boolean {

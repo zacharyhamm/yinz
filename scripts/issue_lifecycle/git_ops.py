@@ -552,11 +552,17 @@ def review_context(request):
         else:
             result["ancestry"] = "same" if previous_head == head else (
                 "descendant" if git(worktree, "merge-base", "--is-ancestor", previous_head, head, check=False)[0] == 0 else "divergent")
-            result["delta"], result["deltaEncoding"] = capture_diff(previous_head, head)
-            # Bounds a delta re-review's new findings to what the repair changed.
-            result["deltaPaths"] = changed_paths(previous_head, head)
+            start = previous_head
             if result["ancestry"] == "divergent":
-                result["limitations"].append("Rebased or divergent history: endpoint delta is not a descendant repair diff.")
+                replay = clean_replay(worktree, previous, merge_base, head) if request.get("compareReplay") else None
+                if replay:
+                    result["replay"] = replay
+                    start = replay["rebased"]
+                else:
+                    result["limitations"].append("Divergent history without a proven clean replay. Review the full feature.")
+            result["delta"], result["deltaEncoding"] = capture_diff(start, head)
+            # Bounds a delta re-review's new findings to what the repair changed.
+            result["deltaPaths"] = changed_paths(start, head)
     if pinned and state["main"] != main:
         result["limitations"].append("Local main moved after technical dispatch; UX retains the captured technical baseline.")
     if inspect(request)["head"] != head:
@@ -1584,17 +1590,22 @@ def replay_commit(repo, current, current_tree, commit):
     return out, tree, None
 
 
-def replay_branch(repo, main, head):
-    """Replay head's commits onto main with rebase's selection; conflicting paths or None."""
+def replay_branch(repo, main, head, *, base=None, trees=None):
+    """Replay the branch and optionally collect each nonempty replay's tree.
+
+    Exclude the reviewed base explicitly when main itself was rewritten, as
+    with rebase --onto. A conflict at any intermediate commit stops the proof.
+    """
+    exclude = [f"^{base}"] if base else []
     what = "rev-list"
-    code, out, err = probe_git(repo, "rev-list", "--count", "--min-parents=2", f"{main}..{head}", what=what)
+    code, out, err = probe_git(repo, "rev-list", "--count", "--min-parents=2", f"{main}..{head}", *exclude, what=what)
     if code or not out.isdigit():
         raise probe_failure(what, code, out, err)
     if int(out):
         raise ProbeUnavailable(f"the branch has {out} merge commit(s); only a linear branch is probed")
     # The commits `git rebase main` picks: not in main and not patch-equivalent to a main commit.
     code, out, err = probe_git(repo, "rev-list", "--reverse", "--topo-order", "--no-merges", "--cherry-pick",
-                               "--right-only", "--parents", f"{main}...{head}", what=what)
+                               "--right-only", "--parents", f"{main}...{head}", *exclude, what=what)
     if code:
         raise probe_failure(what, code, out, err)
     code, current_tree, err = probe_git(repo, "rev-parse", "--verify", f"{main}^{{tree}}", what="rev-parse")
@@ -1605,10 +1616,66 @@ def replay_branch(repo, main, head):
         commit, *parents = line.split()
         if len(parents) != 1:
             raise ProbeUnavailable(f"commit {commit} has no parent; only a branch based on main is probed")
+        previous = current_tree
         current, current_tree, paths = replay_commit(repo, current, current_tree, commit)
         if paths is not None:
             return paths
+        if trees is not None and current_tree != previous:
+            trees.append(current_tree)
     return None
+
+
+def clean_replay(repo, previous, onto, head):
+    """Find the reviewed prefix of the actual branch by exact Git tree IDs."""
+    old, base = previous.get("head"), previous.get("mergeBase")
+    if not all(isinstance(oid, str) and re.fullmatch(OBJECT_ID, oid) for oid in (old, base, onto, head)):
+        return None
+    if base == onto or old == head or git(repo, "merge-base", "--is-ancestor", base, old, check=False)[0]:
+        return None
+    trees = []
+    try:
+        if replay_branch(repo, onto, old, base=base, trees=trees) is not None or not trees:
+            return None
+    except ProbeUnavailable:
+        return None
+    # A different resolution, dropped edit or extra change in a replayed
+    # commit must never acquire the old review. Later commits are the repair.
+    commits = git(repo, "log", "--reverse", "--first-parent", "--no-notes", "--no-show-signature",
+                  "--format=%H %T %P", f"{onto}..{head}")[1]
+    tip = onto
+    tree = git(repo, "rev-parse", f"{onto}^{{tree}}")[1]
+    matched = 0
+    for line in commits.splitlines():
+        commit, candidate, *parents = line.split()
+        if parents != [tip]:
+            return None
+        # Git preserves deliberately empty commits. They do not change the
+        # reviewed tree, including at the end of the series.
+        if candidate != tree:
+            if matched == len(trees):
+                break
+            if candidate != trees[matched]:
+                return None
+            matched += 1
+            tree = candidate
+        tip = commit
+    if matched == len(trees):
+        return {"from": old, "base": base, "onto": onto, "rebased": tip, "tree": tree}
+    return None
+
+
+def review_rebase(request):
+    """Only an exact, conflict-free replay with no further edits carries both reviews."""
+    state = inspect(request)
+    head = state["head"]
+    if not state["clean"] or head != request.get("head") or state["branch"] != request.get("branch"):
+        return {}
+    repo = Path(state["worktree"])
+    onto = git(repo, "merge-base", state["main"], head)[1]
+    proof = clean_replay(repo, request["previous"], onto, head)
+    if proof and proof["rebased"] == head and worktree_matches(repo, state["branch"], head):
+        return {"replay": proof}
+    return {}
 
 
 def rebase_probe(request):
@@ -1922,7 +1989,7 @@ def main():
         request = json.load(sys.stdin)
         if not isinstance(request, dict):
             raise LifecycleError("Request must be a JSON object")
-        actions = {"inspect": inspect, "review-context": review_context, "claim": claim, "claim-new": claim_new, "confirm": confirm, "prepare": prepare, "integrate": integrate,
+        actions = {"inspect": inspect, "review-context": review_context, "review-rebase": review_rebase, "claim": claim, "claim-new": claim_new, "confirm": confirm, "prepare": prepare, "integrate": integrate,
                    "receipt": receipt_action, "closeout-receipt": closeout_receipt,
                    "agenda-workspace": configured_workspace,
                    "check": run_check, "closeout-preview": closeout_preview, "closeout-cleanup": closeout_cleanup,

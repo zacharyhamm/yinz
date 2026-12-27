@@ -256,8 +256,8 @@ does not establish that its process stopped.
 Before replacing a merge attempt, rollback consults its durable Git receipt under
 the repository merge lock. A landed merge stays in history; `merge` and
 `summarize` retries reuse its receipt. Returning earlier starts a new sequence of
-review and authorization for subsequent changes. Conflicts and rebased HEADs
-still require repair in the retained worktree.
+review and authorization for subsequent edits. Resolve conflicts in the
+retained worktree. A proven clean rebase alone preserves reviews.
 
 After rollback, run `drive` to the next handoff (or the ordinary command for the
 selected step). For worker steps, `restart-agent` combines rollback with a new
@@ -300,12 +300,15 @@ merge with outstanding findings; preserve them as unresolved. Resume interrupted
 repair assignments using their original submissions. Explicit `restart-agent`
 for `implement_review_fixes` retains selected scope; `plan_review_fixes` restart
 is refused (discard a legacy planner and `drive`). Ordinary rollback invalidates
-finding decisions. A delta re-review that rejects a new finding outside the
-repair's changed paths is a worker evidence error: let the reviewer resubmit,
-moving a pre-existing concern to a later full review or follow-up. If
-auto-repair stops (round limit, reopened finding, or a changed plan or rollback),
-present the findings and prior attempts. Reopened findings and every round
-after two automatic repairs need explicit selection. Renewal cannot reset the count. A failed, unaccepted or stale
+finding decisions. If a delta finding lacks a changed path or a supported
+before/after comparison, let the reviewer correct the submission. Leave
+pre-existing concerns for a later full review or follow-up.
+
+Auto-repair hands back after three automatic rounds or earlier on a reopened
+finding, a persistent disputed or unresolved repair, or a changed plan or
+rollback. Show the remaining risk and prior attempts and obtain the user's
+selection for these findings. Never supply the standing request as a new
+decision. Renewal cannot reset the count. A failed, unaccepted or stale
 UX assignment never counts as approval; resume its original saved submission. Existing
 code skips planning only through the user-requested `adopt` and still needs real
 reviews and verification; never fabricate evidence. Stale review cannot cover a new plan or repaired implementation.
@@ -340,8 +343,15 @@ the logs itself; add a reason only for context the logs lack. A rebase-probe
 conflict tells the worker to rebase onto local `main` and resolve each conflict
 deliberately. Baseline checks run at the un-rebased commit, so a baseline
 failure in code the branch did not change may come from its older base; the
-worker then rebases onto local `main` when `main` already fixes it. The fixed commit needs fresh technical review, UX review and
-verification. `drive` never automatically reruns failed verification or runs
+worker then rebases onto local `main` when `main` already fixes it.
+
+For verification and merge CI repairs, let `drive` compare the result with
+the reviewed changes. A proven clean rebase alone carries both reviews. Any
+additional fixes get technical and UX review of the delta. Conflict resolutions
+need fresh reviews. If Git cannot establish a clean replay, inspect a stale
+checkout before recovery and expect full review for an unproven repair.
+Verification and merge authorization apply to the new commit in every case.
+`drive` never automatically reruns failed verification or runs
 repair. Only an environment failure at the same reviewed commit permits an
 explicit `verify` rerun. A dirty worktree or changed branch/HEAD must be inspected
 and repaired or restored to the reviewed commit before same-commit verification.

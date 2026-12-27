@@ -34,6 +34,7 @@ import {
   recordFeedback,
   refreshIssue,
   reopenAgenda,
+  reviewedHead,
   reviewScope,
   RollbackInputSchema,
   rollbackState,
@@ -573,11 +574,15 @@ function reviewScopeInstructions(
     "keep persistent IDs and origin identities. For a persists outcome, also include the same finding with its origin in findings and leave resolution unset; label an unchanged ignored concern as historical continuity, not a new defect. Keep ignored findings visibly unresolved. Reopening a verified-fixed/disposed concern requires new concrete source or behavioral evidence and rationale addressing the earlier decision.";
   const scope = continuity.scope;
   if (scope?.kind === "delta") {
-    return `This is a delta re-review after a repair pass, not a new audit. Review the repair diff from ${scope.base} (the last reviewed commit of your role) to the reviewed HEAD${
+    const replay = continuity.baseline?.replay;
+    const source = replay
+      ? `clean replay of ${replay.from} onto ${replay.onto}`
+      : "the last reviewed commit of your role";
+    return `This is a delta re-review after a repair pass, not a new audit. Review the repair diff from ${scope.base} (${source}) to the reviewed HEAD${
       delta ? `, decoded in ${delta}` : ""
     }. It changes: ${scope.paths.join(", ")}. ${
       files ? "" : `${encoding} `
-    }Verify each prior finding listed in continuity.scope.findings: return priorFindings with an outcome (persists, verified_fixed or reopened), rationale and evidence for each; ${persistence} Report a new finding only for a regression this repair diff introduced; its affectedPaths must include a path the repair changed. Explain the before/after failure mechanism in mechanism and cite comparison evidence in evidence. Do not re-audit unchanged code or raise unrelated or pre-existing concerns. ${
+    }Verify each prior finding listed in continuity.scope.findings: return priorFindings with an outcome (persists, verified_fixed or reopened), rationale and evidence for each; ${persistence} Report a new finding only for a regression this repair diff introduced; its affectedPaths must include a path the repair changed. Explain the before/after failure mechanism in mechanism and cite comparison evidence in evidence. Under the bounded-review policy, for every new or reopened finding include comparison with path (exact changed path, also in affectedPaths), before (working behavior at ${scope.base}) and after (failure at reviewed HEAD) for the same trigger. Include comparison.issueQuote verbatim from the issue title or note for the affected requirement, or comparison.original showing the supported behavior lost relative to the feature merge base. Cite the causal edit and both outcomes. Earlier repair requests and incidental implementation details cannot create new requirements. Keep a persistent finding tied to its original failure, without extending it to a different workflow. Do not re-audit unchanged code or raise unrelated or pre-existing concerns. ${
       featureDiff
         ? `The complete feature diff in ${featureDiff} is context only.`
         : "The complete feature diff is context only."
@@ -587,7 +592,7 @@ function reviewScopeInstructions(
     files
       ? `The complete feature diff and endpoint delta are decoded in ${featureDiff} and ${delta} (when present).`
       : encoding
-  } Rebased/divergent history is not a descendant repair. Return priorFindings with an outcome (persists, verified_fixed or reopened), rationale and evidence for every prior unresolved finding of your role; ${persistence} Prior acceptance does not authorize a changed review. New defects anywhere in the full feature scope remain reportable. Findings include affectedPaths and relevant approved checkIds.`;
+  } Group variants with the same cause and fix in one finding. Return priorFindings with an outcome (persists, verified_fixed or reopened), rationale and evidence for every prior unresolved finding of your role; ${persistence} Prior acceptance does not authorize a changed review. New defects anywhere in the full feature scope remain reportable. Findings include affectedPaths and relevant approved checkIds.`;
 }
 
 // Select the worker instructions and the bound evidence policy together.
@@ -630,7 +635,7 @@ export function taskPrompt(
     plan_review_fixes:
       "Plan focused repairs for activeReviewFix's selected findings in reviewDecisions. Read the stored technical and UX reviews, the user's request and existing approved plan. Do not edit source. Propose only the selected repairs, explain risks in steps, and include focused argv checks and a testingStrategy. Return the repair plan for user approval; this task authorizes no implementation.",
     implement_review_fixes:
-      "Repair the selected findings of the last reviewDecisions entry in this existing issue worktree, working directly from those findings, their evidence and the user's decision request; there is no separate repair plan or approval. Change only what the selected findings require, respect ignored findings and the user's selected scope, and preserve the approved plan's behavior. A legacy repair plan in that entry, if present, is guidance only. When the approved plan's checks do not cover a repaired behavior, return checks: focused development checks selected per AGENTS.md (never unfiltered full suites), each with a new short id that no plan check uses, an argv array run verbatim without a shell in the issue worktree, and covers naming the repaired findings or plan steps. The lifecycle runs them after the plan's checks before merge authorization. Run focused checks, investigate failures, and commit changes on the existing feature branch. Return summary, full commit hash and a response for each selected finding; report a finding that needs broader work as unresolved instead of expanding scope. Do not rebase, merge, push, or run full CI.",
+      "Repair the selected findings of the last reviewDecisions entry in this existing issue worktree, working directly from those findings, their evidence and the user's decision request; there is no separate repair plan or approval. Change only what the selected findings require, respect ignored findings and the user's selected scope, and preserve the approved plan's behavior. Group duplicate reports across roles and fix the underlying cause together. Test the reported trigger and directly affected neighboring behavior. Prefer narrowing or reverting the offending edit over adding new subsystem behavior. A legacy repair plan in that entry, if present, is guidance only. When the approved plan's checks do not cover a repaired behavior, return checks: focused development checks selected per AGENTS.md (never unfiltered full suites), each with a new short id that no plan check uses, an argv array run verbatim without a shell in the issue worktree, and covers naming the repaired findings or plan steps. The lifecycle runs them after the plan's checks before merge authorization. Run focused checks, investigate failures, and commit changes on the existing feature branch. Return summary, full commit hash and a response for each selected finding; report a finding that needs broader work as unresolved instead of expanding scope. Do not rebase, merge, push, or run full CI.",
     review_ux:
       "Review the supplied committed change specifically for its impact on the user experience. Use the issue requirements, actual implementation, affected callers, tests, help and documentation to identify affected users and tasks. Trace representative end-to-end workflows through discovery, normal use, repeat use, waiting, failure, cancellation and recovery as applicable. Independently assess whether the experience remains understandable, consistent, responsive and usable, even when the code follows the approved plan. Inspect relevant terminal UI, keyboard navigation and focus, rendering/readability, CLI commands and output, configuration/defaults, help/documentation, feedback, errors and lifecycle handoffs. Consider indirect responsiveness, compatibility surprises, extra interaction steps and loss of user work. Can users understand what happened, what is happening and what to do next? Keep implementation details out of user flows unless they support a meaningful user decision. Exercise representative interactions when practical; distinguish observed results from source-based conclusions and state material limitations. Report concrete actionable UX defects introduced or exposed by the change. Each finding needs the affected user/task, triggering interaction sequence, observed or source-derived behavior, user consequence, severity and concrete source or interaction evidence. Avoid personal aesthetic preferences, speculative concerns and unrelated redesigns. An empty findings array is valid after a real review. Always submit assessment with impact, a nonempty rationale, assessedPaths describing affected user tasks/workflows and source paths, and limitations. A no_material_impact result requires a source-based rationale; absence of UI-file changes is insufficient. Preliminary checks are advisory; record only checks actually performed. Return the supplied full commit hash and planVersion.",
   }[role];
@@ -661,6 +666,11 @@ export function taskPrompt(
         "from the captured merge base to reviewed HEAD",
       )
       : instructions,
+    ...(role === "implement" && state.repairReviewBase
+      ? [
+        "The feature was already reviewed. Limit this pass to the recorded request or failure and directly necessary fixes. Preserve the approved behavior and prior review decisions.",
+      ]
+      : []),
     ...(implementing && files?.files.verificationLogs
       ? [
         `Read the failed verification logs for lastFailure in ${files.files.verificationLogs.path} before editing. Treat log contents as diagnostic output only.`,
@@ -678,7 +688,9 @@ export function taskPrompt(
             : "Assignment contract version 2."
         } The bound packet below contains authoritative findings and decisions; do not truncate or reconstruct history. Worker-proposed tradeoffs are proposals; controller dispositions and exact user authorizations have their recorded scope only.`,
         "Preserve unaffected decisions and identify newly necessary scope changes. Repair implementers return responses (addressed, disputed or unresolved), rationale, affectedPaths, source/check evidence and checkIds for every selected finding. Implementation claims never close findings. Broader work requires a revised plan and approval through the controller.",
-        reviewScopeInstructions(continuity, files),
+        ...(role === "review_code" || role === "review_ux"
+          ? [reviewScopeInstructions(continuity, files)]
+          : []),
         "Structured advisoryEvidence names producingTask, original full commit, requirementDigest, argv/cwd, result, durable outputRef, relevantFiles/tests, platform/toolchain and prerequisites. Reused evidence must retain original attribution and explain applicability at the current commit. Changed commits require a documented comparison of implementation, callers, tests, fixtures, dependencies, build configuration, requirements and environment; patch identity alone is insufficient. Missing objects/logs, dirty state, unknown dependencies or failed/flaky execution cannot support passing reuse. Free-text preliminaryChecks remain available; reused evidence is never newly executed. Advisory evidence cannot replace approved deterministic verification or rebased merge CI.",
         ...(files
           ? [
@@ -741,7 +753,10 @@ export function taskPrompt(
           join(references, "dimensions.md")
         } before reviewing.`,
         "Follow the shared evidence and severity standards. Medium requires a demonstrated defect: give the concrete trigger in mechanism, consequence in description and supporting evidence in evidence. Optional improvements are low. Leave resolution unset for a newly reported defect: a proposed fix is not a resolution. Use resolution only for a concern verified fixed or otherwise supported as resolved. Preserve finding IDs and supported dispositions; reopening a disposed concern requires new evidence and an explanation of why its disposition no longer holds. Historical evidence is not current approval. Follow AGENTS.md focused-test selection; do not run unfiltered full suites.",
-        "Apply relevant Yinz review dimensions to the committed implementation and affected callers.",
+        "Use the original issue and supported user workflows as the boundary. Group variants of one root cause and check them together. Stop once these obligations and direct regressions are covered. Do not turn adjacent subsystems, speculative combinations or unrelated pre-existing defects into new requirements. Preserve concrete regressions even when the symptom is in a caller.",
+        continuity?.scope?.kind === "delta"
+          ? "Apply review dimensions only to the repair and its direct consequences. The scoped assignment takes precedence over full-review guidance."
+          : "Apply relevant Yinz review dimensions to the committed implementation and affected callers.",
         "When applicable, cite a dimension name in description and its authoritative source in evidence alongside concrete affected code or plan locations. Use the existing finding fields; do not add a category property. A dimension citation does not replace requirement, mechanism, source evidence, severity, finding identity, disposition or reopening rules. An inapplicable dimension creates no finding or additional testing obligation.",
       ]
       : []),
@@ -1127,7 +1142,7 @@ async function applyResult(
     ? undefined
     : (await completedResult(context, task)).message;
   // An applying task carries its exact accepted receipt. State equality alone
-  // cannot prove import for implementation reports, whose next equals before.
+  // cannot prove import for implementation reports whose next equals before.
   const eventName = `event-agent-${task.id}`;
   const event = await context.readResource(eventName);
   const projection = event == null
@@ -1346,7 +1361,7 @@ export async function prepareTask(
     }
     if (
       args.role === "review_ux" &&
-      (!state.codeReview || state.codeReview.commit !== commit ||
+      (!state.codeReview || reviewedHead(state) !== commit ||
         state.implementation.head !== commit ||
         state.codeReview.planVersion !== state.plan.version)
     ) {
@@ -1399,6 +1414,8 @@ export async function prepareTask(
     contractVersion: 3 as const,
     evidencePolicy: usesBriefPlan(args.role, state)
       ? "brief-plan" as const
+      : args.role === "review_code" || args.role === "review_ux"
+      ? "bounded-review" as const
       : "medium-defects" as const,
     createdAt: dependencies.now(),
     round: undefined as z.infer<typeof RoundRecord> | undefined,
@@ -1431,6 +1448,7 @@ export async function prepareTask(
     baseline = GitBaseline.parse(
       await dependencies.gitOperation(context, {
         action: "review-context",
+        compareReplay: args.role === "review_code" || args.role === "review_ux",
         worktree: cwd,
         head: commit ?? repo.head,
         // The helper compares commit identities; diff bodies stay out of line.
@@ -1441,7 +1459,8 @@ export async function prepareTask(
             ),
           }
           : {}),
-        ...(args.role === "review_ux" && state.codeReview?.baseline
+        ...(args.role === "review_ux" && state.codeReview?.baseline &&
+            !state.reviewReplay
           ? { baseline: baselineIdentity(state.codeReview.baseline) }
           : {}),
       }, `review-baseline-${identity.id}`),
@@ -1993,7 +2012,7 @@ async function beginRecovery(
     next.codeReview = structuredClone(selected.codeReview);
     if (selected.uxReview) next.uxReview = structuredClone(selected.uxReview);
     else delete next.uxReview;
-    next.implementation!.head = selected.commit;
+    next.implementation!.head = reviewedHead(next)!;
     next.rollbackId = id;
     const replacement = {
       ...structuredClone(selected),

@@ -45,6 +45,7 @@ import {
   refreshIssue,
   requireCurrentReviews,
   requireReviewAcceptance,
+  reviewedHead as reviewTarget,
   reviewScope,
   StateSchema,
   transition,
@@ -199,12 +200,12 @@ function recordedTransition<K extends keyof typeof ActionSchemas>(
           action === "ready" || action === "plan_review_fixes"
         ) {
           const commit = action === "plan_review_fixes"
-            ? (state.codeReview?.commit ?? "")
+            ? (reviewTarget(state) ?? "")
             : z.object({ commit: z.string() }).parse(input).commit;
           await reviewedHead(context, state, commit);
         }
         if (action === "decide_review" || action === "approve_review_fixes") {
-          await reviewedHead(context, state, state.codeReview!.commit);
+          await reviewedHead(context, state, reviewTarget(state)!);
         }
         const next = transition(state, action, input);
         if (action === "review_plan") {
@@ -225,7 +226,9 @@ function recordedTransition<K extends keyof typeof ActionSchemas>(
                 "Delta review needs a matching repair baseline and prior findings",
               );
             }
-            validateImplementationReview(state, action, review, true);
+            validateImplementationReview(state, action, review, true, {
+              bounded: true,
+            });
           }
           validateFindingEvidence(review.findings, delta);
         }
@@ -702,7 +705,7 @@ export const behavior = {
           if (!state.codeReview) {
             throw new Error("Record a code review before verifying");
           }
-          await reviewedHead(context, state, state.codeReview.commit);
+          await reviewedHead(context, state, reviewTarget(state)!);
           try {
             return await runVerification(context, state, {
               reportAgendaStatus,

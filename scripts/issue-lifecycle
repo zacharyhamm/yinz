@@ -54,7 +54,8 @@ handoff. The findings stay unresolved for implementation review. Pending
 workers, stale handoffs, invalid evidence and failed checks are never ignorable.
 drive --auto-repair --request TEXT records the user's standing
 instruction to repair every blocking review finding of the current or next
-approved plan. Changed requirements or rollback invalidate the instruction.
+approved plan for up to three automatic rounds. Further repairs require
+the user's selection. Changed requirements or rollback invalidate the instruction.
 drive --no-auto-repair withdraws it. plan-review-fixes and
 approve-review-fixes only drain issues saved before repair planning was retired.
 """
@@ -187,7 +188,8 @@ def main():
     parser.add_argument("--decision", choices=("accept", "decline"), help="closeout: the user's decision")
     parser.add_argument("--auto-repair", action="store_true",
                         help="drive: with --request, repair blocking findings of the current or next "
-                             "approved plan (up to 2 rounds per plan and rollback, reopened findings still ask)")
+                             "approved plan (up to 3 automatic rounds per plan and rollback, "
+                             "ask on reopening or a disputed or unresolved repair)")
     parser.add_argument("--no-auto-repair", action="store_true",
                         help="drive: withdraw a standing --auto-repair request")
     parser.add_argument("--skip-ci-request", metavar="TEXT",

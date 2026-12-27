@@ -8,6 +8,7 @@ import {
   probeConflictPaths,
   type RebaseProbe,
   RebaseProbeSchema,
+  reviewedHead,
   transition,
   type Verification,
   verificationPlan,
@@ -216,14 +217,14 @@ export async function runVerification(
   bootstrap = bootstrapSession(context),
 ) {
   const plan = verificationPlan(state);
-  const review = state.codeReview;
+  const commit = reviewedHead(state);
   const implementation = state.implementation;
   if (!plan?.checks) {
     throw new Error(
       "This legacy plan has no structured checks to verify; revise the plan to add checks",
     );
   }
-  if (!review || !implementation) {
+  if (!commit || !implementation) {
     throw new Error("Verification requires a recorded code review");
   }
   const focused = state.approval?.focusedChecks;
@@ -237,7 +238,7 @@ export async function runVerification(
   const record = {
     id,
     planVersion: plan.version,
-    commit: review.commit,
+    commit,
     branch: implementation.branch,
     startedAt,
     ...(focused ? { focusedChecks: focused } : {}),
@@ -266,13 +267,13 @@ export async function runVerification(
     action: "bootstrap-view",
     worktree: implementation.worktree,
     expectedBranch: implementation.branch,
-    expectedHead: review.commit,
+    expectedHead: commit,
   };
   context.signal.throwIfAborted();
   if (bootstrap) await dependencies.gitOperation(context, view);
   else await dependencies.reportAgendaStatus(context, "in-progress");
   const probe = settings.rebaseProbe
-    ? await rebaseProbe(context, dependencies, review.commit)
+    ? await rebaseProbe(context, dependencies, commit)
     : undefined;
   if (probe) {
     context.logger.info("Rebase probe: {status}", { status: probe.status });
@@ -302,7 +303,7 @@ export async function runVerification(
             action: "check",
             worktree: implementation!.worktree,
             expectedBranch: implementation!.branch,
-            expectedHead: review!.commit,
+            expectedHead: record.commit,
             argv: entry.command,
           },
           log,

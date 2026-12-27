@@ -7,6 +7,7 @@ import {
   AUTO_REPAIR_ROUNDS,
   automaticRepairCount,
   blockingPlanFindings,
+  contestedRepairs,
   displayCommand,
   effectivePlanFindings,
   type LifecycleState,
@@ -120,7 +121,8 @@ export function nextStep(
           ? `. Follow-ups (deferred unless selected): ${followUps.join(", ")}`
           : ""
       }.${
-        remaining <= 0 || pending.some((f) => f.finding.reopening)
+        remaining <= 0 || pending.some((f) => f.finding.reopening) ||
+          contestedRepairs(state).length
           ? " Explicit selection is required."
           : ` For up to ${remaining} more automatic round${
             remaining === 1 ? "" : "s"
