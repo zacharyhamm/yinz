@@ -26,6 +26,10 @@ use {yinz_types::input::command::RunCommand, yinz_types::input::command::Termina
 
 use crate::fake_pty::{SharedPtys, FAKE_PID_BASE};
 
+#[cfg(test)]
+#[path = "unit/fake_server_os_api.rs"]
+mod tests;
+
 #[derive(Clone)]
 struct NonBlockingClientSender {
     buffer_tx: crossbeam::channel::Sender<ServerToClientMsg>,
@@ -194,7 +198,7 @@ impl TerminalIo for FakeServerOsApi {
             .collect()
     }
     fn write_to_tty_stdin(&self, terminal_id: TerminalId, buf: &[u8]) -> Result<usize> {
-        if self.shared_ptys.stdin_is_full(terminal_id) {
+        if self.shared_ptys.stdin_would_block(terminal_id) {
             return Ok(0);
         }
         if self.shared_ptys.append_stdin(terminal_id, buf) {

@@ -637,12 +637,14 @@ impl SharedPtys {
         });
     }
 
-    pub(crate) fn stdin_is_full(&self, terminal_id: TerminalId) -> bool {
+    pub(crate) fn stdin_would_block(&self, terminal_id: TerminalId) -> bool {
         self.read(|fake_pty_registry| {
             fake_pty_registry
                 .fake_pty_states
                 .get(&terminal_id)
-                .is_some_and(|fake_pty_state| fake_pty_state.stdin_full)
+                // Spawn replaces a reservation. Like PaneTransport::Reserved, leave
+                // input in the PTY writer's queue until the process can take it.
+                .is_some_and(|state| state.terminal_action.is_none() || state.stdin_full)
         })
     }
 

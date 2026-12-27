@@ -101,11 +101,11 @@ fn timeout_reader_leaves_duration_validation_to_the_service() {
     assert_eq!(error.to_string(), "decode plugin command");
 }
 
-// The baseline serde visitor needs more than libtest's default stack at this
-// depth in a debug build. Keep the extra space local to the deep fixtures.
+// Seventy nested serde visitors exceed even 8 MiB in aarch64 debug builds.
+// Keep the extra stack local to the deep fixtures.
 pub(super) fn with_deep_serde_stack(test: impl FnOnce() + Send + 'static) {
     let worker = std::thread::Builder::new()
-        .stack_size(8 * 1024 * 1024)
+        .stack_size(16 * 1024 * 1024)
         .spawn(test)
         .unwrap();
     if let Err(panic) = worker.join() {
