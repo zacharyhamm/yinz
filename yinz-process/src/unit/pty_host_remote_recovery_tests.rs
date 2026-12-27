@@ -365,6 +365,131 @@ fn a_pane_of_an_older_broker_is_known_by_its_process() {
     assert_eq!(status.broker_pane.as_deref(), Some(TOKEN));
 }
 
+#[cfg(target_os = "linux")]
+mod released {
+    use super::*;
+    use crate::pty_host::fdpass::send_fd;
+    use protocol::{read_msg, write_msg, HostToServerMsg, ServerToHostMsg, PROTOCOL_VERSION};
+    use std::os::fd::AsRawFd;
+
+    // v0.1.2 and v0.1.3 ignore broker_pane. They report the displaced session in the
+    // acknowledgement and can still drain a queued Master event after sending the descriptor.
+    fn recover(
+        adopt_before: Option<usize>,
+        late_drains: usize,
+    ) -> (Result<()>, Arc<PaneRegistry>, HostStatus) {
+        let machine = Machine::new();
+        let original = machine.abandoned(StartedBy::OldBroker(TOKEN), ECHO);
+        let snapshot = client::query(&original).unwrap();
+        let (listener, socket) = machine.listen("released");
+        let mut status = snapshot.clone();
+        let peer = std::thread::spawn(move || {
+            let pty = nix::pty::openpty(None, None).unwrap();
+            let mut buffered = b"before ".to_vec();
+            let mut control: Option<UnixStream> = None;
+            let mut transfers = 0;
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                if let Some(mut old) = control.take() {
+                    old.set_nonblocking(true).unwrap();
+                    match read_msg::<ServerToHostMsg, _>(&mut old) {
+                        Ok(None | Some(ServerToHostMsg::Release)) => status.attached = false,
+                        Err(e)
+                            if e.downcast_ref::<std::io::Error>()
+                                .is_some_and(|e| e.kind() == std::io::ErrorKind::WouldBlock) =>
+                        {
+                            control = Some(old)
+                        },
+                        other => panic!("{other:?}"),
+                    }
+                }
+                let Some(request) = read_msg(&mut stream).unwrap() else {
+                    break;
+                };
+                if matches!(request, ServerToHostMsg::Query) {
+                    status.buffered_bytes = buffered.len();
+                    write_msg(&mut stream, &HostToServerMsg::Status(status.clone())).unwrap();
+                    continue;
+                }
+                let ServerToHostMsg::Attach { session_name, .. } = request else {
+                    panic!("{request:?}");
+                };
+                assert!(!status.attached);
+                transfers += 1;
+                if adopt_before == Some(transfers) {
+                    // A local server adopted and released since the last query.
+                    status.session_name = Some("rescued".into());
+                }
+                if let Some(old) = status.session_name.take() {
+                    status.previous_sessions.as_mut().unwrap().push(old);
+                }
+                status.session_name = session_name;
+                status.attached = true;
+                status.buffered_bytes = 0;
+                let reply = HostToServerMsg::AttachAck {
+                    protocol_version: PROTOCOL_VERSION,
+                    yinz_version: "0.1.3".into(),
+                    host_id: status.host_id.clone(),
+                    host_pid: status.host_pid,
+                    child_pid: status.child_pid.unwrap(),
+                    cmd: RunCommand::default(),
+                    status: status.clone(),
+                    buffered_base64: protocol::encode_buffered(&buffered),
+                    dropped_bytes: if transfers == 1 { 3 } else { 0 },
+                    orphaned_for: None,
+                };
+                write_msg(&mut stream, &reply).unwrap();
+                send_fd(&stream, pty.master.as_raw_fd()).unwrap();
+                control = Some(stream);
+                // Only the next Attach can return what this poll drained into the ring.
+                buffered.clear();
+                if transfers <= late_drains {
+                    buffered.extend_from_slice(format!("prompt{transfers} ").as_bytes());
+                } else {
+                    nix::unistd::write(&pty.slave, b"live").unwrap();
+                }
+            }
+            status
+        });
+        let registry = Arc::new(PaneRegistry::new());
+        let result = take_over(&socket, &snapshot, TOKEN, &registry);
+        drop(UnixStream::connect(&socket).unwrap());
+        (result, registry, peer.join().unwrap())
+    }
+
+    #[test]
+    fn local_adoption_stops_legacy_recovery_at_each_transfer() {
+        for transfer in [1, 2] {
+            let (result, registry, status) = recover(Some(transfer), 1);
+            assert!(result.is_err());
+            assert!(registry.get(TOKEN).is_none());
+            assert!(!status.attached);
+            assert!(matches!(broker_pane(&status), BrokerPane::NotOne));
+        }
+    }
+
+    #[test]
+    fn late_legacy_drain_precedes_live_output() {
+        let (result, registry, _) = recover(None, 2);
+        result.unwrap();
+        let pane = registry.get(TOKEN).unwrap();
+        assert!(pane.wait_for_output_drained(yinz_test_support::default_timeout()));
+        assert_eq!(
+            pane.begin_replay(10),
+            (b"before prompt1 prompt2 live".to_vec(), 4, true)
+        );
+    }
+
+    #[test]
+    fn a_continually_refilled_ring_leaves_legacy_recovery_retryable() {
+        let (result, registry, status) = recover(None, usize::MAX);
+        assert!(result.unwrap_err().to_string().contains("kept buffering"));
+        assert!(registry.get(TOKEN).is_none());
+        assert!(!status.attached);
+        assert_eq!(status.buffered_bytes, b"prompt4 ".len());
+    }
+}
+
 #[test]
 fn a_token_is_taken_from_an_environment_only_if_a_broker_can_have_made_it() {
     let environ = |value: &str| format!("HOME=/home\0{PANE_TOKEN_ENV}={value}\0PATH=/bin\0");

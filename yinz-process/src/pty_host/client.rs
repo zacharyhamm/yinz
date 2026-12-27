@@ -690,7 +690,8 @@ pub fn attach(params: AttachParams<'_>) -> Result<PendingAttach> {
     };
     let deadline = Instant::now() + ATTACH_RETRY_WINDOW;
     loop {
-        match try_attach(&params) {
+        let control = connect_for_attach(params.control_socket).with_context(err_context)?;
+        match attach_on(&params, control) {
             Ok(pending) => return Ok(pending),
             Err(e) => {
                 let still_attached = matches!(
@@ -731,9 +732,72 @@ impl std::fmt::Display for AttachRefusedError {
 
 impl std::error::Error for AttachRefusedError {}
 
-pub(super) fn try_attach(params: &AttachParams<'_>) -> Result<PendingAttach> {
-    let control = UnixStream::connect(params.control_socket)
-        .with_context(|| format!("failed to connect to {}", params.control_socket.display()))?;
+/// Released hosts process one named connection per poll. Queue the attach behind a fresh
+/// ownership query, then check the actual transfer too: a local adopter could have queued
+/// between the two connects. No reader or orphan timer may start until both checks pass.
+pub(super) fn attach_legacy(
+    params: &AttachParams<'_>,
+    expected: &HostStatus,
+) -> Result<PendingAttach> {
+    let token = params
+        .broker_pane
+        .as_deref()
+        .context("missing broker token")?;
+    let same_pane = |status: &HostStatus| {
+        status.host_id == expected.host_id
+            && status.host_pid == expected.host_pid
+            && status.child_pid == expected.child_pid
+    };
+    let mut buffered = Vec::new();
+    let mut dropped = 0u64;
+    // Each transfer can contribute a 256 KiB ring. Bound both work and storage if a
+    // continuously writing child keeps racing the handoff. A later scan can try again.
+    for _ in 0..4 {
+        let mut probe = connect_for_attach(params.control_socket)?;
+        let control = connect_for_attach(params.control_socket)?;
+        let before = query_on(&mut probe)?;
+        anyhow::ensure!(
+            same_pane(&before) && !before.attached && super::remote::owns_pane(&before, token),
+            "legacy pane ownership changed before attach"
+        );
+        let mut pending = attach_on(params, control)?;
+        let ack = pending.status();
+        // Both releases include the displaced name here even though session_name now
+        // describes the proposed owner. Dropping the pending attach returns the master.
+        anyhow::ensure!(
+            same_pane(ack)
+                && ack.session_name.is_none()
+                && ack.previous_sessions.as_deref() == Some(&[]),
+            "legacy pane changed owners during attach"
+        );
+        let settled = if let Some(label) = &ack.broker_pane {
+            anyhow::ensure!(label == token, "unexpected broker token after attach");
+            true
+        } else {
+            // v0.1.2/3 may drain one last Master event after sending the fd. A Query in
+            // the next poll observes that drain before we read anything off the master.
+            let after = query(params.control_socket)?;
+            anyhow::ensure!(
+                same_pane(&after) && after.attached,
+                "lost legacy pane after attach"
+            );
+            after.buffered_bytes == 0
+        };
+        buffered.append(&mut pending.buffered);
+        dropped = dropped.saturating_add(pending.dropped_bytes);
+        if settled {
+            pending.buffered = buffered;
+            pending.dropped_bytes = dropped;
+            return Ok(pending);
+        }
+        // Closing the control channel detaches. The next Attach returns the late bytes.
+    }
+    bail!("legacy supervisor kept buffering output during attach")
+}
+
+fn connect_for_attach(socket: &Path) -> Result<UnixStream> {
+    let control = UnixStream::connect(socket)
+        .with_context(|| format!("failed to connect to {}", socket.display()))?;
     control
         .set_read_timeout(Some(HANDSHAKE_TIMEOUT))
         .context("failed to bound the attach handshake")?;
@@ -741,6 +805,10 @@ pub(super) fn try_attach(params: &AttachParams<'_>) -> Result<PendingAttach> {
         .set_write_timeout(Some(HANDSHAKE_TIMEOUT))
         .context("failed to bound the attach handshake")?;
 
+    Ok(control)
+}
+
+fn attach_on(params: &AttachParams<'_>, control: UnixStream) -> Result<PendingAttach> {
     let mut stream = &control;
     write_msg(
         &mut stream,
@@ -990,8 +1058,12 @@ pub(super) fn query_within(
     stream
         .set_send_timeout(Some(timeout))
         .context("bound supervisor query write")?;
-    write_msg(&mut stream, &ServerToHostMsg::Query).context("failed to send Query")?;
-    match read_msg::<HostToServerMsg, _>(&mut stream).context("failed to read Status")? {
+    query_on(&mut stream)
+}
+
+fn query_on(stream: &mut (impl std::io::Read + std::io::Write)) -> Result<HostStatus> {
+    write_msg(stream, &ServerToHostMsg::Query).context("failed to send Query")?;
+    match read_msg::<HostToServerMsg, _>(stream).context("failed to read Status")? {
         Some(HostToServerMsg::Status(status)) => Ok(status),
         Some(other) => Err(anyhow!("expected Status, got {other:?}")),
         None => Err(anyhow!("pty-host closed the connection without replying")),

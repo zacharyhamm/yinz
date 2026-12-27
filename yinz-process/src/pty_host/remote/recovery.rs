@@ -249,6 +249,13 @@ fn broker_pane(status: &HostStatus) -> BrokerPane {
     if status.child_exit_status.is_some() {
         return BrokerPane::NotOne;
     }
+    // Released supervisors clear the name on a broker Attach, but retain displaced local
+    // owners. Never rediscover such a pane through the token still in the child's environment.
+    match status.previous_sessions.as_deref() {
+        Some([]) => {},
+        Some(_) => return BrokerPane::NotOne,
+        None => return BrokerPane::Unknown,
+    }
     status.child_pid.map_or(BrokerPane::NotOne, |pid| {
         match token_of_process(pid.get()) {
             Ok(Some(token)) => BrokerPane::Token(token),
@@ -308,9 +315,8 @@ fn take_over(
         broker_pane: Some(token.to_owned()),
     };
     let pending = if status.broker_pane.is_none() {
-        // Old supervisors cannot check ownership at attach. Retry only through a fresh scan.
         anyhow::ensure!(!status.attached, "the legacy pane is still attached");
-        client::try_attach(&params)?
+        client::attach_legacy(&params, status)?
     } else {
         client::attach(params)?
     };

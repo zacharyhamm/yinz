@@ -638,6 +638,8 @@ If the broker cannot reach every pane supervisor, the list may be incomplete. Yo
 
 **Panes started by v0.1.2 or v0.1.3** have no broker token on the supervisor. After a broker crash, a new broker can recover them on Linux if it can read the token from the running program's environment. On macOS or when that environment is unreadable, remote discovery can stay incomplete. The old supervisor has no 30-minute expiry of its own. Log in to the host, open a Yinz session there and run `yinz pty-host list`. Use the local ID it shows in `yinz pty-host adopt ID` to take over the pane.
 
+Once a local session adopts an older pane, the broker leaves it for local recovery even if that session disconnects. If the old supervisor keeps buffering output during handoff, remote discovery can take another attempt. Retry with `yinz pty-host list --host HOST` before restarting the command.
+
 A program that does not read its input leaves what you type or paste waiting on the way. That input does not hold up closing the pane or moving it to another session. It is discarded, and after a move the session that had the pane says how much. After a lost connection, the pane says how much input may not have arrived.
 
 A session whose pane was adopted by another one does not take it back, for example when a laptop wakes up after its pane was moved to a desktop. Its pane says that it was adopted, stops trying, and can be closed without ending the process. If the other session is gone as well, use `adopt` to recover the process. This needs a current Yinz on the host and in the session that lost the pane. With an older one, that session can get the pane back while the other one is disconnected.
