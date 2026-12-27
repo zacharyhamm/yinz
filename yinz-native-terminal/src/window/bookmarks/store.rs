@@ -225,7 +225,9 @@ fn apply(paths: &RuntimePaths, list: &mut Vec<Record>, edit: Edit<'_>) -> Result
 }
 
 pub(super) fn edit(paths: &RuntimePaths, edit: Edit<'_>) -> Result<(Vec<Bookmark>, String)> {
-    update(paths.data_dir(), |snapshot| {
+    // Saving the same slot again supersedes any absence observed before the save.
+    let force_write = matches!(edit, Edit::Assign(..));
+    update(paths.data_dir(), force_write, |snapshot| {
         apply(paths, &mut snapshot.records, edit)
     })
 }
@@ -236,7 +238,7 @@ pub(super) fn rename(
     old: &str,
     new: &str,
 ) -> Result<()> {
-    update(paths.data_dir(), |snapshot| {
+    update(paths.data_dir(), false, |snapshot| {
         if snapshot
             .bookmarks()
             .any(|b| b.destination == *machine && b.name == new)
@@ -264,7 +266,7 @@ pub(super) fn cleanup(
     verified: &Snapshot,
     absent: &[Bookmark],
 ) -> Result<Vec<Bookmark>> {
-    let (list, ()) = update(paths.data_dir(), |snapshot| {
+    let (list, ()) = update(paths.data_dir(), false, |snapshot| {
         ensure!(snapshot == verified, STALE);
         if absent.iter().any(|b| b.destination == Destination::Local) {
             let roots = LocalRoots::resolve(paths);
@@ -283,6 +285,7 @@ pub(super) fn cleanup(
 
 fn update<T>(
     dir: &Path,
+    force_write: bool,
     change: impl FnOnce(&mut Snapshot) -> Result<T>,
 ) -> Result<(Vec<Bookmark>, T)> {
     fs::create_dir_all(dir).context("create session bookmark directory")?;
@@ -296,7 +299,7 @@ fn update<T>(
     let mut snapshot = snapshot(dir)?;
     let before = snapshot.records.clone();
     let result = change(&mut snapshot)?;
-    if snapshot.records != before {
+    if force_write || snapshot.records != before {
         validate(&snapshot.records)?;
         let mut staged = tempfile::NamedTempFile::new_in(dir).context("stage session bookmarks")?;
         serde_json::to_writer(&mut staged, &snapshot.records)

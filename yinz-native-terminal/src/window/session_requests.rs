@@ -931,9 +931,8 @@ impl App {
             self.bookmark_checks.revoke_ssh();
         }
         let notice = self.disconnect_notice(ended);
-        if let Some(name) = &self.args.session_name {
-            self.bookmark_checks
-                .reader_ended(self.endpoint.machine(), name);
+        if let Some(name) = self.args.session_name.clone() {
+            self.bookmark_reader_ended(self.endpoint.machine(), &name);
         }
         while let Some(parked) = self.parked.pop() {
             // Like take_parked, withdraw the host from queued checks before confirmation.
@@ -993,8 +992,7 @@ impl App {
                         self.stop_if_cancelled();
                         return Ok(true);
                     }
-                    self.bookmark_checks
-                        .reader_ended(pending.endpoint().machine(), &pending.destination);
+                    self.bookmark_reader_ended(pending.endpoint().machine(), &pending.destination);
                     log::debug!("releasing stale bookmark: {error:#}");
                     return Ok(false);
                 },

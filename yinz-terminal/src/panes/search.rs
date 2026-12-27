@@ -515,29 +515,21 @@ impl Grid {
         self.search_results.active.is_some()
     }
 
-    // Reflow preserves the number of columns before a hit, even if its start changes rows.
-    fn search_start_offset(&self, start: Position) -> usize {
-        start.column()
-            + self
-                .viewport
-                .iter()
-                .take(start.line() as usize)
-                .map(Row::width)
-                .sum::<usize>()
+    fn active_search_anchor(&self) -> Option<(usize, usize)> {
+        let start = self.search_results.active?.start;
+        let (line, span) = self.search_row_spans().nth(start.line() as usize)?;
+        Some((line, span.start + start.column()))
     }
 
-    fn refresh_search_at(&mut self, mut offset: usize) {
+    fn refresh_search_at(&mut self, line: usize, column: usize) {
         // Scrolling already invalidated the whole viewport.
         self.search_results.selections.clear();
         self.search_viewport();
-        let start = self.viewport.iter().enumerate().find_map(|(line, row)| {
-            let width = row.width();
-            if offset < width {
-                return Some(Position::new(line as i32, offset as u16));
-            }
-            offset -= width;
-            None
-        });
+        let start = self
+            .search_row_spans()
+            .enumerate()
+            .find(|(_, (id, span))| *id == line && span.contains(&column))
+            .map(|(row, (_, span))| Position::new(row as i32, (column - span.start) as u16));
         self.search_results.active = self
             .search_results
             .selections
@@ -569,10 +561,7 @@ impl Grid {
     }
 
     fn search_viewport_move(&mut self, dir: SearchDirection) -> bool {
-        let active = self
-            .search_results
-            .active
-            .map(|hit| self.search_start_offset(hit.start));
+        let active = self.active_search_anchor();
         // Scroll row by row until a row brings a match or the scrollback ends, in one run so a
         // long line is split once.
         let scrolled = match dir {
@@ -593,8 +582,8 @@ impl Grid {
             SearchDirection::Down => self.scroll_up_rows(scrolled.steps, false),
         };
         self.search_results = search;
-        if let Some(offset) = active {
-            self.refresh_search_at(offset);
+        if let Some((line, column)) = active {
+            self.refresh_search_at(line, column);
         }
         false
     }

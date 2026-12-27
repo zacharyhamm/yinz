@@ -147,6 +147,34 @@ fn search_miss_restores_the_active_match_after_reflow() {
 }
 
 #[test]
+fn search_miss_keeps_the_active_hit_when_reflow_moves_the_viewport_origin() {
+    for (needle, before, after) in [
+        ("old", Position::new(1, 0), Position::new(1, 0)),
+        ("yef", Position::new(0, 1), Position::new(0, 0)),
+    ] {
+        let mut grid =
+            create_grid_with_size_and_raw(3, 4, "abc界ef\rxy\r\nold1\r\nold2".as_bytes());
+        assert_eq!(viewport_texts(&grid), ["xyef", "old1", "old2"]);
+        grid.set_search_string(needle);
+        grid.search_down();
+        assert_eq!(grid.search_results.active.unwrap().start, before);
+        grid.search_up();
+        assert_eq!(viewport_texts(&grid), ["yef", "old1", "old2"]);
+        assert_eq!(
+            grid.search_results.active.expect("original hit").start,
+            after
+        );
+        if needle == "old" {
+            grid.search_down();
+            assert_eq!(
+                grid.search_results.active.unwrap().start,
+                Position::new(2, 0)
+            );
+        }
+    }
+}
+
+#[test]
 fn search_misses_a_long_repeated_prefix_and_restores_the_viewport() {
     let mut grid = create_grid_with_size_and_raw(24, 80, &vec![b'x'; 30_000]);
     let original = viewport_texts(&grid);

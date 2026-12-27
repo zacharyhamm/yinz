@@ -19,6 +19,13 @@ const PERIOD: Duration = Duration::from_secs(15 * 60);
 const CONFIRM: Duration = Duration::from_secs(5);
 const NOTICE: Duration = Duration::from_secs(5);
 
+#[derive(PartialEq)]
+enum Connection {
+    Detached,
+    Pending,
+    Live,
+}
+
 struct Results {
     machine: Destination,
     roots: Option<store::LocalRoots>,
@@ -86,18 +93,6 @@ impl Checks {
         self.missing.values().min().map(|first| *first + CONFIRM)
     }
 
-    /// Losing a reader invalidates its live status but cannot prove absence.
-    pub(in crate::window) fn reader_ended(&mut self, machine: Destination, name: &str) {
-        if self
-            .snapshot
-            .bookmarks()
-            .any(|b| b.destination == machine && b.name == name)
-        {
-            self.known.remove(&(machine, name.to_owned()));
-            self.refresh_pending = true;
-        }
-    }
-
     /// A new attachment or a live result from the switcher disproves an absence,
     /// even if an older check is still in flight. Omission from a list proves nothing.
     pub(in crate::window) fn observe_running(&mut self, live: impl Fn(&Bookmark) -> bool) {
@@ -118,15 +113,22 @@ impl Checks {
     fn record(
         &mut self,
         bookmark: &Bookmark,
-        status: Availability,
+        observed: Availability,
+        connection: Connection,
         started: Instant,
         now: Instant,
     ) -> bool {
+        let status = if connection == Connection::Live {
+            Availability::Running
+        } else {
+            observed
+        };
         self.known.insert(
             (bookmark.destination.clone(), bookmark.name.clone()),
             status,
         );
-        if status != Availability::Absent {
+        // A pending switch or rename protects the slot without proving that it is live.
+        if status != Availability::Absent || connection != Connection::Detached {
             self.missing.remove(&bookmark.slot);
             return false;
         }
@@ -137,31 +139,57 @@ impl Checks {
 }
 
 impl App {
-    fn connected_bookmark(&self, bookmark: &Bookmark) -> bool {
-        self.bookmark_renames.name(bookmark) != bookmark.name
-            || (bookmark.destination == self.endpoint.machine()
-                && bookmark.name == self.session_label())
+    /// The reader may have been bookmarked or renamed since the last scan.
+    pub(in crate::window) fn bookmark_reader_ended(&mut self, machine: Destination, name: &str) {
+        if self.bookmarked(&machine, name) {
+            self.bookmark_checks
+                .known
+                .remove(&(machine, name.to_owned()));
+            self.bookmark_checks.refresh_pending = true;
+        }
+    }
+
+    fn bookmark_connection(&self, bookmark: &Bookmark) -> Connection {
+        let name = self.bookmark_renames.name(bookmark);
+        if (bookmark.destination == self.endpoint.machine() && name == self.session_label())
             || self
                 .parked
                 .iter()
-                .any(|p| p.matches(&bookmark.destination, &bookmark.name))
-            || self.pending_switch.as_ref().is_some_and(|pending| {
-                pending.destination == bookmark.name
-                    && pending.endpoint().machine() == bookmark.destination
-            })
+                .any(|p| p.matches(&bookmark.destination, name))
+        {
+            return Connection::Live;
+        }
+        if let Some(pending) = &self.pending_switch
+            && pending.destination == name
+            && pending.endpoint().machine() == bookmark.destination
+        {
+            // A prepared return can already hold a live reader and its frame.
+            return if pending.prepare.as_ref().is_some_and(|p| p.ready()) {
+                Connection::Live
+            } else {
+                Connection::Pending
+            };
+        }
+        if name != bookmark.name {
+            return Connection::Pending;
+        }
+        Connection::Detached
     }
 
     pub(in crate::window) fn bookmark_entries(&self, bookmarks: &[Bookmark]) -> Vec<Entry> {
         bookmarks
             .iter()
             .map(|bookmark| {
-                let current = bookmark.destination == self.endpoint.machine()
-                    && self.bookmark_renames.name(bookmark) == self.session_label();
+                let name = self.bookmark_renames.name(bookmark);
+                let current =
+                    bookmark.destination == self.endpoint.machine() && name == self.session_label();
                 let key = (bookmark.destination.clone(), bookmark.name.clone());
                 let status = if current {
                     "Current"
-                } else if self.connected_bookmark(bookmark) {
+                } else if self.bookmark_connection(bookmark) == Connection::Live {
                     "Running"
+                } else if name != bookmark.name {
+                    "Checking…"
                 } else {
                     match self.bookmark_checks.known.get(&key) {
                         Some(Availability::Running) => "Running",
@@ -228,7 +256,7 @@ impl App {
         let mut targets = Vec::new();
         let mut groups = HashMap::<Destination, Vec<String>>::new();
         for bookmark in list {
-            if self.connected_bookmark(&bookmark) {
+            if self.bookmark_connection(&bookmark) != Connection::Detached {
                 self.bookmark_checks.missing.remove(&bookmark.slot);
                 continue;
             }
@@ -383,17 +411,14 @@ impl App {
         }
         let mut remove = Vec::new();
         for bookmark in batch.targets {
-            let status = if self.connected_bookmark(&bookmark) {
-                Availability::Running
-            } else {
-                batch
-                    .answers
-                    .remove(&bookmark.slot)
-                    .unwrap_or(Availability::Unknown)
-            };
+            let connection = self.bookmark_connection(&bookmark);
+            let status = batch
+                .answers
+                .remove(&bookmark.slot)
+                .unwrap_or(Availability::Unknown);
             if self
                 .bookmark_checks
-                .record(&bookmark, status, batch.started, now)
+                .record(&bookmark, status, connection, batch.started, now)
             {
                 remove.push(bookmark);
             }
@@ -451,7 +476,19 @@ impl App {
 
     pub(in crate::window) fn bookmark_tick(&mut self, now: Instant) {
         if !self.requests.shutdown.sealed() && self.bookmark_renames.retry(&self.paths, now) {
-            self.load_bookmarks().non_fatal();
+            // A reader can exit while its old name is still protected from verification.
+            self.load_bookmarks()
+                .inspect(|list| {
+                    self.bookmark_checks.refresh_pending |= list.iter().any(|b| {
+                        self.bookmark_connection(b) == Connection::Detached
+                            && !self
+                                .bookmark_checks
+                                .snapshot
+                                .bookmarks()
+                                .any(|old| old == b)
+                    });
+                })
+                .non_fatal();
         }
         if self
             .bookmark_checks

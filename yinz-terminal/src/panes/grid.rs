@@ -4401,6 +4401,27 @@ impl Grid {
         }
     }
 
+    /// The canonical line and column span of each viewport row. A scroll can
+    /// rewrap the first line, moving cells across the scrollback boundary.
+    pub(super) fn search_row_spans(&self) -> impl Iterator<Item = (usize, Range<usize>)> + '_ {
+        let prefix = self
+            .lines_above
+            .back()
+            .filter(|_| self.viewport.front().is_some_and(|row| !row.is_canonical));
+        let mut line =
+            self.lines_above.lines_gone() + self.lines_above.len() - usize::from(prefix.is_some());
+        let mut column = prefix.map_or(0, Row::width);
+        self.viewport.iter().enumerate().map(move |(index, row)| {
+            if index > 0 && row.is_canonical {
+                line += 1;
+                column = 0;
+            }
+            let start = column;
+            column += row.width();
+            (line, start..column)
+        })
+    }
+
     pub fn search_viewport(&mut self) {
         // A full-screen program can retain the hidden parts of its previous, larger grid.
         let visible_rows = self.viewport.len().min(self.height);

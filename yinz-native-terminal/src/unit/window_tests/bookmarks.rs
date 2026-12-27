@@ -440,6 +440,68 @@ fn visible_manager_rechecks_a_parked_session_after_exit() {
 }
 
 #[test]
+fn parked_exit_rechecks_a_bookmark_assigned_or_renamed_after_the_scan() {
+    for rename in [false, true] {
+        let mut source = local_source();
+        let next = LocalSession::start(&source, "next");
+        assign(&mut source, local(2, "next"), None);
+        if rename {
+            bookmark_key(&mut source, "b");
+        }
+        manager(&mut source, true);
+        finish_checks(&mut source);
+        if !rename {
+            bookmark_key(&mut source, "b");
+        }
+        let mut parked = move_to_session(&mut source, &next);
+        if rename {
+            parked.send(ServerToClientMsg::RenamedSession {
+                name: "renamed".into(),
+            });
+            source.pump("parked rename", |app| app.parked_match("renamed"));
+        }
+        let name = if rename { "renamed" } else { "source" };
+        parked.send(ServerToClientMsg::Exit {
+            exit_reason: ExitReason::Normal,
+        });
+        source.pump("parked reader exit", |app| app.parked.is_empty());
+        // Polling the manager here would itself notice the edit and request a check.
+        assert!(source.app.bookmark_wake().unwrap() <= Instant::now());
+        tick(&mut source);
+        assert_eq!(list(&source), [local(1, name), local(2, "next")]);
+        tick(&mut source);
+        assert_eq!(list(&source), [local(2, "next")]);
+        source.finish();
+    }
+}
+
+#[test]
+fn parked_exit_during_a_rename_retry_checks_the_new_name_once_saved() {
+    let mut source = local_source();
+    bookmark_key(&mut source, "b");
+    manager(&mut source, true);
+    let mut parked = move_to_next(&mut source);
+    let lock = hold_lock(&source);
+    parked.send(ServerToClientMsg::RenamedSession {
+        name: "renamed".into(),
+    });
+    parked.send(ServerToClientMsg::Exit {
+        exit_reason: ExitReason::Normal,
+    });
+    source.pump("parked reader exit", |app| app.parked.is_empty());
+    tick(&mut source);
+    assert_eq!(list(&source), [local(1, "source")]);
+    assert_eq!(manager(&mut source, false).entries[0].status, "Checking…");
+    drop(lock);
+    tick(&mut source);
+    assert_eq!(list(&source), [local(1, "renamed")]);
+    assert!(source.app.bookmark_wake().unwrap() < Instant::now() + Duration::from_secs(10));
+    tick(&mut source);
+    assert!(list(&source).is_empty());
+    source.finish();
+}
+
+#[test]
 fn only_the_assigning_socket_and_session_info_roots_can_confirm_local_deletion() {
     let mut owner = local_source();
     let mut other = local_source();
@@ -871,6 +933,45 @@ fn with_ssh_slots_held(source: &mut Source, count: usize, action: impl FnOnce(&m
 }
 
 #[test]
+fn cancelling_an_opening_bookmark_keeps_the_verification_result() {
+    for (answer, status) in [("Absent", "Offline"), ("Unknown", "Could not verify")] {
+        let mut source = Source::local();
+        let dir = stub_checks(&mut source);
+        let response = dir.path().join("response");
+        seed(&source, &[remote(1, "work")]);
+        fs::write(&response, checks(&[("work", "Absent")])).unwrap();
+        manager(&mut source, true);
+        finish_checks(&mut source);
+        let confirm = source.app.bookmark_wake().unwrap();
+        fs::write(&response, checks(&[("work", answer)])).unwrap();
+
+        let (release, wait) = mpsc::channel::<()>();
+        let wait = Mutex::new(wait);
+        route::answer_with(Arc::new(move |_, _, _| {
+            let _ = wait.lock().unwrap().recv_timeout(default_timeout());
+            Err(anyhow!("cancelled opening"))
+        }));
+        with_ssh_slots_held(
+            &mut source,
+            yinz_client::session_discovery::MAX_CONCURRENT_HOSTS,
+            |source| {
+                source.app.bookmark_tick(confirm);
+                bookmark_key(source, "1");
+            },
+        );
+        finish_checks(&mut source);
+        assert_eq!(manager(&mut source, false).entries[0].status, status);
+        source.escape();
+        drop(release);
+        source.assert_unswitched();
+        assert_eq!(manager(&mut source, false).entries[0].status, status);
+        assert_eq!(list(&source), [remote(1, "work")]);
+        assert!(source.app.bookmark_wake().unwrap() > confirm + Duration::from_secs(800));
+        source.finish();
+    }
+}
+
+#[test]
 fn queued_verification_cannot_use_a_departed_current_or_parked_host() {
     const TEST: &str = "window::tests::session_commit::bookmark_manager::queued_verification_cannot_use_a_departed_current_or_parked_host";
     if stub_ssh() {
@@ -1155,6 +1256,21 @@ fn closing_the_window_cancels_and_reaps_a_blocked_ssh_check() {
 
 #[test]
 fn delayed_confirmation_keeps_the_palette_responsive_and_discards_an_identical_replacement() {
+    check_delayed_confirmation(|other, old| {
+        assert_eq!(
+            request(other, SwitchRequest::RemoveBookmark(old.clone())),
+            Ok(ClientReply::Complete)
+        );
+        assign(other, old, None);
+    });
+}
+
+#[test]
+fn delayed_confirmation_discards_an_identical_reassignment() {
+    check_delayed_confirmation(|other, old| assign(other, old.clone(), Some(old)));
+}
+
+fn check_delayed_confirmation(replace: impl FnOnce(&mut Source, Bookmark)) {
     let mut source = Source::local();
     let mut other = Source::local();
     other.app.paths = source.app.paths.clone();
@@ -1175,11 +1291,7 @@ fn delayed_confirmation_keeps_the_palette_responsive_and_discards_an_identical_r
         manager(&mut source, false).bookmarks,
         std::slice::from_ref(&old)
     );
-    assert_eq!(
-        request(&mut other, SwitchRequest::RemoveBookmark(old.clone())),
-        Ok(ClientReply::Complete)
-    );
-    assign(&mut other, old.clone(), None);
+    replace(&mut other, old.clone());
     let held = dir.path().join("held");
     std::thread::spawn(move || fs::write(held, absent).unwrap());
     finish_checks(&mut source);
