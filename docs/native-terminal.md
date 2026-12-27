@@ -965,7 +965,8 @@ bookmarks first in number order. Type `bookmark` to filter the list.
 
 Choose **Manage session bookmarks…** in the command palette to see all nine
 numbers, including empty slots. Each occupied slot shows its machine, session
-and status. Choose a number to edit it.
+and status. **Could not verify** means the window could not determine whether
+the session is running or saved. Choose a number to edit it.
 
 - **Assign session…** or **Change session…** opens the session picker. You can
   choose the current session. Choosing a session here saves the shortcut and
@@ -997,9 +998,10 @@ press **Enter** to restore it. Only running sessions show a numbered shortcut.
 The number alone never starts a new session.
 
 An interactive window checks bookmarks in the background at startup, when you
-open the manager or **Switch session**, after a failed jump and every 15 minutes
-while focused. It removes a shortcut only after two checks at least five seconds
-apart confirm that the session is neither running nor saved. The window briefly
+open the manager or **Switch session**, after a failed jump, when a background
+attachment ends and every 15 minutes while focused. It removes a shortcut only
+after two checks at least five seconds apart confirm that the session is
+neither running nor saved. The window briefly
 shows which shortcuts it removed. Other shortcuts keep their numbers. A session
 that reappears or cannot be checked resets the confirmation. Offline hosts,
 older remotes that cannot check names and unresponsive sessions keep their

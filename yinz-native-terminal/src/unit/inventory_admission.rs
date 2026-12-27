@@ -25,7 +25,9 @@ fn native_session_inventory_shutdown_rejects_worker_resuming_at_ssh_admission() 
         );
         assert_eq!(launches.load(Ordering::Relaxed), 0);
         // Sealing is independently sufficient even without a cancelled generation.
-        assert!(shutdown.admit(&AtomicBool::new(false)).is_err());
+        assert!(shutdown
+            .run_ssh(&AtomicBool::new(false), || Ok(()))
+            .is_err());
     });
 }
 

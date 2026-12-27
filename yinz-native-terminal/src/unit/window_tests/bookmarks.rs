@@ -352,6 +352,57 @@ fn tick(source: &mut Source) {
 }
 
 #[test]
+fn visible_manager_rechecks_a_parked_session_after_exit() {
+    for saved in [true, false] {
+        let mut source = local_source();
+        let next = LocalSession::start(&source, "next");
+        assign(&mut source, local(1, "source"), None);
+        assign(&mut source, local(2, "next"), None);
+        manager(&mut source, true);
+        finish_checks(&mut source);
+        let mut original = move_to_session(&mut source, &next);
+        bookmark_key(&mut source, "1");
+        assert_eq!(
+            original.recv(),
+            ClientToServerMsg::HostTerminalFocusChanged { focused: true }
+        );
+        let mut parked = source.follow(original);
+        assert_eq!(parked.recv(), ClientToServerMsg::HostTerminalParked);
+        assert_eq!(manager(&mut source, true).entries[1].status, "Running");
+        finish_checks(&mut source);
+
+        let paths = &source.app.paths;
+        fs::remove_file(paths.socket_dir().join("next")).unwrap();
+        if saved {
+            yinz_runtime::session_checkpoint::write_checkpoint(
+                &paths.session_info_folder(&"next".into()),
+                "",
+                &("layout {}".into(), Default::default()),
+            )
+            .unwrap();
+        }
+        parked.send(ServerToClientMsg::Exit {
+            exit_reason: ExitReason::Normal,
+        });
+        source.pump("parked reader exit", |app| app.parked.is_empty());
+        assert_eq!(manager(&mut source, false).entries[1].status, "Checking…");
+        source.app.bookmark_tick(Instant::now());
+        finish_checks(&mut source);
+        let inventory = manager(&mut source, false);
+        assert_eq!(
+            inventory.entries[1].status,
+            if saved { "Saved" } else { "Offline" }
+        );
+        assert_eq!(inventory.bookmarks[1], local(2, "next"));
+        if !saved {
+            tick(&mut source);
+            assert_eq!(list(&source), [local(1, "source")]);
+        }
+        source.finish();
+    }
+}
+
+#[test]
 fn only_the_assigning_socket_and_session_info_roots_can_confirm_local_deletion() {
     let mut owner = local_source();
     let mut other = local_source();
@@ -514,6 +565,32 @@ fn opening_the_switcher_starts_checks_and_a_removal_notice_is_visible_after_a_fa
 }
 
 #[test]
+fn escape_dismisses_the_visible_cleanup_or_newer_shortcut_result() {
+    for toggle in [false, true] {
+        let mut source = local_source();
+        assign(&mut source, local(1, "gone"), None);
+        manager(&mut source, true);
+        finish_checks(&mut source);
+        source.app.switch_notice = Some("Earlier failure".into());
+        tick(&mut source);
+        source.assert_notice("Removed deleted session bookmarks: 1 · Local / gone");
+        if toggle {
+            bookmark_key(&mut source, "b");
+            assert_eq!(list(&source), [local(1, "source")]);
+            source
+                .assert_notice("Saved bookmark 1 · Ctrl+Shift+1 returns to source · Esc dismisses");
+        } else {
+            source.escape();
+            source.assert_notice("Earlier failure");
+        }
+        source.escape();
+        assert_eq!(source.overlay(), None);
+        source.assert_live();
+        source.finish();
+    }
+}
+
+#[test]
 fn startup_and_focused_checks_require_two_absences_and_preserve_saved_and_uncertain_sessions() {
     let mut source = local_source();
     let paths = source.app.paths.clone();
@@ -547,7 +624,14 @@ fn startup_and_focused_checks_require_two_absences_and_preserve_saved_and_uncert
             .iter()
             .map(|e| e.status.as_str())
             .collect::<Vec<_>>(),
-        ["Current", "Running", "Offline", "Offline", "Saved", "Offline"]
+        [
+            "Current",
+            "Running",
+            "Offline",
+            "Could not verify",
+            "Saved",
+            "Could not verify"
+        ]
     );
     assert_eq!(list(&source), all);
     let confirm = source.app.bookmark_wake().unwrap();
@@ -592,6 +676,15 @@ fn stub_checks(source: &mut Source) -> tempfile::TempDir {
         &dir.path().join("ssh"),
         r#"
 printf '%s\n' "$*" >> "$INPUT/calls"
+case "$*" in
+    *--check-names*) ;;
+    *) exec /bin/cat "$INPUT/inventory" ;;
+esac
+if [ -p "$INPUT/blocked" ]; then exec /bin/cat "$INPUT/blocked"; fi
+if [ -f "$INPUT/inventory" ]; then
+    echo "error: unexpected argument '--check-names'" >&2
+    exit 2
+fi
 if [ -p "$INPUT/started" ]; then
     echo $$ > "$INPUT/started"
     exec /bin/cat "$INPUT/held"
@@ -613,6 +706,79 @@ fn checks(results: &[(&str, &str)]) -> String {
         "yinz_version": "test", "contract_version": yinz_runtime::consts::CLIENT_SERVER_CONTRACT_VERSION,
         "bootstrap_version": yinz_runtime::consts::REMOTE_BOOTSTRAP_VERSION, "checks": results
     }).to_string()
+}
+
+fn discover_work(source: &mut Source, dir: &tempfile::TempDir, host: &str) {
+    let inventory = serde_json::json!({
+        "yinz_version": "test", "contract_version": yinz_runtime::consts::CLIENT_SERVER_CONTRACT_VERSION,
+        "bootstrap_version": yinz_runtime::consts::REMOTE_BOOTSTRAP_VERSION,
+        "sessions": [["work", Duration::ZERO, "Running"]]
+    });
+    fs::write(dir.path().join("inventory"), inventory.to_string()).unwrap();
+    let machine = Destination::Remote(host.into());
+    poll_picker(source);
+    source.pump("running SSH session in the picker", |app| {
+        app.requests.parked_inventory().is_some_and(|(_, snapshot)| {
+            matches!(snapshot.as_ref(), Ok(ClientReply::Inventory(inventory))
+                if inventory.entries.iter().any(|e| e.destination == machine && e.name.as_deref() == Some("work")))
+        })
+    });
+    assert!(poll_picker(source).entries.iter().any(|e| {
+        e.destination == machine && e.name.as_deref() == Some("work") && e.status == "Running"
+    }));
+}
+
+#[test]
+fn a_discoverable_session_with_an_unsupported_name_check_is_unverified() {
+    let mut source = Source::local();
+    let dir = stub_checks(&mut source);
+    discover_work(&mut source, &dir, "box");
+    assign(&mut source, remote(2, "work"), None);
+    manager(&mut source, true);
+    finish_checks(&mut source);
+    let inventory = manager(&mut source, false);
+    assert_eq!(inventory.entries[0].status, "Could not verify");
+    assert_eq!(inventory.bookmarks, [remote(2, "work")]);
+    assert!(fs::read_to_string(dir.path().join("calls"))
+        .unwrap()
+        .contains("--check-names"));
+    source.finish();
+}
+
+#[test]
+fn picker_discovers_a_reachable_host_while_bookmark_checks_are_blocked() {
+    let mut source = Source::local();
+    let dir = stub_checks(&mut source);
+    nix::unistd::mkfifo(&dir.path().join("blocked"), nix::sys::stat::Mode::S_IRWXU).unwrap();
+    for (slot, host) in (1..).zip(["box", "c", "d", "e"]) {
+        yinz_runtime::remote_hosts::remember(source.app.paths.cache_dir(), host).unwrap();
+        assign(
+            &mut source,
+            Bookmark {
+                destination: Destination::Remote(host.into()),
+                ..remote(slot, "slow")
+            },
+            None,
+        );
+    }
+    yinz_runtime::remote_hosts::remember(source.app.paths.cache_dir(), "a").unwrap();
+    manager(&mut source, true);
+    let admitted = || {
+        fs::read_to_string(dir.path().join("calls"))
+            .unwrap_or_default()
+            .lines()
+            .filter(|line| line.contains("--check-names"))
+            .count()
+    };
+    let deadline = Instant::now() + default_timeout();
+    while admitted() < 3 {
+        assert!(Instant::now() < deadline, "checks did not start");
+        std::thread::yield_now();
+    }
+    discover_work(&mut source, &dir, "a");
+    assert_eq!(admitted(), 3, "the fourth check must wait for a slot");
+    assert!(source.app.bookmark_checks.checking());
+    source.finish();
 }
 
 #[test]
@@ -738,7 +904,7 @@ fn one_ssh_check_per_remembered_host_preserves_saved_and_forgotten_targets() {
     finish_checks(&mut source);
     let inventory = manager(&mut source, false);
     assert_eq!(inventory.entries[1].status, "Saved");
-    assert_eq!(inventory.entries[2].status, "Offline");
+    assert_eq!(inventory.entries[2].status, "Could not verify");
     fs::write(&file, checks(&[("gone", "Absent")])).unwrap();
     source
         .app
@@ -759,6 +925,37 @@ fn one_ssh_check_per_remembered_host_preserves_saved_and_forgotten_targets() {
         .lines()
         .all(|line| line.contains("--check-names") && !line.contains("forgotten")));
     assert!(calls.contains(r#"["gone","saved"]"#));
+    source.finish();
+}
+
+#[test]
+fn uncached_ssh_shortcut_still_attaches_but_cannot_be_probed_or_assigned() {
+    let mut source = Source::local();
+    let dir = stub_checks(&mut source);
+    fs::write(source.app.paths.cache_dir().join("remote-hosts.json"), "[]").unwrap();
+    let work = remote(2, "work");
+    seed(&source, std::slice::from_ref(&work));
+    manager(&mut source, true);
+    finish_checks(&mut source);
+    assert!(request(
+        &mut source,
+        SwitchRequest::AssignBookmark {
+            bookmark: work.clone(),
+            expected: Some(work.clone()),
+        }
+    )
+    .unwrap_err()
+    .contains("not remembered"));
+    assert!(route::asked().is_empty());
+    let attempts = Replacements::default();
+    route::answer_with(attempts.reattach());
+    bookmark_key(&mut source, "2");
+    assert_eq!(route::asked()[0].0, "box");
+    source.pump("attach refusal", |app| app.switch_notice.is_some());
+    assert_eq!(*attempts.names.lock().unwrap(), ["work"]);
+    finish_checks(&mut source);
+    assert!(!dir.path().join("calls").exists());
+    assert_eq!(list(&source), [work]);
     source.finish();
 }
 

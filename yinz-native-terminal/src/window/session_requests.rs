@@ -311,13 +311,11 @@ impl Shutdown {
         }
     }
 
-    fn admit(&self, cancelled: &AtomicBool) -> Result<Query<'_>> {
+    fn admit(&self, cancelled: &AtomicBool, limit: usize) -> Result<Query<'_>> {
         let mut state = self
             .drained
             .wait_while(lock(&self.state), |state| {
-                !state.sealed
-                    && !cancelled.load(Ordering::Acquire)
-                    && state.queries >= session_discovery::MAX_CONCURRENT_HOSTS
+                !state.sealed && !cancelled.load(Ordering::Acquire) && state.queries >= limit
             })
             .unwrap_or_else(|error| error.into_inner());
         anyhow::ensure!(
@@ -333,7 +331,16 @@ impl Shutdown {
         cancelled: &AtomicBool,
         query: impl FnOnce() -> Result<T>,
     ) -> Result<T> {
-        let _guard = self.admit(cancelled)?;
+        let _guard = self.admit(cancelled, session_discovery::MAX_CONCURRENT_HOSTS)?;
+        query()
+    }
+
+    pub(super) fn run_bookmark_ssh<T>(&self, query: impl FnOnce() -> Result<T>) -> Result<T> {
+        // Leave the last slot for interactive discovery, even during a full scan.
+        let _guard = self.admit(
+            &self.checks_cancelled,
+            session_discovery::MAX_CONCURRENT_HOSTS - 1,
+        )?;
         query()
     }
 
@@ -878,10 +885,9 @@ impl App {
         if self.resume_parked(&destination, &name, Some(entry))? || self.stop_if_cancelled() {
             return Ok(());
         }
-        match self
-            .check_bookmark_host(&destination)
-            .and_then(|()| self.open_destination(destination, name.clone(), false))
-        {
+        // The keypress selects a validated local slot. Only server-supplied
+        // destinations and automatic probes need a remembered or connected host.
+        match self.open_destination(destination, name.clone(), false) {
             Ok(mut pending) => {
                 pending.bookmark = true;
                 self.pending_switch = Some(pending);

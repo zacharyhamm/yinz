@@ -86,6 +86,18 @@ impl Checks {
         self.missing.values().min().map(|first| *first + CONFIRM)
     }
 
+    /// Losing a reader invalidates its live status but cannot prove absence.
+    pub(super) fn parked_ended(&mut self, machine: Destination, name: &str) {
+        if self
+            .snapshot
+            .bookmarks()
+            .any(|b| b.destination == machine && b.name == name)
+        {
+            self.known.remove(&(machine, name.to_owned()));
+            self.refresh_pending = true;
+        }
+    }
+
     /// A new attachment or a live result from the switcher disproves an absence,
     /// even if an older check is still in flight. Omission from a list proves nothing.
     pub(in crate::window) fn observe_running(&mut self, live: impl Fn(&Bookmark) -> bool) {
@@ -154,9 +166,13 @@ impl App {
                     match self.bookmark_checks.known.get(&key) {
                         Some(Availability::Running) => "Running",
                         Some(Availability::Saved) => "Saved",
-                        Some(Availability::Absent | Availability::Unknown) => "Offline",
-                        None if self.bookmark_checks.batch.is_some() => "Checking…",
-                        None => "Offline",
+                        Some(Availability::Absent) => "Offline",
+                        None if self.bookmark_checks.batch.is_some()
+                            || self.bookmark_checks.refresh_pending =>
+                        {
+                            "Checking…"
+                        },
+                        Some(Availability::Unknown) | None => "Could not verify",
                     }
                 };
                 Entry {
@@ -258,7 +274,7 @@ impl App {
                             check_local_names(&paths, &names)
                         },
                         Some((host, env, connected)) => {
-                            shutdown.run_ssh(&shutdown.checks_cancelled, || {
+                            shutdown.run_bookmark_ssh(|| {
                                 // Check the host list after waiting for an SSH slot.
                                 // A bookmark alone never authorizes contacting a host.
                                 if !connected {

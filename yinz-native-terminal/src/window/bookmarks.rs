@@ -175,6 +175,14 @@ impl App {
         parked.pending.dispose(deadline, reserved);
     }
 
+    fn release_ended_parked(&mut self, parked: Parked) {
+        self.bookmark_checks.parked_ended(
+            parked.pending.endpoint().machine(),
+            &parked.pending.destination,
+        );
+        self.release_parked(parked, Instant::now() + restart::DETACH_WRITE_LIMIT, 0);
+    }
+
     pub(super) fn retain_bookmarks(&mut self, list: &[Bookmark]) {
         let remove: Vec<_> = self
             .parked
@@ -257,6 +265,7 @@ impl App {
 
     pub(super) fn show_bookmark_failure(&mut self, name: &str, error: &anyhow::Error) {
         log::error!("could not switch native window to {name}: {error:#}");
+        self.bookmark_checks.notice = None;
         self.switch_notice = Some(format!(
             "Could not switch to {name}.\n{error:#}{DISMISS_HINT}"
         ));
@@ -287,7 +296,7 @@ impl App {
             .any(|p| p.pending.endpoint().machine() == *machine)
     }
 
-    pub(super) fn check_bookmark_host(&self, machine: &Destination) -> Result<()> {
+    fn check_bookmark_host(&self, machine: &Destination) -> Result<()> {
         if let Destination::Remote(host) = machine
             && !self.parked_host(machine)
         {
@@ -347,6 +356,8 @@ impl App {
         if repeat || self.pending_switch.is_some() || self.restart.is_some() {
             return Ok(true);
         }
+        // A shortcut's result supersedes an earlier automatic cleanup notice.
+        self.bookmark_checks.notice = None;
         let machine = self.endpoint.machine();
         let result = if let Some(slot) = slot
             && !clear
@@ -501,7 +512,7 @@ impl App {
         }
         let mut parked = self.parked.swap_remove(index);
         if parked.pending.messages.ended(Duration::ZERO).is_some() {
-            self.release_parked(parked, Instant::now() + restart::DETACH_WRITE_LIMIT, 0);
+            self.release_ended_parked(parked);
             return None;
         }
         parked.pending.deadline = Instant::now()
@@ -532,7 +543,7 @@ impl App {
             Err(error) => {
                 log::debug!("releasing background session: {error:#}");
                 let parked = self.parked.swap_remove(index);
-                self.release_parked(parked, Instant::now() + restart::DETACH_WRITE_LIMIT, 0);
+                self.release_ended_parked(parked);
             },
         }
         if attention {

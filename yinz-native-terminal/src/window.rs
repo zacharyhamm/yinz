@@ -4926,8 +4926,13 @@ impl App {
 
     fn show_switch_notice(&mut self, destination: &str, error: &anyhow::Error) {
         log::error!("could not switch native window to {destination}: {error:#}");
+        self.bookmark_checks.notice = None;
         self.switch_notice = Some(switch_notice(destination, error));
         self.pacer.schedule();
+    }
+
+    fn can_show_cleanup_notice(&self) -> bool {
+        self.pending_switch.is_none() && self.connection_geometry.received_frame
     }
 
     fn dismiss_switch_notice(&mut self) -> bool {
@@ -5294,8 +5299,7 @@ impl App {
                 .and_then(|text| text.strip_suffix(bookmarks::DISMISS_HINT));
             Notice::Contact(contact, bookmark)
         } else if let Some((text, _)) = &self.bookmark_checks.notice
-            && self.pending_switch.is_none()
-            && self.connection_geometry.received_frame
+            && self.can_show_cleanup_notice()
         {
             Notice::Text(text)
         } else if let Some(text) = self.switch_notice.as_deref() {
@@ -5984,11 +5988,14 @@ impl App {
                 }
             }
             // Esc stays with the pane while the contact warning is visible.
-            if !self.awaiting_live_presentation
-                && self.contact_overlay(now).is_none()
-                && self.dismiss_switch_notice()
-            {
-                return Ok(());
+            if !self.awaiting_live_presentation && self.contact_overlay(now).is_none() {
+                if self.can_show_cleanup_notice() && self.bookmark_checks.notice.take().is_some() {
+                    self.pacer.schedule();
+                    return Ok(());
+                }
+                if self.dismiss_switch_notice() {
+                    return Ok(());
+                }
             }
         }
         let pane_ready = self.pane_ready();

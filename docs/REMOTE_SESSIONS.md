@@ -144,8 +144,11 @@ also shows shortcuts for offline hosts. To check for deleted sessions the window
 asks only remembered or connected hosts, batching names for each host in a
 read-only `yinz remote-sessions --check-names` request. This checks saved
 layouts as well as running sessions. The normal session list cannot confirm a
-deletion. A host that rejects the option or sends an incomplete reply keeps
-its bookmarks. You can still move or remove them manually.
+deletion. If a host rejects the option or sends an incomplete reply, the
+manager shows **Could not verify** and keeps the bookmarks. You can still
+move or remove them manually. Even if the host cache is cleared, pressing a
+bookmark’s number with **Ctrl+Shift** still tries to attach to the running
+session on its saved SSH alias.
 
 Run the terminal client on your machine and keep the session server on an SSH host:
 
