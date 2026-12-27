@@ -155,34 +155,26 @@ impl Grid {
                     )
                 ) =>
             {
-                use yinz_types::agent::theme::AgentThemeEvent;
-                if let Some(encoded) = params
+                if let Some(event) = params
                     .get(2)
-                    .filter(|value| value.len() <= yinz_types::agent::theme::MAX_SNAPSHOT_BYTES * 2)
+                    .and_then(|encoded| super::theme_input::decode_event(encoded))
                 {
-                    use base64::Engine;
-                    if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(encoded)
-                        && bytes.len() <= yinz_types::agent::theme::MAX_SNAPSHOT_BYTES
-                        && let Ok(event) = serde_json::from_slice::<AgentThemeEvent>(&bytes)
-                        && event.valid()
-                    {
-                        match params[1] {
-                            b"yinz-agent-theme-pause" => {
-                                self.agent_theme.pause(&event.launch_id, self.style)
-                            },
-                            b"yinz-agent-theme-resolved" => {
-                                if event.snapshot.is_some()
-                                    && self
-                                        .agent_theme
-                                        .launch
-                                        .as_ref()
-                                        .is_some_and(|a| a.launch_id == event.launch_id)
-                                {
-                                    self.apply_agent_theme_event(event);
-                                }
-                            },
-                            _ => self.apply_agent_theme_event(event),
-                        }
+                    match params[1] {
+                        b"yinz-agent-theme-pause" => {
+                            self.agent_theme.pause(&event.launch_id, self.style)
+                        },
+                        b"yinz-agent-theme-resolved" => {
+                            if event.snapshot.is_some()
+                                && self
+                                    .agent_theme
+                                    .launch
+                                    .as_ref()
+                                    .is_some_and(|a| a.launch_id == event.launch_id)
+                            {
+                                self.apply_agent_theme_event(event);
+                            }
+                        },
+                        _ => self.apply_agent_theme_event(event),
                     }
                 }
             },

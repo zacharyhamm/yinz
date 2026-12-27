@@ -1,15 +1,37 @@
 //! A shell can foreground a running job between any two bytes, even inside
 //! a CSI, a UTF-8 character or a graphics command. Consume the launcher's
-//! small ownership OSCs in stream order, outside the application parsers.
+//! ownership and resolution OSCs in stream order, outside the application parsers.
 use super::Grid;
 use crate::panes::kitty_graphics::KittyApcInterceptor;
+use crate::panes::parser_boundary::ParserBoundary;
+use yinz_types::agent::theme::{AgentThemeEvent, MAX_SNAPSHOT_BYTES};
 
 const START_OR_END: &[u8] = b"\x1b]777;yinz-agent-theme;";
 const PAUSE: &[u8] = b"\x1b]777;yinz-agent-theme-pause;";
+const RESOLVED: &[u8] = b"\x1b]777;yinz-agent-theme-resolved;";
 const ST: &[u8] = b"\x1b\\";
 // Pending markers only carry a launch ID and a provider name. Leave large
 // legacy snapshots and other OSCs to the ordinary parser.
 const MAX_MARKER: usize = 1024;
+const MAX_REPLY: usize = RESOLVED.len() + MAX_SNAPSHOT_BYTES.div_ceil(3) * 4 + ST.len();
+
+fn base64_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=')
+}
+
+/// A fragmented reply can span many reads. Scan only the new payload
+/// until the terminator or an invalid byte requires a full parse.
+pub fn extend_reply(partial: &mut Vec<u8>, bytes: &[u8]) -> bool {
+    if partial.starts_with(RESOLVED)
+        && !partial.ends_with(b"\x1b")
+        && partial.len() + bytes.len() + ST.len() <= MAX_REPLY
+        && bytes.iter().copied().all(base64_byte)
+    {
+        partial.extend_from_slice(bytes);
+        return true;
+    }
+    false
+}
 
 pub struct Marker<'a> {
     pub before: &'a [u8],
@@ -33,23 +55,31 @@ pub fn next_marker(bytes: &[u8]) -> Option<Marker<'_>> {
             frame: &[],
             after: tail,
         };
-        if START_OR_END.starts_with(tail) || PAUSE.starts_with(tail) {
+        if [START_OR_END, PAUSE, RESOLVED]
+            .iter()
+            .any(|prefix| prefix.starts_with(tail))
+        {
             return Some(partial());
         }
-        let Some(payload) = tail
+        let Some((payload, limit)) = tail
             .strip_prefix(START_OR_END)
             .or_else(|| tail.strip_prefix(PAUSE))
+            .map(|payload| (payload, MAX_MARKER))
+            .or_else(|| {
+                tail.strip_prefix(RESOLVED)
+                    .map(|payload| (payload, MAX_REPLY))
+            })
         else {
             continue;
         };
         let n = payload
             .iter()
-            .take(MAX_MARKER)
-            .take_while(|&&b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+            .take(limit)
+            .take_while(|&&b| base64_byte(b))
             .count();
         let suffix = &payload[n..];
         let len = tail.len() - suffix.len() + ST.len();
-        if len > MAX_MARKER {
+        if len > limit {
             continue;
         }
         if suffix.starts_with(ST) {
@@ -71,18 +101,66 @@ pub fn valid_partial(bytes: &[u8]) -> bool {
         || next_marker(bytes).is_some_and(|m| m.before.is_empty() && m.frame.is_empty())
 }
 
+pub(super) fn decode_event(encoded: &[u8]) -> Option<AgentThemeEvent> {
+    use base64::Engine;
+    if encoded.len() > MAX_SNAPSHOT_BYTES * 2 {
+        return None;
+    }
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(encoded)
+        .ok()?;
+    if bytes.len() > MAX_SNAPSHOT_BYTES {
+        return None;
+    }
+    let event: AgentThemeEvent = serde_json::from_slice(&bytes).ok()?;
+    event.valid().then_some(event)
+}
+
 impl Marker<'_> {
-    /// Return true only when the active job ends and abandons its input.
-    /// Let the grid validate the event and decide whether ownership changed.
+    /// A paused job can still own an unfinished sequence after its palette
+    /// has left the foreground. Only its own end may discard that sequence.
     pub fn apply(
         &self,
         grid: &mut Grid,
         parser: &mut vte::Parser,
         interceptor: &mut KittyApcInterceptor,
+        boundary: &mut ParserBoundary,
     ) -> bool {
-        let active = grid.agent_theme.launch.is_some();
-        vte::Parser::new().advance(grid, self.frame);
-        if !active || grid.agent_theme.launch.is_some() || !self.frame.starts_with(START_OR_END) {
+        let Some(encoded) = self.frame.strip_prefix(START_OR_END) else {
+            let active = grid.agent_theme.launch.is_some();
+            vte::Parser::new().advance(grid, self.frame);
+            if active
+                && grid.agent_theme.launch.is_none()
+                && (!boundary.is_ground() || !interceptor.is_in_ground_state())
+            {
+                boundary.paused_launch = grid
+                    .agent_theme
+                    .paused
+                    .last()
+                    .map(|(a, _)| a.launch_id.clone());
+            }
+            return false;
+        };
+        let Some(event) = encoded.strip_suffix(ST).and_then(decode_event) else {
+            return false;
+        };
+        if event.snapshot.is_some() {
+            // A different job cannot continue the suspended job's title.
+            let same_job = boundary.paused_launch.as_ref() == Some(&event.launch_id);
+            let refresh = !same_job && boundary.abandon_paused_osc(parser);
+            boundary.paused_launch = None;
+            grid.apply_agent_theme_event(event);
+            return refresh;
+        }
+        let owns_input = grid
+            .agent_theme
+            .launch
+            .as_ref()
+            .map(|a| &a.launch_id)
+            .or(boundary.paused_launch.as_ref())
+            == Some(&event.launch_id);
+        grid.apply_agent_theme_event(event);
+        if !owns_input {
             return false;
         }
 
@@ -98,6 +176,8 @@ impl Marker<'_> {
             // Sixel payload bytes suppress rendering until unhook, which cancellation skips.
             grid.mark_for_rerender();
         }
-        true
+        let refresh_web = !boundary.is_ground();
+        *boundary = ParserBoundary::default();
+        refresh_web
     }
 }

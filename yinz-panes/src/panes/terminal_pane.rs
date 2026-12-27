@@ -1607,6 +1607,7 @@ impl TerminalPaneOps for TerminalPane {
         self.grid.full_dump_after(
             self.vte_parser.clone(),
             self.kitty_interceptor.clone(),
+            self.parser_boundary.clone(),
             output,
             ansi,
         )
@@ -2558,6 +2559,13 @@ fn density_cell(density: CellDensity) -> SizeInPixels {
 
 impl TerminalPane {
     fn ingest_application_bytes(&mut self, bytes: &[u8]) {
+        if !bytes.is_empty()
+            && self
+                .parser_boundary
+                .abandon_paused_osc(&mut self.vte_parser)
+        {
+            self.web_terminal = None;
+        }
         let mut forwarded: Cow<'_, [u8]> = Cow::Borrowed(&[]);
         let mut pieces = self.kitty_interceptor.split(bytes);
         while let Some(piece) = pieces.next() {
@@ -2594,6 +2602,7 @@ impl TerminalPane {
                     }
                 },
                 Piece::Captured(cmd) => {
+                    self.parser_boundary.finish_kitty_command();
                     if matches!(
                         self.grid.handle_kitty_apc(&cmd),
                         Some(Ok(KittyApcEffect::CursorOrTextChanged))

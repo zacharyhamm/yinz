@@ -393,6 +393,7 @@ pub fn serve(mut control: UnixStream, config: ServeConfig) -> Result<()> {
     let mut ctx = HostContext {
         theme_replies,
         paused_themes: BTreeMap::new(),
+        early_colors: VecDeque::new(),
         requested_theme: None,
         previous_sessions: Some(vec![]),
         host_id,
@@ -476,9 +477,16 @@ pub fn serve(mut control: UnixStream, config: ServeConfig) -> Result<()> {
     result
 }
 
+struct EarlyColor {
+    launch_id: String,
+    code: u8,
+    rgb: (u8, u8, u8),
+}
+
 struct HostContext {
     theme_replies: bool,
     paused_themes: BTreeMap<String, AgentThemeLaunch>,
+    early_colors: VecDeque<EarlyColor>,
     requested_theme: Option<String>,
     previous_sessions: Option<Vec<SessionName>>,
     host_id: SupervisorId,
@@ -505,6 +513,30 @@ fn merge_theme_samples(target: &mut AgentThemeSnapshot, observed: &AgentThemeSna
 }
 
 impl HostContext {
+    // The UI can answer OSC 10/11 before the launch worker connects. Keep
+    // only the first samples, across detach, without creating an owner.
+    fn remember_early_colors(&mut self, id: &str, snapshot: &AgentThemeSnapshot) {
+        // Bound unmatched observations even if a launcher never reports.
+        const MAX_EARLY_COLORS: usize = 32;
+        for (code, rgb) in yinz_types::codex_terminal_colors::terminal_colors(snapshot) {
+            if let Some(rgb) = rgb
+                && !self
+                    .early_colors
+                    .iter()
+                    .any(|c| c.launch_id == id && c.code == code)
+            {
+                if self.early_colors.len() == MAX_EARLY_COLORS {
+                    self.early_colors.pop_front();
+                }
+                self.early_colors.push_back(EarlyColor {
+                    launch_id: id.to_owned(),
+                    code,
+                    rgb,
+                });
+            }
+        }
+    }
+
     fn managed_theme_mut(&mut self, id: &str) -> Option<&mut AgentThemeLaunch> {
         self.cmd
             .agent_theme
@@ -863,17 +895,19 @@ fn handle_server_msg(
                 if ctx.theme_replies && snapshot.is_detection_pending() {
                     ctx.requested_theme = Some(event.launch_id.clone());
                 }
-                if let Some(active) = ctx.managed_theme_mut(&event.launch_id)
-                    && active.snapshot.provider == snapshot.provider
-                {
+                if let Some(active) = ctx.managed_theme_mut(&event.launch_id) {
                     // Control and the named socket are independent. A still-pending
                     // grid can report a first sample after the host has resolved.
                     if snapshot.is_detection_pending() {
                         merge_theme_samples(&mut active.snapshot, &snapshot);
-                    } else if !active.snapshot.is_detection_pending() {
+                    } else if active.snapshot.provider == snapshot.provider
+                        && !active.snapshot.is_detection_pending()
+                    {
                         // A resolved grid already supplied its derived definitions.
                         active.snapshot = snapshot;
                     }
+                } else if snapshot.provider == "codex" && snapshot.is_detection_pending() {
+                    ctx.remember_early_colors(&event.launch_id, &snapshot);
                 }
                 ctx.reply_to_theme_request(control).non_fatal();
             }
@@ -895,6 +929,7 @@ fn on_child_exited(
 ) -> Result<()> {
     ctx.cmd.agent_theme = None;
     ctx.paused_themes.clear();
+    ctx.early_colors.clear();
     if let Some(session) = ctx.session.as_mut() {
         if session.exit_status.is_some() {
             return Ok(());
@@ -1037,13 +1072,24 @@ fn serve_cli_connection(
             let _ = write_msg(&mut stream, &HostToServerMsg::Status(ctx.status()));
             CliOutcome::Done
         },
-        Ok(Some(ServerToHostMsg::AgentTheme(event))) => {
+        Ok(Some(ServerToHostMsg::AgentTheme(mut event))) => {
             if event.valid()
                 && ctx
                     .session
                     .as_ref()
                     .is_some_and(|session| session.exit_status.is_none())
             {
+                // Consume on a named start or discard on a matching end.
+                // observe also checks the provider and preserves first replies.
+                ctx.early_colors.retain(|color| {
+                    if color.launch_id != event.launch_id {
+                        return true;
+                    }
+                    if let Some(snapshot) = &mut event.snapshot {
+                        yinz_types::codex_terminal_colors::observe(snapshot, color.code, color.rgb);
+                    }
+                    false
+                });
                 let previous = ctx.paused_themes.remove(&event.launch_id);
                 if let (Some(launch), Some(_)) = (previous, &event.snapshot) {
                     ctx.cmd.agent_theme = Some(launch);

@@ -577,6 +577,7 @@ fn host_with_process_group(member_script: &str) -> (TestHost, PathBuf, GroupProc
     let mut ctx = HostContext {
         theme_replies: false,
         paused_themes: Default::default(),
+        early_colors: VecDeque::new(),
         requested_theme: None,
         previous_sessions: Some(vec![]),
         sockets: yinz_runtime::RuntimePaths::from_process()
@@ -1507,6 +1508,7 @@ fn failed_attach_preserves_owner_output_and_loss_count_for_retry() {
     let mut ctx = HostContext {
         theme_replies: false,
         paused_themes: Default::default(),
+        early_colors: VecDeque::new(),
         requested_theme: None,
         previous_sessions: Some(vec![]),
         sockets: yinz_runtime::RuntimePaths::from_process()
@@ -3684,7 +3686,13 @@ fn managed_agent_theme_replies_when_both_resolution_and_subscription_arrive() {
 #[test]
 fn pending_codex_theme_samples_survive_detached_resolution_and_adoption() {
     use yinz_types::agent::theme::*;
-    for resolution_first in [false, true] {
+    enum SampleTime {
+        BeforeStart,
+        BeforeResolution,
+        AfterResolution,
+    }
+    use SampleTime::*;
+    for when in [BeforeStart, BeforeResolution, AfterResolution] {
         let (mut host, _, socket) = TestHost::start();
         let socket = socket.unwrap();
         let (_, master) = host.spawn(sh("read line"));
@@ -3702,31 +3710,60 @@ fn pending_codex_theme_samples_survive_detached_resolution_and_adoption() {
             launch_id: "pending".into(),
             snapshot: Some(AgentThemeSnapshot::pending("codex")),
         };
-        report(ServerToHostMsg::AgentTheme(event.clone()));
-        let mut observations = AgentThemeSnapshot::pending("codex");
-        observations.availability = Availability::Available;
+        let start = ServerToHostMsg::AgentTheme(event.clone());
+        if !matches!(when, BeforeStart) {
+            report(start.clone());
+        }
+        let mut learned = event.clone();
         let fg = (205, 206, 207);
         let bg = (25, 35, 48);
         for (code, rgb) in [(10, fg), (11, bg)] {
             assert!(yinz_types::codex_terminal_colors::observe(
-                &mut observations,
+                learned.snapshot.as_mut().unwrap(),
                 code,
                 rgb
             ));
         }
-        let mut learned = event.clone();
-        learned.snapshot.as_mut().unwrap().definitions = observations.definitions;
         let snapshot = event.snapshot.as_mut().unwrap();
         snapshot.availability = Availability::Available;
         snapshot.theme = "dracula".into();
-        if resolution_first {
+        if matches!(when, AfterResolution) {
             report(ServerToHostMsg::ResolveAgentTheme(event.clone()));
         }
         host.send(&ServerToHostMsg::AgentTheme(learned));
+        if matches!(when, BeforeStart) {
+            // Another launch's samples must neither replace nor inherit ours.
+            let mut other = AgentThemeSnapshot::pending("codex");
+            yinz_types::codex_terminal_colors::observe(&mut other, 10, (1, 2, 3));
+            host.send(&ServerToHostMsg::AgentTheme(AgentThemeEvent {
+                launch_id: "other".into(),
+                snapshot: Some(other),
+                ..event.clone()
+            }));
+            // Order the control observation before any named report.
+            host.send(&ServerToHostMsg::Query);
+            assert!(matches!(host.recv(), HostToServerMsg::Status(_)));
+        }
         host.control.shutdown(std::net::Shutdown::Both).unwrap();
         drop(master);
         wait_until(|| !query_status(&socket).attached, "server disconnect");
-        if !resolution_first {
+        if matches!(when, BeforeStart) {
+            let (reply, master) = attach_over_socket(
+                &socket,
+                yinz_types::internal_ids::TerminalId::new(41),
+                Some("early"),
+            );
+            assert!(
+                matches!(reply, HostToServerMsg::AttachAck { cmd, .. } if cmd.agent_theme.is_none())
+            );
+            drop(master);
+            wait_until(
+                || !query_status(&socket).attached,
+                "early server disconnect",
+            );
+            report(start);
+        }
+        if !matches!(when, AfterResolution) {
             report(ServerToHostMsg::ResolveAgentTheme(event));
         }
         let (reply, master) = attach_over_socket(

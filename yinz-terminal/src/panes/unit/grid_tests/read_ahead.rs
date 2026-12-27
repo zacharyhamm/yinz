@@ -43,6 +43,7 @@ impl Feed {
         self.grid.full_dump_after(
             self.parser.clone(),
             self.interceptor.clone(),
+            Default::default(),
             output.iter().copied(),
             ansi,
         )

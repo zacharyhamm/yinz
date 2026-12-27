@@ -1,12 +1,14 @@
 //! Conservative boundary tracking for vte 0.15. The parser has no public state accessor.
 //! A migration is refused while a sequence or UTF-8 character is incomplete.
-#[derive(Default, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct ParserBoundary {
     state: State,
     utf8: Vec<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) paused_launch: Option<String>,
 }
 
-#[derive(Default, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 enum State {
     #[default]
     Ground,
@@ -27,9 +29,33 @@ impl ParserBoundary {
         matches!(self.state, State::Ground) && self.utf8.is_empty()
     }
 
+    /// An immediate resume can finish an OSC. Intervening shell output
+    /// must not become title or clipboard data, even before the job exits.
+    pub fn abandon_paused_osc(&mut self, parser: &mut vte::Parser) -> bool {
+        if self.paused_launch.is_some() && matches!(self.state, State::Osc) {
+            *self = Self::default();
+            *parser = vte::Parser::new();
+            return true;
+        }
+        false
+    }
+
+    /// Kitty commands bypass `advance`. If VTE is between commands,
+    /// the only suspended input was the intercepted command itself.
+    pub fn finish_kitty_command(&mut self) {
+        if self.is_ground() {
+            self.paused_launch = None;
+        }
+    }
+
     pub fn advance(&mut self, bytes: &[u8]) {
         for &byte in bytes {
             self.byte(byte);
+            // Finishing the paused sequence or starting a fresh escape
+            // releases its owner, even if this batch ends mid-command too.
+            if self.paused_launch.is_some() && (self.is_ground() || byte == 0x1b) {
+                self.paused_launch = None;
+            }
         }
     }
 

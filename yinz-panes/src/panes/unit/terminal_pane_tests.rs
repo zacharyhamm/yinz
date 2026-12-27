@@ -2200,6 +2200,7 @@ fn host_query_pause_and_replay_preserve_every_input_split() {
 enum JobMarker {
     Start,
     Pause,
+    Resolved,
     End,
 }
 
@@ -2211,14 +2212,22 @@ fn theme_marker(id: &str, action: JobMarker) -> Vec<u8> {
         launch_id: id.into(),
         snapshot: match action {
             JobMarker::Start | JobMarker::Pause => Some(AgentThemeSnapshot::pending("claude")),
+            JobMarker::Resolved => {
+                let mut snapshot = AgentThemeSnapshot::pending("claude");
+                snapshot.availability = yinz_types::agent::theme::Availability::Available;
+                snapshot.theme = "dark".into();
+                // Real palettes exceed the small ownership marker limit.
+                snapshot.provenance.push("x".repeat(4096));
+                Some(snapshot)
+            },
             JobMarker::End => None,
         },
     };
     let encoded = STANDARD.encode(serde_json::to_vec(&event).unwrap());
-    let suffix = if matches!(action, JobMarker::Pause) {
-        "-pause"
-    } else {
-        ""
+    let suffix = match action {
+        JobMarker::Pause => "-pause",
+        JobMarker::Resolved => "-resolved",
+        _ => "",
     };
     format!("\x1b]777;yinz-agent-theme{suffix};{encoded}\x1b\\").into_bytes()
 }
@@ -2319,6 +2328,153 @@ fn theme_job_markers_end_abandoned_sequences_before_shell_output() {
             assert!(data.contains("PROMPT> echo ok"), "{data:?}");
             assert!(!data.contains("yinz-agent-theme"));
         }
+    }
+}
+
+#[test]
+fn theme_job_markers_isolate_exit_reply_from_shell_and_active_title() {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use JobMarker::*;
+    let mut pane = make_pane_for_ingest();
+    let initial = pane.web_terminal_frame(None).unwrap();
+    let output = [
+        theme_marker("old", Start),
+        b"AGENT".to_vec(),
+        theme_marker("old", Pause),
+        b"SHELL\x1b[38;".to_vec(),
+        theme_marker("old", Resolved),
+        theme_marker("old", End),
+        b"5;42mTEXT".to_vec(),
+    ]
+    .concat();
+    let queued: Vec<_> = output.chunks(7).map(<[u8]>::to_vec).collect();
+    assert_eq!(pane.full_dump(&queued, false).text.trim(), "AGENTSHELLTEXT");
+    for chunk in queued {
+        pane.handle_pty_bytes(chunk);
+    }
+    assert_eq!(pane.grid.dump_screen(false).trim(), "AGENTSHELLTEXT");
+    assert_eq!(
+        pane.grid.get_character_at(10, 0).unwrap().styles.foreground,
+        Some(crate::panes::AnsiCode::ColorIndex(42))
+    );
+    let delta = pane.web_terminal_frame(Some(&initial.cursor)).unwrap();
+    assert_eq!(
+        STANDARD.decode(delta.data).unwrap(),
+        b"AGENTSHELL\x1b[38;5;42mTEXT"
+    );
+
+    pane.handle_pty_bytes(theme_marker("active", Start));
+    pane.drain_agent_theme_updates();
+    pane.handle_pty_bytes(b"\x1b]2;unfinished".to_vec());
+    pane.handle_pty_bytes(theme_marker("active", Resolved));
+    let updates = pane.drain_agent_theme_updates();
+    assert_eq!(updates.len(), 1);
+    assert_eq!(updates[0].snapshot.as_ref().unwrap().theme, "dark");
+    pane.handle_pty_bytes(theme_marker("active", End));
+    assert_eq!(pane.grid.title(), None);
+    pane.terminal_state().unwrap();
+}
+
+#[test]
+fn theme_job_markers_abandon_only_the_paused_jobs_partial_input() {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use JobMarker::*;
+    let mut pane = make_pane_for_ingest();
+    let initial = pane.web_terminal_frame(None).unwrap();
+    pane.handle_pty_bytes(theme_marker("job", Start));
+    pane.handle_pty_bytes(b"AGENT\x1b]2;unfinished".to_vec());
+    let cursor = pane
+        .web_terminal_frame(Some(&initial.cursor))
+        .unwrap()
+        .cursor;
+    let pause = theme_marker("job", Pause);
+    let end = theme_marker("job", End);
+    let prompt = b"PROMPT> echo ok\r\nok".to_vec();
+    let ahead = pane.full_dump(&[pause.clone(), end.clone(), prompt.clone()], false);
+    assert_eq!(ahead.text.trim(), "AGENTPROMPT> echo ok\nok");
+    pane.handle_pty_bytes(pause);
+    assert_eq!(pane.drain_agent_theme_updates().len(), 1);
+    let mut restored = make_pane_for_ingest();
+    restored
+        .restore_migration_state(pane.migration_state().unwrap())
+        .unwrap();
+    for terminal in [&mut pane, &mut restored] {
+        assert_eq!(
+            terminal.full_dump(&[end.clone(), prompt.clone()], false),
+            ahead
+        );
+        terminal.handle_pty_bytes(end.clone());
+        terminal.handle_pty_bytes(prompt.clone());
+        assert_eq!(terminal.full_dump(&[], false), ahead);
+        assert_eq!(terminal.grid.title(), None);
+        let updates = terminal.drain_agent_theme_updates();
+        assert_eq!(updates.len(), 1);
+        assert!(updates[0].snapshot.is_none());
+        terminal.terminal_state().unwrap();
+        for after in [Some(cursor.as_str()), None] {
+            let frame = terminal.web_terminal_frame(after).unwrap();
+            assert!(frame.snapshot);
+            let data = String::from_utf8(STANDARD.decode(frame.data).unwrap()).unwrap();
+            assert!(data.contains("PROMPT> echo ok"));
+        }
+    }
+
+    // The paused job finished its command. The next partial CSI belongs to the shell.
+    let mut pane = make_pane_for_ingest();
+    let queued = [
+        theme_marker("job", Start),
+        b"\x1b[31".to_vec(),
+        theme_marker("job", Pause),
+        b"mA\x1b[38;".to_vec(),
+        end,
+        b"5;42mTEXT".to_vec(),
+    ];
+    assert_eq!(pane.full_dump(&queued, false).text.trim(), "ATEXT");
+    pane.handle_pty_bytes(queued.concat());
+    assert_eq!(pane.grid.dump_screen(false).trim(), "ATEXT");
+    assert_eq!(
+        pane.grid.get_character_at(1, 0).unwrap().styles.foreground,
+        Some(crate::panes::AnsiCode::ColorIndex(42))
+    );
+}
+
+#[test]
+fn theme_job_markers_leave_the_next_graphics_command_intact() {
+    use JobMarker::*;
+    let mut pane = make_pane_for_ingest();
+    let queued = [
+        theme_marker("job", Start),
+        b"\x1b_Gq=2,a=d,".to_vec(),
+        theme_marker("job", Pause),
+        b"d=A\x1b\\\x1b_Gq=2,a=d,".to_vec(),
+        theme_marker("job", End),
+        b"d=A\x1b\\PROMPT>".to_vec(),
+    ];
+    assert_eq!(pane.full_dump(&queued, false).text.trim(), "PROMPT>");
+    pane.handle_pty_bytes(queued.concat());
+    assert_eq!(pane.grid.kitty_commands_handled(), 2);
+    assert_eq!(pane.grid.dump_screen(false).trim(), "PROMPT>");
+}
+
+#[test]
+fn theme_job_markers_keep_shell_text_out_of_a_paused_title() {
+    use JobMarker::*;
+    for shell in ["", "PROMPT>"] {
+        let mut pane = make_pane_for_ingest();
+        let queued = [
+            theme_marker("job", Start),
+            b"AGENT\x1b]2;unfinished".to_vec(),
+            theme_marker("job", Pause),
+            shell.as_bytes().to_vec(),
+            theme_marker("job", Start),
+            b"\x07".to_vec(),
+            theme_marker("job", End),
+        ];
+        let expected = format!("AGENT{shell}");
+        assert_eq!(pane.full_dump(&queued, false).text.trim(), expected);
+        pane.handle_pty_bytes(queued.concat());
+        assert_eq!(pane.grid.dump_screen(false).trim(), expected);
+        assert_eq!(pane.grid.title(), shell.is_empty().then_some("unfinished"));
     }
 }
 
