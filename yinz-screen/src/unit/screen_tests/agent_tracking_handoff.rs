@@ -26,8 +26,6 @@ fn adopt_with_observer(
     Receiver<(PluginInstruction, ErrorContext)>,
     Option<yinz_types::agent::tracking::AgentTrackingHandoff>,
 ) {
-    use yinz_types::data::{WarpHiddenPane, WarpPlacement, WarpRelationships, WarpedTab};
-
     let command = source
         .tab_containing_pane(PANE)
         .unwrap()
@@ -36,15 +34,29 @@ fn adopt_with_observer(
     let terminal = source.tab_containing_pane(PANE).unwrap().get_terminal(PANE);
     let held = terminal.unwrap().held_for_warp();
     let payload = WarpedPane {
-        launch_settings: Screen::untracked_launch_settings(terminal),
+        launch_settings: Screen::untracked_launch_settings(terminal, held.as_ref()),
+        held,
         agent: source.get_pane_info(PANE).unwrap().process.agent,
         agent_tracking: include_tracking
             .then(|| source.capture_agent_tracking(PANE))
             .flatten(),
-        held: held.clone(),
         ..Default::default()
     };
     let outgoing = payload.agent_tracking.clone();
+    let (destination, plugins) = adopt_payload(path, fail_layout, command, payload, observer);
+    (destination, plugins, outgoing)
+}
+
+fn adopt_payload(
+    path: &str,
+    fail_layout: bool,
+    command: RunCommand,
+    payload: WarpedPane,
+    observer: Option<crate::RestoredAgentObserver>,
+) -> (Screen, Receiver<(PluginInstruction, ErrorContext)>) {
+    use yinz_types::data::{WarpHiddenPane, WarpPlacement, WarpRelationships, WarpedTab};
+
+    let held = payload.held.clone();
     let (mut destination, _held1, _held2) = setup("bash");
     destination.core.restored_observer = observer;
     destination
@@ -246,7 +258,7 @@ fn adopt_with_observer(
         !destination.restore_staged_transfer_state(PANE),
         "the staged identity must be consumed exactly once"
     );
-    (destination, plugins, outgoing)
+    (destination, plugins)
 }
 
 fn arrival_hooks(plugins: &Receiver<(PluginInstruction, ErrorContext)>) -> Vec<HookPoint> {
@@ -286,6 +298,132 @@ fn warp_tracking_session_end_stays_absent_in_held_panes_tabs_and_companions() {
 #[test]
 fn warp_tracking_session_end_before_live_move_keeps_launch_settings_for_restart() {
     cleared_restart(false);
+}
+
+#[test]
+fn warp_tracking_exit_during_release_keeps_restart_choices() {
+    use yinz_types::agent::{control::AgentRestartSession, AgentSettings};
+    use yinz_types::data::WarpPlacement;
+
+    let settings = AgentSettings::new(Some("gpt-5"), Some("high"));
+    for path in ["pane", "tab"] {
+        let (mut source, _messages, _writes) = setup("codex");
+        let tab = source.tab_containing_pane_mut(PANE).unwrap();
+        let mut command = tab.pane_run_command(PANE).unwrap();
+        command.hold_on_close = true;
+        command.args.extend(
+            ["-c", r#"model_reasoning_effort="high""#, "--model", "gpt-5"].map(String::from),
+        );
+        tab.get_terminal_mut(PANE)
+            .unwrap()
+            .set_launch_command(command.clone(), settings.clone());
+        report(&mut source, hook("SessionStart"));
+        report(&mut source, hook("SessionEnd"));
+
+        let (to_pty, pty) = channels::unbounded();
+        source.core.bus.senders.to_pty = Some(SenderWithContext::new(to_pty));
+        let deadline = Instant::now() + yinz_test_support::default_timeout();
+        let (pane_tx, pane_rx) = yinz_bus::warp::pane_warp_reply();
+        let (tab_tx, tab_rx) = crossbeam::channel::bounded(1);
+        if path == "pane" {
+            source
+                .warp_pane(
+                    true,
+                    true,
+                    true,
+                    true,
+                    Some(PANE),
+                    "destination".into(),
+                    WarpPlacement::FocusedTab,
+                    CLIENT,
+                    pane_tx,
+                    deadline,
+                )
+                .unwrap();
+        } else {
+            source
+                .warp_tab(
+                    true,
+                    true,
+                    true,
+                    true,
+                    Some(TabId::new(0)),
+                    CLIENT,
+                    tab_tx,
+                    deadline,
+                )
+                .unwrap();
+        }
+        let request = pty.try_recv().unwrap().0;
+        // HoldPane reaches Screen after the live request but before the supervisor replies.
+        let hold = |screen: &mut Screen| {
+            assert!(process_instruction(
+                screen,
+                &mut EventLoopState::default(),
+                ScreenInstruction::HoldPane(PANE, Some(0), command.clone()),
+            )
+            .unwrap()
+            .is_continue());
+        };
+        hold(&mut source);
+        assert!(source.get_pane_info(PANE).unwrap().process.is_held);
+        let local = |id| {
+            Ok(yinz_bus::warp::ReleasedPaneForWarp {
+                pane: ReleasedPane::Local(ReleasedPtyHost {
+                    host_id: format!("host-{id}").into(),
+                    host_pid: ProcessId::new(1),
+                    control_socket: Some(format!("/tmp/warp-{id}.sock").into()),
+                }),
+                run_command: command.clone(),
+            })
+        };
+        let payload = match request {
+            PtyInstruction::ReleaseTerminalForWarp {
+                terminal_id,
+                held: None,
+                ..
+            } => {
+                source.pane_released_for_warp(terminal_id, local(terminal_id));
+                *pane_rx.try_recv().unwrap().unwrap().0
+            },
+            PtyInstruction::ReleaseTerminalsForWarp {
+                tab_index,
+                terminal_ids,
+                held,
+                ..
+            } => {
+                assert!(held.is_empty());
+                source.tab_released_for_warp(
+                    tab_index,
+                    terminal_ids.into_iter().map(|id| (id, local(id))).collect(),
+                );
+                tab_rx
+                    .try_recv()
+                    .unwrap()
+                    .unwrap()
+                    .0
+                    .tiled_panes
+                    .into_iter()
+                    .find(|pane| pane.host_id.as_str() == "host-7")
+                    .unwrap()
+            },
+            other => panic!("expected live release, got {other:?}"),
+        };
+        assert!(
+            payload.held.is_none() && payload.agent.is_none() && payload.agent_tracking.is_none()
+        );
+        let (mut destination, plugins) = adopt_payload(path, false, command.clone(), payload, None);
+        let arrived = destination.get_pane_info(PANE).unwrap();
+        assert!(arrived.process.agent.is_none());
+        assert!(arrival_hooks(&plugins).is_empty());
+        hold(&mut destination);
+        destination
+            .restart_agent_pane(PANE, None, AgentRestartSession::Fresh, None)
+            .unwrap();
+        let restarted = destination.get_pane_info(PANE).unwrap();
+        assert_eq!(restarted.process.agent_settings, settings, "{path}");
+        assert!(restarted.process.agent.unwrap().session_id.is_none());
+    }
 }
 
 fn cleared_restart(held_at_source: bool) {

@@ -1159,9 +1159,11 @@ impl Screen {
 
     pub(super) fn untracked_launch_settings(
         terminal: Option<&dyn yinz_panes::pane::TerminalPaneOps>,
+        held: Option<&yinz_types::data::HeldTerminal>,
     ) -> yinz_types::agent::AgentSettings {
+        // HoldPane can arrive after a live release request, leaving no held payload.
         terminal
-            .filter(|term| term.agent_info().is_none() && !term.is_held())
+            .filter(|term| term.agent_info().is_none() && held.is_none())
             .map(|term| term.launch_settings().clone())
             .unwrap_or_default()
     }
@@ -1206,6 +1208,10 @@ impl Screen {
             terminal_state_warning,
             recovery_output: vec![],
             agent_theme,
+            launch_settings: Self::untracked_launch_settings(
+                pane.terminal(),
+                address.held.as_ref(),
+            ),
             held: address.held,
             group: None,
             host_id: address.host_id,
@@ -1220,7 +1226,6 @@ impl Screen {
                 .is_some_and(|term| term.supports_bracketed_paste()),
             agent_input,
             agent_tracking,
-            launch_settings: Self::untracked_launch_settings(pane.terminal()),
             agent: pane.terminal().and_then(|term| term.agent_info()).cloned(),
         });
         if let Some(hold) = hold {
@@ -1527,6 +1532,10 @@ impl Screen {
                 terminal_state_warning,
                 recovery_output: vec![],
                 agent_theme,
+                launch_settings: Self::untracked_launch_settings(
+                    tab.get_terminal(*pane_id),
+                    address.held.as_ref(),
+                ),
                 held: address.held,
                 group: None,
                 host_id: address.host_id,
@@ -1542,7 +1551,6 @@ impl Screen {
                     .get_terminal(*pane_id)
                     .is_some_and(|term| term.supports_bracketed_paste()),
                 agent_input: tracking.get(pane_id).and_then(|(input, _)| input.clone()),
-                launch_settings: Self::untracked_launch_settings(tab.get_terminal(*pane_id)),
                 agent_tracking: tracking
                     .get(pane_id)
                     .and_then(|(_, tracking)| tracking.clone()),
