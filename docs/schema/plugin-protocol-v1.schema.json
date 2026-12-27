@@ -10115,6 +10115,9 @@
         },
         "first_run": {
           "type": "boolean"
+        },
+        "launch_settings": {
+          "$ref": "#/definitions/AgentSettings"
         }
       },
       "required": [

@@ -2,7 +2,7 @@
 //!
 //! The host reports a pane before it sends the event that changed it, so a pane's record can name
 //! the next conversation while events of the last one are still arriving. Such an event is late. It
-//! adds entries to its own run and changes nothing else.
+//! adds entries to its own run without changing an existing header or the pane.
 
 use super::*;
 use agent_proto::wire::{AgentEvent, AgentHook};
@@ -54,6 +54,10 @@ impl Queued {
     fn names(&self, run: &AgentRun) -> bool {
         let session = self.session();
         run.kind == self.kind && !session.is_empty() && run.session_id.trim() == session
+    }
+
+    fn reports_settings_for(&self, run: &AgentRun) -> bool {
+        self.names(run) && !self.hook.is_worker() && !self.hook.archive_only()
     }
 
     /// Whether this event can be about a run its pane is on: not every agent reports a session.
@@ -371,7 +375,7 @@ impl Runs {
         &mut self,
         event: &Queued,
         run: Option<String>,
-        update: &Update,
+        update: &mut Update,
         backend: &impl Backend,
         errors: &mut Vec<String>,
     ) {
@@ -387,6 +391,28 @@ impl Runs {
             RunOutcome::Closed
         };
         let (run, found) = self.hold(run, event, Some(outcome), update, backend, errors);
+        // A settings-only event may precede the first retained entry. Never reopen a
+        // stored header or borrow settings from the conversation now on the pane.
+        let key = (event.pane, run.clone());
+        if found == Found::New {
+            update.late_settings.entry(key.clone()).or_default();
+        }
+        if let Some(settings) = update.late_settings.get_mut(&key)
+            && let Some(held) = self.held.get_mut(&run)
+            && held.revision == REV_ABSENT
+            && !held.is_unread
+            && held.run.pane_id == event.pane
+            && held.run.owner() == self.owner
+        {
+            let main = event.reports_settings_for(&held.run);
+            if main {
+                settings.update(&event.hook.settings());
+            }
+            held.run.settings.clone_from(settings);
+            if main && is_end {
+                update.late_settings.remove(&key);
+            }
+        }
         let pending = match found {
             Found::Unread => Pending::Release,
             Found::Known | Found::New => Pending::Edit,
@@ -567,11 +593,7 @@ impl Runs {
             held.relocate(&self.owner, pane);
         }
         // SessionEnd can report a final change after the pane has lost its agent record.
-        if event.is(agents::HOOK_SESSION_END)
-            && event.names(&held.run)
-            && !event.hook.is_worker()
-            && !event.hook.archive_only()
-        {
+        if event.is(agents::HOOK_SESSION_END) && event.reports_settings_for(&held.run) {
             held.edit_header(&self.owner, Pending::Edit, |run| {
                 run.settings.update(&event.hook.settings());
             });

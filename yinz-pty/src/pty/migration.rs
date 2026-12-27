@@ -258,6 +258,7 @@ impl Pty {
             .to_log()
             .unwrap_or(false)
             .then(|| HeldTerminal {
+                launch_settings: Default::default(),
                 command: command.clone(),
                 first_run: false,
                 exit_status: None,

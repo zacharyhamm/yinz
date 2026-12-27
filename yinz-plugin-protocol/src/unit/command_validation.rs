@@ -831,6 +831,7 @@ fn warp_held_and_remote_native_origins() {
     assert_origin_pair("RunAction[0].AdoptPane.payload.held.command", |client| {
         adopt_pane(WarpedPane {
             held: Some(HeldTerminal {
+                launch_settings: Default::default(),
                 command: native_command(client),
                 first_run: true,
                 exit_status: None,

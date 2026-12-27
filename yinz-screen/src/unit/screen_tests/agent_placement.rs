@@ -1117,6 +1117,7 @@ fn a_pane_warped_to_a_new_tab_fills_the_content_slot_in_either_order() {
                 assert!(screen.restore_held_pane(
                     pane,
                     &yinz_types::data::HeldTerminal {
+                        launch_settings: Default::default(),
                         command,
                         first_run: false,
                         exit_status: Some(0),

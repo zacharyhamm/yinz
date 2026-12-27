@@ -2828,6 +2828,8 @@ pub struct WarpedAgentInput {
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct HeldTerminal {
     pub command: RunCommand,
+    #[serde(default, skip_serializing_if = "AgentSettings::is_empty")]
+    pub launch_settings: AgentSettings,
     pub first_run: bool,
     pub exit_status: Option<i32>,
 }

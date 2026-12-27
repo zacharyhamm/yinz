@@ -1160,6 +1160,8 @@ message HeldTerminal {
   RunCommandAction command = 1;
   bool first_run = 2;
   optional int32 exit_status = 3;
+  optional string launch_model = 4;
+  optional string launch_effort = 5;
 }
 
 message RemotePaneHandoff {

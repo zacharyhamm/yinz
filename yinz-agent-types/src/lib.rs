@@ -198,6 +198,16 @@ pub struct AgentInfo {
 }
 
 impl AgentInfo {
+    /// Muse and AGY can report settings before their first turn names the conversation.
+    pub fn binds_session(previous: Option<&Self>, agent: Option<&Self>) -> bool {
+        previous.is_some_and(|previous| {
+            matches!(previous.kind.as_str(), "muse" | "agy")
+                && previous.session_id.is_none()
+                && agent
+                    .is_some_and(|agent| agent.kind == previous.kind && agent.session_id.is_some())
+        })
+    }
+
     pub fn history_run(&self) -> Option<String> {
         self.run_id
             .as_deref()

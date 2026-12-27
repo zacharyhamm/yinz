@@ -1880,6 +1880,10 @@ pub struct HeldTerminal {
     pub first_run: bool,
     #[prost(int32, optional, tag="3")]
     pub exit_status: ::core::option::Option<i32>,
+    #[prost(string, optional, tag="4")]
+    pub launch_model: ::core::option::Option<::prost::alloc::string::String>,
+    #[prost(string, optional, tag="5")]
+    pub launch_effort: ::core::option::Option<::prost::alloc::string::String>,
 }
 #[allow(clippy::derive_partial_eq_without_eq)]
 #[derive(Clone, PartialEq, ::prost::Message)]

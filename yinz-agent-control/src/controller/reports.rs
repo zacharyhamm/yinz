@@ -86,7 +86,7 @@ impl super::AgentController {
             flash.palette_flash = false;
         }
         // Binding a fresh conversation must not end the submission that caused it.
-        if !providers::provisional::binds_session(previous.as_ref(), agent.as_ref())
+        if !AgentInfo::binds_session(previous.as_ref(), agent.as_ref())
             && (previous.is_some() || agent.is_some())
             && (previous
                 .as_ref()

@@ -391,6 +391,7 @@ fn exited_pid() -> u32 {
 fn held_payload() -> yinz_types::data::WarpedPane {
     yinz_types::data::WarpedPane {
         held: Some(yinz_types::data::HeldTerminal {
+            launch_settings: Default::default(),
             command: Default::default(),
             first_run: false,
             exit_status: Some(0),

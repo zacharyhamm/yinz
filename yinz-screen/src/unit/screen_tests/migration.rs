@@ -1806,6 +1806,7 @@ fn lost_terminal_is_held_once_and_not_closed_by_its_queued_exit() {
         }
         let terminal = TerminalId::new(1);
         let held = yinz_types::data::HeldTerminal {
+            launch_settings: Default::default(),
             command: RunCommand::default(),
             first_run: false,
             exit_status: already_held.then_some(0),
@@ -2492,6 +2493,7 @@ mod admission {
                 I::RestoreHeldPane(
                     PANE,
                     HeldTerminal {
+                        launch_settings: Default::default(),
                         command: RunCommand::default(),
                         first_run: false,
                         exit_status: None,

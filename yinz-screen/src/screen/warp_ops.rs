@@ -220,6 +220,10 @@ impl Screen {
                 // Reinstating a held snapshot preserves its agent identity across the hold.
                 let agent = terminal.agent_info().cloned();
                 terminal.hold(held.exit_status, held.first_run, held.command.clone());
+                // SessionEnd can leave a restartable command without an agent handoff.
+                if agent.is_none() && !held.launch_settings.is_empty() {
+                    terminal.set_launch_settings(held.launch_settings.clone());
+                }
                 terminal.set_agent_info(agent);
                 return true;
             }

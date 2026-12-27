@@ -1541,6 +1541,7 @@ fn test_client_messages() {
                 }),
             }),
             held: Some(yinz_types::data::HeldTerminal {
+                launch_settings: yinz_types::agent::AgentSettings::new(Some("opus"), Some("high")),
                 command: yinz_types::input::command::RunCommand {
                     command: "/usr/bin/true".into(),
                     cwd: Some("/tmp".into()),

@@ -2142,6 +2142,8 @@ fn held_to_protobuf(
 ) -> crate::client_server_contract::client_server_contract::HeldTerminal {
     crate::client_server_contract::client_server_contract::HeldTerminal {
         command: Some(run_command_to_protobuf(&held.command)),
+        launch_model: held.launch_settings.model.clone(),
+        launch_effort: held.launch_settings.effort.clone(),
         first_run: held.first_run,
         exit_status: held.exit_status,
     }
@@ -2151,6 +2153,10 @@ fn held_from_protobuf(
     held: crate::client_server_contract::client_server_contract::HeldTerminal,
 ) -> Result<yinz_types::data::HeldTerminal> {
     Ok(yinz_types::data::HeldTerminal {
+        launch_settings: yinz_types::agent::AgentSettings::new(
+            held.launch_model.as_deref(),
+            held.launch_effort.as_deref(),
+        ),
         command: held
             .command
             .and_then(run_command_from_protobuf)

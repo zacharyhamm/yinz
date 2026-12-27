@@ -136,7 +136,9 @@ export function savedLaunch(storage) {
         && (operation === 'dupe' || typeof body.kind === 'string')) return { operation, body };
     if (operation === 'launch' && typeof body?.submission_id === 'string' && typeof body.kind === 'string'
         && typeof body.project === 'string' && (body.checkout?.type === 'new'
-          ? typeof body.checkout.branch === 'string' : typeof body.checkout?.path === 'string')) return { operation, body };
+          ? typeof body.checkout.branch === 'string' : typeof body.checkout?.path === 'string')) {
+      return { operation, body, suggested: saved.suggested === true };
+    }
   } catch { /* No readable launch in this tab. */ }
   return null;
 }
@@ -318,6 +320,7 @@ export function StartSheet({ env, groupKey, operation = 'launch', agent, host = 
   const [checkout, setCheckout] = useState(attempted ? attemptedCheckout(attempted) : '');
   const [treeFilter, setTreeFilter] = useState(attempted?.treeFilter ?? '');
   const [branchInput, setBranchInput] = useState(attempted?.checkout.branch);
+  const [suggested, setSuggested] = useState(attempted?.suggested ?? false);
   const initial = useRef(null);
   const [choices, retry] = useChoices(project, async (signal) => {
     if (!project) return launchChoices(env, signal);
@@ -373,7 +376,7 @@ export function StartSheet({ env, groupKey, operation = 'launch', agent, host = 
   const leave = useRef(null);
   leave.current = () => {
     if (operation !== 'launch' || !edited.current || pending || lock.locked()) return;
-    leftStart = { form: formId, attempted: { kind: provider, project, treeFilter,
+    leftStart = { form: formId, attempted: { kind: provider, project, treeFilter, suggested,
       checkout: create ? { type: 'new', branch: branchInput } : { type: 'existing', path: checkout } } };
   };
   useLayoutEffect(() => () => leave.current(), []);
@@ -425,6 +428,7 @@ export function StartSheet({ env, groupKey, operation = 'launch', agent, host = 
         setTreeFilter('');
         setCheckout(attemptedCheckout(body));
         setBranchInput(body.checkout.branch);
+        setSuggested(!!rejected.suggested);
       }
     }
     if (mountedWith.current === rejection) return;
@@ -496,6 +500,8 @@ export function StartSheet({ env, groupKey, operation = 'launch', agent, host = 
         ...(group != null && (session ?? choices.data.session) === choices.data.session ? { group } : {}),
         checkout: create ? { type: 'new', branch: branch.trim() } : { type: 'existing', path: checkout } };
       submission = { operation, body };
+      // Remember how to edit a rejected suggestion without changing the POST body.
+      if (create && (branchInput === undefined || suggested)) submission.suggested = true;
       if (!persistLaunch(env, submission)) return { message: storageMessage };
       leftStart = null; // Older than what this form just sent.
       firstPost.current = submission_id;
@@ -513,7 +519,8 @@ export function StartSheet({ env, groupKey, operation = 'launch', agent, host = 
         // The form is gone. Name the action, and keep its fields for the next form.
         const message = notStarted(submission, r);
         if (!handOverRejection(submission, message)) {
-          if (submission.operation === 'launch') leftStart = { form: formId, attempted: body, attemptedError: message };
+          if (submission.operation === 'launch') leftStart = { form: formId,
+            attempted: { ...body, suggested: submission.suggested }, attemptedError: message };
           env.toast(message, FAILED);
         }
       }
@@ -581,7 +588,7 @@ export function StartSheet({ env, groupKey, operation = 'launch', agent, host = 
   // A rejected launch that this agent's task did not ask for is only reported.
   if (agent && rejected && !ownRejection) return form({ title: 'Start agent',
     extraAction: rejected.operation === 'launch' && onEditStart ? html`<button type="button" class="button button-primary" id="edit-start-form"
-      disabled=${editDisabled} onClick=${() => onEditStart(rejected.body)}>Edit start form</button>` : null }, html`
+      disabled=${editDisabled} onClick=${() => onEditStart({ ...rejected.body, suggested: rejected.suggested })}>Edit start form</button>` : null }, html`
     <p>${submissionSummary(rejected)}</p>`);
   if (agent) {
     const fork = operation === 'fork';
@@ -610,10 +617,12 @@ export function StartSheet({ env, groupKey, operation = 'launch', agent, host = 
       setProject(value);
       setTreeFilter('');
       if (create && !projects.includes(project)) {
+        setSuggested(branchInput === undefined || suggested);
         setBranchInput(branch);
       } else {
         setCheckout('');
         setBranchInput(undefined);
+        setSuggested(false);
       }
     })}>
       <option value="">${noChoicesYet ? 'Loading projects…' : 'Choose a project'}</option>${projects.map((p) => html`<option key=${p} value=${p}>${p}</option>`)}
@@ -624,6 +633,7 @@ export function StartSheet({ env, groupKey, operation = 'launch', agent, host = 
       <input type="search" name="worktree-filter" placeholder="Filter by branch or path" aria-label="Filter by branch or path"
         autocomplete="off" autocapitalize="off" spellcheck="false" value=${treeFilter} onInput=${edit((value) => {
           setTreeFilter(value);
+          if (suggested) setBranchInput(undefined);
           if (!create) setCheckout('');
         })} onKeyDown=${(e) => {
           if (e.key === 'Enter' && !e.isComposing) {
@@ -639,7 +649,10 @@ export function StartSheet({ env, groupKey, operation = 'launch', agent, host = 
       </select>
       ${existing ? html`<p id="start-worktree-path">${checkout}</p>` : null}
     </div>` : null}
-    ${create ? html`<label>Branch name<input name="branch" required value=${branch} onInput=${edit(setBranchInput)} /></label>` : null}
+    ${create ? html`<label>Branch name<input name="branch" required value=${branch} onInput=${edit((value) => {
+      setSuggested(false);
+      setBranchInput(value);
+    })} /></label>` : null}
     <${LoadStatus} reply=${choices} retry=${retry} />`);
 }
 

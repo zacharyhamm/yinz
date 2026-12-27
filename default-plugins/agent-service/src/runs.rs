@@ -205,6 +205,8 @@ struct Update<'a> {
     commands: Vec<PluginCommand>,
     /// Panes whose run another pane took, because no record showed their agent on it.
     displaced: BTreeSet<(u32, String)>,
+    /// Only runs first seen through late events in this batch can take their settings.
+    late_settings: BTreeMap<(u32, String), AgentSettings>,
 }
 
 impl<'a> Update<'a> {
@@ -215,6 +217,7 @@ impl<'a> Update<'a> {
             now_ms,
             commands: Vec::new(),
             displaced: BTreeSet::new(),
+            late_settings: BTreeMap::new(),
         }
     }
 

@@ -285,19 +285,27 @@ fn arrival_hooks(plugins: &Receiver<(PluginInstruction, ErrorContext)>) -> Vec<H
 
 #[test]
 fn warp_tracking_session_end_stays_absent_in_held_panes_tabs_and_companions() {
+    use yinz_types::agent::{control::AgentRestartSession, AgentSettings};
+    let settings = AgentSettings::new(Some("gpt-5"), Some("high"));
     for path in ["pane", "tab", "companion"] {
         for fail_layout in [false, true]
             .into_iter()
             .filter(|failed| !failed || path != "pane")
         {
             let (mut source, _held1, _held2) = setup("codex");
+            let tab = source.tab_containing_pane_mut(PANE).unwrap();
+            let mut command = tab.pane_run_command(PANE).unwrap();
+            command.args.extend(["--model".into(), "gpt-5".into()]);
+            tab.get_terminal_mut(PANE)
+                .unwrap()
+                .set_launch_command(command, settings.clone());
             report(&mut source, hook("SessionStart"));
             report(&mut source, hook("SessionEnd"));
             let tab = source.tab_containing_pane_mut(PANE).unwrap();
             tab.hold_pane(PANE, Some(0), false, tab.pane_run_command(PANE).unwrap());
             assert!(source.get_pane_info(PANE).unwrap().process.agent.is_none());
             assert!(source.capture_agent_tracking(PANE).is_none());
-            let (destination, plugins) = adopt_tracking(&mut source, path, fail_layout, true);
+            let (mut destination, plugins) = adopt_tracking(&mut source, path, fail_layout, true);
             let info = destination.get_pane_info(PANE).unwrap();
             assert!(info.process.is_held);
             assert!(
@@ -305,6 +313,12 @@ fn warp_tracking_session_end_stays_absent_in_held_panes_tabs_and_companions() {
                 "{path}, recovery={fail_layout}"
             );
             assert!(arrival_hooks(&plugins).is_empty());
+            destination
+                .restart_agent_pane(PANE, None, AgentRestartSession::Fresh, None)
+                .unwrap();
+            let restarted = destination.get_pane_info(PANE).unwrap();
+            assert_eq!(restarted.process.agent_settings, settings, "{path}");
+            assert!(restarted.process.agent.unwrap().session_id.is_none());
         }
     }
 }
@@ -768,7 +782,11 @@ fn warp_tracking_preserves_provider_states_and_completion_correlation() {
 fn warp_tracking_preserves_provisional_muse_and_rejects_mismatched_identity() {
     let (mut source, _held1, _held2) = setup_tracking("muse");
     muse_output(&mut source, &muse_composer_frame(""));
-    report_kind(&mut source, "muse", muse_bootstrap(true));
+    report_kind(
+        &mut source,
+        "muse",
+        with_fields(&muse_bootstrap(true), json!({"model": "reported"})),
+    );
     let mut destination = transfer(&mut source, "muse");
     assert!(destination.agent_status_for_test().status_available);
     assert!(destination
@@ -776,9 +794,14 @@ fn warp_tracking_preserves_provisional_muse_and_rejects_mismatched_identity() {
         .agent
         .session_id
         .is_none());
-    report_kind(&mut destination, "muse", hook("UserPromptSubmit"));
+    report_kind(
+        &mut destination,
+        "muse",
+        with_fields(&hook("UserPromptSubmit"), json!({"effort": "high"})),
+    );
     assert!(reported_lifecycle(&destination, "muse", "conversation"));
     let original = destination.capture_agent_tracking(PANE).unwrap();
+    assert_eq!(original.agent_settings.summary(), "reported · high");
     for mismatch in ["kind", "conversation", "process"] {
         let mut handoff = original.clone();
         match mismatch {

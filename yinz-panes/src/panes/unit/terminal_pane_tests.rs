@@ -4201,6 +4201,13 @@ fn restored_launch_settings_survive_conversation_changes_but_not_replacement() {
     let mut pane = agent_pane_with_run(Some(super::Run::Command(command.clone())));
     assert_eq!(pane.agent_settings(), &settings);
     pane.update_agent_settings(&AgentSettings::new(None, Some("low")));
+    pane.hold(Some(1), false, command.clone());
+    assert_eq!(pane.agent_settings().summary(), "opus · low");
+    assert_eq!(pane.respawn(None, true), Some(command.clone()));
+    assert_eq!(pane.agent_settings(), &settings);
+    assert_eq!(pane.last_agent_session_id(), Some("saved"));
+    assert_eq!(pane.agent_start_cwd(), Some("/work"));
+    pane.update_agent_settings(&AgentSettings::new(None, Some("low")));
     pane.set_agent_info(Some(agent_at("new", "/work")));
     assert_eq!(pane.agent_settings(), &settings);
     pane.hold(Some(0), false, command);

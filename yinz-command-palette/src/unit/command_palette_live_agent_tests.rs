@@ -386,6 +386,22 @@ fn agent_settings_fit_beside_the_provider_and_preserve_the_pane_id() {
     let lines = presentation.lines(80, 1);
     assert!(lines[0].text.contains("gpt-5 · high"));
     assert!(presentation.lines(25, 1)[0].text.ends_with("[42]"));
+    let mut short = presentation;
+    short.project = "project".into();
+    short.provider = "codex".into();
+    short.host = None;
+    short.last_reply = Some(yinz_bus::command_palette::AgentReplyPreview {
+        revision: 1,
+        text: "reply".into(),
+        truncated: false,
+    });
+    for rows in [3, 4] {
+        let lines = short.lines(26, rows);
+        assert_eq!(lines[0].text, "project");
+        assert!(lines[1].text.contains("codex  working"));
+        assert!(lines[rows - 2].text.ends_with("[42]"));
+        assert_eq!(lines[rows - 1].text, "↳ reply");
+    }
     live.process.agent_settings.model = None;
     assert_eq!(
         AgentPresentation::from_pane(&live).unwrap().settings,

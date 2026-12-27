@@ -114,7 +114,7 @@ fn late_event_only_adds_entries_to_its_own_run() {
     let stop = event(
         "Stop",
         "x",
-        json!({"prompt_id": "p", "last_assistant_message": "late"}),
+        json!({"prompt_id": "p", "last_assistant_message": "late", "model": "stale"}),
     );
     for is_gone in [false, true] {
         for owner in [Some(("h1", "main")), Some(("h2", "other")), None] {
@@ -645,6 +645,30 @@ fn queued_end_of_a_restored_run_is_not_linked() {
         let finished = if has_run { vec![X] } else { vec![] };
         assert_eq!(server.runs.take_finished(), finished);
     }
+}
+
+#[test]
+fn queued_run_keeps_only_its_own_main_agent_settings() {
+    let db = Db::new();
+    let mut server = Server::new(&db, "h1", "main");
+    let mut first = prompt("x", "last");
+    first["model"] = json!("opus");
+    first["effort"] = json!("high");
+    server.hook(7, first);
+    for fields in [
+        json!({"agent_id":"worker", "model":"worker"}),
+        json!({"archive_only":true, "model":"archive"}),
+    ] {
+        server.hook(7, event("Stop", "x", fields));
+    }
+    server.hook(7, event("SessionEnd", "x", json!({"effort":"low"})));
+    server.hook(7, start("y", "clear"));
+    let mut next = agent(7, "y");
+    next.process.agent_settings = AgentSettings::new(Some("other"), None);
+    server.update(vec![next]);
+    server.persist().unwrap();
+    assert_eq!(db.header(X).settings.summary(), "opus · low");
+    assert_eq!(db.header(Y).settings.summary(), "other");
 }
 
 #[test]

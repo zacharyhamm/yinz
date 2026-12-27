@@ -35,14 +35,3 @@ pub(super) fn late_bootstrap(
                     && agent.session_id.is_some()
             })
 }
-
-pub(in crate::controller) fn binds_session(
-    previous: Option<&AgentInfo>,
-    agent: Option<&AgentInfo>,
-) -> bool {
-    previous.is_some_and(|previous| {
-        matches!(previous.kind.as_str(), "muse" | "agy")
-            && previous.session_id.is_none()
-            && agent.is_some_and(|agent| agent.kind == previous.kind && agent.session_id.is_some())
-    })
-}

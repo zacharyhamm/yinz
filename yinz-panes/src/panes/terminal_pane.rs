@@ -584,6 +584,7 @@ impl TerminalPaneOps for TerminalPane {
         };
         Some(yinz_types::data::HeldTerminal {
             command: command.clone(),
+            launch_settings: self.launch_settings.clone(),
             first_run: !self.exited(),
             exit_status: self.exit_status(),
         })
@@ -716,6 +717,8 @@ impl TerminalPaneOps for TerminalPane {
         let fresh_agent = cleaned.is_some() || replacement.is_some();
         if fresh_agent {
             self.clear_agent_session_id();
+        } else if matches!(&self.is_held, Some((_, false, cmd)) if cmd.resume_agent.is_some()) {
+            self.agent_settings.clone_from(&self.launch_settings);
         }
         self.is_held.take().map(|(_, _, mut run_command)| {
             run_command.agent_theme = None;
@@ -853,7 +856,9 @@ impl TerminalPaneOps for TerminalPane {
         {
             self.web_terminal = None;
             self.last_hook_at_ms = None;
-            self.agent_settings.clone_from(&self.launch_settings);
+            if !AgentInfo::binds_session(self.agent.as_ref(), agent.as_ref()) {
+                self.agent_settings.clone_from(&self.launch_settings);
+            }
             if self.agent.is_some() || agent.is_none() {
                 self.grid.clear_applicable_program_status();
             }

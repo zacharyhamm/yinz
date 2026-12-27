@@ -4343,6 +4343,7 @@ fn warp_adopted_agent_exit_takes_precedence_over_transferred_state() {
             let held = kind
                 .contains("held")
                 .then(|| yinz_types::data::HeldTerminal {
+                    launch_settings: Default::default(),
                     command: cmd.clone(),
                     first_run: kind == "first run held",
                     exit_status: Some(3),
@@ -5231,6 +5232,7 @@ fn an_adopted_held_pane_restores_its_state_and_scrollback() {
                 agent_tracking: None,
                 agent_theme: None,
                 held: Some(yinz_types::data::HeldTerminal {
+                    launch_settings: Default::default(),
                     command: cmd.clone(),
                     first_run: false,
                     exit_status: Some(17),

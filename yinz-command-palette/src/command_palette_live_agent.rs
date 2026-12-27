@@ -170,7 +170,7 @@ impl AgentPresentation {
                 ),
             );
         }
-        let mut tag = self.pane_tag(width);
+        let tag = self.pane_tag(width);
         let max_lines = max_lines.clamp(1, 5);
         let reply = self.last_reply.as_ref().and_then(|reply| {
             let text = one_line(&reply.text);
@@ -193,26 +193,6 @@ impl AgentPresentation {
         let detail_lines = max_lines - usize::from(!waiting && reply.is_some());
         let fixed_identity =
             detail_lines == 1 || self.focused || self.peer_session.is_some() || waiting;
-        if fixed_identity {
-            let identity_width = width.saturating_sub(terminal_width(&tag.text) + 2);
-            if identity_width == 0 {
-                main = MdLine::plain("");
-            } else if terminal_width(&main.text) > identity_width {
-                ellipsize(&mut main, identity_width);
-            }
-            tag.text = take_columns(&tag.text, width);
-            tag.styles.truncate(tag.text.chars().count());
-        }
-        let gap = width.saturating_sub(terminal_width(&main.text) + terminal_width(&tag.text));
-        append(
-            &mut main,
-            &MdLine::plain(" ".repeat(if fixed_identity { gap } else { gap.max(2) })),
-        );
-        append(&mut main, &tag);
-        if max_lines == 1 {
-            return vec![main];
-        }
-
         let mut lines = Vec::new();
         let project = self.project.trim().replace(char::is_control, " ");
         let branch = self.branch.trim().replace(char::is_control, " ");
@@ -244,12 +224,33 @@ impl AgentPresentation {
             );
             lines.push(metadata);
         }
+        let identity_rows = detail_lines - lines.len();
         if fixed_identity {
-            // Already fitted above; preserve the marker and ID as one aligned group.
+            fit_tag(&mut main, tag, width);
             lines.push(main);
+        } else if !self.settings.is_empty() {
+            // Fit the ID on the last visible identity row, even when settings wrap.
+            lines.extend(wrap(&main, width, 0, identity_rows + 1));
+            if lines.len() > detail_lines {
+                lines.truncate(detail_lines);
+                if let Some(last) = lines.last_mut() {
+                    ellipsize(last, width);
+                }
+            } else if lines.len() < detail_lines
+                && lines.last().is_some_and(|line| {
+                    terminal_width(&line.text) + 2 + terminal_width(&tag.text) > width
+                })
+            {
+                lines.push(MdLine::plain(""));
+            }
+            if let Some(last) = lines.last_mut() {
+                fit_tag(last, tag, width);
+            }
         } else {
-            // One extra row tells us whether the final visible row needs an ellipsis.
-            lines.extend(wrap(&main, width, 0, detail_lines + 1 - lines.len()));
+            let gap = width.saturating_sub(terminal_width(&main.text) + terminal_width(&tag.text));
+            append(&mut main, &MdLine::plain(" ".repeat(gap.max(2))));
+            append(&mut main, &tag);
+            lines.extend(wrap(&main, width, 0, identity_rows + 1));
         }
         // Don't replace the end of the pane number with an ellipsis for omitted activity.
         if lines.len() < detail_lines && !self.activity.is_empty() {
@@ -278,6 +279,20 @@ impl AgentPresentation {
         }
         lines
     }
+}
+
+fn fit_tag(line: &mut MdLine, mut tag: MdLine, width: usize) {
+    let identity_width = width.saturating_sub(terminal_width(&tag.text) + 2);
+    if identity_width == 0 {
+        *line = MdLine::plain("");
+    } else if terminal_width(&line.text) > identity_width {
+        ellipsize(line, identity_width);
+    }
+    tag.text = take_columns(&tag.text, width);
+    tag.styles.truncate(tag.text.chars().count());
+    let gap = width.saturating_sub(terminal_width(&line.text) + terminal_width(&tag.text));
+    append(line, &MdLine::plain(" ".repeat(gap)));
+    append(line, &tag);
 }
 
 fn one_line(text: &str) -> String {

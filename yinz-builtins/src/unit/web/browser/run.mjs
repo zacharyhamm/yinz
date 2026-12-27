@@ -10629,7 +10629,8 @@ async function fillNewBranch(form) {
 /** Correct the branch and press once: one POST, a new ID, and the launch wait. */
 async function correctedLaunch(page, fx, form, rejectedIds, where) {
   const posts = launchPosts(fx);
-  await form.getByLabel('Branch name').fill('free-branch');
+  const branch = form.getByLabel('Branch name');
+  if (await branch.inputValue() !== 'free-branch') await branch.fill('free-branch');
   await form.getByRole('button', { name: 'Start agent', exact: true }).click();
   await textUntil(page, '.banner', 'Waiting for codex', `${where}: corrected launch`);
   const body = fx.bodies('/api/agent/launch').at(-1);
@@ -10678,6 +10679,18 @@ async function rejectedStart(open, width, height) {
     check(await form.getByRole('button', { name: 'Check launch' }).count() === 0 && await start.isEnabled(), `${text}: the form stayed locked`);
   }
   check(new Set(ids).size === ids.length, 'a retry reused the rejected submission ID');
+  const list = form.getByLabel('Worktree');
+  const filter = form.getByRole('searchbox');
+  const branch = form.getByLabel('Branch name');
+  await list.selectOption('/review');
+  await filter.fill('free-branch');
+  await list.selectOption('new');
+  check(await branch.inputValue() === 'free-branch', 'the rejected suggestion survived a new filter');
+  if (width === 320) {
+    await branch.fill('');
+    await filter.fill('another');
+    check(await branch.inputValue() === '' && await start.isDisabled(), 'filtering replaced a cleared branch');
+  }
   await correctedLaunch(page, fx, form, ids, 'Start');
   if (width >= 1100) await noModalSeen(page, 'rejected Start');
 }
@@ -10758,6 +10771,8 @@ async function rejectedStartAfterLeaving(open) {
   await reopen();
   await attemptedFields(form, 'reopened Start again');
   await reason(`Start agent did not start. ${kept}`, 'a kept worktree');
+  await form.getByRole('searchbox').fill('review');
+  await attemptedFields(form, 'filter after rejecting an edited branch');
   await form.getByLabel('Worktree').selectOption('/review');
   await reason('', 'a chosen worktree');
   check(await form.getByLabel('Worktree').inputValue() === '/review', 'clearing the reason undid the chosen worktree');
@@ -10943,7 +10958,10 @@ async function recheckedStart(open, width) {
   await openList(page);
   await page.click('#start-agent');
   const form = page.locator(container);
-  await fillNewBranch(form);
+  if (width === 320) {
+    await fillStart(form, 'new');
+    await form.getByRole('searchbox').fill(ATTEMPTED.branch);
+  } else await fillNewBranch(form);
   fx.fail.set('/api/agent/launch', { mode: 'abort', times: 1 });
   await form.getByRole('button', { name: 'Start agent', exact: true }).click();
   await textUntil(page, `${container} [role=alert]`, 'Cannot reach', 'lost Start reply');
@@ -10987,6 +11005,9 @@ async function recheckedStart(open, width) {
   await attemptedFields(form, 'Check launch');
   check(await focusInside(page, container.slice(1)), 'Check launch lost focus from the form');
   check(fx.bodies('/api/agent/launch').every((body) => JSON.stringify(body) === JSON.stringify(JSON.parse(saved).body)), 'Check launch changed the submission');
+  await form.getByRole('searchbox').fill('free-branch');
+  check(await form.getByLabel('Branch name').inputValue() === (width === 320 ? 'free-branch' : ATTEMPTED.branch),
+    'Check launch lost the distinction between a suggestion and a branch edit');
   await correctedLaunch(page, fx, form, [JSON.parse(saved).body.submission_id], 'Check launch');
 }
 

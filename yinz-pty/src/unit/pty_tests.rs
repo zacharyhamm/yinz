@@ -4301,6 +4301,7 @@ fn a_layout_marks_all_adopted_terminals_even_without_agent_records() {
             agent_input: None,
             terminal_id,
             held: (state == "held").then(|| yinz_types::data::HeldTerminal {
+                launch_settings: Default::default(),
                 command: cmd.clone(),
                 first_run: true,
                 exit_status: None,
@@ -4567,6 +4568,7 @@ fn warp_held_release_drains_final_output_before_acknowledging() {
         let held_id = TerminalId::new(8);
         set_warpable_terminal(&mut pty, live);
         let held = yinz_types::data::HeldTerminal {
+            launch_settings: Default::default(),
             command: RunCommand::default(),
             first_run: false,
             exit_status: Some(0),
@@ -4735,6 +4737,7 @@ fn warp_revalidates_pending_restarts_before_releasing_any_pane() {
         },
     );
     let held = yinz_types::data::HeldTerminal {
+        launch_settings: Default::default(),
         command: RunCommand::default(),
         first_run: true,
         exit_status: None,
@@ -4785,6 +4788,7 @@ fn launch_transaction_warp_refuses_unfinished_reservations_before_releasing_any_
                 HashMap::from([(
                     reserved,
                     yinz_types::data::HeldTerminal {
+                        launch_settings: Default::default(),
                         command: RunCommand::default(),
                         first_run: true,
                         exit_status: None,
@@ -4857,6 +4861,7 @@ fn launch_transaction_warp_allows_finished_reservations_and_ordinary_held_panes(
             HashMap::from([(
                 held,
                 yinz_types::data::HeldTerminal {
+                    launch_settings: Default::default(),
                     command: RunCommand::default(),
                     first_run: false,
                     exit_status: Some(0),
@@ -4874,6 +4879,7 @@ fn warp_adoption_failure_cleans_up_held_reservations() {
     let mock = MockOsApi::new();
     let (mut pty, _plugin_rx, _screen_rx) = make_pty_with_screen_receiver(mock.clone());
     let held = yinz_types::data::HeldTerminal {
+        launch_settings: Default::default(),
         command: RunCommand::default(),
         first_run: true,
         exit_status: None,
@@ -6172,6 +6178,7 @@ fn migration_reconciliation_result(
 fn held_migration_pane(command: &str) -> WarpedPane {
     WarpedPane {
         held: Some(yinz_types::data::HeldTerminal {
+            launch_settings: Default::default(),
             command: RunCommand {
                 command: PathBuf::from(command),
                 ..Default::default()
@@ -6510,6 +6517,7 @@ fn warp_partial_tab_adoption_returns_buffered_output_and_rollback_prepends_it_on
             first.clone(),
             WarpedPane {
                 held: Some(yinz_types::data::HeldTerminal {
+                    launch_settings: Default::default(),
                     command: RunCommand::default(),
                     first_run: true,
                     exit_status: None,
@@ -6690,6 +6698,7 @@ fn scrollback_editor_command(dump: &std::path::Path) -> RunCommand {
 fn held_scrollback_editor(dump: &std::path::Path) -> WarpedPane {
     WarpedPane {
         held: Some(yinz_types::data::HeldTerminal {
+            launch_settings: Default::default(),
             command: scrollback_editor_command(dump),
             first_run: true,
             exit_status: None,
