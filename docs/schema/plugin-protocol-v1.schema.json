@@ -4526,6 +4526,12 @@
           },
           "type": "array"
         },
+        "paused": {
+          "items": {
+            "$ref": "#/definitions/HandoffLaunch"
+          },
+          "type": "array"
+        },
         "snapshots": {
           "items": {
             "$ref": "#/definitions/AgentThemeSnapshot"
