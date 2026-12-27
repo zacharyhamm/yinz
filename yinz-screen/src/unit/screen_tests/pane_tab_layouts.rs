@@ -115,7 +115,7 @@ enum WarpSource {
     Cover,
 }
 
-fn requested_slot(loads: &PluginReceiver, id: PaneTabsId) -> (PaneTabDescriptor, u64) {
+pub(super) fn requested_slot(loads: &PluginReceiver, id: PaneTabsId) -> (PaneTabDescriptor, u64) {
     loads
         .try_iter()
         .find_map(|(instruction, _)| match instruction {

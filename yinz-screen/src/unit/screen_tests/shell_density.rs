@@ -292,7 +292,7 @@ impl Rig {
         rig
     }
 
-    fn assert_published(&self, manifest: &PaneManifest) {
+    fn assert_published(&self, manifest: &PaneManifest, panes: [PaneId; 2]) {
         let core = &self.screen.core;
         assert_eq!(
             &core.peer_sessions_cache[&core.session_name].panes,
@@ -300,7 +300,7 @@ impl Rig {
         );
         let published = &manifest.panes[&core.tabs[&HOME].position()];
         let live = self.screen.collect_pane_list(true).unwrap();
-        for id in [SHELL, NEIGHBOUR] {
+        for id in panes {
             let event = published.iter().find(|pane| pane.id == id).unwrap();
             let listed = live.iter().find(|entry| entry.pane_info.id == id).unwrap();
             assert_eq!(event.geometry.outer, listed.pane_info.geometry.outer);
@@ -699,13 +699,88 @@ fn client_resize_publishes_packed_panes_with_unchanged_density() {
         ));
         let events = updates();
         assert_eq!(events.len(), 1);
-        rig.assert_published(&events[0]);
+        rig.assert_published(&events[0], [SHELL, NEIGHBOUR]);
         assert_eq!(rig.visible(SHELL).0, width);
         assert_eq!(rig.pane(NEIGHBOUR).render_geom().x, width + 2);
         rig.assert_sized(SHELL, (12, 30));
         rig.assert_sized(NEIGHBOUR, NORMAL);
         assert!(rig.run(ScreenInstruction::RenderToClients).is_empty());
-        rig.assert_published(&events[0]);
+        rig.assert_published(&events[0], [SHELL, NEIGHBOUR]);
+    }
+}
+
+#[test]
+fn client_resize_publishes_the_hidden_agent_with_its_floating_plugin_tab() {
+    use super::pane_tab_layouts::{plugin_run, requested_slot, strip};
+    use yinz_types::internal_ids::PluginId;
+
+    let mut rig = Rig::new();
+    rig.scaled_viewer(FIRST);
+    rig.run(ScreenInstruction::RecomputeTabSize(
+        FIRST,
+        Size { cols: 240, ..SIZE },
+    ));
+    let agent = PaneId::Terminal(TerminalId::new(3));
+    let tab = rig.screen.core.tabs.get_mut(&HOME).unwrap();
+    tab.update_auto_layout(false);
+    tab.set_pane_frames(PaneFrameStyle::Full);
+    tab.new_pane(
+        agent,
+        None,
+        None,
+        false,
+        true,
+        NewPanePlacement::Floating(Some(FloatingPaneCoordinates {
+            x: Some(PercentOrFixed::Fixed(0)),
+            width: Some(PercentOrFixed::Fixed(240)),
+            ..Default::default()
+        })),
+        Some(FIRST),
+        None,
+    )
+    .unwrap();
+    let tabs = tab.mount_pane_tabs(agent, strip(1), 1, FIRST).unwrap();
+    rig.cap_agents(80, &[agent]);
+    assert_eq!(rig.screen.get_active_pane_id(&FIRST), Some(agent));
+    for _ in 0..5 {
+        rig.run(ScreenInstruction::PaneTextSize(FIRST, PaneTextSize::Larger));
+    }
+    let tab = rig.screen.core.tabs.get_mut(&HOME).unwrap();
+    let (sender, loads) = channels::unbounded();
+    tab.senders_mut().to_plugin = Some(SenderWithContext::new(sender));
+    tab.select_pane_tab(tabs.id, 0, FIRST).unwrap();
+    let (slot, generation) = requested_slot(&loads, tabs.id);
+    let plugin = PluginId::new(101);
+    tab.pane_tab_loaded(tabs.id, 0, generation, Ok((plugin, plugin_run(&slot))))
+        .unwrap();
+    rig.run(ScreenInstruction::RenderToClients);
+    assert_eq!(rig.visible(agent).0, 160);
+    rig.assert_sized(agent, (16, 40));
+    let updates = rig.pane_updates();
+    for (cols, width) in [(120, 118), (240, 160)] {
+        let resized = rig.run(ScreenInstruction::RecomputeTabSize(
+            FIRST,
+            Size { cols, ..SIZE },
+        ));
+        let events = updates();
+        assert_eq!(events.len(), 1);
+        let panes = &events[0].panes[&rig.screen.core.tabs[&HOME].position()];
+        let hidden = panes.iter().find(|pane| pane.id == agent).unwrap();
+        let owner = panes
+            .iter()
+            .find(|pane| pane.id == PaneId::Plugin(plugin))
+            .unwrap();
+        assert!(hidden.focus.is_suppressed);
+        assert_eq!(owner.geometry.content.columns.get(), width);
+        assert_eq!(hidden.geometry.content, owner.geometry.content);
+        assert_eq!(hidden.geometry.outer, owner.geometry.outer);
+        assert!(resized.contains(&agent));
+        rig.assert_published(&events[0], [agent, PaneId::Plugin(plugin)]);
+        rig.assert_sized(agent, (16, 40));
+        assert!(rig.run(ScreenInstruction::RenderToClients).is_empty());
+        rig.assert_published(&events[0], [agent, PaneId::Plugin(plugin)]);
+        rig.assert_sized(agent, (16, 40));
+        assert!(updates().is_empty());
     }
 }
 
@@ -728,7 +803,7 @@ fn failed_zoom_resizes_still_publish_and_retry_the_committed_sizes() {
     assert_eq!(rig.visible(SHELL).0, 100);
     let events = updates();
     assert_eq!(events.len(), 1);
-    rig.assert_published(&events[0]);
+    rig.assert_published(&events[0], [SHELL, NEIGHBOUR]);
     // The first retry still has no writer. The new layout must remain drawable.
     rig.screen.render_to_clients().unwrap();
     rig.screen

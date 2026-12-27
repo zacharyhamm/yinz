@@ -114,14 +114,18 @@ impl Tab {
         Ok(())
     }
 
-    // Floating list headers copy the visible pane's frame after packing. A hidden
-    // member can still have the previous frame when the shell's border changes.
-    fn floating_stack_frame(&self, id: PaneId) -> Option<Offset> {
-        let stack = self.stack_list_id_of_member(&id)?;
-        let visible = self.stack_lists.get(&stack)?.visible;
-        self.floating_panes
-            .get_pane(visible)
-            .map(|pane| pane.get_content_offset())
+    // Pane tabs and floating lists copy the displayed frame after packing. Use
+    // that frame now, while a hidden agent may still have the previous insets.
+    fn shared_agent_frame(&self, id: PaneId) -> Option<Offset> {
+        let tabs = self.get_pane_with_id(id)?.pane_tabs();
+        let owner = tabs.map_or(id, |tabs| tabs.pane_id);
+        if let Some(stack) = self.stack_list_id_of_member(&owner)
+            && let Some(list) = self.stack_lists.get(&stack)
+            && let Some(visible) = self.floating_panes.get_pane(list.visible)
+        {
+            return Some(visible.get_content_offset());
+        }
+        Some(self.get_pane_with_id(tabs?.pane_id)?.get_content_offset())
     }
 
     fn agent_outer_width_limits(&self, ids: &[PaneId]) -> HashMap<PaneId, usize> {
@@ -137,7 +141,7 @@ impl Tab {
                 let term = pane.terminal()?;
                 (self.pane_is_agent(id) || term.is_detected_agent()).then(|| {
                     let offset = self
-                        .floating_stack_frame(id)
+                        .shared_agent_frame(id)
                         .unwrap_or_else(|| pane.get_content_offset());
                     let content = agent_width_limit(self.max_agent_width, term.density_for_width());
                     (
@@ -185,6 +189,27 @@ impl Tab {
         }
     }
 
+    fn share_render_width(
+        &self,
+        widths: &mut HashMap<PaneId, (usize, usize)>,
+        owner: PaneId,
+        members: impl Iterator<Item = PaneId>,
+    ) {
+        // Unanchored floats have no explicit width. Their hidden siblings may
+        // still have the old base geometry when the screen publishes a resize.
+        let width = widths.get(&owner).copied().or_else(|| {
+            let pane = self.floating_panes.get_pane(owner)?;
+            if pane.max_content_width() == 0 {
+                return None;
+            }
+            let geom = pane.constrain_content_width(pane.current_geom());
+            Some((geom.x, geom.cols.as_usize()))
+        });
+        if let Some(width) = width {
+            widths.extend(members.filter(|&id| id != owner).map(|id| (id, width)));
+        }
+    }
+
     /// Record every new measurement before packing shared rectangles. A pane's PTY size
     /// already reflects a requested density, even before its emulator adopts it.
     /// Return committed changes even if solving or delivering a size failed.
@@ -223,7 +248,7 @@ impl Tab {
         let mut before = Vec::with_capacity(ids.len());
         for id in ids {
             let outer = outer_limits.get(&id).copied();
-            let frame = outer.and_then(|_| self.floating_stack_frame(id));
+            let frame = outer.and_then(|_| self.shared_agent_frame(id));
             if let Some(pane) = self.get_pane_with_id_mut(id) {
                 let size = previous_sizes
                     .get(&id)
@@ -231,7 +256,7 @@ impl Tab {
                     .unwrap_or_else(|| pane.pty_size(shared));
                 let mut offset = pane.get_content_offset();
                 if let Some(frame) = frame {
-                    // Header reservation still owns the vertical offsets.
+                    // Header and pane-tab refresh still own the vertical offsets.
                     offset.left = frame.left;
                     offset.right = frame.right;
                 }
@@ -253,35 +278,11 @@ impl Tab {
         widths.extend(self.overlay_panes.agent_widths());
         // A hidden stack member may in turn have suppressed pane-tab siblings.
         for list in self.stack_lists.values() {
-            // Unanchored floats have no explicit width. Their hidden members may
-            // still have the previous, narrower rectangle as their base geometry.
-            let width = widths.get(&list.visible).copied().or_else(|| {
-                let pane = self.floating_panes.get_pane(list.visible)?;
-                if pane.max_content_width() == 0 {
-                    return None;
-                }
-                let geom = pane.constrain_content_width(pane.current_geom());
-                Some((geom.x, geom.cols.as_usize()))
-            });
-            if let Some(width) = width {
-                widths.extend(
-                    list.members
-                        .iter()
-                        .filter(|&&id| id != list.visible)
-                        .map(|id| (*id, width)),
-                );
-            }
+            self.share_render_width(&mut widths, list.visible, list.members.iter().copied());
         }
         for tabs in self.pane_tabs.values() {
-            if let Some(width) = widths.get(&tabs.info.pane_id).copied() {
-                widths.extend(
-                    tabs.info
-                        .tabs
-                        .iter()
-                        .filter_map(|tab| tab.pane_id())
-                        .map(|id| (id, width)),
-                );
-            }
+            let members = tabs.info.tabs.iter().filter_map(|tab| tab.pane_id());
+            self.share_render_width(&mut widths, tabs.info.pane_id, members);
         }
         let mut changes = PaneDensityChanges::default();
         let mut repaint = false;

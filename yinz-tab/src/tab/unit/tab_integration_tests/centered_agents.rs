@@ -1105,18 +1105,38 @@ fn floating_stack_frame_changes_preserve_hidden_agent_columns_on_first_draw() {
     let agent = *list.members.iter().find(|&&id| id != shell).unwrap();
     tab.set_max_agent_width(80);
     mark_agent(&mut tab, agent);
+    assert_hidden_agent_frame_changes(tab, agent, shell);
+}
+
+#[test]
+fn tiled_plugin_tab_frame_changes_preserve_hidden_agent_columns_on_first_draw() {
+    let (mut tab, receiver) = create_new_tab_with_plugin_receiver(
+        Size {
+            cols: 241,
+            rows: 20,
+        },
+        ModeInfo::default(),
+    );
+    let agent = PaneId::Terminal(TerminalId::new(1));
+    tab.set_max_agent_width(80);
+    mark_agent(&mut tab, agent);
+    let (_, plugin) = mount_plugin_tab(&mut tab, agent, &receiver);
+    assert_hidden_agent_frame_changes(tab, agent, PaneId::Plugin(plugin));
+}
+
+fn assert_hidden_agent_frame_changes(mut tab: Tab, agent: PaneId, owner: PaneId) {
     tab.set_pane_density(agent, Some(DOUBLE_SIZE)).unwrap();
-    tab.set_pane_borderless(&shell, true).unwrap();
+    tab.set_pane_borderless(&owner, true).unwrap();
     draw(&mut tab);
     assert_eq!(tab.get_pane_with_id(agent).unwrap().logical_size().0, 80);
 
     let (sender, writes) = channels::unbounded();
     tab.senders.to_pty_writer = Some(SenderWithContext::new(sender));
     for (borderless, outer) in [(false, 162), (true, 160)] {
-        tab.set_pane_borderless(&shell, borderless).unwrap();
+        tab.set_pane_borderless(&owner, borderless).unwrap();
         draw(&mut tab);
         let hidden = tab.get_pane_with_id(agent).unwrap();
-        let visible = tab.get_pane_with_id(shell).unwrap();
+        let visible = tab.get_pane_with_id(owner).unwrap();
         assert_eq!(hidden.logical_size().0, 80);
         assert_eq!(hidden.max_content_width(), 160);
         assert_eq!(hidden.get_content_columns(), 160);
