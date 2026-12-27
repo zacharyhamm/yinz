@@ -102,19 +102,13 @@ impl Screen {
             let Some(tab) = self.core.tabs.get_mut(&tab_id) else {
                 continue;
             };
-            match tab.set_pane_densities(requests) {
-                Ok(changes) => {
-                    grid_changed |= changes.grid_changed;
-                    geometry_changed |= changes.geometry_changed;
-                },
-                Err(error) => {
-                    // The grids may already have changed despite a failed PTY send.
-                    grid_changed = true;
-                    Err::<(), _>(error)
-                        .with_context(|| format!("failed to size shells in tab {tab_id}"))
-                        .non_fatal();
-                },
-            }
+            // Geometry is committed independently of delivery to each process.
+            let (changes, result) = tab.set_pane_densities(requests);
+            grid_changed |= changes.grid_changed;
+            geometry_changed |= changes.geometry_changed;
+            result
+                .with_context(|| format!("failed to size shells in tab {tab_id}"))
+                .non_fatal();
         }
         if geometry_changed {
             self.report_pane_state()

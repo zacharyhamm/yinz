@@ -432,6 +432,7 @@ pub struct Tab {
     agent_tab: AgentTabState,
     agent_double_escape: bool,
     max_agent_width: usize,
+    pending_pane_resizes: HashSet<PaneId>,
     pending_render_damage: Vec<CellRect>,
     pending_agent_escapes: HashMap<(ClientId, PaneId), Instant>,
     id: TabId,
@@ -741,6 +742,7 @@ impl Tab {
         Tab {
             agent_tab: AgentTabState::new(),
             max_agent_width,
+            pending_pane_resizes: HashSet::new(),
             pending_render_damage: Vec::new(),
             agent_double_escape: false,
             pending_agent_escapes: HashMap::new(),
@@ -3150,7 +3152,8 @@ impl Tab {
         pane_id: PaneId,
         density: Option<CellDensity>,
     ) -> Result<bool> {
-        let changes = self.set_pane_densities([(pane_id, density)])?;
+        let (changes, result) = self.set_pane_densities([(pane_id, density)]);
+        result?;
         Ok(changes.grid_changed || changes.geometry_changed)
     }
 
@@ -3185,7 +3188,9 @@ impl Tab {
         let result = self.resize_whole_tab_locally(display_area);
         self.floating_panes
             .restore_geoms_outside_viewport(floating_panes_outside_viewport);
-        result
+        // The screen publishes the tab before the next draw. Pack the new slots
+        // now, even when the sizing viewer's cell measurements stayed the same.
+        result.and(self.update_agent_pane_widths())
     }
     fn resize_whole_tab_locally(&mut self, new_screen_size: Size) -> Result<()> {
         let id = self.id;

@@ -114,23 +114,32 @@ impl Tab {
         Ok(())
     }
 
-    fn agent_width_limits(&self, ids: &[PaneId]) -> HashMap<PaneId, usize> {
+    fn agent_outer_width_limits(&self, ids: &[PaneId]) -> HashMap<PaneId, usize> {
         if self.max_agent_width < 80 {
             return HashMap::new();
         }
+        // The solver shares outer rectangles. Include each agent's own frame before
+        // comparing widths, then convert back to content limits for each member.
         let mut limits: HashMap<_, _> = ids
             .iter()
             .filter_map(|&id| {
-                let term = self.get_terminal(id)?;
+                let pane = self.get_pane_with_id(id)?;
+                let term = pane.terminal()?;
                 (self.pane_is_agent(id) || term.is_detected_agent()).then(|| {
+                    let offset = pane.get_content_offset();
+                    let content = agent_width_limit(self.max_agent_width, term.density_for_width());
                     (
                         id,
-                        agent_width_limit(self.max_agent_width, term.density_for_width()),
+                        content
+                            .saturating_add(offset.left)
+                            .saturating_add(offset.right),
                     )
                 })
             })
             .collect();
-        let enlarged = limits.values().any(|&limit| limit > self.max_agent_width);
+        if limits.is_empty() {
+            return limits;
+        }
         // A stack member can itself have pane tabs. Each pass only adds a member or
         // raises a limit, so even overlapping groups settle on their widest agent.
         loop {
@@ -144,9 +153,8 @@ impl Tab {
             for list in self.stack_lists.values() {
                 changed |= share_agent_width(&mut limits, list.members.iter().copied());
             }
-            if enlarged {
-                // Ordinary members of classic stacks follow the solver's shared width
-                // without taking on a cap of their own.
+            if limits.len() > 1 {
+                // Ordinary members follow the solver's shared width without a cap.
                 let mut stacks: HashMap<_, Vec<_>> = HashMap::new();
                 for (id, pane) in self.tiled_panes.get_panes() {
                     if let Some(stack) = pane.current_geom().stacked
@@ -167,10 +175,11 @@ impl Tab {
 
     /// Record every new measurement before packing shared rectangles. A pane's PTY size
     /// already reflects a requested density, even before its emulator adopts it.
+    /// Return committed changes even if solving or delivering a size failed.
     pub fn set_pane_densities(
         &mut self,
         requests: impl IntoIterator<Item = (PaneId, Option<CellDensity>)>,
-    ) -> Result<PaneDensityChanges> {
+    ) -> (PaneDensityChanges, Result<()>) {
         let mut previous_sizes = HashMap::new();
         for (id, density) in requests {
             if let Some(pane) = self.get_pane_with_id_mut(id)
@@ -180,21 +189,24 @@ impl Tab {
             }
         }
         if previous_sizes.is_empty() {
-            return Ok(PaneDensityChanges::default());
+            return (
+                PaneDensityChanges::default(),
+                self.send_pending_pane_resizes(),
+            );
         }
         self.apply_agent_pane_widths(&previous_sizes)
     }
 
     pub(super) fn update_agent_pane_widths(&mut self) -> Result<()> {
-        self.apply_agent_pane_widths(&HashMap::new()).map(drop)
+        self.apply_agent_pane_widths(&HashMap::new()).1
     }
 
     fn apply_agent_pane_widths(
         &mut self,
         previous_sizes: &HashMap<PaneId, TerminalSize>,
-    ) -> Result<PaneDensityChanges> {
+    ) -> (PaneDensityChanges, Result<()>) {
         let ids = self.get_all_pane_ids();
-        let limits = self.agent_width_limits(&ids);
+        let outer_limits = self.agent_outer_width_limits(&ids);
         let shared = *self.character_cell_size.borrow();
         let mut before = Vec::with_capacity(ids.len());
         for id in ids {
@@ -204,11 +216,17 @@ impl Tab {
                     .copied()
                     .unwrap_or_else(|| pane.pty_size(shared));
                 before.push((id, pane.render_geom(), size));
-                pane.request_max_content_width(limits.get(&id).copied().unwrap_or(0));
+                let offset = pane.get_content_offset();
+                let outer = outer_limits.get(&id).copied().unwrap_or(0);
+                pane.request_max_content_width(
+                    outer
+                        .saturating_sub(offset.left)
+                        .saturating_sub(offset.right),
+                );
             }
         }
         // Even on a solver error, apply the pending limits and densities to the grids.
-        let (mut widths, mut result) = match self.tiled_panes.agent_widths() {
+        let (mut widths, result) = match self.tiled_panes.agent_widths() {
             Ok(widths) => (widths, Ok(())),
             Err(error) => (HashMap::new(), Err(error)),
         };
@@ -216,8 +234,23 @@ impl Tab {
         widths.extend(self.overlay_panes.agent_widths());
         // A hidden stack member may in turn have suppressed pane-tab siblings.
         for list in self.stack_lists.values() {
-            if let Some(width) = widths.get(&list.visible).copied() {
-                widths.extend(list.members.iter().map(|id| (*id, width)));
+            // Unanchored floats have no explicit width. Their hidden members may
+            // still have the previous, narrower rectangle as their base geometry.
+            let width = widths.get(&list.visible).copied().or_else(|| {
+                let pane = self.floating_panes.get_pane(list.visible)?;
+                if pane.max_content_width() == 0 {
+                    return None;
+                }
+                let geom = pane.constrain_content_width(pane.current_geom());
+                Some((geom.x, geom.cols.as_usize()))
+            });
+            if let Some(width) = width {
+                widths.extend(
+                    list.members
+                        .iter()
+                        .filter(|&&id| id != list.visible)
+                        .map(|id| (*id, width)),
+                );
             }
         }
         for tabs in self.pane_tabs.values() {
@@ -246,22 +279,33 @@ impl Tab {
             } else {
                 continue;
             }
-            if size != pane.pty_size(shared)
-                && let Some(pane) = self.get_pane_with_id(id)
-            {
+            if size != pane.pty_size(shared) {
                 changes.grid_changed = true;
-                // Finish the other panes even if one process cannot be reached.
-                result = result.and(
-                    resize_pty!(pane, self.senders, self.character_cell_size)
-                        .with_context(|| format!("failed to resize pane {id:?}")),
-                );
+                self.pending_pane_resizes.insert(id);
             }
         }
         if repaint || changes.geometry_changed {
             self.set_should_clear_display_before_rendering();
             self.set_force_render();
         }
-        result.map(|()| changes)
+        (changes, result.and(self.send_pending_pane_resizes()))
+    }
+
+    /// Retry only failed sends, using each surviving pane's latest size.
+    fn send_pending_pane_resizes(&mut self) -> Result<()> {
+        let mut result = Ok(());
+        for id in std::mem::take(&mut self.pending_pane_resizes) {
+            let Some(pane) = self.get_pane_with_id(id) else {
+                continue;
+            };
+            let resized = resize_pty!(pane, self.senders, self.character_cell_size)
+                .with_context(|| format!("failed to resize pane {id:?}"));
+            if resized.is_err() {
+                self.pending_pane_resizes.insert(id);
+            }
+            result = result.and(resized);
+        }
+        result
     }
 
     pub fn expire_pending_agent_escapes(&mut self, now: Instant) {
@@ -381,7 +425,16 @@ impl Tab {
                 pane.set_pending_agent_escape_clients(clients);
             }
         }
-        self.update_agent_pane_widths()?;
+        // A failed retry must not prevent drawing the already committed layout.
+        let retrying = !self.pending_pane_resizes.is_empty();
+        let resized = self.update_agent_pane_widths();
+        if retrying {
+            resized
+                .context("retry pending pane sizes during render")
+                .non_fatal();
+        } else {
+            resized?;
+        }
         self.sync_pane_tabs()?;
         self.sync_pane_tab_titles();
         self.feed_queues_at_bottom();

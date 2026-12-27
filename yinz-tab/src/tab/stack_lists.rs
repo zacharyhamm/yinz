@@ -800,8 +800,11 @@ impl Tab {
         for member in hidden_members {
             if let Some(suppressed) = self.suppressed_panes.get_mut(&member) {
                 let pane = &mut suppressed.pane;
+                // Packing may already have sized the hidden grid and PTY via a
+                // render width. Don't reflow it again just to copy that width.
                 if force
-                    || pane.position_and_size() != visible_geom
+                    || (pane.position_and_size() != visible_geom
+                        && pane.render_geom() != visible_geom)
                     || pane.get_content_offset() != visible_offset
                 {
                     pane.set_geom(PaneGeom {

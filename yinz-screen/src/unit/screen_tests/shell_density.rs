@@ -3,6 +3,7 @@
 use super::*;
 use crate::host_query::HostQuery;
 use crate::screen::thread_main::{process_instruction, EventLoopState};
+use yinz_types::data::PaneManifest;
 use yinz_types::internal_ids::TabId;
 use yinz_types::render_negotiation::{self as caps, Offer, Request};
 use yinz_types::structured_render::{decode, PaneMetrics, PaneTextSize, ScaledCells, TextScale};
@@ -250,6 +251,61 @@ impl Rig {
             tab.get_terminal_mut(id).unwrap().set_detected_agent(true);
         }
         self.run(ScreenInstruction::RenderToClients);
+    }
+
+    fn pane_updates(&mut self) -> impl Fn() -> Vec<PaneManifest> + use<> {
+        let (sender, plugins) = channels::unbounded();
+        self.screen.core.bus.senders.to_plugin = Some(SenderWithContext::new(sender));
+        self.screen.core.cli_event_subscribers_present = true;
+        move || {
+            plugins
+                .try_iter()
+                .filter_map(|(instruction, _)| match instruction {
+                    PluginInstruction::Update(events) => Some(events),
+                    _ => None,
+                })
+                .flatten()
+                .filter_map(|(_, _, event)| match event {
+                    Event::PaneUpdate(manifest) => Some(manifest),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        }
+    }
+
+    fn wide_agent() -> Self {
+        let mut rig = Self::new();
+        rig.scaled_viewer(FIRST);
+        rig.screen
+            .core
+            .tabs
+            .get_mut(&HOME)
+            .unwrap()
+            .set_pane_frames(PaneFrameStyle::Full);
+        rig.run(ScreenInstruction::RecomputeTabSize(
+            FIRST,
+            Size { cols: 400, ..SIZE },
+        ));
+        rig.cap_agents(80, &[SHELL]);
+        rig.choose(FIRST, PaneTextSize::Reset);
+        rig.screen.report_pane_state().unwrap();
+        rig
+    }
+
+    fn assert_published(&self, manifest: &PaneManifest) {
+        let core = &self.screen.core;
+        assert_eq!(
+            &core.peer_sessions_cache[&core.session_name].panes,
+            manifest
+        );
+        let published = &manifest.panes[&core.tabs[&HOME].position()];
+        let live = self.screen.collect_pane_list(true).unwrap();
+        for id in [SHELL, NEIGHBOUR] {
+            let event = published.iter().find(|pane| pane.id == id).unwrap();
+            let listed = live.iter().find(|entry| entry.pane_info.id == id).unwrap();
+            assert_eq!(event.geometry.outer, listed.pane_info.geometry.outer);
+            assert_eq!(event.geometry.content, listed.pane_info.geometry.content);
+        }
     }
 
     /// The grid, the process and the emulator's reply all have the size `cell` gives the pane.
@@ -594,23 +650,7 @@ fn zoom_publishes_the_agent_and_its_neighbour_only_when_their_geometry_changes()
     // The fixture sets the agent flag directly. Publish its starting geometry before zooming.
     rig.screen.report_pane_state().unwrap();
     let neighbour = rig.visible(NEIGHBOUR).0;
-    let (sender, plugins) = channels::unbounded();
-    rig.screen.core.bus.senders.to_plugin = Some(SenderWithContext::new(sender));
-    rig.screen.core.cli_event_subscribers_present = true;
-    let updates = || {
-        plugins
-            .try_iter()
-            .filter_map(|(instruction, _)| match instruction {
-                PluginInstruction::Update(events) => Some(events),
-                _ => None,
-            })
-            .flatten()
-            .filter_map(|(_, _, event)| match event {
-                Event::PaneUpdate(manifest) => Some(manifest),
-                _ => None,
-            })
-            .collect::<Vec<_>>()
-    };
+    let updates = rig.pane_updates();
     // At 110% only the cell height changes. At 125% the agent needs 21 more columns.
     rig.run(ScreenInstruction::PaneTextSize(FIRST, PaneTextSize::Larger));
     assert_eq!(rig.visible(SHELL).0, 81);
@@ -641,6 +681,67 @@ fn zoom_publishes_the_agent_and_its_neighbour_only_when_their_geometry_changes()
     );
     rig.assert_sized(NEIGHBOUR, NORMAL);
     rig.run(ScreenInstruction::RenderToClients);
+    assert!(updates().is_empty());
+}
+
+#[test]
+fn client_resize_publishes_packed_panes_with_unchanged_density() {
+    let mut rig = Rig::wide_agent();
+    for _ in 0..3 {
+        rig.run(ScreenInstruction::PaneTextSize(FIRST, PaneTextSize::Larger));
+    }
+    assert_eq!(rig.visible(SHELL).0, 120);
+    let updates = rig.pane_updates();
+    for (cols, width) in [(200, 98), (400, 120)] {
+        rig.run(ScreenInstruction::RecomputeTabSize(
+            FIRST,
+            Size { cols, ..SIZE },
+        ));
+        let events = updates();
+        assert_eq!(events.len(), 1);
+        rig.assert_published(&events[0]);
+        assert_eq!(rig.visible(SHELL).0, width);
+        assert_eq!(rig.pane(NEIGHBOUR).render_geom().x, width + 2);
+        rig.assert_sized(SHELL, (12, 30));
+        rig.assert_sized(NEIGHBOUR, NORMAL);
+        assert!(rig.run(ScreenInstruction::RenderToClients).is_empty());
+        rig.assert_published(&events[0]);
+    }
+}
+
+#[test]
+fn failed_zoom_resizes_still_publish_and_retry_the_committed_sizes() {
+    let mut rig = Rig::wide_agent();
+    rig.run(ScreenInstruction::PaneTextSize(FIRST, PaneTextSize::Larger));
+    let updates = rig.pane_updates();
+    let (writer, receiver) = channels::unbounded();
+    drop(receiver);
+    let tab = rig.screen.core.tabs.get_mut(&HOME).unwrap();
+    let saved = tab
+        .senders_mut()
+        .to_pty_writer
+        .replace(SenderWithContext::new(writer));
+    // The 125% step widens the agent and shrinks the other shell.
+    assert!(rig
+        .run(ScreenInstruction::PaneTextSize(FIRST, PaneTextSize::Larger))
+        .is_empty());
+    assert_eq!(rig.visible(SHELL).0, 100);
+    let events = updates();
+    assert_eq!(events.len(), 1);
+    rig.assert_published(&events[0]);
+    // The first retry still has no writer. The new layout must remain drawable.
+    rig.screen.render_to_clients().unwrap();
+    rig.screen
+        .core
+        .tabs
+        .get_mut(&HOME)
+        .unwrap()
+        .senders_mut()
+        .to_pty_writer = saved;
+    let resized = rig.run(ScreenInstruction::RenderToClients);
+    assert!(resized.contains(&SHELL) && resized.contains(&NEIGHBOUR));
+    rig.assert_sized(SHELL, (10, 25));
+    rig.assert_sized(NEIGHBOUR, NORMAL);
     assert!(updates().is_empty());
 }
 

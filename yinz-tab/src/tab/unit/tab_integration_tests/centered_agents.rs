@@ -1060,6 +1060,40 @@ fn collapsed_agent_keeps_its_enlarged_limit_across_focus_changes() {
 }
 
 #[test]
+fn framed_agent_shares_its_outer_width_with_a_borderless_stack_member() {
+    let mut tab = create_new_tab_with_layout(
+        Size {
+            cols: 240,
+            rows: 24,
+        },
+        ModeInfo::default(),
+        "layout { pane stacked=true { pane; pane; }; }",
+    );
+    let [agent, other] = [0, 1].map(|id| PaneId::Terminal(TerminalId::new(id)));
+    tab.set_pane_frames(PaneFrameStyle::Full);
+    tab.set_max_agent_width(80);
+    mark_agent(&mut tab, agent);
+    mark_agent(&mut tab, other);
+    tab.focus_pane_with_id(agent, false, false, TEST_TAB_CLIENT)
+        .unwrap();
+    tab.set_pane_borderless(&other, true).unwrap();
+    draw(&mut tab);
+    let (sender, writes) = channels::unbounded();
+    tab.senders.to_pty_writer = Some(SenderWithContext::new(sender));
+    tab.set_pane_density(agent, Some(DOUBLE_SIZE)).unwrap();
+    let pane = tab.get_pane_with_id(agent).unwrap();
+    let sibling = tab.get_pane_with_id(other).unwrap();
+    assert!(sibling.current_geom().is_collapsed_in_stack());
+    assert_eq!(sibling.get_content_columns(), 162);
+    assert_eq!(sibling.render_geom().x, pane.render_geom().x);
+    assert_eq!(pane.get_content_columns(), 160);
+    assert_eq!(pane.logical_size().0, 80);
+    assert!(writes.try_iter().any(|(write, _)| matches!(write,
+        PtyWriteInstruction::ResizePty(id, 80, _, Some(1280), _) if PaneId::Terminal(id) == agent
+    )));
+}
+
+#[test]
 fn tiled_and_floating_stack_lists_share_the_agents_scaled_limit() {
     let size = Size {
         cols: 480,
@@ -1072,14 +1106,53 @@ fn tiled_and_floating_stack_lists_share_the_agents_scaled_limit() {
         tab.set_max_agent_width(80);
         mark_agent(&mut tab, agent);
         draw(&mut tab);
+        let (sender, writes) = channels::unbounded();
+        tab.senders.to_pty_writer = Some(SenderWithContext::new(sender));
+        let resized = || {
+            writes
+                .try_iter()
+                .filter_map(|(write, _)| match write {
+                    PtyWriteInstruction::ResizePty(id, cols, ..) => {
+                        Some((PaneId::Terminal(id), usize::from(cols)))
+                    },
+                    _ => None,
+                })
+                .collect::<HashMap<_, _>>()
+        };
         for (density, width) in [(Some(DOUBLE_SIZE), 160), (None, 80)] {
             tab.set_pane_density(agent, density).unwrap();
-            draw(&mut tab);
+            let sizes = resized();
+            let infos = tab.pane_infos();
+            let rect = infos
+                .iter()
+                .find(|info| info.id == agent)
+                .unwrap()
+                .geometry
+                .content;
             for &id in &members {
                 let pane = tab.get_pane_with_id(id).unwrap();
                 assert_eq!(pane.max_content_width(), width);
                 assert_eq!(pane.get_content_columns(), width);
+                assert_eq!(
+                    infos
+                        .iter()
+                        .find(|info| info.id == id)
+                        .unwrap()
+                        .geometry
+                        .content,
+                    rect
+                );
+                let cols = if id == agent { 80 } else { width };
+                assert_eq!(pane.logical_size().0, cols);
+                assert_eq!(sizes[&id], cols);
             }
+            draw(&mut tab);
+            assert!(resized().is_empty());
+            assert!(tab
+                .pane_infos()
+                .iter()
+                .filter(|info| members.contains(&info.id))
+                .all(|info| info.geometry.content == rect));
         }
     }
 }
