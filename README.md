@@ -4,24 +4,66 @@ A terminal multiplexer for managing agents. Started as a zellij plugin, but
 zellij plugins couldn't do what I wanted, so I forked zellij. Many agent turns
 later, we have yinz.
 
-Hit "Ctrl+o+l" to launch the command palette. Or Ctrl+alt+p. Projects register
-automatically when you launch an agent in a git repository. A project is defined
-by the git remote, or if that is not set, just the path. In the palette,
-**Create new project…** makes a folder and Git repository. **Adopt existing
-project…** remembers an existing folder without changing its files. Both let
-you [open an agent or terminal](docs/agentic-development.md#projects-in-the-command-palette)
-in the project.
+## Quick start
 
-Yinz automatically rethemes agents launched via "Spawn". Type "theme" in the
-command palette to choose a theme.
+[Install Yinz](#install), then run `yinz` to start a session or follow the
+[feature guide](docs/features/README.md) for a five-step tour.
 
-Type "config" in the command palette to change any setting while Yinz runs, for
-this session or permanently. One you might want to set: "Agent width (columns)"
-(max_agent_width), which keeps agents readable on wide screens.
+Open the command palette with `Ctrl+Alt+p` or press `Ctrl+o`, then `l`.
 
-Press `Ctrl+e`, then `a` to [browse running agents](docs/agentic-development.md#agents-in-the-command-palette).
-`Tab` jumps to the next agent waiting for input. Press `Enter` to inspect it
-or `Ctrl+Enter` to focus its pane.
+| Search | What to try |
+| --- | --- |
+| `project` | [Create a Git repository or adopt an existing folder](docs/features/agents.md#set-up-a-project), then open an agent or terminal there. |
+| `theme` | Preview colors and [match Claude and Codex to your theme](docs/agent-theme-mapping.md). |
+| `config` | [Change settings](docs/features/configuration.md#change-settings-while-you-work). On wide screens, set **Agent width (columns)** (`max_agent_width`) to 100. |
+
+### Coding agents
+
+[Set up your provider](docs/features/agents.md#start-a-conversation) on
+the machine where the agent runs. Use `yinz hooks install` for activity
+reports and `yinz skills install` to teach agents how to use Yinz.
+Add `--agent codex` to either command to set up just Codex.
+
+Press `Ctrl+e`, then `n` to start an agent. Press `Ctrl+e`, then `a` to
+[browse running agents](docs/features/agents.md#find-the-agent-that-needs-you).
+In the list, `Tab` selects the next agent waiting for input. Press `Enter`
+to read the conversation or `Ctrl+Enter` to focus its pane.
+
+### Remote sessions
+
+[Install matching versions](#install) on both machines and
+[set up SSH](docs/features/remote.md#prepare-the-connection). Replace
+`build-box` with your SSH host or alias.
+
+```sh
+yinz attach --remote build-box
+```
+
+Yinz reconnects automatically after interruptions such as laptop sleep.
+
+### Web app
+
+Use the [web app](docs/features/web.md) to read replies, answer questions
+and review approval requests from a browser. It's off by default.
+
+1. Run `yinz set-password` on the machine running your sessions.
+2. Enable the app in [`config.kdl`](docs/features/configuration.md#set-up-configuration-files).
+
+   ```kdl
+   web {
+       enabled true
+   }
+   ```
+
+3. Start a new session, then open `http://127.0.0.1:7419/` on that machine
+   and sign in.
+
+For [phone access](docs/features/web.md#connect-a-phone), keep the listener
+on loopback and use Tailscale Serve on your private tailnet. Never expose
+it with Funnel. See the [web reference](docs/WEB.md) for access controls
+and troubleshooting.
+
+## About Yinz
 
 Yinz works best with a modern terminal emulator. I use kitty and ghostty. Yinz
 makes use of the kitty graphics protocol. Applications in shared panes see one
@@ -35,17 +77,6 @@ Build plugins with the [Rust SDK](docs/PLUGIN_SDK.md) or a protocol v1 runner.
 To [load a plugin from a local or remote Git repository](docs/GIT_PLUGINS.md),
 set its entrypoint to the relative path of its `plugin.kdl` manifest.
 
-Yinz has good remote support. Use something like tailscale to make your remote
-server accessible over the internet. Build yinz on the remote (we have no
-automation for this right now), and on the client. Then from the client type:
-
-`yinz attach --remote $HOSTNAME`
-
-yinz will forward its unix socket over SSH back to the client. It will
-automatically reconnect if the SSH connection is dropped. Feel free to close
-your laptop and let it sleep. When you open it back up, yinz will reconnect to
-your remote session automatically.
-
 Yinz is mostly developed on Linux, although the client is tested on macOS a bit.
 
 This is a personal project: it does what I want it to for my work. But it has
@@ -53,42 +84,6 @@ extensive plugin hooks, and can be heavily customized.
 
 It surely has bugs. When I run into an issue, I tend to fix it on the spot. It
 is pretty stable though, I haven't run into a panic in a long time.
-
-Yinz works best with agents if you install the skills and hooks:
-
-`yinz hooks install`
-
-`yinz skills install`
-
-### Web app
-
-Yinz can serve a web app for watching and answering your agents from a phone or
-desktop browser. It is off by default. Set a password, then enable the listener
-in `config.kdl` and start a new session:
-
-```sh
-yinz set-password
-```
-
-```kdl
-web {
-    enabled true
-}
-```
-
-Open `http://127.0.0.1:7419/` and sign in with the password. "Remember this
-device" keeps the sign-in after the browser closes. The page lists the agents in
-every local session under **Needs you**, **Working** and **Idle**. Opening an
-agent shows its timeline, its current screen and run details. From there you can
-send a prompt, send keys such as `1`, `Enter` or `Esc`, or focus the agent on the
-desktop. In the command bar at 1100 CSS pixels and wider, choose **Log out** to
-sign out this device, or choose **Log out all** and confirm with **Yes** next to
-**Revoke all?**. At narrower widths, open **Menu** for **Log out** or
-**Log out everywhere**, which asks for confirmation.
-
-The listener binds to loopback. For access from a phone, expose it to your
-tailnet with Tailscale Serve, never Funnel. Setup, security policy, the builtin
-app's behavior and `yinz web status` are documented in [WEB.md](docs/WEB.md).
 
 ## Unreleased changes
 

@@ -1,5 +1,9 @@
 # Remote sessions over SSH
 
+Start with the [remote session guide](features/remote.md) to connect over
+SSH. Once Yinz is [installed on both machines](#setup), you can also
+[run commands from your local shell](#cli-commands) without attaching.
+
 The native library accepts an already-established SSH-forwarded IPC stream, or
 prepares a session and its forward itself with the same SSH options, environment and
 compatibility checks as the terminal client, owning that forward for one attachment.
@@ -671,8 +675,6 @@ A disconnected pane cannot be moved to another session, and it holds up a sessio
 | Invalid endpoint response | Remove stdout output from noninteractive shell startup files. The bootstrap command must return only JSON. |
 
 Each client uses a private forwarding socket outside local session discovery. On failed recovery attempts, detach, startup failure, or client exit, Yinz removes that socket and terminates its owned SSH process.
-
-Remote noninteractive CLI commands and automatic installation are not included. To run a CLI action remotely, invoke Yinz through SSH on the remote host.
 
 ## Verification
 
