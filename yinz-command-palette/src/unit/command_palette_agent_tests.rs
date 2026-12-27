@@ -467,7 +467,8 @@ fn pinned_details_and_quota_leave_room_for_chat_at_small_sizes() {
                 width,
                 height / 2,
                 width >= 44 && height >= 10,
-                false
+                false,
+                ""
             )
             .lines
             .iter()
@@ -476,7 +477,7 @@ fn pinned_details_and_quota_leave_room_for_chat_at_small_sizes() {
         }
     }
     view.header.usage.as_mut().unwrap().status = ProviderUsageStatus::Error;
-    assert!(agent_header(&view.header, 90, 8, true, false)
+    assert!(agent_header(&view.header, 90, 8, true, false, "")
         .lines
         .iter()
         .any(|l| l.text.contains("stale")));
@@ -820,7 +821,7 @@ fn live_header_deduplicates_details_and_stays_above_scrolled_history() {
                 _ => "idle",
             }
         );
-        let expected = agent_header(&view.header, 88, 20, true, false).lines;
+        let expected = agent_header(&view.header, 88, 20, true, false, "").lines;
         let first = layout(&mut view, 90, 30);
         for (actual, expected) in first.lines.iter().zip(&expected) {
             assert_eq!(actual, expected);
@@ -922,6 +923,18 @@ fn constrained_live_header_keeps_provider_state_and_pane_id() {
         for label in ["codex", status, "[42]"] {
             assert!(identity.text.contains(label), "{label}: {identity:?}");
         }
+        palette.set_agent_target_lost(true);
+        let offline = palette.layout(Viewport {
+            cols: 80,
+            rows: 10,
+            ..Default::default()
+        });
+        let identity = &offline.agent.as_ref().unwrap().lines[0].text;
+        assert!(
+            identity.starts_with("Offline · Retrying") && identity.ends_with("[42]"),
+            "{identity}"
+        );
+        palette.set_agent_target_lost(false);
         for host in [None, Some("user@雪-very-long-ssh-host.example.com")] {
             let view = palette.frame.agent_mut().unwrap();
             let pane = view.header.live.as_mut().unwrap();
@@ -1173,7 +1186,7 @@ fn long_custom_quota_labels_stay_within_the_header() {
     });
     for width in [1, 12, 28, 44, 90] {
         for full in [false, true] {
-            let lines = agent_header(&header, width, 10, full && width >= 44, false).lines;
+            let lines = agent_header(&header, width, 10, full && width >= 44, false, "").lines;
             assert!(lines.iter().all(|line| line.text.width() <= width));
             assert!(lines
                 .iter()
@@ -1783,7 +1796,7 @@ fn balanced_header_keeps_usage_in_one_column_with_no_duplicate_values() {
             },
         ],
     });
-    let grid = agent_header(&data, 78, 12, true, false);
+    let grid = agent_header(&data, 78, 12, true, false, "");
     assert_eq!(grid.lines.len(), 6);
     let graphical = grid.graphical.as_ref().unwrap();
     assert_eq!(graphical.len(), 6);
@@ -1848,7 +1861,7 @@ fn balanced_header_missing_fields_and_unicode_stay_bounded() {
     ] {
         for width in [0, 1, 12, 43, 44, 78] {
             for budget in [0, 1, 3, 6, 10] {
-                let grid = agent_header(&data, width, budget, true, false);
+                let grid = agent_header(&data, width, budget, true, false, "");
                 assert!(grid.lines.len() <= budget);
                 assert!(grid.quota.is_none());
                 for line in &grid.lines {
@@ -2258,6 +2271,115 @@ fn find_restores_markdown_block_and_position_after_reflow() {
 }
 
 #[test]
+fn find_restores_table_record_across_grid_and_labelled_layouts() {
+    let mut table = String::from("A|B|C|D|E|F|G|H|I|J\n-|-|-|-|-|-|-|-|-|-\n");
+    for letter in 'A'..='Z' {
+        table.push_str(&format!("{letter}|x|x|x|x|x|x|x|x|x\n"));
+    }
+    table.push_str(&format!("\n{}needle", "z".repeat(1200)));
+    // In the grid there are two header lines. Each labelled record takes
+    // ten lines plus a gap. Start the reverse trip inside the same record.
+    for (from, to, offset, before, after) in
+        [(62, 32, 22, "U │", "A: U"), (32, 62, 227, "H: x", "U │")]
+    {
+        let mut view = view(0);
+        view.reader("message".into(), table.clone(), String::new());
+        layout(&mut view, from, 11);
+        view.scroll(true, offset);
+        assert!(layout(&mut view, from, 11).lines[2]
+            .text
+            .starts_with(before));
+        key(&mut view, BareKey::Char('/'));
+        view.insert_text(&mut TextInput::default(), "needle");
+        assert!(layout(&mut view, to, 11)
+            .lines
+            .last()
+            .unwrap()
+            .text
+            .starts_with("1/1"));
+        assert!(view.back(&mut TextInput::default()));
+        let shown = layout(&mut view, to, 11);
+        assert!(
+            shown.lines[2].text.starts_with(after),
+            "{:?}",
+            shown.lines[2].text
+        );
+    }
+}
+
+#[test]
+fn find_restores_a_wrapped_value_in_a_later_table_column() {
+    // Column B gets four cells in the grid and eight in the record,
+    // where its label wraps separately. The first column ends on band one.
+    for (from, to, offset) in [(14, 10, 4), (10, 14, 3)] {
+        let mut view = view(0);
+        view.reader(
+            "message".into(),
+            format!("A|B|C\n-|-|-\nx|abcdefghHERE{}needle|y", "z".repeat(200)),
+            String::new(),
+        );
+        layout(&mut view, from, 11);
+        view.scroll(true, offset);
+        assert!(layout(&mut view, from, 11).lines[2].text.contains("HERE"));
+        key(&mut view, BareKey::Char('/'));
+        view.insert_text(&mut TextInput::default(), "needle");
+        layout(&mut view, to, 11);
+        assert!(view.back(&mut TextInput::default()));
+        let restored = layout(&mut view, to, 11);
+        assert!(
+            restored.lines[2].text.contains("HERE"),
+            "{:?}",
+            restored.lines[2].text
+        );
+    }
+}
+
+#[test]
+fn offline_warning_survives_short_and_empty_timelines_until_recovery() {
+    for (rows, count) in [(1, 1), (1, 0), (10, 1), (10, 0), (24, 0), (24, 1)] {
+        let mut palette = controls_palette(true);
+        let mut live = header();
+        live.live = Some(Default::default());
+        palette.set_agent_history(live, events(count), vec![action("Focus")], String::new());
+        let surface = Viewport {
+            cols: 80,
+            rows,
+            ..Default::default()
+        };
+        palette.set_agent_target_lost(true);
+        for _ in 0..2 {
+            let shown = palette.layout(surface).agent.unwrap();
+            assert!(
+                shown
+                    .lines
+                    .iter()
+                    .any(|l| l.text.contains("Offline · Retrying")),
+                "height {rows}, events {count}"
+            );
+            assert!(!shown.lines.iter().any(|l| l.text.contains("Following")));
+            press(&mut palette, BareKey::End);
+        }
+        palette.set_agent_target_lost(false);
+        let shown = palette.layout(surface).agent.unwrap();
+        assert!(!shown.lines.iter().any(|l| l.text.contains("Offline")));
+    }
+    // With just two inner rows the focused button and event fill the body.
+    let mut palette = controls_palette(true);
+    palette.set_agent_target_lost(true);
+    palette.frame.agent_mut().unwrap().focus = Focus::Action(0);
+    let shown = palette
+        .layout(Viewport {
+            cols: 80,
+            rows: 4,
+            ..Default::default()
+        })
+        .agent
+        .unwrap();
+    assert!(shown.title.contains("Offline · Retrying"));
+    assert!(shown.widgets.iter().any(|w| w.focused));
+}
+
+#[test]
 fn focused_resume_is_visible_even_on_short_archive_surfaces() {
     let mut palette = controls_palette(false);
     let view = palette.frame.agent_mut().unwrap();
@@ -2280,21 +2402,24 @@ fn focused_resume_is_visible_even_on_short_archive_surfaces() {
             "height {rows}"
         );
     }
-    let short = Viewport {
-        cols: 80,
-        rows: 7,
-        ..Default::default()
-    };
-    palette.set_error("Archive temporarily unavailable. ".repeat(6));
-    let covered = palette.layout(short).agent.unwrap();
-    assert!(!covered.widgets.iter().any(|w| w.focused));
-    assert_eq!(press(&mut palette, BareKey::Enter), Outcome::None);
-    let visible = palette.layout(short).agent.unwrap();
-    assert!(visible.widgets.iter().any(|w| w.focused));
-    assert_eq!(
-        press(&mut palette, BareKey::Enter),
-        Outcome::Activate("Resume".into())
-    );
+    for rows in 5..=7 {
+        let short = Viewport {
+            cols: 80,
+            rows,
+            ..Default::default()
+        };
+        for key in [BareKey::Enter, BareKey::Char(' ')] {
+            // Starting a Resume clears the previous error before the reply.
+            palette.clear_error();
+            palette.set_error("Archive temporarily unavailable. ".repeat(6));
+            let covered = palette.layout(short).agent.unwrap();
+            assert!(!covered.widgets.iter().any(|w| w.focused));
+            assert_eq!(press(&mut palette, key), Outcome::None);
+            let visible = palette.layout(short).agent.unwrap();
+            assert!(visible.widgets.iter().any(|w| w.focused), "height {rows}");
+            assert_eq!(press(&mut palette, key), Outcome::Activate("Resume".into()));
+        }
+    }
 }
 
 #[test]

@@ -1106,13 +1106,58 @@ fn pad_cell(line: &[StyledChar], width: usize, align: MdAlign, fill: MdStyle) ->
 /// The `│` between two columns, with a space either side.
 const CELL_GAP: usize = 3;
 
+/// A wrapped fragment of one table cell, before padding and borders.
+/// Several cells can share a display line in the grid layout.
+#[derive(Clone, Copy, Debug)]
+pub struct TableCellLine {
+    /// Line index relative to the start of the rendered block.
+    pub line: usize,
+    /// Source row, with zero reserved for the header.
+    pub row: usize,
+    pub column: usize,
+    /// Non-space characters preceding this fragment within the value.
+    pub offset: usize,
+}
+
+fn cell_lines(
+    positions: &mut Vec<TableCellLine>,
+    first: usize,
+    row: usize,
+    column: usize,
+    label: &[StyledChar],
+    wrapped: &[Vec<StyledChar>],
+) {
+    // Soft wrapping drops spaces. Discount the repeated label and colon
+    // even if they wrap onto separate lines before the value.
+    let count = |chars: &[StyledChar]| chars.iter().filter(|c| c.ch != ' ').count();
+    let prefix = count(label);
+    let mut seen = 0usize;
+    for (band, fragment) in wrapped.iter().enumerate() {
+        let offset = seen.saturating_sub(prefix);
+        seen += count(fragment);
+        if seen > prefix {
+            positions.push(TableCellLine {
+                line: first + band,
+                row,
+                column,
+                offset,
+            });
+        }
+    }
+}
+
 /// A table too narrow for a grid, as one labelled record per row.
 ///
 /// The header is spent on labels rather than drawn as a band of its own: at a width this
 /// small a row of headings and the row of values under it share no column boundaries anyway,
 /// and a value nothing names is not worth keeping. One cell per line, wrapped whole, with a
 /// blank line between records; a table with no header is just its cells.
-fn render_records(table: &MdTable, width: usize, max_rows: usize) -> Vec<Vec<StyledChar>> {
+fn render_records(
+    table: &MdTable,
+    width: usize,
+    max_rows: usize,
+    mut positions: Option<&mut Vec<TableCellLine>>,
+) -> Vec<Vec<StyledChar>> {
     let rows: Vec<&Vec<Vec<StyledChar>>> = if table.rows.is_empty() {
         // Nothing but a header: it is the only content there is, so it is drawn as the record
         // rather than as labels for one.
@@ -1125,7 +1170,7 @@ fn render_records(table: &MdTable, width: usize, max_rows: usize) -> Vec<Vec<Sty
     let labels = (!table.rows.is_empty()).then_some(&table.head);
 
     let mut lines: Vec<Vec<StyledChar>> = Vec::new();
-    for row in rows {
+    for (index, row) in rows.into_iter().enumerate() {
         if lines.len() >= max_rows {
             break;
         }
@@ -1147,8 +1192,21 @@ fn render_records(table: &MdTable, width: usize, max_rows: usize) -> Vec<Vec<Sty
                 line.extend(run(':', 1, FURNITURE));
                 line.extend(run(' ', 1, FURNITURE));
             }
+            let label_len = line.len();
             line.extend_from_slice(cell);
-            record.extend(word_wrap_head(&line, width, max_rows));
+            let wrapped = word_wrap_head(&line, width, max_rows);
+            if let Some(positions) = positions.as_deref_mut() {
+                let first = lines.len() + usize::from(!lines.is_empty()) + record.len();
+                cell_lines(
+                    positions,
+                    first,
+                    index + usize::from(labels.is_some()),
+                    column,
+                    &line[..label_len],
+                    &wrapped,
+                );
+            }
+            record.extend(wrapped);
         }
         if record.is_empty() {
             continue;
@@ -1169,7 +1227,12 @@ fn render_records(table: &MdTable, width: usize, max_rows: usize) -> Vec<Vec<Sty
 ///
 /// Only the first `max_rows` rows are laid out. The column widths still read every cell,
 /// because a row further down can be the one that makes a column wide.
-fn render_table(table: &MdTable, width: usize, max_rows: usize) -> Vec<Vec<StyledChar>> {
+fn render_table(
+    table: &MdTable,
+    width: usize,
+    max_rows: usize,
+    mut positions: Option<&mut Vec<TableCellLine>>,
+) -> Vec<Vec<StyledChar>> {
     let columns = table.columns();
     if columns == 0 {
         return Vec::new();
@@ -1179,7 +1242,7 @@ fn render_table(table: &MdTable, width: usize, max_rows: usize) -> Vec<Vec<Style
     // Not enough room for even one column per column: the grid is abandoned rather than
     // overflowed, and the rows are read as records instead.
     if available < columns {
-        return render_records(table, width.max(1), max_rows);
+        return render_records(table, width.max(1), max_rows, positions);
     }
 
     let natural: Vec<usize> = (0..columns)
@@ -1205,11 +1268,12 @@ fn render_table(table: &MdTable, width: usize, max_rows: usize) -> Vec<Vec<Style
 
     let mut lines = Vec::new();
     let head = (!table.head.is_empty()).then_some(&table.head);
-    for (is_head, row) in head
-        .map(|head| (true, head))
+    for (index, row) in head
+        .map(|head| (0, head))
         .into_iter()
-        .chain(table.rows.iter().map(|row| (false, row)))
+        .chain(table.rows.iter().enumerate().map(|(i, row)| (i + 1, row)))
     {
+        let is_head = index == 0;
         if lines.len() >= max_rows {
             break;
         }
@@ -1225,6 +1289,11 @@ fn render_table(table: &MdTable, width: usize, max_rows: usize) -> Vec<Vec<Style
                 None => vec![Vec::new()],
             })
             .collect();
+        if let Some(positions) = positions.as_deref_mut() {
+            for (column, cell) in wrapped.iter().enumerate() {
+                cell_lines(positions, lines.len(), index, column, &[], cell);
+            }
+        }
         let height = wrapped
             .iter()
             .map(Vec::len)
@@ -1269,6 +1338,14 @@ pub fn render_block(block: &MdBlock, cols: usize) -> Vec<MdLine> {
     render_block_head(block, cols, usize::MAX)
 }
 
+/// Like [`render_block`], also tracking the source cells for readers that
+/// need to restore a position across a change of table layout.
+pub fn render_block_with_cells(block: &MdBlock, cols: usize) -> (Vec<MdLine>, Vec<TableCellLine>) {
+    let mut cells = Vec::new();
+    let lines = render_block_inner(block, cols, usize::MAX, Some(&mut cells));
+    (lines, cells)
+}
+
 /// [`render_block`]'s first `max_rows` rows, and the same rows it would give: nothing past
 /// them is wrapped.
 ///
@@ -1276,6 +1353,15 @@ pub fn render_block(block: &MdBlock, cols: usize) -> Vec<MdLine> {
 /// at a few rows, and one block can be the whole of a 100KB entry, so wrapping all of it only
 /// to keep four rows costs the whole entry on every resize step.
 pub fn render_block_head(block: &MdBlock, cols: usize, max_rows: usize) -> Vec<MdLine> {
+    render_block_inner(block, cols, max_rows, None)
+}
+
+fn render_block_inner(
+    block: &MdBlock,
+    cols: usize,
+    max_rows: usize,
+    positions: Option<&mut Vec<TableCellLine>>,
+) -> Vec<MdLine> {
     if max_rows == 0 {
         return Vec::new();
     }
@@ -1286,7 +1372,7 @@ pub fn render_block_head(block: &MdBlock, cols: usize, max_rows: usize) -> Vec<M
     }
     let body_width = cols.saturating_sub(block.prefix.width()).max(1);
     let bodies = match &block.table {
-        Some(table) => render_table(table, body_width, max_rows),
+        Some(table) => render_table(table, body_width, max_rows, positions),
         None if block.hard_wrap => hard_wrap_head(&block.chars, body_width, max_rows),
         None => word_wrap_head(&block.chars, body_width, max_rows),
     };

@@ -308,6 +308,27 @@ fn a_table_too_narrow_for_its_columns_falls_back_to_records() {
     }
 }
 
+#[test]
+fn table_cell_positions_exclude_labels_gaps_and_padding() {
+    let blocks = parse("> |A|Long label|C|\n> |-|-|-|\n> |x|first|y|\n> ||界界界界HERE|z|");
+    let block = &blocks[0];
+    for width in [10, 14] {
+        let (lines, cells) = render_block_with_cells(block, width);
+        assert_eq!(lines, render_block(block, width));
+        let here = cells
+            .iter()
+            .find(|cell| lines[cell.line].text.contains("HERE"))
+            .unwrap();
+        assert_eq!((here.row, here.column, here.offset), (2, 1, 4));
+        let first = cells
+            .iter()
+            .find(|cell| cell.row == 2 && cell.column == 1)
+            .unwrap();
+        assert_eq!(first.offset, 0);
+        assert!(lines[first.line].text.contains("界界"));
+    }
+}
+
 /// A table inside a quote carries the bar on every row of it, and one inside a list item
 /// takes that item's bullet once rather than leaving an empty marker above itself.
 #[test]

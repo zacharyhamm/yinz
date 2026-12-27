@@ -206,6 +206,11 @@ impl Find {
     }
 }
 
+pub(super) struct BlockStart {
+    line: usize,
+    cells: Vec<md::TableCellLine>,
+}
+
 // Keep block boundaries alongside the cached rows. Match md::wrap spacing,
 // with compact blocks inside folded sections. Separators get their own anchor.
 pub(super) fn wrap_blocks(
@@ -213,19 +218,28 @@ pub(super) fn wrap_blocks(
     width: usize,
     compact: bool,
     lines: &mut Vec<MdLine>,
-    starts: &mut Vec<usize>,
+    starts: &mut Vec<BlockStart>,
 ) {
-    if blocks.is_empty() {
-        starts.push(lines.len());
+    fn blank(lines: &mut Vec<MdLine>, starts: &mut Vec<BlockStart>) {
+        starts.push(BlockStart {
+            line: lines.len(),
+            cells: vec![],
+        });
         lines.push(MdLine::blank());
+    }
+    if blocks.is_empty() {
+        blank(lines, starts);
     }
     for (i, block) in blocks.iter().enumerate() {
         if !compact && i > 0 && !(blocks[i - 1].compact && block.compact) {
-            starts.push(lines.len());
-            lines.push(MdLine::blank());
+            blank(lines, starts);
         }
-        starts.push(lines.len());
-        lines.extend(md::render_block(block, width));
+        let (wrapped, cells) = md::render_block_with_cells(block, width);
+        starts.push(BlockStart {
+            line: lines.len(),
+            cells,
+        });
+        lines.extend(wrapped);
     }
 }
 
@@ -234,7 +248,12 @@ pub(super) fn wrap_blocks(
 // and the dim prefixes and borders the Markdown renderer adds.
 struct Passage {
     block: usize,
-    characters: usize,
+    position: PositionInBlock,
+}
+
+enum PositionInBlock {
+    Text(usize),
+    Cell(md::TableCellLine),
 }
 
 impl Passage {
@@ -247,31 +266,64 @@ impl Passage {
             .max(1)
     }
 
-    fn at(lines: &[MdLine], starts: &[usize], offset: usize) -> Self {
+    fn at(lines: &[MdLine], starts: &[BlockStart], offset: usize) -> Self {
         let block = starts
-            .partition_point(|start| *start <= offset)
+            .partition_point(|start| start.line <= offset)
             .saturating_sub(1);
-        let first = starts.get(block).copied().unwrap_or(0);
-        Self {
-            block,
-            characters: lines
+        let first = starts.get(block).map_or(0, |start| start.line);
+        // Anchor the leftmost cell with content on this band of a grid.
+        // A separator or a wrapped label belongs to the following value.
+        let cell = starts.get(block).and_then(|start| {
+            start
+                .cells
                 .iter()
-                .take(offset)
-                .skip(first)
-                .map(Self::length)
-                .sum(),
-        }
+                .filter(|cell| first + cell.line >= offset)
+                .min_by_key(|cell| (cell.line, cell.column))
+        });
+        let position = if let Some(cell) = cell {
+            PositionInBlock::Cell(*cell)
+        } else {
+            PositionInBlock::Text(
+                lines
+                    .iter()
+                    .take(offset)
+                    .skip(first)
+                    .map(Self::length)
+                    .sum(),
+            )
+        };
+        Self { block, position }
     }
 
-    fn row(mut self, lines: &[MdLine], starts: &[usize]) -> usize {
-        let start = starts.get(self.block).copied().unwrap_or(0);
-        let end = starts.get(self.block + 1).copied().unwrap_or(lines.len());
-        for (row, line) in lines.iter().enumerate().take(end).skip(start) {
+    fn row(self, lines: &[MdLine], starts: &[BlockStart]) -> usize {
+        let Some(start) = starts.get(self.block) else {
+            return 0;
+        };
+        let mut characters = match self.position {
+            PositionInBlock::Cell(saved) => {
+                // The standalone header disappears in the labelled layout.
+                return start.line
+                    + start
+                        .cells
+                        .iter()
+                        .rfind(|cell| {
+                            cell.row == saved.row
+                                && cell.column == saved.column
+                                && cell.offset <= saved.offset
+                        })
+                        .map_or(0, |cell| cell.line);
+            },
+            PositionInBlock::Text(count) => count,
+        };
+        let end = starts
+            .get(self.block + 1)
+            .map_or(lines.len(), |next| next.line);
+        for (row, line) in lines.iter().enumerate().take(end).skip(start.line) {
             let len = Self::length(line);
-            if self.characters < len {
+            if characters < len {
                 return row;
             }
-            self.characters -= len;
+            characters -= len;
         }
         end.saturating_sub(1)
     }

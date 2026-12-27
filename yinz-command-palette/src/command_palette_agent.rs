@@ -16,11 +16,13 @@ mod timeline;
 mod prompt;
 use prompt::PromptLayout;
 
+const OFFLINE: &str = "Offline · Retrying";
+
 struct Document {
     blocks: Vec<MdBlock>,
     width: Option<usize>,
     lines: Vec<MdLine>,
-    blocks_at: Vec<usize>,
+    blocks_at: Vec<reader::BlockStart>,
 }
 impl Document {
     fn markdown(text: &str) -> Self {
@@ -87,7 +89,7 @@ struct Reader {
     fold: usize,
     width: Option<usize>,
     lines: Vec<MdLine>,
-    blocks_at: Vec<usize>,
+    blocks_at: Vec<reader::BlockStart>,
     starts: Vec<usize>,
     raw: bool,
     other_offset: usize,
@@ -805,7 +807,7 @@ impl AgentView {
         let padding = padding(inner);
         let width = inner.saturating_sub(padding * 2);
         let reader = self.reader.is_some();
-        let footer = usize::from(height >= 5);
+        let footer = usize::from(has_footer(height));
         let search_rows = usize::from(!reader && height >= 4);
         // Never type into a hidden composer, even when the window shrinks.
         let show_prompt = !reader && (height >= 5 || (height > 0 && self.focus == Focus::Prompt));
@@ -861,7 +863,21 @@ impl AgentView {
                 .saturating_sub(plan.message_rows)
                 .min(plan.height / 2)
         };
-        agent_header(&self.header, plan.width, budget, full, self.hook_flash)
+        // Without a divider, reserve space on the identity row for the
+        // warning before fitting the provider and right-aligned pane ID.
+        let prefix = if self.target_lost && plan.separator == 0 {
+            format!("{OFFLINE} · ")
+        } else {
+            String::new()
+        };
+        agent_header(
+            &self.header,
+            plan.width,
+            budget,
+            full,
+            self.hook_flash,
+            &prefix,
+        )
     }
 
     /// Whether the header row `layout` would draw first starts with the hook flash marker.
@@ -961,6 +977,9 @@ impl AgentView {
                 false,
             );
         } else if let Some(header) = header {
+            if self.target_lost && separator == 0 && header.lines.is_empty() {
+                layout.title = format!(" {OFFLINE} ·{}", layout.title);
+            }
             for line in header.lines {
                 add(&mut layout, line, None, false);
             }
@@ -1093,6 +1112,11 @@ impl AgentView {
         }
         for (mut line, hit) in lines.into_iter().skip(self.offset).take(page) {
             let selected = matches!(hit, Some(Hit::Event(i)) if i == self.selected && self.focus == Focus::Messages);
+            // A single timeline row has neither a border title nor a header.
+            if self.target_lost && border == 0 && layout.lines.is_empty() {
+                line = line.prepend(&format!("{OFFLINE} · "), MdStyle::default());
+                line = clipped(&line, width.saturating_sub(usize::from(hit.is_some())));
+            }
             if hit.is_some() {
                 line = line.prepend(if selected { "┃" } else { " " }, MdStyle::default());
             }
@@ -1180,6 +1204,11 @@ impl AgentView {
         self.action_covered &= !layout.widgets.iter().any(|widget| widget.focused);
         layout
     }
+}
+
+/// Read errors can stay on screen only when the agent reserves a footer row.
+pub(super) fn has_footer(inner_rows: usize) -> bool {
+    inner_rows >= 5
 }
 
 /// The blank columns beside the contents of an agent page with `inner` cells inside its border.
@@ -1274,6 +1303,7 @@ fn agent_header(
     budget: usize,
     full: bool,
     hook_flash: bool,
+    identity_prefix: &str,
 ) -> HeaderLayout {
     let now = agent_proto::agents::now_ms().max(0) as u64;
     let quota = header
@@ -1300,14 +1330,24 @@ fn agent_header(
     };
     let identity = live
         .as_ref()
-        .map(|p| p.lines(left_width, 1).remove(0))
+        .map(|p| {
+            p.lines(left_width.saturating_sub(identity_prefix.width()), 1)
+                .remove(0)
+        })
         .unwrap_or_else(|| {
             MdLine::plain(if header.status.is_empty() {
                 "Agent · —".into()
             } else {
                 header.status.clone()
             })
-        });
+        })
+        .prepend(
+            identity_prefix,
+            MdStyle {
+                bold: true,
+                ..Default::default()
+            },
+        );
     let activity = live
         .as_ref()
         .map(|p| p.activity.as_str())

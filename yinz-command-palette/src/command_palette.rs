@@ -3029,7 +3029,10 @@ impl CommandPalette {
             rows,
         };
         let input_y = rect.y + border;
-        let has_footer = rows >= 5;
+        let has_footer = match self.frame.mode {
+            PaletteMode::Agent(_) => agent::has_footer(rows.saturating_sub(2 * border)),
+            _ => rows >= 5,
+        };
         let last = (rect.y + rows).saturating_sub(border + 1);
         // A list can be a single row, which must stay in view when its action fails. A long
         // message gets rows of its own below it, and covers rows only where there are none.

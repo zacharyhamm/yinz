@@ -163,17 +163,21 @@ impl AgentView {
     }
 
     pub(super) fn timeline_rule(&self, width: usize) -> MdLine {
-        let Some(event) = self.events.get(self.selected) else {
+        let event = self.events.get(self.selected);
+        if self.target_lost && (event.is_none() || width < "Offline".width()) {
+            return dim(fit(&format!("{OFFLINE} "), width, '─'));
+        }
+        let Some(event) = event else {
             return dim("─".repeat(width));
         };
         let count = self.events.len();
         let position = format!("{}/{count}", self.selected + 1);
         let mut parts = vec![];
-        if self.searching {
-            parts.push("Results");
-        } else if self.target_lost {
+        if self.target_lost {
             parts.push("Offline");
             parts.push("Retrying");
+        } else if self.searching {
+            parts.push("Results");
         } else if self.header.live.is_some() && self.header.pinned {
             parts.push("Paused");
             if self
