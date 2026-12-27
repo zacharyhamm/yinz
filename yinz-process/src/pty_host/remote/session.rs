@@ -224,13 +224,14 @@ impl Holder {
 /// Being given the pane is not yet having it: the link can fail before the session hears of it, and
 /// a session that has no place for the pane gives it back. The owner before must then still get it
 /// by itself, so it is replaced only once the new one has been heard from.
-#[derive(Default)]
-struct Owners {
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct Owners {
     known: Vec<Owner>,
     /// The one that was given the pane last. An older session names none.
     latest: Option<String>,
 }
 
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 struct Owner {
     id: String,
     /// Another owner has been heard from since.
@@ -358,7 +359,7 @@ impl PaneSession {
         let ring =
             OutputRing::recovered(REPLAY_CAPACITY, &attached.buffered, attached.dropped_bytes);
         let since = attached.orphaned_since.unwrap_or_else(Instant::now);
-        Self::with_output(
+        let mut session = Self::with_output(
             token,
             argv,
             attached.handle,
@@ -366,7 +367,9 @@ impl PaneSession {
             attached.child_pid,
             ring,
             Some(since),
-        )
+        );
+        session.owners = Mutex::new(attached.owners.unwrap_or_default());
+        session
     }
 
     fn with_output(
@@ -468,6 +471,7 @@ impl PaneSession {
         if let Ok(mut slot) = self.wire.lock() {
             *slot = WireState::Attached(wire, holder);
         }
+        self.report_session();
         generation
     }
 
@@ -536,10 +540,13 @@ impl PaneSession {
     /// possibly before what the session had already sent is read.
     pub fn settle_owner(&self, generation: u64) {
         // Locked, so that nobody claims the pane in between.
-        if let Ok(_slot) = self.wire.lock()
+        if let Ok(slot) = self.wire.lock()
             && !self.is_superseded(generation)
+            && self.owners().is_contested()
         {
             self.owners().settle();
+            drop(slot);
+            self.report_session();
         }
     }
 
@@ -705,11 +712,18 @@ impl PaneSession {
 
     /// Serialize reports before sampling the wire, so a late disconnect cannot undo a resume.
     fn report_session(&self) {
-        if let Ok(mut handle) = self.handle.lock()
-            && let Err(e) = handle.broker_session(self.is_attached())
-        {
+        let Ok(mut handle) = self.handle.lock() else {
+            return;
+        };
+        let Ok(slot) = self.wire.lock() else {
+            return;
+        };
+        let attached = slot.generation().is_some();
+        let owners = self.owners().clone();
+        drop(slot);
+        if let Err(e) = handle.broker_session(attached, owners) {
             log::warn!(
-                "could not update the orphan clock for pane {}: {e:#}",
+                "could not update the supervisor for pane {}: {e:#}",
                 self.token
             );
         }
@@ -811,8 +825,12 @@ impl PaneSession {
         self.git_probe.lock().ok().and_then(|p| p.clone())
     }
 
-    pub(super) fn take_resolved_theme(&self) -> Option<yinz_types::agent::theme::AgentThemeLaunch> {
-        self.handle.try_lock().ok()?.take_resolved_launch()
+    pub(super) fn theme_replies(&self) -> Arc<Mutex<crate::pty_host::ThemeReplies>> {
+        self.handle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .resolved_theme
+            .clone()
     }
 
     pub fn retain_agent_theme(

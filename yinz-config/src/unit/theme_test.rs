@@ -819,6 +819,23 @@ mod broken_files {
     }
 
     #[test]
+    fn resetting_a_theme_definition_checks_the_selection_after_all_drop_ins() {
+        let dir = config_dir(&[
+            ("config.kdl", br#"theme "mine""#),
+            ("themes/mine.kdl", UNCLOSED.as_bytes()),
+            ("config.d/yinz-managed.kdl", renamed("mine").as_bytes()),
+        ]);
+        let read = || Disk::read(None, Some(dir.path()), &ConfigSearch::empty()).unwrap();
+        let reset = [vec!["themes".into(), "mine".into()]];
+        let error = read().preview(&[], &reset).unwrap_err();
+        assert!(error.contains("themes/mine.kdl"), "{error}");
+        std::fs::write(dir.path().join("config.d/zz.kdl"), r#"theme "default""#).unwrap();
+        let (_, saved, _) = read().preview(&[], &reset).unwrap();
+        assert_eq!(saved.options.theme.as_deref(), Some("default"));
+        assert!(saved.themes.get_theme("mine").is_none());
+    }
+
+    #[test]
     fn a_managed_save_ignores_wrong_contents_of_an_unselected_file() {
         for contents in [
             UNCLOSED.as_bytes(),

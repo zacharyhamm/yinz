@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use yinz_types::agent::theme::{AgentThemeLaunch, DetectedAgentTheme};
+use yinz_types::agent::theme::DetectedAgentTheme;
 
 type ResolvedTheme = Arc<Mutex<super::ThemeReplies>>;
 use std::time::{Duration, Instant};
@@ -28,6 +28,7 @@ use super::protocol::{
     self, read_msg, write_msg, AttachRefusal, HostStatus, HostToServerMsg, ServerToHostMsg,
     SpawnFailureKind, WireTermios, WireWinsize, CONTROL_FD, PROTOCOL_VERSION,
 };
+use super::remote::session::Owners;
 use super::PTY_HOST_FLAG;
 
 pub use yinz_process_api::{
@@ -159,7 +160,7 @@ pub struct SpawnedHost {
 /// The server's end of one supervisor. Dropping it does **not** kill the pane —
 /// that is the whole point. Only `terminate()` does.
 pub struct PtyHostHandle {
-    resolved_theme: ResolvedTheme,
+    pub(super) resolved_theme: ResolvedTheme,
     pub child_pid: ProcessId,
     pub host_id: SupervisorId,
     pub host_pid: ProcessId,
@@ -207,11 +208,7 @@ impl PtyHostHandle {
         self.resolved_theme.lock().ok()?.take()
     }
 
-    pub(super) fn take_resolved_launch(&self) -> Option<AgentThemeLaunch> {
-        self.resolved_theme.lock().ok()?.take_launch()
-    }
-
-    pub(super) fn broker_session(&mut self, attached: bool) -> Result<()> {
+    pub(super) fn broker_session(&mut self, attached: bool, owners: Owners) -> Result<()> {
         if !self.tracks_orphans {
             return Ok(());
         }
@@ -220,7 +217,10 @@ impl PtyHostHandle {
             .context("bound broker session update")?;
         write_msg(
             &mut self.control,
-            &ServerToHostMsg::BrokerSession { attached },
+            &ServerToHostMsg::BrokerSession {
+                attached,
+                owners: Some(owners),
+            },
         )
         .context("report remote session ownership to supervisor")
     }
@@ -560,6 +560,7 @@ pub struct AttachParams<'a> {
 /// A supervisor that has handed its pty over to us, but whose lifecycle messages
 /// nobody is listening to yet. The attach-side mirror of `PendingHost`.
 pub struct PendingAttach {
+    owners: Option<Owners>,
     orphaned_since: Option<Instant>,
     control: Option<UnixStream>,
     reader_stream: Option<UnixStream>,
@@ -606,6 +607,7 @@ impl PendingAttach {
             released.clone(),
         );
         AttachedHost {
+            owners: self.owners.take(),
             orphaned_since: self.orphaned_since,
             handle: PtyHostHandle {
                 resolved_theme,
@@ -643,6 +645,7 @@ impl Drop for PendingAttach {
 }
 
 pub struct AttachedHost {
+    pub(super) owners: Option<Owners>,
     pub(super) orphaned_since: Option<Instant>,
     pub handle: PtyHostHandle,
     pub master: OwnedFd,
@@ -836,6 +839,7 @@ fn attach_on(params: &AttachParams<'_>, control: UnixStream) -> Result<PendingAt
         buffered_base64,
         dropped_bytes,
         orphaned_for,
+        owners,
         ..
     } = reply
     else {
@@ -869,6 +873,7 @@ fn attach_on(params: &AttachParams<'_>, control: UnixStream) -> Result<PendingAt
         .context("failed to clone the control channel")?;
 
     Ok(PendingAttach {
+        owners,
         orphaned_since,
         control: Some(control),
         reader_stream: Some(reader_stream),

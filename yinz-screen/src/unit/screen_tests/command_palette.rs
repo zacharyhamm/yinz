@@ -9335,7 +9335,7 @@ fn agent_info_usage_and_prompt_are_scoped_to_the_selected_agent() {
             }
         };
         assert!(
-            matches!(&prompt_request.action, AgentAction::Prompt { pane_id, session_id, submission_id, target_session: None } if *pane_id == pane && session_id.as_deref() == conversation && !submission_id.is_empty())
+            matches!(&prompt_request.action, AgentAction::Prompt { pane_id, session_id, submission_id, peer: None } if *pane_id == pane && session_id.as_deref() == conversation && !submission_id.is_empty())
         );
         assert_eq!(prompt_request.values, vec!["continue\nwith tests"]);
         // The oversized paste would drop the constraints and replay "Proceed" + Enter.
@@ -10141,6 +10141,163 @@ fn reuse_peer_socket(screen: &mut Screen, published: bool) {
     screen
         .update_session_infos(peers, Default::default())
         .unwrap();
+}
+
+#[test]
+fn peer_prompt_follows_the_verified_instance_on_submit_and_retry_or_keeps_the_draft() {
+    use yinz_bus::command_palette::{AgentAction, Instruction};
+
+    for case in ["rename", "duplicate", "legacy", "malformed", "replaced"] {
+        let mut screen = screen_with_peer_agents();
+        let peers = &mut screen.core.peer_sessions_cache;
+        for socket in ["older", "newer"] {
+            let peer = peers.get_mut(socket).unwrap();
+            let pane = peer.panes.panes.values_mut().flatten().next().unwrap();
+            pane.process.agent.as_mut().unwrap().session_id = Some("same-conversation".into());
+        }
+        let instance = peers["older"].web_peer_instance.clone().unwrap();
+        match case {
+            "duplicate" => {
+                peers.get_mut("newer").unwrap().web_peer_instance = Some(instance.clone())
+            },
+            "legacy" => peers.get_mut("older").unwrap().web_peer_instance = None,
+            "malformed" => {
+                peers.get_mut("older").unwrap().web_peer_instance = Some("invalid".into())
+            },
+            _ => {},
+        }
+        let (tx, rx) = channels::unbounded();
+        screen.core.bus.senders.to_plugin = Some(SenderWithContext::new(tx));
+        screen.open_agents(CLIENT);
+        select_older_peer(&mut screen);
+        palette_key(&mut screen, BareKey::Enter);
+        palette_key(&mut screen, BareKey::Char('p'));
+        screen.command_palette_handles_input(&None, b"private draft", false, CLIENT);
+        if case == "rename" {
+            reuse_peer_socket(&mut screen, false);
+        } else if case == "replaced" {
+            screen
+                .core
+                .peer_sessions_cache
+                .get_mut("older")
+                .unwrap()
+                .web_peer_instance = Some(uuid::Uuid::new_v4().to_string());
+        }
+        let prompt = || {
+            rx.try_iter()
+                .find_map(|(instruction, _)| match instruction {
+                    PluginInstruction::PaletteAgent(request)
+                        if matches!(request.action, AgentAction::Prompt { .. }) =>
+                    {
+                        Some(request)
+                    },
+                    _ => None,
+                })
+        };
+        palette_key(&mut screen, BareKey::Enter);
+        if case != "rename" {
+            assert!(prompt().is_none(), "{case}");
+            assert_eq!(
+                screen.palette.command_palettes[&CLIENT]
+                    .widget()
+                    .agent_prompt_text()
+                    .as_deref(),
+                Some("private draft"),
+                "{case}"
+            );
+            continue;
+        }
+        let mut previous = None;
+        for socket in ["renamed", "again"] {
+            let request = prompt().expect("expected a peer prompt");
+            let AgentAction::Prompt {
+                pane_id,
+                session_id,
+                peer: Some(peer),
+                submission_id,
+            } = request.action
+            else {
+                panic!("missing peer guard")
+            };
+            assert_eq!(request.values, ["private draft"]);
+            assert_eq!(pane_id, PaneId::Terminal(TerminalId::new(1)));
+            assert_eq!(session_id.as_deref(), Some("same-conversation"));
+            assert_eq!(peer.socket.as_str(), socket);
+            assert_eq!(peer.instance, instance);
+            assert_eq!(peer.kind, "codex");
+            if let Some(original) = previous.replace(submission_id.clone()) {
+                assert_eq!(submission_id, original);
+                break;
+            }
+            screen.plugin_palette_instruction(Instruction::AgentReply {
+                client: CLIENT,
+                opening: request.opening,
+                step: request.step,
+                reply: Err("Prompt outcome unknown".into()),
+            });
+            let mut peers = screen.core.peer_sessions_cache.clone();
+            let original = peers.remove("renamed").unwrap();
+            peers.insert("again".into(), original);
+            screen
+                .update_session_infos(peers, Default::default())
+                .unwrap();
+            palette_key(&mut screen, BareKey::Enter);
+        }
+    }
+}
+
+#[test]
+fn peer_history_refresh_keeps_project_and_branch_in_details() {
+    use yinz_bus::command_palette::{AgentLabels, Instruction};
+    let mut screen = screen_with_peer_agents();
+    let renders = screen_wired_to_server(&mut screen);
+    let (tx, rx) = channels::unbounded();
+    screen.core.bus.senders.to_plugin = Some(SenderWithContext::new(tx));
+    let (tx, ticks) = channels::unbounded();
+    screen.core.bus.senders.to_screen = Some(SenderWithContext::new(tx));
+    screen.open_agents(CLIENT);
+    let request = take_agent_labels(&rx);
+    let labels = request
+        .sources
+        .into_iter()
+        .map(|source| {
+            (
+                source.id,
+                AgentLabels {
+                    project: "yinz".into(),
+                    branch: "topic".into(),
+                    ..Default::default()
+                },
+            )
+        })
+        .collect();
+    screen.plugin_palette_instruction(Instruction::AgentLabels {
+        client: CLIENT,
+        opening: request.opening,
+        revision: request.revision,
+        labels: Ok(labels),
+    });
+    select_older_peer(&mut screen);
+    palette_key(&mut screen, BareKey::Enter);
+    loop {
+        let (instruction, _) = ticks
+            .recv_timeout(yinz_test_support::default_timeout())
+            .unwrap();
+        if let ScreenInstruction::CommandPalette(tick @ Instruction::HistoryTick { .. }) =
+            instruction
+        {
+            screen.plugin_palette_instruction(tick);
+            break;
+        }
+    }
+    let details = palette_text_position(&mut screen, CLIENT, "Details");
+    screen.handle_mouse_event(MouseEvent::new_left_press_event(details), CLIENT);
+    let mut grid = grid_for_render_snapshot(SIZE);
+    let frame = render_frame_into(&mut screen, &renders, CLIENT, &mut grid);
+    assert!(
+        frame.contains("project: yinz") && frame.contains("branch: topic"),
+        "{frame}"
+    );
 }
 
 #[test]

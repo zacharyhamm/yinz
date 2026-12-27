@@ -750,6 +750,7 @@ fn attach_reports_replay_loss_in_the_pane_and_keeps_retained_output() {
                     status: a_status(),
                     buffered_base64: protocol::encode_buffered(retained),
                     dropped_bytes,
+                    owners: None,
                     orphaned_for: None,
                 },
             )

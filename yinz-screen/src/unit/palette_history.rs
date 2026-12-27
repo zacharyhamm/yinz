@@ -79,7 +79,7 @@ fn retained_prompt_identity_changes_with_target_but_survives_metadata_and_run_di
         search_return: None,
         read_error: None,
     };
-    let session = "one".into();
+    let targets = |browser: &Browser| [browser.live.clone().unwrap()];
     let values = vec!["continue".into()];
     let id = |action| {
         let AgentAction::Prompt { submission_id, .. } = action else {
@@ -87,7 +87,7 @@ fn retained_prompt_identity_changes_with_target_but_survives_metadata_and_run_di
         };
         submission_id
     };
-    let original = id(browser.prompt_action(&session, &values).unwrap());
+    let original = id(browser.prompt_action(&targets(&browser), &values).unwrap());
     // A search from a worker must not reuse the parent's submission.
     browser.search_return = Some(HistoryAction::Conversation {
         id: "codex:provider-session".into(),
@@ -95,14 +95,14 @@ fn retained_prompt_identity_changes_with_target_but_survives_metadata_and_run_di
         before: None,
         after_revision: None,
     });
-    assert!(browser.prompt_action(&session, &values).is_none());
+    assert!(browser.prompt_action(&targets(&browser), &values).is_err());
     browser.search_return = None;
     let live = browser.live.as_mut().unwrap();
     let agent = live.pane.process.agent.as_mut().unwrap();
     agent.state = AgentState::Busy;
     agent.run_id = Some("recorded-run".into());
     assert_eq!(
-        id(browser.prompt_action(&session, &values).unwrap()),
+        id(browser.prompt_action(&targets(&browser), &values).unwrap()),
         original
     );
     let mut previous = original;
@@ -120,24 +120,24 @@ fn retained_prompt_identity_changes_with_target_but_survives_metadata_and_run_di
             },
             _ => live.pane.process.agent.as_mut().unwrap().kind = "claude".into(),
         }
-        let changed = browser.prompt_action(&session, &values).unwrap();
+        let changed = browser.prompt_action(&targets(&browser), &values).unwrap();
         assert!(
-            matches!(&changed, AgentAction::Prompt { target_session: Some(peer), .. } if peer.as_str() == "peer")
+            matches!(&changed, AgentAction::Prompt { peer: Some(peer), .. } if peer.socket.as_str() == "peer")
         );
         assert_ne!(id(changed.clone()), previous);
         assert_eq!(
-            id(browser.prompt_action(&session, &values).unwrap()),
+            id(browser.prompt_action(&targets(&browser), &values).unwrap()),
             id(changed.clone())
         );
         previous = id(changed);
     }
     let live = browser.live.as_mut().unwrap();
     live.peer_socket = Some("renamed".into());
-    let renamed = browser.prompt_action(&session, &values).unwrap();
+    let renamed = browser.prompt_action(&targets(&browser), &values).unwrap();
     assert!(
-        matches!(&renamed, AgentAction::Prompt { target_session: Some(peer), .. } if peer.as_str() == "renamed")
+        matches!(&renamed, AgentAction::Prompt { peer: Some(peer), .. } if peer.socket.as_str() == "renamed")
     );
-    assert_ne!(id(renamed), previous);
+    assert_eq!(id(renamed), previous);
 }
 
 #[test]

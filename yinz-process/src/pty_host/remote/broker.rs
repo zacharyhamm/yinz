@@ -1058,6 +1058,7 @@ pub struct Probed {
 /// Pushing means a disconnected pane reports stale-but-plausible data instead of
 /// stalling the thread that drives every other pane.
 pub(super) fn start_status_pump(session: Arc<PaneSession>) -> Result<()> {
+    let replies = session.theme_replies();
     thread::Builder::new()
         .name("remote-pane-status".to_owned())
         .spawn(move || {
@@ -1077,7 +1078,10 @@ pub(super) fn start_status_pump(session: Arc<PaneSession>) -> Result<()> {
                     .unwrap_or(session.child_pid)
                     .get();
                 let full_scan = std::time::Instant::now() >= next_scan;
-                let reply = session.take_resolved_theme();
+                // Replay owns the wire until attachment. Leave replies queued through a takeover.
+                let reply = session
+                    .wire()
+                    .and_then(|_| replies.lock().ok()?.0.front().cloned());
                 if !full_scan && reply.is_none() && !detector.needs_poll(pid) {
                     continue;
                 }
@@ -1133,11 +1137,22 @@ pub(super) fn start_status_pump(session: Arc<PaneSession>) -> Result<()> {
                 if reply.is_none() && last.as_ref() == Some(&probe) {
                     continue;
                 }
-                if let Some((wire, generation)) = session.wire_and_generation()
-                    && send(&wire, &probe.clone().into_report(reply)).is_err()
-                {
-                    session.detach_if(generation);
-                    continue;
+                if let Some((wire, generation)) = session.wire_and_generation() {
+                    let report = probe.clone().into_report(reply);
+                    if send(&wire, &report).is_err() {
+                        session.detach_if(generation);
+                        continue;
+                    }
+                    if let BrokerToServerMsg::StatusReport {
+                        resolved_theme: Some(sent),
+                        ..
+                    } = report
+                        && let Ok(mut queued) = replies.lock()
+                        && session.is_held_by(generation)
+                        && queued.0.front() == Some(&sent)
+                    {
+                        queued.take_launch();
+                    }
                 }
                 if probe.child_group_terminated && session.child_exit().is_some() {
                     return;

@@ -266,7 +266,7 @@ pub(crate) fn execute(
         Prompt {
             pane_id,
             session_id,
-            target_session,
+            peer,
             submission_id,
         } => {
             let prompt = request
@@ -280,27 +280,37 @@ pub(crate) fn execute(
             let session_id = session_id.as_ref().filter(|id| !id.is_empty()).ok_or(
                 "Agent has no conversation ID; refresh agent info before sending a prompt",
             )?;
-            let prompt_request = yinz_types::agent::control::AgentRequest::Prompt {
-                pane_id: *pane_id,
-                expected_session_id: Some(session_id.clone()),
-                submission_id: Some(submission_id.clone()),
-                preserve_draft: false,
-                prompt: prompt.clone(),
-                wait: false,
-                timeout_ms: 30_000,
-                accept_steered: true,
-            };
-            let response = if let Some(session) = target_session {
+            use yinz_types::agent::control::{AgentRequest as ControlRequest, WebAgentAction};
+            let response = if let Some(peer) = peer {
                 prompt_peer(
                     senders
                         .context()
                         .map_err(|error| format!("{error:#}"))?
                         .paths
                         .socket_dir(),
-                    session,
-                    prompt_request,
+                    &peer.socket,
+                    ControlRequest::WebPeerGuarded {
+                        expected_instance: peer.instance.clone(),
+                        pane_id: *pane_id,
+                        expected_kind: peer.kind.clone(),
+                        expected_session_id: session_id.clone(),
+                        action: WebAgentAction::Prompt {
+                            text: prompt.clone(),
+                            submission_id: submission_id.clone(),
+                        },
+                    },
                 )?
             } else {
+                let prompt_request = ControlRequest::Prompt {
+                    pane_id: *pane_id,
+                    expected_session_id: Some(session_id.clone()),
+                    submission_id: Some(submission_id.clone()),
+                    preserve_draft: false,
+                    prompt: prompt.clone(),
+                    wait: false,
+                    timeout_ms: 30_000,
+                    accept_steered: true,
+                };
                 agent_control::control_agent(prompt_request, request.client, senders, data)
             };
             return Ok(AgentReply::Prompted(response));

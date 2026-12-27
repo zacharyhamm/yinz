@@ -3280,13 +3280,20 @@ fn palette_prompt_rejects_unpinned_conversations_before_local_or_peer_dispatch()
         ..Default::default()
     };
     for session_id in [None, Some(String::new())] {
-        for target_session in [None, Some("unavailable-palette-peer".into())] {
+        for peer in [
+            None,
+            Some(yinz_bus::command_palette::PromptPeer {
+                socket: "unavailable-palette-peer".into(),
+                kind: "codex".into(),
+                instance: uuid::Uuid::new_v4().to_string(),
+            }),
+        ] {
             let mut request = request(
                 temp.path(),
                 AgentAction::Prompt {
                     pane_id: PaneId::Terminal(TerminalId::new(9)),
                     session_id: session_id.clone(),
-                    target_session,
+                    peer,
                     submission_id: "palette-retry".into(),
                 },
             );
@@ -3310,7 +3317,7 @@ fn palette_prompt_routes_guarded_text_without_launching_an_agent() {
         AgentAction::Prompt {
             pane_id: target,
             session_id: Some("expected-session".into()),
-            target_session: None,
+            peer: None,
             submission_id: "palette-retry".into(),
         },
     );
@@ -3351,18 +3358,38 @@ fn palette_prompt_peer_uses_owning_session_socket_and_submission_identity() {
         .to_path_buf()
         .join(&name);
     let listener = yinz_ipc::consts::ipc_bind(&socket).unwrap();
-    let request = ControlRequest::Prompt {
-        pane_id: PaneId::Terminal(TerminalId::new(7)),
-        expected_session_id: Some("peer-agent".into()),
-        submission_id: Some("peer-retry".into()),
-        preserve_draft: false,
-        prompt: "continue".into(),
-        wait: false,
-        timeout_ms: 30_000,
-        accept_steered: false,
+    let (temp, data) = repository();
+    let senders = ThreadSenders {
+        context: Some(crate::test_env::test_context()),
+        ..Default::default()
     };
+    let pane_id = PaneId::Terminal(TerminalId::new(7));
+    let instance = uuid::Uuid::new_v4().to_string();
+    let mut request = request(
+        temp.path(),
+        AgentAction::Prompt {
+            pane_id,
+            session_id: Some("peer-agent".into()),
+            submission_id: "peer-retry".into(),
+            peer: Some(yinz_bus::command_palette::PromptPeer {
+                socket: name.into(),
+                instance: instance.clone(),
+                kind: "codex".into(),
+            }),
+        },
+    );
+    request.values = vec!["continue".into()];
     thread::scope(|scope| {
-        let expected = request.clone();
+        let expected = ControlRequest::WebPeerGuarded {
+            pane_id,
+            expected_instance: instance,
+            expected_kind: "codex".into(),
+            expected_session_id: "peer-agent".into(),
+            action: yinz_types::agent::control::WebAgentAction::Prompt {
+                text: "continue".into(),
+                submission_id: "peer-retry".into(),
+            },
+        };
         scope.spawn(move || {
             let connection = listener.accept().unwrap();
             let mut sender = IpcSenderWithContext::<ServerToClientMsg>::new(connection);
@@ -3372,16 +3399,8 @@ fn palette_prompt_peer_uses_owning_session_socket_and_submission_identity() {
             sender.send_server_msg(ServerToClientMsg::AgentControl(AgentResponse::new(AgentOutcome::Ok))).unwrap();
             assert!(matches!(receiver.recv_client_msg(), IpcRecv::Msg(ClientToServerMsg::ClientExited, _)));
         });
-        assert_eq!(
-            prompt_peer(
-                crate::test_env::test_paths().socket_dir(),
-                &name.into(),
-                request
-            )
-            .unwrap()
-            .outcome,
-            AgentOutcome::Ok
-        );
+        assert!(matches!(execute(&request, &senders, &data).unwrap(),
+            AgentReply::Prompted(response) if response.outcome == AgentOutcome::Ok));
     });
     if socket.exists() {
         fs::remove_file(socket).unwrap();

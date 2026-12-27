@@ -7,7 +7,7 @@ use crate::ui::prompt_picker;
 use std::collections::{BTreeMap, HashMap};
 use yinz_bus::command_palette::{
     query::{AgentQuery, ARCHIVE_FIELDS, LIVE_FIELDS},
-    AgentAction, HistoryAction, HistoryHeader, HistoryReply, HistoryRow, Instruction,
+    AgentAction, HistoryAction, HistoryHeader, HistoryReply, HistoryRow, Instruction, PromptPeer,
 };
 use yinz_runtime::errors::prelude::*;
 use yinz_types::{
@@ -316,7 +316,7 @@ impl HistoryCache {
 
 struct PromptSubmission {
     live: LiveAgent,
-    action: AgentAction,
+    submission_id: String,
     values: Vec<String>,
 }
 
@@ -325,35 +325,69 @@ impl Browser {
         worker_for(self.search_return.as_ref().unwrap_or(&self.action))
     }
 
-    fn prompt_action(&mut self, session: &SessionName, values: &[String]) -> Option<AgentAction> {
+    fn prompt_action(
+        &mut self,
+        targets: &[LiveAgent],
+        values: &[String],
+    ) -> Result<AgentAction, &'static str> {
+        use yinz_types::agent::control::{valid_web_identity, valid_web_peer_instance};
+        const LOST: &str = "Agent disappeared or changed identity. Draft kept.";
+        const UNVERIFIED: &str = "Cannot verify the peer session. Draft kept.";
         if self.worker().is_some() {
-            return None;
+            return Err("Cannot prompt a worker. Draft kept.");
         }
-        let live = self.live.as_ref()?;
-        if let Some(prompt) = &self.prompt
-            && prompt.live.same(live)
-            && prompt.live.owner() == live.owner()
-            && prompt.values == values
-        {
-            return Some(prompt.action.clone());
+        let original = self.live.as_ref().ok_or(LOST)?;
+        let mut matches = targets.iter().filter(|current| original.same(current));
+        let live = matches.next().ok_or(LOST)?;
+        if matches.next().is_some() {
+            return Err(UNVERIFIED);
         }
-        let action = AgentAction::Prompt {
-            pane_id: live.pane.id,
-            session_id: live
-                .pane
-                .process
-                .agent
-                .as_ref()
-                .and_then(|a| a.session_id.clone()),
-            target_session: (live.owner() != session).then(|| live.owner().clone()),
-            submission_id: uuid::Uuid::new_v4().to_string(),
+        let agent = live.pane.process.agent.as_ref().ok_or(LOST)?;
+        let session_id = agent
+            .session_id
+            .as_deref()
+            .filter(|id| !id.is_empty())
+            .ok_or(
+                "Agent has no conversation ID. Draft kept. Choose Focus to copy before leaving.",
+            )?;
+        let peer = if live.current_session {
+            None
+        } else {
+            let instance = live
+                .peer_instance
+                .as_deref()
+                .filter(|id| valid_web_peer_instance(id))
+                .ok_or(UNVERIFIED)?;
+            if !valid_web_identity(&agent.kind) || !valid_web_identity(session_id) {
+                return Err(UNVERIFIED);
+            }
+            Some(PromptPeer {
+                socket: live.peer_socket.clone().ok_or(UNVERIFIED)?,
+                instance: instance.to_owned(),
+                kind: agent.kind.clone(),
+            })
         };
-        self.prompt = Some(PromptSubmission {
-            live: live.clone(),
-            action: action.clone(),
-            values: values.to_vec(),
-        });
-        Some(action)
+        // A retry follows the instance to its current socket, keeping the original submission ID.
+        let submission_id = match &self.prompt {
+            Some(prompt) if prompt.live.same(live) && prompt.values == values => {
+                prompt.submission_id.clone()
+            },
+            _ => {
+                let submission_id = uuid::Uuid::new_v4().to_string();
+                self.prompt = Some(PromptSubmission {
+                    live: live.clone(),
+                    submission_id: submission_id.clone(),
+                    values: values.to_vec(),
+                });
+                submission_id
+            },
+        };
+        Ok(AgentAction::Prompt {
+            pane_id: live.pane.id,
+            session_id: Some(session_id.to_owned()),
+            peer,
+            submission_id,
+        })
     }
 
     pub(super) fn clear_prompt(&mut self) {
@@ -1166,7 +1200,7 @@ impl Screen {
             return;
         };
         if let Some(mut current) = live.into_iter().find(|a| old.same(a)) {
-            if let Some(labels) = state.agents.labels.get(&current.id()) {
+            if let Some(labels) = state.agents.labels.get(&current.palette_id()) {
                 current.apply_labels(labels);
             }
             if current.run() != old.run()
@@ -1321,34 +1355,13 @@ impl Screen {
         let Some(browser) = state.agents.browsers.get_mut(&state.widget.view()) else {
             return;
         };
-        let Some(live) = browser
-            .live
-            .as_ref()
-            .filter(|live| targets.iter().any(|current| live.same(current)))
-        else {
-            state
-                .widget
-                .set_error("Agent disappeared or changed identity. Draft kept.".into());
-            return;
-        };
-        if live
-            .pane
-            .process
-            .agent
-            .as_ref()
-            .and_then(|agent| agent.session_id.as_deref())
-            .is_none_or(str::is_empty)
-        {
-            state.widget.set_error(
-                "Agent has no conversation ID. Draft kept. Choose Focus to copy before leaving."
-                    .into(),
-            );
-            return;
-        }
-        if let Some(action) = browser.prompt_action(&self.core.session_name, values) {
-            // A background history request may still be pending while composing.
-            state.agents.cancel();
-            self.request_palette_agent(client, action, values.to_vec());
+        match browser.prompt_action(&targets, values) {
+            Ok(action) => {
+                // A background history request may still be pending while composing.
+                state.agents.cancel();
+                self.request_palette_agent(client, action, values.to_vec());
+            },
+            Err(message) => state.widget.set_error(message.into()),
         }
     }
 

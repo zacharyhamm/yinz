@@ -342,6 +342,7 @@ fn host_statuses(tc: &hegel::TestCase) -> HostStatus {
 fn server_to_host_msgs(tc: &hegel::TestCase) -> ServerToHostMsg {
     match tc.draw(generators::integers::<u8>().max_value(6)) {
         6 => ServerToHostMsg::BrokerSession {
+            owners: None,
             attached: tc.draw(generators::booleans()),
         },
         0 => ServerToHostMsg::Hello {
@@ -395,6 +396,7 @@ fn host_to_server_msgs(tc: &hegel::TestCase) -> HostToServerMsg {
             cmd: tc.draw(run_commands()),
             status: tc.draw(host_statuses()),
             buffered_base64: protocol::encode_buffered(&tc.draw(generators::binary().max_size(64))),
+            owners: None,
             orphaned_for: Some(std::time::Duration::from_secs(123)),
             dropped_bytes: tc.draw(generators::integers::<u64>()),
         },
@@ -792,6 +794,7 @@ fn a_full_ring_fits_in_one_frame() {
         },
         buffered_base64: protocol::encode_buffered(&full_ring),
         dropped_bytes: u64::MAX,
+        owners: None,
         orphaned_for: None,
     };
 

@@ -1615,7 +1615,7 @@ impl Disk {
                             .map_err(|e| WriteFailure::input("read", theme_dir, e))?
                             .path();
                         if path.extension().and_then(|v| v.to_str()) == Some("kdl") {
-                            let source = match read(&path) {
+                            let source = match ConfigRead::Checked.reader()(&path) {
                                 Ok(source) => source,
                                 Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
                                     "// not UTF-8 text".to_owned()
@@ -1696,8 +1696,23 @@ impl Disk {
                 .map_err(|e| WriteFailure::config("layout", &self.overlay, e))
             },
         }?;
-        crate::config::preload_themes_with(&mut config, None, config_dir, mode)
-            .map_err(|e| disk_failure(mode, "themes", &self.overlay, e))?;
+        // Inspection and unrelated saves must still work while a selection needs repair.
+        let edits_themes = patches
+            .iter()
+            .map(|patch| &patch.path)
+            .chain(reset)
+            .any(|path| {
+                matches!(
+                    path.first().map(String::as_str),
+                    Some("theme" | "theme_dark" | "theme_light" | "theme_dir" | "themes")
+                )
+            });
+        if edits_themes {
+            crate::config::select_themes(&mut config, None, config_dir, mode).map(|_| ())
+        } else {
+            crate::config::preload_themes_with(&mut config, None, config_dir, mode)
+        }
+        .map_err(|e| disk_failure(mode, "themes", &self.overlay, e))?;
         Ok((fragment, config, underlay))
     }
 

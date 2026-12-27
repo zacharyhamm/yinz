@@ -195,6 +195,8 @@ struct PaletteFrame {
     selected: usize,
     selected_status: Option<usize>,
     selection_explicit: bool,
+    /// The highlighted entry last painted for the user.
+    drawn: Option<String>,
     /// The query when the held row disappeared. Wait for a choice or a query edit.
     selection_required: Option<String>,
     browsing: bool,
@@ -239,8 +241,6 @@ struct SourceRows {
     status_ids: std::collections::BTreeSet<String>,
     /// The query the rows on screen answer.
     answered: Option<String>,
-    /// The highlighted entry last painted for the user.
-    drawn: Option<String>,
     /// The highlight moved by itself from a status row to a destination that is not painted yet.
     await_draw: bool,
     /// An action finished after the provider read these rows, so they can hold what it removed.
@@ -1002,14 +1002,14 @@ impl CommandPalette {
             .matches
             .get(frame.selected)
             .map(|i| frame.entries[*i].id.as_str())?;
-        let seen = match &frame.source {
-            Some(source) => {
-                source.answered.as_deref() == Some(self.query())
-                    && source.drawn.as_deref() == Some(id)
-                    && !source.status_ids.contains(id)
-            },
-            None => false,
-        };
+        let seen = frame.drawn.as_deref() == Some(id)
+            && match &frame.source {
+                Some(source) => {
+                    source.answered.as_deref() == Some(self.query())
+                        && !source.status_ids.contains(id)
+                },
+                None => id.starts_with(PEER_AGENT_PREFIX),
+            };
         (frame.selection_explicit || seen).then_some(id)
     }
 
@@ -1019,14 +1019,15 @@ impl CommandPalette {
             return;
         };
         let selected = self.frame.selected;
-        if let Some(source) = &mut self.frame.source
-            && layout
-                .result_rows
-                .iter()
-                .any(|row| matches!(row, ResultRow::Entry(index, 0) if *index == selected))
+        if layout
+            .result_rows
+            .iter()
+            .any(|row| matches!(row, ResultRow::Entry(index, 0) if *index == selected))
         {
-            source.drawn = Some(id);
-            source.await_draw = false;
+            self.frame.drawn = Some(id);
+            if let Some(source) = &mut self.frame.source {
+                source.await_draw = false;
+            }
         }
     }
 
@@ -1626,6 +1627,7 @@ impl CommandPalette {
             selected,
         ));
         self.frame.picker = Some(kind);
+        self.frame.drawn = None;
         self.frame.selection_required = None;
         self.frame.selection_explicit = false;
         self.frame.selected = 0;
@@ -1861,6 +1863,7 @@ impl CommandPalette {
             self.frame.selection_required = None;
             self.frame.input = input;
             self.frame.picker = picker;
+            self.frame.drawn = None;
             self.frame.top_entry = None;
             self.rematch();
             let selected = selected.and_then(|id| {
@@ -2142,6 +2145,7 @@ impl CommandPalette {
     }
 
     fn rematch_query(&mut self) {
+        self.frame.drawn = None;
         self.frame.top_entry = None;
         if self.is_root() {
             self.frame.browsing = false;

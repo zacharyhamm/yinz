@@ -1844,6 +1844,53 @@ fn nested_warp_pickers_restore_search_selection_and_hide_destinations_at_root() 
 }
 
 #[test]
+fn replacing_a_drawn_peer_search_hit_requires_a_new_choice() {
+    let peer = |id| {
+        entry(
+            &format!("{PEER_AGENT_PREFIX}{id}"),
+            "review agent",
+            EntryKind::Agent,
+        )
+    };
+    let enter = || KeyWithModifier::new(BareKey::Enter);
+    for picker in [false, true] {
+        let mut palette = CommandPalette::default();
+        if picker {
+            palette.open_picker(EntryKind::Agent);
+        }
+        palette.set_agent_metadata(BTreeMap::from([
+            (peer("old").id, BTreeMap::new()),
+            (peer("new").id, BTreeMap::new()),
+        ]));
+        palette.set_entries(vec![peer("old")]);
+        palette.insert_text("review");
+        let layout = palette.layout(Viewport {
+            cols: 90,
+            rows: 24,
+            ..Default::default()
+        });
+        palette.mark_drawn(&layout);
+        assert_eq!(palette.held_id(), Some(peer("old").id.as_str()));
+        palette.set_entries(vec![peer("new")]);
+        assert!(palette.selected_entry().is_none());
+        assert_eq!(palette.handle_key(enter()), Outcome::None);
+        assert_eq!(
+            palette.handle_key(enter().with_ctrl_modifier()),
+            Outcome::None
+        );
+        if picker {
+            key(&mut palette, BareKey::Down);
+        } else {
+            palette.insert_text(" a");
+        }
+        assert_eq!(
+            palette.handle_key(enter()),
+            Outcome::Activate(peer("new").id)
+        );
+    }
+}
+
+#[test]
 fn live_agent_filters_refresh_selection_and_control_enter() {
     let mut palette = CommandPalette {
         frame: PaletteFrame {

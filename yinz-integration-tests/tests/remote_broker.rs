@@ -14,7 +14,7 @@ use yinz_server::pty_host::client;
 use yinz_server::pty_host::remote::broker::broker_socket_path;
 use yinz_server::pty_host::remote::protocol::{
     read_frame, write_control, write_input, BrokerToServerMsg, Frame, RemotePaneEntry,
-    ServerToBrokerMsg, REMOTE_PROTOCOL_VERSION,
+    ResumeRefusal, ServerToBrokerMsg, REMOTE_PROTOCOL_VERSION,
 };
 use yinz_server::pty_host::remote::session::ORPHAN_TIMEOUT_ENV;
 use yinz_types::input::command::RunCommand;
@@ -158,19 +158,24 @@ impl Pane {
 
     /// Come back to the pane as the client does. Returns how much output is lost.
     fn resume(&self, machine: &Machine) -> (Self, u64) {
+        self.resume_as(machine, "test").unwrap()
+    }
+
+    fn resume_as(&self, machine: &Machine, owner: &str) -> Result<(Self, u64), ResumeRefusal> {
         let mut pane = Self::connect(&machine.broker_socket());
         pane.token.clone_from(&self.token);
         let resume = ServerToBrokerMsg::Resume {
             pane_token: self.token.clone(),
             received: self.received,
-            owner: Some("test".to_owned()),
+            owner: Some(owner.to_owned()),
         };
         write_control(&mut pane.socket, &resume).unwrap();
         match pane.message() {
             BrokerToServerMsg::Resumed { dropped, .. } => {
                 pane.received = self.received + dropped;
-                (pane, dropped)
+                Ok((pane, dropped))
             },
+            BrokerToServerMsg::ResumeRefused { kind, .. } => Err(kind),
             other => panic!("{other:?}"),
         }
     }
@@ -237,6 +242,41 @@ fn panes_go_on_under_a_new_broker_after_theirs_is_killed() {
         again.read_until("got:again.");
         write_control(&mut again.socket, &ServerToBrokerMsg::Terminate).unwrap();
         wait_for("the pane to end", || !is_alive(*pid));
+    }
+}
+
+#[test]
+fn broker_recovery_preserves_confirmed_and_tentative_adoptions() {
+    for confirmed in [true, false] {
+        let mut machine = Machine::new("600");
+        let mut original = Pane::open(&machine, ECHO);
+        original.pid();
+        write_control(&mut original.socket, &ServerToBrokerMsg::Release).unwrap();
+        while !matches!(original.message(), BrokerToServerMsg::Released) {}
+        let (mut adopter, _) = original.resume_as(&machine, "adopter").unwrap();
+        assert!(matches!(adopter.message(), BrokerToServerMsg::Ping));
+        if confirmed {
+            write_control(&mut adopter.socket, &ServerToBrokerMsg::Pong).unwrap();
+            // A second frame proves that the broker has processed the confirmation.
+            adopter.type_line("confirmed");
+            adopter.read_until("got:confirmed.");
+        }
+        machine.kill_broker();
+        machine.start_broker();
+        let mut back = if confirmed {
+            assert!(matches!(
+                original.resume_as(&machine, "test"),
+                Err(ResumeRefusal::AdoptedElsewhere)
+            ));
+            adopter.resume_as(&machine, "adopter").unwrap().0
+        } else {
+            let (mut back, _) = original.resume(&machine);
+            assert!(matches!(back.message(), BrokerToServerMsg::Ping));
+            back
+        };
+        back.type_line("recovered");
+        back.read_until("got:recovered.");
+        write_control(&mut back.socket, &ServerToBrokerMsg::Terminate).unwrap();
     }
 }
 

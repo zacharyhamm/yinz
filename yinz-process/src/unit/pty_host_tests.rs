@@ -615,6 +615,7 @@ fn host_with_process_group(member_script: &str) -> (TestHost, PathBuf, GroupProc
         requested_themes: Default::default(),
         broker_pane: None,
         detached_at: None,
+        owners: None,
         orphan_timeout: std::time::Duration::from_secs(3600),
         previous_sessions: Some(vec![]),
         sockets: yinz_runtime::RuntimePaths::from_process()
@@ -1571,6 +1572,7 @@ fn detached_host() -> HostContext {
         requested_themes: Default::default(),
         broker_pane: None,
         detached_at: None,
+        owners: None,
         orphan_timeout: std::time::Duration::from_secs(3600),
         previous_sessions: Some(vec![]),
         sockets: yinz_runtime::RuntimePaths::from_process()

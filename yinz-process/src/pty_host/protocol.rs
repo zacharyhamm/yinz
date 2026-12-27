@@ -123,6 +123,8 @@ pub enum ServerToHostMsg {
     /// Only on a broker control channel whose supervisor advertises orphan tracking.
     BrokerSession {
         attached: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        owners: Option<super::remote::session::Owners>,
     },
     /// Change ownership labels without releasing the master or consuming output.
     /// Callers must first check `HostStatus::supports_relabel`.
@@ -246,6 +248,8 @@ pub enum HostToServerMsg {
         /// Age without a session. Presence also enables `BrokerSession` after takeover.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         orphaned_for: Option<std::time::Duration>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        owners: Option<super::remote::session::Owners>,
     },
     AttachRefused {
         reason: AttachRefusal,

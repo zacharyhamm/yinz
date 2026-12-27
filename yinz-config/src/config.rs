@@ -3206,7 +3206,7 @@ pub(crate) fn apply_themes_with(
     Ok(options)
 }
 
-fn select_themes(
+pub(crate) fn select_themes(
     config: &mut Config,
     cli_config_options: Option<Options>,
     config_dir: Option<PathBuf>,

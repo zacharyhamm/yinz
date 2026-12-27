@@ -174,6 +174,13 @@ pub struct AgentRequest {
 }
 
 #[derive(Clone, Debug)]
+pub struct PromptPeer {
+    pub socket: yinz_types::internal_ids::SessionName,
+    pub instance: String,
+    pub kind: String,
+}
+
+#[derive(Clone, Debug)]
 pub enum AgentAction {
     Usage {
         provider: String,
@@ -182,7 +189,7 @@ pub enum AgentAction {
     Prompt {
         pane_id: yinz_types::pane_id::PaneId,
         session_id: Option<String>,
-        target_session: Option<yinz_types::internal_ids::SessionName>,
+        peer: Option<PromptPeer>,
         submission_id: String,
     },
     History(HistoryAction),

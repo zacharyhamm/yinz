@@ -413,6 +413,7 @@ pub fn serve(mut control: UnixStream, config: ServeConfig) -> Result<()> {
         broker_pane,
         orphan_timeout,
         detached_at: None,
+        owners: None,
     };
 
     let (event_tx, event_rx) = mpsc::channel();
@@ -522,6 +523,7 @@ struct HostContext {
     orphan_timeout: Duration,
     /// A broker can hold the master without a session. Keep the age across broker deaths.
     detached_at: Option<Instant>,
+    owners: Option<super::remote::session::Owners>,
 }
 
 fn merge_theme_samples(target: &mut AgentThemeSnapshot, observed: &AgentThemeSnapshot) {
@@ -900,9 +902,16 @@ fn handle_server_msg(
                 .context("failed to answer Query")?;
             Ok(ControlOutcome::Continue)
         },
-        ServerToHostMsg::BrokerSession { attached } => {
+        ServerToHostMsg::BrokerSession { attached, owners } => {
             if ctx.broker_pane.is_some() {
-                ctx.detached_at = (!attached).then(Instant::now);
+                if attached {
+                    ctx.detached_at = None;
+                } else {
+                    ctx.detached_at.get_or_insert_with(Instant::now);
+                }
+                if owners.is_some() {
+                    ctx.owners = owners;
+                }
             }
             Ok(ControlOutcome::Continue)
         },
@@ -1370,6 +1379,11 @@ fn attach(
         status,
         buffered_base64: protocol::encode_buffered(ctx.ring.buf.make_contiguous()),
         dropped_bytes,
+        owners: if broker_pane == ctx.broker_pane {
+            ctx.owners.clone()
+        } else {
+            None
+        },
         orphaned_for: broker_pane
             .as_ref()
             .and(ctx.detached_at)
@@ -1399,6 +1413,9 @@ fn attach(
         None => terminal_id.to_string(),
     };
     ctx.state = State::Attached;
+    if ctx.broker_pane != broker_pane {
+        ctx.owners = None;
+    }
     ctx.broker_pane = broker_pane;
     if ctx.broker_pane.is_none() {
         ctx.detached_at = None;

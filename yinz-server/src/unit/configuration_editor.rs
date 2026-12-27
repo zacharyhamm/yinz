@@ -158,6 +158,38 @@ fn assert_stale_revision(session: &mut SessionMetaData, revision: String) {
         .contains("Reload"));
 }
 
+#[cfg(unix)]
+#[test]
+fn inspecting_either_theme_directory_refuses_a_fifo_without_waiting_for_a_writer() {
+    use std::os::unix::ffi::OsStrExt;
+    for folder in ["primary", "layout"] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for name in ["primary", "layout", "layouts"] {
+            std::fs::create_dir(root.join(name)).unwrap();
+        }
+        std::fs::write(
+            root.join("config.kdl"),
+            format!("theme_dir {:?}", root.join("primary")),
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("layouts/default.kdl"),
+            format!("layout {{ pane; }}\ntheme_dir {:?}", root.join("layout")),
+        )
+        .unwrap();
+        let path = root.join(folder).join("unused.kdl");
+        let name = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        let (session, _) = session(root);
+        let error = session.inspect_configuration(None).unwrap_err();
+        assert!(
+            error.contains(path.to_str().unwrap()) && error.contains("not a regular file"),
+            "{error}"
+        );
+    }
+}
+
 #[test]
 fn revision_tracks_layout_selected_by_theme_dependent_overlay() {
     let dir = tempfile::tempdir().unwrap();
@@ -2257,6 +2289,67 @@ fn theme_patch(name: &str) -> Patch {
             properties: Default::default(),
             children: vec![],
         }),
+    }
+}
+
+#[test]
+fn permanent_theme_resets_cannot_expose_a_broken_selection() {
+    for option in ["theme", "theme_dark", "theme_light"] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir(root.join("themes")).unwrap();
+        std::fs::write(root.join("themes/mine.kdl"), "themes { mine {").unwrap();
+        std::fs::write(root.join("config.kdl"), format!(r#"{option} "mine""#)).unwrap();
+        let (mut session, screen) = session(root);
+        let client = ClientId::new(1);
+        let base = Disk::read(None, Some(root), &yinz_runtime::ConfigSearch::empty())
+            .unwrap()
+            .preview(&[], &[])
+            .unwrap()
+            .1;
+        session
+            .session_configuration
+            .set_saved_configuration(base.clone());
+        session
+            .session_configuration
+            .set_client_runtime_configuration(client, base);
+        let save = |session: &mut SessionMetaData, patches| {
+            submit(session, Destination::Permanent, patches, vec![])
+        };
+        save(&mut session, vec![mouse(false)]).unwrap();
+        let choice = |name| {
+            let mut patch = theme_patch(name);
+            patch.path = vec![option.into()];
+            patch.node.as_mut().unwrap().name = option.into();
+            patch
+        };
+        save(&mut session, vec![choice("dracula")]).unwrap();
+        let managed = root.join("config.d/yinz-managed.kdl");
+        let bytes = std::fs::read(&managed).unwrap();
+        let before = session.configuration_revision().unwrap();
+        screen.try_iter().for_each(drop);
+        for (patches, reset) in [
+            (vec![], vec![vec![option.into()]]),
+            (vec![choice("mine")], vec![]),
+        ] {
+            let error = submit(&mut session, Destination::Permanent, patches, reset).unwrap_err();
+            assert!(error.contains("themes/mine.kdl"), "{option}: {error}");
+            assert_eq!(std::fs::read(&managed).unwrap(), bytes);
+            assert_eq!(session.configuration_revision().unwrap(), before);
+            assert!(screen.try_recv().is_err());
+        }
+        std::fs::write(root.join("themes/mine.kdl"), b"\xff").unwrap();
+        let error = submit(
+            &mut session,
+            Destination::Permanent,
+            vec![],
+            vec![vec![option.into()]],
+        )
+        .unwrap_err();
+        assert!(
+            error.contains("UTF-8") && error.contains("themes/mine.kdl"),
+            "{error}"
+        );
     }
 }
 

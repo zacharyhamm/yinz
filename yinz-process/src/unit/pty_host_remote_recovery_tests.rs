@@ -291,6 +291,78 @@ fn a_broker_picks_up_the_panes_of_the_one_before_it() {
     wait_for(|| client::socket_is_dead(&socket));
 }
 
+#[test]
+fn a_theme_resolved_during_replay_reaches_the_connection_that_finishes_it() {
+    use crate::pty_host::remote::session::ResumeStep;
+    use protocol::{read_msg, write_msg, HostToServerMsg, ServerToHostMsg};
+    use yinz_types::agent::theme::*;
+
+    for supersede in [false, true] {
+        let machine = Machine::new();
+        let socket = machine.abandoned(StartedBy::Broker(TOKEN), ECHO);
+        let registry = Arc::new(PaneRegistry::new());
+        machine.recovery().pick_up_panes(&registry);
+        let pane = registry.get(TOKEN).unwrap();
+        let claim = || {
+            let (socket, peer) = UnixStream::pair().unwrap();
+            peer.set_read_timeout(Some(yinz_test_support::default_timeout()))
+                .unwrap();
+            let wire = Arc::new(std::sync::Mutex::new(socket));
+            let generation = pane.try_begin_attach(&wire, Some("owner".into())).unwrap();
+            (wire, generation, peer)
+        };
+        let first = claim();
+        let report = |msg| {
+            let mut stream = UnixStream::connect(&socket).unwrap();
+            write_msg(&mut stream, &msg).unwrap();
+            assert!(matches!(
+                read_msg(&mut stream).unwrap(),
+                Some(HostToServerMsg::Status(_))
+            ));
+        };
+        let mut event = AgentThemeEvent {
+            version: EVENT_VERSION,
+            launch_id: "managed".into(),
+            snapshot: Some(AgentThemeSnapshot::pending("codex")),
+        };
+        report(ServerToHostMsg::AgentTheme(event.clone()));
+        pane.retain_agent_theme(event.clone()).unwrap();
+        event.snapshot.as_mut().unwrap().availability = Availability::Available;
+        report(ServerToHostMsg::ResolveAgentTheme(event.clone()));
+        let replies = pane.theme_replies();
+        let queued = || replies.lock().unwrap().get("managed").is_some();
+        wait_for(queued);
+        // Let a full status poll run while replay still owns the wire.
+        pane.request_git_probe(machine.root.path().display().to_string(), None);
+        wait_for(|| pane.git_probe().is_some());
+        assert!(queued());
+        let (wire, generation, mut peer) = if supersede { claim() } else { first };
+        let (bytes, dropped, _) = pane.begin_replay(0);
+        assert!(matches!(
+            pane.resume_step(dropped + bytes.len() as u64, &wire, generation),
+            ResumeStep::Attached
+        ));
+        loop {
+            let msg: BrokerToServerMsg = read_frame(&mut peer)
+                .unwrap()
+                .unwrap()
+                .decode_control()
+                .unwrap();
+            if let BrokerToServerMsg::StatusReport {
+                resolved_theme: Some(reply),
+                ..
+            } = msg
+            {
+                assert_eq!(reply.launch_id, event.launch_id);
+                assert_eq!(Some(reply.snapshot), event.snapshot);
+                break;
+            }
+        }
+        wait_for(|| !queued());
+        pane.terminate();
+    }
+}
+
 fn spawn_reply(machine: &Machine, script: &str) -> BrokerToServerMsg {
     let mut peer = Peer::connect(&machine.broker());
     let spawn = ServerToBrokerMsg::Spawn {
@@ -436,6 +508,7 @@ mod released {
                     status: status.clone(),
                     buffered_base64: protocol::encode_buffered(&buffered),
                     dropped_bytes: if transfers == 1 { 3 } else { 0 },
+                    owners: None,
                     orphaned_for: None,
                 };
                 write_msg(&mut stream, &reply).unwrap();
