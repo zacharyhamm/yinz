@@ -1,15 +1,17 @@
 //! Blocking native palette work. No Git operation or launch wait runs on screen.
 use super::agent_control;
 use super::agent_launch::{
-    available_worktrees, branch_exists, prepare_agent_with_plan, primary_worktree,
-    selected_worktree, spawn_agent_prepared, AgentSpawnError, PreparedAgent,
+    available_worktrees, branch_exists, host_checkout_path, prepare_agent_with_plan,
+    primary_worktree, selected_worktree, spawn_agent_prepared, AgentSpawnError, PreparedAgent,
 };
+use super::web_agents::CheckoutIdentity;
 use std::path::{Path, PathBuf};
 use std::sync::atomic;
 use std::time::Duration;
 use yinz_agent_runtime::launch::OfferedProvider;
 use yinz_bus::command_palette::{
-    AgentAction, AgentChoice, AgentProject, AgentReply, AgentRequest, Instruction, SavedProject,
+    AgentAction, AgentChoice, AgentProject, AgentReply, AgentRequest, AgentSpawn, HostDestination,
+    HostLaunch, Instruction, SavedProject,
 };
 use yinz_bus::pty::PtyInstruction;
 use yinz_bus::screen::ScreenInstruction;
@@ -208,24 +210,47 @@ fn project_root(
     project: &AgentProject,
     data: &DataAccess,
 ) -> Result<(PathBuf, Option<project_data::projects::Project>), String> {
-    match project {
-        AgentProject::Repository(root) => Ok((primary_worktree(root)?, None)),
-        AgentProject::Registered(name) => {
-            let registry = project_data::projects::from_rows(&agent_control::projects(data)?);
-            let project = registry
-                .get(name)
-                .ok_or("Project no longer exists. Select it again.")?;
-            Ok((PathBuf::from(&project.root), Some(project.clone())))
-        },
-    }
+    let registered = match project {
+        AgentProject::Repository(root) => return Ok((primary_worktree(root)?, None)),
+        AgentProject::Registered(name) => registered_project(name, data)?,
+        AgentProject::Saved(project) => validate_folder(project, data)?,
+    };
+    Ok((PathBuf::from(&registered.root), Some(registered)))
 }
 
-fn validate_folder(project: &SavedProject, data: &DataAccess) -> Result<(), String> {
-    let (root, _) = project_root(&AgentProject::Registered(project.name.clone()), data)?;
-    if !agent_control::Directory::project(&root).is_ok_and(|dir| dir.matches(project)) {
+fn registered_project(
+    name: &str,
+    data: &DataAccess,
+) -> Result<project_data::projects::Project, String> {
+    project_data::projects::from_rows(&agent_control::projects(data)?)
+        .get(name)
+        .cloned()
+        .ok_or_else(|| "Project no longer exists. Select it again.".into())
+}
+
+fn validate_folder(
+    project: &SavedProject,
+    data: &DataAccess,
+) -> Result<project_data::projects::Project, String> {
+    let registered = registered_project(&project.name, data)?;
+    if !agent_control::Directory::project(Path::new(&registered.root))
+        .is_ok_and(|dir| dir.matches(project))
+    {
         return Err("Project folder changed. Select it again.".into());
     }
-    Ok(())
+    Ok(registered)
+}
+
+fn is_project_folder(project: &project_data::projects::Project, root: &Path) -> bool {
+    // A custom provider can identify a folder without Git. A broken .git
+    // entry (including a dangling symlink) must still surface the Git error.
+    project.worktree_status.is_none()
+        && project.common_dir.is_none()
+        && root.is_dir()
+        && root
+            .join(".git")
+            .symlink_metadata()
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
 }
 
 fn project_path(path: &str, senders: &ThreadSenders) -> Result<PathBuf, String> {
@@ -331,8 +356,8 @@ pub(crate) fn execute(
             validate_folder(project, data)?;
             Ok(AgentReply::OpenTerminal(project.clone()))
         },
-        CreateProject | AdoptProject { .. } => {
-            let adopt = matches!(request.action, AdoptProject { .. });
+        CreateProject | AdoptProject(_) => {
+            let adopt = matches!(request.action, AdoptProject(_));
             let here = request
                 .source
                 .process
@@ -392,7 +417,8 @@ pub(crate) fn execute(
             };
             Ok(AgentReply::ProjectSaved(project))
         },
-        NewProject { kind } => {
+        NewProject(spawn) => {
+            let kind = &spawn.kind;
             if request.values.is_empty() {
                 return Ok(AgentReply::Form {
                     title: format!("Spawn {kind} agent in new project"),
@@ -409,36 +435,73 @@ pub(crate) fn execute(
             };
             let destination = project_path(destination, senders)?;
             let name = project_name(name, &destination)?.to_owned();
-            current_source(request, senders)?;
-            Ok(AgentReply::Launched(super::agent_launch::selected_control(
-                kind,
-                || {
-                    agent_control::control_agent(
-                        yinz_types::agent::control::AgentRequest::SpawnNewProject {
-                            name,
-                            destination,
-                            spec: AgentSpawnSpec {
-                                kind: Some(kind.clone()),
-                                ..Default::default()
-                            },
-                            placement: AgentPlacement::Automatic,
-                        },
-                        request.client,
+            if source.process.target.is_bubblewrap() {
+                let (root, parent) = agent_control::new_project_destination(&destination)?;
+                agent_control::check_new_directory(&root)?;
+                return Ok(confirm_host(
+                    spawn,
+                    format!("Create project {name} at {}", root.display()),
+                    HostDestination::NewProject {
+                        name,
+                        destination,
+                        resolved: root,
+                        parent: parent.into_handle(),
+                    },
+                ));
+            }
+            launch_new_project(request, senders, data, spawn, name, destination, None)
+        },
+        LaunchOnHost(launch) => {
+            let spawn = &launch.spawn;
+            match &launch.destination {
+                HostDestination::NewProject {
+                    name,
+                    destination,
+                    resolved,
+                    parent,
+                } => {
+                    let (root, current) = agent_control::new_project_destination(destination)?;
+                    if root != *resolved || !current.matches_handle(parent) {
+                        return Err(DESTINATION_CHANGED.into());
+                    }
+                    agent_control::check_new_directory(&root)?;
+                    launch_new_project(
+                        request,
                         senders,
                         data,
+                        spawn,
+                        name.clone(),
+                        root,
+                        Some(current.identity()),
                     )
                 },
-            )))
+                HostDestination::Folder(project) => {
+                    launch_folder(request, senders, data, spawn, project)
+                },
+                HostDestination::Checkout {
+                    project,
+                    path,
+                    branch,
+                    ..
+                } => launch_checkout(
+                    request,
+                    senders,
+                    data,
+                    spawn,
+                    project,
+                    path.as_deref(),
+                    branch.clone(),
+                ),
+            }
         },
-        Start { kind, project } => {
+        Start { spawn, project } => {
             let registry = project_data::projects::from_rows(&agent_control::projects(data)?);
             let action = match project.as_ref().filter(|name| registry.contains_key(*name)) {
                 Some(name) => Worktrees {
-                    kind: kind.clone(),
-
+                    spawn: spawn.clone(),
                     project: AgentProject::Registered(name.clone()),
                 },
-                None => Projects { kind: kind.clone() },
+                None => Projects(spawn.clone()),
             };
             execute(
                 &AgentRequest {
@@ -449,27 +512,24 @@ pub(crate) fn execute(
                 data,
             )
         },
-        Projects { kind } => {
+        Projects(spawn) => {
             let registry = project_data::projects::from_rows(&agent_control::projects(data)?);
             let mut entries = vec![choice(
                 "Create new project…".into(),
                 String::new(),
-                NewProject { kind: kind.clone() },
+                NewProject(spawn.clone()),
             )];
             entries.push(choice(
                 "Adopt existing project…".into(),
                 "Remember an existing folder".into(),
-                AdoptProject {
-                    kind: Some(kind.clone()),
-                },
+                AdoptProject(Some(spawn.clone())),
             ));
             entries.extend(registry.values().map(|p| {
                 choice(
                     p.name.clone(),
                     p.root.clone(),
                     Worktrees {
-                        kind: kind.clone(),
-
+                        spawn: spawn.clone(),
                         project: AgentProject::Registered(p.name.clone()),
                     },
                 )
@@ -482,39 +542,39 @@ pub(crate) fn execute(
                     "Caller’s repository".into(),
                     root.display().to_string(),
                     Worktrees {
-                        kind: kind.clone(),
+                        spawn: spawn.clone(),
                         project: AgentProject::Repository(root),
                     },
                 ));
             }
             choices("Choose project".into(), entries)
         },
-        Worktrees { kind, project } => {
+        Worktrees { spawn, project } => {
             let (root, registered) = project_root(project, data)?;
             let worktrees = available_worktrees(&root);
             if worktrees.is_err()
                 && let Some(saved) = &registered
-                && !saved.is_checkout()
-                && root.is_dir()
-                && !root.join(".git").exists()
+                && is_project_folder(saved, &root)
             {
-                let directory = agent_control::Directory::project(&root)?;
+                let folder = match project {
+                    AgentProject::Saved(folder) => folder.clone(),
+                    _ => agent_control::Directory::project(&root)?.saved(saved.name.clone()),
+                };
                 return choices(
                     format!("{} · Project folder", saved.name),
                     vec![
                         choice(
-                            format!("Spawn {kind} agent"),
+                            format!("Spawn {} agent", spawn.kind),
                             saved.root.clone(),
                             ProjectFolder {
-                                kind: kind.clone(),
-                                project: directory.saved(saved.name.clone()),
-                                placement: AgentPlacement::Automatic,
+                                spawn: spawn.clone(),
+                                project: folder,
                             },
                         ),
                         choice(
                             "Change project…".into(),
                             String::new(),
-                            Projects { kind: kind.clone() },
+                            Projects(spawn.clone()),
                         ),
                     ],
                 );
@@ -526,8 +586,7 @@ pub(crate) fn execute(
                 "Create new worktree…".into(),
                 String::new(),
                 Checkout {
-                    kind: kind.clone(),
-
+                    spawn: spawn.clone(),
                     project: project.clone(),
                     path: None,
                 },
@@ -537,8 +596,7 @@ pub(crate) fn execute(
                     w.branch.unwrap_or_else(|| "Detached HEAD".into()),
                     w.path.display().to_string(),
                     Checkout {
-                        kind: kind.clone(),
-
+                        spawn: spawn.clone(),
                         project: project.clone(),
                         path: Some(w.path),
                     },
@@ -547,13 +605,12 @@ pub(crate) fn execute(
             entries.push(choice(
                 "Change project…".into(),
                 String::new(),
-                Projects { kind: kind.clone() },
+                Projects(spawn.clone()),
             ));
             choices(format!("{name} · Worktrees"), entries)
         },
         Checkout {
-            kind,
-
+            spawn,
             project,
             path,
         } => {
@@ -573,48 +630,27 @@ pub(crate) fn execute(
             } else {
                 None
             };
-            let resolve = || project_launch(kind, project, path.as_deref(), branch.clone(), data);
-            let (spec, selected) = resolve()?;
-            // A linked checkout can be replaced while its Git directory stays intact.
-            let directory = agent_control::Directory::project(&selected)?;
-            let original = super::web_agents::CheckoutIdentity::open(&selected)?;
-            launch(request, senders, data, spec, |spec, p| {
-                let (current, cwd) = resolve()?;
-                original.verify(&cwd)?;
-                if cwd != selected || !directory.is_current() {
-                    return Err("Selected checkout changed during pane reservation".into());
-                }
-                *spec = current;
-                prepare_agent_with_plan(
-                    &*agent_control::session_paths(senders)?,
-                    spec,
-                    cwd,
-                    None,
-                    data,
-                    &senders.session.current(),
-                    |spec| p.plan(spec),
-                )
-            })
+            launch_checkout(
+                request,
+                senders,
+                data,
+                spawn,
+                project,
+                path.as_deref(),
+                branch,
+            )
         },
-        Current { kind, .. } | ProjectFolder { kind, .. } => {
-            let (cwd, target) = if let ProjectFolder { project, .. } = &request.action {
-                (
-                    project.root.to_str().ok_or("Project path must be UTF-8")?,
-                    PaneTarget::Local,
-                )
-            } else {
-                (
-                    request
-                        .source
-                        .process
-                        .cwd
-                        .as_deref()
-                        .ok_or("Opening pane has no working directory")?,
-                    request.source.process.target.clone(),
-                )
-            };
+        ProjectFolder { spawn, project } => launch_folder(request, senders, data, spawn, project),
+        Current(spawn) => {
+            let cwd = request
+                .source
+                .process
+                .cwd
+                .as_deref()
+                .ok_or("Opening pane has no working directory")?;
+            let target = request.source.process.target.clone();
             let spec = AgentSpawnSpec {
-                kind: Some(kind.clone()),
+                kind: Some(spawn.kind.clone()),
                 allow_outside_worktree: Some(true),
                 ..Default::default()
             };
@@ -651,6 +687,233 @@ pub(crate) fn execute(
             })
         },
     }
+}
+
+const DESTINATION_CHANGED: &str = "Launch destination changed. Select it again";
+
+fn confirm_host(spawn: &AgentSpawn, action: String, destination: HostDestination) -> AgentReply {
+    AgentReply::ConfirmHost {
+        question: format!(
+            "Launch {} on the session host outside Bubblewrap? {action}.",
+            spawn.kind
+        ),
+        launch: Box::new(HostLaunch {
+            spawn: spawn.clone(),
+            destination,
+        }),
+    }
+}
+
+fn launch_new_project(
+    request: &AgentRequest,
+    senders: &ThreadSenders,
+    data: &DataAccess,
+    spawn: &AgentSpawn,
+    name: String,
+    destination: PathBuf,
+    parent: Option<yinz_types::agent::control::DirectoryIdentity>,
+) -> Result<AgentReply, String> {
+    current_source(request, senders)?;
+    Ok(AgentReply::Launched(super::agent_launch::selected_control(
+        &spawn.kind,
+        || {
+            agent_control::spawn_new_project(
+                name,
+                destination,
+                parent,
+                AgentSpawnSpec {
+                    kind: Some(spawn.kind.clone()),
+                    ..Default::default()
+                },
+                spawn.placement.clone(),
+                request.client,
+                senders,
+                data,
+            )
+        },
+    )))
+}
+
+/// An external worktree still belongs to its primary checkout. Inherit the
+/// sandbox so preparation rejects the path before starting the agent.
+fn inherits_bubblewrap(
+    target: &PaneTarget,
+    cwd: &Path,
+    folder: Option<&project_data::projects::Project>,
+) -> Result<bool, String> {
+    let Some(root) = target.bubblewrap_root() else {
+        return Ok(false);
+    };
+    let root = root
+        .canonicalize()
+        .map_err(|e| format!("Resolve Bubblewrap root: {e}"))?;
+    let primary = match primary_worktree(cwd) {
+        Ok(primary) => primary,
+        Err(_) if folder.is_some_and(|project| is_project_folder(project, cwd)) && cwd != root => {
+            return Ok(false);
+        },
+        Err(error) => return Err(error),
+    };
+    let primary = primary
+        .canonicalize()
+        .map_err(|e| format!("Resolve primary checkout: {e}"))?;
+    Ok(primary == root)
+}
+
+fn launch_folder(
+    request: &AgentRequest,
+    senders: &ThreadSenders,
+    data: &DataAccess,
+    spawn: &AgentSpawn,
+    project: &SavedProject,
+) -> Result<AgentReply, String> {
+    let target = &request.source.process.target;
+    let resolve = || {
+        let registered = validate_folder(project, data)?;
+        inherits_bubblewrap(target, &project.root, Some(&registered))
+    };
+    let bubblewrap = resolve()?;
+    if matches!(request.action, AgentAction::LaunchOnHost(_)) {
+        if bubblewrap {
+            return Err(DESTINATION_CHANGED.into());
+        }
+    } else if target.is_bubblewrap() && !bubblewrap {
+        return Ok(confirm_host(
+            spawn,
+            format!(
+                "Open project {} in {}",
+                project.name,
+                project.root.display()
+            ),
+            HostDestination::Folder(project.clone()),
+        ));
+    }
+    let spec = AgentSpawnSpec {
+        kind: Some(spawn.kind.clone()),
+        allow_outside_worktree: Some(true),
+        bubblewrap,
+        ..Default::default()
+    };
+    launch(request, senders, data, spec, |spec, provider| {
+        spec.bubblewrap = resolve()?;
+        if spec.bubblewrap != bubblewrap {
+            return Err(DESTINATION_CHANGED.into());
+        }
+        let paths = agent_control::session_paths(senders)?;
+        let prepared = if bubblewrap {
+            prepare_agent_with_plan(
+                &paths,
+                spec,
+                project.root.clone(),
+                None,
+                data,
+                &senders.session.current(),
+                |spec| provider.plan(spec),
+            )
+        } else {
+            existing_command(
+                &paths,
+                provider,
+                project.root.to_str().ok_or("Project path must be UTF-8")?,
+                PaneTarget::Local,
+            )
+        }?;
+        validate_folder(project, data)
+            .map_err(|error| AgentSpawnError::failed(error, Some(prepared.resources())))?;
+        Ok(prepared)
+    })
+}
+
+fn launch_checkout(
+    request: &AgentRequest,
+    senders: &ThreadSenders,
+    data: &DataAccess,
+    spawn: &AgentSpawn,
+    project: &AgentProject,
+    path: Option<&Path>,
+    branch: Option<String>,
+) -> Result<AgentReply, String> {
+    let target = &request.source.process.target;
+    let resolve = || {
+        let (mut spec, cwd) = project_launch(&spawn.kind, project, path, branch.clone(), data)?;
+        spec.bubblewrap = inherits_bubblewrap(target, &cwd, None)?;
+        Ok::<_, String>((spec, cwd))
+    };
+    let (spec, selected) = resolve()?;
+    // A linked checkout can be replaced while its Git directory stays intact.
+    let directory = agent_control::Directory::project(&selected)?;
+    let original = CheckoutIdentity::open(&selected)?;
+    let approved = if let AgentAction::LaunchOnHost(launch) = &request.action
+        && let HostDestination::Checkout {
+            directory: expected,
+            git_directory,
+            destination,
+            ..
+        } = &launch.destination
+    {
+        if spec.bubblewrap
+            || !directory.matches_handle(expected)
+            || !original.matches(git_directory)?
+            || host_checkout_path(&spec, &selected, data)? != *destination
+        {
+            return Err(DESTINATION_CHANGED.into());
+        }
+        Some(destination)
+    } else if target.is_bubblewrap() && !spec.bubblewrap {
+        let destination = host_checkout_path(&spec, &selected, data)?;
+        let action = match &branch {
+            Some(branch) => format!("Create worktree {branch} at {}", destination.display()),
+            None => format!("Open checkout {}", destination.display()),
+        };
+        return Ok(confirm_host(
+            spawn,
+            action,
+            HostDestination::Checkout {
+                project: project.clone(),
+                path: path.map(Path::to_owned),
+                branch,
+                directory: directory.into_handle(),
+                git_directory: original.into_handle(),
+                destination,
+            },
+        ));
+    } else {
+        None
+    };
+    launch(request, senders, data, spec, |spec, provider| {
+        let (current, cwd) = resolve()?;
+        original.verify(&cwd)?;
+        if cwd != selected || !directory.is_current() {
+            return Err("Selected checkout changed during pane reservation".into());
+        }
+        if current.bubblewrap != spec.bubblewrap {
+            return Err(DESTINATION_CHANGED.into());
+        }
+        if let Some(destination) = approved
+            && host_checkout_path(&current, &cwd, data)? != *destination
+        {
+            return Err(DESTINATION_CHANGED.into());
+        }
+        *spec = current;
+        let prepared = prepare_agent_with_plan(
+            &*agent_control::session_paths(senders)?,
+            spec,
+            cwd,
+            None,
+            data,
+            &senders.session.current(),
+            |spec| provider.plan(spec),
+        )?;
+        if let Some(destination) = approved
+            && prepared.cwd.canonicalize().as_ref().ok() != Some(destination)
+        {
+            return Err(AgentSpawnError::failed(
+                DESTINATION_CHANGED,
+                Some(prepared.resources()),
+            ));
+        }
+        Ok(prepared)
+    })
 }
 
 pub(super) fn project_launch(
@@ -755,14 +1018,7 @@ fn launch(
     } else {
         None
     };
-    let still_valid = || -> Result<(), String> {
-        current_source(request, senders)?;
-        if let AgentAction::ProjectFolder { project, .. } = &request.action {
-            validate_folder(project, data)?;
-        }
-        Ok(())
-    };
-    still_valid()?;
+    current_source(request, senders)?;
     let kind = spec.kind.as_deref().ok_or("Provider is unavailable")?;
     let provider = if matches!(
         request.action,
@@ -779,15 +1035,16 @@ fn launch(
     };
     let prepare = |spec: &mut AgentSpawnSpec| {
         let mut prepared = prepare(spec, &provider)?;
-        still_valid()
+        current_source(request, senders)
             .map_err(|error| AgentSpawnError::failed(error, Some(prepared.resources())))?;
         mark_agent_command(&mut prepared.command);
         Ok(prepared)
     };
     let placement = match &request.action {
-        AgentAction::Current { placement, .. } | AgentAction::ProjectFolder { placement, .. } => {
-            placement.clone()
-        },
+        AgentAction::LaunchOnHost(launch) => launch.spawn.placement.clone(),
+        AgentAction::Current(spawn)
+        | AgentAction::ProjectFolder { spawn, .. }
+        | AgentAction::Checkout { spawn, .. } => spawn.placement.clone(),
         _ => AgentPlacement::Automatic,
     };
     let response = match spawn_agent_prepared(

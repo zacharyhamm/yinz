@@ -1049,9 +1049,8 @@ fn command_palette_offers_saved_sessions_and_keeps_source_when_resurrection_fail
     source.quit();
 }
 
-#[test]
-fn command_palette_launches_agent_in_selected_worktree_and_focuses_it() {
-    let repository = tempfile::tempdir().unwrap();
+fn palette_project() -> tempfile::TempDir {
+    let repository = tempfile::tempdir_in(yinz_test_support::sandbox_fixture_parent()).unwrap();
     let root = repository.path().canonicalize().unwrap();
     for args in [
         vec!["init", "-b", "main"],
@@ -1096,6 +1095,13 @@ fn command_palette_launches_agent_in_selected_worktree_and_focuses_it() {
             &[agent_proto::projects::to_mutation(&project)],
         )
         .unwrap();
+    repository
+}
+
+#[test]
+fn command_palette_launches_agent_in_selected_worktree_and_focuses_it() {
+    let repository = palette_project();
+    let root = repository.path().canonicalize().unwrap();
     let mut yinz = TestRunner::new(TERMINAL_SIZE)
         .with_config("load_plugins clear-defaults=true {}\npane_animations false")
         .with_layout(LayoutInfo::Stringified(format!(
@@ -1140,28 +1146,134 @@ fn command_palette_launches_agent_in_selected_worktree_and_focuses_it() {
     yinz.quit();
 }
 
+fn assert_tab_groups(yinz: &yinz_integration_tests::TestSession, tabs_per_group: &[usize]) {
+    let (status, output) = yinz.run_cli_action_reporting(CliAction::ListTabGroups { json: true });
+    assert_eq!(status, 0, "{output}");
+    let groups: Vec<serde_json::Value> = serde_json::from_str(&output).unwrap();
+    let counts: Vec<_> = groups
+        .iter()
+        .map(|group| group["tab_ids"].as_array().unwrap().len())
+        .collect();
+    assert_eq!(counts, tabs_per_group, "{output}");
+    assert_eq!(groups.last().unwrap()["active"], true, "{output}");
+}
+
 #[test]
 fn command_palette_launches_agents_in_new_tabs_and_tab_groups() {
+    launch_agents_in_tabs(false);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn command_palette_sandbox_inherits_the_primary_environment_in_both_tab_destinations() {
+    launch_agents_in_tabs(true);
+}
+
+fn sandbox_layout(root: &std::path::Path) -> String {
+    // An implicit tab would also make this command the template for every new tab.
+    format!("layout {{ tab {{ pane command=\"sh\" cwd={root:?} bubblewrap={root:?}; }}; }}")
+}
+
+fn launch_agents_in_tabs(sandboxed: bool) {
+    use yinz_types::command::PaneTarget;
+    let repository = palette_project();
+    let project = repository.path().canonicalize().unwrap();
     let cwd = tempfile::tempdir().unwrap();
-    let root = cwd.path().canonicalize().unwrap();
+    let (layout, target) = if sandboxed {
+        let test_root = yinz_integration_tests::test_env::init();
+        yinz_test_support::write_warm_script(
+            &test_root.join("provider-bin/bwrap"),
+            "echo 'bubblewrap 0.10.0'",
+        );
+        let metadata = yinz_integration_tests::test_env::paths()
+            .xdg_data_dir()
+            .join("bubblewrap/environments")
+            .join(yinz_config::project_config::root_key(&project));
+        std::fs::create_dir_all(&metadata).unwrap();
+        std::fs::write(
+            metadata.join("accepted.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "root": project, "ready": true,
+                "declaration": {"mounts": [], "paths": [], "env": {}, "inherit": [],
+                    "seeds": [], "setup": [], "checks": []}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        (
+            sandbox_layout(&project),
+            PaneTarget::Bubblewrap {
+                root: project.clone(),
+            },
+        )
+    } else {
+        let root = cwd.path().canonicalize().unwrap();
+        (
+            format!("layout {{ pane cwd={root:?}; }}"),
+            PaneTarget::Local,
+        )
+    };
     let mut yinz = TestRunner::new(TERMINAL_SIZE)
         .with_config("load_plugins clear-defaults=true {}\npane_animations false")
-        .with_layout(LayoutInfo::Stringified(format!(
-            "layout {{ pane cwd={root:?}; }}"
-        )))
+        .with_layout(LayoutInfo::Stringified(layout))
         .start();
     let shell = yinz.expect_pty_spawn();
     shell.output(b"ORIGINAL SHELL\r\n");
     yinz.wait_until("shell ready", |s| s.contains("ORIGINAL SHELL"));
 
-    for (destination, marker, groups) in [
-        ("new tab", "FIRST AGENT", 1),
-        ("new tab group", "SECOND AGENT", 2),
+    let choose_project = |destination: &str| {
+        palette_query(&yinz, &format!("Spawn claude agent in {destination}…"));
+        yinz.wait_until("choose a project before opening a tab", |s| {
+            s.contains("Choose project") && s.contains("palette-project")
+        });
+        yinz.send_stdin(b"palette-project\r");
+        yinz.wait_until("choose or create a worktree", |s| {
+            s.contains("palette-project · Worktrees") && s.contains("palette-branch")
+        });
+    };
+    choose_project("new tab group");
+    yinz.send_stdin(&keys::ESC);
+    yinz.wait_until("back to the selected project", |s| {
+        s.contains("Choose project") && s.contains("› palette-project")
+    });
+    yinz.send_stdin(DO);
+    yinz.wait_until("cancelled before choosing a worktree", palette_closed);
+    assert_tab_groups(&yinz, &[1]);
+
+    for (destination, query, checkout, marker, groups) in [
+        (
+            "new tab",
+            "palette-branch",
+            project.join(".worktrees/palette"),
+            "FIRST AGENT",
+            &[2][..],
+        ),
+        (
+            "new tab group",
+            "new-topic",
+            project.join(".worktrees/new-topic"),
+            "SECOND AGENT",
+            &[2, 1][..],
+        ),
+        (
+            "new tab",
+            "main",
+            project.clone(),
+            "PRIMARY AGENT",
+            &[2, 2][..],
+        ),
     ] {
-        palette_query(&yinz, &format!("Spawn claude agent in {destination}"));
+        choose_project(destination);
+        yinz.send_stdin(query.as_bytes());
+        yinz.wait_until("worktree selection", |s| {
+            s.contains(&format!("› {query}")) || s.contains(&format!("› Create worktree ‘{query}’"))
+        });
+        yinz.send_stdin(&keys::ENTER);
+        yinz.wait_until("checkout launch accepted", palette_closed);
         let agent = yinz.expect_pty_spawn();
         let command = agent.run_command();
-        assert_eq!(command.cwd.as_ref(), Some(&root));
+        assert_eq!(command.cwd, Some(checkout));
+        assert_eq!(command.target, target);
         assert_eq!(
             yinz_types::agent::agent_kind_of(&command.command, &command.args).as_deref(),
             Some("claude")
@@ -1174,25 +1286,68 @@ fn command_palette_launches_agents_in_new_tabs_and_tab_groups() {
         agent.wait_for_stdin("new agent has focus", |bytes| {
             bytes.ends_with(b"agent-input")
         });
-        let (status, output) =
-            yinz.run_cli_action_reporting(CliAction::ListTabGroups { json: true });
-        assert_eq!(status, 0, "{output}");
-        let listed: Vec<serde_json::Value> = serde_json::from_str(&output).unwrap();
-        assert_eq!(listed.len(), groups, "{output}");
-        assert_eq!(
-            listed[0]["tab_ids"].as_array().unwrap().len(),
-            2,
-            "{output}"
-        );
-        assert_eq!(listed[groups - 1]["active"], true, "{output}");
-        if groups == 2 {
-            assert_eq!(
-                listed[1]["tab_ids"].as_array().unwrap().len(),
-                1,
-                "{output}"
-            );
+        assert_tab_groups(&yinz, groups);
+    }
+    yinz.quit();
+}
+
+#[test]
+fn command_palette_confirms_host_worktree_before_creating_a_tab_or_checkout() {
+    let repository = palette_project();
+    let checkout = repository
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join(".worktrees/host-branch");
+    let sandbox = tempfile::tempdir().unwrap();
+    let root = sandbox.path().canonicalize().unwrap();
+    let mut yinz = TestRunner::new(TERMINAL_SIZE)
+        .with_config("load_plugins clear-defaults=true {}\npane_animations false")
+        .with_layout(LayoutInfo::Stringified(sandbox_layout(&root)))
+        .start();
+    let shell = yinz.expect_pty_spawn();
+    shell.output(PROMPT);
+    yinz.wait_until("shell ready", |s| s.contains("$"));
+    palette_query(&yinz, "Spawn codex agent in new tab group…");
+    yinz.wait_until("host project offered", |s| s.contains("palette-project"));
+    yinz.send_stdin(b"palette-project\r");
+    yinz.wait_until("choose worktree", |s| {
+        s.contains("palette-project · Worktrees")
+    });
+    yinz.send_stdin(b"host-branch");
+    for cancel in [true, false] {
+        yinz.wait_until("worktree query", |s| {
+            s.contains("› Create worktree ‘host-branch’")
+        });
+        yinz.send_stdin(&keys::ENTER);
+        yinz.wait_until("explicit host confirmation", |s| {
+            s.contains("Cancel")
+                && s.contains("Launch on host")
+                && s.contains("Bubblewrap")
+                && s.contains("host-branch")
+                && s.contains("codex")
+        });
+        assert!(!checkout.exists());
+        yinz.assert_no_pty_spawn();
+        assert_tab_groups(&yinz, &[1]);
+        if cancel {
+            yinz.send_stdin(&keys::ENTER);
         }
     }
+    yinz.send_stdin(b"\x1b[B\r");
+    let agent = yinz.expect_pty_spawn();
+    let command = agent.run_command();
+    assert!(command.target.is_local());
+    assert_eq!(command.cwd.as_ref(), Some(&checkout));
+    assert_eq!(
+        yinz_types::agent::agent_kind_of(&command.command, &command.args).as_deref(),
+        Some("codex")
+    );
+    agent.output(b"HOST AGENT READY");
+    yinz.wait_until("host launch completed", |s| {
+        s.contains("HOST AGENT READY") && palette_closed(s)
+    });
+    assert_tab_groups(&yinz, &[1, 1]);
     yinz.quit();
 }
 
@@ -1261,25 +1416,39 @@ fn command_palette_duplicates_and_forks_into_the_source_tab() {
 
 #[test]
 fn command_palette_creates_a_project_and_focuses_its_agent() {
+    create_project_and_launch_agent("Spawn claude agent in project…", &[1], false);
+}
+
+#[test]
+fn command_palette_creates_a_project_and_launches_in_the_requested_tab() {
+    create_project_and_launch_agent("Spawn claude agent in new tab…", &[2], false);
+}
+
+#[test]
+fn command_palette_confirms_host_creation_after_new_project_details() {
+    create_project_and_launch_agent("Spawn claude agent in new tab group…", &[1, 1], true);
+}
+
+fn create_project_and_launch_agent(command: &str, tabs_per_group: &[usize], sandboxed: bool) {
     use agent_proto::store;
     use yinz_storage::data_access::DataAccess;
     let test_root = yinz_integration_tests::test_env::init();
     let data = DataAccess::sqlite(&test_root.join("data"));
-    for definition in store::shared_defs() {
-        data.plugin_data()
-            .define_entity(store::SHARED, "test", &definition, false)
-            .unwrap();
-    }
     let parent = tempfile::tempdir().unwrap();
     let destination = parent.path().canonicalize().unwrap().join("new-app");
+    let layout = if sandboxed {
+        sandbox_layout(parent.path())
+    } else {
+        "layout { pane; }".into()
+    };
     let mut yinz = TestRunner::new(TERMINAL_SIZE)
         .with_config("load_plugins clear-defaults=true {}\npane_animations false")
-        .with_layout(LayoutInfo::Stringified("layout { pane; }".into()))
+        .with_layout(LayoutInfo::Stringified(layout))
         .start();
     let shell = yinz.expect_pty_spawn();
     shell.output(PROMPT);
     yinz.wait_until("shell ready", |s| s.contains("$"));
-    palette_query(&yinz, "Spawn claude agent in project…");
+    palette_query(&yinz, command);
     yinz.wait_until("project picker", |s| {
         s.contains("Choose project") && s.contains("Create new project")
     });
@@ -1288,13 +1457,38 @@ fn command_palette_creates_a_project_and_focuses_its_agent() {
         s.contains("Project name") && s.contains("Destination directory")
     });
     assert!(!destination.exists());
-    yinz.send_stdin(b"new-app");
+    yinz.send_stdin(b"chosen-name");
     yinz.send_stdin(&keys::ENTER);
     yinz.send_stdin(destination.to_str().unwrap().as_bytes());
     yinz.send_stdin(&keys::ENTER);
     yinz.send_stdin(&keys::ENTER);
+    if sandboxed {
+        let confirm = || {
+            yinz.wait_until("confirm host project creation", |s| {
+                s.contains("Launch on host")
+                    && s.contains("Cancel")
+                    && s.contains("chosen-name")
+                    && s.contains("new-app")
+            });
+            assert!(!destination.exists());
+            yinz.assert_no_pty_spawn();
+            assert_tab_groups(&yinz, &[1]);
+        };
+        confirm();
+        yinz.send_stdin(&keys::ENTER);
+        // The form clips long paths. Resubmit unchanged to verify the full destination.
+        yinz.wait_until("cancel returns to the completed project form", |s| {
+            s.contains("Destination directory")
+                && s.contains("chosen-name")
+                && s.contains("[ Create and launch ]")
+        });
+        yinz.send_stdin(&keys::ENTER);
+        confirm();
+        yinz.send_stdin(b"\x1b[B\r");
+    }
     let agent = yinz.expect_pty_spawn();
     let command = agent.run_command();
+    assert!(command.target.is_local());
     assert_eq!(command.cwd.as_ref(), Some(&destination));
     assert_eq!(
         yinz_types::agent::agent_kind_of(&command.command, &command.args).as_deref(),
@@ -1319,7 +1513,7 @@ fn command_palette_creates_a_project_and_focuses_its_agent() {
         )
         .unwrap();
     let projects = agent_proto::projects::from_rows(&rows);
-    assert_eq!(projects["new-app"].root, destination.to_str().unwrap());
+    assert_eq!(projects["chosen-name"].root, destination.to_str().unwrap());
     agent.output(b"NEW PROJECT AGENT READY\r\n");
     yinz.wait_until("palette closes after project launch", |s| {
         s.contains("NEW PROJECT AGENT READY") && !s.contains("Create and launch")
@@ -1328,6 +1522,7 @@ fn command_palette_creates_a_project_and_focuses_its_agent() {
     agent.wait_for_stdin("new project agent is focused", |bytes| {
         bytes.ends_with(b"project-agent-input")
     });
+    assert_tab_groups(&yinz, tabs_per_group);
     assert!(shell.stdin_bytes().is_empty());
     yinz.quit();
 }
@@ -1342,11 +1537,6 @@ fn create_project_from_palette(
     use yinz_storage::data_access::DataAccess;
     let test_root = yinz_integration_tests::test_env::init();
     let data = DataAccess::sqlite(&test_root.join("data"));
-    for definition in store::shared_defs() {
-        data.plugin_data()
-            .define_entity(store::SHARED, "test", &definition, false)
-            .unwrap();
-    }
     let yinz = TestRunner::new(TERMINAL_SIZE)
         .with_config("load_plugins clear-defaults=true {}\npane_animations false")
         .with_layout(LayoutInfo::Stringified("layout { pane; }".into()))
@@ -1390,11 +1580,6 @@ fn command_palette_adopts_folders_from_the_root_and_both_project_pickers() {
     use yinz_storage::data_access::DataAccess;
     let test_root = yinz_integration_tests::test_env::init();
     let data = DataAccess::sqlite(&test_root.join("data"));
-    for definition in store::shared_defs() {
-        data.plugin_data()
-            .define_entity(store::SHARED, "test", &definition, false)
-            .unwrap();
-    }
     let parent = tempfile::tempdir().unwrap();
     let parent = parent.path().canonicalize().unwrap();
     for (route, name, launch) in [
@@ -1409,11 +1594,13 @@ fn command_palette_adopts_folders_from_the_root_and_both_project_pickers() {
             "repo",
             "Spawn claude agent in new tab",
         ),
+        ("Spawn claude agent in new tab group…", "checkout", "keep"),
     ] {
         let folder = parent.join(name);
         std::fs::create_dir(&folder).unwrap();
         std::fs::write(folder.join("notes"), "original").unwrap();
-        if name == "repo" {
+        let git_project = matches!(name, "repo" | "checkout");
+        if git_project {
             assert!(std::process::Command::new("git")
                 .args(["init", "--initial-branch=keep", "--template="])
                 .arg(&folder)
@@ -1449,7 +1636,11 @@ fn command_palette_adopts_folders_from_the_root_and_both_project_pickers() {
         }
         yinz.send_stdin(b"\r\r\r");
         yinz.wait_until("adopted folder launch choices", |s| {
-            s.contains(&format!("Adopted {name}")) && s.contains("Open terminal")
+            if name == "checkout" {
+                s.contains("checkout · Worktrees") && s.contains("keep")
+            } else {
+                s.contains(&format!("Adopted {name}")) && s.contains("Open terminal")
+            }
         });
         let rows = data
             .plugin_data()
@@ -1463,7 +1654,7 @@ fn command_palette_adopts_folders_from_the_root_and_both_project_pickers() {
             std::fs::read_to_string(folder.join("notes")).unwrap(),
             "original"
         );
-        if name == "repo" {
+        if git_project {
             assert_eq!(
                 std::fs::read_to_string(folder.join(".git/HEAD"))
                     .unwrap()
@@ -1482,6 +1673,9 @@ fn command_palette_adopts_folders_from_the_root_and_both_project_pickers() {
         yinz.wait_until("the project opened", |s| {
             s.contains("PROJECT READY") && palette_closed(s)
         });
+        if name == "checkout" {
+            assert_tab_groups(&yinz, &[1, 1]);
+        }
         yinz.quit();
     }
 }

@@ -1,6 +1,7 @@
 //! Private host routing for native and Deno palettes. Guests cannot supply host requests.
 use std::sync::{atomic::AtomicBool, Arc};
-use yinz_types::agent::AgentSettings;
+use std::{fs::File, path::PathBuf};
+use yinz_types::agent::{control::AgentPlacement, AgentSettings};
 use yinz_types::command_palette::{Command, Message, Scope};
 use yinz_types::internal_ids::{ClientId, PluginId};
 
@@ -180,6 +181,22 @@ pub struct PromptPeer {
     pub kind: String,
 }
 
+/// The provider and placement chosen before browsing projects and worktrees.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgentSpawn {
+    pub kind: String,
+    pub placement: AgentPlacement,
+}
+
+impl AgentSpawn {
+    pub fn automatic(kind: impl Into<String>) -> Self {
+        Self {
+            kind: kind.into(),
+            placement: AgentPlacement::Automatic,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum AgentAction {
     Usage {
@@ -193,50 +210,69 @@ pub enum AgentAction {
         submission_id: String,
     },
     History(HistoryAction),
-    NewProject {
-        kind: String,
-    },
+    NewProject(AgentSpawn),
     /// Create a project, then offer what to open in it.
     CreateProject,
     /// Remember an existing folder without initializing or changing its contents.
-    AdoptProject {
-        kind: Option<String>,
-    },
+    AdoptProject(Option<AgentSpawn>),
     OpenTerminal(SavedProject),
     Start {
-        kind: String,
+        spawn: AgentSpawn,
         project: Option<String>,
     },
-    Projects {
-        kind: String,
-    },
+    Projects(AgentSpawn),
     Worktrees {
-        kind: String,
+        spawn: AgentSpawn,
         project: AgentProject,
     },
     Checkout {
-        kind: String,
+        spawn: AgentSpawn,
         project: AgentProject,
         path: Option<std::path::PathBuf>,
     },
     ProjectFolder {
-        kind: String,
+        spawn: AgentSpawn,
         project: SavedProject,
-        placement: yinz_types::agent::control::AgentPlacement,
     },
-    Current {
-        kind: String,
-        placement: yinz_types::agent::control::AgentPlacement,
-    },
+    LaunchOnHost(Box<HostLaunch>),
+    Current(AgentSpawn),
     Duplicate {
         kind: Option<String>,
     },
     Fork,
 }
 
+/// A sandboxed caller can approve only the destination shown by the host.
+/// Keep the submitted choices and open directories across the confirmation.
+#[derive(Clone, Debug)]
+pub struct HostLaunch {
+    pub spawn: AgentSpawn,
+    pub destination: HostDestination,
+}
+
+#[derive(Clone, Debug)]
+pub enum HostDestination {
+    Checkout {
+        project: AgentProject,
+        path: Option<PathBuf>,
+        branch: Option<String>,
+        directory: Arc<File>,
+        git_directory: Arc<File>,
+        destination: PathBuf,
+    },
+    Folder(SavedProject),
+    NewProject {
+        name: String,
+        destination: PathBuf,
+        resolved: PathBuf,
+        parent: Arc<File>,
+    },
+}
+
 #[derive(Clone, Debug)]
 pub enum AgentProject {
     Registered(String),
+    Saved(SavedProject),
     Repository(std::path::PathBuf),
 }
 
@@ -260,6 +296,10 @@ pub enum AgentReply {
         labels: Vec<String>,
         submit: String,
         action: AgentAction,
+    },
+    ConfirmHost {
+        question: String,
+        launch: Box<HostLaunch>,
     },
     Launched(yinz_types::agent::control::AgentResponse),
     /// A successful registration replaces the form with launch choices.

@@ -3,6 +3,7 @@ use super::*;
 use crate::{PaneId, TerminalId};
 use std::sync::{atomic::AtomicBool, Arc};
 use std::{fs, process, thread};
+use yinz_bus::command_palette::AgentSpawn;
 use yinz_bus::pty::ClientTabIndexOrPaneId;
 use yinz_runtime::channels::{unbounded, SenderWithContext};
 use yinz_types::agent::control::AgentOutcome;
@@ -101,7 +102,11 @@ fn live_agent_labels_use_panel_project_and_checkout_metadata() {
 
 fn repository() -> (tempfile::TempDir, DataAccess) {
     // Opening and filling each database syncs it several times.
-    let temp = tempfile::tempdir_in(yinz_test_support::synced_fixture_parent()).unwrap();
+    repository_in(&yinz_test_support::synced_fixture_parent())
+}
+
+fn repository_in(parent: &Path) -> (tempfile::TempDir, DataAccess) {
+    let temp = tempfile::tempdir_in(parent).unwrap();
     let fixture_git = |args: &[&str]| {
         // Ignore inherited config sources, including config-defined hooks that do not use hooksPath.
         let output = process::Command::new("git")
@@ -211,7 +216,15 @@ fn run_with_reservation(
     thread::scope(|scope| {
         let source = request.source.clone();
         let runtime = senders.launches.clone();
+        let placement = match &request.action {
+            AgentAction::LaunchOnHost(launch) => &launch.spawn.placement,
+            AgentAction::NewProject(spawn)
+            | AgentAction::ProjectFolder { spawn, .. }
+            | AgentAction::Checkout { spawn, .. } => &spawn.placement,
+            _ => &AgentPlacement::Automatic,
+        };
         scope.spawn(move || {
+            let lifetime = Arc::new(());
             while let Ok((instruction, _)) = screen_rx.recv() {
                 match instruction {
                     ScreenInstruction::GetPaneInfo {
@@ -219,6 +232,23 @@ fn run_with_reservation(
                     } => {
                         response_channel.send(Some(source.clone())).unwrap();
                     },
+                    ScreenInstruction::ResolveAgentTab {
+                        placement: actual,
+                        reply,
+                        ..
+                    } => {
+                        assert_eq!(&actual, placement);
+                        reply
+                            .send(Ok(yinz_bus::route::AgentTabPlacement {
+                                tab_id: TabId::new(2),
+                                lifetime: Arc::downgrade(&lifetime),
+                                created: true,
+                                controller_ref: None,
+                                stack_controller: None,
+                            }))
+                            .unwrap();
+                    },
+                    ScreenInstruction::CleanupAgentTab(_, reply) => reply.send(true).unwrap(),
                     ScreenInstruction::AgentSpawned(_) | ScreenInstruction::ClosePane(..) => {},
                     ScreenInstruction::ReleaseAgentLaunch { terminal_id, reply } => {
                         runtime.gate(terminal_id).unwrap().layout_released();
@@ -241,6 +271,8 @@ fn run_with_reservation(
         });
         let expected_target = if matches!(request.action, AgentAction::Duplicate { .. }) {
             ClientTabIndexOrPaneId::PaneId(request.source.id)
+        } else if *placement != AgentPlacement::Automatic {
+            ClientTabIndexOrPaneId::TabIndexNoFocus(TabId::new(2))
         } else {
             ClientTabIndexOrPaneId::ClientIdNoFocus(request.client)
         };
@@ -309,24 +341,17 @@ fn run_with_reservation(
 }
 
 #[test]
-fn palette_projects_offer_creation_first_and_preserve_provider_through_selection() {
+fn palette_projects_offer_creation_first_and_preserve_provider_and_placement() {
     let (repo, populated) = repository();
     let empty_root = tempfile::tempdir().unwrap();
     let empty = DataAccess::sqlite(empty_root.path());
-    for definition in project_data::store::shared_defs() {
-        empty
-            .plugin_data()
-            .define_entity(project_data::store::SHARED, "test", &definition, false)
-            .unwrap();
-    }
+    let expected = AgentSpawn {
+        kind: "codex".into(),
+        placement: AgentPlacement::NewTabGroup,
+    };
     for (data, registered) in [(&empty, false), (&populated, true)] {
         let (reply, commands) = run(
-            &request(
-                empty_root.path(),
-                AgentAction::Projects {
-                    kind: "codex".into(),
-                },
-            ),
+            &request(empty_root.path(), AgentAction::Projects(expected.clone())),
             data,
         );
         assert!(commands.is_empty());
@@ -337,18 +362,18 @@ fn palette_projects_offer_creation_first_and_preserve_provider_through_selection
         assert_eq!(choices.len(), if registered { 3 } else { 2 });
         assert_eq!(choices[1].label, "Adopt existing project…");
         assert!(
-            matches!(&choices[1].action, AgentAction::AdoptProject { kind: Some(kind) } if kind == "codex")
+            matches!(&choices[1].action, AgentAction::AdoptProject(Some(spawn)) if spawn == &expected)
         );
         assert_eq!(choices[0].label, "Create new project…");
-        assert!(matches!(&choices[0].action, AgentAction::NewProject { kind } if kind == "codex"));
+        assert!(matches!(&choices[0].action, AgentAction::NewProject(spawn) if spawn == &expected));
         let (reply, commands) = run(&request(repo.path(), choices[0].action.clone()), data);
         assert!(commands.is_empty());
         assert!(
-            matches!(reply.unwrap(), AgentReply::Form { action: AgentAction::NewProject { kind }, .. } if kind == "codex")
+            matches!(reply.unwrap(), AgentReply::Form { action: AgentAction::NewProject(spawn), .. } if spawn == expected)
         );
         if registered {
             assert!(
-                matches!(&choices[2].action, AgentAction::Worktrees { kind, project: AgentProject::Registered(name) } if kind == "codex" && name == "project")
+                matches!(&choices[2].action, AgentAction::Worktrees { spawn, project: AgentProject::Registered(name) } if spawn == &expected && name == "project")
             );
             let (reply, commands) = run(&request(repo.path(), choices[2].action.clone()), data);
             assert!(commands.is_empty());
@@ -357,12 +382,13 @@ fn palette_projects_offer_creation_first_and_preserve_provider_through_selection
             };
             assert_eq!(title, "project · Worktrees");
             assert_eq!(choices[0].label, "Create new worktree…");
-            for choice in choices
-                .iter()
-                .filter(|choice| choice.label != "Change project…")
-            {
+            assert!(matches!(
+                &choices.last().unwrap().action,
+                AgentAction::Projects(spawn) if spawn == &expected
+            ));
+            for choice in &choices[..choices.len() - 1] {
                 assert!(
-                    matches!(&choice.action, AgentAction::Checkout { kind, project: AgentProject::Registered(name), .. } if kind == "codex" && name == "project")
+                    matches!(&choice.action, AgentAction::Checkout { spawn, project: AgentProject::Registered(name), .. } if spawn == &expected && name == "project")
                 );
             }
             assert!(choices.iter().any(|choice| choice.label == "main"));
@@ -385,7 +411,7 @@ fn palette_worktrees_include_nested_projects_and_symlinked_bare_repositories() {
         let select = request(
             repo.path(),
             AgentAction::Worktrees {
-                kind: "claude".into(),
+                spawn: AgentSpawn::automatic("claude"),
                 project: AgentProject::Registered(name.into()),
             },
         );
@@ -483,8 +509,7 @@ fn palette_create_project_can_launch_an_agent_in_a_new_repository() {
     // A new repository has no commits, and its agent must still start in the main checkout.
     let action = AgentAction::ProjectFolder {
         project,
-        kind: "claude".into(),
-        placement: AgentPlacement::Automatic,
+        spawn: AgentSpawn::automatic("claude"),
     };
     let launch = request(repo.path(), action);
     let (reply, commands) = run(&launch, &data);
@@ -531,7 +556,7 @@ fn palette_adopts_a_plain_folder_without_changing_files_or_replacing_projects() 
     fs::write(&file, "keep me").unwrap();
     let colliding = root.join(" project");
     fs::create_dir(&colliding).unwrap();
-    let mut adopt = request(&root, AgentAction::AdoptProject { kind: None });
+    let mut adopt = request(&root, AgentAction::AdoptProject(None));
     let (reply, _) = run(&adopt, &data);
     assert!(
         matches!(reply.unwrap(), AgentReply::Form { labels, .. } if labels[0].contains("current directory") && labels[1] == "Project name")
@@ -564,7 +589,7 @@ fn palette_adopts_a_plain_folder_without_changing_files_or_replacing_projects() 
     let select = request(
         repo.path(),
         AgentAction::Worktrees {
-            kind: "claude".into(),
+            spawn: AgentSpawn::automatic("claude"),
             project: AgentProject::Registered("plain folder".into()),
         },
     );
@@ -582,12 +607,107 @@ fn palette_adopts_a_plain_folder_without_changing_files_or_replacing_projects() 
 }
 
 #[test]
+fn palette_provider_folder_survives_discovery_and_adoption_but_broken_git_is_rejected() {
+    use project_data::projects::{self, Repository, WorktreeStatus};
+    let (repo, data) = repository();
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path().canonicalize().unwrap();
+    let mut registry = projects::Registry::new();
+    projects::discover(
+        &mut registry,
+        &[Repository {
+            root: root.to_str().unwrap().into(),
+            provider_identity: Some(r#"["marker","workspace"]"#.into()),
+            display_name: Some("workspace".into()),
+            ..Default::default()
+        }],
+    );
+    let mut project = registry["workspace"].clone();
+    assert!(project.discovered && project.is_checkout());
+    let save = |project: &projects::Project| {
+        data.plugin_data()
+            .apply(
+                project_data::store::SHARED,
+                &[projects::to_mutation(project)],
+            )
+            .unwrap();
+    };
+    save(&project);
+    let spawn = AgentSpawn {
+        kind: "codex".into(),
+        placement: AgentPlacement::NewTabGroup,
+    };
+    let select = |project| {
+        run(
+            &request(
+                repo.path(),
+                AgentAction::Worktrees {
+                    spawn: spawn.clone(),
+                    project,
+                },
+            ),
+            &data,
+        )
+        .0
+    };
+    let folder_choice = |project| {
+        let AgentReply::Choices { choices, .. } = select(project).unwrap() else {
+            panic!("expected folder launch");
+        };
+        let AgentAction::ProjectFolder {
+            project,
+            spawn: selected,
+        } = &choices[0].action
+        else {
+            panic!("expected project folder");
+        };
+        assert_eq!(*selected, spawn);
+        assert_eq!(project.root, root);
+        let (reply, commands) = run(&request(repo.path(), choices[0].action.clone()), &data);
+        assert_eq!(commands.len(), 1, "{reply:?}");
+        assert_eq!(commands[0].cwd.as_ref(), Some(&root));
+        assert!(commands[0].target.is_local());
+        project.clone()
+    };
+    folder_choice(AgentProject::Registered(project.name.clone()));
+    let mut adopt = request(&root, AgentAction::AdoptProject(Some(spawn.clone())));
+    adopt.values = vec![String::new(), String::new()];
+    let AgentReply::ProjectSaved(saved) = run(&adopt, &data).0.unwrap() else {
+        panic!("expected adopted project");
+    };
+    let adopted = projects::from_rows(&agent_control::projects(&data).unwrap());
+    assert!(!adopted["workspace"].discovered);
+    assert_eq!(
+        adopted["workspace"].provider_identity,
+        project.provider_identity
+    );
+    let choice = folder_choice(AgentProject::Saved(saved.clone()));
+    assert!(Arc::ptr_eq(&choice.directory, &saved.directory));
+
+    let registered = || AgentProject::Registered("workspace".into());
+    project.worktree_status = Some(WorktreeStatus::Primary);
+    save(&project);
+    assert!(select(registered()).is_err());
+    project.worktree_status = None;
+    project.common_dir = Some(root.join(".git").to_string_lossy().into_owned());
+    save(&project);
+    assert!(select(registered()).is_err());
+    project.common_dir = None;
+    save(&project);
+    fs::write(root.join(".git"), "gitdir: missing").unwrap();
+    assert!(select(registered()).is_err());
+    fs::remove_file(root.join(".git")).unwrap();
+    std::os::unix::fs::symlink(root.join("missing"), root.join(".git")).unwrap();
+    assert!(select(registered()).is_err());
+}
+
+#[test]
 fn palette_project_launch_rejects_removed_recreated_and_remapped_folders() {
     let (repo, data) = repository();
     let parent = tempfile::tempdir().unwrap();
     let folder = parent.path().canonicalize().unwrap().join("app");
     fs::create_dir(&folder).unwrap();
-    let mut adopt = request(repo.path(), AgentAction::AdoptProject { kind: None });
+    let mut adopt = request(repo.path(), AgentAction::AdoptProject(None));
     adopt.values = vec![folder.display().to_string(), String::new()];
     let AgentReply::ProjectSaved(project) = run(&adopt, &data).0.unwrap() else {
         panic!("expected adopted project");
@@ -597,16 +717,34 @@ fn palette_project_launch_rejects_removed_recreated_and_remapped_folders() {
         run(&terminal, &data).0.unwrap(),
         AgentReply::OpenTerminal(_)
     ));
+    let worktrees = request(
+        repo.path(),
+        AgentAction::Worktrees {
+            spawn: AgentSpawn {
+                kind: "claude".into(),
+                placement: AgentPlacement::NewTab(None),
+            },
+            project: AgentProject::Saved(project.clone()),
+        },
+    );
+    let AgentReply::Choices { choices, .. } = run(&worktrees, &data).0.unwrap() else {
+        panic!("expected the project folder");
+    };
+    assert!(matches!(
+        &choices[0].action,
+        AgentAction::ProjectFolder { spawn, project: folder }
+            if spawn.placement == AgentPlacement::NewTab(None)
+                && Arc::ptr_eq(&folder.directory, &project.directory)
+    ));
     let agent = request(
         repo.path(),
         AgentAction::ProjectFolder {
             project,
-            kind: "claude".into(),
-            placement: AgentPlacement::Automatic,
+            spawn: AgentSpawn::automatic("claude"),
         },
     );
     let reject = || {
-        for launch in [&terminal, &agent] {
+        for launch in [&terminal, &agent, &worktrees] {
             let (reply, commands) = run(launch, &data);
             assert!(reply.unwrap_err().contains("Select it again"));
             assert!(commands.is_empty());
@@ -627,7 +765,7 @@ fn palette_adopted_folder_is_rechecked_after_pane_reservation() {
     let parent = tempfile::tempdir().unwrap();
     let folder = parent.path().join("app");
     fs::create_dir(&folder).unwrap();
-    let mut adopt = request(&folder, AgentAction::AdoptProject { kind: None });
+    let mut adopt = request(&folder, AgentAction::AdoptProject(None));
     adopt.values = vec![String::new(), String::new()];
     let AgentReply::ProjectSaved(project) = run(&adopt, &data).0.unwrap() else {
         panic!("expected adopted project");
@@ -636,8 +774,7 @@ fn palette_adopted_folder_is_rechecked_after_pane_reservation() {
         repo.path(),
         AgentAction::ProjectFolder {
             project,
-            kind: "claude".into(),
-            placement: AgentPlacement::Automatic,
+            spawn: AgentSpawn::automatic("claude"),
         },
     );
     let (reply, commands) = run_with_reservation(&launch, &data, || {
@@ -660,7 +797,7 @@ fn palette_adoption_rejects_a_lossy_pane_cwd_even_if_the_display_path_exists() {
     let cwd = repo.path().join(std::ffi::OsStr::from_bytes(b"app-\xff"));
     fs::create_dir(&cwd).unwrap();
     fs::create_dir(cwd.to_string_lossy().as_ref()).unwrap();
-    let mut adopt = request(repo.path(), AgentAction::AdoptProject { kind: None });
+    let mut adopt = request(repo.path(), AgentAction::AdoptProject(None));
     adopt.source.process.cwd = None;
     adopt.values = vec![String::new(), String::new()];
     let (screen_tx, screen_rx) = unbounded();
@@ -719,7 +856,7 @@ fn palette_adoption_keeps_discovered_checkout_identity_defaults_and_history() {
             .unwrap();
         let alias = repo.path().join("$YINZ_UNSET_VARIABLE");
         std::os::unix::fs::symlink(repo.path(), &alias).unwrap();
-        let mut adopt = request(repo.path(), AgentAction::AdoptProject { kind: None });
+        let mut adopt = request(repo.path(), AgentAction::AdoptProject(None));
         adopt.values = vec![alias.display().to_string(), requested.into()];
         let name = if requested.is_empty() {
             "project"
@@ -754,9 +891,7 @@ fn palette_new_project_form_validation_and_launch_use_the_shared_backend() {
     let destination = literal.join("new-app");
     let mut create = request(
         repo.path(),
-        AgentAction::NewProject {
-            kind: "claude".into(),
-        },
+        AgentAction::NewProject(AgentSpawn::automatic("claude")),
     );
     let (reply, commands) = run(&create, &data);
     assert!(commands.is_empty());
@@ -832,7 +967,7 @@ fn palette_projects_worktrees_creation_and_exact_external_detached_reuse() {
     let start = request(
         repo.path(),
         AgentAction::Start {
-            kind: "claude".into(),
+            spawn: AgentSpawn::automatic("claude"),
             project: Some("project".into()),
         },
     );
@@ -866,7 +1001,7 @@ fn palette_projects_worktrees_creation_and_exact_external_detached_reuse() {
     let mut create = request(
         repo.path(),
         AgentAction::Checkout {
-            kind: "codex".into(),
+            spawn: AgentSpawn::automatic("codex"),
             project,
             path: None,
         },
@@ -895,9 +1030,7 @@ fn palette_projects_worktrees_creation_and_exact_external_detached_reuse() {
     let (reply, _) = run(
         &request(
             repo.path(),
-            AgentAction::Projects {
-                kind: "claude".into(),
-            },
+            AgentAction::Projects(AgentSpawn::automatic("claude")),
         ),
         &data,
     );
@@ -908,7 +1041,7 @@ fn palette_projects_worktrees_creation_and_exact_external_detached_reuse() {
         &request(
             repo.path(),
             AgentAction::Worktrees {
-                kind: "claude".into(),
+                spawn: AgentSpawn::automatic("claude"),
                 project: AgentProject::Registered("missing".into()),
             },
         ),
@@ -1023,6 +1156,228 @@ fn web_agent_launch_creates_the_first_worktree_for_a_bare_repository() {
 }
 
 #[test]
+fn palette_sandbox_rejects_unprepared_environments_and_external_worktrees() {
+    let (repo, data) = repository_in(&yinz_test_support::sandbox_fixture_parent());
+    let outside = tempfile::tempdir().unwrap();
+    let external = outside.path().join("linked");
+    git(
+        repo.path(),
+        &["worktree", "add", "--detach", external.to_str().unwrap()],
+    );
+    let alias = outside.path().join("alias");
+    std::os::unix::fs::symlink(repo.path(), &alias).unwrap();
+    for path in [Some(repo.path().to_owned()), Some(external.clone()), None] {
+        let mut launch = request(
+            repo.path(),
+            AgentAction::Checkout {
+                spawn: AgentSpawn {
+                    kind: "codex".into(),
+                    placement: AgentPlacement::NewTabGroup,
+                },
+                project: AgentProject::Registered("project".into()),
+                path: path.clone(),
+            },
+        );
+        launch.source.process.target = PaneTarget::Bubblewrap {
+            root: alias.clone(),
+        };
+        if path.is_none() {
+            launch.values.push("no-sandbox".into());
+        }
+        let (reply, commands) = run(&launch, &data);
+        let AgentReply::Launched(response) = reply.unwrap() else {
+            panic!("a sandbox failure must not offer a host launch");
+        };
+        assert_ne!(response.outcome, AgentOutcome::Ok);
+        let message = response.message.unwrap();
+        if path.as_ref() == Some(&external) {
+            assert!(
+                message.contains("Bubblewrap checkout must be inside"),
+                "{message}"
+            );
+        } else {
+            assert!(message.to_lowercase().contains("bubblewrap"), "{message}");
+        }
+        assert!(commands.is_empty());
+        assert!(!repo.path().join("custom-checkouts/no-sandbox").exists());
+    }
+}
+
+#[test]
+fn palette_sandbox_rechecks_the_root_after_reserving_a_tab() {
+    let (repo, data) = repository();
+    let other = tempfile::tempdir().unwrap();
+    let alias = other.path().join("root");
+    std::os::unix::fs::symlink(repo.path(), &alias).unwrap();
+    let mut launch = request(
+        repo.path(),
+        AgentAction::Checkout {
+            spawn: AgentSpawn {
+                kind: "claude".into(),
+                placement: AgentPlacement::NewTab(None),
+            },
+            project: AgentProject::Registered("project".into()),
+            path: Some(repo.path().to_owned()),
+        },
+    );
+    launch.source.process.target = PaneTarget::Bubblewrap {
+        root: alias.clone(),
+    };
+    let (reply, commands) = run_with_reservation(&launch, &data, || {
+        fs::remove_file(&alias).unwrap();
+        std::os::unix::fs::symlink(other.path(), &alias).unwrap();
+    });
+    let AgentReply::Launched(response) = reply.unwrap() else {
+        panic!("expected the reservation to fail");
+    };
+    assert_ne!(response.outcome, AgentOutcome::Ok);
+    let message = response.message.unwrap();
+    assert!(message.starts_with(DESTINATION_CHANGED), "{message}");
+    assert!(message.contains("tab is closed"), "{message}");
+    assert!(commands.is_empty());
+}
+
+fn host_confirmation(request: &AgentRequest, data: &DataAccess, path: &Path) -> AgentRequest {
+    let (reply, commands) = run_with_reservation(request, data, || panic!("premature reservation"));
+    assert!(commands.is_empty());
+    let AgentReply::ConfirmHost { question, launch } = reply.unwrap() else {
+        panic!("expected confirmation");
+    };
+    assert!(question.contains("outside Bubblewrap") && question.contains("host"));
+    assert!(question.contains(path.to_str().unwrap()), "{question}");
+    assert!(question.contains(&launch.spawn.kind));
+    let original = match &request.action {
+        AgentAction::Checkout { spawn, .. }
+        | AgentAction::ProjectFolder { spawn, .. }
+        | AgentAction::NewProject(spawn) => spawn,
+        _ => panic!("unexpected confirmation"),
+    };
+    assert_eq!(launch.spawn, *original);
+    AgentRequest {
+        action: AgentAction::LaunchOnHost(launch),
+        values: vec![],
+        ..request.clone()
+    }
+}
+
+#[test]
+fn palette_host_confirmation_pins_the_checkout_and_new_worktree_path() {
+    let (repo, data) = repository();
+    let root = repo.path().canonicalize().unwrap();
+    let other = tempfile::tempdir().unwrap();
+    let mut launch = request(
+        other.path(),
+        AgentAction::Checkout {
+            spawn: AgentSpawn {
+                kind: "claude".into(),
+                placement: AgentPlacement::NewTab(None),
+            },
+            project: AgentProject::Registered("project".into()),
+            path: Some(root.clone()),
+        },
+    );
+    launch.source.process.target = PaneTarget::Bubblewrap {
+        root: other.path().into(),
+    };
+    let approved = host_confirmation(&launch, &data, &root);
+    let (reply, commands) = run(&approved, &data);
+    assert_eq!(commands.len(), 1, "{reply:?}");
+    assert!(commands[0].target.is_local());
+    assert_eq!(commands[0].cwd.as_ref(), Some(&root));
+
+    let approved = host_confirmation(&launch, &data, &root);
+    fs::rename(root.join(".git"), root.join("old.git")).unwrap();
+    git(&root, &["init", "-b", "replacement", "--template="]);
+    let (reply, commands) = run(&approved, &data);
+    assert!(reply.unwrap_err().contains("changed"));
+    assert!(commands.is_empty());
+
+    launch.action = AgentAction::Checkout {
+        spawn: AgentSpawn::automatic("claude"),
+        project: AgentProject::Registered("project".into()),
+        path: None,
+    };
+    launch.values = vec!["feature".into()];
+    let approved = host_confirmation(&launch, &data, &root.join("custom-checkouts/feature"));
+    let mut project = project_data::projects::from_rows(&agent_control::projects(&data).unwrap())
+        ["project"]
+        .clone();
+    project.worktree_dir = Some("elsewhere".into());
+    data.plugin_data()
+        .apply(
+            project_data::store::SHARED,
+            &[project_data::projects::to_mutation(&project)],
+        )
+        .unwrap();
+    let (reply, commands) = run(&approved, &data);
+    assert!(reply.unwrap_err().contains("changed"));
+    assert!(commands.is_empty());
+    assert!(!root.join("elsewhere").exists());
+}
+
+#[test]
+fn palette_host_confirmation_rechecks_folders_and_new_project_parents() {
+    let (repo, data) = repository();
+    let parent = tempfile::tempdir().unwrap();
+    let root = parent.path().canonicalize().unwrap().join("folder");
+    fs::create_dir(&root).unwrap();
+    let mut adopt = request(&root, AgentAction::AdoptProject(None));
+    adopt.values = vec![String::new(), String::new()];
+    let AgentReply::ProjectSaved(project) = run(&adopt, &data).0.unwrap() else {
+        panic!("expected an adopted folder");
+    };
+    let spawn = AgentSpawn {
+        kind: "codex".into(),
+        placement: AgentPlacement::NewTabGroup,
+    };
+    let mut launch = request(
+        repo.path(),
+        AgentAction::ProjectFolder {
+            spawn: spawn.clone(),
+            project,
+        },
+    );
+    launch.source.process.target = PaneTarget::Bubblewrap {
+        root: repo.path().into(),
+    };
+    let folder = host_confirmation(&launch, &data, &root);
+    let (reply, commands) = run(&folder, &data);
+    assert_eq!(commands.len(), 1, "{reply:?}");
+    assert!(commands[0].target.is_local());
+    assert_eq!(commands[0].cwd.as_ref(), Some(&root));
+
+    let destination = root.join("new");
+    launch.action = AgentAction::NewProject(spawn);
+    launch.values = vec!["chosen-name".into(), destination.display().to_string()];
+    let create = host_confirmation(&launch, &data, &destination);
+    assert!(!destination.exists());
+    assert_eq!(agent_control::projects(&data).unwrap().len(), 2);
+    fs::rename(&root, parent.path().join("original")).unwrap();
+    fs::create_dir(&root).unwrap();
+    for stale in [folder, create] {
+        let (reply, commands) = run_with_reservation(&stale, &data, || panic!("stale reservation"));
+        assert!(reply.unwrap_err().contains("changed"));
+        assert!(commands.is_empty());
+    }
+    let create = host_confirmation(&launch, &data, &destination);
+    let (reply, commands) = run_with_reservation(&create, &data, || {
+        fs::rename(&root, parent.path().join("moved")).unwrap();
+        fs::create_dir(&root).unwrap();
+    });
+    assert!(
+        matches!(reply.unwrap(), AgentReply::Launched(r) if r.message.as_deref().unwrap().contains("parent folder was replaced"))
+    );
+    assert!(commands.is_empty() && !destination.exists());
+    let create = host_confirmation(&launch, &data, &destination);
+    let (reply, commands) = run(&create, &data);
+    assert_eq!(commands.len(), 1, "{reply:?}");
+    assert!(commands[0].target.is_local());
+    assert_eq!(commands[0].cwd.as_ref(), Some(&destination));
+    let projects = project_data::projects::from_rows(&agent_control::projects(&data).unwrap());
+    assert_eq!(projects["chosen-name"].root, destination.to_str().unwrap());
+}
+
+#[test]
 fn palette_checkout_rechecks_the_repository_after_reserving_a_pane() {
     for (new_worktree, keep_git_dir) in [(false, false), (false, true), (true, false)] {
         let (repo, data) = repository();
@@ -1037,7 +1392,7 @@ fn palette_checkout_rechecks_the_repository_after_reserving_a_pane() {
         let mut launch = request(
             repo.path(),
             AgentAction::Checkout {
-                kind: "claude".into(),
+                spawn: AgentSpawn::automatic("claude"),
                 project: AgentProject::Registered("project".into()),
                 path: (!new_worktree).then(|| checkout.clone()),
             },
@@ -1344,7 +1699,7 @@ fn palette_worktree_base_prefers_main_and_falls_back_to_primary_head() {
             let mut create = request(
                 repo.path(),
                 AgentAction::Checkout {
-                    kind: "codex".into(),
+                    spawn: AgentSpawn::automatic("codex"),
                     project,
                     path: None,
                 },
@@ -1384,10 +1739,7 @@ fn palette_current_directory_and_fresh_duplicate_targets() {
     })).unwrap()).unwrap();
     let current = request(
         repo.path(),
-        AgentAction::Current {
-            kind: "codex".into(),
-            placement: AgentPlacement::Automatic,
-        },
+        AgentAction::Current(AgentSpawn::automatic("codex")),
     );
     let (reply, commands) = run(&current, &data);
     assert!(!commands.is_empty(), "{reply:?}");
@@ -1453,10 +1805,7 @@ fn palette_current_directory_and_fresh_duplicate_targets() {
     assert_eq!(commands[0].cwd.as_deref(), Some(repo.path()));
     let cancelled = request(
         repo.path(),
-        AgentAction::Current {
-            kind: "claude".into(),
-            placement: AgentPlacement::Automatic,
-        },
+        AgentAction::Current(AgentSpawn::automatic("claude")),
     );
     cancelled.active.store(false, atomic::Ordering::Release);
     let (reply, commands) = run(&cancelled, &data);
@@ -3892,10 +4241,7 @@ fn retired_provider_palette_duplicate() {
         AgentAction::Duplicate {
             kind: Some("opencode".into()),
         },
-        AgentAction::Current {
-            kind: "opencode".into(),
-            placement: AgentPlacement::Automatic,
-        },
+        AgentAction::Current(AgentSpawn::automatic("opencode")),
     ] {
         let mut req = request(repo.path(), action);
         req.source.process.agent = Some(
@@ -3925,7 +4271,7 @@ fn retired_provider_palette_project_removal() {
     let start = request(
         repo.path(),
         AgentAction::Start {
-            kind: "samplebot".into(),
+            spawn: AgentSpawn::automatic("samplebot"),
             project: Some("project".into()),
         },
     );
@@ -3975,9 +4321,7 @@ fn retired_provider_chooser_new_project() {
     let destination = repo.path().join("new-project");
     let mut create = request(
         repo.path(),
-        AgentAction::NewProject {
-            kind: "samplebot".into(),
-        },
+        AgentAction::NewProject(AgentSpawn::automatic("samplebot")),
     );
     let mut provider = AgentProvider {
         kind: "helper".into(),

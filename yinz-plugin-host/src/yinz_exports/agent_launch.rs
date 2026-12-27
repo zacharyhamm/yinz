@@ -1077,11 +1077,35 @@ pub(super) fn refuse_unusable_reuse(
     }
 }
 
-fn project_rows(data_access: &DataAccess) -> Result<yinz_types::data::DataRows, DataError> {
+pub(super) fn project_rows(
+    data_access: &DataAccess,
+) -> Result<yinz_types::data::DataRows, DataError> {
     data_access.plugin_data().fetch(
         project_data::store::SHARED,
         &project_data::store::project_list_request(),
     )
+}
+
+/// Resolve the path a host confirmation will show, including saved defaults and
+/// the same collision suffix a fresh worktree will receive at preparation.
+pub(super) fn host_checkout_path(
+    spec: &AgentSpawnSpec,
+    source: &Path,
+    data: &DataAccess,
+) -> Result<PathBuf, String> {
+    let (_, mut checkout) = yinz_agent_runtime::launch::plan(spec)?;
+    apply_project_worktree_dir(&mut checkout, spec.worktree_dir.as_deref(), source, || {
+        project_rows(data)
+    })?;
+    let path = match checkout {
+        GitCheckout::Current => source.to_owned(),
+        GitCheckout::NewWorktree { branch, path, .. } => {
+            let root = primary_worktree(source)?;
+            free_worktree(&root, &root.join(path), &branch)?.1
+        },
+        GitCheckout::NewBranch { .. } => return Err("Expected a worktree".into()),
+    };
+    resolve_fs_ancestors(&path).map_err(|error| format!("{error:#}"))
 }
 
 pub(super) fn prepare_git_checkout_in_tracked(

@@ -4090,7 +4090,7 @@ fn warp_palette_live_refresh_preserves_session_and_tab_identity() {
 #[test]
 fn native_agent_palette_search_context_cancellation_and_stale_replies() {
     use yinz_bus::command_palette::{
-        AgentAction, AgentChoice, AgentProject, AgentReply, Instruction,
+        AgentAction, AgentChoice, AgentProject, AgentReply, AgentSpawn, Instruction,
     };
     use yinz_runtime::channels::{unbounded, SenderWithContext};
     use yinz_types::agent::control::AgentPlacement;
@@ -4121,23 +4121,23 @@ fn native_agent_palette_search_context_cancellation_and_stale_replies() {
         screen.toggle_command_palette(CLIENT);
         screen.command_palette_handles_input(
             &None,
-            format!("{kind} project").as_bytes(),
+            format!("{kind} current directory").as_bytes(),
             false,
             CLIENT,
         );
         let snapshot = render_frame_into(&mut screen, &receiver, CLIENT, &mut grid);
         assert!(
-            snapshot.contains(&format!("Spawn {kind} agent in project…")),
+            snapshot.contains(&format!("Spawn {kind} agent in current directory")),
             "{snapshot}"
         );
         screen.command_palette_handles_input(&enter, b"", false, CLIENT);
         let request = next();
         assert!(
-            matches!(&request.action, AgentAction::Projects { kind: selected } if selected == kind)
+            matches!(request.action, AgentAction::Current(spawn) if spawn == AgentSpawn::automatic(kind))
         );
         screen.close_command_palette(CLIENT);
         for (destination, expected) in [
-            ("current directory", AgentPlacement::Automatic),
+            ("project", AgentPlacement::Automatic),
             ("new tab", AgentPlacement::NewTab(None)),
             ("new tab group", AgentPlacement::NewTabGroup),
         ] {
@@ -4150,13 +4150,13 @@ fn native_agent_palette_search_context_cancellation_and_stale_replies() {
             );
             let snapshot = render_frame_into(&mut screen, &receiver, CLIENT, &mut grid);
             assert!(
-                snapshot.contains(&format!("Spawn {kind} agent in {destination}")),
+                snapshot.contains(&format!("Spawn {kind} agent in {destination}…")),
                 "{snapshot}"
             );
             screen.command_palette_handles_input(&enter, b"", false, CLIENT);
             assert!(
-                matches!(next().action, AgentAction::Current { kind: selected, placement }
-                if selected == kind && placement == expected),
+                matches!(next().action, AgentAction::Projects(spawn)
+                if spawn.kind == kind && spawn.placement == expected),
                 "{snapshot}"
             );
             screen.close_command_palette(CLIENT);
@@ -4176,7 +4176,7 @@ fn native_agent_palette_search_context_cancellation_and_stale_replies() {
         screen.command_palette_handles_input(&enter, b"", false, CLIENT);
         let request = next();
         assert!(
-            matches!(&request.action, AgentAction::Start { kind: selected, project: Some(project) } if selected == kind && project == "**project**")
+            matches!(&request.action, AgentAction::Start { spawn, project: Some(project) } if *spawn == AgentSpawn::automatic(kind) && project == "**project**")
         );
         // Repeated Enter cannot submit the request twice.
         screen.command_palette_handles_input(&enter, b"", false, CLIENT);
@@ -4204,7 +4204,7 @@ fn native_agent_palette_search_context_cancellation_and_stale_replies() {
     screen.command_palette_handles_input(&enter, b"", false, CLIENT);
     let request = next();
     let action = AgentAction::Checkout {
-        kind: "claude".into(),
+        spawn: AgentSpawn::automatic("claude"),
         project: AgentProject::Registered("**project**".into()),
         path: None,
     };
@@ -4294,7 +4294,9 @@ fn native_new_project_form_preserves_both_fields_and_guards_submission() {
     screen.command_palette_handles_input(&None, b"claude project", false, CLIENT);
     palette_key(&mut screen, BareKey::Enter);
     let projects = next();
-    assert!(matches!(projects.action, AgentAction::Projects { .. }));
+    let AgentAction::Projects(spawn) = projects.action else {
+        panic!("expected project picker");
+    };
     screen.plugin_palette_instruction(Instruction::AgentReply {
         client: CLIENT,
         opening: projects.opening,
@@ -4304,9 +4306,7 @@ fn native_new_project_form_preserves_both_fields_and_guards_submission() {
             choices: vec![yinz_bus::command_palette::AgentChoice {
                 label: "Create new project…".into(),
                 description: String::new(),
-                action: AgentAction::NewProject {
-                    kind: "claude".into(),
-                },
+                action: AgentAction::NewProject(spawn),
             }],
         }),
     });
@@ -4333,7 +4333,7 @@ fn native_new_project_form_preserves_both_fields_and_guards_submission() {
         palette_key(&mut screen, BareKey::Enter);
     }
     let submitted = next();
-    assert!(matches!(submitted.action, AgentAction::NewProject { .. }));
+    assert!(matches!(submitted.action, AgentAction::NewProject(_)));
     assert_eq!(submitted.values, ["new-app", "/tmp/new-app"]);
     palette_key(&mut screen, BareKey::Enter);
     assert!(!rx
@@ -10869,7 +10869,7 @@ fn hook_flash_renders_matching_agent_in_both_views_and_clock_restores_dot() {
 #[test]
 fn native_worktree_search_launches_typed_branch_once_without_a_form() {
     use yinz_bus::command_palette::{
-        AgentAction, AgentChoice, AgentProject, AgentReply, Instruction,
+        AgentAction, AgentChoice, AgentProject, AgentReply, AgentSpawn, Instruction,
     };
     use yinz_runtime::channels::{unbounded, SenderWithContext};
     let mut screen = screen();
@@ -10898,7 +10898,7 @@ fn native_worktree_search_launches_typed_branch_once_without_a_form() {
                 label: "Create new worktree…".into(),
                 description: String::new(),
                 action: AgentAction::Checkout {
-                    kind: "claude".into(),
+                    spawn: AgentSpawn::automatic("claude"),
                     project: AgentProject::Registered("project".into()),
                     path: None,
                 },
@@ -10909,8 +10909,8 @@ fn native_worktree_search_launches_typed_branch_once_without_a_form() {
     screen.command_palette_handles_input(&enter, b"", false, CLIENT);
     let launch = next();
     assert!(matches!(launch.action, AgentAction::Checkout {
-        kind, project: AgentProject::Registered(project), path: None,
-    } if kind == "claude" && project == "project"));
+        spawn, project: AgentProject::Registered(project), path: None,
+    } if spawn == AgentSpawn::automatic("claude") && project == "project"));
     assert_eq!(launch.values, ["feature/typed-branch"]);
     screen.command_palette_handles_input(&enter, b"", false, CLIENT);
     assert!(!rx
@@ -11334,10 +11334,7 @@ fn created_project_choices_replace_the_form_and_open_a_local_terminal() {
 #[test]
 fn project_save_cancellation_and_retry_point_to_the_project_picker() {
     use yinz_bus::command_palette::{AgentAction, AgentReply, Instruction};
-    for action in [
-        AgentAction::CreateProject,
-        AgentAction::AdoptProject { kind: None },
-    ] {
+    for action in [AgentAction::CreateProject, AgentAction::AdoptProject(None)] {
         let mut screen = screen();
         let receiver = screen_wired_to_server(&mut screen);
         let mut grid = grid_for_render_snapshot(SIZE);

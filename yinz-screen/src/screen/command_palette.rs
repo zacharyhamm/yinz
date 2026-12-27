@@ -866,7 +866,7 @@ impl Screen {
         client: ClientId,
         state: &mut CommandPaletteState,
     ) -> Vec<(Entry, Builtin)> {
-        use yinz_bus::command_palette::AgentAction;
+        use yinz_bus::command_palette::{AgentAction, AgentSpawn};
         use yinz_types::agent::control::AgentPlacement;
         use Action::*;
         let mut entries = Vec::new();
@@ -920,7 +920,7 @@ impl Screen {
                 "adopt-project",
                 "Adopt existing project…",
                 "remember project add existing folder directory repository",
-                AgentAction::AdoptProject { kind: None },
+                AgentAction::AdoptProject(None),
             ),
         ];
         for (id, label, alias, action) in &project_actions {
@@ -1045,23 +1045,25 @@ impl Screen {
         }
         let offered_agents = yinz_agent_runtime::launch::offered();
         for kind in &offered_agents {
-            let current = |placement| AgentAction::Current {
-                kind: kind.clone(),
-                placement,
+            let projects = |placement| {
+                AgentAction::Projects(AgentSpawn {
+                    kind: kind.clone(),
+                    placement,
+                })
             };
             for (suffix, label, aliases, action) in [
                 (
                     "project",
                     format!("Spawn {kind} agent in project…"),
                     format!("{kind} project"),
-                    AgentAction::Projects { kind: kind.clone() },
+                    projects(AgentPlacement::Automatic),
                 ),
                 (
                     "worktree",
                     format!("Spawn {kind} agent in worktree…"),
                     format!("{kind} worktree"),
                     AgentAction::Start {
-                        kind: kind.clone(),
+                        spawn: AgentSpawn::automatic(kind),
                         project: state.context.current_project.clone(),
                     },
                 ),
@@ -1069,13 +1071,13 @@ impl Screen {
                     "directory",
                     format!("Spawn {kind} agent in current directory"),
                     format!("{kind} current directory cwd"),
-                    current(AgentPlacement::Automatic),
+                    AgentAction::Current(AgentSpawn::automatic(kind)),
                 ),
                 (
                     "new-tab",
-                    format!("Spawn {kind} agent in new tab"),
+                    format!("Spawn {kind} agent in new tab…"),
                     format!("{kind} new tab"),
-                    current(AgentPlacement::NewTab(None)),
+                    projects(AgentPlacement::NewTab(None)),
                 ),
             ] {
                 command(
@@ -1088,9 +1090,9 @@ impl Screen {
             if self.tab_groups_enabled() {
                 command(
                     &format!("agent:{kind}:new-tab-group"),
-                    &escape_literal(&format!("Spawn {kind} agent in new tab group")),
+                    &escape_literal(&format!("Spawn {kind} agent in new tab group…")),
                     &[&format!("{kind} new tab group")],
-                    Builtin::Agent(current(AgentPlacement::NewTabGroup)),
+                    Builtin::Agent(projects(AgentPlacement::NewTabGroup)),
                 );
             }
         }

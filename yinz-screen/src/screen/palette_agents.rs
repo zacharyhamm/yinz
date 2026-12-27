@@ -10,8 +10,8 @@ use std::sync::{
     Arc,
 };
 use yinz_bus::command_palette::{
-    AgentAction, AgentChoice, AgentLabelSource, AgentLabels, AgentLabelsRequest, AgentReply,
-    AgentRequest, Instruction, PromptRecord, SavedProject,
+    AgentAction, AgentChoice, AgentLabelSource, AgentLabels, AgentLabelsRequest, AgentProject,
+    AgentReply, AgentRequest, AgentSpawn, Instruction, PromptRecord, SavedProject,
 };
 use yinz_bus::os_input_output::TerminalSource;
 use yinz_bus::plugins::PluginInstruction;
@@ -34,9 +34,11 @@ fn project_choices(project: &SavedProject, kind: Option<String>, groups: bool) -
                 label: format!("Spawn {kind} agent{suffix}"),
                 description: String::new(),
                 action: AgentAction::ProjectFolder {
-                    kind: kind.clone(),
+                    spawn: AgentSpawn {
+                        kind: kind.clone(),
+                        placement: placement.clone(),
+                    },
                     project: project.clone(),
-                    placement: placement.clone(),
                 },
             })
             .collect::<Vec<_>>()
@@ -70,7 +72,7 @@ fn show_choices(
             let id = format!("native-agent:{step}:{i}");
             match &choice.action {
                 AgentAction::Checkout { path: None, .. } => creation = Some(id.clone()),
-                AgentAction::Projects { .. } => navigation.push(id.clone()),
+                AgentAction::Projects(_) => navigation.push(id.clone()),
                 _ => {},
             }
             state.agents.actions.insert(id.clone(), choice.action);
@@ -269,6 +271,7 @@ impl State {
 
     pub(super) fn save_form(&mut self, widget: &crate::ui::command_palette::CommandPalette) {
         if let Some((id, values)) = widget.form_values()
+            && !values.is_empty()
             && let Some(action) = self.actions.get(id)
         {
             self.values.insert(format!("{action:?}"), values);
@@ -310,7 +313,7 @@ fn agent_action_label(action: &AgentAction) -> &'static str {
         AgentAction::Prompt { .. } => "Send prompt",
         AgentAction::OpenTerminal(_) => "Open terminal",
         AgentAction::CreateProject => "Create project",
-        AgentAction::AdoptProject { .. } => "Adopt project",
+        AgentAction::AdoptProject(_) => "Adopt project",
         _ => LAUNCH_AGENT,
     }
 }
@@ -553,15 +556,16 @@ impl Screen {
         }
         state.cancel_requests(&self.core.bus.senders, client);
         state.agents.submitted = match &action {
-            AgentAction::CreateProject | AgentAction::AdoptProject { .. } if !values.is_empty() => {
+            AgentAction::CreateProject | AgentAction::AdoptProject(_) if !values.is_empty() => {
                 Some(Submission::Save)
             },
-            AgentAction::Current { .. }
+            AgentAction::Current(_)
+            | AgentAction::LaunchOnHost(_)
             | AgentAction::Duplicate { .. }
             | AgentAction::ProjectFolder { .. }
             | AgentAction::History(yinz_bus::command_palette::HistoryAction::Resume { .. })
             | AgentAction::Checkout { path: Some(_), .. } => Some(Submission::Launch),
-            AgentAction::Checkout { .. } | AgentAction::NewProject { .. } if !values.is_empty() => {
+            AgentAction::Checkout { .. } | AgentAction::NewProject(_) if !values.is_empty() => {
                 Some(Submission::Launch)
             },
             _ => None,
@@ -768,8 +772,8 @@ impl Screen {
                 let name = &project.name;
                 state.agents.submitted = None;
                 state.agents.values.remove(&format!("{action:?}"));
-                let (verb, kind) = match action {
-                    AgentAction::AdoptProject { kind } => ("Adopted", kind),
+                let (verb, spawn) = match action {
+                    AgentAction::AdoptProject(spawn) => ("Adopted", spawn),
                     _ => ("Created", None),
                 };
                 super::notify(&self.core.bus.senders, format!("{verb} project {name}"));
@@ -783,12 +787,44 @@ impl Screen {
                 state.widget.reset_to_root();
                 state.agents.actions.clear();
                 state.widget.clear_searches();
+                // An explicit tab destination is already chosen. Continue with the checkout.
+                if let Some(spawn) = &spawn
+                    && spawn.placement != AgentPlacement::Automatic
+                {
+                    self.request_palette_agent(
+                        client,
+                        AgentAction::Worktrees {
+                            spawn: spawn.clone(),
+                            project: AgentProject::Saved(project),
+                        },
+                        vec![],
+                    );
+                    return;
+                }
                 show_choices(
                     state,
                     step,
                     format!("{verb} {name} · Open in"),
-                    project_choices(&project, kind, groups),
+                    project_choices(&project, spawn.map(|s| s.kind), groups),
                 );
+            },
+            Ok(AgentReply::ConfirmHost { question, launch }) => {
+                state.agents.submitted = None;
+                state
+                    .widget
+                    .push_view(FIRST_VIEW + step, "Launch on host".into());
+                let id = format!("native-agent:{step}:host");
+                state
+                    .agents
+                    .actions
+                    .insert(id.clone(), AgentAction::LaunchOnHost(launch));
+                state.widget.open_form(Form::new(
+                    id,
+                    escape_literal(&question),
+                    vec![],
+                    "Launch on host",
+                    true,
+                ));
             },
             Ok(AgentReply::Form {
                 title,
@@ -798,7 +834,7 @@ impl Screen {
             }) => {
                 state.agents.submitted = None;
                 state.widget.push_view(FIRST_VIEW + step, title.clone());
-                if matches!(action, AgentAction::AdoptProject { .. }) {
+                if matches!(action, AgentAction::AdoptProject(_)) {
                     state.widget.set_description(
                         "Leave the name blank to keep the registered name. For an unregistered project, Yinz uses the folder name.".into(),
                     );

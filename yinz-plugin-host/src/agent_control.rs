@@ -1,7 +1,7 @@
 //! Shared automation entry point. Waits run outside the plugin executor.
 use super::agent_launch::{
-    may_reuse, prepare_agent, refuse_unusable_reuse, spawn_agent_prepared, AgentSpawnError,
-    PreparedAgent,
+    may_reuse, prepare_agent, project_rows, refuse_unusable_reuse, spawn_agent_prepared,
+    AgentSpawnError, PreparedAgent,
 };
 use crate::{PaneId, PluginInstruction};
 use project_data::store::{SessionRows, TabProject};
@@ -19,7 +19,7 @@ use yinz_types::agent::control::{
     AgentOutcome, AgentRequest, AgentResponse, DirectoryIdentity, WebAgentAction, MAX_TIMEOUT_MS,
 };
 use yinz_types::agent::{AgentSpawnSpec, SpawnedAgent};
-use yinz_types::data::{DataError, SpawnAgentResponse};
+use yinz_types::data::{DataError, DataRows, SpawnAgentResponse};
 use yinz_types::internal_ids::TabId;
 use yinz_types::plugin_data::DataValue;
 
@@ -164,21 +164,12 @@ pub fn control_agent(
                 spec,
                 placement,
             } => {
-                return Ok(super::launch_transaction::launch(
-                    format!(
-                        "{}.{}",
-                        yinz_bus::agent_launch::server_instance(),
-                        uuid::Uuid::new_v4()
-                    ),
-                    yinz_types::agent::launch::LaunchRequest {
-                        placement,
-                        spec,
-                        cwd: None,
-                        project: None,
-                        remote_host: None,
-                        new_project: Some((name, destination)),
-                        metadata: Default::default(),
-                    },
+                return Ok(spawn_new_project(
+                    name,
+                    destination,
+                    None,
+                    spec,
+                    placement,
                     client,
                     senders,
                     data,
@@ -307,24 +298,34 @@ pub(crate) fn agent_event_projects(
         .collect()
 }
 
-pub(super) fn projects(data: &DataAccess) -> Result<yinz_types::data::DataRows, String> {
-    data.plugin_data()
-        .fetch(
-            project_data::store::SHARED,
-            &project_data::store::project_list_request(),
-        )
-        .or_else(|error| match error {
-            DataError::UnknownEntity(_) => Ok(Default::default()),
-            error => Err(error),
-        })
-        .map_err(|e| e.to_string())
-        .and_then(|rows| {
-            if rows.truncated {
-                Err("project registry is incomplete".into())
-            } else {
-                Ok(rows)
-            }
-        })
+pub(super) fn projects(data: &DataAccess) -> Result<DataRows, String> {
+    match project_rows(data) {
+        Err(DataError::UnknownEntity(_)) => Ok(Default::default()),
+        result => complete_projects(result.map_err(|error| error.to_string())?),
+    }
+}
+
+fn complete_projects(rows: DataRows) -> Result<DataRows, String> {
+    if rows.truncated {
+        Err("project registry is incomplete".into())
+    } else {
+        Ok(rows)
+    }
+}
+
+/// The project store plugin may be disabled. Only writers create the missing entity.
+fn projects_for_write(data: &DataAccess) -> Result<DataRows, String> {
+    use project_data::store::{project_def, SHARED};
+
+    let rows = match project_rows(data) {
+        Err(DataError::UnknownEntity(_)) => data
+            .plugin_data()
+            .define_entity(SHARED, "yinz:project-store", &project_def(), false)
+            // Another server may have registered projects while the table was missing.
+            .and_then(|_| project_rows(data)),
+        result => result,
+    };
+    complete_projects(rows.map_err(|error| format!("project registry unavailable: {error}"))?)
 }
 
 pub(super) fn finish_spawn(
@@ -345,13 +346,56 @@ pub(super) fn finish_spawn(
     response
 }
 
+pub(super) fn spawn_new_project(
+    name: String,
+    destination: PathBuf,
+    parent: Option<DirectoryIdentity>,
+    spec: AgentSpawnSpec,
+    placement: yinz_types::agent::control::AgentPlacement,
+    client: crate::ClientId,
+    senders: &ThreadSenders,
+    data: &DataAccess,
+) -> AgentResponse {
+    use super::launch_transaction::{launch_with_prepare, Preparation};
+    // Preserve the parent the user confirmed across the wait for pane placement.
+    let prepare: Option<Preparation<'_>> = parent.map(|parent| {
+        let (name, destination) = (name.clone(), destination.clone());
+        Box::new(move |spec: &mut AgentSpawnSpec| {
+            prepare_new_project_agent(spec, &name, &destination, Some(parent), senders, data)
+        }) as Preparation<'_>
+    });
+    launch_with_prepare(
+        format!(
+            "{}.{}",
+            yinz_bus::agent_launch::server_instance(),
+            uuid::Uuid::new_v4()
+        ),
+        yinz_types::agent::launch::LaunchRequest {
+            placement,
+            spec,
+            cwd: None,
+            project: None,
+            remote_host: None,
+            new_project: Some((name, destination)),
+            metadata: Default::default(),
+        },
+        client,
+        senders,
+        data,
+        super::agent_launch::OpeningPromptPolicy::Reject,
+        None,
+        None,
+        prepare,
+    )
+}
+
 pub(super) fn prepare_new_project_agent(
     spec: &mut AgentSpawnSpec,
     name: &str,
     destination: &std::path::Path,
+    parent: Option<DirectoryIdentity>,
     senders: &ThreadSenders,
     data: &DataAccess,
-    progress: &mut NewProjectProgress,
 ) -> Result<PreparedAgent, AgentSpawnError> {
     if spec.branch.is_some()
         || spec.base.is_some()
@@ -365,9 +409,9 @@ pub(super) fn prepare_new_project_agent(
         );
     }
     validate_automation_spec(spec)?;
-    let plan = plan_new_project(name, destination, None, data)?;
+    let plan = plan_new_project(name, destination, parent, data)?;
+    let paths = session_paths(senders)?;
     if spec.bubblewrap {
-        let paths = session_paths(senders)?;
         let environment =
             yinz_config::project_config::bubblewrap::Environment::at_root(&plan.root, &paths);
         environment
@@ -377,18 +421,34 @@ pub(super) fn prepare_new_project_agent(
             .validate_spawn_env(&spec.env)
             .map_err(|error| format!("{error:#}"))?;
     }
-    let root = materialize_new_project(plan, senders, data, progress)?.root;
+    let mut progress = NewProjectProgress::default();
+    let result = materialize_new_project(plan, senders, data, &mut progress);
+    let mut retained = |mut error: AgentSpawnError| {
+        if let Some(root) = progress.retained.take() {
+            error
+                .response
+                .launch_resources
+                .get_or_insert_with(Default::default)
+                .cwd = Some(root);
+        }
+        error
+    };
+    let root = result
+        .map_err(AgentSpawnError::from)
+        .map_err(&mut retained)?
+        .root;
     // Creating a new project explicitly selects its main checkout.
     spec.allow_outside_worktree = Some(true);
     let mut prepared = prepare_automation_agent(
-        &*session_paths(senders)?,
+        &paths,
         spec,
         Some(root.clone()),
         None,
         None,
         data,
         &senders.session.current(),
-    )?;
+    )
+    .map_err(retained)?;
     prepared.git.push(yinz_types::agent::launch::GitResource {
         kind: yinz_types::agent::launch::GitResourceKind::ProjectDirectory,
         ownership: yinz_types::agent::launch::ResourceOwnership::Created,
@@ -432,11 +492,21 @@ impl Directory {
     }
 
     pub(super) fn matches(&self, project: &SavedProject) -> bool {
-        self.path == project.root
-            && project
-                .directory
-                .metadata()
-                .is_ok_and(|m| directory_identity(&m) == self.identity)
+        self.path == project.root && self.matches_handle(&project.directory)
+    }
+
+    pub(super) fn matches_handle(&self, handle: &std::fs::File) -> bool {
+        handle
+            .metadata()
+            .is_ok_and(|m| directory_identity(&m) == self.identity)
+    }
+
+    pub(super) fn identity(&self) -> DirectoryIdentity {
+        self.identity
+    }
+
+    pub(super) fn into_handle(self) -> std::sync::Arc<std::fs::File> {
+        self.handle.into()
     }
 
     /// Only the last path component is checked for a symlink: pass a canonical path.
@@ -513,20 +583,17 @@ fn directory_identity(metadata: &std::fs::Metadata) -> DirectoryIdentity {
 
 /// How far creation got, so a later failure can report what it left behind.
 #[derive(Default)]
-pub(super) struct NewProjectProgress {
-    pub(super) retained: Option<PathBuf>,
+struct NewProjectProgress {
+    retained: Option<PathBuf>,
     registered: bool,
 }
 
 const PARENT_REPLACED: &str =
     "the parent folder was replaced after it was checked; nothing was created";
 
-fn plan_new_project(
-    name: &str,
+pub(super) fn new_project_destination(
     destination: &std::path::Path,
-    expected_parent: Option<DirectoryIdentity>,
-    data: &DataAccess,
-) -> Result<NewProjectPlan, String> {
+) -> Result<(PathBuf, Directory), String> {
     if !destination.is_absolute() {
         return Err("new project destination must be absolute".into());
     }
@@ -537,24 +604,27 @@ fn plan_new_project(
         .map_err(|error| format!("resolve destination parent: {error}"))?;
     let parent =
         Directory::open(parent).map_err(|error| format!("open destination parent: {error}"))?;
-    if expected_parent.is_some_and(|expected| expected != parent.identity) {
-        return Err(PARENT_REPLACED.into());
-    }
     let root = parent.path.join(
         destination
             .file_name()
             .ok_or("destination must name a new directory")?,
     );
+    Ok((root, parent))
+}
+
+fn plan_new_project(
+    name: &str,
+    destination: &std::path::Path,
+    expected_parent: Option<DirectoryIdentity>,
+    data: &DataAccess,
+) -> Result<NewProjectPlan, String> {
+    let (root, parent) = new_project_destination(destination)?;
+    if expected_parent.is_some_and(|expected| expected != parent.identity) {
+        return Err(PARENT_REPLACED.into());
+    }
     let root_text = root.to_str().ok_or("project destination must be UTF-8")?;
     let project = project_data::projects::validate(name, root_text)?;
-    // Unlike listing, creation requires an available, complete registry before touching disk.
-    let rows = data
-        .plugin_data()
-        .fetch(
-            project_data::store::SHARED,
-            &project_data::store::project_list_request(),
-        )
-        .map_err(|error| format!("project registry unavailable: {error}"))?;
+    let rows = projects_for_write(data)?;
     if rows
         .rows
         .iter()
@@ -571,17 +641,21 @@ fn plan_new_project(
     }
     let (_, mutations) =
         project_data::projects::plan_remember(&rows, &project.name, Some(&project.root), None)?;
-    match std::fs::symlink_metadata(&root) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
-        Ok(_) => return Err("project destination already exists".into()),
-        Err(error) => return Err(format!("inspect project destination: {error}")),
-    }
+    check_new_directory(&root)?;
     Ok(NewProjectPlan {
         name: project.name,
         root,
         parent,
         mutations,
     })
+}
+
+pub(super) fn check_new_directory(root: &std::path::Path) -> Result<(), String> {
+    match std::fs::symlink_metadata(root) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Ok(_) => Err("project destination already exists".into()),
+        Err(error) => Err(format!("inspect project destination: {error}")),
+    }
 }
 
 fn materialize_new_project(
@@ -670,7 +744,7 @@ pub(super) fn adopt_project(
         .path
         .to_str()
         .ok_or("Project path must be UTF-8")?;
-    let rows = projects(data)?;
+    let rows = projects_for_write(data)?;
     let registry = from_rows(&rows);
     let mut matching = registry.values().filter(|project| {
         project.root == root

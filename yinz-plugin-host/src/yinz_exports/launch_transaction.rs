@@ -2,7 +2,7 @@
 use super::{
     agent_control::{
         finish_spawn, prepare_automation_agent, prepare_new_project_agent,
-        refuse_unusable_automation_reuse, NewProjectProgress,
+        refuse_unusable_automation_reuse,
     },
     agent_launch::{spawn_agent_prepared_with_gate, AgentSpawnError, OpeningPromptPolicy},
 };
@@ -519,25 +519,14 @@ pub(super) fn launch_with_preflight<'a>(
                     return prepare(spec);
                 }
                 if let Some((name, destination)) = request.new_project {
-                    let mut project_progress = NewProjectProgress::default();
                     return prepare_new_project_agent(
                         spec,
                         &name,
                         &destination,
+                        None,
                         senders,
                         data,
-                        &mut project_progress,
-                    )
-                    .map_err(|mut error| {
-                        if let Some(root) = project_progress.retained {
-                            error
-                                .response
-                                .launch_resources
-                                .get_or_insert_with(Default::default)
-                                .cwd = Some(root);
-                        }
-                        error
-                    });
+                    );
                 }
                 prepare_automation_agent(
                     &*super::agent_control::session_paths(senders)?,

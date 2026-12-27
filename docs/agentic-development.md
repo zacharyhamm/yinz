@@ -18,12 +18,16 @@ With the default bindings, press `Ctrl+e`, then `a` for **Agents**. Use
 In the command palette, **Agents** opens with the most recent replies first.
 Replies and status changes update rows in place. Reopen **Agents** to refresh the order.
 
-To give an agent its own tab, open the command palette with `Ctrl Alt p` and
-search for the provider and destination. For example, `codex new tab` launches
-Codex in a new tab in the current group. `codex new tab group` starts it in
-the first tab of a new group when tab groups are enabled. Both actions use
-the focused pane's working directory and execution environment and move
-keyboard focus to the new agent.
+Search for `codex new tab` to give Codex a tab in the current group, or
+`codex new tab group` to start it in the first tab of a new group when groups
+are enabled. Both commands let you [choose a project](#projects-in-the-command-palette)
+and a worktree or project folder. Even from an SSH pane, you browse projects
+on the session host. A Bubblewrap pane keeps its sandbox for the same
+repository and asks before launching on the host outside it. Keyboard focus
+moves to the new agent when it starts.
+
+Use **Spawn … agent in current directory** to keep the focused pane's
+working directory and execution environment, including SSH.
 
 ### Find a live pane
 
@@ -144,6 +148,21 @@ in the project folder, a new tab, or a new tab group. Press Esc to keep the
 project without opening anything. From **Spawn … agent in project…**, you
 can also create and launch in one step or adopt a folder and choose where
 to open the selected provider.
+
+**Spawn … agent in new tab…** and **Spawn … agent in new tab group…** open
+the project picker on the session host, even if the focused pane uses SSH.
+Select or adopt a project, then choose a worktree or type a branch name and
+choose **Create worktree**. For a project without Git, choose **Spawn … agent**
+in the project folder. **Change project…** keeps your provider and tab
+destination. You can also choose **Create new project…** to launch in a new
+repository.
+
+From a Bubblewrap pane, the primary checkout and worktrees inside it use the
+same sandbox. Yinz rejects an external worktree of that repository or an
+unavailable sandbox. For a different repository, a folder without Git or a
+new project, review the destination and choose **Launch on host** to run
+outside Bubblewrap. **Cancel** is selected by default. Yinz opens the tab
+only when you launch and moves keyboard focus to the new agent.
 
 ## Launching agents
 

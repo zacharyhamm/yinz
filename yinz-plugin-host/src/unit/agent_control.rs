@@ -1651,6 +1651,10 @@ fn project_registry_rejects_truncated_fetch() {
     let temp = tempfile::tempdir().unwrap();
     let data = DataAccess::sqlite(temp.path());
     assert!(projects(&data).unwrap().is_empty());
+    assert!(matches!(
+        project_rows(&data),
+        Err(DataError::UnknownEntity(_))
+    ));
 
     let store = data.plugin_data();
     store
@@ -1671,6 +1675,10 @@ fn project_registry_rejects_truncated_fetch() {
     store.apply(SHARED, &[project(LIST_FETCH_LIMIT)]).unwrap();
     assert_eq!(
         projects(&data).unwrap_err(),
+        "project registry is incomplete"
+    );
+    assert_eq!(
+        projects_for_write(&data).unwrap_err(),
         "project registry is incomplete"
     );
 }

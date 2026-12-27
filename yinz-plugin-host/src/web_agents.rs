@@ -1678,10 +1678,18 @@ impl CheckoutIdentity {
     }
 
     pub(super) fn verify(&self, cwd: &std::path::Path) -> std::result::Result<(), String> {
-        if file_identity(self.0.metadata())? != file_identity(Self::open(cwd)?.0.metadata())? {
+        if !Self::open(cwd)?.matches(&self.0)? {
             return Err("Selected checkout changed during pane reservation".into());
         }
         Ok(())
+    }
+
+    pub(super) fn matches(&self, directory: &std::fs::File) -> std::result::Result<bool, String> {
+        Ok(file_identity(self.0.metadata())? == file_identity(directory.metadata())?)
+    }
+
+    pub(super) fn into_handle(self) -> std::sync::Arc<std::fs::File> {
+        self.0.into()
     }
 }
 
