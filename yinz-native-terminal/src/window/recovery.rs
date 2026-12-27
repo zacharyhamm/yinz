@@ -1082,11 +1082,13 @@ impl App {
         }
     }
 
-    /// Drop the lost attachment, keeping the last frame on screen, and schedule the first
-    /// attempt, or stop when the loss is permanent. A loss during a native restart ends the
-    /// restart and reconnects to its target instead (#260).
+    /// Resume a live bookmark if possible. Otherwise keep the last frame on screen and
+    /// schedule recovery, using the restart target during a native restart (#260).
     pub(super) fn lose_connection(&mut self, mut diagnostic: String, now: Instant) {
-        if self.stop_if_recovery_cancelled() || !self.recoverable() {
+        if self.stop_if_recovery_cancelled()
+            || !self.recoverable()
+            || self.resume_after_disconnect()
+        {
             return;
         }
         // Before anything below can drop it. A switch that an earlier loss dropped stays recorded

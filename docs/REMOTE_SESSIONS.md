@@ -74,8 +74,12 @@ The directory is usually `~/.cache/yinz` on Linux and
   closing the window, a startup failure or a signal also releases them. A signal also releases
   a connection the window is opening in the background. Closing the forward leaves the remote
   session running.
-- **Reconnecting.** After its first frame, a graphical window without a duration limit keeps the
-  last screen visible and marks it stale if the forward closes, a socket write fails or stalls
+- **Session loss.** If the active session disconnects, the window switches to another
+  [live bookmark](native-terminal.md#session-bookmarks-and-switching) if one remains.
+  Temporary loss of QUIC contact leaves the session active.
+- **Reconnecting.** After its first frame, a graphical window without a duration limit
+  reconnects if no other session remains connected. It keeps the last screen visible
+  and marks it stale if the forward closes, a socket write fails or stalls
   for 3 seconds, or the machine wakes from sleep. Over a QUIC tunnel, an
   [outage](#when-the-tunnel-goes-silent) and a [sleep](#when-the-machine-sleeps) are treated
   differently. The overlay shows the host, session,
@@ -463,8 +467,8 @@ If the helper reports silence before the timeout, the window shows the usual
 [notice](#when-the-tunnel-goes-silent). Its number includes the time asleep, unless
 the machine slept for less than 5 seconds. The number is also too high if the network was back for a
 moment after waking, or if the window was hidden or throttled and read the tunnel's status late.
-If the session ended, or dropped the window, during the sleep, the window closes on waking, as it
-would while awake.
+If the session ended or dropped the window during sleep, the window switches
+to another connected session on waking or closes if none remains.
 
 ### Tailscale
 

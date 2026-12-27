@@ -1687,6 +1687,102 @@ fn prepare_return(source: &mut Source) {
     );
 }
 
+#[test]
+fn disconnect_resumes_the_live_reader_even_during_a_pending_return() {
+    for end in ["exit", "eof", "failed write"] {
+        let (mut source, mut old) = parked_local();
+        let live = source.app.parked[0].pending.id;
+        let departed = source.app.connection_id;
+        bookmark_key(&mut source, "b");
+        if end == "eof" {
+            prepare_return(&mut source);
+            source.peer.raw.shutdown(std::net::Shutdown::Both).unwrap();
+        } else {
+            if end == "failed write" {
+                source.peer.raw.shutdown(std::net::Shutdown::Read).unwrap();
+                source.peer.send(frame(10));
+            }
+            source.peer.send(ServerToClientMsg::Exit {
+                exit_reason: ExitReason::Normal,
+            });
+        }
+        source.pump("the active session to end", |app| {
+            app.exit_requested || app.connection_id != departed
+        });
+        deliver_wake(&mut source.app, departed);
+        assert_eq!(source.app.connection_id, live, "{end}");
+        assert!(!source.app.exit_requested && source.app.parked.is_empty());
+        assert_eq!(source.app.session_label(), "source");
+        assert_eq!(
+            old.recv(),
+            ClientToServerMsg::HostTerminalFocusChanged { focused: true }
+        );
+        source.follow(old);
+        source.assert_unswitched();
+        source.finish();
+    }
+}
+
+#[test]
+fn disconnect_skips_a_queued_background_exit_and_releases_a_fresh_preparation() {
+    let (mut source, mut old) = parked_local();
+    let live = source.app.parked[0].pending.id;
+    bookmark_key(&mut source, "b");
+    let third = LocalSession::start(&source, "third");
+    let mut stale = take_peer(&mut source);
+    plain(&mut source, "third");
+    finish_opening(&mut source, &third);
+    let fresh = LocalSession::start(&source, "fresh");
+    assert_eq!(
+        prepare(&mut source, "pending", target(Destination::Local, "fresh")),
+        Ok(ClientReply::Pending)
+    );
+    let (mut staged, _) = fresh.open(&mut source);
+    negotiate_local(&mut source, &mut staged);
+    draw(&mut source, &mut staged);
+    let stale_id = source.app.parked[1].pending.id;
+    stale.send(ServerToClientMsg::Exit {
+        exit_reason: ExitReason::Normal,
+    });
+    // Deliver the foreground loss before the wake for the queued exit.
+    while source.wakes.recv_timeout(default_timeout()).unwrap() != stale_id {}
+    source.peer.raw.shutdown(std::net::Shutdown::Both).unwrap();
+    source.pump("the foreground loss", |app| {
+        app.exit_requested || app.connection_id == live
+    });
+    assert!(!source.app.exit_requested && source.app.parked.is_empty());
+    assert_eq!(staged.recv(), ClientToServerMsg::ClientExited);
+    assert_eq!(
+        old.recv(),
+        ClientToServerMsg::HostTerminalFocusChanged { focused: true }
+    );
+    source.follow(old);
+    source.assert_unswitched();
+    source.finish();
+}
+
+#[test]
+fn background_eof_preserves_the_foreground_and_explicit_close_still_exits() {
+    for close in [false, true] {
+        let (mut source, old) = parked_local();
+        let current = source.app.connection_id;
+        if close {
+            let mut exited = false;
+            source
+                .app
+                .dispatch_window_event(WindowEvent::CloseRequested, || exited = true);
+            assert!(exited);
+        } else {
+            old.raw.shutdown(std::net::Shutdown::Both).unwrap();
+            source.pump("background EOF", |app| app.parked.is_empty());
+            assert!(!source.app.exit_requested);
+            source.assert_live();
+        }
+        assert_eq!(source.app.connection_id, current);
+        source.finish();
+    }
+}
+
 // Deliver the commit before any queued reader wakes, as can happen across two sockets.
 fn commit_before_wakes(source: &mut Source) -> Answer {
     wait_held(source, "the hidden queue to fill", |messages| {
@@ -3325,7 +3421,9 @@ fn recovery_exit_with_parked_tunnel(queued: bool) {
     let parked_eof = source.forward().unwrap().stall();
     let (replacement, prepared) = Fixture::start(test, Mode::Tunnel);
     replacements.push(Ok(prepared));
-    source.app.lose_connection("lost".into(), Instant::now());
+    // Stage recovery directly to exercise teardown with both tunnels still owned.
+    source.app.leave_source(Duration::ZERO);
+    source.app.begin_reconnecting("lost", Instant::now());
     let recovery = source.app.recovery.as_ref().unwrap();
     let due = recovery.reconnecting.as_ref().unwrap().next_retry.unwrap();
     source.app.recovery_tick(due, SystemTime::now());
@@ -3557,6 +3655,39 @@ fn two_tunnels(test: &str) -> (Source, RemotePeer, Fixture, Replacements) {
     assert!(source.forward().unwrap().alive() && forward.alive());
     assert_eq!(source.app.parked[0].pending.id, id);
     (source, old, forward, replacements)
+}
+
+#[test]
+fn disconnect_resumes_a_parked_tunnel_only_when_the_active_tunnel_ends() {
+    if stub_ssh() {
+        return;
+    }
+    let thread = std::thread::current();
+    let (mut source, mut old, forward, replacements) = two_tunnels(thread.name().unwrap());
+    let live = source.app.parked[0].pending.id;
+    let active = source.app.connection_id;
+    forward.tell("contact-lost");
+    tick_until(&mut source.app, "temporary contact loss", |app| {
+        out_of_contact_since(app).is_some()
+    });
+    assert_eq!(source.app.connection_id, active);
+    forward.tell("exit");
+    tick_until(&mut source.app, "the helper to exit", |app| {
+        app.connection_id != active || app.exit_requested
+    });
+    drain_wakes(&mut source);
+    assert_eq!(source.app.connection_id, live);
+    assert!(!source.app.exit_requested && !source.app.recovering());
+    assert_eq!(*replacements.names.lock().unwrap(), ["work"]);
+    assert_eq!(
+        old.recv(),
+        ClientToServerMsg::HostTerminalFocusChanged { focused: true }
+    );
+    expect_geometry(&mut old, MEASURED);
+    source.follow(old);
+    source.assert_live();
+    source.finish();
+    assert!(forward.reaped());
 }
 
 fn restart_reply(peer: &mut RemotePeer) {

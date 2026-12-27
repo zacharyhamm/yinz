@@ -119,8 +119,9 @@ validation, such as `--scroll-buffer-size 4294967296` on a 64-bit system. It
 also covers configuration and recording-destination errors, session preparation
 and connection, handshake timeouts, and a session that exits or reports an
 error before its first repaint. After the first repaint, an unbounded
-`yinz terminal --remote` window that loses its SSH connection shows a reconnecting
-overlay, marks the retained screen stale, and retries the same session. With
+`yinz terminal --remote` window that loses its SSH connection switches to a
+[live bookmark](#session-bookmarks-and-switching) if one remains. Otherwise it
+shows a reconnecting overlay, marks the retained screen stale, and retries the same session. With
 [`remote_transport "quic"`](#remote-transport), the window stays attached through
 [an outage of up to 10 minutes](REMOTE_SESSIONS.md#when-the-tunnel-goes-silent), with the notice
 "No contact with HOST for N s", and through
@@ -927,9 +928,14 @@ when you switch away. Returning can show its latest screen immediately, includin
 output received in the background. Each live bookmark counts as an attached
 client and uses memory and, over SSH, a forward and bandwidth. While its window
 shows another session, it does not limit the size of a tab for others. Only the
-visible session receives keyboard and mouse input. Closing the window releases its
-connections. If a background connection ends, the next shortcut tries a fresh
-attachment. Clearing a number in another window releases the hidden client
+visible session receives keyboard and mouse input.
+
+If the visible session ends or disconnects, the window switches to a bookmark
+that is still connected. If a background session disconnects, the visible session
+stays active. The next shortcut to the disconnected session tries a fresh
+attachment. Closing the window releases all its connections.
+
+Clearing a number in another window releases the hidden client
 when this window next reads the shared list successfully. After system sleep,
 the window drops parked SSH forwards and lets QUIC tunnels resume.
 Recording, timed runs or a held mouse button can also require a fresh
@@ -987,8 +993,8 @@ started the session.
 A live bookmark is ready immediately. If the palette needs to open a connection,
 the current session stays visible while you wait. Esc in the palette cancels
 the switch. If the destination closes during confirmation, the window keeps
-the current session and the palette explains the failure. After a successful
-switch, a normal exit of the new session closes the window.
+the current session and the palette explains the failure. A normal session
+exit closes the window only when no other session remains connected.
 
 The `OpenSessions` action opens the list directly. So does a click on the host
 name in the tab bar or the compact bar. A click on the session name does
@@ -1016,8 +1022,9 @@ available later. Use the same switch action to try again.
 
 If the destination fails to open or render, the window shows the error and
 keeps the source available. Press Escape to dismiss the error notice. If the
-connection to the source is lost first, the switch is dropped. The window says so
-after it has reconnected, or in the error that it ends with.
+connection to the source is lost first, the window drops a fresh opening and
+tries a live bookmark. If none remains, the window reports the dropped switch
+after reconnecting or in the error that ends the run.
 
 A window opened with `yinz terminal --remote` switches in the same way, to a
 session on its own host. See [Remote sessions](REMOTE_SESSIONS.md#native-window)
@@ -1970,7 +1977,8 @@ host of `run_forwarded` to opt out. The native
 CLI opens remote sessions with `yinz terminal --remote HOST [NAME] [--create]`, which
 prepares the forward off the window loop and shows a connecting window until it opens. A
 graphical window without a duration limit opens a fresh forward to the same session
-if it loses the connection after its first frame. It also carries out a request to switch to
+if it loses the connection after its first frame and has no live bookmark to resume.
+It also carries out a request to switch to
 another session on that host. A window opened through the library cannot prepare another
 forward, so it refuses such a request and keeps the active attachment, as does any window
 over a forward without a known host. Open a new forward to reach the other session. No forwarded
@@ -2053,7 +2061,7 @@ session. A mouse button held across the commit is not released in the new sessio
 answer cannot be written, the window switches all the same.
 
 The window takes over the machine with the session. Recovery, updates and the commands shown
-for either name the new SSH host, and a lost connection reconnects there. On a session of this
+for either name the new SSH host, and any retries reconnect there. On a session of this
 machine there is no recovery, so nothing reconnects to the host that the window left.
 When the window detaches, it releases the old SSH connection on another thread once
 the old session has closed the attachment or after half a second. The end of the run
@@ -3049,9 +3057,10 @@ limit, normal detach or host-initiated disconnect before the first repaint
 produces a nonzero exit and names the untouched recording path. The message
 identifies a host-initiated disconnect. A graphical `yinz terminal --remote`
 window without a duration limit reconnects to the same session if its forward drops
-after the first frame. Captures with `--headless` or `--duration-secs` end on loss.
-An explicit disconnect from the server after the first repaint closes the window
-or ends the capture successfully. To reopen the window, run
+after the first frame and no live bookmark remains. Captures with `--headless` or
+`--duration-secs` end on loss. An explicit disconnect from the server after the
+first repaint ends the capture successfully. An interactive window switches
+to another connected session or closes if none remains. To reopen the window, run
 `yinz terminal --remote HOST -- SESSION`. If a disconnect is reported as an
 error before the first repaint, the diagnostic includes a command to reattach.
 See [Remote sessions](REMOTE_SESSIONS.md#native-window).

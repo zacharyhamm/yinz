@@ -73,8 +73,11 @@ impl App {
         ended
     }
 
-    /// End the window as delivering the server's `Exit` would have.
+    /// Handle both an explicit exit and one found after a failed write.
     pub(super) fn finish_server_end(&mut self, ended: Result<ExitReason>) -> Result<()> {
+        if ended.is_ok() && self.resume_after_disconnect() {
+            return Ok(());
+        }
         if self.recovery.is_some() && self.connection_geometry.received_frame {
             self.requests.detach();
             self.finish_recovery_end(ended);

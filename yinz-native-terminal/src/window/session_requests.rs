@@ -8,10 +8,11 @@
 //! A prepared switch is a [`PendingSwitch`] with a [`Preparation`]. It attaches to a running
 //! session, on this machine or over SSH, or restores a saved one of the window's own machine,
 //! beside the one on screen. A fresh attachment holds its first frame until commit, while a live
-//! bookmark keeps processing background messages. A cancel, a lost source, an error window,
-//! the end of the run and the switch's own deadline release the preparation. The session on screen
+//! bookmark keeps processing background messages and can take over if the source is lost.
+//! A cancel, a lost source, an error window, the end of the run and the switch's own deadline
+//! release the preparation. The session on screen
 //! keeps its input, Esc included, and its frames, and learns of a failure only by asking for status.
-//! Its loss takes the palette with it, so the window itself then reports the switch.
+//! If it reconnects, the window reports the dropped switch.
 //!
 //! A commit makes the prepared session the one on screen, see [`App::commit_switch`]. Until the
 //! prepared session has confirmed that it is still there, a failure leaves the current one as it
@@ -767,6 +768,42 @@ impl App {
         Ok(())
     }
 
+    /// A prepared return still owns a live reader. A fresh, uncommitted switch does not.
+    fn take_live_preparation(&mut self) -> Option<Parked> {
+        let preparation = self.pending_switch.as_mut()?.prepare.as_mut()?;
+        let frame = preparation
+            .first
+            .take_if(|first| first.needs_ack().is_none())?;
+        let mut pending = self.pending_switch.take()?;
+        pending.prepare = None;
+        Some(Parked { pending, frame })
+    }
+
+    /// Try the requested return first, then other readers already attached to this window.
+    pub(super) fn resume_after_disconnect(&mut self) -> bool {
+        if self.exit_requested || self.switch_cancelled() {
+            return false;
+        }
+        if let Some(parked) = self.take_live_preparation() {
+            self.parked.push(parked);
+        }
+        while let Some(mut parked) = self.parked.pop() {
+            parked.pending.deadline = Instant::now() + COMMIT_REPLY_LIMIT;
+            match self.show_parked(parked, None, true) {
+                Ok(false) => continue,
+                Ok(true) => return true,
+                Err(error) => {
+                    // Confirmation succeeded. The failure belongs to the new attachment.
+                    let mut exit = false;
+                    self.fail_with(error, || exit = true);
+                    self.exit_requested |= exit;
+                    return true;
+                },
+            }
+        }
+        false
+    }
+
     /// Show a parked session again, sliding it in from the side `entry` if there is one.
     pub(super) fn resume_parked(
         &mut self,
@@ -774,38 +811,54 @@ impl App {
         name: &str,
         entry: Option<EnterFrom>,
     ) -> Result<bool> {
-        if let Some(Parked {
+        let Some(parked) = self.take_parked(destination, name) else {
+            return Ok(false);
+        };
+        self.show_parked(parked, entry, false)
+    }
+
+    fn show_parked(
+        &mut self,
+        Parked {
             mut pending,
             mut frame,
-        }) = self.take_parked(destination, name)
-        {
-            match self.confirm_destination(&mut pending, &mut frame) {
-                Ok((geometry, _interrupt)) => {
-                    let size = self.held_grid(&mut frame);
-                    self.capture_pending = None;
-                    let id = pending.id;
-                    let swipe = entry.and_then(|entry| self.picture_source(entry));
-                    self.adopt_pending(pending, *frame, geometry, size, Instant::now(), true)?;
-                    // A reload during the adoption can have turned the slide off.
-                    if self.connection_id == id && self.settings.bookmark_swipe_enabled() {
-                        self.swipe = swipe;
-                    } else {
-                        self.end_swipe();
-                    }
+        }: Parked,
+        entry: Option<EnterFrom>,
+        disconnected: bool,
+    ) -> Result<bool> {
+        let (geometry, _interrupt) = match self.confirm_destination(&mut pending, &mut frame) {
+            Ok(confirmed) => confirmed,
+            Err(error) => {
+                self.retire_updates(pending.id);
+                if self.switch_cancelled() {
+                    self.pending_switch = Some(pending);
+                    self.stop_if_cancelled();
                     return Ok(true);
-                },
-                Err(error) => {
-                    self.retire_updates(pending.id);
-                    if self.switch_cancelled() {
-                        self.pending_switch = Some(pending);
-                        self.stop_if_cancelled();
-                        return Ok(true);
-                    }
-                    log::debug!("reopening stale bookmark: {error:#}");
-                },
+                }
+                log::debug!("releasing stale bookmark: {error:#}");
+                return Ok(false);
+            },
+        };
+        if disconnected {
+            // Retire the dead reader so adoption cannot park it again.
+            self.messages.take();
+            if let Some(other) = self.pending_switch.take() {
+                self.tear_down_switch(other);
             }
+            self.restart_recovery = None;
         }
-        Ok(false)
+        let size = self.held_grid(&mut frame);
+        self.capture_pending = None;
+        let id = pending.id;
+        let swipe = entry.and_then(|entry| self.picture_source(entry));
+        self.adopt_pending(pending, *frame, geometry, size, Instant::now(), true)?;
+        // A reload during the adoption can have turned the slide off.
+        if self.connection_id == id && self.settings.bookmark_swipe_enabled() {
+            self.swipe = swipe;
+        } else {
+            self.end_swipe();
+        }
+        Ok(true)
     }
 
     /// Make the session prepared for the request `id` the one on screen. `None` once it is, and
@@ -916,6 +969,14 @@ impl App {
         ensure!(!self.switch_cancelled(), "Window is shutting down");
         let live = first.needs_ack().is_none();
         if live {
+            ensure!(
+                pending
+                    .remote_opening()
+                    .and_then(|opening| opening.tunnel_contact())
+                    .map(|(report, _)| report.status)
+                    != Some(yinz_client::remote_sessions::TunnelStatus::Ended),
+                "the QUIC tunnel's helper exited"
+            );
             // Both drains and the focus and geometry writes must fit inside the picker request.
             pending.deadline = pending.deadline.min(Instant::now() + COMMIT_REPLY_LIMIT);
         }
@@ -1050,22 +1111,22 @@ impl App {
     /// server requested and a recovery attempt stay: a palette cancels everything as it closes,
     /// right after it had the server switch.
     fn release_preparation(&mut self, id: Option<&str>) {
-        let prepared = self.pending_switch.take_if(|pending| {
-            pending
-                .prepare
-                .as_ref()
-                .is_some_and(|preparation| id.is_none_or(|id| preparation.id == id))
-        });
-        if let Some(mut pending) = prepared {
-            if let Some(frame) = pending.prepare.take().and_then(|p| p.first)
-                && frame.needs_ack().is_none()
-            {
-                self.parked.push(Parked { pending, frame });
-                // Another window may have cleared it during preparation.
-                self.load_bookmarks().non_fatal();
-            } else {
-                self.retire_updates(pending.id);
-            }
+        let Some(preparation) = self
+            .pending_switch
+            .as_ref()
+            .and_then(|p| p.prepare.as_ref())
+        else {
+            return;
+        };
+        if id.is_some_and(|id| preparation.id != id) {
+            return;
+        }
+        if let Some(parked) = self.take_live_preparation() {
+            self.parked.push(parked);
+            // Another window may have cleared it during preparation.
+            self.load_bookmarks().non_fatal();
+        } else if let Some(pending) = self.pending_switch.take() {
+            self.retire_updates(pending.id);
         }
     }
 }

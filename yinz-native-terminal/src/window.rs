@@ -4539,6 +4539,9 @@ impl App {
             },
             ServerToClientMsg::RenderFrame { frame } => self.handle_frame(&frame, Instant::now)?,
             ServerToClientMsg::Exit { exit_reason } => {
+                if self.resume_after_disconnect() {
+                    return Ok(());
+                }
                 if self.recovery.is_some() && self.connection_geometry.received_frame {
                     self.finish_recovery_end(Ok(exit_reason));
                     return Ok(());
@@ -6157,6 +6160,12 @@ impl App {
             && self.recovery_cancelled_status().is_none()
             && !self.recoverable()
         {
+            if self.resume_after_disconnect() {
+                if self.exit_requested {
+                    exit();
+                }
+                return;
+            }
             error = self.with_dropped_switch(error);
         }
         let indexed_startup = self.indexed_startup.take();
