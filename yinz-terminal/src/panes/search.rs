@@ -4,6 +4,7 @@ use crate::panes::terminal_character::TerminalCharacter;
 use crate::panes::{Grid, Row};
 use std::borrow::Cow;
 use std::collections::VecDeque;
+use std::ops::Range;
 use yinz_types::input::actions::SearchDirection;
 use yinz_types::position::Position;
 
@@ -245,6 +246,14 @@ impl RowSearch {
     }
 }
 
+/// The visible part of a line about to be joined with scrollback. Offsets
+/// count terminal columns across wraps, so moving a break preserves them.
+pub(super) struct SearchReflow {
+    rows: Range<usize>,
+    retained_width: usize,
+    active_offset: Option<usize>,
+}
+
 impl SearchResult {
     pub(crate) fn move_active_selection_to_next(&mut self) {
         if let Some(active_idx) = self.active {
@@ -281,14 +290,49 @@ impl SearchResult {
         }
     }
 
-    /// Move existing highlights with the text, then search the newly exposed row.
+    /// Called after removing the outgoing row, before bringing in the next.
+    pub(super) fn before_reflow(
+        &self,
+        direction: SearchDirection,
+        viewport: &VecDeque<Row>,
+        joining: bool,
+    ) -> Option<SearchReflow> {
+        if !joining || self.needle.is_empty() || viewport.is_empty() {
+            return None;
+        }
+        let retained = match direction {
+            SearchDirection::Up => 0..viewport.iter().take_while(|row| !row.is_canonical).count(),
+            SearchDirection::Down => {
+                viewport.iter().rposition(Row::starts_line).unwrap_or(0)..viewport.len()
+            },
+        };
+        let active_offset = self.active.and_then(|hit| {
+            let line = hit.start.line() - isize::from(direction == SearchDirection::Down);
+            let line = usize::try_from(line).ok()?;
+            retained.contains(&line).then(|| {
+                viewport
+                    .range(retained.start..line)
+                    .map(Row::width)
+                    .sum::<usize>()
+                    + hit.start.column()
+            })
+        });
+        Some(SearchReflow {
+            rows: retained.start..retained.end + 1,
+            retained_width: viewport.range(retained).map(Row::width).sum(),
+            active_offset,
+        })
+    }
+
+    /// Move existing highlights with the text, then search the newly exposed cells.
     pub(super) fn scroll<'a>(
         &mut self,
         direction: SearchDirection,
         viewport: &'a VecDeque<Row>,
-        rows_above: impl Iterator<Item = &'a Row>,
+        rows_above: impl Iterator<Item = &'a Row> + Clone,
         rows_below: impl Iterator<Item = &'a Row> + Clone,
         search: &RowSearch,
+        reflow: Option<SearchReflow>,
     ) -> bool {
         for selection in self.selections.iter_mut().chain(self.active.iter_mut()) {
             match direction {
@@ -300,19 +344,66 @@ impl SearchResult {
         if self.needle.is_empty() || viewport.is_empty() {
             return false;
         }
-        let ridx = match direction {
-            SearchDirection::Up => 0,
-            SearchDirection::Down => viewport.len() - 1,
+        let search_row = |line| {
+            search.search_row(
+                line,
+                viewport,
+                rows_above.clone(),
+                rows_below.clone(),
+                viewport.len(),
+            )
         };
-        let found = search.search_row(ridx, viewport, rows_above, rows_below, viewport.len());
-        if found.is_empty() {
-            return false;
+        let (hits, found) = if let Some(reflow) = reflow {
+            let rows = reflow.rows.start..reflow.rows.end.min(viewport.len());
+            let added_above = match direction {
+                SearchDirection::Up => viewport
+                    .range(rows.clone())
+                    .map(Row::width)
+                    .sum::<usize>()
+                    .saturating_sub(reflow.retained_width),
+                SearchDirection::Down => 0,
+            };
+            let active = reflow.active_offset.map(|offset| offset + added_above);
+            if active.is_some() {
+                self.active = None;
+            }
+            self.selections
+                .retain(|hit| !rows.contains(&(hit.start.line() as usize)));
+            // A newly visible start can be on a retained row. A match whose
+            // end merely moved should not stop navigation.
+            let mut found = false;
+            let mut offset = 0;
+            let mut hits = Vec::new();
+            for line in rows {
+                for hit in search_row(line) {
+                    let start = offset + hit.start.column();
+                    if Some(start) == active {
+                        self.active = Some(hit);
+                    }
+                    found |= match direction {
+                        SearchDirection::Up => start < added_above,
+                        SearchDirection::Down => start >= reflow.retained_width,
+                    };
+                    hits.push(hit);
+                }
+                offset += viewport[line].width();
+            }
+            (hits, found)
+        } else {
+            let hits = search_row(match direction {
+                SearchDirection::Up => 0,
+                SearchDirection::Down => viewport.len() - 1,
+            });
+            let found = !hits.is_empty();
+            (hits, found)
+        };
+        if !hits.is_empty() {
+            match direction {
+                SearchDirection::Up => drop(self.selections.splice(..0, hits)),
+                SearchDirection::Down => self.selections.extend(hits),
+            }
         }
-        match direction {
-            SearchDirection::Up => drop(self.selections.splice(..0, found)),
-            SearchDirection::Down => self.selections.extend(found),
-        }
-        true
+        found
     }
 
     fn adjust_selections_to_moved_viewport(&mut self, grid_height: usize) {
@@ -425,13 +516,12 @@ impl Grid {
     }
 
     // Reflow preserves the number of columns before a hit, even if its start changes rows.
-    fn search_start_offset(&self, start: Position, first_row: usize) -> usize {
+    fn search_start_offset(&self, start: Position) -> usize {
         start.column()
             + self
                 .viewport
                 .iter()
                 .take(start.line() as usize)
-                .skip(first_row)
                 .map(Row::width)
                 .sum::<usize>()
     }
@@ -463,12 +553,10 @@ impl Grid {
         if active.start.line() <= 0 || active.end.line() < self.height as isize {
             return;
         }
-        // The first step joins the bottom line to its continuations and wraps it again.
-        let offset = self.search_start_offset(active.start, 1);
+        // The first step can rewrap the bottom line and change the hit's end.
         if self.scroll_down_rows(1, false).steps == 0 {
             return;
         }
-        self.refresh_search_at(offset);
 
         // The line now fits the current width. Reveal the rest while keeping the start visible.
         if let Some(active) = self.search_results.active {
@@ -484,7 +572,7 @@ impl Grid {
         let active = self
             .search_results
             .active
-            .map(|hit| self.search_start_offset(hit.start, 0));
+            .map(|hit| self.search_start_offset(hit.start));
         // Scroll row by row until a row brings a match or the scrollback ends, in one run so a
         // long line is split once.
         let scrolled = match dir {

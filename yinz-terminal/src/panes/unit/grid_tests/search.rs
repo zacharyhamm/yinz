@@ -73,6 +73,66 @@ fn search_recomputes_the_highlight_when_revealing_a_rewrapped_line() {
 }
 
 #[test]
+fn search_tracks_a_rewrapped_match_through_manual_scrolling() {
+    for activate_first in [false, true] {
+        let mut grid =
+            create_grid_with_size_and_raw(3, 4, "old1\r\nold2\r\nabc界ef\rxy".as_bytes());
+        if activate_first {
+            grid.set_search_string("cxy");
+            grid.search_down();
+        }
+        grid.scroll_up_one_line();
+        if !activate_first {
+            grid.set_search_string("cxy");
+        }
+        assert_eq!(grid.search_results.selections[0].end, Position::new(3, 2));
+        assert!(!grid.scroll_down_one_line(), "the hit was already visible");
+        assert_eq!(viewport_texts(&grid), ["old2", "abcx", "yef"]);
+        if !activate_first {
+            assert!(grid.search_results.active.is_none());
+            grid.search_down();
+        }
+        let hit = grid.search_results.active.expect("retained hit");
+        assert_eq!(grid.search_results.selections, [hit]);
+        assert_eq!(hit.start, Position::new(1, 2));
+        assert_eq!(hit.end, Position::new(2, 1));
+        assert_eq!(grid.text_for_selection(&hit).as_deref(), Some("cxy"));
+    }
+}
+
+#[test]
+fn search_finds_a_new_start_in_a_retained_row_after_reflow() {
+    let mut grid = create_grid_with_size_and_raw(3, 4, "old1\r\nold2\r\nabc界ef\rxy".as_bytes());
+    grid.scroll_up_one_line();
+    grid.set_search_string("xy");
+    assert_eq!(grid.search_results.selections.len(), 1);
+    grid.search_down();
+    let hit = grid.search_results.active.expect("newly visible x");
+    assert_eq!(hit.start, Position::new(1, 3));
+    assert_eq!(hit.end, Position::new(2, 1));
+    assert_eq!(grid.text_for_selection(&hit).as_deref(), Some("xy"));
+}
+
+#[test]
+fn search_keeps_the_same_occurrence_when_scrolling_up_rewraps_its_start() {
+    let mut grid = create_grid_with_size_and_raw(3, 4, "xyc界ef\rxy\r\nold1\r\nold2".as_bytes());
+    assert_eq!(viewport_texts(&grid), ["xyef", "old1", "old2"]);
+    grid.set_search_string("xy");
+    grid.search_down();
+    assert!(grid.scroll_up_one_line(), "another xy became visible");
+    assert_eq!(viewport_texts(&grid), ["xycx", "yef", "old1"]);
+    let hit = grid.search_results.active.expect("second xy");
+    assert_eq!(hit.start, Position::new(0, 3));
+    assert_eq!(hit.end, Position::new(1, 1));
+    assert_eq!(grid.search_results.selections.len(), 2);
+    grid.search_up();
+    assert_eq!(
+        grid.search_results.active.expect("first xy").start,
+        Position::new(0, 0)
+    );
+}
+
+#[test]
 fn search_miss_restores_the_active_match_after_reflow() {
     let mut grid = create_grid_with_size_and_raw(3, 4, "old1\r\nold2\r\nabc界ef\rxy".as_bytes());
     grid.set_search_string("cxy");

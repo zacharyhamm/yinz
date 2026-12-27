@@ -809,7 +809,7 @@ const LESS_SKIPPED_TEXT: &str = "...skipping...";
 pub(crate) struct RowsScrolled {
     /// Rows the viewport moved.
     pub(crate) steps: usize,
-    /// Whether the last row scrolled into view started a search match.
+    /// Whether the last step exposed a new search match start.
     pub(crate) found_search_match: bool,
 }
 
@@ -1661,7 +1661,7 @@ impl Grid {
     }
     /// Scrolls the viewport up by at most `count` rows, one row per step, and stops early when the
     /// scrollback runs out. With `stop_at_search_match` it also stops after the first step whose
-    /// new top row holds a search match.
+    /// newly visible text starts a search match.
     ///
     /// Each step does what a single-row scroll does, but a logical line coming out of scrollback
     /// is split once for the whole run instead of being split and merged back on every step, so a
@@ -1684,6 +1684,11 @@ impl Grid {
             self.is_scrolled = true;
             self.lines_below.push_front(line_to_push_down);
 
+            let reflow =
+                rows_above.is_empty() && self.viewport.front().is_some_and(|row| !row.is_canonical);
+            let retained =
+                self.search_results
+                    .before_reflow(SearchDirection::Up, &self.viewport, reflow);
             let transferred_rows_height = rows_above.transfer_to_viewport(
                 &mut self.lines_above,
                 &mut self.viewport,
@@ -1712,6 +1717,7 @@ impl Grid {
                     .chain(self.lines_above.iter().rev()),
                 self.lines_below.iter(),
                 &search,
+                retained,
             );
             scrolled.steps += 1;
             if stop_at_search_match && scrolled.found_search_match {
@@ -1735,8 +1741,8 @@ impl Grid {
         scrolled
     }
     /// Scrolls the viewport down by at most `count` rows, one row per step, and stops early at
-    /// the bottom. With `stop_at_search_match` it also stops after the first step whose new
-    /// bottom row starts a search match. Like [`Self::scroll_up_rows`], a logical line coming out
+    /// the bottom. With `stop_at_search_match` it also stops after the first step whose newly
+    /// visible text starts a search match. Like [`Self::scroll_up_rows`], a logical line coming out
     /// of `lines_below` is split once for the whole run.
     pub(crate) fn scroll_down_rows(
         &mut self,
@@ -1804,6 +1810,14 @@ impl Grid {
             self.scrollback_buffer_lines =
                 self.scrollback_buffer_lines.saturating_sub(dropped_height);
 
+            let reflow = rows_below.is_empty()
+                && self
+                    .lines_below
+                    .front()
+                    .is_some_and(|row| !row.is_canonical);
+            let retained =
+                self.search_results
+                    .before_reflow(SearchDirection::Down, &self.viewport, reflow);
             rows_below.transfer_to_viewport(
                 &mut self.lines_below,
                 &mut self.viewport,
@@ -1838,6 +1852,7 @@ impl Grid {
                 self.lines_above.iter().rev(),
                 rows_below.rows.iter().rev().chain(self.lines_below.iter()),
                 &search,
+                retained,
             );
             self.output_buffer.update_all_lines();
             scrolled.steps += 1;

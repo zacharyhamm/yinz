@@ -731,6 +731,35 @@ fn a_long_field_label_leaves_the_value_and_both_arrows_clickable() {
 }
 
 #[test]
+fn narrow_layout_choices_show_and_submit_the_selected_name() {
+    let narrow = surface(30, 20);
+    let mut palette = setting_page(vec![Field::choice(
+        "Layout (type to search)",
+        &["Default", "work-a (custom)", "work-b (custom)"],
+    )]);
+    let show = |palette: &mut CommandPalette, value: &str| {
+        let shown = text(palette, narrow);
+        assert!(shown.contains(&format!("‹ {value} ›")), "{shown}");
+    };
+    press(&mut palette, BareKey::Right);
+    show(&mut palette, "work-a (custom)");
+    click_on(&mut palette, narrow, "›");
+    show(&mut palette, "work-b (custom)");
+    click_on(&mut palette, narrow, "‹");
+    show(&mut palette, "work-a (custom)");
+    press(&mut palette, BareKey::Right);
+    show(&mut palette, "work-b (custom)");
+    press(&mut palette, BareKey::Enter);
+    assert_eq!(
+        press(&mut palette, BareKey::Enter),
+        Outcome::Submit {
+            id: "apply".into(),
+            values: vec!["work-b (custom)".into()],
+        }
+    );
+}
+
+#[test]
 fn the_wheel_moves_through_form_rows_and_scrolls_a_long_question() {
     let mut palette = setting_page(vec![Field::choice("Mode", &["On", "Off"])]);
     for row in [1, 2, 3, 3] {

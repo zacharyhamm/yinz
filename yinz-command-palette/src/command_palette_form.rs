@@ -96,13 +96,12 @@ impl Field {
     }
 
     /// Keep the value editable even when the label is wider than the dialog.
-    /// Reserve room for both arrows and a value, or for text and its cursor.
+    /// Reserve the full choice before clipping the label. Even the last cell can
+    /// distinguish two options. Text needs room for the cursor as well.
     fn prompt(&self, width: usize) -> MdLine {
         let reserve = match &self.value {
             FieldValue::Choice { options, selected } => {
-                4 + options
-                    .get(*selected)
-                    .map_or(0, |s| terminal_width(s).min(4))
+                4 + options.get(*selected).map_or(0, |s| terminal_width(s))
             },
             FieldValue::Text(input) => {
                 1 + terminal_width(&take_columns(input.get_text(), 4)).min(3)
