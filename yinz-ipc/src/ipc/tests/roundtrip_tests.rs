@@ -6605,7 +6605,12 @@ fn command_line_options_roundtrip_and_default_to_none() {
     use crate::client_server_contract::client_server_contract::CliAssets as WireCliAssets;
     // A client advertising session management (field 36) may send no command-line options.
     let management = WireCliAssets::decode([0xa0, 0x02, 0x01].as_slice()).unwrap();
+    assert!(management.supports_session_management);
     assert_eq!(management.command_line_options, None);
+    // Field 37 is a length-delimited Options message, independent of the capability.
+    let options_only = WireCliAssets::decode([0xaa, 0x02, 0x00].as_slice()).unwrap();
+    assert!(!options_only.supports_session_management);
+    assert_eq!(options_only.command_line_options, Some(Default::default()));
     let options = |theme: &str| Options {
         theme: Some(theme.into()),
         ..Default::default()
@@ -6614,6 +6619,7 @@ fn command_line_options_roundtrip_and_default_to_none() {
         let assets = CliAssets {
             configuration_options: Some(options("merged")),
             command_line_options,
+            supports_session_management: true,
             ..Default::default()
         };
         let wire = WireCliAssets::from(assets.clone()).encode_to_vec();
