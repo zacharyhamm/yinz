@@ -535,7 +535,7 @@ fn archive(
             let runs: Vec<_> = page
                 .runs
                 .iter()
-                .map(|run| run_history::header_reply(run, registry, now))
+                .map(|run| run_history::header_reply(run, registry, store.host_id, now))
                 .collect();
             Ok(json!({
                 "count": runs.len(),
@@ -553,7 +553,7 @@ fn archive(
                 (None, None) => Timeline::Newest,
             };
             let found = store.run(run_id()?, timeline, limit)?;
-            let mut reply = run_history::header_reply(&found.run, registry, now);
+            let mut reply = run_history::header_reply(&found.run, registry, store.host_id, now);
             let EntryPage {
                 entries,
                 total,

@@ -90,40 +90,32 @@ impl Tab {
         true
     }
     pub fn focus_next_pane(&mut self, client_id: ClientId) {
-        if !self.has_selectable_panes() {
-            return;
-        }
-        if !self.lower_layer_may_take_focus(client_id) {
-            return;
-        }
-        let before = self.tiled_panes.get_active_pane_id(client_id);
-        if self.tiled_panes.fullscreen_is_active() {
-            self.switch_next_pane_fullscreen(client_id);
-        } else {
-            self.tiled_panes.focus_next_pane(client_id);
-        }
-        // release only after a move that happened: a cycle that lands where it started has
-        // changed nothing (see release_overlay_focus_to_lower_layer)
-        if self.tiled_panes.get_active_pane_id(client_id) != before {
-            self.release_overlay_focus_to_lower_layer(client_id);
-        }
+        self.cycle_focus(client_id, true);
     }
     pub fn focus_previous_pane(&mut self, client_id: ClientId) {
-        if !self.has_selectable_panes() {
+        self.cycle_focus(client_id, false);
+    }
+    fn cycle_focus(&mut self, client_id: ClientId, forward: bool) {
+        if !self.has_selectable_panes() || !self.lower_layer_may_take_focus(client_id) {
             return;
         }
-        if !self.lower_layer_may_take_focus(client_id) {
-            return;
-        }
-        let before = self.tiled_panes.get_active_pane_id(client_id);
-        if self.tiled_panes.fullscreen_is_active() {
-            self.switch_prev_pane_fullscreen(client_id);
+        let moved = if self.floating_panes.panes_are_visible()
+            && let Some(before) = self.floating_panes.active_pane_id(client_id)
+        {
+            self.floating_panes.cycle_focus(client_id, forward);
+            self.floating_panes.active_pane_id(client_id) != Some(before)
         } else {
-            self.tiled_panes.focus_previous_pane(client_id);
-        }
-        // release only after a move that happened: a cycle that lands where it started has
-        // changed nothing (see release_overlay_focus_to_lower_layer)
-        if self.tiled_panes.get_active_pane_id(client_id) != before {
+            let before = self.tiled_panes.get_active_pane_id(client_id);
+            match (self.tiled_panes.fullscreen_is_active(), forward) {
+                (true, true) => self.switch_next_pane_fullscreen(client_id),
+                (true, false) => self.switch_prev_pane_fullscreen(client_id),
+                (false, true) => self.tiled_panes.focus_next_pane(client_id),
+                (false, false) => self.tiled_panes.focus_previous_pane(client_id),
+            }
+            self.tiled_panes.get_active_pane_id(client_id) != before
+        };
+        // A cycle that lands where it started must not dismiss a popup.
+        if moved {
             self.release_overlay_focus_to_lower_layer(client_id);
         }
     }

@@ -4762,6 +4762,7 @@ impl Screen {
                         default_fg,
                         default_bg,
                     )
+                    .with_sync_exclusion(p.exclude_from_sync())
                     .with_pane_state(
                         p.metadata(),
                         p.pane_tabs()

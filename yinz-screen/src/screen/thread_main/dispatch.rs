@@ -112,29 +112,8 @@ pub(super) fn dispatch(
             motion,
             mut completion,
         } => match (target, motion) {
-            (PaneTarget::Focused(client_id), ScrollMotion::Up) => {
-                input::scroll_up(screen, client_id)?
-            },
-            (PaneTarget::Focused(client_id), ScrollMotion::Down) => {
-                input::scroll_down(screen, client_id)?
-            },
-            (PaneTarget::Focused(client_id), ScrollMotion::ToBottom) => {
-                input::scroll_to_bottom(screen, client_id)?
-            },
-            (PaneTarget::Focused(client_id), ScrollMotion::ToTop) => {
-                input::scroll_to_top(screen, client_id)?
-            },
-            (PaneTarget::Focused(client_id), ScrollMotion::PageUp) => {
-                input::page_scroll_up(screen, client_id)?
-            },
-            (PaneTarget::Focused(client_id), ScrollMotion::PageDown) => {
-                input::page_scroll_down(screen, client_id)?
-            },
-            (PaneTarget::Focused(client_id), ScrollMotion::HalfPageUp) => {
-                input::half_page_scroll_up(screen, client_id)?
-            },
-            (PaneTarget::Focused(client_id), ScrollMotion::HalfPageDown) => {
-                input::half_page_scroll_down(screen, client_id)?
+            (PaneTarget::Focused(client_id), motion) => {
+                input::scroll_focused(screen, client_id, motion)?
             },
             (PaneTarget::PaneUnreported(pane_id), ScrollMotion::Up) => {
                 input::scroll_up_in_pane_id(screen, pane_id)?
@@ -859,10 +838,10 @@ pub(super) fn dispatch(
             response_channel,
         )?,
         ScreenInstruction::ScrollUpAt(point, client_id, _completion_tx) => {
-            input::scroll_up_at(screen, point, client_id)?
+            input::scroll_at(screen, point, client_id, true)?
         },
         ScreenInstruction::ScrollDownAt(point, client_id, _completion_tx) => {
-            input::scroll_down_at(screen, point, client_id)?
+            input::scroll_at(screen, point, client_id, false)?
         },
         ScreenInstruction::ScrollToPreviousPrompt(client_id, _completion_tx) => {
             input::scroll_to_previous_prompt(screen, client_id)?
@@ -915,9 +894,6 @@ pub(super) fn dispatch(
             }
             screen.render()?;
         },
-        ScreenInstruction::ClearScroll(None, client_id)
-            if screen.palette.palette_owns_input(client_id)
-                || screen.permissions.permission_modal_open(client_id) => {},
         ScreenInstruction::ClearScroll(Some(pane_id), _) => {
             if screen.clear_scroll_for_pane_id(pane_id)? {
                 screen.render()?;

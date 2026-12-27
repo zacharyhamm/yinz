@@ -30,6 +30,7 @@ use yinz_tile::prelude::{DataRows, DataValue, FetchRequest, Pred, SortDir};
 pub fn header_reply(
     header: &AgentRunHeader,
     projects: &BTreeMap<String, crate::projects::Project>,
+    local_host: &HostId,
     now_ms: i64,
 ) -> serde_json::Value {
     serde_json::json!({
@@ -44,6 +45,7 @@ pub fn header_reply(
                 header.host.as_deref(),
                 header.cwd.as_deref(),
             )
+            .filter(|_| recorded_here(&header.host_id, local_host))
             .and_then(|location| projects::for_cwd(projects, &location))
             .map(|project| project.name.clone()),
         "active": matches!(header.outcome, agents::RunOutcome::Active),
@@ -240,6 +242,11 @@ fn trimmed(value: &Option<String>) -> Option<&str> {
     value.as_deref().map(str::trim).filter(|v| !v.is_empty())
 }
 
+fn recorded_here(host_id: &HostId, local_host: &HostId) -> bool {
+    let host_id = host_id.as_str().trim();
+    host_id.is_empty() || host_id == local_host.as_str().trim()
+}
+
 /// Whether a run's folder is inside a project's root.
 ///
 /// A prefix on path boundaries rather than `starts_with` on the raw string, so `/work/agent`
@@ -269,8 +276,7 @@ pub fn matches_root(
     if host.is_some_and(|host| !host.trim().is_empty()) {
         return false;
     }
-    let host_id = host_id.as_str().trim();
-    if !host_id.is_empty() && host_id != scope.host_id.as_str().trim() {
+    if !recorded_here(host_id, &scope.host_id) {
         return false;
     }
     let (Some(cwd), root) = (cwd, scope.root.trim_end_matches('/')) else {
@@ -458,14 +464,25 @@ fn headers_by_id(
     let ids: Vec<String> = ids.iter().cloned().collect();
     let mut found = BTreeMap::new();
     for chunk in ids.chunks(IN_CHUNK) {
-        let rows = backend.fetch(
-            &FetchRequest::entity(rows::RUN_ENTITY)
-                .filter(Pred::is_in("uid", chunk.to_vec()))
-                .select(["payload", "host_id", "yinz_session_name"])
-                .limit(chunk.len() as u32),
-        )?;
-        for run in rows::runs_from_rows(&rows) {
-            found.insert(run.id.clone(), run.header());
+        let mut request = FetchRequest::entity(rows::RUN_ENTITY)
+            .filter(Pred::is_in("uid", chunk.to_vec()))
+            .select(["payload", "host_id", "yinz_session_name"])
+            .limit(chunk.len() as u32);
+        // Legacy payloads include the whole timeline. Process a page at a time
+        // so their combined size cannot hide runs or exhaust the reader.
+        loop {
+            let rows = backend.fetch(&request)?;
+            for run in rows::runs_from_rows(&rows) {
+                found.insert(run.id.clone(), run.header());
+            }
+            if !rows.truncated {
+                break;
+            }
+            let cursor = rows
+                .next_cursor
+                .filter(|&next| Some(next) > request.after_id)
+                .ok_or("cannot finish search: missing or stalled run cursor")?;
+            request = request.after_id(cursor);
         }
     }
     Ok(found)
@@ -618,17 +635,21 @@ pub fn search_detail(
         Some(anchored_from(revision)),
         MAX_PAGE_ENTRIES,
     )?;
-    let full = entry_page(backend, run_id, Some(revision), 1)?;
+    let mut full = entry_page(backend, run_id, Some(revision), 1)?;
     if let Some(entry) = full
         .entries
-        .into_iter()
-        .find(|entry| entry.revision == revision)
-        && let Some(selected) = page
+        .first_mut()
+        .filter(|entry| entry.revision == revision)
+    {
+        let Some(selected) = page
             .entries
             .iter_mut()
             .find(|entry| entry.revision == revision)
-    {
-        *selected = entry;
+        else {
+            // The lead-in filled the fetch or preview budget before the match.
+            return Ok(full);
+        };
+        std::mem::swap(selected, entry);
         page.truncated_revisions.retain(|r| *r != revision);
     }
     Ok(page)

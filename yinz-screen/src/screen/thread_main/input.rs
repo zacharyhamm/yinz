@@ -1,7 +1,7 @@
 use super::*;
 use yinz_bus::plugins::PluginId;
 use yinz_bus::route::NotificationEnd;
-use yinz_bus::screen::FOCUSED_DIALOG_WANTS_KEY;
+use yinz_bus::screen::{ScrollMotion, FOCUSED_DIALOG_WANTS_KEY};
 use yinz_bus::ClientId;
 use yinz_bus::PaneId;
 use yinz_types::data::GetFocusedPaneInfoResponse;
@@ -387,93 +387,66 @@ pub(super) fn get_pane_scrollback(
     Ok(())
 }
 
-pub(super) fn scroll_up(screen: &mut Screen, client_id: ClientId) -> Result<()> {
-    let was_scrolled = screen.active_pane_is_scrolled(client_id);
-    active_tab_and_connected_client_id!(screen, client_id, |tab: &mut Tab, client_id: ClientId| {
-        tab.scroll_active_terminal_up(client_id)
-    });
+pub(super) fn scroll_focused(
+    screen: &mut Screen,
+    client_id: ClientId,
+    motion: ScrollMotion,
+) -> Result<()> {
+    // A CLI connection can act for an attached client. Synchronize the mode of
+    // the same client whose viewport we actually changed.
+    let client_id = screen
+        .client_to_act_for(client_id)
+        .context("no focused client to scroll")?;
+    let tab = screen
+        .get_active_tab_mut(client_id)
+        .context("failed to find tab to scroll")?;
+    let was_scrolled = tab.active_pane_is_scrolled(client_id);
+    match motion {
+        ScrollMotion::Up => tab.scroll_active_terminal_up(client_id),
+        ScrollMotion::Down => tab.scroll_active_terminal_down(client_id)?,
+        ScrollMotion::ToBottom => tab.scroll_active_terminal_to_bottom(client_id)?,
+        ScrollMotion::ToTop => tab.scroll_active_terminal_to_top(client_id)?,
+        ScrollMotion::PageUp => tab.scroll_active_terminal_up_page(client_id),
+        ScrollMotion::PageDown => tab.scroll_active_terminal_down_page(client_id)?,
+        ScrollMotion::HalfPageUp => tab.scroll_active_terminal_up_half_page(client_id),
+        ScrollMotion::HalfPageDown => tab.scroll_active_terminal_down_half_page(client_id)?,
+    }
     screen.sync_scroll_mode_if_scroll_changed(client_id, was_scrolled)?;
     screen.render()?;
     Ok(())
 }
 
-pub(super) fn scroll_up_at(
+pub(super) fn scroll_at(
     screen: &mut Screen,
     point: Position,
     client_id: ClientId,
+    up: bool,
 ) -> Result<()> {
-    if !screen.command_palette_handles_mouse(
-        &yinz_types::mouse::MouseEvent::new_scroll_up_event(point),
-        client_id,
-    ) {
-        active_tab_and_connected_client_id!(
-            screen,
-            client_id,
-            |tab: &mut Tab, client_id: ClientId| tab
-                .handle_scrollwheel_up(&point, 3, client_id), ?
-        );
+    use yinz_types::mouse::MouseEvent;
+    let client_id = screen
+        .client_to_act_for(client_id)
+        .context("no connected client to scroll for")?;
+    let event = if up {
+        MouseEvent::new_scroll_up_event(point)
+    } else {
+        MouseEvent::new_scroll_down_event(point)
+    };
+    if !screen.command_palette_handles_mouse(&event, client_id) {
+        let tab = screen
+            .get_active_tab_mut(client_id)
+            .context("failed to find tab to scroll")?;
+        let was_scrolled = tab.active_pane_is_scrolled(client_id);
+        if up {
+            tab.handle_scrollwheel_up(&point, 3, client_id)?;
+        } else {
+            tab.handle_scrollwheel_down(&point, 3, client_id)?;
+        }
+        screen.sync_scroll_mode_if_scroll_changed(client_id, was_scrolled)?;
         screen.render()?;
     }
     Ok(())
 }
 
-pub(super) fn scroll_down(screen: &mut Screen, client_id: ClientId) -> Result<()> {
-    let was_scrolled = screen.active_pane_is_scrolled(client_id);
-    active_tab_and_connected_client_id!(
-        screen,
-        client_id,
-        |tab: &mut Tab, client_id: ClientId| tab.scroll_active_terminal_down(client_id), ?
-    );
-    screen.sync_scroll_mode_if_scroll_changed(client_id, was_scrolled)?;
-    screen.render()?;
-    Ok(())
-}
-
-pub(super) fn scroll_down_at(
-    screen: &mut Screen,
-    point: Position,
-    client_id: ClientId,
-) -> Result<()> {
-    if !screen.command_palette_handles_mouse(
-        &yinz_types::mouse::MouseEvent::new_scroll_down_event(point),
-        client_id,
-    ) {
-        active_tab_and_connected_client_id!(
-            screen,
-            client_id,
-            |tab: &mut Tab, client_id: ClientId| tab
-                .handle_scrollwheel_down(&point, 3, client_id), ?
-        );
-        screen.render()?;
-    }
-    Ok(())
-}
-
-pub(super) fn scroll_to_bottom(screen: &mut Screen, client_id: ClientId) -> Result<()> {
-    let was_scrolled = screen.active_pane_is_scrolled(client_id);
-    active_tab_and_connected_client_id!(
-        screen,
-        client_id,
-        |tab: &mut Tab, client_id: ClientId| tab
-            .scroll_active_terminal_to_bottom(client_id), ?
-    );
-    screen.sync_scroll_mode_if_scroll_changed(client_id, was_scrolled)?;
-    screen.render()?;
-    Ok(())
-}
-
-pub(super) fn scroll_to_top(screen: &mut Screen, client_id: ClientId) -> Result<()> {
-    let was_scrolled = screen.active_pane_is_scrolled(client_id);
-    active_tab_and_connected_client_id!(
-        screen,
-        client_id,
-        |tab: &mut Tab, client_id: ClientId| tab
-            .scroll_active_terminal_to_top(client_id), ?
-    );
-    screen.sync_scroll_mode_if_scroll_changed(client_id, was_scrolled)?;
-    screen.render()?;
-    Ok(())
-}
 // The prompt jumps deliberately do not sync scroll mode: they are bound in normal
 // mode too, and jumping to a prompt from there must not switch modes
 
@@ -515,66 +488,22 @@ pub(super) fn copy_last_command_output(screen: &mut Screen, client_id: ClientId)
     Ok(())
 }
 
-pub(super) fn page_scroll_up(screen: &mut Screen, client_id: ClientId) -> Result<()> {
-    let was_scrolled = screen.active_pane_is_scrolled(client_id);
-    active_tab_and_connected_client_id!(screen, client_id, |tab: &mut Tab, client_id: ClientId| {
-        tab.scroll_active_terminal_up_page(client_id)
-    });
-    screen.sync_scroll_mode_if_scroll_changed(client_id, was_scrolled)?;
-    screen.render()?;
-    Ok(())
-}
-
-pub(super) fn page_scroll_down(screen: &mut Screen, client_id: ClientId) -> Result<()> {
-    let was_scrolled = screen.active_pane_is_scrolled(client_id);
-    active_tab_and_connected_client_id!(
-        screen,
-        client_id,
-        |tab: &mut Tab, client_id: ClientId| tab
-            .scroll_active_terminal_down_page(client_id), ?
-    );
-    screen.sync_scroll_mode_if_scroll_changed(client_id, was_scrolled)?;
-    screen.render()?;
-    Ok(())
-}
-
-pub(super) fn half_page_scroll_up(screen: &mut Screen, client_id: ClientId) -> Result<()> {
-    let was_scrolled = screen.active_pane_is_scrolled(client_id);
-    active_tab_and_connected_client_id!(screen, client_id, |tab: &mut Tab, client_id: ClientId| {
-        tab.scroll_active_terminal_up_half_page(client_id)
-    });
-    screen.sync_scroll_mode_if_scroll_changed(client_id, was_scrolled)?;
-    screen.render()?;
-    Ok(())
-}
-
-pub(super) fn half_page_scroll_down(screen: &mut Screen, client_id: ClientId) -> Result<()> {
-    let was_scrolled = screen.active_pane_is_scrolled(client_id);
-    active_tab_and_connected_client_id!(
-        screen,
-        client_id,
-        |tab: &mut Tab, client_id: ClientId| tab
-            .scroll_active_terminal_down_half_page(client_id), ?
-    );
-    screen.sync_scroll_mode_if_scroll_changed(client_id, was_scrolled)?;
-    screen.render()?;
-    Ok(())
-}
 // Writes captured by the palette must not scroll the underlying pane either
 
 pub(super) fn clear_scroll(screen: &mut Screen, client_id: ClientId) -> Result<()> {
-    let was_scrolled = screen.active_pane_is_scrolled(client_id);
-    let mut scroll_was_cleared = was_scrolled;
-    active_tab_and_connected_client_id!(
-        screen,
-        client_id,
-        |tab: &mut Tab, client_id: ClientId| -> Result<()> {
-            scroll_was_cleared = tab.clear_active_terminal_scroll(client_id)?;
-            Ok(())
-        }, ?
-    );
-    screen.sync_scroll_mode_if_scroll_changed(client_id, was_scrolled)?;
-    if scroll_was_cleared {
+    let Some(client_id) = screen.client_to_act_for(client_id) else {
+        return Ok(());
+    };
+    if screen.palette.palette_owns_input(client_id)
+        || screen.permissions.permission_modal_open(client_id)
+    {
+        return Ok(());
+    }
+    if screen
+        .get_active_tab_mut(client_id)?
+        .clear_active_terminal_scroll(client_id)?
+    {
+        screen.sync_scroll_mode_if_scroll_changed(client_id, true)?;
         screen.render()?;
     }
     Ok(())

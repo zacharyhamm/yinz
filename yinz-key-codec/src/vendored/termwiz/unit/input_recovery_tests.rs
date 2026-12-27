@@ -61,6 +61,54 @@ fn parse_chunks(chunks: &[&[u8]], maybe_more: bool) -> Vec<(InputEvent, Vec<u8>)
 }
 
 #[test]
+fn malformed_utf8_cannot_stall_later_keys_or_replies() {
+    for invalid in [b"\xff".as_slice(), b"\x80", b"\xe2\x82", b"\xc0\xaf"] {
+        let bytes = [b"\x1b", invalid, b"x", "界".as_bytes(), DA].concat();
+        for split in 0..=bytes.len() {
+            assert_eq!(
+                parse_chunks(&[&bytes[..split], &bytes[split..]], true),
+                vec![
+                    (key(KeyCode::Escape), b"\x1b".to_vec()),
+                    (key(KeyCode::Char('x')), b"x".to_vec()),
+                    (key(KeyCode::Char('界')), "界".as_bytes().to_vec()),
+                    (da(), DA.to_vec()),
+                ],
+                "{invalid:?} split at {split}"
+            );
+        }
+    }
+}
+
+#[test]
+fn parked_escape_keeps_its_own_bytes_before_autonomous_events_and_alt_keys() {
+    for (bytes, event) in [
+        (b"\x1b[I".as_slice(), InputEvent::FocusGained),
+        (b"\x1b[O", InputEvent::FocusLost),
+        (b"\x1b[200~hi\x1b[201~", InputEvent::Paste("hi".into())),
+        (
+            b"\x1bX",
+            InputEvent::Key(KeyEvent {
+                key: KeyCode::Char('X'),
+                modifiers: Modifiers::ALT,
+            }),
+        ),
+    ] {
+        let sequence = [b"\x1b", bytes, b"x"].concat();
+        for split in 0..=sequence.len() {
+            assert_eq!(
+                parse_chunks(&[&sequence[..split], &sequence[split..]], true),
+                vec![
+                    (key(KeyCode::Escape), b"\x1b".to_vec()),
+                    (event.clone(), bytes.to_vec()),
+                    (key(KeyCode::Char('x')), b"x".to_vec()),
+                ],
+                "{bytes:?} split at {split}"
+            );
+        }
+    }
+}
+
+#[test]
 fn legacy_alt_shift_insert_before_backspace_keeps_its_modifier_and_bytes() {
     let bytes = b"\x1b\x1b[2$\x7f";
     for maybe_more in [false, true] {

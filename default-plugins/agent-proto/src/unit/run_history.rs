@@ -150,6 +150,58 @@ pub(super) fn seeded() -> store::Local {
 }
 
 #[test]
+fn archive_project_labels_match_the_installation_and_pane_host() {
+    let project = projects::validate("work", "/work").unwrap();
+    let projects = BTreeMap::from([("work".into(), project)]);
+    let mut header = run("local", "codex", "main", 0).header();
+    let local = HostId::new(HOST);
+    for (host, pane, expected) in [
+        (HOST, None, Some("work")),
+        ("", None, Some("work")),
+        ("other", None, None),
+        (HOST, Some("remote"), None),
+    ] {
+        header.host_id = host.into();
+        header.host = pane.map(str::to_owned);
+        let reply = header_reply(&header, &projects, &local, 1);
+        assert_eq!(reply["project"].as_str(), expected);
+    }
+}
+
+#[test]
+fn search_keeps_matching_runs_across_payload_byte_boundaries() {
+    let backend = backend();
+    for id in ["first", "last"] {
+        let mut run = run(id, "codex", "main", 1);
+        run.entries = vec![entry(1, RunEntryKind::Prompt, "needle", 1)];
+        write(&backend, &run);
+        // Retain an inline timeline in each payload alongside the searchable row.
+        run.entries.push(entry(
+            2,
+            RunEntryKind::Result,
+            &"x".repeat(MAX_FETCH_BYTES / 2),
+            2,
+        ));
+        backend
+            .apply(vec![Mutation::update(
+                rows::RUN_ENTITY,
+                Pred::eq("uid", id),
+            )
+            .set("payload", json!(run).to_string())
+            .build()])
+            .unwrap();
+    }
+    for found in [
+        search_runs(&backend, "needle").unwrap(),
+        search(&backend, &Filter::default(), None, "needle", false, 10).unwrap(),
+    ] {
+        assert_eq!(found.hits.len(), 2);
+        assert_eq!(found.runs.len(), 2);
+        assert!(!found.truncated);
+    }
+}
+
+#[test]
 fn tool_pages_continue_when_the_store_byte_cap_shortens_a_fetch() {
     let backend = backend();
     let mut run = run("large-tools", "codex", "main", 1);
@@ -1331,6 +1383,22 @@ fn search_detail_preserves_the_full_match_and_surrounding_context() {
         assert_eq!(detail.entries, recorded.entries[1..]);
         assert_eq!(detail, expected);
     }
+}
+
+#[test]
+fn search_detail_keeps_a_match_cut_from_its_context_by_the_byte_limit() {
+    let backend = backend();
+    let mut recorded = run("claude:large", "claude", "main", 1);
+    recorded.entries = vec![
+        entry(1, RunEntryKind::Message, &"x".repeat(MAX_FETCH_BYTES), 1),
+        entry(2, RunEntryKind::Message, "needle", 2),
+        entry(3, RunEntryKind::Message, "more", 3),
+    ];
+    write(&backend, &recorded);
+    let detail = search_detail(&backend, &recorded.id, 2).unwrap();
+    assert_eq!(detail.entries, recorded.entries[1..2]);
+    assert!(detail.earlier);
+    assert_eq!(detail.next_revision, Some(3));
 }
 
 #[test]

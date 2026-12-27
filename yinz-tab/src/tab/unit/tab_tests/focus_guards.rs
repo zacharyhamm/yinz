@@ -2,6 +2,40 @@ use super::*;
 use yinz_types::position::Position;
 
 #[test]
+fn focus_cycle_follows_visible_floating_panes_and_transfers_fullscreen() {
+    let client = ClientId::new(1);
+    let first = PaneId::Terminal(TerminalId::new(2));
+    let second = PaneId::Terminal(TerminalId::new(3));
+    let third = PaneId::Terminal(TerminalId::new(4));
+    let mut tab = create_tab_with_two_floating_panes();
+    tab.new_floating_pane(third, None, None, false, true, None, None)
+        .unwrap();
+    tab.floating_panes.toggle_show_panes(true);
+    let geom = floating_pane_geom(&tab, first);
+    for id in [second, third] {
+        tab.floating_panes.get_mut(&id).unwrap().set_geom(geom);
+    }
+    tab.floating_panes.focus_pane(first, client);
+    let tiled = tab.tiled_panes.get_active_pane_id(client);
+    tab.focus_previous_pane(client);
+    assert_eq!(tab.get_active_pane_id(client), Some(third));
+    tab.focus_next_pane(client);
+    assert_eq!(tab.get_active_pane_id(client), Some(first));
+    tab.focus_next_pane(client);
+    assert_eq!(tab.get_active_pane_id(client), Some(second));
+    tab.floating_panes
+        .get_mut(&third)
+        .unwrap()
+        .set_selectable(false);
+    tab.floating_panes.toggle_pane_no_ui_fullscreen(second);
+    tab.focus_next_pane(client);
+    assert_eq!(tab.get_active_pane_id(client), Some(first));
+    assert_eq!(tab.floating_panes.fullscreen_pane_id(), Some(first));
+    assert!(tab.floating_panes.fullscreen_covers_ui());
+    assert_eq!(tab.tiled_panes.get_active_pane_id(client), tiled);
+}
+
+#[test]
 fn invalid_focus_does_not_change_tiled_or_floating_history() {
     let client = ClientId::new(1);
     let missing = PaneId::Terminal(TerminalId::new(99));

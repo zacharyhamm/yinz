@@ -79,7 +79,14 @@ impl RunPluginOrAlias {
     pub fn get_run_plugin(&self) -> Option<RunPlugin> {
         match self {
             RunPluginOrAlias::RunPlugin(run_plugin) => Some(run_plugin.clone()),
-            RunPluginOrAlias::Alias(plugin_alias) => plugin_alias.run_plugin.clone(),
+            RunPluginOrAlias::Alias(alias) => alias.run_plugin.clone().map(|mut plugin| {
+                // Layouts can prefix the launch cwd after the alias was resolved.
+                // Give the persisted plugin config the same cwd as the launcher.
+                if alias.initial_cwd.is_some() {
+                    plugin.initial_cwd.clone_from(&alias.initial_cwd);
+                }
+                plugin
+            }),
         }
     }
     pub fn get_configuration(&self) -> Option<PluginUserConfiguration> {
@@ -375,7 +382,10 @@ impl Run {
                 *path = cwd.join(&path);
             },
             Run::Plugin(run_plugin_or_alias) => {
-                run_plugin_or_alias.add_initial_cwd(cwd);
+                let directory = run_plugin_or_alias
+                    .get_initial_cwd()
+                    .map(|child| cwd.join(child));
+                run_plugin_or_alias.add_initial_cwd(directory.as_deref().unwrap_or(cwd));
             },
         }
     }
@@ -432,8 +442,7 @@ impl Run {
     }
     pub fn get_run_plugin(&self) -> Option<RunPlugin> {
         match self {
-            Run::Plugin(RunPluginOrAlias::RunPlugin(run_plugin)) => Some(run_plugin.clone()),
-            Run::Plugin(RunPluginOrAlias::Alias(plugin_alias)) => plugin_alias.run_plugin.clone(),
+            Run::Plugin(plugin) => plugin.get_run_plugin(),
             _ => None,
         }
     }
@@ -1292,7 +1301,7 @@ impl TiledPaneLayout {
     pub fn replace_next_empty_slot_with_run(&mut self, run_to_insert: Run) -> bool {
         // Replaces the first empty slot (None or Run::Cwd) with the given Run instruction.
         // Returns true if a replacement was made, false if no empty slot was found.
-        // Traversal order matches extract_run_instructions (breadth-first).
+        // Prefer a direct child to a nested slot. Spawn order can differ (see filled_terminal_index).
 
         if self.children.is_empty() {
             // This is a leaf node - check if it's an empty slot
@@ -1403,43 +1412,29 @@ impl TiledPaneLayout {
             },
         }
     }
+    /// Keep the first slots in run order, returning the number of retained leaves.
+    /// A layout with no children still represents one pane.
     pub fn truncate(&mut self, max_panes: usize) -> usize {
-        // returns remaining children length
-        // if max_panes is 1, it means there's only enough panes for this node,
-        // if max_panes is 0, this is probably the root layout being called with 0 max panes
+        if self.children.is_empty() {
+            return 1;
+        }
         if max_panes <= 1 {
+            // Collapse the container into its first real pane. Its outer size belongs
+            // to the parent split, while the leaf's own size was internal to this split.
+            let size = self.split_size;
             while !self.children.is_empty() {
-                // this is a special case: we're truncating a pane that was previously a logical
-                // container but now should be an actual pane - so here we'd like to use its
-                // deepest "non-logical" child in order to get all its attributes (eg. borderless)
-                let first_child = self.children.remove(0);
-                drop(std::mem::replace(self, first_child));
+                *self = self.children.remove(0);
             }
-            self.children.clear();
-        } else if max_panes <= self.children.len() {
-            self.children.truncate(max_panes);
-            self.children.iter_mut().for_each(|l| l.children.clear());
-        } else {
-            let mut remaining_panes = max_panes
-                - self
-                    .children
-                    .iter()
-                    .filter(|c| c.children.is_empty())
-                    .count();
-            for child in self.children.iter_mut() {
-                if remaining_panes > 1 && !child.children.is_empty() {
-                    remaining_panes =
-                        remaining_panes.saturating_sub(child.truncate(remaining_panes));
-                } else {
-                    child.children.clear();
-                }
-            }
+            self.split_size = size;
+            return 1;
         }
-        if !self.children.is_empty() {
-            self.children.len()
-        } else {
-            1 // just me
+        self.children.truncate(max_panes);
+        // Every sibling contributes its first slot before any contributes a second.
+        let mut extra = max_panes - self.children.len();
+        for child in &mut self.children {
+            extra -= child.truncate(1 + extra) - 1;
         }
+        max_panes - extra
     }
     pub fn has_focused_node(&self) -> bool {
         if self.focus.unwrap_or(false) {

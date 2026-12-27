@@ -152,7 +152,7 @@ impl Grid {
             'g' => {
                 let clear_type = next_param_or(&mut params_iter, 0);
                 if clear_type == 0 {
-                    self.clear_tabstop(self.cursor.x);
+                    self.clear_tabstop(self.cursor_column());
                 } else if clear_type == 3 {
                     self.clear_all_tabstops();
                 }
@@ -782,7 +782,7 @@ impl Grid {
                     let position_report = format!(
                         "\u{1b}[{};{}R",
                         self.cursor.y.saturating_sub(offset) + 1,
-                        self.cursor.x + 1
+                        self.cursor_column() + 1
                     );
                     self.pending_messages_to_pty
                         .push(position_report.as_bytes().to_vec());

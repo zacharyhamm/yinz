@@ -21,6 +21,80 @@ fn warp_deadline() -> std::time::Instant {
 }
 
 #[test]
+fn focused_cli_scrolling_syncs_the_attached_clients_mode() {
+    use crate::screen::thread_main::{process_instruction, EventLoopState};
+
+    let viewer = ClientId::new(1);
+    let cli = ClientId::new(10);
+    let (mut screen, _held, server) =
+        create_new_screen_with_capture(Size { cols: 80, rows: 10 }, false, false, true, false);
+    new_tab(&mut screen, 1, TAB_0);
+    screen
+        .get_active_tab_mut(viewer)
+        .unwrap()
+        .handle_pty_bytes(TerminalId::new(1), b"line\r\n".repeat(40))
+        .unwrap();
+    let mut state = EventLoopState::default();
+    let scroll = |motion| ScreenInstruction::Scroll {
+        target: PaneTarget::Focused(cli),
+        motion,
+        completion: None,
+    };
+    for (instruction, before, after) in [
+        (
+            scroll(ScrollMotion::Up),
+            InputMode::Normal,
+            InputMode::Scroll,
+        ),
+        (
+            scroll(ScrollMotion::Down),
+            InputMode::Scroll,
+            InputMode::Normal,
+        ),
+        (
+            ScreenInstruction::ScrollUpAt(Position::new(2, 2), cli, None),
+            InputMode::Normal,
+            InputMode::Scroll,
+        ),
+        (
+            ScreenInstruction::ScrollDownAt(Position::new(2, 2), viewer, None),
+            InputMode::Scroll,
+            InputMode::Normal,
+        ),
+        (
+            scroll(ScrollMotion::PageUp),
+            InputMode::Normal,
+            InputMode::Scroll,
+        ),
+        (
+            ScreenInstruction::ClearScroll(None, cli),
+            InputMode::Scroll,
+            InputMode::Normal,
+        ),
+    ] {
+        screen.core.mode_info.insert(
+            viewer,
+            ModeInfo {
+                mode: before,
+                ..Default::default()
+            },
+        );
+        server.try_iter().for_each(drop);
+        assert!(process_instruction(&mut screen, &mut state, instruction)
+            .unwrap()
+            .is_continue());
+        let modes = server
+            .try_iter()
+            .filter_map(|(instruction, _)| match instruction {
+                ServerInstruction::ChangeMode(client, mode, _) => Some((client, mode)),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(modes, vec![(viewer, after)]);
+    }
+}
+
+#[test]
 fn clearing_targeted_scroll_flushes_output_and_syncs_only_target_viewers() {
     for target_has_viewers in [false, true] {
         let (mut screen, _held, server) =

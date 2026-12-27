@@ -55,6 +55,13 @@ fn floating_layout_is_constrained_by_the_viewport_origin_and_extent() {
     };
     let geom = FloatingPanes::position_layout_in_viewport(viewport, &layout, &[]).unwrap();
     assert_eq!((geom.x, geom.y), (70, 24));
+    let extreme = FloatingPaneLayout {
+        x: Some(PercentOrFixed::Fixed(usize::MAX)),
+        y: Some(PercentOrFixed::Fixed(usize::MAX)),
+        ..layout.clone()
+    };
+    let geom = FloatingPanes::position_layout_in_viewport(viewport, &extreme, &[]).unwrap();
+    assert_eq!((geom.x, geom.y), (70, 24));
     let layout = FloatingPaneLayout {
         x: Some(PercentOrFixed::Fixed(0)),
         y: Some(PercentOrFixed::Fixed(0)),

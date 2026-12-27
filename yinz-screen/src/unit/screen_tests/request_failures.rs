@@ -64,6 +64,37 @@ const FOCUSED_REQUESTS: [fn(ClientId, Option<NotificationEnd>) -> ScreenInstruct
 ];
 
 #[test]
+fn dump_screen_reports_failed_file_writes_to_the_caller() {
+    let mut harness = Harness::new();
+    harness.screen.core.bus.os_input = Some(Box::new(FakeInputOutput {
+        fail_file_writes: true,
+        ..Default::default()
+    }));
+    new_tab(&mut harness.screen, 2, SECOND);
+    for pane_id in [None, Some(PaneId::Terminal(TerminalId::new(2)))] {
+        for ansi in [false, true] {
+            let result = request(&mut harness, |completion_tx| {
+                ScreenInstruction::DumpScreen(Box::new(yinz_bus::screen::DumpScreenRequest {
+                    file: Some("dump.txt".to_owned()),
+                    client_id: UNREGISTERED,
+                    full: true,
+                    pane_id,
+                    completion_tx,
+                    cli_client_id: None,
+                    ansi,
+                }))
+            });
+            assert_eq!(result.exit_status, Some(1), "{pane_id:?} {ansi}");
+            let error = result.error_message.unwrap();
+            assert!(
+                error.contains("dump.txt") && error.contains("disk full"),
+                "{error}"
+            );
+        }
+    }
+}
+
+#[test]
 fn moving_a_missing_tab_is_refused_whatever_the_groups() {
     for grouped in [true, false] {
         for direction in [Direction::Left, Direction::Right] {

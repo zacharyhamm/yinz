@@ -694,7 +694,7 @@ fn archive_timeline_advances_past_unknown_entries_and_preserves_exact_text() {
     detail(&mut script, &db, "split", Some(3), 1, Some(3), Some(3));
     detail(&mut script, &db, "split", None, 2, Some(2), None);
     detail(&mut script, &db, "split", Some(i64::MAX), 1, None, None);
-    detail(&mut script, &db, "split", Some(i64::MAX - 2), 1, None, None);
+    detail(&mut script, &db, "split", Some(i64::MAX), 1, None, None);
     script.run("local", |s| {
         let first = s.run("split", Timeline::From(1), Some(1)).unwrap().page;
         assert!(first.entries.is_empty());
@@ -738,6 +738,56 @@ fn archive_timeline_advances_past_unknown_entries_and_preserves_exact_text() {
             assert_eq!(end.next_revision, None);
         }
     });
+}
+
+#[test]
+fn archive_around_revision_keeps_the_anchor_on_short_pages() {
+    let db = database();
+    let mut run = archived("short", "local", "main", 0);
+    run.entries = (1..=6).map(|n| prompt(n, "event")).collect();
+    db.apply(rows::run_mutations(&run, REV_ABSENT)).unwrap();
+    for (limit, first) in [(1, 5), (2, 4), (3, 3)] {
+        let mut script = Script::new();
+        detail(
+            &mut script,
+            &db,
+            "short",
+            Some(first),
+            limit,
+            Some(first),
+            Some(5),
+        );
+        let page = script
+            .run("local", |s| {
+                s.run("short", Timeline::Around(5), Some(limit))
+            })
+            .unwrap()
+            .page;
+        assert_eq!(page.entries.len(), limit as usize);
+        assert_eq!(page.entries.last().unwrap().revision, 5);
+        assert_eq!(page.next_revision, Some(6));
+        assert!(page.earlier);
+    }
+}
+
+#[test]
+fn archive_around_revision_skips_context_that_fills_the_preview_budget() {
+    let db = database();
+    let mut run = archived("heavy", "local", "main", 0);
+    // JSON expands each control character to a six-byte escape.
+    let heavy = "\u{1}".repeat(run_history::ENTRY_TEXT_CHARS);
+    run.entries = (1..=3).map(|n| prompt(n, &heavy)).collect();
+    db.apply(rows::run_mutations(&run, REV_ABSENT)).unwrap();
+    let mut script = Script::new();
+    detail(&mut script, &db, "heavy", Some(1), 3, Some(1), Some(2));
+    detail(&mut script, &db, "heavy", Some(3), 3, Some(3), Some(3));
+    let page = script
+        .run("local", |s| s.run("heavy", Timeline::Around(3), Some(3)))
+        .unwrap()
+        .page;
+    assert_eq!(page.entries, [prompt(3, &heavy)]);
+    assert!(page.earlier);
+    assert_eq!(page.next_revision, None);
 }
 
 #[test]
@@ -807,7 +857,7 @@ fn archive_pages_inline_legacy_history_and_respects_read_denials() {
     run.entries = vec![prompt(2, "first"), prompt(7, "last")];
     payload_only(&db, &run);
     let mut script = Script::new();
-    detail(&mut script, &db, "inline", Some(1), 1, None, None);
+    detail(&mut script, &db, "inline", Some(2), 1, None, None);
     detail(&mut script, &db, "inline", Some(3), 1, None, None);
     detail(&mut script, &db, "inline", None, 1, None, None);
     script.run("local", |s| {

@@ -116,20 +116,21 @@ impl ProjectStore<'_, '_> {
         timeline: Timeline,
         limit: Option<u32>,
     ) -> Result<RunDetail, String> {
+        let limit = (limit.unwrap_or(20) as usize).clamp(1, run_history::MAX_PAGE_ENTRIES);
         let from = match timeline {
             Timeline::Newest => None,
             Timeline::From(revision) | Timeline::Around(revision) => {
                 i64::try_from(revision)
                     .map_err(|_| format!("archive revision {revision} is out of range"))?;
                 Some(match timeline {
-                    Timeline::Around(_) => run_history::anchored_from(revision),
+                    Timeline::Around(_) => run_history::anchored_from(revision)
+                        .max(revision.saturating_sub((limit - 1) as u64)),
                     _ => revision,
                 })
             },
         };
         let run = self.require_run(id)?;
         let header = run.header();
-        let limit = (limit.unwrap_or(20) as usize).clamp(1, run_history::MAX_PAGE_ENTRIES);
         let mut page = run_history::entry_page(&self.backend, id, from, limit)?;
         let scanned_revision = self.backend.last_entry_revision.get();
         if page.total == 0 && scanned_revision.is_none() && !run.entries.is_empty() {
@@ -154,6 +155,13 @@ impl ProjectStore<'_, '_> {
                     .filter(Pred::gt("revision", last)),
             )?;
             page.next_revision = (after > 0).then_some(last as u64 + 1);
+        }
+        // Even the shortened lead-in can fill the store or preview byte budget.
+        // In that case start on the requested revision and leave out the context.
+        if let Timeline::Around(revision) = timeline
+            && page.next_revision.is_some_and(|next| next <= revision)
+        {
+            return self.run(id, Timeline::From(revision), Some(limit as u32));
         }
         Ok(RunDetail { run: header, page })
     }

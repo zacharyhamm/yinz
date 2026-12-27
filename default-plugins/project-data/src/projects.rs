@@ -575,7 +575,16 @@ pub fn plan_discovery(
         .collect::<Result<Vec<_>, String>>()?;
     let before = from_rows(rows);
     let mut after = before.clone();
-    discover(&mut after, repositories);
+    let discovered = discover(&mut after, repositories);
+    // Tab assignments follow the stored row ID, even across earlier replacements.
+    for (removed, kept) in discovered.replaced {
+        if let Some(source) = before.get(&removed) {
+            let target = after
+                .get_mut(&kept)
+                .ok_or("missing replacement project after discovery")?;
+            record_replacement(rows, source, target)?;
+        }
+    }
     let mut mutations = diff_mutations(&before, &after);
     if mutations.is_empty() {
         return Ok((after, mutations));
@@ -639,7 +648,16 @@ pub fn plan_remember(
         return Err("worktree_dir must not contain NUL bytes".into());
     }
     let mut project = match root {
-        Some(root) => validate(name, root)?,
+        Some(root) => {
+            let mut project = validate(name, root)?;
+            // Naming the same checkout explicitly promotes it to a user project.
+            // Its repository identity still applies until the root changes.
+            if let Some(existing) = stored.filter(|existing| existing.root == project.root) {
+                project = existing.clone();
+                project.discovered = false;
+            }
+            project
+        },
         None => stored
             .cloned()
             .ok_or_else(|| format!("unknown project {name}; root is required for a new project"))?,
@@ -1014,13 +1032,18 @@ fn leaf_name(root: &str) -> Option<String> {
 }
 
 /// `base`, or `base-2`, `base-3` and so on when `base` is taken.
-fn unique_name(projects: &Registry, base: &str) -> String {
-    if !projects.contains_key(base) {
+fn unique_name(projects: &Registry, discovery: &Discovery, base: &str) -> String {
+    // Reusing an absorbed name in this batch would update the old row in place,
+    // giving an unrelated checkout the ID that its former owner's tabs follow.
+    let free = |name: &str| {
+        !projects.contains_key(name) && !discovery.replaced.iter().any(|(old, _)| old == name)
+    };
+    if free(base) {
         return base.to_owned();
     }
     (2..)
         .map(|suffix| format!("{base}-{suffix}"))
-        .find(|name| !projects.contains_key(name))
+        .find(|name| free(name))
         .unwrap_or_else(|| base.to_owned())
 }
 
@@ -1131,7 +1154,7 @@ pub fn discover(projects: &mut Registry, repositories: &[Repository]) -> Discove
         project.remote.clone_from(&repository.remote);
         project.worktree_status = repository.worktree_status;
         project.common_dir.clone_from(&repository.common_dir);
-        let name = unique_name(projects, &project.name);
+        let name = unique_name(projects, &discovery, &project.name);
 
         // A shallower folder takes the folders of the projects that polls found
         // below it. The user projects below it stay, because `for_cwd` gives a

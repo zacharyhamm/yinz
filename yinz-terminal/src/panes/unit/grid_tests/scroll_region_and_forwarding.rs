@@ -2,6 +2,69 @@ use super::*;
 use crate::panes::terminal_character::NamedColor;
 
 #[test]
+fn reverse_index_materializes_a_sparse_scroll_margin_after_cursor_restore() {
+    let mut grid =
+        create_grid_with_size_and_raw(6, 8, b"primary\x1b[3;5r\x1b[3;1H\x1b7\x1b[?1049hother\x1b8");
+    assert_eq!(grid.viewport.len(), 1);
+    feed_bytes(&mut grid, b"\x1bMX");
+    assert_eq!((grid.cursor.x, grid.cursor.y), (1, 2));
+    assert_eq!(viewport_texts(&grid)[..3], ["other", "", "X"]);
+    feed_bytes(&mut grid, b"\x1b[?1049l");
+    assert_eq!(viewport_texts(&grid)[0], "primary");
+}
+
+#[test]
+fn right_margin_reports_and_explicit_cursor_motion_stay_in_bounds() {
+    for movement in ["\x1b[999C", "\x1b[4a", "abcd\x1b[C"] {
+        let mut grid = create_grid_with_size_and_raw(3, 4, movement.as_bytes());
+        feed_bytes(&mut grid, b"\x1b[6nX");
+        assert_eq!(grid.pending_messages_to_pty, [b"\x1b[1;4R".to_vec()]);
+        assert_eq!(grid.get_character_at(3, 0).unwrap().character, 'X');
+    }
+    for movement in ["\x1b[B", "\x1b[e", "\x1b[2d", "\n", "\x1bD"] {
+        let mut grid = create_grid_with_size_and_raw(3, 4, b"abcd");
+        feed_bytes(&mut grid, format!("{movement}X").as_bytes());
+        assert_eq!(grid.cursor.y, 1, "{movement:?}");
+        assert_eq!(grid.get_character_at(3, 1).unwrap().character, 'X');
+    }
+    for movement in ["\x1b[A", "\x1bM"] {
+        let mut grid = create_grid_with_size_and_raw(3, 4, b"\x1b[2;1Habcd");
+        feed_bytes(&mut grid, format!("{movement}X").as_bytes());
+        assert_eq!(grid.get_character_at(3, 0).unwrap().character, 'X');
+
+        // A query alone leaves the pending wrap intact.
+        feed_bytes(&mut grid, b"\x1b[6nY");
+        assert_eq!(grid.pending_messages_to_pty, [b"\x1b[1;4R".to_vec()]);
+        assert_eq!(grid.get_character_at(0, 1).unwrap().character, 'Y');
+    }
+}
+
+#[test]
+fn right_margin_tabs_use_the_visible_column_during_a_pending_wrap() {
+    let mut grid = create_grid_with_size_and_raw(3, 9, b"123456789\x1b[ZX");
+    assert_eq!(viewport_texts(&grid), ["X23456789"]);
+    feed_bytes(&mut grid, b"\r123456789\x1b[g");
+    assert!(!grid.horizontal_tabstops.contains(&8));
+    feed_bytes(&mut grid, b"\r123456789\x1bH");
+    assert!(grid.horizontal_tabstops.contains(&8));
+    assert!(!grid.horizontal_tabstops.contains(&9));
+}
+
+#[test]
+fn disabled_autowrap_overwrites_the_last_cell_and_keeps_combining_marks() {
+    for (width, expected) in [(4, "abcf"), (1, "f")] {
+        let mut grid = create_grid_with_size_and_raw(3, width, b"\x1b[?7labcdef");
+        assert_eq!(viewport_texts(&grid), [expected]);
+        feed_bytes(&mut grid, "\u{0301}".as_bytes());
+        assert_eq!(grid.dump_screen(false), format!("{expected}\u{0301}"));
+        feed_bytes(&mut grid, b"\r\x1b[?7habcde");
+        assert!(!grid.lines_above.is_empty() || grid.viewport.len() > 1);
+    }
+    let grid = create_grid_with_size_and_raw(3, 4, "\x1b[?7lab界Z".as_bytes());
+    assert_eq!(viewport_texts(&grid), ["ab Z"]);
+}
+
+#[test]
 fn cursor_position_reports_are_absolute_with_origin_mode_off() {
     let grid = create_grid_with_size_and_raw(12, 8, b"\x1b[5;10r\x1b[6n\x1b[6;3H\x1b[6n");
 

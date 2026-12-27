@@ -6,7 +6,7 @@ use yinz_types::internal_ids::TerminalId;
 
 use super::agent_placement::is_agent_spawn;
 use super::thread_main::{replay_pending_pane_event, PendingEvents};
-use super::{active_tab_and_connected_client_id, Screen, ScreenInstruction};
+use super::{Screen, ScreenInstruction};
 use crate::panes::PaneId;
 use crate::pty::{ClientTabIndexOrPaneId, PtyInstruction};
 use crate::route::NotificationEnd;
@@ -229,100 +229,50 @@ impl Screen {
         cli_client_id: Option<ClientId>,
         ansi: bool,
     ) -> Result<()> {
-        if let Some(pane_id) = pane_id
-            && self.tab_containing_pane(pane_id).is_none()
-        {
-            Self::report_pane_not_found(pane_id, &mut completion_tx);
-            return Ok(());
-        }
+        let (tab, viewer) = match pane_id {
+            Some(id) => {
+                let Some(tab) = self.tab_containing_pane_mut(id) else {
+                    Self::report_pane_not_found(id, &mut completion_tx);
+                    return Ok(());
+                };
+                (tab, client_id)
+            },
+            None => {
+                let viewer = self
+                    .client_to_act_for(client_id)
+                    .context("No connected client to dump a screen for")?;
+                let tab = self
+                    .get_active_tab_mut(viewer)
+                    .context("failed to find the active tab for the screen dump")?;
+                tab.get_active_pane_id(viewer)
+                    .context("No active pane to dump")?;
+                (tab, viewer)
+            },
+        };
         match file {
             Some(file_path) => {
-                // Write dump to file (existing behavior)
-                match pane_id {
-                    Some(pane_id) => {
-                        if let Some(tab) = self.tab_containing_pane_mut(pane_id) {
-                            if ansi {
-                                tab.dump_with_ansi_terminal_screen(
-                                    Some(file_path.clone()),
-                                    pane_id,
-                                    full,
-                                )?;
-                            } else {
-                                tab.dump_terminal_screen(Some(file_path.clone()), pane_id, full)?;
-                            }
-                        }
-                    },
-                    None => {
-                        if ansi {
-                            active_tab_and_connected_client_id!(
-                                self,
-                                client_id,
-                                |tab: &mut Tab, client_id: ClientId| tab.dump_with_ansi_active_terminal_screen(
-                                    Some(file_path.to_string()),
-                                    client_id,
-                                    full
-                                ),
-                                ?
-                            );
-                        } else {
-                            active_tab_and_connected_client_id!(
-                                self,
-                                client_id,
-                                |tab: &mut Tab, client_id: ClientId| tab.dump_active_terminal_screen(
-                                    Some(file_path.to_string()),
-                                    client_id,
-                                    full
-                                ),
-                                ?
-                            );
-                        }
-                    },
+                // Propagate write failures to the action waiter via answer_after.
+                let file = Some(file_path.clone());
+                match (pane_id, ansi) {
+                    (Some(id), true) => tab.dump_with_ansi_terminal_screen(file, id, full),
+                    (Some(id), false) => tab.dump_terminal_screen(file, id, full),
+                    (None, true) => tab.dump_with_ansi_active_terminal_screen(file, viewer, full),
+                    (None, false) => tab.dump_active_terminal_screen(file, viewer, full),
                 }
+                .with_context(|| format!("failed to save screen dump to {file_path}"))?;
                 self.render()?;
                 drop(completion_tx);
             },
             None => {
-                // Dump to STDOUT via Log
-                let dump = match pane_id {
-                    Some(pane_id) => {
-                        let mut result = String::new();
-                        if let Some(tab) = self.tab_containing_pane_mut(pane_id) {
-                            let dump = if ansi {
-                                tab.get_dump_with_ansi_terminal_screen(pane_id, full)
-                            } else {
-                                tab.get_dump_terminal_screen(pane_id, full)
-                            };
-                            if let Some(dump) = dump {
-                                result = dump;
-                            }
-                        }
-                        result
-                    },
-                    None => {
-                        let mut result = String::new();
-                        if ansi {
-                            active_tab_and_connected_client_id!(
-                                self,
-                                client_id,
-                                |tab: &mut Tab, client_id: ClientId| {
-                                    result = tab.get_dump_with_ansi_active_terminal_screen(client_id, full);
-                                    Ok::<(), anyhow::Error>(())
-                                },
-                                ?
-                            );
-                        } else {
-                            active_tab_and_connected_client_id!(
-                                self,
-                                client_id,
-                                |tab: &mut Tab, client_id: ClientId| {
-                                    result = tab.get_dump_active_terminal_screen(client_id, full);
-                                    Ok::<(), anyhow::Error>(())
-                                },
-                                ?
-                            );
-                        }
-                        result
-                    },
+                let dump = match (pane_id, ansi) {
+                    (Some(id), true) => tab
+                        .get_dump_with_ansi_terminal_screen(id, full)
+                        .context("missing pane for ANSI dump")?,
+                    (Some(id), false) => tab
+                        .get_dump_terminal_screen(id, full)
+                        .context("missing pane for dump")?,
+                    (None, true) => tab.get_dump_with_ansi_active_terminal_screen(viewer, full),
+                    (None, false) => tab.get_dump_active_terminal_screen(viewer, full),
                 };
                 self.core
                     .bus

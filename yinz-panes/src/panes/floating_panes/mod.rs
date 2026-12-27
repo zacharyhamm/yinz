@@ -527,18 +527,16 @@ impl FloatingPanes {
         if position.rows.as_usize() > viewport.rows {
             position.rows = Dimension::fixed(viewport.rows);
         }
-        let right_edge = viewport.x + viewport.cols;
-        let bottom_edge = viewport.y + viewport.rows;
-        if position.x + position.cols.as_usize() > right_edge {
-            position.x = position
-                .x
-                .saturating_sub((position.x + position.cols.as_usize()) - right_edge);
-        }
-        if position.y + position.rows.as_usize() > bottom_edge {
-            position.y = position
-                .y
-                .saturating_sub((position.y + position.rows.as_usize()) - bottom_edge);
-        }
+        // Compare against the last valid origin. A supplied coordinate plus
+        // the pane's extent can overflow before we get a chance to clamp it.
+        let right_edge = viewport.x.saturating_add(viewport.cols);
+        let bottom_edge = viewport.y.saturating_add(viewport.rows);
+        position.x = position
+            .x
+            .min(right_edge.saturating_sub(position.cols.as_usize()));
+        position.y = position
+            .y
+            .min(bottom_edge.saturating_sub(position.rows.as_usize()));
         Ok(position)
     }
     pub fn first_floating_pane_id(&self) -> Option<PaneId> {
@@ -1162,6 +1160,44 @@ impl FloatingPanes {
         Some(next_index)
     }
 
+    /// Cycle in reading order. Overlapping panes can have the same origin,
+    /// so break ties by id, independent of which pane was just raised.
+    pub fn cycle_focus(&mut self, client_id: ClientId, forward: bool) {
+        let Some(current) = self.active_pane_id(client_id) else {
+            return;
+        };
+        let mut panes: Vec<_> = self
+            .panes
+            .iter()
+            .filter(|(_, pane)| pane.selectable())
+            .map(|(&id, pane)| {
+                let geom = if Some(id) == self.fullscreen_pane_id {
+                    pane.position_and_size()
+                } else {
+                    pane.render_geom()
+                };
+                (geom.y, geom.x, id)
+            })
+            .collect();
+        if panes.len() < 2 {
+            return;
+        }
+        panes.sort_unstable();
+        let Some(index) = panes.iter().position(|(_, _, id)| *id == current) else {
+            return;
+        };
+        let step = if forward { 1 } else { panes.len() - 1 };
+        let target = panes[(index + step) % panes.len()].2;
+        let fullscreen = self.fullscreen_pane_id.is_some();
+        let covers_ui = self.floating_fullscreen_covers_ui;
+        if fullscreen {
+            self.unset_fullscreen();
+        }
+        self.focus_pane(target, client_id);
+        if fullscreen {
+            self.set_fullscreen(target, covers_ui);
+        }
+    }
     pub fn focus_last_pane(&mut self, client_id: ClientId) {
         if self.fullscreen_pane_id.is_some() {
             let covers_ui = self.floating_fullscreen_covers_ui;
@@ -1352,10 +1388,13 @@ impl FloatingPanes {
         {
             let viewport = self.placement_space();
             let pane = self.get_pane_mut(pane_id).with_context(err_context)?;
-            let mut pane_geom = pane.position_and_size();
-            if let Some(pinned) = new_coordinates.pinned.as_ref() {
-                pane.set_pinned(*pinned);
+            let pin_changed = new_coordinates
+                .pinned
+                .is_some_and(|pinned| pane.position_and_size().is_pinned != pinned);
+            if let Some(pinned) = new_coordinates.pinned {
+                pane.set_pinned(pinned);
             }
+            let mut pane_geom = pane.position_and_size();
             if let Some(should_be_borderless) = new_coordinates.borderless {
                 if should_be_borderless {
                     pane.set_borderless(true);
@@ -1370,10 +1409,8 @@ impl FloatingPanes {
             // we do this in case this moves the pane under another pane so that the pane user's
             // are focused on will always be on top
             let is_focused = self.active_panes.pane_id_is_focused(&pane_id);
-            if is_focused {
-                self.z_indices.retain(|p_id| *p_id != pane_id);
-                self.z_indices.push(pane_id);
-                self.make_sure_pinned_panes_are_on_top();
+            if is_focused || pin_changed {
+                self.restack_pane(pane_id);
             }
 
             self.desired_pane_positions.insert(pane_id, pane_geom);
@@ -1614,10 +1651,16 @@ impl FloatingPanes {
             .is_some_and(|pane| pane.selectable())
     }
     fn raise_pane(&mut self, pane_id: PaneId) {
-        self.z_indices.retain(|id| *id != pane_id);
-        self.z_indices.push(pane_id);
-        self.make_sure_pinned_panes_are_on_top();
+        self.restack_pane(pane_id);
         self.set_pane_active_at(pane_id);
+    }
+    /// Put the pane on top of its pinned or unpinned peers without changing focus.
+    pub fn restack_pane(&mut self, pane_id: PaneId) {
+        if self.panes.contains_key(&pane_id) {
+            self.z_indices.retain(|id| *id != pane_id);
+            self.z_indices.push(pane_id);
+            self.make_sure_pinned_panes_are_on_top();
+        }
     }
     pub fn focus_pane_for_joining_client(&mut self, client_id: ClientId) {
         let focused_by_others = {

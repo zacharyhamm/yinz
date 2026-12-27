@@ -2091,3 +2091,47 @@ fn generated_swap_layouts_survive_a_save(tc: hegel::TestCase) {
         "{panes} was saved as\n{saved}"
     );
 }
+
+#[test]
+fn plugin_directories_survive_session_restore_under_a_global_cwd() {
+    for location in ["yinz:strider", "strider"] {
+        let source = format!(
+            r#"layout {{ tab {{ pane {{ plugin location="{location}" cwd="/other/files"; }}; }}; }}"#
+        );
+        let parsed = yinz_config::kdl::layout::from_kdl(&source, None, None, None).unwrap();
+        let pane = PaneLayoutManifest {
+            run: parsed.tabs[0].1.children[0].run.clone(),
+            geom: PaneGeom {
+                rows: Dimension::fixed(20),
+                cols: Dimension::fixed(80),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let manifest = GlobalLayoutManifest {
+            global_cwd: Some("/work".into()),
+            tabs: vec![(
+                "plugins".into(),
+                TabLayoutManifest {
+                    tiled_panes: vec![pane.clone()],
+                    floating_panes: vec![pane],
+                    ..Default::default()
+                },
+            )],
+            ..Default::default()
+        };
+        let (raw, _) = serialize_session_layout(manifest).unwrap();
+        let restored = yinz_config::kdl::layout::from_kdl(&raw, None, None, None).unwrap();
+        let (_, tiled, floating) = &restored.tabs[0];
+        for run in [&tiled.children[0].run, &floating[0].run] {
+            let Some(Run::Plugin(plugin)) = run else {
+                panic!("{raw}")
+            };
+            assert_eq!(
+                plugin.get_initial_cwd(),
+                Some("/other/files".into()),
+                "{raw}"
+            );
+        }
+    }
+}

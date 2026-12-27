@@ -1218,10 +1218,12 @@ fn plugin_alias_initial_cwd_precedes_resolved_cwd() {
                     ..Default::default()
                 });
             }
-            assert_eq!(
-                RunPluginOrAlias::Alias(alias).get_initial_cwd(),
-                cwd.or_else(|| resolved.then(|| PathBuf::from("/resolved")))
-            );
+            let alias = RunPluginOrAlias::Alias(alias);
+            let expected = cwd.or_else(|| resolved.then(|| PathBuf::from("/resolved")));
+            assert_eq!(alias.get_initial_cwd(), expected);
+            if resolved {
+                assert_eq!(alias.get_run_plugin().unwrap().initial_cwd, expected);
+            }
         }
     }
 }
@@ -4476,5 +4478,84 @@ fn pane_metadata_implicit_and_explicit_openings_share_the_same_limit() {
                 assert!(format!("{:?}", parsed.unwrap_err()).contains("exceeds 4 MiB"));
             }
         }
+    }
+}
+
+#[test]
+fn plugin_cwd_is_relative_to_the_tab_once() {
+    let raw = r#"layout cwd="work" {
+        tab cwd="project" {
+            pane { plugin location="strider" cwd="files"; }
+            floating_panes {
+                pane { plugin location="yinz:strider" cwd="files"; }
+            }
+        }
+    }"#;
+    let layout = crate::kdl::layout::from_kdl(raw, None, None, None).unwrap();
+    let (_, tiled, floating) = &layout.tabs[0];
+    for run in [&tiled.children[0].run, &floating[0].run] {
+        let Some(Run::Plugin(plugin)) = run else {
+            panic!("expected plugin")
+        };
+        assert_eq!(plugin.get_initial_cwd(), Some("work/project/files".into()));
+    }
+}
+
+#[test]
+fn implicit_tab_applies_the_layout_directory_once_and_respects_overrides() {
+    let source = r#"layout cwd="work" {
+        pane_template name="worker" command="tail" cwd="src"
+        worker
+        pane cwd="logs"
+        pane { plugin location="strider" cwd="files"; }
+        floating_panes { pane cwd="notes"; }
+    }"#;
+    for base in [None, Some(PathBuf::from("/override"))] {
+        let root = base.clone().unwrap_or_else(|| "work".into());
+        let layout = crate::kdl::layout::from_kdl(source, None, None, base).unwrap();
+        let (_, tiled, floating) = &layout.tabs[0];
+        for (run, child) in [
+            (&tiled.children[0].run, "src"),
+            (&tiled.children[1].run, "logs"),
+            (&tiled.children[2].run, "files"),
+            (&floating[0].run, "notes"),
+        ] {
+            let cwd = match run {
+                Some(Run::Plugin(plugin)) => plugin.get_initial_cwd(),
+                other => other.as_ref().and_then(Run::get_cwd),
+            };
+            assert_eq!(cwd, Some(root.join(child)));
+        }
+    }
+    let single = crate::kdl::layout::from_kdl(r#"layout cwd="work""#, None, None, None).unwrap();
+    assert_eq!(single.tabs[0].1.run, Some(Run::Cwd("work".into())));
+}
+
+#[test]
+fn plugin_directory_is_resolved_in_default_and_swap_templates() {
+    let default = r#"layout cwd="work" {
+        default_tab_template {
+            pane { plugin location="strider" cwd="files"; }
+            children
+        }
+        tab
+    }"#;
+    let swap = r#"layout cwd="work" {
+        swap_tiled_layout {
+            tab { pane { plugin location="strider" cwd="files"; }; }
+        }
+        pane
+    }"#;
+    let default = crate::kdl::layout::from_kdl(default, None, None, None).unwrap();
+    let swap = crate::kdl::layout::from_kdl(swap, None, None, None).unwrap();
+    for tiled in [
+        &default.tabs[0].1,
+        &default.template.as_ref().unwrap().0,
+        first_swap_tiled_layout(&swap),
+    ] {
+        let Some(Run::Plugin(plugin)) = &tiled.children[0].run else {
+            panic!("expected plugin")
+        };
+        assert_eq!(plugin.get_initial_cwd(), Some("work/files".into()));
     }
 }

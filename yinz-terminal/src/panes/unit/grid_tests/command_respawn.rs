@@ -14,6 +14,24 @@ fn assert_clean_viewport(grid: &Grid) {
 }
 
 #[test]
+fn terminal_reset_discards_the_previous_commands_modes_and_repeat_character() {
+    for preserve in [true, false] {
+        let mut grid = create_grid_with_content("X\x1b[4h\x1b[?2004h\x1b[?2031h\x1b[3g");
+        if preserve {
+            grid.reset_terminal_state_preserving_scrollback();
+        } else {
+            feed_bytes(&mut grid, b"\x1bc");
+        }
+        assert!(!grid.bracketed_paste_mode());
+        assert!(!grid.color_palette_notification_enabled);
+        feed_bytes(&mut grid, b"\x1b[b");
+        assert_eq!(grid.cursor.x, 0);
+        feed_bytes(&mut grid, b"abc\rX\tY");
+        assert_eq!(viewport_texts(&grid)[0], "Xbc     Y");
+    }
+}
+
+#[test]
 fn a_preserving_reset_scrolls_the_screen_into_history() {
     let mut grid = create_grid_with_content("step one says hello\r\nand a second line");
     grid.reset_terminal_state_preserving_scrollback();

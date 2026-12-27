@@ -1446,7 +1446,8 @@ impl MouseHandler {
             MouseAction::SendToTerminal { pane_id, event } => {
                 Self::execute_send_to_terminal(tab, pane_id, event, client_id, local)
             },
-            MouseAction::FrameIntercepted { pane_id: _ } => {
+            MouseAction::FrameIntercepted { pane_id } => {
+                tab.floating_panes.restack_pane(pane_id);
                 tab.set_force_render();
                 Ok(MouseEffect::state_changed())
             },

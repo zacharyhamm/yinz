@@ -77,6 +77,35 @@ fn remember_new_project_writes_only_the_final_directory() {
 }
 
 #[test]
+fn remembering_the_same_checkout_preserves_its_identity_until_the_root_changes() {
+    for provider in [false, true] {
+        let backend = backend();
+        let mut found = validate("work", "/work").unwrap();
+        found.discovered = true;
+        if provider {
+            found.provider_identity = Some("provider:repo".into());
+        } else {
+            found.remote = Some("git@example.com:work.git".into());
+            found.common_dir = Some("/work/.git".into());
+            found.worktree_status = Some(WorktreeStatus::Primary);
+        }
+        backend.apply(vec![to_mutation(&found)]).unwrap();
+        found.discovered = false;
+        for expected_writes in [1, 0] {
+            let (project, mutations) =
+                plan_remember(&project_rows(&backend), "work", Some("/work/"), None).unwrap();
+            assert_eq!(project, found);
+            assert_eq!(writes(&mutations), expected_writes);
+            backend.apply(mutations).unwrap();
+            assert_eq!(from_rows(&project_rows(&backend))["work"], found);
+        }
+        let (moved, _) =
+            plan_remember(&project_rows(&backend), "work", Some("/other"), None).unwrap();
+        assert_eq!(moved, validate("work", "/other").unwrap());
+    }
+}
+
+#[test]
 fn remember_adoption_preserves_history_and_applies_directory_after_inheritance() {
     for directory in [None, Some("../trees"), Some("/other"), Some("")] {
         let backend = backend();

@@ -4454,14 +4454,16 @@ impl Tab {
     }
 
     pub fn toggle_pane_pinned(&mut self, client_id: ClientId) {
-        if let Some(pane) = self.get_active_pane_mut(client_id) {
-            pane.toggle_pinned();
-            self.set_force_render();
+        if let Some(id) = self.get_active_pane_id(client_id) {
+            self.toggle_pane_pinned_by_pane_id(id);
         }
     }
     pub fn set_floating_pane_pinned(&mut self, pane_id: PaneId, should_be_pinned: bool) {
-        if let Some(pane) = self.get_pane_with_id_mut(pane_id) {
+        if let Some(pane) = self.get_pane_with_id_mut(pane_id)
+            && pane.position_and_size().is_pinned != should_be_pinned
+        {
             pane.set_pinned(should_be_pinned);
+            self.floating_panes.restack_pane(pane_id);
             self.set_force_render();
         }
     }
@@ -4817,9 +4819,8 @@ impl Tab {
         }
     }
     pub fn toggle_pane_pinned_by_pane_id(&mut self, pane_id: PaneId) {
-        if let Some(pane) = self.get_pane_with_id_mut(pane_id) {
-            pane.toggle_pinned();
-            self.set_force_render();
+        if let Some(pane) = self.get_pane_with_id(pane_id) {
+            self.set_floating_pane_pinned(pane_id, !pane.position_and_size().is_pinned);
         }
     }
 }

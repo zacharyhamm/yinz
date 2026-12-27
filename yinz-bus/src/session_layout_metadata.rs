@@ -593,6 +593,7 @@ impl From<PaneLayoutMetadata> for PaneLayoutManifest {
             run: val.run,
             cwd: val.cwd,
             is_borderless: val.is_borderless,
+            exclude_from_sync: val.exclude_from_sync,
             title: val.title,
             is_focused: val.is_focused,
             pane_contents: val.pane_contents,
@@ -626,6 +627,7 @@ pub struct PaneLayoutMetadata {
     run: Option<Run>,
     cwd: Option<PathBuf>,
     is_borderless: bool,
+    exclude_from_sync: bool,
     title: Option<String>,
     is_focused: bool,
     pane_contents: Option<String>,
@@ -685,6 +687,11 @@ impl PaneLayoutMetadata {
         self
     }
 
+    pub fn with_sync_exclusion(mut self, excluded: bool) -> Self {
+        self.exclude_from_sync = excluded;
+        self
+    }
+
     pub fn with_pane_state(
         mut self,
         metadata: &yinz_types::data::PaneMetadataMap,
@@ -735,6 +742,7 @@ impl PaneLayoutMetadata {
             run,
             cwd: None,
             is_borderless,
+            exclude_from_sync: false,
             title,
             is_focused,
             pane_contents,

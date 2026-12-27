@@ -1267,6 +1267,25 @@ fn absorbing_backend() -> store::Local {
 }
 
 #[test]
+fn discovery_keeps_tab_assignment_ids_with_the_absorbing_project() {
+    let backend = absorbing_backend();
+    let mut src = read_back(&backend)["src"].clone();
+    src.replaced_ids.push(DataRowId::new(900));
+    backend.apply(vec![to_mutation(&src)]).unwrap();
+    let rows = project_rows(&backend);
+    let id = row_ids(&rows)["src"];
+    let (after, mutations) = plan_discovery(&rows, &checkouts(&["/work/agent", "/z/src"])).unwrap();
+    backend.apply(mutations).unwrap();
+    assert_eq!(read_back(&backend), after);
+    assert_eq!(after["agent"].replaced_ids, [id, DataRowId::new(900)]);
+    assert_eq!(after["src-2"].root, "/z/src");
+    assert!(after["src-2"].replaced_ids.is_empty());
+    assert!(!row_ids(&project_rows(&backend))
+        .values()
+        .any(|stored| *stored == id));
+}
+
+#[test]
 fn discovery_asserts_every_row_it_read_before_writing() {
     let backend = absorbing_backend();
     let (rows, mutations) = absorbing(&backend);

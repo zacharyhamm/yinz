@@ -386,6 +386,37 @@ fn focusing_an_unselectable_pane_preserves_focus_and_layer_visibility() {
 }
 
 #[test]
+fn toggling_a_background_pin_reorders_overlaps_without_changing_focus() {
+    use yinz_types::geometry::FloatingPaneCoordinates;
+
+    let mut tab = create_tab_with_two_floating_panes();
+    let client = ClientId::new(1);
+    let lower = PaneId::Terminal(TerminalId::new(2));
+    let upper = PaneId::Terminal(TerminalId::new(3));
+    tab.floating_panes.toggle_show_panes(true);
+    tab.floating_panes.focus_pane(upper, client);
+    tab.toggle_pane_pinned_by_pane_id(lower);
+    assert_eq!(tab.floating_panes.rendered_pane_ids(), vec![upper, lower]);
+    tab.toggle_pane_pinned(client);
+    assert_eq!(tab.floating_panes.rendered_pane_ids(), vec![lower, upper]);
+    tab.toggle_pane_pinned(client);
+    assert_eq!(tab.floating_panes.rendered_pane_ids(), vec![upper, lower]);
+    tab.toggle_pane_pinned_by_pane_id(lower);
+    tab.floating_panes.focus_pane(upper, client);
+    tab.change_floating_pane_coordinates(
+        &lower,
+        FloatingPaneCoordinates {
+            pinned: Some(true),
+            ..Default::default()
+        },
+        false,
+    )
+    .unwrap();
+    assert_eq!(tab.floating_panes.rendered_pane_ids(), vec![upper, lower]);
+    assert_eq!(tab.get_active_pane_id(client), Some(upper));
+}
+
+#[test]
 fn floating_hit_testing_uses_topmost_matching_pane() {
     use yinz_types::position::Position;
 
@@ -418,6 +449,12 @@ fn floating_hit_testing_uses_topmost_matching_pane() {
     );
 
     tab.set_floating_pane_pinned(lower, true);
+    assert_eq!(
+        tab.floating_panes.get_pane_id_at(&point, false).unwrap(),
+        Some(lower)
+    );
+    assert_eq!(tab.floating_panes.rendered_pane_ids(), vec![upper, lower]);
+    assert_eq!(tab.floating_panes.active_pane_id(client), Some(upper));
     assert_eq!(
         tab.floating_panes
             .get_pinned_pane_id_at(&point, false)

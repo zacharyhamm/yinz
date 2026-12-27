@@ -121,7 +121,9 @@ impl Tab {
         full: bool,
     ) -> Result<()> {
         if let Some(dump) = self.get_dump_terminal_screen(pane_id, full) {
-            self.os_api.write_to_file(dump, file).non_fatal()
+            self.os_api
+                .write_to_file(dump, file)
+                .with_context(|| format!("failed to dump terminal screen for pane {pane_id}"))?;
         }
         Ok(())
     }
@@ -132,7 +134,9 @@ impl Tab {
         full: bool,
     ) -> Result<()> {
         if let Some(dump) = self.get_dump_with_ansi_terminal_screen(pane_id, full) {
-            self.os_api.write_to_file(dump, file).non_fatal()
+            self.os_api
+                .write_to_file(dump, file)
+                .with_context(|| format!("failed to dump terminal screen for pane {pane_id}"))?;
         }
         Ok(())
     }

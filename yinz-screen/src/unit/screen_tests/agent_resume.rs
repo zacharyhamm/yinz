@@ -300,3 +300,36 @@ fn a_warped_agent_is_saved_with_the_folder_where_its_conversation_started() {
         }
     }
 }
+
+#[test]
+fn saved_and_dumped_layouts_keep_tiled_panes_excluded_from_sync() {
+    let mut screen = create_new_screen(
+        Size {
+            cols: 120,
+            rows: 40,
+        },
+        true,
+        true,
+    );
+    new_tab(&mut screen, 1, TAB);
+    screen
+        .core
+        .tabs
+        .get_mut(&TAB)
+        .unwrap()
+        .get_pane_with_id_mut(PANE)
+        .unwrap()
+        .set_exclude_from_sync(true);
+    for metadata in [
+        screen.session_save_layout_metadata(None),
+        screen.get_layout_metadata(None, None),
+    ] {
+        let source = serialized(metadata);
+        let layout = yinz_config::kdl::layout::from_kdl(&source, None, None, None).unwrap();
+        assert_eq!(
+            layout.tabs[0].1.children[0].exclude_from_sync,
+            Some(true),
+            "{source}"
+        );
+    }
+}

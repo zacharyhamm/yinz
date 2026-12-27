@@ -166,7 +166,6 @@ fn serialize_tiled_pane(
     pane_contents: &mut BTreeMap<String, String>,
 ) -> KdlNode {
     let (command, args) = extract_command_and_args(&layout.run);
-    let (plugin, plugin_config) = extract_plugin_and_config(&layout.run);
     let (edit, line_number) = extract_edit_and_line_number(&layout.run);
     let cwd = layout.run.as_ref().and_then(|r| r.get_cwd());
     let has_children = layout.external_children_index.is_some() || !layout.children.is_empty();
@@ -201,13 +200,13 @@ fn serialize_tiled_pane(
     let has_child_attributes = !layout.children.is_empty()
         || layout.external_children_index.is_some()
         || !args.is_empty()
-        || plugin.is_some()
+        || matches!(layout.run, Some(Run::Plugin(_)))
         || command.is_some();
     if has_child_attributes {
         let mut tiled_pane_node_children = KdlDocument::new();
         serialize_args(args, &mut tiled_pane_node_children);
         serialize_start_suspended(&command, &mut tiled_pane_node_children);
-        serialize_plugin(plugin, plugin_config, &mut tiled_pane_node_children);
+        serialize_plugin(&layout.run, &mut tiled_pane_node_children);
         // The slot is a position among the panes, not one of them: `children` is written as an
         // extra node before the pane at that position, or after the last pane.
         let slot = layout
@@ -383,16 +382,18 @@ fn serialize_args(args: Vec<String>, pane_node_children: &mut KdlDocument) {
     }
 }
 
-fn serialize_plugin(
-    plugin: Option<String>,
-    plugin_config: Option<PluginUserConfiguration>,
-    pane_node_children: &mut KdlDocument,
-) {
-    if let Some(plugin) = plugin {
+fn serialize_plugin(run: &Option<Run>, pane_node_children: &mut KdlDocument) {
+    let (plugin, plugin_config) = extract_plugin_and_config(run);
+    if let (Some(plugin), Some(Run::Plugin(instance))) = (plugin, run) {
         let mut plugin_node = KdlNode::new("plugin");
         plugin_node
             .entries_mut()
             .push(KdlEntry::new_prop("location", plugin.to_owned()));
+        if let Some(cwd) = instance.get_initial_cwd() {
+            plugin_node
+                .entries_mut()
+                .push(KdlEntry::new_prop("cwd", cwd.display().to_string()));
+        }
         if let Some(plugin_config) = plugin_config.filter(|p| !p.inner().is_empty()) {
             let mut plugin_node_children = KdlDocument::new();
             for (config_key, config_value) in plugin_config.inner() {
@@ -423,6 +424,11 @@ fn serialize_tiled_layout_attributes(
                 .push(KdlEntry::new_prop("size", format!("{size}%"))),
             None => (),
         };
+    }
+    if let Some(excluded) = layout.exclude_from_sync {
+        kdl_node
+            .entries_mut()
+            .push(KdlEntry::new_prop("exclude_from_sync", excluded));
     }
     if layout.borderless.unwrap_or(false) {
         kdl_node
@@ -708,7 +714,6 @@ fn serialize_floating_pane(
     serialize_pane_metadata(&layout.metadata, &mut floating_pane_node);
     let mut floating_pane_node_children = KdlDocument::new();
     let (command, args) = extract_command_and_args(&layout.run);
-    let (plugin, plugin_config) = extract_plugin_and_config(&layout.run);
     let (edit, line_number) = extract_edit_and_line_number(&layout.run);
     let cwd = layout.run.as_ref().and_then(|r| r.get_cwd());
     let has_children = false;
@@ -738,7 +743,7 @@ fn serialize_floating_pane(
     serialize_start_suspended(&command, &mut floating_pane_node_children);
     serialize_floating_layout_attributes(layout, &mut floating_pane_node_children);
     serialize_args(args, &mut floating_pane_node_children);
-    serialize_plugin(plugin, plugin_config, &mut floating_pane_node_children);
+    serialize_plugin(&layout.run, &mut floating_pane_node_children);
     floating_pane_node.set_children(floating_pane_node_children);
     if let Some(tabs) = &layout.pane_tabs {
         serialize_pane_tabs(tabs, &mut floating_pane_node);
@@ -830,6 +835,7 @@ fn tiled_pane_layout_from_manifest(
         })
         .unwrap_or((None, None, false, None, None, None, None, None));
     TiledPaneLayout {
+        exclude_from_sync: manifest.filter(|m| m.exclude_from_sync).map(|_| true),
         metadata: manifest.map(|m| m.metadata.clone()).unwrap_or_default(),
         pane_tabs: manifest.and_then(|m| m.pane_tabs.clone()),
         split_size,

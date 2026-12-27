@@ -375,13 +375,15 @@ impl PaneGeom {
         let max_y = viewport.y.saturating_add(viewport.rows);
         // clamp high first, then low: the high clamp subtracts the pane's own size and can
         // itself land left of / above the viewport
-        if self.x > max_x {
+        // The right and bottom limits are exclusive. Starting exactly there
+        // (for example at 100%) would otherwise leave a zero-sized pane.
+        if self.x >= max_x {
             self.x = max_x.saturating_sub(self.cols.as_usize());
         }
         if self.x < viewport.x {
             self.x = viewport.x;
         }
-        if self.y > max_y {
+        if self.y >= max_y {
             self.y = max_y.saturating_sub(self.rows.as_usize());
         }
         if self.y < viewport.y {

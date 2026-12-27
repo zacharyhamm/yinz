@@ -61,6 +61,8 @@ const SNAPSHOT_SENDER: &str = "snapshot sender and sequence";
 const SERVICE_LOOKUP: &str = "agent service lookup";
 /// Reads of one run include its revision and owner columns.
 const RUN_COLUMNS: &str = "run owner columns";
+/// The recording attributed a different installation's run to a local project.
+const RUN_PROJECT: &str = "project labels scoped to the recording host";
 /// A search of one run first checks that the filters accept that run.
 const RUN_CHECK: &str = "explicit run check";
 /// Without that run, no entries are read.
@@ -527,6 +529,13 @@ impl Pair {
                 for pane in panes.and_then(Value::as_array_mut).into_iter().flatten() {
                     pane["provider_agent"] = pane["agent"].clone();
                     self.differ(PROVIDER_AGENT);
+                }
+                let runs = answer.pointer_mut("/data/runs");
+                for run in runs.and_then(Value::as_array_mut).into_iter().flatten() {
+                    if run["host_id"] == "remote-host" && run["project"] == "work" {
+                        run["project"] = Value::Null;
+                        self.differ(RUN_PROJECT);
+                    }
                 }
                 answer.sort_all_objects();
                 output[1] = json!(format!("{answer}\n"));
@@ -1039,6 +1048,7 @@ fn project_store_rust_plugin_matches_recorded_archive_pages_scopes_and_search() 
         (REGISTRY_COLUMNS, 21),
         (RUN_CHECK, 1),
         (RUN_COLUMNS, 15),
+        (RUN_PROJECT, 2),
     ]);
 }
 

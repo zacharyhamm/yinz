@@ -1334,116 +1334,55 @@ impl InputParser {
         map
     }
 
-    /// Returns the first char from a str and the length of that char
-    /// in *bytes*.
-    fn first_char_and_len(s: &str) -> (char, usize) {
-        let mut iter = s.chars();
-        let c = iter.next().unwrap();
-        (c, c.len_utf8())
-    }
-
-    /// This is a horrible function to pull off the first unicode character
-    /// from the sequence of bytes and return it and the remaining slice.
-    fn decode_one_char(bytes: &[u8]) -> Option<(char, usize)> {
+    /// An invalid leading byte cannot become a valid character on a later read.
+    /// Inspect at most four bytes, enough for any one UTF-8 character.
+    fn decode_one_char(bytes: &[u8]) -> ParseStatus<char> {
         let bytes = &bytes[..bytes.len().min(4)];
-        match std::str::from_utf8(bytes) {
-            Ok(s) => {
-                let (c, len) = Self::first_char_and_len(s);
-                Some((c, len))
+        let text = match std::str::from_utf8(bytes) {
+            Ok(text) => text,
+            Err(error) if error.valid_up_to() > 0 => {
+                // Another character following this one may be invalid or incomplete.
+                std::str::from_utf8(&bytes[..error.valid_up_to()]).unwrap_or_default()
             },
-            Err(err) => {
-                let (valid, _after_valid) = bytes.split_at(err.valid_up_to());
-                if !valid.is_empty() {
-                    let s = unsafe { std::str::from_utf8_unchecked(valid) };
-                    let (c, len) = Self::first_char_and_len(s);
-                    Some((c, len))
-                } else {
-                    None
-                }
-            },
-        }
+            Err(error) if error.error_len().is_some() => return ParseStatus::Malformed,
+            Err(_) => return ParseStatus::Incomplete,
+        };
+        text.chars()
+            .next()
+            .map_or(ParseStatus::Incomplete, ParseStatus::Complete)
     }
 
-    fn dispatch_callback<F: FnMut(Option<InputEvent>, usize)>(
+    fn dispatch_event<F: FnMut(Option<InputEvent>, usize)>(
         &mut self,
-        mut callback: F,
-        event: InputEvent,
+        callback: &mut F,
+        mut event: InputEvent,
+        len: usize,
     ) {
-        // `self.buf` is already advanced past this event, so `self.buf.len()` is
-        // the remainder `parse_with_consumed` diffs into a per-event byte count.
-        match (self.state, &event) {
-            (
-                InputState::Normal,
-                InputEvent::Key(KeyEvent {
-                    key: KeyCode::InternalPasteStart,
-                    ..
-                }),
-            ) => {
-                self.state = InputState::Pasting(0);
-            },
-            (
-                InputState::EscapeMaybeAlt,
-                InputEvent::Key(KeyEvent {
-                    key: KeyCode::InternalPasteStart,
-                    ..
-                }),
-            ) => {
-                // The prior ESC was not part of an ALT sequence, so emit
-                // it before we start collecting for paste.
-                callback(
-                    Some(InputEvent::Key(KeyEvent {
-                        key: KeyCode::Escape,
-                        modifiers: Modifiers::NONE,
-                    })),
-                    self.buf.len(),
-                );
-                self.state = InputState::Pasting(0);
-            },
-            (InputState::EscapeMaybeAlt, InputEvent::Key(KeyEvent { key, modifiers })) => {
-                let key = *key;
-                let modifiers = *modifiers;
+        let paste_start = matches!(
+            event,
+            InputEvent::Key(KeyEvent {
+                key: KeyCode::InternalPasteStart,
+                ..
+            })
+        );
+        if self.state == InputState::EscapeMaybeAlt {
+            if let InputEvent::Key(key) = &mut event
+                && !paste_start
+                && !key.modifiers.contains(Modifiers::ALT)
+            {
+                key.modifiers |= Modifiers::ALT;
                 self.state = InputState::Normal;
-                if modifiers.contains(Modifiers::ALT) {
-                    // This key already consumed an ESC of its own (`\x1b[` ->
-                    // ALT-`[`), so the parked ESC is a separate keystroke
-                    // rather than this key's ALT prefix. Flush it, same as
-                    // `flush_parked_esc_if_held` does ahead of a structured
-                    // sequence, and pass the key through untouched.
-                    callback(
-                        Some(InputEvent::Key(KeyEvent {
-                            key: KeyCode::Escape,
-                            modifiers: Modifiers::NONE,
-                        })),
-                        self.buf.len(),
-                    );
-                    callback(
-                        Some(InputEvent::Key(KeyEvent { key, modifiers })),
-                        self.buf.len(),
-                    );
-                } else {
-                    // Treat this as ALT-key
-                    callback(
-                        Some(InputEvent::Key(KeyEvent {
-                            key,
-                            modifiers: modifiers | Modifiers::ALT,
-                        })),
-                        self.buf.len(),
-                    );
-                }
-            },
-            (InputState::EscapeMaybeAlt, _) => {
-                // The prior ESC was not part of an ALT sequence, so emit
-                // both it and the current event
-                callback(
-                    Some(InputEvent::Key(KeyEvent {
-                        key: KeyCode::Escape,
-                        modifiers: Modifiers::NONE,
-                    })),
-                    self.buf.len(),
-                );
-                callback(Some(event), self.buf.len());
-            },
-            (_, _) => callback(Some(event), self.buf.len()),
+            } else {
+                // A focus report, paste, or already Alt-modified key owns its
+                // bytes. Report the parked ESC before consuming any of them.
+                self.flush_parked_esc_if_held(callback);
+            }
+        }
+        self.buf.advance(len);
+        if paste_start {
+            self.state = InputState::Pasting(0);
+        } else {
+            callback(Some(event), self.buf.len());
         }
     }
 
@@ -1549,15 +1488,12 @@ impl InputParser {
                                                     ),
                                                 })
                                             });
-                                        if event.is_none() {
+                                        if let Some(event) = event {
+                                            self.dispatch_event(&mut callback, event, len);
+                                        } else {
                                             self.flush_parked_esc_if_held(&mut callback);
-                                        }
-                                        self.buf.advance(len);
-                                        match event {
-                                            Some(event) => {
-                                                self.dispatch_callback(&mut callback, event)
-                                            },
-                                            None => callback(None, self.buf.len()),
+                                            self.buf.advance(len);
+                                            callback(None, self.buf.len());
                                         }
                                         continue;
                                     }
@@ -1602,7 +1538,7 @@ impl InputParser {
                         // If we got an unambiguous ESC and we have more data to
                         // follow, then this is likely the Meta version of the
                         // following keypress.  Buffer up the escape key and
-                        // consume it from the input.  dispatch_callback() will
+                        // consume it from the input.  dispatch_event() will
                         // emit either the ESC or the ALT modified following key.
                         (
                             Found::Exact(
@@ -1618,10 +1554,7 @@ impl InputParser {
                             self.buf.advance(len);
                         },
                         (Found::Exact(len, event), _) | (Found::Ambiguous(len, event), false) => {
-                            // Advance before dispatching so `self.buf.len()` inside
-                            // `dispatch_callback` already reflects this key's consumption.
-                            self.buf.advance(len);
-                            self.dispatch_callback(&mut callback, event.clone());
+                            self.dispatch_event(&mut callback, event, len);
                         },
                         (Found::Ambiguous(_, _), true) | (Found::NeedData, true) => {
                             // A complete unsupported CSI (eg. Kitty keyboard input) cannot
@@ -1637,19 +1570,21 @@ impl InputParser {
                         },
                         (Found::None, _) | (Found::NeedData, false) => {
                             // No pre-defined key, so pull out a unicode character
-                            if let Some((c, len)) = Self::decode_one_char(self.buf.as_slice()) {
-                                self.buf.advance(len);
-                                self.dispatch_callback(
+                            match Self::decode_one_char(self.buf.as_slice()) {
+                                ParseStatus::Complete(c) => self.dispatch_event(
                                     &mut callback,
                                     InputEvent::Key(KeyEvent {
                                         key: KeyCode::Char(c),
                                         modifiers: Modifiers::NONE,
                                     }),
-                                );
-                            } else {
-                                // We need more data to recognize the input, so
-                                // yield the remainder of the slice
-                                return;
+                                    c.len_utf8(),
+                                ),
+                                ParseStatus::Malformed => {
+                                    self.flush_parked_esc_if_held(&mut callback);
+                                    self.buf.advance(1);
+                                    callback(None, self.buf.len());
+                                },
+                                ParseStatus::Incomplete => return,
                             }
                         },
                     }

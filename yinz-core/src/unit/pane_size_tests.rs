@@ -105,6 +105,37 @@ fn adjust_coordinates_keeps_the_geom_inside_the_viewport(tc: hegel::TestCase) {
 }
 
 #[test]
+fn adjust_coordinates_keeps_panes_visible_at_the_exclusive_edge() {
+    for (x, y) in [(0, 0), (10, 4)] {
+        let viewport = Viewport {
+            x,
+            y,
+            cols: 80,
+            rows: 24,
+        };
+        let mut geom = PaneGeom::default();
+        let coordinates = FloatingPaneCoordinates {
+            x: Some(if x == 0 {
+                PercentOrFixed::Percent(100)
+            } else {
+                PercentOrFixed::Fixed(x + viewport.cols)
+            }),
+            y: Some(if y == 0 {
+                PercentOrFixed::Percent(100)
+            } else {
+                PercentOrFixed::Fixed(y + viewport.rows)
+            }),
+            width: Some(PercentOrFixed::Fixed(20)),
+            height: Some(PercentOrFixed::Fixed(10)),
+            ..Default::default()
+        };
+        geom.adjust_coordinates(coordinates, viewport);
+        assert_eq!((geom.x, geom.y), (x + 60, y + 14));
+        assert_eq!((geom.cols.as_usize(), geom.rows.as_usize()), (20, 10));
+    }
+}
+
+#[test]
 fn apply_floating_pane_position_places_a_pane_at_the_coordinates_it_names() {
     let mut geom = PaneGeom::default();
     geom.apply_floating_pane_position(

@@ -82,7 +82,7 @@ Layout {
                 split_size: None,
                 run: Some(
                     Cwd(
-                        "/home",
+                        "/tmp",
                     ),
                 ),
                 borderless: None,
@@ -183,7 +183,7 @@ Layout {
                 split_size: None,
                 run: Some(
                     Cwd(
-                        "/home",
+                        "/tmp",
                     ),
                 ),
                 borderless: None,

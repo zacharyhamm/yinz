@@ -860,3 +860,36 @@ fn only_a_marked_layout_of_sized_bars_leaves_the_area_of_its_children_node_free(
     assert!(!filled.has_only_bars());
     assert_eq!(rows(&filled, None), [(0, 1), (1, 1)]);
 }
+
+fn branch(children: Vec<TiledPaneLayout>) -> TiledPaneLayout {
+    TiledPaneLayout {
+        children,
+        ..Default::default()
+    }
+}
+
+fn named(name: &str) -> TiledPaneLayout {
+    TiledPaneLayout {
+        name: Some(name.into()),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn nested_layout_limits_keep_the_first_slots_and_their_attributes() {
+    let layout = branch(vec![
+        branch(vec![branch(vec![named("a"), named("d")]), named("c")]),
+        branch(vec![named("b"), named("e")]),
+    ]);
+    let expected = ["a", "b", "c", "d", "e"];
+    for limit in (1..=expected.len()).rev() {
+        let panes = layout
+            .position_panes_in_space(&space(80), Some(limit), false, false)
+            .unwrap();
+        let names: Vec<_> = panes
+            .iter()
+            .map(|(p, _)| p.name.as_deref().unwrap_or("missing"))
+            .collect();
+        assert_eq!(names, expected[..limit], "limit {limit}");
+    }
+}

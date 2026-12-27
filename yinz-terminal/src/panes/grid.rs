@@ -1558,12 +1558,13 @@ impl Grid {
         self.output_buffer.update_line(self.cursor.y);
     }
     pub fn move_to_previous_tabstop(&mut self) {
+        let column = self.cursor_column();
         let previous_tabstop = self
             .horizontal_tabstops
             .iter()
             .rev()
             .copied()
-            .find(|&tabstop| tabstop < self.cursor.x);
+            .find(|&tabstop| tabstop < column);
         match previous_tabstop {
             Some(tabstop) => {
                 self.cursor.x = tabstop;
@@ -1598,7 +1599,7 @@ impl Grid {
     }
 
     fn set_horizontal_tabstop(&mut self) {
-        self.horizontal_tabstops.insert(self.cursor.x);
+        self.horizontal_tabstops.insert(self.cursor_column());
     }
     fn clear_tabstop(&mut self, position: usize) {
         self.horizontal_tabstops.remove(&position);
@@ -3111,6 +3112,9 @@ impl Grid {
         }
     }
     fn scroll_region_content_down(&mut self, at: usize, region_bottom: usize, new_row: Row) {
+        // Restoring a saved cursor on the alternate screen can leave the scroll
+        // margin below the last materialized row when reverse index reaches it.
+        self.pad_lines_until(at, EMPTY_TERMINAL_CHARACTER);
         // Wrapped matches can change on either side of the moved rows, in both the old
         // and new logical lines. Ordinary scrolling still invalidates only its range.
         if !self.plugin_highlights.is_empty() {
@@ -3236,6 +3240,7 @@ impl Grid {
         if self.prompt_row == PromptRow::Blank {
             self.join_text_printed_over_prompt();
         }
+        self.cursor.x = self.cursor_column();
         let scrolled = self.feed_line(scroll_region_top, scroll_region_bottom);
         self.enter_row(entry);
         scrolled
@@ -3623,9 +3628,15 @@ impl Grid {
         }
         if self.cursor.x + character_width > self.width {
             if self.disable_linewrap {
-                return;
+                // Continue overwriting the last cell. A wide character that
+                // cannot fit there still has nowhere to go.
+                if character_width != 1 || self.width == 0 {
+                    return;
+                }
+                self.cursor.x = self.width - 1;
+            } else {
+                self.line_wrap();
             }
-            self.line_wrap();
         }
         if matches!(self.row_entry, RowEntry::Settled | RowEntry::Wrapped) {
             self.add_character_at_cursor_position(terminal_character, false);
@@ -3639,7 +3650,8 @@ impl Grid {
             self.add_character_at_cursor_position(terminal_character, false);
             self.row_printed_after_entry(x, shown.unwrap_or(' '), printed);
         }
-        self.move_cursor_forward_until_edge(character_width);
+        // Only printing can leave a wrap pending one past the right margin.
+        self.cursor.x = (self.cursor.x + character_width).min(self.width);
         if self.cursor.x >= self.width {
             self.set_row_edge(RowEdge::Unknown);
         }
@@ -3739,9 +3751,16 @@ impl Grid {
     pub fn get_absolute_character_index(&self, x: usize, y: usize) -> Option<usize> {
         Some(self.viewport.get(y)?.absolute_character_index(x))
     }
+    /// Cursor motion and position reports see the last cell while a wrap is pending.
+    fn cursor_column(&self) -> usize {
+        self.cursor.x.min(self.width.saturating_sub(1))
+    }
     pub fn move_cursor_forward_until_edge(&mut self, count: usize) {
-        let count_to_move = std::cmp::min(count, self.width.saturating_sub(self.cursor.x));
-        self.cursor.x += count_to_move;
+        self.cursor.x = self
+            .cursor
+            .x
+            .saturating_add(count)
+            .min(self.width.saturating_sub(1));
     }
     /// Wrapping belongs to the right edge of the preceding row. Erasing
     /// that edge removes the old continuation; only a later autowrap can restore it.
@@ -4044,6 +4063,7 @@ impl Grid {
         }
     }
     pub fn move_cursor_up(&mut self, count: usize) {
+        self.cursor.x = self.cursor_column();
         let (scroll_region_top, scroll_region_bottom) = self.scroll_region;
         self.enter_row(RowEntry::Moved);
         if self.cursor.y >= scroll_region_top && self.cursor.y <= scroll_region_bottom {
@@ -4053,6 +4073,7 @@ impl Grid {
         self.cursor.y = self.cursor.y.saturating_sub(count);
     }
     pub fn move_cursor_up_with_scrolling(&mut self, count: usize) {
+        self.cursor.x = self.cursor_column();
         let (scroll_region_top, scroll_region_bottom) = self.scroll_region;
         for _ in 0..count {
             let current_line_index = self.cursor.y;
@@ -4080,6 +4101,7 @@ impl Grid {
         count: usize,
         pad_character: TerminalCharacter,
     ) {
+        self.cursor.x = self.cursor_column();
         let (scroll_region_top, scroll_region_bottom) = self.scroll_region;
         let from = self.cursor.y;
         let from_edge = self.returned_from_printed_edge();
@@ -4167,8 +4189,6 @@ impl Grid {
             // same size and that lines don't "leak" outside of it
             // so we add an empty line where the cursor currently is, and delete the last line
             // of the scroll region
-            // A resize can leave the cursor below the last row that exists.
-            self.pad_lines_until(current_line_index, EMPTY_TERMINAL_CHARACTER);
             for _ in 0..self.rows_to_move(count, current_line_index) {
                 let columns = VecDeque::from(vec![pad_character.clone(); self.width]);
                 self.scroll_region_content_down(
@@ -4193,6 +4213,7 @@ impl Grid {
         self.pad_current_line_until(self.cursor.x, pad_character);
     }
     pub fn move_cursor_to_line(&mut self, line: usize, pad_character: TerminalCharacter) {
+        self.cursor.x = self.cursor_column();
         self.cursor.y = std::cmp::min(self.height.saturating_sub(1), line);
         self.enter_row(RowEntry::Positioned { home: false });
         self.pad_lines_until(self.cursor.y, pad_character);
@@ -4392,6 +4413,12 @@ impl Grid {
         self.enter_row(RowEntry::Settled);
         self.saved_cursor_position = None;
         self.active_charset = Default::default();
+        self.preceding_char = None;
+        self.repeated_character = false;
+        self.horizontal_tabstops = create_horizontal_tabstops(self.width);
+        self.bracketed_paste_mode = false;
+        self.insert_mode = false;
+        self.color_palette_notification_enabled = false;
         self.erasure_mode = false;
         self.disable_linewrap = false;
         self.new_line_mode = false;

@@ -451,7 +451,7 @@ impl<'a> KdlLayoutParser<'a> {
             string_url,
             &Some(configuration.inner().clone()),
             None,
-            cwd.clone(),
+            cwd,
         )
         .map_err(|e| {
             ConfigError::new_kdl_error(
@@ -460,7 +460,9 @@ impl<'a> KdlLayoutParser<'a> {
                 url_node.span().len(),
             )
         })?
-        .with_initial_cwd(cwd);
+        // The resolved directory above locates the manifest. Keep the launch
+        // directory relative until the enclosing tab and layout add their cwd.
+        .with_initial_cwd(initial_cwd);
         Ok(Some(Run::Plugin(run_plugin_or_alias)))
     }
     pub fn parse_plugin_user_configuration(
@@ -2232,6 +2234,9 @@ impl<'a> KdlLayoutParser<'a> {
                         .insert(children_index, TiledPaneLayout::default())
                 }
                 template.external_children_index = None;
+                if let Some(cwd) = &self.global_cwd {
+                    template.add_cwd_to_layout(cwd);
+                }
                 Ok(Some(template))
             },
             None => Ok(None),
@@ -2555,11 +2560,14 @@ impl<'a> KdlLayoutParser<'a> {
             },
             None => vec![],
         };
-        let pane_layout = TiledPaneLayout {
+        let mut pane_layout = TiledPaneLayout {
             children_split_direction,
             children,
             ..Default::default()
         };
+        if let Some(cwd) = self.cwd_prefix(self.parse_path(layout_node, "cwd")?.as_ref())? {
+            pane_layout.add_cwd_to_layout(&cwd);
+        }
         Ok(pane_layout)
     }
     fn populate_one_swap_tiled_layout_with_template(
@@ -2644,7 +2652,7 @@ impl<'a> KdlLayoutParser<'a> {
         tab_name: Option<String>,
         split_direction: SplitDirection,
         hide_floating_panes: bool,
-        tab_cwd: Option<PathBuf>,
+        has_layout_cwd: bool,
     ) -> Result<Layout, ConfigError> {
         let mut main_tab_layout = TiledPaneLayout {
             children: panes,
@@ -2653,10 +2661,12 @@ impl<'a> KdlLayoutParser<'a> {
             ..Default::default()
         };
         let mut floating_panes = floating_panes;
-        if let Some(cwd_prefix) = self.cwd_prefix(tab_cwd.as_ref())? {
-            main_tab_layout.add_cwd_to_layout(&cwd_prefix);
+        // The implicit tab shares the layout's cwd. Apply it once to the
+        // assembled tree, including template instances and floating panes.
+        if let Some(cwd_prefix) = &self.global_cwd {
+            main_tab_layout.add_cwd_to_layout(cwd_prefix);
             for floating_pane in floating_panes.iter_mut() {
-                floating_pane.add_cwd_to_layout(&cwd_prefix);
+                floating_pane.add_cwd_to_layout(cwd_prefix);
             }
         }
         let default_template = self.default_template()?;
@@ -2664,7 +2674,7 @@ impl<'a> KdlLayoutParser<'a> {
         let has_tab_properties = tab_name.is_some()
             || split_direction != SplitDirection::default()
             || hide_floating_panes
-            || tab_cwd.is_some();
+            || has_layout_cwd;
         let tabs =
             if default_template.is_none() && self.new_tab_template.is_none() && !has_tab_properties
             {
@@ -2696,7 +2706,7 @@ impl<'a> KdlLayoutParser<'a> {
         tab_name: Option<String>,
         split_direction: SplitDirection,
         hide_floating_panes: bool,
-        tab_cwd: Option<PathBuf>,
+        has_layout_cwd: bool,
     ) -> Result<Layout, ConfigError> {
         let mut child_floating_panes = child_floating_panes;
         let template = if let Some(new_tab_template) = &self.new_tab_template {
@@ -2709,10 +2719,12 @@ impl<'a> KdlLayoutParser<'a> {
             default_tab_tiled_panes_template.children_split_direction = split_direction;
             default_tab_tiled_panes_template.hide_floating_panes = hide_floating_panes;
 
-            if let Some(cwd_prefix) = self.cwd_prefix(tab_cwd.as_ref())? {
-                default_tab_tiled_panes_template.add_cwd_to_layout(&cwd_prefix);
+            if let Some(cwd_prefix) = &self.global_cwd {
+                if self.default_tab_template.is_none() {
+                    default_tab_tiled_panes_template.add_cwd_to_layout(cwd_prefix);
+                }
                 for floating_pane in child_floating_panes.iter_mut() {
-                    floating_pane.add_cwd_to_layout(&cwd_prefix);
+                    floating_pane.add_cwd_to_layout(cwd_prefix);
                 }
             }
 
@@ -2725,7 +2737,7 @@ impl<'a> KdlLayoutParser<'a> {
         let has_tab_properties = tab_name.is_some()
             || split_direction != SplitDirection::default()
             || hide_floating_panes
-            || tab_cwd.is_some();
+            || has_layout_cwd;
         let tabs = if has_tab_properties {
             // If we have tab properties, we need to create a tab with those properties
             if let Some((ref tiled_layout, ref floating_panes)) = template {
@@ -2766,11 +2778,7 @@ impl<'a> KdlLayoutParser<'a> {
         }
         if child_name == "pane" {
             let is_part_of_stack = false;
-            let mut pane_node = self.parse_pane_node(child, is_part_of_stack)?;
-            if let Some(global_cwd) = &self.global_cwd {
-                pane_node.add_cwd_to_layout(global_cwd);
-            }
-            child_panes.push(pane_node);
+            child_panes.push(self.parse_pane_node(child, is_part_of_stack)?);
         } else if child_name == "floating_panes" {
             self.populate_floating_pane_children(child, child_floating_panes)?;
         } else if child_name == "tab" {
@@ -2830,15 +2838,12 @@ impl<'a> KdlLayoutParser<'a> {
                 ));
             }
             let should_mark_external_children_index = false;
-            let mut pane_template = self.parse_pane_node_with_template(
+            let pane_template = self.parse_pane_node_with_template(
                 child,
                 pane_template,
                 should_mark_external_children_index,
                 &pane_template_kdl_node,
             )?;
-            if let Some(cwd_prefix) = &self.cwd_prefix(None)? {
-                pane_template.add_cwd_to_layout(cwd_prefix);
-            }
             child_panes.push(pane_template);
         } else if !self.is_a_reserved_word(child_name) {
             return Err(ConfigError::new_layout_kdl_error(
@@ -2973,8 +2978,8 @@ impl<'a> KdlLayoutParser<'a> {
         let mut child_floating_panes = vec![];
         let mut swap_tiled_layouts = vec![];
         let mut swap_floating_layouts = vec![];
+        self.populate_global_cwd(layout_node)?;
         if let Some(children) = kdl_children_nodes!(layout_node) {
-            self.populate_global_cwd(layout_node)?;
             self.populate_pane_templates(children, &kdl_layout)?;
             self.populate_tab_templates(children)?;
             self.populate_swap_tiled_layouts(children, &mut swap_tiled_layouts)?;
@@ -3068,7 +3073,7 @@ impl<'a> KdlLayoutParser<'a> {
                 tab_name,
                 split_direction,
                 hide_floating_panes,
-                tab_cwd,
+                tab_cwd.is_some(),
             )?
         } else {
             // Extract tab properties for layout_with_one_pane case
@@ -3087,7 +3092,7 @@ impl<'a> KdlLayoutParser<'a> {
                 tab_name,
                 split_direction,
                 hide_floating_panes,
-                tab_cwd,
+                tab_cwd.is_some(),
             )?
         };
         let mut bytes = 0;

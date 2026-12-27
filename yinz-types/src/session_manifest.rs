@@ -32,6 +32,7 @@ pub struct PaneLayoutManifest {
     pub run: Option<Run>,
     pub cwd: Option<PathBuf>,
     pub is_borderless: bool,
+    pub exclude_from_sync: bool,
     pub title: Option<String>,
     pub is_focused: bool,
     pub pane_contents: Option<String>,

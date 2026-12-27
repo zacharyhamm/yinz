@@ -285,6 +285,7 @@ type RenderReadyCallbacks = Arc<Mutex<HashMap<ClientId, RenderReady>>>;
 struct FakeInputOutput {
     pane_source: Arc<Mutex<Option<yinz_bus::os_input_output::TerminalSource>>>,
     fake_filesystem: Arc<Mutex<HashMap<String, String>>>,
+    fail_file_writes: bool,
     server_to_client_messages: CapturedClientMessages,
     tty_stdin_bytes: TtyStdinBytes,
     render_backlog: RenderBacklogs,
@@ -432,6 +433,9 @@ impl ServerEnvironment for FakeInputOutput {
         unimplemented!()
     }
     fn write_to_file(&mut self, contents: String, filename: Option<String>) -> Result<()> {
+        if self.fail_file_writes {
+            return Err(anyhow!("disk full"));
+        }
         if let Some(filename) = filename {
             self.fake_filesystem
                 .lock()
