@@ -73,11 +73,9 @@ impl App {
         ended
     }
 
-    /// Handle both an explicit exit and one found after a failed write.
+    /// A queued exit or protocol error ends this attachment, even if another can take over.
     pub(super) fn finish_server_end(&mut self, ended: Result<ExitReason>) -> Result<()> {
-        if let Ok(reason) = &ended
-            && self.resume_after_disconnect(Some(reason))
-        {
+        if self.resume_after_disconnect(Some(&ended)) {
             return Ok(());
         }
         if self.recovery.is_some() && self.connection_geometry.received_frame {

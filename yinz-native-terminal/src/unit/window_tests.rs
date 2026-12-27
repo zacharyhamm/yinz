@@ -9928,10 +9928,49 @@ fn remote_recovery_keeps_a_published_malformed_result_during_retirement() {
 }
 
 #[cfg(unix)]
+fn lose_with_queued_malformed(
+    app: &mut App,
+    peer: &mut RemotePeer,
+    wakes: &Receiver<u64>,
+    suspend: bool,
+) {
+    use std::io::Write;
+    peer.send(ServerToClientMsg::RenamedSession {
+        name: "renamed".into(),
+    });
+    peer.raw.write_all(&0u32.to_le_bytes()).unwrap();
+    let id = app.connection_id;
+    for _ in 0..2 {
+        assert_eq!(
+            wakes.recv_timeout(yinz_test_support::default_timeout()),
+            Ok(id)
+        );
+    }
+    let now = Instant::now();
+    if suspend {
+        let wall = SystemTime::now();
+        app.sample_suspend(now, wall);
+        app.sample_suspend(now, wall + Duration::from_secs(6));
+    } else {
+        app.sender
+            .as_ref()
+            .unwrap()
+            .0
+            .lock()
+            .unwrap()
+            .shutdown()
+            .unwrap();
+        app.send(ClientToServerMsg::Paste("write loss".into()))
+            .unwrap();
+        assert!(app.lost.borrow().is_some());
+        app.take_write_loss(now);
+    }
+}
+
+#[cfg(unix)]
 #[test]
 fn remote_recovery_keeps_an_active_malformed_result_across_suspend_or_write_loss() {
     use crate::prepared_tests::stub_ssh;
-    use std::io::Write;
     const TEST: &str =
         "window::tests::remote_recovery_keeps_an_active_malformed_result_across_suspend_or_write_loss";
     if stub_ssh() {
@@ -9940,51 +9979,19 @@ fn remote_recovery_keeps_an_active_malformed_result_across_suspend_or_write_loss
     for suspend in [true, false] {
         let replacements = Replacements::default();
         let mut window = RemoteWindow::attach(TEST, suspend, &replacements);
-        let peer = window.peer.as_mut().unwrap();
-        peer.send(ServerToClientMsg::RenamedSession {
-            name: "renamed".into(),
-        });
-        peer.raw.write_all(&0u32.to_le_bytes()).unwrap();
         let id = window.app.connection_id;
-        for _ in 0..2 {
-            assert_eq!(
-                window
-                    .wakes
-                    .recv_timeout(yinz_test_support::default_timeout()),
-                Ok(id)
-            );
-        }
-        let now = Instant::now();
-        if suspend {
-            let wall = SystemTime::now();
-            window.app.sample_suspend(now, wall);
-            window
-                .app
-                .sample_suspend(now, wall + Duration::from_secs(6));
-        } else {
-            window
-                .app
-                .sender
-                .as_ref()
-                .unwrap()
-                .0
-                .lock()
-                .unwrap()
-                .shutdown()
-                .unwrap();
-            window
-                .app
-                .send(ClientToServerMsg::Paste("write loss".into()))
-                .unwrap();
-            assert!(window.app.lost.borrow().is_some());
-            window.app.take_write_loss(now);
-        }
+        lose_with_queued_malformed(
+            &mut window.app,
+            window.peer.as_mut().unwrap(),
+            &window.wakes,
+            suspend,
+        );
         assert_stopped(&window.app, suspend, "Malformed native attachment message");
         assert_eq!(window.app.session_label(), "renamed");
         window.app.teardowns.join();
         assert!(window.fixture.reaped() && !window.fixture.socket().exists());
         deliver_wake(&mut window.app, id);
-        window.tick(now + FIRST_FRAME_TIMEOUT);
+        window.tick(Instant::now() + FIRST_FRAME_TIMEOUT);
         assert!(replacements.names.lock().unwrap().is_empty());
         window.finish();
     }

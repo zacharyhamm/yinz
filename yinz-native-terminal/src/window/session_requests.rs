@@ -787,7 +787,10 @@ impl App {
     }
 
     /// Try the requested return first, then other readers already attached to this window.
-    pub(super) fn resume_after_disconnect(&mut self, reason: Option<&super::ExitReason>) -> bool {
+    pub(super) fn resume_after_disconnect(
+        &mut self,
+        ended: Option<&Result<super::ExitReason>>,
+    ) -> bool {
         if self.exit_requested || self.switch_cancelled() {
             return false;
         }
@@ -798,7 +801,7 @@ impl App {
         if self.parked.is_empty() {
             return false;
         }
-        let notice = self.disconnect_notice(reason);
+        let notice = self.disconnect_notice(ended);
         while let Some(parked) = self.parked.pop() {
             match self.show_parked(parked, None, Confirmation::Fallback) {
                 Ok(false) => continue,
@@ -1074,7 +1077,7 @@ impl App {
         first: &mut SwitchFrame,
         deadline: Option<Instant>,
     ) -> Result<()> {
-        // A fallback drains one bounded batch before focus and one under backpressure after it.
+        // After focus the paused reader can contribute at most one more decoded message.
         let mut remaining = deadline.map_or_else(|| pending.messages.queued(), |_| usize::MAX);
         while remaining > 0 && pending.messages.queued() > 0 {
             remaining -= 1;

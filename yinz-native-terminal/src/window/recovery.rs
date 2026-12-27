@@ -1083,9 +1083,12 @@ impl App {
     }
 
     /// Capture the source diagnostic before adoption replaces the host and prediction state.
-    pub(super) fn disconnect_notice(&self, reason: Option<&ExitReason>) -> Option<String> {
-        let error = match reason {
-            Some(ExitReason::Error(message)) => Some(session::exit_error(message.clone())),
+    pub(super) fn disconnect_notice(&self, ended: Option<&Result<ExitReason>>) -> Option<String> {
+        let error = match ended {
+            Some(Ok(ExitReason::Error(message))) => {
+                Some(session::exit_error(message.clone()).to_string())
+            },
+            Some(Err(error)) => Some(format!("{error:#}")),
             _ => None,
         };
         let lost = self.recovery.as_ref().is_some_and(|r| r.typing_lost)
@@ -1104,8 +1107,8 @@ impl App {
             notice.push_str(" Any unsent typing was lost.");
         }
         if let Some(error) = error {
-            log::error!("{notice} {error:#}");
-            notice.push_str(&format!("\n{error:#}"));
+            log::error!("{notice} {error}");
+            notice.push_str(&format!("\n{error}"));
             if let Some(command) = self.endpoint.native_attach(name, &self.opts) {
                 notice.push_str(&format!("\nReopen with {command}"));
             }

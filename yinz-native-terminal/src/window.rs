@@ -4541,14 +4541,15 @@ impl App {
             },
             ServerToClientMsg::RenderFrame { frame } => self.handle_frame(&frame, Instant::now)?,
             ServerToClientMsg::Exit { exit_reason } => {
-                if self.resume_after_disconnect(Some(&exit_reason)) {
+                let ended = Ok(exit_reason);
+                if self.resume_after_disconnect(Some(&ended)) {
                     return Ok(());
                 }
                 if self.recovery.is_some() && self.connection_geometry.received_frame {
-                    self.finish_recovery_end(Ok(exit_reason));
+                    self.finish_recovery_end(ended);
                     return Ok(());
                 }
-                self.finish_attachment(exit_reason)?;
+                self.finish_attachment(ended?)?;
                 exit();
             },
             ServerToClientMsg::SwitchSession { connect_to_session } => {

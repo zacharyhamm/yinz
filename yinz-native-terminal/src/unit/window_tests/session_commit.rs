@@ -1702,6 +1702,41 @@ fn present_fallback(source: &mut Source) {
 }
 
 #[test]
+fn disconnect_keeps_a_copy_read_during_the_last_frame_in_the_background() {
+    let (tx, messages) = reader_queue();
+    tx.send(Ok(frame(10))).unwrap();
+    let (waiting, blocked) = mpsc::channel();
+    let messages = std::thread::scope(|scope| {
+        let promote = || {
+            messages
+                .check(Duration::ZERO, true, true, || Ok(()))
+                .unwrap()
+        };
+        assert!(!promote());
+        let frame = messages.try_recv().unwrap().unwrap();
+        scope.spawn(|| {
+            let copy = ServerToClientMsg::ClipboardUpdate {
+                content: "\x1b]52;c;aGlkZGVu\x07".into(),
+            };
+            tx.send_observed(Ok(copy), || waiting.send(()).unwrap())
+                .unwrap();
+        });
+        // The frame has left the queue, but the reader has already decoded the copy.
+        blocked.recv_timeout(default_timeout()).unwrap();
+        assert!(matches!(frame, ServerToClientMsg::RenderFrame { .. }));
+        assert!(!promote());
+        assert!(matches!(
+            messages.try_recv(),
+            Ok(Ok(ServerToClientMsg::ClipboardUpdate { .. }))
+        ));
+        assert!(promote());
+        messages
+    });
+    assert_eq!(messages.queued(), 0);
+    tx.send(Ok(frame(11))).unwrap();
+}
+
+#[test]
 fn disconnect_keeps_a_full_live_reader_past_the_picker_deadline() {
     let (mut source, mut old) = parked_local();
     prepare_return(&mut source);
@@ -1829,6 +1864,49 @@ fn disconnect_reports_a_failed_live_return_after_recovery() {
     source.escape();
     source.assert_unswitched();
     source.finish();
+}
+
+#[test]
+fn disconnect_preserves_local_input_and_the_queued_ssh_protocol_error() {
+    if stub_ssh() {
+        return;
+    }
+    let thread = std::thread::current();
+    let test = thread.name().unwrap();
+    for suspend in [true, false] {
+        let mut source = Move::LocalToSsh.source(test, "source", &Replacements::default());
+        let live = source.app.connection_id;
+        bookmark_key(&mut source, "b");
+        let mut remote = Next::prepare(&mut source, Move::LocalToSsh, test);
+        assert_eq!(commit(&mut source, "a"), Ok(ClientReply::Complete));
+        remote.assert_confirmed(MEASURED);
+        let mut local = source.follow(remote.peer);
+        assert_eq!(local.recv(), ClientToServerMsg::HostTerminalParked);
+        lose_with_queued_malformed(&mut source.app, &mut source.peer, &source.wakes, suspend);
+        deliver_wake(&mut source.app, remote.id);
+        assert_eq!(source.app.connection_id, live);
+        assert!(!source.app.exit_requested && !source.app.recovering());
+        assert_eq!(
+            local.recv(),
+            ClientToServerMsg::HostTerminalFocusChanged { focused: true }
+        );
+        expect_geometry(&mut local, MEASURED);
+        source.follow(local);
+        present_fallback(&mut source);
+        let notice = source.app.switch_notice.as_deref().unwrap();
+        for detail in [
+            "other / renamed",
+            "Malformed native attachment message",
+            "terminal --remote other -- renamed",
+        ] {
+            assert!(notice.contains(detail), "{notice}");
+        }
+        source.escape();
+        assert!(source.overlay().is_none());
+        source.assert_unswitched();
+        source.finish();
+        assert!(remote.forward.unwrap().reaped());
+    }
 }
 
 #[test]

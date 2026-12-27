@@ -10,6 +10,8 @@ pub(super) const READER_QUEUE_CAPACITY: usize = 2;
 struct State {
     // Taking the queue closes admission and hands the receiver its final batch atomically.
     messages: Option<VecDeque<ReaderResult>>,
+    // The single reader may already have decoded a message when admission pauses.
+    blocked: Option<ReaderResult>,
     sender_open: bool,
     /// A confirmation can briefly admit more messages or pause admission for promotion.
     capacity: usize,
@@ -36,6 +38,7 @@ pub(super) fn reader_queue() -> (ReaderSender, ReaderMessages) {
     let queue = Arc::new(Queue {
         state: Mutex::new(State {
             messages: Some(VecDeque::with_capacity(READER_QUEUE_CAPACITY)),
+            blocked: None,
             sender_open: true,
             capacity: READER_QUEUE_CAPACITY,
         }),
@@ -53,7 +56,7 @@ impl ReaderSender {
 
     pub(super) fn send_observed(
         &self,
-        message: ReaderResult,
+        mut message: ReaderResult,
         waiting_for_space: impl FnOnce(),
     ) -> Result<(), SendError<ReaderResult>> {
         let mut state = self.0.lock();
@@ -64,6 +67,7 @@ impl ReaderSender {
                 .is_some_and(|messages| messages.len() >= state.capacity)
         };
         if full(&mut state) {
+            state.blocked = Some(message);
             // The receiver needs this mutex to cancel or free a slot. Once the observer
             // signals, either action must wait for the producer to enter the condvar wait.
             waiting_for_space();
@@ -72,6 +76,11 @@ impl ReaderSender {
                 .space
                 .wait_while(state, full)
                 .unwrap_or_else(|error| error.into_inner());
+            let Some(blocked) = state.blocked.take() else {
+                // The last background drain consumed it before promotion.
+                return Ok(());
+            };
+            message = blocked;
         }
         let Some(messages) = &mut state.messages else {
             return Err(SendError(message));
@@ -214,6 +223,17 @@ impl ReaderMessages {
                 .unwrap_or_else(|error| error.into_inner())
                 .0;
             state.capacity = READER_QUEUE_CAPACITY;
+        }
+        // Take the reader's in-flight message too. It cannot read another until promotion.
+        let State {
+            messages, blocked, ..
+        } = &mut *state;
+        if live
+            && fallback
+            && let Some(messages) = messages
+            && let Some(message) = blocked.take()
+        {
+            messages.push_back(message);
         }
         if let Some(end) = over(&state) {
             drop(state);
