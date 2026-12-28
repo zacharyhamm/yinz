@@ -32,7 +32,8 @@ cargo bench -p yinz-terminal --bench native_compression
 The [fixtures](../yinz-terminal/benches/native_compression/frames.rs) build
 synthetic changes for a 100×30 terminal. Each sequence keeps its native client
 state across calls to `Output::serialize_native` and acknowledges each frame.
-Setup frames are excluded. The Codex and Claude examples model status updates
+Setup frames are excluded. Typing echoes one character per frame and moves
+the visible shell cursor. The Codex and Claude examples model status updates
 with occasional tool output and colored diffs. Scrolling sends a row shift
 and a new log line. Repaints clear and redraw the whole log. Inline images
 carry 128×128 RGBA tiles or fixed-seed noise. No session capture is needed.
@@ -57,7 +58,7 @@ Times below are per frame. CPU includes both directions.
 
 | Workload | Raw bytes per frame | Saved | CPU (µs) | Estimated ms saved at 128 kbit/s | At 512 kbit/s |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Typing | 108 | 40.46% | 2.42 | 2.73 | 0.68 |
+| Typing | 117–118 | 32.72% | 2.58 | 2.41 | 0.60 |
 | Codex status | 256–1023 | 70.56% | 2.99 | 16.77 | 4.19 |
 | Codex with tool output | 1024–16383 | 82.75% | 4.42 | 57.20 | 14.30 |
 | Claude status | 256–1023 | 77.04% | 3.93 | 32.41 | 8.10 |
@@ -68,10 +69,13 @@ Times below are per frame. CPU includes both directions.
 | Noise | ≥16384 | −0.02% | 18.23 | −0.63 | −0.16 |
 
 **Ship optional level 1 compression for slow links.** Level -1 used less
-CPU but saved only 15% on typing. Level 3 saved 24% there and gained at
-most 1.46 percentage points over level 1 on the other workloads. Start
-at 108 raw bytes, the smallest tested typing frame. Keep the raw frame
-unless compression saves at least 16 bytes after any additional framing.
+CPU but saved only 10.91% on typing. Level 3 saved 33.54%, just 32 bytes
+more than level 1 across 33 keystrokes. Level 1 saved more bytes than
+level 3 on both Codex workloads, scrolling, repaints and tiles.
+
+Start at 117 raw bytes, the smallest tested typing frame. Moving to a
+two-digit column adds one byte. Keep the raw frame unless compression
+saves at least 16 bytes after any additional framing.
 That margin buys 250 µs even at 512 kbit/s, above the largest mean codec
 cost here. All eight noise frames grew by 10 bytes each at every level.
 A raw fallback still pays the encode cost.

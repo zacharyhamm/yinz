@@ -180,15 +180,38 @@ fn logs(first: usize, shift: bool) -> Vec<CharacterChunk> {
         .collect()
 }
 
+fn shell_frame(shell: &mut Viewer, chunk: CharacterChunk, cursor_x: usize) -> Result<Vec<u8>> {
+    let client = ClientId::new(1);
+    // Tab sets crop coordinates separately from the visible cursor move and style reset.
+    shell.output.set_cursor_coordinates(client, cursor_x, 0);
+    let movement = format!("\x1b[1;{}H\x1b[m", cursor_x + 1);
+    shell
+        .output
+        .add_post_vte_instruction_to_client(client, &movement);
+    let bytes = shell
+        .render(vec![chunk], None)
+        .context("render shell frame")?;
+    let frame = decode(&bytes).map_err(|e| anyhow!("invalid shell frame: {e:?}"))?;
+    let header = frame.header();
+    assert!(header.cursor_visible);
+    assert_eq!(
+        (usize::from(header.cursor_x), header.cursor_y),
+        (cursor_x, 0)
+    );
+    assert!(frame.sideband().ends_with(movement.as_bytes()));
+    Ok(bytes)
+}
+
 pub fn corpus() -> Result<Vec<(&'static str, Vec<u8>)>> {
     let mut frames = Vec::new();
     let mut shell = Viewer::new();
-    shell.render(vec![line(0, 0, "$ ", 2)], None)?;
+    shell
+        .output
+        .add_post_vte_instruction_to_client(ClientId::new(1), "\x1b[?25h");
+    shell_frame(&mut shell, line(0, 0, "$ ", 2), 2).context("show prompt")?;
     for (x, c) in "cargo test -p yinz-terminal --lib".chars().enumerate() {
-        shell
-            .output
-            .set_cursor_coordinates(ClientId::new(1), x + 3, 0);
-        let bytes = shell.render(vec![line(x + 2, 0, &c.to_string(), 7)], None)?;
+        let bytes = shell_frame(&mut shell, line(x + 2, 0, &c.to_string(), 7), x + 3)
+            .context("echo character")?;
         assert!(bytes.len() < 256);
         frames.push(("typing", bytes));
     }
