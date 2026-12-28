@@ -322,6 +322,12 @@ impl ForwardedWindow {
         })
     }
 
+    pub fn render_compression(&self) -> bool {
+        self.app
+            .state
+            .negotiated(yinz_types::render_negotiation::QUIC_ZSTD)
+    }
+
     pub fn state(&self) -> &TerminalState {
         &self.app.state
     }

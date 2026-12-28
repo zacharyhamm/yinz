@@ -82,7 +82,31 @@ A raw fallback still pays the encode cost.
 
 These are starting thresholds for the fixture rates. Validate them against
 real traffic and slower CPUs before extending the policy to faster links.
-The benchmark leaves production negotiation unchanged.
+
+### Compare native frames over QUIC
+
+A native viewer offers compression when its prepared forward uses QUIC.
+Both peers must agree on that connection. An outage that preserves the
+stream keeps the agreement. A replacement forward negotiates again.
+Local connections, SSH fallback and forwards of unknown type stay raw.
+
+Each eligible frame uses Zstandard level 1 with a checksum. The 16-byte
+savings test includes the 14-byte header. The ACK window counts the
+transmitted payload and the writer queue charges the original allocation.
+
+Run the comparison alone so the process CPU clock covers one workload.
+
+```sh
+cargo x test -p yinz -E 'test(quic_render_compression_slow_link)' --run-ignored only --no-tests fail --no-capture -j 1
+```
+
+The fixture sends 12 keys through loopback QUIC endpoints with a 1 Mbit/s
+downstream limit. Each key produces a row update or a full repaint of a
+repetitive 80×24 grid. It reports UDP payload bytes in both directions,
+process CPU time including both endpoints and the link simulator, and
+latency from key send through application to the native terminal state.
+It excludes display presentation. The synthetic grid favors compression.
+Use the workload breakdown above for less repetitive content.
 
 ## Profile a live session
 

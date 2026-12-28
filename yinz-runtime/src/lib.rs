@@ -43,3 +43,4 @@ pub mod session_update;
 
 pub mod fs_beneath;
 pub mod native_media;
+pub mod render_compression;

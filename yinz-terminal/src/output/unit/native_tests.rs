@@ -2325,6 +2325,25 @@ mod frame_window {
     }
 
     #[test]
+    fn render_compression_window_tracks_encoded_bytes_until_ack() {
+        let mut sender = Sender::new();
+        assert!(Sender::new().send(24) > MIN_WINDOW_BYTES);
+        sender.state().agreement.features |= yinz_types::render_negotiation::QUIC_ZSTD;
+        let first = sender.send(24);
+        assert!(first < MIN_WINDOW_BYTES);
+        assert!(!sender.is_full());
+        let mut remaining = 0;
+        for _ in 1..MAX_UNACKED_FRAMES {
+            remaining += sender.send(24);
+        }
+        assert_eq!(sender.state().unacked_frame_bytes(), first + remaining);
+        assert!(sender.is_full());
+        sender.ack(1);
+        assert_eq!(sender.state().unacked_frame_bytes(), remaining);
+        assert!(!sender.is_full());
+    }
+
+    #[test]
     fn native_frame_window_fills_at_the_frame_count() {
         let mut sender = Sender::new();
         assert!(!sender.is_full());

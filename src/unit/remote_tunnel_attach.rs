@@ -413,7 +413,7 @@ while data := os.read(0, 1024):
 
 /// The real window and both tunnel processes use the default 5 s keep-alive.
 #[test]
-fn a_window_delivers_input_typed_during_a_cut_once_and_in_order() {
+fn quic_window_delivers_input_typed_during_a_cut_once_and_in_order() {
     let session = Session::new();
     let root = session.0.path().to_path_buf();
     let (script, record) = (root.join("record.py"), root.join("typed"));
@@ -470,6 +470,7 @@ fn a_window_delivers_input_typed_during_a_cut_once_and_in_order() {
     pump(&mut window, "the recorder", &|window| {
         window.shows("RECORDING")
     });
+    assert!(window.render_compression());
     let socket = window.forward_socket();
     type_keys(&mut window, "abc");
     pump(&mut window, "input before the cut", &|_| typed() == "abc");
@@ -494,6 +495,7 @@ fn a_window_delivers_input_typed_during_a_cut_once_and_in_order() {
     assert!(!window.recovering());
     assert_eq!(window.recovery_attempts(), 0);
     assert_eq!(window.forward_socket(), socket);
+    assert!(window.render_compression());
     drop(window);
     host.assert_no_local_end();
 }
@@ -551,6 +553,7 @@ impl AttachedWindow {
             typed: String::new(),
         };
         attached.pump("the pane", |window| window.shows("READY"));
+        assert!(attached.window.render_compression());
         attached.type_key('a');
         assert_eq!(attached.host.kinds(), TUNNELLED);
         attached
@@ -583,6 +586,7 @@ impl AttachedWindow {
                     .is_some_and(|current| current != lost)
         });
         assert_eq!(self.host.kinds()[before..], *expected);
+        assert_eq!(self.window.render_compression(), expected == TUNNELLED);
         // Released on a thread of its own.
         wait_for("the lost local end to be released", || {
             !lost.exists() && self.host.helpers().len() == 1
@@ -647,7 +651,7 @@ fn a_window_recovers_through_a_new_tunnel_after_its_relay_is_stopped() {
 
 /// Each attempt tries the configured transport first, whatever the last one ended with.
 #[test]
-fn a_window_recovers_over_ssh_without_a_relay_and_returns_to_a_tunnel() {
+fn quic_window_recovers_over_ssh_without_a_relay_and_returns_to_a_tunnel() {
     let mut attached = AttachedWindow::open();
     attached.host.relay(NO_RELAY);
     attached.recovers_from(

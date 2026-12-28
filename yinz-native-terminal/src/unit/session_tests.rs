@@ -1854,3 +1854,74 @@ fn native_participant_marks_local_first_and_switched_openings_only() {
         Participation::Participant
     );
 }
+
+#[test]
+fn render_compression_thresholds_and_independent_frames() {
+    use yinz_runtime::render_compression::{decode, encode};
+    for len in [116, 117, 4096] {
+        let raw = vec![4; len];
+        let mut frame = raw.clone();
+        encode(&mut frame);
+        assert_eq!(frame != raw, len >= 117);
+        assert_eq!(decode(frame, true).unwrap(), raw);
+    }
+    let mut seed = 1u32;
+    let mut data: Vec<_> = (0..512)
+        .map(|_| {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 24) as u8
+        })
+        .collect();
+    let mut noisy = data.clone();
+    encode(&mut noisy);
+    assert_eq!(noisy, data);
+    // Vary the repetitive suffix across the framing break-even point.
+    let mut smallest = usize::MAX;
+    let noise = data.len();
+    data.resize(noise + 100, 0);
+    for end in noise + 1..=data.len() {
+        let data = &data[..end];
+        let mut frame = data.to_vec();
+        encode(&mut frame);
+        if frame != data {
+            smallest = smallest.min(data.len() - frame.len());
+            assert_eq!(decode(frame, true).unwrap(), data);
+        }
+    }
+    assert_eq!(smallest, 16);
+}
+
+#[test]
+fn render_compression_validates_before_applying() {
+    use yinz_types::structured_render::{FrameBuilder, WireCell};
+    let mut builder = FrameBuilder::new(80, 24, 37);
+    builder.push_row(0, 0, &[WireCell::BLANK; 80]);
+    let raw = builder.finish();
+    let mut frame = raw.clone();
+    yinz_runtime::render_compression::encode(&mut frame);
+    assert_eq!(frame[0], 0);
+    assert!(Handshake::Opening.render_frame(frame.clone()).is_err());
+    let mut agreement = caps::Agreement::default();
+    assert!(Handshake::Selected(agreement.clone(), None)
+        .render_frame(frame.clone())
+        .is_err());
+    agreement.features |= caps::QUIC_ZSTD;
+    let selected = Handshake::Selected(agreement, None);
+    assert_eq!(selected.render_frame(frame.clone()).unwrap(), raw);
+    assert_eq!(selected.render_frame(raw.clone()).unwrap(), raw);
+    for end in 1..frame.len() {
+        assert!(selected.render_frame(frame[..end].to_vec()).is_err());
+    }
+    for index in [1, 2, 6, 14, 18, frame.len() - 1] {
+        let mut invalid = frame.clone();
+        invalid[index] ^= 1;
+        assert!(selected.render_frame(invalid).is_err());
+    }
+    for extra in [&[1][..], &frame[14..]] {
+        let mut invalid = frame.clone();
+        invalid.extend_from_slice(extra);
+        assert!(selected.render_frame(invalid).is_err());
+    }
+    frame[2..6].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert!(selected.render_frame(frame).is_err());
+}

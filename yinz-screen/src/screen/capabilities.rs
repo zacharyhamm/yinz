@@ -521,7 +521,16 @@ impl Screen {
                     "native profile already used; reattach to negotiate again".into(),
                 )
             },
-            Request::Offer(offer) => {
+            Request::Offer(mut offer) => {
+                // Only SetClientConnection on a known forward records Some(true).
+                if !self
+                    .core
+                    .mode_info
+                    .get(&client)
+                    .is_some_and(|mode| mode.over_quic == Some(true))
+                {
+                    offer.features &= !caps::QUIC_ZSTD;
+                }
                 let proven = offer.proof.as_ref().and_then(|proof| {
                     let root = MediaRoot::open(&native_media::directory()).ok()?;
                     let response = root.answer(proof).ok()?;

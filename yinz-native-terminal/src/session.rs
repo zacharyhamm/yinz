@@ -824,6 +824,12 @@ pub(crate) enum Handshake {
 }
 
 impl Handshake {
+    pub(crate) fn render_frame(&self, frame: Vec<u8>) -> Result<Vec<u8>> {
+        let enabled = matches!(self, Self::Selected(agreement, _) if agreement.features & caps::QUIC_ZSTD != 0);
+        yinz_runtime::render_compression::decode(frame, enabled)
+            .context("decode native render payload")
+    }
+
     /// Whether nothing was offered yet, and if so whether the offer asks for the counts.
     fn opening(&self) -> Option<bool> {
         match self {
@@ -889,6 +895,9 @@ impl Handshake {
                 let mut tx = sender
                     .lock()
                     .map_err(|_| anyhow!("native IPC sender lock poisoned"))?;
+                if matches!(endpoint, Endpoint::Forwarded(_)) && tx.quic_viewer() {
+                    offer.features |= caps::QUIC_ZSTD;
+                }
                 if !matches!(self, Self::Opening) && tx.tagged_viewer() {
                     offer.features |=
                         caps::PANE_GRIDS | caps::COMPACT_TAB_BAR | caps::PANE_TEXT_SCALES | caps::PANE_TITLES | caps::TALL_TABS;
@@ -1620,6 +1629,7 @@ fn capture_headless(
                         writes = Default::default();
                         handshake.begin_frames(&mut state)?;
                     }
+                    let frame = handshake.render_frame(frame)?;
                     let applied = state
                         .apply_frame(&frame)
                         .context("apply headless native frame")?;

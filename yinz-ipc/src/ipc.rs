@@ -625,6 +625,7 @@ pub struct IpcSenderWithContext<T: Serialize> {
     closed: bool,
     negotiation: Arc<SocketNegotiation>,
     tags_required: bool,
+    quic_viewer: bool,
     _phantom: PhantomData<T>,
 }
 
@@ -651,6 +652,7 @@ impl<T: Serialize> IpcSenderWithContext<T> {
             closed: false,
             negotiation: Arc::default(),
             tags_required: false,
+            quic_viewer: false,
             _phantom: PhantomData,
         }
     }
@@ -679,7 +681,18 @@ impl<T: Serialize> IpcSenderWithContext<T> {
     pub fn tagged_viewer(&self) -> bool {
         matches!(self.negotiation.viewer_advertisement.get(), Some(Some(_)))
     }
+    /// Transport of this socket's opening, including a promoted or recovered viewer.
+    pub fn quic_viewer(&self) -> bool {
+        self.quic_viewer
+    }
+
     fn client_envelope(&mut self, msg: ClientToServerMsg) -> Result<ProtoClientToServerMsg> {
+        if let ClientToServerMsg::AttachClient { cli_assets, .. }
+        | ClientToServerMsg::FirstClientConnected { cli_assets } = &msg
+        {
+            self.quic_viewer =
+                cli_assets.over_ssh == Some(true) && cli_assets.over_quic == Some(true);
+        }
         let offer = matches!(
             &msg,
             ClientToServerMsg::NativeRenderRequest(Request::Offer(_))

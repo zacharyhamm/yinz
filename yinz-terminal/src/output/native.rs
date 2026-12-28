@@ -1089,7 +1089,7 @@ impl NativeRenderState {
             || self.unacked_frame_bytes() >= self.window_bytes.0
     }
 
-    fn unacked_frame_bytes(&self) -> usize {
+    pub(super) fn unacked_frame_bytes(&self) -> usize {
         self.unacked_frames.iter().map(|frame| frame.len).sum()
     }
 
@@ -2088,6 +2088,9 @@ impl Output {
                         .get(client)
                         .map_or(&HashSet::new(), |inputs| &inputs.bars),
                 );
+            }
+            if state.agreement.features & caps::QUIC_ZSTD != 0 {
+                yinz_runtime::render_compression::encode(&mut frame);
             }
             state.record_frame(frame.len());
             frames.insert(*client, frame);

@@ -2152,3 +2152,6 @@ mod scene;
 fn native_refusal_prefix_headless() {
     negotiation::refusal();
 }
+
+#[path = "native_terminal/render_compression.rs"]
+mod render_compression;

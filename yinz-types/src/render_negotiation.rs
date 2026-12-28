@@ -42,6 +42,8 @@ pub const ECHO_REPORTS: u32 = 32768;
 /// The server accepts `ClientToServerMsg::PointerLeft` from a native window, to end the hover of a
 /// pointer that is no longer over it. It marks no frame content.
 pub const POINTER_LEAVE: u32 = 65536;
+/// Independent checksummed Zstandard frames on a known QUIC forward.
+pub const QUIC_ZSTD: u32 = 1 << 17;
 pub const INLINE: u32 = 1;
 pub const SHARED: u32 = 2;
 /// Portable Kitty images split into ACK-paced transfer chunks. Selected only with Kitty,
@@ -64,7 +66,8 @@ const READABLE: u32 = PRODUCED
     | PANE_TITLES
     | INPUT_ACKS
     | TALL_TABS
-    | ECHO_REPORTS;
+    | ECHO_REPORTS
+    | QUIC_ZSTD;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MediaProof {

@@ -1211,6 +1211,29 @@ mod coalescing_send_queue {
     }
 
     #[test]
+    fn render_compression_keeps_queue_charge_and_sequence() {
+        let queue = CoalescingSendQueue::new();
+        let mut frame = vec![4; SEND_QUEUE_RENDER_BYTE_CAPACITY];
+        frame[6..14].copy_from_slice(&42u64.to_le_bytes());
+        yinz_runtime::render_compression::encode(&mut frame);
+        assert!(frame.len() < SEND_QUEUE_RENDER_BYTE_CAPACITY);
+        assert!(matches!(
+            queue.push(ServerToClientMsg::RenderFrame { frame }),
+            SendQueuePush::Queued
+        ));
+        assert_eq!(queue.state.lock().unwrap().last_native, 42);
+        assert_eq!(
+            overflow(&queue, render("x")).render_bytes,
+            SEND_QUEUE_RENDER_BYTE_CAPACITY
+        );
+        assert!(matches!(
+            queue.pop(),
+            Some(ServerToClientMsg::RenderFrame { .. })
+        ));
+        assert_eq!(queue.state.lock().unwrap().render_bytes, 0);
+    }
+
+    #[test]
     fn render_byte_budget_preserves_fifo_and_recovers_after_pop() {
         let queue = CoalescingSendQueue::new();
         let first = "a".repeat(SEND_QUEUE_RENDER_BYTE_CAPACITY / 2);

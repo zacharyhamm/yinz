@@ -2878,3 +2878,34 @@ fn keyboard_capability_reaches_only_its_clients_plugins_and_leaves_with_the_clie
     screen.set_keyboard_capability(other, true);
     assert!(!screen.core.mode_info.contains_key(&other));
 }
+
+#[test]
+fn render_compression_requires_a_known_quic_forward() {
+    use yinz_types::render_negotiation::{Offer, Request, QUIC_ZSTD};
+    for (ssh, quic, selected) in [
+        (None, None, false),
+        (Some(false), Some(true), false),
+        (Some(true), None, false),
+        (Some(true), Some(false), false),
+        (Some(true), Some(true), true),
+    ] {
+        let size = Size { cols: 80, rows: 24 };
+        let (mut screen, _held, _receiver) =
+            create_new_screen_with_capture(size, true, true, true, false);
+        new_tab(&mut screen, 1, TabId::new(0));
+        screen.set_client_connection(CLIENT_1, ssh, quic);
+        let mut offer = Offer::reader(None);
+        offer.features |= QUIC_ZSTD;
+        screen
+            .negotiate_render(CLIENT_1, Request::Offer(offer))
+            .unwrap();
+        assert_eq!(
+            screen.core.native_render_clients[&CLIENT_1]
+                .agreement
+                .features
+                & QUIC_ZSTD
+                != 0,
+            selected
+        );
+    }
+}

@@ -12,6 +12,7 @@ workspace = true
 builtin-sdk-fixture = ["yinz-builtins/builtin-sdk-fixture"]
 
 [dependencies]
+zstd = { version = "0.13", default-features = false }
 yinz-builtins.workspace = true
 sha2 = { workspace = true }
 jiff = { workspace = true }

@@ -7833,6 +7833,7 @@ dependencies = [
  "yinz-plugin-location",
  "yinz-test-support",
  "yinz-types",
+ "zstd",
 ]
 
 [[package]]

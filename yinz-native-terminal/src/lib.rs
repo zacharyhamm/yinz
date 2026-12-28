@@ -452,13 +452,24 @@ pub fn run_forwarded(
     name: String,
     focus: &yinz_types::data::SessionConnection,
 ) -> anyhow::Result<()> {
+    run_on_forward(paths, args, opts, stream, (host, None), name, focus)
+}
+
+fn run_on_forward(
+    paths: std::sync::Arc<yinz_runtime::RuntimePaths>,
+    args: yinz_cli::args::TerminalArgs,
+    opts: yinz_cli::args::CliArgs,
+    stream: interprocess::local_socket::Stream,
+    (host, over_quic): (Option<String>, Option<bool>),
+    name: String,
+    focus: &yinz_types::data::SessionConnection,
+) -> anyhow::Result<()> {
     // Without a way to replace the forward, a timed-out write could only end the attachment,
     // so the transport owner's forward keeps unbounded writes.
     let connection = session::forwarded(
         stream,
         host,
-        // The transport owner does not say what carries the stream.
-        None,
+        over_quic,
         name,
         &args,
         focus,
@@ -493,12 +504,12 @@ pub fn run_prepared(
     focus: &yinz_types::data::SessionConnection,
 ) -> anyhow::Result<()> {
     let attached = prepared.connect().and_then(|stream| {
-        run_forwarded(
+        run_on_forward(
             paths,
             args,
             opts,
             stream,
-            Some(prepared.host().to_owned()),
+            (Some(prepared.host().to_owned()), Some(prepared.over_quic())),
             prepared.session().as_str().to_owned(),
             focus,
         )

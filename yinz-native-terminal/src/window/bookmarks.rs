@@ -54,6 +54,7 @@ impl SwitchFrame {
         let mut refreshed = None;
         let reply = match message {
             ServerToClientMsg::RenderFrame { frame } => {
+                let frame = pending.handshake.render_frame(frame)?;
                 let applied = state
                     .apply_frame(&frame)
                     .context("apply background frame")?;

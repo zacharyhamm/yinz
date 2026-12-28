@@ -377,3 +377,16 @@ fn echo_reports_need_input_acks_on_both_sides() {
     let old_frames = offer.intersect(&[3], READABLE, None, true).unwrap();
     assert_eq!(old_frames.features & both, 0);
 }
+
+#[test]
+fn render_negotiation_compression_is_optional_in_both_directions() {
+    let older = Offer::reader(None);
+    let raw = older.select(None).unwrap();
+    assert_eq!(raw.features & QUIC_ZSTD, 0);
+    let mut quic = older.clone();
+    quic.features |= QUIC_ZSTD;
+    assert!(quic.accepts(&raw, None));
+    let selected = quic.select(None).unwrap();
+    assert!(quic.accepts(&selected, None));
+    assert!(!older.accepts(&selected, None));
+}
