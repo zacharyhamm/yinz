@@ -6,6 +6,8 @@
 //! `PluginTag`, `OriginatingPlugin`, `OverlayKind`, `OverlayPlacement` and
 //! `validate_background_opacity` from `yinz_types::data`.
 
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
+
 pub mod command;
 pub mod git_plugin;
 pub mod layout;

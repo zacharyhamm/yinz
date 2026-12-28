@@ -31,6 +31,18 @@ pub const TIMEOUT_ENV_VAR: &str = "YINZ_TEST_WAIT_TIMEOUT_MS";
 /// to the kill and show up as a bare TIMEOUT. `src/unit/default_timeout.rs` keeps it there.
 pub const DEFAULT_WAIT: Duration = Duration::from_secs(45);
 
+/// The fixture reaps its child before nextest terminates the test. The
+/// regression inventory checks the configured budgets against these waits.
+pub mod deadlines {
+    use std::time::Duration;
+
+    pub const BROWSER: Duration = Duration::from_secs(2100);
+    pub const BROWSER_SHUTDOWN: Duration = Duration::from_secs(30);
+    pub const SOURCE_UPDATE: Duration = Duration::from_secs(600);
+    pub const UPDATE: Duration = Duration::from_secs(180);
+    pub const UPDATE_SHUTDOWN: Duration = Duration::from_secs(10);
+}
+
 /// How long [`Watched::wait_until`] waits before declaring a test stuck.
 ///
 /// Generous on purpose. These waits sit in front of real work — compiling and instantiating a wasm
@@ -77,14 +89,24 @@ pub fn install_terminfo(dir: &Path, term: &str) -> std::path::PathBuf {
 
 /// Re-run the current libtest in its own process, returning true in the parent.
 /// Call before changing process-global environment or initializing environment-dependent statics.
+#[must_use]
 pub fn reexec_test() -> bool {
+    reexec_test_with(|_| {})
+}
+
+/// Like [`reexec_test`], with an opportunity to configure the child before
+/// any of the test process's environment or singleton state is initialized.
+#[must_use]
+pub fn reexec_test_with(configure: impl FnOnce(&mut Command)) -> bool {
     const CHILD: &str = "YINZ_ISOLATED_TEST";
     let thread = std::thread::current();
     let name = thread.name().expect("libtest thread must have a name");
     if std::env::var(CHILD).as_deref() == Ok(name) {
         return false;
     }
-    let output = Command::new(std::env::current_exe().expect("locate test executable"))
+    let mut child = Command::new(std::env::current_exe().expect("locate test executable"));
+    configure(&mut child);
+    let output = child
         .args(["--exact", name, "--include-ignored", "--nocapture"])
         .env(CHILD, name)
         .output()
@@ -154,6 +176,31 @@ pub fn synced_fixture_parent() -> PathBuf {
 
 fn synced_fixture_parent_from(memory: Option<std::ffi::OsString>) -> PathBuf {
     memory.map_or_else(std::env::temp_dir, PathBuf::from)
+}
+
+/// An owned directory for small fixtures that sync many files. Storing this
+/// type in a fixture keeps its constructor from accidentally using the default
+/// temporary directory when the runner has provided a faster one.
+#[cfg(feature = "synced-fixture")]
+#[derive(Debug)]
+pub struct SyncedFixture(tempfile::TempDir);
+
+#[cfg(feature = "synced-fixture")]
+impl SyncedFixture {
+    pub fn new() -> std::io::Result<Self> {
+        Self::with_prefix(".tmp")
+    }
+
+    pub fn with_prefix(prefix: &str) -> std::io::Result<Self> {
+        tempfile::Builder::new()
+            .prefix(prefix)
+            .tempdir_in(synced_fixture_parent())
+            .map(Self)
+    }
+
+    pub fn path(&self) -> &Path {
+        self.0.path()
+    }
 }
 
 /// Shared state a test can block on until it satisfies a predicate.
@@ -403,6 +450,24 @@ pub fn write_warm_script(path: &Path, body: &str) {
         .status()
         .expect("failed to warm the script");
     assert!(status.success(), "the script warmup run failed");
+}
+
+/// Write a manifest build stub. The shell can block on a release marker with
+/// `wait_for_file release`. The build may outlive a panicking test or a killed
+/// runner, so stop polling if either the fixture or its owning test disappears.
+pub fn write_manifest_build(root: &Path, body: &str) {
+    let owner = std::process::id();
+    write_warm_script(
+        &root.join("make"),
+        &format!(
+            r#"wait_for_file() {{
+    while [ ! -f "$1" ]; do
+        [ -f ./make ] && kill -0 {owner} && sleep 0.025 || exit 125
+    done
+}}
+{body}"#
+        ),
+    );
 }
 
 #[cfg(test)]

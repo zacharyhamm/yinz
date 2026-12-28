@@ -343,7 +343,7 @@ fn new_pane_while_no_ui_fullscreen_breaks_out_and_restores_chrome() {
                 && grid_snapshot.contains("Pane #1")
                 && grid_snapshot.contains("Pane #2")
                 && grid_snapshot.contains("Pane #3")
-                && grid_snapshot.cursor_is_at(col(62).row(13))
+                && grid_snapshot.prompt_at(col(62).row(13))
         },
     );
     assert_snapshot!(normalized(&grid_snapshot));
@@ -364,7 +364,7 @@ fn closing_the_no_ui_fullscreen_pane_restores_the_remaining_layout() {
     let third_terminal = yinz.expect_pty_spawn();
     third_terminal.output(PROMPT);
     yinz.wait_until("third pane split below the right pane", |grid_snapshot| {
-        grid_snapshot.status_bar_appears() && grid_snapshot.cursor_is_at(col(62).row(13))
+        grid_snapshot.status_bar_appears() && grid_snapshot.prompt_at(col(62).row(13))
     });
 
     toggle_no_ui_fullscreen_via_keybinding(&yinz);

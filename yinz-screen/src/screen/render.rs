@@ -51,7 +51,7 @@ impl Screen {
         if let Some(watcher) = self.core.watcher_clients.get_mut(&client) {
             watcher.set_force_render();
         } else if let Ok(tab) = self.get_active_tab_mut(client) {
-            tab.forget_host_cursor_state(client);
+            tab.forget_host_display_state(client);
             tab.request_client_repaint(client, true);
         }
     }
@@ -364,7 +364,7 @@ impl Screen {
                 != Some((tab_id, presentation))
                 && let Some(tab) = self.core.tabs.get_mut(&tab_id)
             {
-                tab.forget_host_cursor_state(client);
+                tab.forget_host_display_state(client);
                 tab.request_client_repaint(client, true);
                 self.permissions
                     .presentation_changed(client, presentation.offset());
@@ -941,7 +941,7 @@ impl Screen {
                     // client it follows, none of which the tab's memo (which is keyed by the
                     // followed client, one entry for every watcher) can tell apart. State the
                     // cursor from scratch for it.
-                    tab.forget_watcher_host_cursor_state(followed_client_id);
+                    tab.forget_watcher_host_display_state(followed_client_id);
                     tab.prepare_full_render_for_client(followed_client_id);
                     // A forced pane repaint cannot erase overlays outside the panes.
                     watcher_output

@@ -23,7 +23,7 @@ pub struct AgentPresentation {
 impl AgentPresentation {
     pub fn from_pane(pane: &PaneInfo) -> Option<Self> {
         let agent = pane.process.agent.as_ref()?;
-        let provider = one_line(&agent.kind.replace('◆', ""));
+        let provider = one_line(&agent.provider_name());
         let state = pane.process.program_status.agent_state(agent.state);
         let activity = pane
             .process

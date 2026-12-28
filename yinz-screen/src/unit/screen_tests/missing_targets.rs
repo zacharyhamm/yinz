@@ -280,7 +280,7 @@ fn a_tab_that_is_still_loading_is_not_reported_missing() {
         assert_eq!(answer(rx).error_message.is_some(), missing, "{number}");
     }
     let deferred = &state.pending_for_test().tab_switches;
-    assert_eq!(deferred.iter().collect::<Vec<_>>(), [&(loading, CLIENT)]);
+    assert_eq!(deferred.queued(), [(loading, CLIENT)]);
 }
 
 #[test]
@@ -300,4 +300,98 @@ fn closing_a_tab_by_a_position_it_does_not_have_is_refused() {
     });
     assert_eq!(closed.exit_status, None);
     assert_eq!(harness.screen.core.tabs.len(), 1);
+}
+
+#[test]
+fn moving_a_tab_after_a_deletion_waits_for_the_last_layout_and_answers_once() {
+    let first = TabId::new(7);
+    let second = TabId::new(19);
+    let loading = TabId::new(22);
+    for (tab, direction) in [
+        (TabTarget::Focused(CLIENT), Direction::Left),
+        (TabTarget::Id(first), Direction::Right),
+    ] {
+        for close in [
+            Some(TabTarget::Id(loading)),
+            Some(TabTarget::Position(TabPosition::new(2))),
+            None,
+        ] {
+            let mut harness = Harness::new();
+            let screen = &mut harness.screen;
+            let mut state = EventLoopState::default();
+            new_tab(screen, 2, first);
+            new_tab(screen, 3, second);
+            screen.close_tab_by_id(TabId::new(0)).unwrap();
+            screen
+                .new_tab(loading, (vec![], vec![]), None, Some(CLIENT))
+                .unwrap();
+            assert_eq!(screen.core.active_tab_ids[&CLIENT], second);
+
+            let (done, mut answer) = completion();
+            let request = ScreenInstruction::MoveTab {
+                tab,
+                direction,
+                completion: Some(done),
+            };
+            assert!(process_instruction(screen, &mut state, request)
+                .unwrap()
+                .is_continue());
+            assert_eq!(
+                screen.get_tab_id_at_position(TabPosition::new(0)),
+                Some(first)
+            );
+            assert!(matches!(
+                answer.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+            ));
+
+            let cancel = match close {
+                Some(tab) => ScreenInstruction::CloseTab {
+                    tab,
+                    completion: None,
+                },
+                None => ScreenInstruction::LayoutSpawnFailed(loading, None),
+            };
+            assert!(process_instruction(screen, &mut state, cancel)
+                .unwrap()
+                .is_continue());
+            assert!(!screen.has_pending_tabs());
+            assert_eq!(
+                screen.get_tab_id_at_position(TabPosition::new(0)),
+                Some(second)
+            );
+            assert_eq!(
+                screen.get_tab_id_at_position(TabPosition::new(1)),
+                Some(first)
+            );
+            assert_eq!(answer.try_recv().unwrap().error_message, None);
+        }
+    }
+}
+
+#[test]
+fn numbered_navigation_waits_even_when_the_requested_tab_has_loaded() {
+    let mut harness = Harness::new();
+    let screen = &mut harness.screen;
+    let mut state = EventLoopState::default();
+    let current = TabId::new(8);
+    let loading = TabId::new(12);
+    new_tab(screen, 2, current);
+    screen
+        .new_tab(loading, (vec![], vec![]), None, Some(CLIENT))
+        .unwrap();
+    let request = ScreenInstruction::GoToTab {
+        tab: TabTarget::Number(yinz_types::internal_ids::TabNumber::new(1)),
+        client: Some(CLIENT),
+        completion: None,
+    };
+    assert!(process_instruction(screen, &mut state, request)
+        .unwrap()
+        .is_continue());
+    assert_eq!(screen.core.active_tab_ids[&CLIENT], current);
+    let cancel = ScreenInstruction::LayoutSpawnFailed(loading, None);
+    assert!(process_instruction(screen, &mut state, cancel)
+        .unwrap()
+        .is_continue());
+    assert_eq!(screen.core.active_tab_ids[&CLIENT], TabId::new(0));
 }

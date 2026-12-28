@@ -1,3 +1,5 @@
+use super::pending_events::{DeferredTabSwitches, PendingEvents};
+use yinz_bus::screen::{ScreenInstruction, TabTarget};
 use yinz_runtime::errors::prelude::*;
 use yinz_types::internal_ids::TabId;
 use yinz_types::internal_ids::TabNumber;
@@ -1065,11 +1067,12 @@ impl Screen {
                     if let Some(new_tab) = self.core.tabs.get_mut(&new_tab_index) {
                         let tab_id = new_tab.id();
                         new_tab.clear_tab_bell_notification();
-                        let _ = self
-                            .core
+                        self.core
                             .bus
                             .senders
-                            .send_to_background_jobs(BackgroundJob::StopFlashTabBell(tab_id));
+                            .send_to_background_jobs(BackgroundJob::StopFlashTabBell(tab_id))
+                            .context("stop the focused tab's bell")
+                            .non_fatal();
                     }
 
                     // Switching resizes both tabs now. An incomplete reflow retries on the frame
@@ -1526,9 +1529,55 @@ impl Screen {
             .with_context(err_context)
     }
 
+    /// A move applies to the loaded set of tabs. Resolve focused targets when
+    /// the move runs, and keep explicit targets in stable ID space throughout.
+    pub(super) fn handle_move_tab(
+        &mut self,
+        tab: TabTarget,
+        direction: Direction,
+        mut completion: Option<NotificationEnd>,
+        pending: &mut PendingEvents,
+    ) -> Result<()> {
+        match (tab, direction) {
+            (TabTarget::Position(_) | TabTarget::Number(_), _) => {
+                Self::refuse_target("MoveTab", tab.kind(), &mut completion);
+                return Ok(());
+            },
+            (TabTarget::Focused(_), Direction::Up | Direction::Down) => {
+                Self::refuse_target(
+                    &format!("MoveTab {direction:?}"),
+                    tab.kind(),
+                    &mut completion,
+                );
+                return Ok(());
+            },
+            (TabTarget::Id(id), _) if self.get_tab_by_id(id).is_none() => {
+                Self::report_tab_not_found(id, &mut completion);
+                return Ok(());
+            },
+            _ if self.has_pending_tabs() => {
+                pending.waiting_for_tab.push(ScreenInstruction::MoveTab {
+                    tab,
+                    direction,
+                    completion,
+                });
+                return Ok(());
+            },
+            (TabTarget::Focused(client), Direction::Left) => {
+                self.move_active_tab_to_left(client)?
+            },
+            (TabTarget::Focused(client), Direction::Right) => {
+                self.move_active_tab_to_right(client)?
+            },
+            (TabTarget::Id(id), direction) => self.move_tab_by_id(id, direction)?,
+        }
+        self.render()?;
+        Ok(())
+    }
+
     pub(super) fn apply_deferred_tab_switches(
         &mut self,
-        switches: &mut HashSet<(TabId, ClientId)>,
+        switches: &mut DeferredTabSwitches,
     ) -> Result<()> {
         for (tab_id, client_id) in switches.drain() {
             if self.core.bus.senders.session.owns_attachment(client_id)
@@ -1721,8 +1770,7 @@ impl Screen {
             self.core.replacement_tab = None;
         }
 
-        let _ = self
-            .core
+        self.core
             .bus
             .senders
             .send_to_plugin(PluginInstruction::Update(
@@ -1731,7 +1779,9 @@ impl Screen {
                     .copied()
                     .map(|p_id| (None, None, Event::PaneClosed(p_id)))
                     .collect(),
-            ));
+            ))
+            .context("notify plugins of panes closed with their tab")
+            .non_fatal();
 
         // Notify pane render subscribers of each closed pane
         for p_id in &pane_ids {

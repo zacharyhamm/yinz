@@ -4,6 +4,7 @@
 const CLIENT_2: yinz_types::internal_ids::ClientId = yinz_types::internal_ids::ClientId::new(2);
 
 use super::*;
+use crate::screen::pending_events::DeferredTabSwitches;
 use crate::screen::PluginId;
 use yinz_types::internal_ids::TabId;
 use {yinz_types::data::OverlayKind, yinz_types::data::OverlayPlacement};
@@ -1298,9 +1299,11 @@ fn hidden_only_non_last_tab_keeps_its_identity_and_terminal() {
                 "next" => screen.switch_tab_next(None, true, client).unwrap(),
                 "previous" => screen.switch_tab_prev(None, true, client).unwrap(),
                 "history" => screen.toggle_tab(client).unwrap(),
-                "deferred" => screen
-                    .apply_deferred_tab_switches(&mut HashSet::from([(source, client)]))
-                    .unwrap(),
+                "deferred" => {
+                    let mut switches = DeferredTabSwitches::default();
+                    switches.request(source, client);
+                    screen.apply_deferred_tab_switches(&mut switches).unwrap();
+                },
                 "left" => screen
                     .switch_tab_prev(Some(Direction::Left), true, client)
                     .unwrap(),
@@ -1437,14 +1440,15 @@ fn deferred_focus_uses_stable_ids_after_earlier_tab_removal() {
         &[TabId::new(1), TabId::new(2), TabId::new(3)],
         &[crate::ClientId::new(1)],
     );
-    let mut switches = HashSet::from([(TabId::new(3), crate::ClientId::new(1))]);
+    let mut switches = DeferredTabSwitches::default();
+    switches.request(TabId::new(3), crate::ClientId::new(1));
     screen.close_tab_by_id(TabId::new(1)).unwrap();
     screen.apply_deferred_tab_switches(&mut switches).unwrap();
     assert_eq!(
         screen.core.active_tab_ids[&crate::ClientId::new(1)],
         TabId::new(3)
     );
-    switches.insert((TabId::new(1), crate::ClientId::new(1)));
+    switches.request(TabId::new(1), crate::ClientId::new(1));
     screen.apply_deferred_tab_switches(&mut switches).unwrap();
     assert_eq!(
         screen.core.active_tab_ids[&crate::ClientId::new(1)],
@@ -2222,6 +2226,8 @@ fn navigating_by_stable_id_recovers_suppressed_terminal_through_screen_thread() 
             completion_tx: None,
             blocking_terminal: None,
         })),
+        // Hide requests can arrive twice before the plugin receives the visibility update.
+        ScreenInstruction::SuppressPane(PaneId::Terminal(TerminalId::new(0)), client),
         ScreenInstruction::SuppressPane(PaneId::Terminal(TerminalId::new(0)), client),
         ScreenInstruction::PtyBytes(TerminalId::new(9), b"other tab".to_vec()),
     ] {

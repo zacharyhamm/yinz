@@ -1,7 +1,7 @@
 use super::*;
 
 struct Installation {
-    _directory: tempfile::TempDir,
+    _directory: yinz_test_support::SyncedFixture,
     source: PathBuf,
     binary: PathBuf,
     data: PathBuf,
@@ -9,7 +9,7 @@ struct Installation {
 
 impl Installation {
     fn new(existing_builtins: bool) -> Self {
-        let directory = tempfile::tempdir_in(yinz_test_support::synced_fixture_parent()).unwrap();
+        let directory = yinz_test_support::SyncedFixture::new().unwrap();
         let source = directory.path().join("release");
         fs::create_dir_all(source.join("plugins/builtins/web/static/vendor")).unwrap();
         fs::write(source.join("yinz"), b"new binary").unwrap();
@@ -324,7 +324,7 @@ fn update_transaction_recovery_resumes_interrupted_rollback_and_cleanup() {
     let installation = Installation::new(true);
     let mut transaction = installation.prepare();
     transaction.publish().unwrap();
-    transaction.mark_committed_for_test().unwrap();
+    transaction.set_status(Status::Committed).unwrap();
     fs::remove_dir_all(&transaction.journal.binary_root).unwrap();
     drop(transaction);
     installation.admit().unwrap();
@@ -501,6 +501,27 @@ fn update_transaction_startup_recovery_command_quotes_custom_paths() {
 }
 
 #[test]
+fn update_transaction_distinguishes_first_cleanup_from_repeated_recovery() {
+    let installation = Installation::new(true);
+    let paths = yinz_runtime::RuntimePaths::from_process().unwrap();
+    let recover = || recover_standalone(&paths, &installation.binary, &installation.data).unwrap();
+    assert_eq!(recover(), RecoveryOutcome::NoJournal);
+    let mut transaction = installation.prepare();
+    transaction.publish().unwrap();
+    transaction.set_status(Status::Committed).unwrap();
+    let operation = transaction.journal.operation.clone();
+    drop(transaction);
+
+    assert_eq!(
+        recover(),
+        RecoveryOutcome::CompletedCleanup(operation.clone())
+    );
+    installation.assert_new();
+    assert_eq!(recover(), RecoveryOutcome::AlreadyClean(operation));
+    installation.assert_new();
+}
+
+#[test]
 fn update_transaction_standalone_retry_recovers_but_refuses_session_journal() {
     let installation = Installation::new(true);
     let transaction = installation.prepare();
@@ -522,12 +543,15 @@ fn update_transaction_standalone_retry_recovers_but_refuses_session_journal() {
     transaction.set_status(Status::Publishing).unwrap();
     transaction.publish_builtins().unwrap();
     drop(transaction);
-    recover_standalone(
-        &yinz_runtime::RuntimePaths::from_process().unwrap(),
-        &installation.binary,
-        &installation.data,
-    )
-    .unwrap();
+    assert_eq!(
+        recover_standalone(
+            &yinz_runtime::RuntimePaths::from_process().unwrap(),
+            &installation.binary,
+            &installation.data,
+        )
+        .unwrap(),
+        RecoveryOutcome::Recovered("standalone-test".into())
+    );
     installation.assert_old();
 }
 

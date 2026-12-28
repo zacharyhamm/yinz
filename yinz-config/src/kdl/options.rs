@@ -194,8 +194,7 @@ pub fn from_kdl(kdl_options: &KdlDocument) -> Result<Options, ConfigError> {
         unsigned_option(kdl_options, "scrollback_lines_to_serialize", 0)?;
     let styled_underlines =
         kdl_property_first_arg_as_bool_or_error!(kdl_options, "styled_underlines").map(|(v, _)| v);
-    let serialization_interval = unsigned_option(kdl_options, "serialization_interval", 1)?
-        .map(yinz_types::units::ElapsedSeconds::new);
+    let serialization_interval = unsigned_option(kdl_options, "serialization_interval", 1)?;
     let disable_session_metadata =
         kdl_property_first_arg_as_bool_or_error!(kdl_options, "disable_session_metadata")
             .map(|(v, _)| v);

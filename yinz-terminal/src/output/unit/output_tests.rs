@@ -88,6 +88,27 @@ fn create_pane_geom(x: usize, y: usize, cols: usize, rows: usize) -> PaneGeom {
 }
 
 #[test]
+fn cursor_and_style_updates_stream_to_a_fallible_writer() {
+    use super::super::{vte_goto_instruction, vte_hide_cursor_instruction, write_changed_styles};
+    use crate::panes::RESET_STYLES;
+
+    struct Closed;
+    impl std::fmt::Write for Closed {
+        fn write_str(&mut self, _: &str) -> std::fmt::Result {
+            Err(std::fmt::Error)
+        }
+    }
+
+    assert!(vte_goto_instruction(0, 0, &mut Closed).is_err());
+    assert!(vte_hide_cursor_instruction(&mut Closed).is_err());
+    let mut styles = RESET_STYLES;
+    // An unchanged span must not write even an empty style sequence.
+    write_changed_styles(&mut styles, RESET_STYLES, None, None, false, &mut Closed).unwrap();
+    let bold = RESET_STYLES.bold(Some(AnsiCode::On));
+    assert!(write_changed_styles(&mut styles, bold, None, None, false, &mut Closed).is_err());
+}
+
+#[test]
 fn test_output_new() {
     let output = create_test_output();
 
@@ -370,8 +391,9 @@ fn test_serialize_multiple_clients() {
 
 #[test]
 fn every_client_gets_the_chunks_added_for_multiple_clients() {
-    // The last client takes the chunks rather than a clone, which must not change what
-    // any client receives - including when there is only one.
+    // In this unobscured frame at least one client can take the original cells.
+    // Cloning them for every client adds an allocation per chunk on every frame,
+    // even in a single-client session. Compare ownership without timing the test.
     for client_count in [1, 3] {
         let mut output = create_test_output();
         let client_ids = create_test_clients(client_count);
@@ -379,10 +401,19 @@ fn every_client_gets_the_chunks_added_for_multiple_clients() {
         output.add_clients(&client_ids, link_handler, None);
 
         let chunk = create_character_chunk_from_str("Shared", 0, 0);
+        let cells = chunk.terminal_characters.as_ptr();
         output
             .add_character_chunks_to_multiple_clients(vec![chunk], client_ids.iter().copied(), None)
             .unwrap();
 
+        assert!(
+            output
+                .client_character_chunks
+                .values()
+                .flatten()
+                .any(|chunk| { chunk.terminal_characters.as_ptr() == cells }),
+            "all {client_count} clients received copies"
+        );
         let result = output.serialize().unwrap();
         assert_eq!(result.len(), client_count);
         for client_id in &client_ids {
@@ -1336,6 +1367,24 @@ fn test_output_buffer_changed_chunks_in_viewport_when_all_dirty() {
 }
 
 #[test]
+fn a_sparse_repaint_does_not_reserve_a_full_viewport_of_chunks() {
+    let mut buffer = OutputBuffer::default();
+    buffer.clear();
+    let rows = viewport_of(1024);
+    buffer.update_line(10);
+    // Pending updates can also belong to the larger viewport before a resize.
+    buffer.update_lines(rows.len(), rows.len() * 2);
+    let chunks = buffer.changed_chunks_in_viewport(&rows, 10, rows.len(), 0, 0, None);
+    assert_eq!(chunks.len(), 1);
+    assert_eq!(chunks[0].y, 10);
+    assert!(
+        chunks.capacity() < rows.len(),
+        "reserved {} chunks",
+        chunks.capacity()
+    );
+}
+
+#[test]
 fn test_output_buffer_changed_chunks_in_viewport_partial() {
     let mut buffer = OutputBuffer::default();
     buffer.clear();
@@ -1564,6 +1613,7 @@ fn test_output_buffer_changed_chunks_drops_lines_below_the_viewport() {
     buffer.update_line(1);
     buffer.update_line(3);
     // the viewport shrank since these were marked
+    buffer.update_line(4);
     buffer.update_line(5);
     buffer.update_line(70);
 
@@ -1574,6 +1624,12 @@ fn test_output_buffer_changed_chunks_drops_lines_below_the_viewport() {
         vec![1, 3],
         "lines at or past viewport_height should be dropped"
     );
+    // Sixel repaint rectangles must cover the same rows as the text changes.
+    assert_eq!(
+        buffer.changed_rects_in_viewport(4),
+        HashMap::from([(1, 1), (3, 1)])
+    );
+    assert!(buffer.changed_rects_in_viewport(0).is_empty());
 }
 
 #[test]
@@ -2704,7 +2760,7 @@ mod dirty_line_properties {
         };
         let chunks = buffer.changed_chunks_in_viewport(&viewport, width, height, x, y, None);
         assert_eq!(chunks.len(), expected_lines.len());
-        for (chunk, line) in chunks.iter().zip(expected_lines) {
+        for (chunk, &line) in chunks.iter().zip(&expected_lines) {
             assert_eq!((chunk.x, chunk.y), (x, line + y));
             let mut expected = vec![EMPTY_TERMINAL_CHARACTER; width];
             if line < viewport.len() {
@@ -2717,11 +2773,7 @@ mod dirty_line_properties {
             assert_eq!(chunk.terminal_characters, expected);
         }
         // The rectangle API deliberately includes off-viewport dirty lines, unlike chunks.
-        let lines = if all {
-            (0..height).collect()
-        } else {
-            reference.clone()
-        };
+        let lines: BTreeSet<_> = expected_lines.into_iter().collect();
         let mut rectangles = HashMap::new();
         for &start in &lines {
             if start > 0 && lines.contains(&(start - 1)) {

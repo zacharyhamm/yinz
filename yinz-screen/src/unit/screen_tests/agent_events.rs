@@ -1449,6 +1449,13 @@ fn lifecycle_warp_preserves_turn_observation_without_migrating_subscribers() {
             }
             let handoff = source.capture_agent_tracking(PANE).unwrap();
             assert!(!handoff.events.turns.is_empty());
+            // The source's journal watermark has no meaning on the destination.
+            // In-process transfers bypass the wire codec and its serde(skip).
+            assert!(handoff
+                .events
+                .turns
+                .iter()
+                .all(|turn| turn.payload_loss_sequence.is_none()));
             let (mut destination, messages, _held) = setup(kind);
             destination.agents.stage_transfer_identity(
                 PANE,

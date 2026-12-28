@@ -41,6 +41,7 @@ pub fn command_permission(kind: CommandType) -> Option<PermissionType> {
         | CommandType::OpenFileFloatingNearPlugin
         | CommandType::OpenFileInPlaceOfPlugin
         | CommandType::OpenFileInPlace
+        | CommandType::OpenEditorPaneInNewTab
         | CommandType::OpenEditPaneInPlaceOfPaneId => PermissionType::OpenFiles,
         CommandType::OpenTerminal
         | CommandType::OpenTerminalNearPlugin
@@ -56,6 +57,7 @@ pub fn command_permission(kind: CommandType) -> Option<PermissionType> {
         | CommandType::OpenTerminalPaneInPlaceOfPaneId
         | CommandType::OpenPluginPaneInPlaceOfPaneId => PermissionType::OpenTerminalsOrPlugins,
         CommandType::OpenCommandPane
+        | CommandType::OpenCommandPaneInNewTab
         | CommandType::OpenCommandPaneNearPlugin
         | CommandType::OpenCommandPaneInGitCheckoutNearPlugin
         | CommandType::OpenCommandPaneFloating
@@ -313,8 +315,6 @@ pub fn command_permission(kind: CommandType) -> Option<PermissionType> {
         CommandType::GetPluginAliasConfiguration
         | CommandType::GetPluginIdsForUrl
         | CommandType::GetPluginIdsForUrlWithConfiguration => PermissionType::ReadApplicationState,
-        CommandType::OpenCommandPaneInNewTab => PermissionType::RunCommands,
-        CommandType::OpenEditorPaneInNewTab => PermissionType::OpenFiles,
         CommandType::Pick => PermissionType::MessageAndLaunchOtherPlugins,
         // A clock. It says the machine's offset from UTC and nothing about the session,
         // which is less than `GetYinzVersion` already says, and a permission prompt in

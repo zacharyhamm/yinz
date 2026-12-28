@@ -14,10 +14,7 @@ fn lifecycle(
     configuration: Option<std::collections::BTreeMap<String, String>>,
 ) -> yinz_types::cli::PluginResponse {
     yinz_client::store_client::plugin_request(
-        &yinz_client::session_target::SessionTarget::local(
-            &yinz_integration_tests::test_env::paths(),
-            &session.session_name().into(),
-        ),
+        &session.session_target(),
         yinz_types::cli::PluginRequest {
             operation,
             target: Some(plugin.display().to_string()),
@@ -1264,10 +1261,7 @@ permissions "ReadApplicationState"
             "build \"./make\""
         )
         .unwrap();
-        yinz_test_support::write_warm_script(
-            &root.join("make"),
-            "while [ ! -f release ]; do :; done",
-        );
+        yinz_test_support::write_manifest_build(&root, "wait_for_file release");
         let mut session = TestRunner::new(TERMINAL_SIZE)
             .with_config(&format!(
                 r#"
@@ -1398,9 +1392,9 @@ permissions "ReadApplicationState"
         )
         .unwrap();
         let exit = if fail { 38 } else { 0 };
-        yinz_test_support::write_warm_script(
-            &root.join("make"),
-            &format!("while [ ! -f release ]; do :; done\nexit {exit}"),
+        yinz_test_support::write_manifest_build(
+            &root,
+            &format!("wait_for_file release\nexit {exit}"),
         );
         let output = manifest_command(
             &session,
@@ -1481,10 +1475,7 @@ fn wait_for_running_list(
     let deadline = std::time::Instant::now() + yinz_integration_tests::default_timeout();
     loop {
         let list = yinz_client::store_client::plugin_request(
-            &yinz_client::session_target::SessionTarget::local(
-                &yinz_integration_tests::test_env::paths(),
-                &session.session_name().into(),
-            ),
+            &session.session_target(),
             yinz_types::cli::PluginRequest {
                 operation: yinz_types::cli::PluginOperation::List,
                 target: None,
@@ -1883,10 +1874,7 @@ fn manifest_runner_session_retargets_pane_url_on_reload_by_id() {
     session.wait_until("original pane", |s| s.contains("size FIRST;"));
     let file_plugins = || {
         let mut response = yinz_client::store_client::plugin_request(
-            &yinz_client::session_target::SessionTarget::local(
-                &yinz_integration_tests::test_env::paths(),
-                &session.session_name().into(),
-            ),
+            &session.session_target(),
             PluginRequest {
                 operation: PluginOperation::List,
                 target: None,
@@ -2132,10 +2120,7 @@ fn manifest_build_session_retarget_log_and_recovery() {
     session.wait_until("old plugin still reacts", |s| {
         s.contains("size FIRST edited;")
     });
-    yinz_test_support::write_warm_script(
-        &second.join("make"),
-        "while [ ! -f release ]; do :; done",
-    );
+    yinz_test_support::write_manifest_build(&second, "wait_for_file release");
     assert_eq!(
         manifest_cli(&session, "reload", &target, id),
         PluginState::Running

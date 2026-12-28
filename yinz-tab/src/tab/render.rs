@@ -1,7 +1,7 @@
 //! Composing pane layers, frames, and host cursor state.
 use crate::plugins::PluginInstruction;
 
-use super::{pane_tabs, CursorMemoKey, HostCursorState, Tab};
+use super::{pane_tabs, HostCursorState, HostStream, Tab};
 use crate::output::CharacterChunk;
 use crate::output::Output;
 use crate::output::PaneGridInputs;
@@ -512,11 +512,6 @@ impl Tab {
         client_id: ClientId,
         clear_display: bool,
     ) -> Result<bool> {
-        let titles = [
-            self.tiled_panes.replace_window_title(None),
-            self.floating_panes.replace_window_title(None),
-            self.overlay_panes.replace_window_title(None),
-        ];
         let damage = std::mem::take(&mut self.pending_render_damage);
         let shared: Vec<_> = self
             .kitty_visible_pane_ids()
@@ -537,10 +532,6 @@ impl Tab {
             }
         }
         self.pending_render_damage = damage;
-        let [tiled, floating, overlay] = titles;
-        self.tiled_panes.replace_window_title(tiled);
-        self.floating_panes.replace_window_title(floating);
-        self.overlay_panes.replace_window_title(overlay);
         rendered.map(|()| needs_render)
     }
 
@@ -582,8 +573,7 @@ impl Tab {
     /// Place the cursor of a frame `recover_client` drew, stated from scratch.
     pub fn recover_client_cursor(&mut self, output: &mut Output, client_id: ClientId) {
         // The watchers' stream has its own entry, which stays true.
-        self.host_cursor_state
-            .remove(&CursorMemoKey::Client(client_id));
+        self.forget_host_stream(HostStream::Client(client_id));
         self.render_cursor_to(output, CursorStream::Client(client_id));
     }
 
@@ -1097,18 +1087,45 @@ impl Tab {
         })
     }
 
+    // A host has one title across all pane layers. Use the same focus and
+    // destination as the cursor, even if no pane frames are being drawn.
+    fn render_window_title(&mut self, output: &mut Output, stream: HostStream) {
+        let client = match stream {
+            HostStream::Client(id) | HostStream::Watchers(id) => id,
+        };
+        let Some(pane) = self
+            .get_active_pane_id(client)
+            .and_then(|id| self.get_pane_with_id(id))
+        else {
+            self.window_titles.remove(&stream);
+            return;
+        };
+        let mode = self
+            .mode_info
+            .get(&client)
+            .unwrap_or(&self.default_mode_info);
+        let title = pane.render_terminal_title(mode.mode, mode.session_name.as_ref());
+        if self.window_titles.get(&stream) != Some(&title)
+            || output.host_display_cleared_for_client(client)
+        {
+            output.add_post_vte_instruction_to_client(client, &title);
+            self.window_titles.insert(stream, title);
+        }
+    }
+
     fn render_cursor(&mut self, output: &mut Output, stream: CursorStream) {
         for client_id in self.clients_in_frame(stream.only_client()) {
             let memo_key = match stream {
-                CursorStream::Watchers(_) => CursorMemoKey::Watchers(client_id),
+                CursorStream::Watchers(_) => HostStream::Watchers(client_id),
                 CursorStream::AllClients | CursorStream::Client(_) => {
                     self.submit_pane_grid_cursor(output, client_id);
-                    CursorMemoKey::Client(client_id)
+                    HostStream::Client(client_id)
                 },
             };
             // Whatever this frame already painted moved the host's cursor away from where we last
             // put it, so it has to be told again - but only about the parts that actually changed.
             // Read before anything is emitted, so this pass does not see its own instructions.
+            self.render_window_title(output, memo_key);
             let frame_moved_cursor = output.frame_moved_cursor_for(client_id);
             let already_hidden_this_frame = output.cursor_was_hidden_for(client_id);
             match self.get_active_terminal_cursor_position(client_id) {
@@ -1421,12 +1438,7 @@ impl Tab {
     }
 
     /// Keep the cursor hidden and invalidate its position and shape for restoration.
-    fn hide_host_cursor(
-        &mut self,
-        output: &mut Output,
-        client_id: ClientId,
-        memo_key: CursorMemoKey,
-    ) {
+    fn hide_host_cursor(&mut self, output: &mut Output, client_id: ClientId, memo_key: HostStream) {
         if !output.cursor_was_hidden_for(client_id)
             && !self
                 .host_cursor_state
@@ -1445,21 +1457,23 @@ impl Tab {
         );
     }
 
-    /// Forget what the host was last told about this client's cursor, in both streams, so the next
+    fn forget_host_stream(&mut self, stream: HostStream) {
+        self.host_cursor_state.remove(&stream);
+        self.window_titles.remove(&stream);
+    }
+
+    /// Forget the cursor and window title for both streams so the next
     /// frame states it from scratch. For when the id itself stops meaning what it meant - a client
     /// leaving or arriving, given that ids are recycled.
-    pub fn forget_host_cursor_state(&mut self, client_id: ClientId) {
-        self.host_cursor_state
-            .remove(&CursorMemoKey::Client(client_id));
-        self.host_cursor_state
-            .remove(&CursorMemoKey::Watchers(client_id));
+    pub fn forget_host_display_state(&mut self, client_id: ClientId) {
+        self.forget_host_stream(HostStream::Client(client_id));
+        self.forget_host_stream(HostStream::Watchers(client_id));
     }
 
     /// The same for the watchers' stream alone: a watcher about to be sent a full repaint has not
     /// necessarily seen this screen before, and the regular clients' memo is still good.
-    pub fn forget_watcher_host_cursor_state(&mut self, followed_client_id: ClientId) {
-        self.host_cursor_state
-            .remove(&CursorMemoKey::Watchers(followed_client_id));
+    pub fn forget_watcher_host_display_state(&mut self, followed_client_id: ClientId) {
+        self.forget_host_stream(HostStream::Watchers(followed_client_id));
     }
 
     /// Serialization hid the watchers' cursor because it fell outside a watcher's size, which this
@@ -1467,12 +1481,12 @@ impl Tab {
     /// both halves. The host's cursor is down, and the goto that "placed" it was clamped to that
     /// watcher's edge.
     ///
-    /// Unlike `forget_watcher_host_cursor_state`, the shape is kept: a hide does not lose it, and
+    /// Unlike `forget_watcher_host_display_state`, the shape is kept: a hide does not lose it, and
     /// re-sending the shape CSI restarts the host's blink phase (see `render_cursor`).
     pub fn mark_watcher_host_cursor_cropped(&mut self, followed_client_id: ClientId) {
         if let Some(host_cursor_state) = self
             .host_cursor_state
-            .get_mut(&CursorMemoKey::Watchers(followed_client_id))
+            .get_mut(&HostStream::Watchers(followed_client_id))
         {
             host_cursor_state.visible = false;
             host_cursor_state.position = None;

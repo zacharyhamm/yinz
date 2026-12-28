@@ -1213,6 +1213,27 @@ fn native_switch_retains_source_until_client_exits() {
 }
 
 #[test]
+fn switching_to_the_current_session_after_a_rename_keeps_the_source() {
+    let AttachingClient {
+        session,
+        state,
+        client,
+        ..
+    } = detached_session_with_attaching_client();
+    let capture = crate::capturing_os::CapturingOs::default();
+    let mut os: Box<dyn ServerOsApi> = Box::new(capture.clone());
+    let target = yinz_types::data::SessionConnection {
+        name: Some("renamed".into()),
+        ..Default::default()
+    };
+    state.read().unwrap().attachments.set("renamed".into());
+    handoff_session_switch(client, target, &mut os, &state, &session).unwrap();
+    assert!(capture.server_to_client_messages.lock().is_empty());
+    assert!(state.read().unwrap().is_interactive(&client));
+    assert!(capture.removed_clients.lock().is_empty());
+}
+
+#[test]
 fn ordinary_switch_retires_source_on_handoff() {
     let AttachingClient {
         session,

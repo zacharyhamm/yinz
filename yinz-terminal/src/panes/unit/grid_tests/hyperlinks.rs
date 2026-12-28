@@ -1441,16 +1441,21 @@ fn incremental_renders_link_the_text_on_screen(tc: hegel::TestCase) {
 
 #[test]
 fn explicit_osc8_hyperlinks_preserve_their_target_and_final_glyph() {
-    let url = "https://explicit.example";
-    let text = "click 界";
-    let mut grid = create_grid_with_size_and_raw(
-        4,
-        12,
-        format!("before \x1b]8;;{url}\x1b\\{text}\x1b]8;;\x1b\\ after").as_bytes(),
-    );
-    let chunks = grid.read_changes(0, 0).0;
-    assert_serialized_link(&grid, chunks, text, url);
-    assert_stored_link(&grid, text, url);
+    // OSC payloads can exceed the fixed 1024-byte buffer of a no-std VTE parser.
+    for url in [
+        "https://explicit.example".to_owned(),
+        format!("https://explicit.example/{}end", "a".repeat(2048)),
+    ] {
+        let text = "click 界";
+        let mut grid = create_grid_with_size_and_raw(
+            4,
+            12,
+            format!("before \x1b]8;;{url}\x1b\\{text}\x1b]8;;\x1b\\ after").as_bytes(),
+        );
+        let chunks = grid.read_changes(0, 0).0;
+        assert_serialized_link(&grid, chunks, text, &url);
+        assert_stored_link(&grid, text, &url);
+    }
 }
 
 #[test]

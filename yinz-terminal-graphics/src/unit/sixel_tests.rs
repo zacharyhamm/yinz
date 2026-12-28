@@ -114,6 +114,17 @@ fn oversized_sixel_is_dropped_before_decoding_and_next_image_recovers() {
 }
 
 #[test]
+fn sixel_only_pads_an_opaque_background_to_the_declared_raster() {
+    for (background, expected) in [(0, (12, 16)), (1, (6, 1))] {
+        let mut grid = SixelGrid::default();
+        grid.start_image(None, vec![], vec![&[0], &[background]]);
+        grid.handle_event(raster(Some(16), Some(12)));
+        grid.handle_byte(b'~');
+        assert_eq!(grid.end_image(0, 0), Some(expected), "P2={background}");
+    }
+}
+
+#[test]
 fn sixel_guard_preserves_transparency_and_viewport_clipping() {
     let mut grid = SixelGrid::default();
     grid.start_image(None, vec![], vec![&[0], &[1]]);

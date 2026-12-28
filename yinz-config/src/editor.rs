@@ -65,6 +65,18 @@ pub(crate) fn keybind_block_source(node: &KdlNode) -> Result<Option<KdlNode>, St
     Ok(Some(source))
 }
 
+/// Materialize the nodes needed to read back an edit. Serializing every
+/// palette dominates the cost of an edit, so keep only names unless this
+/// batch reads or resets a theme.
+pub fn nodes_at(config: &Config, paths: &[Vec<String>]) -> Result<Vec<Node>, String> {
+    let mut roots = paths.iter().filter_map(|path| path.first());
+    if roots.any(|root| root == "themes") {
+        document(config)
+    } else {
+        inspection_document(config, None, false)
+    }
+}
+
 pub fn document(config: &Config) -> Result<Vec<Node>, String> {
     let mut config = config.clone();
     config.overlay_tab_plugins = Some(config.overlay_tab_plugin_declarations());
@@ -1355,7 +1367,7 @@ pub fn keybinding_patches(changes: &[KeybindingChange]) -> Result<Vec<Patch>, St
                 Some(actions) => {
                     let bindings = crate::kdl::keybinds::serialize_mode_keybinds(
                         &std::collections::BTreeSet::from([change.mode]),
-                        &std::collections::BTreeMap::from([(change.key.clone(), actions.clone())]),
+                        [(&change.key, actions.as_slice())],
                         crate::kdl::action_layout::LayoutNotes::None,
                     )
                     .map_err(|e| e.to_string())?;

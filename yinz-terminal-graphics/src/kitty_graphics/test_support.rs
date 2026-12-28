@@ -15,8 +15,6 @@
 //! `apc_b64` is its `send_command`, [`KittyReply`] is its `Response`, and [`byte_block`] is its
 //! filler generator.
 
-use base64::engine::general_purpose::STANDARD as BASE64_ENCODER;
-use base64::Engine as _;
 use std::path::{Path, PathBuf};
 
 use super::parser::{KittyCommand, KittyCommandParser, KittyError};
@@ -30,7 +28,10 @@ pub fn apc(control: &str) -> Vec<u8> {
 
 /// `ESC _G <control> ; base64(payload) ESC \` — kitty's `send_command`.
 pub fn apc_b64(control: &str, payload: &[u8]) -> Vec<u8> {
-    apc_raw(control, BASE64_ENCODER.encode(payload).as_bytes())
+    apc_raw(
+        control,
+        base64_simd::STANDARD.encode_to_string(payload).as_bytes(),
+    )
 }
 
 /// Like [`apc_b64`] but the payload is emitted verbatim, for malformed-base64 cases.

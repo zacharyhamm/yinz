@@ -901,8 +901,8 @@ fn a_recovery_alone_does_not_consume_what_expired() {
     }
 }
 
-/// Viewers of one pane share the memo of its last title, so one of them is sent a change. The
-/// repaint states the title for its client, and leaves the memo as it was for the others.
+/// Recovery restores the held client's title. The other window still receives
+/// each new title exactly once, regardless of which client renders first.
 #[test]
 fn a_title_is_restated_once_and_not_repeated_to_the_healthy_viewer() {
     // The title changes while the client is held, or in the pass that recovers it.
@@ -926,12 +926,12 @@ fn a_title_is_restated_once_and_not_repeated_to_the_healthy_viewer() {
         session.pass(&[CLIENT, OTHER_CLIENT]);
         assert_eq!(count(&session, CLIENT, "first-title"), 1, "{in_recovery}");
         let after = count(&session, OTHER_CLIENT, "first-title");
-        assert_eq!(after.max(1), 1, "{in_recovery}");
+        assert_eq!(after, 1, "{in_recovery}");
         assert!(in_recovery || after == before);
         session.print("\x1b]2;second-title\x1b\\");
         session.pass(&[CLIENT, OTHER_CLIENT]);
         let sent = [CLIENT, OTHER_CLIENT].map(|client| count(&session, client, "second-title"));
-        assert_eq!(sent.iter().sum::<usize>(), 1, "{in_recovery}: {sent:?}");
+        assert_eq!(sent, [1, 1], "{in_recovery}");
     }
 }
 

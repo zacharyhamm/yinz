@@ -2,9 +2,17 @@ use super::*;
 use crate::data_access::PluginDataBackend;
 use std::sync::{Arc, Mutex};
 
-struct MemoryBackend(Mutex<bool>);
+#[derive(Default)]
+struct MemoryBackend {
+    present: Mutex<bool>,
+    insert_after_read: bool,
+}
 
 impl PluginDataBackend for MemoryBackend {
+    fn external_version(&self) -> Result<Option<u64>, DataError> {
+        Ok(Some(u64::from(*self.present.lock().unwrap())))
+    }
+
     fn define_entity(
         &self,
         _: &str,
@@ -20,7 +28,12 @@ impl PluginDataBackend for MemoryBackend {
     }
 
     fn fetch(&self, _: &str, _: &FetchRequest) -> Result<DataRows, DataError> {
-        let present = *self.0.lock().unwrap();
+        let mut current = self.present.lock().unwrap();
+        let present = *current;
+        // A second connection can commit after this read took its snapshot.
+        if self.insert_after_read {
+            *current = true;
+        }
         Ok(DataRows {
             columns: vec!["id".to_owned()],
             rows: present
@@ -33,18 +46,18 @@ impl PluginDataBackend for MemoryBackend {
     }
 
     fn count(&self, _: &str, _: &FetchRequest) -> Result<u64, DataError> {
-        Ok(*self.0.lock().unwrap() as u64)
+        Ok(u64::from(*self.present.lock().unwrap()))
     }
 
     fn apply(&self, _: &str, _: &[Mutation]) -> Result<ApplyReport, DataError> {
-        *self.0.lock().unwrap() = true;
+        *self.present.lock().unwrap() = true;
         Ok(ApplyReport::default())
     }
 }
 
 #[test]
 fn watches_work_with_a_backend_that_has_no_sqlite_types() {
-    let store = PluginDataStore::from_backend(Arc::new(MemoryBackend(Mutex::new(false))));
+    let store = PluginDataStore::from_backend(Arc::new(MemoryBackend::default()));
     let handle = store
         .register_watch(
             NS,
@@ -63,6 +76,30 @@ fn watches_work_with_a_backend_that_has_no_sqlite_types() {
         .refresh_watches(NS, &outcome.touched_entities)
         .unwrap();
     assert_eq!(changes[0].rows.rows, vec![vec![DataValue::Int(1)]]);
+}
+
+#[test]
+fn a_commit_during_the_initial_read_reaches_the_watch_exactly_once() {
+    let store = PluginDataStore::from_backend(Arc::new(MemoryBackend {
+        insert_after_read: true,
+        ..MemoryBackend::default()
+    }));
+    let handle = store
+        .register_watch(
+            NS,
+            PLUGIN,
+            CLIENT,
+            FetchRequest::entity("thing"),
+            WatchMode::Rows,
+        )
+        .unwrap();
+    assert!(handle.rows.is_empty());
+
+    let changes = store.poll_external_watches().unwrap();
+    assert_eq!(changes.len(), 1);
+    assert_eq!(changes[0].watch_id, handle.watch_id);
+    assert_eq!(changes[0].rows.rows, vec![vec![DataValue::Int(1)]]);
+    assert!(store.poll_external_watches().unwrap().is_empty());
 }
 
 #[test]

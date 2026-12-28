@@ -58,10 +58,7 @@ kill -TERM $$
 fn manifest_build_inheritable_resource_closes_before_compiler_finishes() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
-    write_warm_script(
-        &root.join("make"),
-        "echo ready > started\nwhile [ ! -f release ]; do :; done",
-    );
+    yinz_test_support::write_manifest_build(&root, "echo ready > started\nwait_for_file release");
     let (mut reader, writer) = UnixStream::pair().unwrap();
     reader.set_read_timeout(Some(default_timeout())).unwrap();
     // Deliberately reproduce an inheritable descriptor during a handoff.
@@ -98,7 +95,7 @@ fn manifest_build_reaps_leader_and_kills_pipe_holders() {
             &format!(
                 r#"
 echo $$ > pid
-(while :; do :; done) &
+sleep 120 &
 echo $! > descendant
 {exit}"#
             ),

@@ -68,6 +68,9 @@ fn empty_and_missing_config_directories_use_defaults() {
 
 #[test]
 fn can_define_options_in_configfile() {
+    let partial = Config::from_kdl("pane_frames false", None).unwrap();
+    assert_eq!(partial.options.simplified_ui, None);
+
     let config_contents = r#"
             simplified_ui true
             theme "my cool theme"

@@ -5,6 +5,7 @@ use crate::vendored::termwiz::keymap::{Found, KeyMap};
 use crate::vendored::termwiz::readbuf::ReadBuffer;
 use bitflags::bitflags;
 use std::fmt::Write;
+use yinz_core::mouse::MouseEventType;
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -164,6 +165,7 @@ pub enum InputEvent {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MouseEvent {
+    pub event_type: MouseEventType,
     pub x: u16,
     pub y: u16,
     pub mouse_buttons: MouseButtons,
@@ -403,31 +405,26 @@ impl KeyCode {
             Char(c) if mods.contains(Modifiers::CTRL) && modes.modify_other_keys == Some(2) => {
                 csi_u_encode(&mut buf, c, mods, &modes)?;
             },
-            Char(c) if mods.contains(Modifiers::CTRL) && ctrl_mapping(c).is_some() => {
-                let c = ctrl_mapping(c).unwrap();
-                if mods.contains(Modifiers::ALT) {
-                    buf.push(0x1b as char);
-                }
-                buf.push(c);
-            },
-
-            // When alt is pressed, send escape first to indicate to the peer that
-            // ALT is pressed.  We do this only for ascii alnum characters because
-            // eg: on macOS generates altgr style glyphs and keeps the ALT key
-            // in the modifier set.  This confuses eg: zsh which then just displays
-            // <fffffffff> as the input, so we want to avoid that.
-            // For Kitty keyboard protocol with disambiguation, modified keys are
-            // encoded as CSI-u so the parser can round-trip modifiers like Alt+ '['
-            // (which would otherwise be ambiguous as plain ESC '[').
-            Char(c)
-                if (c.is_ascii_alphanumeric() || c.is_ascii_punctuation())
-                    && mods.contains(Modifiers::ALT) =>
-            {
-                if matches!(modes.encoding, KeyboardEncoding::Kitty(_)) {
-                    csi_u_encode(&mut buf, c, mods, &modes)?;
-                } else {
-                    buf.push(0x1b as char);
+            Char(c) => {
+                if mods.is_empty() {
                     buf.push(c);
+                } else if mods.contains(Modifiers::CTRL)
+                    && let Some(control) = ctrl_mapping(c)
+                {
+                    if mods.contains(Modifiers::ALT) {
+                        buf.push('\x1b');
+                    }
+                    buf.push(control);
+                } else if mods.contains(Modifiers::ALT)
+                    && (c.is_ascii_alphanumeric() || c.is_ascii_punctuation())
+                    && !matches!(modes.encoding, KeyboardEncoding::Kitty(_))
+                {
+                    // Only prefix ASCII. AltGr can produce a non-ASCII glyph with ALT
+                    // still set. Kitty uses CSI-u so Alt+[ stays distinct from CSI.
+                    buf.push('\x1b');
+                    buf.push(c);
+                } else {
+                    csi_u_encode(&mut buf, c, mods, &modes)?;
                 }
             },
 
@@ -489,14 +486,6 @@ impl KeyCode {
                     buf.push_str("\x1b[Z");
                 } else {
                     buf.push('\t');
-                }
-            },
-
-            Char(c) => {
-                if mods.is_empty() {
-                    buf.push(c);
-                } else {
-                    csi_u_encode(&mut buf, c, mods, &modes)?;
                 }
             },
 
@@ -729,8 +718,8 @@ fn csi_u_encode(
         _ => {},
     }
 
-    let c = if mods.contains(Modifiers::CTRL) && ctrl_mapping(c).is_some() {
-        ctrl_mapping(c).unwrap()
+    let c = if mods.contains(Modifiers::CTRL) {
+        ctrl_mapping(c).unwrap_or(c)
     } else {
         c
     };
@@ -741,68 +730,31 @@ fn csi_u_encode(
     Ok(())
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum MouseButton {
-    Button1Press,
-    Button1Release,
-    Button1Drag,
-    Button2Press,
-    Button2Release,
-    Button2Drag,
-    Button3Press,
-    Button3Release,
-    Button3Drag,
-    Button4Press,
-    Button4Release,
-    Button5Press,
-    Button5Release,
-    Button6Press,
-    Button6Release,
-    Button7Press,
-    Button7Release,
-    None,
+// SGR names the transition as well as the button. Inferring the transition
+// later from the previous report loses releases across wheel or chord events.
+fn decode_mouse_button(control: u8, p0: u8) -> Option<(MouseEventType, MouseButtons)> {
+    use MouseEventType::{Motion, Press, Release};
+    let button = p0 & 0b110_0011;
+    let event_type = match (control, button) {
+        (b'M', 0..=2 | 64..=67) => Press,
+        (b'm', 0..=3 | 35 | 64..=67) => Release,
+        (b'M', 3 | 32..=35) => Motion,
+        _ => return None,
+    };
+    let buttons = match button {
+        0 | 32 => MouseButtons::LEFT,
+        1 | 33 => MouseButtons::MIDDLE,
+        2 | 34 => MouseButtons::RIGHT,
+        64 if event_type == Press => MouseButtons::VERT_WHEEL | MouseButtons::WHEEL_POSITIVE,
+        65 if event_type == Press => MouseButtons::VERT_WHEEL,
+        66 if event_type == Press => MouseButtons::HORZ_WHEEL | MouseButtons::WHEEL_POSITIVE,
+        67 if event_type == Press => MouseButtons::HORZ_WHEEL,
+        _ => MouseButtons::NONE,
+    };
+    Some((event_type, buttons))
 }
 
-fn decode_mouse_button(control: u8, p0: i64) -> Option<MouseButton> {
-    match (control, p0 & 0b110_0011) {
-        (b'M', 0) => Some(MouseButton::Button1Press),
-        (b'm', 0) => Some(MouseButton::Button1Release),
-        (b'M', 1) => Some(MouseButton::Button2Press),
-        (b'm', 1) => Some(MouseButton::Button2Release),
-        (b'M', 2) => Some(MouseButton::Button3Press),
-        (b'm', 2) => Some(MouseButton::Button3Release),
-        (b'M', 64) => Some(MouseButton::Button4Press),
-        (b'm', 64) => Some(MouseButton::Button4Release),
-        (b'M', 65) => Some(MouseButton::Button5Press),
-        (b'm', 65) => Some(MouseButton::Button5Release),
-        (b'M', 66) => Some(MouseButton::Button6Press),
-        (b'm', 66) => Some(MouseButton::Button6Release),
-        (b'M', 67) => Some(MouseButton::Button7Press),
-        (b'm', 67) => Some(MouseButton::Button7Release),
-        (b'M', 32) => Some(MouseButton::Button1Drag),
-        (b'M', 33) => Some(MouseButton::Button2Drag),
-        (b'M', 34) => Some(MouseButton::Button3Drag),
-        (b'M', 35) | (b'm', 35) | (b'M', 3) | (b'm', 3) => Some(MouseButton::None),
-        _ => ::core::option::Option::None,
-    }
-}
-
-impl From<MouseButton> for MouseButtons {
-    fn from(button: MouseButton) -> MouseButtons {
-        match button {
-            MouseButton::Button1Press | MouseButton::Button1Drag => MouseButtons::LEFT,
-            MouseButton::Button2Press | MouseButton::Button2Drag => MouseButtons::MIDDLE,
-            MouseButton::Button3Press | MouseButton::Button3Drag => MouseButtons::RIGHT,
-            MouseButton::Button4Press => MouseButtons::VERT_WHEEL | MouseButtons::WHEEL_POSITIVE,
-            MouseButton::Button5Press => MouseButtons::VERT_WHEEL,
-            MouseButton::Button6Press => MouseButtons::HORZ_WHEEL | MouseButtons::WHEEL_POSITIVE,
-            MouseButton::Button7Press => MouseButtons::HORZ_WHEEL,
-            _ => MouseButtons::NONE,
-        }
-    }
-}
-
-fn decode_mouse_modifiers(p0: i64) -> Modifiers {
+fn decode_mouse_modifiers(p0: u8) -> Modifiers {
     let mut modifiers = Modifiers::NONE;
     if p0 & 4 != 0 {
         modifiers |= Modifiers::SHIFT;
@@ -831,22 +783,25 @@ fn parse_sgr_mouse(buf: &[u8]) -> Option<(InputEvent, usize)> {
     let control = rest[term_pos];
     let params_str = std::str::from_utf8(&rest[..term_pos]).ok()?;
 
-    // Parse three semicolon-separated integers
     let mut parts = params_str.splitn(3, ';');
-    let p0: i64 = parts.next()?.parse().ok()?;
-    let p1: i64 = parts.next()?.parse().ok()?;
-    let p2: i64 = parts.next()?.parse().ok()?;
+    let p0: u8 = parts.next()?.parse().ok()?;
+    // Extended button numbers must not alias an ordinary press after masking.
+    if p0 & 0x80 != 0 {
+        return None;
+    }
+    let x = parts.next()?.parse().ok()?;
+    let y = parts.next()?.parse().ok()?;
 
-    let button = decode_mouse_button(control, p0)?;
+    let (event_type, mouse_buttons) = decode_mouse_button(control, p0)?;
     let modifiers = decode_mouse_modifiers(p0);
-    let mouse_buttons: MouseButtons = button.into();
 
     let consumed = 3 + term_pos + 1; // \x1b[< + params + M/m
 
     Some((
         InputEvent::Mouse(MouseEvent {
-            x: p1 as u16,
-            y: p2 as u16,
+            event_type,
+            x,
+            y,
             mouse_buttons,
             modifiers,
         }),
@@ -2032,6 +1987,7 @@ mod test {
             vec![InputEvent::Mouse(MouseEvent {
                 x: 0,
                 y: 0,
+                event_type: MouseEventType::Press,
                 mouse_buttons: MouseButtons::LEFT,
                 modifiers: Modifiers::NONE,
             })],
@@ -2317,12 +2273,14 @@ mod test {
                 InputEvent::Mouse(MouseEvent {
                     x: 42,
                     y: 12,
+                    event_type: MouseEventType::Press,
                     mouse_buttons: MouseButtons::HORZ_WHEEL | MouseButtons::WHEEL_POSITIVE,
                     modifiers: Modifiers::NONE,
                 }),
                 InputEvent::Mouse(MouseEvent {
                     x: 42,
                     y: 12,
+                    event_type: MouseEventType::Press,
                     mouse_buttons: MouseButtons::HORZ_WHEEL,
                     modifiers: Modifiers::NONE,
                 })
@@ -2407,6 +2365,7 @@ mod test {
             vec![InputEvent::Mouse(MouseEvent {
                 x: 42,
                 y: 12,
+                event_type: MouseEventType::Press,
                 mouse_buttons: MouseButtons::LEFT,
                 modifiers: Modifiers::NONE,
             })]
@@ -2428,6 +2387,7 @@ mod test {
             vec![InputEvent::Mouse(MouseEvent {
                 x: 1,
                 y: 1,
+                event_type: MouseEventType::Press,
                 mouse_buttons: MouseButtons::VERT_WHEEL | MouseButtons::WHEEL_POSITIVE,
                 modifiers: Modifiers::NONE,
             })]
@@ -2448,6 +2408,7 @@ mod test {
             vec![InputEvent::Mouse(MouseEvent {
                 x: 1,
                 y: 1,
+                event_type: MouseEventType::Press,
                 mouse_buttons: MouseButtons::LEFT,
                 modifiers: Modifiers::ALT | Modifiers::CTRL,
             })]
@@ -2494,6 +2455,7 @@ mod test {
                 InputEvent::Mouse(MouseEvent {
                     x: 42,
                     y: 12,
+                    event_type: MouseEventType::Motion,
                     mouse_buttons: MouseButtons::NONE,
                     modifiers: Modifiers::NONE,
                 }),
@@ -2534,6 +2496,7 @@ mod test {
                 InputEvent::Mouse(MouseEvent {
                     x: 42,
                     y: 12,
+                    event_type: MouseEventType::Motion,
                     mouse_buttons: MouseButtons::NONE,
                     modifiers: Modifiers::NONE,
                 }),
@@ -2862,44 +2825,41 @@ mod test {
         use super::*;
         use hegel::generators;
 
-        /// Every well-formed SGR mouse report, as `(p0, terminator, expected buttons)`.
-        ///
-        /// The expectations are spelled out here rather than derived from
-        /// `decode_mouse_button` and `From<MouseButton> for MouseButtons`, so the
-        /// property cannot agree with the parser by repeating its mistake. Drag
-        /// codes (32..=34) exist only in the press form; `35`/`3` are the
-        /// "no button" reports and appear in both.
-        fn sgr_button_table() -> Vec<(i64, u8, MouseButtons)> {
+        /// Independent expected transitions, including the released button.
+        fn sgr_button_table() -> Vec<(i64, u8, MouseEventType, MouseButtons)> {
+            use MouseEventType::{Motion, Press, Release};
             vec![
-                (0, b'M', MouseButtons::LEFT),
-                (0, b'm', MouseButtons::NONE),
-                (1, b'M', MouseButtons::MIDDLE),
-                (1, b'm', MouseButtons::NONE),
-                (2, b'M', MouseButtons::RIGHT),
-                (2, b'm', MouseButtons::NONE),
-                (3, b'M', MouseButtons::NONE),
-                (3, b'm', MouseButtons::NONE),
-                (32, b'M', MouseButtons::LEFT),
-                (33, b'M', MouseButtons::MIDDLE),
-                (34, b'M', MouseButtons::RIGHT),
-                (35, b'M', MouseButtons::NONE),
-                (35, b'm', MouseButtons::NONE),
+                (0, b'M', Press, MouseButtons::LEFT),
+                (0, b'm', Release, MouseButtons::LEFT),
+                (1, b'M', Press, MouseButtons::MIDDLE),
+                (1, b'm', Release, MouseButtons::MIDDLE),
+                (2, b'M', Press, MouseButtons::RIGHT),
+                (2, b'm', Release, MouseButtons::RIGHT),
+                (3, b'M', Motion, MouseButtons::NONE),
+                (3, b'm', Release, MouseButtons::NONE),
+                (32, b'M', Motion, MouseButtons::LEFT),
+                (33, b'M', Motion, MouseButtons::MIDDLE),
+                (34, b'M', Motion, MouseButtons::RIGHT),
+                (35, b'M', Motion, MouseButtons::NONE),
+                (35, b'm', Release, MouseButtons::NONE),
                 (
                     64,
                     b'M',
+                    Press,
                     MouseButtons::VERT_WHEEL | MouseButtons::WHEEL_POSITIVE,
                 ),
-                (64, b'm', MouseButtons::NONE),
-                (65, b'M', MouseButtons::VERT_WHEEL),
-                (65, b'm', MouseButtons::NONE),
+                (64, b'm', Release, MouseButtons::NONE),
+                (65, b'M', Press, MouseButtons::VERT_WHEEL),
+                (65, b'm', Release, MouseButtons::NONE),
                 (
                     66,
                     b'M',
+                    Press,
                     MouseButtons::HORZ_WHEEL | MouseButtons::WHEEL_POSITIVE,
                 ),
-                (66, b'm', MouseButtons::NONE),
-                (67, b'M', MouseButtons::HORZ_WHEEL),
-                (67, b'm', MouseButtons::NONE),
+                (66, b'm', Release, MouseButtons::NONE),
+                (67, b'M', Press, MouseButtons::HORZ_WHEEL),
+                (67, b'm', Release, MouseButtons::NONE),
             ]
         }
 
@@ -2907,11 +2867,10 @@ mod test {
         ///
         /// Modifier bits (4/8/16) are disjoint from the bits the button decode
         /// looks at (`p0 & 0b110_0011`), so they compose freely with any row of
-        /// the table. Coordinates stay in 1..=9999 — the parser reads them as
-        /// `i64` and narrows to `u16`, and no terminal reports beyond that.
+        /// the table. Exercise the full range of representable one-based coordinates.
         #[hegel::composite]
         fn sgr_mouse_report(tc: &hegel::TestCase) -> (String, MouseEvent) {
-            let (base, control, mouse_buttons) =
+            let (base, control, event_type, mouse_buttons) =
                 tc.draw(generators::sampled_from(sgr_button_table()));
 
             let mut p0 = base;
@@ -2929,13 +2888,14 @@ mod test {
                 modifiers |= Modifiers::CTRL;
             }
 
-            let x = tc.draw(generators::integers::<u16>().max_value(9998)) + 1;
-            let y = tc.draw(generators::integers::<u16>().max_value(9998)) + 1;
+            let x = tc.draw(generators::integers::<u16>().min_value(1));
+            let y = tc.draw(generators::integers::<u16>().min_value(1));
 
             let report = format!("\x1b[<{};{};{}{}", p0, x, y, control as char);
             (
                 report,
                 MouseEvent {
+                    event_type,
                     x,
                     y,
                     mouse_buttons,
@@ -2997,6 +2957,7 @@ mod test {
                 b"\x1b",
                 b"\x1b[",
                 b"\x1b[<0;42",
+                b"\x1b[0@",
                 b"hello",
                 b"\x03",
             ]
@@ -3016,30 +2977,21 @@ mod test {
             out
         }
 
-        fn drive(chunks: &[&[u8]]) -> Vec<InputEvent> {
-            let mut p = InputParser::new();
+        // Match the client's stdin_handler. Each read is part of the stream.
+        // Only a separate, empty read ends the ambiguity window. Handing the
+        // final bytes directly to NO_MORE deliberately falls back to literal
+        // keys for unsupported CSI (covered by the recovery tests).
+        fn drive(chunks: &[&[u8]]) -> Vec<(Option<InputEvent>, usize)> {
+            let mut parser = InputParser::new();
             let mut events = Vec::new();
-            for (i, chunk) in chunks.iter().enumerate() {
-                let last = i + 1 == chunks.len();
-                events.extend(p.parse_as_vec(chunk, if last { NO_MORE } else { MAYBE_MORE }));
+            let mut record = |event, consumed| events.push((event, consumed));
+            for chunk in chunks {
+                parser.parse_with_consumed(chunk, &mut record, MAYBE_MORE);
             }
+            parser.parse_with_consumed(&[], record, NO_MORE);
             events
         }
 
-        // KNOWN DIVERGENCE, see input.rs:1861. A structurally complete CSI
-        // whose final byte is not in the keymap (`\x1b[0@`, kitty `...u`
-        // events, host replies) is deliberately *discarded* on the
-        // `maybe_more` path, to stop it wedging the buffer. On the `no_more`
-        // path the same bytes fall through and are emitted as literal keys.
-        // So `\x1b[0@` yields three keys when it is the whole final read and
-        // nothing at all when a read boundary leaves it mid-stream.
-        //
-        // That makes this property false as stated - it is ignored rather than
-        // narrowed, because narrowing it would hide the divergence and the
-        // discard is load-bearing (the comment at the discard site explains
-        // what it prevents). Decide the intended behaviour, then either fix the
-        // parser and un-ignore, or restate the property to match.
-        #[ignore]
         #[hegel::test(test_cases = 500)]
         fn chunk_boundaries_do_not_change_what_is_parsed(tc: hegel::TestCase) {
             let bytes = tc.draw(input_bytes());

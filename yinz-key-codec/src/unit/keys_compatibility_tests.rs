@@ -234,3 +234,44 @@ fn legacy_terminal_delivery_matches_the_codec_for_any_character(tc: hegel::TestC
     });
     assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
 }
+
+#[test]
+fn mixed_input_accounts_for_every_raw_byte_once_at_every_read_boundary() {
+    let mouse = b"\x1b[<0;42;7M";
+    let paste = b"\x1b[200~a\xff\r\n\x1b[201~";
+    let parts: [&[u8]; 6] = ["中".as_bytes(), mouse, b"\x1b[I", paste, b"\x1b[O", b"z"];
+    let input = parts.concat();
+    let key = |c| {
+        Some(InputEvent::Key(KeyEvent {
+            key: KeyCode::Char(c),
+            modifiers: Modifiers::empty(),
+        }))
+    };
+    for split in 0..=input.len() {
+        let mut parser = InputParser::new();
+        let mut events = Vec::new();
+        let mut on_event = |event, n| events.push((event, n));
+        parser.parse_with_consumed(&input[..split], &mut on_event, true);
+        parser.parse_with_consumed(&input[split..], &mut on_event, true);
+        parser.parse_with_consumed(&[], on_event, false);
+        let counts: Vec<_> = events.iter().map(|(_, n)| *n).collect();
+        assert_eq!(counts, parts.map(<[u8]>::len), "split {split}");
+        assert_eq!(events[0].0, key('中'));
+        assert!(matches!(events[1].0, Some(InputEvent::Mouse(_))));
+        assert_eq!(events[2].0, Some(InputEvent::FocusGained));
+        // U+FFFD occupies three bytes, but only one byte was consumed on input.
+        assert_eq!(events[3].0, Some(InputEvent::Paste("a\u{fffd}\r\n".into())));
+        assert_eq!(events[4].0, Some(InputEvent::FocusLost));
+        assert_eq!(events[5].0, key('z'));
+    }
+}
+
+#[test]
+fn ctrl_space_round_trips_natively_and_shares_a_legacy_byte_with_ctrl_at() {
+    let key: KeyWithModifier = "Ctrl Space".parse().unwrap();
+    assert_eq!(serialize_native_key(&key).as_deref(), Some("\x1b[32;5u"));
+    assert_eq!(key_from_bytes_with_u(b"32", b"5"), Some(key.clone()));
+    for chord in [key, "Ctrl @".parse().unwrap()] {
+        assert_eq!(serialize_non_kitty(&chord).as_deref(), Some("\0"));
+    }
+}

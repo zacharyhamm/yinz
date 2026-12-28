@@ -2,6 +2,45 @@ use super::*;
 use crate::panes::terminal_character::NamedColor;
 
 #[test]
+fn resetting_intensity_preserves_the_active_underline() {
+    use crate::panes::terminal_character::{AnsiCode, DEFAULT_STYLES};
+
+    for reset in [
+        DEFAULT_STYLES.bold(Some(AnsiCode::Reset)),
+        DEFAULT_STYLES.dim(Some(AnsiCode::Reset)),
+    ] {
+        let output = format!("\x1b[1;2;4mA{reset}B");
+        let grid = create_grid_with_size_and_raw(2, 8, output.as_bytes());
+        let before = styled_cells_of(&grid, 'A')[0];
+        let after = styled_cells_of(&grid, 'B')[0];
+        assert_eq!(before.underline, Some(AnsiCode::Underline(None)));
+        assert_eq!(after.underline, before.underline);
+        assert_ne!(after.bold, Some(AnsiCode::On));
+        assert_ne!(after.dim, Some(AnsiCode::On));
+    }
+}
+
+#[test]
+fn omitted_scroll_region_end_is_the_last_visible_row() {
+    for margins in ["2;", "2;0", "2;4"] {
+        let mut grid = create_grid_with_size_and_raw(4, 10, b"fixed");
+        feed_bytes(&mut grid, format!("\x1b[{margins}r\x1b[2;1H").as_bytes());
+        feed_bytes(&mut grid, b"one\r\ntwo\r\nthree\r\nfour");
+        assert_eq!(grid.scroll_region, (1, 3));
+        assert_eq!(viewport_texts(&grid), ["fixed", "two", "three", "four"]);
+    }
+}
+
+#[test]
+fn cursor_up_inside_a_wrapped_paste_moves_by_display_rows() {
+    let mut grid = create_grid_with_size_and_raw(4, 4, b"abcdefghij");
+    feed_bytes(&mut grid, b"\x1b[AX");
+    assert_eq!(viewport_texts(&grid), ["abcd", "efXh", "ij"]);
+    feed_bytes(&mut grid, b"\x1b[AY");
+    assert_eq!(viewport_texts(&grid), ["abcY", "efXh", "ij"]);
+}
+
+#[test]
 fn reverse_index_materializes_a_sparse_scroll_margin_after_cursor_restore() {
     let mut grid =
         create_grid_with_size_and_raw(6, 8, b"primary\x1b[3;5r\x1b[3;1H\x1b7\x1b[?1049hother\x1b8");
@@ -14,9 +53,37 @@ fn reverse_index_materializes_a_sparse_scroll_margin_after_cursor_restore() {
 }
 
 #[test]
+fn scroll_edits_keep_new_rows_separate_when_the_screen_widens() {
+    for (movement, row, expected) in [
+        ("\x1bM", 1, ["one", "", "two", "three", "five"]),
+        ("\x1b[L", 1, ["one", "", "two", "three", "five"]),
+        ("\x1b[M", 3, ["one", "three", "four", "", "five"]),
+    ] {
+        let mut grid = create_grid_with_size_and_raw(
+            5,
+            8,
+            b"one\r\ntwo\r\nthree\r\nfour\r\nfive\x1b[2;4r\x1b[2;1H",
+        );
+        feed_bytes(&mut grid, movement.as_bytes());
+        assert_eq!(viewport_texts(&grid), expected, "{movement:?}");
+        assert!(grid.viewport[row].is_canonical, "{movement:?}");
+        grid.change_size(5, 16);
+        assert_eq!(viewport_texts(&grid), expected, "{movement:?}");
+        assert!(grid.lines_above.is_empty());
+    }
+}
+
+#[test]
 fn right_margin_reports_and_explicit_cursor_motion_stay_in_bounds() {
-    for movement in ["\x1b[999C", "\x1b[4a", "abcd\x1b[C"] {
+    for movement in [
+        "\x1b[999C",
+        "\x1b[4a",
+        "abcd\x1b[C",
+        "\x1b[1;999H",
+        "\x1b[1;999f",
+    ] {
         let mut grid = create_grid_with_size_and_raw(3, 4, movement.as_bytes());
+        assert_eq!(grid.cursor.x, 3, "{movement:?}");
         feed_bytes(&mut grid, b"\x1b[6nX");
         assert_eq!(grid.pending_messages_to_pty, [b"\x1b[1;4R".to_vec()]);
         assert_eq!(grid.get_character_at(3, 0).unwrap().character, 'X');
@@ -36,6 +103,137 @@ fn right_margin_reports_and_explicit_cursor_motion_stay_in_bounds() {
         feed_bytes(&mut grid, b"\x1b[6nY");
         assert_eq!(grid.pending_messages_to_pty, [b"\x1b[1;4R".to_vec()]);
         assert_eq!(grid.get_character_at(0, 1).unwrap().character, 'Y');
+    }
+}
+
+#[test]
+fn next_and_previous_line_start_at_column_one_without_scrolling() {
+    // A progress display often redraws from the edge of a scroll region.
+    // CNL and CPL can move the cursor but must leave all rows in place.
+    for (movement, row) in [("E", 3), ("F", 1), ("999E", 3), ("999F", 1)] {
+        let mut grid = create_grid_with_size_and_raw(
+            5,
+            4,
+            b"one\r\ntwo\r\nold\r\nnew\r\nend\x1b[2;4r\x1b[3;1Hold!",
+        );
+        feed_bytes(&mut grid, format!("\x1b[{movement}").as_bytes());
+        assert_eq!((grid.cursor.x, grid.cursor.y), (0, row), "{movement}");
+        assert_eq!(viewport_texts(&grid), ["one", "two", "old!", "new", "end"]);
+        assert!(grid.lines_above.is_empty());
+    }
+}
+
+#[test]
+fn cursor_style_requests_distinguish_the_host_default_from_a_block() {
+    let mut grid = create_grid_with_size_and_raw(2, 4, b"");
+    assert_eq!(grid.cursor_shape().get_csi_str(), "\x1b[0 q");
+    for shape in [2, 6, 0, 1, 3, 4, 5] {
+        let sequence = format!("\x1b[{shape} q");
+        feed_bytes(&mut grid, sequence.as_bytes());
+        assert_eq!(grid.cursor_shape().get_csi_str(), sequence);
+    }
+    feed_bytes(&mut grid, b"\x1b[ q");
+    assert_eq!(grid.cursor_shape().get_csi_str(), "\x1b[0 q");
+}
+
+#[test]
+fn switching_color_encodings_preserves_other_attributes_until_reset() {
+    use crate::panes::terminal_character::AnsiCode;
+
+    let grid = create_grid_with_size_and_raw(
+        2,
+        8,
+        b"\x1b[1;94;103mA\x1b[38;2;12;34;56;48;5;202mB\x1b[0mC",
+    );
+    let bright = styled_cells_of(&grid, 'A')[0];
+    assert_eq!(
+        bright.foreground,
+        Some(AnsiCode::NamedColor(NamedColor::BrightBlue))
+    );
+    assert_eq!(
+        bright.background,
+        Some(AnsiCode::NamedColor(NamedColor::BrightYellow))
+    );
+    let mixed = styled_cells_of(&grid, 'B')[0];
+    assert_eq!(mixed.foreground, Some(AnsiCode::RgbCode((12, 34, 56))));
+    assert_eq!(mixed.background, Some(AnsiCode::ColorIndex(202)));
+    assert_eq!(mixed.bold, Some(AnsiCode::On));
+    let reset = styled_cells_of(&grid, 'C')[0];
+    for attribute in [reset.foreground, reset.background, reset.bold] {
+        assert!(matches!(attribute, None | Some(AnsiCode::Reset)));
+    }
+}
+
+#[test]
+fn styled_underline_diffs_survive_mid_line_changes_and_reset() {
+    use crate::panes::terminal_character::{AnsiCode, AnsiStyledUnderline, RESET_STYLES};
+
+    let curl = AnsiCode::Underline(Some(AnsiStyledUnderline::Undercurl));
+    let indexed = RESET_STYLES
+        .underline(Some(curl))
+        .underline_color(Some(AnsiCode::ColorIndex(123)));
+    let rgb = indexed.underline_color(Some(AnsiCode::RgbCode((10, 20, 30))));
+    // The host controls underline support. An incoming cell must not turn
+    // off the capability while updating the running style.
+    let mut active = RESET_STYLES.enable_styled_underlines(true);
+    let mut wire = String::new();
+    for (letter, style, color) in [
+        ('A', indexed, "\x1b[58:5:123m"),
+        ('B', rgb, "\x1b[58:2::10:20:30m"),
+        ('C', RESET_STYLES, "\x1b[m"),
+    ] {
+        let diff = active.update_and_return_diff(&style, None).unwrap();
+        assert_eq!(diff.underline_color, style.underline_color, "{letter}");
+        let encoded = diff.to_string();
+        assert!(encoded.contains(color), "{letter} {encoded:?}");
+        assert!(active.update_and_return_diff(&style, None).is_none());
+        wire.push_str(&encoded);
+        wire.push(letter);
+    }
+    let grid = create_grid_with_size_and_raw(2, 8, wire.as_bytes());
+    for (letter, expected) in [('A', indexed), ('B', rgb), ('C', RESET_STYLES)] {
+        let style = styled_cells_of(&grid, letter)[0];
+        assert_eq!(style.underline, expected.underline, "{letter}");
+        assert_eq!(style.underline_color, expected.underline_color, "{letter}");
+    }
+}
+
+#[test]
+fn changing_height_replaces_old_scroll_margins_on_both_screens() {
+    for screen in ["", "\x1b[?1049h"] {
+        let mut grid = create_grid_with_size_and_raw(6, 8, screen.as_bytes());
+        for (height, margins) in [(3, "5;6"), (7, "1;2")] {
+            feed_bytes(&mut grid, format!("\x1b[{margins}r").as_bytes());
+            grid.change_size(height, 8);
+            assert_eq!(grid.scroll_region, (0, height - 1));
+            feed_bytes(&mut grid, b"\x1b[H1\r\n2\r\n3");
+            assert_eq!(viewport_texts(&grid)[..3], ["1", "2", "3"]);
+            if height == 3 {
+                feed_bytes(&mut grid, b"\r\n4");
+                assert_eq!(viewport_texts(&grid)[..3], ["2", "3", "4"]);
+            }
+        }
+    }
+}
+
+#[test]
+fn trimming_erased_padding_on_resize_keeps_text_after_wide_characters() {
+    for text in ["界ab", "x界界y", "你我他"] {
+        let mut grid =
+            create_grid_with_size_and_raw(4, 12, format!("{text}\x1b[K\r\nnext").as_bytes());
+        for width in [7, 4, 12] {
+            grid.change_size(4, width);
+            assert_eq!(grid.dump_screen(false), format!("{text}\nnext"), "{width}");
+        }
+    }
+}
+
+#[test]
+fn narrowing_and_widening_keep_blank_rows_between_wide_lines() {
+    let mut grid = create_grid_with_size_and_raw(8, 10, "a界b\r\n\r\nc界d".as_bytes());
+    for width in [3, 5, 10] {
+        grid.change_size(8, width);
+        assert_eq!(grid.dump_screen(false), "a界b\n\nc界d", "{width}");
     }
 }
 
@@ -86,13 +284,54 @@ fn cursor_position_reports_are_relative_with_origin_mode_on() {
 }
 
 #[test]
+fn origin_mode_bounds_both_row_and_row_column_addressing() {
+    // The region starts below its own height, so even a small relative
+    // row number can put the cursor beyond the bottom if clamped too early.
+    for command in ["H", "f", "d"] {
+        for (row, expected) in [(1, 1), (2, 2), (3, 2), (65535, 2)] {
+            let mut grid = create_grid_with_size_and_raw(12, 8, b"\x1b[7;8r\x1b[?6h\x1b[H");
+            feed_bytes(&mut grid, format!("\x1b[{row}{command}\x1b[6n").as_bytes());
+            assert_eq!(grid.cursor.y, 5 + expected, "{row}{command}");
+            assert_eq!(
+                grid.pending_messages_to_pty,
+                [format!("\x1b[{expected};1R").into_bytes()]
+            );
+            feed_bytes(&mut grid, format!("\x1b[?6l\x1b[{row}{command}").as_bytes());
+            assert_eq!(grid.cursor.y, row.min(12) - 1);
+        }
+    }
+}
+
+#[test]
+fn changing_origin_mode_moves_the_cursor_to_the_new_home() {
+    let mut grid = create_grid_with_size_and_raw(10, 8, b"\x1b[3;7r\x1b[5;4H");
+    feed_bytes(&mut grid, b"\x1b[?6h");
+    assert_eq!((grid.cursor.x, grid.cursor.y), (0, 2));
+    feed_bytes(&mut grid, b"\x1b[2;5H\x1b[?6l");
+    assert_eq!((grid.cursor.x, grid.cursor.y), (0, 0));
+}
+
+#[test]
 fn cursor_position_report_above_origin_margin_does_not_underflow() {
-    let mut grid = create_grid_with_size_and_raw(12, 8, b"\x1b[5;10r\x1b[?6h");
+    // A cursor saved before the margins changed can be restored above them.
+    let mut grid = create_grid_with_size_and_raw(12, 8, b"\x1b7\x1b[5;10r\x1b[?6h\x1b8");
     assert!(grid.cursor.y < grid.scroll_region.0);
 
     feed_bytes(&mut grid, b"\x1b[6n");
 
     assert_eq!(grid.pending_messages_to_pty, [b"\x1b[1;1R".to_vec()]);
+}
+
+#[test]
+fn cursor_forward_on_a_restored_sparse_row_pads_to_the_requested_column() {
+    // Restoring the primary cursor on the alternate screen can place it on
+    // a row that has never received text. CUF moves the cursor without writing.
+    let mut grid = create_grid_with_size_and_raw(4, 8, b"\x1b[3;1H\x1b7\x1b[?1049h\x1b8");
+    feed_bytes(&mut grid, b"\x1b[3C");
+    assert_eq!((grid.cursor.x, grid.cursor.y), (3, 2));
+    feed_bytes(&mut grid, "界Z".as_bytes());
+    assert_eq!(row_text(&grid.viewport[2]), "   界Z");
+    assert_eq!(grid.cursor.x, 6);
 }
 
 #[test]
@@ -140,6 +379,54 @@ fn cursor_movement_and_backspace_tolerate_zero_dimensions() {
 }
 
 #[test]
+fn vertical_motion_outside_margins_uses_the_screen_edges_without_scrolling() {
+    let mut grid = create_grid_with_size_and_raw(8, 4, b"top\x1b[8;1Hend\x1b[3;5r");
+    let before = viewport_texts(&grid);
+    for (movement, expected) in [
+        ("\x1b[7;1H\x1b[99B", 7),
+        ("\x1b[2;1H\x1b[99A", 0),
+        ("\x1b[4;1H\x1b[99B", 4),
+        ("\x1b[4;1H\x1b[99A", 2),
+    ] {
+        feed_bytes(&mut grid, movement.as_bytes());
+        assert_eq!(grid.cursor.y, expected, "{movement:?}");
+        assert_eq!(viewport_texts(&grid), before);
+        assert!(grid.lines_above.is_empty());
+    }
+}
+
+#[test]
+fn positioning_on_an_unwritten_row_does_not_paint_the_gap_with_the_cursor_style() {
+    for movement in [
+        "\x1b[3;4H",
+        "\x1b[2B\x1b[4G",
+        "\x1b[3d\x1b[4G",
+        "\x1b8\x1b[4G",
+    ] {
+        let mut grid =
+            create_grid_with_size_and_raw(5, 8, b"\x1b[3;1H\x1b[42m\x1b7\x1b[?1049h\x1b[42m");
+        feed_bytes(&mut grid, movement.as_bytes());
+        // Check before writing X, which would materialize the missing row itself.
+        assert!(grid.viewport[2].width() >= 3, "{movement:?}");
+        feed_bytes(&mut grid, b"X");
+        let cells = &grid.viewport[2].columns;
+        for cell in cells.iter().take(3) {
+            assert_eq!(cell.character, ' ');
+            assert_eq!(
+                cell.styles.background,
+                Some(AnsiCode::Reset),
+                "{movement:?}"
+            );
+        }
+        assert_eq!(cells[3].character, 'X');
+        assert_eq!(
+            cells[3].styles.background,
+            Some(AnsiCode::NamedColor(NamedColor::Green))
+        );
+    }
+}
+
+#[test]
 fn cursor_down_outside_scroll_margins_tolerates_zero_height() {
     for cols in [0, 8] {
         for command in ["\x1b[B", "\x1b[e", "\x1b[E"] {
@@ -174,6 +461,46 @@ fn cursor_down_materializes_rows_before_erasing_or_inserting() {
                 'X'
             );
         }
+    }
+}
+
+#[test]
+fn resetting_a_partly_scrolled_wrapped_line_reaches_the_live_bottom() {
+    let mut grid = create_grid_with_size_and_raw(3, 5, b"aaaaabbbbbcccccdddddeeeeefffffggggghhhhh");
+    let bottom = viewport_texts(&grid);
+    grid.move_viewport_up(4);
+    // A partial step back can leave several display rows in a single logical line below.
+    grid.move_viewport_down(1);
+    assert!(grid.is_scrolled);
+    assert_ne!(viewport_texts(&grid), bottom);
+    grid.reset_viewport();
+    assert!(!grid.is_scrolled);
+    assert_eq!(viewport_texts(&grid), bottom);
+}
+
+#[test]
+fn switching_screen_buffers_repaints_untouched_rows() {
+    let mut grid = create_grid_with_size_and_raw(3, 8, b"one\r\ntwo\r\nthree");
+    grid.read_changes(0, 0);
+    for (switch, expected) in [
+        ("\x1b[?1049h", ["", "", ""]),
+        ("\x1b[?1049l", ["one", "two", "three"]),
+    ] {
+        feed_bytes(&mut grid, switch.as_bytes());
+        assert!(grid.viewport.get(grid.cursor.y).is_some(), "{switch:?}");
+        let (chunks, _, _) = grid.read_changes(0, 0);
+        let rows = chunks
+            .iter()
+            .map(|chunk| {
+                let text: String = chunk
+                    .terminal_characters
+                    .iter()
+                    .map(|c| c.character)
+                    .collect();
+                text.trim_end().to_owned()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(rows, expected, "{switch:?}");
     }
 }
 
@@ -317,6 +644,18 @@ fn csi_t_scrolls_independently_of_cursor_position() {
                 );
             }
         }
+    }
+}
+
+#[test]
+fn only_a_full_display_erase_resets_scroll_margins() {
+    for erase in ["0J", "1J", "2J", "3J", "2K"] {
+        let mut grid = create_grid_with_size_and_raw(7, 8, b"\x1b[3;5r\x1b[4;2H");
+        assert_eq!(grid.scroll_region, (2, 4));
+        feed_bytes(&mut grid, format!("\x1b[{erase}").as_bytes());
+        let region = if erase == "2J" { (0, 6) } else { (2, 4) };
+        assert_eq!(grid.scroll_region, region, "{erase}");
+        assert_eq!((grid.cursor.x, grid.cursor.y), (1, 3), "{erase}");
     }
 }
 
@@ -1171,6 +1510,22 @@ fn osc_4_set_stays_local() {
 }
 
 #[test]
+fn resetting_the_last_palette_override_stops_carrying_it_on_every_row() {
+    let mut grid = create_grid_with_size_and_raw(3, 8, b"plain");
+    assert!(grid.changed_colors.is_none());
+    feed_bytes(&mut grid, b"\x1b]4;1;#ff0000;2;#00ff00\x07");
+    feed_bytes(&mut grid, b"\x1b]104;1\x07");
+    let colors = grid.changed_colors.as_ref().unwrap();
+    assert!(colors[1].is_none());
+    assert_eq!(colors[2], Some(AnsiCode::RgbCode((0, 255, 0))));
+    feed_bytes(&mut grid, b"\x1b]104;2\x07");
+    assert!(grid.changed_colors.is_none());
+    grid.read_changes(0, 0);
+    feed_bytes(&mut grid, b"\x1b]104;2\x07");
+    assert!(grid.read_changes(0, 0).0.is_empty());
+}
+
+#[test]
 fn osc_4_processes_every_palette_update_and_query() {
     let mut parser = vte::Parser::new();
     let mut grid = new_grid_for_forwarding_test();
@@ -1493,6 +1848,38 @@ fn erase_below_with_a_background_paints_rows_the_viewport_does_not_hold() {
 /// The colourless erase a shell emits on every redraw has nothing to paint below the
 /// viewport, so it leaves the viewport as sparse as it found it.
 #[test]
+fn a_new_screen_and_an_explicit_style_reset_start_with_the_same_colors() {
+    for prefix in ["", "\x1b[?1049h", "\x1bc"] {
+        let grid = create_grid_with_content(&format!("{prefix}x\x1b[0mx"));
+        let cells = &grid.viewport[0].columns;
+        for cell in [&cells[0], &cells[1]] {
+            assert_eq!(cell.styles.foreground, Some(AnsiCode::Reset));
+            assert_eq!(cell.styles.background, Some(AnsiCode::Reset));
+        }
+    }
+}
+
+#[test]
+fn display_erasure_preserves_only_the_active_background() {
+    for direction in [0, 1, 2] {
+        let mut grid = create_grid_with_size_and_raw(3, 5, b"old\r\ntext\r\nhere");
+        feed_bytes(
+            &mut grid,
+            format!("\x1b[2;2H\x1b[1;4;31;42m\x1b[{direction}J").as_bytes(),
+        );
+        let cell = &grid.viewport[1].columns[1];
+        assert_eq!(cell.character, ' ');
+        assert_eq!(
+            cell.styles.background,
+            Some(AnsiCode::NamedColor(NamedColor::Green))
+        );
+        assert_eq!(cell.styles.foreground, Some(AnsiCode::Reset));
+        assert_eq!(cell.styles.bold, Some(AnsiCode::Reset));
+        assert_eq!(cell.styles.underline, Some(AnsiCode::Reset));
+    }
+}
+
+#[test]
 fn erase_below_without_a_background_leaves_the_viewport_sparse() {
     let mut grid = create_grid_with_size_and_raw(5, 4, b"x");
 
@@ -1552,12 +1939,35 @@ fn a_colourless_erase_below_takes_an_earlier_background_away() {
 }
 
 #[test]
+fn deleting_characters_in_a_short_line_fills_from_the_right_margin() {
+    for text in ["ab", "abc", "abcdef"] {
+        let grid =
+            create_grid_with_size_and_raw(2, 6, format!("{text}\x1b[2G\x1b[44m\x1b[2P").as_bytes());
+        let line = &grid.as_character_lines()[0];
+        let expected = if text == "abcdef" { "adef  " } else { "a     " };
+        assert_eq!(
+            line.iter().map(|c| c.character).collect::<String>(),
+            expected
+        );
+        for (column, cell) in line.iter().enumerate() {
+            let fill = (column >= 4).then_some(AnsiCode::NamedColor(NamedColor::Blue));
+            let background = cell.styles.background.filter(|bg| *bg != AnsiCode::Reset);
+            assert_eq!(background, fill, "{text:?} column {column}");
+        }
+    }
+}
+
+#[test]
 fn full_line_erases_replace_the_padding_background_even_after_widening() {
     for erase in ["\x1b[K", "\x1b[2K", "\x1b[4G\x1b[1K", "\x1b[2J"] {
         for (style, background) in [
             ("\x1b[0m", None),
             ("\x1b[49m", None),
             ("\x1b[42m", Some(AnsiCode::NamedColor(NamedColor::Green))),
+            (
+                "\x1b[1;4;31;42m",
+                Some(AnsiCode::NamedColor(NamedColor::Green)),
+            ),
             ("\x1b[48;5;2m", Some(AnsiCode::ColorIndex(2))),
         ] {
             // Includes the reported blue ED, reset, EL2 sequence.
@@ -1572,6 +1982,10 @@ fn full_line_erases_replace_the_padding_background_even_after_widening() {
                 assert!(
                     row.terminal_characters.iter().all(|character| {
                         character.character == ' '
+                            && character.styles.foreground
+                                != Some(AnsiCode::NamedColor(NamedColor::Red))
+                            && character.styles.bold != Some(AnsiCode::On)
+                            && matches!(character.styles.underline, None | Some(AnsiCode::Reset))
                             && character
                                 .styles
                                 .background

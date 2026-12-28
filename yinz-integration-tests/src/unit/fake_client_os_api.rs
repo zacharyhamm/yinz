@@ -2,6 +2,30 @@ use super::*;
 use std::sync::atomic::Ordering;
 
 #[test]
+fn quitting_a_test_client_requests_detach_and_keeps_the_session_available() {
+    let (_client, handle) = FakeClientOsApi::new(crate::TERMINAL_SIZE, None);
+    let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+    let local = |stream| interprocess::os::unix::uds_local_socket::Stream::from(stream).into();
+    *handle.send_instructions_to_server.lock().unwrap() =
+        Some(IpcSenderWithContext::new(local(ours)));
+    let mut receiver = IpcReceiverWithContext::<ClientToServerMsg>::new(local(theirs));
+    receiver
+        .set_recv_timeout(Some(crate::default_timeout()))
+        .unwrap();
+    handle.quit_client();
+    assert!(matches!(
+        receiver.recv_client_msg(),
+        IpcRecv::Msg(
+            ClientToServerMsg::Action {
+                action: Action::Detach,
+                ..
+            },
+            _
+        )
+    ));
+}
+
+#[test]
 fn retired_signal_listener_preserves_resize_and_quit_for_the_current_connection() {
     for resize in [true, false] {
         let (mut current, _handle) = FakeClientOsApi::new(crate::TERMINAL_SIZE, None);

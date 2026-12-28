@@ -547,14 +547,19 @@ pub fn a_reload_replaces_the_hooks_and_the_configured_context_menu() {
         was_written_to_disk: false,
     });
     let expected_request = ContextMenuRequestId::new(7);
-    let _ = plugin_thread_sender.send(PluginInstruction::RequestContextMenu {
-        context: Box::new(ContextMenuContext {
-            request_id: expected_request,
-            client_id,
-            ..Default::default()
-        }),
-        client_id,
-    });
+    // A previous reply may already be in the log when the new request is sent.
+    for request_id in [ContextMenuRequestId::new(6), expected_request] {
+        plugin_thread_sender
+            .send(PluginInstruction::RequestContextMenu {
+                context: Box::new(ContextMenuContext {
+                    request_id,
+                    client_id,
+                    ..Default::default()
+                }),
+                client_id,
+            })
+            .unwrap();
+    }
 
     let answer = observed!(
         teardown,
@@ -577,7 +582,7 @@ pub fn a_reload_replaces_the_hooks_and_the_configured_context_menu() {
             plugin_id,
             ..
         } => {
-            assert_eq!(request_id, ContextMenuRequestId::new(7));
+            assert_eq!(request_id, expected_request);
             assert_eq!(plugin_id, None, "nobody answered but the configuration");
             assert_eq!(
                 items.iter().map(|item| &item.label).collect::<Vec<_>>(),

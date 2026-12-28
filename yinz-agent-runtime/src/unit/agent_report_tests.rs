@@ -3,6 +3,44 @@ use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::path::Path;
 
+#[cfg(unix)]
+#[test]
+fn hook_report_has_one_final_outcome_even_if_the_deadline_wins() {
+    let dir = tempfile::tempdir().unwrap();
+    for observer_first in [true, false] {
+        let file = dir.path().join(format!("observer-first-{observer_first}"));
+        let log = ReportLog {
+            dir: dir.path().to_owned(),
+            file: file.clone(),
+            ensure_secure_dir: |_| Ok(()),
+        };
+        let mut trace = ReportTrace::new(Instant::now(), Some(log));
+        trace.enabled = true;
+        if observer_first {
+            // The observer reserves the outcome under the lock and logs outside it.
+            assert!(trace.claim_finish());
+            let observer = trace.clone();
+            trace.finish(true);
+            observer.record_outcome(false);
+        } else {
+            trace.finish(true);
+            assert!(!trace.claim_finish());
+        }
+        trace.finish(false);
+        let log = std::fs::read_to_string(file).unwrap();
+        let totals: Vec<_> = log
+            .lines()
+            .filter(|line| line.contains(" stage=total "))
+            .collect();
+        assert_eq!(totals.len(), 1, "{log}");
+        let expected = if observer_first { "error" } else { "ok" };
+        assert!(
+            totals[0].ends_with(&format!(" outcome={expected}")),
+            "{log}"
+        );
+    }
+}
+
 #[test]
 fn report_diagnostics_uses_the_supplied_session_identity() {
     let report = AgentReport {

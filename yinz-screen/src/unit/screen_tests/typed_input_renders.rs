@@ -434,3 +434,53 @@ fn a_pass_a_redraw_overtook_is_asked_for_again() {
     assert_eq!(pacing.turn(requested + REPAINT_DELAY), RenderTurn::Send);
     assert!(typing.sends_a_frame(), "the pass is for the redraw");
 }
+
+#[test]
+fn resuming_after_a_host_query_repaints_buffered_text_without_another_keystroke() {
+    let pane_id = PaneId::Terminal(TERMINAL);
+    for forwarded_reply in [true, false] {
+        let mut typing = Typing::new(1);
+        typing
+            .tab()
+            .get_pane_with_id_mut(pane_id)
+            .unwrap()
+            .terminal_mut()
+            .unwrap()
+            .arm_forward_pause();
+        let token = typing.screen.forward_host_query(pane_id, bg_query());
+        typing.run(ScreenInstruction::PtyBytes(
+            TERMINAL,
+            b"after-reply".to_vec(),
+        ));
+        // Flush the pass requested by PtyBytes while the bytes are still queued.
+        typing.settle();
+
+        let reply_bytes = b"\x1b]11;rgb:1111/2222/3333\x1b\\".to_vec();
+        let resume = if forwarded_reply {
+            ScreenInstruction::ForwardedReplyFromHost { token, reply_bytes }
+        } else {
+            ScreenInstruction::ResumePaneAfterForward {
+                pane_id,
+                reply_bytes,
+            }
+        };
+        typing.run(resume);
+        assert!(drain_background_jobs(&typing.jobs).contains(&BackgroundJob::RenderToClients));
+        typing.run(ScreenInstruction::RenderToClients);
+        let frames: Vec<_> = typing
+            .to_server
+            .try_iter()
+            .map(|(instruction, _)| instruction)
+            .collect();
+        let snapshots = take_snapshots_and_cursor_coordinates_from_render_events(
+            frames.iter(),
+            Size { cols: 80, rows: 20 },
+        );
+        assert!(
+            snapshots
+                .iter()
+                .any(|(_, frame)| frame.contains("after-reply")),
+            "{snapshots:?}"
+        );
+    }
+}

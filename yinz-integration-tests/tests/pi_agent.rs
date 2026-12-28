@@ -113,10 +113,10 @@ fn exercise_pi_launch(suppressed: bool) {
         let hook = flat_hook(json!({
             "hook_event_name": name,
             "session_id": "pi-session",
-            "source": (name == "SessionStart").then(|| "startup"),
+            "source": (name == "SessionStart").then_some("startup"),
             "turn_id": turn,
-            "prompt": (name == "UserPromptSubmit").then(|| "review"),
-            "last_assistant_message": (name == "Stop").then(|| "done"),
+            "prompt": (name == "UserPromptSubmit").then_some("review"),
+            "last_assistant_message": (name == "Stop").then_some("done"),
         }));
         let raw = serde_json::to_string(&hook).unwrap();
         let socket = yinz_ipc::consts::ipc_connect(

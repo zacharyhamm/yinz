@@ -10,7 +10,39 @@
 //!
 //! The `sequential_ssh` module name routes the tests to the root binary's remote suite.
 
+/// Whether a headless consumer failed because its forward was killed. It reads the end of the
+/// stream, unless it still had a frame to acknowledge: that write fails first and is reported.
+fn lost_connection(error: &anyhow::Error) -> bool {
+    let text = format!("{error:#}");
+    let failed_write = text.contains("send native client message")
+        && error.downcast_ref::<std::io::Error>().is_some_and(|error| {
+            matches!(
+                error.kind(),
+                std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+            )
+        });
+    failed_write || text.contains("closed the IPC stream before Exit")
+}
+
+#[test]
+fn a_killed_forward_can_surface_during_a_frame_acknowledgment() {
+    use std::io::{Error, ErrorKind};
+    let from_write =
+        |kind| anyhow::Error::new(Error::from(kind)).context("send native client message");
+    for kind in [ErrorKind::BrokenPipe, ErrorKind::ConnectionReset] {
+        assert!(lost_connection(&from_write(kind)));
+        assert!(!lost_connection(
+            &anyhow::Error::new(Error::from(kind)).context("other channel")
+        ));
+    }
+    assert!(lost_connection(&anyhow::anyhow!(
+        "closed the IPC stream before Exit"
+    )));
+    assert!(!lost_connection(&from_write(ErrorKind::TimedOut)));
+}
+
 pub(super) mod sequential_ssh {
+    use super::lost_connection;
     use nix::{
         errno::Errno,
         sys::wait::{waitpid, WaitPidFlag, WaitStatus},
@@ -294,20 +326,6 @@ exec {shim} "$@""#,
         error
             .downcast_ref::<BootstrapError>()
             .map(|error| error.category)
-    }
-
-    /// Whether a headless consumer failed because its forward was killed. It reads the end of the
-    /// stream, unless it still had a frame to acknowledge: that write fails first and is reported.
-    fn lost_connection(error: &anyhow::Error) -> bool {
-        let text = format!("{error:#}");
-        let failed_write = text.contains("send native client message")
-            && error.downcast_ref::<std::io::Error>().is_some_and(|error| {
-                matches!(
-                    error.kind(),
-                    std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
-                )
-            });
-        failed_write || text.contains("closed the IPC stream before Exit")
     }
 
     /// A headless `run_prepared` consumer recording to its own capture.

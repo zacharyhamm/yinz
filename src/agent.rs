@@ -88,9 +88,8 @@ pub(crate) fn run(
     }
 }
 
-/// A remote session that cannot be selected fails before any request leaves, which `--json`
-/// callers read as `rejected`. Returns whether it was reported; an event stream uses stderr, as it
-/// does locally.
+/// Report a session selection failure before any request leaves. JSON commands
+/// receive a rejection. Event streams keep diagnostics on stderr.
 pub(crate) fn report_rejection(opts: &CliArgs, error: &anyhow::Error) -> bool {
     let Some(yinz_cli::args::Command::Agent(command)) = &opts.command else {
         return false;
@@ -175,7 +174,7 @@ fn run_inner(
     {
         let send = |op: &str, args: serde_json::Value| -> Result<serde_json::Value> {
             let reply = yinz_client::store_client::request(
-                &crate::remote_commands::target(paths, &session.clone().into()),
+                &crate::remote_commands::target(paths, &session.clone().into())?,
                 yinz_cli::projects::pipe_action(
                     "agent_action",
                     serde_json::json!({"op":op,"args":args,"structured_reply":true}),
@@ -223,7 +222,7 @@ fn run_inner(
     };
     if let Some(action) = action {
         let reply = yinz_client::store_client::request(
-            &crate::remote_commands::target(paths, &session.into()),
+            &crate::remote_commands::target(paths, &session.into())?,
             action,
             caller,
         )
@@ -849,7 +848,7 @@ fn exchange(
     timeout: Duration,
 ) -> Result<AgentResponse> {
     let socket = match yinz_ipc::consts::ipc_connect(
-        &crate::remote_commands::target(paths, &session.into()).socket,
+        &crate::remote_commands::target(paths, &session.into())?.socket,
     ) {
         Ok(socket) => socket,
         Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {

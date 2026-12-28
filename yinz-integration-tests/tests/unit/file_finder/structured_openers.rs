@@ -212,6 +212,21 @@ fn structured_argv_reaches_the_terminal_without_shell_parsing() {
     yinz.quit();
 }
 
+fn missing_reader_errors(text: &str) -> bool {
+    // A long path can wrap the host's diagnostic. Check that both the
+    // finder and the host reported the failure, independent of row breaks.
+    text.contains("failed to open reader") && text.split_whitespace().any(|word| word == "load:")
+}
+
+#[test]
+fn a_wrapped_plugin_path_preserves_both_reader_errors() {
+    let finder = "failed to open reader";
+    let host = "missing/plugin.kdl failed to load: failed to\nfind the plugin";
+    assert!(!missing_reader_errors(finder));
+    assert!(!missing_reader_errors(host));
+    assert!(missing_reader_errors(&format!("{finder}\n{host}")));
+}
+
 #[test]
 fn reader_permission_denial_and_missing_source_leave_no_finder() {
     let root = tempfile::tempdir().unwrap();
@@ -232,10 +247,8 @@ fn reader_permission_denial_and_missing_source_leave_no_finder() {
     assert_retired(&yinz, &finder);
     // A reader whose source cannot be read gets no pane to paint its error into. The host
     // reports the load failure and the finder its failed handoff, both as notifications.
-    // The host toast prefixes its error with the temporary source path, which can wrap
-    // "failed to find the plugin" across rows. Match a whole word from "failed to load:".
     yinz.wait_until("missing reader load error is visible", |g| {
-        g.contains("failed to open reader") && g.contains("load:")
+        missing_reader_errors(&g.text)
     });
     assert!(!panes(&yinz).iter().any(|pane| pane
         .pane_info

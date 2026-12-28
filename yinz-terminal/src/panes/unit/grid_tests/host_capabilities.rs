@@ -220,6 +220,27 @@ fn sixel_dcs_is_not_confused_with_xtgettcap() {
 }
 
 #[test]
+fn kitty_keyboard_reports_track_push_set_omitted_flags_and_reset() {
+    for op in ['>', '='] {
+        for reset in [
+            "\x1b[>u", "\x1b[=u", "\x1b[>0u", "\x1b[=0u", "\x1b[<u", "\x1bc",
+        ] {
+            let mut grid = create_grid_with_content("");
+            let mut parser = vte::Parser::new();
+            parser.advance(&mut grid, format!("\x1b[{op}1u\x1b[?u").as_bytes());
+            assert_eq!(grid.pending_messages_to_pty.pop().unwrap(), b"\x1b[?1u");
+            parser.advance(&mut grid, reset.as_bytes());
+            parser.advance(&mut grid, b"\x1b[?u");
+            assert_eq!(
+                grid.pending_messages_to_pty.pop().unwrap(),
+                b"\x1b[?0u",
+                "after {reset:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn disabling_the_kitty_keyboard_protocol_forgets_a_negotiation_and_re_enabling_waits_for_a_new_one()
 {
     let mut grid = create_grid_with_content("");

@@ -22,7 +22,6 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::fmt::Debug;
 use std::ops::Range;
 use std::rc::Rc;
 use std::time::{self, Instant};
@@ -58,15 +57,19 @@ use crate::ui::pane_boundaries_frame::{FrameParams, PaneFrame, ScaledTitle};
 
 pub const SELECTION_SCROLL_INTERVAL_MS: u64 = 10;
 
-// Some keys in different formats but are used in the code
-const LEFT_ARROW: &[u8] = &[27, 91, 68];
-const RIGHT_ARROW: &[u8] = &[27, 91, 67];
-const UP_ARROW: &[u8] = &[27, 91, 65];
-const DOWN_ARROW: &[u8] = &[27, 91, 66];
-const HOME_KEY: &[u8] = &[27, 91, 72];
-const END_KEY: &[u8] = &[27, 91, 70];
-pub const BRACKETED_PASTE_BEGIN: &[u8] = &[27, 91, 50, 48, 48, 126];
-pub const BRACKETED_PASTE_END: &[u8] = &[27, 91, 50, 48, 49, 126];
+const UP_ARROW: &[u8; 3] = b"\x1b[A";
+const DOWN_ARROW: &[u8; 3] = b"\x1b[B";
+// DECCKM switches CSI to SS3. The final byte identifies the same key in either mode.
+const CURSOR_KEYS: [(BareKey, &[u8; 3]); 6] = [
+    (BareKey::Left, b"\x1b[D"),
+    (BareKey::Right, b"\x1b[C"),
+    (BareKey::Up, UP_ARROW),
+    (BareKey::Down, DOWN_ARROW),
+    (BareKey::Home, b"\x1b[H"),
+    (BareKey::End, b"\x1b[F"),
+];
+pub const BRACKETED_PASTE_BEGIN: &[u8] = b"\x1b[200~";
+pub const BRACKETED_PASTE_END: &[u8] = b"\x1b[201~";
 const ENTER_NEWLINE: &[u8] = &[10];
 const ESC: &[u8] = &[27];
 const ENTER_CARRIAGE_RETURN: &[u8] = &[13];
@@ -96,36 +99,6 @@ fn waiting_pulse_cap() -> time::Duration {
 }
 
 /// The ansi encoding of some keys
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-enum AnsiEncoding {
-    Left,
-    Right,
-    Up,
-    Down,
-    Home,
-    End,
-}
-
-impl AnsiEncoding {
-    /// Returns the ANSI representation of the entries.
-    /// NOTE: There is an ANSI escape code (27) at the beginning of the string,
-    ///       some editors will not show this
-    pub fn as_bytes(&self) -> &[u8] {
-        match self {
-            Self::Left => "OD".as_bytes(),
-            Self::Right => "OC".as_bytes(),
-            Self::Up => "OA".as_bytes(),
-            Self::Down => "OB".as_bytes(),
-            Self::Home => &[27, 79, 72], // ESC O H
-            Self::End => &[27, 79, 70],  // ESC O F
-        }
-    }
-
-    pub fn as_vec_bytes(&self) -> Vec<u8> {
-        self.as_bytes().to_vec()
-    }
-}
-
 pub use yinz_terminal::PaneId;
 
 type IsFirstRun = bool;
@@ -417,10 +390,6 @@ impl PaneGeometry for TerminalPane {
         self.geom.is_pinned = is_pinned;
         self.reflow_lines();
         self.render_full_viewport();
-        // A pane whose geometry changed is repainted whether or not the caller goes on to
-        // relayout the tab, as `PluginPane::set_geom` already did. The stack paths used
-        // to force-render every pane in the tab to make up for this.
-        self.set_should_render(true);
     }
     fn set_geom_override(&mut self, pane_geom: PaneGeom) {
         self.geom_override = Some(pane_geom);
@@ -430,18 +399,6 @@ impl PaneGeometry for TerminalPane {
     fn reset_size_and_position_override(&mut self) {
         self.geom_override = None;
         self.reflow_lines();
-    }
-    fn reduce_height(&mut self, percent: f64) {
-        if let Some(p) = self.geom.rows.as_percent() {
-            self.geom.rows.set_percent(p - percent);
-            self.set_should_render(true);
-        }
-    }
-    fn increase_height(&mut self, percent: f64) {
-        if let Some(p) = self.geom.rows.as_percent() {
-            self.geom.rows.set_percent(p + percent);
-            self.set_should_render(true);
-        }
     }
     fn reduce_width(&mut self, percent: f64) {
         if let Some(p) = self.geom.cols.as_percent() {
@@ -1015,14 +972,12 @@ impl TerminalPaneOps for TerminalPane {
     fn clear_guest_modal(&mut self, client_id: ClientId) {
         if self.guest_modal.remove(&client_id).is_some() {
             self.render_full_viewport();
-            self.set_should_render(true);
         }
     }
     fn clear_all_guest_modals(&mut self) {
         if !self.guest_modal.is_empty() {
             self.guest_modal.clear();
             self.render_full_viewport();
-            self.set_should_render(true);
         }
     }
     fn guest_modal_selection(&self, client_id: ClientId) -> Option<usize> {
@@ -1110,8 +1065,9 @@ impl TerminalPaneOps for TerminalPane {
             }
         }
 
-        if let Some(selection) = client_id.and_then(|c| self.guest_modal.get(&c).copied()) {
-            let client_id = client_id.expect("guest modal selection requires a client id");
+        if let Some(client_id) = client_id
+            && let Some(&selection) = self.guest_modal.get(&client_id)
+        {
             let is_up = key_with_modifier
                 .as_ref()
                 .map(|k| {
@@ -1730,7 +1686,6 @@ impl Pane for TerminalPane {
     fn character_cell_size_possibly_changed(&mut self) {
         self.grid.character_cell_size_possibly_changed();
         self.render_full_viewport();
-        self.set_should_render(true);
     }
     fn set_initial_contents(&mut self, contents: &str) {
         self.handle_pty_bytes(contents.as_bytes().to_vec());
@@ -1845,6 +1800,7 @@ impl Pane for TerminalPane {
     fn render_full_viewport(&mut self) {
         // this marks the pane for a full re-render, rather than just rendering the
         // diff as it usually does with the OutputBuffer
+        self.set_should_render(true);
         self.frame.clear();
         self.grid.render_full_viewport();
     }
@@ -2028,7 +1984,7 @@ impl Pane for TerminalPane {
         Ok(Some(frame_output))
     }
     fn render_terminal_title(
-        &mut self,
+        &self,
         input_mode: InputMode,
         session_name: Option<&SessionName>,
     ) -> String {
@@ -3068,60 +3024,18 @@ impl TerminalPane {
             };
         }
         if self.grid.cursor_key_mode() {
-            let key_is_left_arrow = raw_input_bytes.as_slice() == LEFT_ARROW
-                || key
-                    .as_ref()
-                    .map(|k| k.is_key_without_modifier(BareKey::Left))
-                    .unwrap_or(false);
-            let key_is_right_arrow = raw_input_bytes.as_slice() == RIGHT_ARROW
-                || key
-                    .as_ref()
-                    .map(|k| k.is_key_without_modifier(BareKey::Right))
-                    .unwrap_or(false);
-            let key_is_up_arrow = raw_input_bytes.as_slice() == UP_ARROW
-                || key
-                    .as_ref()
-                    .map(|k| k.is_key_without_modifier(BareKey::Up))
-                    .unwrap_or(false);
-            let key_is_down_arrow = raw_input_bytes.as_slice() == DOWN_ARROW
-                || key
-                    .as_ref()
-                    .map(|k| k.is_key_without_modifier(BareKey::Down))
-                    .unwrap_or(false);
-            let key_is_home_key = raw_input_bytes.as_slice() == HOME_KEY
-                || key
-                    .as_ref()
-                    .map(|k| k.is_key_without_modifier(BareKey::Home))
-                    .unwrap_or(false);
-            let key_is_end_key = raw_input_bytes.as_slice() == END_KEY
-                || key
-                    .as_ref()
-                    .map(|k| k.is_key_without_modifier(BareKey::End))
-                    .unwrap_or(false);
-            if key_is_left_arrow {
-                return Some(AdjustedInput::WriteBytesToTerminal(
-                    AnsiEncoding::Left.as_vec_bytes(),
-                ));
-            } else if key_is_right_arrow {
-                return Some(AdjustedInput::WriteBytesToTerminal(
-                    AnsiEncoding::Right.as_vec_bytes(),
-                ));
-            } else if key_is_up_arrow {
-                return Some(AdjustedInput::WriteBytesToTerminal(
-                    AnsiEncoding::Up.as_vec_bytes(),
-                ));
-            } else if key_is_down_arrow {
-                return Some(AdjustedInput::WriteBytesToTerminal(
-                    AnsiEncoding::Down.as_vec_bytes(),
-                ));
-            } else if key_is_home_key {
-                return Some(AdjustedInput::WriteBytesToTerminal(
-                    AnsiEncoding::Home.as_vec_bytes(),
-                ));
-            } else if key_is_end_key {
-                return Some(AdjustedInput::WriteBytesToTerminal(
-                    AnsiEncoding::End.as_vec_bytes(),
-                ));
+            for (cursor_key, sequence) in CURSOR_KEYS {
+                if raw_input_bytes.as_slice() == sequence
+                    || key
+                        .as_ref()
+                        .is_some_and(|key| key.is_key_without_modifier(cursor_key))
+                {
+                    return Some(AdjustedInput::WriteBytesToTerminal(vec![
+                        0x1b,
+                        b'O',
+                        sequence[2],
+                    ]));
+                }
             }
         }
         if raw_input_bytes_are_kitty {

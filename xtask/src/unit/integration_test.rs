@@ -41,6 +41,26 @@ insta v1.48.0 [default]
 }
 
 #[test]
+fn production_features_exclude_test_helpers_even_when_both_builds_enable_them() {
+    check_binary_features("yinz v1.0.0 [default,testing-tools]").unwrap();
+    for feature in [
+        "test-support",
+        "native-update-test-support",
+        "attachment-test-support",
+        "runner-tests",
+        "builtin-sdk-fixture",
+        "remote-fixture",
+        "synced-fixture",
+    ] {
+        let tree = format!("yinz v1.0.0 []\nyinz-tab v1.0.0 (/w/sub) [default,{feature},ui] (*)");
+        assert!(diverging_features(&tree, &tree).is_empty());
+        let error = check_binary_features(&tree).unwrap_err().to_string();
+        assert!(error.contains("yinz-tab"), "{error}");
+        assert!(error.contains(feature), "{error}");
+    }
+}
+
+#[test]
 fn workspace_graphs_resolve_shared_features() {
     check_shared_features(&Shell::new().unwrap()).unwrap();
 }

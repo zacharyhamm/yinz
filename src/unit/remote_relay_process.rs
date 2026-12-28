@@ -57,6 +57,35 @@ fn kept(command: impl Fn() -> Command) -> std::process::Output {
     })
 }
 
+#[test]
+fn relay_launcher_retries_a_missed_probe_but_returns_the_next_refusal() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = dir.path().join("launcher");
+    yinz_test_support::write_warm_script(
+        &stub,
+        r#"
+        read -r action && [ "$action" = keep ] || exit 2
+        echo "$1" >&2
+        exit 1
+    "#,
+    );
+    let attempts = std::cell::Cell::new(0);
+    let output = kept(|| {
+        let refusal = match attempts.get() {
+            0 => "Session is unresponsive; refusing to replace it",
+            1 => "incompatible client",
+            _ => panic!("retried a permanent refusal"),
+        };
+        attempts.set(attempts.get() + 1);
+        let mut command = Command::new(&stub);
+        command.arg(refusal).stderr(Stdio::piped());
+        command
+    });
+    assert_eq!(attempts.get(), 2);
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(output.stderr, b"incompatible client\n");
+}
+
 /// The output of a relay command, or its refusal if the session did not answer it in time.
 fn answered(output: std::process::Output) -> Result<std::process::Output, String> {
     let stderr = String::from_utf8_lossy(&output.stderr);

@@ -309,7 +309,7 @@ fn a_load_for_a_departed_client_ends_without_cleanup() {
     let plugin = context.plugin_id;
     let events = FileEvents::new(log.parent().unwrap());
     let (sender, loaded) = std::sync::mpsc::channel();
-    test.bridge.plugin_executor.execute_for_plugin_tagged(
+    assert!(test.bridge.plugin_executor.execute_for_plugin_tagged(
         plugin,
         "looping load",
         false,
@@ -317,7 +317,7 @@ fn a_load_for_a_departed_client_ends_without_cleanup() {
             let loader = PluginLoader::new(context, senders, map, clients);
             let _ = sender.send(loader.without_connected_clients().start_plugin());
         },
-    );
+    ));
     let operations = || {
         if log.exists() {
             wire_ops(&log)

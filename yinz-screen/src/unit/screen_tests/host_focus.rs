@@ -3,7 +3,7 @@
 use super::*;
 use yinz_types::internal_ids::TabId;
 
-fn subscribe_pane_to_focus_events(
+pub(super) fn subscribe_pane_to_focus_events(
     screen: &mut Screen,
     client_id: ClientId,
     terminal_id: yinz_types::internal_ids::TerminalId,
@@ -15,7 +15,7 @@ fn subscribe_pane_to_focus_events(
         .unwrap();
 }
 
-fn focus_events_written_to_pane(
+pub(super) fn focus_events_written_to_pane(
     tty_stdin_bytes: &TtyStdinBytes,
     terminal_id: yinz_types::internal_ids::TerminalId,
 ) -> String {

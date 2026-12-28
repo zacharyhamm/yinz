@@ -115,8 +115,8 @@ pub fn optional_usize_as_u32(tc: &hegel::TestCase) -> Option<usize> {
     booleans(tc).then(|| usize_as_u32(tc))
 }
 
-/// IPC decodes empty repeated fields such as `NewTabAction.swap_tiled_layouts` and
-/// `NewTabAction.initial_panes` as `None`, so draw at least one element for `Some`.
+/// IPC decodes an empty `NewTabAction.initial_panes` as `None`. Swap layouts
+/// also need `Some([])` to suppress the session's defaults.
 fn optional_non_empty<T>(
     tc: &hegel::TestCase,
     draw: impl Fn(&hegel::TestCase) -> T,
@@ -621,8 +621,8 @@ fn tab_layout_infos(tc: &hegel::TestCase) -> TabLayoutInfo {
         tab_name: booleans(tc).then(|| tc.draw(generators::text().min_size(1).max_size(8))),
         tiled_layout: tiled_pane_layouts(tc),
         floating_layouts: up_to(tc, 2, floating_pane_layouts),
-        swap_tiled_layouts: optional_non_empty(tc, swap_tiled_layouts),
-        swap_floating_layouts: optional_non_empty(tc, swap_floating_layouts),
+        swap_tiled_layouts: booleans(tc).then(|| up_to(tc, 2, swap_tiled_layouts)),
+        swap_floating_layouts: booleans(tc).then(|| up_to(tc, 2, swap_floating_layouts)),
     }
 }
 
@@ -891,8 +891,8 @@ pub fn action_of_kind(tc: &hegel::TestCase, kind: ActionKind) -> Action {
             unresolved_layout_dir: None,
             tiled_layout: booleans(tc).then(|| tiled_pane_layouts(tc)),
             floating_layouts: up_to(tc, 2, floating_pane_layouts),
-            swap_tiled_layouts: optional_non_empty(tc, swap_tiled_layouts),
-            swap_floating_layouts: optional_non_empty(tc, swap_floating_layouts),
+            swap_tiled_layouts: booleans(tc).then(|| up_to(tc, 2, swap_tiled_layouts)),
+            swap_floating_layouts: booleans(tc).then(|| up_to(tc, 2, swap_floating_layouts)),
             tab_name: optional_strings(tc),
             should_change_focus_to_new_tab: booleans(tc),
             cwd: optional_paths(tc),

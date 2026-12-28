@@ -44,6 +44,21 @@ test('login clears credentials and verifies the bearer before reporting success'
     assert.equal(button.disabled, false);
   }
 
+  // A 200 response from login alone is insufficient. The authenticated
+  // request must return the expected payload, including after a retry.
+  let echoBody = 'unexpected response';
+  globalThis.fetch = async path => path === '/api/login'
+    ? {ok: true, json: async () => ({token: 'issued'})}
+    : {ok: true, text: async () => echoBody};
+  input.value = 'test password';
+  await submit({preventDefault() {}});
+  assert.equal(status.textContent, 'Signed in, but the site is unavailable.');
+  assert.equal(input.disabled, true);
+  echoBody = 'GET:7';
+  await submit({preventDefault() {}});
+  assert.equal(status.textContent, 'Logged in');
+  assert.equal(input.disabled, false);
+
   for (const retryStatus of [200, 401]) {
     const calls = [];
     globalThis.fetch = async (path, options) => {
@@ -85,8 +100,24 @@ test('login clears credentials and verifies the bearer before reporting success'
   assert.equal(button.disabled, true);
   assert.equal(status.textContent, 'Logging in…');
   assert.deepEqual(calls, [['/api/login', 'POST']]);
+  let finishCheck;
+  const check = new Promise(resolve => { finishCheck = resolve; });
+  let checking;
+  const started = new Promise(resolve => { checking = resolve; });
+  globalThis.fetch = async (path, options) => {
+    calls.push([path, options.headers.Authorization]);
+    checking();
+    return check;
+  };
   finishLogin({ok: true, json: async () => ({token: 'issued'})});
-  await Promise.all([pending, duplicate]);
+  await started;
+  // A slow verification reply must never overwrite a newer attempt.
+  const whileChecking = submit({preventDefault() {}});
+  assert.equal(button.disabled, true);
+  assert.equal(status.textContent, 'Checking site access…');
+  assert.deepEqual(calls, [['/api/login', 'POST'], ['/api/echo/7', 'Bearer issued']]);
+  finishCheck({ok: true, text: async () => 'GET:7'});
+  await Promise.all([pending, duplicate, whileChecking]);
   assert.deepEqual(calls.map(([path]) => path), ['/api/login', '/api/echo/7']);
   assert.equal(status.textContent, 'Logged in');
 });

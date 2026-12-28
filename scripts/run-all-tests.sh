@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# Run every test gate CI runs, log all of it, and summarise what broke.
+# Run the local merge checks and optional Docker suites, and summarise what broke.
 #
 # Each gate runs even if an earlier one failed — a red build should not hide a
 # test failure you also need to know about. The one exception is a gate that
@@ -8,12 +8,11 @@
 # their containers up did not pass, since there is nothing for them to talk to.
 # The exit code is non-zero if any gate failed.
 #
-#   scripts/run-all-tests.sh              # everything
+#   scripts/run-all-tests.sh              # build and local merge checks
 #   scripts/run-all-tests.sh --skip-build # straight to the tests
 #   scripts/run-all-tests.sh --with-e2e   # add the dockerized e2e suite
 #   scripts/run-all-tests.sh --with-remote # add the remote-pane suite (real ssh)
-#   scripts/run-all-tests.sh --with-ignored # both of the above: every ignored test,
-#                                           # run by the gate that provides its fixtures
+#   scripts/run-all-tests.sh --with-ignored # both Docker suites
 #
 # Logs land in target/test-logs/<timestamp>/ — one file per gate, plus
 # summary.txt. The path is printed at the end.
@@ -30,11 +29,7 @@ for arg in "$@"; do
     --skip-build) skip_build=1 ;;
     --with-e2e) with_e2e=1 ;;
     --with-remote) with_remote=1 ;;
-    # Every ignored test in the tree belongs to one of these two suites, and both
-    # need fixtures — a container, an ssh keypair, a musl build — that only their
-    # own gate sets up. So "with ignored" means "run those gates", not
-    # `--include-ignored`: that spelling runs the same tests with no far machine
-    # to talk to, and multi-threaded besides, which both suites forbid.
+    # Other ignored tests need their own fixtures, including real desktop sessions.
     --with-ignored) with_e2e=1; with_remote=1 ;;
     -h|--help) awk 'NR>1 && /^#/ {sub(/^# ?/, ""); print; next} NR>1 {exit}' \
       "${BASH_SOURCE[0]}"; exit 0 ;;
@@ -50,18 +45,13 @@ summary="$log_dir/summary.txt"
 # naming a gate this one needs to have passed. See the loop below.
 gates=()
 [[ $skip_build -eq 0 ]] && gates+=("build	cargo x build")
-gates+=(
-  "test	cargo x test"
-  "integration-test	cargo x integration-test"
-  "format-check	cargo x format --check"
-  "xtask	cargo test -p xtask"
-)
-# Both docker suites split into a fixture gate and a test gate, so a container
-# that never came up is reported as that, rather than as every test failing.
-# `ci e2e --test` builds what it needs itself; all it is missing is the machine.
+gates+=("ci-check	cargo x ci check")
+# Prepare the mounted artifacts before starting the guest. A failed build
+# must not leave a test talking to a stale guest from an earlier run.
 [[ $with_e2e -eq 1 ]] && gates+=(
-  "e2e-up	docker compose up -d --wait"
-  "e2e	cargo x ci e2e --test	e2e-up"
+  "e2e-build	cargo x ci e2e --build"
+  "e2e-up	docker compose up -d --build --wait	e2e-build"
+  "e2e	cargo x ci e2e --test tests::e2e::	e2e-up"
 )
 [[ $with_remote -eq 1 ]] && gates+=(
   "remote-test-build	cargo x remote-test --build"
@@ -72,10 +62,9 @@ failed=()
 skipped=()
 printf 'Test run: %s\n\n' "$(date)" | tee "$summary"
 
-# Is $1 the name of a gate that already failed?
-gate_failed() {
+gate_unavailable() {
   local name
-  for name in ${failed[@]+"${failed[@]}"}; do
+  for name in ${failed[@]+"${failed[@]}"} ${skipped[@]+"${skipped[@]}"}; do
     [[ "$name" == "$1" ]] && return 0
   done
   return 1
@@ -85,13 +74,10 @@ for gate in "${gates[@]}"; do
   IFS=$'\t' read -r name command needs <<< "$gate"
   log="$log_dir/$name.log"
 
-  # A test gate whose fixture gate failed has nothing to run against. Running it
-  # anyway is worse than not: it reports a wall of test failures against whatever
-  # stale container happened to still be listening.
-  if [[ -n "${needs:-}" ]] && gate_failed "$needs"; then
+  if [[ -n "${needs:-}" ]] && gate_unavailable "$needs"; then
     skipped+=("$name")
     printf '=== %-18s SKIP (needs %s)\n' "$name" "$needs"
-    printf '    SKIP  %-18s       (prerequisite %s failed)\n' "$name" "$needs" >> "$summary"
+    printf '    SKIP  %-18s       (prerequisite %s unavailable)\n' "$name" "$needs" >> "$summary"
     continue
   fi
 
@@ -99,8 +85,9 @@ for gate in "${gates[@]}"; do
   start=$SECONDS
   # A real pipe rather than process substitution: tee is finished, and the log
   # fully flushed, before the grep below reads it back.
-  eval "$command" 2>&1 | tee "$log"
-  status=${PIPESTATUS[0]}
+  read -r -a argv <<< "$command"
+  "${argv[@]}" 2>&1 | tee "$log"
+  status=$?
   elapsed=$((SECONDS - start))
 
   if [[ $status -eq 0 ]]; then

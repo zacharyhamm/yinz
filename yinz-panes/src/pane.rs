@@ -249,8 +249,6 @@ pub trait PaneGeometry {
     fn bottom_boundary_y_coords(&self) -> usize {
         self.y() + self.rows()
     }
-    fn reduce_height(&mut self, percent: f64);
-    fn increase_height(&mut self, percent: f64);
     fn reduce_width(&mut self, percent: f64);
     fn increase_width(&mut self, percent: f64);
     fn push_down(&mut self, count: usize);
@@ -822,7 +820,7 @@ pub trait Pane: TiledGridPane {
         input_mode: InputMode,
     ) -> Result<Option<(Vec<CharacterChunk>, Option<String>)>>;
     fn render_terminal_title(
-        &mut self,
+        &self,
         input_mode: InputMode,
         session_name: Option<&SessionName>,
     ) -> String;
@@ -867,6 +865,8 @@ pub trait Pane: TiledGridPane {
     fn bottom_boundary_y_content_coords(&self) -> usize {
         self.get_content_y() + self.get_content_rows()
     }
+    /// Invalidate all cached rows and frames and schedule a repaint for every client.
+    /// A pane can be idle when a layout change exposes it.
     fn render_full_viewport(&mut self);
     fn relative_position(&self, position_on_screen: &Position) -> Position {
         position_on_screen.relative_to(self.get_content_y(), self.get_content_x())

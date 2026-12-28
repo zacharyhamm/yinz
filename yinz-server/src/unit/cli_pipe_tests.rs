@@ -1,6 +1,48 @@
 use super::*;
 
 #[test]
+fn a_disconnected_pipe_owner_can_be_removed_during_delivery() {
+    let state = Arc::new(RwLock::new(SessionState::new()));
+    let session = Arc::new(RwLock::new(None));
+    let (owner, other) = {
+        let mut state = state.write().unwrap();
+        let owner = state.new_client().unwrap();
+        let other = state.new_client().unwrap();
+        state.associate_pipe_with_client("owned".into(), owner);
+        state.associate_pipe_with_client("other".into(), other);
+        (owner, other)
+    };
+    let capture = crate::capturing_os::CapturingOs {
+        fail_client: Some(owner),
+        ..Default::default()
+    };
+    let mut os: Box<dyn ServerOsApi> = Box::new(capture.clone());
+    send_to_cli_pipe(
+        "owned".into(),
+        |pipe_name| {
+            // Catch a guard held across the send without waiting for a deadlock.
+            assert!(state.try_write().is_ok());
+            ServerToClientMsg::UnblockCliPipeInput { pipe_name }
+        },
+        &mut os,
+        &state,
+        &session,
+    )
+    .unwrap();
+    assert_eq!(state.read().unwrap().get_pipe("owned"), None);
+    assert_eq!(state.read().unwrap().get_pipe("other"), Some(other));
+    send_to_cli_pipe(
+        "owned".into(),
+        |_| panic!("a late reply to a departed client must be discarded"),
+        &mut os,
+        &state,
+        &session,
+    )
+    .unwrap();
+    assert!(capture.server_to_client_messages.lock().is_empty());
+}
+
+#[test]
 fn pipe_output_that_fits_in_a_frame_reaches_the_cli_unchanged() {
     assert_eq!(
         cli_pipe_reply("pipe".into(), "{\"ok\":true}\n".into()),

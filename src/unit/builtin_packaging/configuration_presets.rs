@@ -134,6 +134,26 @@ fn every_preset_parses_with_palette_agent_selection_and_notifications() {
         for config in [&config, &saved] {
             if locked {
                 assert_eq!(config.options.default_mode, Some(InputMode::Locked));
+                for mode in [InputMode::Normal, InputMode::Pane, InputMode::Scroll] {
+                    assert_eq!(
+                        config.keybinds.0[&mode][&key("Esc")],
+                        vec![switch(InputMode::Locked)]
+                    );
+                }
+                for (letter, arrow, direction) in [
+                    ("h", "Left", Direction::Left),
+                    ("l", "Right", Direction::Right),
+                ] {
+                    for chord in [letter, arrow] {
+                        assert_eq!(
+                            config.keybinds.0[&InputMode::Scroll][&key(&format!("Alt {chord}"))],
+                            vec![
+                                Action::MoveFocusOrTab { direction },
+                                switch(InputMode::Locked)
+                            ]
+                        );
+                    }
+                }
                 assert_eq!(
                     config.keybinds.0[&InputMode::Notifications][&key("Esc")],
                     vec![Action::SwitchToMode {
@@ -155,19 +175,28 @@ fn every_preset_parses_with_palette_agent_selection_and_notifications() {
                     vec![Action::ReturnFromNotification]
                 );
             }
+            let return_to_base = Action::SwitchToMode {
+                input_mode: if locked {
+                    InputMode::Locked
+                } else {
+                    InputMode::Normal
+                },
+            };
+            for (binding, action) in [
+                ("]", Action::FocusHostSession),
+                ("[", Action::FocusGuestSession),
+                ("f", Action::ToggleHostFullscreen),
+            ] {
+                assert_eq!(
+                    config.keybinds.0[&InputMode::Session][&key(binding)],
+                    vec![action, return_to_base.clone()],
+                    "session binding {binding}, locked={locked}"
+                );
+            }
             for binding in ["w", "p", "l"] {
                 assert_eq!(
                     config.keybinds.0[&InputMode::Session][&key(binding)],
-                    vec![
-                        Action::SwitchToMode {
-                            input_mode: if locked {
-                                InputMode::Locked
-                            } else {
-                                InputMode::Normal
-                            }
-                        },
-                        Action::ToggleCommandPalette
-                    ],
+                    vec![return_to_base.clone(), Action::ToggleCommandPalette],
                     "primary={primary:?}, secondary={secondary:?}, locked={locked}"
                 );
             }

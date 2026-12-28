@@ -184,10 +184,7 @@ fn terminal_id(pane: &PaneListEntry) -> TerminalId {
 /// The finder plugins that run in the session. They declare no pane, so no pane lists them.
 fn drivers(yinz: &TestSession) -> Vec<yinz_types::cli::PluginStatus> {
     let mut plugins = yinz_client::store_client::plugin_request(
-        &yinz_client::session_target::SessionTarget::local(
-            &yinz_integration_tests::test_env::paths(),
-            &yinz.session_name().into(),
-        ),
+        &yinz.session_target(),
         yinz_types::cli::PluginRequest {
             operation: yinz_types::cli::PluginOperation::List,
             target: None,

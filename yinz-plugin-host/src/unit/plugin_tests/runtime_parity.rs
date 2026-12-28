@@ -335,6 +335,34 @@ pub(super) fn normalize_run_persistence(commands: Vec<Value>, current: bool) -> 
 }
 
 #[test]
+fn recorded_timeline_keeps_the_subagent_identity_and_the_original_message() {
+    use serde_json::json;
+    let batch = |entry: Value| {
+        json!({"DataApply":{"namespace":"shared:yinz","mutations":[
+            {"Put":{"entity":"agent_run","uid":"one","values":[],"expect_rev":3}},
+            {"Put":{"entity":"agent_run_entry","uid":"one#1","values":entry}}
+        ]}})
+    };
+    for (event, legacy_text) in [
+        ("subagent:started", "Subagent worker-2:\nready"),
+        ("prompt", "ready"),
+    ] {
+        let legacy = batch(json!([
+            ["event_id", {"Text":event}], ["text", {"Text":legacy_text}]
+        ]));
+        let current = batch(json!([
+            ["event_id", {"Text":event}], ["text", {"Text":"ready"}],
+            ["worker_id", {"Text":"worker-2"}], ["conversation_turn_id", {"Text":"turn-4"}],
+            ["attribution_resolved", {"Integer":1}]
+        ]));
+        assert_eq!(
+            normalize_run_persistence(vec![current], true),
+            normalize_run_persistence(vec![legacy], false)
+        );
+    }
+}
+
+#[test]
 fn run_persistence_comparison_preserves_writes_and_requires_current_guards() {
     use serde_json::json;
     let first = json!({"Put":{"entity":"agent_run","uid":"one","values":[["payload",{"Text":"first"}]],"expect_rev":null}});
@@ -464,6 +492,47 @@ fn settings_normalization_only_changes_valid_settings_json_in_commands() {
     normalize_command_settings(&mut unrelated, true);
     assert_eq!(unrelated, expected);
 }
+#[test]
+fn recorded_launch_comparison_removes_only_the_appended_question_hook() {
+    use serde_json::json;
+    use yinz_types::agent::{claude_prompt_hook, CLAUDE_QUESTION_COMMAND};
+    let question = claude_prompt_hook(CLAUDE_QUESTION_COMMAND);
+    let custom = claude_prompt_hook("custom");
+    let normalized = |groups: Value, current| {
+        let settings = json!({"hooks":{"PermissionRequest":groups}});
+        let mut command = serde_json::to_value(yinz_types::command::CommandToRun {
+            path: "claude".into(),
+            args: vec!["--settings".into(), settings.to_string()],
+            ..Default::default()
+        })
+        .unwrap();
+        normalize_command_settings(&mut command, current);
+        let settings: Value = serde_json::from_str(command["args"][1].as_str().unwrap()).unwrap();
+        settings["hooks"]["PermissionRequest"].clone()
+    };
+    assert_eq!(normalized(json!([custom, question]), true), json!([custom]));
+    assert_eq!(
+        normalized(json!([question, custom]), true),
+        json!([question, custom])
+    );
+    assert_eq!(normalized(json!([question]), false), json!([question]));
+}
+
+#[test]
+fn recorded_agent_comparison_keeps_the_displayed_agent_and_checks_for_drift() {
+    use serde_json::json;
+    let pane = json!({"pane_id":2, "agent":{"kind":"claude"}});
+    let mut current = pane.clone();
+    current["provider_agent"] = current["agent"].clone();
+    let mut reply = json!([current, format!("{current}\n")]);
+    legacy_provider_agents(&mut reply);
+    assert_eq!(reply[0], pane);
+    let encoded = reply[1].as_str().unwrap().strip_suffix('\n').unwrap();
+    assert_eq!(serde_json::from_str::<Value>(encoded).unwrap(), pane);
+    current["provider_agent"]["kind"] = json!("codex");
+    assert!(std::panic::catch_unwind(move || legacy_provider_agents(&mut current)).is_err());
+}
+
 // Retained recordings predate OSC display overlays. Their provider and display
 // records must still agree; dedicated OSC tests cover their intentional divergence.
 pub(crate) fn legacy_provider_agents(value: &mut Value) {

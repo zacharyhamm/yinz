@@ -9,12 +9,7 @@ fn parse(args: &[&str]) -> Result<CliArgs, clap::Error> {
         .chain(args.iter().copied())
         .map(str::to_owned)
         .collect();
-    std::thread::Builder::new()
-        .stack_size(32 * 1024 * 1024)
-        .spawn(move || CliArgs::try_parse_from(args))
-        .unwrap()
-        .join()
-        .unwrap()
+    crate::with_cli_stack(move || CliArgs::try_parse_from(args))
 }
 
 #[test]

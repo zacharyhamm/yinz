@@ -35,7 +35,9 @@ fn input_typed_while_the_session_starts_reaches_the_first_shell() {
     let mut yinz = start_yinz();
     yinz.send_stdin(b"make test\r");
     let terminal = yinz.expect_pty_spawn();
-    terminal.wait_for_stdin("what was typed at launch", |stdin| stdin == b"make test\r");
+    let typed =
+        terminal.wait_for_stdin("the Enter typed at launch", |stdin| stdin.contains(&b'\r'));
+    assert_eq!(typed, b"make test\r");
     yinz.quit();
 }
 

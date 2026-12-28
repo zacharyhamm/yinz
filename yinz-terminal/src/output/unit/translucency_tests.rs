@@ -673,6 +673,22 @@ fn serialization_preserves_all_bold_and_dim_transitions() {
 }
 
 #[test]
+fn translucent_text_shares_one_style_allocation_per_uniform_run() {
+    // The solid lettering uses the resolved style. The background text also
+    // goes through blending. Neither pass should allocate once per cell.
+    for (overlay, expected) in [("FGTXT", "FGTXT"), ("     ", "BGTXT")] {
+        let chunks = compose(75, chunk("BGTXT", 0), chunk(overlay, 0));
+        assert_eq!(text(&chunks), expected);
+        let mut cells = chunks.iter().flat_map(|chunk| &chunk.terminal_characters);
+        let first = cells.next().unwrap();
+        assert!(
+            cells.all(|cell| cell.styles.ptr_eq(&first.styles)),
+            "{overlay:?}"
+        );
+    }
+}
+
+#[test]
 fn shared_styles_keep_selection_boundaries_after_wide_and_combining_characters() {
     use crate::panes::terminal_character::RESET_STYLES;
     use yinz_types::position::Position;

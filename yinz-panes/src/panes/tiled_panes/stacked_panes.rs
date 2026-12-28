@@ -253,6 +253,11 @@ impl<'a, G: PaneGeometry + ?Sized> StackedPanes<'a, G> {
             .map(|(pid, _p)| *pid)
     }
     pub fn position_and_size_of_stack(&self, id: &PaneId) -> Option<PaneGeom> {
+        self.stack_geometry(id).map(|(geom, _)| geom)
+    }
+
+    /// The whole stack and the minimum number of rows it needs, one per member.
+    pub(super) fn stack_geometry(&self, id: &PaneId) -> Option<(PaneGeom, usize)> {
         let all_stacked_pane_positions = self.positions_in_stack(id).ok()?;
         let (_, first_pane_in_stack) = all_stacked_pane_positions.first()?;
         let (_, last_pane_in_stack) = all_stacked_pane_positions.last()?;
@@ -268,7 +273,7 @@ impl<'a, G: PaneGeometry + ?Sized> StackedPanes<'a, G> {
             Err(_) => Dimension::fixed(full_stack_height),
         };
         rows.set_inner(full_stack_height);
-        Some(PaneGeom {
+        let geom = PaneGeom {
             y: first_pane_in_stack.y,
             x: first_pane_in_stack.x,
             cols: first_pane_in_stack.cols,
@@ -276,39 +281,8 @@ impl<'a, G: PaneGeometry + ?Sized> StackedPanes<'a, G> {
             stacked: None, // important because otherwise the minimum stack size will not be
             // respected
             ..Default::default()
-        })
-    }
-    pub fn increase_stack_height(&mut self, id: &PaneId, percent: f64) -> Result<()> {
-        let err_context = || "Failed to increase_stack_height".to_string();
-        let all_stacked_pane_positions = self.positions_in_stack(id).with_context(err_context)?;
-        let position_of_flexible_pane = self
-            .position_of_flexible_pane(&all_stacked_pane_positions)
-            .with_context(err_context)?;
-        let (flexible_pane_id, _flexible_pane) = all_stacked_pane_positions
-            .get(position_of_flexible_pane)
-            .with_context(err_context)?;
-        self.panes
-            .borrow_mut()
-            .get_mut(flexible_pane_id)
-            .with_context(err_context)?
-            .increase_height(percent);
-        Ok(())
-    }
-    pub fn reduce_stack_height(&mut self, id: &PaneId, percent: f64) -> Result<()> {
-        let err_context = || "Failed to increase_stack_height".to_string();
-        let all_stacked_pane_positions = self.positions_in_stack(id).with_context(err_context)?;
-        let position_of_flexible_pane = self
-            .position_of_flexible_pane(&all_stacked_pane_positions)
-            .with_context(err_context)?;
-        let (flexible_pane_id, _flexible_pane) = all_stacked_pane_positions
-            .get(position_of_flexible_pane)
-            .with_context(err_context)?;
-        self.panes
-            .borrow_mut()
-            .get_mut(flexible_pane_id)
-            .with_context(err_context)?
-            .reduce_height(percent);
-        Ok(())
+        };
+        Some((geom, all_stacked_pane_positions.len()))
     }
     pub fn min_stack_height(&mut self, id: &PaneId) -> Result<usize> {
         let err_context = || "Failed to increase_stack_height".to_string();
@@ -352,8 +326,12 @@ impl<'a, G: PaneGeometry + ?Sized> StackedPanes<'a, G> {
             }
             Ok(())
         };
-        let new_rows_for_flexible_pane =
-            new_rows.saturating_sub(all_stacked_pane_positions.len()) + 1;
+        // Refuse before moving any title. The expanded pane must keep
+        // at least one row even when a terminal shrinks below its minimum.
+        let new_rows_for_flexible_pane = new_rows
+            .checked_sub(all_stacked_pane_positions.len())
+            .context("fewer rows than stack members")?
+            + 1;
         let mut new_flexible_pane_geom = new_full_stack_geom;
         new_flexible_pane_geom.stacked = flexible_pane.stacked;
         new_flexible_pane_geom.logical_position = flexible_pane.logical_position;

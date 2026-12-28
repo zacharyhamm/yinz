@@ -845,14 +845,7 @@ fn override_pane_updates_override_only() {
 fn no_room_for_all_spans() {
     let f = fixture("no_room_for_all_spans");
     let run = f.run();
-    match &run.outcome {
-        Outcome::OtherErr(msg) => assert!(
-            msg.contains("Ran out of room for spans"),
-            "unexpected error: {}",
-            msg
-        ),
-        other => panic!("expected OtherErr, got {:?}", other),
-    }
+    assert_eq!(run.outcome, Outcome::LayoutRejected);
     assert_no_mutation(&run, &f.specs, f.name);
 }
 
@@ -1035,7 +1028,7 @@ fn valid_layouts_still_partition_the_screen_after_resize(tc: hegel::TestCase) {
 ///
 /// Two narrowings, both harness limitations rather than contract restrictions:
 /// * `stacked: None` - the stacked path in `PaneResizer::apply_spans` goes through `StackedPanes`,
-///   which calls `Pane` methods `MockPane` leaves as `unimplemented!()`.
+///   which calls `Pane` methods that the test double does not support.
 /// * `geom_override: None` - `assert_cross_axis_untouched`/`assert_constraints_preserved` compare
 ///   the snapshot's `current_geom` against `spec.geom()`, which is only the same thing when there
 ///   is no override.

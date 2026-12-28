@@ -436,12 +436,11 @@ pub(super) fn update_background_plugin_subscriptions(
         .core
         .background_plugin_subscriptions
         .get(&(plugin_id, client_id));
-    let needs_state = [EventType::PaneUpdate, EventType::TabUpdate]
-        .iter()
-        .any(|event| {
-            subscriptions.contains(event)
-                && previous.is_none_or(|previous| !previous.contains(event))
-        });
+    let added = |event| {
+        subscriptions.contains(&event) && previous.is_none_or(|previous| !previous.contains(&event))
+    };
+    let needs_state = added(EventType::PaneUpdate) || added(EventType::TabUpdate);
+    let needs_mode = added(EventType::ModeUpdate);
     if subscriptions.is_empty() {
         screen
             .core
@@ -453,8 +452,16 @@ pub(super) fn update_background_plugin_subscriptions(
             .background_plugin_subscriptions
             .insert((plugin_id, client_id), subscriptions);
     }
-    // The plugin may subscribe after startup's last layout report. Give it
-    // the current panes and tabs even when the session is otherwise quiet.
+    // Registration may follow the last startup report in an otherwise quiet session.
+    // Mode changes are client-specific. Only the new subscriber needs this one.
+    if needs_mode {
+        let mode = screen
+            .core
+            .mode_info
+            .get(&client_id)
+            .unwrap_or(&screen.core.default_mode_info);
+        screen.send_background_modes(client_id, mode, [plugin_id])?;
+    }
     if needs_state {
         screen.log_and_report_session_state()?;
     }

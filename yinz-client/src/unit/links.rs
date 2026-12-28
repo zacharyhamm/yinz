@@ -66,3 +66,14 @@ fn the_windows_opener_keeps_characters_outside_the_basic_plane() {
 fn the_windows_opener_refuses_a_link_with_an_embedded_nul() {
     assert!(shell_execute_args("https://example.com/\0calc.exe").is_err());
 }
+
+#[cfg(unix)]
+#[test]
+fn the_link_opener_reports_startup_success_and_failure() {
+    let uri = "https://example.com/";
+    super::launch::launch("/usr/bin/true", uri).unwrap();
+    let absent = tempfile::tempdir().unwrap();
+    let path = absent.path().join("no-such-opener");
+    let error = super::launch::launch(path.to_str().unwrap(), uri).unwrap_err();
+    assert!(error.contains("no-such-opener"), "{error}");
+}

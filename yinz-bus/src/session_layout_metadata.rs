@@ -87,35 +87,12 @@ impl SessionLayoutMetadata {
         }
     }
     pub fn update_default_shell(&mut self, default_shell: PathBuf) {
-        if self.default_shell.is_none() {
-            self.default_shell = Some(default_shell);
-        }
-        for tab in self.tabs.iter_mut() {
-            for tiled_pane in tab.tiled_panes.iter_mut() {
-                if let Some(Run::Command(run_command)) = tiled_pane.run.as_mut()
-                    && !run_command.target.is_bubblewrap()
-                    && run_command.resume_agent.is_none()
-                    && Self::is_default_shell(
-                        self.default_shell.as_ref(),
-                        &run_command.command.display().to_string(),
-                        &run_command.args,
-                    )
-                {
-                    tiled_pane.run = None;
-                }
-            }
-            for floating_pane in tab.floating_panes.iter_mut() {
-                if let Some(Run::Command(run_command)) = floating_pane.run.as_mut()
-                    && !run_command.target.is_bubblewrap()
-                    && run_command.resume_agent.is_none()
-                    && Self::is_default_shell(
-                        self.default_shell.as_ref(),
-                        &run_command.command.display().to_string(),
-                        &run_command.args,
-                    )
-                {
-                    floating_pane.run = None;
-                }
+        let shell = self.default_shell.get_or_insert(default_shell).as_path();
+        for pane in self.tabs.iter_mut().flat_map(TabLayoutMetadata::panes_mut) {
+            if let Some(Run::Command(command)) = &pane.run
+                && Self::is_default_shell(Some(shell), command)
+            {
+                pane.run = None;
             }
         }
     }
@@ -163,111 +140,41 @@ impl SessionLayoutMetadata {
         }
         clients_metadata
     }
+    fn panes(&self) -> impl Iterator<Item = &PaneLayoutMetadata> {
+        self.tabs.iter().flat_map(TabLayoutMetadata::panes)
+    }
+
     pub fn is_dirty(&self) -> bool {
-        // here we check to see if the serialized layout would be different than the base one, and
-        // thus is "dirty". A layout is considered dirty if one of the following is true:
-        // 1. The current number of panes is different than the number of panes in the base layout
-        //    (meaning a pane was opened or closed)
-        // 2. A pane carries shared metadata
-        // 3. One or more terminal panes are running a command that is not the default shell
-        let base_layout_pane_count = self.default_layout.pane_count();
-        let current_pane_count = self.pane_count();
-        if current_pane_count != base_layout_pane_count {
+        let pane_count = self.panes().filter(|pane| !pane.is_transient_ui()).count();
+        if pane_count != self.default_layout.pane_count() {
             return true;
         }
-        for tab in &self.tabs {
-            if tab
-                .tiled_panes
-                .iter()
-                .chain(&tab.floating_panes)
-                .any(|pane| {
-                    !pane.metadata.is_empty()
-                        || pane.pane_tabs.as_ref().is_some_and(|group| {
-                            group.tabs.iter().any(|slot| !slot.metadata.is_empty())
-                        })
-                })
-            {
-                return true;
-            }
-            for tiled_pane in &tab.tiled_panes {
-                match tiled_pane.run.as_ref() {
-                    Some(Run::Command(run_command)) => {
-                        if run_command.resume_agent.is_some()
-                            || !Self::is_default_shell(
-                                self.default_shell.as_ref(),
-                                &run_command.command.display().to_string(),
-                                &run_command.args,
-                            )
-                        {
-                            return true;
-                        }
+        self.panes().any(|pane| {
+            !pane.metadata.is_empty()
+                || pane
+                    .pane_tabs
+                    .as_ref()
+                    .is_some_and(|group| group.tabs.iter().any(|slot| !slot.metadata.is_empty()))
+                || match &pane.run {
+                    Some(Run::Command(command)) => {
+                        !Self::is_default_shell(self.default_shell.as_deref(), command)
                     },
-                    Some(Run::EditFile(_, _, _)) => return true,
-                    _ => {},
+                    Some(Run::EditFile(..)) => true,
+                    _ => false,
                 }
-            }
-            for floating_pane in &tab.floating_panes {
-                match floating_pane.run.as_ref() {
-                    Some(Run::Command(run_command)) => {
-                        if run_command.resume_agent.is_some()
-                            || !Self::is_default_shell(
-                                self.default_shell.as_ref(),
-                                &run_command.command.display().to_string(),
-                                &run_command.args,
-                            )
-                        {
-                            return true;
-                        }
-                    },
-                    Some(Run::EditFile(_, _, _)) => return true,
-                    _ => {},
-                }
-            }
-        }
-        false
+        })
     }
-    fn pane_count(&self) -> usize {
-        let mut pane_count = 0;
-        for tab in &self.tabs {
-            for tiled_pane in &tab.tiled_panes {
-                if !self.should_exclude_from_count(tiled_pane) {
-                    pane_count += 1;
-                }
-            }
-            for floating_pane in &tab.floating_panes {
-                if !self.should_exclude_from_count(floating_pane) {
-                    pane_count += 1;
-                }
-            }
-        }
-        pane_count
+
+    // The host can see a launcher or wrapper. Replacing the command with that
+    // process, a local shell or an editor would lose the target or resume data.
+    fn preserve_command(command: &RunCommand) -> bool {
+        !command.target.is_local() || command.resume_agent.is_some()
     }
-    fn should_exclude_from_count(&self, pane: &PaneLayoutMetadata) -> bool {
-        if let Some(Run::Plugin(run_plugin)) = &pane.run {
-            let location_string = run_plugin.location_string();
-            if location_string == "yinz:session-manager" {
-                return true;
-            }
-            if location_string == "yinz:plugin-manager" {
-                return true;
-            }
-            if location_string == "yinz:configuration-manager" {
-                return true;
-            }
-        }
-        false
-    }
-    fn is_default_shell(
-        default_shell: Option<&PathBuf>,
-        command_name: &str,
-        args: &[String],
-    ) -> bool {
-        default_shell
-            .as_ref()
-            .map(|c| c.display().to_string())
-            .as_deref()
-            == Some(command_name)
-            && args.is_empty()
+
+    fn is_default_shell(default_shell: Option<&Path>, command: &RunCommand) -> bool {
+        !Self::preserve_command(command)
+            && default_shell == Some(command.command.as_path())
+            && command.args.is_empty()
     }
 }
 
@@ -310,36 +217,20 @@ impl SessionLayoutMetadata {
         }
     }
     pub fn all_terminal_ids(&self) -> Vec<TerminalId> {
-        let mut terminal_ids = vec![];
-        for tab in &self.tabs {
-            for pane_layout_metadata in &tab.tiled_panes {
-                if let PaneId::Terminal(id) = pane_layout_metadata.id {
-                    terminal_ids.push(id);
-                }
-            }
-            for pane_layout_metadata in &tab.floating_panes {
-                if let PaneId::Terminal(id) = pane_layout_metadata.id {
-                    terminal_ids.push(id);
-                }
-            }
-        }
-        terminal_ids
+        self.panes()
+            .filter_map(|pane| match pane.id {
+                PaneId::Terminal(id) => Some(id),
+                PaneId::Plugin(_) => None,
+            })
+            .collect()
     }
     pub fn all_plugin_ids(&self) -> Vec<PluginId> {
-        let mut plugin_ids = vec![];
-        for tab in &self.tabs {
-            for pane_layout_metadata in &tab.tiled_panes {
-                if let PaneId::Plugin(id) = pane_layout_metadata.id {
-                    plugin_ids.push(id);
-                }
-            }
-            for pane_layout_metadata in &tab.floating_panes {
-                if let PaneId::Plugin(id) = pane_layout_metadata.id {
-                    plugin_ids.push(id);
-                }
-            }
-        }
-        plugin_ids
+        self.panes()
+            .filter_map(|pane| match pane.id {
+                PaneId::Plugin(id) => Some(id),
+                PaneId::Terminal(_) => None,
+            })
+            .collect()
     }
     pub fn remove_plugin_from_layout(&mut self, plugin_id_to_remove: PluginId) {
         for tab in &mut self.tabs {
@@ -366,61 +257,46 @@ impl SessionLayoutMetadata {
         &mut self,
         mut terminal_ids_to_commands: HashMap<TerminalId, Vec<String>>,
     ) {
-        let mut update_cmd_in_pane_metadata = |pane_layout_metadata: &mut PaneLayoutMetadata| {
-            // Process discovery sees the host launcher, not the command to resurrect.
-            if matches!(&pane_layout_metadata.run, Some(Run::Command(command)) if command.target.is_bubblewrap() || command.resume_agent.is_some())
-            {
-                return;
+        for pane in self.tabs.iter_mut().flat_map(TabLayoutMetadata::panes_mut) {
+            if matches!(&pane.run, Some(Run::Command(command)) if Self::preserve_command(command)) {
+                continue;
             }
-            if let PaneId::Terminal(id) = pane_layout_metadata.id
+            if let PaneId::Terminal(id) = pane.id
                 && let Some(command) = terminal_ids_to_commands.remove(&id)
             {
-                let mut command_line = command.iter();
-                if let Some(command_name) = command_line.next() {
-                    let args: Vec<String> = command_line.map(|c| c.to_owned()).collect();
-                    if Self::is_default_shell(self.default_shell.as_ref(), command_name, &args) {
-                        pane_layout_metadata.run = None;
-                    } else {
-                        let mut run_command = RunCommand::new(PathBuf::from(command_name));
-                        run_command.args = args;
-                        pane_layout_metadata.run = Some(Run::Command(run_command));
-                    }
+                let mut command_line = command.into_iter();
+                if let Some(name) = command_line.next() {
+                    let mut run = RunCommand::new(PathBuf::from(name));
+                    run.args = command_line.collect();
+                    pane.run = (!Self::is_default_shell(self.default_shell.as_deref(), &run))
+                        .then_some(Run::Command(run));
                 }
-            }
-        };
-        for tab in self.tabs.iter_mut() {
-            for pane_layout_metadata in tab.tiled_panes.iter_mut() {
-                update_cmd_in_pane_metadata(pane_layout_metadata);
-            }
-            for pane_layout_metadata in tab.floating_panes.iter_mut() {
-                update_cmd_in_pane_metadata(pane_layout_metadata);
             }
         }
     }
     pub fn update_terminal_cwds(&mut self, mut terminal_ids_to_cwds: HashMap<TerminalId, PathBuf>) {
-        if let Some(common_path_between_cwds) =
+        // A global cwd in KDL also prefixes SSH panes. Local process discovery
+        // has no directory for those panes, so keep local paths on their panes.
+        let has_remote = self.panes().any(
+            |pane| matches!(&pane.run, Some(Run::Command(command)) if command.target.is_remote()),
+        );
+        self.global_cwd = if has_remote {
+            None
+        } else {
             common_path_all(terminal_ids_to_cwds.values().map(|p| p.as_path()))
-        {
+        };
+        if let Some(common_path_between_cwds) = &self.global_cwd {
             terminal_ids_to_cwds.values_mut().for_each(|p| {
-                if let Ok(stripped) = p.strip_prefix(&common_path_between_cwds) {
+                if let Ok(stripped) = p.strip_prefix(common_path_between_cwds) {
                     *p = PathBuf::from(stripped)
                 }
             });
-            self.global_cwd = Some(common_path_between_cwds);
         }
-        let mut update_cwd_in_pane_metadata = |pane_layout_metadata: &mut PaneLayoutMetadata| {
-            if let PaneId::Terminal(id) = pane_layout_metadata.id
+        for pane in self.tabs.iter_mut().flat_map(TabLayoutMetadata::panes_mut) {
+            if let PaneId::Terminal(id) = pane.id
                 && let Some(cwd) = terminal_ids_to_cwds.remove(&id)
             {
-                pane_layout_metadata.cwd = Some(cwd);
-            }
-        };
-        for tab in self.tabs.iter_mut() {
-            for pane_layout_metadata in tab.tiled_panes.iter_mut() {
-                update_cwd_in_pane_metadata(pane_layout_metadata);
-            }
-            for pane_layout_metadata in tab.floating_panes.iter_mut() {
-                update_cwd_in_pane_metadata(pane_layout_metadata);
+                pane.cwd = Some(cwd);
             }
         }
     }
@@ -428,32 +304,17 @@ impl SessionLayoutMetadata {
         &mut self,
         mut plugin_ids_to_run_plugins: HashMap<PluginId, RunPlugin>,
     ) {
-        let mut update_cmd_in_pane_metadata = |pane_layout_metadata: &mut PaneLayoutMetadata| {
-            if let PaneId::Plugin(id) = pane_layout_metadata.id
-                && !pane_layout_metadata.projected
+        for pane in self.tabs.iter_mut().flat_map(TabLayoutMetadata::panes_mut) {
+            if let PaneId::Plugin(id) = pane.id
+                && !pane.projected
                 && let Some(run_plugin) = plugin_ids_to_run_plugins.remove(&id)
             {
-                pane_layout_metadata.run =
-                    Some(Run::Plugin(RunPluginOrAlias::RunPlugin(run_plugin)));
-            }
-        };
-        for tab in self.tabs.iter_mut() {
-            for pane_layout_metadata in tab.tiled_panes.iter_mut() {
-                update_cmd_in_pane_metadata(pane_layout_metadata);
-            }
-            for pane_layout_metadata in tab.floating_panes.iter_mut() {
-                update_cmd_in_pane_metadata(pane_layout_metadata);
+                pane.run = Some(Run::Plugin(RunPluginOrAlias::RunPlugin(run_plugin)));
             }
         }
     }
     pub fn update_default_editor(&mut self, default_editor: &Option<PathBuf>) {
-        let default_editor = default_editor.clone().unwrap_or_else(|| {
-            PathBuf::from(
-                std::env::var("EDITOR")
-                    .unwrap_or_else(|_| std::env::var("VISUAL").unwrap_or_else(|_| "vi".into())),
-            )
-        });
-        self.default_editor = Some(default_editor);
+        self.default_editor = Some(crate::pty::default_editor_command(default_editor.clone()));
     }
     pub fn detect_editor_panes(&mut self) {
         let default_editor = match &self.default_editor {
@@ -477,7 +338,7 @@ impl SessionLayoutMetadata {
 
         let upgrade_pane = |pane: &mut PaneLayoutMetadata| {
             if let Some(Run::Command(run_command)) = &pane.run {
-                if run_command.target.is_bubblewrap() {
+                if Self::preserve_command(run_command) {
                     return;
                 }
                 let command_binary_name = run_command
@@ -546,14 +407,10 @@ impl SessionLayoutMetadata {
             }
         };
 
-        for tab in self.tabs.iter_mut() {
-            for pane in tab.tiled_panes.iter_mut() {
-                upgrade_pane(pane);
-            }
-            for pane in tab.floating_panes.iter_mut() {
-                upgrade_pane(pane);
-            }
-        }
+        self.tabs
+            .iter_mut()
+            .flat_map(TabLayoutMetadata::panes_mut)
+            .for_each(upgrade_pane);
     }
     pub fn update_plugin_aliases_in_default_layout(&mut self, plugin_aliases: &PluginAliases) {
         self.default_layout
@@ -620,19 +477,19 @@ impl From<TabLayoutMetadata> for TabLayoutManifest {
 }
 
 impl TabLayoutMetadata {
+    fn panes(&self) -> impl Iterator<Item = &PaneLayoutMetadata> {
+        self.tiled_panes.iter().chain(&self.floating_panes)
+    }
+
+    fn panes_mut(&mut self) -> impl Iterator<Item = &mut PaneLayoutMetadata> {
+        self.tiled_panes.iter_mut().chain(&mut self.floating_panes)
+    }
+
     fn to_tab_metadata(&self) -> TabMetadata {
-        let mut panes = Vec::new();
-
-        // Extract pane metadata from tiled panes
-        for pane in &self.tiled_panes {
-            panes.push(pane.to_pane_metadata());
-        }
-
-        // Extract pane metadata from floating panes
-        for pane in &self.floating_panes {
-            panes.push(pane.to_pane_metadata());
-        }
-
+        let panes = self
+            .panes()
+            .map(PaneLayoutMetadata::to_pane_metadata)
+            .collect();
         TabMetadata {
             panes,
             name: self.name.clone(),
@@ -692,6 +549,16 @@ pub struct PaneLayoutMetadata {
 }
 
 impl PaneLayoutMetadata {
+    fn is_transient_ui(&self) -> bool {
+        if let Some(Run::Plugin(plugin)) = &self.run {
+            return matches!(
+                plugin.location_string().as_str(),
+                "yinz:session-manager" | "yinz:plugin-manager" | "yinz:configuration-manager"
+            );
+        }
+        false
+    }
+
     // Keep the source ID for extraction, but never refresh this run from the source guest.
     pub fn project_plugin(&mut self, plugin: RunPluginOrAlias) {
         self.projected = true;

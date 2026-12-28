@@ -395,6 +395,35 @@ fn undoing_a_rename_hands_the_tab_back_to_its_project() {
     assert_eq!(name_of(&screen, TabId::new(0)), "agent");
 }
 
+#[test]
+fn tab_and_pane_renames_edit_unicode_characters() {
+    let client_id = crate::ClientId::new(1);
+    let tab_id = TabId::new(0);
+    let mut screen = create_new_screen(Size { cols: 80, rows: 20 }, true, true);
+    new_tab(&mut screen, 1, tab_id);
+
+    // A byte-level control filter would discard valid continuation bytes in 東京.
+    let keys = ["\0", "café 東京", "\u{8}", "海", "🙂", "\u{7f}"];
+    enter_mode(&mut screen, InputMode::RenameTab);
+    type_in_rename_mode(&mut screen, &keys);
+    enter_mode(&mut screen, InputMode::Normal);
+    assert_eq!(name_of(&screen, tab_id), "café 東海");
+
+    enter_mode(&mut screen, InputMode::RenamePane);
+    let tab = screen.get_tab_by_id_mut(tab_id).expect("created tab");
+    for key in keys {
+        tab.update_active_pane_name(key.as_bytes().to_vec(), client_id)
+            .expect("edit pane name");
+    }
+    enter_mode(&mut screen, InputMode::Normal);
+    let title = screen
+        .with_pane(PaneId::Terminal(crate::TerminalId::new(1)), |pane| {
+            pane.custom_title()
+        })
+        .expect("created pane");
+    assert_eq!(title.as_deref(), Some("café 東海"));
+}
+
 /// A key or `UpdateTabName` carrying bytes that are not UTF-8 (a Latin-1 terminal, a stray
 /// high byte) used to fail `update_active_tab_name`, and the `?` chain up to
 /// `screen_thread_main` ended the session. The bytes are decoded lossily instead.

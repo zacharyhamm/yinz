@@ -84,7 +84,7 @@ pub(crate) fn run_question_hook(
 pub(crate) fn run_permission_hook(
     sockets: &Path,
     reference: &str,
-    identity: (u32, u64),
+    owner: impl FnOnce() -> (u32, u64),
     registry: PathBuf,
     tool: &str,
     input: Value,
@@ -105,7 +105,7 @@ pub(crate) fn run_permission_hook(
         raw,
         || {
             Some((
-                identity,
+                owner(),
                 ClaudeStatusObservation {
                     path: registry,
                     after_ms: 0,
@@ -870,13 +870,18 @@ fn claude_early_interruption_uses_the_registry_without_a_transcript_boundary() {
     );
 }
 
+// Move through each registry state only after the observer read the previous
+// one. A delayed writer could run before the first poll or after its deadline.
 thread_local! {
-    static IDLE_AFTER_BUSY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static REGISTRY_UPDATES: std::cell::Cell<&'static [(&'static str, &'static str)]> =
+        const { std::cell::Cell::new(&[]) };
 }
 
-pub(super) fn after_busy_sample(path: &Path) {
-    if IDLE_AFTER_BUSY.take() {
-        std::fs::write(path, registry("idle", now_ms())).unwrap();
+pub(super) fn advance_registry(path: &Path, sampled: Option<&str>) {
+    if let Some((&(expected, next), rest)) = REGISTRY_UPDATES.get().split_first() {
+        assert_eq!(sampled, Some(expected));
+        std::fs::write(path, registry(next, now_ms())).unwrap();
+        REGISTRY_UPDATES.set(rest);
     }
 }
 
@@ -949,9 +954,9 @@ fn a_transcript_ended_turn_reports_registry_background_work() {
         after_ms: now_ms(),
     });
     std::fs::write(&status_path, registry("busy", now_ms())).unwrap();
-    // Rewrite between polls so neither a partial record nor a late writer can win the race.
-    IDLE_AFTER_BUSY.set(true);
+    REGISTRY_UPDATES.set(&[("busy", "idle")]);
     assert_eq!(background(&observation), Some(false));
+    assert!(REGISTRY_UPDATES.get().is_empty());
 }
 
 #[test]
@@ -968,24 +973,14 @@ fn background_watch_reports_idle_for_the_turn_once_the_registry_is_idle() {
     observation.hook.envelope.hook_event_name = "UserPromptSubmit".into();
     observation.hook.prompt_mut().prompt = HookField::Set("review".into());
     std::fs::write(&status_path, registry("shell", now_ms())).unwrap();
-    let writer = {
-        let status_path = status_path.clone();
-        std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(300));
-            std::fs::write(&status_path, registry("busy", now_ms())).unwrap();
-            std::thread::sleep(Duration::from_millis(300));
-            std::fs::write(&status_path, registry("idle", now_ms())).unwrap();
-        })
-    };
-    let watching = Instant::now();
+    REGISTRY_UPDATES.set(&[("shell", "busy"), ("busy", "idle")]);
     let mut reports = vec![];
     watch_background(&observation, |hook| {
         reports.push(hook.clone());
         Ok(())
     })
     .unwrap();
-    writer.join().unwrap();
-    assert!(watching.elapsed() >= Duration::from_millis(600));
+    assert!(REGISTRY_UPDATES.get().is_empty());
     assert_eq!(reports.len(), 1);
     assert_eq!(
         reports[0].hook_event_name(),
@@ -2894,6 +2889,56 @@ fn restored_claude_poll_loads_only_the_observed_process() {
     );
     assert_eq!(start_token(system.process(pid).unwrap()), Some(started));
     assert!(restored_observation(u32::MAX).is_none());
+}
+
+thread_local! {
+    pub(super) static CUTOFF_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static REGISTRY_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[test]
+fn restored_observer_reads_one_cutoff_per_process_and_one_record_per_poll() {
+    use yinz_types::agent::AgentState;
+    let directory = tempfile::tempdir().unwrap();
+    let executable = directory.path().join("claude");
+    yinz_test_support::copy_executable(std::path::Path::new("/bin/sleep"), &executable);
+    let child = RestoredClaudeChild(
+        Command::new(&executable)
+            .arg("60")
+            .env_clear()
+            .env("CLAUDE_CONFIG_DIR", directory.path())
+            .spawn()
+            .unwrap(),
+    );
+    let pid = child.0.id();
+    let sessions = directory.path().join("sessions");
+    std::fs::create_dir(&sessions).unwrap();
+    let file = sessions.join(format!("{pid}.json"));
+    let publish = |status: &str| {
+        std::fs::write(
+            &file,
+            json!({
+                "pid": pid, "sessionId": "conversation", "kind": "interactive",
+                "statusUpdatedAt": u64::MAX, "status": status, "waitingFor": "permission prompt"
+            })
+            .to_string(),
+        )
+        .unwrap();
+    };
+    CUTOFF_READS.set(0);
+    REGISTRY_READS.set(0);
+    publish("waiting");
+    let sample = std::cell::Cell::new(0);
+    observe_restored(pid, "conversation", |state| {
+        let tick = sample.get();
+        sample.set(tick + 1);
+        assert_eq!(state, Some([AgentState::Waiting, AgentState::Idle][tick]));
+        publish("idle");
+        tick == 0
+    });
+    assert_eq!(sample.get(), 2);
+    assert_eq!(CUTOFF_READS.get(), 1);
+    assert_eq!(REGISTRY_READS.get(), 2);
 }
 
 #[test]

@@ -221,6 +221,15 @@ fn pending_tab_retains_two_arrivals_and_replays_their_output() {
                 None,
             )
             .unwrap();
+            let mut bounds: Vec<_> = tab
+                .get_tiled_panes()
+                .map(|(_, pane)| {
+                    let g = pane.position_and_size();
+                    (g.x, g.y, g.cols.as_usize(), g.rows.as_usize())
+                })
+                .collect();
+            bounds.sort_unstable();
+            assert_eq!(bounds, [(0, 0, 121, 10), (0, 10, 121, 10)]);
         } else {
             tab.finish_pending_layout();
             assert_eq!(format!("{:?}", tab.swap_layouts), swap_state);

@@ -18,6 +18,25 @@ fn base(config: &Config, name: &str) -> Option<yinz_types::data::PaletteColor> {
         .map(|theme| theme.palette.text_unselected.base)
 }
 
+#[test]
+fn serializing_selected_themes_filters_in_place_before_copying() {
+    let mut config = Config::default();
+    config.themes.insert("keep".into(), theme(true, 1));
+    config.themes.insert("omit".into(), theme(false, 2));
+    let themes = &config.themes;
+    let output = themes
+        .to_kdl_where(|name, value| {
+            let (key, original) = themes.inner().get_key_value(name).unwrap();
+            assert!(std::ptr::eq(name, key.as_str()));
+            assert!(std::ptr::eq(value, original));
+            name == "keep"
+        })
+        .unwrap();
+    let entries = output.children().unwrap().nodes();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].name().value(), "keep");
+}
+
 /// An in-place update hands the replacement server its configuration as KDL, which leaves out
 /// file-sourced themes; re-attaching must restore them beneath nothing the config itself defines.
 #[test]
@@ -149,7 +168,7 @@ fn checked_native_first_client_uses_resolved_layout() {
         load_config_and_layout(&assets, &yinz_runtime::ConfigSearch::empty())
             .unwrap()
             .1,
-        crate::layout::default_layout_asset()
+        crate::layout::default_layout_asset().unwrap()
     );
     assets.layout = Some(LayoutInfo::Stringified(
         "layout { tab name=\"Inline\" { pane; }; }\nterminal { underline_thickness 4; }".into(),

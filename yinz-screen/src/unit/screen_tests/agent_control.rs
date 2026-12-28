@@ -9144,11 +9144,18 @@ fn prompt_automatically_replaces_idle_drafts() {
 #[test]
 fn first_derived_run_id_binding_before_or_during_prompt_preparation_delivers() {
     for kind in ["codex", "claude"] {
-        for binding in ["before", "marker", "clearing"] {
+        for binding in ["before", "marker", "clearing", "padded"] {
             let (mut screen, messages, writes) = setup(kind);
-            report_kind(&mut screen, kind, hook("SessionStart"));
+            let session = if binding == "padded" {
+                " conversation "
+            } else {
+                "conversation"
+            };
+            let report = |name| with_fields(&hook(name), json!({ "session_id": session }));
+            report_kind(&mut screen, kind, report("SessionStart"));
             let original = screen.get_pane_info(PANE).unwrap().process.agent.unwrap();
             assert_eq!(original.run_id, None);
+            assert_eq!(original.session_id.as_deref(), Some(session));
             let mut bound = original.clone();
             bound.run_id = Some(format!("{kind}:conversation"));
             if binding == "before" {
@@ -9193,7 +9200,7 @@ fn first_derived_run_id_binding_before_or_during_prompt_preparation_delivers() {
             screen.refresh_agent_controls_at(now + Duration::from_millis(253));
             screen.refresh_agent_controls_at(now + Duration::from_secs(1));
             assert_eq!(finish_paste(&writes), b"\r");
-            report_kind(&mut screen, kind, hook("UserPromptSubmit"));
+            report_kind(&mut screen, kind, report("UserPromptSubmit"));
             let response = replies(&messages, CLIENT).pop().unwrap();
             assert_eq!(
                 response.outcome,
@@ -16358,6 +16365,24 @@ fn permission_setup() -> Screen {
         with_notification_source(hook("UserPromptSubmit"), notification_source()),
     );
     screen
+}
+
+#[test]
+fn a_run_binding_and_its_removal_travel_with_the_parent_across_handoffs() {
+    let mut screen = permission_setup();
+    for binding in [Some("first"), Some("replacement"), None] {
+        assert!(process_instruction(
+            &mut screen,
+            &mut EventLoopState::default(),
+            ScreenInstruction::SetPaneAgentRun(PANE, binding.map(str::to_owned), None),
+        )
+        .unwrap()
+        .is_continue());
+        let handoff = screen.capture_agent_tracking(PANE).unwrap();
+        assert_eq!(handoff.agent.run_id.as_deref(), binding);
+        let parent = handoff.lifecycle.unwrap().claude.parent.unwrap();
+        assert_eq!(parent.run_id.as_deref(), binding);
+    }
 }
 
 #[test]

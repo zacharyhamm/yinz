@@ -3,6 +3,8 @@ name = "xtask"
 version = "0.1.0"
 edition.workspace = true
 
+[lints]
+workspace = true
 
 [dependencies]
 yinz-test-support = { path = "../yinz-test-support", features = ["remote-fixture"] }
@@ -10,8 +12,13 @@ yinz-runtime = { workspace = true }
 libc = { workspace = true }
 tempfile = { workspace = true }
 anyhow = { workspace = true }
+humantime = { workspace = true }
 serde_json = { workspace = true }
+serde = { workspace = true }
+toml = "0.9"
 prost-build = { version = "0.12.6", default-features = false }
+syn = { version = "2", default-features = false, features = ["full", "parsing", "visit"] }
+proc-macro2 = { version = "1", features = ["span-locations"] }
 which = "8"
 xflags = { version = "0.3.2", default-features = false }
 xshell = { version = "0.2.7", default-features = false }
@@ -19,6 +26,3 @@ xshell = { version = "0.2.7", default-features = false }
 [[test]]
 name = "plugin_schema_cli"
 path = "src/unit/plugin_schema_cli.rs"
-
-[dev-dependencies]
-toml = "0.9"

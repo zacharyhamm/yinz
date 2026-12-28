@@ -1,6 +1,6 @@
 use super::*;
 use std::hash::{Hash, Hasher};
-use yinz_config::editor::{self, find_node, Disk};
+use yinz_config::editor::{self, find_node, nodes_at, Disk};
 use yinz_ipc::consts::validate_session_name;
 use yinz_process::command::{command_exists, editor_program_and_args};
 use yinz_types::configuration::{
@@ -251,17 +251,6 @@ fn adds_missing_plugin(nodes: &[Node], patches: &[Patch]) -> bool {
         let mut added = new.into_iter().filter(|plugin| !old.contains(plugin));
         added.any(is_missing)
     })
-}
-
-/// The nodes of `config`. The colors of every theme take longer than the rest of an edit, so they
-/// are there only if one of the paths is about a theme.
-fn nodes_at(config: &Config, paths: &[Vec<String>]) -> Result<Vec<Node>, String> {
-    let mut roots = paths.iter().filter_map(|path| path.first());
-    if roots.any(|root| root == "themes") {
-        editor::document(config)
-    } else {
-        editor::inspection_document(config, None, false)
-    }
 }
 
 /// `config` with the values that `saved` has at the edited paths, and the layouts it read there.

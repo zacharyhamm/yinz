@@ -27,6 +27,34 @@ fn kitty_functional_codes_decode_as_keys_including_raw_plugin_input() {
 }
 
 #[test]
+fn kitty_keypad_keys_reach_plugins_as_their_ordinary_equivalents() {
+    use BareKey::*;
+    let digits = "0123456789./*-+".chars().map(Char);
+    let navigation = [
+        Left, Right, Up, Down, PageUp, PageDown, Home, End, Insert, Delete,
+    ];
+    for (code, key) in (57399..)
+        .zip(digits.chain([Enter, Char('=')]))
+        .chain((57417..).zip(navigation))
+    {
+        let expected = KeyWithModifier::new(key);
+        assert_eq!(
+            bare_key_from_bytes_with_u(code.to_string().as_bytes()).as_ref(),
+            Some(&expected.bare_key),
+        );
+        for modifiers in [1, 129] {
+            // Num Lock does not change the logical key.
+            let bytes = format!("\x1b[{code};{modifiers}u");
+            assert_eq!(
+                parse_keys(bytes.as_bytes()),
+                std::slice::from_ref(&expected),
+                "{bytes:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn raw_kitty_functional_keys_preserve_fragmentation_and_alt_prefixes() {
     for (sequence, key, modifiers) in [
         (

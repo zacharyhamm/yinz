@@ -164,7 +164,7 @@ fn mouse_click_floating_ribbon_in_status_bar_opens_a_floating_pane() {
     let grid_snapshot = yinz.wait_until("a floating pane showed its prompt", |grid_snapshot| {
         grid_snapshot.contains("STAGGERED")
             && grid_snapshot.contains("┌")
-            && grid_snapshot.contains("│$ ")
+            && grid_snapshot.cursor_follows("│$ ")
     });
     assert_snapshot!(normalized(&grid_snapshot));
     yinz.quit();
@@ -219,7 +219,7 @@ fn mouse_click_new_tab_button_in_tab_bar_opens_a_new_tab() {
     new_tab_terminal.output(PROMPT);
 
     let grid_snapshot = yinz.wait_until("a second tab opened", |grid_snapshot| {
-        grid_snapshot.contains("[0] Tab #1")
+        grid_snapshot.tab_bar_contains("[0] Tab #1")
             && grid_snapshot.contains("[1] Tab #2")
             && grid_snapshot.status_bar_appears()
     });

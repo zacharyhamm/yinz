@@ -59,11 +59,41 @@ fn integration_test_takes_flags_directly_too() {
 }
 
 #[test]
-fn other_commands_and_their_positionals_are_untouched() {
+fn release_build_forwards_the_lockfile_flag_to_cargo() {
+    use super::flags::{Xtask, XtaskCmd};
+
+    for (args, profile) in [
+        (vec!["--release", "--locked"], "release"),
+        (vec!["--release", "--", "--locked"], "release"),
+        (
+            vec!["--profile", "release-low-mem", "--locked"],
+            "release-low-mem",
+        ),
+        (vec!["--locked"], "dev"),
+    ] {
+        let command = ["xtask", "build"]
+            .into_iter()
+            .chain(args)
+            .map(OsString::from)
+            .collect();
+        let args = insert_forwarding_separator(command)
+            .into_iter()
+            .skip(1)
+            .collect();
+        let XtaskCmd::Build(build) = Xtask::from_vec(args).unwrap().subcommand else {
+            panic!("expected build");
+        };
+        assert_eq!(super::build::profile_of(&build), profile);
+        assert_eq!(build.args, ["--locked"]);
+    }
     assert_eq!(
-        split(&["xtask", "build", "-p", "--release"]),
-        ["xtask", "build", "-p", "--release"]
+        split(&["xtask", "build", "--profile"]),
+        ["xtask", "build", "--profile"]
     );
+}
+
+#[test]
+fn other_commands_and_their_positionals_are_untouched() {
     assert_eq!(
         split(&["xtask", "install", "/path/to/yinz"]),
         ["xtask", "install", "/path/to/yinz"]

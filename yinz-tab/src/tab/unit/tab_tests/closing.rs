@@ -5,6 +5,43 @@ use yinz_bus::screen::{PaneTarget, ScreenInstruction};
 use yinz_types::data::Event;
 
 #[test]
+fn closing_last_terminal_with_background_plugins_releases_tab() {
+    let mut tab = create_new_tab(Size { cols: 80, rows: 24 }, true);
+    let (sender, _receiver) = unbounded();
+    tab.senders
+        .replace_to_plugin(SenderWithContext::new(sender));
+    let background = PaneId::Plugin(crate::PluginId::new(1));
+    let overlay = crate::PluginId::new(2);
+    for (id, suppressed, placement) in [
+        (background, true, NewPanePlacement::default()),
+        (
+            PaneId::Plugin(overlay),
+            false,
+            NewPanePlacement::Overlay(yinz_types::data::OverlayPlacement::dismissible(None)),
+        ),
+    ] {
+        tab.new_pane(
+            id,
+            None,
+            None,
+            suppressed,
+            false,
+            placement,
+            Some(ClientId::new(1)),
+            None,
+        )
+        .unwrap();
+    }
+
+    assert!(tab.should_retain_tab());
+    tab.close_pane(PaneId::Terminal(TerminalId::new(1)), false, None);
+    assert!(tab.has_pane_with_pid(&background));
+    assert!(!tab.has_non_suppressed_pane_with_pid(&background));
+    assert_eq!(tab.overlay_plugin_ids(), [overlay]);
+    assert!(!tab.should_retain_tab());
+}
+
+#[test]
 fn selectable_panes_except_target_only_counts_overlays_that_retain_the_tab() {
     let mut tab = create_new_tab(Size { cols: 80, rows: 24 }, true);
     tab.close_pane(PaneId::Terminal(TerminalId::new(1)), false, None);

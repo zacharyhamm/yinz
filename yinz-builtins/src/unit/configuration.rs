@@ -1766,6 +1766,9 @@ fn a_preset_is_remembered_once_its_bindings_are_live() {
             pane.mode(new.clone());
             assert!(pane.test.plugin().pending.is_none());
             assert_eq!(pane.record(), record);
+            // A base-mode update can arrive on either side of the new bindings.
+            // Neither update should dismiss the result of the user's action.
+            pane.shows("Configuration applied to current session.");
         }
     }
 

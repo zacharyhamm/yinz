@@ -16,6 +16,10 @@ impl CommandIsExecuting {
         let mut input_thread = lock.lock().unwrap();
         *input_thread = true;
     }
+    #[cfg(test)]
+    pub(crate) fn input_is_blocked(&self) -> bool {
+        *self.input_thread.0.lock().unwrap()
+    }
     pub fn unblock_input_thread(&mut self) {
         let (lock, cvar) = &*self.input_thread;
         let mut input_thread = lock.lock().unwrap();

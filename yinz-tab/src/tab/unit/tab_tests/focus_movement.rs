@@ -531,6 +531,37 @@ pub fn move_active_pane_up_to_the_most_recently_used_position() {
 }
 
 #[test]
+fn moving_frameless_panes_reassigns_the_separator_to_the_left_slot() {
+    let mut tab = create_new_tab(
+        Size {
+            cols: 121,
+            rows: 20,
+        },
+        true,
+    );
+    tab.set_pane_frames(PaneFrameStyle::None);
+    let client = ClientId::new(1);
+    let first = PaneId::Terminal(TerminalId::new(1));
+    let second = PaneId::Terminal(TerminalId::new(2));
+    tab.vertical_split(second, None, None, client, None, None)
+        .unwrap();
+    let check = |tab: &Tab, left, right| {
+        let left = tab.tiled_panes.get_pane(left).unwrap();
+        let right = tab.tiled_panes.get_pane(right).unwrap();
+        assert_eq!(
+            left.get_content_x() + left.get_content_columns() + 1,
+            right.get_content_x()
+        );
+        assert_eq!(right.get_content_x() + right.get_content_columns(), 121);
+    };
+    check(&tab, first, second);
+    tab.move_active_pane_left(client);
+    check(&tab, second, first);
+    tab.move_active_pane_right(client);
+    check(&tab, first, second);
+}
+
+#[test]
 pub fn move_active_pane_left() {
     let size = Size {
         cols: 121,

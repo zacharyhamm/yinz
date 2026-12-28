@@ -142,7 +142,7 @@ impl ReportTrace {
 
     /// Reserve the report's single final outcome. The reporter and the deadline observer race
     /// to finish; only the first claim may record totals.
-    pub fn claim_finish(&mut self) -> bool {
+    fn claim_finish(&mut self) -> bool {
         !std::mem::replace(&mut self.finished, true)
     }
 
@@ -157,7 +157,14 @@ impl ReportTrace {
         }
     }
 
-    pub fn finish(&self, success: bool) {
+    /// Publish the final outcome once, even if the deadline observer has already claimed it.
+    pub fn finish(&mut self, success: bool) {
+        if self.claim_finish() {
+            self.record_outcome(success);
+        }
+    }
+
+    fn record_outcome(&self, success: bool) {
         let outcome = if success { "ok" } else { "error" };
         self.record(self.stage, self.stage_started.elapsed(), outcome);
         if !success {
@@ -233,9 +240,7 @@ pub fn traced_report(
     }
     reporting_watchdog(trace.clone()).context("arm the hook report deadline")?;
     let result = report(&trace);
-    if let Ok(mut trace) = trace.lock()
-        && trace.claim_finish()
-    {
+    if let Ok(mut trace) = trace.lock() {
         trace.finish(result.is_ok());
     }
     result
@@ -286,7 +291,7 @@ pub fn reporting_watchdog(trace: Arc<Mutex<ReportTrace>>) -> Result<()> {
                 .and_then(|mut t| t.claim_finish().then(|| t.clone()));
             if let Some(t) = snapshot {
                 t.record(t.stage, t.stage_started.elapsed(), "timeout");
-                t.finish(false);
+                t.record_outcome(false);
             }
             unsafe { libc::_exit(1) }
         })

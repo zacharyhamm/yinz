@@ -224,6 +224,36 @@ fn participant_recovery_order_cli_reports_resumed_terminal_cleanup() {
 }
 
 #[test]
+fn participant_retry_refuses_interrupted_staging_before_fetching_again() {
+    use crate::update::transaction::Status;
+
+    let fixture = Fixture::new();
+    let op = operation();
+    fixture.prepare(&op);
+    let receipt = ParticipantReceipt::new(&fixture.binary, &fixture.data, &op).unwrap();
+    fs::create_dir_all(receipt.path.parent().unwrap()).unwrap();
+    // There is no asset to fetch. A retry that gets as far as selecting one
+    // will report the wrong error and hide the required recovery step.
+    let release = json!({"tag_name":"1.0.0","assets":[]});
+    fs::write(&receipt.path, serde_json::to_vec(&release).unwrap()).unwrap();
+    let lookup = || {
+        Transaction::lookup(&fixture.binary, &fixture.data, &op)
+            .unwrap()
+            .unwrap()
+    };
+    lookup().set_status_for_test(Status::Staging).unwrap();
+    refused(
+        invoke(&fixture, &fixture.binary, prepare(&op, &release)),
+        &format!("update preparation was interrupted; recover operation {op}"),
+    );
+    assert_eq!(lookup().status(), Status::Staging);
+    assert_eq!(
+        invoke(&fixture, &fixture.binary, rollback(&op, true)).unwrap(),
+        "rolled_back"
+    );
+}
+
+#[test]
 fn participant_recovery_order_legacy_pin_and_committed_rollback() {
     let fixture = Fixture::new();
     let op = operation();
@@ -684,7 +714,9 @@ fn participant_recovery_order_preflight_refusal_and_rollback_during_preflight() 
 /// The server host prints a command, and the user runs it as it is on the other host.
 #[test]
 fn participant_recovery_order_printed_command_settles_the_other_installation() {
-    use crate::live_update::journal::{Journal, Participant, Phase, Route, Store};
+    use crate::live_update::journal::{
+        Journal, Participant, ParticipantState, Phase, Route, Store,
+    };
     for committed in [true, false] {
         let (server, client) = (Fixture::new(), Fixture::new());
         let op = operation();
@@ -709,7 +741,7 @@ fn participant_recovery_order_printed_command_settles_the_other_installation() {
         let owed = Participant {
             installation,
             route: Route::Client(yinz_types::data::ClientId::new(7)),
-            state: "published".into(),
+            state: ParticipantState::Published,
         };
         let journal: &mut Journal = &mut store.journal;
         if committed {

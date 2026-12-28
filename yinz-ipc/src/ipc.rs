@@ -176,7 +176,6 @@ pub struct EventSubscription {
 }
 
 // Types of messages sent from the client to the server
-#[allow(clippy::large_enum_variant)]
 #[derive(
     Serialize,
     Deserialize,
@@ -504,6 +503,21 @@ pub enum ServerToClientMsg {
         payload_bytes: Vec<u8>,
     },
 }
+
+// Small inputs and control messages pay for the largest inline variant.
+// Bound the inline storage per 1,024 messages to 1.5 MiB in and 2 MiB out.
+// This is independent of serialized frame limits and heap-backed payloads.
+// Box large, infrequent additions such as new launch options.
+const _: () = {
+    assert!(
+        size_of::<ClientToServerMsg>() <= 1536,
+        "client messages exceed the inline size budget",
+    );
+    assert!(
+        size_of::<ServerToClientMsg>() <= 2048,
+        "server messages exceed the inline size budget",
+    );
+};
 
 impl ServerToClientMsg {
     /// A CLI pipe's output, refused when its frame would be over [`MAX_IPC_FRAME_LEN`].

@@ -78,7 +78,7 @@ pub(crate) fn bootstrap(
         .transpose()
         .context("decode terminal window size")?
         .unwrap_or(Size { rows: 24, cols: 80 });
-    yinz_runtime::logging::configure_logger(paths);
+    yinz_runtime::logging::configure_logger(paths).context("start remote logging")?;
     paths.create_config_and_cache_folders();
     let sock_dir = remote_socket_dir(paths)?;
     let requested = name;
@@ -320,7 +320,7 @@ fn create_session(
                 config_dir: opts.config_dir.clone(),
                 data_dir: opts.data_dir.clone(),
                 configuration_options: Some(configuration_options.unwrap_or(options)),
-                command_line_options,
+                command_line_options: command_line_options.map(Box::new),
                 layout,
                 terminal_window_size,
                 max_panes: opts.max_panes,

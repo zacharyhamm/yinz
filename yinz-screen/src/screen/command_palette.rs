@@ -27,6 +27,7 @@ use yinz_types::position::Position;
 
 use super::Screen;
 use crate::output::{Output, TranslucentOverlayBacking};
+use crate::panes::terminal_pane::{BRACKETED_PASTE_BEGIN, BRACKETED_PASTE_END};
 use crate::ui::command_palette::{
     CommandPalette, CommandPaletteLayout, Entry, EntryKind, Field, Form, FormAction, Outcome,
     PageId, PaletteSelection,
@@ -426,7 +427,7 @@ impl Screen {
                 widget.handle_key(key.clone())
             } else {
                 // Explicit writes can still include bracketed-paste markers.
-                if bytes != b"\x1b[200~" && bytes != b"\x1b[201~" {
+                if !matches!(bytes, BRACKETED_PASTE_BEGIN | BRACKETED_PASTE_END) {
                     widget.insert_text(&String::from_utf8_lossy(bytes));
                 }
                 Outcome::None

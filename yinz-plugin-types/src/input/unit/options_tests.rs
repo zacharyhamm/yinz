@@ -1,6 +1,23 @@
 use super::*;
 
 #[test]
+fn save_interval_uses_a_positive_scalar_even_when_deserialized_directly() {
+    for value in [
+        1,
+        DEFAULT_SERIALIZATION_INTERVAL.get(),
+        i64::MAX.unsigned_abs(),
+    ] {
+        let raw = value.to_string();
+        let interval: SerializationInterval = serde_json::from_str(&raw).unwrap();
+        assert_eq!(interval.get(), value);
+        assert_eq!(serde_json::to_string(&interval).unwrap(), raw);
+    }
+    for invalid in ["-1", "0", "9223372036854775808", "1.5"] {
+        assert!(serde_json::from_str::<SerializationInterval>(invalid).is_err());
+    }
+}
+
+#[test]
 fn pane_frame_style_from_str_accepts_all_variants() {
     assert_eq!(
         "full".parse::<PaneFrameStyle>().unwrap(),
@@ -116,4 +133,19 @@ fn pane_frame_style_resolution_preserves_explicit_styles() {
         options.pane_frames = Some(false);
         assert_eq!(PaneFrameStyle::from_options(&options), PaneFrameStyle::None);
     }
+}
+
+#[test]
+fn force_close_accepts_config_names_and_preserves_serialized_variants() {
+    for (name, choice) in [
+        ("quit", OnForceClose::Quit),
+        ("detach", OnForceClose::Detach),
+    ] {
+        assert_eq!(name.parse::<OnForceClose>().unwrap(), choice);
+        for spelling in [name.to_owned(), format!("{choice:?}")] {
+            let decoded: OnForceClose = serde_json::from_value(spelling.into()).unwrap();
+            assert_eq!(decoded, choice);
+        }
+    }
+    assert_eq!(OnForceClose::default(), OnForceClose::Detach);
 }

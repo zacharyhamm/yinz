@@ -3,7 +3,7 @@
 use std::{
     fs,
     io::{self, prelude::*},
-    path::{Path, PathBuf},
+    path::Path,
     time::Instant,
 };
 
@@ -11,41 +11,26 @@ use log::LevelFilter;
 
 use log4rs::append::rolling_file::{
     policy::compound::{
-        roll::fixed_window::FixedWindowRoller, trigger::size::SizeTrigger, CompoundPolicy,
+        roll::{fixed_window::FixedWindowRoller, Roll},
+        trigger::size::SizeTrigger,
+        CompoundPolicy,
     },
     RollingFileAppender,
 };
 use log4rs::config::{Appender, Config, Logger, Root};
 use log4rs::encode::pattern::PatternEncoder;
 
-use crate::paths::RuntimePaths;
-use crate::shared::set_permissions;
+use crate::{errors::prelude::*, paths::RuntimePaths};
 
 const LOG_MAX_BYTES: u64 = 1024 * 1024 * 16; // 16 MiB per log
 
 /// Send this process's log to `paths`' log file, rolling it at 16 MiB.
-pub fn configure_logger(paths: &RuntimePaths) {
-    atomic_create_dir(paths.tmp_dir()).unwrap();
-    atomic_create_dir(paths.log_dir()).unwrap();
-    atomic_create_file(paths.log_file()).unwrap();
-
-    let trigger = SizeTrigger::new(LOG_MAX_BYTES);
-    let roller = FixedWindowRoller::builder()
-        .build(paths.log_dir().join("yinz.log.old.{}").to_str().unwrap(), 1)
-        .unwrap();
-
-    // {n} means platform dependent newline
-    // module is padded to exactly 25 bytes and thread is padded to be between 10 and 15 bytes.
-    let file_pattern = "{highlight({level:<6})} |{module:<25.25}| {date(%Y-%m-%d %H:%M:%S.%3f)} [pid={pid}] [{thread:<10.15}] {file}:{line}: {message} {n}";
-
-    // default yinz appender, should be used across most of the codebase.
-    let log_file = RollingFileAppender::builder()
-        .encoder(Box::new(PatternEncoder::new(file_pattern)))
-        .build(
-            paths.log_file(),
-            Box::new(CompoundPolicy::new(Box::new(trigger), Box::new(roller))),
-        )
-        .unwrap();
+pub fn configure_logger(paths: &RuntimePaths) -> Result<()> {
+    for directory in [paths.tmp_dir(), paths.log_dir()] {
+        atomic_create_dir(directory)
+            .with_context(|| format!("prepare log directory {}", directory.display()))?;
+    }
+    let log_file = rotating_log(paths)?;
 
     let config = Config::builder()
         .appender(Appender::builder().build("logFile", Box::new(log_file)))
@@ -56,9 +41,51 @@ pub fn configure_logger(paths: &RuntimePaths) {
                 .build("isahc", LevelFilter::Error),
         )
         .build(Root::builder().appender("logFile").build(LevelFilter::Info))
-        .unwrap();
+        .context("build logging configuration")?;
 
-    let _ = log4rs::init_config(config).unwrap();
+    log4rs::init_config(config).context("install process logger")?;
+    Ok(())
+}
+
+#[derive(Debug)]
+struct PrivateLogRoller(FixedWindowRoller);
+
+impl Roll for PrivateLogRoller {
+    fn roll(&self, file: &Path) -> Result<()> {
+        self.0.roll(file).context("archive full log")?;
+        // Otherwise the next append creates the file with the process umask.
+        atomic_create_file(file).with_context(|| format!("reopen private log {}", file.display()))
+    }
+}
+
+fn rotating_log(paths: &RuntimePaths) -> Result<RollingFileAppender> {
+    let path = paths.log_file();
+    atomic_create_file(path).with_context(|| format!("prepare log file {}", path.display()))?;
+
+    let trigger = SizeTrigger::new(LOG_MAX_BYTES);
+    let archive = paths.log_dir().join("yinz.log.old.{}");
+    let pattern = archive
+        .to_str()
+        .context("log rotation needs a UTF-8 path")?;
+    let roller = FixedWindowRoller::builder()
+        .build(pattern, 1)
+        .context("configure log rotation")?;
+
+    // {n} means platform dependent newline
+    // module is padded to exactly 25 bytes and thread is padded to be between 10 and 15 bytes.
+    let file_pattern = "{highlight({level:<6})} |{module:<25.25}| {date(%Y-%m-%d %H:%M:%S.%3f)} [pid={pid}] [{thread:<10.15}] {file}:{line}: {message} {n}";
+
+    // default yinz appender, should be used across most of the codebase.
+    RollingFileAppender::builder()
+        .encoder(Box::new(PatternEncoder::new(file_pattern)))
+        .build(
+            path,
+            Box::new(CompoundPolicy::new(
+                Box::new(trigger),
+                Box::new(PrivateLogRoller(roller)),
+            )),
+        )
+        .with_context(|| format!("open rotating log {}", path.display()))
 }
 
 /// Record potentially blocking startup work without logging its inputs or result.
@@ -74,12 +101,34 @@ pub fn startup_stage<T>(stage: &'static str, operation: impl FnOnce() -> T) -> T
     result
 }
 
+fn open_log_file(path: &Path) -> io::Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options.append(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // Restrict new files at creation. Do not follow links or wait on a FIFO.
+        options
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(io::Error::other("log destination is not a regular file"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if metadata.permissions().mode() & 0o7777 != 0o600 {
+            file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
+    }
+    Ok(file)
+}
+
 pub fn atomic_create_file(file_name: &Path) -> io::Result<()> {
-    let _ = fs::OpenOptions::new()
-        .append(true)
-        .create(true)
-        .open(file_name)?;
-    set_permissions(file_name, 0o600)
+    open_log_file(file_name).map(drop)
 }
 
 pub fn atomic_create_dir(dir_name: &Path) -> io::Result<()> {
@@ -88,14 +137,10 @@ pub fn atomic_create_dir(dir_name: &Path) -> io::Result<()> {
 
 /// Append raw pane bytes to `<log_dir>/yinz-<terminal_id>.log`, for `--debug`.
 pub fn debug_to_file(log_dir: &Path, message: &[u8], terminal_id: i32) -> io::Result<()> {
-    let mut path = PathBuf::new();
-    path.push(log_dir);
-    path.push(format!("yinz-{}.log", terminal_id));
-
-    let mut file = fs::OpenOptions::new()
-        .append(true)
-        .create(true)
-        .open(&path)?;
-    set_permissions(&path, 0o600)?;
-    file.write_all(message)
+    let path = log_dir.join(format!("yinz-{terminal_id}.log"));
+    open_log_file(&path)?.write_all(message)
 }
+
+#[cfg(all(unix, test))]
+#[path = "unit/logging.rs"]
+mod tests;

@@ -343,60 +343,11 @@ fn coordinator_keeps_backups_after_client_startup_failure_and_repeated_recovery(
         .stdin(Stdio::null())
         .stdout(log.try_clone().unwrap())
         .stderr(log);
-    let mut worker = command.spawn().unwrap();
-    let completed = Watched::new(None);
-    let status = std::thread::scope(|scope| {
-        let completed = &completed;
-        let worker = &mut worker;
-        scope.spawn(move || {
-            // Child::wait has no timeout and holds the child needed for cleanup.
-            // Keep bounded try_wait polling so a stuck worker can be killed and
-            // reaped without leaving a scoped waiter blocked indefinitely.
-            let deadline = Instant::now() + Duration::from_secs(180);
-            loop {
-                match worker.try_wait() {
-                    Ok(Some(status)) => {
-                        *completed.lock() = Some(Ok(status));
-                        return;
-                    },
-                    Ok(None) => {},
-                    Err(error) => {
-                        let killed = worker.kill();
-                        let reaped = worker.wait();
-                        *completed.lock() = Some(Err(format!(
-                            "failed to observe worker: {error}; kill: {killed:?}; reap: {reaped:?}"
-                        )));
-                        return;
-                    },
-                }
-                if Instant::now() >= deadline {
-                    let killed = worker.kill();
-                    let reaped = worker.wait();
-                    *completed.lock() = Some(Err(format!(
-                        "timed out after 180s waiting for failed client readiness and recovery retry; kill: {killed:?}; reap: {reaped:?}"
-                    )));
-                    return;
-                }
-                std::thread::park_timeout(Duration::from_millis(10));
-            }
-        });
-        completed.wait_until_described(
-            "failed client readiness and recovery retry",
-            Duration::from_secs(190),
-            |state| state.clone(),
-            |state| format!(
-                "worker outcome: {state:?}; log: {}",
-                fs::read_to_string(&log_path).unwrap_or_default()
-            ),
-        )
-    }).unwrap_or_else(|error| panic!(
-        "{error}; log: {}",
-        fs::read_to_string(&log_path).unwrap_or_default()
-    ));
-    assert!(
-        status.success(),
-        "{}",
-        fs::read_to_string(log_path).unwrap()
+    wait_for_update_worker(
+        command.spawn().unwrap(),
+        "failed client readiness and recovery retry",
+        Instant::now() + deadlines::UPDATE,
+        || fs::read_to_string(&log_path).unwrap_or_default(),
     );
     assert_eq!(attached.child.try_wait().unwrap().unwrap().code(), Some(97));
     let mut destination = Peer::connect(&fixture.socket());

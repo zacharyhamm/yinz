@@ -53,7 +53,6 @@ pub struct FloatingPanes {
     pane_being_moved_with_mouse: Option<(PaneId, Position, Position)>, // (pane-id,
     // initial_position,
     // last_position)
-    window_title: Option<String>,
     /// Written by the tab's `TiledPanes` when a fullscreen pane covers the ui; read here only.
     fullscreen_covers_ui: Rc<Cell<bool>>,
     fullscreen_pane_id: Option<PaneId>,
@@ -93,7 +92,6 @@ impl FloatingPanes {
             show_panes: false,
             active_panes: ActivePanes::new(terminal_io),
             pane_being_moved_with_mouse: None,
-            window_title: None,
             fullscreen_covers_ui,
             fullscreen_pane_id: None,
             floating_fullscreen_covers_ui: false,
@@ -418,7 +416,6 @@ impl FloatingPanes {
             .or_else(|| self.panes.keys().next().copied())
     }
     pub fn toggle_show_panes(&mut self, should_show_floating_panes: bool) {
-        self.window_title = None; // clear so that it will be re-rendered once we toggle back
         self.show_panes = should_show_floating_panes;
         if should_show_floating_panes {
             self.active_panes
@@ -442,11 +439,6 @@ impl FloatingPanes {
     }
     pub fn active_panes_contain(&self, client_id: &ClientId) -> bool {
         self.active_panes.contains_key(client_id)
-    }
-    /// Exchange the window title this layer last sent, which it remembers for all clients
-    /// together. A recovery of one client puts it back.
-    pub fn replace_window_title(&mut self, title: Option<String>) -> Option<String> {
-        std::mem::replace(&mut self.window_title, title)
     }
     pub fn forget_client(&mut self, client_id: ClientId) {
         self.active_panes.forget_client(&client_id);
@@ -562,7 +554,6 @@ impl FloatingPanes {
     }
     pub fn set_force_render(&mut self) {
         for pane in self.panes.values_mut() {
-            pane.set_should_render(true);
             pane.render_full_viewport();
         }
     }
@@ -577,7 +568,6 @@ impl FloatingPanes {
             if !damage.iter().any(|rect| rect.intersects_geom(&geom)) {
                 continue;
             }
-            pane.set_should_render(true);
             pane.render_full_viewport();
         }
     }
@@ -815,12 +805,6 @@ impl FloatingPanes {
                         .render_pane_contents_for_client(*client_id)
                         .with_context(err_context)?;
                 }
-                pane_contents_and_ui.render_terminal_title_if_needed(
-                    *client_id,
-                    client_mode,
-                    client_mode_info.session_name.as_ref(),
-                    &mut self.window_title,
-                );
                 // this is done for panes that don't have their own cursor (eg. panes of
                 // another user)
                 if let PaneId::Plugin(..) = kind {
@@ -1059,7 +1043,6 @@ impl FloatingPanes {
                         return Ok(false);
                     };
 
-                    previously_active_pane.set_should_render(true);
                     // we render the full viewport to remove any ui elements that might have been
                     // there before (eg. another user's cursor)
                     previously_active_pane.render_full_viewport();
@@ -1068,7 +1051,6 @@ impl FloatingPanes {
                         log::error!("Failed to get next active pane");
                         return Ok(false);
                     };
-                    next_active_pane.set_should_render(true);
                     // we render the full viewport to remove any ui elements that might have been
                     // there before (eg. another user's cursor)
                     next_active_pane.render_full_viewport();
@@ -1147,11 +1129,9 @@ impl FloatingPanes {
             Direction::Right => floating_pane_grid.next_selectable_pane_id_to_the_right(&pane_id),
         }?;
         if let Some(previously_active_pane) = self.get_active_pane_mut(client_id) {
-            previously_active_pane.set_should_render(true);
             previously_active_pane.render_full_viewport();
         }
         if let Some(next_active_pane) = self.get_pane_mut(next_index) {
-            next_active_pane.set_should_render(true);
             next_active_pane.render_full_viewport();
         }
         self.focus_pane(next_index, client_id);

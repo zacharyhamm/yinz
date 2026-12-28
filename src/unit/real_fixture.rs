@@ -45,10 +45,15 @@ pub(super) struct RealFixture {
     stages: yinz_test_support::Watched<Vec<String>>,
 }
 
+enum Location<'a> {
+    Managed,
+    Explicit(&'a Path),
+    Prefer(&'a Path),
+}
+
 impl RealFixture {
     pub(super) fn new(prefix: &str) -> Self {
-        Self::create(prefix, None, Path::new("/tmp"), false)
-            .expect("create owned real-server fixture")
+        Self::create(prefix, Location::Managed, false).expect("create owned real-server fixture")
     }
 
     /// Like [`Self::new`], with the tree and its sockets in memory where the host allows it.
@@ -61,48 +66,60 @@ impl RealFixture {
         let Some(memory) = memory_dir() else {
             return Self::new(prefix);
         };
-        Self::create(prefix, Some(&registry_in(memory)), memory, false)
+        Self::create(prefix, Location::Prefer(memory), false)
             .expect("create owned real-server fixture")
     }
 
     /// Like [`Self::new`], with a disk-backed [`Self::storage`] tree for large executables.
     pub(super) fn with_storage(prefix: &str) -> Self {
-        Self::create(prefix, None, Path::new("/tmp"), true)
-            .expect("create owned real-server fixture")
+        Self::create(prefix, Location::Managed, true).expect("create owned real-server fixture")
     }
 
     pub(super) fn new_in(prefix: &str, parent: &Path) -> Self {
-        Self::create(prefix, Some(&registry_in(parent)), Path::new("/tmp"), false)
+        Self::create(prefix, Location::Explicit(parent), false)
             .expect("create owned real-server fixture")
     }
 
-    fn create(
-        prefix: &str,
-        parent: Option<&Path>,
-        sockets_in: &Path,
-        storage: bool,
-    ) -> Result<Self> {
+    fn create(prefix: &str, location: Location<'_>, storage: bool) -> Result<Self> {
         // Siblings of TestRun, not children: nextest may finish while an interrupted test's
-        // guard is still cleaning up. Honor the managed location without letting TestRun
-        // remove a live fixture. /tmp remains the short fallback for direct cargo test.
-        let parent = parent.map(Path::to_path_buf).unwrap_or_else(|| {
-            registry_in(
-                &std::env::var_os(yinz_runtime::owned_dir::TEST_CACHE_ROOT_ENV)
-                    .and_then(|path| PathBuf::from(path).parent().map(Path::to_path_buf))
-                    .unwrap_or_else(|| PathBuf::from("/tmp")),
+        // guard is still cleaning up. Keep sockets short even with a long managed path.
+        let allocate = |parent: &Path, sockets_in: &Path| -> Result<_> {
+            let registry = registry_in(parent);
+            yinz_runtime::shared::ensure_secure_dir(&registry)
+                .context("secure fixture registry")?;
+            let root = tempfile::Builder::new()
+                .prefix(prefix)
+                .tempdir_in(registry)
+                .context("create fixture directory")?;
+            let sockets = tempfile::Builder::new()
+                .prefix("yf-")
+                .tempdir_in(sockets_in)
+                .context("create short fixture socket namespace")?;
+            Ok((root, sockets))
+        };
+        let short = Path::new("/tmp");
+        let managed = || {
+            let run =
+                std::env::var_os(yinz_runtime::owned_dir::TEST_CACHE_ROOT_ENV).map(PathBuf::from);
+            allocate(
+                run.as_deref().and_then(Path::parent).unwrap_or(short),
+                short,
             )
-        });
-        yinz_runtime::shared::ensure_secure_dir(&parent).context("secure fixture registry")?;
-        let root = tempfile::Builder::new()
-            .prefix(prefix)
-            .tempdir_in(parent)
-            .context("create fixture directory")?;
+        };
+        let (root, sockets) = match location {
+            Location::Managed => managed()?,
+            Location::Explicit(parent) => allocate(parent, short)?,
+            // A roomy mount can be read-only or inaccessible. Fall back before
+            // handing either tree to the guard. Later failures remain fatal.
+            Location::Prefer(parent) => allocate(parent, parent).or_else(|error| {
+                eprintln!(
+                    ">> Optional fixture directory {} unavailable: {error:#}",
+                    parent.display()
+                );
+                managed()
+            })?,
+        };
         let path = root.path().canonicalize().context("canonicalize fixture")?;
-        // Unix endpoints need short paths even when managed storage is on a long mount path.
-        let sockets = tempfile::Builder::new()
-            .prefix("yf-")
-            .tempdir_in(sockets_in)
-            .context("create short fixture socket namespace")?;
         let socket_path = sockets
             .path()
             .canonicalize()
@@ -789,7 +806,7 @@ fn cleanup_failure_fails_normal_drop_and_preserves_the_original_unwind() {
 
 #[test]
 fn diagnostic_socket_symlink_cannot_redirect_cleanup() {
-    let fixture = RealFixture::new("ysr-");
+    let fixture = RealFixture::in_memory("ysr-");
     let root = fixture.path().to_owned();
     let sockets = fixture.socket_dir().to_owned();
     let unrelated = tempfile::tempdir().unwrap();
@@ -805,18 +822,31 @@ fn diagnostic_socket_symlink_cannot_redirect_cleanup() {
     );
 }
 
-/// Everything a server writes while a client waits for it to open must stay off the disk.
 #[test]
 fn in_memory_fixture_keeps_its_tree_and_sockets_together_and_removes_both() {
-    let fixture = RealFixture::in_memory("yim-");
+    // Simulate the optional location on any host, even one without a
+    // writable memory-backed directory. Canonicalize macOS temporary aliases.
+    let available = tempfile::tempdir_in("/tmp").unwrap();
+    let parent = available.path().canonicalize().unwrap();
+    let fixture = RealFixture::create("yim-", Location::Prefer(&parent), false).unwrap();
     let root = fixture.path().to_owned();
     let sockets = fixture.socket_dir().to_owned();
-    if let Some(memory) = memory_dir() {
-        let device = fs::metadata(memory).unwrap().dev();
-        for path in [&root, &sockets] {
-            assert_eq!(fs::metadata(path).unwrap().dev(), device, "{path:?}");
-        }
-    }
+    assert!(root.starts_with(registry_in(&parent)));
+    assert_eq!(sockets.parent(), Some(parent.as_path()));
+    drop(fixture);
+    assert!(!root.exists());
+    assert!(!sockets.exists());
+}
+
+#[test]
+fn only_an_optional_fixture_location_can_fall_back() {
+    // A regular file cannot contain a directory, even when running as root.
+    let blocked = tempfile::NamedTempFile::new().unwrap();
+    assert!(RealFixture::create("yim-", Location::Explicit(blocked.path()), false).is_err());
+    let fixture = RealFixture::create("yim-", Location::Prefer(blocked.path()), false).unwrap();
+    let root = fixture.path().to_owned();
+    let sockets = fixture.socket_dir().to_owned();
+    assert_eq!(fs::read_link(root.join("sockets")).unwrap(), sockets);
     drop(fixture);
     assert!(!root.exists());
     assert!(!sockets.exists());

@@ -3,13 +3,39 @@ use super::*;
 /// How long a repeated key gets to act before it is sent again.
 const PICKER_KEY_REPEAT: Duration = Duration::from_millis(500);
 
+fn picker_key_due(last: &mut Option<Instant>, now: Instant) -> bool {
+    if last.is_some_and(|at| now.saturating_duration_since(at) < PICKER_KEY_REPEAT) {
+        return false;
+    }
+    *last = Some(now);
+    true
+}
+
+#[test]
+fn picker_retries_leave_time_for_the_result_to_reach_the_wizard() {
+    let mut pressed = None;
+    let start = Instant::now();
+    assert!(picker_key_due(&mut pressed, start));
+    for elapsed in [
+        Duration::ZERO,
+        PICKER_KEY_REPEAT / 2,
+        PICKER_KEY_REPEAT - Duration::from_nanos(1),
+    ] {
+        assert!(!picker_key_due(&mut pressed, start + elapsed));
+    }
+    assert!(picker_key_due(&mut pressed, start + PICKER_KEY_REPEAT));
+    assert!(!picker_key_due(&mut pressed, start + PICKER_KEY_REPEAT));
+}
+
 fn start(s: &Session, tag: &str) {
     s.start(json!({"columns":160,"rows":40,"backgroundPlugins":[shared(tag)]}))
 }
 
 fn choose(s: &Session, query: &str, label: &str) {
     s.text(query);
-    s.wait(&format!("› {label}"));
+    s.until(&format!("select {label} for {query}"), || {
+        yinz_integration_tests::client_screen::palette_choice_ready(&s.screen(), query, label)
+    });
     s.key("Enter")
 }
 
@@ -117,11 +143,24 @@ pub(crate) fn configuration_palette(data: &Path) {
     });
 }
 
+fn custom_layout_listed(screen: &str, name: &str) -> bool {
+    screen.contains(&format!("{name} — Custom"))
+}
+
+#[test]
+fn layout_selection_ignores_a_title_or_toast_while_the_list_opens() {
+    let listed = |screen| custom_layout_listed(screen, "palette-layout");
+    assert!(!listed("Saved palette-layout\nvi palette-layout.kdl"));
+    assert!(listed("Layouts\n› palette-layout — Custom"));
+}
+
 pub(crate) fn layout_palette(data: &Path) {
     let tag = "yinz:layout-palette";
     let actions = |s: &Session, name: &str| {
         open(s, "Layouts");
-        s.wait(&format!("{name} — Custom"));
+        s.until(&format!("custom layout row for {name}"), || {
+            custom_layout_listed(&s.screen(), name)
+        });
         choose(s, name, name);
         s.wait("Open layout in new tabs")
     };
@@ -401,9 +440,8 @@ exec /bin/sh
                     let mut pressed: Option<Instant> = None;
                     s.until(picker, || {
                         let open = s.screen().contains(picker);
-                        if !open && pressed.is_none_or(|at| at.elapsed() >= PICKER_KEY_REPEAT) {
+                        if !open && picker_key_due(&mut pressed, Instant::now()) {
                             s.key("Ctrl f");
-                            pressed = Some(Instant::now());
                         }
                         open
                     });

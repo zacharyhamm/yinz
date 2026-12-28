@@ -3,6 +3,108 @@ use crate::os_input_output::ServerConnection;
 use crate::test_support::FakeClientOsApi;
 use yinz_runtime::channels;
 use yinz_types::internal_ids::SessionName;
+use yinz_types::mouse::MouseEventType;
+
+#[test]
+fn detaching_keeps_a_distinct_exit_reason_from_quitting() {
+    for (action, expected) in [
+        (Action::Quit, ExitReason::Normal),
+        (Action::Detach, ExitReason::NormalDetached),
+    ] {
+        let os = FakeClientOsApi::default();
+        let (client_tx, client_rx) = channels::unbounded();
+        let (_input_tx, input_rx) = channels::unbounded();
+        let nested = NestedReannounce::spawn(Box::new(os.clone()), "exit-test".into());
+        nested.stop();
+        let mut handler = InputHandler::new(
+            Box::new(os),
+            CommandIsExecuting::new(),
+            Options::default(),
+            SenderWithContext::new(client_tx),
+            input_rx,
+            input_control_channel().1,
+            nested,
+        );
+        assert!(handler.dispatch_action(action, None));
+        let (ClientInstruction::Exit(actual), _) = client_rx.try_recv().unwrap() else {
+            panic!("expected the client loop to exit");
+        };
+        assert_eq!(actual, expected);
+    }
+    assert_ne!(
+        ExitReason::Normal.message(None),
+        ExitReason::NormalDetached.message(None)
+    );
+}
+
+#[test]
+fn opening_a_pane_blocks_input_before_sending_the_action() {
+    use yinz_types::data::NewPanePlacement;
+    for action in [
+        Action::NewPane {
+            direction: None,
+            pane_name: None,
+            start_suppressed: false,
+        },
+        Action::NewTiledPane {
+            direction: None,
+            command: None,
+            pane_name: None,
+            near_current_pane: false,
+            no_focus: false,
+            borderless: None,
+            tab_id: None,
+        },
+        Action::NewFloatingPane {
+            command: None,
+            pane_name: None,
+            placement: NewPanePlacement::Floating(None),
+            near_current_pane: false,
+            no_focus: false,
+            tab_id: None,
+        },
+    ] {
+        let os = FakeClientOsApi::default();
+        let sent = os.sent_to_server.clone();
+        let mut command = CommandIsExecuting::new();
+        let executing = command.clone();
+        let request = action.clone();
+        let input = std::thread::spawn(move || {
+            let (client_tx, _client_rx) = channels::unbounded();
+            let (_input_tx, input_rx) = channels::unbounded();
+            let nested = NestedReannounce::spawn(Box::new(os.clone()), "pane-test".into());
+            nested.stop();
+            let mut handler = InputHandler::new(
+                Box::new(os),
+                executing,
+                Options::default(),
+                SenderWithContext::new(client_tx),
+                input_rx,
+                input_control_channel().1,
+                nested,
+            );
+            assert!(!handler.dispatch_action(request, None));
+        });
+        // The server can respond as soon as it receives the action. A later
+        // block could lose that reply or send the next key to the old pane.
+        sent.wait_until(
+            "the pane action",
+            std::time::Duration::from_secs(5),
+            |messages| {
+                messages.iter().find_map(|message| match message {
+                    ClientToServerMsg::Action {
+                        action: received, ..
+                    } if *received == action => Some(()),
+                    _ => None,
+                })
+            },
+        );
+        let blocked = command.input_is_blocked();
+        command.unblock_input_thread();
+        input.join().unwrap();
+        assert!(blocked, "{action:?}");
+    }
+}
 
 #[test]
 fn configured_mouse_mode_preserves_manual_toggles_until_configuration_changes() {
@@ -110,6 +212,7 @@ fn offline_and_stale_keyboard_paste_and_mouse_input_are_discarded_after_replacem
                 InputEvent::Mouse(TermwizMouseEvent {
                     x: 10,
                     y: 10,
+                    event_type: MouseEventType::Press,
                     mouse_buttons: MouseButtons::LEFT,
                     modifiers: Modifiers::NONE,
                 }),
@@ -445,6 +548,7 @@ fn screensaver_forwards_mouse_and_consumes_only_wake_keyboard_or_paste() {
                     InputEvent::Mouse(TermwizMouseEvent {
                         x: 5,
                         y: 5,
+                        event_type: event.event_type,
                         mouse_buttons,
                         modifiers: Modifiers::NONE,
                     }),

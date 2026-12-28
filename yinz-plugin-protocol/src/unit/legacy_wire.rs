@@ -548,20 +548,29 @@ fn action_arrays_are_required_in_legacy_containers() {
 fn positional_key_metadata_in_binding_and_write_action_decodes() {
     use yinz_types::data::{BareKey, KeyModifier};
 
-    let (mut action, suffix) = action_fixture(0);
-    *action.pointer_mut(suffix).unwrap() = json!([0, 128, 255]);
-    let (wire, _) = action_container(1, action);
-    let PluginCommand::RebindKeys { keys_to_rebind, .. } = decode_command(wire).unwrap() else {
-        panic!("expected RebindKeys");
-    };
-    let (_, key, actions) = &keys_to_rebind[0];
-    assert_eq!(key.bare_key, BareKey::Char('k'));
-    assert_eq!(key.key_modifiers, [KeyModifier::Alt].into());
-    assert!(
-        matches!(&actions[1], Action::Write { bytes, key_with_modifier: Some(key),
-        is_kitty_keyboard_protocol: true } if bytes == SMALL && key.bare_key == BareKey::Char('p')
-        && key.key_modifiers == [KeyModifier::Ctrl].into())
-    );
+    // Both the binding and the nested write carry a full Unicode scalar, even
+    // though the write's payload is a byte array.
+    for (binding, write) in [('k', 'p'), ('λ', '🦀'), ('𝄞', '書')] {
+        let (mut action, suffix) = action_fixture(0);
+        *action.pointer_mut(suffix).unwrap() = json!([0, 128, 255]);
+        action["Write"]["key_with_modifier"][0]["Char"] = json!(write);
+        let (mut wire, _) = action_container(1, action);
+        wire["RebindKeys"]["keys_to_rebind"][0][1][0]["Char"] = json!(binding);
+        let command = decode_command(wire).unwrap();
+        let PluginCommand::RebindKeys { keys_to_rebind, .. } = &command else {
+            panic!("expected RebindKeys");
+        };
+        let (_, key, actions) = &keys_to_rebind[0];
+        assert_eq!(key.bare_key, BareKey::Char(binding));
+        assert_eq!(key.key_modifiers, [KeyModifier::Alt].into());
+        assert!(
+            matches!(&actions[1], Action::Write { bytes, key_with_modifier: Some(key),
+            is_kitty_keyboard_protocol: true } if bytes == SMALL && key.bare_key == BareKey::Char(write)
+            && key.key_modifiers == [KeyModifier::Ctrl].into())
+        );
+        let encoded = crate::encode_command(command.clone()).unwrap();
+        assert_eq!(decode_command(encoded).unwrap(), command);
+    }
 }
 
 #[test]

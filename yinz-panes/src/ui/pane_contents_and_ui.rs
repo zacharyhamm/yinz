@@ -12,7 +12,6 @@ use std::collections::{HashMap, HashSet};
 use yinz_runtime::errors::prelude::*;
 use yinz_types::animation::blend;
 use yinz_types::data::{InputMode, PaletteColor};
-use yinz_types::internal_ids::SessionName;
 use yinz_types::multiplayer::{ColorSlot, MultiplayerSlots};
 use yinz_types::pane_size::PaneGeom;
 use yinz_types::style::Style;
@@ -68,6 +67,20 @@ pub struct PaneContentsAndUi<'a> {
     title_owner: Option<PaneId>,
 }
 
+// The first client supplies the shared cursor color, and all of them
+// supply the frame swatches. Both must be independent of hash map order.
+fn clients_focused_on<'a>(
+    pane: PaneId,
+    active: impl IntoIterator<Item = (&'a ClientId, &'a PaneId)>,
+) -> Vec<ClientId> {
+    let mut clients: Vec<_> = active
+        .into_iter()
+        .filter_map(|(&client, &id)| (id == pane).then_some(client))
+        .collect();
+    clients.sort_unstable();
+    clients
+}
+
 impl<'a> PaneContentsAndUi<'a> {
     pub fn new(
         pane: &'a mut Box<dyn Pane>,
@@ -86,12 +99,7 @@ impl<'a> PaneContentsAndUi<'a> {
         mouse_scroll_resize: bool,
         dimmed_for_clients: HashSet<ClientId>,
     ) -> Self {
-        let mut focused_clients: Vec<ClientId> = active_panes
-            .iter()
-            .filter(|(_c_id, p_id)| **p_id == pane.pid())
-            .map(|(c_id, _p_id)| *c_id)
-            .collect();
-        focused_clients.sort_unstable();
+        let focused_clients = clients_focused_on(pane.pid(), active_panes);
         PaneContentsAndUi {
             pane,
             output,
@@ -527,110 +535,74 @@ impl<'a> PaneContentsAndUi<'a> {
         Ok(())
     }
     pub fn render_fake_cursor_if_needed(&mut self, client_id: ClientId) -> Result<()> {
-        let pane_focused_for_client_id = self.focused_clients.contains(&client_id);
-        let pane_focused_for_different_client = self
-            .focused_clients
-            .iter()
-            .filter(|&&c_id| c_id != client_id)
-            .count()
-            > 0;
-        if pane_focused_for_different_client && !pane_focused_for_client_id {
-            let fake_cursor_client_id = self
-                .focused_clients
-                .iter()
-                .find(|&&c_id| c_id != client_id)
-                .with_context(|| {
-                    format!("failed to render fake cursor if needed for client {client_id}")
-                })?;
-            if let Some(colors) = self
+        if !self.focused_clients.contains(&client_id)
+            && let Some(fake_cursor_client_id) = self.focused_clients.first()
+            && let Some(colors) = self
                 .multiplayer
                 .color_slot(*fake_cursor_client_id)
                 .map(|slot| slot.colors(self.style.colors.multiplayer_user_colors))
-            {
-                let Some(cells) = self
+        {
+            let Some(cells) = self
+                .pane
+                .terminal()
+                .map(|term| term.fake_cursor_cells(client_id, *fake_cursor_client_id))
+            else {
+                return Ok(());
+            };
+            let (x, y) = (self.pane.get_content_x(), self.pane.get_content_y());
+            let frame = cells.frame.filter(|cell| {
+                self.output.cursor_is_visible(
+                    x + cell.0,
+                    y + cell.1,
+                    self.z_index,
+                    // the client being drawn for, not the one whose cursor this is:
+                    // the menu that could hide it is the viewer's own
+                    client_id,
+                )
+            });
+            if (frame.is_some() || cells.own.is_some())
+                && let Some(cursor) = self
                     .pane
-                    .terminal()
-                    .map(|term| term.fake_cursor_cells(client_id, *fake_cursor_client_id))
-                else {
-                    return Ok(());
-                };
-                let (x, y) = (self.pane.get_content_x(), self.pane.get_content_y());
-                let frame = cells.frame.filter(|cell| {
-                    self.output.cursor_is_visible(
-                        x + cell.0,
-                        y + cell.1,
-                        self.z_index,
-                        // the client being drawn for, not the one whose cursor this is:
-                        // the menu that could hide it is the viewer's own
-                        client_id,
-                    )
-                });
-                if (frame.is_some() || cells.own.is_some())
-                    && let Some(cursor) = self
-                        .pane
-                        .terminal_mut()
-                        .and_then(|term| term.render_fake_cursor(colors.0, colors.1))
-                {
-                    let at = |cell: (usize, usize), columns: usize| {
-                        let mut cursor = cursor.clone();
-                        (cursor.x, cursor.y) = (x + cell.0, y + cell.1);
-                        if cell.0 + cursor.width() > columns {
-                            // The view's edge cuts this glyph, so it is blank there.
-                            for character in &mut cursor.terminal_characters {
-                                let styles = character.styles.clone();
-                                *character = EMPTY_TERMINAL_CHARACTER;
-                                character.styles = styles;
-                            }
+                    .terminal_mut()
+                    .and_then(|term| term.render_fake_cursor(colors.0, colors.1))
+            {
+                let at = |cell: (usize, usize), columns: usize| {
+                    let mut cursor = cursor.clone();
+                    (cursor.x, cursor.y) = (x + cell.0, y + cell.1);
+                    if cell.0 + cursor.width() > columns {
+                        // The view's edge cuts this glyph, so it is blank there.
+                        for character in &mut cursor.terminal_characters {
+                            let styles = character.styles.clone();
+                            *character = EMPTY_TERMINAL_CHARACTER;
+                            character.styles = styles;
                         }
-                        vec![cursor]
-                    };
-                    // The window clips its own grid to what it shows, so what covers the frame's
-                    // cursor does not matter there.
-                    if let Some(cell) = cells.own
-                        && let Some((columns, _)) = self.pane.client_grid_size(client_id)
-                    {
-                        self.output.add_pane_local_content(
+                    }
+                    vec![cursor]
+                };
+                // The window clips its own grid to what it shows, so what covers the frame's
+                // cursor does not matter there.
+                if let Some(cell) = cells.own
+                    && let Some((columns, _)) = self.pane.client_grid_size(client_id)
+                {
+                    self.output.add_pane_local_content(
+                        client_id,
+                        self.pane.pid(),
+                        (x, y),
+                        at(cell, columns),
+                    );
+                }
+                if let Some(cell) = frame {
+                    self.output
+                        .add_character_chunks_to_client(
                             client_id,
-                            self.pane.pid(),
-                            (x, y),
-                            at(cell, columns),
-                        );
-                    }
-                    if let Some(cell) = frame {
-                        self.output
-                            .add_character_chunks_to_client(
-                                client_id,
-                                at(cell, self.pane.get_content_columns()),
-                                self.z_index,
-                            )
-                            .context("failed to render multiplayer cursor")?;
-                    }
+                            at(cell, self.pane.get_content_columns()),
+                            self.z_index,
+                        )
+                        .context("failed to render multiplayer cursor")?;
                 }
             }
         }
         Ok(())
-    }
-    pub fn render_terminal_title_if_needed(
-        &mut self,
-        client_id: ClientId,
-        client_mode: InputMode,
-        session_name: Option<&SessionName>,
-        previous_title: &mut Option<String>,
-    ) {
-        if !self.focused_clients.contains(&client_id) {
-            return;
-        }
-        let vte_output = self.pane.render_terminal_title(client_mode, session_name);
-        // A restoring client may have discarded the render that populated this cache.
-        if let Some(previous_title) = previous_title
-            && *previous_title == vte_output
-            && !self.output.host_display_cleared_for_client(client_id)
-        {
-            return;
-        }
-        *previous_title = Some(vte_output.clone());
-        self.output
-            .add_post_vte_instruction_to_client(client_id, &vte_output);
     }
     pub fn render_pane_frame(
         &mut self,
@@ -645,17 +617,12 @@ impl<'a> PaneContentsAndUi<'a> {
         let err_context = || format!("failed to render pane frame for client {client_id}");
 
         let pane_focused_for_client_id = self.focused_clients.contains(&client_id);
-        let other_focused_clients: Vec<ClientId> = self
+        let other_focused_slots = self
             .focused_clients
             .iter()
-            .filter(|&&c_id| c_id != client_id)
-            .copied()
-            .collect();
-        let other_focused_slots = other_focused_clients
-            .iter()
+            .filter(|&&id| id != client_id)
             .map(|client| self.multiplayer.color_slot(*client))
             .collect();
-        let pane_focused_for_differet_client = !other_focused_clients.is_empty();
 
         let color_state = self.frame_color_state(client_id);
         let use_frame_color_for_title =
@@ -668,10 +635,8 @@ impl<'a> PaneContentsAndUi<'a> {
             .and_then(|term| term.cached_hover_tooltip());
         let focused_client = if pane_focused_for_client_id {
             Some(client_id)
-        } else if pane_focused_for_differet_client {
-            Some(*other_focused_clients.first().with_context(err_context)?)
         } else {
-            None
+            self.focused_clients.first().copied()
         };
         let pane_is_stacked = self.pane.current_geom().is_stacked();
         let pane_is_in_group = self

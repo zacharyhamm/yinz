@@ -319,6 +319,11 @@ pub fn opening_scrollback_editor_on_fullscreen_pane_retargets_fullscreen() {
         .get_active_pane_id(client_id)
         .expect("active pane exists");
 
+    let original_slot = tab
+        .tiled_panes
+        .get_pane(active_pane_id)
+        .unwrap()
+        .position_and_size();
     tab.toggle_active_pane_fullscreen(client_id);
     assert_eq!(
         tab.tiled_panes.fullscreen_pane_id(),
@@ -348,6 +353,7 @@ pub fn opening_scrollback_editor_on_fullscreen_pane_retargets_fullscreen() {
         .tiled_panes
         .get_pane(editor_pane_id)
         .expect("editor pane is present in tiled panes");
+    assert_eq!(editor_pane.position_and_size(), original_slot);
     assert!(
         editor_pane.geom_override().is_none(),
         "editor pane no longer carries the fullscreen geom_override",

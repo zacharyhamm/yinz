@@ -5,9 +5,9 @@
         }
     },
     "tasks": {
-        "check": "deno check behaviors/issue_lifecycle.ts behaviors/issue_evidence.ts behaviors/merge_coordinator.ts behaviors/yinz_agent.ts",
-        "test": "deno test --allow-read --allow-write --allow-run --allow-env behaviors/unit",
-        "lint": "deno lint behaviors",
-        "fmt": "deno fmt --check behaviors deno.json"
+        "check": "deno check behaviors/*.ts models/*.ts reports/*.ts",
+        "test": "deno test --allow-read --allow-write --allow-run --allow-env behaviors/unit models unit",
+        "lint": "deno lint behaviors models reports unit",
+        "fmt": "deno fmt --check behaviors unit models/_lib deno.json && deno fmt --indent-width 4 --check models/*.ts reports/*.ts"
     }
 }

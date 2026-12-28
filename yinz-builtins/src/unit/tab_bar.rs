@@ -431,6 +431,12 @@ fn tab_bar_starts_empty_then_handles_hints_frames_and_input() {
     let mut bar = Bar::new();
     assert!(bar.render(1, 80).is_empty());
     assert!(bar.tabs(&[tab(0, "main", true)]));
+    // A new layout can transiently have no selection. Keep the last usable bar.
+    let visible = bar.render(1, 80);
+    for transitional in [vec![], vec![tab(0, "in progress", false)]] {
+        assert!(!bar.tabs(&transitional));
+        assert_eq!(bar.render(1, 80), visible);
+    }
     let shows = |bar: &mut Bar, text: &str| bar.render(1, 80)[0].contains(text);
     bar.hint(8, "hint-one");
     assert!(shows(&mut bar, "hint-one"));
@@ -668,6 +674,31 @@ fn tab_bar_fits_joined_emoji_by_the_columns_the_terminal_fills() {
 
 /// Hidden tiles keep their markers as long as one fits: the plus button and the status go first, then
 /// one of two markers, then the session name, most of the active name and the host name.
+#[test]
+fn overflow_markers_use_the_unselected_ribbon_colors_on_both_sides() {
+    let mut bar = Bar::new();
+    let mut info = mode(false);
+    let ink = PaletteColor::EightBit(231);
+    let paper = PaletteColor::EightBit(37);
+    info.style.colors.ribbon_unselected.base = ink;
+    info.style.colors.ribbon_unselected.background = paper;
+    info.style.colors.text_unselected.background = PaletteColor::EightBit(22);
+    bar.mode(&info);
+    let tabs: Vec<_> = (0..11).map(|i| tab(i, "Project", i == 5)).collect();
+    bar.tabs(&tabs);
+    let row = bar.cells(1, 48).remove(0);
+    for arrow in ['←', '→'] {
+        let expected = cells(
+            &paint_ansi(&arrow.to_string(), Some(ink), Some(paper), "1"),
+            &ARROW.to_string(),
+        );
+        assert!(
+            row.contains(&expected[0]),
+            "expected {expected:?} in {row:?}"
+        );
+    }
+}
+
 #[test]
 fn tab_bar_marks_hidden_tabs_and_groups_whenever_a_marker_fits() {
     let mut bar = Bar::on("zeus");

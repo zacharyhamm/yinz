@@ -18,6 +18,7 @@ pub mod geometry;
 pub mod internal_ids;
 pub mod keys;
 pub mod kitty_placeholders;
+pub mod mouse;
 pub mod pane_id;
 pub mod pane_metadata;
 pub mod pane_size;

@@ -2494,6 +2494,10 @@ fn native_media_budget_defers_withheld_acks_and_releases_on_resume() {
     assert!(viewer.image_shades().iter().all(|s| latest.contains(s)));
     assert_eq!(staged(&fixture).len(), per_viewer);
     assert_eq!(staged(&fixture).values().sum::<u64>(), VIEWER_BYTES);
+    // Queue a benign follow-on render before the first roundtrip. A frame
+    // can arrive without retrying the deferred image or releasing any file.
+    fixture.action(SESSION, &["rename-pane", "PENDING"]);
+    ansi.wait_render("PENDING");
     // Duplicate, stale, future and foreign-generation ACKs leave every file in place.
     // The future ACK is beyond any frame the server could have written: a trailing
     // render after the marker may already sit unread in the socket, and an ACK for a

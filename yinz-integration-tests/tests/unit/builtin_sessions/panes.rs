@@ -427,7 +427,7 @@ pub(crate) fn file_finder(data: &Path) {
             s.key("Alt e");
             s.text("notes one");
             s.wait("notes one");
-            assert_eq!(finders(), [id.clone()]);
+            assert_eq!(finders(), std::slice::from_ref(&id));
             s.key("Enter");
             s.view(&["VIEWER<", "/project/notes one.txt>"], &[]);
             s.until("viewer", || focused() && finders().is_empty());

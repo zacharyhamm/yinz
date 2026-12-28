@@ -7,6 +7,35 @@ use std::{
 
 pub struct TestRun(Arc<OwnedDir>);
 
+#[derive(Clone, Copy)]
+pub enum Snapshots {
+    Inherit,
+    Check,
+}
+
+impl Snapshots {
+    /// Snapshot updates belong to an explicit development run. CI must report
+    /// a mismatch even when invoked from a shell set up for updating fixtures.
+    pub fn apply<'a>(self, run: &TestRun, command: xshell::Cmd<'a>) -> xshell::Cmd<'a> {
+        match self {
+            Self::Inherit => command,
+            Self::Check => command
+                // Even a passing assertion removes its pending file. Redirect
+                // those cleanups, and keep Cargo Insta's side files untouched.
+                .env("INSTA_PENDING_DIR", run.temp_dir().join("insta-pending"))
+                .env_remove("INSTA_CARGO_INSTA")
+                .env_remove("INSTA_SNAPSHOT_REFERENCES_FILE")
+                .env_remove("INSTA_WARNINGS_FILE")
+                .env("INSTA_UPDATE", "no")
+                .env("INSTA_FORCE_PASS", "0")
+                .env_remove("INSTA_FORCE_UPDATE")
+                .env_remove("INSTA_FORCE_UPDATE_SNAPSHOTS")
+                // expect-test treats even an empty setting as an update request.
+                .env_remove("UPDATE_EXPECT"),
+        }
+    }
+}
+
 /// Free memory a host must offer before fixtures go there. Containers often provide 64 MiB.
 #[cfg(target_os = "linux")]
 const MEMORY_ROOM: u64 = 4 << 30;

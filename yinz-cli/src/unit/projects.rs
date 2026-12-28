@@ -8,13 +8,7 @@ fn parse(args: &[&str]) -> Result<Projects, clap::Error> {
         .chain(args.iter().copied())
         .map(str::to_owned)
         .collect();
-    // The full debug clap builder needs a larger stack (see args.rs tests).
-    let parsed = std::thread::Builder::new()
-        .stack_size(32 * 1024 * 1024)
-        .spawn(move || CliArgs::try_parse_from(argv))
-        .unwrap()
-        .join()
-        .unwrap()?;
+    let parsed = crate::with_cli_stack(move || CliArgs::try_parse_from(argv))?;
     match parsed.command {
         Some(Command::Action(action)) => match *action {
             CliAction::Projects(command) => Ok(command),

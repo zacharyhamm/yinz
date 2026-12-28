@@ -128,6 +128,21 @@ impl Plugin for Transport {
                 })
                 .unwrap();
             },
+            "/api/timer-failure" => {
+                h.sleep(std::time::Duration::ZERO, move |h| {
+                    // A request failure belongs to this response. An SDK callback
+                    // error would consume the next delivery's diagnostic slot.
+                    h.log("private timer diagnostic");
+                    h.respond_web(
+                        id,
+                        yinz_plugin_sdk::web::Response::json(
+                            500,
+                            &json!({"error":"request failed"}),
+                        ),
+                    )
+                })
+                .unwrap();
+            },
             "/api/pending" => self.pending.push(id),
             "/api/flush" => {
                 for saved in self.pending.drain(..).rev() {

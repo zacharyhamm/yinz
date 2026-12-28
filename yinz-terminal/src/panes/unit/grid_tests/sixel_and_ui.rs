@@ -34,6 +34,30 @@ fn quality_component_padding_only_expands_visible_rows() {
 }
 
 #[test]
+fn sixel_repaint_follows_the_display_height_with_sparse_and_retained_text_rows() {
+    // DECSDM leaves the cursor at the origin. An image can extend below the
+    // last written row, or outlive rows hidden by an alternate-screen resize.
+    for content in ["", "\x1b[8;1Htext"] {
+        let mut grid = create_grid_with_content("\x1b[?1049h\x1b[?80h");
+        *grid.character_cell_size.borrow_mut() = Some(SizeInPixels {
+            width: 8,
+            height: 6,
+        });
+        feed_bytes(&mut grid, content.as_bytes());
+        feed_bytes(&mut grid, b"\x1bPq~-~-~\x1b\\");
+        for (height, expected_pixels) in [(20, 18), (2, 12), (5, 18)] {
+            grid.change_size(height, grid.width);
+            let (_, chunks, _) = grid.read_changes(0, 0);
+            assert_eq!(chunks.len(), 1, "{content:?} at height {height}");
+            assert_eq!(
+                chunks[0].sixel_image_pixel_height, expected_pixels,
+                "{content:?} at height {height}"
+            );
+        }
+    }
+}
+
+#[test]
 fn oversized_sixel_dcs_is_discarded_and_terminal_output_recovers() {
     let mut grid = create_grid_with_content("");
     *grid.character_cell_size.borrow_mut() = Some(SizeInPixels {
@@ -1173,6 +1197,31 @@ fn nested_list_ui_component_with_coordinates() {
     let content = read_fixture(fixture_name);
     vte_parser.advance(&mut grid, &content);
     assert_snapshot!(format!("{:?}", grid));
+}
+
+#[test]
+fn selected_text_paints_its_full_width_and_stops_before_the_next_component() {
+    let mut grid = create_grid_with_content("........");
+    let outside = grid.viewport[0].columns[0].styles.background;
+    let command = format!("{UI_COMPONENT_DCS_PREFIX}text;1/0/5/1;x97,98\x1b\\");
+    vte::Parser::new().advance(&mut grid, command.as_bytes());
+    let cells = &grid.viewport[0].columns;
+    assert_eq!(
+        cells.iter().map(|cell| cell.character).collect::<String>(),
+        ".ab   .."
+    );
+    let selection = cells[1].styles.background;
+    assert_ne!(selection, outside);
+    for (i, cell) in cells.iter().enumerate() {
+        assert_eq!(
+            cell.styles.background,
+            if (1..6).contains(&i) {
+                selection
+            } else {
+                outside
+            }
+        );
+    }
 }
 
 #[test]

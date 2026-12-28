@@ -91,13 +91,20 @@ impl FakeClientHandle {
     }
 
     pub fn kill_session(&self) {
+        self.try_kill_session()
+            .expect("failed to kill test session");
+    }
+
+    pub(crate) fn try_kill_session(&self) -> anyhow::Result<()> {
         self.send_instructions_to_server
             .lock()
             .unwrap()
             .as_mut()
-            .expect("client is not connected")
-            .send_client_msg(ClientToServerMsg::KillSession)
-            .expect("failed to kill test session");
+            .ok_or_else(|| anyhow::anyhow!("client is not connected"))?
+            .send_client_msg_until(
+                ClientToServerMsg::KillSession,
+                std::time::Instant::now() + crate::default_timeout(),
+            )
     }
 
     pub fn quit_client(&self) {

@@ -3414,7 +3414,12 @@ fn claude_permission_responder_binds_tool_and_plan_decisions_to_live_requests() 
                 run_permission_hook(
                     sockets,
                     reference,
-                    (pid, started),
+                    || {
+                        // An unsupported tool must stay with Claude. If it reaches the
+                        // picker, joining the responder below would wait for an answer.
+                        assert_ne!(action, "native", "unexpected owner lookup for {tool}");
+                        (pid, started)
+                    },
                     responder_registry,
                     tool,
                     responder_input,

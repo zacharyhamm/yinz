@@ -1441,37 +1441,57 @@ fn a_text_presentation_selector_keeps_an_emoji_out_of_colour() {
 }
 
 #[test]
+fn system_emoji_must_draw_the_probe_before_displacing_the_bundled_face() {
+    use swash::{tag_from_bytes, TableProvider};
+
+    let mut fonts = fonts();
+    let discovery = synthetic_discovery();
+    fonts.discovery = Some(discovery);
+    let (path, index) = discovery.match_emoji(EMOJI_PROBE).unwrap();
+
+    // Leave the advertised bitmap strikes and character map intact but
+    // remove their pixels. Neither metadata check alone detects this.
+    let face = fonts.faces[EMOJI_FONT.0];
+    let mut data = face.data.to_vec();
+    let tag = tag_from_bytes(b"CBDT");
+    let bitmaps = face.table_by_tag(tag).unwrap();
+    let offset = bitmaps.as_ptr().addr() - face.data.as_ptr().addr();
+    data[offset + 4..offset + bitmaps.len()].fill(0);
+    fonts
+        .files
+        .insert(path.clone(), Box::leak(data.into_boxed_slice()));
+    let discovered = fonts.adopt(path, index, fonts.weight).unwrap();
+    assert!(fonts.has_color(discovered));
+    assert!(fonts.map(discovered, EMOJI_PROBE).is_some());
+
+    fonts.adopt_system_emoji();
+    assert!(!fonts.fallbacks.contains(&discovered));
+    assert_eq!(
+        fonts.cluster_font(FaceStyle::Regular, "\u{1f600}"),
+        Some(EMOJI_FONT)
+    );
+}
+
+#[test]
 fn a_text_presentation_selector_prefers_a_monochrome_system_font() {
-    let installed = std::path::Path::new("/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf");
-    if !installed.exists() {
-        return;
-    }
-    let directory = std::env::temp_dir().join(format!("yinz-terminal-vs15-{}", std::process::id()));
-    std::fs::create_dir_all(&directory).unwrap();
-    std::fs::copy(installed, directory.join("DejaVuSansMono.ttf")).unwrap();
-    let Some(discovery) = Discovery::synthetic(&directory) else {
-        return;
-    };
-    let mut fonts = FontStack::build_with(
-        &FontOptions {
-            system_fonts: true,
-            ..FontOptions::default()
-        },
-        Some(discovery),
-    )
-    .unwrap();
-    let font = fonts
-        .cluster_font(FaceStyle::Regular, "\u{2614}\u{fe0e}")
-        .expect("the umbrella found no face");
-    assert!(
-        !fonts.has_color(font),
-        "a colour face won the text-style umbrella"
+    // Both bundled fonts have the wavy dash. Expose the monochrome one
+    // through discovery only, so the host's installed fonts cannot affect us.
+    let directory = tempfile::tempdir().unwrap();
+    std::fs::write(directory.path().join("text.otf"), CJK).unwrap();
+    let mut fonts = fonts();
+    fonts.discovery = Some(Discovery::synthetic(directory.path()).unwrap());
+    fonts.fallbacks = vec![EMOJI_FONT];
+    let text = "\u{3030}\u{fe0e}";
+    assert!(fonts.covers(EMOJI_FONT, text));
+    let discovered = fonts
+        .discovered(FaceStyle::Regular, '\u{3030}')
+        .unwrap()
+        .font;
+    assert!(!fonts.has_color(discovered));
+    assert_eq!(
+        fonts.cluster_font(FaceStyle::Regular, text),
+        Some(discovered)
     );
-    assert!(
-        font.0 > SYMBOLS_FONT.0,
-        "the umbrella came from a bundled face"
-    );
-    let _ = std::fs::remove_dir_all(&directory);
 }
 
 #[test]
@@ -1503,24 +1523,22 @@ fn a_text_presentation_selector_draws_a_silhouette_when_only_colour_faces_have_i
 
 #[test]
 fn a_text_presentation_selector_skips_a_system_font_with_undrawable_colors() {
-    let installed =
-        std::path::Path::new("/usr/share/fonts/google-noto-color-emoji-fonts/Noto-COLRv1.ttf");
-    if !installed.exists() {
-        return;
-    }
-    let directory = tempfile::tempdir().unwrap();
-    std::fs::copy(installed, directory.path().join("Noto-COLRv1.ttf")).unwrap();
-    let Some(discovery) = Discovery::synthetic(directory.path()) else {
-        return;
-    };
-    let mut fonts = FontStack::build_with(
-        &FontOptions {
-            system_fonts: true,
-            ..FontOptions::default()
-        },
-        Some(discovery),
-    )
-    .unwrap();
+    // Model a COLRv1-only system font. Discovery finds the umbrella and the
+    // face declares color, but the rasterizer cannot draw its color layers.
+    // Keep the bundled copy drawable for the final silhouette.
+    let mut fonts = fonts();
+    fonts.discovery = Some(synthetic_discovery());
+    let discovered = fonts
+        .discovered(FaceStyle::Regular, '\u{2614}')
+        .unwrap()
+        .font;
+    assert_ne!(discovered, EMOJI_FONT);
+    assert!(files::declares_color(&fonts.faces[discovered.0]));
+    fonts.color_capable[discovered.0] = false;
+    assert_eq!(
+        fonts.cluster_font(FaceStyle::Regular, "\u{2614}\u{fe0e}"),
+        Some(EMOJI_FONT),
+    );
     assert!(matches!(
         fonts.rasterize_cluster(FaceStyle::Regular, "\u{2614}\u{fe0e}", 1),
         ClusterRaster::Sprite(GlyphBitmap {

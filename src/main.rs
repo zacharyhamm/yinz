@@ -59,7 +59,7 @@ fn main() {
     }
     if std::env::args().nth(1).as_deref() == Some(yinz_types::session_update::COORDINATOR_ARG) {
         let paths = &process_paths();
-        yinz_runtime::logging::configure_logger(paths);
+        start_logging(paths);
         let result = (|| {
             let args: Vec<_> = std::env::args_os().skip(2).collect();
             if let [socket, data_dir, operation, settle] = &args[..]
@@ -121,7 +121,7 @@ fn main() {
     }
     if std::env::args().nth(1).as_deref() == Some(yinz_types::update_client::RESUME_ARG) {
         let paths = &process_paths();
-        yinz_runtime::logging::configure_logger(paths);
+        start_logging(paths);
         let args: Vec<_> = std::env::args_os().skip(2).collect();
         #[cfg(feature = "native-terminal")]
         let native = Some(yinz_client::update::resume::NativeCallbacks {
@@ -258,7 +258,7 @@ fn main() {
     }
     if std::env::args().nth(1).as_deref() == Some("--plugin-test-server") {
         let paths = &process_paths();
-        yinz_runtime::logging::configure_logger(paths);
+        start_logging(paths);
         if let Err(error) =
             yinz_server::plugin_testing::init_server_ceiling(std::env::args().skip(3))
         {
@@ -352,7 +352,11 @@ fn main() {
         .flatten()
     {
         if let Err(message) = yinz_cli::args::validate_session_socket(session, paths) {
-            eprintln!("error: invalid value '{session}' for '--session <SESSION>': {message}");
+            let error = anyhow::Error::msg(message);
+            if agent::report_rejection(&opts, &error) {
+                std::process::exit(1);
+            }
+            eprintln!("error: invalid value '{session}' for '--session <SESSION>': {error}");
             std::process::exit(2);
         }
     }
@@ -590,7 +594,7 @@ fn main() {
         }
     };
     let logger_started = std::time::Instant::now();
-    configure_logger(paths);
+    start_logging(paths);
     if let Some(Command::Terminal(args)) = &opts.command {
         #[cfg(feature = "native-terminal")]
         let result =
@@ -1074,6 +1078,13 @@ fn main() {
         commands::start_client(paths, opts);
     } else {
         commands::start_client(paths, opts);
+    }
+}
+
+fn start_logging(paths: &yinz_runtime::RuntimePaths) {
+    if let Err(error) = configure_logger(paths) {
+        eprintln!("Error: {error:#}");
+        std::process::exit(1);
     }
 }
 

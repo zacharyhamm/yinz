@@ -39,6 +39,7 @@ const COMPOSE_FILE: &str = "docker-compose.remote-panes.yml";
 const COMPOSE_PROJECT: &str = "yinz-remote-panes";
 /// How long to wait for sshd to start accepting connections.
 const SSHD_READY_TIMEOUT: Duration = Duration::from_secs(60);
+pub(super) const PREVIOUS_BROKER: &str = "session_update_ssh::previous_release_remote_broker_keeps_pid_through_release_resume_and_return";
 
 /// Find an explicit inventory filter among the arguments forwarded to libtest.
 pub(super) fn inventory_filter(args: &[OsString]) -> Option<&str> {
@@ -444,7 +445,7 @@ fn build(sh: &Shell, native: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn test(sh: &Shell, _lease: &Lease, args: Vec<OsString>) -> anyhow::Result<()> {
+fn test(sh: &Shell, _lease: &Lease, mut args: Vec<OsString>) -> anyhow::Result<()> {
     let run = crate::test_run::TestRun::new()?;
     let _cache_root = sh.push_env(crate::owned_dir::TEST_CACHE_ROOT_ENV, run.path());
     let dir = remote_test_dir();
@@ -469,10 +470,28 @@ fn test(sh: &Shell, _lease: &Lease, args: Vec<OsString>) -> anyhow::Result<()> {
 
     crate::test_run::private_creation_mask();
 
-    suite_command(sh, &cargo, args)
-        .run()
-        .map_err(anyhow::Error::new)
-        .context("the remote-pane tests failed")
+    let sequential = is_sequential_ssh(&args);
+    if !sequential && sh.var_os("YINZ_PREVIOUS_RELEASE").is_none() {
+        // This opt-in case requires a Linux release mounted in the guest.
+        args.splice(0..0, ["--skip".into(), PREVIOUS_BROKER.into()]);
+    }
+    let suite = if sequential {
+        "yinz sequential SSH"
+    } else {
+        "yinz-server remote_pane_ssh"
+    };
+    crate::ci::run_ignored_suite(
+        suite,
+        args,
+        |args| suite_command(sh, &cargo, args),
+        |name| !sequential || name.contains("::sequential_ssh::"),
+        &[],
+    )
+}
+
+fn is_sequential_ssh(args: &[OsString]) -> bool {
+    args.iter()
+        .any(|arg| arg.to_string_lossy().contains("::sequential_ssh::"))
 }
 
 /// `--ignored` (not `--include-ignored`) runs *only* these tests, exactly as
@@ -490,10 +509,7 @@ pub(super) fn suite_command<'a>(
     cargo: &Path,
     args: Vec<OsString>,
 ) -> xshell::Cmd<'a> {
-    let sequential = args
-        .iter()
-        .any(|arg| arg.to_string_lossy().contains("::sequential_ssh::"));
-    let selection = if sequential {
+    let selection = if is_sequential_ssh(&args) {
         vec!["-p", "yinz", "--bin", "yinz"]
     } else {
         vec!["-p", "yinz-server", "--test", "remote_pane_ssh"]

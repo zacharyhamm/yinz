@@ -152,8 +152,11 @@ pub(super) fn switch_peer() -> (
 /// the developer's own list. In memory where the host allows it: a closing window syncs the removal
 /// of its restart record within the signal grace, which a busy disk can use up.
 #[cfg(unix)]
-pub(super) fn own_paths() -> (tempfile::TempDir, Arc<yinz_runtime::RuntimePaths>) {
-    let root = tempfile::tempdir_in(yinz_test_support::synced_fixture_parent()).unwrap();
+pub(super) fn own_paths() -> (
+    yinz_test_support::SyncedFixture,
+    Arc<yinz_runtime::RuntimePaths>,
+) {
+    let root = yinz_test_support::SyncedFixture::new().unwrap();
     let inputs = yinz_runtime::PathInputs::for_root(root.path());
     let paths = yinz_runtime::RuntimePaths::resolve(&inputs).unwrap();
     (root, Arc::new(paths))
@@ -8321,12 +8324,13 @@ fn remote_success_installs_the_forwarded_attachment_at_the_measured_grid() {
     // The window measured a grid other than its seed before the preparation finished.
     let measured = Size { rows: 7, cols: 33 };
     *app.connecting.as_ref().unwrap().grid.lock().unwrap() = measured;
-    let opened_at = app.connection_geometry.first_frame_deadline;
-    std::thread::sleep(Duration::from_millis(20));
+    // Let the original deadline expire while preparation is pending.
+    app.connection_geometry.first_frame_deadline = Instant::now();
     go.send(()).unwrap();
     assert_eq!(wakes.recv_timeout(Duration::from_secs(30)), Ok(REMOTE_WAKE));
     fixture.wait_for("opened 33x7");
     fixture.wait_for("attached");
+    let attached_at = Instant::now();
     app.remote_wake(|| panic!("a successful attachment keeps the window open"));
     assert!(app.connecting.is_none() && app.error.is_none());
     assert!(app.sender.is_some() && app.prepared.is_some());
@@ -8335,7 +8339,7 @@ fn remote_success_installs_the_forwarded_attachment_at_the_measured_grid() {
         session::Endpoint::Forwarded(Some(host)) if host == "host"
     ));
     assert_eq!(app.args.session_name.as_deref(), Some("work"));
-    assert!(app.connection_geometry.first_frame_deadline > opened_at);
+    assert!(app.connection_geometry.first_frame_deadline >= attached_at + FIRST_FRAME_TIMEOUT);
     assert!(!attachment.attach(), "the window already attached");
     // Releasing the attachment detaches before the forward goes away, leaving nothing behind.
     // The stub forward alone holds the far end of the attachment, so writing ClientExited
@@ -10068,7 +10072,7 @@ fn remote_recovery_retirement_excludes_a_reader_waiting_for_space() {
     window.lose();
     let (observe, observations) = mpsc::channel();
     window.app.recovery_observer = Some(Arc::new(move |event| {
-        observe.send(event).ok();
+        let _ = observe.send(event);
     }));
     let (forward, prepared) = Fixture::start(TEST, Mode::Relay);
     replacements.push(Ok(prepared));
@@ -12557,7 +12561,7 @@ fn remote_recovery_close_retires_an_idle_or_queue_blocked_reader() {
         window.lose();
         let (observe, observations) = mpsc::channel();
         window.app.recovery_observer = Some(Arc::new(move |event| {
-            observe.send((event, Instant::now())).ok();
+            let _ = observe.send((event, Instant::now()));
         }));
         let (forward, prepared) = Fixture::start(TEST, Mode::Relay);
         replacements.push(Ok(prepared));
@@ -12674,7 +12678,7 @@ fn remote_recovery_dispatches_enqueued_close_during_replacement_output() {
                 return false;
             }
             if publishing {
-                ready.send(id).ok();
+                let _ = ready.send(id);
             }
             true
         }
@@ -12804,13 +12808,20 @@ fn remote_recovery_dispatches_enqueued_close_during_replacement_output() {
         .unwrap();
     assert_eq!(window.app.state.screen().cell(0, 0).character(), 'w');
     let mut exited = false;
+    let mut wakes_before_close = 0;
     while !exited {
         match events
             .recv_timeout(yinz_test_support::default_timeout())
             .unwrap()
         {
-            Event::Wake(generation) => deliver_wake(&mut window.app, generation),
+            Event::Wake(generation) => {
+                wakes_before_close += 1;
+                deliver_wake(&mut window.app, generation);
+            },
             Event::Window(event) => {
+                // Only frame 22 precedes the close. A stale publication token
+                // from staging would let the producer post the close too early.
+                assert_eq!(wakes_before_close, 1);
                 // Ordering, not wall-clock time, is the behaviour: the close dispatches after
                 // frame 22's acknowledgement and before frame 23 applies.
                 output_progress
@@ -13423,6 +13434,7 @@ fn check_splash_presentation(hold_alt: bool) {
     use crate::testing::painter::Painter;
     use yinz_client::splash::{DURATION, FRAME_INTERVAL};
     let mut app = startup_app(Default::default(), None, Options::default());
+    assert!(!app.startup_allows_input());
     let (sender, mut peer) = switch_peer();
     app.sender = Some(sender);
     let change_modifiers = |app: &mut App, state: ModifiersState| {
@@ -13508,6 +13520,12 @@ fn check_splash_presentation(hold_alt: bool) {
     assert!(app.switch_overlay(extent, origin).is_none());
     app.draw().unwrap(); // No drawable surface, so input is still blocked.
     assert!(!app.pane_ready());
+    assert!(!app.startup_allows_input());
+    app.event(
+        WindowEvent::Ime(winit::event::Ime::Commit("あ".into())),
+        || panic!(),
+    )
+    .unwrap();
     // The marker must be next even after the frame ACK and the draw without a surface.
     app.send(ClientToServerMsg::RequestSessionList).unwrap();
     assert!(matches!(
@@ -13516,6 +13534,7 @@ fn check_splash_presentation(hold_alt: bool) {
     ));
     let reveal = presented + DURATION;
     app.frame_presented(reveal, false, None).unwrap();
+    assert!(app.startup_allows_input());
     assert!(app.pane_ready());
     let expected = hold_alt
         .then_some(yinz_types::keys::KeyModifier::Alt)
@@ -13628,6 +13647,7 @@ fn disabled_startup_splash_forwards_modifiers_before_first_frame() {
         ..Default::default()
     };
     let mut app = startup_app(Default::default(), None, options);
+    assert!(app.startup_allows_input());
     app.connection_geometry.received_frame = false;
     let (sender, mut peer) = switch_peer();
     app.sender = Some(sender);

@@ -998,3 +998,102 @@ fn a_worker_stack_keeps_its_region_only_while_it_is_whole() {
         assert_all_placed(&tab, 6);
     }
 }
+
+#[test]
+fn crossing_an_edge_prefers_the_most_recent_pane_touching_that_edge() {
+    // Pane 1 spans an entire row or column. The other two split the rest.
+    // Its far edge ties with pane 3 even though their origins are different.
+    let split = || [(1, pane(2)), (1, pane(3))];
+    for (direction, layout, other) in [
+        (
+            Direction::Left,
+            column([(1, pane(1)), (1, row(split()))]),
+            3,
+        ),
+        (Direction::Up, row([(1, pane(1)), (1, column(split()))]), 3),
+        (
+            Direction::Right,
+            column([(1, pane(1)), (1, row(split()))]),
+            2,
+        ),
+        (
+            Direction::Down,
+            row([(1, pane(1)), (1, column(split()))]),
+            2,
+        ),
+    ] {
+        let mut tab = default_tab(3);
+        tab.arrange_panes(&layout).unwrap();
+        let now = std::time::Instant::now();
+        for recent in [1, other] {
+            for id in 1..=3 {
+                let extra = u64::from(id == recent);
+                tab.get_pane_with_id_mut(terminal(id))
+                    .unwrap()
+                    .set_active_at(now + std::time::Duration::from_secs(extra));
+            }
+            tab.focus_pane_on_edge(direction, TEST_TAB_CLIENT);
+            assert_eq!(
+                tab.get_active_pane_id(TEST_TAB_CLIENT),
+                Some(terminal(recent)),
+                "{direction:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn opening_a_stack_member_only_moves_clients_using_that_stack() {
+    let second = ClientId::new(2);
+    let third = ClientId::new(3);
+    let mut tab = tab_in_mode(3, false);
+    tab.tiled_panes.set_session_is_mirrored(false);
+    tab.arrange_panes(&row([(1, stack([1, 2])), (1, pane(3))]))
+        .unwrap();
+    for client in [second, third] {
+        tab.add_client(client, None).unwrap();
+    }
+    for (client, id) in [(TEST_TAB_CLIENT, 1), (second, 1), (third, 3)] {
+        tab.focus_pane_with_id(terminal(id), false, false, client)
+            .unwrap();
+    }
+    assert_eq!(tab.get_active_pane_id(third), Some(terminal(3)));
+    focus(&mut tab, 2);
+    assert_eq!(tab.get_active_pane_id(TEST_TAB_CLIENT), Some(terminal(2)));
+    assert_eq!(tab.get_active_pane_id(second), Some(terminal(2)));
+    assert_eq!(tab.get_active_pane_id(third), Some(terminal(3)));
+}
+
+#[test]
+fn fullscreen_mouse_targets_end_at_the_last_visible_cell() {
+    let mut tab = default_tab(2);
+    let last_col = u16::try_from(SIZE.cols - 1).unwrap();
+    let last_row = i32::try_from(SIZE.rows - 1).unwrap();
+    for covers_bars in [false, true] {
+        focus(&mut tab, 1);
+        if covers_bars {
+            tab.toggle_active_pane_no_ui_fullscreen(TEST_TAB_CLIENT);
+        } else {
+            tab.toggle_active_pane_fullscreen(TEST_TAB_CLIENT);
+        }
+        assert_eq!(tab.fullscreen_pane_id(), Some(terminal(1)));
+        for (row, col, inside) in [
+            (1, 0, true),
+            (last_row - 1, last_col, true),
+            (0, 0, covers_bars),
+            (last_row, last_col, covers_bars),
+            (-1, 0, false),
+            (last_row + 1, 0, false),
+            (1, last_col + 1, false),
+        ] {
+            let point = yinz_types::position::Position::new(row, col);
+            let hit = tab.get_pane_id_at(&point, false).unwrap();
+            assert_eq!(
+                hit == Some(terminal(1)),
+                inside,
+                "{point:?}, covers_bars={covers_bars}"
+            );
+        }
+        tab.unset_fullscreen();
+    }
+}

@@ -234,28 +234,26 @@ pub fn from_string(
 }
 // minimize keybind entries for serialization, so that duplicate entries will appear in
 // "shared" nodes later rather than once per mode
-fn minimize_entries(
-    value: &Keybinds,
-) -> BTreeMap<BTreeSet<InputMode>, BTreeMap<KeyWithModifier, Vec<Action>>> {
-    let mut minimized: BTreeMap<BTreeSet<InputMode>, BTreeMap<KeyWithModifier, Vec<Action>>> =
-        BTreeMap::new();
-    let mut flattened: Vec<BTreeMap<KeyWithModifier, Vec<Action>>> = value
-        .0
-        .values()
-        .map(|keybind| keybind.clone().into_iter().collect())
-        .collect();
-    for keybind in flattened.drain(..) {
-        for (key, actions) in keybind.into_iter() {
-            let mut appears_in_modes: BTreeSet<InputMode> = BTreeSet::new();
-            for (input_mode, keybinds) in value.0.iter() {
-                if keybinds.get(&key) == Some(&actions) {
+type ModeBindings<'a> = HashMap<&'a KeyWithModifier, &'a [Action]>;
+
+fn minimize_entries(value: &Keybinds) -> BTreeMap<BTreeSet<InputMode>, ModeBindings<'_>> {
+    let mut minimized = BTreeMap::<_, ModeBindings<'_>>::new();
+    // Equivalent bindings can have different spellings ("A" and "Shift a").
+    // Visit modes in order so the first spelling is independent of hash order.
+    let modes: BTreeMap<_, _> = value.0.iter().collect();
+    for bindings in modes.into_values() {
+        for (key, actions) in bindings {
+            let mut appears_in_modes = BTreeSet::new();
+            for (input_mode, keybinds) in &value.0 {
+                if keybinds.get(key) == Some(actions) {
                     appears_in_modes.insert(*input_mode);
                 }
             }
             minimized
                 .entry(appears_in_modes)
                 .or_default()
-                .insert(key, actions);
+                .entry(key)
+                .or_insert(actions);
         }
     }
     minimized
@@ -263,8 +261,10 @@ fn minimize_entries(
 fn serialize_mode_title_node(_value: &Keybinds, input_modes: &BTreeSet<InputMode>) -> KdlNode {
     let all_modes: Vec<InputMode> = InputMode::iter().collect();
     let total_input_mode_count = all_modes.len();
-    if input_modes.len() == 1 {
-        let input_mode_name = format!("{:?}", input_modes.iter().next().unwrap()).to_lowercase();
+    if input_modes.len() == 1
+        && let Some(mode) = input_modes.first()
+    {
+        let input_mode_name = format!("{mode:?}").to_lowercase();
         KdlNode::new(input_mode_name)
     } else if input_modes.len() == total_input_mode_count {
         KdlNode::new("shared")
@@ -289,18 +289,22 @@ fn serialize_mode_title_node(_value: &Keybinds, input_modes: &BTreeSet<InputMode
 /// The `bind` lines of one mode block. An action with no KDL spelling is an error naming the
 /// binding it sits in, never a line quietly left out: a binding that vanishes on save is a
 /// binding the user loses.
-pub(crate) fn serialize_mode_keybinds(
+pub(crate) fn serialize_mode_keybinds<'a>(
     input_modes: &BTreeSet<InputMode>,
-    keybinds: &BTreeMap<KeyWithModifier, Vec<Action>>,
+    keybinds: impl IntoIterator<Item = (&'a KeyWithModifier, &'a [Action])>,
     notes: LayoutNotes<'_>,
 ) -> Result<KdlDocument, NotWritableIn> {
     let mut mode_keybinds = KdlDocument::new();
-    for keybind in keybinds {
+    // Lookup folds implicit Shift. Keep the original spelling order in files
+    // so an unrelated edit never reshuffles the user's bindings.
+    let mut ordered: Vec<_> = keybinds.into_iter().collect();
+    ordered.sort_unstable_by_key(|&(key, _)| (key.bare_key, &key.key_modifiers));
+    for (key, bound_actions) in ordered {
         let mut keybind_node = KdlNode::new("bind");
-        keybind_node.push(keybind.0.to_keybind_string());
+        keybind_node.push(key.to_keybind_string());
         let mut actions = KdlDocument::new();
         let mut actions_have_children = false;
-        for (index, action) in keybind.1.iter().enumerate() {
+        for (index, action) in bound_actions.iter().enumerate() {
             let kdl_action =
                 action::to_kdl_with(action, notes).map_err(|source| NotWritableIn::Keybind {
                     modes: input_modes
@@ -308,7 +312,7 @@ pub(crate) fn serialize_mode_keybinds(
                         .map(|mode| format!("{:?}", mode).to_lowercase())
                         .collect::<Vec<_>>()
                         .join(", "),
-                    key: keybind.0.to_keybind_string(),
+                    key: key.to_keybind_string(),
                     index,
                     source,
                 })?;
@@ -339,10 +343,9 @@ pub fn to_editor_kdl(value: &Keybinds) -> Result<KdlNode, NotWritableIn> {
         let mut node = KdlNode::new(format!("{mode:?}").to_lowercase());
         node.set_children(serialize_mode_keybinds(
             &BTreeSet::from([*mode]),
-            &bindings
+            bindings
                 .iter()
-                .map(|(k, v)| (k.clone(), v.clone()))
-                .collect(),
+                .map(|(key, actions)| (key, actions.as_slice())),
             LayoutNotes::None,
         )?);
         root.ensure_children().nodes_mut().push(node);
@@ -373,7 +376,7 @@ pub(crate) fn to_kdl_with(
             if let Some(keybinds) = minimized.remove(&input_modes) {
                 let mut mode_node =
                     KdlNode::new(format!("{:?}", InputMode::$mode_name).to_lowercase());
-                let mode_keybinds = serialize_mode_keybinds(&input_modes, &keybinds, notes)?;
+                let mode_keybinds = serialize_mode_keybinds(&input_modes, keybinds, notes)?;
                 mode_node.set_children(mode_keybinds);
                 keybinds_children.nodes_mut().push(mode_node);
             }
@@ -399,7 +402,7 @@ pub(crate) fn to_kdl_with(
             continue;
         }
         let mut mode_node = serialize_mode_title_node(value, &input_modes);
-        let mode_keybinds = serialize_mode_keybinds(&input_modes, &keybinds, notes)?;
+        let mode_keybinds = serialize_mode_keybinds(&input_modes, keybinds, notes)?;
         mode_node.set_children(mode_keybinds);
         keybinds_children.nodes_mut().push(mode_node);
     }

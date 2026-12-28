@@ -1130,7 +1130,7 @@ fn test_client_messages() {
                 scrollback_lines_to_serialize: Some(10000),
                 styled_underlines: Some(true),
                 background_opacity: Some(85),
-                serialization_interval: Some(yinz_types::units::ElapsedSeconds::new(1)),
+                serialization_interval: Some(1_u64.try_into().unwrap()),
                 locked_escape_timeout_ms: Some(yinz_types::units::ElapsedMillis::new(500)),
                 disable_session_metadata: Some(true),
                 support_kitty_keyboard_protocol: Some(true),
@@ -5787,6 +5787,63 @@ fn rename_active_pane_wire_roundtrip() {
 /// Nothing legitimate comes close: the largest real message is a warped pane's
 /// scrollback, which the sender caps far below this.
 #[test]
+fn ipc_cannot_supply_an_invalid_session_save_interval() {
+    use crate::client_server_contract::client_server_contract::Options as WireOptions;
+    let decode = |seconds| {
+        Options::try_from(WireOptions {
+            serialization_interval: Some(seconds),
+            ..Default::default()
+        })
+    };
+    for seconds in [1, 60, i64::MAX.unsigned_abs()] {
+        assert_eq!(
+            decode(seconds)
+                .unwrap()
+                .serialization_interval
+                .unwrap()
+                .get(),
+            seconds
+        );
+    }
+    for invalid in [0, i64::MAX.unsigned_abs() + 1, u64::MAX] {
+        assert!(decode(invalid).is_err(), "accepted {invalid} seconds");
+    }
+}
+
+#[test]
+fn a_large_paste_survives_short_reads_without_consuming_the_next_frame() {
+    use crate::client_server_contract::client_server_contract::ClientToServerMsg as ProtoMsg;
+    use crate::ipc::read_protobuf_message_for_test;
+    use std::io::{self, Read};
+
+    // Split the length, UTF-8 and payload independently of socket buffering.
+    struct ShortReads<'a>(&'a [u8]);
+    impl Read for ShortReads<'_> {
+        fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+            let limit = if bytes.len() <= 4 { 1 } else { 257 };
+            let n = limit.min(bytes.len());
+            self.0.read(&mut bytes[..n])
+        }
+    }
+
+    let messages = [
+        ProtoMsg::try_from(ClientToServerMsg::Paste("界".repeat(100_000))).unwrap(),
+        ProtoMsg::try_from(ClientToServerMsg::ConnStatus).unwrap(),
+    ];
+    let mut wire = Vec::new();
+    for message in &messages {
+        wire.extend(u32::try_from(message.encoded_len()).unwrap().to_le_bytes());
+        message.encode(&mut wire).unwrap();
+    }
+    let mut reader = ShortReads(&wire);
+    for expected in messages {
+        let actual = read_protobuf_message_for_test(&mut reader).unwrap();
+        assert!(actual == expected, "IPC frame changed at a read boundary");
+    }
+    assert!(reader.0.is_empty());
+}
+
+#[test]
 fn an_oversized_frame_is_refused_without_allocating() {
     use crate::ipc::MAX_IPC_FRAME_LEN;
     use std::io::Read;
@@ -6009,6 +6066,30 @@ fn attach_pane_reference_keeps_its_json_object() {
 }
 
 #[test]
+fn new_tab_accepts_swap_layouts_from_clients_without_presence_flags() {
+    use crate::client_server_contract::client_server_contract as wire;
+
+    // Legacy NewTabAction with one tiled layout named "one" and no floating list.
+    let legacy = wire::NewTabAction::decode(&b"\x1a\x05\x12\x03one"[..]).unwrap();
+    let action = wire::Action {
+        action_type: Some(wire::action::ActionType::NewTab(legacy)),
+    };
+    let Action::NewTab {
+        swap_tiled_layouts,
+        swap_floating_layouts,
+        ..
+    } = Action::try_from(action).unwrap()
+    else {
+        panic!("expected a NewTab action");
+    };
+    assert_eq!(
+        swap_tiled_layouts,
+        Some(vec![(BTreeMap::new(), Some("one".into()))])
+    );
+    assert_eq!(swap_floating_layouts, None);
+}
+
+#[test]
 fn override_layout_positions_survive_ipc_round_trip() {
     use crate::client_server_contract::client_server_contract::Action as IpcAction;
     use yinz_types::input::layout::TabLayoutInfo;
@@ -6027,8 +6108,8 @@ fn override_layout_positions_survive_ipc_round_trip() {
                 exclude_from_sync: Some(true),
                 ..Default::default()
             }],
-            swap_tiled_layouts: None,
-            swap_floating_layouts: None,
+            swap_tiled_layouts: (position == 0).then(Vec::new),
+            swap_floating_layouts: (position == 7).then(Vec::new),
         })
         .collect();
     let action = Action::OverrideLayout {
@@ -6043,7 +6124,6 @@ fn override_layout_positions_survive_ipc_round_trip() {
         .unwrap()
         .try_into()
         .unwrap();
-    // Action equality does not compare OverrideLayout's payload.
     match ipc {
         Action::OverrideLayout {
             tabs: decoded_tabs,
@@ -6686,7 +6766,7 @@ fn command_line_options_roundtrip_and_default_to_none() {
         theme: Some(theme.into()),
         ..Default::default()
     };
-    for command_line_options in [None, Some(options("command-line"))] {
+    for command_line_options in [None, Some(Box::new(options("command-line")))] {
         let assets = CliAssets {
             configuration_options: Some(options("merged")),
             command_line_options,
@@ -6734,6 +6814,27 @@ fn client_timezones_survive_initial_and_attached_client_messages() {
             assert_eq!(ClientToServerMsg::try_from(decoded).unwrap(), message);
         }
     }
+}
+
+#[test]
+fn client_capabilities_keep_their_independent_wire_tags() {
+    use crate::client_server_contract::client_server_contract::CliAssets as WireCliAssets;
+
+    // A round trip between two new peers cannot detect a renumbered field.
+    // Read each capability alone, as a peer without the others would send it.
+    let check = |bytes: &[u8], enable: fn(&mut CliAssets)| {
+        let mut expected = CliAssets::default();
+        enable(&mut expected);
+        let mut wire = WireCliAssets::decode(bytes).unwrap();
+        wire.terminal_window_size = Some(expected.terminal_window_size.into());
+        assert_eq!(WireCliAssets::from(expected.clone()), wire);
+        assert_eq!(CliAssets::try_from(wire).unwrap(), expected);
+    };
+    check(&[0x68, 1], |a| a.supports_session_requests = true); // 13
+    check(&[0x78, 1], |a| a.supports_in_place_update = true); // 15
+    check(&[0xa8, 1, 1], |a| a.supports_source_update = true); // 21
+    check(&[0xf8, 1, 1], |a| a.supports_open_url = true); // 31
+    check(&[0xa0, 2, 1], |a| a.supports_session_management = true); // 36
 }
 
 #[test]

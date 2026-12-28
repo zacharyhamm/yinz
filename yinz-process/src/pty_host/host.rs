@@ -216,7 +216,10 @@ pub fn run_pty_host(label: String) -> ! {
             std::process::exit(1);
         },
     };
-    yinz_runtime::logging::configure_logger(&paths);
+    if let Err(error) = yinz_runtime::logging::configure_logger(&paths) {
+        eprintln!("{error:#}");
+        std::process::exit(1);
+    }
 
     // A new session (and therefore a new process group), so a SIGINT/SIGTERM/
     // SIGHUP aimed at the server's group cannot reach us. No double fork: staying
@@ -671,35 +674,33 @@ fn event_loop(
         // race-free — the releasing server and the attaching one are different
         // processes with nothing else ordering them, and an `Attach` that arrived
         // first would be refused for a pane its owner had already let go of.
-        let mut sources: Vec<PollSource> = Vec::with_capacity(4);
+        // Pair each source with its live descriptor when it is admitted.
+        let mut sources = Vec::with_capacity(4 + questions.len());
         // Retire disconnected providers before routing a simultaneous lookup.
         // Descending indices stay valid as earlier ready entries are removed.
-        sources.extend((0..questions.len()).rev().map(PollSource::Question));
-        if attached_control.is_some() {
-            sources.push(PollSource::Control);
+        for index in (0..questions.len()).rev() {
+            sources.push((
+                PollSource::Question(index),
+                questions.provider(index).as_fd(),
+            ));
         }
-        sources.push(PollSource::Wake);
-        if listener.is_some() {
-            sources.push(PollSource::Listener);
+        if let Some(control) = &attached_control {
+            sources.push((PollSource::Control, control.as_fd()));
+        }
+        sources.push((PollSource::Wake, wake_rx.as_fd()));
+        if let Some(listener) = &listener {
+            sources.push((PollSource::Listener, listener.as_fd()));
         }
         if ctx.state == State::Detached
-            && ctx.session.as_ref().is_some_and(|session| !session.drained)
+            && let Some(session) = &ctx.session
+            && !session.drained
         {
-            sources.push(PollSource::Master);
+            sources.push((PollSource::Master, session.master.as_fd()));
         }
 
         let mut poll_fds: Vec<PollFd> = sources
             .iter()
-            .map(|source| {
-                let fd: BorrowedFd = match source {
-                    PollSource::Question(i) => questions.provider(*i).as_fd(),
-                    PollSource::Control => attached_control.as_ref().unwrap().as_fd(),
-                    PollSource::Wake => wake_rx.as_fd(),
-                    PollSource::Listener => listener.as_ref().unwrap().as_fd(),
-                    PollSource::Master => ctx.session.as_ref().unwrap().master.as_fd(),
-                };
-                PollFd::new(fd, PollFlags::POLLIN)
-            })
+            .map(|(_, fd)| PollFd::new(*fd, PollFlags::POLLIN))
             .collect();
 
         let orphan_deadline = ctx.orphan_deadline();
@@ -725,7 +726,7 @@ fn event_loop(
                     })
                     .unwrap_or(false)
             })
-            .map(|(source, _)| *source)
+            .map(|((source, _), _)| *source)
             .collect();
         if let Some(control) = &attached_control {
             recheck_control_before_accept(&mut ready, control)?;

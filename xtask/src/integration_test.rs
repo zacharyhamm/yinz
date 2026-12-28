@@ -3,7 +3,13 @@ use anyhow::Context;
 use std::collections::{BTreeMap, BTreeSet};
 use xshell::{cmd, Shell};
 
-pub fn integration_test(sh: &Shell, flags: flags::IntegrationTest) -> anyhow::Result<()> {
+pub const GATE_ARGS: &[&str] = &["-p", "yinz-integration-tests"];
+
+pub fn integration_test(
+    sh: &Shell,
+    flags: flags::IntegrationTest,
+    snapshots: crate::test_run::Snapshots,
+) -> anyhow::Result<()> {
     crate::test_run::private_creation_mask();
     let run = crate::test_run::TestRun::new()?;
     let _cache_root = sh.push_env(crate::owned_dir::TEST_CACHE_ROOT_ENV, run.path());
@@ -17,7 +23,6 @@ pub fn integration_test(sh: &Shell, flags: flags::IntegrationTest) -> anyhow::Re
     crate::status(msg);
     println!("{}", msg);
 
-    crate::build::run_proto_codegen(sh, false);
     // Builtin runners must re-exec this checkout's production binary, never libtest.
     cmd!(sh, "{cargo} build --bin yinz")
         .run()
@@ -41,7 +46,9 @@ pub fn integration_test(sh: &Shell, flags: flags::IntegrationTest) -> anyhow::Re
         } else {
             &[]
         };
-        cmd!(sh, "{cargo} nextest run -p yinz-integration-tests")
+        snapshots
+            .apply(&run, cmd!(sh, "{cargo} nextest run"))
+            .args(GATE_ARGS)
             .args(serial_args)
             .args(&flags.args)
             .run()
@@ -53,13 +60,17 @@ pub fn integration_test(sh: &Shell, flags: flags::IntegrationTest) -> anyhow::Re
         // when their test is the first in its binary to start one. Those failures are the
         // runner's, not the code's, and are confusing enough to be worth this line.
         println!(">> expect false failures in snapshot tests that record session names; install cargo-nextest for a run that means something");
-        cmd!(
-            sh,
-            "{cargo} test -p yinz-integration-tests -- --test-threads=1"
-        )
-        .args(&flags.args)
-        .run()
-        .context(err_context)?;
+        snapshots
+            .apply(
+                &run,
+                cmd!(
+                    sh,
+                    "{cargo} test -p yinz-integration-tests -- --test-threads=1"
+                ),
+            )
+            .args(&flags.args)
+            .run()
+            .context(err_context)?;
     }
     Ok(())
 }
@@ -79,6 +90,7 @@ pub fn check_shared_features(sh: &Shell) -> anyhow::Result<()> {
         .args(format)
         .read()
         .context("failed to resolve the yinz binary's dependencies")?;
+    check_binary_features(&binary)?;
     // Dev-dependencies too: the suite's tests are what gets built.
     let suite = cmd!(
         sh,
@@ -95,6 +107,26 @@ pub fn check_shared_features(sh: &Shell) -> anyhow::Result<()> {
          twice. Request the feature where both graphs see it, such as [workspace.dependencies]:\n{}",
         diverging.join("\n")
     );
+    Ok(())
+}
+
+/// Cargo metadata catches dependencies that explicitly request test features.
+/// Also check the resolved binary for defaults and feature forwarding.
+fn check_binary_features(tree: &str) -> anyhow::Result<()> {
+    for (package, sets) in resolved_features(tree) {
+        for feature in sets.iter().flat_map(|set| set.split(',')) {
+            // xtask itself needs remote-fixture to set up SSH tests. The
+            // application binary must stay independent of these fixtures.
+            let fixture = matches!(
+                feature,
+                "builtin-sdk-fixture" | "remote-fixture" | "synced-fixture"
+            );
+            anyhow::ensure!(
+                !fixture && !crate::metadata::is_test_feature(feature),
+                "the production binary enables {package}'s test-only feature {feature}"
+            );
+        }
+    }
     Ok(())
 }
 

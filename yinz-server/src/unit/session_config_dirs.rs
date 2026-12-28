@@ -26,7 +26,7 @@ fn only_a_theme_of_the_command_line_replaces_a_broken_selection() {
             config_file_path: Some(main.clone()),
             config_dir: Some(dir.path().into()),
             configuration_options: Some(opening.clone()),
-            command_line_options,
+            command_line_options: command_line_options.map(Box::new),
             ..Default::default()
         };
         session_config_dirs(&assets, None, &yinz_runtime::ConfigSearch::empty())

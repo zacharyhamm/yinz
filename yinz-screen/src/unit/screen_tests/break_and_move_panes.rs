@@ -1,4 +1,5 @@
 use super::*;
+use crate::screen::thread_main::{process_instruction, EventLoopState};
 use crate::tab::ExtractedPanePlacement;
 use yinz_panes::layout_applier::LayoutPane;
 use yinz_test_support::Watched;
@@ -165,6 +166,51 @@ fn moving_a_plugin_in_place_replaces_and_restores_the_active_pane() {
         );
         assert_eq!(destination.are_floating_panes_visible(), replace_floating);
     }
+}
+
+#[test]
+fn hiding_an_already_covered_pane_keeps_its_replacement_link() {
+    let client = ClientId::new(1);
+    let original = PaneId::Terminal(TerminalId::new(1));
+    let replacement = PaneId::Terminal(TerminalId::new(2));
+    let mut screen = create_non_mirrored_screen(Size { cols: 80, rows: 20 });
+    new_tab(&mut screen, 1, TabId::new(0));
+    let tab = screen.get_active_tab_mut(client).unwrap();
+    tab.new_pane(
+        replacement,
+        None,
+        None,
+        false,
+        true,
+        NewPanePlacement::InPlace {
+            pane_id_to_replace: Some(original),
+            close_replaced_pane: false,
+            borderless: None,
+        },
+        Some(client),
+        None,
+    )
+    .unwrap();
+    assert_eq!(tab.get_active_pane_id(client), Some(replacement));
+    assert!(tab.has_pane_with_pid(&original));
+    assert!(!tab.has_non_suppressed_pane_with_pid(&original));
+
+    // Delayed hide requests must not turn a pane with a replacement into a
+    // parked pane. Closing the replacement still owes the original its slot.
+    let mut state = EventLoopState::default();
+    for _ in 0..2 {
+        assert!(process_instruction(
+            &mut screen,
+            &mut state,
+            ScreenInstruction::SuppressPane(original, client),
+        )
+        .unwrap()
+        .is_continue());
+    }
+    let tab = screen.get_active_tab_mut(client).unwrap();
+    tab.close_pane(replacement, false, None);
+    assert_eq!(tab.get_active_pane_id(client), Some(original));
+    assert!(tab.has_non_suppressed_pane_with_pid(&original));
 }
 
 #[test]
@@ -623,10 +669,10 @@ pub fn screen_can_break_floating_pane_to_a_new_tab() {
         server_receiver
     );
 
-    wait_for_settled_render(
+    let initial = wait_for_settled_render(
         &received_server_instructions,
         size,
-        "all panes before breaking",
+        "both panes before breaking",
         |frame| frame.contains("floating_pane_to_eject") && frame.contains("tiled_pane"),
     );
     let _ = mock_screen.to_screen.send(ScreenInstruction::BreakPane(
@@ -655,24 +701,98 @@ pub fn screen_can_break_floating_pane_to_a_new_tab() {
                 blocking_terminal: None,
             },
         )));
-    check_breakout_tabs(
-        &mock_screen,
+    let moved = wait_for_settled_render(
         &received_server_instructions,
         size,
-        "floating_pane_to_eject",
-        "tiled_pane",
+        "floating pane alone in the new tab",
+        |frame| frame.contains("floating_pane_to_eject") && !frame.contains("tiled_pane"),
     );
+    let checkpoint = received_server_instructions.lock().len();
+    // move back to make sure the other pane is in the previous tab
+    let _ = mock_screen
+        .to_screen
+        .send(ScreenInstruction::MoveFocusLeftOrPreviousTab(
+            crate::ClientId::new(1),
+            None,
+        ));
+    let stayed = wait_for_render_after(
+        &received_server_instructions,
+        size,
+        checkpoint,
+        "tiled pane alone in the original tab",
+        |_, frame| frame.contains("tiled_pane") && !frame.contains("floating_pane_to_eject"),
+    );
+    let checkpoint = received_server_instructions.lock().len();
+    // Return to the new tab and verify the floating pane is still there.
+    let _ = mock_screen
+        .to_screen
+        .send(ScreenInstruction::MoveFocusRightOrNextTab(
+            crate::ClientId::new(1),
+            None,
+        ));
+    let returned = wait_for_render_after(
+        &received_server_instructions,
+        size,
+        checkpoint,
+        "floating pane on return to the new tab",
+        |_, frame| frame == moved,
+    );
+
     mock_screen.teardown(vec![server_thread, screen_thread]);
 
-    let snapshots = take_snapshots_and_cursor_coordinates_from_render_events(
-        received_server_instructions.lock().iter(),
-        size,
-    );
-    let snapshot_count = snapshots.len();
-    for (_cursor_coordinates, snapshot) in snapshots {
-        assert_snapshot!(snapshot.to_string());
+    assert_snapshot!(initial);
+    assert_snapshot!(moved);
+    assert_snapshot!(stayed);
+    assert_snapshot!(returned);
+}
+
+#[test]
+fn a_pending_tab_can_use_panes_detached_from_a_stack_before_layout_arrives() {
+    let size = Size {
+        cols: 100,
+        rows: 24,
+    };
+    let (mut screen, _capture) = create_new_screen_with_theme_capture(size);
+    let client = ClientId::new(1);
+    let source = TabId::new(0);
+    let pane = |n| PaneId::Terminal(TerminalId::new(n));
+    new_tab(&mut screen, 1, source);
+    let tab = screen.core.tabs.get_mut(&source).unwrap();
+    let moved = [pane(2), pane(3)];
+    for id in moved {
+        tab.new_pane(
+            id,
+            None,
+            None,
+            false,
+            true,
+            NewPanePlacement::Stacked {
+                pane_id_to_stack_under: Some(pane(1)),
+                borderless: None,
+            },
+            Some(client),
+            None,
+        )
+        .unwrap();
     }
-    assert_snapshot!(format!("{}", snapshot_count));
+    // There can be a long wait for the plugin and PTY threads to finish the new layout.
+    // Its temporary grid must already own both panes and be able to size their content.
+    let destination = screen
+        .break_multiple_panes_to_new_tab(moved.to_vec(), None, true, None, client)
+        .unwrap();
+    assert!(screen.core.tabs[&source].has_pane_with_pid(&pane(1)));
+    let tab = &screen.core.tabs[&destination];
+    assert!(tab.is_pending());
+    for id in moved {
+        assert!(!screen.core.tabs[&source].has_pane_with_pid(&id));
+        assert!(tab.has_non_suppressed_pane_with_pid(&id));
+        let geom = tab.get_pane_with_id(id).unwrap().current_geom();
+        assert!(!geom.is_stacked(), "{geom:?}");
+        assert!(
+            geom.rows.as_usize() > 1 && geom.cols.as_usize() > 1,
+            "{geom:?}"
+        );
+    }
 }
 
 #[test]
@@ -1651,6 +1771,25 @@ pub fn send_cli_close_tab_by_id_action() {
     // no panic above means: CloseTabById CLI action completed without errors
 }
 
+fn wait_for_in_place_request(received: &Watched<Vec<PtyInstruction>>) -> Option<PtyInstruction> {
+    received.wait_until(
+        "in-place terminal or plugin request",
+        yinz_test_support::default_timeout(),
+        |instructions| {
+            instructions
+                .iter()
+                .find(|instruction| {
+                    matches!(
+                        instruction,
+                        PtyInstruction::SpawnInPlaceTerminal(..)
+                            | PtyInstruction::FillPluginCwd(..)
+                    )
+                })
+                .map(PtyInstruction::snapshot_copy)
+        },
+    )
+}
+
 #[test]
 pub fn send_cli_new_pane_in_place_with_close_replaced_pane() {
     // Verify that `--close-replaced-pane` propagates from CLI through to the
@@ -1706,14 +1845,8 @@ pub fn send_cli_new_pane_in_place_with_close_replaced_pane() {
         tab_id: None,
     };
     send_cli_action_to_server(&session_metadata, cli_action, client_id);
-    std::thread::sleep(std::time::Duration::from_millis(100));
+    let spawn_in_place_instruction = wait_for_in_place_request(&received_pty_instructions);
     mock_screen.teardown(vec![pty_thread, screen_thread]);
-
-    let spawn_in_place_instruction = received_pty_instructions
-        .lock()
-        .iter()
-        .find(|instruction| matches!(instruction, PtyInstruction::SpawnInPlaceTerminal(..)))
-        .and_then(PtyInstruction::snapshot_copy);
 
     assert_snapshot!(format!("{:#?}", spawn_in_place_instruction));
 }
@@ -1756,14 +1889,8 @@ pub fn send_cli_edit_in_place_with_close_replaced_pane() {
         tab_id: None,
     };
     send_cli_action_to_server(&session_metadata, cli_action, client_id);
-    std::thread::sleep(std::time::Duration::from_millis(100));
+    let spawn_in_place_instruction = wait_for_in_place_request(&received_pty_instructions);
     mock_screen.teardown(vec![pty_thread, screen_thread]);
-
-    let spawn_in_place_instruction = received_pty_instructions
-        .lock()
-        .iter()
-        .find(|instruction| matches!(instruction, PtyInstruction::SpawnInPlaceTerminal(..)))
-        .and_then(PtyInstruction::snapshot_copy);
 
     assert_snapshot!(format!("{:#?}", spawn_in_place_instruction));
 }
@@ -1799,14 +1926,8 @@ pub fn send_cli_launch_or_focus_plugin_in_place_with_close_replaced_pane() {
         tab_id: None,
     };
     send_cli_action_to_server(&session_metadata, cli_action, client_id);
-    std::thread::sleep(std::time::Duration::from_millis(100));
+    let fill_plugin_cwd_instruction = wait_for_in_place_request(&received_pty_instructions);
     mock_screen.teardown(vec![pty_thread, screen_thread]);
-
-    let fill_plugin_cwd_instruction = received_pty_instructions
-        .lock()
-        .iter()
-        .find(|instruction| matches!(instruction, PtyInstruction::FillPluginCwd(..)))
-        .and_then(PtyInstruction::snapshot_copy);
 
     assert_snapshot!(format!("{:#?}", fill_plugin_cwd_instruction));
 }

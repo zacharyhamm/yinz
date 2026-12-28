@@ -59,11 +59,14 @@ lazy_static! {
 
 pub use crate::shared::set_permissions;
 
-/// Maximum `sockaddr_un.sun_path` length: 104 on macOS/BSD, 108 on Linux/Android/Solaris.
-#[cfg(target_os = "macos")]
-pub const YINZ_SOCK_MAX_LENGTH: usize = 104;
-#[cfg(all(unix, not(target_os = "macos")))]
-pub const YINZ_SOCK_MAX_LENGTH: usize = 108;
+/// The platform's actual socket path capacity, including the trailing NUL.
+#[cfg(unix)]
+pub const YINZ_SOCK_MAX_LENGTH: usize = {
+    // SAFETY: sockaddr_un is a C struct of integers and a character array.
+    // All fields accept zero. Only the array length is used.
+    let address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    address.sun_path.len()
+};
 #[cfg(not(unix))]
 pub const YINZ_SOCK_MAX_LENGTH: usize = 256;
 

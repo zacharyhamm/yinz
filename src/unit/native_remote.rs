@@ -304,11 +304,16 @@ fn remote_transport_is_read_from_the_windows_own_configuration() {
     assert_eq!(custom.quic_keep_alive_ms.millis(), 1555);
     let error = read("terminal { quic_keep_alive_ms 499; }").unwrap_err();
     assert!(format!("{error:#}").contains("500 to 30000"), "{error:#}");
-    // An unknown value reaches the launch's startup error, naming both values.
-    let error = read("terminal { remote_transport \"tcp\"; }").unwrap_err();
+    // A remote launch must point back to the setting in the local file.
+    let error = read(&format!("{base}terminal {{ remote_transport \"tcp\"; }}")).unwrap_err();
+    let message = format!("{error:#}");
     assert!(
-        format!("{error:#}").contains("terminal remote_transport must be \"ssh\" or \"quic\""),
-        "{error:#}"
+        message.contains(&format!("{}:2:", config.display())),
+        "{message}"
+    );
+    assert!(
+        message.contains("terminal remote_transport must be \"ssh\" or \"quic\""),
+        "{message}"
     );
     // A drop-in overrides the main file, back to an explicit ssh too.
     let overlay = root.join("config.d");

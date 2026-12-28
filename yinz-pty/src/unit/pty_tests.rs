@@ -98,14 +98,12 @@ struct MockOsApi {
     discarded_input: Arc<Mutex<HashMap<TerminalId, u64>>>,
     /// Every id the release was actually attempted for, so a test can assert it
     /// was never attempted at all.
-    release_attempts: Arc<Mutex<Vec<TerminalId>>>,
+    release_attempts: yinz_test_support::Watched<Vec<TerminalId>>,
     /// The budget each release was handed, so a test can assert the caller's
     /// deadline reached this far down rather than stopping at a constant.
     release_budgets: Arc<Mutex<Vec<std::time::Duration>>>,
-    /// How long each release blocks for. Stands in for a remote pane's round
-    /// trip to its broker, which is the only reason releasing a tab's panes one
-    /// at a time was ever expensive.
-    release_delay: Arc<Mutex<std::time::Duration>>,
+    /// Hold each reply until this many panes have requested a release.
+    release_group_size: usize,
     /// Every command handed to `re_run_command_in_terminal`, so a test can see what a respawn
     /// actually asked the OS to run - the `originating_plugin` it carried included.
     rerun_commands: Arc<Mutex<Vec<RunCommand>>>,
@@ -162,9 +160,9 @@ impl MockOsApi {
             warp_checks: Arc::new(Mutex::new(Vec::new())),
             unreleasable: Arc::new(Mutex::new(std::collections::HashSet::new())),
             discarded_input: Default::default(),
-            release_attempts: Arc::new(Mutex::new(Vec::new())),
+            release_attempts: Default::default(),
             release_budgets: Arc::new(Mutex::new(Vec::new())),
-            release_delay: Arc::new(Mutex::new(std::time::Duration::ZERO)),
+            release_group_size: 1,
             rerun_commands: Arc::new(Mutex::new(Vec::new())),
             rerun_failures: Arc::new(Mutex::new(std::collections::HashSet::new())),
             clear_failures: Arc::new(Mutex::new(std::collections::HashSet::new())),
@@ -202,14 +200,10 @@ impl MockOsApi {
         self.unreleasable.lock().unwrap().insert(terminal_id);
     }
     fn release_attempts(&self) -> Vec<TerminalId> {
-        self.release_attempts.lock().unwrap().clone()
+        self.release_attempts.get()
     }
     fn release_budgets(&self) -> Vec<std::time::Duration> {
         self.release_budgets.lock().unwrap().clone()
-    }
-    /// Make every release take this long, the way a round trip to a broker does.
-    fn make_each_release_take(&self, how_long: std::time::Duration) {
-        *self.release_delay.lock().unwrap() = how_long;
     }
     fn set_remote_host(&self, terminal_id: TerminalId, host: &str) {
         self.remote_panes.lock().unwrap().insert(terminal_id);
@@ -286,7 +280,7 @@ impl TerminalProcesses for MockOsApi {
         _: Box<dyn Fn(PaneId, Option<i32>, RunCommand) + Send>,
         _: Option<PathBuf>,
     ) -> Result<(TerminalId, Box<dyn AsyncReader>, Option<ProcessId>)> {
-        unimplemented!()
+        panic!("unexpected call to spawn_terminal in test")
     }
     fn resolve_spawn(
         &self,
@@ -558,11 +552,14 @@ impl TerminalSupervision for MockOsApi {
         terminal_id: TerminalId,
         budget: std::time::Duration,
     ) -> anyhow::Result<ReleasedPane> {
-        self.release_attempts.lock().unwrap().push(terminal_id);
+        self.release_attempts.lock().push(terminal_id);
         self.release_budgets.lock().unwrap().push(budget);
-        let delay = *self.release_delay.lock().unwrap();
-        if !delay.is_zero() {
-            std::thread::sleep(delay);
+        if self.release_group_size > 1 {
+            self.release_attempts.wait_until(
+                "all panes in the tab to request release before any broker replies",
+                yinz_test_support::default_timeout(),
+                |attempts| (attempts.len() >= self.release_group_size).then_some(()),
+            );
         }
         if self.unreleasable.lock().unwrap().contains(&terminal_id) {
             return Err(anyhow::anyhow!(
@@ -644,7 +641,7 @@ impl ClientTransport for MockOsApi {
         _: ClientId,
         _: LocalSocketStream,
     ) -> anyhow::Result<IpcReceiverWithContext<ClientToServerMsg>> {
-        unimplemented!()
+        panic!("unexpected call to new_client in test")
     }
     fn remove_client(&mut self, _: ClientId) -> anyhow::Result<()> {
         Ok(())
@@ -790,6 +787,23 @@ fn collect_command_changed_events(rx: &PluginReceiver) -> Vec<(PaneId, Vec<Strin
 }
 
 #[test]
+fn closing_plugin_panes_sends_one_unload_per_instance() {
+    let (mut pty, plugins) = make_pty_with_plugin_receiver(MockOsApi::new());
+    let panes = [PluginId::new(3), PluginId::new(5), PluginId::new(8)];
+    pty.close_pane(PaneId::Plugin(panes[0])).unwrap();
+    pty.close_tab(panes[1..].iter().copied().map(PaneId::Plugin).collect())
+        .unwrap();
+    let unloaded: Vec<_> = plugins
+        .try_iter()
+        .filter_map(|(instruction, _)| match instruction {
+            PluginInstruction::Unload(id) => Some(id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(unloaded, panes);
+}
+
+#[test]
 fn screen_gets_effective_program_changes_even_without_foreground_argv() {
     let mock = MockOsApi::new();
     let child_pid = ProcessId::new(100);
@@ -863,6 +877,53 @@ fn empty_foreground_falls_back_to_shell_command() {
     assert_eq!(events[0].0, PaneId::Terminal(crate::TerminalId::new(1)));
     assert_eq!(events[0].1, vec!["/bin/bash"]);
     assert!(!events[0].2, "expected is_foreground=false");
+}
+
+#[test]
+fn saved_panes_prefer_the_foreground_command_and_keep_the_child_directory() {
+    use yinz_bus::session_layout_metadata::{PaneLayoutMetadata, SessionLayoutMetadata};
+    use yinz_types::input::layout::Run;
+    use yinz_types::session_manifest::GlobalLayoutManifest;
+
+    let mock = MockOsApi::new();
+    let pid = ProcessId::new(100);
+    let id = TerminalId::new(1);
+    mock.set_cwd(pid, "/project/source".into());
+    mock.set_cmd(pid, vec!["launcher".into()]);
+    mock.set_foreground_cmd(pid, vec!["build".into(), "--fast".into()]);
+    let (mut pty, _rx) = make_pty_with_plugin_receiver(mock.clone());
+    set_active_terminal(&mut pty, id, pid);
+    pty.default_editor = Some("/bin/editor".into());
+    for (program, args) in [("build", vec!["--fast"]), ("launcher", vec![])] {
+        let mut session = SessionLayoutMetadata::default();
+        let pane = PaneLayoutMetadata::new(
+            PaneId::Terminal(id),
+            Default::default(),
+            false,
+            None,
+            None,
+            false,
+            None,
+            vec![],
+            None,
+            None,
+        );
+        session.add_tab("work".into(), true, false, false, vec![pane], vec![]);
+        pty.populate_session_layout_metadata(&mut session);
+        let manifest = GlobalLayoutManifest::from(session);
+        let pane = &manifest.tabs[0].1.tiled_panes[0];
+        let Some(Run::Command(command)) = &pane.run else {
+            panic!("{pane:?}")
+        };
+        assert_eq!(command.command, std::path::Path::new(program));
+        assert_eq!(command.args, args);
+        let cwd = manifest
+            .global_cwd
+            .unwrap_or_default()
+            .join(pane.cwd.as_deref().unwrap());
+        assert_eq!(cwd, std::path::Path::new("/project/source"));
+        mock.clear_foreground_cmd(pid);
+    }
 }
 
 #[test]
@@ -3104,14 +3165,14 @@ fn closing_a_pane_retracts_its_host() {
 fn a_pane_that_could_not_start_names_its_terminal_and_its_reason() {
     let not_found: anyhow::Error = YinzError::CommandNotFound {
         terminal_id: yinz_types::internal_ids::TerminalId::new(3),
-        command: "htop".to_owned(),
+        command: "htop --tree".to_owned(),
     }
     .into();
     let (terminal_id, message) =
         pane_start_failure(&not_found).expect("a missing command must stay survivable");
     assert_eq!(terminal_id, crate::TerminalId::new(3));
     assert!(
-        message.contains("htop"),
+        message.contains("htop --tree") && message.contains("args"),
         "the pane should say what was missing, got: {message}"
     );
 
@@ -3553,46 +3614,29 @@ fn a_release_that_fails_after_the_check_says_so_in_the_pane() {
 
 #[test]
 fn a_tabs_panes_are_released_together_rather_than_one_after_another() {
-    // The bug this is here for: a tab with two remote panes could not be warped
-    // at all. Each remote release is a round trip to a broker over ssh, they
-    // were done in turn, and two of them spent the whole of `WARP_TIMEOUT`
-    // before the first word came back — so the caller reported "timed out
-    // preparing the tab to be moved" while this thread was still waiting on
-    // pane one.
-    let mock = MockOsApi::new();
-    let (mut pty, _plugin_rx, _screen_rx) = make_pty_with_screen_receiver(mock.clone());
+    // Each remote broker must receive the request before the first one replies.
+    // Serial release used to spend the tab's entire deadline on the first few panes.
     let terminal_ids = vec![
         TerminalId::new(1),
         TerminalId::new(2),
         TerminalId::new(3),
         TerminalId::new(4),
     ];
+    let mut mock = MockOsApi::new();
+    mock.release_group_size = terminal_ids.len();
+    let (mut pty, _plugin_rx, _screen_rx) = make_pty_with_screen_receiver(mock.clone());
     for terminal_id in &terminal_ids {
         set_warpable_terminal(&mut pty, *terminal_id);
     }
-    let each = std::time::Duration::from_millis(300);
-    mock.make_each_release_take(each);
 
-    let started_at = std::time::Instant::now();
     let released = release_tab_for_warp(&mut pty, terminal_ids.clone(), test_warp_deadline());
-    let took = started_at.elapsed();
-
     assert!(
         released.iter().all(|(_, result)| result.is_ok()),
         "every pane should have been released: {released:?}"
     );
-    assert_eq!(
-        mock.release_attempts().len(),
-        terminal_ids.len(),
-        "every pane is still released exactly once"
-    );
-    // Four panes at 300ms each is 1.2s in turn and one 300ms round trip
-    // together. Halfway between the two is a threshold no amount of scheduler
-    // noise crosses, and it fails outright on the sequential version.
-    assert!(
-        took < each * 2,
-        "a tab's releases must overlap: four panes at {each:?} each took {took:?}"
-    );
+    let mut attempts = mock.release_attempts();
+    attempts.sort_unstable();
+    assert_eq!(attempts, terminal_ids, "each pane must be released once");
 }
 
 #[test]
@@ -7530,4 +7574,90 @@ fn migration_refused_terminal_is_recorded_as_released() {
             ]
         );
     }
+}
+
+#[test]
+fn an_empty_process_directory_cannot_replace_an_explicit_or_last_known_folder() {
+    let mock = MockOsApi::new();
+    let child = ProcessId::new(101);
+    let terminal = TerminalId::new(17);
+    let id = PaneId::Terminal(terminal);
+    mock.set_cwd(child, PathBuf::new());
+    let (mut pty, events) = make_pty_with_plugin_receiver(mock);
+    set_active_terminal(&mut pty, terminal, child);
+    pty.active_panes.insert(CLIENT_1, id);
+    let initial = PathBuf::from("/work/project");
+    pty.capture_initial_cwd(terminal, child, Some(initial.clone()));
+    pty.update_and_report_cwds();
+    assert_eq!(collect_cwd_changed_events(&events), [(id, initial.clone())]);
+    assert!(matches!(pty.get_pane_cwd(id), GetPaneCwdResponse::Err(_)));
+    assert!(pty
+        .get_panes_metadata(&[id])
+        .get(&id)
+        .is_none_or(|metadata| metadata.cwd.is_none()));
+    let mut command = TerminalAction::RunCommand(RunCommand::default());
+    pty.fill_cwd(&mut command, CLIENT_1);
+    assert_eq!(Pty::action_cwd(&command), Some(initial.clone()));
+    let mut editor = TerminalAction::OpenFile(OpenFilePayload::new("notes.md".into(), None, None));
+    pty.fill_cwd_from_pane_id(&mut editor, &id);
+    assert_eq!(Pty::action_cwd(&editor), Some(initial));
+}
+
+#[test]
+fn open_file_inherits_the_source_directory_only_for_a_local_pane() {
+    let terminal = TerminalId::new(3);
+    let id = PaneId::Terminal(terminal);
+    for remote in [false, true] {
+        let mock = MockOsApi::new();
+        if remote {
+            mock.set_remote_host(terminal, "build-box");
+        }
+        let (mut pty, _plugin_rx, _screen_rx) = make_pty_with_screen_receiver(mock);
+        pty.active_panes.insert(CLIENT_1, id);
+        let inherited = PathBuf::from("/project");
+        pty.terminal_cwds.insert(terminal, inherited.clone());
+        for explicit in [None, Some(PathBuf::from("/explicit"))] {
+            let payload = OpenFilePayload {
+                path: "note.md".into(),
+                cwd: explicit.clone(),
+                ..Default::default()
+            };
+            let mut by_pane = TerminalAction::OpenFile(payload.clone());
+            let mut by_client = TerminalAction::OpenFile(payload);
+            pty.fill_cwd_from_pane_id(&mut by_pane, &id);
+            pty.fill_cwd(&mut by_client, CLIENT_1);
+            let expected = explicit.or_else(|| (!remote).then(|| inherited.clone()));
+            assert_eq!(Pty::action_cwd(&by_pane), expected);
+            assert_eq!(Pty::action_cwd(&by_client), expected);
+        }
+    }
+}
+
+#[test]
+fn remote_process_metadata_treats_an_empty_directory_as_unknown() {
+    let mock = MockOsApi::new();
+    let terminal = TerminalId::new(12);
+    let id = PaneId::Terminal(terminal);
+    mock.set_remote_host(terminal, "build-box");
+    mock.set_remote_status(
+        terminal,
+        RemoteStatus {
+            cwd: Some(String::new()),
+            shell_argv: Some(vec!["sh".into()]),
+            ..Default::default()
+        },
+    );
+    let (mut pty, events) = make_pty_with_plugin_receiver(mock);
+    set_active_terminal(&mut pty, terminal, ProcessId::new(5));
+    pty.terminal_cwds.insert(terminal, "/remote/project".into());
+    pty.update_and_report_cwds();
+    assert!(collect_cwd_changed_events(&events).is_empty());
+    assert_eq!(
+        pty.terminal_cwds[&terminal],
+        PathBuf::from("/remote/project")
+    );
+    assert!(matches!(pty.get_pane_cwd(id), GetPaneCwdResponse::Err(_)));
+    let metadata = pty.get_panes_metadata(&[id]);
+    assert_eq!(metadata[&id].cwd, None);
+    assert_eq!(metadata[&id].running_command, Some(vec!["sh".to_owned()]));
 }

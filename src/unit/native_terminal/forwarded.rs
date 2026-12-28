@@ -262,18 +262,15 @@ impl Relay {
             let (log, gate, client_writer) = (log.clone(), gate.clone(), client_writer.clone());
             std::thread::spawn(move || {
                 let mut state = None;
-                while let Some(packet) = try_read_packet(&mut upstream_reader) {
-                    // Gate after the read: a pause that lands while this pump is blocked in
-                    // the read still holds the packet it returns.
-                    Gate::admit(&gate);
-                    // Record before forwarding, so an ack never precedes its frame here.
-                    let forwarded = record(&log, |log| log.down(&packet, &mut state))
-                        && try_write_packet(&mut client_writer.lock().unwrap(), &packet).is_ok();
-                    gate.lock().forwarding = false;
-                    if !forwarded {
-                        break;
-                    }
-                }
+                Gate::pump(
+                    &gate,
+                    || try_read_packet(&mut upstream_reader),
+                    |packet| {
+                        // Record before forwarding, so an ack never precedes its frame here.
+                        record(&log, |log| log.down(packet, &mut state))
+                            && try_write_packet(&mut client_writer.lock().unwrap(), packet).is_ok()
+                    },
+                );
                 let _ = client_writer.lock().unwrap().shutdown(Shutdown::Write);
                 log.lock().closed += 1;
             })
@@ -357,6 +354,22 @@ struct Gate {
 }
 
 impl Gate {
+    fn pump(
+        gate: &Watched<Self>,
+        mut read: impl FnMut() -> Option<Vec<u8>>,
+        mut forward: impl FnMut(&[u8]) -> bool,
+    ) {
+        while let Some(packet) = read() {
+            // A pause during a blocked read must also hold the packet it returns.
+            Self::admit(gate);
+            let forwarded = forward(&packet);
+            gate.lock().forwarding = false;
+            if !forwarded {
+                break;
+            }
+        }
+    }
+
     /// Wait while the relay is paused, then claim the gate for one packet.
     fn admit(gate: &Watched<Self>) {
         loop {
@@ -678,6 +691,40 @@ fn refused(consumer: JoinHandle<anyhow::Result<()>>, mut far: UnixStream) -> Str
         );
     }
     format!("{error:#}")
+}
+
+#[test]
+fn a_forward_can_close_before_the_follow_up_frame_arrives() {
+    let (mut writer, reader) = UnixStream::pair().unwrap();
+    drop(reader);
+    write_after_refusal(&mut writer, b"late frame");
+}
+
+#[test]
+fn a_blocked_read_leaves_the_relay_free_to_pause() {
+    let gate = Watched::new(Gate::default());
+    let mut packets = [vec![1], vec![2]].into_iter();
+    let mut sent = Vec::new();
+    Gate::pump(
+        &gate,
+        || {
+            assert!(
+                !gate.lock().forwarding,
+                "a pause would block on an idle reader"
+            );
+            packets.next()
+        },
+        |packet| {
+            assert!(
+                gate.lock().forwarding,
+                "a pause could return before the write"
+            );
+            sent.extend_from_slice(packet);
+            false // Simulate a closed downstream socket.
+        },
+    );
+    assert_eq!(sent, [1]);
+    assert!(!gate.lock().forwarding);
 }
 
 #[test]
@@ -1251,6 +1298,8 @@ fn forwarded_window_round_trips_input_host_replies_resize_and_effects() {
     window.left_button(true).unwrap();
     window.left_button(false).unwrap();
     fresh(&mut window, &relay, &mut seen, "MOUSE-0-19-41");
+    // The press can be painted before the release crosses the relay.
+    fresh(&mut window, &relay, &mut seen, "MOUSE-UP-0-19-41");
     assert!(relay.log.lock().mouse_actions() >= reported + 2);
 
     // A client mouse_mode change toggles mouse reporting off: a drag selects locally.
@@ -1286,14 +1335,21 @@ fn forwarded_window_round_trips_input_host_replies_resize_and_effects() {
     window.left_button(true).unwrap();
     window.left_button(false).unwrap();
     fresh(&mut window, &relay, &mut seen, "MOUSE-0-20-43");
-    assert!(
-        markers(&window)
-            .iter()
-            .all(|(_, text)| !text.starts_with("MOUSE-")
-                || text == "MOUSE-0-19-41"
-                || text == "MOUSE-0-20-43"),
-        "the selection drag reached the pane: {:?}",
-        markers(&window)
+    fresh(&mut window, &relay, &mut seen, "MOUSE-UP-0-20-43");
+    let mouse: Vec<_> = markers(&window)
+        .into_iter()
+        .map(|(_, text)| text)
+        .filter(|text| text.starts_with("MOUSE-"))
+        .collect();
+    assert_eq!(
+        mouse,
+        [
+            "MOUSE-0-19-41",
+            "MOUSE-UP-0-19-41",
+            "MOUSE-0-20-43",
+            "MOUSE-UP-0-20-43"
+        ],
+        "only the two clicks should reach the pane"
     );
 
     // The decoy makes the server's cached cell and text area differ from the window's.

@@ -26,6 +26,127 @@ fn text_of(row: &Row) -> String {
     row.columns.iter().map(|c| c.character).collect()
 }
 
+thread_local! {
+    static CELLS_MEASURED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+pub(super) fn record_width_scan(cells: usize) {
+    CELLS_MEASURED.set(CELLS_MEASURED.get().saturating_add(cells));
+}
+
+#[test]
+fn wrapping_a_long_annotated_line_does_not_rescan_the_text_for_each_marker() {
+    const WIDTH: usize = 80;
+    const ROWS: usize = 128;
+    let mut line = row_of(&"x".repeat(WIDTH * ROWS));
+    for index in (0..ROWS).rev() {
+        // OSC markers can sit just past the text. A placeholder belongs
+        // to the actual cell at that column, on the other side of the wrap.
+        line.add_osc133_marker((index + 1) * WIDTH, Osc133MarkerKind::Prompt);
+        line.begin_placeholder_marks(index * WIDTH);
+    }
+    CELLS_MEASURED.set(0);
+    let rows = line.split_to_rows_of_length(WIDTH);
+    let scanned = CELLS_MEASURED.get();
+    // Allow several complete passes. A scan of each prefix is quadratic.
+    assert!(scanned <= 4 * WIDTH * ROWS, "measured {scanned} cells");
+    assert_eq!(rows.len(), ROWS);
+    for row in rows {
+        assert_eq!(row.osc133_markers.len(), 1);
+        assert_eq!(row.osc133_markers[0].column, WIDTH);
+        assert_eq!(row.placeholder_marks.len(), 1);
+        assert_eq!(row.placeholder_marks[0].column, 0);
+    }
+}
+
+#[test]
+fn reflow_preserves_wide_cell_boundaries_and_clamps_only_prompt_markers() {
+    let mut row = row_of("你界");
+    let palette = test_palette("wide");
+    row.palettes.set(0..4, Some(&palette));
+    for column in [0, 2, 9] {
+        row.add_osc133_marker(column, Osc133MarkerKind::Input);
+        row.begin_placeholder_marks(column);
+    }
+    // A leading character wider than the viewport follows an empty row.
+    let rows = row.split_to_rows_of_length(1);
+    assert_eq!(
+        rows.iter().map(text_of).collect::<Vec<_>>(),
+        ["", "你", "界"]
+    );
+    for (part, column) in rows.iter().zip([0, 2, 2]) {
+        assert_eq!(part.osc133_markers.len(), 1);
+        assert_eq!(part.osc133_markers[0].column, column);
+    }
+    assert!(rows[0].placeholder_marks.is_empty());
+    assert!(rows[0].palettes.is_empty());
+    for part in &rows[1..] {
+        assert_eq!(part.placeholder_marks.len(), 1);
+        assert_eq!(part.placeholder_marks[0].column, 0);
+        assert!(std::rc::Rc::ptr_eq(part.palettes.at(1).unwrap(), &palette));
+    }
+}
+
+#[test]
+fn reflow_preserves_sparse_palette_ranges_and_the_last_rows_open_end() {
+    let first = test_palette("first");
+    let second = test_palette("second");
+    let mut line = row_of("abcdefghijklmnop");
+    line.palettes.set(2..usize::MAX, Some(&first));
+    line.palettes.set(4..7, Some(&second));
+    line.palettes.set(9..12, None);
+
+    for width in 1..=line.width() {
+        let parts = line.clone().split_to_rows_of_length(width);
+        let mut start = 0;
+        for (index, part) in parts.iter().enumerate() {
+            let last = index + 1 == parts.len();
+            for column in 0..=part.width() {
+                let expected = if last || column < part.width() {
+                    line.palettes.at(start + column)
+                } else {
+                    None
+                };
+                assert_eq!(
+                    part.palettes.at(column).map(std::rc::Rc::as_ptr),
+                    expected.map(std::rc::Rc::as_ptr),
+                    "width {width}, part {index}, column {column}"
+                );
+            }
+            start += part.width();
+        }
+        assert_eq!(start, line.width());
+    }
+}
+
+#[test]
+fn reflowed_rows_release_the_unused_capacity_of_a_long_line() {
+    const WIDTH: usize = 80;
+    const ROWS: usize = 128;
+    let mut line = row_of(&"x".repeat(WIDTH * ROWS));
+    let mut retained = 0;
+    for _ in 0..ROWS {
+        let row = line.drain_until(WIDTH);
+        assert_eq!(row.len(), WIDTH);
+        retained += row.capacity();
+    }
+    assert!(line.columns.is_empty());
+    // Some spare room per row is fine. Keeping the remaining line's allocation
+    // with every prefix makes the memory cost quadratic in the number of wraps.
+    assert!(retained <= 4 * WIDTH * ROWS, "retained {retained} cells");
+}
+
+#[test]
+fn reflow_through_one_column_makes_progress_without_dropping_a_wide_character() {
+    let mut row = row_of("你a📦");
+    for (first, rest) in [(WIDE, "a📦"), ('a', "📦"), (EMOJI, "")] {
+        let drained = row.drain_until(1);
+        assert_eq!(drained.len(), 1);
+        assert_eq!(drained[0].character, first);
+        assert_eq!(text_of(&row), rest);
+    }
+}
+
 /// Every line feed moves a row to the scrollback, so a larger one slows down all output with many
 /// short lines. See the `blank_lines` workload of `cargo x bench`.
 #[cfg(target_pointer_width = "64")]
@@ -668,6 +789,43 @@ fn fast_path_overwrite_agrees_with_the_reference_for_any_single_width_row(tc: he
 }
 
 #[hegel::test]
+fn every_display_column_indexes_the_character_covering_it(tc: hegel::TestCase) {
+    let text: String = tc
+        .draw(generators::vecs(character_generator()).max_size(32))
+        .into_iter()
+        .collect();
+    let mut row = row_of(&text);
+    let mut column = 0;
+    for (index, cell) in text.chars().map(character).enumerate() {
+        for offset in 0..cell.width() {
+            let x = column + offset;
+            assert_eq!(row.absolute_character_index(x), index, "{text:?} at {x}");
+            assert_eq!(
+                row.absolute_character_index_and_position_in_char(x),
+                (index, offset)
+            );
+            assert_eq!(row.cell_index_at_column(x), Some(index));
+            let mut prefix = row.clone();
+            prefix.truncate(x);
+            assert_eq!(prefix.len(), index, "{text:?} at {x}");
+            assert_eq!(prefix.width(), column);
+        }
+        column += cell.width();
+    }
+    assert_eq!(row.absolute_character_index(column + 2), row.len() + 2);
+}
+
+#[test]
+fn insertion_at_a_wide_glyph_uses_its_display_column_even_beside_more_wide_glyphs() {
+    let mut row = row_of("你我他");
+    assert_eq!(row.absolute_character_index(3), 1);
+    row.insert_character_at(character('X'), 2);
+    assert_eq!(text_of(&row), "你X我他");
+    row.truncate(5);
+    assert_eq!(text_of(&row), "你X我");
+}
+
+#[hegel::test]
 fn display_rows_are_the_rows_a_split_makes(tc: hegel::TestCase) {
     let characters: Vec<char> = tc.draw(generators::vecs(character_generator()).max_size(40));
     let columns = tc.draw(generators::integers::<usize>().min_value(1).max_value(12));
@@ -850,6 +1008,9 @@ fn erase_line_beginning_uses_display_columns() {
         ("ab你c好", 4, "     好", 7),
         ("你好你好", 2, "    你好", 8),
         ("你好你好", 3, "    你好", 8),
+        ("你", 2, "   ", 3),
+        ("ab你", 4, "     ", 5),
+        ("", 0, " ", 1),
         ("ab", 0, " b", 2),
         ("ab", 4, "     ", 5),
     ] {

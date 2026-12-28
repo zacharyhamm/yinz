@@ -177,16 +177,14 @@ impl NamedColor {
     }
 }
 
-// This enum carefully only has two variants so
-// enum niche optimisations can keep it at the same byte size as pointers
+// The reset variant uses the pointer's null niche.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum RcCharacterStyles {
     Reset,
     Rc(Rc<CharacterStyles>),
 }
 
-#[cfg(target_arch = "x86_64")]
-const _: [(); 8] = [(); std::mem::size_of::<RcCharacterStyles>()];
+const _: () = assert!(size_of::<RcCharacterStyles>() == size_of::<Rc<CharacterStyles>>());
 
 impl From<CharacterStyles> for RcCharacterStyles {
     fn from(styles: CharacterStyles) -> Self {
@@ -967,8 +965,8 @@ pub struct TerminalCharacter {
     pub character: char,
     pub styles: RcCharacterStyles,
     // Width, the explicit flag and any code points attached after `character`, packed into one
-    // u32 so the cell stays 16 bytes (the layout follows Zellij's, with one width bit given to
-    // the explicit flag):
+    // u32 so the cell stays eight bytes plus one pointer. One width bit
+    // is given to the explicit flag.
     //
     //   bits 0..7   width in columns (0-127), see `width()`; real widths are 0..=2
     //   bit  7      `is_explicit`: cleared by `mark_implicit_blank` on padding blanks
@@ -985,10 +983,11 @@ pub struct TerminalCharacter {
     packed: u32,
 }
 
-// This size has significant memory and CPU implications for long lines,
-// be careful about allowing it to grow
-#[cfg(target_arch = "x86_64")]
-const _: [(); 16] = [(); std::mem::size_of::<TerminalCharacter>()];
+// Every cell in scrollback pays for this layout. Keep it to a character,
+// a packed u32 and one pointer, including on 32-bit targets.
+const _: () = assert!(
+    size_of::<TerminalCharacter>() == size_of::<char>() + size_of::<u32>() + size_of::<usize>()
+);
 
 // The cluster table is thread-local, so a cell's table id means nothing on another thread.
 // Cells are kept on one thread by being `!Send`, which they are through the `Rc` inside

@@ -1,6 +1,44 @@
 use crate::actions::PathResolution;
 
 #[test]
+fn attach_accepts_the_documented_create_background_flags() {
+    for flag in ["--create-background", "-b"] {
+        let args = try_parse_cli(["yinz", "attach", flag, "scratch"]).unwrap();
+        assert!(matches!(
+            args.command,
+            Some(Command::Sessions(Sessions::Attach {
+                session_name: Some(name),
+                create_background: true,
+                create: false,
+                ..
+            })) if name == "scratch"
+        ));
+    }
+}
+
+#[test]
+fn completion_shells_accept_mixed_case_and_keep_their_serialized_spelling() {
+    for name in ["bash", "elvish", "fish", "zsh"] {
+        let cli = try_parse_cli([
+            "yinz",
+            "setup",
+            "--generate-completion",
+            &name.to_uppercase(),
+        ])
+        .unwrap();
+        let Some(Command::Setup(setup)) = cli.command else {
+            panic!("expected setup")
+        };
+        assert_eq!(
+            serde_json::to_value(setup).unwrap()["generate_completion"],
+            name
+        );
+    }
+    let unknown = try_parse_cli(["yinz", "setup", "--generate-completion", "bogus"]).unwrap_err();
+    assert_eq!(unknown.kind(), clap::error::ErrorKind::InvalidValue);
+}
+
+#[test]
 fn native_session_options_keep_literal_targets_and_native_flags() {
     for (tail, name, create, headless) in [
         (&["--create", "options"][..], "options", true, false),
@@ -762,8 +800,6 @@ fn help_preserves_the_existing_cli() {
 use super::*;
 use hegel::generators;
 
-const CLI_PARSE_STACK_SIZE: usize = 32 * 1024 * 1024;
-
 #[test]
 fn legacy_hocus_launchers_remain_compatible_with_running_servers() {
     for launcher in ["codex", "muse"] {
@@ -789,21 +825,13 @@ fn legacy_hocus_launchers_remain_compatible_with_running_servers() {
     }
 }
 
-/// clap's derived builder for `CliArgs` needs ~2.5MB of stack in a debug build (the
-/// derive expands the huge `CliAction` enum into one unoptimized function), more than
-/// libtest's 2MiB per-test threads. Parse on a thread with room.
 pub(crate) fn try_parse_cli<I, S>(args: I) -> Result<CliArgs, clap::Error>
 where
     I: IntoIterator<Item = S>,
     S: Into<OsString>,
 {
     let args: Vec<OsString> = args.into_iter().map(Into::into).collect();
-    std::thread::Builder::new()
-        .stack_size(CLI_PARSE_STACK_SIZE)
-        .spawn(move || CliArgs::try_parse_invocation(args))
-        .expect("failed to spawn cli parse thread")
-        .join()
-        .expect("cli parse thread panicked")
+    crate::with_cli_stack(move || CliArgs::try_parse_invocation(args))
 }
 
 #[test]
@@ -1249,35 +1277,30 @@ fn neutral_agent_cli_keeps_hooks_separate_from_launchers() {
 
 #[test]
 fn set_password_modes_and_no_secret_arguments() {
-    std::thread::Builder::new()
-        .stack_size(4 * 1024 * 1024)
-        .spawn(|| {
-            use clap::Parser;
-            for mode in [
-                vec![],
-                vec!["--password-stdin"],
-                vec!["--clear"],
-                vec!["--revoke-sessions"],
-            ] {
-                let mut args = vec!["yinz", "set-password"];
-                args.extend(mode);
-                assert!(CliArgs::try_parse_from(args).is_ok());
-            }
-            for args in [
-                vec!["--clear", "--password-stdin"],
-                vec!["--clear", "--revoke-sessions"],
-                vec!["--password-stdin", "--revoke-sessions"],
-                vec!["secret"],
-                vec!["--password", "secret"],
-            ] {
-                let mut argv = vec!["yinz", "set-password"];
-                argv.extend(args);
-                assert!(CliArgs::try_parse_from(argv).is_err());
-            }
-        })
-        .unwrap()
-        .join()
-        .unwrap();
+    crate::with_cli_stack(|| {
+        use clap::Parser;
+        for mode in [
+            vec![],
+            vec!["--password-stdin"],
+            vec!["--clear"],
+            vec!["--revoke-sessions"],
+        ] {
+            let mut args = vec!["yinz", "set-password"];
+            args.extend(mode);
+            assert!(CliArgs::try_parse_from(args).is_ok());
+        }
+        for args in [
+            vec!["--clear", "--password-stdin"],
+            vec!["--clear", "--revoke-sessions"],
+            vec!["--password-stdin", "--revoke-sessions"],
+            vec!["secret"],
+            vec!["--password", "secret"],
+        ] {
+            let mut argv = vec!["yinz", "set-password"];
+            argv.extend(args);
+            assert!(CliArgs::try_parse_from(argv).is_err());
+        }
+    });
 }
 
 #[test]

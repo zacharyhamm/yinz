@@ -112,61 +112,63 @@ fn a_value_of_an_unknown_flag_is_not_a_filter() {
 }
 
 #[test]
-fn sdk_runner_opt_in() {
-    let args = [
-        "-p",
-        "yinz-plugin-protocol",
-        "--features",
-        "process-supervisor,test-support",
-        "--test",
-        "v1_conformance",
-        "-j",
-        "1",
-        "--no-tests",
-        "fail",
-    ];
-    let mut sdk = args.to_vec();
-    sdk.extend([
-        "--run-ignored",
-        "only",
-        "--retries",
-        "0",
-        "--status-level",
-        "pass",
-        "-E",
-        "test(=sdk::sdk_v1_lifecycle_one_host_call)",
-    ]);
-    assert!(filtered(&sdk));
-    assert_eq!(selection(&sdk), selection(&args));
-    assert!(super::sdk_runner_opt_in(&selection(&sdk), Some("1".into())));
-    assert!(!super::sdk_runner_opt_in(&selection(&args), None));
-    for other in [&[][..], &["-p", "yinz-plugin-sdk"][..]] {
-        assert!(!super::sdk_runner_opt_in(
-            &selection(other),
-            Some("1".into())
-        ));
-    }
-}
-
-#[test]
-fn sdk_runner_for_manifest_host() {
+fn sdk_runner_is_retained_for_every_consumer_including_filtered_protocol_runs() {
     for args in [
         &[][..],
-        &["-p", "yinz-plugin-host"],
+        &["-p", "yinz"],
         &["-p", "yinz-plugin-host", "-p", "xtask"],
+        &["-p", "yinz-plugin-protocol"],
+        &[
+            "--package=yinz-plugin-protocol",
+            "--test",
+            "v1_conformance",
+            "-E",
+            "test(sdk::)",
+        ],
+        &["-p", "xtask", "-p", "yinz-plugin-protocol"],
     ] {
-        assert!(super::needs_sdk_runner(&selection(args), None));
+        assert!(super::needs_sdk_runner(&selection(args)), "{args:?}");
     }
-    assert!(!super::needs_sdk_runner(
-        &selection(&["-p", "yinz-plugin-sdk"]),
-        None
-    ));
+    for name in ["yinz-plugin-sdk", "xtask"] {
+        assert!(!super::needs_sdk_runner(&selection(&["-p", name])));
+    }
 }
 
 #[test]
-fn external_fixture_root_and_combined_selection() {
-    for args in [&["-p", "yinz"][..], &["-p", "xtask", "-p", "yinz"]] {
-        assert!(super::needs_sdk_runner(&selection(args), None));
+fn discovery_and_package_runs_include_exactly_the_required_peer_features() {
+    let features = "yinz-plugin-protocol/process-supervisor,yinz-plugin-protocol/test-support";
+    assert!(super::gate_args().contains(&features));
+    for args in [
+        &["-pyinz-plugin-protocol"][..],
+        &["--package=yinz-plugin-protocol@0.1.4"],
+        &["--exclude", "yinz-tab"],
+    ] {
+        assert!(
+            super::cargo_args(&selection(args)).contains(&features),
+            "{args:?}"
+        );
     }
-    assert!(!super::needs_sdk_runner(&selection(&["-p", "xtask"]), None));
+    for args in [
+        &["-pyinz-tab"][..],
+        &["--exclude", "yinz-plugin-protocol"],
+        &["--exclude=yinz-plugin-protocol"],
+    ] {
+        assert!(
+            !super::cargo_args(&selection(args)).contains(&features),
+            "{args:?}"
+        );
+    }
+    assert_eq!(selection(&["-pyinz-tab"]), packages(&["-p", "yinz-tab"]));
+    for (package, feature) in [
+        ("yinz-builtins", "yinz-builtins/web-render"),
+        (
+            "yinz-native-terminal",
+            "yinz-native-terminal/attachment-test-support",
+        ),
+    ] {
+        assert!(super::gate_args().contains(&feature));
+        let args = super::cargo_args(&selection(&["-p", package]));
+        assert_eq!(args, ["--features", feature]);
+        assert!(!super::cargo_args(&selection(&["--exclude", package])).contains(&feature));
+    }
 }

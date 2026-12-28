@@ -86,29 +86,30 @@ fn a_rename_to_a_name_in_use_fails_and_tells_the_attached_client() {
     assert_eq!(yinz.orphan_sweeps(), vec![name]);
 }
 
+fn kill_with_completion(name: &str) -> std::io::Result<()> {
+    let socket = yinz_integration_tests::test_env::paths()
+        .socket_dir()
+        .join(name);
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            tokio::time::timeout(
+                yinz_integration_tests::default_timeout(),
+                yinz_ipc::ipc::async_kill_session_with_completion(&socket),
+            )
+            .await
+            .expect("timed out waiting for the orphan sweep")
+        })
+}
+
 #[test]
 fn acknowledged_kill_replies_after_the_orphan_sweep() {
     let mut yinz = start_yinz();
     let _pane = claim_first_terminal_and_wait_for_prompt(&yinz);
     let name = yinz.session_name().to_owned();
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    runtime.block_on(async {
-        tokio::time::timeout(
-            yinz_integration_tests::default_timeout(),
-            yinz_ipc::ipc::async_kill_session_with_completion(
-                &yinz_integration_tests::test_env::paths()
-                    .socket_dir()
-                    .to_path_buf()
-                    .join(&name),
-            ),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-    });
+    kill_with_completion(&name).unwrap();
     assert_eq!(yinz.orphan_sweeps(), vec![name]);
     yinz.wait_for_exit();
 }
@@ -118,24 +119,7 @@ fn acknowledged_kill_reports_orphan_cleanup_failure() {
     let mut yinz = start_yinz();
     let _pane = claim_first_terminal_and_wait_for_prompt(&yinz);
     yinz.set_orphan_sweep_error("silent supervisor".to_owned());
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    let error = runtime.block_on(async {
-        tokio::time::timeout(
-            yinz_integration_tests::default_timeout(),
-            yinz_ipc::ipc::async_kill_session_with_completion(
-                &yinz_integration_tests::test_env::paths()
-                    .socket_dir()
-                    .to_path_buf()
-                    .join(yinz.session_name()),
-            ),
-        )
-        .await
-        .unwrap()
-        .unwrap_err()
-    });
+    let error = kill_with_completion(yinz.session_name()).unwrap_err();
     assert!(error.to_string().contains("silent supervisor"), "{error}");
     yinz.wait_for_exit();
 }
@@ -154,7 +138,7 @@ fn check_progress_opt_in(report_progress: bool) {
     )
     .unwrap();
     stream
-        .set_read_timeout(Some(std::time::Duration::from_secs(30)))
+        .set_read_timeout(Some(yinz_integration_tests::default_timeout()))
         .unwrap();
     let mut sender = IpcSenderWithContext::<ClientToServerMsg>::new(stream);
     let mut receiver = sender.get_receiver::<ServerToClientMsg>().unwrap();

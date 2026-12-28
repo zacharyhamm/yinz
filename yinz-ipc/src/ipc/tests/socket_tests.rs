@@ -1149,6 +1149,15 @@ fn a_probe_timeout_is_an_unresponsive_server_not_an_absent_one() {
         SessionProbe::Alive
     );
     assert_eq!(
+        classify_probe_reply(IpcRecv::Msg(
+            ServerToClientMsg::UnblockInputThread,
+            ErrorContext::new()
+        )),
+        SessionProbe::Unresponsive,
+        "an unrelated frame cannot complete a connection probe"
+    );
+
+    assert_eq!(
         classify_probe_reply(IpcRecv::Idle),
         SessionProbe::Unresponsive,
         "a timeout is a server that did not answer, not a missing one"

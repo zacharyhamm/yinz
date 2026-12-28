@@ -5,6 +5,8 @@
 //! plugin and server threads only through the instructions on `yinz_bus`, and never names the
 //! plugin runtime or the session bootstrap.
 
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
+
 pub(crate) use yinz_host_protocol::notifications;
 pub(crate) mod last_project;
 mod screen;

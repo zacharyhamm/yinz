@@ -1,19 +1,8 @@
 use super::*;
 
-#[test]
-fn snapshot_is_bounded_and_recomputes_hit_regions() {
-    let mode = ModeInfo {
-        keybinds: vec![(
-            InputMode::Normal,
-            vec![
-                ("Ctrl 界".parse().unwrap(), vec![new_pane(None)]),
-                ("Alt f".parse().unwrap(), vec![Action::ToggleFloatingPanes]),
-            ],
-        )],
-        ..ModeInfo::default()
-    };
-    let snapshot = StatusSnapshot {
-        mode_info: &mode,
+fn status(mode: &ModeInfo) -> StatusSnapshot<'_> {
+    StatusSnapshot {
+        mode_info: mode,
         tabs: &[],
         classic: false,
         hint_revealed: true,
@@ -27,7 +16,22 @@ fn snapshot_is_bounded_and_recomputes_hit_regions() {
         clipboard_failure: false,
         new_pane_hovered: false,
         floating_hovered: false,
+    }
+}
+
+#[test]
+fn snapshot_is_bounded_and_recomputes_hit_regions() {
+    let mode = ModeInfo {
+        keybinds: vec![(
+            InputMode::Normal,
+            vec![
+                ("Ctrl 界".parse().unwrap(), vec![new_pane(None)]),
+                ("Alt f".parse().unwrap(), vec![Action::ToggleFloatingPanes]),
+            ],
+        )],
+        ..ModeInfo::default()
     };
+    let snapshot = status(&mode);
     let frame = render(&snapshot, 1, 80);
     assert_eq!(frame, render(&snapshot, 1, 80));
     let new_pane = frame.new_pane.unwrap();
@@ -88,6 +92,52 @@ fn snapshot_is_bounded_and_recomputes_hit_regions() {
 }
 
 #[test]
+fn floating_status_follows_only_the_active_tab_and_keeps_the_lock_notice() {
+    for mode in [InputMode::Normal, InputMode::Locked] {
+        let info = ModeInfo {
+            mode,
+            ..Default::default()
+        };
+        for visible in [true, false] {
+            let tabs = [
+                TabInfo {
+                    are_floating_panes_visible: !visible,
+                    ..Default::default()
+                },
+                TabInfo {
+                    active: true,
+                    are_floating_panes_visible: visible,
+                    ..Default::default()
+                },
+            ];
+            let snapshot = StatusSnapshot {
+                tabs: &tabs,
+                classic: true,
+                ..status(&info)
+            };
+            let message = sanitize(&render(&snapshot, 2, 120).rows[1]);
+            assert_eq!(
+                message.contains("FLOATING PANES VISIBLE"),
+                visible,
+                "{message}"
+            );
+            assert_eq!(
+                message.contains("INTERFACE LOCKED"),
+                mode == InputMode::Locked,
+                "{message}"
+            );
+            if visible {
+                assert_eq!(
+                    message.contains("to hide"),
+                    mode == InputMode::Normal,
+                    "{message}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn clipped_lines_keep_styles_and_whole_characters_within_both_widths() {
     let color = Some(PaletteColor::EightBit(4));
     let joined = "👩\u{200d}💻";
@@ -114,6 +164,69 @@ fn clipped_lines_keep_styles_and_whole_characters_within_both_widths() {
 }
 
 #[test]
+fn status_rows_fill_the_remaining_columns_with_the_theme_background() {
+    for (color, sgr) in [
+        (PaletteColor::Rgb((11, 22, 33)), "48;2;11;22;33"),
+        (PaletteColor::EightBit(101), "48;5;101"),
+    ] {
+        let mut mode = ModeInfo::default();
+        mode.style.colors.text_unselected.background = color;
+        for rows in [1, 2] {
+            let frame = render(&status(&mode), rows, 80);
+            assert!(frame.rows[0].ends_with(&format!("\x1b[{sgr}m\x1b[0K")));
+        }
+    }
+}
+
+#[test]
+fn classic_shortcuts_leave_the_hint_background_to_the_terminal() {
+    let mode = ModeInfo {
+        mode: InputMode::Pane,
+        keybinds: vec![(
+            InputMode::Pane,
+            vec![("n".parse().unwrap(), vec![new_pane(None)])],
+        )],
+        ..ModeInfo::default()
+    };
+    let tabs = [TabInfo {
+        active: true,
+        ..TabInfo::default()
+    }];
+    let frame = render(
+        &StatusSnapshot {
+            tabs: &tabs,
+            ..status(&mode)
+        },
+        2,
+        100,
+    );
+    let hints = &frame.rows[1];
+    let colors = mode.style.colors.text_unselected;
+    for part in [
+        paint_ansi("<", Some(colors.base), None, ""),
+        paint_ansi("n", Some(colors.emphasis_2), None, "1"),
+        paint_ansi(">", Some(colors.base), None, ""),
+    ] {
+        assert!(hints.contains(&part), "missing {part:?} in {hints:?}");
+    }
+}
+
+#[test]
+fn disabled_mode_tiles_keep_their_label_dim_and_italic() {
+    let mode = ModeInfo::default();
+    let bar = Bar {
+        mode: &mode,
+        tab: None,
+        arrow: "",
+        dimmed: false,
+    };
+    let tile = bar.classic_tile(TileStyle::Disabled, false, "PANE", None);
+    let colors = mode.style.colors.ribbon_unselected;
+    let label = paint_ansi(" PANE ", Some(colors.base), Some(colors.background), "2;3");
+    assert!(tile.ansi.contains(&label), "{:?}", tile.ansi);
+}
+
+#[test]
 fn mode_tiles_are_buttons_and_the_current_mode_looks_pressed() {
     let bind = |key: &str, mode| {
         (
@@ -127,28 +240,18 @@ fn mode_tiles_are_buttons_and_the_current_mode_looks_pressed() {
             keybinds: vec![(
                 InputMode::Pane,
                 vec![
-                    bind("Ctrl p", InputMode::Normal),
-                    bind("Ctrl t", InputMode::Tab),
+                    bind("Ctrl y", InputMode::Normal),
+                    bind("Ctrl z", InputMode::Tab),
+                    bind("Esc", InputMode::Normal),
                 ],
             )],
             ..ModeInfo::default()
         };
         mode.capabilities.arrow_fonts = !arrows;
         let snapshot = StatusSnapshot {
-            mode_info: &mode,
-            tabs: &[],
             classic: true,
             hint_revealed: false,
-            tip_name: "quicknav",
-            counts: AgentCounts::default(),
-            time: "00:00",
-            date: "Mon",
-            usage: None,
-            usage_stale: false,
-            copied: None,
-            clipboard_failure: false,
-            new_pane_hovered: false,
-            floating_hovered: false,
+            ..status(&mode)
         };
         for cols in [200, 40, 9] {
             let row = &render(&snapshot, 2, cols).rows[0];
@@ -160,7 +263,32 @@ fn mode_tiles_are_buttons_and_the_current_mode_looks_pressed() {
             );
         }
         let row = &render(&snapshot, 2, 200).rows[0];
+        // Generic exit keys and modes without a key do not break the common prefix.
+        assert_eq!(row.matches("Ctrl +").count(), 1, "{row:?}");
         assert_eq!(row.matches("\x1b[=2;0m").count(), 1, "{row:?}");
         assert!(row.contains("\x1b[=1;0m"), "{row:?}");
+        for key in ["y", "z"] {
+            assert!(row.contains(key), "{key}: {row:?}");
+        }
+
+        // Locked mode has only an unlock chord. The other actions, including
+        // Session, must all be drawn disabled even though they have no key.
+        let locked = ModeInfo {
+            mode: InputMode::Locked,
+            keybinds: vec![(InputMode::Locked, vec![bind("Ctrl g", InputMode::Normal)])],
+            ..mode.clone()
+        };
+        let locked_snapshot = StatusSnapshot {
+            mode_info: &locked,
+            ..snapshot
+        };
+        let row = &render(&locked_snapshot, 2, 200).rows[0];
+        for target in MODE_TILES
+            .into_iter()
+            .filter(|&target| target != Some(InputMode::Locked))
+        {
+            let (label, _) = tile_label(target);
+            assert!(row.contains(&format!("{label} ")), "{label}: {row:?}");
+        }
     }
 }

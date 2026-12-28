@@ -458,12 +458,16 @@ exit 23
             let actual = std::fs::read_to_string(&output).unwrap();
             let mut actual: Vec<_> = actual.split_terminator('\0').collect();
             if let Some(has_cd) = expected_cd {
-                assert_eq!(actual[0], "--remote", "{args:?}");
-                assert!(actual[1].starts_with("unix://"), "{args:?}");
+                assert!(
+                    matches!(actual.as_slice(), ["--remote", url, ..] if url.starts_with("unix://")),
+                    "missing UI socket for {args:?}, got {actual:?}"
+                );
                 actual.drain(..2);
                 if !has_cd {
-                    assert_eq!(actual[0], "--cd", "{args:?}");
-                    assert_eq!(Path::new(actual[1]), launch_cwd, "{args:?}");
+                    assert!(
+                        matches!(actual.as_slice(), ["--cd", folder, ..] if Path::new(folder) == launch_cwd),
+                        "missing launch directory {launch_cwd:?} for {args:?}, got {actual:?}"
+                    );
                     actual.drain(..2);
                 }
             }
@@ -1388,7 +1392,10 @@ fn daemon_conversations_follow_their_uis_not_the_daemons_pane() {
     assert_eq!(hooks[0]["effort"], "high");
     second.select("thread-b").unwrap();
     assert_eq!(
-        binding_for(root.path(), "thread-a").unwrap().unwrap().env["YINZ_PANE_REF"],
+        binding_for(root.path(), "thread-a")
+            .unwrap()
+            .expect("thread/start must bind the first UI")
+            .env["YINZ_PANE_REF"],
         "aaaaaaaaaaaa"
     );
     assert_eq!(

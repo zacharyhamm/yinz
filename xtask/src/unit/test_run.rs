@@ -117,18 +117,14 @@ fn v1_retained_worker_is_a_private_copy() {
     let run = TestRun::new().unwrap();
     let binary = std::env::current_exe().unwrap();
     let main = run.retain_worker(&binary).unwrap();
-    {
-        let worker = &main;
-        let m = worker.symlink_metadata().unwrap();
-        assert!(m.is_file());
-        assert!(std::fs::read_to_string(worker.with_extension("receipt"))
-            .unwrap()
-            .starts_with(&format!("{} {} ", m.dev(), m.ino())));
-    }
-    assert_ne!(
-        main.metadata().unwrap().ino(),
-        binary.metadata().unwrap().ino()
-    );
+    let copy = main.symlink_metadata().unwrap();
+    let source = binary.metadata().unwrap();
+    assert!(copy.is_file());
+    assert!(std::fs::read_to_string(main.with_extension("receipt"))
+        .unwrap()
+        .starts_with(&format!("{} {} ", copy.dev(), copy.ino())));
+    // The build and the temporary directory can be on different devices.
+    assert_ne!((copy.dev(), copy.ino()), (source.dev(), source.ino()));
     drop(run);
     assert!(!main.exists());
 }

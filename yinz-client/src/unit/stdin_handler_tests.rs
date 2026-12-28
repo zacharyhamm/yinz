@@ -576,3 +576,40 @@ fn startup_query_asks_for_the_keyboard_flags_before_the_barrier_only_when_enable
         assert_eq!(disabled, query.replace("\u{1b}[?u", ""));
     }
 }
+
+#[test]
+fn a_batched_drag_always_releases_the_reported_button_at_every_read_boundary() {
+    use crate::input_handler::from_termwiz;
+    use yinz_types::mouse::MouseEventType::*;
+    // A wheel report or a second button can arrive while the left button is
+    // held. The terminal explicitly names the released button in SGR mode.
+    for (intervening, middle) in [
+        ("", false),
+        ("\x1b[<64;7;3M", false),
+        ("\x1b[<1;7;3M\x1b[<1;7;3m", true),
+    ] {
+        let bytes = format!("\x1b[<0;4;3M\x1b[<32;7;3M{intervening}\x1b[<0;8;3m\x1b[<35;9;3M");
+        let mut expected = vec![(Press, true, false, false), (Motion, true, false, false)];
+        if middle {
+            expected.extend([(Press, false, true, false), (Release, false, true, false)]);
+        } else if !intervening.is_empty() {
+            expected.push((Press, false, false, true));
+        }
+        expected.extend([(Release, true, false, false), (Motion, false, false, false)]);
+        for split in 0..=bytes.len() {
+            let (a, b) = bytes.as_bytes().split_at(split);
+            let actual: Vec<_> = parse_stdin_chunks(&[a, b])
+                .into_iter()
+                .map(|instruction| {
+                    let InputInstruction::KeyEvent(InputEvent::Mouse(report), _) = instruction
+                    else {
+                        panic!("unexpected input at split {split}");
+                    };
+                    let event = from_termwiz(report);
+                    (event.event_type, event.left, event.middle, event.wheel_up)
+                })
+                .collect();
+            assert_eq!(actual, expected, "{bytes:?}, split {split}");
+        }
+    }
+}

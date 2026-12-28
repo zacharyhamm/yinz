@@ -578,6 +578,23 @@ struct Outage {
     backlog: u64,
 }
 
+fn credit_condition_met(backlog: u64, before: [u64; 2], after: [u64; 2]) -> bool {
+    backlog <= STREAM_WINDOW || before.into_iter().zip(after).any(|(a, b)| a == b)
+}
+
+#[test]
+fn a_cut_with_credit_on_both_sides_cannot_prove_credit_exhaustion() {
+    let required = 2 * STREAM_WINDOW;
+    let before = [10, 20];
+    assert!(!credit_condition_met(required, before, [11, 21]));
+    for after in [[10, 21], [11, 20], before] {
+        assert!(credit_condition_met(required, before, after));
+    }
+    // Ordinary cuts remain valid whether or not a writer received fresh credit.
+    assert!(credit_condition_met(BACKLOG, before, [11, 21]));
+    assert!(credit_condition_met(BACKLOG, before, before));
+}
+
 impl Outage {
     fn new(setup: Setup, address: Address, cut: Duration) -> Self {
         Self {
@@ -617,13 +634,11 @@ impl Outage {
         cut_when_blocked(std::slice::from_mut(&mut pair), &activity).await;
         let written = pair.bulk().each_ref().map(Bulk::written);
         sleep(self.cut).await;
-        if self.backlog > STREAM_WINDOW {
-            let after = pair.bulk().each_ref().map(Bulk::written);
-            assert!(
-                written.iter().zip(&after).any(|(before, after)| before == after),
-                "both writers still had credit during the cut: {written:?}, then {after:?}, {self:?}"
-            );
-        }
+        let after = pair.bulk().each_ref().map(Bulk::written);
+        assert!(
+            credit_condition_met(self.backlog, written, after),
+            "both writers still had credit during the cut: {written:?}, then {after:?}, {self:?}"
+        );
         pair.proxy.limit_payload(self.max_payload);
         let (bulk, single) = pair
             .recover(self.address, Clock::Paused, limit, single)
@@ -695,6 +710,29 @@ async fn five_minute_cut_recovers_when_the_writers_have_no_credit_left() {
     }
 }
 
+async fn control_stalls<F: Future<Output = bool>>(mut misses: impl FnMut(Duration) -> F) -> bool {
+    for extra in (0..80).step_by(10) {
+        if misses(CUT + Duration::from_secs(extra)).await {
+            return true;
+        }
+    }
+    false
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_control_survives_two_lucky_cuts_and_stops_at_the_first_stall() {
+    let mut attempts = std::collections::HashSet::new();
+    assert!(
+        control_stalls(|cut| {
+            attempts.insert(cut);
+            std::future::ready(attempts.len() == 3)
+        })
+        .await
+    );
+    assert_eq!(attempts.len(), 3);
+    assert!(!control_stalls(|_| std::future::ready(false)).await);
+}
+
 /// Shows that the cuts above prove something, with either backlog. Quinn's own controller sometimes
 /// probes just as the path returns, so a cut may recover by luck. Up to one in 20 did, depending on
 /// the configuration and the length of the cut. One miss is enough, so each configuration gets up to
@@ -705,19 +743,14 @@ async fn five_minute_cut_stalls_quinns_own_controller() {
         for &address in ADDRESSES {
             for backlog in [BACKLOG, 2 * STREAM_WINDOW] {
                 let setup = Setup::fast(Shape::lossless(rtt)).stock_controller();
-                let mut missed = false;
-                for extra in (0..80).step_by(10) {
-                    let cut = CUT + Duration::from_secs(extra);
-                    missed = Outage {
+                let missed = control_stalls(|cut| {
+                    Outage {
                         backlog,
                         ..Outage::new(setup, address, cut)
                     }
                     .misses(LIMIT)
-                    .await;
-                    if missed {
-                        break;
-                    }
-                }
+                })
+                .await;
                 assert!(
                     missed,
                     "every cut recovered: {rtt} ms, {address:?}, backlog {backlog}"

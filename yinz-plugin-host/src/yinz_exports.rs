@@ -1152,7 +1152,9 @@ pub fn run_plugin_command(env: &mut PluginEnv, command: PluginCommand) -> Result
                     context,
                 ))
             },
-            PluginCommand::RenameSession(new_session_name) => rename_session(env, new_session_name),
+            PluginCommand::RenameSession(new_session_name) => {
+                rename_session(env, new_session_name)?
+            },
             PluginCommand::Notify(text, pane_id, click) => notify(env, text, pane_id, click),
             PluginCommand::UnblockCliPipeInput(pipe_name) => unblock_cli_pipe_input(env, pipe_name),
             PluginCommand::BlockCliPipeInput(pipe_name) => block_cli_pipe_input(env, pipe_name),
@@ -1161,7 +1163,7 @@ pub fn run_plugin_command(env: &mut PluginEnv, command: PluginCommand) -> Result
             },
             PluginCommand::MessageToPlugin(message) => message_to_plugin(env, message)?,
             PluginCommand::DisconnectOtherClients => disconnect_other_clients(env),
-            PluginCommand::KillSessions(session_list) => kill_sessions(env, session_list),
+            PluginCommand::KillSessions(session_list) => kill_sessions(env, session_list)?,
             PluginCommand::GetSessionRun(name) => {
                 return finish(sessions::session_run(env, name)).map_err(guest_error)
             },

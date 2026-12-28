@@ -1,9 +1,89 @@
 use super::*;
 
 #[test]
+fn reserved_fake_ptys_backpressure_input_until_the_command_starts() {
+    use yinz_server::os_input_output::{TerminalIo, TerminalProcesses};
+    use yinz_types::input::command::TerminalAction;
+
+    let server = FakeServerOsApi::default();
+    let id = server.reserve_terminal_id().unwrap();
+    let input = b"startup input";
+    // The screen can place the pane and let input through before the worker
+    // registers its command. The PTY writer retries only unaccepted bytes.
+    assert_eq!(server.write_to_tty_stdin(id, input).unwrap(), 0);
+    let _reader = server.shared_ptys.register(
+        id,
+        Some(TerminalAction::RunCommand(Default::default())),
+        None,
+    );
+    assert_eq!(server.write_to_tty_stdin(id, input).unwrap(), input.len());
+    let handle = FakePtyHandle {
+        terminal_id: id,
+        shared_ptys: server.shared_ptys.clone(),
+    };
+    assert_eq!(handle.stdin_bytes(), input);
+    server.clear_terminal_id(id).unwrap();
+    assert!(server.write_to_tty_stdin(id, input).is_err());
+}
+
+#[test]
+fn a_session_dropped_during_startup_joins_the_server() {
+    let session = TestRunner::new(crate::TERMINAL_SIZE)
+        .with_config("load_plugins clear-defaults=true {}")
+        .with_layout(LayoutInfo::Stringified("layout { pane; }".into()))
+        .start();
+    let server = session.server_thread.clone();
+    drop(session);
+    assert!(server.lock().unwrap().is_none());
+}
+
+#[test]
+fn plugin_server_survives_group_cancellation_to_shut_down_its_panes() {
+    use nix::unistd::{getpgid, Pid};
+    use yinz_ipc::ipc::{ClientToServerMsg, IpcSenderWithContext, ServerToClientMsg};
+    use yinz_types::session_update::{Command, Request, ServerIdentity};
+
+    let session = TestRunner::new(crate::TERMINAL_SIZE)
+        .with_config("load_plugins clear-defaults=true {}")
+        .with_layout(LayoutInfo::Stringified("layout { pane; }".into()))
+        .start_with_plugin_server("printf 'shell ready'; exec cat");
+    session.wait_until("real shell running", |grid| grid.contains("shell ready"));
+
+    // Check the actual group without killing the runner or risking an orphan
+    // if this regresses. Only the server can shut down the detached PTY hosts.
+    let socket = test_env::paths().socket_dir().join(session.session_name());
+    let stream = yinz_ipc::consts::ipc_connect(&socket).unwrap();
+    let mut sender = IpcSenderWithContext::<ClientToServerMsg>::new(stream);
+    let mut receiver = sender.get_receiver::<ServerToClientMsg>().unwrap();
+    sender
+        .send_client_msg(ClientToServerMsg::SessionUpdate(Request {
+            token: "group".into(),
+            operation: "00000000-0000-4000-8000-000000000001".into(),
+            command: Command::Identity,
+        }))
+        .unwrap();
+    let deadline = Instant::now() + crate::default_timeout();
+    let identity: ServerIdentity = loop {
+        let (message, _) = receiver
+            .recv_server_msg_until(deadline)
+            .msg()
+            .expect("server identity");
+        if let ServerToClientMsg::SessionUpdateReply(reply) = message {
+            break serde_json::from_value(reply.result.unwrap()).unwrap();
+        }
+    };
+    let pid = Pid::from_raw(identity.server_pid.try_into().unwrap());
+    let group = getpgid(Some(pid)).unwrap();
+    drop((sender, receiver));
+    // EOF on the owner pipe and the normal descendant reaper must suffice.
+    drop(session);
+    assert_eq!(group, pid, "plugin server must lead its own process group");
+}
+
+#[test]
 fn background_thread_panics_fail_session_shutdown() {
     const PROBE_ENV: &str = "YINZ_TEST_BACKGROUND_PANIC_PROBE";
-    if std::env::var_os(PROBE_ENV).is_some() {
+    if let Ok(mode) = std::env::var(PROBE_ENV) {
         let mut session = TestRunner::new(crate::TERMINAL_SIZE)
             .with_config("load_plugins clear-defaults=true {}")
             .with_layout(LayoutInfo::Stringified("layout { pane; }".into()))
@@ -17,39 +97,49 @@ fn background_thread_panics_fail_session_shutdown() {
             .spawn(|| panic!("injected worker invariant failure"))
             .unwrap()
             .join();
-        session.quit();
+        match mode.as_str() {
+            "quit" => session.quit(),
+            "drop" => drop(session),
+            "detached" => {
+                session.detach_main_client();
+                drop(session);
+            },
+            _ => unreachable!(),
+        }
         return;
     }
 
     // Isolate the intentional panic from this process's panic recorder, including when
     // bare cargo test runs other tests alongside this one.
-    let output = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "runner::tests::background_thread_panics_fail_session_shutdown",
-            "--nocapture",
-        ])
-        .env(PROBE_ENV, "1")
-        .output()
-        .unwrap();
-    let diagnostic = format!(
-        "{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert!(
-        !output.status.success(),
-        "worker panic passed:\n{diagnostic}"
-    );
-    assert!(diagnostic.contains("fault_injected_worker"), "{diagnostic}");
-    assert!(
-        diagnostic.contains("injected worker invariant failure"),
-        "{diagnostic}"
-    );
-    assert!(
-        diagnostic.contains("background thread panicked during integration test"),
-        "{diagnostic}"
-    );
+    for mode in ["quit", "drop", "detached"] {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "runner::tests::background_thread_panics_fail_session_shutdown",
+                "--nocapture",
+            ])
+            .env(PROBE_ENV, mode)
+            .output()
+            .unwrap();
+        let diagnostic = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            !output.status.success(),
+            "worker panic passed on {mode}:\n{diagnostic}"
+        );
+        assert!(diagnostic.contains("fault_injected_worker"), "{diagnostic}");
+        assert!(
+            diagnostic.contains("injected worker invariant failure"),
+            "{diagnostic}"
+        );
+        assert!(
+            diagnostic.contains("background thread panicked during integration test"),
+            "{diagnostic}"
+        );
+    }
 }
 
 /// A compact bar is drawn on the terminal's last row, which has no newline after it. An

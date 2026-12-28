@@ -1872,7 +1872,7 @@ fn tracking_report(
     let hook = flat_hook(json!({
         "hook_event_name": name,
         "session_id": "warp-conversation",
-        "source": (name == "SessionStart").then(|| "startup"),
+        "source": (name == "SessionStart").then_some("startup"),
         "turn_id": turn,
         "prompt_id": turn,
         "_yinz_claude_turn_complete": (name == "Stop").then_some(true),
@@ -2136,12 +2136,7 @@ fn warp_disconnected_destination_restores_the_only_held_pane() {
     // Initialize isolation before resolving the lazy socket directory.
     yinz_integration_tests::test_env::init();
     let name = format!("warp-disconnect-{}", std::process::id());
-    std::fs::create_dir_all(
-        &yinz_integration_tests::test_env::paths()
-            .socket_dir()
-            .to_path_buf(),
-    )
-    .unwrap();
+    std::fs::create_dir_all(yinz_integration_tests::test_env::paths().socket_dir()).unwrap();
     let path = yinz_integration_tests::test_env::paths()
         .socket_dir()
         .to_path_buf()

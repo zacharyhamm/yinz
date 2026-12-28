@@ -40,14 +40,14 @@ fn state() -> serde_json::Value {
     serde_json::json!({"text": "verified state", "items": [1, 2.5, "three"]})
 }
 
-fn record_with(executables: Executables) -> (tempfile::TempDir, BoundRecord) {
-    let root = tempfile::tempdir_in(yinz_test_support::synced_fixture_parent()).unwrap();
+fn record_with(executables: Executables) -> (yinz_test_support::SyncedFixture, BoundRecord) {
+    let root = yinz_test_support::SyncedFixture::new().unwrap();
     let record =
         BoundRecord::create_in(root.path(), operation(), client(), executables, &state()).unwrap();
     (root, record)
 }
 
-fn fresh() -> (tempfile::TempDir, BoundRecord) {
+fn fresh() -> (yinz_test_support::SyncedFixture, BoundRecord) {
     record_with(here())
 }
 

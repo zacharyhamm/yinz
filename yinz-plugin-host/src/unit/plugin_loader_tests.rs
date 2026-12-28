@@ -21,7 +21,7 @@ impl HeldLoad {
         let (entered, started) = mpsc::sync_channel(1);
         let (release, gate) = mpsc::sync_channel(1);
         let (done, completion) = mpsc::channel();
-        test.bridge.plugin_executor.execute_for_plugin_tagged(
+        assert!(test.bridge.plugin_executor.execute_for_plugin_tagged(
             context.plugin_id,
             "load",
             false,
@@ -40,7 +40,7 @@ impl HeldLoad {
                 done.send((result, crate::plugin_process::runtime_count()))
                     .unwrap();
             },
-        );
+        ));
         started.recv_timeout(rv::default_timeout()).unwrap();
         Self {
             release,
@@ -263,7 +263,7 @@ fn stale_reload_cannot_dispose_a_newer_runtime() {
     let (entered, started) = mpsc::sync_channel(1);
     let (replace, replacement) = mpsc::sync_channel(1);
     let (loaded, current) = mpsc::sync_channel(1);
-    test.bridge.plugin_executor.execute_for_plugin_tagged(
+    assert!(test.bridge.plugin_executor.execute_for_plugin_tagged(
         id,
         "newer prepared load",
         false,
@@ -284,7 +284,7 @@ fn stale_reload_cannot_dispose_a_newer_runtime() {
                 )
                 .unwrap();
         },
-    );
+    ));
     started.recv_timeout(rv::default_timeout()).unwrap();
     // Repository preparation can enqueue an older reload after a newer load already owns the executor.
     test.bridge.reload_plugin_with_id(id).unwrap();
@@ -582,7 +582,7 @@ fn initial_load_after_owner_attachment_initializes_missing_peers_once() {
     for context in [initial, test.peer_context(1, 1, "ready")] {
         let done = yinz_test_support::Watched::new(None);
         let observed = done.clone();
-        test.bridge.plugin_executor.execute_for_plugin_tagged(
+        assert!(test.bridge.plugin_executor.execute_for_plugin_tagged(
             id,
             "initial load after attachment",
             false,
@@ -590,7 +590,7 @@ fn initial_load_after_owner_attachment_initializes_missing_peers_once() {
                 *observed.lock() =
                     Some(PluginLoader::new(context, senders, map, clients).start_plugin());
             },
-        );
+        ));
         done.wait_until(
             "initial load after attachment",
             rv::default_timeout(),
@@ -1893,6 +1893,12 @@ fn background_reconciliation_clears_converged_manifest_ids() {
     test.bridge
         .reconcile_background_plugins([declaration(b)].into(), client)
         .unwrap();
+    // Reapplying the new target must keep both live instances. If the
+    // declaration still points at the old target, reconciliation retires
+    // the reloaded instance even though its plugin is still configured.
+    for id in [first, second] {
+        assert!(test.bridge.run_plugin_of_plugin_id(id).is_some(), "{id}");
+    }
     test.bridge
         .reconcile_background_plugins(Default::default(), client)
         .unwrap();

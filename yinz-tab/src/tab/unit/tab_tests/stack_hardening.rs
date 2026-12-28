@@ -243,8 +243,11 @@ fn fixed_height_singleton_stack_rejects_splits_without_changing_geometry() {
     let bounds = tab.tiled_panes.position_and_size_of_stack(&root).unwrap();
     assert_eq!(bounds.cols.as_usize(), 120);
     assert_eq!(bounds.rows, yinz_types::pane_size::Dimension::fixed(7));
-    assert!(!tab.tiled_panes.can_split_pane_id_vertically(root));
-    assert!(!tab.tiled_panes.can_split_pane_id_horizontally(root));
+    for direction in [SplitDirection::Vertical, SplitDirection::Horizontal] {
+        assert!(!tab.tiled_panes.split_pane(root, direction, |_| {
+            panic!("a refused split must leave the pty with the caller")
+        }));
+    }
 
     tab.vertical_split_of_pane_id(new, None, None, root, None, None)
         .unwrap();

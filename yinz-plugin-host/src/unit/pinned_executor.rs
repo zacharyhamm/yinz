@@ -116,9 +116,14 @@ fn update_pause_drains_prior_jobs_and_holds_later_input_and_new_threads() {
     let arrivals = executor.pause_for_update(&gate).unwrap();
     let (after, after_rx) = channel();
     let after_existing = after.clone();
-    executor.execute_for_plugin_tagged(first, "input-after-pause", true, move |_, _, _| {
-        after_existing.send("existing").unwrap();
-    });
+    assert!(executor.execute_for_plugin_tagged(
+        first,
+        "input-after-pause",
+        true,
+        move |_, _, _| {
+            after_existing.send("existing").unwrap();
+        }
+    ));
     // Growing the executor pool while paused must not bypass the barrier.
     executor.register_plugin(second);
     executor.execute_for_plugin(second, move |_, _, _| {
@@ -296,10 +301,15 @@ fn test_input_jobs_run_before_other_plugins_queued_work() {
     let queue = |plugin_id: PluginId, label: &'static str, is_input: bool| {
         let order = order.clone();
         let tx = tx.clone();
-        executor.execute_for_plugin_tagged(plugin_id, label, is_input, move |_s, _p, _c| {
-            order.lock().unwrap().push(label);
-            tx.send(()).unwrap();
-        });
+        assert!(executor.execute_for_plugin_tagged(
+            plugin_id,
+            label,
+            is_input,
+            move |_s, _p, _c| {
+                order.lock().unwrap().push(label);
+                tx.send(()).unwrap();
+            }
+        ));
     };
     queue(PluginId::new(2), "b1", false);
     queue(PluginId::new(2), "b2", false);
@@ -344,10 +354,12 @@ fn test_without_input_jobs_the_queue_stays_fifo() {
     let queue = |plugin_id: PluginId, label: &'static str| {
         let order = order.clone();
         let tx = tx.clone();
-        executor.execute_for_plugin_tagged(plugin_id, label, false, move |_s, _p, _c| {
-            order.lock().unwrap().push(label);
-            tx.send(()).unwrap();
-        });
+        assert!(
+            executor.execute_for_plugin_tagged(plugin_id, label, false, move |_s, _p, _c| {
+                order.lock().unwrap().push(label);
+                tx.send(()).unwrap();
+            })
+        );
     };
     queue(PluginId::new(2), "b1");
     queue(PluginId::new(1), "a1");
@@ -502,14 +514,15 @@ fn test_execute_for_plugin_unregistered() {
     let executor = create_test_executor(4);
     let (tx, rx) = channel();
 
-    // Execute job for unregistered plugin
-    executor.execute_for_plugin(PluginId::new(999), make_signaling_job(tx));
-
-    // Try to receive with timeout - should timeout
-    let result = rx.recv_timeout(Duration::from_millis(100));
-    assert!(
-        result.is_err(),
-        "Job for unregistered plugin should not execute"
+    assert!(!executor.execute_for_plugin_tagged(
+        PluginId::new(999),
+        "job",
+        false,
+        make_signaling_job(tx),
+    ));
+    assert_eq!(
+        rx.try_recv(),
+        Err(std::sync::mpsc::TryRecvError::Disconnected)
     );
 }
 
@@ -608,7 +621,7 @@ fn test_execute_plugin_load_registers_and_executes() {
     let executor = create_test_executor(4);
 
     let (tx, rx) = channel();
-    executor.execute_plugin_load(PluginId::new(1), make_signaling_job(tx));
+    assert!(executor.execute_plugin_load(PluginId::new(1), make_signaling_job(tx)));
 
     // Wait for load to complete
     rx.recv_timeout(Duration::from_secs(5))
@@ -621,39 +634,37 @@ fn test_execute_plugin_load_registers_and_executes() {
 
 #[test]
 fn test_execute_plugin_unload_runs_cleanup_before_unregister() {
-    let executor = create_test_executor(4);
+    let executor = create_test_executor(1);
+    let plugin = PluginId::new(1);
+    let other = PluginId::new(2);
+    let (loaded, ready) = channel();
+    assert!(executor.execute_plugin_load(plugin, make_signaling_job(loaded)));
+    ready
+        .recv_timeout(yinz_test_support::default_timeout())
+        .unwrap();
+    executor.register_plugin(other);
 
-    // Load plugin
-    let (tx_load, rx_load) = channel();
-    executor.execute_plugin_load(PluginId::new(1), make_signaling_job(tx_load));
-    rx_load
-        .recv_timeout(Duration::from_secs(5))
-        .expect("Load should complete");
+    let (observed, result) = channel();
+    let during = executor.clone();
+    assert!(executor.execute_plugin_unload(plugin, move |_, _, _| {
+        observed.send(during.registered(plugin)).unwrap();
+    }));
+    assert!(
+        result
+            .recv_timeout(yinz_test_support::default_timeout())
+            .unwrap(),
+        "the plugin must still be registered during cleanup"
+    );
 
-    // Unload plugin with cleanup
-    let counter = Arc::new(AtomicUsize::new(0));
-    let counter_clone = counter.clone();
-    let (tx_unload, rx_unload) = channel();
-
-    executor.execute_plugin_unload(PluginId::new(1), move |_s, _p, _c| {
-        counter_clone.fetch_add(1, Ordering::SeqCst);
-        tx_unload.send(()).unwrap();
-    });
-
-    // Wait for unload to complete
-    rx_unload
-        .recv_timeout(Duration::from_secs(5))
-        .expect("Unload should complete");
-
-    // Verify cleanup ran
-    assert_eq!(counter.load(Ordering::SeqCst), 1, "Cleanup should have run");
-
-    // Give unregister a moment to complete
-    thread::sleep(Duration::from_millis(100));
-
-    // Plugin should be unregistered - registering again should assign new thread
-    let thread_idx = executor.register_plugin(PluginId::new(1));
-    assert_eq!(thread_idx, 0, "Plugin should be re-registered to thread 0");
+    // Both plugins use one FIFO worker. An ordinary job on the other plugin
+    // can only run once the unload job has returned, including unregistration.
+    let (done, complete) = channel();
+    executor.execute_for_plugin(other, make_signaling_job(done));
+    complete
+        .recv_timeout(yinz_test_support::default_timeout())
+        .unwrap();
+    assert!(!executor.registered(plugin));
+    assert!(executor.registered(other));
 }
 
 #[test]
@@ -662,7 +673,7 @@ fn test_unload_sequence_is_correct() {
 
     // Load plugin
     let (tx_load, rx_load) = channel();
-    executor.execute_plugin_load(PluginId::new(1), make_signaling_job(tx_load));
+    assert!(executor.execute_plugin_load(PluginId::new(1), make_signaling_job(tx_load)));
     rx_load
         .recv_timeout(Duration::from_secs(5))
         .expect("Load should complete");
@@ -672,10 +683,12 @@ fn test_unload_sequence_is_correct() {
     let sequence_clone = sequence.clone();
     let (tx_unload, rx_unload) = channel();
 
-    executor.execute_plugin_unload(PluginId::new(1), move |_s, _p, _c| {
-        sequence_clone.lock().unwrap().push("cleanup");
-        tx_unload.send(()).unwrap();
-    });
+    assert!(
+        executor.execute_plugin_unload(PluginId::new(1), move |_s, _p, _c| {
+            sequence_clone.lock().unwrap().push("cleanup");
+            tx_unload.send(()).unwrap();
+        })
+    );
 
     // Wait for unload to complete
     rx_unload
@@ -694,7 +707,7 @@ fn test_unload_sequence_is_correct() {
 fn several_cleanups_all_run_when_only_the_last_unregisters() {
     let executor = create_test_executor(4);
     let (tx_load, rx_load) = channel();
-    executor.execute_plugin_load(PluginId::new(1), make_signaling_job(tx_load));
+    assert!(executor.execute_plugin_load(PluginId::new(1), make_signaling_job(tx_load)));
     rx_load
         .recv_timeout(Duration::from_secs(5))
         .expect("Load should complete");
@@ -702,7 +715,7 @@ fn several_cleanups_all_run_when_only_the_last_unregisters() {
     let (tx, rx) = channel();
     executor.execute_for_plugin(PluginId::new(1), make_signaling_job(tx.clone()));
     executor.execute_for_plugin(PluginId::new(1), make_signaling_job(tx.clone()));
-    executor.execute_plugin_unload(PluginId::new(1), make_signaling_job(tx));
+    assert!(executor.execute_plugin_unload(PluginId::new(1), make_signaling_job(tx)));
     for n in 1..=3 {
         rx.recv_timeout(Duration::from_secs(5))
             .unwrap_or_else(|_| panic!("cleanup {n} of 3 never ran"));
@@ -743,9 +756,9 @@ fn cleanups_stay_ordered_when_a_thread_mate_has_input_waiting() {
         }
     };
     executor.execute_for_plugin(PluginId::new(1), record("cleanup-1"));
-    executor.execute_for_plugin_tagged(PluginId::new(2), "key", true, record("input-2"));
+    assert!(executor.execute_for_plugin_tagged(PluginId::new(2), "key", true, record("input-2")));
     executor.execute_for_plugin(PluginId::new(1), record("cleanup-2"));
-    executor.execute_plugin_unload(PluginId::new(1), record("unload-1"));
+    assert!(executor.execute_plugin_unload(PluginId::new(1), record("unload-1")));
     drop(tx);
 
     barrier.wait();
@@ -769,13 +782,13 @@ fn cleanups_stay_ordered_when_a_thread_mate_has_input_waiting() {
 fn a_job_submitted_after_the_unload_finished_is_dropped() {
     let executor = create_test_executor(4);
     let (tx_load, rx_load) = channel();
-    executor.execute_plugin_load(PluginId::new(1), make_signaling_job(tx_load));
+    assert!(executor.execute_plugin_load(PluginId::new(1), make_signaling_job(tx_load)));
     rx_load
         .recv_timeout(Duration::from_secs(5))
         .expect("Load should complete");
 
     let (tx_unload, rx_unload) = channel();
-    executor.execute_plugin_unload(PluginId::new(1), make_signaling_job(tx_unload));
+    assert!(executor.execute_plugin_unload(PluginId::new(1), make_signaling_job(tx_unload)));
     rx_unload
         .recv_timeout(Duration::from_secs(5))
         .expect("Unload should complete");
@@ -796,10 +809,10 @@ fn a_job_submitted_after_the_unload_finished_is_dropped() {
     }
 
     let (tx_late, rx_late) = channel();
-    executor.execute_plugin_unload(PluginId::new(1), make_signaling_job(tx_late));
-    assert!(
-        rx_late.recv_timeout(Duration::from_millis(500)).is_err(),
-        "a job for an unregistered plugin must not run"
+    assert!(!executor.execute_plugin_unload(PluginId::new(1), make_signaling_job(tx_late)));
+    assert_eq!(
+        rx_late.try_recv(),
+        Err(std::sync::mpsc::TryRecvError::Disconnected)
     );
 }
 
@@ -809,7 +822,7 @@ fn test_shrink_removes_idle_threads() {
 
     // Load plugin 1 to thread 0
     let (tx1, rx1) = channel();
-    executor.execute_plugin_load(PluginId::new(1), make_signaling_job(tx1));
+    assert!(executor.execute_plugin_load(PluginId::new(1), make_signaling_job(tx1)));
     rx1.recv_timeout(Duration::from_secs(5))
         .expect("Load should complete");
 
@@ -823,7 +836,7 @@ fn test_shrink_removes_idle_threads() {
 
     // Load plugin 2 to thread 1
     let (tx2, rx2) = channel();
-    executor.execute_plugin_load(PluginId::new(2), make_signaling_job(tx2));
+    assert!(executor.execute_plugin_load(PluginId::new(2), make_signaling_job(tx2)));
     rx2.recv_timeout(Duration::from_secs(5))
         .expect("Load should complete");
 
@@ -836,7 +849,7 @@ fn test_shrink_removes_idle_threads() {
 
     // Unload plugin 2
     let (tx_unload2, rx_unload2) = channel();
-    executor.execute_plugin_unload(PluginId::new(2), make_signaling_job(tx_unload2));
+    assert!(executor.execute_plugin_unload(PluginId::new(2), make_signaling_job(tx_unload2)));
     rx_unload2
         .recv_timeout(Duration::from_secs(5))
         .expect("Unload should complete");
@@ -859,13 +872,13 @@ fn test_thread_zero_never_removed() {
 
     // Load a plugin and then unload it
     let (tx_load, rx_load) = channel();
-    executor.execute_plugin_load(PluginId::new(1), make_signaling_job(tx_load));
+    assert!(executor.execute_plugin_load(PluginId::new(1), make_signaling_job(tx_load)));
     rx_load
         .recv_timeout(Duration::from_secs(5))
         .expect("Load should complete");
 
     let (tx_unload, rx_unload) = channel();
-    executor.execute_plugin_unload(PluginId::new(1), make_signaling_job(tx_unload));
+    assert!(executor.execute_plugin_unload(PluginId::new(1), make_signaling_job(tx_unload)));
     rx_unload
         .recv_timeout(Duration::from_secs(5))
         .expect("Unload should complete");
@@ -886,7 +899,7 @@ fn test_active_threads_not_removed() {
 
     // Load plugin 1 to thread 0
     let (tx1, rx1) = channel();
-    executor.execute_plugin_load(PluginId::new(1), make_signaling_job(tx1));
+    assert!(executor.execute_plugin_load(PluginId::new(1), make_signaling_job(tx1)));
     rx1.recv_timeout(Duration::from_secs(5))
         .expect("Load should complete");
 
@@ -899,7 +912,7 @@ fn test_active_threads_not_removed() {
     thread::sleep(Duration::from_millis(50));
 
     let (tx2, rx2) = channel();
-    executor.execute_plugin_load(PluginId::new(2), make_signaling_job(tx2));
+    assert!(executor.execute_plugin_load(PluginId::new(2), make_signaling_job(tx2)));
     rx2.recv_timeout(Duration::from_secs(5))
         .expect("Load should complete");
 
@@ -914,7 +927,7 @@ fn test_active_threads_not_removed() {
 
     // Unload plugin 2
     let (tx_unload, rx_unload) = channel();
-    executor.execute_plugin_unload(PluginId::new(2), make_signaling_job(tx_unload));
+    assert!(executor.execute_plugin_unload(PluginId::new(2), make_signaling_job(tx_unload)));
     rx_unload
         .recv_timeout(Duration::from_secs(5))
         .expect("Unload should complete");
@@ -944,7 +957,7 @@ fn test_shrink_does_not_affect_remaining_threads() {
 
     // Load plugin 1 to thread 0
     let (tx1, rx1) = channel();
-    executor.execute_plugin_load(PluginId::new(1), make_signaling_job(tx1));
+    assert!(executor.execute_plugin_load(PluginId::new(1), make_signaling_job(tx1)));
     rx1.recv_timeout(Duration::from_secs(5))
         .expect("Load should complete");
 
@@ -957,7 +970,7 @@ fn test_shrink_does_not_affect_remaining_threads() {
     thread::sleep(Duration::from_millis(50));
 
     let (tx2, rx2) = channel();
-    executor.execute_plugin_load(PluginId::new(2), make_signaling_job(tx2));
+    assert!(executor.execute_plugin_load(PluginId::new(2), make_signaling_job(tx2)));
     rx2.recv_timeout(Duration::from_secs(5))
         .expect("Load should complete");
 
@@ -966,7 +979,7 @@ fn test_shrink_does_not_affect_remaining_threads() {
 
     // Unload plugin 2 (shrinks pool)
     let (tx_unload, rx_unload) = channel();
-    executor.execute_plugin_unload(PluginId::new(2), make_signaling_job(tx_unload));
+    assert!(executor.execute_plugin_unload(PluginId::new(2), make_signaling_job(tx_unload)));
     rx_unload
         .recv_timeout(Duration::from_secs(5))
         .expect("Unload should complete");
@@ -989,7 +1002,7 @@ fn test_drop_cleans_up_gracefully() {
 
     // Load multiple plugins on different threads
     let (tx1, rx1) = channel();
-    executor.execute_plugin_load(PluginId::new(1), make_signaling_job(tx1));
+    assert!(executor.execute_plugin_load(PluginId::new(1), make_signaling_job(tx1)));
     rx1.recv_timeout(Duration::from_secs(5))
         .expect("Load should complete");
 
@@ -1001,7 +1014,7 @@ fn test_drop_cleans_up_gracefully() {
     thread::sleep(Duration::from_millis(50));
 
     let (tx2, rx2) = channel();
-    executor.execute_plugin_load(PluginId::new(2), make_signaling_job(tx2));
+    assert!(executor.execute_plugin_load(PluginId::new(2), make_signaling_job(tx2)));
     rx2.recv_timeout(Duration::from_secs(5))
         .expect("Load should complete");
 
@@ -1059,7 +1072,7 @@ fn test_unregister_nonexistent_plugin() {
 
     // Executor should still work
     let (tx, rx) = channel();
-    executor.execute_plugin_load(PluginId::new(1), make_signaling_job(tx));
+    assert!(executor.execute_plugin_load(PluginId::new(1), make_signaling_job(tx)));
     assert!(rx.recv_timeout(Duration::from_secs(5)).is_ok());
 }
 
@@ -1084,13 +1097,13 @@ fn test_rapid_load_unload_cycles() {
 
     // Load plugin 1
     let (tx1, rx1) = channel();
-    executor.execute_plugin_load(PluginId::new(1), make_signaling_job(tx1));
+    assert!(executor.execute_plugin_load(PluginId::new(1), make_signaling_job(tx1)));
     rx1.recv_timeout(Duration::from_secs(5))
         .expect("Load should complete");
 
     // Unload plugin 1
     let (tx2, rx2) = channel();
-    executor.execute_plugin_unload(PluginId::new(1), make_signaling_job(tx2));
+    assert!(executor.execute_plugin_unload(PluginId::new(1), make_signaling_job(tx2)));
     rx2.recv_timeout(Duration::from_secs(5))
         .expect("Unload should complete");
 
@@ -1098,7 +1111,7 @@ fn test_rapid_load_unload_cycles() {
 
     // Load plugin 1 again
     let (tx3, rx3) = channel();
-    executor.execute_plugin_load(PluginId::new(1), make_signaling_job(tx3));
+    assert!(executor.execute_plugin_load(PluginId::new(1), make_signaling_job(tx3)));
     rx3.recv_timeout(Duration::from_secs(5))
         .expect("Second load should complete");
 
@@ -1119,7 +1132,7 @@ fn test_many_plugins_limited_threads() {
     // Load 20 plugins
     for i in 1..=20 {
         let tx_clone = tx.clone();
-        executor.execute_plugin_load(PluginId::new(i), make_signaling_job(tx_clone));
+        assert!(executor.execute_plugin_load(PluginId::new(i), make_signaling_job(tx_clone)));
     }
 
     // Collect 20 completion signals
@@ -1142,7 +1155,7 @@ fn test_full_lifecycle() {
     // Load 5 plugins
     for i in 1..=5 {
         let tx_clone = tx.clone();
-        executor.execute_plugin_load(PluginId::new(i), make_signaling_job(tx_clone));
+        assert!(executor.execute_plugin_load(PluginId::new(i), make_signaling_job(tx_clone)));
     }
 
     // Wait for all loads
@@ -1170,7 +1183,7 @@ fn test_full_lifecycle() {
     // Unload 3 plugins
     for i in 1..=3 {
         let tx_clone = tx.clone();
-        executor.execute_plugin_unload(PluginId::new(i), make_signaling_job(tx_clone));
+        assert!(executor.execute_plugin_unload(PluginId::new(i), make_signaling_job(tx_clone)));
     }
 
     // Wait for unloads
@@ -1211,7 +1224,7 @@ fn test_realistic_plugin_churn() {
     // Load plugins 1, 2, 3
     for i in 1..=3 {
         let tx_clone = tx.clone();
-        executor.execute_plugin_load(PluginId::new(i), make_signaling_job(tx_clone));
+        assert!(executor.execute_plugin_load(PluginId::new(i), make_signaling_job(tx_clone)));
     }
     for _ in 0..3 {
         rx.recv_timeout(Duration::from_secs(5))
@@ -1230,7 +1243,7 @@ fn test_realistic_plugin_churn() {
 
     // Unload plugin 2
     let tx_clone = tx.clone();
-    executor.execute_plugin_unload(PluginId::new(2), make_signaling_job(tx_clone));
+    assert!(executor.execute_plugin_unload(PluginId::new(2), make_signaling_job(tx_clone)));
     rx.recv_timeout(Duration::from_secs(5))
         .expect("Unload should complete");
 
@@ -1239,7 +1252,7 @@ fn test_realistic_plugin_churn() {
     // Load plugins 4, 5
     for i in 4..=5 {
         let tx_clone = tx.clone();
-        executor.execute_plugin_load(PluginId::new(i), make_signaling_job(tx_clone));
+        assert!(executor.execute_plugin_load(PluginId::new(i), make_signaling_job(tx_clone)));
     }
     for _ in 0..2 {
         rx.recv_timeout(Duration::from_secs(5))
@@ -1259,7 +1272,7 @@ fn test_realistic_plugin_churn() {
     // Unload plugins 1, 3
     for i in &[1, 3] {
         let tx_clone = tx.clone();
-        executor.execute_plugin_unload(PluginId::new(*i), make_signaling_job(tx_clone));
+        assert!(executor.execute_plugin_unload(PluginId::new(*i), make_signaling_job(tx_clone)));
     }
     for _ in 0..2 {
         rx.recv_timeout(Duration::from_secs(5))

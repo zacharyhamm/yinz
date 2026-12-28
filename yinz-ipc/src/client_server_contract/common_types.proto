@@ -451,6 +451,9 @@ message TabLayoutInfo {
   repeated FloatingPaneLayout floating_layouts = 4;
   repeated SwapTiledLayout swap_tiled_layouts = 5;
   repeated SwapFloatingLayout swap_floating_layouts = 6;
+  // Repeated fields alone lose the distinction between omitted and explicitly empty.
+  bool has_swap_tiled_layouts = 7;
+  bool has_swap_floating_layouts = 8;
 }
 
 message OverrideLayoutAction {
@@ -651,6 +654,9 @@ message NewTabAction {
   repeated CommandOrPlugin initial_panes = 8;
   optional UnblockCondition first_pane_unblock_condition = 9;
   optional string layout_source = 10;
+  // An omitted list inherits the session defaults. An empty list suppresses them.
+  bool has_swap_tiled_layouts = 11;
+  bool has_swap_floating_layouts = 12;
 }
 
 message GoToTabAction {

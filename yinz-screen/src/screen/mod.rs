@@ -58,7 +58,7 @@ use yinz_types::units::ElapsedSeconds;
 
 use crate::route::NotificationEnd;
 
-use log::{debug, warn};
+use log::warn;
 use yinz_config::screen_config::ScreenConfig;
 use yinz_runtime::errors::prelude::*;
 use yinz_types::input::context_menu::ContextMenu;
@@ -133,8 +133,11 @@ mod context_menu;
 mod headless_targets;
 mod hooks;
 mod host_query;
+// Input and focus changes must surface or log failed scroll-mode updates.
+#[deny(clippy::let_underscore_must_use)]
 mod input_modes;
 mod migration;
+#[deny(clippy::let_underscore_must_use)]
 mod mouse;
 pub(crate) mod native_update;
 mod nested;
@@ -153,6 +156,7 @@ mod sizing;
 mod subscriptions;
 mod tab_groups;
 mod tab_layout;
+#[deny(clippy::let_underscore_must_use)]
 mod tabs;
 mod thread_main;
 mod warp_ops;
@@ -2581,41 +2585,21 @@ impl Screen {
         }
     }
 
-    pub fn move_active_tab_to_left(&mut self, client_id: ClientId) -> Result<()> {
-        if self.tab_groups_enabled() && self.core.tab_groups.len() > 1 {
-            if let Some(client) = self.client_id(client_id)
-                && let Some(tab) = self.core.active_tab_ids.get(&client).copied()
-            {
-                self.move_group_tab(tab, false)?;
-            }
-            return Ok(());
-        }
-        let err_context = || "Failed to move active tab left";
-        if self.core.tabs.len() < 2 {
-            debug!("cannot move tab to left: only one tab exists");
-            return Ok(());
-        }
-        let Some(client_id) = self.client_id(client_id) else {
-            return Ok(());
-        };
-
-        match self.get_active_tab(client_id) {
-            Ok(active_tab) => {
-                let active_tab_pos = active_tab.position();
-                if active_tab_pos == TabPosition::new(0) {
-                    self.rotate_tab_positions_left();
-                } else {
-                    self.switch_tabs(
-                        active_tab_pos,
-                        TabPosition::new(active_tab_pos.get().saturating_sub(1)),
-                    );
-                }
-                self.log_and_report_session_state()
-                    .context("failed to move tab to left")?;
-            },
-            Err(err) => Err::<(), _>(err).with_context(err_context).non_fatal(),
+    fn move_active_tab(&mut self, client_id: ClientId, direction: Direction) -> Result<()> {
+        if let Some(client) = self.client_id(client_id)
+            && let Some(tab) = self.core.active_tab_ids.get(&client).copied()
+        {
+            self.move_tab_by_id(tab, direction)?;
         }
         Ok(())
+    }
+
+    pub fn move_active_tab_to_left(&mut self, client_id: ClientId) -> Result<()> {
+        self.move_active_tab(client_id, Direction::Left)
+    }
+
+    pub fn move_active_tab_to_right(&mut self, client_id: ClientId) -> Result<()> {
+        self.move_active_tab(client_id, Direction::Right)
     }
 
     fn client_id(&mut self, client_id: ClientId) -> Option<ClientId> {
@@ -2706,40 +2690,6 @@ impl Screen {
         for tab in self.core.tabs.values_mut() {
             tab.set_position(TabPosition::new((tab.position().get() + 1) % num_tabs));
         }
-    }
-
-    pub fn move_active_tab_to_right(&mut self, client_id: ClientId) -> Result<()> {
-        if self.tab_groups_enabled() && self.core.tab_groups.len() > 1 {
-            if let Some(client) = self.client_id(client_id)
-                && let Some(tab) = self.core.active_tab_ids.get(&client).copied()
-            {
-                self.move_group_tab(tab, true)?;
-            }
-            return Ok(());
-        }
-        let err_context = || "Failed to move active tab right ";
-        if self.core.tabs.len() < 2 {
-            debug!("cannot move tab to right: only one tab exists");
-            return Ok(());
-        }
-        let Some(client_id) = self.client_id(client_id) else {
-            return Ok(());
-        };
-
-        match self.get_active_tab(client_id) {
-            Ok(active_tab) => {
-                let active_tab_pos = active_tab.position();
-                if active_tab_pos.get() == self.core.tabs.len().saturating_sub(1) {
-                    self.rotate_tab_positions_right();
-                } else {
-                    self.switch_tabs(active_tab_pos, TabPosition::new(active_tab_pos.get() + 1));
-                }
-                self.log_and_report_session_state()
-                    .context("failed to move tab to the right")?;
-            },
-            Err(err) => Err::<(), _>(err).with_context(err_context).non_fatal(),
-        }
-        Ok(())
     }
 
     pub fn move_tab_by_id(&mut self, tab_id: TabId, direction: Direction) -> Result<()> {
@@ -4876,9 +4826,9 @@ impl Screen {
         &mut self,
         plugin_render_assets: Vec<PluginRenderAsset>,
     ) -> Result<Vec<PluginRenderAsset>> {
-        let mut handled_render_assets = vec![];
+        let mut handled = false;
         let mut unhandled_render_assets = vec![];
-        for mut plugin_render_asset in plugin_render_assets {
+        for plugin_render_asset in plugin_render_assets {
             let plugin_id = plugin_render_asset.plugin_id;
             let client_id = plugin_render_asset.client_id;
             if !self.accepts_plugin_output(client_id) {
@@ -4887,48 +4837,38 @@ impl Screen {
                     .complete_render(plugin_id, client_id);
                 continue;
             }
-            let mut vte_bytes = Some(std::mem::take(&mut plugin_render_asset.bytes));
-            let mut found_plugin = false;
-            let mut shown = false;
-            let active_tab = self.core.active_tab_ids.get(&client_id).copied();
-            let mut in_view = false;
-
-            {
-                for tab in self.core.tabs.values_mut() {
-                    if tab.has_plugin(plugin_id) {
-                        in_view = active_tab == Some(tab.id());
-                        shown = tab
-                            .handle_plugin_frame(
-                                plugin_id,
-                                client_id,
-                                vte_bytes.take().unwrap(),
-                                plugin_render_asset.ribbon_arrows,
-                                plugin_render_asset.client_size,
-                            )
-                            .context("failed to process plugin bytes")?;
-                        found_plugin = true;
-                        break;
-                    }
-                }
-            }
+            let Some(tab) = self
+                .core
+                .tabs
+                .values_mut()
+                .find(|tab| tab.has_plugin(plugin_id))
+            else {
+                unhandled_render_assets.push(plugin_render_asset);
+                continue;
+            };
+            let in_view = self.core.active_tab_ids.get(&client_id).copied() == Some(tab.id());
+            let shown = tab
+                .handle_plugin_frame(
+                    plugin_id,
+                    client_id,
+                    plugin_render_asset.bytes,
+                    plugin_render_asset.ribbon_arrows,
+                    plugin_render_asset.client_size,
+                )
+                .context("failed to process plugin bytes")?;
             // An empty frame, such as one for a resize before the plugin knows the tabs, or one for
             // a size the pane no longer has, leaves the pane blank. Frames wait for the next, but
             // only if this client sees the pane: plugins out of sight hear of no tabs or modes and
             // may draw nothing until it comes, and `await_first_plugin_frames` waits for that.
-            if shown || (found_plugin && !in_view) {
+            if shown || !in_view {
                 self.core
                     .render_blocker
                     .complete_render(plugin_id, client_id);
             }
-            if found_plugin {
-                self.mark_subscriber_pane_dirty(PaneId::Plugin(plugin_id));
-                handled_render_assets.push(plugin_render_asset);
-            } else {
-                plugin_render_asset.bytes = vte_bytes.take().unwrap();
-                unhandled_render_assets.push(plugin_render_asset);
-            }
+            self.mark_subscriber_pane_dirty(PaneId::Plugin(plugin_id));
+            handled = true;
         }
-        if !handled_render_assets.is_empty() {
+        if handled {
             self.schedule_render()?;
         }
         Ok(unhandled_render_assets)
@@ -5789,42 +5729,11 @@ fn replay_pending_plugin_event(screen: &mut Screen, event: ScreenInstruction) ->
             screen.log_and_report_session_state().non_fatal();
             screen.retain_only_existing_panes_in_pane_groups();
         },
-        ScreenInstruction::RestoreHeldPane(pane_id, held) => {
-            screen.restore_held_pane(pane_id, &held);
-            screen.log_and_report_session_state().non_fatal();
+        ScreenInstruction::RestoreHeldPane(id, held) => {
+            screen.handle_restore_held_pane(id, held, None)?;
         },
-        ScreenInstruction::HoldPane(pane_id, exit_status, run_command) => {
-            screen.invalidate_agent_lifecycle(pane_id, "held");
-            let is_first_run = false;
-            let mut found = false;
-            let mut pane_is_agent = false;
-            let mut queued_respawn = None;
-            for tab in screen.core.tabs.values_mut() {
-                if tab.get_all_pane_ids().contains(&pane_id) {
-                    queued_respawn =
-                        tab.hold_pane(pane_id, exit_status, is_first_run, run_command.clone());
-                    found = true;
-                    pane_is_agent = tab.pane_is_agent(pane_id);
-                    break;
-                }
-            }
-            if found {
-                screen.refresh_agent_worktrees();
-                screen.fire_pane_exit_hook(pane_id, exit_status, &run_command, true);
-                screen.fire_agent_exit_hook(pane_id, exit_status, &run_command, pane_is_agent);
-                if let Some((terminal_pane_id, run_command, keep_scrollback)) = queued_respawn {
-                    screen.run_command_in_pane_with_id(
-                        terminal_pane_id,
-                        run_command,
-                        keep_scrollback,
-                    );
-                }
-            }
-            if !found {
-                log::error!("Could not replay pending hold for missing plugin pane {pane_id:?}");
-            }
-            screen.log_and_report_session_state()?;
-            screen.render()?;
+        ScreenInstruction::HoldPane(id, exit_status, run_command) => {
+            screen.handle_hold_pane(id, exit_status, run_command, None)?;
         },
         unexpected => {
             log::error!(

@@ -140,7 +140,7 @@ fn override_layout_restores_groups_on_existing_and_reserved_tabs() {
                 Action::SwitchTabGroup { id: other_group },
                 ClientId::new(1),
                 None,
-                &mut HashSet::new(),
+                &mut Default::default(),
             )
             .unwrap();
         assert_eq!(

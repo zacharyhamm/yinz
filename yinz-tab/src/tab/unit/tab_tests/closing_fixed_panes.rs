@@ -317,6 +317,25 @@ fn closing_below_stacks_that_do_not_fit_keeps_every_pane_in_its_column() {
 }
 
 #[test]
+fn closing_directly_below_a_title_bar_gives_the_rows_to_the_next_shell() {
+    // A loading title bar may still be selectable when the shell closes.
+    for selectable in [true, false] {
+        let mut tab = tab_from_kdl("layout { pane size=1; pane; pane; }");
+        let title = pane_at(&tab, 0, 0);
+        tab.tiled_panes
+            .get_pane_mut(title)
+            .unwrap()
+            .set_selectable(selectable);
+        let survivor = pane_at(&tab, 0, DISPLAY.rows - 1);
+        close_pane_at(&mut tab, 0, 1);
+        assert_eq!(geom_of(&tab, title).rows.as_usize(), 1);
+        assert_eq!(geom_of(&tab, survivor).y, 1);
+        assert_eq!(geom_of(&tab, survivor).rows.as_usize(), DISPLAY.rows - 1);
+        assert_panes_keep_tiling(&mut tab);
+    }
+}
+
+#[test]
 fn closing_the_only_flexible_pane_keeps_the_bars_one_row_high() {
     for column in ["pane;", "pane; pane;"] {
         let mut tab = tab_from_kdl(&format!(
@@ -386,6 +405,109 @@ fn closing_the_only_flexible_pane_keeps_a_bar_that_is_still_loading() {
     assert_eq!(geom_of(&tab, bar).rows.as_usize(), 1);
 }
 
+#[test]
+fn fullscreen_never_splits_a_stack_at_the_bottom_of_a_short_viewport() {
+    let mut tab = tab_from_kdl(
+        r#"layout {
+        pane size=6
+        pane split_direction="vertical" {
+            pane
+            pane stacked=true { pane; pane; }
+        }
+        pane
+    }"#,
+    );
+    let closing = pane_at(&tab, 0, 6);
+    let title = pane_at(&tab, DISPLAY.cols - 1, 6);
+    let expanded = pane_at(&tab, DISPLAY.cols - 1, 7);
+    // Only the title row is inside the viewport. Solving for the expanded pane
+    // without its title would move the body away from the rest of the stack.
+    tab.resize_whole_tab(Size { cols: 120, rows: 7 }).unwrap();
+    let before = tiled_pane_geoms(&tab);
+    tab.toggle_pane_fullscreen(closing);
+    assert!(tab.is_fullscreen_active());
+    assert!(tab.tiled_panes.panes_to_hide_contains(title));
+    assert!(tab.tiled_panes.panes_to_hide_contains(expanded));
+    assert_eq!(tiled_pane_geoms(&tab), before);
+    tab.close_pane(closing, false, None);
+    tab.resize_whole_tab(DISPLAY).unwrap();
+    assert_panes_keep_tiling(&mut tab);
+}
+
+#[test]
+fn a_split_between_fixed_columns_can_grow_with_the_terminal() {
+    let (layout, _) = yinz_config::layout::from_str(
+        r#"layout { pane split_direction="vertical" {
+            pane
+            pane { pane; pane; }
+            pane {
+                pane
+                pane
+                pane split_direction="vertical" { pane size=36; pane; pane size=54; }
+            }
+        }; }"#,
+        "layout".into(),
+        None,
+        None,
+    )
+    .unwrap()
+    .new_tab();
+    let display = Size {
+        cols: 400,
+        rows: 150,
+    };
+    let mut tab = create_new_tab_with_layout(display, layout);
+    tab.resize_whole_tab(Size { cols: 120, rows: 7 }).unwrap();
+    let anchor = pane_at(&tab, 60, 6);
+    let right = PaneId::Terminal(TerminalId::new(100));
+    tab.vertical_split_of_pane_id(right, None, None, anchor, None, None)
+        .unwrap();
+    assert!(tab.has_pane_with_pid(&right));
+    tab.resize_whole_tab(display).unwrap();
+    assert_panes_tile_the_whole_display(&tab, display);
+    for id in [anchor, right] {
+        assert!(geom_of(&tab, id).cols.as_usize() > 5);
+    }
+}
+
+#[test]
+fn a_pane_that_crosses_columns_has_one_top_edge_despite_fixed_neighbors() {
+    // Only one of the bottom columns contains the fixed six-row pane.
+    // Its height affects the available space for every column above it.
+    let (layout, _) = yinz_config::layout::from_str(
+        r#"layout {
+            pane split_direction="vertical" { pane; pane; pane; }
+            pane
+            pane split_direction="vertical" {
+                pane { pane; pane size=6; }
+                pane
+                pane
+            }
+        }"#,
+        "layout".into(),
+        None,
+        None,
+    )
+    .unwrap()
+    .new_tab();
+    let display = Size {
+        cols: 400,
+        rows: 150,
+    };
+    let mut tab = create_new_tab_with_layout(display, layout);
+    assert_panes_tile_the_whole_display(&tab, display);
+    for size in [DISPLAY, display] {
+        tab.resize_whole_tab(size).unwrap();
+        assert_panes_tile_the_whole_display(&tab, size);
+        assert_eq!(
+            geom_of(&tab, pane_at(&tab, 0, size.rows - 1))
+                .rows
+                .as_usize(),
+            6
+        );
+    }
+}
+
 /// Splits nested up to `depth` levels, with panes and stacks in them. Each split has a flexible
 /// child, as a layout needs to fill any display, and may have fixed ones on either side of it.
 #[hegel::composite]
@@ -425,12 +547,11 @@ fn split_with_a_flexible_child(tc: &hegel::TestCase, columns: bool, depth: u32) 
     }
 }
 
-#[hegel::test]
+#[hegel::test(test_cases = 160, seed = Some(22))]
 fn panes_tile_the_display_after_every_close(tc: hegel::TestCase) {
     let columns = tc.draw(generators::booleans());
-    // Below this depth, the resizer cannot place every pane of some layouts even without a close:
-    // it does not relate the fixed panes in one row to the panes of the next.
-    let layout = tc.draw(split_with_a_flexible_child(columns, 2));
+    // Three levels let a pane span bands with different fixed-size neighbors.
+    let layout = tc.draw(split_with_a_flexible_child(columns, 3));
     let display = Size {
         cols: 400,
         rows: 150,
@@ -486,6 +607,54 @@ fn panes_closed_in_a_terminal_too_small_for_them_tile_a_larger_one(tc: hegel::Te
             tab.resize_whole_tab(display).unwrap();
             assert_panes_tile_the_whole_display(&tab, display);
         }
+    }
+}
+
+#[hegel::test(test_cases = 160, seed = Some(21))]
+fn splitting_and_closing_while_too_small_keeps_a_complete_layout(tc: hegel::TestCase) {
+    let columns = tc.draw(generators::booleans());
+    let layout = tc.draw(split_with_a_flexible_child(columns, 3));
+    let display = Size {
+        cols: 400,
+        rows: 150,
+    };
+    tc.assume(fits(&layout, display));
+    let mut tab = create_new_tab_with_layout(display, layout);
+    for id in 100..106 {
+        let panes = tiled_pane_geoms(&tab)
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect::<Vec<_>>();
+        let pane = tc.draw(generators::sampled_from(panes.clone()));
+        let (cols, rows) = tc.draw(generators::sampled_from(vec![
+            (400, 5),
+            (120, 7),
+            (20, 150),
+            (20, 5),
+        ]));
+        tab.resize_whole_tab(Size { cols, rows }).unwrap();
+        if tc.draw(generators::booleans()) {
+            tab.toggle_pane_fullscreen(pane);
+        }
+        let new = PaneId::Terminal(TerminalId::new(id));
+        match tc.draw(generators::integers::<u8>().max_value(2)) {
+            0 if panes.len() > 1 => {
+                tab.close_pane(pane, false, None);
+                assert!(!tab.has_pane_with_pid(&pane));
+            },
+            1 => tab
+                .vertical_split_of_pane_id(new, None, None, pane, None, None)
+                .unwrap(),
+            _ => tab
+                .horizontal_split_of_pane_id(new, None, None, pane, None, None)
+                .unwrap(),
+        }
+        if tab.is_fullscreen_active() {
+            tab.unset_fullscreen();
+        }
+        tab.resize_whole_tab(display).unwrap();
+        assert_panes_tile_the_whole_display(&tab, display);
+        assert!(tab.get_active_pane_id(TEST_TAB_CLIENT).is_some());
     }
 }
 

@@ -791,7 +791,9 @@ fn reused_worktrees_name_the_live_agents_already_in_them() {
         let checkout = checkout.clone();
         let other = other.path().to_owned();
         std::thread::spawn(move || {
-            let (instruction, _) = rx.recv().unwrap();
+            let (instruction, _) = rx
+                .recv()
+                .expect("expected an agent listing for the reused worktree");
             let ScreenInstruction::AgentControlReply(AgentRequest::List { project: None }, reply) =
                 instruction
             else {
@@ -816,6 +818,8 @@ fn reused_worktrees_name_the_live_agents_already_in_them() {
         ..Default::default()
     };
     spawned.occupied_by = occupants(&senders, &spawned);
+    // If the listing request is missing, wake the screen before joining it.
+    drop(senders);
     screen.join().unwrap();
     assert_eq!(
         spawned.occupied_by,

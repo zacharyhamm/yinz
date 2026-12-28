@@ -283,16 +283,18 @@ pub fn a_shared_plugin_sees_each_event_under_its_acting_client() {
     harness.add_client(crate::ClientId::new(2));
 
     harness.update(vec![
-        (crate::ClientId::new(1), scroll_up(3)),
+        (crate::ClientId::new(1), scroll_up(2)),
         (crate::ClientId::new(2), key('x')),
         (crate::ClientId::new(1), scroll_up(3)),
     ]);
 
-    let frame = harness.wait_for("key x client=2\nScrollUp 3 client=1");
+    // A single update produces one frame. Different scroll distances make
+    // reversed events observable even when the clients are routed correctly.
+    let frame = harness.wait_for("key x client=2");
     assert_eq!(
         logged_after_ready(&frame),
         vec![
-            "ScrollUp 3 client=1",
+            "ScrollUp 2 client=1",
             "key x client=2",
             "ScrollUp 3 client=1"
         ],

@@ -839,6 +839,7 @@ fn centered_agent_layout_switch_repaints_surround_with_unchanged_widths() {
                     tab.next_swap_layout().unwrap();
                 }
                 assert_eq!(tab.swap_layout_info(), (Some(expected.into()), false));
+                assert_full_repaint_pending(&tab);
                 render_into(&mut tab, &mut grid);
                 check_frame(&tab, &grid);
                 render_into(&mut tab, &mut grid);

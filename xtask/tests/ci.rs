@@ -21,23 +21,31 @@ fn gate_runs_integration_and_aggregates_failures() {
     )
     .unwrap();
     fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
-    for (out, src, generated) in [
-        (
-            "yinz-ipc/assets/prost_ipc",
-            "yinz-ipc/src/client_server_contract",
-            "generated_client_server_api.rs",
-        ),
-        (
-            "yinz-host-protocol/assets/prost_nested_session",
-            "yinz-ipc/src/nested_session_contract",
-            "generated_nested_session_api.rs",
-        ),
+    fs::create_dir_all(root.path().join(".config")).unwrap();
+    fs::write(
+        root.path().join(".config/regressions.toml"),
+        "[cases]\nexample = ['unit_guard', 'app_guard']",
+    )
+    .unwrap();
+    fs::write(root.path().join(".config/nextest.toml"), "").unwrap();
+    for (src, package) in [
+        ("yinz-ipc/src/client_server_contract", "client_fixture"),
+        ("yinz-ipc/src/nested_session_contract", "nested_fixture"),
     ] {
-        let assets = root.path().join(out);
-        fs::create_dir_all(&assets).unwrap();
-        fs::write(assets.join(generated), "").unwrap();
-        fs::create_dir_all(root.path().join(src)).unwrap();
+        let src = root.path().join(src);
+        fs::create_dir_all(&src).unwrap();
+        fs::write(
+            src.join("fixture.proto"),
+            format!(r#"syntax = "proto3"; package {package}; message Message {{}}"#),
+        )
+        .unwrap();
     }
+    assert!(Command::new(env!("CARGO_BIN_EXE_xtask"))
+        .arg("proto")
+        .env("CARGO_MANIFEST_DIR", root.path().join("xtask"))
+        .status()
+        .unwrap()
+        .success());
     // The gate starts with the real dependency policy, which requires the crates it names to
     // exist: give it this checkout's members, without the edges metadata.rs's own tests cover.
     let output = Command::new(env!("CARGO"))
@@ -68,6 +76,14 @@ fn gate_runs_integration_and_aggregates_failures() {
         r#"
 printf '%s|%s\n' "$NEXTEST_TEST_THREADS" "$*" >> "$GATE_LOG"
 case "$*" in
+  'nextest run '*|'test '*)
+    [ "$INSTA_UPDATE" = no ] && [ "$INSTA_FORCE_PASS" = 0 ] &&
+      [ "$INSTA_PENDING_DIR" = "$TMPDIR/insta-pending" ] &&
+      [ -z "${INSTA_CARGO_INSTA+x}${INSTA_SNAPSHOT_REFERENCES_FILE+x}${INSTA_WARNINGS_FILE+x}" ] &&
+      [ -z "${INSTA_FORCE_UPDATE+x}${INSTA_FORCE_UPDATE_SNAPSHOTS+x}${UPDATE_EXPECT+x}" ] ||
+      { echo 'CI inherited snapshot updates' >&2; exit 90; } ;;
+esac
+case "$*" in
   'metadata '*) cat "$GATE_METADATA" ;;
   'tree --locked -p yinz-tile --edges '*) echo 'yinz-tile v0.1.0' ;;
   'tree --locked -p yinz-tile-markdown --edges '*)
@@ -82,7 +98,13 @@ case "$*" in
     cp /usr/bin/true target/debug/v1_runner || exit 1 ;;
   'build --locked --offline -p yinz-plugin-sdk --bin sdk_runner --features test-support,ui')
     cp /usr/bin/true target/debug/sdk_runner || exit 1 ;;
+  'nextest list --profile unit '*)
+    [ "$GATE_NO_NEXTEST" = 0 ] || exit 1
+    echo '{"rust-suites":{"unit":{"testcases":{"unit_guard":{"ignored":false,"filter-match":{"status":"matches"}}}}}}' ;;
+  'nextest list -p yinz-integration-tests '*)
+    echo '{"rust-suites":{"app":{"testcases":{"app_guard":{"ignored":false,"filter-match":{"status":"matches"}}}}}}' ;;
   'nextest run --profile unit'*|'test --no-fail-fast'*|'test --doc'*)
+    [ -d "$YINZ_TEST_MEMORY_DIR" ] || exit 91
     [ "$YINZ_TEST_V1_RUNNER" = "$YINZ_TEST_CACHE_ROOT/worker/v1_runner" ] &&
       [ -x "$YINZ_TEST_V1_RUNNER" ] || exit 96
     [ "$YINZ_TEST_SDK_RUNNER" = "$YINZ_TEST_CACHE_ROOT/worker/sdk_runner" ] &&
@@ -127,6 +149,19 @@ exit 0
             .env("CARGO", &cargo)
             .env("CARGO_MANIFEST_DIR", root.path().join("xtask"))
             .env("NEXTEST_TEST_THREADS", "3")
+            .env("YINZ_TEST_MEMORY_DIR", root.path().join("stale-lease"))
+            .env("INSTA_UPDATE", "always")
+            .env("INSTA_FORCE_PASS", "1")
+            .env("INSTA_FORCE_UPDATE", "1")
+            .env("INSTA_FORCE_UPDATE_SNAPSHOTS", "1")
+            .env("INSTA_PENDING_DIR", root.path().join("user-pending"))
+            .env("INSTA_CARGO_INSTA", "1")
+            .env(
+                "INSTA_SNAPSHOT_REFERENCES_FILE",
+                root.path().join("references"),
+            )
+            .env("INSTA_WARNINGS_FILE", root.path().join("warnings"))
+            .env("UPDATE_EXPECT", "")
             .env("GATE_LOG", &log)
             .env("GATE_METADATA", &metadata)
             .env("GATE_FAILURE", failure)
@@ -138,7 +173,7 @@ exit 0
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert_eq!(
             output.status.success(),
-            failure == "0" && graph_failure == "0",
+            failure == "0" && graph_failure == "0" && no_nextest == "0",
             "{stdout}\n{stderr}"
         );
         let calls = fs::read_to_string(log).unwrap();
@@ -179,7 +214,11 @@ exit 0
             "{calls}"
         );
         assert!(calls.contains("3|fmt --all --check"), "{calls}");
-        assert!(calls.contains("3|clippy --workspace"), "{calls}");
+        assert!(
+            calls.contains("3|clippy --workspace --all-targets --all-features -- -D warnings"),
+            "{calls}"
+        );
+        assert!(calls.contains("3|nextest list --profile unit --workspace --exclude yinz-integration-tests --features yinz-plugin-protocol/process-supervisor,yinz-plugin-protocol/test-support --features yinz-builtins/web-render --features yinz-native-terminal/attachment-test-support --message-format json"), "{calls}");
         if failure == "0" {
             assert!(!calls.contains("plugins check --file"), "{calls}");
             assert!(!calls.contains("plugins format --file"), "{calls}");
@@ -187,7 +226,7 @@ exit 0
         if no_nextest == "0" {
             assert!(
                 calls.contains(
-                    "3|nextest run --profile unit --workspace --exclude yinz-integration-tests\nsdk runner validated\n"
+                    "3|nextest run --profile unit --workspace --exclude yinz-integration-tests --features yinz-plugin-protocol/process-supervisor,yinz-plugin-protocol/test-support --features yinz-builtins/web-render --features yinz-native-terminal/attachment-test-support\nsdk runner validated\n"
                 ),
                 "{calls}"
             );
@@ -201,8 +240,12 @@ exit 0
             );
         } else {
             assert!(
+                stdout.contains(">> Failed: regression inventory"),
+                "{stdout}"
+            );
+            assert!(
                 calls.contains(
-                    "3|test --no-fail-fast --workspace --exclude yinz-integration-tests --\nsdk runner validated\n"
+                    "3|test --no-fail-fast --workspace --exclude yinz-integration-tests --features yinz-plugin-protocol/process-supervisor,yinz-plugin-protocol/test-support --features yinz-builtins/web-render --features yinz-native-terminal/attachment-test-support --\nsdk runner validated\n"
                 ),
                 "{calls}"
             );
@@ -237,6 +280,8 @@ exit 0
             );
             for phase in [
                 "integration-test features",
+                "protobuf contracts",
+                "regression inventory",
                 "format --check",
                 "lint",
                 "test",
@@ -298,4 +343,25 @@ fn live_proto_targets_generate() {
         assert!(definitions.contains(&format!("pub struct {message} {{")));
     }
     assert!(!root.path().join("yinz-plugin-api").exists());
+    let verify = || {
+        Command::new(env!("CARGO_BIN_EXE_xtask"))
+            .args(["proto", "--check"])
+            .env("CARGO_MANIFEST_DIR", root.path().join("xtask"))
+            .output()
+            .unwrap()
+    };
+    assert!(verify().status.success());
+    // Neither a recent include nor a recent generated file proves the bytes are current.
+    for (_, out, include, package, _) in targets {
+        for name in [include.to_string(), format!("{package}.rs")] {
+            let stale = root.path().join(out).join(name);
+            let contents = fs::read(&stale).unwrap();
+            fs::write(&stale, "out of date").unwrap();
+            let output = verify();
+            assert!(!output.status.success());
+            assert!(String::from_utf8_lossy(&output.stderr).contains("cargo x proto"));
+            assert_eq!(fs::read(&stale).unwrap(), b"out of date");
+            fs::write(stale, contents).unwrap();
+        }
+    }
 }

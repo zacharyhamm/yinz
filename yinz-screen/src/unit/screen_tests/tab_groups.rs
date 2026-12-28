@@ -1,4 +1,5 @@
 use super::*;
+use crate::screen::pending_events::DeferredTabSwitches;
 use crate::PluginId;
 use yinz_types::internal_ids::TabNumber;
 use yinz_types::{input::actions::Action, tab_bar::TabGroupInfo};
@@ -938,7 +939,7 @@ fn web_agents_snapshot_tracks_moves_renames_and_project_group_names() {
             },
             CLIENT,
             None,
-            &mut HashSet::new(),
+            &mut Default::default(),
         )
         .unwrap();
     let renamed = web_agents_snapshot(&mut screen);
@@ -967,7 +968,7 @@ fn web_agents_snapshot_tracks_moves_renames_and_project_group_names() {
             Action::MovePaneToPreviousTabGroup,
             CLIENT,
             None,
-            &mut HashSet::new(),
+            &mut Default::default(),
         )
         .unwrap();
     screen.settle_tabs().unwrap();
@@ -1447,7 +1448,7 @@ fn group_navigation_uses_local_order_and_remembers_tabs() {
             Action::SwitchTabGroup { id: 0 },
             CLIENT,
             None,
-            &mut HashSet::new(),
+            &mut Default::default(),
         )
         .unwrap();
     assert_eq!(screen.core.active_tab_ids[&CLIENT], TabId::new(2));
@@ -1458,14 +1459,19 @@ fn group_navigation_uses_local_order_and_remembers_tabs() {
             },
             CLIENT,
             None,
-            &mut HashSet::new(),
+            &mut Default::default(),
         )
         .unwrap();
     assert_eq!(screen.core.active_tab_ids[&CLIENT], TabId::new(0));
     screen.toggle_tab(CLIENT).unwrap();
     assert_eq!(screen.core.active_tab_ids[&CLIENT], TabId::new(2));
     screen
-        .tab_group_action(Action::GoToNextTabGroup, CLIENT, None, &mut HashSet::new())
+        .tab_group_action(
+            Action::GoToNextTabGroup,
+            CLIENT,
+            None,
+            &mut Default::default(),
+        )
         .unwrap();
     assert_eq!(screen.core.active_tab_ids[&CLIENT], TabId::new(3));
     screen.go_to_tab(TabNumber::new(1), CLIENT).unwrap();
@@ -1484,7 +1490,7 @@ fn group_navigation_defers_stable_targets_until_tabs_load() {
         screen
             .new_tab(target, (vec![], vec![]), None, Some(CLIENT))
             .unwrap();
-        let mut switches = HashSet::new();
+        let mut switches = DeferredTabSwitches::default();
         screen
             .tab_group_action(
                 Action::GoToTabInGroup {
@@ -1496,7 +1502,7 @@ fn group_navigation_defers_stable_targets_until_tabs_load() {
             )
             .unwrap();
         assert_eq!(screen.core.active_tab_ids[&CLIENT], TabId::new(3));
-        assert_eq!(switches, HashSet::from([(target, CLIENT)]));
+        assert_eq!(switches.queued(), [(target, CLIENT)]);
         if let Some(closed) = closed {
             screen.close_tab_by_id(closed).unwrap();
         }
@@ -1521,7 +1527,7 @@ fn group_navigation_defers_stable_targets_until_tabs_load() {
         }
         assert!(!screen.has_pending_tabs());
         screen.apply_deferred_tab_switches(&mut switches).unwrap();
-        assert!(switches.is_empty());
+        assert!(switches.queued().is_empty());
         assert_eq!(
             screen.core.active_tab_ids[&CLIENT],
             if closed == Some(target) {
@@ -1534,12 +1540,45 @@ fn group_navigation_defers_stable_targets_until_tabs_load() {
 }
 
 #[test]
+fn the_last_group_navigation_request_wins_even_when_its_target_repeats() {
+    for (last, expected) in [(1, 1), (2, 3)] {
+        let mut screen = grouped_screen();
+        let loading = TabId::new(4);
+        screen
+            .new_tab(loading, (vec![], vec![]), None, Some(CLIENT))
+            .unwrap();
+        let mut switches = DeferredTabSwitches::default();
+        for index in [1, 2, last] {
+            screen
+                .tab_group_action(
+                    Action::GoToTabInGroup {
+                        index: TabNumber::new(index),
+                    },
+                    CLIENT,
+                    None,
+                    &mut switches,
+                )
+                .unwrap();
+            assert_eq!(screen.core.active_tab_ids[&CLIENT], TabId::new(3));
+        }
+        assert_eq!(switches.queued().len(), 2);
+        assert_eq!(
+            switches.queued().last(),
+            Some(&(TabId::new(expected), CLIENT))
+        );
+        screen.close_tab_by_id(loading).unwrap();
+        screen.apply_deferred_tab_switches(&mut switches).unwrap();
+        assert_eq!(screen.core.active_tab_ids[&CLIENT], TabId::new(expected));
+    }
+}
+
+#[test]
 fn group_navigation_to_loaded_tab_waits_for_other_pending_tabs() {
     let mut screen = grouped_screen();
     screen
         .new_tab(TabId::new(4), (vec![], vec![]), None, Some(CLIENT))
         .unwrap();
-    let mut switches = HashSet::new();
+    let mut switches = DeferredTabSwitches::default();
     screen
         .tab_group_action(
             Action::GoToTabInGroup {
@@ -1551,7 +1590,7 @@ fn group_navigation_to_loaded_tab_waits_for_other_pending_tabs() {
         )
         .unwrap();
     assert_eq!(screen.core.active_tab_ids[&CLIENT], TabId::new(3));
-    assert_eq!(switches, HashSet::from([(TabId::new(1), CLIENT)]));
+    assert_eq!(switches.queued(), [(TabId::new(1), CLIENT)]);
 }
 
 #[test]
@@ -1560,7 +1599,7 @@ fn new_group_tab_captures_membership_before_layout_arrives() {
     let (tx, rx): ChannelWithContext<PluginInstruction> = channels::unbounded();
     screen.core.bus.senders.to_plugin = Some(SenderWithContext::new(tx));
     screen
-        .tab_group_action(Action::NewTabGroup, CLIENT, None, &mut HashSet::new())
+        .tab_group_action(Action::NewTabGroup, CLIENT, None, &mut Default::default())
         .unwrap();
     let tab = screen.core.tabs.keys().next_back().copied().unwrap();
     let group = screen.core.tab_group_ids[&tab];
@@ -1574,7 +1613,7 @@ fn new_group_tab_captures_membership_before_layout_arrives() {
             Action::SwitchTabGroup { id: 0 },
             CLIENT,
             None,
-            &mut HashSet::new(),
+            &mut Default::default(),
         )
         .unwrap();
     screen
@@ -1614,7 +1653,7 @@ fn closing_tabs_removes_only_empty_groups_and_relocates_focus() {
             },
             CLIENT,
             None,
-            &mut HashSet::new(),
+            &mut Default::default(),
         )
         .is_err());
 }
@@ -1657,7 +1696,7 @@ fn closing_group_syncs_scroll_mode_for_every_relocated_client() {
                 Action::CloseTabGroup { id: 1 },
                 CLIENT,
                 None,
-                &mut HashSet::new(),
+                &mut Default::default(),
             )
             .unwrap();
         let modes: HashMap<_, _> = receiver
@@ -1777,7 +1816,7 @@ fn group_navigation_recovers_hidden_preferred_terminal() {
         let layout = yinz_config::kdl::layout::from_kdl(&raw, None, None, None).unwrap();
         assert!(layout.tabs[2].1.group_focused);
         screen
-            .tab_group_action(action, CLIENT, None, &mut HashSet::new())
+            .tab_group_action(action, CLIENT, None, &mut Default::default())
             .unwrap();
         assert_eq!(screen.core.active_tab_ids[&CLIENT], TabId::new(2));
         assert_eq!(screen.get_active_pane_id(&CLIENT), Some(hidden));
@@ -1867,7 +1906,7 @@ fn group_close_and_reorder_preserve_other_groups() {
             Action::CloseTabGroup { id: 1 },
             CLIENT,
             None,
-            &mut HashSet::new(),
+            &mut Default::default(),
         )
         .unwrap();
     assert_eq!(screen.core.tabs.len(), 2);
@@ -1923,7 +1962,7 @@ fn closing_last_group_confirms_before_removing_its_guarding_plugin() {
                 Action::CloseTabGroup { id: 0 },
                 acting_client,
                 Some(crate::NotificationEnd::new(completion_tx)),
-                &mut HashSet::new(),
+                &mut Default::default(),
             )
             .unwrap();
         let launch = rx
@@ -1979,7 +2018,7 @@ fn closing_last_unguarded_group_closes_every_tab() {
             Action::CloseTabGroup { id: 0 },
             CLIENT,
             None,
-            &mut HashSet::new(),
+            &mut Default::default(),
         )
         .unwrap();
     assert!(screen.core.tabs.is_empty());
@@ -1999,7 +2038,7 @@ fn group_focus_is_per_client() {
             Action::SwitchTabGroup { id: 0 },
             CLIENT,
             None,
-            &mut HashSet::new(),
+            &mut Default::default(),
         )
         .unwrap();
     assert_eq!(screen.core.active_tab_ids[&CLIENT], TabId::new(2));
@@ -2017,7 +2056,7 @@ fn saved_groups_round_trip_names_order_membership_and_preferred_tabs() {
             },
             CLIENT,
             None,
-            &mut HashSet::new(),
+            &mut Default::default(),
         )
         .unwrap();
     screen
@@ -2072,7 +2111,7 @@ fn saved_groups_round_trip_names_order_membership_and_preferred_tabs() {
             Action::SwitchTabGroup { id: 0 },
             CLIENT,
             None,
-            &mut HashSet::new(),
+            &mut Default::default(),
         )
         .unwrap();
     assert_eq!(restored.core.active_tab_ids[&CLIENT], TabId::new(2));
@@ -2137,7 +2176,7 @@ fn move_pane_between_groups_follows_both_directions_and_wraps() {
                 .unwrap();
             assert_eq!(screen.get_active_pane_id(&CLIENT), Some(pane));
             screen
-                .tab_group_action(action.clone(), CLIENT, None, &mut HashSet::new())
+                .tab_group_action(action.clone(), CLIENT, None, &mut Default::default())
                 .unwrap();
             assert_eq!(screen.core.active_tab_ids[&CLIENT], TabId::new(destination));
             assert_eq!(screen.get_active_pane_id(&CLIENT), Some(pane));
@@ -2185,7 +2224,7 @@ fn move_pane_between_groups_syncs_scroll_mode_with_final_focus() {
                 assert_eq!(screen.get_active_pane_id(&CLIENT), Some(moved));
                 let receiver = screen_wired_to_server(&mut screen);
                 screen
-                    .tab_group_action(action.clone(), CLIENT, None, &mut HashSet::new())
+                    .tab_group_action(action.clone(), CLIENT, None, &mut Default::default())
                     .unwrap();
 
                 assert_eq!(screen.core.active_tab_ids[&CLIENT], destination);
@@ -2251,7 +2290,7 @@ fn move_pane_to_group_uses_history_then_preferred_then_first_loaded_tab() {
                 Action::MovePaneToNextTabGroup,
                 CLIENT,
                 None,
-                &mut HashSet::new(),
+                &mut Default::default(),
             )
             .unwrap();
         assert_eq!(screen.core.active_tab_ids[&CLIENT], TabId::new(expected));
@@ -2301,7 +2340,7 @@ fn move_pane_to_group_skips_pending_groups() {
             Action::MovePaneToNextTabGroup,
             CLIENT,
             None,
-            &mut HashSet::new(),
+            &mut Default::default(),
         )
         .unwrap();
     assert_eq!(screen.core.active_tab_ids[&CLIENT], TabId::new(3));
@@ -2335,7 +2374,7 @@ fn move_pane_to_group_without_destination_or_room_preserves_pane_and_focus() {
                 Action::MovePaneToNextTabGroup,
                 CLIENT,
                 None,
-                &mut HashSet::new(),
+                &mut Default::default(),
             )
             .unwrap();
         assert!(errors.try_iter().any(|(job, _)| matches!(job,
@@ -2361,7 +2400,7 @@ fn moving_last_pane_out_of_group_removes_group_without_replacement() {
             Action::MovePaneToPreviousTabGroup,
             CLIENT,
             None,
-            &mut HashSet::new(),
+            &mut Default::default(),
         )
         .unwrap();
     screen.settle_tabs().unwrap();
@@ -2383,7 +2422,7 @@ fn cli_group_lookup_uses_display_names_and_lowest_id() {
                 },
                 CLIENT,
                 None,
-                &mut HashSet::new(),
+                &mut Default::default(),
             )
             .unwrap();
     }
@@ -2395,7 +2434,7 @@ fn cli_group_lookup_uses_display_names_and_lowest_id() {
             },
             CLIENT,
             None,
-            &mut HashSet::new(),
+            &mut Default::default(),
         )
         .unwrap();
     assert_eq!(screen.group_for_client(Some(CLIENT)), 0);
@@ -2412,7 +2451,7 @@ fn cli_group_lookup_uses_display_names_and_lowest_id() {
             },
             CLIENT,
             None,
-            &mut HashSet::new(),
+            &mut Default::default(),
         )
         .unwrap();
     assert_eq!(screen.group_for_client(Some(CLIENT)), 1);
@@ -2423,7 +2462,7 @@ fn cli_group_lookup_uses_display_names_and_lowest_id() {
             },
             CLIENT,
             None,
-            &mut HashSet::new(),
+            &mut Default::default(),
         )
         .unwrap();
     assert_eq!(screen.core.tab_groups[&1].name, "cleanname");
@@ -2451,7 +2490,7 @@ fn cli_group_errors_reach_completion() {
                 action,
                 CLIENT,
                 Some(crate::NotificationEnd::new(tx)),
-                &mut HashSet::new(),
+                &mut Default::default(),
             )
             .is_err());
         assert!(rx.try_recv().unwrap().error_message.is_some());
@@ -2471,7 +2510,7 @@ fn cli_group_creation_waits_for_layout_and_reports_group_id() {
             },
             CLIENT,
             Some(crate::NotificationEnd::new(done)),
-            &mut HashSet::new(),
+            &mut Default::default(),
         )
         .unwrap();
     assert!(matches!(
@@ -2532,7 +2571,7 @@ fn disabled_groups_use_all_tabs_and_preserve_assignments() {
             },
             CLIENT,
             None,
-            &mut HashSet::new(),
+            &mut Default::default(),
         )
         .unwrap();
     assert_eq!(screen.core.active_tab_ids[&CLIENT], TabId::new(1));
@@ -2553,7 +2592,7 @@ fn disabled_groups_use_all_tabs_and_preserve_assignments() {
         Action::MovePaneToNextTabGroup,
     ] {
         screen
-            .tab_group_action(action, CLIENT, None, &mut HashSet::new())
+            .tab_group_action(action, CLIENT, None, &mut Default::default())
             .unwrap();
         assert_eq!(screen.core.active_tab_ids[&CLIENT], TabId::new(3));
         assert_eq!(screen.core.tab_group_ids, original);

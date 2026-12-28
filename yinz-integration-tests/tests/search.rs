@@ -17,7 +17,7 @@ fn enter_search_on_visible_match_with_full_frames(yinz: &TestSession) {
     terminal.output(b"NEEDLE on screen\r\n");
     yinz.wait_until("match and full-frame bars visible", |grid_snapshot| {
         grid_snapshot.contains("NEEDLE on screen")
-            && grid_snapshot.contains(" Tab #1")
+            && grid_snapshot.tab_bar_contains(" Tab #1")
             && grid_snapshot.status_bar_appears()
     });
     enter_search_for_needle(yinz);

@@ -221,6 +221,16 @@ impl Screen {
         Ok(())
     }
 
+    /// A failed or cancelled layout will never send ApplyLayout. Release its
+    /// waiters here, including moves whose completion the caller still owns.
+    pub(super) fn resume_after_cancelled_layout(&mut self, pending: &mut PendingEvents) {
+        self.replay_events_waiting_for_layout(pending);
+        if !self.has_pending_tabs() {
+            self.apply_deferred_tab_switches(&mut pending.tab_switches)
+                .non_fatal();
+        }
+    }
+
     pub(super) fn replay_events_waiting_for_layout(&mut self, pending: &mut PendingEvents) {
         for event in std::mem::take(&mut pending.waiting_for_client) {
             replay_pending_pane_event(self, event, pending).non_fatal();
@@ -523,7 +533,7 @@ impl Screen {
         } else if should_change_focus_to_new_tab && !layout_failed {
             // The requester can depart before the final tab lands. Keep its original
             // identity until replay, where navigation performs its usual live-client routing.
-            pending.tab_switches.insert((tab_id, client_id));
+            pending.tab_switches.request(tab_id, client_id);
         }
 
         for pane_id in new_terminal_pane_ids {

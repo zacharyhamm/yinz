@@ -4,7 +4,7 @@ pub(super) use ending::every_program_has_ended;
 
 use super::*;
 use super::{
-    journal::{same_installation, Journal, Participant, Phase, Route, Store},
+    journal::{same_installation, Journal, Participant, ParticipantState, Phase, Route, Store},
     transport::Connection,
 };
 use std::{process::Command as Process, time::Instant};
@@ -1058,7 +1058,7 @@ fn inventory_update_hosts(
                 helper,
                 directory,
             },
-            state: "inventoried".into(),
+            state: ParticipantState::Inventoried,
         });
         store.save()?;
     }
@@ -1201,11 +1201,11 @@ fn prepare_update_participants(
     let mut staged = false;
     while let Some(index) = unique_participants(&store.journal)
         .into_iter()
-        .find(|index| store.journal.participants[*index].state != "prepared")
+        .find(|index| store.journal.participants[*index].state != ParticipantState::Prepared)
     {
         match stage_participant(paths, store, source, release, index) {
             Ok(()) => {
-                set_installation_state(&mut store.journal, index, "prepared");
+                set_installation_state(&mut store.journal, index, ParticipantState::Prepared);
                 staged = true;
             },
             Err(error) => {
@@ -1241,7 +1241,7 @@ fn stage_participant(
         state,
     } = store.journal.participants[index].clone();
     require_prerelease_support(release, &installation)?;
-    if state == "inventoried" && !matches!(route, Route::Server) {
+    if state == ParticipantState::Inventoried && !matches!(route, Route::Server) {
         settle_earlier_updates(paths, store, source, index)
             .context("settle what earlier updates left in an installation")
             .non_fatal();
@@ -1258,7 +1258,7 @@ fn stage_participant(
             .context("a participant requires an unbuilt source target; retry a new update")?;
         transfer_source_artifact(paths, store, source, index, artifact)?;
     }
-    set_installation_state(&mut store.journal, index, "preparing");
+    set_installation_state(&mut store.journal, index, ParticipantState::Preparing);
     store.save()?;
     let request = ParticipantRequest::Prepare {
         operation,
@@ -1273,7 +1273,7 @@ fn stage_participant(
         match participant(paths, source, &store.journal, index, request.clone()) {
             // The client came back while the helper of its last connection still stages this.
             Err(error)
-                if state == "preparing"
+                if state == ParticipantState::Preparing
                     && format!("{error:#}").contains("is busy")
                     && Instant::now() < deadline =>
             {
@@ -1452,7 +1452,7 @@ pub(super) fn execute_release(
         store.journal.participants.push(Participant {
             installation,
             route: Route::Server,
-            state: "inventoried".into(),
+            state: ParticipantState::Inventoried,
         });
         store.save()?;
         inventory_update_clients(store, source, &inventory, &release)?;
@@ -1664,8 +1664,7 @@ pub(super) fn execute_release(
             source_forwards && replacement_replays_agent_reports(store, &mut replacement)?;
         if source_forwards && !forward {
             // The source's deferred hooks would never reach this replacement.
-            forget_agent_tracking(store, false)
-                .context("omit agent tracking the replacement cannot use")?;
+            forget_agent_tracking(store, TrackingLoss::LegacyReplacement)?;
         }
         let mapping = serde_json::from_value(replacement.request(
             &operation,
@@ -1860,7 +1859,7 @@ pub(super) fn publish_participants(
     let mut acknowledged = Vec::new();
     while let Some(index) = unique_participants(&store.journal)
         .into_iter()
-        .find(|index| store.journal.participants[*index].state != "published")
+        .find(|index| store.journal.participants[*index].state != ParticipantState::Published)
     {
         let route = store.journal.participants[index].route.clone();
         if let Route::Client(client) = route {
@@ -1878,7 +1877,7 @@ pub(super) fn publish_participants(
             }
             acknowledged.push(client);
         }
-        set_installation_state(&mut store.journal, index, "publishing");
+        set_installation_state(&mut store.journal, index, ParticipantState::Publishing);
         store.save()?;
         participant(
             paths,
@@ -1889,7 +1888,7 @@ pub(super) fn publish_participants(
                 operation: operation.clone(),
             },
         )?;
-        set_installation_state(&mut store.journal, index, "published");
+        set_installation_state(&mut store.journal, index, ParticipantState::Published);
         store.save()?;
     }
     // Shared installations prepare once, but each client must acknowledge its
@@ -1990,13 +1989,6 @@ fn participant(
     }
 }
 
-/// A participant asked to prepare whose success was never recorded may not have staged
-/// anything. Its rollback treats another operation's active journal as nothing to undo
-/// instead of a recovery failure. Every later state keeps the strict ownership check.
-fn prepare_unconfirmed(participant: &Participant) -> bool {
-    participant.state == "preparing"
-}
-
 fn rollback_participant(
     paths: &yinz_runtime::RuntimePaths,
     source: &mut Connection,
@@ -2006,7 +1998,7 @@ fn rollback_participant(
     let participant = &store.journal.participants[index];
     let request = ParticipantRequest::Rollback {
         operation: store.journal.operation.clone(),
-        prepare_unconfirmed: prepare_unconfirmed(participant),
+        prepare_unconfirmed: participant.state.prepare_unconfirmed(),
     };
     if !matches!(participant.route, Route::Client(_)) {
         return self::participant(paths, source, &store.journal, index, request);
@@ -2764,12 +2756,12 @@ fn roll_back_without_source(paths: &yinz_runtime::RuntimePaths, store: &mut Stor
     let mut failures = Vec::new();
     for index in unique_participants(&store.journal).into_iter().rev() {
         let participant = &store.journal.participants[index];
-        if matches!(participant.state.as_str(), "inventoried" | "rolled_back") {
+        if participant.state.rollback_complete() {
             continue;
         }
         let request = ParticipantRequest::Rollback {
             operation: operation.clone(),
-            prepare_unconfirmed: prepare_unconfirmed(participant),
+            prepare_unconfirmed: participant.state.prepare_unconfirmed(),
         };
         let invocation = ParticipantInvocation {
             executable: participant.installation.executable.clone(),
@@ -2783,7 +2775,9 @@ fn roll_back_without_source(paths: &yinz_runtime::RuntimePaths, store: &mut Stor
             Route::Client(_)=>Err(anyhow!("remote client installation {} on {} is disconnected; its rollback receipt remains pending",participant.installation.executable.display(),participant.installation.host)),
         };
         match result {
-            Ok(_) => set_installation_state(&mut store.journal, index, "rolled_back"),
+            Ok(_) => {
+                set_installation_state(&mut store.journal, index, ParticipantState::RolledBack)
+            },
             Err(error) if leave_behind(&mut store.journal, index, &error) => {},
             Err(error) => failures.push(format!("{error:#}")),
         }
@@ -2824,10 +2818,7 @@ fn abandon_exited_source(paths: &yinz_runtime::RuntimePaths, store: &mut Store) 
                 .journal
                 .participants
                 .iter()
-                .all(|participant| matches!(
-                    participant.state.as_str(),
-                    "inventoried" | "rolled_back"
-                )),
+                .all(|participant| participant.state.rollback_complete()),
             "the session exited before its terminals were transferred, and its staged \
              installations still require recovery: {}",
             store.journal.errors.join("; ")
@@ -2884,7 +2875,7 @@ fn recreate_source(paths: &yinz_runtime::RuntimePaths, store: &mut Store) -> Res
         ensure_process_dead(&replacement)?;
     }
     release_cold_snapshot(store)?;
-    forget_agent_tracking(store, true).context("omit agent tracking from a cold recovery")?;
+    forget_agent_tracking(store, TrackingLoss::ColdRecovery)?;
     roll_back_without_source(paths, store)?;
     anyhow::ensure!(
         store
@@ -2892,7 +2883,7 @@ fn recreate_source(paths: &yinz_runtime::RuntimePaths, store: &mut Store) -> Res
             .participants
             .iter()
             .filter(|participant| matches!(participant.route, Route::Server))
-            .all(|participant| matches!(participant.state.as_str(), "inventoried" | "rolled_back")),
+            .all(|participant| participant.state.rollback_complete()),
         "source installation could not be restored; terminal snapshot retained"
     );
     let socket = store
@@ -2974,16 +2965,28 @@ fn release_cold_snapshot(store: &Store) -> Result<()> {
     journal::atomic_snapshot(&store.journal.snapshot, &snapshot)
 }
 
+enum TrackingLoss {
+    ColdRecovery,
+    RetiredSource,
+    LegacyReplacement,
+}
+
 /// The source acknowledges and replays every hook while it owns the public session name.
 /// Once it is dead or has given that name up, hooks reach another server or none, so the
 /// snapshot's tracking may predate a transition. The restored source then waits for fresh
 /// hooks, like any restart. This includes Codex's transferred input, which would otherwise
 /// mark the composer consumed again.
 ///
-/// A replacement without report forwarding passes `include_input: false`: the snapshot then
-/// matches what a source without lifecycle carry-over would have written.
-fn forget_agent_tracking(store: &Store, include_input: bool) -> Result<()> {
-    let mut snapshot = read_recovery_snapshot(&store.journal.snapshot)?;
+/// A replacement without report forwarding can still accept the transferred input.
+fn forget_agent_tracking(store: &Store, reason: TrackingLoss) -> Result<()> {
+    let (discard_input, context) = match reason {
+        TrackingLoss::ColdRecovery => (true, "omit agent tracking from a cold recovery"),
+        TrackingLoss::RetiredSource => (true, "omit agent tracking the retired source cannot use"),
+        TrackingLoss::LegacyReplacement => {
+            (false, "omit agent tracking the replacement cannot use")
+        },
+    };
+    let mut snapshot = read_recovery_snapshot(&store.journal.snapshot).context(context)?;
     for tab in &mut snapshot.tabs {
         for pane in tab
             .payload
@@ -2992,12 +2995,12 @@ fn forget_agent_tracking(store: &Store, include_input: bool) -> Result<()> {
             .chain(tab.payload.floating_panes.iter_mut())
         {
             pane.agent_tracking = None;
-            if include_input {
+            if discard_input {
                 pane.agent_input = None;
             }
         }
     }
-    journal::atomic_snapshot(&store.journal.snapshot, &snapshot)
+    journal::atomic_snapshot(&store.journal.snapshot, &snapshot).context(context)
 }
 
 fn replacement_replays_agent_reports(store: &Store, replacement: &mut Connection) -> Result<bool> {
@@ -3175,11 +3178,11 @@ fn find_server(
     None
 }
 
-fn set_installation_state(journal: &mut Journal, index: usize, state: &str) {
+fn set_installation_state(journal: &mut Journal, index: usize, state: ParticipantState) {
     let installation = journal.participants[index].installation.clone();
     for participant in &mut journal.participants {
         if same_installation(&participant.installation, &installation) {
-            participant.state = state.to_owned();
+            participant.state = state;
         }
     }
 }
@@ -3456,11 +3459,11 @@ fn commit(
     store.phase(Phase::Commit)?;
     let mut failures = Vec::new();
     for index in unique_participants(&store.journal) {
-        if store.journal.participants[index].state == "committed" {
+        if store.journal.participants[index].state == ParticipantState::Committed {
             continue;
         }
         match commit_participant(paths, store, index, source.as_deref_mut(), replacement) {
-            Ok(_) => set_installation_state(&mut store.journal, index, "committed"),
+            Ok(_) => set_installation_state(&mut store.journal, index, ParticipantState::Committed),
             Err(error) => {
                 let installation = &store.journal.participants[index].installation;
                 failures.push(format!(
@@ -3568,7 +3571,7 @@ fn commit_without_replacement(paths: &yinz_runtime::RuntimePaths, store: &mut St
     let server_host = store.journal.server_host().map(str::to_owned);
     while let Some(index) = unique_participants(&store.journal)
         .into_iter()
-        .find(|index| store.journal.participants[*index].state != "committed")
+        .find(|index| store.journal.participants[*index].state != ParticipantState::Committed)
     {
         let participant = &store.journal.participants[index];
         let invocation = ParticipantInvocation {
@@ -3599,7 +3602,7 @@ fn commit_without_replacement(paths: &yinz_runtime::RuntimePaths, store: &mut St
             },
         };
         match committed {
-            Ok(_) => set_installation_state(&mut store.journal, index, "committed"),
+            Ok(_) => set_installation_state(&mut store.journal, index, ParticipantState::Committed),
             Err(error) => commit_later(&mut store.journal, index, &error),
         }
         store.save()?;
@@ -3840,14 +3843,13 @@ fn recover(
         // those plugins write persisted state again.
         let mut failures = Vec::new();
         for index in unique_participants(&store.journal).into_iter().rev() {
-            if matches!(
-                store.journal.participants[index].state.as_str(),
-                "inventoried" | "rolled_back"
-            ) {
+            if store.journal.participants[index].state.rollback_complete() {
                 continue;
             }
             match rollback_participant(paths, source, store, index) {
-                Ok(_) => set_installation_state(&mut store.journal, index, "rolled_back"),
+                Ok(_) => {
+                    set_installation_state(&mut store.journal, index, ParticipantState::RolledBack)
+                },
                 Err(error) if leave_behind(&mut store.journal, index, &error) => {},
                 Err(error) => failures.push(format!(
                     "Installation {} recovery: {error:#}",
@@ -3868,10 +3870,7 @@ fn recover(
                 .participants
                 .iter()
                 .filter(|participant| matches!(participant.route, Route::Server))
-                .all(|participant| matches!(
-                    participant.state.as_str(),
-                    "inventoried" | "rolled_back"
-                )),
+                .all(|participant| participant.state.rollback_complete()),
             "source installation still requires recovery: {}",
             failures.join("; ")
         );
@@ -3888,8 +3887,7 @@ fn recover(
                 serde_json::from_value(source.request(&operation, Command::Inventory)?)
                     .context("inspect source endpoint before restoration")?;
             if current.session != original {
-                forget_agent_tracking(store, true)
-                    .context("omit agent tracking the retired source cannot use")?;
+                forget_agent_tracking(store, TrackingLoss::RetiredSource)?;
             }
             source.request(
                 &operation,

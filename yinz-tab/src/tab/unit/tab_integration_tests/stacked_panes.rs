@@ -1,5 +1,75 @@
 use super::*;
 
+fn stack_beside_one_pane() -> (Tab, [PaneId; 2], PaneId) {
+    let tab = create_new_tab_with_layout(
+        Size {
+            cols: 120,
+            rows: 24,
+        },
+        ModeInfo::default(),
+        r#"layout {
+            pane split_direction="vertical" {
+                pane stacked=true { pane; pane; }
+                pane
+            }
+        }"#,
+    );
+    let (stack, adjacent): (Vec<_>, Vec<_>) = tab.tiled_panes.pane_ids().copied().partition(|id| {
+        tab.get_pane_with_id(*id)
+            .unwrap()
+            .current_geom()
+            .is_stacked()
+    });
+    let [neighbor] = adjacent.try_into().unwrap();
+    (tab, stack.try_into().unwrap(), neighbor)
+}
+
+#[test]
+fn closing_an_unfocused_neighbor_keeps_the_selected_stack_member_expanded() {
+    let (mut tab, [selected, recent], neighbor) = stack_beside_one_pane();
+    let client = TEST_TAB_CLIENT;
+    tab.focus_pane_with_id(selected, false, false, client)
+        .unwrap();
+    // The most recent activity is not necessarily in the focused pane.
+    tab.get_pane_with_id_mut(recent)
+        .unwrap()
+        .set_active_at(std::time::Instant::now() + std::time::Duration::from_secs(1));
+    tab.close_pane(neighbor, false, None);
+    assert_eq!(tab.get_active_pane_id(client), Some(selected));
+    assert!(
+        tab.get_pane_with_id(selected)
+            .unwrap()
+            .current_geom()
+            .rows
+            .as_usize()
+            > 1
+    );
+}
+
+#[test]
+fn returning_to_a_tab_expands_the_remembered_stack_member() {
+    let (mut tab, [first, second], _) = stack_beside_one_pane();
+    let returning = TEST_TAB_CLIENT;
+    let other = ClientId::new(2);
+    tab.focus_pane_with_id(first, false, false, returning)
+        .unwrap();
+    tab.add_client(other, None).unwrap();
+    tab.remove_client(returning);
+    tab.focus_pane_with_id(second, false, false, other).unwrap();
+    let height = |tab: &Tab, pane| {
+        tab.get_pane_with_id(pane)
+            .unwrap()
+            .current_geom()
+            .rows
+            .as_usize()
+    };
+    assert_eq!(height(&tab, first), 1);
+    tab.add_client(returning, None).unwrap();
+    assert_eq!(tab.get_active_pane_id(returning), Some(first));
+    assert!(height(&tab, first) > 1);
+    assert_eq!(height(&tab, second), 1);
+}
+
 #[test]
 fn can_swap_tiled_layout_at_runtime() {
     let size = Size {

@@ -1,6 +1,7 @@
 use super::Screen;
 use yinz_bus::agent_launch::GateState;
 use yinz_bus::screen::ScreenInstruction;
+use yinz_runtime::errors::prelude::FatalError;
 use yinz_tab::tab::Tab;
 use yinz_types::{
     agent::{launch::*, SpawnedAgent},
@@ -175,7 +176,7 @@ impl Screen {
                         None,
                         None,
                     ))
-                    .ok();
+                    .non_fatal();
             }
         }
     }

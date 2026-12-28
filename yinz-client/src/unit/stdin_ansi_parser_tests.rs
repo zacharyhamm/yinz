@@ -121,7 +121,7 @@ fn mixed_keyboard_and_reply_extracts_both_cleanly() {
     input.extend_from_slice(b"\x1b[B");
     let (replies, residue) = feed_once(&mut parser, &input);
     assert_eq!(replies.len(), 1);
-    matches!(replies[0], HostReply::PixelDimensions(_));
+    assert!(matches!(replies[0], HostReply::PixelDimensions(_)));
     assert_eq!(residue, b"\x1b[A\x1b[B");
 }
 
@@ -155,8 +155,8 @@ fn forwarding_window_accumulates_and_barrier_closes() {
     // OSC 11 was classified (double-dispatch), and the barrier itself
     // advertises the host's sixel capability.
     assert_eq!(out.replies.len(), 2);
-    matches!(out.replies[0], HostReply::BackgroundColor(_));
-    matches!(out.replies[1], HostReply::SixelSupport(false));
+    assert!(matches!(out.replies[0], HostReply::BackgroundColor(_)));
+    assert!(matches!(out.replies[1], HostReply::SixelSupport(false)));
     // Barrier closed the window, producing a completed forward.
     let (token, reply_bytes) = out
         .completed_forward
@@ -203,7 +203,7 @@ fn double_dispatch_without_active_forward_still_emits_reply() {
     // No open_forward — reply should still be classified.
     let out = parser.feed(b"\x1b]11;rgb:ffff/ffff/ffff\x1b\\");
     assert_eq!(out.replies.len(), 1);
-    matches!(out.replies[0], HostReply::BackgroundColor(_));
+    assert!(matches!(out.replies[0], HostReply::BackgroundColor(_)));
     assert!(out.completed_forward.is_none());
 }
 
@@ -285,16 +285,22 @@ fn fragmented_csi_report_does_not_leak() {
 
 #[test]
 fn fragmented_osc_byte_by_byte() {
-    // Every byte in its own chunk — the worst case.
-    let full = b"\x1b]11;rgb:abcd/ef01/2345\x1b\\";
-    let mut p = StdinAnsiParser::new();
-    let mut total_replies = 0;
-    for &b in full {
-        let out = p.feed(&[b]);
-        assert!(out.residue.is_empty(), "byte 0x{:02x} leaked to residue", b);
-        total_replies += out.replies.len();
+    // A host can end an OSC reply with either BEL or ST. Split even the
+    // terminator across reads and check that only keystrokes reach the user.
+    for end in ["\x07", "\x1b\\"] {
+        let mut parser = StdinAnsiParser::new();
+        let mut replies = vec![];
+        let mut typed = vec![];
+        for byte in format!("a\x1b]11;rgb:abcd/ef01/2345{end}b").bytes() {
+            let out = parser.feed(&[byte]);
+            typed.extend(out.residue);
+            replies.extend(out.replies);
+        }
+        assert_eq!(typed, b"ab");
+        assert!(
+            matches!(&replies[..], [HostReply::BackgroundColor(color)] if color == "rgb:abcd/ef01/2345")
+        );
     }
-    assert_eq!(total_replies, 1);
 }
 
 #[test]
@@ -1014,7 +1020,7 @@ fn fragmented_osc11_reply_is_retained_across_idle() {
     let r2 = p.feed(b"00/0000\x1b\\");
     assert!(r2.residue.is_empty());
     assert_eq!(r2.replies.len(), 1);
-    matches!(r2.replies[0], HostReply::BackgroundColor(_));
+    assert!(matches!(r2.replies[0], HostReply::BackgroundColor(_)));
 }
 
 #[test]

@@ -4,7 +4,8 @@ pub const TERMINAL_SIZE: Size = Size {
     cols: 120,
     rows: 24,
 };
-pub const PROMPT: &[u8] = b"$ ";
+pub(crate) const PROMPT_TEXT: &str = "$ ";
+pub const PROMPT: &[u8] = PROMPT_TEXT.as_bytes();
 
 /// Whether the tab bar is showing no lone pane's id - the settled state whenever the tab does
 /// not have exactly one pane wearing a title.
@@ -15,14 +16,13 @@ pub const PROMPT: &[u8] = b"$ ";
 /// only waits for the grid can snapshot the bar still wearing the marker, a race that looks
 /// like a flake in whichever test hits it.
 pub fn tab_bar_shows_no_lone_pane_id(grid_snapshot: &GridSnapshot) -> bool {
-    let Some(tab_bar) = grid_snapshot.tab_bar_line().map(str::to_owned) else {
-        return false;
-    };
-    // A "[" with a digit behind it, which on the bar's own line is the marker and nothing else.
-    let line: Vec<char> = tab_bar.chars().collect();
-    !line
-        .windows(2)
-        .any(|window| window[0] == '[' && window[1].is_ascii_digit())
+    grid_snapshot.tab_bar_line().is_some_and(|bar| {
+        bar.contains('')
+            && !bar
+                .as_bytes()
+                .windows(2)
+                .any(|pair| pair[0] == b'[' && pair[1].is_ascii_digit())
+    })
 }
 
 pub fn start_yinz() -> TestSession {
@@ -37,7 +37,7 @@ pub fn claim_first_terminal_and_wait_for_prompt(yinz: &TestSession) -> FakePtyHa
         |grid_snapshot| {
             grid_snapshot.tab_bar_appears()
                 && grid_snapshot.status_bar_appears()
-                && grid_snapshot.cursor_is_at(col(2).row(2))
+                && grid_snapshot.prompt_at(col(2).row(2))
         },
     );
     terminal
@@ -50,7 +50,7 @@ pub fn split_right_and_wait_for_prompt(yinz: &TestSession) -> FakePtyHandle {
     terminal.output(PROMPT);
     yinz.wait_until("right terminal prompt rendered", |grid_snapshot| {
         grid_snapshot.status_bar_appears()
-            && grid_snapshot.cursor_is_at(col(62).row(2))
+            && grid_snapshot.prompt_at(col(62).row(2))
             && tab_bar_shows_no_lone_pane_id(grid_snapshot)
     });
     terminal
@@ -63,7 +63,7 @@ pub fn split_down_and_wait_for_prompt(yinz: &TestSession) -> FakePtyHandle {
     terminal.output(PROMPT);
     yinz.wait_until("lower terminal prompt rendered", |grid_snapshot| {
         grid_snapshot.status_bar_appears()
-            && grid_snapshot.cursor_is_at(col(2).row(13))
+            && grid_snapshot.prompt_at(col(2).row(13))
             && tab_bar_shows_no_lone_pane_id(grid_snapshot)
     });
     terminal
@@ -78,10 +78,7 @@ pub fn wait_for_plugins(
     let deadline = std::time::Instant::now() + crate::default_timeout();
     loop {
         let plugins = yinz_client::store_client::plugin_request(
-            &yinz_client::session_target::SessionTarget::local(
-                &crate::test_env::paths(),
-                &yinz.session_name().into(),
-            ),
+            &yinz.session_target(),
             yinz_types::cli::PluginRequest {
                 operation: yinz_types::cli::PluginOperation::List,
                 target: None,

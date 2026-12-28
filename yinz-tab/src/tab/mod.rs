@@ -56,7 +56,6 @@ use yinz_types::internal_ids::TerminalId;
 use yinz_types::keys::KeyWithModifier;
 use yinz_types::mouse::MouseEvent;
 use yinz_types::multiplayer::AttachedClients;
-use yinz_types::position::Position;
 use yinz_types::structured_render::CellDensity;
 use yinz_types::style::Style;
 use yinz_types::text::clean_string_from_control_and_linebreak;
@@ -284,13 +283,7 @@ enum BufferedTabInstruction {
     HoldPane(PaneId, Option<i32>, bool, RunCommand), // Option<i32> is the exit status, bool is is_first_run
 }
 
-/// What the host terminal was last told about one client's cursor.
-///
-/// The host keeps this state until something changes it, so a frame only has to send the parts
-/// that moved. That matters most for `shape`: re-sending the cursor-shape CSI restarts the host's
-/// blink phase, and on a frame cadence set by an animation rather than by the user that reads as
-/// the cursor flickering.
-/// Which byte stream a `HostCursorState` describes.
+/// Each byte stream remembers its own cursor and window title.
 ///
 /// The watchers' frame is built from the followed client's panes and carries that client's id,
 /// but it is a second stream, delivered to other terminals, with its own occlusion - the session's
@@ -298,13 +291,19 @@ enum BufferedTabInstruction {
 /// separately: sharing the entry let each pass conclude "nothing changed" from what the other one
 /// said, and leave a real client's cursor hidden.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-enum CursorMemoKey {
+enum HostStream {
     /// The frame this client's own terminal receives.
     Client(ClientId),
     /// The frame every watcher receives, named by the client they are following.
     Watchers(ClientId),
 }
 
+/// What the host terminal was last told about one client's cursor.
+///
+/// The host keeps this state until something changes it, so a frame only has to send the parts
+/// that moved. That matters most for `shape`: re-sending the cursor-shape CSI restarts the host's
+/// blink phase, and on a frame cadence set by an animation rather than by the user that reads as
+/// the cursor flickering.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct HostCursorState {
     position: Option<(usize, usize)>,
@@ -541,9 +540,10 @@ pub struct Tab {
     pending_command_respawns: HashMap<PaneId, (RunCommand, bool)>,
     /// What the host terminal was last told about each cursor, so a frame says only what changed.
     /// Dropped rather than updated wherever the next frame has to place the cursor from scratch -
-    /// see `render_cursor`. Keyed by stream rather than by client, for the reason `CursorMemoKey`
+    /// see `render_cursor`. Keyed by stream rather than by client, for the reason `HostStream`
     /// gives.
-    host_cursor_state: HashMap<CursorMemoKey, HostCursorState>,
+    host_cursor_state: HashMap<HostStream, HostCursorState>,
+    window_titles: HashMap<HostStream, String>,
     /// Space held for annotations while the plugin and PTY threads build this tab.
     pending_metadata_bytes: usize,
     is_pending: bool, // a pending tab is one that is still being loaded or otherwise waiting
@@ -804,6 +804,7 @@ impl Tab {
             pids_waiting_resize: HashSet::new(),
             pending_command_respawns: HashMap::new(),
             host_cursor_state: HashMap::new(),
+            window_titles: HashMap::new(),
             worker_stacks: HashMap::new(),
             pending_metadata_bytes: 0,
             is_pending: true, // will be switched to false once the layout is applied
@@ -1338,7 +1339,7 @@ impl Tab {
         self.agent_tab.cleanup_allowed = false;
         // A client arriving in a tab that already has clients does not go through
         // `visible(true)`, so start its cursor state from scratch.
-        self.forget_host_cursor_state(client_id);
+        self.forget_host_display_state(client_id);
         // The departed client's place is for a client with none of its own here. One coming back
         // from another tab keeps its own focus in every layer, including an overlay it dismissed.
         // Read before the overlay below can give it one.
@@ -1650,7 +1651,7 @@ impl Tab {
         self.mouse_last_pane_id.remove(&client_id);
         self.last_mouse_activity_time.remove(&client_id);
         self.interrupt_mouse_gesture(client_id);
-        self.forget_host_cursor_state(client_id);
+        self.forget_host_display_state(client_id);
         if was_connected || was_dimmed {
             self.set_client_dimmed(client_id, false);
             self.set_force_render();
@@ -1694,7 +1695,7 @@ impl Tab {
         // a drag it started here nor the motion that would end a plugin's hover arrives.
         self.interrupt_mouse_gesture(client_id);
         self.clear_plugin_hover(client_id);
-        self.forget_host_cursor_state(client_id);
+        self.forget_host_display_state(client_id);
         (client_id, client_mode_info)
     }
     pub fn has_no_connected_clients(&self) -> bool {
@@ -2258,7 +2259,7 @@ impl Tab {
         self.tiled_panes.forget_client(client_id);
         self.floating_panes.forget_client(client_id);
         self.overlay_panes.forget_client(client_id);
-        self.forget_host_cursor_state(client_id);
+        self.forget_host_display_state(client_id);
         self.invalidate_boundaries(client_id);
         if let Some(pane_id) = self.mouse_hover_pane_id.remove(&client_id)
             && !self.mouse_hover_pane_id.values().any(|id| *id == pane_id)
@@ -2670,7 +2671,6 @@ impl Tab {
         self.overlay_panes.set_force_render();
         for member in self.stack_list_of_member.keys() {
             if let Some(pane) = self.suppressed_panes.get_mut(member).map(|s| &mut s.pane) {
-                pane.set_should_render(true);
                 pane.render_full_viewport();
             }
         }
@@ -3654,6 +3654,7 @@ impl Tab {
         // replaced left behind, so it places the cursor from scratch on its first frame.
         if visible {
             self.host_cursor_state.clear();
+            self.window_titles.clear();
         } else {
             self.hide_images_outside(&HashSet::new());
             self.mouse_hover_pane_id.clear();
@@ -3772,20 +3773,6 @@ impl Tab {
             active_terminal.load_pane_name();
         }
         Ok(())
-    }
-
-    pub fn is_position_inside_viewport(&self, point: &Position) -> Result<bool> {
-        let line = point.line();
-        let column = point.column();
-        let line: usize = line.try_into().with_context(|| {
-            format!("failed to determine if position {point:?} is inside viewport")
-        })?;
-
-        let viewport = self.viewport.get();
-        Ok(line >= viewport.y
-            && column >= viewport.x
-            && line < viewport.y + viewport.rows
-            && column < viewport.x + viewport.cols)
     }
 
     pub fn set_pane_frames(&mut self, pane_frame_style: PaneFrameStyle) {

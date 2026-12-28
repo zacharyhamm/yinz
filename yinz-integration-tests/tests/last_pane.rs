@@ -248,6 +248,24 @@ fn expect_replacement_shell(yinz: &TestSession, what: &str) {
     });
 }
 
+// The peer renames its tab only after installing the quit notice.
+fn guarded_shell_ready(grid: &yinz_integration_tests::GridSnapshot) -> bool {
+    grid.tab_bar_contains("Guard ready")
+        && grid.status_bar_appears()
+        && grid.prompt_at(yinz_integration_tests::col(2).row(2))
+}
+
+#[test]
+fn the_first_shell_can_be_ready_before_its_quit_guard() {
+    let shell = |tab| yinz_integration_tests::GridSnapshot {
+        text: format!(" Yinz (test)  {tab} \nPane #1\n$ █\nCtrl + LOCK"),
+        cursor: Some(yinz_integration_tests::CursorPosition { x: 2, y: 2 }),
+        styles: vec![],
+    };
+    assert!(!guarded_shell_ready(&shell("Tab #1")));
+    assert!(guarded_shell_ready(&shell("Guard ready")));
+}
+
 // The first shell must also be able to exit while the client is detached.
 fn guarded_session(name: &str, replacement: &str) -> (TestSession, std::path::PathBuf) {
     let url = write_guard_plugin(name);
@@ -277,11 +295,10 @@ exec cat"#
             "load_plugins clear-defaults=true {{ \"{url}\"; }}"
         ))
         .start_with_plugin_server(&script);
-    yinz.wait_until("initial shell and quit guard are ready", |s| {
-        s.contains("Guard ready")
-            && s.status_bar_appears()
-            && s.cursor_is_at(yinz_integration_tests::col(2).row(2))
-    });
+    yinz.wait_until(
+        "initial shell and quit guard are ready",
+        guarded_shell_ready,
+    );
     (yinz, fifo)
 }
 
@@ -293,6 +310,29 @@ fn exit_first_shell(fifo: &std::path::Path) {
         .open(fifo)
         .unwrap();
     writeln!(pipe, "0").unwrap();
+}
+
+fn replacement_shell_ready(screen: &yinz_integration_tests::GridSnapshot) -> bool {
+    // The tab title can change from "Tab #2" to the discovered command
+    // before the first frame. The replacement pane ID stays the same.
+    !screen.contains("Quit Yinz?")
+        && screen.contains("fresh shell$ ")
+        && screen.tab_bar_contains(" [1] ")
+        && screen.status_bar_appears()
+}
+
+#[test]
+fn replacement_shell_waits_for_its_pane_independent_of_command_discovery() {
+    let ready = |bar| {
+        replacement_shell_ready(&yinz_integration_tests::GridSnapshot {
+            text: format!("Yinz (test)  {bar} \nfresh shell$ \n Ctrl + LOCK"),
+            cursor: None,
+            styles: Vec::new(),
+        })
+    };
+    assert!(ready("[1] Tab #2"));
+    assert!(ready("[1] /bin/sh"));
+    assert!(!ready("[0] Tab #2"));
 }
 
 #[test]
@@ -307,14 +347,7 @@ fn a_guarded_session_replaces_its_last_tab_and_asks_before_quitting() {
     yinz.send_stdin(&keys::ESC);
     yinz.wait_until(
         "cancelling leaves a usable shell in a tab with its chrome",
-        |s| {
-            !s.contains("Quit Yinz?")
-                && s.contains("fresh shell$ ")
-                // The replacement holds a later pane than the one that closed. Its name
-                // changes from "Tab #2" to the shell's command once that is discovered.
-                && s.tab_bar_line().is_some_and(|bar| bar.contains(" [1] "))
-                && s.status_bar_appears()
-        },
+        replacement_shell_ready,
     );
     // The replacement is a later tab than the one that closed.
     let (status, json) = yinz.run_cli_action_reporting(CliAction::ListTabs {

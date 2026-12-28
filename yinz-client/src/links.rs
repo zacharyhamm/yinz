@@ -2,7 +2,6 @@
 
 use yinz_types::links::is_openable;
 
-#[cfg(not(test))]
 mod launch;
 #[cfg(not(test))]
 pub use launch::launch;

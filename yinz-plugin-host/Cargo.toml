@@ -81,4 +81,4 @@ insta = "1.48"
 serial_test = "3.0"
 tempfile = "3.2.0"
 tokio = { workspace = true, features = ["test-util"] }
-yinz-test-support = { path = "../yinz-test-support" }
+yinz-test-support = { path = "../yinz-test-support", features = ["synced-fixture"] }

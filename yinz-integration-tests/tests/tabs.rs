@@ -9,14 +9,40 @@ use yinz_integration_tests::{
 };
 
 fn tabs_in_order(grid_snapshot: &GridSnapshot, labels: &[&str]) -> bool {
+    // The tab order can change while the status bar still shows Tab-mode hints.
+    if !grid_snapshot.status_bar_appears() {
+        return false;
+    }
+    let Some(bar) = grid_snapshot.tab_bar_line() else {
+        return false;
+    };
     let mut search_from = 0;
     for label in labels {
-        match grid_snapshot.text[search_from..].find(label) {
+        match bar[search_from..].find(label) {
             Some(offset) => search_from += offset + label.len(),
             None => return false,
         }
     }
     true
+}
+
+#[test]
+fn moved_tabs_must_settle_in_both_bars() {
+    let order = ["Tab #1", "Tab #3", "Tab #2"];
+    let moved = order.join("  ");
+    let ready = |bar: &str, status: &str| {
+        tabs_in_order(
+            &GridSnapshot {
+                text: format!("Yinz (test)  {bar}\n$ {moved}\n{status}"),
+                cursor: None,
+                styles: vec![],
+            },
+            &order,
+        )
+    };
+    assert!(!ready(&moved, "Ctrl + TAB"));
+    assert!(!ready("Tab #1  Tab #2  Tab #3", "Ctrl + LOCK"));
+    assert!(ready(&moved, "Ctrl + LOCK"));
 }
 
 fn open_new_tab_and_wait_for_prompt(yinz: &TestSession, expected_tab: &str) -> FakePtyHandle {
@@ -289,7 +315,7 @@ fn break_pane_to_the_right() {
             && grid_snapshot.contains("beta")
             && grid_snapshot.contains("gamma")
             && !grid_snapshot.contains("alpha")
-            && grid_snapshot.contains("[0] Tab #1")
+            && grid_snapshot.tab_bar_contains("[0] Tab #1")
             && !grid_snapshot.contains("[2] Tab #2")
     });
     assert_snapshot!(normalized(&grid_snapshot));
@@ -438,7 +464,6 @@ fn move_tab_to_left() {
     // See `move_tab_to_right`: the same race, and it only passes today by luck of scheduling.
     let grid_snapshot = yinz.wait_until("third tab moved one position left", |grid_snapshot| {
         tabs_in_order(grid_snapshot, &["Tab #1", "Tab #3", "Tab #2"])
-            && grid_snapshot.contains("LOCK")
     });
     assert_snapshot!(normalized(&grid_snapshot));
     yinz.quit();
@@ -454,12 +479,8 @@ fn move_tab_to_right() {
     yinz.send_stdin(&keys::alt('h'));
     yinz.send_stdin(&keys::alt('o'));
 
-    // Wait for the landed tab's status bar to settle before snapshotting the moved order.
-    // `LOCK` avoids racing the TAB-mode help shown while opening the tabs.
     let grid_snapshot = yinz.wait_until("second tab moved one position right", |grid_snapshot| {
         tabs_in_order(grid_snapshot, &["Tab #1", "Tab #3", "Tab #2"])
-            && grid_snapshot.status_bar_appears()
-            && grid_snapshot.contains("LOCK")
     });
     assert_snapshot!(normalized(&grid_snapshot));
     yinz.quit();

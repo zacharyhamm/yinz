@@ -123,6 +123,27 @@ struct SocketTimes {
     age: Duration,
 }
 
+// Birth times are optional. An unavailable or future timestamp must never
+// remove a session from discovery or give it a negative age.
+fn session_age(
+    created: Option<SystemTime>,
+    modified: Option<SystemTime>,
+    now: SystemTime,
+) -> Duration {
+    created
+        .or(modified)
+        .and_then(|time| now.duration_since(time).ok())
+        .unwrap_or_default()
+}
+
+fn metadata_age(metadata: &fs::Metadata) -> Duration {
+    session_age(
+        metadata.created().ok(),
+        metadata.modified().ok(),
+        SystemTime::now(),
+    )
+}
+
 /// Every candidate socket in the session directory, with its ordering and display times.
 ///
 /// Shared by the indexed and age-based discovery sweeps.
@@ -151,12 +172,11 @@ fn session_socket_candidates_in(
             }
             let metadata = entry.metadata().ok();
             let modified = metadata.as_ref().and_then(|meta| meta.modified().ok());
-            // Keep display age based on creation time where the filesystem supplies it.
-            let age = metadata
-                .and_then(|meta| meta.created().ok())
-                .or(modified)
-                .and_then(|time| time.elapsed().ok())
-                .unwrap_or_default();
+            let age = session_age(
+                metadata.and_then(|meta| meta.created().ok()),
+                modified,
+                SystemTime::now(),
+            );
             Some((
                 SessionName::new(name),
                 SocketTimes {
@@ -207,6 +227,13 @@ fn layout_to_resurrect(folder: &Path) -> Option<fs::Metadata> {
         .to_log()
         .ok()
         .flatten()
+        .filter(fs::Metadata::is_file)
+}
+
+/// Both the CLI and the running server list saved sessions from file metadata.
+/// Leave the contents of the checkpoint alone until the user selects one.
+pub fn saved_session_age(folder: &Path) -> Option<Duration> {
+    layout_to_resurrect(folder).as_ref().map(metadata_age)
 }
 
 pub fn get_resurrectable_sessions(paths: &RuntimePaths) -> Vec<(SessionName, Duration)> {
@@ -217,16 +244,9 @@ pub fn get_resurrectable_sessions(paths: &RuntimePaths) -> Vec<(SessionName, Dur
                 .filter(|f| f.is_dir());
             files_that_are_folders
                 .filter_map(|folder_name| {
-                    let layout = layout_to_resurrect(&folder_name)?;
-                    // Try to get creation time, fall back to modification time on platforms where it's not supported (e.g., musl)
-                    let ctime = layout.created().or_else(|_| layout.modified()).ok();
-                    let elapsed_duration = ctime
-                        .map(|ctime| {
-                            Duration::from_secs(ctime.elapsed().ok().unwrap_or_default().as_secs())
-                        })
-                        .unwrap_or_default();
+                    let age = saved_session_age(&folder_name)?;
                     let session_name = SessionName::new(folder_name.file_name()?.to_string_lossy());
-                    Some((session_name, elapsed_duration))
+                    Some((session_name, Duration::from_secs(age.as_secs())))
                 })
                 .collect()
         },
@@ -605,7 +625,7 @@ pub fn resurrection_layout(
     let checkpoint = SessionCheckpoint::read(&paths.session_info_folder(session_name_to_resurrect))
         .map_err(|error| format!("{error:#}"))?;
     let layout_file_name = checkpoint.layout_path();
-    let raw_layout = match std::fs::read_to_string(&layout_file_name) {
+    let raw_layout = match yinz_config::config::read_regular_config(&layout_file_name) {
         Ok(raw_layout) => raw_layout,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => {
@@ -656,8 +676,8 @@ pub fn read_live_session_states(
             {
                 let creation_time = std::fs::metadata(file.path())
                     .ok()
-                    .and_then(|f| f.created().ok().or_else(|| f.modified().ok()))
-                    .and_then(|d| d.elapsed().ok())
+                    .as_ref()
+                    .map(metadata_age)
                     .unwrap_or_default();
                 other_session_names.push((SessionName::new(file_name), creation_time));
             }
@@ -722,27 +742,34 @@ pub fn read_live_session_states_default_dirs(
 pub fn generate_unique_session_name(
     paths: &RuntimePaths,
 ) -> Result<Option<SessionName>, io::ErrorKind> {
+    first_unused_name(paths, get_name_generator())
+}
+
+fn first_unused_name(
+    paths: &RuntimePaths,
+    names: impl Iterator<Item = String>,
+) -> Result<Option<SessionName>, io::ErrorKind> {
     use yinz_runtime::logging::startup_stage;
-    let sessions =
-        startup_stage("session.probe_existing", || get_sessions(paths)).map(|sessions| {
-            sessions
-                .iter()
-                .map(|s| s.0.clone())
-                .collect::<Vec<SessionName>>()
-        });
-    let dead_sessions = startup_stage("session.read_checkpoints", || {
+    let saved = startup_stage("session.read_checkpoints", || {
         get_resurrectable_session_names(paths)
     });
-    let sessions = sessions?;
-
-    let name = get_name_generator()
-        .take(1000)
-        .map(SessionName::new)
-        .find(|name| !sessions.contains(name) && !dead_sessions.contains(name));
-
-    {
-        Ok(name)
-    }
+    // We only need a free name. Probing every server is both more work and
+    // unsafe as a test for availability: a busy server still owns its socket.
+    startup_stage("session.probe_existing", || {
+        for name in names.take(1000).map(SessionName::new) {
+            let Ok(path) = paths.socket_path(&name) else {
+                continue;
+            };
+            if !saved.contains(&name) {
+                match fs::symlink_metadata(path) {
+                    Ok(_) => continue,
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Some(name)),
+                    Err(error) => return Err(error.kind()),
+                }
+            }
+        }
+        Ok(None)
+    })
 }
 
 /// Create a new random name generator
@@ -757,10 +784,14 @@ pub fn get_name_generator() -> impl Iterator<Item = String> {
     names::Generator::new(ADJECTIVES, NOUNS, names::Name::Plain)
 }
 
-/// Generates a random human-readable name using curated adjectives and nouns.
-/// Returns a single name in the format: AdjectiveNoun (e.g., "BraveRustacean")
+// The generator draws from both lists on every call, including the first.
+const _: () = assert!(!ADJECTIVES.is_empty() && !NOUNS.is_empty());
+
+/// Generate a random human-readable name from the curated word lists.
 pub fn generate_random_name() -> String {
-    get_name_generator().next().unwrap()
+    get_name_generator()
+        .next()
+        .expect("the name generator draws with replacement from two nonempty lists")
 }
 
 const ADJECTIVES: &[&str] = &[

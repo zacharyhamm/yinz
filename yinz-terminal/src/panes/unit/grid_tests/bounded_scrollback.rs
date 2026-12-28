@@ -561,3 +561,28 @@ fn no_mix_of_output_and_scrolling_exceeds_the_limit_or_breaks_the_text(tc: hegel
         assert_bounded(&grid, &context);
     }
 }
+
+#[test]
+fn independent_scrollback_limits_survive_reset_alternate_screen_and_restore() {
+    let mut grids = [3, 19].map(|limit| {
+        let mut grid = grid_with("");
+        grid.lines_above = LinesAbove::new(limit);
+        (limit, grid)
+    });
+    for operation in [b"".as_slice(), b"\x1bc", b"\x1b[?1049hother\x1b[?1049l"] {
+        for (limit, grid) in &mut grids {
+            feed_bytes(grid, operation);
+            feed_bytes(grid, &b"row\r\n".repeat(32));
+            assert_eq!(grid.lines_above.len(), *limit);
+            assert_rows_above_are_counted(grid);
+        }
+    }
+    // A live update restores as much of the source as the destination accepts.
+    let snapshot = grids[1].1.migration_state().unwrap();
+    grids[0].1.restore_migration_state(snapshot).unwrap();
+    for (limit, mut grid) in grids {
+        feed_bytes(&mut grid, b"one more\r\n");
+        assert_eq!(grid.lines_above.len(), limit);
+        assert_rows_above_are_counted(&mut grid);
+    }
+}

@@ -67,12 +67,7 @@ fn build_command(
                     payload.path = cwd.join(payload.path);
                 }
             }
-            let editor = default_editor.unwrap_or_else(|| {
-                PathBuf::from(
-                    env::var("EDITOR")
-                        .unwrap_or_else(|_| env::var("VISUAL").unwrap_or_else(|_| "vi".into())),
-                )
-            });
+            let editor = yinz_bus::pty::default_editor_command(default_editor);
             let (command, mut args) = editor_program_and_args(editor);
             let file_to_open = payload
                 .path
@@ -118,6 +113,13 @@ fn build_command(
 // the whole session OOM-killed on its behalf).
 #[cfg(not(test))]
 const SEND_QUEUE_CONTROL_CAPACITY: usize = 5000;
+// A healthy client may not get a writer turn until an entire notification
+// batch has been published. The small model queue below cannot check this.
+#[cfg(not(test))]
+const _: () = assert!(
+    SEND_QUEUE_CONTROL_CAPACITY >= yinz_bus::server_instruction::MAX_PENDING_NOTIFICATIONS,
+    "the client send queue must hold a full notification burst"
+);
 /// Small enough that the sequential-model property test reaches the full arm in a
 /// handful of pushes.
 #[cfg(test)]
@@ -166,6 +168,8 @@ struct CoalescingSendQueue {
 
 #[derive(Default)]
 struct SendQueueState {
+    #[cfg(test)]
+    before_wait: Option<std::sync::mpsc::Sender<()>>,
     provisional: bool,
     provisional_work: Option<yinz_bus::native_update::WriteWork>,
     control: VecDeque<ServerToClientMsg>,
@@ -452,6 +456,10 @@ impl CoalescingSendQueue {
                 notify(ready);
                 return None;
             }
+            #[cfg(test)]
+            if let Some(ready) = state.before_wait.take() {
+                let _ = ready.send(());
+            }
             state = self.recover_state(self.message_available.wait(state));
         }
     }
@@ -574,12 +582,20 @@ impl ServerOsInputOutput {
 }
 
 impl LiveWriters {
+    // A panic in a writer must not make another writer panic while it drops
+    // its registration. The count is a single value with no dependent state.
+    fn count(&self) -> MutexGuard<'_, usize> {
+        self.count
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     fn register(&self) {
-        *self.count.lock().unwrap() += 1;
+        *self.count() += 1;
     }
 
     fn deregister(&self) {
-        let mut count = self.count.lock().unwrap();
+        let mut count = self.count();
         *count = count.saturating_sub(1);
         if *count == 0 {
             self.drained.notify_all();
@@ -591,13 +607,16 @@ impl LiveWriters {
     /// which is not reading would otherwise hold the server open forever.
     fn wait_until_drained(&self, deadline: Duration) -> bool {
         let started = Instant::now();
-        let mut count = self.count.lock().unwrap();
+        let mut count = self.count();
         while *count > 0 {
             let remaining = match deadline.checked_sub(started.elapsed()) {
                 Some(remaining) if !remaining.is_zero() => remaining,
                 _ => return false,
             };
-            let (next, timeout) = self.drained.wait_timeout(count, remaining).unwrap();
+            let (next, timeout) = self
+                .drained
+                .wait_timeout(count, remaining)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             count = next;
             if timeout.timed_out() && *count > 0 {
                 return false;
@@ -1006,6 +1025,16 @@ impl ServerOsInputOutput {
 
 #[cfg(not(windows))]
 impl ServerOsInputOutput {
+    fn lock_cached_resizes(&self) -> MutexGuard<'_, Option<BTreeMap<TerminalId, CachedResize>>> {
+        self.cached_resizes.lock().unwrap_or_else(|poisoned| {
+            // Each completed resize stands alone. Preserve the entries the
+            // writer finished so the end of the batch can still apply them.
+            self.cached_resizes.clear_poison();
+            log::warn!("recovered interrupted terminal resize batch");
+            poisoned.into_inner()
+        })
+    }
+
     fn lock_client_senders(&self) -> MutexGuard<'_, HashMap<ClientId, ClientSender>> {
         self.client_senders.lock().unwrap_or_else(|poisoned| {
             // HashMap remains valid after an interrupted operation. Each sender
@@ -1213,7 +1242,7 @@ impl ServerOsInputOutput {
             let (reader, child_pid) = self.spawn_resolved_here(resolved, quit_cb)?;
             return Ok((reader, Some(child_pid)));
         }
-        self.pty_backend.reserve_terminal_id(resolved.terminal_id);
+        self.pty_backend.reserve_terminal_id(resolved.terminal_id)?;
         let reader = self.open_remote(resolved, quit_cb)?;
         // No pid, for the same reason `spawn_resolved` gives none.
         Ok((reader, None))
@@ -1468,7 +1497,7 @@ impl TerminalIo for ServerOsInputOutput {
         width_in_pixels: Option<u16>,
         height_in_pixels: Option<u16>,
     ) -> Result<()> {
-        if let Some(cached_resizes) = self.cached_resizes.lock().unwrap().as_mut() {
+        if let Some(cached_resizes) = self.lock_cached_resizes().as_mut() {
             cached_resizes.insert(id, (cols, rows, width_in_pixels, height_in_pixels));
             return Ok(());
         }
@@ -1488,14 +1517,11 @@ impl TerminalIo for ServerOsInputOutput {
         self.pty_backend.tcdrain(terminal_id)
     }
     fn cache_resizes(&mut self) {
-        self.cached_resizes
-            .lock()
-            .unwrap()
-            .get_or_insert_with(BTreeMap::new);
+        self.lock_cached_resizes().get_or_insert_with(BTreeMap::new);
     }
     fn apply_cached_resizes(&mut self) -> Vec<(TerminalId, u16, u16)> {
         let mut applied = Vec::new();
-        let mut cached_resizes = self.cached_resizes.lock().unwrap().take();
+        let mut cached_resizes = self.lock_cached_resizes().take();
         if let Some(cached_resizes) = cached_resizes.as_mut() {
             for (terminal_id, (cols, rows, width_in_pixels, height_in_pixels)) in
                 cached_resizes.iter()
@@ -1533,7 +1559,7 @@ impl TerminalProcesses for ServerOsInputOutput {
             .next_terminal_id()
             .context("no more terminal IDs left to allocate")?;
 
-        self.pty_backend.reserve_terminal_id(terminal_id);
+        self.pty_backend.reserve_terminal_id(terminal_id)?;
 
         let cmd = build_command(terminal_action, default_editor)
             .map_err(|error| YinzError::PaneStartFailed {
@@ -1602,7 +1628,7 @@ impl TerminalProcesses for ServerOsInputOutput {
             .pty_backend
             .next_terminal_id()
             .context("no more terminal IDs available")?;
-        self.pty_backend.reserve_terminal_id(terminal_id);
+        self.pty_backend.reserve_terminal_id(terminal_id)?;
         Ok(terminal_id)
     }
     fn kill(&self, pid: ProcessId) -> Result<()> {
@@ -1874,7 +1900,7 @@ impl TerminalSupervision for ServerOsInputOutput {
             .pty_backend
             .next_terminal_id()
             .ok_or_else(|| anyhow!("failed to allocate a terminal id"))?;
-        self.pty_backend.reserve_terminal_id(terminal_id);
+        self.pty_backend.reserve_terminal_id(terminal_id)?;
         match self.resume_remote_pane(terminal_id, handoff, quit_cb) {
             Ok(adopted) => Ok(adopted),
             Err(e) => {
@@ -2162,32 +2188,34 @@ impl ServerOsInputOutput {
     }
 }
 
+/// Session saves and foreground polling run repeatedly. Query only the
+/// requested processes, regardless of how many tasks the host is running.
+fn pane_processes(pids: &[sysinfo::Pid], fields: ProcessRefreshKind) -> System {
+    let mut system = System::new();
+    if !pids.is_empty() {
+        system.refresh_processes_specifics(
+            ProcessesToUpdate::Some(pids),
+            false,
+            fields.without_tasks(),
+        );
+    }
+    system
+}
+
 impl ServerEnvironment for ServerOsInputOutput {
     fn load_palette(&self) -> Palette {
         default_palette()
     }
     fn get_cwd(&self, pid: ProcessId) -> Option<PathBuf> {
-        let mut system_info = System::new();
-        let sysinfo_pid = sysinfo::Pid::from_u32(pid.get());
-        let refresh_kind = ProcessRefreshKind::nothing().with_cwd(UpdateKind::Always);
-        system_info.refresh_processes_specifics(
-            ProcessesToUpdate::Some(&[sysinfo_pid]),
-            false,
-            refresh_kind,
-        );
-
-        if let Some(process) = system_info.process(sysinfo_pid)
-            && let Some(cwd) = process.cwd()
-        {
-            return Some(cwd.to_path_buf());
-        }
-        None
+        let pid = sysinfo::Pid::from_u32(pid.get());
+        let fields = ProcessRefreshKind::nothing().with_cwd(UpdateKind::Always);
+        let processes = pane_processes(&[pid], fields);
+        Some(processes.process(pid)?.cwd()?.to_path_buf())
     }
     fn get_cwds(
         &self,
         pids: Vec<ProcessId>,
     ) -> (HashMap<ProcessId, PathBuf>, HashMap<ProcessId, Vec<String>>) {
-        let mut system_info = System::new();
         let mut cwds = HashMap::new();
         let mut cmds = HashMap::new();
 
@@ -2198,11 +2226,7 @@ impl ServerEnvironment for ServerOsInputOutput {
         let refresh_kind = ProcessRefreshKind::nothing()
             .with_cwd(UpdateKind::Always)
             .with_cmd(UpdateKind::Always);
-        system_info.refresh_processes_specifics(
-            ProcessesToUpdate::Some(&sysinfo_pids),
-            false,
-            refresh_kind,
-        );
+        let system_info = pane_processes(&sysinfo_pids, refresh_kind);
 
         for pid in pids {
             let sysinfo_pid = sysinfo::Pid::from_u32(pid.get());
@@ -2247,13 +2271,8 @@ impl ServerEnvironment for ServerOsInputOutput {
             .values()
             .map(|&p| sysinfo::Pid::from_u32(p.get()))
             .collect();
-        let mut system_info = System::new();
         let refresh_kind = ProcessRefreshKind::nothing().with_cmd(UpdateKind::Always);
-        system_info.refresh_processes_specifics(
-            ProcessesToUpdate::Some(&sysinfo_pids),
-            false,
-            refresh_kind,
-        );
+        let system_info = pane_processes(&sysinfo_pids, refresh_kind);
 
         let mut cmds = HashMap::new();
         for (terminal_id, fg_pid) in terminal_to_fg_pid {

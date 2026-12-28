@@ -4,17 +4,34 @@
 use super::session_shutdown_tests::{SpawnFailure, SPAWN_FAILURE};
 use super::*;
 
-/// Each worker's name and the context its bus carried.
-type WorkerBuses = Vec<(&'static str, Option<Arc<RuntimeContext>>)>;
+struct WorkerBus {
+    name: &'static str,
+    context: Option<Arc<RuntimeContext>>,
+    screen_bounded: Option<bool>,
+    plugin_bounded: Option<bool>,
+}
 
 thread_local! {
-    static WORKER_BUSES: std::cell::RefCell<WorkerBuses> =
+    static WORKER_BUSES: std::cell::RefCell<Vec<WorkerBus>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// Called by `init_session` with each worker bus's senders, just before the worker spawns.
 pub(super) fn record_worker_bus(name: &'static str, senders: &ThreadSenders) {
-    WORKER_BUSES.with(|buses| buses.borrow_mut().push((name, senders.context.clone())));
+    WORKER_BUSES.with(|buses| {
+        buses.borrow_mut().push(WorkerBus {
+            name,
+            context: senders.context.clone(),
+            plugin_bounded: senders
+                .to_plugin
+                .as_ref()
+                .map(SenderWithContext::is_bounded),
+            screen_bounded: senders
+                .to_screen
+                .as_ref()
+                .map(SenderWithContext::is_bounded),
+        })
+    });
 }
 
 #[test]
@@ -108,11 +125,42 @@ fn every_worker_bus_carries_the_one_session_context() {
         .expect("the server OS was given the context");
     assert!(Arc::ptr_eq(&os_context, &context));
     assert_eq!(
-        buses.iter().map(|(name, _)| *name).collect::<Vec<_>>(),
+        buses.iter().map(|bus| bus.name).collect::<Vec<_>>(),
         WORKERS,
         "every worker's bus is recorded"
     );
-    for (name, bus_context) in buses {
+    for WorkerBus {
+        name,
+        context: bus_context,
+        screen_bounded,
+        plugin_bounded,
+    } in buses
+    {
+        // A plugin can queue more plugin work while handling a request.
+        // Omitting its own sender silently loses that work.
+        if name == "plugins" {
+            assert_eq!(
+                plugin_bounded,
+                Some(false),
+                "plugins need a nonblocking route to themselves"
+            );
+        } else {
+            assert!(
+                plugin_bounded.is_some(),
+                "{name} cannot reach the plugin thread"
+            );
+        }
+        // Streaming producers must slow down if the screen falls behind.
+        // The screen itself must be able to enqueue work without waiting on itself.
+        match name {
+            "pty" | "plugins" => assert_eq!(screen_bounded, Some(true), "{name} floods the screen"),
+            "screen" => assert_eq!(
+                screen_bounded,
+                Some(false),
+                "screen can block on its own queue"
+            ),
+            _ => {},
+        }
         let bus_context = bus_context.unwrap_or_else(|| panic!("the {name} bus has no context"));
         assert!(
             Arc::ptr_eq(&bus_context, &context),

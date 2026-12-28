@@ -262,7 +262,7 @@ fn client_suspended_after_it_was_staged_neither_fails_the_update_nor_keeps_it_op
 fn client_suspended_right_before_its_publication_is_skipped() {
     use crate::live_update::{
         coordinator,
-        journal::{Participant, Route, Store},
+        journal::{Participant, ParticipantState, Route, Store},
         transport::Connection,
     };
     const SERVER_LIMIT: Duration = Duration::from_secs(30);
@@ -284,7 +284,7 @@ fn client_suspended_right_before_its_publication_is_skipped() {
     store.journal.participants = vec![Participant {
         installation,
         route: Route::Client(id),
-        state: "prepared".into(),
+        state: ParticipantState::Prepared,
     }];
     store.phase(Phase::Transfer).unwrap();
     let mut source = Connection::connect(&staging.fixture.socket()).unwrap();
@@ -304,7 +304,10 @@ fn client_suspended_right_before_its_publication_is_skipped() {
     );
     assert!(held < SERVER_LIMIT, "the session was held for {held:?}");
     assert!(store.journal.participants.is_empty());
-    assert_eq!(store.journal.left_behind[0].state, "prepared");
+    assert_eq!(
+        store.journal.left_behind[0].state,
+        ParticipantState::Prepared
+    );
     assert!(!staging.clients().contains(&id));
 }
 

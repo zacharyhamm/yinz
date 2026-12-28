@@ -320,6 +320,23 @@ fn exit_jobs(
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
 #[test]
+fn invalid_waits_fail_before_a_plugin_can_start() {
+    if yinz_test_support::reexec_test_with(|child| {
+        child.env(yinz_test_support::TIMEOUT_ENV_VAR, "5s");
+    }) {
+        return;
+    }
+    let panic = catch_unwind(Setup::new)
+        .err()
+        .expect("malformed wait accepted");
+    let diagnostic = panic.downcast_ref::<String>().unwrap();
+    assert!(
+        diagnostic.contains(yinz_test_support::TIMEOUT_ENV_VAR),
+        "{diagnostic}"
+    );
+}
+
+#[test]
 fn jobs_exit_requires_join_then_disconnect() {
     for early in [false, true] {
         let (_sender, rx, _screen, mut t) = owned_jobs(None, None);

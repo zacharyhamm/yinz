@@ -9,7 +9,7 @@ pub fn build(sh: &Shell, flags: flags::Build) -> anyhow::Result<()> {
         !(flags.release && flags.profile.is_some()),
         "cannot use both --release and --profile"
     );
-    run_proto_codegen(sh, false);
+    check_protos()?;
     let cargo = crate::cargo()?;
     let profile = profile_of(&flags);
     crate::status(">> Building 'yinz'");
@@ -35,53 +35,55 @@ pub fn profile_dir(profile: &str) -> &str {
     }
 }
 
-pub fn proto(sh: &Shell) -> anyhow::Result<()> {
-    let msg = ">> Generating protobuffer code";
-    crate::status(msg);
-    println!("{}", msg);
-
-    run_proto_codegen(sh, true);
+pub fn proto(flags: flags::Proto) -> anyhow::Result<()> {
+    if flags.check {
+        return check_protos();
+    }
+    let root = crate::project_root();
+    for (tracked, schemas, include) in PROTO_CONTRACTS {
+        let output = root.join(tracked);
+        let source = root.join(schemas);
+        std::fs::create_dir_all(&output).with_context(|| format!("create {}", output.display()))?;
+        generate_contract(&source, &output, include, &schema_files(&source)?)?;
+    }
     Ok(())
 }
 
-pub(crate) fn run_proto_codegen(sh: &Shell, force: bool) {
-    let _pd = sh.push_dir(crate::project_root());
+fn schema_files(source: &std::path::Path) -> anyhow::Result<Vec<std::path::PathBuf>> {
+    let mut files = std::fs::read_dir(source)
+        .with_context(|| format!("list {}", source.display()))?
+        .map(|entry| entry.map(|entry| entry.path()))
+        .collect::<std::io::Result<Vec<_>>>()
+        .context("inspect protobuf schemas")?;
+    files.retain(|path| path.extension().is_some_and(|ext| ext == "proto"));
+    files.sort();
+    anyhow::ensure!(!files.is_empty(), "no schemas in {}", source.display());
+    Ok(files)
+}
 
-    for (out_subdir, src_subdir, include_file) in PROTO_CONTRACTS {
-        let out_dir = sh.current_dir().join(out_subdir);
-        let src_dir = sh.current_dir().join(src_subdir);
-        std::fs::create_dir_all(&out_dir).unwrap();
-
-        let last_generated = out_dir
-            .join(include_file)
-            .metadata()
-            .and_then(|m| m.modified());
-        let mut proto_files = vec![];
-        let mut needs_regeneration = force;
-
-        for entry in std::fs::read_dir(&src_dir).unwrap() {
-            let entry_path = entry.unwrap().path();
-            if entry_path.is_file()
-                && entry_path
-                    .extension()
-                    .map(|e| e == "proto")
-                    .unwrap_or(false)
-            {
-                let modified = entry_path.metadata().and_then(|m| m.modified());
-                needs_regeneration |= match (&last_generated, modified) {
-                    (Ok(last_generated), Ok(modified)) => modified > *last_generated,
-                    // Couldn't read some metadata, assume needs update
-                    _ => true,
-                };
-                proto_files.push(entry_path.display().to_string());
-            }
-        }
-        proto_files.sort();
-
-        if needs_regeneration {
-            generate_contract(&src_dir, &out_dir, include_file, &proto_files).unwrap();
+/// Never regenerate in the checkout before checking it. Timestamps are unreliable
+/// after a checkout and the include can be current while a module is stale.
+pub fn check_protos() -> anyhow::Result<()> {
+    let root = crate::project_root();
+    for (tracked, schemas, include) in PROTO_CONTRACTS {
+        let source = root.join(schemas);
+        let scratch = tempfile::tempdir().context("create protobuf scratch directory")?;
+        generate_contract(&source, scratch.path(), include, &schema_files(&source)?)?;
+        let tracked = root.join(tracked);
+        for entry in std::fs::read_dir(scratch.path()).context("list generated modules")? {
+            let entry = entry.context("inspect generated module")?;
+            let path = tracked.join(entry.file_name());
+            let actual = std::fs::read(entry.path()).context("read generated protobuf file")?;
+            let expected = std::fs::read(&path)
+                .with_context(|| format!("read {}. Run cargo x proto", path.display()))?;
+            anyhow::ensure!(
+                actual == expected,
+                "{} differs from the schemas. Run cargo x proto",
+                path.display()
+            );
         }
     }
+    Ok(())
 }
 
 const PROTO_CONTRACTS: [(&str, &str, &str); 2] = [
@@ -101,7 +103,7 @@ fn generate_contract(
     source: &std::path::Path,
     output: &std::path::Path,
     include_file: &str,
-    files: &[String],
+    files: &[std::path::PathBuf],
 ) -> anyhow::Result<()> {
     use std::{fs, os::unix::fs::PermissionsExt};
 

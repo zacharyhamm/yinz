@@ -330,6 +330,58 @@ fn revealing_a_suppressed_pane_in_place_replaces_the_focused_overlay() {
 }
 
 #[test]
+fn showing_the_floating_layer_gives_every_client_a_selectable_pane() {
+    let mut tab = create_tab_with_two_floating_panes();
+    let [first, second] = [1, 2].map(ClientId::new);
+    tab.add_client(second, None).unwrap();
+    let [selectable, blocked] = [2, 3].map(|id| PaneId::Terminal(TerminalId::new(id)));
+    tab.hide_floating_panes();
+    tab.get_pane_with_id_mut(blocked)
+        .unwrap()
+        .set_selectable(false);
+    for client in [first, second] {
+        tab.floating_panes.defocus_pane(client);
+    }
+
+    tab.show_floating_panes_atomic(None);
+    assert!(tab.are_floating_panes_visible());
+    for client in [first, second] {
+        assert_eq!(tab.get_active_pane_id(client), Some(selectable));
+    }
+
+    tab.hide_floating_panes();
+    tab.get_pane_with_id_mut(selectable)
+        .unwrap()
+        .set_selectable(false);
+    tab.show_floating_panes_atomic(None);
+    assert!(!tab.are_floating_panes_visible());
+}
+
+#[test]
+fn pane_managers_reject_direct_focus_on_unselectable_panes() {
+    let mut tab = create_tab_with_two_floating_panes();
+    let client = ClientId::new(1);
+    let terminal = |id| PaneId::Terminal(TerminalId::new(id));
+    tab.hide_floating_panes();
+    tab.vertical_split(terminal(4), None, None, client, None, None)
+        .unwrap();
+    tab.show_floating_panes();
+    tab.tiled_panes.focus_pane(terminal(1), client);
+    tab.floating_panes.focus_pane(terminal(2), client);
+    for id in [terminal(3), terminal(4)] {
+        tab.get_pane_with_id_mut(id).unwrap().set_selectable(false);
+    }
+
+    tab.tiled_panes.focus_pane(terminal(4), client);
+    tab.floating_panes.focus_pane(terminal(3), client);
+    assert_eq!(
+        tab.tiled_panes.get_active_pane_id(client),
+        Some(terminal(1))
+    );
+    assert_eq!(tab.floating_panes.active_pane_id(client), Some(terminal(2)));
+}
+
+#[test]
 fn focusing_an_unselectable_pane_preserves_focus_and_layer_visibility() {
     let client = ClientId::new(1);
     let tiled = PaneId::Terminal(TerminalId::new(1));
@@ -490,43 +542,58 @@ fn floating_hit_testing_uses_topmost_matching_pane() {
 }
 
 #[test]
-fn correctly_resize_frameless_panes_on_pane_close() {
-    // check that https://github.com/zellij-org/zellij/issues/1773 is fixed
-    let cols = 60;
-    let rows = 20;
-    let size = Size { cols, rows };
-    let stacked_resize = true;
-    let mut tab = create_new_tab(size, stacked_resize);
+fn moving_frameless_panes_keeps_the_separator_at_the_split() {
+    let mut tab = create_new_tab(Size { cols: 80, rows: 20 }, false);
+    tab.update_auto_layout(false);
     tab.set_pane_frames(PaneFrameStyle::None);
-
-    // a single frameless pane should take up all available space
-    let pane = tab
-        .tiled_panes
-        .get_pane(PaneId::Terminal(crate::TerminalId::new(1)))
+    let [first, second] = [1, 2].map(|id| PaneId::Terminal(TerminalId::new(id)));
+    tab.vertical_split(second, None, None, ClientId::new(1), None, None)
         .unwrap();
-    let content_size = (pane.get_content_columns(), pane.get_content_rows());
-    assert_eq!(content_size, (cols, rows));
+    let check = |tab: &Tab, left, right| {
+        let left = tab.tiled_panes.get_pane(left).unwrap();
+        let right = tab.tiled_panes.get_pane(right).unwrap();
+        assert_eq!(left.x(), 0);
+        assert_eq!(left.get_content_columns() + 1, right.x());
+        assert_eq!(right.x() + right.get_content_columns(), 80);
+    };
+    check(&tab, first, second);
+    tab.move_pane_right(first);
+    check(&tab, second, first);
+    tab.move_pane_left(first);
+    check(&tab, first, second);
+}
 
-    tab.new_pane(
-        PaneId::Terminal(crate::TerminalId::new(2)),
-        None,
-        None,
-        false,
-        true,
-        NewPanePlacement::default(),
-        Some(crate::ClientId::new(1)),
-        None,
-    )
-    .unwrap();
-    tab.close_pane(PaneId::Terminal(crate::TerminalId::new(2)), true, None);
-
-    // the size should be the same after adding and then removing a pane
-    let pane = tab
-        .tiled_panes
-        .get_pane(PaneId::Terminal(crate::TerminalId::new(1)))
-        .unwrap();
-    let content_size = (pane.get_content_columns(), pane.get_content_rows());
-    assert_eq!(content_size, (cols, rows));
+#[test]
+fn correctly_resize_frameless_panes_on_pane_close() {
+    let size = Size { cols: 60, rows: 20 };
+    let client = ClientId::new(1);
+    let first = PaneId::Terminal(TerminalId::new(1));
+    let second = PaneId::Terminal(TerminalId::new(2));
+    let check_full_size = |tab: &Tab| {
+        let pane = tab.tiled_panes.get_pane(first).unwrap();
+        assert_eq!(
+            (pane.get_content_columns(), pane.get_content_rows()),
+            (size.cols, size.rows)
+        );
+    };
+    for auto_layout in [false, true] {
+        let mut tab = create_new_tab(size, true);
+        tab.update_auto_layout(auto_layout);
+        tab.set_pane_frames(PaneFrameStyle::None);
+        check_full_size(&tab);
+        tab.vertical_split(second, None, None, client, None, None)
+            .unwrap();
+        assert_eq!(
+            tab.tiled_panes
+                .get_pane(first)
+                .unwrap()
+                .get_content_offset()
+                .right,
+            1
+        );
+        tab.close_pane(second, true, None);
+        check_full_size(&tab);
+    }
 }
 
 #[test]

@@ -49,7 +49,9 @@ struct Snapshot {
     title_stack: Vec<String>,
     cursor_key_mode: bool,
     bracketed_paste_mode: bool,
-    erasure_mode: bool,
+    // Preserve the field name used by earlier snapshots.
+    #[serde(rename = "erasure_mode")]
+    origin_mode: bool,
     sixel_scrolling: bool,
     insert_mode: bool,
     disable_linewrap: bool,
@@ -549,7 +551,7 @@ impl Grid {
             title_stack: self.title_stack.clone(),
             cursor_key_mode: self.cursor_key_mode,
             bracketed_paste_mode: self.bracketed_paste_mode,
-            erasure_mode: self.erasure_mode,
+            origin_mode: self.origin_mode,
             sixel_scrolling: self.sixel_scrolling,
             insert_mode: self.insert_mode,
             disable_linewrap: self.disable_linewrap,
@@ -732,7 +734,7 @@ impl Grid {
         self.title_stack = state.title_stack;
         self.cursor_key_mode = state.cursor_key_mode;
         self.bracketed_paste_mode = state.bracketed_paste_mode;
-        self.erasure_mode = state.erasure_mode;
+        self.origin_mode = state.origin_mode;
         self.sixel_scrolling = state.sixel_scrolling;
         self.insert_mode = state.insert_mode;
         self.disable_linewrap = state.disable_linewrap;

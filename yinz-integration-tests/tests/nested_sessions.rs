@@ -120,6 +120,25 @@ fn two_pane_guest_settled(guest_grid: &GridSnapshot) -> bool {
         && tab_bar_shows_no_lone_pane_id(guest_grid)
 }
 
+// The host and its guest may use the same layout. Wait for the guest's
+// indicator before comparing the guest grid to the host's composite.
+fn guest_split_with_vertical_layout(grid: &GridSnapshot) -> bool {
+    two_pane_guest_settled(grid) && grid.tab_bar_contains("VERTICAL")
+}
+
+#[test]
+fn the_guest_tab_bar_can_lag_its_new_pane() {
+    let guest = |layout| GridSnapshot {
+        text: format!(
+            " Yinz (guest)  Tab #1  {layout}\nPane #1 │ Pane #2\n█$ VERTICAL\nCtrl + LOCK"
+        ),
+        cursor: Some(yinz_integration_tests::CursorPosition { x: 0, y: 2 }),
+        styles: vec![],
+    };
+    assert!(!guest_split_with_vertical_layout(&guest("BASE")));
+    assert!(guest_split_with_vertical_layout(&guest("VERTICAL")));
+}
+
 fn host_own_tab_bar_settled(grid_snapshot: &GridSnapshot, guest_session_name: &str) -> bool {
     let lines = grid_snapshot.lines();
     let first_row_is_host_tab_bar = grid_snapshot.tab_bar_line().is_some_and(|first_line| {
@@ -335,7 +354,7 @@ fn host_keys_act_on_host_until_focus_enters_the_guest_then_route_to_guest() {
         "guest spawned a second pane from the passed-through Alt key",
         // At this width the Alt hint does not fit, so the status bar keeps its clock.
         // The clock is normalized out of snapshots; the pane split proves key routing.
-        two_pane_guest_settled,
+        guest_split_with_vertical_layout,
     );
     assert_snapshot!(
         "guest_reacts_to_passed_through_new_pane_key",
@@ -344,17 +363,12 @@ fn host_keys_act_on_host_until_focus_enters_the_guest_then_route_to_guest() {
 
     let host_pane_count_unchanged = nested.wait_until_host_composites_settled_guest(
         "host still shows exactly its own two panes while the guest gained an inner pane",
-        two_pane_guest_settled,
+        guest_split_with_vertical_layout,
         |host_grid| {
             host_descended_bar_settled(host_grid)
                 && host_grid.contains("Pane #2")
                 && !host_grid.contains("Pane #3")
                 && host_own_tab_bar_settled(host_grid, &guest_session_name)
-                // The guest's own tab bar redraws after its second pane appears, and it is
-                // composited into the host separately. Without waiting for the swap layout
-                // indicator this settles on the frame between the two renders, which snapshots a
-                // guest tab bar that has not caught up with the pane it just gained.
-                && host_grid.contains("VERTICAL")
         },
     );
     assert_snapshot!(
@@ -663,6 +677,29 @@ fn display_column_of(line: &str, needle: &str) -> Option<usize> {
         .map(|byte_offset| line[..byte_offset].chars().count())
 }
 
+fn descended_tab_button_ready(host: &GridSnapshot, title: &str) -> bool {
+    host.tab_bar_line()
+        .is_some_and(|bar| bar.contains('+') && bar.contains(title))
+        && host_descended_bar_settled(host)
+}
+
+#[test]
+fn a_guest_tab_title_can_arrive_before_the_host_finishes_descending() {
+    let frame = |status| GridSnapshot {
+        text: format!("Yinz (host)  Yinz:guest  + \n$ \n{status}"),
+        cursor: None,
+        styles: vec![],
+    };
+    assert!(!descended_tab_button_ready(
+        &frame("Ctrl + LOCK"),
+        "Yinz:guest"
+    ));
+    assert!(descended_tab_button_ready(
+        &frame("Ascend: ]"),
+        "Yinz:guest"
+    ));
+}
+
 #[test]
 fn clicking_the_host_new_tab_button_while_descended_ascends_and_keeps_working() {
     let mut nested = NestedHarness::start_with_host_config(TERMINAL_SIZE, "mouse_mode true");
@@ -673,12 +710,7 @@ fn clicking_the_host_new_tab_button_while_descended_ascends_and_keeps_working() 
 
     let host_before = nested.host.wait_until(
         "the host tab bar shows the guest title and new tab button while descended",
-        |host_grid| {
-            host_grid
-                .tab_bar_line()
-                .is_some_and(|tab_bar| tab_bar.contains('+') && tab_bar.contains(&guest_tab_title))
-                && host_descended_bar_settled(host_grid)
-        },
+        |host_grid| descended_tab_button_ready(host_grid, &guest_tab_title),
     );
     let tab_bar = host_before.tab_bar_line().map(str::to_owned).unwrap();
     let new_tab_button_column =
@@ -946,6 +978,30 @@ fn a_key_immediately_after_descend_lands_in_the_guest_and_after_ascend_lands_in_
     nested.host.quit();
 }
 
+fn host_shows_first_descent(grid: &GridSnapshot, guest: &str) -> bool {
+    // Compositing skips the cursor. The host's two header rows shift row 2 down to row 4.
+    host_descended_bar_with_ascend_keys_settled(grid)
+        && host_tab_bar_renamed_to_guest(grid, guest)
+        && grid.cursor_is_at(col(0).row(4))
+}
+
+#[test]
+fn descent_chrome_can_arrive_before_the_guest_cursor() {
+    use yinz_integration_tests::CursorPosition;
+
+    let mut grid = GridSnapshot {
+        text: "Yinz guest\n\n\n\n\nAscend: ]".into(),
+        cursor: None,
+        styles: Vec::new(),
+    };
+    assert!(!host_shows_first_descent(&grid, "guest"));
+    grid.cursor = Some(CursorPosition { x: 0, y: 2 });
+    assert!(!host_shows_first_descent(&grid, "guest"));
+    grid.cursor = Some(CursorPosition { x: 0, y: 4 });
+    assert!(host_shows_first_descent(&grid, "guest"));
+    assert!(!host_shows_first_descent(&grid, "another guest"));
+}
+
 #[test]
 fn descend_on_first_load_when_guest_pane_is_already_focused() {
     let mut nested = NestedHarness::start(TERMINAL_SIZE);
@@ -969,13 +1025,7 @@ fn descend_on_first_load_when_guest_pane_is_already_focused() {
     let host_descended_on_load = nested.wait_until_host_composites_settled_guest(
         "host descended into the already-focused guest pane and displayed its cursor at load",
         single_blank_pane_guest_settled,
-        |host_grid| {
-            // The composite matcher skips the guest cursor. The host's two
-            // header rows put the guest's row 2 cursor on row 4.
-            host_descended_bar_with_ascend_keys_settled(host_grid)
-                && host_tab_bar_renamed_to_guest(host_grid, &guest_session_name)
-                && host_grid.cursor_is_at(col(0).row(4))
-        },
+        |host_grid| host_shows_first_descent(host_grid, &guest_session_name),
     );
     assert_snapshot!(
         "host_descended_on_first_load",

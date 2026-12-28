@@ -215,8 +215,40 @@ pub const DEFAULT_DETACHABLE_PANES: bool = true;
 /// The window used when `locked_escape_timeout_ms` is unset. 0 there disables the prefix
 /// entirely, so a locked-mode Ctrl+g unlocks immediately.
 pub const DEFAULT_LOCKED_ESCAPE_TIMEOUT: ElapsedMillis = ElapsedMillis::new(250);
+
+/// Seconds between automatic session saves. The timer needs a positive
+/// duration, and saved configurations use a signed KDL integer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "u64")]
+pub struct SerializationInterval(u64);
+
+impl SerializationInterval {
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+}
+
+impl TryFrom<u64> for SerializationInterval {
+    type Error = &'static str;
+
+    fn try_from(seconds: u64) -> Result<Self, Self::Error> {
+        if seconds == 0 || i64::try_from(seconds).is_err() {
+            return Err("serialization_interval must be a positive KDL integer");
+        }
+        Ok(Self(seconds))
+    }
+}
+
+impl TryFrom<i64> for SerializationInterval {
+    type Error = &'static str;
+
+    fn try_from(seconds: i64) -> Result<Self, Self::Error> {
+        Self::try_from(u64::try_from(seconds).map_err(|_| "negative save interval")?)
+    }
+}
+
 /// The time between automatic saves when `serialization_interval` is unset.
-pub const DEFAULT_SERIALIZATION_INTERVAL: ElapsedSeconds = ElapsedSeconds::new(60);
+pub const DEFAULT_SERIALIZATION_INTERVAL: SerializationInterval = SerializationInterval(60);
 /// Historical values shown in commented compatibility settings.
 pub const DEFAULT_AGENT_PANE_MIN_COLUMNS: usize = 80;
 pub const DEFAULT_AGENT_PANE_MIN_ROWS: usize = 24;
@@ -387,7 +419,7 @@ pub struct Options {
 
     /// The interval at which to serialize sessions for resurrection (in seconds). A session is
     /// also serialized as it ends.
-    pub serialization_interval: Option<ElapsedSeconds>,
+    pub serialization_interval: Option<SerializationInterval>,
 
     /// If true, will disable writing session metadata to disk
     pub disable_session_metadata: Option<bool>,

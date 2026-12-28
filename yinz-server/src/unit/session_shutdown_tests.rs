@@ -341,7 +341,9 @@ fn poisoned_metadata_is_taken_for_shutdown_without_holding_its_lock_during_join(
     }));
     *data.write().unwrap() = Some(session);
     poison(&data);
-    drop(take_session_for_shutdown(&data));
+    let session =
+        take_session_for_shutdown(&data).expect("shutdown must take ownership of the session");
+    drop(session);
     completed.recv_timeout(Duration::from_secs(5)).unwrap();
     assert!(
         data.is_poisoned(),
@@ -502,7 +504,7 @@ fn a_stuck_thread_does_not_keep_an_ended_session_alive() {
 #[test]
 fn a_stuck_checkpoint_does_not_hold_up_the_note_that_a_session_ended() {
     // The note syncs what it writes, and at the end a free writer has one second for that.
-    let root = tempfile::tempdir_in(yinz_test_support::synced_fixture_parent()).unwrap();
+    let root = yinz_test_support::SyncedFixture::new().unwrap();
     let name = SessionName::new("stuck");
     let directory = root.path().join(&name);
     let run = yinz_runtime::session_recovery::begin(&directory).unwrap();
@@ -563,7 +565,7 @@ fn a_stuck_checkpoint_does_not_hold_up_the_note_that_a_session_ended() {
 /// The panes run on in another session, so nothing may offer to start them again here.
 #[test]
 fn a_session_that_moved_away_leaves_no_save() {
-    let root = tempfile::tempdir_in(yinz_test_support::synced_fixture_parent()).unwrap();
+    let root = yinz_test_support::SyncedFixture::new().unwrap();
     let name = SessionName::new("moved");
     let directory = root.path().join(&name);
     let sockets = tempfile::tempdir().unwrap();

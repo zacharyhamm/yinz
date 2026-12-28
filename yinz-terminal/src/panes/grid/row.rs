@@ -28,7 +28,7 @@ pub(super) enum RowEdge {
     GoesOn,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct Row {
     pub(super) palettes: crate::panes::palette_spans::PaletteSpans,
     pub(super) write_palette: Option<Rc<crate::agent_theme::SourcePalette>>,
@@ -95,46 +95,17 @@ impl Debug for Row {
 }
 
 impl Row {
-    #[expect(
-        clippy::new_without_default,
-        reason = "rows are built through `new` and its builders; no caller needs `Default`"
-    )]
     pub fn new() -> Self {
-        Row {
-            palettes: Default::default(),
-            write_palette: None,
-            columns: VecDeque::new(),
-            is_canonical: false,
-            begins_screen: false,
-            continues_line: false,
-            continues_url: None,
-            printed_width: None,
-            edge: RowEdge::Unknown,
-            width: None,
-            all_single_width: None,
-            bg_color: None,
-            osc133_markers: vec![],
-            placeholder_marks: vec![],
-        }
+        Self::default()
     }
+
     pub fn from_columns(columns: VecDeque<TerminalCharacter>) -> Self {
-        Row {
-            palettes: Default::default(),
-            write_palette: None,
+        Self {
             columns,
-            is_canonical: false,
-            begins_screen: false,
-            continues_line: false,
-            continues_url: None,
-            printed_width: None,
-            edge: RowEdge::Unknown,
-            width: None,
-            all_single_width: None,
-            bg_color: None,
-            osc133_markers: vec![],
-            placeholder_marks: vec![],
+            ..Self::default()
         }
     }
+
     pub fn from_rows(mut rows: Vec<Row>) -> Self {
         if rows.is_empty() {
             Row::new()
@@ -181,26 +152,24 @@ impl Row {
         let mut palette_at = self.palettes.at_in_order();
         for character in characters {
             let palette = palette_at(x);
-            let same = chunks
-                .last()
-                .is_some_and(|c| match (&c.agent_theme, palette) {
+            let previous = chunks
+                .last_mut()
+                .filter(|c| match (&c.agent_theme, palette) {
                     (None, None) => true,
                     (Some(a), Some(b)) => Rc::ptr_eq(a, b),
                     _ => false,
                 });
-            if !same {
+            let width = character.width();
+            if let Some(previous) = previous {
+                previous.terminal_characters.push(character);
+            } else {
                 let mut next = chunk.clone();
                 next.x = x;
-                next.terminal_characters.clear();
                 next.agent_theme = palette.cloned();
+                next.terminal_characters.push(character);
                 chunks.push(next);
             }
-            chunks
-                .last_mut()
-                .unwrap()
-                .terminal_characters
-                .push(character.clone());
-            x += character.width();
+            x += width;
         }
         if chunks.is_empty() {
             chunks.push(chunk);
@@ -245,6 +214,8 @@ impl Row {
         if let Some(width) = self.width {
             width as usize
         } else {
+            #[cfg(test)]
+            super::row_tests::record_width_scan(self.columns.len());
             let mut width = 0;
             let mut all_single_width = true;
             for terminal_character in &self.columns {
@@ -274,6 +245,8 @@ impl Row {
         all_single_width
     }
     pub fn width(&self) -> usize {
+        #[cfg(test)]
+        super::row_tests::record_width_scan(self.columns.len());
         let mut width = 0;
         for terminal_character in &self.columns {
             width += terminal_character.width();
@@ -364,31 +337,13 @@ impl Row {
         if column < width && column + last >= width {
             return Some(self.columns.len() - 1);
         }
-        let mut start = 0;
-        for (index, character) in self.columns.iter().enumerate() {
-            start += character.width();
-            if start > column {
-                return Some(index);
-            }
-        }
-        None
+        (column < width).then(|| self.absolute_character_index(column))
     }
     pub fn absolute_character_index_and_position_in_char(&self, x: usize) -> (usize, usize) {
         // returns x's width aware index as well as its position inside the wide char (eg. 1 if
         // it's in the middle of a 2-char wide character)
-        let mut accumulated_width = 0;
-        let mut absolute_index = x;
-        let mut position_inside_character = 0;
-        for (i, terminal_character) in self.columns.iter().enumerate() {
-            accumulated_width += terminal_character.width();
-            absolute_index = i;
-            if accumulated_width > x {
-                let character_start_position = accumulated_width - terminal_character.width();
-                position_inside_character = x - character_start_position;
-                break;
-            }
-        }
-        (absolute_index, position_inside_character)
+        let (index, start) = self.character_index_and_start_column(x);
+        (index, x - start)
     }
     pub fn add_character_at(&mut self, terminal_character: TerminalCharacter, x: usize) {
         let width = self.width_cached();
@@ -423,15 +378,14 @@ impl Row {
             Ordering::Less => {
                 // adding the character after the end of the current line
                 // we pad the line up to the character and then add it
-                let width_offset = self.excess_width_until(x);
+                let gap = x - width;
                 let mut gap_fill = EMPTY_TERMINAL_CHARACTER;
                 if let Some(bg_color) = self.bg_color {
                     gap_fill
                         .styles
                         .update(|styles| styles.background = Some(bg_color));
                 }
-                self.columns
-                    .resize(x.saturating_sub(width_offset), gap_fill);
+                self.columns.resize(self.columns.len() + gap, gap_fill);
                 self.columns.push_back(terminal_character);
                 self.invalidate_width_cache();
             },
@@ -505,24 +459,17 @@ impl Row {
     }
     pub fn insert_character_at(&mut self, terminal_character: TerminalCharacter, x: usize) {
         let character_width = terminal_character.width();
+        let (insert_position, column) = self.character_index_and_start_column(x);
         for marker in &mut self.osc133_markers {
-            if marker.column > x {
+            if marker.column > column {
                 marker.column += character_width;
             }
         }
         for mark in &mut self.placeholder_marks {
-            if mark.column >= x {
+            if mark.column >= column {
                 mark.column += character_width;
             }
         }
-        let insert_position = self.absolute_character_index(x);
-        let column = self
-            .columns
-            .iter()
-            .take(insert_position)
-            .map(|c| c.width())
-            .sum::<usize>()
-            + insert_position.saturating_sub(self.columns.len());
         self.palettes
             .insert(column, character_width, self.write_palette.as_ref());
         match self.columns.len().cmp(&insert_position) {
@@ -539,13 +486,7 @@ impl Row {
         self.invalidate_width_cache();
     }
     pub fn replace_character_at(&mut self, terminal_character: TerminalCharacter, x: usize) {
-        let absolute_x_index = self.absolute_character_index(x);
-        let start = self
-            .columns
-            .iter()
-            .take(absolute_x_index)
-            .map(|c| c.width())
-            .sum::<usize>();
+        let (absolute_x_index, start) = self.character_index_and_start_column(x);
         if let Some(character) = self.columns.get_mut(absolute_x_index) {
             let terminal_character_width = terminal_character.width();
             let overwrite_end = start + character.width().max(terminal_character_width);
@@ -558,8 +499,8 @@ impl Row {
             padding_character.styles = terminal_character.styles.clone();
             let character = std::mem::replace(character, terminal_character);
             self.osc133_markers
-                .retain(|marker| marker.column < x || marker.column >= overwrite_end);
-            self.discard_placeholder_marks_in(x..overwrite_end);
+                .retain(|marker| marker.column < start || marker.column >= overwrite_end);
+            self.discard_placeholder_marks_in(start..overwrite_end);
             let excess_width = character.width().saturating_sub(terminal_character_width);
             for _ in 0..excess_width {
                 self.columns
@@ -586,12 +527,9 @@ impl Row {
         self.invalidate_width_cache();
     }
     pub fn truncate(&mut self, x: usize) {
-        let width_offset = self.excess_width_until(x);
-        let truncate_position = x.saturating_sub(width_offset);
-        if truncate_position < self.columns.len() {
-            self.columns.truncate(truncate_position);
-        }
-        self.palettes.set(self.width()..usize::MAX, None);
+        let (cells, width) = self.cells_within(x);
+        self.columns.truncate(cells);
+        self.palettes.set(width..usize::MAX, None);
         self.osc133_markers.retain(|marker| marker.column <= x);
         self.placeholder_marks.retain(|mark| mark.column < x);
         self.invalidate_width_cache();
@@ -635,7 +573,12 @@ impl Row {
     pub fn position_accounting_for_widechars(&self, x: usize) -> usize {
         self.character_index_and_start_column(x).0
     }
+    /// The index and first display column of the glyph containing `x`. Past
+    /// the text, account for the implicit spaces before the requested column.
     pub(super) fn character_index_and_start_column(&self, x: usize) -> (usize, usize) {
+        if self.all_single_width == Some(true) {
+            return (x, x);
+        }
         let mut column = 0;
         for (index, terminal_character) in self.columns.iter().enumerate() {
             let character_width = terminal_character.width();
@@ -644,7 +587,7 @@ impl Row {
             }
             column += character_width;
         }
-        (self.columns.len() + (x - column), x)
+        (self.columns.len().saturating_add(x - column), x)
     }
     pub fn replace_and_pad_end(
         &mut self,
@@ -751,10 +694,8 @@ impl Row {
         self.placeholder_marks
             .retain(|mark| mark.column >= replaced_end);
         let mut replace_with = VecDeque::from(vec![terminal_character; replaced_end]);
-        if to_position_accounting_for_widechars > self.columns.len() {
+        if to_position_accounting_for_widechars >= self.columns.len() {
             self.columns.clear();
-        } else if to_position_accounting_for_widechars >= self.columns.len() {
-            drop(self.columns.drain(0..to_position_accounting_for_widechars));
         } else {
             drop(self.columns.drain(0..=to_position_accounting_for_widechars));
         }
@@ -769,18 +710,12 @@ impl Row {
         self.columns.is_empty()
     }
     pub fn delete_and_return_character(&mut self, x: usize) -> Option<TerminalCharacter> {
-        let erase_position = self.absolute_character_index(x);
+        let (erase_position, x) = self.character_index_and_start_column(x);
         if erase_position < self.columns.len() {
             self.invalidate_width_cache();
             let deleted = self.columns.remove(erase_position);
             if let Some(deleted) = &deleted {
-                let start = self
-                    .columns
-                    .iter()
-                    .take(erase_position)
-                    .map(|c| c.width())
-                    .sum::<usize>();
-                self.palettes.delete(start..start + deleted.width());
+                self.palettes.delete(x..x + deleted.width());
                 let end = x + deleted.width();
                 self.placeholder_marks.retain_mut(|mark| {
                     if (x..end).contains(&mark.column) {
@@ -865,44 +800,39 @@ impl Row {
         if parts.is_empty() {
             parts.push(self.clone());
         }
+        self.invalidate_width_cache();
+        if markers.is_empty() && marks.is_empty() && self.palettes.is_empty() {
+            return parts;
+        }
+
+        // Measure each part once. A long command or an image can carry
+        // thousands of annotations, in arbitrary column order.
+        let mut ends = Vec::with_capacity(parts.len());
         let mut offset = 0;
         let last = parts.len().saturating_sub(1);
         for (index, part) in parts.iter_mut().enumerate() {
-            let end = if index == last {
-                usize::MAX
-            } else {
-                offset + part.width()
-            };
-            part.palettes = self.palettes.slice(offset..end);
-            offset += part.width();
+            let end = offset + part.width_cached();
+            let palette_end = if index == last { usize::MAX } else { end };
+            part.palettes = self.palettes.slice(offset..palette_end);
+            ends.push(end);
+            offset = end;
         }
+        let start = |index: usize| if index == 0 { 0 } else { ends[index - 1] };
+        // OSC 133 marks a position between cells, including the position
+        // immediately after the last cell of a row.
         for mut marker in markers {
-            let mut column_offset = 0;
-            for part_index in 0..parts.len() {
-                let part_width = parts[part_index].width();
-                if marker.column <= column_offset + part_width || part_index + 1 == parts.len() {
-                    marker.column = marker.column.saturating_sub(column_offset).min(part_width);
-                    parts[part_index].osc133_markers.push(marker);
-                    break;
-                }
-                column_offset += part_width;
-            }
+            let index = ends.partition_point(|&end| end < marker.column).min(last);
+            marker.column = marker.column.min(ends[index]) - start(index);
+            parts[index].osc133_markers.push(marker);
         }
-        // The marks travel with the cell they annotate, so unlike an OSC-133 marker they are
-        // placed by which part actually holds that column rather than clamped into the last one.
+        // Kitty marks must travel with the cell they annotate.
         for mut mark in marks {
-            let mut column_offset = 0;
-            for part in parts.iter_mut() {
-                let part_width = part.width();
-                if mark.column < column_offset + part_width {
-                    mark.column -= column_offset;
-                    part.placeholder_marks.push(mark);
-                    break;
-                }
-                column_offset += part_width;
+            let index = ends.partition_point(|&end| end <= mark.column);
+            if let Some(part) = parts.get_mut(index) {
+                mark.column -= start(index);
+                part.placeholder_marks.push(mark);
             }
         }
-        self.invalidate_width_cache();
         parts
     }
     /// Forget the placeholder marks of every cell in `columns`, because those cells are being

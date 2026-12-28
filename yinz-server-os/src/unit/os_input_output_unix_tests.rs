@@ -4,7 +4,19 @@ use nix::pty::openpty;
 use nix::sys::termios;
 use std::fs::File;
 use std::io::Read;
-use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd};
+
+#[test]
+fn server_start_with_non_terminal_stdin_uses_default_termios() {
+    if yinz_test_support::reexec_test_with(|child| {
+        child.stdin(std::process::Stdio::null());
+    }) {
+        return;
+    }
+    // Servers also start detached, without a terminal to query on stdin.
+    assert!(termios::tcgetattr(std::io::stdin()).is_err());
+    let backend = UnixPtyBackend::new().expect("start a detached server");
+    assert!(backend.configured_termios().is_none());
+}
 
 #[test]
 fn failed_in_process_spawns_report_errors_and_close_the_pty() {
@@ -601,98 +613,46 @@ async fn original_termios_reaches_both_local_pane_paths() {
     }
 }
 
-/// Verify that `try_write_to_fd` writes as many bytes as the kernel will
-/// accept in one pass and returns a partial count (not an error) when the
-/// PTY buffer fills up.
-///
-/// A concurrent reader drains the slave side so some bytes are accepted.
-/// The key assertion: the function returns Ok(n) where n <= buf.len(),
-/// and the caller (PtyWriter) is responsible for re-queuing the rest.
 #[test]
 fn try_write_to_fd_returns_partial_on_full_buffer() {
-    let pty = openpty(None, &None).expect("openpty failed");
-    let master_fd = pty.master.into_raw_fd();
-    let slave_fd = pty.slave.into_raw_fd();
-    let borrowed_master = unsafe { BorrowedFd::borrow_raw(master_fd) };
-    let borrowed_slave = unsafe { BorrowedFd::borrow_raw(slave_fd) };
-
-    let mut attrs = termios::tcgetattr(borrowed_slave).expect("tcgetattr failed");
-    termios::cfmakeraw(&mut attrs);
-    termios::tcsetattr(borrowed_slave, termios::SetArg::TCSANOW, &attrs).expect("tcsetattr failed");
-
-    // O_NONBLOCK so write() returns EAGAIN instead of blocking
-    let flags = fcntl(borrowed_master, FcntlArg::F_GETFL).expect("F_GETFL");
-    let mut oflags = OFlag::from_bits_truncate(flags);
-    oflags.insert(OFlag::O_NONBLOCK);
-    fcntl(borrowed_master, FcntlArg::F_SETFL(oflags)).expect("F_SETFL");
-
-    // Fill most of the buffer, leaving some space
-    let chunk = vec![0x42u8; 1024];
-    let mut total_filled = 0;
-    loop {
-        match super::try_write_to_fd(master_fd, &chunk) {
-            Ok(0) => break,
-            Ok(n) => total_filled += n,
-            Err(e) => panic!("unexpected error filling buffer: {e}"),
-        }
+    use nix::errno::Errno::{EAGAIN, EINTR};
+    // Control short writes directly. A PTY can free space between writes and
+    // filling it with the function under test can spin if it overreports.
+    for blocked in [Ok(0), Err(EAGAIN)] {
+        let bytes = b"paste text";
+        let mut writes = [Ok(2), Err(EINTR), Ok(3), blocked].into_iter();
+        let mut accepted = Vec::new();
+        let written = super::write_available(bytes, |remaining| {
+            assert_eq!(remaining, &bytes[accepted.len()..]);
+            let size = writes.next().expect("retried after backpressure")?;
+            accepted.extend_from_slice(&remaining[..size]);
+            Ok(size)
+        })
+        .unwrap();
+        assert_eq!(writes.len(), 0);
+        assert_eq!(written, 5);
+        assert_eq!(accepted, &bytes[..written]);
+        assert_eq!(&bytes[written..], b" text");
     }
-    assert!(
-        total_filled > 0,
-        "should have written some bytes to fill buffer"
-    );
+}
 
-    // Read a small amount from the slave to free partial space
-    let mut drain = vec![0u8; 512];
-    let slave_file = unsafe { std::fs::File::from_raw_fd(slave_fd) };
-    let mut slave_reader = std::io::BufReader::new(&slave_file);
-    let drained = slave_reader.read(&mut drain).expect("slave read failed");
-    assert!(drained > 0, "should have drained some bytes");
-    // Prevent File from closing the slave fd — we close it manually below
-    std::mem::forget(slave_file);
-
-    // Now write more than the freed space — should get a partial write
-    let size = 128 * 1024;
-    let data: Vec<u8> = (0..size).map(|i| (i % 256) as u8).collect();
-    let written = super::try_write_to_fd(master_fd, &data)
-        .expect("try_write_to_fd should not error on EAGAIN");
-
-    assert!(
-        written > 0 && written < size,
-        "expected partial write, got {written}/{size}",
-    );
-
-    // Which bytes were accepted matters as much as how many: the caller re-queues
-    // `&data[written..]`, so the kernel must hold exactly the prefix. Drain the slave
-    // and check what arrived after the leftover fill is that prefix.
-    let slave_flags = fcntl(borrowed_slave, FcntlArg::F_GETFL).expect("F_GETFL");
-    let mut slave_oflags = OFlag::from_bits_truncate(slave_flags);
-    slave_oflags.insert(OFlag::O_NONBLOCK);
-    fcntl(borrowed_slave, FcntlArg::F_SETFL(slave_oflags)).expect("F_SETFL");
-    let mut read_back = Vec::new();
-    let mut buf = [0u8; 4096];
-    loop {
-        match nix::unistd::read(borrowed_slave, &mut buf) {
-            Ok(0) => break,
-            Ok(n) => read_back.extend_from_slice(&buf[..n]),
-            Err(nix::errno::Errno::EAGAIN) => break,
-            Err(nix::errno::Errno::EINTR) => continue,
-            Err(e) => panic!("draining the slave failed: {e}"),
-        }
+#[test]
+fn short_writes_deliver_a_paste_exactly_once_across_all_chunk_sizes() {
+    let bytes = "abc🗂\r\ndef".as_bytes();
+    for limit in 1..=bytes.len() {
+        let mut accepted = Vec::new();
+        let written = super::write_available(bytes, |remaining| {
+            assert!(!remaining.is_empty());
+            let size = limit.min(remaining.len());
+            accepted.extend_from_slice(&remaining[..size]);
+            Ok(size)
+        })
+        .unwrap();
+        assert_eq!(written, bytes.len());
+        assert_eq!(accepted, bytes);
     }
-    assert!(
-        read_back.ends_with(&data[..written]),
-        "the {written} accepted bytes are not the prefix of the buffer"
-    );
-    assert!(
-        read_back.len() >= written,
-        "read back {} bytes, fewer than the {written} reported written",
-        read_back.len()
-    );
-
-    unsafe {
-        libc::close(master_fd);
-        libc::close(slave_fd);
-    }
+    let written = super::write_available(b"", |_| panic!("empty write")).unwrap();
+    assert_eq!(written, 0);
 }
 
 /// Only EAGAIN and a zero-length write mean "stop here and re-queue the rest". Any
@@ -703,7 +663,7 @@ fn try_write_to_fd_propagates_an_error_that_is_not_eagain() {
     // A descriptor open for reading only fails every write with EBADF, and stays
     // owned for the whole call - no closed-fd-number reuse to worry about.
     let read_only = std::fs::File::open("/dev/null").expect("open /dev/null");
-    let error = super::try_write_to_fd(read_only.as_raw_fd(), b"gone")
+    let error = super::try_write_to_fd(&read_only, b"gone")
         .expect_err("a write to a read-only fd must be an error, not a short write");
     assert!(error.to_string().contains("EBADF"), "{error}");
 }
@@ -734,8 +694,8 @@ fn try_write_to_fd_returns_zero_on_full_pipe() {
         }
     }
 
-    let written = super::try_write_to_fd(writer.as_raw_fd(), &fill)
-        .expect("try_write_to_fd should not error on EAGAIN");
+    let written =
+        super::try_write_to_fd(&writer, &fill).expect("try_write_to_fd should not error on EAGAIN");
     assert_eq!(written, 0, "expected zero bytes written on full buffer");
 }
 
@@ -811,7 +771,7 @@ async fn remote_source_reference_survives_reconnect_and_changes_on_replacement()
 
     let backend = UnixPtyBackend::with_termios(None).unwrap();
     let id = TerminalId::new(7);
-    backend.reserve_terminal_id(id);
+    backend.reserve_terminal_id(id).unwrap();
     assert!(backend.terminal_source_ref(id).is_none());
     let (reconnected, _reconnected_peer) = UnixStream::pair().unwrap();
     let reconnector = Arc::new(ReconnectOnce(Mutex::new(Some(Reconnected {
@@ -899,7 +859,7 @@ async fn commands_first_winsize_includes_cells_and_pixels_on_both_local_backends
                 width_in_pixels: pixels.then_some(790),
                 height_in_pixels: pixels.then_some(460),
             };
-            backend.reserve_terminal_id(id);
+            backend.reserve_terminal_id(id).unwrap();
             let (mut reader, _) = backend
                 .spawn_terminal(
                     RunCommand {
@@ -955,7 +915,7 @@ async fn commands_first_winsize_includes_cells_and_pixels_on_both_local_backends
 fn transport_registration_applies_the_latest_resize_and_close_forgets_it() {
     let backend = UnixPtyBackend::with_termios(None).unwrap();
     let id = TerminalId::new(7);
-    backend.reserve_terminal_id(id);
+    backend.reserve_terminal_id(id).unwrap();
     backend.set_terminal_size(id, 40, 10, None, None).unwrap();
     backend
         .set_terminal_size(id, 85, 29, Some(850), Some(580))

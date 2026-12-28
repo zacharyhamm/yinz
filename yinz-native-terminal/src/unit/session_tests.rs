@@ -1144,7 +1144,7 @@ fn checked_native_preparation_and_server_loader_agree_on_bare_default() {
                 cli_assets.layout,
                 Some(LayoutInfo::BuiltIn("default".into()))
             );
-            assert_eq!(layout, yinz_config::layout::default_layout_asset());
+            assert_eq!(layout, yinz_config::layout::default_layout_asset().unwrap());
             assert_eq!(config.terminal.underline_thickness, Some(2));
             assert_eq!(options.pane_frames, Some(true));
         }

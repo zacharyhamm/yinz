@@ -46,13 +46,13 @@ impl TerminalIo for CapturingOs {
         _: Option<u16>,
         _: Option<u16>,
     ) -> Result<()> {
-        unimplemented!()
+        panic!("unexpected call to set_terminal_size_using_terminal_id in test")
     }
     fn write_to_tty_stdin(&self, _: TerminalId, _: &[u8]) -> Result<usize> {
-        unimplemented!()
+        panic!("unexpected call to write_to_tty_stdin in test")
     }
     fn tcdrain(&self, _: TerminalId) -> Result<()> {
-        unimplemented!()
+        panic!("unexpected call to tcdrain in test")
     }
 }
 
@@ -63,19 +63,19 @@ impl TerminalProcesses for CapturingOs {
         _: Box<dyn Fn(PaneId, Option<i32>, RunCommand) + Send>,
         _: Option<PathBuf>,
     ) -> Result<(TerminalId, Box<dyn AsyncReader>, Option<ProcessId>)> {
-        unimplemented!()
+        panic!("unexpected call to spawn_terminal in test")
     }
     fn kill(&self, _: ProcessId) -> Result<()> {
-        unimplemented!()
+        panic!("unexpected call to kill in test")
     }
     fn force_kill(&self, _: ProcessId) -> Result<()> {
-        unimplemented!()
+        panic!("unexpected call to force_kill in test")
     }
     fn send_sigint(&self, _: ProcessId) -> Result<()> {
-        unimplemented!()
+        panic!("unexpected call to send_sigint in test")
     }
     fn send_sigcont(&self, _: ProcessId) -> Result<()> {
-        unimplemented!()
+        panic!("unexpected call to send_sigcont in test")
     }
     fn re_run_command_in_terminal(
         &self,
@@ -83,10 +83,10 @@ impl TerminalProcesses for CapturingOs {
         _: RunCommand,
         _: Box<dyn Fn(PaneId, Option<i32>, RunCommand) + Send>,
     ) -> Result<(Box<dyn AsyncReader>, Option<ProcessId>)> {
-        unimplemented!()
+        panic!("unexpected call to re_run_command_in_terminal in test")
     }
     fn clear_terminal_id(&self, _: TerminalId) -> Result<()> {
-        unimplemented!()
+        panic!("unexpected call to clear_terminal_id in test")
     }
 }
 
@@ -133,7 +133,7 @@ impl ClientTransport for CapturingOs {
         _: ClientId,
         _: LocalSocketStream,
     ) -> Result<IpcReceiverWithContext<ClientToServerMsg>> {
-        unimplemented!()
+        panic!("unexpected call to new_client in test")
     }
     fn remove_client(&mut self, client_id: ClientId) -> Result<()> {
         if let Some(observer) = &self.on_remove {
@@ -146,12 +146,12 @@ impl ClientTransport for CapturingOs {
 
 impl ServerEnvironment for CapturingOs {
     fn load_palette(&self) -> Palette {
-        unimplemented!()
+        panic!("unexpected call to load_palette in test")
     }
     fn get_cwd(&self, _: ProcessId) -> Option<PathBuf> {
-        unimplemented!()
+        panic!("unexpected call to get_cwd in test")
     }
     fn write_to_file(&mut self, _: String, _: Option<String>) -> Result<()> {
-        unimplemented!()
+        panic!("unexpected call to write_to_file in test")
     }
 }

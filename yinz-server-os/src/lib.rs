@@ -1,3 +1,4 @@
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
 //! The yinz server's operating-system backend.
 //!
 //! [`ServerOsInputOutput`] implements `yinz_bus::os_input_output::ServerOsApi` over real ptys,

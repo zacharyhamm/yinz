@@ -835,18 +835,23 @@ fn attaching_to_the_current_session_reports_an_error() {
     let dir = tempfile::tempdir().unwrap();
     let _supervisor = Supervisor::new(dir.path(), "old", 7);
     let session = Session::new(dir.path(), "old");
-    let output = command(dir.path())
-        .args(["attach", "old"])
-        .output()
-        .unwrap();
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert_eq!(output.status.code(), Some(1), "{output:?}");
-    assert!(
-        stderr.contains("does not support nesting a session in itself"),
-        "{stderr}"
-    );
-    assert!(!stderr.contains("panicked"), "{stderr}");
-    assert!(session.messages.try_recv().is_err());
+    let layout = dir.path().join("recursive.kdl");
+    std::fs::write(&layout, "session_name \"old\"\nlayout { pane; }").unwrap();
+    // Inside a pane, --layout alone opens a tab. This flag starts a session.
+    for args in [
+        ["attach", "old"],
+        ["--new-session-with-layout", layout.to_str().unwrap()],
+    ] {
+        let output = command(dir.path()).args(args).output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{args:?}: {output:?}");
+        assert!(
+            stderr.contains("does not support nesting a session in itself"),
+            "{stderr}"
+        );
+        assert!(!stderr.contains("panicked"), "{stderr}");
+        assert!(session.messages.try_recv().is_err());
+    }
 }
 
 #[test]

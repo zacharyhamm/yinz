@@ -36,3 +36,31 @@ fn a_screen_smaller_than_the_insets_empties_the_viewport() {
         );
     }
 }
+
+#[hegel::test]
+fn resizing_any_viewport_keeps_both_axes_within_the_new_display(tc: hegel::TestCase) {
+    use super::{Size, Viewport};
+    use hegel::generators;
+    let arbitrary = || tc.draw(generators::integers::<usize>());
+    let size = || Size {
+        rows: arbitrary(),
+        cols: arbitrary(),
+    };
+    let old = size();
+    let new = size();
+    let before = Viewport {
+        x: arbitrary(),
+        y: arbitrary(),
+        rows: arbitrary(),
+        cols: arbitrary(),
+    };
+    let after = before.resized(old, new);
+    for (origin, extent, limit) in [
+        (after.x, after.cols, new.cols),
+        (after.y, after.rows, new.rows),
+    ] {
+        assert!(origin.checked_add(extent).is_some_and(|edge| edge <= limit));
+    }
+    assert_eq!(after.resized(new, new), after);
+    assert_eq!(Viewport::from(old).resized(old, new), Viewport::from(new));
+}

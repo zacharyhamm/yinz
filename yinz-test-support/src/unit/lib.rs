@@ -6,12 +6,30 @@ const PATIENT: Duration = Duration::from_secs(30);
 #[test]
 fn reexec_isolates_environment() {
     let original = std::env::var_os("YINZ_ISOLATION_SENTINEL");
-    if reexec_test() {
+    if reexec_test_with(|child| {
+        child.env("YINZ_ISOLATION_SENTINEL", "child-only");
+    }) {
         assert_eq!(std::env::var_os("YINZ_ISOLATION_SENTINEL"), original);
         return;
     }
-    // FIXME: Audit that the environment access only happens in single-threaded code.
-    unsafe { std::env::set_var("YINZ_ISOLATION_SENTINEL", "child-only") };
+    assert_eq!(
+        std::env::var("YINZ_ISOLATION_SENTINEL").unwrap(),
+        "child-only"
+    );
+}
+
+#[test]
+fn the_python_fixture_still_runs_after_path_is_cleared() {
+    let interpreter = python_executable();
+    assert!(Path::new(&interpreter).is_absolute(), "{interpreter}");
+    let output = Command::new(interpreter)
+        .env_clear()
+        .env("PATH", "")
+        .args(["-c", "print('ready')"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"ready\n");
 }
 
 #[test]
@@ -144,16 +162,62 @@ fn linked_executables_share_the_file_and_survive_removal_of_another_name() {
     std::fs::create_dir(&dir).unwrap();
     let [source, first, second] = ["source", "first", "second"].map(|name| dir.join(name));
     crate::write_script(&source, "#!/bin/sh\nexit 0\n");
+    let supports_links = std::fs::hard_link(&source, dir.join("probe")).is_ok();
     crate::link_executable(&source, &first);
     crate::link_executable(&source, &second);
-    let inode = |path: &std::path::Path| path.metadata().unwrap().ino();
-    assert_eq!(inode(&source), inode(&first));
+    if supports_links {
+        let inode = |path: &std::path::Path| path.metadata().unwrap().ino();
+        assert_eq!(inode(&source), inode(&first));
+    }
     std::fs::remove_file(&first).unwrap();
     assert!(std::process::Command::new(&second)
         .status()
         .unwrap()
         .success());
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_held_build_stops_when_its_fixture_is_removed() {
+    let dir = std::env::temp_dir().join(format!("yz-held-build-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    write_manifest_build(&dir, "wait_for_file release");
+    let script = dir.join("make");
+    // Hold the executable under a different name to model teardown before
+    // the child gets to check for the marker, without racing the scheduler.
+    let held = dir.join("held");
+    std::fs::rename(script, &held).unwrap();
+    let run = || Command::new(&held).current_dir(&dir).status().unwrap();
+    assert_eq!(run().code(), Some(125));
+    std::fs::write(dir.join("release"), "").unwrap();
+    assert!(run().success());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(feature = "synced-fixture")]
+#[test]
+fn owned_synced_fixture_uses_the_selected_parent_and_cleans_up() {
+    // Exercise the choice even on a host where the runner falls back to TMPDIR.
+    let supplied = tempfile::tempdir().unwrap();
+    if reexec_test_with(|child| {
+        child.env(MEMORY_DIR_ENV_VAR, supplied.path());
+    }) {
+        return;
+    }
+    let parent = PathBuf::from(std::env::var_os(MEMORY_DIR_ENV_VAR).unwrap())
+        .canonicalize()
+        .unwrap();
+    assert_ne!(parent, std::env::temp_dir().canonicalize().unwrap());
+    for dir in [
+        SyncedFixture::new().unwrap(),
+        SyncedFixture::with_prefix("checkpoint-").unwrap(),
+    ] {
+        let path = dir.path().canonicalize().unwrap();
+        assert_eq!(path.parent(), Some(parent.as_path()));
+        std::fs::write(path.join("record"), "pending").unwrap();
+        drop(dir);
+        assert!(!path.exists());
+    }
 }
 
 #[test]

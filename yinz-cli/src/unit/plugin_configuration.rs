@@ -34,12 +34,7 @@ fn parse(command: &[&str], flags: &[&str]) -> Result<CliArgs, clap::Error> {
     if command == ["plugin"] || command == ["p"] {
         args.extend(["--".into(), "file:/tmp/reader/plugin.kdl".into()]);
     }
-    std::thread::Builder::new()
-        .stack_size(32 * 1024 * 1024)
-        .spawn(move || CliArgs::try_parse_from(args))
-        .unwrap()
-        .join()
-        .unwrap()
+    crate::with_cli_stack(move || CliArgs::try_parse_from(args))
 }
 
 fn action(parsed: CliArgs) -> CliAction {
@@ -185,6 +180,33 @@ fn invalid_json_and_conflicting_options_are_rejected() {
             ),
             json!({"a":"last"})
         );
+    }
+}
+
+#[test]
+fn plugin_aliases_inherit_the_callers_directory_only_as_a_default() {
+    // New panes take their default from the CLI. Focusing a plugin leaves it
+    // to the session, which can consult the focused pane on the target host.
+    for (command, default) in [
+        (
+            &["action", "new-pane", "--plugin", "reader-alias"][..],
+            Some("/tmp"),
+        ),
+        (&["action", "launch-or-focus-plugin", "reader-alias"], None),
+    ] {
+        for (config, expected) in [
+            ("{}", default),
+            (r#"{"caller_cwd":"/repo"}"#, Some("/repo")),
+        ] {
+            let parsed = parse(command, &["--configuration-json", config]).unwrap();
+            let converted = convert(action(parsed)).unwrap();
+            let actual = runtime_configuration(converted.into_iter().next().unwrap());
+            assert_eq!(
+                actual.get("caller_cwd").map(String::as_str),
+                expected,
+                "{command:?}"
+            );
+        }
     }
 }
 

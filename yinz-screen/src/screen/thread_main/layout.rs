@@ -115,12 +115,7 @@ pub(super) fn layout_spawn_failed(
         return Ok(());
     }
     screen.recover_pending_tab(tab_id, None).non_fatal();
-    screen.replay_events_waiting_for_layout(&mut state.pending);
-    if !screen.has_pending_tabs() {
-        screen
-            .apply_deferred_tab_switches(&mut state.pending.tab_switches)
-            .non_fatal();
-    }
+    screen.resume_after_cancelled_layout(&mut state.pending);
     screen.render()?;
     Ok(())
 }

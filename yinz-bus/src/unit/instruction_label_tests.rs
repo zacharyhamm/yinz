@@ -70,6 +70,12 @@ fn every_bus_enum_labels_an_instruction_with_its_variant_name() {
     );
     assert_eq!(label(&PtyWriteInstruction::Exit), "Exit");
     assert_eq!(label(&BackgroundJob::Exit), "Exit");
+    // A render used to be reported as a plugin list update.
+    assert_eq!(label(&BackgroundJob::RenderToClients), "RenderToClients");
+    assert_eq!(
+        label(&BackgroundJob::ReportPluginList(Default::default())),
+        "ReportPluginList"
+    );
 }
 
 #[test]

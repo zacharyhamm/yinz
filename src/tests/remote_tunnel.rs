@@ -133,6 +133,25 @@ struct Process {
     stderr: Watched<Output>,
 }
 
+fn write_helper_input(stdin: &mut ChildStdin, input: &str) {
+    // A helper that rejects an oversized identity can exit before the write
+    // finishes. Its exit code and output still have to pass the caller's checks.
+    if let Err(error) = stdin.write_all(input.as_bytes()) {
+        assert_eq!(error.kind(), ErrorKind::BrokenPipe, "{error}");
+    }
+}
+
+#[test]
+fn reporting_an_early_exit_does_not_depend_on_pipe_capacity() {
+    let mut child = Command::new("/usr/bin/true")
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    assert!(child.wait().unwrap().success());
+    write_helper_input(&mut stdin, "unread input");
+}
+
 impl Process {
     /// Starts `command` and writes `input`. Its stdin stays open.
     fn start(command: &mut Command, input: &str) -> Self {
@@ -143,11 +162,7 @@ impl Process {
             .spawn()
             .unwrap();
         let mut stdin = child.stdin.take().unwrap();
-        // A process that rejects its input may exit before it has read all of it, for instance an
-        // identity that is too long. The test then judges its exit code and output.
-        if let Err(error) = stdin.write_all(input.as_bytes()) {
-            assert_eq!(error.kind(), ErrorKind::BrokenPipe, "{error}");
-        }
+        write_helper_input(&mut stdin, input);
         Self {
             stdin: Some(stdin),
             stdout: collect(child.stdout.take().unwrap()),
@@ -367,11 +382,9 @@ fn a_relay_that_closes_ends_the_helper_with_the_reason_on_stderr() {
 #[test]
 fn an_unreachable_port_fails_without_becoming_ready() {
     let fixture = Fixture::new();
-    // Closed again at once, so nothing listens there.
-    let address = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
-        .unwrap()
-        .local_addr()
-        .unwrap();
+    // A closed port can be reused by a concurrent relay during the handshake.
+    let silent = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let address = silent.local_addr().unwrap();
     let identity = Identity::generate().unwrap();
     let process = Process::start(
         &mut helper(
@@ -384,6 +397,9 @@ fn an_unreachable_port_fails_without_becoming_ready() {
     let (code, stdout, stderr) = process.finish();
     assert_eq!(code, Some(1), "{stderr}");
     assert_eq!(stdout, ["unreachable"]);
+    // A datagram must have reached the socket we kept silent.
+    silent.set_nonblocking(true).unwrap();
+    assert!(silent.recv(&mut [0; 2048]).unwrap() > 0);
     assert!(
         stderr.starts_with(&format!("Error: The relay at {address} did not answer")),
         "{stderr}"

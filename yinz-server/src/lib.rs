@@ -1,3 +1,5 @@
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
+
 #[cfg(target_os = "windows")]
 compile_error!("Yinz does not support Windows");
 
@@ -1168,7 +1170,7 @@ fn dispatch_command_palette(
 
 fn handoff_session_switch(
     client_id: ClientId,
-    connect_to_session: yinz_types::data::SessionConnection,
+    mut connect_to_session: yinz_types::data::SessionConnection,
     os_input: &mut Box<dyn ServerOsApi>,
     session_state: &Arc<RwLock<SessionState>>,
     session_data: &Arc<RwLock<Option<SessionMetaData>>>,
@@ -1181,11 +1183,35 @@ fn handoff_session_switch(
         if !state.attachments.owns_attachment(client_id) {
             return Ok(false);
         }
+        // A handoff to the session we already own would detach the caller.
+        // Use the live name, including any rename since the client attached.
+        if connect_to_session.name.as_ref() == Some(&state.attachments.current()) {
+            log::error!("Cannot attach to same session");
+            return Ok(false);
+        }
         state
             .update_client_assets
             .get(&client_id)
             .is_some_and(|assets| assets.retains_source_on_switch)
     };
+    let layout_dir = with_session(session_data, |session| {
+        let configured = session
+            .session_configuration
+            .get_client_configuration(&client_id)
+            .options
+            .layout_dir;
+        session.senders.context().ok().and_then(|context| {
+            context
+                .paths
+                .config()
+                .layout_dir_or_default(configured, session.config_dir.clone())
+        })
+    })?
+    .flatten();
+    if let Some(layout_dir) = layout_dir {
+        connect_to_session.apply_layout_dir(&layout_dir);
+    }
+
     let delivered = send_to_client!(
         client_id,
         *os_input,
@@ -2866,56 +2892,27 @@ fn run_server(
                         );
                     }
                 },
-                ServerInstruction::UnblockCliPipeInput(pipe_name) => {
-                    let pipe = session_state
-                        .read()
-                        .to_anyhow()
-                        .context("access server session state")?
-                        .get_pipe(&pipe_name);
-                    if let Some(client_id) = pipe {
-                        send_to_client!(
-                            client_id,
-                            os_input,
-                            ServerToClientMsg::UnblockCliPipeInput { pipe_name },
-                            session_state,
-                            session_data
-                        );
-                    }
-                },
-                ServerInstruction::CliPipeOutput(pipe_name, output) => {
-                    // Association is queued before dispatching the pipe to the plugin. An unknown
-                    // pipe has disconnected; broadcasting its late output can corrupt a probe's reply.
-                    let pipe = session_state
-                        .read()
-                        .to_anyhow()
-                        .context("access server session state")?
-                        .get_pipe(&pipe_name);
-                    if let Some(client_id) = pipe {
-                        send_to_client!(
-                            client_id,
-                            os_input,
-                            cli_pipe_reply(pipe_name, output),
-                            session_state,
-                            session_data
-                        );
-                    }
-                },
-                ServerInstruction::CliPipeError(pipe_name, error) => {
-                    let pipe = session_state
-                        .read()
-                        .to_anyhow()
-                        .context("access server session state")?
-                        .get_pipe(&pipe_name);
-                    if let Some(client_id) = pipe {
-                        send_to_client!(
-                            client_id,
-                            os_input,
-                            ServerToClientMsg::LogError { lines: vec![error] },
-                            session_state,
-                            session_data
-                        );
-                    }
-                },
+                ServerInstruction::UnblockCliPipeInput(pipe_name) => send_to_cli_pipe(
+                    pipe_name,
+                    |pipe_name| ServerToClientMsg::UnblockCliPipeInput { pipe_name },
+                    &mut os_input,
+                    &session_state,
+                    &session_data,
+                )?,
+                ServerInstruction::CliPipeOutput(pipe_name, output) => send_to_cli_pipe(
+                    pipe_name,
+                    |pipe_name| cli_pipe_reply(pipe_name, output),
+                    &mut os_input,
+                    &session_state,
+                    &session_data,
+                )?,
+                ServerInstruction::CliPipeError(pipe_name, error) => send_to_cli_pipe(
+                    pipe_name,
+                    |_| ServerToClientMsg::LogError { lines: vec![error] },
+                    &mut os_input,
+                    &session_state,
+                    &session_data,
+                )?,
                 ServerInstruction::EventUpdateToClient(client_id, event_type, event_json) => {
                     send_to_client!(
                         client_id,
@@ -3606,42 +3603,19 @@ fn run_server(
                     }
                 },
                 ServerInstruction::SwitchSession(
-                    mut connect_to_session,
+                    connect_to_session,
                     client_id,
                     mut completion_tx,
                 ) => {
-                    let current_session_name = session_identity.current();
-                    if connect_to_session.name.as_ref() == Some(&current_session_name) {
-                        log::error!("Cannot attach to same session");
-                    } else {
-                        let layout_dir = with_session(&session_data, |session| {
-                            let configured = session
-                                .session_configuration
-                                .get_client_configuration(&client_id)
-                                .options
-                                .layout_dir;
-                            session.senders.context().ok().and_then(|context| {
-                                context
-                                    .paths
-                                    .config()
-                                    .layout_dir_or_default(configured, session.config_dir.clone())
-                            })
-                        })?
-                        .flatten();
-                        if let Some(layout_dir) = layout_dir {
-                            connect_to_session.apply_layout_dir(&layout_dir);
-                        }
-
-                        let retained = handoff_session_switch(
-                            client_id,
-                            connect_to_session,
-                            &mut os_input,
-                            &session_state,
-                            &session_data,
-                        )?;
-                        if let Some(completion) = &mut completion_tx {
-                            completion.switch_source_retained = retained;
-                        }
+                    let retained = handoff_session_switch(
+                        client_id,
+                        connect_to_session,
+                        &mut os_input,
+                        &session_state,
+                        &session_data,
+                    )?;
+                    if let Some(completion) = &mut completion_tx {
+                        completion.switch_source_retained = retained;
                     }
                 },
                 ServerInstruction::AssociatePipeWithClient { pipe_id, client_id } => {
@@ -4786,7 +4760,7 @@ fn session_config_dirs(
             search: search.clone(),
         },
     }
-    .opened_with(cli_assets.command_line_options.clone())
+    .opened_with(cli_assets.command_line_options.as_deref().cloned())
 }
 
 /// Create the comment-only bootstrap config ([`FIRST_RUN_CONFIG`]) if `config.kdl` does not
@@ -4890,6 +4864,34 @@ fn setup_wizard_floating_pane() -> FloatingPaneLayout {
         None,
     ))));
     setup_wizard_pane
+}
+
+/// A pipe is associated before it reaches the plugin. Discard late replies after
+/// disconnect. Broadcasting them would corrupt another caller's reply.
+fn send_to_cli_pipe(
+    pipe_name: String,
+    reply: impl FnOnce(String) -> ServerToClientMsg,
+    mut os_input: &mut Box<dyn ServerOsApi>,
+    session_state: &Arc<RwLock<SessionState>>,
+    session_data: &Arc<RwLock<Option<SessionMetaData>>>,
+) -> Result<()> {
+    // Failed delivery removes the client under the write lock. Finish the
+    // lookup in a separate statement so the read lock is gone before sending.
+    let owner = session_state
+        .read()
+        .to_anyhow()
+        .context("look up the CLI pipe owner")?
+        .get_pipe(&pipe_name);
+    if let Some(client_id) = owner {
+        send_to_client!(
+            client_id,
+            os_input,
+            reply(pipe_name),
+            session_state,
+            session_data
+        );
+    }
+    Ok(())
 }
 
 /// What the CLI waiting on `pipe_name` is sent for a plugin's `output` to it: the output, or an

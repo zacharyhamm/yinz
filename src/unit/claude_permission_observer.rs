@@ -172,11 +172,12 @@ fn claude_observer_permission_starts_without_transcript_and_retries_failed_relea
                 .then_some(())
         },
     );
+    const PERMISSION_LATENCY: Duration = Duration::from_secs(1);
     let began = Instant::now();
     publish("waiting", "permission prompt", updated + 1);
     reports.wait_until(
         "pre-notification permission report",
-        Duration::from_secs(1),
+        PERMISSION_LATENCY,
         |reports| {
             reports
                 .iter()
@@ -188,7 +189,7 @@ fn claude_observer_permission_starts_without_transcript_and_retries_failed_relea
                 .then_some(())
         },
     );
-    assert!(began.elapsed() < Duration::from_secs(1));
+    assert!(began.elapsed() < PERMISSION_LATENCY);
     publish("busy", "", updated + 2);
     reports.wait_until(
         "release retried without another native hook",

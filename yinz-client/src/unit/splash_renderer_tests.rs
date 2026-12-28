@@ -375,7 +375,12 @@ fn representative_frames_have_stable_silhouettes_and_theme_contrast() {
             previous_row = row;
         }
     }
-    insta::assert_snapshot!(frames);
+    // Avoid splash/../unit in the snapshot path when CI isolates pending files.
+    insta::with_settings!({
+        snapshot_path => concat!(env!("CARGO_MANIFEST_DIR"), "/src/unit/snapshots"),
+    }, {
+        insta::assert_snapshot!(frames);
+    });
     assert_eq!(
         dark.frame(Duration::ZERO),
         dark.frame(Duration::from_millis(1000))

@@ -380,12 +380,12 @@ pub fn assert_session(paths: &RuntimePaths, name: &str) {
         Ok(SessionProbe::Denied) => eprintln!("{}", denied_session_message(name)),
         Ok(SessionProbe::Absent) => {
             println!("No session named {:?} found.", name);
-            if let Some(sugg) = get_sessions(paths)
-                .unwrap()
-                .iter()
-                .map(|s| s.0.clone())
-                .collect::<Vec<_>>()
-                .suggest(name)
+            if let Ok(sessions) = get_sessions(paths)
+                && let Some(sugg) = sessions
+                    .into_iter()
+                    .map(|(name, _)| name)
+                    .collect::<Vec<_>>()
+                    .suggest(name)
             {
                 println!("  help: Did you mean `{}`?", sugg);
             }

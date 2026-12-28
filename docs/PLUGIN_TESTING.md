@@ -36,14 +36,15 @@ cargo x test -- -p yinz --features builtin-sdk-fixture --test portable_cli -E 't
 ### Builtin web app
 
 Test publication, routing, static assets and terminal replay separately.
-The Node tests need no packages. Ignored pane tests use Node and vendored xterm.
+The default gate runs the frontend tests and the pane tests with vendored
+xterm. Both need Node.js 20 or newer and no additional packages.
 
 ```sh
 cargo x test -- -p yinz-builtins --features web-render --no-tests fail -E 'test(/web/)'
 cargo x test -p yinz-plugin-host -E 'test(web_routes)' --no-tests fail
 cargo x test -p yinz --bin yinz -E 'test(web_tests::)' --no-tests fail
 node --test yinz-builtins/src/unit/web/*.test.mjs
-cargo x test -p yinz-panes --run-ignored only -E 'test(replays_cells_and_cursor_in_xterm)' --no-tests fail
+cargo x test -p yinz-panes -E 'test(replays_cells_and_cursor_in_xterm)' --no-tests fail
 ```
 
 The [HTTP tests](../yinz-integration-tests/tests/unit/web.rs) use the real

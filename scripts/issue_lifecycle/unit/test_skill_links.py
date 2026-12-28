@@ -180,6 +180,7 @@ class GuardPredicateTests(unittest.TestCase):
             "drive {revisionApproval: {request}} binds the current handoff.",
             "Omit `--handoff` when cleaning up; the launcher uses the current offer.",
             "Omit `--handoff` for approve and closeout alike.",
+            "Omit `--handoff` for resume-closeout.",
         ]:
             self.assertTrue(omits_handoff(sentence), sentence)
         for sentence in [

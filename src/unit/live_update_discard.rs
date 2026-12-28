@@ -7,7 +7,7 @@ const OTHER_HOST: &str = "5f2f7a3c-7e0b-4c0f-9f0a-1c8d1f0b7a01";
 const THIS_HOST: &str = "5f2f7a3c-7e0b-4c0f-9f0a-1c8d1f0b7a02";
 
 struct Installed {
-    _directory: tempfile::TempDir,
+    _directory: yinz_test_support::SyncedFixture,
     release: PathBuf,
     binary: PathBuf,
     data: PathBuf,
@@ -15,7 +15,7 @@ struct Installed {
 
 impl Installed {
     fn new() -> Self {
-        let directory = tempfile::tempdir_in(yinz_test_support::synced_fixture_parent()).unwrap();
+        let directory = yinz_test_support::SyncedFixture::new().unwrap();
         let release = directory.path().join("release");
         let data = directory.path().join("data");
         for root in [&release, &data] {

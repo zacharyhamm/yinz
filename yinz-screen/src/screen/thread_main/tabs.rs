@@ -6,7 +6,6 @@ use yinz_bus::route::NotificationEnd;
 use yinz_bus::screen::{InitialTab, InitialTabOrigin};
 use yinz_bus::ClientId;
 use yinz_bus::PaneId;
-use yinz_types::geometry::Direction;
 use yinz_types::input::command::TerminalAction;
 use yinz_types::input::layout::RunPluginOrAlias;
 use yinz_types::input::layout::SwapFloatingLayout;
@@ -158,7 +157,7 @@ pub(super) fn go_to_tab(
             if let Some(client_id) = client_id
                 && let Some(tab_id) = screen.get_tab_id_at_position(tab_index.position())
             {
-                state.pending.tab_switches.insert((tab_id, client_id));
+                state.pending.tab_switches.request(tab_id, client_id);
             }
         },
     }
@@ -203,52 +202,6 @@ pub(super) fn update_tab_name(
             .context("failed to update the tab name")
             .non_fatal();
         screen.render()?;
-    }
-    Ok(())
-}
-
-pub(super) fn move_tab_left(
-    state: &mut EventLoopState,
-    screen: &mut Screen,
-    client_id: ClientId,
-    completion_tx: Option<NotificationEnd>,
-) -> Result<()> {
-    if !screen.has_pending_tabs() {
-        screen.move_active_tab_to_left(client_id)?;
-        screen.render()?;
-    } else {
-        // Defer execution, forward completion_tx
-        state
-            .pending
-            .waiting_for_tab
-            .push(ScreenInstruction::MoveTab {
-                tab: TabTarget::Focused(client_id),
-                direction: Direction::Left,
-                completion: completion_tx,
-            });
-    }
-    Ok(())
-}
-
-pub(super) fn move_tab_right(
-    state: &mut EventLoopState,
-    screen: &mut Screen,
-    client_id: ClientId,
-    completion_tx: Option<NotificationEnd>,
-) -> Result<()> {
-    if !screen.has_pending_tabs() {
-        screen.move_active_tab_to_right(client_id)?;
-        screen.render()?;
-    } else {
-        // Defer execution, forward completion_tx
-        state
-            .pending
-            .waiting_for_tab
-            .push(ScreenInstruction::MoveTab {
-                tab: TabTarget::Focused(client_id),
-                direction: Direction::Right,
-                completion: completion_tx,
-            });
     }
     Ok(())
 }
@@ -373,18 +326,12 @@ pub(super) fn set_tab_projects(
 }
 
 pub(super) fn close_tab_with_id(
-    state: &mut EventLoopState,
     screen: &mut Screen,
     tab_id: TabId,
     completion: &mut Option<NotificationEnd>,
 ) -> Result<()> {
     if screen.get_tab_by_id(tab_id).is_some_and(Tab::is_pending) {
         screen.close_tab_by_id(tab_id).non_fatal();
-        if !screen.has_pending_tabs() {
-            screen
-                .apply_deferred_tab_switches(&mut state.pending.tab_switches)
-                .non_fatal();
-        }
     } else if screen.get_tab_by_id(tab_id).is_some() {
         screen
             .request_close_tab(tab_id, None, completion)
@@ -607,30 +554,5 @@ pub(super) fn toggle_floating_panes_with_tab_id(
     }
     screen.log_and_report_session_state()?;
     screen.render()?;
-    Ok(())
-}
-
-pub(super) fn move_tab_with_tab_id(
-    state: &mut EventLoopState,
-    screen: &mut Screen,
-    tab_id: TabId,
-    direction: Direction,
-    mut completion_tx: Option<NotificationEnd>,
-) -> Result<()> {
-    if screen.get_tab_by_id(tab_id).is_none() {
-        Screen::report_tab_not_found(tab_id, &mut completion_tx);
-    } else if !screen.has_pending_tabs() {
-        screen.move_tab_by_id(tab_id, direction)?;
-        screen.render()?;
-    } else {
-        state
-            .pending
-            .waiting_for_tab
-            .push(ScreenInstruction::MoveTab {
-                tab: TabTarget::Id(tab_id),
-                direction,
-                completion: completion_tx,
-            });
-    }
     Ok(())
 }

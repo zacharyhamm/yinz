@@ -1971,6 +1971,15 @@ if sys.argv[4:6] == ["item", "add"]:
             self.assertEqual(bootstrap.read(completion)["status"], "pending")
             self.assertFalse(bootstrap.read(self.agenda)["item"]["completed"])
 
+    @contextmanager
+    def unrelated_child(self):
+        # A caller can already own children such as a multiprocessing resource
+        # tracker. A pipe keeps this one alive until the caller closes it.
+        with subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"],
+                              stdin=subprocess.PIPE) as child:
+            yield
+            self.assertIsNone(child.poll(), "the transaction stopped a pre-existing child")
+
     def test_scoped_bootstrap_exact_ref_and_existing_hooks(self):
         with self.bootstrap_fixture() as (guard, request, worktree):
             hooks = self.root / "effective-hooks"
@@ -1989,7 +1998,8 @@ if sys.argv[4:6] == ["item", "add"]:
             post.chmod(0o755)
             base = self.git(self.repo, "rev-parse", "HEAD")
             guard.reserve(request)
-            receipt = guard.integrate(request)
+            with self.unrelated_child():
+                receipt = guard.integrate(request)
             candidate = self.git(worktree, "rev-parse", "HEAD")
             self.assertNotEqual(candidate, request["expectedHead"])
             self.assertEqual(self.git(self.repo, "rev-parse", "HEAD"), candidate)
@@ -2035,7 +2045,8 @@ if sys.argv[4:6] == ["item", "add"]:
         with self.bootstrap_fixture() as (guard, request, worktree):
             pre_bootstrap = self.root / "legacy-helper"
             pre_bootstrap.mkdir()
-            revision = "1f188e4f0fa0c84e54bc7cfcd1c165c3c3490ebe"
+            # Parent of the first scoped bootstrap in the published history.
+            revision = "1dded1954964150287677f83e10b8d6781bcb579"
             for name in ("git_ops.py", "config.py", "workspace.py"):
                 contents = subprocess.check_output(
                     ["git", "-C", str(RUNNER.parents[2]), "show", f"{revision}:scripts/issue_lifecycle/{name}"],
@@ -2173,8 +2184,12 @@ if sys.argv[4:6] == ["item", "add"]:
                               "expectedBranch": "linked",
                               "argv": ["sh", "-c", '"$@" & wait', "sh", sys.executable,
                                        "-c", child_code, str(marker)]})
-                        self.wait_for("independent original-check descendant",
-                                      lambda: marker.exists() and marker.stat().st_size)
+                        def started():
+                            if select.select([waiter.stdout], [], [], 0)[0]:
+                                self.fail(f"Check ended before starting the descendant: {waiter.stdout.readline()!r}")
+                            return marker.exists() and marker.stat().st_size
+
+                        self.wait_for("independent original-check descendant", started)
                         with lock.open("a") as contender:
                             with self.assertRaises(BlockingIOError):
                                 fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -2199,6 +2214,24 @@ if sys.argv[4:6] == ["item", "add"]:
             with self.assertRaisesRegex(git_ops.LifecycleError, "replacement refs"):
                 guard.reserve(request)
             self.assertEqual(guard.status()["status"], "unreserved")
+
+    def test_scoped_bootstrap_rejects_another_device_before_reserving(self):
+        with self.bootstrap_fixture() as (guard, request, worktree):
+            stat = Path.stat
+            device = self.repo.stat().st_dev
+
+            def other_device(path, *args, **kwargs):
+                result = stat(path, *args, **kwargs)
+                if path == guard.common / "objects":
+                    return mock.Mock(wraps=result, st_dev=device + 1)
+                return result
+
+            with mock.patch.object(Path, "stat", other_device):
+                with self.assertRaisesRegex(git_ops.LifecycleError, "share one device"):
+                    guard.reserve(request)
+            self.assertEqual(guard.status()["status"], "unreserved")
+            with self.assertRaisesRegex(git_ops.LifecycleError, "filesystem changed"):
+                bootstrap.sync_git(self.repo, device + 1)
 
     def test_scoped_bootstrap_requires_git_durability(self):
         with self.bootstrap_fixture() as (guard, request, worktree):
@@ -2242,7 +2275,7 @@ if sys.argv[4:6] == ["item", "add"]:
                 if marker.exists() and marker.stat().st_size:
                     raise git_ops.Cancelled("active prepared hook reached")
 
-            with mock.patch.object(git_ops, "check_cancelled", side_effect=cancel):
+            with self.unrelated_child(), mock.patch.object(git_ops, "check_cancelled", side_effect=cancel):
                 with self.assertRaisesRegex(git_ops.LifecycleError, "active prepared hook reached"):
                     guard.integrate(request)
             self.assertFalse(Path(f"/proc/{marker.read_text()}").exists())

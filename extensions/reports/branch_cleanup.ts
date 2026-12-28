@@ -1,5 +1,5 @@
 /** Worktrees and branches the cleanup kept, and the work that kept them. @module */
-import { z } from "npm:zod@4.3.6";
+import { z } from "npm:zod@4.6.7";
 import { Entry, Result } from "../models/branch_cleanup.ts";
 
 type Entry = z.infer<typeof Entry>;

@@ -44,6 +44,13 @@ enum LayoutAdmission {
     },
 }
 
+/// Following a client moves its focus on success. A specified pane stays in place.
+#[derive(Clone, Copy, Debug)]
+enum SplitTarget {
+    Client(ClientId),
+    Pane(PaneId),
+}
+
 impl Tab {
     pub(super) fn normalize_invoked_with_for_default_shell(
         &self,
@@ -1450,64 +1457,17 @@ impl Tab {
         completion_tx: Option<NotificationEnd>,
         borderless: Option<bool>,
     ) -> Result<()> {
-        let err_context =
-            || format!("failed to split pane {pid:?} horizontally for client {client_id}");
-        if self.floating_panes.panes_are_visible() {
-            return Ok(());
-        }
-        self.close_down_to_max_terminals()
-            .with_context(err_context)?;
-        if self.tiled_panes.fullscreen_is_active() {
-            self.unset_fullscreen();
-        }
-        self.dissolve_stack_lists_for_classic_mutation();
-        if self.tiled_panes.can_split_pane_horizontally(client_id) {
-            if let PaneId::Terminal(term_pid) = pid {
-                let next_terminal_position = self.get_next_terminal_position();
-                let mut new_terminal = TerminalPane::new(
-                    term_pid,
-                    PaneGeom::default(),
-                    /* the initial size is set later */ self.style,
-                    next_terminal_position,
-                    initial_pane_title.clone().unwrap_or_default(),
-                    initial_pane_title,
-                    invoked_with,
-                    completion_tx,
-                    &self.pane_environment(),
-                );
-                if let Some(supported) = self.kitty_host_support {
-                    new_terminal.update_kitty_host_support(supported);
-                }
-                if let Some(supported) = self.sixel_host_support {
-                    new_terminal.update_sixel_host_support(supported);
-                }
-                if let Some(borderless) = borderless {
-                    new_terminal.set_borderless(borderless);
-                }
-                self.tiled_panes
-                    .split_pane_horizontally(pid, Box::new(new_terminal), client_id);
-                self.set_should_clear_display_before_rendering();
-                self.tiled_panes.focus_pane(pid, client_id);
-                self.swap_layouts.set_is_tiled_damaged();
-            }
-        } else {
-            log::error!("No room to split pane horizontally");
-            if let Some(active_pane_id) = self.tiled_panes.get_active_pane_id(client_id) {
-                self.senders
-                    .send_to_background_jobs(BackgroundJob::DisplayPaneError(
-                        None,
-                        vec![active_pane_id],
-                        "CAN'T SPLIT!".into(),
-                    ))
-                    .with_context(err_context)?;
-            }
-            self.senders
-                .send_to_pty(PtyInstruction::ClosePane(pid, completion_tx))
-                .with_context(err_context)?;
-            return Ok(());
-        }
-        Ok(())
+        self.split_terminal(
+            pid,
+            initial_pane_title,
+            invoked_with,
+            SplitTarget::Client(client_id),
+            SplitDirection::Horizontal,
+            completion_tx,
+            borderless,
+        )
     }
+
     pub fn vertical_split(
         &mut self,
         pid: PaneId,
@@ -1517,63 +1477,15 @@ impl Tab {
         completion_tx: Option<NotificationEnd>,
         borderless: Option<bool>,
     ) -> Result<()> {
-        let err_context =
-            || format!("failed to split pane {pid:?} vertically for client {client_id}");
-        if self.floating_panes.panes_are_visible() {
-            return Ok(());
-        }
-        self.close_down_to_max_terminals()
-            .with_context(err_context)?;
-        if self.tiled_panes.fullscreen_is_active() {
-            self.unset_fullscreen();
-        }
-        self.dissolve_stack_lists_for_classic_mutation();
-        if self.tiled_panes.can_split_pane_vertically(client_id) {
-            if let PaneId::Terminal(term_pid) = pid {
-                let next_terminal_position = self.get_next_terminal_position();
-                let mut new_terminal = TerminalPane::new(
-                    term_pid,
-                    PaneGeom::default(),
-                    /* the initial size is set later */ self.style,
-                    next_terminal_position,
-                    initial_pane_title.clone().unwrap_or_default(),
-                    initial_pane_title,
-                    invoked_with,
-                    completion_tx,
-                    &self.pane_environment(),
-                );
-                if let Some(supported) = self.kitty_host_support {
-                    new_terminal.update_kitty_host_support(supported);
-                }
-                if let Some(supported) = self.sixel_host_support {
-                    new_terminal.update_sixel_host_support(supported);
-                }
-                if let Some(borderless) = borderless {
-                    new_terminal.set_borderless(borderless);
-                }
-                self.tiled_panes
-                    .split_pane_vertically(pid, Box::new(new_terminal), client_id);
-                self.set_should_clear_display_before_rendering();
-                self.tiled_panes.focus_pane(pid, client_id);
-                self.swap_layouts.set_is_tiled_damaged();
-            }
-        } else {
-            log::error!("No room to split pane vertically");
-            if let Some(active_pane_id) = self.tiled_panes.get_active_pane_id(client_id) {
-                self.senders
-                    .send_to_background_jobs(BackgroundJob::DisplayPaneError(
-                        None,
-                        vec![active_pane_id],
-                        "CAN'T SPLIT!".into(),
-                    ))
-                    .with_context(err_context)?;
-            }
-            self.senders
-                .send_to_pty(PtyInstruction::ClosePane(pid, completion_tx))
-                .with_context(err_context)?;
-            return Ok(());
-        }
-        Ok(())
+        self.split_terminal(
+            pid,
+            initial_pane_title,
+            invoked_with,
+            SplitTarget::Client(client_id),
+            SplitDirection::Vertical,
+            completion_tx,
+            borderless,
+        )
     }
 
     pub fn horizontal_split_of_pane_id(
@@ -1585,16 +1497,17 @@ impl Tab {
         completion_tx: Option<NotificationEnd>,
         borderless: Option<bool>,
     ) -> Result<()> {
-        self.split_of_pane_id(
+        self.split_terminal(
             pid,
             initial_pane_title,
             invoked_with,
-            target_pane_id,
+            SplitTarget::Pane(target_pane_id),
             SplitDirection::Horizontal,
             completion_tx,
             borderless,
         )
     }
+
     pub fn vertical_split_of_pane_id(
         &mut self,
         pid: PaneId,
@@ -1604,29 +1517,29 @@ impl Tab {
         completion_tx: Option<NotificationEnd>,
         borderless: Option<bool>,
     ) -> Result<()> {
-        self.split_of_pane_id(
+        self.split_terminal(
             pid,
             initial_pane_title,
             invoked_with,
-            target_pane_id,
+            SplitTarget::Pane(target_pane_id),
             SplitDirection::Vertical,
             completion_tx,
             borderless,
         )
     }
-    fn split_of_pane_id(
+
+    fn split_terminal(
         &mut self,
         pid: PaneId,
         initial_pane_title: Option<String>,
         invoked_with: Option<Run>,
-        target_pane_id: PaneId,
-        split_direction: SplitDirection,
-        completion_tx: Option<NotificationEnd>,
+        target: SplitTarget,
+        direction: SplitDirection,
+        mut completion_tx: Option<NotificationEnd>,
         borderless: Option<bool>,
     ) -> Result<()> {
-        let err_context =
-            || format!("failed to split pane {target_pane_id:?} without changing focus");
-        if self.only_bars_around_free_area() {
+        let err_context = || format!("failed to split {target:?} for {pid:?}");
+        if matches!(target, SplitTarget::Pane(_)) && self.only_bars_around_free_area() {
             // The target floats or is hidden, and the area between the bars is free.
             return self.new_tiled_pane(
                 pid,
@@ -1640,68 +1553,73 @@ impl Tab {
                 borderless,
             );
         }
-        if self.floating_panes.panes_are_visible() {
-            return Ok(());
-        }
-        if !self.tiled_panes.panes_contain(&target_pane_id) {
-            return Ok(());
+        if self.floating_panes.panes_are_visible()
+            || matches!(target, SplitTarget::Pane(id) if !self.tiled_panes.panes_contain(&id))
+        {
+            return self
+                .senders
+                .send_to_pty(PtyInstruction::ClosePane(pid, completion_tx))
+                .with_context(err_context);
         }
         self.close_down_to_max_terminals()
             .with_context(err_context)?;
         if self.tiled_panes.fullscreen_is_active() {
-            self.tiled_panes.unset_fullscreen();
+            match target {
+                SplitTarget::Client(_) => self.unset_fullscreen(),
+                SplitTarget::Pane(_) => self.tiled_panes.unset_fullscreen(),
+            }
         }
         self.dissolve_stack_lists_for_classic_mutation();
-        let can_split = match split_direction {
-            SplitDirection::Horizontal => self
-                .tiled_panes
-                .can_split_pane_id_horizontally(target_pane_id),
-            SplitDirection::Vertical => self
-                .tiled_panes
-                .can_split_pane_id_vertically(target_pane_id),
+        let anchor = match target {
+            SplitTarget::Pane(id) => Some(id),
+            SplitTarget::Client(client) => self.tiled_panes.get_active_pane_id(client),
         };
-        if !can_split {
-            self.senders
-                .send_to_pty(PtyInstruction::ClosePane(pid, completion_tx))
-                .with_context(err_context)?;
-            return Ok(());
+        if let (Some(anchor), PaneId::Terminal(term_pid)) = (anchor, pid) {
+            let environment = self.pane_environment();
+            let position = self.get_next_terminal_position();
+            let inserted = self.tiled_panes.split_pane(anchor, direction, |geom| {
+                let mut pane = TerminalPane::new(
+                    term_pid,
+                    geom,
+                    self.style,
+                    position,
+                    initial_pane_title.clone().unwrap_or_default(),
+                    initial_pane_title,
+                    invoked_with,
+                    completion_tx.take(),
+                    &environment,
+                );
+                if let Some(supported) = self.kitty_host_support {
+                    pane.update_kitty_host_support(supported);
+                }
+                if let Some(supported) = self.sixel_host_support {
+                    pane.update_sixel_host_support(supported);
+                }
+                if let Some(borderless) = borderless {
+                    pane.set_borderless(borderless);
+                }
+                Box::new(pane)
+            });
+            if inserted {
+                self.set_should_clear_display_before_rendering();
+                if let SplitTarget::Client(client) = target {
+                    self.tiled_panes.focus_pane(pid, client);
+                }
+                self.swap_layouts.set_is_tiled_damaged();
+                return Ok(());
+            }
         }
-        if let PaneId::Terminal(term_pid) = pid {
-            let next_terminal_position = self.get_next_terminal_position();
-            let mut new_terminal = TerminalPane::new(
-                term_pid,
-                PaneGeom::default(),
-                /* the initial size is set later */ self.style,
-                next_terminal_position,
-                initial_pane_title.clone().unwrap_or_default(),
-                initial_pane_title,
-                invoked_with,
-                completion_tx,
-                &self.pane_environment(),
-            );
-            if let Some(supported) = self.kitty_host_support {
-                new_terminal.update_kitty_host_support(supported);
-            }
-            if let Some(supported) = self.sixel_host_support {
-                new_terminal.update_sixel_host_support(supported);
-            }
-            if let Some(borderless) = borderless {
-                new_terminal.set_borderless(borderless);
-            }
-            match split_direction {
-                SplitDirection::Horizontal => self.tiled_panes.split_pane_id_horizontally(
-                    pid,
-                    Box::new(new_terminal),
-                    target_pane_id,
-                ),
-                SplitDirection::Vertical => self.tiled_panes.split_pane_id_vertically(
-                    pid,
-                    Box::new(new_terminal),
-                    target_pane_id,
-                ),
-            }
-            self.set_should_clear_display_before_rendering();
-            self.swap_layouts.set_is_tiled_damaged();
+        self.senders
+            .send_to_pty(PtyInstruction::ClosePane(pid, completion_tx))
+            .with_context(err_context)?;
+        if let (SplitTarget::Client(_), Some(anchor)) = (target, anchor) {
+            self.senders
+                .send_to_background_jobs(BackgroundJob::DisplayPaneError(
+                    None,
+                    vec![anchor],
+                    "CAN'T SPLIT!".into(),
+                ))
+                .with_context(err_context)?;
         }
         Ok(())
     }

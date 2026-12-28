@@ -350,12 +350,11 @@ fn check_forward_readiness(outcome: BacklogOutcome) {
             let mut first = true;
             let result = forward.wait_until(deadline, Some(&cancelled), |probe| {
                 if std::mem::take(&mut first) {
-                    observed
-                        .send(probe.as_ref().err().and_then(std::io::Error::raw_os_error))
-                        .ok();
+                    let _ =
+                        observed.send(probe.as_ref().err().and_then(std::io::Error::raw_os_error));
                 }
             });
-            finished.send((Instant::now(), result)).ok();
+            let _ = finished.send((Instant::now(), result));
         }
     });
 

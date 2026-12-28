@@ -808,7 +808,9 @@ pub(crate) fn require_regular_file(file: &File) -> io::Result<std::fs::Metadata>
     }
 }
 
-fn read_regular_config(path: &Path) -> io::Result<String> {
+/// Read a config or layout from a regular file. Check the opened descriptor
+/// so a file replaced by a FIFO cannot stall the reader.
+pub fn read_regular_config(path: &Path) -> io::Result<String> {
     let file = open_config_input(path)?;
     require_regular_file(&file)?;
     io::read_to_string(file)
@@ -874,11 +876,9 @@ impl WriteFailure {
                 kind: WriteFailureKind::InputIo,
                 ..Self::validation(phase, path, error.diagnostic_message_for_file(path))
             },
-            ConfigError::KdlError(e) if e.src.is_some() => Self::validation(
-                phase,
-                Path::new(e.src.as_ref().unwrap().name()),
-                error.diagnostic_message(),
-            ),
+            ConfigError::KdlError(KdlError {
+                src: Some(source), ..
+            }) => Self::validation(phase, Path::new(source.name()), error.diagnostic_message()),
             _ => Self::validation(phase, path, error.diagnostic_message_for_file(path)),
         }
     }
@@ -2006,7 +2006,7 @@ impl Config {
                         }
                     }
                 }
-                // Protobuf repeated fields cannot distinguish None from Some([]).
+                // Clients predating the IPC presence flags send no record of empty lists.
                 if swap_tiled_layouts.as_ref().is_some_and(Vec::is_empty) {
                     *swap_tiled_layouts = None;
                 }
@@ -2645,6 +2645,63 @@ pub async fn watch_config_file_changes<F, Fut>(
     .await;
 }
 
+#[derive(Default)]
+struct OverlayWatches {
+    // Keep observed directories separate from successful registrations. A directory can
+    // disappear between discovery and watch(), after its settings were already loaded.
+    observed: BTreeSet<PathBuf>,
+    registered: BTreeSet<PathBuf>,
+    invalid: BTreeSet<PathBuf>,
+}
+
+impl OverlayWatches {
+    fn invalidate(&mut self, paths: &[PathBuf]) -> bool {
+        // An IO error can be the only evidence of a removal and rapid recreation.
+        self.invalid.extend(
+            self.registered
+                .iter()
+                .filter(|dir| !dir.is_dir() || paths.iter().any(|path| path.starts_with(dir)))
+                .cloned(),
+        );
+        !self.invalid.is_empty()
+    }
+
+    // Return the new registrations whenever the caller must reload the layers.
+    // A removal alone requires a reload even when there are no new registrations.
+    fn refresh(
+        &mut self,
+        watcher: &mut impl notify::Watcher,
+        observed: BTreeSet<PathBuf>,
+    ) -> Option<BTreeSet<PathBuf>> {
+        use yinz_runtime::errors::prelude::*;
+
+        self.invalid
+            .extend(self.registered.difference(&observed).cloned());
+        let changed = self.observed != observed || !self.invalid.is_empty();
+        for previous in std::mem::take(&mut self.invalid) {
+            watcher
+                .unwatch(&previous)
+                .context("unwatch config drop-in directory")
+                .non_fatal();
+            self.registered.remove(&previous);
+        }
+        self.observed = observed;
+        let mut added = BTreeSet::new();
+        for directory in self.observed.difference(&self.registered) {
+            match watcher.watch(directory, notify::RecursiveMode::NonRecursive) {
+                Ok(()) => {
+                    added.insert(directory.clone());
+                },
+                Err(error) => {
+                    log::error!("Failed to watch config drop-in dir {directory:?}: {error}")
+                },
+            }
+        }
+        self.registered.extend(added.iter().cloned());
+        (changed || !added.is_empty()).then_some(added)
+    }
+}
+
 // Tests can observe registration, main-file loss and reads through the production loop.
 async fn watch_config_file_changes_inner<F, Fut>(
     config_file_path: PathBuf,
@@ -2662,27 +2719,8 @@ async fn watch_config_file_changes_inner<F, Fut>(
     use std::time::Duration;
     use tokio::sync::mpsc;
     use tokio::time::Instant;
-    use yinz_runtime::errors::prelude::*;
 
     const SETTLE: Duration = Duration::from_millis(100);
-
-    fn register_overlays(
-        watcher: &mut PollWatcher,
-        directories: impl Iterator<Item = PathBuf>,
-    ) -> BTreeSet<PathBuf> {
-        let mut registered = BTreeSet::new();
-        for directory in directories {
-            match watcher.watch(&directory, RecursiveMode::NonRecursive) {
-                Ok(()) => {
-                    registered.insert(directory);
-                },
-                Err(error) => {
-                    log::error!("Failed to watch config drop-in dir {directory:?}: {error}")
-                },
-            }
-        }
-        registered
-    }
 
     fn event_is_in_theme_dir(event: &Event, theme_dir: Option<&Path>) -> bool {
         theme_dir
@@ -2739,8 +2777,8 @@ async fn watch_config_file_changes_inner<F, Fut>(
                 break;
             },
         };
-        let mut watched_overlay_dirs = register_overlays(&mut watcher, overlay_dirs.into_iter());
-        let mut invalid_watches = BTreeSet::new();
+        let mut overlays = OverlayWatches::default();
+        let _ = overlays.refresh(&mut watcher, overlay_dirs);
         if let Ok(main) = &initial_main {
             on_main_read(&main.text);
         }
@@ -2804,16 +2842,13 @@ async fn watch_config_file_changes_inner<F, Fut>(
                             None => break false,
                             Some(Err(error)) => {
                                 log::error!("Config watcher event error: {error}");
-                                invalid_watches.extend(watched_overlay_dirs.iter().filter(|directory| {
-                                    !directory.is_dir() || error.paths.iter().any(|path| path.starts_with(directory))
-                                }).cloned());
-                                if !invalid_watches.is_empty() {
+                                if overlays.invalidate(&error.paths) {
                                     continue;
                                 }
                                 break false;
                             },
                             Some(Ok(event)) => {
-                                let overlay_event = watched_overlay_dirs.iter().any(|directory| {
+                                let overlay_event = overlays.registered.iter().any(|directory| {
                                     event.paths.iter().any(|path| {
                                         path.starts_with(directory) && path.extension().is_some_and(|extension| extension == "kdl")
                                     })
@@ -2832,21 +2867,15 @@ async fn watch_config_file_changes_inner<F, Fut>(
                         }
                     },
                     _ = presence_probe.tick() => {
-                        let overlay_dirs = dirs.existing_overlay_dirs();
-                        invalid_watches.extend(watched_overlay_dirs.difference(&overlay_dirs).cloned());
-                        let removed = !invalid_watches.is_empty();
-                        for previous in std::mem::take(&mut invalid_watches) {
-                            watcher.unwatch(&previous).context("unwatch config drop-in directory").non_fatal();
-                            watched_overlay_dirs.remove(&previous);
-                        }
                         // Register before loading so a racing write is read or observed.
-                        let added = register_overlays(&mut watcher, overlay_dirs.difference(&watched_overlay_dirs).cloned());
-                        managed_event |= home::get_config_overlay_dir(dirs.layers())
-                            .is_some_and(|dir| added.contains(&dir));
-                        let changed = removed || !added.is_empty();
-                        watched_overlay_dirs.extend(added);
                         layout_returned = awaited_layouts.can_heal();
-                        changed || dependency_retry_pending
+                        if let Some(added) = overlays.refresh(&mut watcher, dirs.existing_overlay_dirs()) {
+                            managed_event |= home::get_config_overlay_dir(dirs.layers())
+                                .is_some_and(|dir| added.contains(&dir));
+                            true
+                        } else {
+                            dependency_retry_pending
+                        }
                     },
                     _ = tokio::time::sleep_until(settle_at.unwrap_or_else(Instant::now)),
                         if settle_at.is_some() => false,

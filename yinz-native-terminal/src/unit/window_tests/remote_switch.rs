@@ -21,7 +21,7 @@ pub(super) struct Source {
     /// The sequence number of the last frame the source sent.
     drawn: u64,
     remote: Option<(Fixture, Arc<crate::remote::Attachment>)>,
-    _root: tempfile::TempDir,
+    _root: yinz_test_support::SyncedFixture,
 }
 
 /// Attach `app` to a local session over a socket pair and show its first frame.

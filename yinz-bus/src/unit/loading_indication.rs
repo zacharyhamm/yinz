@@ -5,6 +5,18 @@ fn at(start: Instant, millis: u64) -> Instant {
 }
 
 #[test]
+fn plugin_error_lines_return_to_the_left_margin() {
+    let mut indication = LoadingIndication::new("plugin".into());
+    indication.indicate_loading_error("plugin failed\nat line 9\nin the configuration".into());
+    // A terminal's line feed alone keeps the previous column.
+    let text = indication.to_string().replace("\r\n", "\n\r");
+    assert!(
+        text.contains("plugin failed\n\rat line 9\n\rin the configuration"),
+        "{text:?}"
+    );
+}
+
+#[test]
 fn the_dot_count_cycles_with_elapsed_time() {
     let indication = LoadingIndication::new("plugin".to_owned());
     let started_at = indication.started_at.expect("new() stamps a start time");

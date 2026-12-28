@@ -2,7 +2,7 @@ use super::*;
 use std::net::{SocketAddr, TcpListener};
 
 #[test]
-#[ignore]
+#[ignore = "requires the remote SSH fixture"]
 fn configured_local_forward_allows_pane_creation_and_reconnection() {
     if yinz_test_support::reexec_test() {
         return;
@@ -52,7 +52,7 @@ fn configured_local_forward_allows_pane_creation_and_reconnection() {
 }
 
 #[test]
-#[ignore]
+#[ignore = "requires the remote SSH fixture"]
 fn relative_socket_directory_allows_pane_creation_and_reconnection() {
     if yinz_test_support::reexec_test() {
         return;

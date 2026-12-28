@@ -401,9 +401,9 @@ fn reported_plugin_urls(json: &str) -> Vec<String> {
 }
 
 /// Every pane in the session, suppressed ones included.
-fn list_panes(yinz: &TestSession) -> Vec<yinz_types::data::PaneListEntry> {
+fn list_panes(yinz: &TestSession) -> yinz_types::data::ListPanesResponse {
     let (code, json) = yinz.run_cli_action_reporting(CliAction::ListPanes {
-        tab: false,
+        tab: true,
         command: false,
         state: true,
         geometry: false,
@@ -747,13 +747,65 @@ fn a_rejected_fork_can_be_retried_from_the_same_picker() {
     yinz.quit();
 }
 
+fn open_hook_menu(
+    client: &yinz_integration_tests::TestClient,
+    labels: &[&str],
+) -> yinz_integration_tests::GridSnapshot {
+    use yinz_integration_tests::client_screen::HookMenu;
+    // Under load the 100ms hook deadline can install the configured fallback.
+    // Dismiss that menu before requesting a new response from the hook.
+    let read = |s: &yinz_integration_tests::GridSnapshot| HookMenu::read(&s.text, labels);
+    for _ in 0..5 {
+        client.send_stdin(b"\x1b[<2;5;5M\x1b[<2;5;5m");
+        let menu = client.wait_until(&format!("menu with {labels:?}"), |s| {
+            read(s) != HookMenu::Pending
+        });
+        if read(&menu) == HookMenu::Ready {
+            return menu;
+        }
+        client.send_stdin(&keys::ESC);
+        client.wait_until("configured fallback dismissed", |s| {
+            read(s) == HookMenu::Pending
+        });
+    }
+    panic!("context menu hook repeatedly timed out for {labels:?}");
+}
+
+#[test]
+fn configured_context_menu_filters_copy_and_dispatches_to_the_real_shell() {
+    let mut yinz = TestRunner::new(TERMINAL_SIZE)
+        .with_config(r#"
+mouse_mode true
+load_plugins clear-defaults=true { "yinz:context-menu"; }
+hooks { context_menu "yinz:context-menu"; }
+context_menu {
+    "Copy" { Copy; }
+    separator
+    "Insert command" { WriteChars "from-menu"; }
+}
+"#)
+        .start_with_plugin_server("#!/bin/sh\nprintf 'menu shell$ '\nwhile read -r line; do printf 'received %s\\n' \"$line\"; done\n");
+    yinz.wait_until("the real shell loads", |s| s.contains("menu shell$"));
+    open_hook_menu(yinz.main_client(), &["Insert command"]);
+    yinz.send_stdin(b"\x1b[B\r");
+    yinz.wait_until("configured menu action inserted text", |s| {
+        s.contains("from-menu") && !s.contains("Insert command")
+    });
+    yinz.send_stdin(&keys::ENTER);
+    yinz.wait_until("command reached the shell", |s| {
+        s.contains("received from-menu")
+    });
+    yinz.quit();
+}
+
 #[test]
 fn context_menu_agent_actions_keep_each_clients_source_and_tab() {
     // The harness prepends provider-bin to PATH; replace its failing Codex stub.
     let provider_bin = yinz_integration_tests::test_env::init().join("provider-bin");
     let directory = tempfile::tempdir().unwrap();
-    let alpha = directory.path().join("alpha");
-    let beta = directory.path().join("beta");
+    let root = directory.path().canonicalize().unwrap();
+    let alpha = root.join("alpha");
+    let beta = root.join("beta");
     std::fs::create_dir_all(&alpha).unwrap();
     std::fs::create_dir_all(&beta).unwrap();
     assert!(std::process::Command::new("git")
@@ -794,32 +846,24 @@ load_plugins clear-defaults=true { "yinz:context-menu"; "yinz:agent-service"; }
     other.wait_until("client B has a separate tab", |s| {
         s.contains("SOURCE codex")
     });
-    let panes = || {
-        let (code, output) = yinz.run_cli_action_reporting(CliAction::ListPanes {
-            tab: true,
-            command: false,
-            state: true,
-            geometry: false,
-            all: true,
-            json: true,
-        });
-        assert_eq!(code, 0, "{output}");
-        serde_json::from_str::<Vec<serde_json::Value>>(&output).unwrap()
-    };
-    let sources: Vec<_> = panes()
+    let panes = || list_panes(&yinz);
+    let mut sources: Vec<_> = panes()
         .into_iter()
-        .filter(|p| p["is_plugin"] == false)
+        .filter(|p| !p.pane_info.is_plugin())
         .collect();
-    assert_eq!(sources.len(), 2);
-    for source in &sources {
-        let kind = if source["tab_id"] == sources[0]["tab_id"] {
-            "claude"
-        } else {
-            "codex"
-        };
+    // Tab titles follow the active command. The two layout positions are stable.
+    sources.sort_by_key(|source| source.tab_position);
+    let [first, second] = sources.as_slice() else {
+        panic!("expected one source per tab, got {sources:?}");
+    };
+    assert_eq!(
+        [first.tab_position.get(), second.tab_position.get()],
+        [0, 1]
+    );
+    for (source, kind) in [(first, "claude"), (second, "codex")] {
         assert_eq!(
             yinz.run_cli_action(CliAction::AgentReport {
-                pane_id: Some(format!("terminal_{}", source["id"])),
+                pane_id: Some(source.pane_info.id.to_string()),
                 kind: Some(kind.into()),
                 state: Some("idle".into()),
                 detail: None,
@@ -831,37 +875,16 @@ load_plugins clear-defaults=true { "yinz:context-menu"; "yinz:agent-service"; }
             0
         );
     }
-    // Under load the 100ms hook deadline can install the configured fallback.
-    // With no selection, only that fallback shows Copy. Reopen it to request
-    // a new hook response, while still requiring the agent actions to appear.
-    macro_rules! open_agent_menu {
-        ($client:expr, $description:literal) => {{
-            let mut attempts = 0;
-            loop {
-                $client.send_stdin(b"\x1b[<2;5;5M\x1b[<2;5;5m");
-                let menu = $client.wait_until($description, |s| {
-                    s.contains("Copy")
-                        || (s.contains("Duplicate agent") && s.contains("Fork agent"))
-                });
-                if menu.contains("Duplicate agent") {
-                    break menu;
-                }
-                attempts += 1;
-                assert!(attempts < 5, "hook repeatedly timed out: {}", $description);
-                $client.send_stdin(&keys::ESC);
-                $client.wait_until("configured fallback dismissed", |s| !s.contains("Copy"));
-            }
-        }};
-    }
-    open_agent_menu!(yinz, "A's agent menu");
+    let agent_actions = &["Duplicate agent", "Fork agent"];
+    open_hook_menu(yinz.main_client(), agent_actions);
     yinz.send_stdin(b"\x1b[B\x1b[B\r");
     yinz.wait_until("A's fork picker", |s| s.contains("forking claude in alpha"));
     let first_picker = panes()
         .into_iter()
-        .find(|p| p["plugin_url"] == "yinz:new-agent")
+        .find(|p| p.pane_info.process.plugin_url.as_deref() == Some("yinz:new-agent"))
         .unwrap();
 
-    let menu = open_agent_menu!(other, "B's agent menu");
+    let menu = open_hook_menu(&other, agent_actions);
     let (column, row) = position_of(&menu, "Fork agent");
     other.send_stdin(&sgr_press(column + 1, row + 1));
     other.send_stdin(&sgr_release(column + 1, row + 1));
@@ -871,17 +894,19 @@ load_plugins clear-defaults=true { "yinz:context-menu"; "yinz:agent-service"; }
     let listed = panes();
     let pickers: Vec<_> = listed
         .iter()
-        .filter(|p| p["plugin_url"] == "yinz:new-agent")
+        .filter(|p| p.pane_info.process.plugin_url.as_deref() == Some("yinz:new-agent"))
         .collect();
     assert_eq!(pickers.len(), 2, "{listed:?}");
     let second_picker = pickers
         .iter()
-        .find(|p| p["id"] != first_picker["id"])
+        .find(|p| p.pane_info.id != first_picker.pane_info.id)
         .unwrap();
-    assert_ne!(second_picker["tab_id"], first_picker["tab_id"]);
+    assert_eq!(first_picker.tab_id, first.tab_id);
+    assert_eq!(second_picker.tab_id, second.tab_id);
+    assert_ne!(second_picker.tab_id, first_picker.tab_id);
     assert!(listed
         .iter()
-        .any(|p| p["id"] == first_picker["id"] && p["tab_id"] == first_picker["tab_id"]));
+        .any(|p| p.pane_info.id == first_picker.pane_info.id && p.tab_id == first_picker.tab_id));
     yinz.wait_until("A's picker retains its source", |s| {
         s.contains("forking claude in alpha") && !s.contains("forking codex")
     });
@@ -890,7 +915,7 @@ load_plugins clear-defaults=true { "yinz:context-menu"; "yinz:agent-service"; }
     other.wait_until("B closes its picker", |s| {
         s.contains("SOURCE codex") && !s.contains("Fork agent")
     });
-    open_agent_menu!(other, "B's duplicate menu");
+    open_hook_menu(&other, agent_actions);
     other.send_stdin(b"\x1b[B\r");
     other.wait_until("duplicate opens for B", |s| {
         s.text.matches("SOURCE codex").count() >= 2
@@ -904,9 +929,14 @@ load_plugins clear-defaults=true { "yinz:context-menu"; "yinz:agent-service"; }
     let listed = panes();
     let spawned = listed
         .iter()
-        .find(|p| p["is_plugin"] == false && !sources.iter().any(|source| source["id"] == p["id"]))
+        .find(|p| {
+            !p.pane_info.is_plugin()
+                && !sources
+                    .iter()
+                    .any(|source| source.pane_info.id == p.pane_info.id)
+        })
         .unwrap();
-    assert_eq!(spawned["tab_id"], second_picker["tab_id"]);
+    assert_eq!(spawned.tab_id, second_picker.tab_id);
     yinz.wait_until("A's picker remains open after B duplicates", |s| {
         s.contains("forking claude in alpha") && !s.contains("SOURCE codex")
     });

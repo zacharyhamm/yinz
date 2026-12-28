@@ -838,3 +838,8 @@ fn legacy_theme_handshake_defaults_to_no_replies() {
         }
     ));
 }
+
+#[test]
+fn a_control_socket_margin_cannot_wrap_around_the_length_limit() {
+    assert!(check_socket_path_length(std::path::Path::new("s"), usize::MAX).is_err());
+}

@@ -514,8 +514,8 @@ impl Transaction {
     }
 
     #[cfg(test)]
-    pub(super) fn mark_committed_for_test(&mut self) -> Result<()> {
-        self.set_status(Status::Committed)
+    pub(crate) fn set_status_for_test(&mut self, status: Status) -> Result<()> {
+        self.set_status(status)
     }
 
     #[cfg(test)]
@@ -827,6 +827,7 @@ pub(crate) fn recover_previous(
     Ok(())
 }
 
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) enum RecoveryOutcome {
     NoJournal,
     AlreadyClean(String),

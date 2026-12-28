@@ -25,3 +25,13 @@ fn phase_markers_use_the_format_the_issue_lifecycle_parses() {
     record_phase(&mut failed, "test", false);
     assert_eq!(failed, ["test"]);
 }
+
+#[test]
+fn docker_suites_require_a_nonempty_selection_with_the_right_fixture() {
+    let e2e = |name: &str| name.starts_with("tests::e2e::");
+    assert!(check_listing("0 tests, 0 benchmarks", e2e, &[]).is_err());
+    assert!(check_listing("tests::e2e::x: benchmark", e2e, &[]).is_err());
+    assert!(check_listing("tests::e2e::x: test\nworker: test", e2e, &[]).is_err());
+    assert!(check_listing("tests::e2e::x: test\n\n1 test, 0 benchmarks", e2e, &["x"]).is_ok());
+    assert!(check_listing("tests::e2e::x: test", e2e, &["x", "y"]).is_err());
+}

@@ -217,16 +217,6 @@ impl<N> PaneGeometry for MockPane<N> {
     fn reset_size_and_position_override(&mut self) {
         self.geom_override = None;
     }
-    fn reduce_height(&mut self, percent: f64) {
-        if let Some(current) = self.geom.rows.as_percent() {
-            self.geom.rows.set_percent(current - percent);
-        }
-    }
-    fn increase_height(&mut self, percent: f64) {
-        if let Some(current) = self.geom.rows.as_percent() {
-            self.geom.rows.set_percent(current + percent);
-        }
-    }
     fn reduce_width(&mut self, percent: f64) {
         if let Some(current) = self.geom.cols.as_percent() {
             self.geom.cols.set_percent(current - percent);

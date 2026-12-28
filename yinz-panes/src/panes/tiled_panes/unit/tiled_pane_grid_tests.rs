@@ -648,8 +648,13 @@ fn missing_geometry_is_ignored_by_resize_and_border_checks() {
     );
     let missing = PaneId::Terminal(crate::TerminalId::new(99));
     assert!(grid.can_reduce_pane_width(&missing, 5.0).is_err());
-    grid.reduce_pane_height(&missing, 5.0);
-    grid.increase_pane_height(&missing, 5.0);
+    assert!(grid.can_reduce_pane_height(&missing, 5.0).is_err());
+    for resize in [Resize::Increase, Resize::Decrease] {
+        let strategy = ResizeStrategy::new(resize, Some(Direction::Down));
+        assert!(grid
+            .resize_vertical(&strategy, 5.0, &[missing], &[])
+            .is_err());
+    }
     assert!(!grid.is_inside_viewport(&missing));
     assert!(grid.vertical_borders(&[missing]).is_empty());
     assert!(!grid.pane_is_between_horizontal_borders(&missing, 0, 20));
@@ -713,6 +718,19 @@ fn direction_for_a_flexible_pane(
 }
 
 #[test]
+fn equal_area_splits_choose_the_same_pane_in_either_iteration_order() {
+    // The grid normally receives panes in hash order. Exercise both orders
+    // directly so the test never relies on a particular random seed.
+    let left = region(&[8], (0, 0), (50, 60)).geom();
+    let right = region(&[3], (50, 0), (50, 60)).geom();
+    let panes = [(terminal(8), left, 5, 5), (terminal(3), right, 5, 5)];
+    for ordered in [panes, [panes[1], panes[0]]] {
+        let (id, _) = room_in_geometries(ordered.into_iter(), None).unwrap();
+        assert_eq!(id, terminal(8));
+    }
+}
+
+#[test]
 fn a_pane_is_divided_along_a_flexible_dimension_only() {
     use SplitDirection::{Horizontal, Vertical};
     let sides = [1, 9, 10, 11, 20, 21, 30, 40, 60, 61, 116, 240];
@@ -760,6 +778,41 @@ fn a_pane_is_divided_along_a_flexible_dimension_only() {
                 "{what}, fixed rows"
             );
             assert_eq!(direction(true, true), None, "{what}, fixed");
+        }
+    }
+}
+
+#[test]
+fn split_partitions_the_original_even_without_a_solver_pass() {
+    for cells in 0..=251 {
+        let rect = PaneGeom {
+            x: 17,
+            y: 9,
+            cols: dim_pct(30.0, cells),
+            rows: dim_pct(45.0, cells),
+            ..Default::default()
+        };
+        for direction in [SplitDirection::Horizontal, SplitDirection::Vertical] {
+            let Some((a, b)) = split(direction, &rect) else {
+                assert!(cells < 2);
+                continue;
+            };
+            assert_eq!((a.x, a.y), (rect.x, rect.y));
+            let (first, second) = match direction {
+                SplitDirection::Vertical => {
+                    assert_eq!((a.rows, b.rows), (rect.rows, rect.rows));
+                    assert_eq!((b.x, b.y), (a.x + a.cols.as_usize(), a.y));
+                    (a.cols, b.cols)
+                },
+                SplitDirection::Horizontal => {
+                    assert_eq!((a.cols, b.cols), (rect.cols, rect.cols));
+                    assert_eq!((b.x, b.y), (a.x, a.y + a.rows.as_usize()));
+                    (a.rows, b.rows)
+                },
+            };
+            assert!(first.as_usize() > 0 && second.as_usize() > 0);
+            assert_eq!(first.as_usize() + second.as_usize(), cells);
+            assert_eq!(first.as_percent(), second.as_percent());
         }
     }
 }

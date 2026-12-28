@@ -11,21 +11,6 @@ fn previous() -> PathBuf {
         .expect("set YINZ_PREVIOUS_RELEASE to the checksum-verified published executable")
 }
 
-fn command(session: &Session, binary: &Path) -> Command {
-    let original = session.command();
-    let mut command = Command::new(binary);
-    session.0.inherit(&mut command);
-    command
-        .env_clear()
-        .envs(original.get_envs().filter_map(|(k, v)| v.map(|v| (k, v))))
-        .args(original.get_args())
-        .current_dir(original.get_current_dir().unwrap())
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    command
-}
-
 struct Client {
     child: Child,
     master: fs::File,
@@ -46,7 +31,8 @@ impl Client {
         .unwrap();
         let slave = fs::File::from(pty.slave);
         let master = fs::File::from(pty.master);
-        let child = command(session, binary)
+        let child = session
+            .command_for(binary)
             .args(["attach", NAME])
             .stdin(slave.try_clone().unwrap())
             .stdout(slave.try_clone().unwrap())
@@ -104,7 +90,8 @@ fn previous_release_interactive_clients_and_servers_interoperate_both_directions
     for (server, client) in [(older.as_path(), current), (current, older.as_path())] {
         let session = Session::new();
         let layout = r#"layout { pane command="/bin/sh" { args "-c" "printf 'PREVIOUS-RELEASE-READY\\n'; while IFS= read -r line; do printf 'PANE-RESPONSE:%s\\n' \"$line\"; done"; }; }"#;
-        let output = command(&session, server)
+        let output = session
+            .command_for(server)
             .args([
                 "--layout-string",
                 layout,
@@ -119,7 +106,8 @@ fn previous_release_interactive_clients_and_servers_interoperate_both_directions
         attached.wait("PREVIOUS-RELEASE-READY");
         attached.master.write_all(b"INTEROPERABLE\r").unwrap();
         attached.wait("PANE-RESPONSE:INTEROPERABLE");
-        let output = command(&session, client)
+        let output = session
+            .command_for(client)
             .args(["--session", NAME, "action", "list-panes", "--json"])
             .output()
             .unwrap();
@@ -136,7 +124,8 @@ fn previous_release_bootstraps_enforce_contracts_and_new_bootstrap_accepts_legac
     let current = Path::new(env!("CARGO_BIN_EXE_yinz"));
     let session = Session::new();
     for binary in [older.as_path(), current] {
-        let output = command(&session, binary)
+        let output = session
+            .command_for(binary)
             .args([
                 "remote-sessions",
                 "--client-version",
@@ -150,7 +139,8 @@ fn previous_release_bootstraps_enforce_contracts_and_new_bootstrap_accepts_legac
             .unwrap();
         assert!(output.status.success(), "{output:?}");
         yinz_client::remote_sessions::parse_sessions("fixture", &output.stdout).unwrap();
-        let output = command(&session, binary)
+        let output = session
+            .command_for(binary)
             .args([
                 "remote-session",
                 "--create",
@@ -174,61 +164,19 @@ fn previous_release_bootstraps_enforce_contracts_and_new_bootstrap_accepts_legac
 
 #[test]
 #[ignore = "requires checksum-verified published YINZ_PREVIOUS_RELEASE binary"]
-fn previous_release_live_server_refuses_builtin_publication_without_disrupting_session() {
-    let session = Session::new();
-    let older = previous();
-    let current = Path::new(env!("CARGO_BIN_EXE_yinz"));
-    let output = command(&session, &older)
-        .args(["attach", "--create-background", NAME])
-        .output()
-        .unwrap();
-    assert!(output.status.success(), "{output:?}");
-    let operation = uuid::Uuid::new_v4().to_string();
-    let original = session.command();
-    let input = serde_json::to_vec(&yinz_types::update_client::ParticipantInvocation {
-        executable: current.to_owned(),
-        data_dir: Some(session.0.path().join("data/yinz")),
-        request: yinz_types::update_client::ParticipantRequest::Prepare {
-            operation: operation.clone(),
-            release: serde_json::json!({"tag_name":yinz_runtime::consts::VERSION,"assets":[]}),
-        },
-    })
-    .unwrap();
-    let mut helper = Command::new(current)
-        .env_clear()
-        .envs(
-            original
-                .get_envs()
-                .filter_map(|(key, value)| value.map(|value| (key, value))),
-        )
-        .arg(yinz_types::update_client::PARTICIPANT_ARG)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    helper.stdin.take().unwrap().write_all(&input).unwrap();
-    let output = helper.wait_with_output().unwrap();
-    assert!(output.status.success(), "{output:?}");
-    let refusal: Result<serde_json::Value, String> =
-        serde_json::from_slice(&output.stdout).unwrap();
-    assert!(refusal
-        .unwrap_err()
-        .contains("cannot preserve its builtin generation"));
-    assert!(!session
-        .0
-        .path()
-        .join("data/yinz/updates")
-        .join(operation)
-        .exists());
-    let output = command(&session, current)
-        .args(["--session", NAME, "action", "list-panes", "--json"])
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "old session must remain usable: {output:?}"
+fn previous_release_live_session_transfers_to_current_server_with_terminals_intact() {
+    // Compatibility follows the protocol, not the version string. The protocol-zero
+    // refusal is covered in participant_recovery in the ordinary merge gate.
+    let (session, pids) = setup_in(
+        Session::new(),
+        &previous(),
+        "detachable_panes true\nload_plugins clear-defaults=true\n",
+        false,
+        None,
     );
+    transfer(&session, NAME, false, |_| {});
+    session.wait_for_panes(false);
+    assert_alive(&pids);
 }
 
 #[test]

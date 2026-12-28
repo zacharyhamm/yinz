@@ -44,6 +44,12 @@ pub(crate) fn resolve_host_directory(env: &PluginEnv, path: &str) -> Result<Path
     Ok(path)
 }
 
+fn session_socket(env: &PluginEnv, name: &SessionName) -> Result<PathBuf> {
+    env.paths
+        .socket_path(name)
+        .context("resolve session socket")
+}
+
 pub(super) fn switch_session(env: &PluginEnv, request: ConnectToSession) -> Result<()> {
     let ConnectToSession {
         name: session_name,
@@ -58,69 +64,63 @@ pub(super) fn switch_session(env: &PluginEnv, request: ConnectToSession) -> Resu
         ensure_layout_info_permissions(env, layout)?;
     }
 
-    let (completion_tx, completion_rx) = oneshot::channel();
-
-    if session_name
-        .as_ref()
-        .map(|s| s.as_str().contains('/'))
-        .unwrap_or(false)
-    {
-        log::error!("Session names cannot contain \'/\'");
-    } else {
-        let client_id = env.client_id;
-        if let Some(tab_incarnation) = &tab_incarnation {
-            let session = session_name
-                .as_ref()
-                .context("A tab or pane destination requires a session name")?;
-            let choice = live_destination::Choice {
-                session,
-                tab_incarnation,
-                pane: pane_id,
-            };
-            let position = if *session == env.server_session.current() {
-                live_destination::confirm_here(&env.senders, &choice)
-            } else {
-                live_destination::confirm_in_peer(env.paths.socket_dir(), &choice)
-            };
-            tab_position = Some(position?);
-            // The user can stop waiting and go back to work before the session answers.
-            ensure!(
-                env.palette_request
-                    .as_ref()
-                    .is_none_or(|active| active.load(Ordering::Acquire)),
-                "The session switch was cancelled"
-            );
-        }
-        let tab_position = tab_position
-            .map(TabNumber::try_from)
-            .transpose()
-            .map_err(anyhow::Error::msg)?;
-        let cwd = if matches!(&env.plugin_config.location, yinz_types::input::layout::RunPluginLocation::Yinz(tag) if tag.to_string() == "session-palette")
-        {
-            // The session palette edits host directories, including the host's /tmp.
-            cwd.map(|path| resolve_host_directory(env, &path.to_string_lossy()))
-                .transpose()?
-        } else {
-            cwd.map(|c| translate_plugin_path(env, c))
-                .or_else(|| Some(env.plugin_cwd.clone()))
-        };
-        let connect_to_session = SessionConnection {
-            name: session_name,
-            tab_position,
-            pane_id,
-            layout,
-            cwd,
-        };
-        env.senders
-            .send_to_server(ServerInstruction::SwitchSession(
-                connect_to_session,
-                client_id,
-                Some(NotificationEnd::new(completion_tx)),
-            ))
-            .with_context(err_context)?;
-        let wait_forever = false;
-        let _ = wait_for_action_completion(completion_rx, "switch_session", wait_forever);
+    if let Some(name) = &session_name {
+        session_socket(env, name)?;
     }
+    let (completion_tx, completion_rx) = oneshot::channel();
+    let client_id = env.client_id;
+    if let Some(tab_incarnation) = &tab_incarnation {
+        let session = session_name
+            .as_ref()
+            .context("A tab or pane destination requires a session name")?;
+        let choice = live_destination::Choice {
+            session,
+            tab_incarnation,
+            pane: pane_id,
+        };
+        let position = if *session == env.server_session.current() {
+            live_destination::confirm_here(&env.senders, &choice)
+        } else {
+            live_destination::confirm_in_peer(env.paths.socket_dir(), &choice)
+        };
+        tab_position = Some(position?);
+        // The user can stop waiting and go back to work before the session answers.
+        ensure!(
+            env.palette_request
+                .as_ref()
+                .is_none_or(|active| active.load(Ordering::Acquire)),
+            "The session switch was cancelled"
+        );
+    }
+    let tab_position = tab_position
+        .map(TabNumber::try_from)
+        .transpose()
+        .map_err(anyhow::Error::msg)?;
+    let cwd = if matches!(&env.plugin_config.location, yinz_types::input::layout::RunPluginLocation::Yinz(tag) if tag.to_string() == "session-palette")
+    {
+        // The session palette edits host directories, including the host's /tmp.
+        cwd.map(|path| resolve_host_directory(env, &path.to_string_lossy()))
+            .transpose()?
+    } else {
+        cwd.map(|c| translate_plugin_path(env, c))
+            .or_else(|| Some(env.plugin_cwd.clone()))
+    };
+    let connect_to_session = SessionConnection {
+        name: session_name,
+        tab_position,
+        pane_id,
+        layout,
+        cwd,
+    };
+    env.senders
+        .send_to_server(ServerInstruction::SwitchSession(
+            connect_to_session,
+            client_id,
+            Some(NotificationEnd::new(completion_tx)),
+        ))
+        .with_context(err_context)?;
+    let wait_forever = false;
+    let _ = wait_for_action_completion(completion_rx, "switch_session", wait_forever);
     Ok(())
 }
 
@@ -185,16 +185,12 @@ pub(super) fn quit_yinz(env: &PluginEnv) {
     apply_action!(action, error_msg, env);
 }
 
-pub(super) fn rename_session(env: &PluginEnv, new_session_name: SessionName) {
+pub(super) fn rename_session(env: &PluginEnv, name: SessionName) -> Result<()> {
+    session_socket(env, &name)?;
     let error_msg = || format!("failed to rename session in plugin {}", env.name());
-    if new_session_name.as_str().contains('/') {
-        log::error!("Session names cannot contain \'/\'");
-    } else {
-        let action = Action::RenameSession {
-            name: new_session_name,
-        };
-        apply_action!(action, error_msg, env);
-    }
+    let action = Action::RenameSession { name };
+    apply_action!(action, error_msg, env);
+    Ok(())
 }
 
 pub(super) fn disconnect_other_clients(env: &PluginEnv) {
@@ -204,10 +200,14 @@ pub(super) fn disconnect_other_clients(env: &PluginEnv) {
         .context("failed to send disconnect other clients instruction");
 }
 
-pub(super) fn kill_sessions(env: &PluginEnv, session_names: Vec<SessionName>) {
-    for session_name in session_names {
-        let path = &env.paths.socket_dir().join(&session_name);
-        match ipc_connect(path) {
+pub(super) fn kill_sessions(env: &PluginEnv, session_names: Vec<SessionName>) -> Result<()> {
+    // Validate the entire batch before contacting any server.
+    let sockets = session_names
+        .iter()
+        .map(|name| session_socket(env, name))
+        .collect::<Result<Vec<_>>>()?;
+    for (session_name, path) in session_names.into_iter().zip(sockets) {
+        match ipc_connect(&path) {
             Ok(stream) => {
                 let _ = IpcSenderWithContext::<ClientToServerMsg>::new(stream)
                     .send_client_msg(ClientToServerMsg::KillSession);
@@ -217,6 +217,7 @@ pub(super) fn kill_sessions(env: &PluginEnv, session_names: Vec<SessionName>) {
             },
         };
     }
+    Ok(())
 }
 
 // Wedge timeout: only guards against a peer that neither shuts down nor
@@ -228,8 +229,7 @@ pub(super) fn kill_sessions(env: &PluginEnv, session_names: Vec<SessionName>) {
 const KILL_WEDGE_TIMEOUT: Duration = Duration::from_millis(500);
 
 pub(super) fn session_run(env: &PluginEnv, name: SessionName) -> Result<TypedReply> {
-    yinz_session::sessions::validate_session_name(name.as_str()).map_err(anyhow::Error::msg)?;
-    let path = env.paths.socket_dir().join(name);
+    let path = session_socket(env, &name)?;
     let run = get_tokio_runtime()
         .block_on(async {
             tokio::time::timeout(KILL_WEDGE_TIMEOUT, yinz_ipc::ipc::session_run(&path, None)).await
@@ -244,14 +244,14 @@ pub(super) fn kill_sessions_and_reply(
     session_names: Vec<(SessionName, Option<String>)>,
 ) -> Result<TypedReply> {
     use tokio::task::JoinSet;
-    for (name, _) in &session_names {
-        yinz_session::sessions::validate_session_name(name.as_str()).map_err(anyhow::Error::msg)?;
-    }
+    let sockets = session_names
+        .iter()
+        .map(|(name, _)| session_socket(env, name))
+        .collect::<Result<Vec<_>>>()?;
     let runtime = get_tokio_runtime();
     let result: Result<(), String> = runtime.block_on(async {
         let mut set: JoinSet<(SessionName, std::io::Result<()>)> = JoinSet::new();
-        for (name, run) in session_names {
-            let path = env.paths.socket_dir().join(&name);
+        for ((name, run), path) in session_names.into_iter().zip(sockets) {
             set.spawn(async move {
                 let res = match run {
                     Some(run) => yinz_ipc::ipc::session_run(&path, Some(&run))

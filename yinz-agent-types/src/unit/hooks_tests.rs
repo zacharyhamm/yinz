@@ -426,6 +426,13 @@ fn each_hook_event_names_the_state_it_means() {
         Some(AgentState::Busy)
     );
 
+    // A background worker can start or finish after its parent went idle.
+    for worker in ["SubagentStart", "SubagentStop"] {
+        let hook = event(worker).model();
+        assert_eq!(hook_state(&hook), None, "{worker}");
+        assert_eq!(hook_state_for("claude", &hook), None, "{worker}");
+    }
+
     // Display events carry prose without changing state. SessionEnd ends the record.
     for wired in CLAUDE_HOOK_EVENTS {
         if matches!(

@@ -1847,6 +1847,25 @@ async function terminalViewport(open) {
     document.adoptedStyleSheets = document.adoptedStyleSheets.filter((sheet) => sheet !== window.__yinzShrunkOutput);
   });
   await promptVisible('final row follows the restored output height');
+
+  // A short viewport has to fit output, quick keys, and a multiline draft
+  // even when the information panel and the on-screen keyboard share it.
+  await page.setViewportSize({ width: 390, height: 480 });
+  await disclosure(page, true);
+  await page.fill('#composer-input', 'First line\nSecond line\nThird line\nFourth line');
+  await promptVisible('last terminal row above the composer with a multiline draft');
+  const geometry = await page.evaluate(() => {
+    const bounds = (selector) => document.querySelector(selector).getBoundingClientRect();
+    const screen = bounds('.screen-scroll');
+    const keys = bounds('.screen-keys');
+    const button = bounds('.screen-keys .quick-key');
+    const composer = bounds('.composer-dock');
+    return { outputBottom: screen.bottom, keysTop: keys.top, buttonBottom: button.bottom,
+      keysBottom: keys.bottom, composerTop: composer.top, composerBottom: composer.bottom, height: innerHeight };
+  });
+  check(geometry.outputBottom <= geometry.keysTop + 1 && geometry.buttonBottom <= geometry.keysBottom + 1 &&
+    geometry.keysBottom <= geometry.composerTop + 1 && geometry.composerBottom <= geometry.height + 1,
+    `terminal controls overlap or extend below the viewport: ${JSON.stringify(geometry)}`);
 }
 
 async function terminalStream(open) {
@@ -5041,8 +5060,29 @@ async function swampAppearance(open) {
 
 async function safeAreaManifest(open) {
   const { page } = await open();
+  async function checkInstallationMetadata() {
+    const path = pathOf(page);
+    const icons = await page.evaluate(() => {
+      if (document.querySelector('meta[name="apple-mobile-web-app-status-bar-style"]')) {
+        throw new Error('Let iOS select the status bar style');
+      }
+      return [...document.querySelectorAll('link[rel~="apple-touch-icon"]')]
+        .map((icon) => icon.getAttribute('href'));
+    });
+    check(icons.length > 0, `no Apple touch icon on ${path}`);
+    for (const href of icons) {
+      check(href?.startsWith('/static/') && new URL(href, ORIGIN).origin === ORIGIN,
+        `invalid Apple touch icon on ${path}: ${href}`);
+      await page.evaluate(async (href) => {
+        const image = new Image();
+        image.src = href;
+        await image.decode();
+      }, href);
+    }
+  }
   await page.goto(`${ORIGIN}/login`);
   await waitLogin(page);
+  await checkInstallationMetadata();
   const r = await page.evaluate(async () => {
     const css = await (await fetch('/static/app.css')).text();
     const link = document.querySelector('link[rel="manifest"]');
@@ -5061,6 +5101,34 @@ async function safeAreaManifest(open) {
   check(r.href === '/static/manifest.webmanifest', `manifest link ${r.href}`);
   check(r.viewport.includes('viewport-fit=cover'), 'viewport meta lacks viewport-fit=cover');
   check(r.manifest, 'manifest is not a standalone app manifest with icons');
+  await signIn(page);
+  await until('the authenticated app', () => exists(page, '#app .app'), NAVIGATION_TIMEOUT);
+  await checkInstallationMetadata();
+}
+
+async function installedPhoneHeader(open) {
+  const { page } = await open();
+  await openDetail(page);
+  // Firefox has no installed-iOS display mode. Supply its media features
+  // and insets to the shipped CSS, leaving the layout rules untouched.
+  const sizes = await page.locator('#detail-header').evaluate(async (header) => {
+    const css = await (await fetch('/static/app.css')).text();
+    const sheet = new CSSStyleSheet();
+    document.adoptedStyleSheets = [...document.adoptedStyleSheets, sheet];
+    const measure = (standalone, inset) => {
+      sheet.replaceSync(css
+        .replace(/\(-webkit-touch-callout:\s*none\)/g, '(position: sticky)')
+        .replace(/\(display-mode:\s*standalone\)/g, standalone ? '(min-width: 0px)' : '(max-width: 0px)')
+        .replace(/env\(safe-area-inset-top[^)]*\)/g, `${inset}px`));
+      const style = getComputedStyle(header);
+      return { pinned: style.position === 'sticky' && style.top === '0px', padding: parseFloat(style.paddingTop) };
+    };
+    return { tab: measure(false, 24), portrait: measure(true, 24), landscape: measure(true, 0) };
+  });
+  check(!sizes.tab.pinned && sizes.portrait.pinned && sizes.landscape.pinned,
+    `only the installed detail header should stick: ${JSON.stringify(sizes)}`);
+  check(sizes.portrait.padding >= sizes.tab.padding + 40 && sizes.tab.padding === sizes.landscape.padding + 24,
+    `the installed header must clear the system blur only with a top inset: ${JSON.stringify(sizes)}`);
 }
 
 async function sheetsKeyboard(open) {
@@ -5076,6 +5144,26 @@ async function sheetsKeyboard(open) {
   await until('menu closed', async () => !(await exists(page, '#sheet-menu')));
   check((await activeId(page)) === 'menu-button', 'focus not restored to the menu button');
   check(!(await page.evaluate(() => document.body.classList.contains('scroll-locked'))), 'scroll lock not released');
+
+  // Waiting for focus first would hide a frame in which the dialog is mounted
+  // but Escape still goes to the page. Observe the DOM before the next paint.
+  await page.evaluate(() => {
+    const observer = new MutationObserver(() => {
+      const menu = document.getElementById('sheet-menu');
+      if (!menu) return;
+      observer.disconnect();
+      const escape = new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true });
+      const focused = menu.contains(document.activeElement);
+      document.activeElement.dispatchEvent(escape);
+      window.__yinzFirstEscape = { focused, handled: escape.defaultPrevented };
+    });
+    observer.observe(document.body, { childList: true, subtree: true });
+  });
+  await page.keyboard.press('Enter');
+  await until('first Escape dispatched on mount', () => page.evaluate(() => !!window.__yinzFirstEscape));
+  const first = await page.evaluate(() => window.__yinzFirstEscape);
+  check(first.focused && first.handled, 'a newly opened sheet missed focus or its first Escape');
+  await until('first Escape returns to the opener', async () => !(await exists(page, '#sheet-menu')) && await activeId(page) === 'menu-button');
 
   await page.evaluate((h) => { location.hash = h; }, detailHash());
   await until('overflow button', () => exists(page, '#overflow-button'));
@@ -15909,6 +15997,7 @@ async function main() {
   }
   await scenario('Swamp appearance and same-origin font in both system color schemes', swampAppearance);
   await scenario('safe-area CSS and manifest', safeAreaManifest);
+  await scenario('safe-area installed phone detail header', installedPhoneHeader);
   await scenario('sheet focus trap, Escape and focus restore; keys and interrupt', sheetsKeyboard);
   await scenario('keyboard composer and past prompts', composerKeyboard);
   await scenario('Timeline response spinner', timelineResponseSpinner);
@@ -15953,7 +16042,14 @@ try {
   const failed = results.filter((r) => !r.ok);
   const expect = process.env.YINZ_WEB_BROWSER_EXPECT;
   const names = results.map((r) => r.name).join('; ');
-  if (expect !== undefined && !/^[1-9]\d*$/.test(expect)) {
+  // CI supplies the historical scenarios for both suites. Local filters and
+  // shards remain independent of this inventory.
+  const required = JSON.parse(process.env.YINZ_WEB_BROWSER_REQUIRED ?? '[]');
+  const ran = new Set(results.map((r) => `${SUITE}.${r.name}`));
+  const missing = required.filter((key) => key.startsWith(`${SUITE}.`) && !ran.has(key));
+  if (missing.length) {
+    console.log(`FAIL: missing browser regression scenarios ${missing.join('; ')}`);
+  } else if (expect !== undefined && !/^[1-9]\d*$/.test(expect)) {
     console.log(`FAIL harness: YINZ_WEB_BROWSER_EXPECT must be a positive integer, not ${JSON.stringify(expect)}`);
   } else if ((FILTER || SHARD) && !results.length) {
     // A filter or shard that selects nothing must not pass vacuously.

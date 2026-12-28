@@ -353,6 +353,29 @@ fn session_palette_browse_and_submit_resolve_the_same_host_directory() {
 }
 
 #[test]
+fn invalid_session_names_fail_before_requesting_a_switch() {
+    let mut env = crate::test_env::test_env();
+    let (to_server, server) = channels::unbounded();
+    env.senders.to_server = Some(SenderWithContext::new(to_server));
+    let too_long = "é".repeat(env.paths.max_session_name_bytes() / 2 + 1);
+    for name in [
+        "wrong/name",
+        " ",
+        "..",
+        "nul\0byte",
+        "pty-broker-v8.sock",
+        &too_long,
+    ] {
+        let request = ConnectToSession {
+            name: Some(name.into()),
+            ..Default::default()
+        };
+        assert!(switch_session(&env, request).is_err(), "{name:?}");
+        assert!(server.try_recv().is_err());
+    }
+}
+
+#[test]
 fn session_palette_invalid_directories_fail_before_switching_or_browsing() {
     let temp = tempfile::tempdir().unwrap();
     std::fs::write(temp.path().join("file"), "not a directory").unwrap();

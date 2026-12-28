@@ -970,6 +970,31 @@ fn manifest_identity_precedes_floating_and_layout_placement() {
 }
 
 #[test]
+fn reload_retargets_the_existing_pane_for_floating_and_layout_plugins() {
+    for layout in [false, true] {
+        let mut harness = Harness::new();
+        if layout {
+            harness.land_layout_with(PLUGIN);
+        } else {
+            assert!(harness.add_plugin(PLUGIN).0);
+        }
+        let pane = PaneId::Plugin(PLUGIN);
+        for path in ["/first/plugin.kdl", "/second/plugin.kdl"] {
+            harness
+                .screen
+                .update_plugin_location(PLUGIN, RunPluginLocation::File(path.into()));
+            let info = harness
+                .screen
+                .tab_containing_pane(pane)
+                .unwrap()
+                .get_pane_info(pane)
+                .unwrap();
+            assert_eq!(info.process.plugin_url, Some(format!("file://{path}")));
+        }
+    }
+}
+
+#[test]
 fn manifest_focus_uses_site_until_shadowed_by_user_install() {
     let mut harness = Harness::new();
     let dir = tempfile::tempdir().unwrap();
@@ -3178,5 +3203,46 @@ fn compact_tooltip_retirement_preserves_a_loaded_sibling_and_its_selection() {
         assert_eq!(info.tabs[0].state, PaneTabLoadState::Unloaded);
         assert_eq!(tab.blank_pane_tab_slot(id), None);
         assert!(!harness.has_pane(PLUGIN));
+    }
+}
+
+#[test]
+fn caller_metadata_cannot_hide_a_plugin_or_match_a_different_configuration() {
+    use crate::screen::plugins::matches_focus;
+    use yinz_types::input::layout::{PluginAlias, Run, RunPlugin, RunPluginLocation};
+
+    let manifest = std::path::PathBuf::from("/plugins/tools/plugin.kdl");
+    let mut stored = RunPlugin {
+        location: RunPluginLocation::File(manifest.clone()),
+        ..Default::default()
+    };
+    stored.configuration.insert("mode", "search");
+    let mut requested = stored.clone();
+    stored.configuration.insert("caller_cwd", "/original");
+    stored.configuration.insert("caller_terminal_pane_id", "1");
+    stored
+        .configuration
+        .insert("caller_terminal_pane_ref", "original");
+    requested.configuration.insert("caller_cwd", "/elsewhere");
+    let running = Some(Run::Plugin(RunPluginOrAlias::RunPlugin(stored)));
+
+    for matches in [true, false] {
+        if !matches {
+            requested.configuration.insert("mode", "edit");
+        }
+        let alias = RunPluginOrAlias::Alias(PluginAlias {
+            name: "tools".to_owned(),
+            run_plugin: Some(requested.clone()),
+            ..Default::default()
+        });
+        let request = RunPluginOrAlias::RunPlugin(requested.clone());
+        for launch in [alias, request] {
+            for sites in [HashMap::new(), HashMap::from([(PLUGIN, manifest.clone())])] {
+                assert_eq!(
+                    matches_focus(&sites, &launch, PaneId::Plugin(PLUGIN), &running),
+                    matches
+                );
+            }
+        }
     }
 }

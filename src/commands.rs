@@ -523,6 +523,17 @@ pub(crate) fn current_session(paths: &yinz_runtime::RuntimePaths) -> Option<Sess
         .map(|(session, _)| session)
 }
 
+/// A layout can name its own session even without an explicit `attach`.
+/// Starting that layout again from one of its panes would recursively attach.
+fn reject_self_attachment(paths: &yinz_runtime::RuntimePaths, name: &SessionName) {
+    if current_session(paths).as_ref() == Some(name) {
+        eprintln!(
+            r#"You are trying to attach to the current session ("{name}"). Yinz does not support nesting a session in itself."#
+        );
+        crate::remote_commands::exit(1);
+    }
+}
+
 /// The session a `yinz subscribe` / `yinz events` client attaches to: the one running, the
 /// one asked for, or the one this shell is inside. Anything else is an error naming the choices,
 /// with `purpose` finishing the sentence ("subscribe to", "stream events from").
@@ -788,10 +799,9 @@ fn attach_with_cli_client(
 ) {
     let caller = action_caller(&cli_action, caller);
     if let yinz_cli::args::CliAction::Wait(request) = cli_action {
-        match yinz_client::wait_client::wait(
-            &crate::remote_commands::target(paths, session_name),
-            request,
-        ) {
+        match crate::remote_commands::target(paths, session_name)
+            .and_then(|target| yinz_client::wait_client::wait(&target, request))
+        {
             Ok(result) => {
                 println!("{result}");
                 crate::remote_commands::exit(0);
@@ -812,7 +822,7 @@ fn attach_with_cli_client(
     if let Some(action) = service_action {
         let result = action.map_err(anyhow::Error::msg).and_then(|action| {
             yinz_client::store_client::request(
-                &crate::remote_commands::target(paths, session_name),
+                &crate::remote_commands::target(paths, session_name)?,
                 action,
                 caller,
             )
@@ -1215,12 +1225,7 @@ pub(crate) fn start_client(paths: &yinz_runtime::RuntimePaths, mut opts: CliArgs
                 }
             };
 
-            if let Some(val) = current_session(paths)
-                && &val == client.get_session_name()
-            {
-                eprintln!("You are trying to attach to the current session (\"{}\"). Yinz does not support nesting a session in itself.", val);
-                crate::remote_commands::exit(1);
-            }
+            reject_self_attachment(paths, client.get_session_name());
 
             if let Some(layout_info) = layout_info {
                 client.set_layout_info(layout_info);
@@ -1263,19 +1268,7 @@ pub(crate) fn start_client(paths: &yinz_runtime::RuntimePaths, mut opts: CliArgs
                 ));
             } else {
                 if let Some(session_name) = config_options.session_name.as_ref() {
-                    if let Some(val) = current_session(paths) {
-                        // This prevents the same type of recursion as above, only that here we
-                        // don't get the command to "attach", but to start a new session instead.
-                        // This occurs for example when declaring the session name inside a layout
-                        // file and then, from within this session, trying to open a new yinz
-                        // session with the same layout. This causes an infinite recursion in the
-                        // `yinz_pty::terminal_bytes::listen` task, flooding the server and
-                        // clients with infinite `Render` requests.
-                        if *session_name == val {
-                            eprintln!("You are trying to attach to the current session (\"{}\"). Yinz does not support nesting a session in itself.", session_name);
-                            crate::remote_commands::exit(1);
-                        }
-                    }
+                    reject_self_attachment(paths, session_name);
                     match config_options.attach_to_session {
                         Some(true) => {
                             let client = attach_with_session_name(
@@ -1723,7 +1716,7 @@ fn run_plugins(
         )
         .and_then(|request| {
             yinz_client::store_client::plugin_request(
-                &yinz_client::session_target::SessionTarget::local(paths, &session),
+                &yinz_client::session_target::SessionTarget::local(paths, &session)?,
                 request,
             )
         });
@@ -2029,7 +2022,7 @@ fn plugin_keys(
     let (session, caller) =
         resolve_session_for_command(paths, opts.session.clone(), "show the keybindings of");
     let bindings = yinz_client::store_client::plugin_request(
-        &yinz_client::session_target::SessionTarget::local(paths, &session),
+        &yinz_client::session_target::SessionTarget::local(paths, &session)?,
         yinz_types::cli::PluginRequest {
             operation: yinz_types::cli::PluginOperation::Keys,
             target: key.map(|key| key.to_string()),
@@ -2056,7 +2049,7 @@ fn call_plugin_command(
 
     let (session, caller) =
         resolve_session_for_command(paths, opts.session.clone(), "call a plugin command in");
-    let target = yinz_client::session_target::SessionTarget::local(paths, &session);
+    let target = yinz_client::session_target::SessionTarget::local(paths, &session)?;
     let request = plugin_lifecycle_request(
         yinz_types::cli::PluginOperation::List,
         None,
@@ -2180,10 +2173,10 @@ impl PluginInspector {
                 },
             },
         };
-        Self::Selected(
-            yinz_client::session_target::SessionTarget::local(paths, &session),
-            caller,
-        )
+        match yinz_client::session_target::SessionTarget::local(paths, &session) {
+            Ok(target) => Self::Selected(target, caller),
+            Err(error) => Self::unavailable(format!("{error:#}")),
+        }
     }
 
     fn inspect(
@@ -2578,7 +2571,7 @@ pub(crate) fn data(
     println!(
         "{}",
         yinz_client::store_client::data_request(
-            &crate::remote_commands::target(paths, &session),
+            &crate::remote_commands::target(paths, &session)?,
             request
         )?
     );

@@ -191,6 +191,7 @@ fn fixture_parents_avoid_every_mount_the_sandbox_reserves() {
     for path in reserved.map(Path::new).filter(|path| path.exists()) {
         assert!(refused(path), "{path:?}");
         let parent = yinz_test_support::sandbox_fixture_parent_for(path);
+        assert!(!refused(&parent), "{path:?} moved to {parent:?}");
         let moved = tempfile::tempdir_in(parent).unwrap();
         assert!(!refused(moved.path()), "{path:?} moved to {moved:?}");
     }

@@ -44,11 +44,8 @@ fn drawn((cols, rows): (u16, u16), client: ClientId, hit: &str) -> Vec<String> {
 }
 
 /// An empty directory for a session, whose checkpoints are synced, and the files its layout names.
-fn session_dir() -> tempfile::TempDir {
-    tempfile::Builder::new()
-        .prefix("y925-")
-        .tempdir_in(yinz_test_support::synced_fixture_parent())
-        .unwrap()
+fn session_dir() -> yinz_test_support::SyncedFixture {
+    yinz_test_support::SyncedFixture::with_prefix("y925-").unwrap()
 }
 
 struct Session {
@@ -62,7 +59,7 @@ struct Session {
     departed: Watched<Vec<ClientId>>,
     _tap: Registration,
     endpoint: PathBuf,
-    _root: tempfile::TempDir,
+    _root: yinz_test_support::SyncedFixture,
 }
 
 impl Session {
@@ -79,7 +76,12 @@ impl Session {
 
     /// A session in `dir` whose layout can name the plugin as `panel`, and the native window
     /// that started it.
-    fn start(dir: tempfile::TempDir, layout: &str, shared: bool, settings: &str) -> (Self, Native) {
+    fn start(
+        dir: yinz_test_support::SyncedFixture,
+        layout: &str,
+        shared: bool,
+        settings: &str,
+    ) -> (Self, Native) {
         let root = dir.path().canonicalize().unwrap();
         let paths =
             Arc::new(RuntimePaths::resolve(&yinz_runtime::PathInputs::for_root(&root)).unwrap());

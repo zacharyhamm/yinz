@@ -1201,38 +1201,35 @@ fn a_modal_over_a_panel_hands_the_keyboard_back_to_its_half_or_to_the_pane_it_op
     }
 }
 
-/// The overlay did not lose focus - the layer under it went away. Telling its terminal otherwise
-/// is a lie, and one an application that tracks focus reporting will act on.
-///
-/// `FakeInputOutput::write_to_tty_stdin` is `unimplemented!()`, so the focus-out this used to
-/// send would panic the test rather than merely being wrong. That is the assertion.
 #[test]
 fn an_overlay_terminal_is_not_told_it_lost_focus_when_the_layer_goes_down() {
+    use super::host_focus::{focus_events_written_to_pane, subscribe_pane_to_focus_events};
+
     let size = Size { cols: 80, rows: 12 };
-    let mut screen = create_non_mirrored_screen(size);
+    let client = ClientId::new(1);
+    let overlay = TerminalId::new(3);
+    let pane = PaneId::Terminal(overlay);
+    let (mut screen, tty, _server_receiver) =
+        create_new_screen_with_capture(size, true, true, true, false);
     new_tab(&mut screen, 1, TabId::new(0));
-    open_floating_pane(&mut screen, TabId::new(0), 2, "POPUP", true);
+    open_floating_pane(&mut screen, TabId::new(0), 2, "FLOAT", false);
+    open_floating_pane(&mut screen, TabId::new(0), 3, "POPUP", true);
+    subscribe_pane_to_focus_events(&mut screen, client, overlay);
+    tty.lock().unwrap().clear();
 
-    let tab = screen.get_active_tab_mut(crate::ClientId::new(1)).unwrap();
-    // DECSET 1004: the pane asks to be told when it gains and loses focus
-    tab.handle_pty_bytes(crate::TerminalId::new(2), b"\x1b[?1004h".to_vec())
-        .expect("TEST");
-
-    tab.change_overlay_coordinates_batch(
-        vec![(
-            PaneId::Terminal(crate::TerminalId::new(2)),
-            overlay_coordinates(),
-        )],
-        false,
-    )
-    .expect("TEST");
-
+    let tab = screen.get_active_tab_mut(client).unwrap();
+    assert!(tab.are_floating_panes_visible());
+    assert_eq!(tab.get_active_pane_id(client), Some(pane));
+    tab.change_overlay_coordinates_batch(vec![(pane, overlay_coordinates())], false)
+        .unwrap();
+    tab.hide_floating_panes();
     assert!(!tab.are_floating_panes_visible());
-    assert_eq!(
-        tab.get_active_pane_id(crate::ClientId::new(1)),
-        Some(PaneId::Terminal(crate::TerminalId::new(2))),
-        "the overlay is still the active pane"
-    );
+    assert_eq!(tab.get_active_pane_id(client), Some(pane));
+    assert_eq!(focus_events_written_to_pane(&tty, overlay), "");
+
+    // Prove that the popup receives focus reports when focus actually changes.
+    screen.host_terminal_focus_changed(client, false);
+    assert_eq!(focus_events_written_to_pane(&tty, overlay), "\x1b[O");
 }
 
 /// Open a popup the way every popup plugin in this fork arrives: born onto the session surface,
@@ -3040,6 +3037,29 @@ fn new_tab_with_stacked_panes(screen: &mut Screen) {
             None,
         )
         .expect("TEST");
+}
+
+#[test]
+fn leaving_a_tab_must_clear_overlays_that_cover_its_ui_panes() {
+    let mut screen = create_non_mirrored_screen(Size { cols: 80, rows: 20 });
+    new_tab_with_stacked_panes(&mut screen);
+    let client = ClientId::new(1);
+    let upper = PaneId::Terminal(TerminalId::new(1));
+    let popup = PaneId::Terminal(TerminalId::new(3));
+    open_overlay_with(&mut screen, 3, overlay_coordinates());
+    let tab = screen.get_active_tab_mut(client).unwrap();
+    assert!(!tab.has_floating_panes_outside_viewport());
+
+    // The upper pane becomes UI. The popup still draws there, beyond the region
+    // a destination tab with the same layout would redraw on its own.
+    tab.set_pane_selectable(upper, false);
+    let ui = tab.get_pane_with_id(upper).unwrap().render_geom();
+    let overlay = tab.get_pane_with_id(popup).unwrap().render_geom();
+    assert!(overlay.y < ui.y + ui.rows.as_usize());
+    assert!(tab.has_floating_panes_outside_viewport());
+
+    tab.toggle_pane_fullscreen(popup);
+    assert!(!tab.has_floating_panes_outside_viewport());
 }
 
 /// The twin of `an_expanded_overlay_fills_the_viewport_a_resize_leaves`, for the other way the
@@ -9096,7 +9116,7 @@ fn move_pane_to_tab_group_carries_overlay_container_and_focus() {
             yinz_types::input::actions::Action::MovePaneToNextTabGroup,
             CLIENT_1,
             None,
-            &mut HashSet::new(),
+            &mut Default::default(),
         )
         .unwrap();
     assert_eq!(screen.core.active_tab_ids[&CLIENT_1], TabId::new(1));

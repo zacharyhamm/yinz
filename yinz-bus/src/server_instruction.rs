@@ -12,6 +12,10 @@ use yinz_types::internal_ids::TabNumber;
 use yinz_types::keys::KeyWithModifier;
 use yinz_types::pane_size::Size;
 
+/// One decision can release every notification waiting behind it. The
+/// screen can then send this many ordered messages to a single client.
+pub const MAX_PENDING_NOTIFICATIONS: usize = 256;
+
 /// Instructions related to server-side application
 #[derive(Debug, Clone, strum_macros::IntoStaticStr)]
 pub enum ServerInstruction {

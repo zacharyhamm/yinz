@@ -11,7 +11,7 @@ use std::{
 use yinz_ipc::ipc::{
     ClientToServerMsg, IpcReceiverWithContext, IpcRecv, IpcSenderWithContext, ServerToClientMsg,
 };
-use yinz_test_support::Watched;
+use yinz_test_support::{deadlines, Watched};
 use yinz_types::{
     data::{ClientId, PaneInfo, SessionConnection},
     internal_ids::TabNumber,
@@ -173,6 +173,17 @@ impl Fixture {
             .current_dir(self.root.path().join("home"));
         command
     }
+    fn install_second_client(&self) -> (PathBuf, yinz_test_support::SyncedFixture) {
+        // Keep the executable and its staged replacements on disk. The small client
+        // data directory syncs each chunk of the source archive four times, which
+        // can exceed the transfer deadline on a busy disk.
+        let binary = self.executables().join("second-client-yinz");
+        fs::copy(&self.binary, &binary).unwrap();
+        let data = yinz_test_support::SyncedFixture::with_prefix("second-client-").unwrap();
+        yinz_runtime::builtin_generation::install(data.path()).unwrap();
+        (binary, data)
+    }
+
     fn command_for(&self, binary: &Path, data: &Path) -> Command {
         let mut command = self.isolated_command(binary);
         command
@@ -424,7 +435,7 @@ impl Drop for Attached {
 fn publication_skips_disconnected_shared_client_but_acknowledges_connected_client() {
     use crate::live_update::{
         coordinator,
-        journal::{Participant, Route, Store},
+        journal::{Participant, ParticipantState, Route, Store},
         transport::Connection,
     };
     let fixture = Fixture::new();
@@ -498,7 +509,7 @@ fn publication_skips_disconnected_shared_client_but_acknowledges_connected_clien
     .map(|route| Participant {
         installation: installation.clone(),
         route,
-        state: "prepared".into(),
+        state: ParticipantState::Prepared,
     })
     .collect();
     let mut source = Connection::connect(&fixture.socket()).unwrap();
@@ -512,7 +523,7 @@ fn publication_skips_disconnected_shared_client_but_acknowledges_connected_clien
         .journal
         .participants
         .iter()
-        .all(|participant| participant.state == "published"));
+        .all(|participant| participant.state == ParticipantState::Published));
     // This validation runs after the client's publication check. It proves the
     // surviving client acknowledged Publish even though its installation was shared.
     let error = peer
@@ -542,7 +553,7 @@ fn publication_skips_disconnected_shared_client_but_acknowledges_connected_clien
     store.journal.participants.push(Participant {
         installation: separate.clone(),
         route: Route::Client(departed),
-        state: "prepared".into(),
+        state: ParticipantState::Prepared,
     });
     coordinator::publish_participants(
         &yinz_runtime::RuntimePaths::from_process().unwrap(),
@@ -557,12 +568,15 @@ fn publication_skips_disconnected_shared_client_but_acknowledges_connected_clien
         .any(|participant| participant.installation == separate));
     assert_eq!(store.journal.left_behind.len(), 1);
     assert_eq!(store.journal.left_behind[0].installation, separate);
-    assert_eq!(store.journal.left_behind[0].state, "prepared");
+    assert_eq!(
+        store.journal.left_behind[0].state,
+        ParticipantState::Prepared
+    );
 
     // One that was asked to publish and then left may have done so. Only that installation can
     // tell, so the update must not go on, or end, as if nothing had happened there.
     let mut asked = store.journal.left_behind.remove(0);
-    asked.state = "publishing".into();
+    asked.state = ParticipantState::Publishing;
     store.journal.participants.push(asked);
     assert!(coordinator::publish_participants(
         &yinz_runtime::RuntimePaths::from_process().unwrap(),
@@ -573,7 +587,7 @@ fn publication_skips_disconnected_shared_client_but_acknowledges_connected_clien
     assert!(store.journal.left_behind.is_empty());
     assert_eq!(
         store.journal.participants.last().unwrap().state,
-        "publishing"
+        ParticipantState::Publishing
     );
 }
 
@@ -1579,6 +1593,45 @@ fn coordinator_test_worker() {
     eprintln!("coordinator stage: complete");
 }
 
+/// A coordinator can wait once for detachment and again for the source to exit.
+/// Leave time for the actual recovery after both waits.
+const _: () = assert!(deadlines::UPDATE.as_secs() > 2 * TIMEOUT.as_secs());
+
+fn wait_for_update_worker(
+    mut child: Child,
+    what: &str,
+    deadline: Instant,
+    diagnostics: impl FnOnce() -> String,
+) {
+    // Child::wait has no timeout. Keep ownership here so even a failed poll
+    // goes through the same cleanup path, before nextest's outer deadline.
+    let failure = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                assert!(
+                    status.success(),
+                    "{what} exited with {status}: {}",
+                    diagnostics()
+                );
+                return;
+            },
+            Err(error) => break format!("failed to observe {what}: {error}"),
+            Ok(None) => {},
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break format!("timed out waiting for {what}");
+        }
+        std::thread::park_timeout(left.min(Duration::from_millis(10)));
+    };
+    let killed = child.kill();
+    let reaped = child.wait();
+    panic!(
+        "{failure}, kill: {killed:?}, reap: {reaped:?}, {}",
+        diagnostics()
+    );
+}
+
 fn coordinator_diagnostics(fixture: &Fixture, operation: &str, log_path: &Path) -> String {
     let log = fs::read(log_path).unwrap_or_default();
     let log = String::from_utf8_lossy(&log[log.len().saturating_sub(16 * 1024)..]);
@@ -1695,36 +1748,14 @@ fn check_full_update_coordinator(from_source: bool, stale_clients: bool, use_mea
         .find(|client| client.supports_update)
         .unwrap()
         .id;
-    // Source updates must stream to a separate client installation, so this
-    // client cannot satisfy preparation by reading the server's staging files.
-    let second_binary = if from_source || stale_clients {
-        let binary = fixture.executables().join("second-client-yinz");
-        fs::copy(&fixture.binary, &binary).unwrap();
-        binary
-    } else {
-        fixture.binary.clone()
+    // A separate installation cannot satisfy preparation by reading the server's staging files.
+    let second_installation =
+        (from_source || stale_clients).then(|| fixture.install_second_client());
+    let (second_binary, second_data) = match &second_installation {
+        Some((binary, data)) => (binary, data.path()),
+        None => (&fixture.binary, fixture.data.as_path()),
     };
-    // This client syncs every chunk of the source archive four times. While other builds and tests
-    // kept the disk busy, those syncs took three quarters of the transfer, which then outlasted the
-    // limit below. The archive is the one large file here: executables are staged beside the
-    // installed one.
-    let synced = from_source.then(|| {
-        tempfile::Builder::new()
-            .prefix("second-client-")
-            .tempdir_in(yinz_test_support::synced_fixture_parent())
-            .unwrap()
-    });
-    let second_data = if from_source || stale_clients {
-        let data = synced
-            .as_ref()
-            .map_or(fixture.root.path(), |directory| directory.path())
-            .join("second-client-data");
-        yinz_runtime::builtin_generation::install(&data).unwrap();
-        data
-    } else {
-        fixture.data.clone()
-    };
-    let mut second_command = fixture.command_for(&second_binary, &second_data);
+    let mut second_command = fixture.command_for(second_binary, second_data);
     second_command.args(["attach", SESSION]);
     let mut second = Attached::start_command(second_command);
     second.wait_for("READY-first");
@@ -1783,7 +1814,7 @@ fn check_full_update_coordinator(from_source: bool, stale_clients: bool, use_mea
         .unwrap();
         if stale_clients {
             drop(
-                Transaction::prepare(&fixture.release(), &second_binary, &second_data, &operation)
+                Transaction::prepare(&fixture.release(), second_binary, second_data, &operation)
                     .unwrap(),
             );
             let receipts = second_data
@@ -1856,72 +1887,17 @@ fn check_full_update_coordinator(from_source: bool, stale_clients: bool, use_mea
             fixture.success(&["--session", SESSION, "action", "rename-session", session]);
         });
     }
-    let completed = Watched::new(None);
-    // Source transfer carries the much larger debug executable through the
-    // production bounded request path; this test measures correctness, not speed.
-    // About 1,100 chunks take 100 ms each on a quiet machine and 130 beside a busy disk, which
-    // took 490 before the client's data was in memory. Hosts without such a directory still do.
-    let worker_timeout = Duration::from_secs(if from_source { 600 } else { 180 });
-    let status = std::thread::scope(|scope| {
-        let completed = &completed;
-        let child = &mut child;
-        scope.spawn(move || {
-            // Child::wait has no timeout and holds the child needed for cleanup.
-            // Keep bounded try_wait polling so a stuck worker can be killed and
-            // reaped without leaving a scoped waiter blocked indefinitely.
-            let deadline = Instant::now() + worker_timeout;
-            loop {
-                match child.try_wait() {
-                    Ok(Some(status)) => {
-                        *completed.lock() = Some(Ok(status));
-                        return;
-                    },
-                    Ok(None) => {},
-                    Err(error) => {
-                        let killed = child.kill();
-                        let reaped = child.wait();
-                        *completed.lock() = Some(Err(format!(
-                            "failed to observe worker: {error}; kill: {killed:?}; reap: {reaped:?}"
-                        )));
-                        return;
-                    },
-                }
-                if Instant::now() >= deadline {
-                    let killed = child.kill();
-                    let reaped = child.wait();
-                    *completed.lock() = Some(Err(format!(
-                        "timed out after {worker_timeout:?} waiting for full update coordinator to finish; kill: {killed:?}; reap: {reaped:?}"
-                    )));
-                    return;
-                }
-                std::thread::park_timeout(Duration::from_millis(10));
-            }
-        });
-        completed.wait_until_described(
-            "full update coordinator to finish",
-            worker_timeout + Duration::from_secs(10),
-            |state| state.clone(),
-            |state| format!(
-                "worker outcome: {state:?}; log: {}",
-                coordinator_diagnostics(&fixture, &operation, &log_path)
-            ),
-        )
-    }).unwrap_or_else(|error| panic!(
-        "{error}; log: {}",
-        coordinator_diagnostics(&fixture, &operation, &log_path)
-    ));
-    assert!(
-        status.success(),
-        "coordinator: {}\njournal: {}",
-        fs::read_to_string(&log_path).unwrap(),
-        fs::read_to_string(
-            fixture
-                .data
-                .join("updates")
-                .join(&operation)
-                .join("journal.json")
-        )
-        .unwrap_or_default()
+    // A source transfer also streams the large debug executable in bounded chunks.
+    let worker_timeout = if from_source {
+        deadlines::SOURCE_UPDATE
+    } else {
+        deadlines::UPDATE
+    };
+    wait_for_update_worker(
+        child,
+        "full update coordinator",
+        Instant::now() + worker_timeout,
+        || coordinator_diagnostics(&fixture, &operation, &log_path),
     );
     drop(source);
     let mut destination = Peer::connect(&fixture.socket().with_file_name(session));
@@ -1977,7 +1953,7 @@ fn check_full_update_coordinator(from_source: bool, stale_clients: bool, use_mea
     #[cfg(target_os = "linux")]
     for (process, binary) in [
         (first.child.id(), &fixture.binary),
-        (second.child.id(), &second_binary),
+        (second.child.id(), second_binary),
         (after.server_pid, &fixture.binary),
     ] {
         assert_eq!(
@@ -2033,14 +2009,14 @@ fn check_full_update_coordinator(from_source: bool, stale_clients: bool, use_mea
             .join("source-artifacts")
             .exists());
         assert_eq!(journal["release"]["source"]["commit"], identity.commit);
-        for binary in [&fixture.binary, &second_binary] {
+        for binary in [&fixture.binary, second_binary] {
             assert_eq!(
                 crate::live_update::artifacts::digest_file(binary).unwrap(),
                 identity.artifacts[0].binary_sha256
             );
         }
         let received = crate::live_update::artifacts::archive_path(
-            &second_data,
+            second_data,
             &operation,
             &identity.artifacts[0].target,
         )

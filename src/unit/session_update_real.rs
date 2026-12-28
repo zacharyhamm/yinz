@@ -142,11 +142,18 @@ fn setup_with_options(
     web: bool,
     custom_data_dir: Option<&str>,
 ) -> (Session, Vec<i32>) {
-    setup_in(Session::new(), configuration, web, custom_data_dir)
+    setup_in(
+        Session::new(),
+        &super::session_binary(),
+        configuration,
+        web,
+        custom_data_dir,
+    )
 }
 
 fn setup_in(
     session: Session,
+    server: &Path,
     configuration: &str,
     web: bool,
     custom_data_dir: Option<&str>,
@@ -177,7 +184,8 @@ fn setup_in(
         "--create-background",
         NAME,
     ]);
-    session.success(&args);
+    let output = session.command_for(server).args(args).output().unwrap();
+    assert!(output.status.success(), "{output:?}");
     session.wait_for_panes(false);
     let observed = yinz_test_support::Watched::new((
         [
@@ -761,7 +769,13 @@ fn transfer(session: &Session, name: &str, rollback: bool, edit: impl FnOnce(&mu
 #[test]
 fn live_session_update_keeps_the_bindings_of_a_renamed_session_each_time() {
     // A busy disk can keep the first checkpoint past the CLI rename's three-second deadline.
-    let (session, pids) = setup_in(Session::in_memory(), PERSISTENT_BUILTINS, false, None);
+    let (session, pids) = setup_in(
+        Session::in_memory(),
+        &super::session_binary(),
+        PERSISTENT_BUILTINS,
+        false,
+        None,
+    );
     let bindings = PersistentBindings::seed(&session);
     session.success(&["--session", NAME, "action", "rename-session", "renamed"]);
     bindings.assert_preserved(&session, "renamed");
@@ -1183,10 +1197,8 @@ fn retired_source_duplicate_update_returns_the_original_active_operation() {
 ///
 /// `tab` is the tab's position. The name it is listed with is not fixed: a tab with one pane
 /// takes the name of the running command once the session has polled for it.
-fn tab_rectangles(panes: &serde_json::Value, tab: u64) -> Vec<(u64, u64, u64, u64)> {
+fn tab_rectangles(panes: &[serde_json::Value], tab: u64) -> Vec<(u64, u64, u64, u64)> {
     let mut rectangles: Vec<_> = panes
-        .as_array()
-        .unwrap()
         .iter()
         .filter(|pane| {
             pane["tab_position"] == tab
@@ -1214,37 +1226,8 @@ fn wait_for_rectangles(
     what: &str,
     done: impl Fn(&[(u64, u64, u64, u64)]) -> bool + Sync,
 ) -> Vec<(u64, u64, u64, u64)> {
-    let observed = yinz_test_support::Watched::new((Vec::new(), false));
-    std::thread::scope(|scope| {
-        let observed = &observed;
-        let done = &done;
-        // list-panes is a CLI round trip, not an in-process event; poll it with a deadline.
-        scope.spawn(move || {
-            let deadline = Instant::now() + Duration::from_secs(30);
-            loop {
-                let expired = Instant::now() >= deadline;
-                // A failed read (the session renaming or busy) is retried, not fatal.
-                if let Some(panes) = session.list_panes() {
-                    let current = tab_rectangles(&panes, tab);
-                    let finished = done(&current);
-                    *observed.lock() = (current, finished);
-                    if finished {
-                        return;
-                    }
-                }
-                if expired {
-                    return;
-                }
-                std::thread::park_timeout(Duration::from_millis(50));
-            }
-        });
-        observed.wait_until_described(
-            what,
-            Duration::from_secs(35),
-            |(current, finished)| finished.then(|| current.clone()),
-            |(current, _)| format!("last rectangles: {current:?}"),
-        )
-    })
+    let panes = session.wait_for_pane_list(what, |panes| done(&tab_rectangles(panes, tab)));
+    tab_rectangles(&panes, tab)
 }
 
 /// A replacement places every adopted pane from the migrated layout at its own screen size,
@@ -1342,13 +1325,9 @@ fn live_update_lays_out_adopted_tabs_for_the_replacement_screen() {
         .request(&operation, UpdateCommand::FinishMigration)
         .unwrap();
 
-    let adopted = tab_rectangles(
-        &session
-            .list_panes()
-            .expect("the adopted session lists its panes"),
-        0,
-    );
-    assert_eq!(adopted.len(), 3, "{adopted:?}");
+    let adopted = wait_for_rectangles(&session, 0, "all three adopted panes", |panes| {
+        panes.len() == 3
+    });
     for (index, &(x, y, cols, rows)) in adopted.iter().enumerate() {
         assert!(
             x + cols <= smaller.cols as u64 && y + rows <= smaller.rows as u64,
@@ -1388,6 +1367,29 @@ fn live_update_lays_out_adopted_tabs_for_the_replacement_screen() {
         .send_client_msg(ClientToServerMsg::KillSession)
         .unwrap();
     assert_server_exited(inventory.server_pid);
+}
+
+fn new_tab_uses_default(panes: &[serde_json::Value]) -> bool {
+    panes
+        .iter()
+        .any(|pane| pane["title"] == "custom-default" && pane["tab_name"] == "after-update")
+}
+
+#[test]
+fn a_new_tabs_layout_can_arrive_after_its_first_listing() {
+    use serde_json::json;
+    let early = json!([
+        {"title": "custom-default", "tab_name": "old"},
+        {"title": "loading", "tab_name": "after-update"},
+    ]);
+    let expected = json!({"title": "custom-default", "tab_name": "after-update"});
+    let mut replies = [early, json!([expected])].into_iter();
+    let panes = wait_for_listing(
+        "the new tab's layout",
+        || Some(replies.next().unwrap()),
+        new_tab_uses_default,
+    );
+    assert_eq!(panes, [expected]);
 }
 
 #[test]
@@ -1477,11 +1479,10 @@ fn live_update_preserves_layout_defaults_for_new_tabs() {
         "--name",
         "after-update",
     ]);
-    session.wait_for_pane_list("the new tab to use the carried default layout", |panes| {
-        panes
-            .iter()
-            .any(|pane| pane["title"] == "custom-default" && pane["tab_name"] == "after-update")
-    });
+    session.wait_for_pane_list(
+        "the new tab to use the carried default layout",
+        new_tab_uses_default,
+    );
     source
         .sender
         .send_client_msg(ClientToServerMsg::KillSession)
@@ -2354,19 +2355,14 @@ fn rollback_gives_up_only_the_terminal_whose_supervisor_died() {
     let panes = session.wait_for_pane_list("the lost terminal to be shown as exited", |panes| {
         panes.len() == 2 && panes.iter().filter(|pane| pane["exited"] == true).count() == 1
     });
-    let lost = panes
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|pane| pane["exited"] == true)
-        .unwrap();
+    let lost = panes.iter().find(|pane| pane["exited"] == true).unwrap();
     assert_ne!(
         lost["id"].as_u64(),
         match survivor {
             yinz_types::pane_id::PaneId::Terminal(id) => Some(id.get().into()),
             yinz_types::pane_id::PaneId::Plugin(_) => None,
         },
-        "the terminal that still runs must not be the one shown as exited: {panes}"
+        "the terminal that still runs must not be the one shown as exited: {panes:?}"
     );
     // What it last showed is still there to read.
     let lost = yinz_types::pane_id::PaneId::Terminal(yinz_types::internal_ids::TerminalId::new(
@@ -2471,13 +2467,7 @@ fn give_up_after_a_failed_attempt(lost: usize) {
     let panes = session.wait_for_pane_list("the lost terminal to be shown as exited", |panes| {
         panes.len() == 2 && panes.iter().filter(|pane| pane["exited"] == true).count() == 1
     });
-    let lost_id = panes
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|pane| pane["exited"] == true)
-        .unwrap()["id"]
-        .to_string();
+    let lost_id = panes.iter().find(|pane| pane["exited"] == true).unwrap()["id"].to_string();
     let screen = session.success(&[
         "--session",
         NAME,

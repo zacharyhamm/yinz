@@ -86,7 +86,11 @@ fn watchers_follow_each_plugins_host_folder_and_address_only_their_owner() {
     let mut one = crate::test_env::test_env();
     one.senders.to_plugin = Some(SenderWithContext::new(sender.clone()));
     one.generation = Some(42);
-    one.plugin_cwd = first.path().to_owned();
+    one.set_host_folder(first.path().to_owned());
+    assert!(
+        one.filesystem_watcher.is_none(),
+        "watching requires an explicit request"
+    );
     one.watch_filesystem();
     assert!(one.filesystem_watcher.is_some());
     let mut two = crate::test_env::test_env();

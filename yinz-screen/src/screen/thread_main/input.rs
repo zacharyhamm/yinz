@@ -28,7 +28,9 @@ pub(super) fn context_menu_handle_key_if_open(
         true
     } else if open_sessions && palette_open {
         // The key is handled either way.
-        let _ = screen.open_sessions(client_id);
+        if let Err(reason) = screen.open_sessions(client_id) {
+            log::debug!("{reason}");
+        }
         screen.render()?;
         true
     } else {
@@ -304,7 +306,9 @@ pub(super) fn get_focused_pane_info(
             client_id
         )),
     };
-    let _ = response_channel.send(response);
+    if response_channel.send(response).is_err() {
+        log::debug!("Focused pane info requester disconnected");
+    }
     Ok(())
 }
 

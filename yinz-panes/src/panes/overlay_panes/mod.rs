@@ -186,7 +186,6 @@ pub struct OverlayPanes {
     pane_being_moved_with_mouse: Option<(PaneId, Position, Position)>,
     seam_being_dragged: Option<(PaneId, PaneId)>,
     context: PaneManagerContext,
-    window_title: Option<String>,
     /// Where each client's keyboard goes back to when a modal container it is on goes away:
     /// the overlay it was on when the modal took the keyboard, or `None` for the layers
     /// beneath. Without it the keyboard fell to whichever overlay was topmost, so a modal
@@ -218,7 +217,6 @@ impl OverlayPanes {
             z_indices: vec![],
             active_panes: ActivePanes::new(terminal_io),
             context,
-            window_title: None,
             pane_being_moved_with_mouse: None,
             seam_being_dragged: None,
             modal_return: HashMap::new(),
@@ -992,11 +990,6 @@ impl OverlayPanes {
             self.defocus_pane(client_id);
         }
     }
-    /// Exchange the window title this layer last sent, which it remembers for all clients
-    /// together. A recovery of one client puts it back.
-    pub fn replace_window_title(&mut self, title: Option<String>) -> Option<String> {
-        std::mem::replace(&mut self.window_title, title)
-    }
     pub fn forget_client(&mut self, client_id: ClientId) {
         self.active_panes.forget_client(&client_id);
         self.modal_return
@@ -1494,7 +1487,7 @@ impl OverlayPanes {
         };
         let x = position.column();
         let y = position.line();
-        contains(geom, position)
+        geom.contains(position)
             && (x == geom.x
                 || x + 1 == geom.x + geom.cols.as_usize()
                 || y == geom.y as isize
@@ -1550,14 +1543,16 @@ impl OverlayPanes {
         for id in self.visible_containers().iter().rev() {
             let overlay = &self.panes[id];
             let outer = self.current_geom(overlay);
-            if !contains(outer, position) {
+            if !outer.contains(position) {
                 continue;
             }
             let Children::Multipane { children, .. } = &overlay.children else {
                 return None;
             };
             let (_, divider) = overlay.constrained_geometry(outer).1?;
-            return contains(divider, position).then_some((children[0].0, children[1].0));
+            return divider
+                .contains(position)
+                .then_some((children[0].0, children[1].0));
         }
         None
     }
@@ -1670,7 +1665,6 @@ impl OverlayPanes {
     }
     pub fn set_force_render(&mut self) {
         for (_, pane) in self.get_panes_mut() {
-            pane.set_should_render(true);
             pane.render_full_viewport();
         }
     }
@@ -1680,7 +1674,6 @@ impl OverlayPanes {
             if !damage.iter().any(|rect| rect.intersects_geom(&geom)) {
                 continue;
             }
-            pane.set_should_render(true);
             pane.render_full_viewport();
         }
     }
@@ -1757,7 +1750,7 @@ impl OverlayPanes {
                 .fullscreen
                 .map(|ui| viewport_geom(self.fullscreen_area(ui)))
                 .unwrap_or_else(|| self.current_geom(overlay));
-            if !contains(hit_area, position) {
+            if !hit_area.contains(position) {
                 continue;
             }
             return Some(
@@ -1855,13 +1848,6 @@ impl OverlayPanes {
         let session_is_mirrored = self.context.session_is_mirrored;
         let dimmed_clients = self.context.dimmed_clients.clone();
         let default_mode_info = self.context.default_mode_info.clone();
-        let rendered_modes: HashMap<ClientId, _> = connected_clients
-            .iter()
-            .map(|client_id| {
-                let mode = client_modes.get(client_id).unwrap_or(&default_mode_info);
-                (*client_id, (mode.mode, mode.session_name.clone()))
-            })
-            .collect();
         active_panes.retain(|c_id, _| self.context.connected_clients.contains(c_id));
 
         let fullscreen: HashSet<PaneId> = self.fullscreen_pane_ids().into_iter().collect();
@@ -1929,13 +1915,10 @@ impl OverlayPanes {
                             .get(client_id)
                             .is_some_and(|panes| panes.contains(&pane_id)),
                     );
-                    let (client_mode, session_name) = rendered_modes
+                    let client_mode = client_modes
                         .get(client_id)
-                        .map(|(mode, session)| (*mode, session.as_ref()))
-                        .unwrap_or((
-                            default_mode_info.mode,
-                            default_mode_info.session_name.as_ref(),
-                        ));
+                        .unwrap_or(&default_mode_info)
+                        .mode;
                     let is_floating = true;
                     if outer.cols.as_usize() > 0
                         && outer.rows.as_usize() > 0
@@ -1969,12 +1952,6 @@ impl OverlayPanes {
                             .render_pane_contents_for_client(*client_id)
                             .with_context(err_context)?;
                     }
-                    pane_contents_and_ui.render_terminal_title_if_needed(
-                        *client_id,
-                        client_mode,
-                        session_name,
-                        &mut self.window_title,
-                    );
                     if let PaneId::Plugin(..) = pane_id {
                         pane_contents_and_ui
                             .render_fake_cursor_if_needed(*client_id)
@@ -2041,12 +2018,6 @@ impl OverlayPanes {
     }
 }
 
-fn contains(geom: PaneGeom, position: &Position) -> bool {
-    position.line() >= geom.y as isize
-        && position.line() < (geom.y + geom.rows.as_usize()) as isize
-        && position.column() >= geom.x
-        && position.column() < geom.x + geom.cols.as_usize()
-}
 #[cfg(test)]
 #[path = "./unit/overlay_panes_tests.rs"]
 mod overlay_panes_tests;

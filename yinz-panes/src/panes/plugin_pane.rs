@@ -594,20 +594,6 @@ impl PaneGeometry for PluginPane {
         self.resize_grids();
         self.set_should_render(true);
     }
-    fn reduce_height(&mut self, percent: f64) {
-        if let Some(p) = self.geom.rows.as_percent() {
-            self.geom.rows.set_percent(p - percent);
-            self.resize_grids();
-            self.set_should_render(true);
-        }
-    }
-    fn increase_height(&mut self, percent: f64) {
-        if let Some(p) = self.geom.rows.as_percent() {
-            self.geom.rows.set_percent(p + percent);
-            self.resize_grids();
-            self.set_should_render(true);
-        }
-    }
     fn reduce_width(&mut self, percent: f64) {
         if let Some(p) = self.geom.cols.as_percent() {
             self.geom.cols.set_percent(p - percent);
@@ -699,7 +685,6 @@ impl Pane for PluginPane {
             grid.character_cell_size_possibly_changed();
         }
         self.render_full_viewport();
-        self.set_should_render(true);
     }
     fn set_initial_contents(&mut self, contents: &str) {
         self.handle_plugin_bytes_for_all_clients(format!("{contents}\n\r").into_bytes());
@@ -819,6 +804,7 @@ impl Pane for PluginPane {
     fn render_full_viewport(&mut self) {
         // this marks the pane for a full re-render, rather than just rendering the
         // diff as it usually does with the OutputBuffer
+        self.set_should_render(true);
         self.frame.clear();
         for grid in self.grids.values_mut() {
             grid.render_full_viewport();
@@ -970,7 +956,7 @@ impl Pane for PluginPane {
         Ok(Some(frame_output))
     }
     fn render_terminal_title(
-        &mut self,
+        &self,
         input_mode: InputMode,
         session_name: Option<&SessionName>,
     ) -> String {

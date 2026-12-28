@@ -447,10 +447,7 @@ pub(super) fn end_if_nothing_is_left(
                 .journal
                 .participants
                 .iter()
-                .all(|participant| matches!(
-                    participant.state.as_str(),
-                    "inventoried" | "rolled_back"
-                )),
+                .all(|participant| participant.state.rollback_complete()),
             "nothing is left of the session to recover, and its installations on this host still \
              require recovery: {}",
             store.journal.errors.join("; ")
@@ -678,7 +675,7 @@ pub(super) fn leave_other_hosts(journal: &mut Journal) {
         .participants
         .iter()
         .filter(|participant| {
-            !matches!(participant.state.as_str(), "inventoried" | "rolled_back")
+            !participant.state.rollback_complete()
                 && match participant.route {
                     Route::Server => false,
                     Route::Client(_) => {

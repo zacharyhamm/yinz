@@ -1,6 +1,20 @@
 use super::*;
 
 #[test]
+fn byte_actions_reject_out_of_range_input_without_truncation() {
+    for name in ["Write", "PaneNameInput", "TabNameInput", "SearchInput"] {
+        let parse = |values: &str| {
+            let node: KdlNode = format!("{name} {values}").parse().unwrap();
+            crate::kdl::action::from_kdl((&node, &Options::default()))
+        };
+        assert!(parse("0 255").is_ok(), "{name}");
+        for invalid in ["-1", "0 256", "511", r#""1""#] {
+            assert!(parse(invalid).is_err(), "{name} {invalid}");
+        }
+    }
+}
+
+#[test]
 fn legacy_toggle_mother_binding_round_trips_as_noop() {
     let config = Config::from_kdl(
         r#"
@@ -1027,6 +1041,7 @@ fn floating_run_coordinates_pinned_and_borderless_round_trip() {
                 bind "Ctrl r" {
                     Run "ls" {
                         floating true
+                        name "Working files"
                         x "10%"
                         y "3"
                         width "50%"
@@ -1043,7 +1058,14 @@ fn floating_run_coordinates_pinned_and_borderless_round_trip() {
             .values()
             .flatten()
             .find_map(|action| match action {
-                Action::NewFloatingPane { placement, .. } => Some(placement.clone()),
+                Action::NewFloatingPane {
+                    placement,
+                    pane_name,
+                    ..
+                } => {
+                    assert_eq!(pane_name.as_deref(), Some("Working files"));
+                    Some(placement.clone())
+                },
                 _ => None,
             });
     let coordinates = placement

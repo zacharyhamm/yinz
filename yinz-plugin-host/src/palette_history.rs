@@ -391,15 +391,11 @@ fn read_assistant_reply(
     if let Some(turn) = &filter.turn {
         request = request.filter(Pred::eq("conversation_turn_id", turn.as_str()));
     }
-    let mut before = None;
-    loop {
-        let page = store::Backend::fetch(
-            &backend,
-            &match before {
-                Some(revision) => request.clone().filter(Pred::lt("revision", revision)),
-                None => request.clone(),
-            },
-        )?;
+    // Consume each request so every path that skips a worker or blank reply
+    // has to choose the next page explicitly.
+    let mut next = Some(request.clone());
+    while let Some(query) = next {
+        let page = store::Backend::fetch(&backend, &query)?;
         let Some(entry) = rows::entries_from_rows(&page)
             .into_values()
             .flatten()
@@ -420,11 +416,11 @@ fn read_assistant_reply(
                 text: entry.text,
             }));
         }
-        if !page.truncated {
-            return Ok(None);
-        }
-        before = Some(entry.revision);
+        next = page
+            .truncated
+            .then(|| request.clone().filter(Pred::lt("revision", entry.revision)));
     }
+    Ok(None)
 }
 
 /// Every distinct prompt in the archive, described for the palette's picker.

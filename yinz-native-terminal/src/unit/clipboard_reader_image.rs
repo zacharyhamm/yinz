@@ -1137,8 +1137,24 @@ fn native_capture_macos_reader_runs_under_enforced_bounds() {
     assert!(report["opened"].as_u64().unwrap() < 256, "{report}");
     // The timer armed before exec survived it.
     assert!(report["timer"].as_u64().unwrap() > 0, "{report}");
+}
 
-    // The total deadline ends a reader that never answers.
+// The pasteboard runs in another process. The parent enforces the same
+// exchange deadline on both platforms, even when the reader never replies.
+#[test]
+fn native_capture_pasteboard_reader_respects_the_callers_deadline() {
+    assert_eq!(
+        request_reply(
+            |_| panic!("launched the reader after the capture budget was exhausted"),
+            Mode::Regular,
+            &Desktop::MacPasteboard,
+            None,
+            None,
+            Instant::now(),
+        )
+        .err(),
+        Some(Rejection::Deadline)
+    );
     let until = Instant::now() + Duration::from_secs(1);
     let program = ReaderProgram::libtest_helper(BLOCK);
     assert_eq!(

@@ -1,6 +1,38 @@
 use super::*;
 
 #[test]
+fn moving_focus_in_fullscreen_never_sends_input_to_a_hidden_pane() {
+    let client = ClientId::new(1);
+    let [left, right] = [1, 2].map(|id| PaneId::Terminal(TerminalId::new(id)));
+    let size = Size { cols: 80, rows: 20 };
+    for cover_bars in [false, true] {
+        let mut tab = create_new_tab(size, false);
+        tab.vertical_split(right, None, None, client, None, None)
+            .unwrap();
+        if cover_bars {
+            tab.toggle_active_pane_no_ui_fullscreen(client);
+        } else {
+            tab.toggle_active_pane_fullscreen(client);
+        }
+        let check = |tab: &Tab, id| {
+            assert_eq!(tab.fullscreen_pane_id(), Some(id));
+            assert_eq!(tab.get_active_pane_id(client), Some(id));
+            assert_eq!(tab.tiled_panes.fullscreen_covers_ui(), cover_bars);
+            let pane = tab.get_pane_with_id(id).unwrap();
+            assert_eq!((pane.x(), pane.y()), (0, 0));
+            assert_eq!((pane.cols(), pane.rows()), (size.cols, size.rows));
+        };
+        check(&tab, right);
+        assert!(tab.move_focus_left(client).unwrap());
+        check(&tab, left);
+        assert!(!tab.move_focus_left(client).unwrap());
+        check(&tab, left);
+        assert!(tab.move_focus_right(client).unwrap());
+        check(&tab, right);
+    }
+}
+
+#[test]
 pub fn toggle_focused_pane_fullscreen() {
     let size = Size {
         cols: 121,

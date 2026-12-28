@@ -1,6 +1,6 @@
 use super::*;
 use crate::live_update::{
-    journal::{Participant, Phase, Route, Store},
+    journal::{Participant, ParticipantState, Phase, Route, Store},
     transport::Connection,
 };
 
@@ -64,7 +64,7 @@ fn cold_recovery_worker() {
     store.journal.participants.push(Participant {
         installation,
         route: Route::Server,
-        state: "prepared".into(),
+        state: ParticipantState::Prepared,
     });
     // Only the first pane's output has been seen; the second may still be starting.
     let settling = uuid::Uuid::new_v4().to_string();
@@ -96,7 +96,7 @@ fn cold_recovery_worker() {
         .unwrap()
         .publish()
         .unwrap();
-    store.journal.participants[0].state = "published".into();
+    store.journal.participants[0].state = ParticipantState::Published;
     store.save().unwrap();
     let snapshot = store.journal.snapshot.clone();
     if let Some(interruption) = request.interruption {
@@ -459,60 +459,11 @@ fn run_worker(fixture: &Fixture, recovery: &ColdFixture) {
         .stdin(Stdio::null())
         .stdout(log.try_clone().unwrap())
         .stderr(log);
-    let mut child = command.spawn().unwrap();
-    let result = Watched::new(None);
-    let status = std::thread::scope(|scope| {
-        let result = &result;
-        let child = &mut child;
-        scope.spawn(move || {
-            // Child::wait has no timeout and holds the child needed for cleanup.
-            // Keep bounded try_wait polling so a stuck worker can be killed and
-            // reaped without leaving a scoped waiter blocked indefinitely.
-            let deadline = Instant::now() + Duration::from_secs(180);
-            loop {
-                match child.try_wait() {
-                    Ok(Some(status)) => {
-                        *result.lock() = Some(Ok(status));
-                        return;
-                    },
-                    Ok(None) => {},
-                    Err(error) => {
-                        let killed = child.kill();
-                        let reaped = child.wait();
-                        *result.lock() = Some(Err(format!(
-                            "failed to observe worker: {error}; kill: {killed:?}; reap: {reaped:?}"
-                        )));
-                        return;
-                    },
-                }
-                if Instant::now() >= deadline {
-                    let killed = child.kill();
-                    let reaped = child.wait();
-                    *result.lock() = Some(Err(format!(
-                        "timed out after 180s waiting for cold update recovery worker; kill: {killed:?}; reap: {reaped:?}"
-                    )));
-                    return;
-                }
-                std::thread::park_timeout(Duration::from_millis(10));
-            }
-        });
-        result.wait_until_described(
-            "cold update recovery worker",
-            Duration::from_secs(190),
-            |state| state.clone(),
-            |state| format!(
-                "worker outcome: {state:?}; log: {}",
-                fs::read_to_string(&log_path).unwrap_or_default()
-            ),
-        )
-    }).unwrap_or_else(|error| panic!(
-        "{error}; log: {}",
-        fs::read_to_string(&log_path).unwrap_or_default()
-    ));
-    assert!(
-        status.success(),
-        "{}",
-        fs::read_to_string(log_path).unwrap()
+    wait_for_update_worker(
+        command.spawn().unwrap(),
+        "cold update recovery worker",
+        Instant::now() + deadlines::UPDATE,
+        || fs::read_to_string(&log_path).unwrap_or_default(),
     );
 }
 

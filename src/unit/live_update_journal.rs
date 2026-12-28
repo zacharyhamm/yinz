@@ -1,6 +1,32 @@
 use super::super::journal::{Phase, Store};
 
 #[test]
+fn participant_states_keep_format_one_names_and_rollback_rules() {
+    use super::super::journal::ParticipantState::{self, *};
+    for (state, name) in [
+        (Inventoried, "inventoried"),
+        (Preparing, "preparing"),
+        (Prepared, "prepared"),
+        (Publishing, "publishing"),
+        (Published, "published"),
+        (Committed, "committed"),
+        (RolledBack, "rolled_back"),
+    ] {
+        assert_eq!(serde_json::to_value(state).unwrap(), name);
+        assert_eq!(
+            serde_json::from_value::<ParticipantState>(name.into()).unwrap(),
+            state
+        );
+        assert_eq!(state.prepare_unconfirmed(), name == "preparing");
+        assert_eq!(
+            state.rollback_complete(),
+            matches!(name, "inventoried" | "rolled_back")
+        );
+    }
+    assert!(serde_json::from_value::<ParticipantState>("unknown".into()).is_err());
+}
+
+#[test]
 fn relative_data_directory_and_interrupted_snapshot_become_absolute() {
     use yinz_types::session_migration::{
         MigrationPhase, SessionMigrationInventory, SessionMigrationSnapshot,
@@ -40,14 +66,23 @@ fn relative_data_directory_and_interrupted_snapshot_become_absolute() {
         ownership: vec![],
     };
     yinz_bus::migration::save_snapshot(&store.journal.snapshot, &snapshot).unwrap();
-    // Model an interrupted journal written before absolute paths were required.
-    store.journal.snapshot = data.join("updates").join(&operation).join("snapshot.json");
+    // A legacy writer may have started in a different directory. The name
+    // belongs to the operation even when the old relative prefix is stale.
+    store.journal.snapshot = std::path::Path::new("previous-cwd")
+        .join(&data)
+        .join("updates")
+        .join(&operation)
+        .join("snapshot.json");
     store.phase(Phase::Prepare).unwrap();
     drop(store);
     let store = Store::open(&socket, &data, &uuid::Uuid::new_v4().to_string()).unwrap();
     assert_eq!(store.journal.operation, operation);
     assert!(store.directory.is_absolute());
-    assert!(store.journal.snapshot.is_absolute());
+    assert_eq!(
+        store.journal.snapshot,
+        store.directory.join("snapshot.json")
+    );
+    assert!(store.journal.snapshot.is_file());
     yinz_bus::migration::save_snapshot(&store.journal.snapshot, &snapshot).unwrap();
     let persisted: super::super::journal::Journal =
         serde_json::from_slice(&std::fs::read(store.directory.join("journal.json")).unwrap())
@@ -58,7 +93,7 @@ fn relative_data_directory_and_interrupted_snapshot_become_absolute() {
 
 #[test]
 fn interrupted_update_reuses_pinned_operation_and_holds_session_lock() {
-    let root = tempfile::tempdir_in(yinz_test_support::synced_fixture_parent()).unwrap();
+    let root = yinz_test_support::SyncedFixture::new().unwrap();
     let socket = root.path().join("session");
     let data = root.path().join("data");
     let operation = uuid::Uuid::new_v4().to_string();
@@ -75,7 +110,7 @@ fn interrupted_update_reuses_pinned_operation_and_holds_session_lock() {
 
 #[test]
 fn completed_update_allows_new_operation_and_old_acknowledgements_stay_separate() {
-    let root = tempfile::tempdir_in(yinz_test_support::synced_fixture_parent()).unwrap();
+    let root = yinz_test_support::SyncedFixture::new().unwrap();
     let socket = root.path().join("session");
     let data = root.path().join("data");
     let old = uuid::Uuid::new_v4().to_string();
@@ -97,7 +132,7 @@ fn completed_update_allows_new_operation_and_old_acknowledgements_stay_separate(
 
 #[test]
 fn socket_aliases_cannot_start_concurrent_updates() {
-    let root = tempfile::tempdir_in(yinz_test_support::synced_fixture_parent()).unwrap();
+    let root = yinz_test_support::SyncedFixture::new().unwrap();
     let sockets = root.path().join("sockets");
     std::fs::create_dir(&sockets).unwrap();
     let alias = root.path().join("alias");
@@ -119,7 +154,7 @@ fn socket_aliases_cannot_start_concurrent_updates() {
 
 #[test]
 fn obsolete_cancellation_marker_does_not_block_transfer() {
-    let root = tempfile::tempdir_in(yinz_test_support::synced_fixture_parent()).unwrap();
+    let root = yinz_test_support::SyncedFixture::new().unwrap();
     let socket = root.path().join("session");
     let data = root.path().join("data");
     let operation = uuid::Uuid::new_v4().to_string();
@@ -135,7 +170,7 @@ fn obsolete_cancellation_marker_does_not_block_transfer() {
 
 #[test]
 fn historical_cancelled_journals_are_failed_and_allow_a_new_update() {
-    let root = tempfile::tempdir_in(yinz_test_support::synced_fixture_parent()).unwrap();
+    let root = yinz_test_support::SyncedFixture::new().unwrap();
     let socket = root.path().join("session");
     let data = root.path().join("data");
     let operation = uuid::Uuid::new_v4().to_string();
@@ -166,7 +201,7 @@ fn historical_cancelled_journals_are_failed_and_allow_a_new_update() {
 #[test]
 fn retry_before_inventory_rejects_a_different_source_mode() {
     for source_build in [false, true] {
-        let root = tempfile::tempdir_in(yinz_test_support::synced_fixture_parent()).unwrap();
+        let root = yinz_test_support::SyncedFixture::new().unwrap();
         let socket = root.path().join("session");
         let data = root.path().join("data");
         let operation = uuid::Uuid::new_v4().to_string();
@@ -200,7 +235,7 @@ fn retry_before_inventory_rejects_a_different_source_mode() {
 
 #[test]
 fn restored_update_reason_excludes_recovery_only_history() {
-    let root = tempfile::tempdir_in(yinz_test_support::synced_fixture_parent()).unwrap();
+    let root = yinz_test_support::SyncedFixture::new().unwrap();
     let mut store = Store::open(
         &root.path().join("session"),
         root.path(),
@@ -395,7 +430,7 @@ fn finished_update_is_found_under_either_name_of_its_session() {
 #[test]
 fn old_journals_default_to_stable_and_reject_prerelease_starts() {
     use yinz_types::session_update::ReleaseChannel;
-    let root = tempfile::tempdir_in(yinz_test_support::synced_fixture_parent()).unwrap();
+    let root = yinz_test_support::SyncedFixture::new().unwrap();
     let socket = root.path().join("session");
     let data = root.path().join("data");
     let operation = uuid::Uuid::new_v4().to_string();
@@ -458,7 +493,7 @@ fn server_incarnations_are_absent_from_old_journals_and_survive_a_save() {
 #[test]
 fn native_restart_journal_records_default_for_old_journals() {
     use yinz_client::update::resume::{BoundRecord, ExecutableIdentity, Executables};
-    let root = tempfile::tempdir_in(yinz_test_support::synced_fixture_parent()).unwrap();
+    let root = yinz_test_support::SyncedFixture::new().unwrap();
     let socket = root.path().join("session");
     let data = root.path().join("data");
     let operation = uuid::Uuid::new_v4().to_string();
@@ -513,7 +548,7 @@ fn native_restart_journal_records_default_for_old_journals() {
 /// One journal with four native records whose originals' successors all stopped holding
 /// before Complete, the order that timing alone cannot produce reliably (#428).
 struct NativeRecords {
-    _root: tempfile::TempDir,
+    _root: yinz_test_support::SyncedFixture,
     store: Store,
     operation: uuid::Uuid,
     records: std::path::PathBuf,
@@ -521,7 +556,7 @@ struct NativeRecords {
 
 impl NativeRecords {
     fn new() -> Self {
-        let root = tempfile::tempdir_in(yinz_test_support::synced_fixture_parent()).unwrap();
+        let root = yinz_test_support::SyncedFixture::new().unwrap();
         let operation = uuid::Uuid::new_v4();
         let store = Store::open(
             &root.path().join("session"),
@@ -692,7 +727,7 @@ fn replacement_assets_start_at_the_frozen_session_size() {
         pane_size::Size,
         session_migration::{SessionMigrationInventory, SESSION_MIGRATION_FORMAT},
     };
-    let root = tempfile::tempdir_in(yinz_test_support::synced_fixture_parent()).unwrap();
+    let root = yinz_test_support::SyncedFixture::new().unwrap();
     let operation = uuid::Uuid::new_v4().to_string();
     let mut store = Store::open(
         &root.path().join("session"),
@@ -713,7 +748,7 @@ fn replacement_assets_start_at_the_frozen_session_size() {
         supports_in_place_update: true,
         update_themes: Some("stale".into()),
         configuration_options: Some(Default::default()),
-        command_line_options: Some(command_line.clone()),
+        command_line_options: Some(Box::new(command_line.clone())),
         ..Default::default()
     }));
     let frozen = |display_size| SessionMigrationInventory {
@@ -742,7 +777,7 @@ fn replacement_assets_start_at_the_frozen_session_size() {
     // The effective configuration replaces the merged options. The reloads of the replacement
     // still have to know which options the command line gave.
     assert!(assets.configuration_options.is_none());
-    assert_eq!(assets.command_line_options, Some(command_line));
+    assert_eq!(assets.command_line_options.as_deref(), Some(&command_line));
 
     // A source from before the size was recorded keeps its startup size.
     store.journal.migration = Some(frozen(None));
@@ -754,7 +789,7 @@ fn replacement_assets_start_at_the_frozen_session_size() {
 #[test]
 fn replacement_assets_carry_the_session_incarnation() {
     use super::super::{coordinator::replacement_assets, journal::Journal};
-    let root = tempfile::tempdir().unwrap();
+    let root = yinz_test_support::SyncedFixture::new().unwrap();
     let mut store = Store::open(
         &root.path().join("session"),
         &root.path().join("data"),
@@ -798,7 +833,7 @@ fn replacement_assets_carry_the_session_incarnation() {
 
 #[test]
 fn new_update_discards_the_terminal_contents_of_finished_updates_only() {
-    let root = tempfile::tempdir_in(yinz_test_support::synced_fixture_parent()).unwrap();
+    let root = yinz_test_support::SyncedFixture::new().unwrap();
     let data = root.path().join("data");
     let channel = yinz_types::session_update::ReleaseChannel::Stable;
     let start = |name: &str| {
@@ -875,7 +910,7 @@ fn unpublished_snapshot_can_be_told_from_an_unpublished_journal() {
             serde::Serialize::serialize(&staged, serializer)
         }
     }
-    let directory = tempfile::tempdir_in(yinz_test_support::synced_fixture_parent()).unwrap();
+    let directory = yinz_test_support::SyncedFixture::new().unwrap();
     let path = directory.path().join("snapshot.json");
     super::super::journal::atomic_snapshot(&path, &Staged(directory.path())).unwrap();
     let staged: Vec<String> = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
@@ -889,7 +924,7 @@ fn unpublished_snapshot_can_be_told_from_an_unpublished_journal() {
 #[test]
 fn undeletable_terminal_contents_do_not_change_the_outcome() {
     for phase in [Phase::Complete, Phase::Failed] {
-        let root = tempfile::tempdir_in(yinz_test_support::synced_fixture_parent()).unwrap();
+        let root = yinz_test_support::SyncedFixture::new().unwrap();
         let mut store = Store::open(
             &root.path().join("session"),
             &root.path().join("data"),

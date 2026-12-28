@@ -3,6 +3,21 @@
 use super::*;
 use yinz_types::data::{Palette, Styling};
 
+#[test]
+fn clients_sharing_a_cursor_keep_the_same_color_order() {
+    let pane = PaneId::Terminal(crate::TerminalId::new(7));
+    let other = PaneId::Terminal(crate::TerminalId::new(9));
+    let active = std::collections::BTreeMap::from([
+        (ClientId::new(1), other),
+        (ClientId::new(2), pane),
+        (ClientId::new(3), other),
+        (ClientId::new(4), pane),
+    ]);
+    let expected = [ClientId::new(2), ClientId::new(4)];
+    assert_eq!(clients_focused_on(pane, &active), expected);
+    assert_eq!(clients_focused_on(pane, active.iter().rev()), expected);
+}
+
 /// The default theme, which leaves `frame_unselected` as `None`, so an ordinary pane's frame
 /// has no colour at all.
 fn default_style() -> Style {

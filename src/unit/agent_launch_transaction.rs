@@ -154,6 +154,20 @@ fn launch_transaction_real_metadata_tags_the_worker_pane_and_binds_the_identity(
     assert!(String::from_utf8_lossy(&output.stderr).contains("given more than once"));
 }
 
+fn provider_finished_writing(contents: &str) -> bool {
+    contents.ends_with('\n')
+}
+
+#[test]
+fn an_open_provider_marker_can_still_be_incomplete() {
+    for incomplete in ["", "exec", "executed", "executed\nexec"] {
+        assert!(!provider_finished_writing(incomplete));
+    }
+    // The caller must see duplicate runs too.
+    assert!(provider_finished_writing("executed\n"));
+    assert!(provider_finished_writing("executed\nexecuted\n"));
+}
+
 #[test]
 fn launch_transaction_real_repeated_identity_runs_one_provider_and_closed_status_stays_closed() {
     let session = session(None);
@@ -163,32 +177,11 @@ fn launch_transaction_real_repeated_identity_runs_one_provider_and_closed_status
     assert_eq!(first["launch"]["outcome"], "started", "{first}");
     let second = spawn(&session, &id, &file, &[]);
     assert_eq!(first["spawned"], second["spawned"]);
-    // The provider writes before blocking in cat. Read through the pane's output barrier,
-    // then the marker counts real executions, independently of the fake OS harness.
-    // `>>` creates the marker before printf writes, so an existing file can still be
-    // empty or hold a partial line: wait for a complete line, not for the file.
-    let observed = yinz_test_support::Watched::new(None);
-    let complete = std::thread::scope(|scope| {
-        let observed = &observed;
-        let marker = &marker;
-        scope.spawn(move || {
-            let end = std::time::Instant::now() + Duration::from_secs(30);
-            while std::time::Instant::now() < end {
-                if let Ok(value) = fs::read_to_string(marker)
-                    && value.ends_with('\n')
-                {
-                    *observed.lock() = Some(value);
-                    return;
-                }
-                std::thread::yield_now();
-            }
-        });
-        observed.wait_until(
-            "a complete provider marker line",
-            Duration::from_secs(30),
-            |value| value.clone(),
-        )
-    });
+    let complete = wait_for_file_text(
+        &marker,
+        "a complete provider marker line",
+        provider_finished_writing,
+    );
     assert_eq!(complete, "executed\n");
     assert_eq!(fs::read_to_string(&marker).unwrap(), "executed\n");
     let conflict = spawn(&session, &id, &file, &["--model", "different"]);
@@ -272,7 +265,6 @@ fn launch_transaction_real_revocation_during_git_preparation_has_zero_execs_and_
     );
     let (file, provider_marker) = provider(&session);
     let id = format!("{}.revoke-during-git", support(&session));
-    let entered_state = yinz_test_support::Watched::new(false);
     let result = std::thread::scope(|scope| {
         struct ReleaseHook(fs::File);
         impl Drop for ReleaseHook {
@@ -297,21 +289,9 @@ fn launch_transaction_real_revocation_during_git_preparation_has_zero_execs_and_
                 &["--branch", "reserved-worker", "--base", "HEAD"],
             )
         });
-        scope.spawn(|| {
-            let deadline = std::time::Instant::now() + Duration::from_secs(30);
-            while std::time::Instant::now() < deadline {
-                if entered.exists() {
-                    *entered_state.lock() = true;
-                    return;
-                }
-                std::thread::yield_now();
-            }
+        wait_for_file_text(&entered, "Git hook after admitted placeholder", |text| {
+            text == "ready"
         });
-        entered_state.wait_until(
-            "Git hook after admitted placeholder",
-            Duration::from_secs(30),
-            |ready| ready.then_some(()),
-        );
         let output = session.run(&["--session", NAME, "agent", "launch-status", &id, "--json"]);
         let pending: Value = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!(pending["launch"]["phase"], "prepares", "{pending}");

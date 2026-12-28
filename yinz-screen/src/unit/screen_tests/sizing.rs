@@ -371,6 +371,18 @@ fn resize_to_clients_takes_the_min_across_clients_and_grows_back_on_detach() {
 }
 
 #[test]
+fn rendering_before_the_first_client_size_uses_the_startup_dimensions() {
+    let size = Size { cols: 91, rows: 37 };
+    let mut screen = create_new_screen(size, true, true);
+    // Undo the size report normally supplied by the screen fixture. The
+    // render tick and the first report can arrive in either order at startup.
+    screen.core.client_sizes.clear();
+    assert_eq!(screen.surface_size(), size);
+    screen.render().unwrap();
+    assert_eq!(screen.surface_size(), size);
+}
+
+#[test]
 fn attaching_client_records_the_surface_before_a_render_tick() {
     let mut screen = create_new_screen(
         Size {
@@ -1521,6 +1533,11 @@ fn incomplete_reflow_retries_at_the_same_display_size() {
         .unwrap()
         .senders_mut()
         .to_pty_writer = None;
+    // The retry completed. Restating its size must leave the layout alone
+    // even though the PTY writer can no longer accept another resize.
+    screen.set_client_size(client, requested).unwrap();
+    screen.reflow_all_tabs().unwrap();
+    assert!(!screen.core.tabs_needing_reflow.contains(&tab_id));
     screen.set_client_size(client, original).unwrap();
     assert!(screen.reflow_all_tabs().is_err());
     screen.close_tab_by_id(tab_id).unwrap();

@@ -523,87 +523,97 @@ fn cli_rename_focused_pane_single_char_via_rename_active_pane() {
 
 #[test]
 pub fn pty_bytes_and_hold_pane_buffered_before_new_pane() {
-    // Regression test: when a command exits very quickly (e.g. `yinz run -- echo hello`),
-    // PtyBytes and HoldPane can arrive at the screen thread before NewPane because the async
-    // reader and quit_cb run on separate threads. This test verifies that such early-arriving
-    // events are buffered and replayed once NewPane is processed.
+    assert_output_and_exit_before_new_pane(false);
+}
+
+#[test]
+fn pty_bytes_and_restored_hold_buffered_before_new_pane() {
+    assert_output_and_exit_before_new_pane(true);
+}
+
+fn assert_output_and_exit_before_new_pane(restore: bool) {
+    // The reader and exit callback can both beat pane creation for a short-lived command.
     let size = Size { cols: 80, rows: 20 };
     let client_id = ClientId::new(10);
     let mut mock_screen = MockScreen::new(size);
-    let session_metadata = mock_screen.clone_session_metadata();
     let screen_thread = mock_screen.run(None, vec![]);
-    let received_server_instructions = Watched::new(vec![]);
-    let server_receiver = mock_screen.server_receiver.take().unwrap();
-    let server_thread = log_actions_in_thread!(
-        received_server_instructions,
-        ServerInstruction::KillSession,
-        server_receiver
-    );
+    let terminal = TerminalId::new(2);
+    let pane_id = PaneId::Terminal(terminal);
+    let send = |event| mock_screen.to_screen.send(event).unwrap();
 
-    // The initial layout creates pane id 0. We will use pane id 2 for the new pane
-    // (id 1 is used by the plugin in the initial layout).
-    let new_pane_id = 2;
-
-    // Simulate the race: send PtyBytes for the new pane BEFORE NewPane
-    let _ = mock_screen.to_screen.send(ScreenInstruction::PtyBytes(
-        crate::TerminalId::new(new_pane_id),
-        "hello\r\n".as_bytes().to_vec(),
+    // Block the screen until the query following NewPane is in the queue.
+    // Replaying either event at the tail would expose the wrong state to it.
+    let (response_channel, barrier) = crossbeam::channel::bounded(0);
+    send(ScreenInstruction::GetPaneInfo {
+        pane_id: PaneId::Terminal(TerminalId::new(0)),
+        response_channel,
+    });
+    send(ScreenInstruction::PtyBytes(
+        terminal,
+        b"early output\r\n".to_vec(),
     ));
-
-    // Send HoldPane before NewPane as well
-    let run_command = RunCommand {
-        command: PathBuf::from("echo"),
-        args: vec!["hello".to_string()],
+    let command = RunCommand {
+        command: PathBuf::from("short-lived"),
         hold_on_close: true,
         ..Default::default()
     };
-    let _ = mock_screen.to_screen.send(ScreenInstruction::HoldPane(
-        PaneId::Terminal(crate::TerminalId::new(new_pane_id)),
-        Some(0),
-        run_command,
-    ));
-
-    // Small sleep to ensure the above messages are processed (and buffered) first
-    std::thread::sleep(std::time::Duration::from_millis(100));
-
-    // Now send NewPane — this should replay the buffered PtyBytes and HoldPane
-    let _ = mock_screen
-        .to_screen
-        .send(ScreenInstruction::NewPane(Box::new(NewPaneRequest {
-            pane_id: PaneId::Terminal(crate::TerminalId::new(new_pane_id)),
-            initial_pane_title: Some("echo hello".to_string()),
-            hold_for_command: None,
-            invoked_with: None,
-            new_pane_placement: NewPanePlacement::default(),
-            start_suppressed: false,
-            client_or_tab_index: ClientTabIndexOrPaneId::ClientId(client_id),
+    if restore {
+        send(ScreenInstruction::RestoreHeldPane(
+            pane_id,
+            yinz_types::data::HeldTerminal {
+                command,
+                launch_settings: Default::default(),
+                first_run: false,
+                exit_status: Some(7),
+            },
+        ));
+    } else {
+        send(ScreenInstruction::HoldPane(pane_id, Some(7), command));
+    }
+    send(ScreenInstruction::NewPane(Box::new(NewPaneRequest {
+        pane_id,
+        initial_pane_title: None,
+        hold_for_command: None,
+        invoked_with: None,
+        new_pane_placement: NewPanePlacement::default(),
+        start_suppressed: false,
+        client_or_tab_index: ClientTabIndexOrPaneId::ClientId(client_id),
+        completion_tx: None,
+        set_blocking: false,
+    })));
+    send(ScreenInstruction::DumpScreen(Box::new(
+        yinz_bus::screen::DumpScreenRequest {
+            file: Some("early-output".into()),
+            full: true,
+            pane_id: Some(pane_id),
+            client_id,
             completion_tx: None,
-            set_blocking: false,
-        })));
-    std::thread::sleep(std::time::Duration::from_millis(100));
+            cli_client_id: None,
+            ansi: false,
+        },
+    )));
+    let (response_channel, info) = crossbeam::channel::bounded(1);
+    send(ScreenInstruction::GetPaneInfo {
+        pane_id,
+        response_channel,
+    });
+    barrier
+        .recv_timeout(yinz_test_support::default_timeout())
+        .unwrap();
+    let pane = info
+        .recv_timeout(yinz_test_support::default_timeout())
+        .unwrap()
+        .unwrap();
+    mock_screen.teardown(vec![screen_thread]);
 
-    // Use DumpScreen to verify the pane received the bytes
-    let cli_action = CliAction::DumpScreen {
-        path: Some(PathBuf::from("/tmp/dump_early_bytes")),
-        full: true,
-        pane_id: None,
-        ansi: false,
-    };
-    send_cli_action_to_server(&session_metadata, cli_action, client_id);
-    std::thread::sleep(std::time::Duration::from_millis(100));
-
-    mock_screen.teardown(vec![server_thread, screen_thread]);
-
-    let filesystem = mock_screen.os_input.fake_filesystem.lock().unwrap();
-    let dumped = filesystem
-        .values()
-        .next()
-        .expect("DumpScreen should have written a file");
+    let files = mock_screen.os_input.fake_filesystem.lock().unwrap();
     assert!(
-        dumped.contains("hello"),
-        "Pane should contain the buffered output 'hello', but got: {:?}",
-        dumped
+        files.values().any(|text| text.contains("early output")),
+        "{files:?}"
     );
+    assert!(pane.process.is_held);
+    assert!(pane.process.exited);
+    assert_eq!(pane.process.exit_status, Some(7));
 }
 
 #[test]

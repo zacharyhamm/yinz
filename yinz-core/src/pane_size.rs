@@ -71,7 +71,41 @@ pub struct Viewport {
     pub cols: usize,
 }
 
+fn resized_viewport_axis(
+    start: usize,
+    extent: usize,
+    old_total: usize,
+    new_total: usize,
+) -> (usize, usize) {
+    let trailing = old_total.saturating_sub(start.saturating_add(extent));
+    let start = start.min(new_total);
+    let extent = (new_total - start).saturating_sub(trailing);
+    (start, extent)
+}
+
 impl Viewport {
+    /// Test a cell against half-open bounds. Subtracting the origin keeps
+    /// the calculation valid even if the far edge would overflow.
+    pub fn contains(&self, point: &Position) -> bool {
+        let Ok(row) = usize::try_from(point.line()) else {
+            return false;
+        };
+        row.checked_sub(self.y).is_some_and(|y| y < self.rows)
+            && point
+                .column()
+                .checked_sub(self.x)
+                .is_some_and(|x| x < self.cols)
+    }
+
+    /// Carry the reserved bars on each edge across a resize. Even when
+    /// the bars alone fill the screen, its empty viewport must fit inside it.
+    #[must_use]
+    pub fn resized(self, old: Size, new: Size) -> Self {
+        let (x, cols) = resized_viewport_axis(self.x, self.cols, old.cols, new.cols);
+        let (y, rows) = resized_viewport_axis(self.y, self.rows, old.rows, new.rows);
+        Self { x, y, rows, cols }
+    }
+
     pub fn has_positive_size(&self) -> bool {
         self.rows > 0 && self.cols > 0
     }
@@ -310,12 +344,7 @@ impl PaneGeom {
         }
     }
     pub fn contains(&self, point: &Position) -> bool {
-        let col = point.column.get();
-        let row = point.line.get() as usize;
-        self.x <= col
-            && col < self.x + self.cols.as_usize()
-            && self.y <= row
-            && row < self.y + self.rows.as_usize()
+        Viewport::from(*self).contains(point)
     }
     pub fn is_at_least_minimum_size(&self) -> bool {
         self.rows.as_usize() > 0 && self.cols.as_usize() > 0
@@ -586,3 +615,7 @@ impl From<&Size> for PaneGeom {
 #[cfg(test)]
 #[path = "unit/pane_size_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "unit/viewport_resize_tests.rs"]
+mod viewport_resize_tests;

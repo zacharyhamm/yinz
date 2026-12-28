@@ -29,19 +29,25 @@ pub fn ellipsize(text: &str, max_width: usize) -> String {
     truncated
 }
 
+// Refer to our dependency in exported macros even if the calling crate has
+// no direct dependency on ansi_term.
+#[doc(hidden)]
+pub use ansi_term;
+
 #[macro_export]
 macro_rules! rgb {
-    ($a:expr_2021) => {
-        ansi_term::Color::Rgb($a.0, $a.1, $a.2)
-    };
+    ($a:expr_2021) => {{
+        let color = &$a;
+        $crate::ansi_term::Color::RGB(color.0, color.1, color.2)
+    }};
 }
 
 #[macro_export]
 macro_rules! palette_match {
     ($palette_color:expr_2021) => {
         match $palette_color {
-            PaletteColor::Rgb((r, g, b)) => RGB(r, g, b),
-            PaletteColor::EightBit(color) => Fixed(color),
+            PaletteColor::Rgb((r, g, b)) => $crate::ansi_term::Color::RGB(r, g, b),
+            PaletteColor::EightBit(color) => $crate::ansi_term::Color::Fixed(color),
         }
     };
 }
@@ -49,15 +55,9 @@ macro_rules! palette_match {
 #[macro_export]
 macro_rules! style {
     ($fg:expr_2021, $bg:expr_2021) => {
-        ansi_term::Style::new()
-            .fg(match $fg {
-                PaletteColor::Rgb((r, g, b)) => ansi_term::Color::RGB(r, g, b),
-                PaletteColor::EightBit(color) => ansi_term::Color::Fixed(color),
-            })
-            .on(match $bg {
-                PaletteColor::Rgb((r, g, b)) => ansi_term::Color::RGB(r, g, b),
-                PaletteColor::EightBit(color) => ansi_term::Color::Fixed(color),
-            })
+        $crate::ansi_term::Style::new()
+            .fg($crate::palette_match!($fg))
+            .on($crate::palette_match!($bg))
     };
 }
 

@@ -1,4 +1,5 @@
 //! Environment, errors, and host runtime services.
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
 pub mod builtin_generation;
 pub mod channels;
@@ -20,6 +21,7 @@ pub mod pane_term;
 pub mod paths;
 pub mod session_checkpoint;
 pub mod session_recovery;
+pub mod session_socket;
 pub mod shared;
 
 pub mod host_terminal_env;

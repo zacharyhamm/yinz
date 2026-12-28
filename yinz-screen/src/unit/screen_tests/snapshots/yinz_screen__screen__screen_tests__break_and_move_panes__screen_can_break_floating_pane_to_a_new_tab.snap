@@ -1,6 +1,6 @@
 ---
 source: yinz-screen/src/screen/../unit/screen_tests/break_and_move_panes.rs
-expression: "format!(\"{}\", snapshot)"
+expression: initial
 ---
 00 (C): ┌ [0] tiled_pane ──────────────────────────────────────────────────────────────┐
 01 (C): │                                                                              │

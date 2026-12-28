@@ -1,4 +1,5 @@
 use super::*;
+use yinz_types::command::PaneTarget;
 use yinz_types::pane_size::PaneGeom;
 
 fn make_command_pane(
@@ -22,9 +23,122 @@ fn make_command_pane(
     )
 }
 
+fn one_pane_session(pane: PaneLayoutMetadata, floating: bool) -> SessionLayoutMetadata {
+    let mut metadata = SessionLayoutMetadata::new(Box::new(Layout {
+        template: Some(Default::default()),
+        ..Default::default()
+    }));
+    let (tiled, floats) = if floating {
+        (vec![], vec![pane])
+    } else {
+        (vec![pane], vec![])
+    };
+    metadata.add_tab("session".into(), true, false, false, tiled, floats);
+    metadata
+}
+
+#[test]
+fn a_nonlocal_shell_needs_a_save_even_when_the_pane_count_is_unchanged() {
+    for target in [
+        PaneTarget::Local,
+        PaneTarget::bubblewrap(Path::new("/repo")).unwrap(),
+        PaneTarget::ssh("remote").unwrap(),
+    ] {
+        for floating in [false, true] {
+            let mut pane = make_command_pane(TerminalId::new(1), "/bin/sh", vec![]);
+            let Some(Run::Command(command)) = &mut pane.run else {
+                unreachable!()
+            };
+            command.target = target.clone();
+            let mut session = one_pane_session(pane, floating);
+            session.update_default_shell("/bin/sh".into());
+            assert_eq!(
+                session.is_dirty(),
+                !target.is_local(),
+                "{target:?}, floating={floating}"
+            );
+        }
+    }
+}
+
+#[test]
+fn unchanged_shells_stay_clean_until_a_command_or_pane_changes() {
+    for floating in [false, true] {
+        let id = TerminalId::new(1);
+        let shell = make_command_pane(id, "/bin/sh", vec![]);
+        let mut session = one_pane_session(shell.clone(), floating);
+        session.update_default_shell("/bin/sh".into());
+        assert!(!session.is_dirty());
+        session
+            .update_terminal_commands(HashMap::from([(id, vec!["/bin/sh".into(), "-l".into()])]));
+        assert!(session.is_dirty());
+        session.update_terminal_commands(HashMap::from([(id, vec!["/bin/sh".into()])]));
+        assert!(!session.is_dirty());
+        session.tabs[0].tiled_panes.push(shell);
+        assert!(session.is_dirty());
+    }
+}
+
+#[test]
+fn transient_ui_alone_does_not_trigger_a_session_save() {
+    use yinz_types::data::PluginTag;
+    use yinz_types::input::layout::RunPluginLocation;
+    for name in ["session-manager", "plugin-manager", "configuration-manager"] {
+        let shell = make_command_pane(TerminalId::new(1), "/bin/sh", vec![]);
+        let mut session = one_pane_session(shell.clone(), false);
+        session.update_default_shell("/bin/sh".into());
+        let mut plugin = shell;
+        plugin.id = PaneId::Plugin(PluginId::new(2));
+        plugin.run = Some(Run::Plugin(RunPluginOrAlias::RunPlugin(RunPlugin {
+            location: RunPluginLocation::Yinz(PluginTag::new(name)),
+            ..Default::default()
+        })));
+        session.tabs[0].floating_panes.push(plugin);
+        assert!(!session.is_dirty(), "{name}");
+        session.tabs[0].floating_panes[0]
+            .metadata
+            .insert("project".into(), "work".into());
+        assert!(session.is_dirty());
+    }
+}
+
+#[test]
+fn a_saved_ssh_login_shell_does_not_inherit_a_local_working_directory() {
+    let mut remote = make_command_pane(TerminalId::new(1), "", vec![]);
+    let Some(Run::Command(command)) = &mut remote.run else {
+        unreachable!()
+    };
+    command.target = PaneTarget::ssh("remote").unwrap();
+    command.remote_default_shell = true;
+    let mut session = one_pane_session(remote, true);
+    let local_id = TerminalId::new(2);
+    let local = make_command_pane(local_id, "/bin/sh", vec![]);
+    session.tabs[0].tiled_panes.push(local);
+    session.update_default_shell("/bin/sh".into());
+    session.update_terminal_cwds(HashMap::from([(local_id, "/local/repo".into())]));
+    let (source, _) =
+        yinz_session::session_serialization::serialize_session_layout(session.into()).unwrap();
+    let layout = yinz_config::kdl::layout::from_kdl(&source, None, None, None).unwrap();
+    let (_, _, floats) = &layout.tabs[0];
+    let Some(Run::Command(command)) = &floats[0].run else {
+        panic!("{source}")
+    };
+    assert!(command.is_remote_default_shell(), "{source}");
+    assert_eq!(command.cwd, None, "{source}");
+    assert!(source.contains("/local/repo"), "{source}");
+}
+
 #[test]
 fn bubblewrap_commands_survive_running_metadata_and_session_roundtrip() {
-    use yinz_types::command::PaneTarget;
+    targeted_commands_round_trip(PaneTarget::bubblewrap(Path::new("/repo")).unwrap(), "bwrap");
+}
+
+#[test]
+fn ssh_commands_survive_running_metadata_and_session_roundtrip() {
+    targeted_commands_round_trip(PaneTarget::ssh("remote").unwrap(), "ssh");
+}
+
+fn targeted_commands_round_trip(target: PaneTarget, launcher: &str) {
     for (program, args) in [
         ("claude", vec!["--resume".into()]),
         ("/bin/sh", vec![]),
@@ -35,25 +149,19 @@ fn bubblewrap_commands_survive_running_metadata_and_session_roundtrip() {
                 command: program.into(),
                 args: args.clone(),
                 hold_on_close: true,
-                target: PaneTarget::bubblewrap(std::path::Path::new("/repo")).unwrap(),
+                target: target.clone(),
                 ..Default::default()
             };
             let mut pane = make_command_pane(TerminalId::new(1), "claude", vec![]);
             pane.run = Some(Run::Command(command.clone()));
             pane.geom.rows = yinz_types::pane_size::Dimension::fixed(10);
             pane.geom.cols = yinz_types::pane_size::Dimension::fixed(10);
-            let mut metadata = SessionLayoutMetadata::default();
-            let (tiled, floats) = if floating {
-                (vec![], vec![pane])
-            } else {
-                (vec![pane], vec![])
-            };
-            metadata.add_tab("sandbox".into(), true, false, false, tiled, floats);
+            let mut metadata = one_pane_session(pane, floating);
+            metadata.update_default_shell("/bin/sh".into());
             metadata.update_terminal_commands(HashMap::from([(
                 TerminalId::new(1),
-                vec!["bwrap".into(), "--args".into(), "17".into()],
+                vec![launcher.into(), "--args".into(), "17".into()],
             )]));
-            metadata.update_default_shell("/bin/sh".into());
             metadata.update_default_editor(&Some("nvim".into()));
             metadata.detect_editor_panes();
             let pane = if floating {

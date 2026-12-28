@@ -1191,6 +1191,25 @@ fn stack_bounds_preserve_full_height_and_constraint() {
 }
 
 #[test]
+fn resizing_a_stack_requires_one_row_per_member_before_moving_any() {
+    let mut panes = HashMap::new();
+    let title = PaneId::Terminal(crate::TerminalId::new(1));
+    let open = PaneId::Terminal(crate::TerminalId::new(2));
+    mock_stacked_pane!(title, Dimension::fixed(1), 1, 3, 4, None, panes);
+    mock_stacked_pane!(open, Dimension::percent(50.0), 6, 3, 5, None, panes);
+    let mut stack = StackedPanes::new(Rc::new(RefCell::new(panes)));
+    let before = stack.positions_in_stack(&title).unwrap();
+    let mut region = stack.position_and_size_of_stack(&title).unwrap();
+    region.y = 0;
+    region.rows.set_inner(1);
+    assert!(stack.resize_panes_in_stack(&title, region).is_err());
+    assert_eq!(stack.positions_in_stack(&title).unwrap(), before);
+    region.rows.set_inner(2);
+    stack.resize_panes_in_stack(&title, region).unwrap();
+    assert_eq!(stack.position_and_size_of_stack(&title).unwrap(), region);
+}
+
+#[test]
 fn break_pane_out_of_a_stack_too_small_to_split_leaves_it_whole() {
     let mut mock_panes: HashMap<PaneId, &mut MockPane> = HashMap::new();
     // Three members in two rows of a fixed-height stack: no row is left to break out.

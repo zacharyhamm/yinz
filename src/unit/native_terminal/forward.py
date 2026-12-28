@@ -14,7 +14,6 @@ import re
 import select
 import signal
 import struct
-import sys
 import termios
 import time
 import tty
@@ -47,13 +46,14 @@ def on_winch(*_):
     resized = True
 
 
-def park():
+def park(rows=None):
     """Reset the scrolling markers below the scene.
 
     A shrink removes unused rows at the bottom first. Text in the last row makes it scroll rows
     off the top, together with the scene, instead.
     """
-    rows = size()[0]
+    if rows is None:
+        rows = size()[0]
     out(f"\033[{TOP};{rows}r\033[{TOP};1H\033[J\033[{rows};1H-\033[{TOP};1H")
 
 
@@ -65,7 +65,7 @@ def report_size():
         return
     reported = current
     rows, cols, width, height = current
-    park()
+    park(rows)
     mark(f"SIZE-{rows}x{cols}-{width}x{height}")
 
 
@@ -143,10 +143,14 @@ def consume():
         found = re.match(rb"\033\[<(\d+);(\d+);(\d+)([Mm])", pending)
         if found:
             button, col, row, kind = found.groups()
-            if kind == b"M":
-                mark(f"MOUSE-{button.decode()}-{row.decode()}-{col.decode()}")
+            label = "MOUSE" if kind == b"M" else "MOUSE-UP"
+            mark(f"{label}-{button.decode()}-{row.decode()}-{col.decode()}")
             pending = pending[found.end():]
             continue
+        # A three-digit column can split a mouse event past the short
+        # escape-sequence check below. Keep an incomplete report together.
+        if re.fullmatch(rb"\033\[<\d*(?:;\d*){0,2}", pending):
+            return
         if pending.startswith((b"\033[I", b"\033[O")):
             mark("FOCUS-IN" if pending[2:3] == b"I" else "FOCUS-OUT")
             pending = pending[3:]
@@ -160,25 +164,31 @@ def consume():
         pending = pending[run_end:]
 
 
-tty.setraw(0)
-signal.signal(signal.SIGWINCH, on_winch)
-# Focus reporting, bracketed paste and SGR mouse reporting.
-out("\033[?1004h\033[?2004h\033[?1000h\033[?1006h\033[2J")
-report_size()
-mark("READY")
-deadline = time.monotonic() + 600
-done = 0
-while time.monotonic() < deadline:
-    if resized:
-        resized = False
-        report_size()
-    command = root / f"cmd-{done + 1}"
-    if command.exists():
-        done += 1
-        run(done, command.read_text().strip())
-        continue
-    try:
-        read_input(0.02)
-    except InterruptedError:
-        continue
-    consume()
+def main():
+    global resized
+    tty.setraw(0)
+    signal.signal(signal.SIGWINCH, on_winch)
+    # Focus reporting, bracketed paste and SGR mouse reporting.
+    out("\033[?1004h\033[?2004h\033[?1000h\033[?1006h\033[2J")
+    report_size()
+    mark("READY")
+    deadline = time.monotonic() + 600
+    done = 0
+    while time.monotonic() < deadline:
+        if resized:
+            resized = False
+            report_size()
+        command = root / f"cmd-{done + 1}"
+        if command.exists():
+            done += 1
+            run(done, command.read_text().strip())
+            continue
+        try:
+            read_input(0.02)
+        except InterruptedError:
+            continue
+        consume()
+
+
+if __name__ == "__main__":
+    main()

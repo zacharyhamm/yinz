@@ -53,35 +53,9 @@ impl Pty {
     }
 
     pub(super) fn fill_cwd(&self, terminal_action: &mut TerminalAction, client_id: ClientId) {
-        if let Some(active_pane) = self.active_panes.get(&client_id)
-            && !self.cwd_may_be_inherited(terminal_action, active_pane)
-        {
-            return;
+        if let Some(source) = self.active_panes.get(&client_id) {
+            self.fill_cwd_from_pane_id(terminal_action, source);
         }
-        let cwd = match terminal_action {
-            TerminalAction::RunCommand(run_command) => &mut run_command.cwd,
-            TerminalAction::OpenFile(payload) => &mut payload.cwd,
-        };
-        if cwd.is_none() {
-            *cwd = self
-                .active_panes
-                .get(&client_id)
-                .and_then(|pane| match pane {
-                    PaneId::Plugin(plugin_id) => self.plugin_cwds.get(plugin_id).cloned(),
-                    PaneId::Terminal(id) => {
-                        // Try to get CWD from OS, fall back to cached value
-                        self.id_to_child_pid
-                            .get(id)
-                            .and_then(|&pid| {
-                                self.bus
-                                    .os_input
-                                    .as_ref()
-                                    .and_then(|input| input.get_cwd(pid))
-                            })
-                            .or_else(|| self.terminal_cwds.get(id).cloned())
-                    },
-                })
-        };
     }
 
     pub(super) fn fill_cwd_from_pane_id(
@@ -97,22 +71,47 @@ impl Pty {
             TerminalAction::OpenFile(payload) => &mut payload.cwd,
         };
         if cwd.is_none() {
-            *cwd = match pane_id {
-                PaneId::Terminal(terminal_pane_id) => {
-                    // Try to get CWD from OS, fall back to cached value
-                    self.id_to_child_pid
-                        .get(terminal_pane_id)
-                        .and_then(|&pid| {
-                            self.bus
-                                .os_input
-                                .as_ref()
-                                .and_then(|input| input.get_cwd(pid))
-                        })
-                        .or_else(|| self.terminal_cwds.get(terminal_pane_id).cloned())
-                },
-                PaneId::Plugin(plugin_id) => self.plugin_cwds.get(plugin_id).cloned(),
-            };
-        };
+            *cwd = self.pane_launch_cwd(*pane_id);
+        }
+    }
+
+    // An empty OS result means the folder is unknown. Passing it to a child
+    // could select the server's directory or discard the requested folder.
+    fn process_cwd(&self, pid: ProcessId) -> Option<PathBuf> {
+        self.bus
+            .os_input
+            .as_ref()?
+            .get_cwd(pid)
+            .filter(|cwd| !cwd.as_os_str().is_empty())
+    }
+
+    fn pane_launch_cwd(&self, pane_id: PaneId) -> Option<PathBuf> {
+        match pane_id {
+            PaneId::Plugin(id) => self
+                .plugin_cwds
+                .get(&id)
+                .filter(|cwd| !cwd.as_os_str().is_empty())
+                .cloned(),
+            PaneId::Terminal(id) => self
+                .id_to_child_pid
+                .get(&id)
+                .and_then(|&pid| self.process_cwd(pid))
+                .or_else(|| self.terminal_cwds.get(&id).cloned()),
+        }
+    }
+
+    fn process_metadata(
+        &self,
+        pids: Vec<ProcessId>,
+    ) -> (HashMap<ProcessId, PathBuf>, HashMap<ProcessId, Vec<String>>) {
+        let (mut cwds, commands) = self
+            .bus
+            .os_input
+            .as_ref()
+            .map(|input| input.get_cwds(pids))
+            .unwrap_or_default();
+        cwds.retain(|_, cwd| !cwd.as_os_str().is_empty());
+        (cwds, commands)
     }
 
     /// The argv to report for a pane's own process: the command inside the sandbox for a
@@ -144,12 +143,7 @@ impl Pty {
             .filter_map(|id| self.id_to_child_pid.get(id))
             .copied()
             .collect();
-        let (pids_to_cwds, pids_to_cmds) = self
-            .bus
-            .os_input
-            .as_ref()
-            .map(|os_input| os_input.get_cwds(pids))
-            .unwrap_or_default();
+        let (pids_to_cwds, pids_to_cmds) = self.process_metadata(pids);
         let panes: Vec<(TerminalId, ProcessId)> = terminal_ids
             .iter()
             .filter_map(|id| self.id_to_child_pid.get(id).map(|pid| (*id, *pid)))
@@ -183,23 +177,7 @@ impl Pty {
     }
 
     fn focused_plugin_launch_cwd(&self, client_id: ClientId) -> Option<PathBuf> {
-        self.active_panes
-            .get(&client_id)
-            .and_then(|pane| match pane {
-                PaneId::Plugin(plugin_id) => self.plugin_cwds.get(plugin_id).cloned(),
-                PaneId::Terminal(id) => {
-                    // Try to get CWD from OS, fall back to cached value
-                    self.id_to_child_pid
-                        .get(id)
-                        .and_then(|&pid| {
-                            self.bus
-                                .os_input
-                                .as_ref()
-                                .and_then(|input| input.get_cwd(pid))
-                        })
-                        .or_else(|| self.terminal_cwds.get(id).cloned())
-                },
-            })
+        self.pane_launch_cwd(*self.active_panes.get(&client_id)?)
     }
 
     fn focused_terminal_pane_id(&self, client_id: ClientId) -> Option<TerminalId> {
@@ -369,7 +347,7 @@ impl Pty {
     /// there is one place that decides a change has happened and one place that
     /// announces it.
     fn set_terminal_cwd(&mut self, terminal_id: TerminalId, cwd: PathBuf) {
-        if self.terminal_cwds.get(&terminal_id) == Some(&cwd) {
+        if cwd.as_os_str().is_empty() || self.terminal_cwds.get(&terminal_id) == Some(&cwd) {
             return;
         }
         let pane_id = PaneId::Terminal(terminal_id);
@@ -488,12 +466,7 @@ impl Pty {
         child_pid: ProcessId,
         requested_cwd: Option<PathBuf>,
     ) {
-        let cwd = self
-            .bus
-            .os_input
-            .as_ref()
-            .and_then(|os_input| os_input.get_cwd(child_pid))
-            .or(requested_cwd);
+        let cwd = self.process_cwd(child_pid).or(requested_cwd);
         if let Some(cwd) = cwd {
             self.set_terminal_cwd(terminal_id, cwd);
         }
@@ -603,12 +576,7 @@ impl Pty {
             .copied()
             .collect();
 
-        let (pids_to_cwds, pids_to_cmds) = self
-            .bus
-            .os_input
-            .as_ref()
-            .map(|os_input| os_input.get_cwds(pids))
-            .unwrap_or_default();
+        let (pids_to_cwds, pids_to_cmds) = self.process_metadata(pids);
 
         for terminal_id in &active_local {
             let process_id = self.id_to_child_pid.get(terminal_id).copied();
@@ -839,7 +807,7 @@ impl Pty {
                     .as_ref()
                     .and_then(|os_input| os_input.remote_pane_status(terminal_id))
                 {
-                    return match status.cwd {
+                    return match status.cwd.filter(|cwd| !cwd.is_empty()) {
                         Some(cwd) => GetPaneCwdResponse::Ok(PathBuf::from(cwd)),
                         None => GetPaneCwdResponse::Err(format!(
                             "the machine hosting terminal pane {terminal_id} has not reported \
@@ -848,19 +816,14 @@ impl Pty {
                     };
                 }
                 if let Some(&child_pid) = self.id_to_child_pid.get(&terminal_id) {
-                    // Query OS for current working directory
-                    if let Some(os_input) = self.bus.os_input.as_ref() {
-                        let (cwds, _cmds) = os_input.get_cwds(vec![child_pid]);
-                        if let Some(cwd) = cwds.get(&child_pid) {
-                            GetPaneCwdResponse::Ok(cwd.clone())
-                        } else {
-                            GetPaneCwdResponse::Err(format!(
-                                "Could not retrieve CWD for terminal pane {}",
-                                terminal_id
-                            ))
-                        }
-                    } else {
+                    if self.bus.os_input.is_none() {
                         GetPaneCwdResponse::Err("OS input not available".to_string())
+                    } else if let Some(cwd) = self.process_cwd(child_pid) {
+                        GetPaneCwdResponse::Ok(cwd)
+                    } else {
+                        GetPaneCwdResponse::Err(format!(
+                            "Could not retrieve CWD for terminal pane {terminal_id}"
+                        ))
                     }
                 } else {
                     GetPaneCwdResponse::Err(format!(
@@ -907,7 +870,7 @@ impl Pty {
             if let Some(status) = os_input.remote_pane_status(terminal_id) {
                 // A remote pane that has reported nothing yet is absent, as a local one is.
                 let running_command = status.foreground_argv.or(status.shell_argv);
-                let cwd = status.cwd.map(PathBuf::from);
+                let cwd = status.cwd.filter(|cwd| !cwd.is_empty()).map(PathBuf::from);
                 if running_command.is_some() || cwd.is_some() {
                     metadata.insert(
                         *pane_id,
@@ -927,7 +890,7 @@ impl Pty {
 
         let foreground_cmds =
             os_input.get_foreground_cmds(&local, &self.post_command_discovery_hook);
-        let (cwds, cmds) = os_input.get_cwds(local.iter().map(|(_, pid)| *pid).collect());
+        let (cwds, cmds) = self.process_metadata(local.iter().map(|(_, pid)| *pid).collect());
         for (terminal_id, child_pid) in local {
             let running_command = self.local_running_command(
                 terminal_id,

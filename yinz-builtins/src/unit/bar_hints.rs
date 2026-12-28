@@ -101,6 +101,61 @@ fn unserializable_actions_still_supply_eligible_keys() {
 }
 
 #[test]
+fn scrolling_hints_keep_line_page_and_half_page_keys_in_the_same_direction_order() {
+    use Action::*;
+    for input in [InputMode::Scroll, InputMode::Search] {
+        let mi = mode(
+            input,
+            vec![
+                binding("a", vec![ScrollUp]),
+                binding("b", vec![PageScrollUp]),
+                binding("c", vec![HalfPageScrollUp]),
+                binding("d", vec![HalfPageScrollDown]),
+                binding("e", vec![PageScrollDown]),
+                binding("f", vec![ScrollDown]),
+            ],
+        );
+        let hints = hints_for_mode(&mi, true);
+        let shortcuts = |label| {
+            keys(&hints, label)
+                .iter()
+                .map(|key| key.bare_key)
+                .collect::<Vec<_>>()
+        };
+        let ordered = ['f', 'a', 'e', 'b', 'd', 'c'].map(BareKey::Char);
+        if input == InputMode::Scroll {
+            assert_eq!(shortcuts("Scroll"), ordered);
+        } else {
+            assert_eq!(shortcuts("Scroll"), ordered[..2]);
+            assert_eq!(shortcuts("Scroll page"), ordered[2..4]);
+            assert_eq!(shortcuts("Scroll half page"), ordered[4..]);
+        }
+    }
+}
+
+#[test]
+fn rename_modes_show_distinct_keys_for_selecting_a_pane_and_finishing() {
+    for input_mode in [InputMode::RenamePane, InputMode::RenameTab] {
+        let mut mi = mode(
+            input_mode,
+            vec![
+                binding("Enter", vec![switch_mode(InputMode::Normal)]),
+                binding(
+                    "Alt h",
+                    vec![Action::MoveFocus {
+                        direction: Direction::Left,
+                    }],
+                ),
+            ],
+        );
+        mi.base_mode = Some(InputMode::Normal);
+        let hints = hints_for_mode(&mi, true);
+        assert_eq!(keys(&hints, "When done"), &["Enter".parse().unwrap()]);
+        assert_eq!(keys(&hints, "Select pane"), &["Alt h".parse().unwrap()]);
+    }
+}
+
+#[test]
 fn action_lookup_distinguishes_first_exact_and_membership() {
     use Action::*;
     let mut mi = mode(
@@ -184,6 +239,21 @@ fn switch_session_is_named_only_when_bound() {
 }
 
 #[test]
+fn pane_hints_show_independent_right_and_down_split_bindings() {
+    let split = |direction| vec![new_pane(Some(direction)), switch_mode(InputMode::Normal)];
+    let mi = mode(
+        InputMode::Pane,
+        vec![
+            binding("x", split(Direction::Right)),
+            binding("y", split(Direction::Down)),
+        ],
+    );
+    let hints = hints_for_mode(&mi, true);
+    assert_eq!(keys(&hints, "Split Right"), &["x".parse().unwrap()]);
+    assert_eq!(keys(&hints, "Split Down"), &["y".parse().unwrap()]);
+}
+
+#[test]
 fn tab_group_settings_filter_entire_bindings_and_preserve_arrow_preference() {
     use Action::*;
     let mut mi = mode(
@@ -195,6 +265,9 @@ fn tab_group_settings_filter_entire_bindings_and_preserve_arrow_preference() {
             binding("g", vec![NewTabGroup]),
             binding("p", vec![GoToPreviousTabGroup]),
             binding("m", vec![MovePaneToNextTabGroup]),
+            binding("b", vec![BreakPane, switch_mode(InputMode::Normal)]),
+            binding("[", vec![BreakPaneLeft, switch_mode(InputMode::Normal)]),
+            binding("]", vec![BreakPaneRight, switch_mode(InputMode::Normal)]),
             binding(
                 "1",
                 vec![
@@ -207,6 +280,14 @@ fn tab_group_settings_filter_entire_bindings_and_preserve_arrow_preference() {
         ],
     );
     let enabled = hints_for_mode(&mi, true);
+    assert_eq!(
+        keys(&enabled, "Break pane to new tab"),
+        &["b".parse().unwrap()]
+    );
+    assert_eq!(
+        keys(&enabled, "Break pane left/right"),
+        &["[".parse().unwrap(), "]".parse().unwrap()]
+    );
     assert_eq!(
         keys(&enabled, "Change focus"),
         &["Left".parse().unwrap(), "Right".parse().unwrap()]

@@ -163,7 +163,7 @@ fn discarded_csi_reports_consumption_without_attaching_bytes_to_later_keys() {
     for trigger in TRIGGERS[..6]
         .iter()
         .copied()
-        .chain([b"\x1b[97;1:1u".as_slice()])
+        .chain([b"\x1b[0@".as_slice(), b"\x1b[97;1:1u"])
     {
         for split in 0..=trigger.len() {
             let mut parser = InputParser::new();
@@ -210,6 +210,7 @@ fn fragmented_valid_sequences_keep_their_bytes() {
             InputEvent::Mouse(MouseEvent {
                 x: 12,
                 y: 34,
+                event_type: MouseEventType::Press,
                 mouse_buttons: MouseButtons::LEFT,
                 modifiers: Modifiers::NONE,
             }),
@@ -305,12 +306,12 @@ fn csi_scan_limit_recovers_without_eating_later_replies() {
 
 #[test]
 fn no_more_still_falls_back_to_keys_for_unsupported_or_incomplete_input() {
-    for trigger in
-        TRIGGERS
-            .iter()
-            .copied()
-            .chain([b"\x1b[?1".as_slice(), b"\x1b[<0;1", b"\x1b]11;incomplete"])
-    {
+    for trigger in TRIGGERS.iter().copied().chain([
+        b"\x1b[0@".as_slice(),
+        b"\x1b[?1",
+        b"\x1b[<0;1",
+        b"\x1b]11;incomplete",
+    ]) {
         let events = parse_chunks(&[trigger], false);
         assert!(!events.is_empty());
         assert!(events
@@ -323,5 +324,32 @@ fn no_more_still_falls_back_to_keys_for_unsupported_or_incomplete_input() {
                 .collect::<Vec<_>>(),
             trigger
         );
+    }
+}
+
+#[test]
+fn unsupported_mouse_reports_cannot_wrap_into_clicks_or_consume_the_next_key() {
+    for params in [
+        "0;-1;1",
+        "0;1;-1",
+        "0;65537;1",
+        "0;1;65537",
+        "128;1;1",
+        "256;1;1",
+    ] {
+        let report = format!("\x1b[<{params}M");
+        let input = format!("{report}z");
+        for split in 0..=report.len() {
+            let mut parser = InputParser::new();
+            let mut events = Vec::new();
+            let mut record = |event, bytes| events.push((event, bytes));
+            parser.parse_with_consumed(&input.as_bytes()[..split], &mut record, true);
+            parser.parse_with_consumed(&input.as_bytes()[split..], record, true);
+            assert_eq!(
+                events,
+                [(None, report.len()), (Some(key(KeyCode::Char('z'))), 1)],
+                "{params} split at {split}"
+            );
+        }
     }
 }

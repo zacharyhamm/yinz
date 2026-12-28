@@ -130,10 +130,7 @@ fn plugin_request_with(
     configuration: BTreeMap<String, String>,
 ) -> yinz_types::cli::PluginResponse {
     yinz_client::store_client::plugin_request(
-        &yinz_client::session_target::SessionTarget::local(
-            &yinz_integration_tests::test_env::paths(),
-            &yinz.session_name().into(),
-        ),
+        &yinz.session_target(),
         yinz_types::cli::PluginRequest {
             operation,
             target: Some(plugin.display().to_string()),
@@ -155,10 +152,7 @@ fn plugin_request_with(
 /// `yinz plugins list`: every instance the session runs.
 fn plugins_list(yinz: &TestSession) -> Vec<PluginStatus> {
     yinz_client::store_client::plugin_request(
-        &yinz_client::session_target::SessionTarget::local(
-            &yinz_integration_tests::test_env::paths(),
-            &yinz.session_name().into(),
-        ),
+        &yinz.session_target(),
         yinz_types::cli::PluginRequest {
             operation: PluginOperation::List,
             target: None,
@@ -792,10 +786,7 @@ fn named_command_call_reports_a_provider_that_exits_while_idle() {
 /// `yinz plugins keys KEY`: the effective bindings of the last active client.
 fn plugin_keys(yinz: &TestSession, key: &str) -> yinz_types::cli::KeyBindings {
     yinz_client::store_client::plugin_request(
-        &yinz_client::session_target::SessionTarget::local(
-            &yinz_integration_tests::test_env::paths(),
-            &yinz.session_name().into(),
-        ),
+        &yinz.session_target(),
         yinz_types::cli::PluginRequest {
             operation: PluginOperation::Keys,
             target: Some(key.into()),

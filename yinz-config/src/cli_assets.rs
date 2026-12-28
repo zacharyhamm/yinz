@@ -192,7 +192,7 @@ pub fn load_config_and_layout(
         }
     };
 
-    let (mut layout, mut config_with_merged_layout_opts) = {
+    let selected_layout = {
         let layout_dir = assets
             .configuration_options
             .as_ref()
@@ -250,8 +250,15 @@ pub fn load_config_and_layout(
                 .ok()
             })
         }
-    }
-    .unwrap_or_else(|| (crate::layout::default_layout_asset(), config));
+    };
+    let (mut layout, mut config_with_merged_layout_opts) = match selected_layout {
+        Some(pair) => pair,
+        None => (
+            crate::layout::default_layout_asset()
+                .map_err(|error| anyhow!("load the bundled default layout: {error}"))?,
+            config,
+        ),
+    };
 
     if assets.force_run_layout_commands {
         layout.recursively_add_start_suspended(Some(false));

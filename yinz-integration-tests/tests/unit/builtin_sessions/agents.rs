@@ -212,14 +212,14 @@ pub(crate) fn agent_policy(data: &Path) {
 pub(crate) fn context_menu(data: &Path) {
     let menu = |s: &Session, y, x, label: &str| {
         s.until(label, || {
-            let screen = s.screen();
-            if screen.contains(label) && (label.starts_with("Copy") || !screen.contains("Copy")) {
-                return true;
-            } else if screen.contains("Copy") {
-                s.key("Esc");
-                s.gone("Copy");
-            } else {
-                s.mouse("Press", y, x, true, false)
+            use yinz_integration_tests::client_screen::HookMenu;
+            match HookMenu::read(&s.screen(), &[label]) {
+                HookMenu::Ready => return true,
+                HookMenu::Fallback => {
+                    s.key("Esc");
+                    s.gone("Copy");
+                },
+                HookMenu::Pending => s.mouse("Press", y, x, true, false),
             }
             false
         })

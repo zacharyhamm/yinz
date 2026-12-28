@@ -551,7 +551,7 @@ fn watchers_receive_only_the_lines_that_changed() {
     write(&mut paced, b"unchanged-first-line\r\n");
     let _ = rendered_bytes(&paced.to_server);
 
-    write(&mut paced, b"newly-written-line");
+    write(&mut paced, b"\x1b]2;watched command\x07newly-written-line");
     let frames: Vec<_> = paced
         .to_server
         .try_iter()
@@ -567,6 +567,10 @@ fn watchers_receive_only_the_lines_that_changed() {
             .collect();
         assert!(
             frame.contains("newly-written-line"),
+            "{client:?}: {frame:?}"
+        );
+        assert!(
+            frame.matches("watched command\x07").count() == 1,
             "{client:?}: {frame:?}"
         );
         assert!(

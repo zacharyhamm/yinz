@@ -10,22 +10,29 @@ use xshell::{cmd, Shell};
 /// the integration binaries to standalone unit-test runs. The gate runs both phases.
 pub const EXCLUDED: &[&str] = &["yinz-integration-tests"];
 
-pub fn test(sh: &Shell, flags: flags::Test) -> anyhow::Result<()> {
+pub fn test(
+    sh: &Shell,
+    flags: flags::Test,
+    snapshots: crate::test_run::Snapshots,
+) -> anyhow::Result<()> {
     crate::test_run::private_creation_mask();
     let run = crate::test_run::TestRun::new()?;
     let _cache_root = sh.push_env(crate::owned_dir::TEST_CACHE_ROOT_ENV, run.path());
     let _tmpdir = sh.push_env("TMPDIR", run.temp_dir());
     let memory = crate::test_run::memory_dir();
-    let _memory = memory
-        .as_ref()
-        .map(|memory| sh.push_env(yinz_test_support::MEMORY_DIR_ENV_VAR, memory.path()));
+    // A nested run must never inherit a lease held only by the outer run.
+    let _memory = sh.push_env(
+        yinz_test_support::MEMORY_DIR_ENV_VAR,
+        memory
+            .as_ref()
+            .map_or_else(|| run.temp_dir(), |dir| dir.path().to_owned()),
+    );
     let _socket_root = sh.push_env("YINZ_SOCKET_DIR", run.path().join("sockets"));
     let err_context = "failed to run task 'test'";
 
     let _pd = sh.push_dir(crate::project_root());
     let cargo = crate::cargo().context(err_context)?;
 
-    crate::build::run_proto_codegen(sh, false);
     // Builtin runners must re-exec this checkout's production binary, never libtest.
     cmd!(sh, "{cargo} build --bin yinz")
         .run()
@@ -56,7 +63,7 @@ pub fn test(sh: &Shell, flags: flags::Test) -> anyhow::Result<()> {
     } else {
         None
     };
-    let _sdk = if needs_sdk_runner(&selection, std::env::var_os("YINZ_TEST_BUILD_SDK_RUNNER")) {
+    let _sdk = if needs_sdk_runner(&selection) {
         let peer = run.retain_sdk_runner(sh)?;
         Some(sh.push_env("YINZ_TEST_SDK_RUNNER", peer))
     } else {
@@ -74,20 +81,13 @@ pub fn test(sh: &Shell, flags: flags::Test) -> anyhow::Result<()> {
     // once, so `yinz-types` - and everything above it - is compiled once instead of once per
     // distinct feature set, and there is a single build/link tail rather than eight.
     //
-    // Features are left at their defaults on purpose, keeping this graph identical to the one
-    // `x build` produces so the two share artifacts.
+    // Keep package runs and the merge gate on the same test features.
     let mut failed: Vec<&str> = Vec::new();
     let version = nextest_version(sh, &cargo);
     let use_nextest = version.is_some();
 
-    // `--workspace` and `-p` are additive in cargo, so leaving `--workspace` in would undo a
-    // caller's package selection and link the whole tree anyway. When the caller narrowed to
-    // packages, theirs is the only selection - and the `EXCLUDED` sweep, which only exists to keep
-    // `--workspace` off the integration tests, has nothing left to do.
-    let narrowed_to_packages = matches!(selection, Selection::Packages(_));
-
     let mut cmd = if use_nextest {
-        cmd!(sh, "{cargo} nextest run --profile unit")
+        cmd!(sh, "{cargo} nextest run").args(UNIT_PROFILE)
     } else {
         println!(">> cargo-nextest not found, falling back to `cargo test`");
         println!(
@@ -95,17 +95,12 @@ pub fn test(sh: &Shell, flags: flags::Test) -> anyhow::Result<()> {
         );
         cmd!(sh, "{cargo} test --no-fail-fast")
     };
-    if !narrowed_to_packages {
-        cmd = cmd.arg("--workspace");
-        for excluded in EXCLUDED {
-            cmd = cmd.args(["--exclude", excluded]);
-        }
-    }
+    cmd = cmd.args(cargo_args(&selection));
     // nextest takes its own flags directly; libtest's live after `--`.
     if !use_nextest {
         cmd = cmd.arg("--");
     }
-    if let Err(error) = cmd.args(&flags.args).run() {
+    if let Err(error) = snapshots.apply(&run, cmd).args(&flags.args).run() {
         eprintln!("{error:#}");
         failed.push("tests");
     }
@@ -143,7 +138,7 @@ pub fn test(sh: &Shell, flags: flags::Test) -> anyhow::Result<()> {
                         doc = doc.args(extra_excludes);
                     },
                 }
-                if doc.run().is_err() {
+                if snapshots.apply(&run, doc).run().is_err() {
                     failed.push("doctests");
                 }
             },
@@ -315,6 +310,13 @@ fn selection(args: &[OsString]) -> (Selection, bool) {
             None => (text.to_string(), false),
         };
 
+        if let Some(package) = text.strip_prefix("-p").filter(|suffix| !suffix.is_empty()) {
+            named_a_package = true;
+            selectors.push(OsString::from("-p"));
+            selectors.push(OsString::from(package.trim_start_matches('=')));
+            previous = Some(arg);
+            continue;
+        }
         if FILTER_FLAGS.contains(&name.as_str()) {
             filtered = true;
         }
@@ -358,21 +360,55 @@ fn selects(selection: &Selection, name: &str) -> bool {
     match selection {
         Selection::Packages(packages) => selected_package_names(packages)
             .iter()
-            .any(|selected| selected == name),
-        _ => true,
+            .any(|selected| selected.split('@').next() == Some(name)),
+        Selection::Workspace(exclusions) => !exclusions.iter().any(|arg| {
+            let arg = arg.to_string_lossy();
+            arg.strip_prefix("--exclude=").unwrap_or(&arg) == name
+        }),
     }
 }
 
-fn needs_sdk_runner(selection: &Selection, flag: Option<OsString>) -> bool {
-    selects(selection, "yinz-plugin-host")
-        || selects(selection, "yinz")
-        || sdk_runner_opt_in(selection, flag)
+const UNIT_PROFILE: &[&str] = &["--profile", "unit"];
+
+/// Cargo treats `--workspace` and `-p` as additive. Only include the workspace
+/// sweep when no packages were named. Never rely on incidental feature unification
+/// with the root package to compile a crate's own tests.
+fn cargo_args(selection: &Selection) -> Vec<&'static str> {
+    let mut args = Vec::new();
+    if matches!(selection, Selection::Workspace(_)) {
+        args.push("--workspace");
+        for &excluded in EXCLUDED {
+            args.extend(["--exclude", excluded]);
+        }
+    }
+    for (package, features) in [
+        (
+            "yinz-plugin-protocol",
+            "yinz-plugin-protocol/process-supervisor,yinz-plugin-protocol/test-support",
+        ),
+        ("yinz-builtins", "yinz-builtins/web-render"),
+        (
+            "yinz-native-terminal",
+            "yinz-native-terminal/attachment-test-support",
+        ),
+    ] {
+        if selects(selection, package) {
+            args.extend(["--features", features]);
+        }
+    }
+    args
 }
 
-fn sdk_runner_opt_in(selection: &Selection, flag: Option<OsString>) -> bool {
-    flag.as_deref() == Some(std::ffi::OsStr::new("1"))
-        && matches!(selection, Selection::Packages(packages)
-            if selected_package_names(packages) == ["yinz-plugin-protocol"])
+pub fn gate_args() -> Vec<&'static str> {
+    let mut args = UNIT_PROFILE.to_vec();
+    args.extend(cargo_args(&selection(&[]).0));
+    args
+}
+
+fn needs_sdk_runner(selection: &Selection) -> bool {
+    ["yinz", "yinz-plugin-host", "yinz-plugin-protocol"]
+        .iter()
+        .any(|name| selects(selection, name))
 }
 
 fn nextest_version(sh: &Shell, cargo: &std::path::Path) -> Option<String> {

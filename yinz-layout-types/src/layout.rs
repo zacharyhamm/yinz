@@ -174,22 +174,23 @@ impl RunPluginOrAlias {
 
     pub fn is_equivalent_to_run(&self, run: &Option<Run>) -> bool {
         let equivalent = |requested: &RunPlugin, running: &RunPlugin| {
-            requested.configuration == running.configuration
-                && requested.location == running.location
+            requested.location == running.location
+                && requested
+                    .configuration
+                    .same_settings(&running.configuration)
         };
         match (self, run) {
             (
                 RunPluginOrAlias::Alias(self_alias),
                 Some(Run::Plugin(RunPluginOrAlias::Alias(run_alias))),
             ) => {
-                let without_caller_context = |configuration: Option<&PluginUserConfiguration>| {
-                    configuration
-                        .map(PluginUserConfiguration::without_caller_context)
-                        .unwrap_or_default()
-                };
+                let empty = PluginUserConfiguration::default();
                 self_alias.name == run_alias.name
-                    && without_caller_context(self_alias.configuration.as_ref())
-                        == without_caller_context(run_alias.configuration.as_ref())
+                    && self_alias
+                        .configuration
+                        .as_ref()
+                        .unwrap_or(&empty)
+                        .same_settings(run_alias.configuration.as_ref().unwrap_or(&empty))
             },
             (
                 RunPluginOrAlias::Alias(self_alias),
@@ -519,6 +520,11 @@ fn file_url(_path: &Path) -> Option<String> {
 }
 
 impl RunPlugin {
+    // Loading paths and launch options must not split pending reloads.
+    fn collection_key(&self) -> (&RunPluginLocation, &PluginUserConfiguration) {
+        (&self.location, &self.configuration)
+    }
+
     /// Keep plugin-directory fallback when the cwd-resolved file is confirmed missing.
     pub fn location_for_serialization(&self) -> String {
         if let RunPluginLocation::File(path) = &self.location {
@@ -560,23 +566,19 @@ pub struct PluginAlias {
 
 impl PartialEq for PluginAlias {
     fn eq(&self, other: &Self) -> bool {
-        // NOTE: Keep this in sync with what the `Hash` trait impl does.
-        self.name == other.name && self.configuration == other.configuration
+        self.collection_key() == other.collection_key()
     }
 }
 
-impl std::hash::Hash for PluginAlias {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        // NOTE: Keep this in sync with what the `PartiqlEq` trait impl does.
-        self.name.hash(state);
-        self.configuration.hash(state);
+impl Hash for PluginAlias {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.collection_key().hash(state);
     }
 }
 
 impl Ord for PluginAlias {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        // NOTE: Keep this in sync with what the `PartialEq` and `Hash` impls do.
-        (&self.name, &self.configuration).cmp(&(&other.name, &other.configuration))
+        self.collection_key().cmp(&other.collection_key())
     }
 }
 
@@ -587,6 +589,11 @@ impl PartialOrd for PluginAlias {
 }
 
 impl PluginAlias {
+    // Resolving the alias and choosing a cwd must leave the key unchanged.
+    fn collection_key(&self) -> (&str, &Option<PluginUserConfiguration>) {
+        (&self.name, &self.configuration)
+    }
+
     pub fn new(
         name: &str,
         configuration: &Option<BTreeMap<String, String>>,
@@ -640,31 +647,22 @@ impl PluginAlias {
     }
 }
 
-#[allow(clippy::derived_hash_with_manual_eq)]
 impl PartialEq for RunPlugin {
     fn eq(&self, other: &Self) -> bool {
-        (&self.location, &self.configuration) == (&other.location, &other.configuration)
+        self.collection_key() == other.collection_key()
     }
 }
 impl Eq for RunPlugin {}
 
 impl Hash for RunPlugin {
-    // NOTE: Keep this in sync with what the `PartialEq` and `Ord` impls do. It used to be
-    // derived, which hashed the fields equality ignores - so two plugins that compare equal
-    // could land in different buckets, and a `HashSet<RunPlugin>` (`pending_plugin_reloads`)
-    // could hold both.
     fn hash<H: Hasher>(&self, state: &mut H) {
-        self.location.hash(state);
-        self.configuration.hash(state);
+        self.collection_key().hash(state);
     }
 }
 
 impl Ord for RunPlugin {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        // NOTE: Keep this in sync with what the `PartialEq` and `Hash` impls do:
-        // ordering has to agree with equality, so it compares the same fields
-        // and deliberately ignores loading paths, `initial_cwd` and `_allow_exec_host_cmd`.
-        (&self.location, &self.configuration).cmp(&(&other.location, &other.configuration))
+        self.collection_key().cmp(&other.collection_key())
     }
 }
 
@@ -703,25 +701,33 @@ impl PluginUserConfiguration {
     pub fn into_inner(self) -> BTreeMap<String, String> {
         self.0
     }
-    /// This configuration with the per-launch caller context taken out of it.
-    ///
-    /// The caller cwd, terminal ID, and pane reference are stamped onto a launch by whoever asked for
-    /// it (`Pty::spawn_plugin`, `yinz_exports::message_to_plugin`) rather than written by the
-    /// user, so two launches of the same plugin from two different places carry different values
-    /// for them. They are therefore *not* part of a plugin's identity, and every comparison that
-    /// asks "is this the plugin that is already running?" has to look past them - otherwise a
-    /// plugin asking for its other half by url opens a second copy of a pane that is already on
-    /// screen, which is how agent ended up with two conversations and an agent list placed by the
-    /// wrong one.
-    ///
-    /// Here rather than copied into each caller: it was three separate closures, one of which
-    /// (the plugin map lookup) was a plain equality that had not been given the treatment at all.
+    // Only these keys are stamped by the launcher. Preserve all user settings,
+    // including any other key beginning with "caller_".
+    fn settings(&self) -> impl Iterator<Item = (&String, &String)> {
+        self.0.iter().filter(|(key, _)| {
+            !matches!(
+                key.as_str(),
+                "caller_cwd" | "caller_terminal_pane_id" | "caller_terminal_pane_ref"
+            )
+        })
+    }
+
+    /// Compare the configuration that identifies a running instance. Two
+    /// callers of the same plugin may have different folders and pane refs.
+    /// Storage and wire equality still include all of the original fields.
+    pub fn same_settings(&self, other: &Self) -> bool {
+        self.settings().eq(other.settings())
+    }
+
+    pub fn has_settings(&self) -> bool {
+        self.settings().next().is_some()
+    }
+
+    /// Snapshot the settings for an owned identity key or a status report.
     pub fn without_caller_context(&self) -> BTreeMap<String, String> {
-        let mut configuration = self.0.clone();
-        configuration.remove("caller_cwd");
-        configuration.remove("caller_terminal_pane_id");
-        configuration.remove("caller_terminal_pane_ref");
-        configuration
+        self.settings()
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect()
     }
     pub fn insert(&mut self, config_key: impl Into<String>, config_value: impl Into<String>) {
         self.0.insert(config_key.into(), config_value.into());
@@ -1267,42 +1273,42 @@ impl TiledPaneLayout {
             run_instructions_of_children.append(&mut child_run_instructions);
         }
         run_instructions.append(&mut run_instructions_of_children);
-        let mut successfully_ignored = 0;
-        for instruction_to_ignore in &self.run_instructions_to_ignore {
-            if let Some(position) = run_instructions
-                .iter()
-                .position(|i| i == instruction_to_ignore)
-            {
-                run_instructions.remove(position);
-                successfully_ignored += 1;
-            }
-        }
-        // we need to do this because if we have an ignored instruction that does not match any
-        // running instruction, we'll have an extra pane and our state will be messed up and we'll
-        // crash (this can happen for example when breaking a plugin pane into a new tab that does
-        // not have room for it but has a terminal instead)
-        if successfully_ignored < self.run_instructions_to_ignore.len() {
-            for _ in 0..self
-                .run_instructions_to_ignore
-                .len()
-                .saturating_sub(successfully_ignored)
-            {
-                if let Some(position) = run_instructions.iter().position(|i| {
-                    match i {
-                        // this is because a bare CWD instruction should be overidden by a terminal
-                        // in run_instructions_to_ignore (for cases where the cwd for example comes
-                        // from a global layout cwd and the pane is actually just a bare pane that
-                        // wants to be overidden)
-                        Some(Run::Cwd(_)) | None => true,
-                        _ => false,
-                    }
-                }) {
-                    run_instructions.remove(position);
-                }
-            }
-        }
+        self.take_running_pane_slots(&mut run_instructions, |run| run);
         run_instructions
     }
+
+    /// Remove the slots reserved for running panes, in the order of the
+    /// ignored instructions. Spawning and positioning must skip the same
+    /// slots, even when several panes have the same command.
+    pub fn take_running_pane_slots<T>(
+        &self,
+        slots: &mut Vec<T>,
+        run: impl Fn(&T) -> &Option<Run>,
+    ) -> Vec<Option<T>> {
+        // Claim all exact matches before any fallback can take a later
+        // pane's slot. A bare cwd is an open slot with a working directory.
+        let mut reserved: Vec<_> = self
+            .run_instructions_to_ignore
+            .iter()
+            .map(|wanted| {
+                slots
+                    .iter()
+                    .position(|slot| run(slot) == wanted)
+                    .map(|i| slots.remove(i))
+            })
+            .collect();
+        for slot in &mut reserved {
+            if slot.is_none()
+                && let Some(i) = slots
+                    .iter()
+                    .position(|s| matches!(run(s), None | Some(Run::Cwd(_))))
+            {
+                *slot = Some(slots.remove(i));
+            }
+        }
+        reserved
+    }
+
     pub fn replace_next_empty_slot_with_run(&mut self, run_to_insert: Run) -> bool {
         // Replaces the first empty slot (None or Run::Cwd) with the given Run instruction.
         // Returns true if a replacement was made, false if no empty slot was found.
@@ -1702,8 +1708,10 @@ fn split_space(
     }
     let mut pane_positions = Vec::new();
     let mut pane_positions_with_children = Vec::new();
-    for (i, part) in layout.children.iter().enumerate() {
-        let part_position_and_size = split_geom.get(i).unwrap();
+    if split_geom.len() != layout.children.len() {
+        return Err(LayoutError::InsufficientSplitSpace);
+    }
+    for (part, part_position_and_size) in layout.children.iter().zip(&split_geom) {
         if !part.children.is_empty() {
             let mut part_positions = split_space(
                 part_position_and_size,

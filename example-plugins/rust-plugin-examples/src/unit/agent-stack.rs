@@ -146,6 +146,24 @@ fn external_fixture_arranges_each_tab_around_its_agents() {
 }
 
 #[test]
+fn external_fixture_sends_arrangements_in_tab_position_order() {
+    // Two tabs can easily arrive in position order by chance. Give the
+    // earlier tabs higher pane IDs so sorting by pane also fails.
+    let tabs: Vec<_> = (1..=16)
+        .rev()
+        .map(|id| vec![shell(id), agent(100 + id)])
+        .collect();
+    let mut test = start();
+    update(&mut test, &tabs);
+    let expected: Vec<_> = (1..=16)
+        .rev()
+        .map(|id| arranged(&[id], &[100 + id]))
+        .collect();
+    assert_eq!(sent(&test), expected);
+    test.verify().unwrap();
+}
+
+#[test]
 fn external_fixture_leaves_a_tab_with_one_group_alone() {
     let mut test = start();
     update(

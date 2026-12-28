@@ -284,6 +284,21 @@ fn a_silent_agent_is_described_by_a_screen_its_process_wrote() {
 }
 
 #[test]
+fn an_inferred_wait_is_visible_in_the_summary_without_interrupting_the_user() {
+    for awaiting in [false, true] {
+        let mut pane = claude();
+        pane.focus.is_focused = false;
+        let mut world = World::new(vec![pane]);
+        world.state.sample_activity(&reading(SCREEN, 0), TICK);
+        world.screen = reading(SCREEN, 0).remove(&TERM);
+        let (context, _) = sent(&world.pane(None));
+        let commands = world.finish(200, &reply(REPLY, "", awaiting), &context, None);
+        assert_eq!(world.accepted().unwrap().awaiting, awaiting);
+        assert_eq!(toasts(&commands).len(), usize::from(!awaiting));
+    }
+}
+
+#[test]
 fn without_an_endpoint_the_latest_message_is_the_summary_unless_disabled() {
     let mut world = hooked();
     world.env.clear();
@@ -447,6 +462,24 @@ fn a_pane_hidden_across_a_timer_tick_starts_over_in_the_same_conversation() {
     world.tick();
     let (_, text) = sent(&world.pane(Some(&mut worked())));
     assert_eq!(asked(&text), Some("Fix the parser"));
+}
+
+#[test]
+fn the_first_prompt_of_a_restarted_agent_outlives_the_old_summary() {
+    // Until the pane reports a session ID the hook identifies the conversation.
+    let mut world = World::new(vec![claude()]);
+    world.observe(submission("one", json!("Fix the parser")));
+    let mut run = worked();
+    let (context, _) = sent(&world.pane(Some(&mut run)));
+    world.finish(200, &reply(REPLY, "", false), &context, Some(&mut run));
+    assert!(world.accepted().is_some());
+
+    // The first hook from the replacement can be the submission itself.
+    world.observe(submission("two", json!("Review the tests")));
+    world.settle(vec![reported("two")]);
+    assert!(world.accepted().is_none());
+    let (_, text) = sent(&world.pane(Some(&mut worked())));
+    assert_eq!(asked(&text), Some("Review the tests"));
 }
 
 #[test]

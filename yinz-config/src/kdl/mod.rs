@@ -159,7 +159,13 @@ macro_rules! parse_kdl_action_u8_arguments {
         let mut bytes = vec![];
         for kdl_entry in $action_arguments.iter() {
             match kdl_entry.value().as_i64() {
-                Some(int_value) => bytes.push(int_value as u8),
+                Some(int_value) => bytes.push(u8::try_from(int_value).map_err(|_| {
+                    ConfigError::new_kdl_error(
+                        format!("Arguments for '{}' must be between 0 and 255", $action_name),
+                        kdl_entry.span().offset(),
+                        kdl_entry.span().len(),
+                    )
+                })?),
                 None => {
                     return Err(ConfigError::new_kdl_error(
                         format!("Arguments for '{}' must be integers", $action_name),
@@ -535,49 +541,29 @@ pub fn palette_color_from_kdl(
             theme_colors.span().offset(),
             theme_colors.span().len(),
         ))?;
-    let entry_count = entry_count!(color);
-    let is_rgb = || entry_count == 3;
-    // `#fff` or `#ffffff`. A malformed body (`#é1`, `#12`, `#ggg`) is `None` and
-    // falls through to the `Err` arm the parse already models rather than
-    // panicking on a mid-char slice — see `parse_hex_rgb`.
-    let hex_rgb = || match kdl_first_entry_as_string!(color) {
-        Some(s) if entry_count == 1 && s.starts_with('#') => yinz_types::colors::parse_hex_rgb(s),
-        _ => None,
+    let invalid = || {
+        ConfigError::new_kdl_error(
+            format!("Expected {color_name} as a hex color, a palette index or RGB values between 0 and 255"),
+            color.span().offset(),
+            color.span().len(),
+        )
     };
-    let is_eight_bit = || kdl_first_entry_as_i64!(color).is_some() && entry_count == 1;
-    if is_rgb() {
-        let mut channels = kdl_entries_as_i64!(color);
-        let r = channels.next().unwrap().ok_or(ConfigError::new_kdl_error(
-            "invalid rgb color".to_string(),
-            color.span().offset(),
-            color.span().len(),
-        ))? as u8;
-        let g = channels.next().unwrap().ok_or(ConfigError::new_kdl_error(
-            "invalid rgb color".to_string(),
-            color.span().offset(),
-            color.span().len(),
-        ))? as u8;
-        let b = channels.next().unwrap().ok_or(ConfigError::new_kdl_error(
-            "invalid rgb color".to_string(),
-            color.span().offset(),
-            color.span().len(),
-        ))? as u8;
-        Ok(PaletteColor::Rgb((r, g, b)))
-    } else if let Some(rgb) = hex_rgb() {
-        Ok(PaletteColor::Rgb(rgb))
-    } else if is_eight_bit() {
-        let n = kdl_first_entry_as_i64!(color).ok_or(ConfigError::new_kdl_error(
-            "Failed to parse color".into(),
-            color.span().offset(),
-            color.span().len(),
-        ))?;
-        Ok(PaletteColor::EightBit(n as u8))
-    } else {
-        Err(ConfigError::new_kdl_error(
-            "Failed to parse color".into(),
-            color.span().offset(),
-            color.span().len(),
-        ))
+    let byte = |entry: &KdlEntry| {
+        entry
+            .value()
+            .as_i64()
+            .and_then(|n| u8::try_from(n).ok())
+            .ok_or_else(invalid)
+    };
+    match color.entries() {
+        [r, g, b] => Ok(PaletteColor::Rgb((byte(r)?, byte(g)?, byte(b)?))),
+        [entry] => match entry.value().as_string() {
+            Some(hex) if hex.starts_with('#') => yinz_types::colors::parse_hex_rgb(hex)
+                .map(PaletteColor::Rgb)
+                .ok_or_else(invalid),
+            _ => byte(entry).map(PaletteColor::EightBit),
+        },
+        _ => Err(invalid()),
     }
 }
 

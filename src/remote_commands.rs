@@ -161,12 +161,7 @@ pub(crate) fn exit(status: i32) -> ! {
     if selected().is_some() {
         remote_sessions::set_forward(None);
     }
-    let interrupted = EXIT_SIGNAL.load(std::sync::atomic::Ordering::Acquire);
-    std::process::exit(if interrupted == 0 {
-        status
-    } else {
-        interrupted
-    });
+    std::process::exit(exit_signal().unwrap_or(status));
 }
 
 /// Record the status a received signal ends the process with. The first signal wins, and it
@@ -204,10 +199,14 @@ pub(crate) fn take_startup_cancellation() -> Option<StartupCancellation> {
             .take()
     })
 }
-pub(crate) fn target(paths: &yinz_runtime::RuntimePaths, name: &SessionName) -> SessionTarget {
-    selected()
-        .cloned()
-        .unwrap_or_else(|| SessionTarget::local(paths, name))
+pub(crate) fn target(
+    paths: &yinz_runtime::RuntimePaths,
+    name: &SessionName,
+) -> Result<SessionTarget> {
+    match selected() {
+        Some(target) => Ok(target.clone()),
+        None => SessionTarget::local(paths, name),
+    }
 }
 /// The session a command addresses and the pane calling it. A local shell's session and pane
 /// identity never apply to a selected remote session.
@@ -502,14 +501,14 @@ pub(crate) fn dispatch(paths: &yinz_runtime::RuntimePaths, opts: &mut CliArgs) -
     };
     match route(opts.command.as_ref()) {
         Route::New => {
-            yinz_runtime::logging::configure_logger(paths);
+            yinz_runtime::logging::configure_logger(paths).context("start remote logging")?;
             std::process::exit(
                 crate::remote_session::start(paths, opts, &host)
                     .context("start a remote session")?,
             );
         },
         Route::Attach => {
-            yinz_runtime::logging::configure_logger(paths);
+            yinz_runtime::logging::configure_logger(paths).context("start remote logging")?;
             let Some(Command::Sessions(Sessions::Attach {
                 session_name,
                 create,
@@ -552,7 +551,7 @@ pub(crate) fn dispatch(paths: &yinz_runtime::RuntimePaths, opts: &mut CliArgs) -
     };
     if route(opts.command.as_ref()) == Route::Host {
         // This route exits below, before main would configure the logger.
-        yinz_runtime::logging::configure_logger(paths);
+        yinz_runtime::logging::configure_logger(paths).context("start remote logging")?;
         request.command = opts.command.clone();
         // Session-targeting host commands should be as explicit as local commands run outside a pane.
         if let Some(Command::Sessions(

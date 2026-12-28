@@ -78,18 +78,29 @@ pub struct Keybinds(pub HashMap<InputMode, HashMap<KeyWithModifier, Vec<Action>>
 
 impl fmt::Debug for Keybinds {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        let mut stable_sorted = BTreeMap::new();
-        for (mode, keybinds) in self.0.iter() {
-            let mut stable_sorted_mode_keybinds = BTreeMap::new();
-            for (key, actions) in keybinds {
-                stable_sorted_mode_keybinds.insert(key, actions);
+        // Keep debug output ordered by the original spelling. Lookup treats
+        // uppercase and explicit Shift as the same binding.
+        struct AsWritten<'a>(&'a HashMap<KeyWithModifier, Vec<Action>>);
+
+        impl fmt::Debug for AsWritten<'_> {
+            fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                let mut entries: Vec<_> = self.0.iter().collect();
+                entries.sort_unstable_by_key(|(key, _)| (key.bare_key, &key.key_modifiers));
+                f.debug_map().entries(entries).finish()
             }
-            stable_sorted.insert(mode, stable_sorted_mode_keybinds);
         }
-        write!(f, "{:#?}", stable_sorted)
+
+        let modes: BTreeMap<_, _> = self
+            .0
+            .iter()
+            .map(|(mode, bindings)| (mode, AsWritten(bindings)))
+            .collect();
+        write!(f, "{modes:#?}")
     }
 }
 
+// On a keybinding hit, avoid allocating a fallback action on the input path.
+#[deny(clippy::or_fun_call)]
 impl Keybinds {
     pub fn get_actions_for_key_in_mode(
         &self,
@@ -142,12 +153,7 @@ impl Keybinds {
         key_is_kitty_protocol: bool,
     ) -> Action {
         match *mode {
-            InputMode::Locked => Action::Write {
-                key_with_modifier: key_with_modifier.cloned(),
-                bytes: raw_bytes,
-                is_kitty_keyboard_protocol: key_is_kitty_protocol,
-            },
-            mode if mode == default_input_mode => Action::Write {
+            mode if mode == InputMode::Locked || mode == default_input_mode => Action::Write {
                 key_with_modifier: key_with_modifier.cloned(),
                 bytes: raw_bytes,
                 is_kitty_keyboard_protocol: key_is_kitty_protocol,

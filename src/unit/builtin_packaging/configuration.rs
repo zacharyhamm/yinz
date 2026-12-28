@@ -671,14 +671,7 @@ impl Host {
             return Ok((staged, snapshot, None));
         }
         let (fragment, saved, underlay) = self.read().0.preview(&patches, &reset)?;
-        // Writing out every bundled theme takes nine tenths of an edit here, so the server does it
-        // only for an edit of a theme.
-        let edits_theme = |path: &Vec<String>| path.first().is_some_and(|root| root == "themes");
-        let nodes = if touched.iter().any(edits_theme) {
-            editor::document(&saved)?
-        } else {
-            editor::inspection_document(&saved, None, false)?
-        };
+        let nodes = editor::nodes_at(&saved, &touched)?;
         let saved_patches: Vec<_> = touched
             .iter()
             .map(|path| Patch {

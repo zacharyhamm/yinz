@@ -284,6 +284,32 @@ impl Peer {
     }
 }
 
+#[test]
+fn ordinary_refusal_accepts_either_order_of_exit_and_unblock() {
+    use interprocess::os::unix::uds_local_socket;
+    for trailing in [false, true] {
+        let (server, client) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut peer = Peer::from_stream(uds_local_socket::Stream::from(client).into());
+        let mut writer = IpcSenderWithContext::<ServerToClientMsg>::new(
+            uds_local_socket::Stream::from(server).into(),
+        );
+        let mut replies = [
+            ServerToClientMsg::UnblockInputThread,
+            ServerToClientMsg::Exit {
+                exit_reason: ExitReason::Error("attachment refused".into()),
+            },
+        ];
+        if trailing {
+            replies.reverse();
+        }
+        for reply in replies {
+            writer.send_server_msg(reply).unwrap();
+        }
+        drop(writer);
+        peer.expect_ordinary_refusal();
+    }
+}
+
 struct Gate<E> {
     matches: Box<dyn Fn(&E) -> bool + Send>,
     entered: channels::Sender<()>,
@@ -507,7 +533,7 @@ fn with_failure_log(scenarios: &[Scenario]) {
     let log_root = tempfile::tempdir().unwrap();
     let log_paths =
         RuntimePaths::resolve(&yinz_runtime::PathInputs::for_root(log_root.path())).unwrap();
-    yinz_runtime::logging::configure_logger(&log_paths);
+    yinz_runtime::logging::configure_logger(&log_paths).expect("configure test logger");
     let _failure_log = FailureLog(log_paths.log_file().to_path_buf());
     for scenario in scenarios {
         verify_native_admission(*scenario);

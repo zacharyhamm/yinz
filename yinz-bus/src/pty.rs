@@ -58,11 +58,31 @@ pub fn held_command_on_exit(
 /// The shell a pane runs when neither the command nor the config names one: `$SHELL`, or
 /// `/bin/sh` when that is unset.
 pub fn get_default_shell() -> PathBuf {
-    PathBuf::from(std::env::var("SHELL").unwrap_or_else(|_| {
-        log::warn!("Cannot read SHELL env, falling back to use /bin/sh");
-        "/bin/sh".to_string()
-    }))
+    shell_or_default(std::env::var("SHELL").ok())
 }
+
+fn shell_or_default(shell: Option<String>) -> PathBuf {
+    // Resolve the command on the host that will run it. It might be a bare
+    // name on PATH or a path that only exists on a remote host.
+    shell.map(PathBuf::from).unwrap_or_else(|| {
+        log::warn!("Cannot read SHELL env, falling back to use /bin/sh");
+        PathBuf::from("/bin/sh")
+    })
+}
+
+/// Pane launch and session saving must agree on which program edits files.
+pub fn default_editor_command(configured: Option<PathBuf>) -> PathBuf {
+    configured.unwrap_or_else(|| {
+        std::env::var("EDITOR")
+            .or_else(|_| std::env::var("VISUAL"))
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| PathBuf::from("vi"))
+    })
+}
+
+#[cfg(test)]
+#[path = "unit/pty_defaults.rs"]
+mod defaults_tests;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ClientTabIndexOrPaneId {

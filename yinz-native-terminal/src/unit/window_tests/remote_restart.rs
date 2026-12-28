@@ -710,6 +710,8 @@ fn remote_native_restart_refused_before_exec_stays_attached_until_the_reconnect_
     // The source's session end reads until the detach and then closes, as a session does,
     // which the adoption waits for before it releases the source's forward.
     let source = session_end(participant.window.peer.take().unwrap(), true);
+    let (observed, closed) = mpsc::channel();
+    crate::window::restart::OBSERVE_CLOSE.set(Some(observed));
     peer.select();
     peer.send(destination_frame());
     participant.window.pump("the reconnect's adoption", |app| {
@@ -718,6 +720,12 @@ fn remote_native_restart_refused_before_exec_stays_attached_until_the_reconnect_
     // Only the adoption detached the source, after its refusal was sent, and the detach
     // reached the session before the forward ended.
     let (replies, _source) = source.join().unwrap();
+    // Dropping the sender can also deliver ClientExited. Adoption has to wait
+    // for the session's close or the release deadline before ending the forward.
+    assert!(
+        closed.try_recv().is_ok(),
+        "adoption skipped the departure wait"
+    );
     assert!(replies.is_empty(), "unexpected replies {replies:?}");
     let app = &participant.window.app;
     assert_eq!(*participant.replacements.names.lock().unwrap(), ["work"]);

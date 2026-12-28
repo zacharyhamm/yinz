@@ -236,7 +236,6 @@ fn serialize_tiled_pane(
     tiled_pane_node
 }
 
-/// Preserve the Bubblewrap environment when dumping a command pane.
 fn serialize_pane_metadata(metadata: &yinz_types::data::PaneMetadataMap, node: &mut KdlNode) {
     if !metadata.is_empty() {
         node.entries_mut().push(KdlEntry::new_prop(
@@ -250,16 +249,14 @@ fn serialize_target_attributes(layout_run: &Option<Run>, kdl_node: &mut KdlNode)
     let Some(Run::Command(run_command)) = layout_run else {
         return;
     };
-    if let PaneTarget::Ssh { host } = &run_command.target {
-        kdl_node
-            .entries_mut()
-            .push(KdlEntry::new_prop("ssh", host.clone()));
-    }
-    if let PaneTarget::Bubblewrap { root } = &run_command.target {
-        kdl_node
-            .entries_mut()
-            .push(KdlEntry::new_prop("bubblewrap", root.display().to_string()));
-    }
+    let entry = match &run_command.target {
+        PaneTarget::Local => return,
+        PaneTarget::Ssh { host } => KdlEntry::new_prop("ssh", host.clone()),
+        PaneTarget::Bubblewrap { root } => {
+            KdlEntry::new_prop("bubblewrap", root.display().to_string())
+        },
+    };
+    kdl_node.entries_mut().push(entry);
 }
 
 pub fn extract_command_and_args(layout_run: &Option<Run>) -> (Option<String>, Vec<String>) {

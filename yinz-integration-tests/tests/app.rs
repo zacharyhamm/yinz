@@ -166,7 +166,7 @@ fn status_bar_loads_custom_keybindings() {
         |grid_snapshot| {
             grid_snapshot.cursor_is_at(col(2).row(2))
                 && grid_snapshot.contains("LOCK")
-                && grid_snapshot.contains("[0] Tab #1")
+                && grid_snapshot.tab_bar_contains("[0] Tab #1")
         },
     );
     assert_snapshot!(normalized(&grid_snapshot));

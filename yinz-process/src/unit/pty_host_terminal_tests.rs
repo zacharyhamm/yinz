@@ -8,7 +8,8 @@ nix::ioctl_read_bad!(tiocgwinsz, libc::TIOCGWINSZ, Winsize);
 fn allocation_preserves_settings_and_protects_both_descriptors() {
     let source = nix::pty::openpty(None, None).unwrap();
     let mut termios = tcgetattr(&source.slave).unwrap();
-    termios.local_flags.remove(LocalFlags::ECHO);
+    // Deliberately differ from this host's default settings.
+    termios.local_flags.toggle(LocalFlags::ECHO);
     let size = Winsize {
         ws_row: 37,
         ws_col: 91,

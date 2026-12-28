@@ -313,6 +313,147 @@ fn early_plugin_output_survives_layout_and_replayed_cursor_renders_without_sessi
 }
 
 #[test]
+fn a_pane_exit_updates_the_subscribed_tab_count_without_another_action() {
+    use crate::screen::thread_main::{process_instruction, EventLoopState};
+    use yinz_types::internal_ids::TabId;
+
+    let (mut screen, capture) = create_new_screen_with_theme_capture(Size { cols: 80, rows: 20 });
+    let tab = TabId::new(0);
+    let client = ClientId::new(1);
+    let plugin = crate::PluginId::new(77);
+    let terminal = PaneId::Terminal(TerminalId::new(2));
+    let (sender, commands) = channels::unbounded();
+    screen.core.bus.senders.to_screen = Some(SenderWithContext::new(sender));
+    new_tab(&mut screen, 1, tab);
+    add_pane_to_tab(&mut screen, tab, terminal, false);
+    let floating = PaneId::Terminal(TerminalId::new(3));
+    add_pane_to_tab(&mut screen, tab, floating, true);
+    screen
+        .core
+        .tabs
+        .get_mut(&tab)
+        .unwrap()
+        .show_floating_panes();
+    let subscription = ScreenInstruction::UpdateBackgroundPluginSubscriptions(
+        plugin,
+        client,
+        HashSet::from([EventType::TabUpdate]),
+    );
+    let mut state = EventLoopState::default();
+    let hide = ScreenInstruction::HideFloatingPanes {
+        client_id: client,
+        tab_id: Some(tab),
+        completion: None,
+    };
+    let show = ScreenInstruction::ShowFloatingPanes {
+        client_id: client,
+        tab_id: Some(tab),
+        completion: None,
+    };
+    let mut dispatch = |screen: &mut Screen, msg| {
+        assert!(process_instruction(screen, &mut state, msg)
+            .unwrap()
+            .is_continue());
+    };
+    let check = |screen: &Screen, tiled_count, floating_count, visible| {
+        let updates = capture.drain_plugin_updates();
+        let active = updates
+            .iter()
+            .rev()
+            .find_map(|(target, owner, event)| match event {
+                Event::TabUpdate(tabs) if *target == Some(plugin) && *owner == Some(client) => tabs
+                    .iter()
+                    .find(|entry| entry.active && entry.tab_id == tab),
+                _ => None,
+            })
+            .expect("the plugin received an update for this tab");
+        assert_eq!(active.selectable_tiled_panes_count, tiled_count);
+        assert_eq!(active.selectable_floating_panes_count, floating_count);
+        assert_eq!(
+            screen.core.tabs[&tab].are_floating_panes_visible(),
+            visible,
+            "screen"
+        );
+        assert_eq!(active.are_floating_panes_visible, visible, "plugin");
+    };
+
+    dispatch(&mut screen, subscription);
+    check(&screen, 2, 1, true);
+    dispatch(&mut screen, hide);
+    check(&screen, 2, 1, false);
+    dispatch(&mut screen, show);
+    check(&screen, 2, 1, true);
+
+    // Ctrl-C on an exited command queues a close back to the screen. The
+    // subscriber must see the layer go away when that instruction runs.
+    dispatch(
+        &mut screen,
+        ScreenInstruction::HoldPane(floating, Some(0), Default::default()),
+    );
+    dispatch(
+        &mut screen,
+        ScreenInstruction::WriteCharacter(None, vec![3], false, client, None),
+    );
+    let close = commands
+        .try_iter()
+        .map(|(msg, _)| msg)
+        .find(|msg| matches!(msg, ScreenInstruction::CloseFocus { .. }))
+        .expect("the held command requested a close");
+    capture.drain_plugin_updates();
+    dispatch(&mut screen, close);
+    check(&screen, 2, 0, false);
+
+    dispatch(
+        &mut screen,
+        ScreenInstruction::ClosePane(terminal, None, None, Some(0)),
+    );
+    check(&screen, 1, 0, false);
+}
+
+#[test]
+fn a_late_mode_subscription_sends_the_current_mode_only_to_the_new_subscriber() {
+    use crate::screen::thread_main::{process_instruction, EventLoopState};
+    use yinz_types::internal_ids::TabId;
+
+    let (mut screen, capture) = create_new_screen_with_theme_capture(Size { cols: 80, rows: 20 });
+    new_tab(&mut screen, 1, TabId::new(0));
+    let client = ClientId::new(1);
+    screen.change_mode(InputMode::Locked, None, client).unwrap();
+    capture.drain_plugin_updates();
+
+    let mut state = EventLoopState::default();
+    let first = crate::PluginId::new(71);
+    let second = crate::PluginId::new(72);
+    for (plugin, subscribe, send) in [
+        (first, true, true),
+        (second, true, true),
+        (first, true, false),
+        (second, false, false),
+        (second, true, true),
+    ] {
+        let events = if subscribe {
+            HashSet::from([EventType::ModeUpdate])
+        } else {
+            HashSet::new()
+        };
+        let update = ScreenInstruction::UpdateBackgroundPluginSubscriptions(plugin, client, events);
+        assert!(process_instruction(&mut screen, &mut state, update)
+            .unwrap()
+            .is_continue());
+        let received: Vec<_> = capture
+            .drain_plugin_updates()
+            .into_iter()
+            .filter_map(|(target, owner, event)| match event {
+                Event::ModeUpdate(info) => Some((target, owner, info.mode, info.top_cutout)),
+                _ => None,
+            })
+            .collect();
+        let expected = send.then_some((Some(plugin), Some(client), InputMode::Locked, None));
+        assert_eq!(received, expected.as_slice());
+    }
+}
+
+#[test]
 fn a_background_plugin_subscribing_after_layout_receives_current_panes_and_tabs() {
     let size = Size { cols: 80, rows: 10 };
     let mut mock = MockScreen::new(size);
@@ -394,8 +535,6 @@ pub fn background_plugin_receives_broadcasts_regardless_of_active_tab() {
             main_client_id,
             bg_subs,
         ));
-    std::thread::sleep(std::time::Duration::from_millis(100));
-
     let received_plugin_instructions = Watched::new(vec![]);
     let plugin_receiver = mock_screen.plugin_receiver.take().unwrap();
     let plugin_thread = log_actions_in_thread!(
@@ -404,8 +543,23 @@ pub fn background_plugin_receives_broadcasts_regardless_of_active_tab() {
         plugin_receiver
     );
 
-    // Drain initial setup instructions before the GoToTab action
-    std::thread::sleep(std::time::Duration::from_millis(100));
+    // A TabUpdate addressed to this subscriber proves the screen has
+    // applied the subscription and all earlier startup instructions.
+    let received_tab = |instruction: &PluginInstruction, position| {
+        matches!(instruction, PluginInstruction::Update(events) if events.iter().any(|(pid, cid, event)| {
+            *pid == Some(crate::PluginId::new(99)) && *cid == Some(main_client_id)
+                && matches!(event, Event::TabUpdate(tabs) if tabs.iter().any(|tab| tab.active && tab.position == TabPosition::new(position)))
+        }))
+    };
+    received_plugin_instructions.wait_until(
+        "subscription reports the terminal tab",
+        yinz_test_support::default_timeout(),
+        |log| {
+            log.iter()
+                .any(|instruction| received_tab(instruction, 2))
+                .then_some(())
+        },
+    );
     let instructions_before_switch = received_plugin_instructions.lock().len();
 
     // Switch to tab 0 (1-based index 1 = position 0 = tab with plugin 2)
@@ -413,8 +567,19 @@ pub fn background_plugin_receives_broadcasts_regardless_of_active_tab() {
         index: TabNumber::new(1),
     };
     send_cli_action_to_server(&session_metadata, goto_tab, client_id);
-    std::thread::sleep(std::time::Duration::from_millis(100));
+    received_plugin_instructions.wait_until(
+        "the background plugin sees the switch",
+        yinz_test_support::default_timeout(),
+        |log| {
+            log[instructions_before_switch..]
+                .iter()
+                .any(|instruction| received_tab(instruction, 0))
+                .then_some(())
+        },
+    );
 
+    // Teardown joins the screen before it closes the plugin log, including
+    // any ModeUpdate sent after the TabUpdate.
     mock_screen.teardown(vec![plugin_thread, screen_thread]);
 
     let instructions = received_plugin_instructions.lock();

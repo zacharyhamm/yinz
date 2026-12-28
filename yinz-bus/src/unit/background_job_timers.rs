@@ -16,6 +16,11 @@ struct Worker {
 
 impl Worker {
     fn new() -> Self {
+        Self::with_save_interval(1)
+    }
+
+    fn with_save_interval(seconds: u64) -> Self {
+        let interval = SerializationInterval::try_from(seconds).unwrap();
         let runtime = Arc::new(
             tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -42,7 +47,7 @@ impl Worker {
         let worker_runtime = runtime.clone();
         let thread = std::thread::spawn(move || {
             let _clock = worker_runtime.enter();
-            background_jobs_with_runtime(bus, Some(ElapsedSeconds::new(1)), true, &worker_runtime)
+            background_jobs_with_runtime(bus, Some(interval), true, &worker_runtime)
         });
         let worker = Self {
             runtime,
@@ -228,6 +233,30 @@ fn stopped_flashes_cannot_restart_when_their_timer_first_runs() {
     ));
     worker.advance(FLASH_DURATION_MS + 1);
     assert!(worker.screen_events().is_empty());
+}
+
+#[test]
+fn the_save_interval_does_not_change_working_directory_refreshes() {
+    let worker = Worker::with_save_interval(3);
+    for second in 1..=6 {
+        worker.advance(1001);
+        assert!(
+            worker
+                .pty
+                .try_iter()
+                .any(|(event, _)| matches!(event, PtyInstruction::UpdateAndReportCwds)),
+            "missing refresh after {second} seconds"
+        );
+        let events = worker.screen_events();
+        if second % 3 == 0 {
+            assert!(matches!(
+                events.as_slice(),
+                [ScreenInstruction::SerializeLayoutForResurrection]
+            ));
+        } else {
+            assert!(events.is_empty(), "early save after {second} seconds");
+        }
+    }
 }
 
 #[test]

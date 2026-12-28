@@ -312,6 +312,20 @@ fn status_deduplicates_alt_pointer_and_late_timer_events() {
 }
 
 #[test]
+fn revealing_shortcuts_with_no_matching_bindings_leaves_the_clock_visible() {
+    let mut status = Status::new(false);
+    let mode = ModeInfo {
+        keybinds: vec![],
+        ..Default::default()
+    };
+    status.mode(json!(mode));
+    status.timer(30.);
+    assert!(status.render(1, 80).contains("00:00"));
+    status.event(json!({"ModifiersHeld":{"modifiers":["Alt"],"is_live":true}}));
+    assert!(status.render(1, 80).contains("00:00"));
+}
+
+#[test]
 fn status_clipboard_and_live_alt_release_restore_clock_and_mouse_actions() {
     let mut status = Status::new(false);
     let mut mode = serde_json::to_value(ModeInfo::default()).unwrap();
@@ -323,6 +337,18 @@ fn status_clipboard_and_live_alt_release_restore_clock_and_mouse_actions() {
     status.mode(mode);
     status.timer(30.);
     status.event(json!({"ModifiersHeld":{"modifiers":["Alt"],"is_live":true}}));
+    // Sweep the boundaries between the full and short labels, including
+    // when the mode indicator leaves only one or two cells for shortcuts.
+    for cols in 1..=100 {
+        status.render(1, cols);
+        let frame = &status.bar.plugin().views[&(1, None)].frame;
+        for target in [&frame.new_pane, &frame.floating].into_iter().flatten() {
+            assert!(
+                !target.is_empty() && target.end <= cols,
+                "{target:?} in {cols}"
+            );
+        }
+    }
     assert!(status.render(1, 200).contains("New Pane"));
 
     let frame = &status.bar.plugin().views[&(1, None)].frame;
@@ -467,6 +493,9 @@ fn status_counts_agents_without_animation_timers() {
     assert!(!status.counts(2, 1, 1));
     assert_eq!(status.visible(), json!({"busy":2,"waiting":1,"idle":1}));
     assert_eq!(status.named("SetTimeout"), vec![json!({"SetTimeout":60.0})]);
+    let narrow = status.render(1, 12);
+    assert!(narrow.contains("1w 2b 1i"), "{narrow:?}");
+    assert!(!narrow.contains("00:00"));
     let frame = status.render(1, 200);
     assert!(frame.contains("1w"));
     assert!(frame.contains("2b"));

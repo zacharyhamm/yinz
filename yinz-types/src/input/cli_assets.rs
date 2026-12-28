@@ -10,7 +10,7 @@ pub struct CliAssets {
     /// Only the options given on the client's command line. A live update keeps them. `None`
     /// without any, and from older clients, which do not send them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub command_line_options: Option<Options>,
+    pub command_line_options: Option<Box<Options>>,
     pub layout: Option<LayoutInfo>,
     pub terminal_window_size: Size,
     pub data_dir: Option<PathBuf>,

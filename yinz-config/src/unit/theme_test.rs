@@ -49,18 +49,19 @@ fn color_rgb(color: PaletteColor, host: &[(u8, u8, u8); 16]) -> (u8, u8, u8) {
     }
 }
 
-fn contrast_ratio(a: (u8, u8, u8), b: (u8, u8, u8)) -> f64 {
-    let luminance = |(r, g, b): (u8, u8, u8)| {
-        let linear = |channel: u8| {
-            let value = f64::from(channel) / 255.0;
-            if value <= 0.04045 {
-                value / 12.92
-            } else {
-                ((value + 0.055) / 1.055).powf(2.4)
-            }
-        };
-        0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b)
+fn luminance((r, g, b): (u8, u8, u8)) -> f64 {
+    let linear = |channel: u8| {
+        let value = f64::from(channel) / 255.0;
+        if value <= 0.04045 {
+            value / 12.92
+        } else {
+            ((value + 0.055) / 1.055).powf(2.4)
+        }
     };
+    0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b)
+}
+
+fn contrast_ratio(a: (u8, u8, u8), b: (u8, u8, u8)) -> f64 {
     let (a, b) = (luminance(a), luminance(b));
     (a.max(b) + 0.05) / (a.min(b) + 0.05)
 }
@@ -121,6 +122,13 @@ fn builtin_light_themes_have_readable_ui_colors() {
         let themes = Themes::from_string(file.contents_utf8().unwrap(), false).unwrap();
         let theme = themes.get_theme(name).unwrap();
         for host in [&DARK_HOST, &LIGHT_HOST] {
+            // Contrast alone is symmetric. An inverted theme can have exactly
+            // the same contrast while putting light text on a dark panel.
+            let text = theme.palette.text_unselected;
+            assert!(
+                luminance(color_rgb(text.base, host)) < luminance(color_rgb(text.background, host)),
+                "{name} must use dark text on a light panel"
+            );
             check_ui_theme_contrast(name, theme, host);
         }
     }
@@ -267,8 +275,25 @@ fn ghostty_inventory_covers_every_source_theme_and_preserves_imported_palettes()
         let theme = builtins
             .get(name)
             .unwrap_or_else(|| panic!("missing Ghostty port or existing equivalent: {row}"));
+        let terminal = theme.terminal.unwrap();
+        let expected: Vec<_> = columns[3]
+            .split_whitespace()
+            .map(|color| yinz_types::colors::parse_hex_rgb(color).unwrap())
+            .collect();
+        assert_eq!(expected.len(), 2 + terminal.ansi.len(), "{source_name}");
         match disposition {
-            "existing" => existing += 1,
+            "existing" => {
+                // These predate the import. Some use different ANSI colors, but
+                // each keeps its foreground and the source's light/dark polarity.
+                existing += 1;
+                let (foreground, background) = (expected[0], expected[1]);
+                assert_eq!(terminal.foreground, foreground, "{name}");
+                assert_eq!(
+                    luminance(terminal.foreground) > luminance(terminal.background),
+                    luminance(foreground) > luminance(background),
+                    "{name}"
+                );
+            },
             "imported" => {
                 imported += 1;
                 let file = YINZ_DEFAULT_THEMES
@@ -277,14 +302,9 @@ fn ghostty_inventory_covers_every_source_theme_and_preserves_imported_palettes()
                 assert!(file.contents_utf8().unwrap().contains(
                     "// Source: https://github.com/mbadolato/iTerm2-Color-Schemes/blob/31756e77934045c66b28f59463ddb2870606d7ca/ghostty/"
                 ));
-                let terminal = theme.terminal.unwrap();
                 let actual: Vec<_> = [terminal.foreground, terminal.background]
                     .into_iter()
                     .chain(terminal.ansi)
-                    .collect();
-                let expected: Vec<_> = columns[3]
-                    .split_whitespace()
-                    .map(|color| yinz_types::colors::parse_hex_rgb(color).unwrap())
                     .collect();
                 assert_eq!(actual, expected, "{source_name}: terminal palette changed");
                 for host in [&DARK_HOST, &LIGHT_HOST] {
@@ -405,6 +425,17 @@ fn builtin_themes_round_trip() {
         let themes = Themes::from_string(content, false)
             .unwrap_or_else(|error| panic!("{path}: failed to parse themes: {error}"));
         assert!(!themes.inner().is_empty(), "{path}: no themes found");
+        // An asset may bundle variants such as swamp and swamp-hud.
+        let stem = file.path().file_stem().unwrap().to_str().unwrap();
+        for name in themes.inner().keys() {
+            assert!(
+                name == stem
+                    || name
+                        .strip_prefix(stem)
+                        .is_some_and(|variant| variant.starts_with('-')),
+                "{path}: unexpected theme {name}"
+            );
+        }
         let serialized = themes
             .to_kdl()
             .unwrap_or_else(|| panic!("{path}: no themes serialized"));

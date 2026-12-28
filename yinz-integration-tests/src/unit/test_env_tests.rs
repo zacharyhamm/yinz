@@ -1,6 +1,42 @@
 use super::*;
 
 #[test]
+fn session_commands_cannot_claim_the_outer_pane() {
+    const OUTER: [&str; 5] = [
+        "YINZ",
+        "YINZ_SESSION_NAME",
+        "YINZ_PANE_ID",
+        "YINZ_PANE_REF",
+        "YINZ_AGENT_PANE",
+    ];
+    if yinz_test_support::reexec_test_with(|child| {
+        for key in OUTER {
+            child.env(key, "outer");
+        }
+    }) {
+        return;
+    }
+    init();
+    for key in OUTER {
+        assert!(std::env::var_os(key).is_none(), "inherited {key}");
+    }
+}
+
+#[test]
+fn the_tab_bar_sees_the_fixture_hostname_even_inside_another_session() {
+    if yinz_test_support::reexec_test_with(|child| {
+        child.env("YINZ_HOSTNAME", "outside.example");
+    }) {
+        return;
+    }
+    init();
+    assert_eq!(
+        yinz_runtime::host_identity::host_display_name(),
+        TEST_HOSTNAME
+    );
+}
+
+#[test]
 fn fake_host_identity_does_not_wait_for_persistent_identity_io() {
     let data_dir = init().join("data");
     let lock = OpenOptions::new()

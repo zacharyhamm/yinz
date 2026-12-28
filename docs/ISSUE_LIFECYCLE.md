@@ -636,6 +636,10 @@ Follow [repository policy](../AGENTS.md#build-and-test). Record commands,
 results and coverage. Cargo build directories must resolve inside the
 worktree or contain `{workspace-path-hash}`.
 
+The gate checks dependency boundaries, integration features, generated protobuf
+files, formatting, lint and the [regression inventory](CI_REGRESSIONS.md). It
+also runs unit tests, doctests and integration tests. Docker suites run separately.
+
 Run `cargo x ci check` after rebase unless the user explicitly requests
 one of these exceptions for the merge. Record the request and scope.
 
@@ -965,8 +969,9 @@ plan, commit or review fingerprint must match the handoff.
 The controller can use the private bootstrap adapter for one reviewed legacy
 landing under a recorded scoped waiver and separate merge sign-off. The
 qualification covers Linux x86-64, Linux 5.8 or later, Git 2.43.0 with files
-refs, Python 3.12 and local ext4 storage that honors flushes. Both Git
-checkouts and the common Git directory must use the same ext4 device. The
+refs, Python 3.12 and storage that honors flushes. Both Git checkouts and
+the common Git directory must share one device so a single successful
+`syncfs` covers the transaction. The
 controller, approved check commands and hooks share the trusted OS user.
 Use the existing canonical Swamp repo and Agenda workspace.
 

@@ -9206,7 +9206,11 @@ fn agent_info_usage_and_prompt_are_scoped_to_the_selected_agent() {
         AgentOutcome, AgentResponse, ProviderUsage, ProviderUsageStatus, ProviderUsageWindow,
     };
     use yinz_types::agent::{AgentInfo, AgentSource, AgentState};
-    for conversation in [None, Some("selected-conversation"), Some("rejected")] {
+    for (kind, conversation) in [
+        ("codex◆", None),
+        ("codex", Some("selected-conversation")),
+        ("codex", Some("rejected")),
+    ] {
         let mut screen = screen();
         let pane = PaneId::Terminal(TerminalId::new(1));
         screen
@@ -9217,7 +9221,7 @@ fn agent_info_usage_and_prompt_are_scoped_to_the_selected_agent() {
             .set_pane_agent(
                 pane,
                 Some(AgentInfo {
-                    kind: "codex".into(),
+                    kind: kind.into(),
                     state: AgentState::Idle,
                     source: AgentSource::Reported,
                     detail: None,
@@ -9240,7 +9244,8 @@ fn agent_info_usage_and_prompt_are_scoped_to_the_selected_agent() {
         let usage_request = loop {
             let (instruction, _) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
             if let PluginInstruction::PaletteAgent(request) = instruction {
-                if matches!(request.action, AgentAction::Usage { .. }) {
+                if let AgentAction::Usage { provider } = &request.action {
+                    assert_eq!(provider, "codex");
                     break request;
                 }
                 assert!(matches!(request.action, AgentAction::History(_)));

@@ -1,4 +1,7 @@
 //! Synchronous action dispatch over the thread bus, shared by the server and plugin host.
+
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
+
 mod completion;
 mod panes;
 mod queries;
@@ -127,7 +130,7 @@ pub fn route_action_with_key_origin(
     pane_id: Option<PaneId>,
     senders: ThreadSenders,
     default_shell: Option<TerminalAction>,
-    mut seen_cli_pipes: Option<&mut HashSet<String>>,
+    seen_cli_pipes: Option<&mut HashSet<String>>,
     os_input: Option<Box<dyn ClientTransport>>,
     leaves_clipboard_message: bool,
     caller: ActionCaller,
@@ -158,7 +161,6 @@ pub fn route_action_with_key_origin(
             }),
         ));
     }
-    let mut should_break = false;
     let err_context = || format!("failed to route action for client {client_id}");
     let action_name = action.to_string();
 
@@ -175,13 +177,6 @@ pub fn route_action_with_key_origin(
             )]))
             .with_context(err_context)?;
     }
-
-    // we use this oneshot channel to wait for an action to be "logically"
-    // done, meaning that it traveled through all the threads it needed to travel through and the
-    // app has confirmed that it is complete. Once this happens, we get a signal through the
-    // wait_for_action_completion call below (or the timeout for other actions) and release this thread,
-    // allowing the client to produce another action without risking races
-    let (completion_tx, completion_rx) = oneshot::channel();
 
     let creates_group = matches!(
         action,
@@ -210,25 +205,81 @@ pub fn route_action_with_key_origin(
     // Wait for the operation's completion however long startup takes. A plugin launch
     // can report its identity while resolving, through an overlay slot, or when headless.
     // Blocking panes retain their separate command-exit/unblock-condition wait.
-    let mut wait_forever = creates_pane || creates_group;
-    // A CLI launch prints the plugin's ID on success, so it waits for the load too: a busy host
-    // can take longer than the ordinary timeout to read a manifest, and giving up then would
-    // report success without an ID or a pane. A key binding must not hold its client's input.
-    if matches!(
-        action,
-        Action::LaunchPlugin { .. } | Action::LaunchOrFocusPlugin { .. }
-    ) {
-        wait_forever = cli_client_id.is_some();
-    }
-    // A rename waits for a checkpoint that is being written, for longer than the ordinary timeout.
-    // Giving up before it fails would report the new name as taken into use.
-    if matches!(action, Action::RenameSession { .. }) {
-        wait_forever = cli_client_id.is_some();
-    }
+    let wait_forever = creates_pane
+        || creates_group
+        || action.waits_for_command()
+        // Disk flushes and plugin startup can outlast the ordinary action timeout.
+        || matches!(action, Action::Reconfigure { .. })
+        // The CLI needs the plugin ID or a committed session name. A key
+        // binding must stay responsive while the plugin or checkpoint loads.
+        || (cli_client_id.is_some() && matches!(
+            action,
+            Action::LaunchPlugin { .. } | Action::LaunchOrFocusPlugin { .. } | Action::RenameSession { .. }
+        ));
     // A CLI save reports whether it was saved. A key binding has nobody to tell, and must not
     // hold its client's input for the disk.
     let reports_save = matches!(action, Action::SaveSession) && cli_client_id.is_some();
 
+    let (completion_tx, completion_rx) = oneshot::channel();
+    let mut should_break = dispatch_action(
+        action,
+        client_id,
+        cli_client_id,
+        pane_id,
+        &senders,
+        default_shell,
+        seen_cli_pipes,
+        os_input.as_deref(),
+        caller,
+        key_origin,
+        completion_tx,
+    )?;
+    let mut result = if reports_save {
+        wait_for_session_save(
+            completion_rx,
+            &action_name,
+            completion::CLI_SAVE_TIMEOUT,
+            &senders.session_checkpoint,
+        )
+    } else {
+        let timeout = (!wait_forever).then_some(limit);
+        completion::wait_for_routed_action(completion_rx, &action_name, timeout, caller)
+    };
+    // A retained source keeps reading keys while its destination stages a repaint.
+    // A CLI socket targeting that source still completes its own request.
+    if result.switch_source_retained && cli_client_id.is_none_or(|caller| caller == client_id) {
+        should_break = false;
+    }
+    completion::report_action_completion(
+        &mut result,
+        &action_name,
+        must_name_pane,
+        creates_group,
+        is_blocking_pane,
+        cli_client_id,
+        os_input.as_deref(),
+    );
+    Ok((should_break, Some(result)))
+}
+
+/// Own the sender only during dispatch. Every branch either transfers it to
+/// another thread or drops it on return. Even a new no-op branch cannot hold
+/// its own completion channel open during an unbounded wait.
+fn dispatch_action(
+    action: Action,
+    client_id: ClientId,
+    cli_client_id: Option<ClientId>,
+    pane_id: Option<PaneId>,
+    senders: &ThreadSenders,
+    default_shell: Option<TerminalAction>,
+    seen_cli_pipes: Option<&mut HashSet<String>>,
+    os_input: Option<&dyn ClientTransport>,
+    caller: ActionCaller,
+    key_origin: Option<ClientId>,
+    completion_tx: oneshot::Sender<ActionCompletionResult>,
+) -> Result<bool> {
+    let mut should_break = false;
+    let err_context = || format!("failed to route action for client {client_id}");
     match action {
         Action::ToggleTab => {
             senders
@@ -320,8 +371,6 @@ pub fn route_action_with_key_origin(
             config,
             write_to_disk,
         } => {
-            // Disk flushes and plugin startup can outlast the ordinary action timeout.
-            wait_forever = true;
             senders
                 .send_to_server(ServerInstruction::ReconfigureAllClients {
                     config,
@@ -351,7 +400,6 @@ pub fn route_action_with_key_origin(
                     Event::AgentEvent(event),
                 )]))
                 .with_context(err_context)?;
-            drop(completion_tx);
         },
         Action::SetPaneColor { pane_id, fg, bg } => {
             senders
@@ -846,7 +894,7 @@ pub fn route_action_with_key_origin(
                 direction,
                 pane_name,
                 start_suppressed,
-                &senders,
+                senders,
                 &default_shell,
                 client_id,
                 completion_tx,
@@ -869,13 +917,12 @@ pub fn route_action_with_key_origin(
                 near_current_pane,
                 no_focus,
                 tab_id,
-                &senders,
+                senders,
                 &default_shell,
                 client_id,
                 pane_id,
                 completion_tx,
             )?;
-            wait_forever = true;
         },
         Action::EditFile {
             payload: open_file_payload,
@@ -900,7 +947,7 @@ pub fn route_action_with_key_origin(
                 near_current_pane,
                 no_focus,
                 tab_id,
-                &senders,
+                senders,
                 client_id,
                 pane_id,
                 completion_tx,
@@ -935,7 +982,7 @@ pub fn route_action_with_key_origin(
                 near_current_pane,
                 no_focus,
                 tab_id,
-                &senders,
+                senders,
                 &default_shell,
                 client_id,
                 pane_id,
@@ -959,7 +1006,7 @@ pub fn route_action_with_key_origin(
                 pane_id_to_replace,
                 close_replaced_pane,
                 tab_id,
-                &senders,
+                senders,
                 &default_shell,
                 client_id,
                 pane_id,
@@ -979,7 +1026,7 @@ pub fn route_action_with_key_origin(
                 near_current_pane,
                 no_focus,
                 tab_id,
-                &senders,
+                senders,
                 &default_shell,
                 client_id,
                 pane_id,
@@ -1003,7 +1050,7 @@ pub fn route_action_with_key_origin(
                 no_focus,
                 borderless,
                 tab_id,
-                &senders,
+                senders,
                 &default_shell,
                 client_id,
                 pane_id,
@@ -1094,7 +1141,6 @@ pub fn route_action_with_key_origin(
                 first_pane_unblock_condition
             {
                 let notification = NotificationEnd::new_with_condition(completion_tx, condition);
-                wait_forever = true;
                 (notification, true)
             } else {
                 (NotificationEnd::new(completion_tx), false)
@@ -1311,9 +1357,8 @@ pub fn route_action_with_key_origin(
             to_session,
             placement,
         } => {
-            drop(completion_tx);
             let (result, hold) = yinz_bus::warp::warp_pane_to_session(
-                &senders,
+                senders,
                 client_id,
                 pane_id,
                 &senders.session.current(),
@@ -1322,39 +1367,31 @@ pub fn route_action_with_key_origin(
                 yinz_bus::warp::WARP_TIMEOUT,
             );
             match result {
-                Ok(message) => {
-                    send_output_to_client(cli_client_id, os_input.as_deref(), vec![message])
-                },
-                Err(message) => send_error_to_client(cli_client_id, os_input.as_deref(), &message),
+                Ok(message) => send_output_to_client(cli_client_id, os_input, vec![message]),
+                Err(message) => send_error_to_client(cli_client_id, os_input, &message),
             }
             // Only now may a source this warp emptied shut down: a session that
             // pulled the pane reads its goodbye as a failure.
             drop(hold);
         },
         Action::AdoptPane { payload, placement } => {
-            drop(completion_tx);
             match yinz_bus::warp::adopt_pane_here_with_recovery(
-                &senders,
+                senders,
                 client_id,
                 payload,
                 placement,
                 None,
                 yinz_bus::warp::WARP_TIMEOUT,
             ) {
-                Ok(message) => {
-                    send_output_to_client(cli_client_id, os_input.as_deref(), vec![message])
+                Ok(message) => send_output_to_client(cli_client_id, os_input, vec![message]),
+                Err(error) => {
+                    completion::send_adoption_error_to_client(cli_client_id, os_input, error)
                 },
-                Err(error) => completion::send_adoption_error_to_client(
-                    cli_client_id,
-                    os_input.as_deref(),
-                    error,
-                ),
             }
         },
         Action::WarpTab { tab_id, to_session } => {
-            drop(completion_tx);
             let (result, hold) = yinz_bus::warp::warp_tab_to_session(
-                &senders,
+                senders,
                 client_id,
                 tab_id,
                 &senders.session.current(),
@@ -1362,38 +1399,30 @@ pub fn route_action_with_key_origin(
                 yinz_bus::warp::WARP_TIMEOUT,
             );
             match result {
-                Ok(message) => {
-                    send_output_to_client(cli_client_id, os_input.as_deref(), vec![message])
-                },
-                Err(message) => send_error_to_client(cli_client_id, os_input.as_deref(), &message),
+                Ok(message) => send_output_to_client(cli_client_id, os_input, vec![message]),
+                Err(message) => send_error_to_client(cli_client_id, os_input, &message),
             }
             // As for `WarpPane`: the answer goes out before a source this warp emptied ends.
             drop(hold);
         },
         Action::AdoptTab { payload } => {
-            drop(completion_tx);
             match yinz_bus::warp::adopt_tab_here_with_recovery(
-                &senders,
+                senders,
                 client_id,
                 payload,
                 None,
                 yinz_bus::warp::WARP_TIMEOUT,
             ) {
-                Ok(message) => {
-                    send_output_to_client(cli_client_id, os_input.as_deref(), vec![message])
+                Ok(message) => send_output_to_client(cli_client_id, os_input, vec![message]),
+                Err(error) => {
+                    completion::send_adoption_error_to_client(cli_client_id, os_input, error)
                 },
-                Err(error) => completion::send_adoption_error_to_client(
-                    cli_client_id,
-                    os_input.as_deref(),
-                    error,
-                ),
             }
         },
         Action::WarpTabFrom {
             from_session,
             tab_id,
         } => {
-            drop(completion_tx);
             // Handed straight on to the source session, which does all of it —
             // including connecting back into this server to deliver the tab,
             // which our own route and pty threads then handle.
@@ -1410,10 +1439,8 @@ pub fn route_action_with_key_origin(
                     )
                 });
             match pulled {
-                Ok(message) => {
-                    send_output_to_client(cli_client_id, os_input.as_deref(), vec![message])
-                },
-                Err(message) => send_error_to_client(cli_client_id, os_input.as_deref(), &message),
+                Ok(message) => send_output_to_client(cli_client_id, os_input, vec![message]),
+                Err(message) => send_error_to_client(cli_client_id, os_input, &message),
             }
         },
         Action::SwitchSession {
@@ -1440,8 +1467,6 @@ pub fn route_action_with_key_origin(
                     ))
                     .with_context(err_context)?;
                 should_break = true;
-            } else {
-                drop(completion_tx); // no need to wait, this is a no-op
             }
         },
         Action::MouseEvent { event } => {
@@ -1461,18 +1486,9 @@ pub fn route_action_with_key_origin(
                 ))
                 .with_context(err_context)?;
         },
-        Action::Confirm => {
-            // no-op, these are deprecated and should be removed when we upgrade the server/client
-            // contract
-            drop(completion_tx);
-        },
-        Action::Deny => {
-            // no-op, these are deprecated and should be removed when we upgrade the server/client
-            // contract
-            drop(completion_tx);
-        },
+        // These two deprecated actions are no-ops.
+        Action::Confirm | Action::Deny => {},
         Action::SkipConfirm { action } => {
-            drop(completion_tx);
             if *action == Action::Quit {
                 senders
                     .send_to_server(ServerInstruction::ClientExit(client_id, None))
@@ -1480,9 +1496,7 @@ pub fn route_action_with_key_origin(
                 should_break = true;
             }
         },
-        Action::NoOp => {
-            drop(completion_tx);
-        },
+        Action::NoOp => {},
         Action::SearchInput { input } => {
             senders
                 .send_to_screen(ScreenInstruction::UpdateSearch(
@@ -1521,7 +1535,7 @@ pub fn route_action_with_key_origin(
                 .send_to_screen(instruction)
                 .with_context(err_context)?;
         },
-        Action::ToggleMouseMode => drop(completion_tx), // Handled client side
+        Action::ToggleMouseMode => {}, // Handled client side
         Action::PreviousSwapLayout => {
             senders
                 .send_to_screen(ScreenInstruction::SwapLayout {
@@ -1648,7 +1662,6 @@ pub fn route_action_with_key_origin(
                     .with_context(err_context)?;
             } else {
                 log::error!("Must have pane_id in order to open in place pane");
-                drop(completion_tx);
             }
         },
         Action::StartOrReloadPlugin { plugin: run_plugin } => {
@@ -1897,9 +1910,8 @@ pub fn route_action_with_key_origin(
             pane_title,
             ..
         } => {
-            drop(completion_tx); // releasing pipes is handled by the plugins, so we don't want
-                                 // this to block additionallu
-            let is_eof = if let Some(seen_cli_pipes) = seen_cli_pipes.as_mut() {
+            // The plugin owns pipe completion.
+            let is_eof = if let Some(seen_cli_pipes) = seen_cli_pipes {
                 let is_new = seen_cli_pipes.insert(pipe_id.clone());
                 if is_new {
                     senders
@@ -2049,9 +2061,9 @@ pub fn route_action_with_key_origin(
                 show_all,
                 output_json,
                 omit_commands,
-                &senders,
+                senders,
                 cli_client_id,
-                os_input.as_deref(),
+                os_input,
                 client_id,
             )?;
             drop(NotificationEnd::new(completion_tx));
@@ -2071,21 +2083,15 @@ pub fn route_action_with_key_origin(
                 show_layout,
                 show_all,
                 output_json,
-                &senders,
+                senders,
                 client_id,
                 cli_client_id,
-                os_input.as_deref(),
+                os_input,
             )?;
             drop(NotificationEnd::new(completion_tx));
         },
         Action::CurrentTabInfo { output_json } => {
-            queries::current_tab_info(
-                output_json,
-                &senders,
-                client_id,
-                cli_client_id,
-                os_input.as_deref(),
-            )?;
+            queries::current_tab_info(output_json, senders, client_id, cli_client_id, os_input)?;
             drop(NotificationEnd::new(completion_tx));
         },
         Action::TogglePanePinned => {
@@ -2433,32 +2439,7 @@ pub fn route_action_with_key_origin(
                 .with_context(err_context)?;
         },
     }
-    let mut result = if reports_save {
-        wait_for_session_save(
-            completion_rx,
-            &action_name,
-            completion::CLI_SAVE_TIMEOUT,
-            &senders.session_checkpoint,
-        )
-    } else {
-        let timeout = (!wait_forever).then_some(limit);
-        completion::wait_for_routed_action(completion_rx, &action_name, timeout, caller)
-    };
-    // A retained source keeps reading keys while its destination stages a repaint.
-    // A CLI socket targeting that source still completes its own request.
-    if result.switch_source_retained && cli_client_id.is_none_or(|caller| caller == client_id) {
-        should_break = false;
-    }
-    completion::report_action_completion(
-        &mut result,
-        &action_name,
-        must_name_pane,
-        creates_group,
-        is_blocking_pane,
-        cli_client_id,
-        os_input.as_deref(),
-    );
-    Ok((should_break, Some(result)))
+    Ok(should_break)
 }
 
 #[cfg(test)]

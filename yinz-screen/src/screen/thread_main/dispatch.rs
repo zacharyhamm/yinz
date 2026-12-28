@@ -401,15 +401,23 @@ pub(super) fn dispatch(
         ScreenInstruction::CloseTab {
             tab,
             mut completion,
-        } => match tab {
-            TabTarget::Focused(client_id) => tabs::close_tab(screen, client_id, &mut completion)?,
-            TabTarget::Id(tab_id) => {
-                tabs::close_tab_with_id(state, screen, tab_id, &mut completion)?
-            },
-            TabTarget::Position(tab_index) => {
-                tabs::close_tab_with_index(screen, tab_index, &mut completion)?
-            },
-            TabTarget::Number(_) => Screen::refuse_target("CloseTab", tab.kind(), &mut completion),
+        } => {
+            let was_loading = screen.has_pending_tabs();
+            match tab {
+                TabTarget::Focused(client_id) => {
+                    tabs::close_tab(screen, client_id, &mut completion)?
+                },
+                TabTarget::Id(tab_id) => tabs::close_tab_with_id(screen, tab_id, &mut completion)?,
+                TabTarget::Position(tab_index) => {
+                    tabs::close_tab_with_index(screen, tab_index, &mut completion)?
+                },
+                TabTarget::Number(_) => {
+                    Screen::refuse_target("CloseTab", tab.kind(), &mut completion)
+                },
+            }
+            if was_loading && !screen.has_pending_tabs() {
+                screen.resume_after_cancelled_layout(&mut state.pending);
+            }
         },
         ScreenInstruction::RenameTab {
             tab,
@@ -490,25 +498,9 @@ pub(super) fn dispatch(
         ScreenInstruction::MoveTab {
             tab,
             direction,
-            mut completion,
-        } => match (tab, direction) {
-            (TabTarget::Focused(client_id), Direction::Left) => {
-                tabs::move_tab_left(state, screen, client_id, completion)?
-            },
-            (TabTarget::Focused(client_id), Direction::Right) => {
-                tabs::move_tab_right(state, screen, client_id, completion)?
-            },
-            (TabTarget::Id(tab_id), direction) => {
-                tabs::move_tab_with_tab_id(state, screen, tab_id, direction, completion)?
-            },
-            (TabTarget::Focused(_), Direction::Up | Direction::Down) => Screen::refuse_target(
-                &format!("MoveTab {direction:?}"),
-                tab.kind(),
-                &mut completion,
-            ),
-            (TabTarget::Position(_) | TabTarget::Number(_), _) => {
-                Screen::refuse_target("MoveTab", tab.kind(), &mut completion)
-            },
+            completion,
+        } => {
+            screen.handle_move_tab(tab, direction, completion, &mut state.pending)?;
         },
         ScreenInstruction::BreakPanesToTab {
             pane_ids,
@@ -916,10 +908,10 @@ pub(super) fn dispatch(
             panes::close_pane(state, screen, id, client_id, completion_tx, exit_status)?
         },
         ScreenInstruction::RestoreHeldPane(id, held) => {
-            panes::restore_held_pane(state, screen, id, held)?
+            screen.handle_restore_held_pane(id, held, Some(&mut state.pending))?
         },
         ScreenInstruction::HoldPane(id, exit_status, run_command) => {
-            panes::hold_pane(state, screen, id, exit_status, run_command)?
+            screen.handle_hold_pane(id, exit_status, run_command, Some(&mut state.pending))?
         },
         ScreenInstruction::SetPaneSuspended(id, suspended) => {
             panes::set_pane_suspended(screen, id, suspended)?

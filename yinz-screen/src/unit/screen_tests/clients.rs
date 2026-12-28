@@ -301,6 +301,52 @@ fn late_plugin_output_is_discarded_after_the_last_watcher_leaves() {
 }
 
 #[test]
+fn the_first_client_back_returns_to_the_last_active_tab() {
+    for returning in [ClientId::new(1), ClientId::new(2)] {
+        let mut screen = create_new_screen(Size { cols: 80, rows: 24 }, true, true);
+        new_tab(&mut screen, 1, TabId::new(0));
+        new_tab(&mut screen, 2, TabId::new(4));
+        screen.remove_client(ClientId::new(1)).unwrap();
+        screen.add_client(returning).unwrap();
+        assert_eq!(screen.core.active_tab_ids[&returning], TabId::new(4));
+    }
+}
+
+#[test]
+fn watching_a_tab_preserves_incremental_output_for_every_client() {
+    let size = Size { cols: 80, rows: 24 };
+    let host = ClientId::new(1);
+    let watcher = ClientId::new(2);
+    let mut screen = create_new_screen(size, true, true);
+    new_tab(&mut screen, 1, TabId::new(0));
+    screen.set_followed_client(host).unwrap();
+    screen.add_watcher_client(watcher).unwrap();
+    screen.add_client(watcher).unwrap();
+    screen.set_watcher_size(watcher, size);
+    screen.render_to_clients().unwrap();
+    let receiver = screen_wired_to_server(&mut screen);
+    for line in ["shared-output", "second-line"] {
+        screen
+            .get_active_tab_mut(host)
+            .unwrap()
+            .handle_pty_bytes(TerminalId::new(1), format!("{line}\r\n").into_bytes())
+            .unwrap();
+        screen.render_to_clients().unwrap();
+        let mut seen = std::collections::BTreeSet::new();
+        while let Ok((instruction, _)) = receiver.try_recv() {
+            if let ServerInstruction::Render(Some(outputs)) = instruction {
+                for (client, output) in outputs {
+                    if output.contains(line) {
+                        seen.insert(client);
+                    }
+                }
+            }
+        }
+        assert_eq!(seen, [host, watcher].into(), "{line}");
+    }
+}
+
+#[test]
 fn attaching_terminal_client_follows_the_host_tab() {
     let size = Size {
         cols: 121,
@@ -363,6 +409,39 @@ fn attaching_watcher_follows_the_host_tab() {
         Some(&TabId::new(1)),
         "watcher client mirrors the host tab"
     );
+}
+
+#[test]
+fn closing_a_tab_wakes_the_restored_tabs_plugins_by_id_even_after_reordering() {
+    let (mut screen, capture) = create_new_screen_with_theme_capture(Size {
+        cols: 121,
+        rows: 20,
+    });
+    // The hidden tab's position is the restored tab's id.
+    for (tab, plugin) in [(8, 1), (0, 2)] {
+        new_tab(&mut screen, plugin, TabId::new(tab));
+        add_pane_to_tab(
+            &mut screen,
+            TabId::new(tab),
+            PaneId::Plugin(crate::PluginId::new(plugin)),
+            false,
+        );
+    }
+    new_tab(&mut screen, 3, TabId::new(12));
+    let _ = capture.drain_plugin_updates();
+    let client = ClientId::new(1);
+    screen.close_tab(client, &mut None).unwrap();
+    assert_eq!(screen.core.active_tab_ids[&client], TabId::new(0));
+    let visible: Vec<_> = capture
+        .drain_plugin_updates()
+        .into_iter()
+        .filter_map(|(pid, _, event)| match event {
+            Event::Visible(true) => pid,
+            _ => None,
+        })
+        .collect();
+    assert!(visible.contains(&PLUGIN_2), "{visible:?}");
+    assert!(!visible.contains(&crate::PluginId::new(1)), "{visible:?}");
 }
 
 #[test]

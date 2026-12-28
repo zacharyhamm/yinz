@@ -8,13 +8,7 @@ fn translate(args: &[&str], paths: PathResolution) -> Vec<Action> {
         .chain(args.iter().copied())
         .map(str::to_owned)
         .collect();
-    let parsed = std::thread::Builder::new()
-        .stack_size(32 * 1024 * 1024)
-        .spawn(move || crate::args::CliArgs::try_parse_from(args))
-        .unwrap()
-        .join()
-        .unwrap()
-        .unwrap();
+    let parsed = crate::with_cli_stack(move || crate::args::CliArgs::try_parse_from(args)).unwrap();
     let Some(crate::args::Command::Action(action)) = parsed.command else {
         panic!("expected action")
     };

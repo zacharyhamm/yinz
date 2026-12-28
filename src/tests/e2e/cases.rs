@@ -125,7 +125,7 @@ fn account_for_races_in_snapshot(snapshot: String) -> String {
 // tests
 
 #[test]
-#[ignore]
+#[ignore = "requires the Docker E2E fixture"]
 pub fn starts_with_one_terminal() {
     let fake_win_size = Size {
         cols: 120,
@@ -165,7 +165,7 @@ pub fn starts_with_one_terminal() {
 }
 
 #[test]
-#[ignore]
+#[ignore = "requires the Docker E2E fixture"]
 pub fn typing_exit_closes_pane() {
     let fake_win_size = Size {
         cols: 120,
@@ -257,7 +257,7 @@ pub fn typing_exit_closes_pane() {
 }
 
 #[test]
-#[ignore]
+#[ignore = "requires the Docker E2E fixture"]
 pub fn resize_terminal_window() {
     // this checks the resizing of the whole terminal window (reaction to SIGWINCH) and not just one pane
     let fake_win_size = Size {
@@ -344,7 +344,7 @@ pub fn resize_terminal_window() {
 }
 
 #[test]
-#[ignore]
+#[ignore = "requires the Docker E2E fixture"]
 pub fn quit_and_resurrect_session() {
     let fake_win_size = Size {
         cols: 120,
@@ -415,7 +415,7 @@ pub fn quit_and_resurrect_session() {
 }
 
 #[test]
-#[ignore]
+#[ignore = "requires the Docker E2E fixture"]
 pub fn send_blocking_command_through_the_cli() {
     // here we test the following flow:
     // - send a blocking command through the cli with --blocking --floating --close-on-exit

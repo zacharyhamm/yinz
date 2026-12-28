@@ -1022,6 +1022,7 @@ for (const recovery of ["resume", "drive"] as const) {
       "submission_required",
     );
     const original = taskView(h.resources);
+    const first = AgentStateSchema.parse(h.child.get("state")).submissionId;
     const args = {
       taskId: original.id,
       request: "Submit the existing findings",
@@ -1035,8 +1036,11 @@ for (const recovery of ["resume", "drive"] as const) {
     assert(pending.continuation);
     const child = AgentStateSchema.parse(h.child.get("state"));
     equal(child.phase, "waiting");
-    // Launch intent reserves the first ID before the initial submission.
-    equal(child.submissionId, "submission-3");
+    // Check the ID sent to the CLI, independent of how many IDs launch took.
+    const sent = h.cli.find((c) => c.stdin === pending.continuation?.prompt);
+    assert(sent && sent.args.includes("--submission"));
+    assert(first && child.submissionId && first !== child.submissionId);
+    equal(child.submissionId, sent.args[sent.args.indexOf("--submission") + 1]);
     equal(child.continuation?.id, pending.continuation.id);
     const calls = h.calls.length;
     await rejects(

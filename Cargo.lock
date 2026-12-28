@@ -2295,12 +2295,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
 
 [[package]]
-name = "highway"
-version = "1.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c706f1711006204c2ba8fb1a7bd55f689bbf7feca9ff40325206b5e140cff6df"
-
-[[package]]
 name = "hkdf"
 version = "0.12.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7003,9 +6997,13 @@ name = "xtask"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "humantime",
  "libc",
+ "proc-macro2",
  "prost-build",
+ "serde",
  "serde_json",
+ "syn 2.0.119",
  "tempfile",
  "toml",
  "which",
@@ -7235,7 +7233,6 @@ dependencies = [
  "anyhow",
  "async-trait",
  "crossterm",
- "daemonix",
  "hegeltest",
  "insta",
  "interprocess",
@@ -7252,7 +7249,6 @@ dependencies = [
  "strum_macros",
  "tempfile",
  "tokio",
- "tokio-util",
  "unicode-width 0.2.2",
  "uuid",
  "yinz-cli",
@@ -7285,7 +7281,6 @@ dependencies = [
  "yinz-agent-runtime",
  "yinz-process",
  "yinz-runtime",
- "yinz-session",
  "yinz-test-support",
  "yinz-types",
 ]
@@ -7706,7 +7701,6 @@ dependencies = [
  "close_fds",
  "futures-util",
  "hegeltest",
- "highway",
  "interprocess",
  "isahc",
  "libc",
@@ -7843,7 +7837,6 @@ dependencies = [
  "crossbeam",
  "flate2",
  "hegeltest",
- "humantime",
  "insta",
  "interprocess",
  "log",
@@ -8014,7 +8007,6 @@ dependencies = [
  "base64 0.22.1",
  "hegeltest",
  "insta",
- "lazy_static",
  "log",
  "regex",
  "serde",
@@ -8027,6 +8019,7 @@ dependencies = [
  "yinz-host-protocol",
  "yinz-runtime",
  "yinz-terminal-graphics",
+ "yinz-test-support",
  "yinz-types",
 ]
 
@@ -8057,6 +8050,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.0",
+ "tempfile",
  "uuid",
 ]
 

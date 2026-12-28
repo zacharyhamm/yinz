@@ -311,12 +311,7 @@ pub struct AgentRunHeader {
     pub title: String,
 }
 
-/// A run id derived from the agent's own session id. The kind is part of it so two providers
-/// cannot collide, and nothing else is: the derivation has to reach the same answer on the far
-/// side of a warp, where the pane and the session are both different. See [`stored_run_id`].
-pub fn session_run_id(kind: &str, session_id: &str) -> String {
-    format!("{kind}:{}", session_id.trim())
-}
+pub use yinz_types::agent::session_run_id;
 
 /// A stable run id where the agent supplies a session id, and a timestamped fallback for
 /// legacy hook scripts that do not.
@@ -411,19 +406,7 @@ const KEEP_SESSION_ID_UPTO: usize = 16;
 /// pane, or the far side of a warp — a different pane in a different session — could not reach
 /// the same answer.
 pub fn stored_run_id(agent: &AgentInfo) -> Option<String> {
-    if let Some(run_id) = agent
-        .run_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|id| !id.is_empty())
-    {
-        return Some(run_id.to_owned());
-    }
-    let session_id = agent.session_id.as_deref().unwrap_or_default().trim();
-    // [`session_run_id`] rather than [`run_id`]: this branch is the session-derived shape by
-    // construction, and calling the dispatcher would mean handing it a machine and a timestamp
-    // it must not use.
-    (!session_id.is_empty()).then(|| session_run_id(&agent.kind, session_id))
+    agent.history_run()
 }
 
 /// Reduce one hook event to the history it is worth keeping.

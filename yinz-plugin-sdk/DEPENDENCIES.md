@@ -47,8 +47,10 @@ cargo x test -p xtask -E 'test(current_workspace_respects_dependency_boundaries)
 
 ## Manifest worker round trip
 
-Linux and macOS host tests retain this checkout's `sdk_runner` as
-`YINZ_TEST_SDK_RUNNER` alongside the production worker and independent v1 peer.
+On Linux or macOS, run the real host with this worktree’s SDK executable.
+Host, protocol and workspace selections automatically build and retain `sdk_runner`
+as `YINZ_TEST_SDK_RUNNER` alongside the production worker and independent
+v1 peer where required.
 
 ```sh
 cargo x test -p yinz-plugin-host -E 'test(manifest_worker_sdk_round_trip)' --no-tests fail
@@ -56,13 +58,10 @@ cargo x test -p yinz-plugin-host -E 'test(manifest_worker_sdk_round_trip)' --no-
 
 ## Native conformance
 
-Protocol-only tests need an explicit opt-in to build the SDK runner.
-On Linux and macOS, run the ignored SDK cases and scripted v1 control separately.
+The merge gate runs the scripted v1 peer and SDK conformance tests on Linux
+and macOS. A protocol selection enables the supervisor and test support even
+when the host is outside the selected packages. For a focused run use
 
 ```sh
-env YINZ_TEST_BUILD_SDK_RUNNER=1 cargo x test -- -p yinz-plugin-protocol \
-    --features process-supervisor,test-support --test v1_conformance \
-    -j 1 --no-tests fail --run-ignored only --retries 0 -E 'test(/^sdk::/)'
-cargo x test -- -p yinz-plugin-protocol --features process-supervisor,test-support \
-    --test v1_conformance -j 1 --no-tests fail
+cargo x test -p yinz-plugin-protocol --test v1_conformance --no-tests fail
 ```

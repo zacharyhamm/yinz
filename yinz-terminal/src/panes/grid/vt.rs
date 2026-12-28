@@ -92,13 +92,9 @@ impl Perform for Grid {
         } else if c == 'q' && intermediates.is_empty() {
             // we only process sixel images if we know the pixel size of each character cell,
             // otherwise we can't reliably display them
-            if self.current_cursor_pixel_coordinates().is_some() {
-                let max_sixel_height_in_pixels = if self.sixel_scrolling {
-                    let character_cell_height = self.character_cell_size.borrow().unwrap().height; // unwrap here is safe because `current_cursor_pixel_coordinates` above is only Some if it exists
-                    Some(self.height * character_cell_height)
-                } else {
-                    None
-                };
+            if let Some(cell) = *self.character_cell_size.borrow() {
+                let max_sixel_height_in_pixels =
+                    self.sixel_scrolling.then(|| self.height * cell.height);
                 self.sixel_grid.start_image(
                     max_sixel_height_in_pixels,
                     intermediates.iter().collect(),

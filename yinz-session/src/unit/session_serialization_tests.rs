@@ -1936,6 +1936,23 @@ fn ssh_default_shell_roundtrips() {
 }
 
 #[test]
+fn a_fixed_one_row_strip_can_contain_side_by_side_panes() {
+    let strip = |x| {
+        let mut pane = manifest_at(x, 0, 40, 1);
+        pane.geom.rows = Dimension::fixed(1);
+        pane
+    };
+    let panes = vec![strip(0), strip(40), manifest_at(0, 1, 80, 23)];
+    let layout = get_tiled_panes_layout_from_panegeoms(&panes, None).unwrap();
+    assert!(!layout.children_are_stacked);
+    assert_eq!(layout.children.len(), 2);
+    let strip = &layout.children[0];
+    assert_eq!(strip.split_size, Some(SplitSize::Fixed(1)));
+    assert_eq!(strip.children_split_direction, SplitDirection::Vertical);
+    assert_eq!(strip.children.len(), 2);
+}
+
+#[test]
 fn a_fixed_height_stack_keeps_its_height_when_serialized() {
     // A fixed-height stack's expanded member carries the whole stack's height (10) in its
     // constraint while showing only the rows left after the two title rows (8).

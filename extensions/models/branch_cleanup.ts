@@ -1,7 +1,12 @@
 /** Remove worktrees and branches whose commits are all in the target branch. @module */
-import { z } from "npm:zod@4.3.6";
-import { git, locked, LockTimeout } from "./_lib/git_checkout.ts";
-import { Context, exec } from "./_lib/workflow.ts";
+import { z } from "npm:zod@4.6.7";
+import {
+    Context,
+    exec,
+    git,
+    LockTimeout,
+    withCheckoutLock,
+} from "./_lib/checkout.ts";
 
 const Args = z.object({
     targetBranch: z.string().min(1).refine((v) => !v.startsWith("-"), {
@@ -332,7 +337,7 @@ async function removeWorktree(
     listed: Listed,
     deleteItsBranch: boolean,
 ) {
-    await locked(c, [listed.path], async () => {
+    await withCheckoutLock(c, listed.path, async () => {
         const again = await inspectWorktree(
             c,
             repo,
@@ -346,7 +351,7 @@ async function removeWorktree(
         }
         await git(c, repo, ["worktree", "remove", listed.path]);
         e.action = "removed";
-    }, { waitSeconds: 5, noticeSeconds: 5 });
+    });
     if (e.action === "removed" && e.branch && deleteItsBranch) {
         await deleteBranch(c, repo, e);
     }

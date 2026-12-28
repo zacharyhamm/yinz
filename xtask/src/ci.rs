@@ -14,7 +14,10 @@ pub fn main(sh: &Shell, flags: flags::Ci) -> anyhow::Result<()> {
     let err_context = "failed to run CI task";
 
     match flags.subcommand {
-        CiCmd::Check(Check {}) => check(sh).context(err_context),
+        CiCmd::Check(Check {}) => check(sh),
+        CiCmd::Packages(_) => crate::metadata::check_packages(sh),
+        CiCmd::Regressions(flags) => crate::regressions::verify(sh, flags.run),
+        CiCmd::PreviousRelease(flags) => previous_release(sh, flags),
         CiCmd::E2e(E2e {
             build: false,
             test: false,
@@ -43,6 +46,65 @@ pub fn main(sh: &Shell, flags: flags::Ci) -> anyhow::Result<()> {
         CiCmd::BuildRelease(BuildRelease {}) => build_release(sh),
     }
     .context(err_context)
+}
+
+fn previous_release(sh: &Shell, flags: flags::PreviousRelease) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !(flags.remote && flags.release),
+        "the SSH fixture selects its own build profile"
+    );
+    let _pd = sh.push_dir(crate::project_root());
+    let directory = tempfile::Builder::new()
+        .prefix("previous-release-")
+        .tempdir_in(crate::target_dir())
+        .context("create a temporary directory for the previous release")?;
+    let binary = directory.path().join("yinz");
+    let mut download = cmd!(sh, "python3 scripts/release/previous.py {binary}");
+    if flags.remote {
+        download = download.arg("--remote");
+    }
+    download
+        .run()
+        .context("download and verify the previous release with gh")?;
+    let _token = sh.push_env("GH_TOKEN", "");
+    let _github_token = sh.push_env("GITHUB_TOKEN", "");
+    let _binary = sh.push_env("YINZ_PREVIOUS_RELEASE", &binary);
+    if flags.remote {
+        // The Debian guest can have a different uid from the host. Allow
+        // search on this disposable directory containing only a public binary.
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o711))
+            .context("grant the SSH fixture access to the previous release")?;
+        return crate::remote_test::main(
+            sh,
+            flags::RemoteTest {
+                args: vec!["--exact".into(), crate::remote_test::PREVIOUS_BROKER.into()],
+                build: false,
+                clean: false,
+                native: false,
+                test: true,
+                update_fixtures: false,
+            },
+        );
+    }
+    let run = crate::test_run::TestRun::new()?;
+    let _cache_root = sh.push_env(crate::owned_dir::TEST_CACHE_ROOT_ENV, run.path());
+    crate::test_run::private_creation_mask();
+    let cargo = crate::cargo()?;
+    let profile = if flags.release { "release" } else { "dev" };
+    const SUITE: &str = "session_update_real::previous_release::";
+    run_ignored_suite(
+        "previous release",
+        vec![SUITE.into()],
+        |args| cmd!(sh, "{cargo} test --locked -p yinz --test session_recreation --profile {profile} -- --ignored --test-threads 1").args(args),
+        |name| name.starts_with(SUITE),
+        &[
+            "previous_release_interactive_clients_and_servers_interoperate_both_directions",
+            "previous_release_bootstraps_enforce_contracts_and_new_bootstrap_accepts_legacy_clients",
+            "previous_release_live_session_transfers_to_current_server_with_terminals_intact",
+            "previous_release_supervisor_adopts_without_restarting_command_and_refuses_wrong_contract",
+        ],
+    )
 }
 
 fn e2e_build(sh: &Shell) -> anyhow::Result<()> {
@@ -136,12 +198,12 @@ pub fn build_linux_release(sh: &Shell) -> anyhow::Result<PathBuf> {
 #[path = "unit/ci.rs"]
 mod tests;
 
-/// Native release build: generates protobufs and runs
+/// Native release build: verifies protobufs and runs
 /// `cargo build --release` without cross-compilation.
 fn build_release(sh: &Shell) -> anyhow::Result<()> {
     let err_context = "failed to perform native release build";
 
-    build::run_proto_codegen(sh, false);
+    build::check_protos()?;
 
     // Build the main binary natively
     let _pd = sh.push_dir(crate::project_root());
@@ -164,39 +226,72 @@ fn e2e_test(sh: &Shell, args: Vec<OsString>) -> anyhow::Result<()> {
 
     let _pd = sh.push_dir(crate::project_root());
 
-    crate::cargo()
-        .and_then(|cargo| {
-            // e2e tests
+    let cargo = crate::cargo()?;
+    let filters = if args.is_empty() {
+        vec![OsString::from("tests::e2e::")]
+    } else {
+        args
+    };
+    run_ignored_suite(
+        "yinz E2E",
+        filters,
+        |args| {
             cmd!(
                 sh,
-                "{cargo} test --features e2e -- --ignored --nocapture --test-threads 1"
+                "{cargo} test --bin yinz --features e2e -- --ignored --nocapture --test-threads 1"
             )
-            .args(args.clone())
-            .run()
-            .map_err(anyhow::Error::new)?;
+            .args(args)
+        },
+        |name| name.starts_with("tests::e2e::"),
+        &[],
+    )
+    .context(err_context)
+}
 
-            // plugin system tests are run here because they're medium-slow
-            let _pd = sh.push_dir(Path::new("yinz-plugin-host"));
-            println!();
-            let msg = ">> Testing Plugin System".to_string();
-            crate::status(&msg);
-            println!("{}", msg);
+/// Libtest succeeds for zero tests. Ask the same binary with the same selection before
+/// running an opt-in suite. Filters are additive in libtest, so also check the actual names
+/// before allowing a filter to run unrelated ignored helpers in the main binary.
+pub(super) fn run_ignored_suite<'a>(
+    suite: &str,
+    args: Vec<OsString>,
+    command: impl Fn(Vec<OsString>) -> xshell::Cmd<'a>,
+    belongs: impl Fn(&str) -> bool,
+    required: &[&str],
+) -> anyhow::Result<()> {
+    let mut list = args.clone();
+    list.insert(0, "--list".into());
+    let output = command(list)
+        .read()
+        .with_context(|| format!("list {suite} tests"))?;
+    check_listing(&output, belongs, required)
+        .with_context(|| format!("{suite} selection {args:?}"))?;
+    command(args)
+        .run()
+        .with_context(|| format!("run {suite} tests"))
+}
 
-            // `--lib` matters: it keeps this to the unit tests in `src/`, which is
-            // where the plugin-system tests live. Without it, `--ignored` sweeps
-            // in every ignored test in the crate's `tests/` directory too — which
-            // today means the whole remote-pane suite, whose fixtures are a far
-            // machine this task knows nothing about and never brought up.
-            cmd!(
-                sh,
-                "{cargo} test --lib -- --ignored --nocapture --test-threads 1"
-            )
-            .args(args.clone())
-            .run()
-            .with_context(|| "Failed to run tests for the Plugin System".to_string())?;
-            Ok(())
-        })
-        .context(err_context)
+fn check_listing(
+    output: &str,
+    belongs: impl Fn(&str) -> bool,
+    required: &[&str],
+) -> anyhow::Result<()> {
+    let names: Vec<_> = output
+        .lines()
+        .filter_map(|line| line.strip_suffix(": test"))
+        .collect();
+    anyhow::ensure!(!names.is_empty(), "no ignored tests matched");
+    for name in &names {
+        anyhow::ensure!(belongs(name), "test outside the suite: {name}");
+    }
+    for expected in required {
+        anyhow::ensure!(
+            names
+                .iter()
+                .any(|name| name.rsplit("::").next() == Some(*expected)),
+            "missing required test {expected}"
+        );
+    }
+    Ok(())
 }
 
 fn cross_compile(sh: &Shell, target: &OsString) -> anyhow::Result<()> {
@@ -210,7 +305,7 @@ fn cross_compile(sh: &Shell, target: &OsString) -> anyhow::Result<()> {
         })
         .with_context(err_context)?;
 
-    build::run_proto_codegen(sh, false);
+    build::check_protos()?;
 
     cross()
         .and_then(|cross| {
@@ -247,6 +342,12 @@ fn check(sh: &Shell) -> anyhow::Result<()> {
     }
     record_phase(&mut failed, "integration-test features", features.is_ok());
 
+    let protos = build::check_protos();
+    if let Err(error) = &protos {
+        eprintln!("Protobuf contracts: {error:#}");
+    }
+    record_phase(&mut failed, "protobuf contracts", protos.is_ok());
+
     let format = crate::format::format(sh, flags::Format { check: true });
     record_phase(&mut failed, "format --check", format.is_ok());
     let lint = crate::lint::lint(
@@ -257,7 +358,17 @@ fn check(sh: &Shell) -> anyhow::Result<()> {
         },
     );
     record_phase(&mut failed, "lint", lint.is_ok());
-    let test = crate::test::test(sh, flags::Test { args: vec![] });
+    let inventory = crate::regressions::verify(sh, false);
+    if let Err(error) = &inventory {
+        eprintln!("Regression inventory: {error:#}");
+    }
+    record_phase(&mut failed, "regression inventory", inventory.is_ok());
+
+    let test = crate::test::test(
+        sh,
+        flags::Test { args: vec![] },
+        crate::test_run::Snapshots::Check,
+    );
     record_phase(&mut failed, "test", test.is_ok());
 
     {
@@ -268,6 +379,7 @@ fn check(sh: &Shell) -> anyhow::Result<()> {
                 serial: false,
                 args: vec![],
             },
+            crate::test_run::Snapshots::Check,
         );
         record_phase(&mut failed, "integration-test", integration.is_ok());
     }

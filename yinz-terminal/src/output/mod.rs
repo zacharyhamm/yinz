@@ -41,7 +41,13 @@ use {
     yinz_types::data::PaneRenderReport,
 };
 
-fn vte_goto_instruction(x_coords: usize, y_coords: usize, vte_output: &mut String) -> Result<()> {
+// Cursor and style updates can run once per span. Give them only a writer so
+// they cannot read and copy the accumulated frame on each append.
+fn vte_goto_instruction(
+    x_coords: usize,
+    y_coords: usize,
+    vte_output: &mut impl Write,
+) -> Result<()> {
     write!(
         vte_output,
         "\u{1b}[{};{}H\u{1b}[m",
@@ -56,7 +62,7 @@ fn vte_goto_instruction(x_coords: usize, y_coords: usize, vte_output: &mut Strin
     })
 }
 
-fn vte_hide_cursor_instruction(vte_output: &mut String) -> Result<()> {
+fn vte_hide_cursor_instruction(vte_output: &mut impl Write) -> Result<()> {
     write!(vte_output, "\u{1b}[?25l").context("failed to execute VTE instruction to hide cursor")
 }
 
@@ -256,7 +262,7 @@ fn write_changed_styles(
     chunk_changed_colors: Option<[Option<AnsiCode>; 256]>,
     link_handler: Option<&std::cell::Ref<LinkHandler>>,
     osc8_hyperlinks: bool,
-    vte_output: &mut String,
+    vte_output: &mut impl Write,
 ) -> Result<()> {
     let err_context = "failed to format changed styles to VTE string";
     // An ANSI terminal has no use for buttons, and a change of them alone must write nothing.
@@ -2986,30 +2992,25 @@ impl OutputBuffer {
                 })
                 .collect();
         }
+        let chunk = |line_index| {
+            let characters = self.extract_line_from_viewport(line_index, viewport, viewport_width);
+            CharacterChunk::new(characters, x_offset, line_index + y_offset)
+        };
         if self.should_update_all_lines {
-            let mut changed_chunks = Vec::new();
-            for line_index in 0..viewport_height {
-                let terminal_characters =
-                    self.extract_line_from_viewport(line_index, viewport, viewport_width);
-
-                let x = x_offset; // right now we only buffer full lines as this doesn't seem to have a huge impact on performance, but the infra is here if we want to change this
-                let y = line_index + y_offset;
-                changed_chunks.push(CharacterChunk::new(terminal_characters, x, y));
-            }
-            changed_chunks
+            (0..viewport_height).map(chunk).collect()
         } else {
-            // `ChangedLines::iter` is already ascending, so this no longer collects and sorts
-            let mut changed_chunks = Vec::new();
-            for line_index in self.changed_lines.iter().filter(|i| *i < viewport_height) {
-                let terminal_characters =
-                    self.extract_line_from_viewport(line_index, viewport, viewport_width);
-                let x = x_offset;
-                let y = line_index + y_offset;
-                changed_chunks.push(CharacterChunk::new(terminal_characters, x, y));
-            }
-            changed_chunks
+            self.visible_changes(viewport_height).map(chunk).collect()
         }
     }
+
+    // A resize can leave marks below the new bottom edge. Text and image damage
+    // must agree even when the last visible run crosses that edge.
+    fn visible_changes(&self, height: usize) -> impl Iterator<Item = usize> + '_ {
+        self.changed_lines
+            .iter()
+            .take_while(move |&line| line < height)
+    }
+
     pub(crate) fn extract_viewport_row(
         row: Option<&Row>,
         viewport_width: usize,
@@ -3067,40 +3068,17 @@ impl OutputBuffer {
     pub fn changed_rects_in_viewport(&self, viewport_height: usize) -> HashMap<usize, usize> {
         // group the changed lines into "changed_rects", which indicate where the line starts (the
         // hashmap key) and how many lines are in there (its value)
-        let mut changed_rects: HashMap<usize, usize> = HashMap::new(); // <start_line_index, line_count>
-        let mut last_changed_line_index: Option<usize> = None;
-        let mut changed_line_count = 0;
-        let mut add_changed_line = |line_index| match last_changed_line_index.as_mut() {
-            Some(changed_line_index) => {
-                if *changed_line_index + changed_line_count == line_index {
-                    changed_line_count += 1
-                } else {
-                    changed_rects.insert(*changed_line_index, changed_line_count);
-                    last_changed_line_index = Some(line_index);
-                    changed_line_count = 1;
-                }
-            },
-            None => {
-                last_changed_line_index = Some(line_index);
-                changed_line_count = 1;
-            },
-        };
-
-        if self.renders_all_lines() {
-            // for line_index in 0..self.viewport.len() {
-            for line_index in 0..viewport_height {
-                add_changed_line(line_index);
-            }
-        } else {
-            // ascending, which `add_changed_line` requires to group contiguous lines into one
-            // rect - the previous `HashSet` iteration order was arbitrary, so runs were split and
-            // `changed_rects.insert` could clobber an earlier rect at the same start index
-            for line_index in self.changed_lines.iter() {
-                add_changed_line(line_index);
-            }
+        if self.renders_all_lines() && viewport_height > 0 {
+            return HashMap::from([(0, viewport_height)]);
         }
-        if let Some(changed_line_index) = last_changed_line_index {
-            changed_rects.insert(changed_line_index, changed_line_count);
+        let mut changed_rects = HashMap::new();
+        let mut lines = self.visible_changes(viewport_height).peekable();
+        while let Some(start) = lines.next() {
+            let mut end = start + 1;
+            while lines.next_if_eq(&end).is_some() {
+                end += 1;
+            }
+            changed_rects.insert(start, end - start);
         }
         changed_rects
     }

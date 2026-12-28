@@ -152,6 +152,15 @@ fn check_outcome(error: Option<ErrorKind>, reconnect: Option<SessionConnection>)
         .iter()
         .any(|msg| matches!(msg, ClientToServerMsg::ClientExited)));
     if error.is_some() {
+        // A broken client terminal must leave the session running for its other clients.
+        assert!(!observed.sent_messages().iter().any(|message| matches!(
+            message,
+            ClientToServerMsg::SignalQuit
+                | ClientToServerMsg::Action {
+                    action: yinz_types::input::actions::Action::Quit,
+                    ..
+                }
+        )));
         assert!(
             outcome.exit_msg.contains("Could not write to the terminal"),
             "{}",
@@ -782,14 +791,35 @@ fn check_query_cleanup(error: ErrorKind, reconnect: bool, quit: bool) {
                         .any(|bytes| bytes == b"capability received")
                         .then_some(())
                 });
+            let sent = os.sent_to_server.lock().len();
             signals.send(SignalEvent::Quit).unwrap();
+            // There is no other input in this fixture. Wait for an action, then
+            // report the one the signal produced even when it was incorrect.
+            let received =
+                os.sent_to_server
+                    .wait_until("force-close action", default_timeout(), |messages| {
+                        messages[sent..]
+                            .iter()
+                            .find(|msg| {
+                                matches!(
+                                    msg,
+                                    ClientToServerMsg::Action { .. }
+                                        | ClientToServerMsg::SignalQuit
+                                )
+                            })
+                            .cloned()
+                    });
             let expected: Action = force_close.into();
-            os.sent_to_server.wait_until("force-close action", default_timeout(), |messages| {
-                messages.iter().any(|msg| match expected {
-                    Action::Quit if supported => matches!(msg, ClientToServerMsg::SignalQuit),
-                    _ => matches!(msg, ClientToServerMsg::Action { action, .. } if action == &expected),
-                }).then_some(())
-            });
+            match expected {
+                Action::Quit if supported => assert!(
+                    matches!(received, ClientToServerMsg::SignalQuit),
+                    "{received:?}"
+                ),
+                _ => assert!(
+                    matches!(&received, ClientToServerMsg::Action { action, .. } if action == &expected),
+                    "expected {expected:?}, got {received:?}"
+                ),
+            }
         }
         if reconnect {
             os.queue_from_server(ServerToClientMsg::SwitchSession {

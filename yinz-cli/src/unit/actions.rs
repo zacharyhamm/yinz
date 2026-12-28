@@ -814,12 +814,11 @@ fn test_focus_pane_id_malformed() {
     assert!(result.is_err());
 }
 
-#[test]
-fn test_new_tab_with_layout_string() {
-    let cli_action = CliAction::NewTab {
+fn new_tab_action(layout: Option<PathBuf>, source: Option<&str>) -> CliAction {
+    CliAction::NewTab {
         name: None,
-        layout: None,
-        layout_string: Some("layout {\n    pane\n    pane\n}\n".into()),
+        layout,
+        layout_string: source.map(str::to_owned),
         layout_dir: None,
         cwd: None,
         initial_command: vec![],
@@ -830,7 +829,41 @@ fn test_new_tab_with_layout_string() {
         block_until_exit_success: false,
         block_until_exit_failure: false,
         no_focus: false,
-    };
+    }
+}
+
+#[test]
+fn new_tabs_preserve_explicit_swap_layouts_through_ipc() {
+    use yinz_ipc::client_server_contract::client_server_contract::Action as IpcAction;
+
+    for (layout, count) in [
+        (None, 1),
+        (Some("layout { pane; }"), 1),
+        (Some("layout { tab { pane; }; tab { pane; }; }"), 2),
+    ] {
+        let actions = actions_from_cli(new_tab_action(None, layout), local_paths(), None)
+            .expect("create tab actions");
+        assert_eq!(actions.len(), count);
+        for action in actions {
+            let wire = IpcAction::try_from(action).expect("encode tab");
+            let Action::NewTab {
+                swap_tiled_layouts,
+                swap_floating_layouts,
+                ..
+            } = Action::try_from(wire).expect("decode tab")
+            else {
+                panic!("expected a NewTab action");
+            };
+            // Only a request without a layout inherits the session's swaps.
+            assert_eq!(swap_tiled_layouts, layout.map(|_| vec![]));
+            assert_eq!(swap_floating_layouts, layout.map(|_| vec![]));
+        }
+    }
+}
+
+#[test]
+fn test_new_tab_with_layout_string() {
+    let cli_action = new_tab_action(None, Some("layout {\n    pane\n    pane\n}\n"));
     let result = crate::actions::actions_from_cli(cli_action, local_paths(), None);
     assert!(result.is_ok());
     let actions = result.unwrap();
@@ -855,21 +888,7 @@ fn test_new_tab_with_layout_string() {
 
 #[test]
 fn test_new_tab_with_invalid_layout_string() {
-    let cli_action = CliAction::NewTab {
-        name: None,
-        layout: None,
-        layout_string: Some("invalid { kdl".into()),
-        layout_dir: None,
-        cwd: None,
-        initial_command: vec![],
-        initial_plugin: None,
-        close_on_exit: Default::default(),
-        start_suspended: Default::default(),
-        block_until_exit: false,
-        block_until_exit_success: false,
-        block_until_exit_failure: false,
-        no_focus: false,
-    };
+    let cli_action = new_tab_action(None, Some("invalid { kdl"));
     let result = crate::actions::actions_from_cli(cli_action, local_paths(), None);
     let error = result.unwrap_err();
     assert!(error.contains("layout-string"), "{error}");
@@ -880,21 +899,7 @@ fn test_new_tab_with_invalid_layout_string() {
 fn layout_errors_are_reported_against_the_file_that_failed() {
     let root = tempfile::tempdir().unwrap();
     let layout = root.path().join("broken.kdl");
-    let new_tab = || CliAction::NewTab {
-        name: None,
-        layout: Some(layout.clone()),
-        layout_string: None,
-        layout_dir: None,
-        cwd: None,
-        initial_command: vec![],
-        initial_plugin: None,
-        close_on_exit: Default::default(),
-        start_suspended: Default::default(),
-        block_until_exit: false,
-        block_until_exit_success: false,
-        block_until_exit_failure: false,
-        no_focus: false,
-    };
+    let new_tab = || new_tab_action(Some(layout.clone()), None);
     let override_layout = || CliAction::OverrideLayout {
         layout: Some(layout.clone()),
         layout_string: None,
@@ -3035,10 +3040,38 @@ where
 {
     use clap::Parser;
     let args: Vec<String> = args.into_iter().map(Into::into).collect();
-    std::thread::Builder::new()
-        .stack_size(32 * 1024 * 1024)
-        .spawn(move || crate::args::CliArgs::try_parse_from(args))
-        .unwrap()
-        .join()
-        .unwrap()
+    crate::with_cli_stack(move || crate::args::CliArgs::try_parse_from(args))
+}
+
+#[test]
+fn new_tab_without_a_layout_passes_its_directory_to_the_session() {
+    let mut action = new_tab_action(None, None);
+    let CliAction::NewTab { cwd, .. } = &mut action else {
+        unreachable!()
+    };
+    *cwd = Some("subdir".into());
+    for (paths, expected) in [
+        (local_paths(), "/tmp/subdir"),
+        (PathResolution::Session, "subdir"),
+    ] {
+        let actions = actions_from_cli(action.clone(), paths, None).unwrap();
+        let [Action::NewTab {
+            cwd: Some(directory),
+            tiled_layout: None,
+            ..
+        }] = actions.as_slice()
+        else {
+            panic!("expected a single new tab with a cwd, got {actions:?}");
+        };
+        assert_eq!(directory, &PathBuf::from(expected));
+    }
+}
+
+#[test]
+fn a_missing_explicit_tab_layout_fails_instead_of_opening_the_default() {
+    let dir = tempfile::tempdir().unwrap();
+    let layout = dir.path().join("custom.kdl");
+    let action = new_tab_action(Some(layout.clone()), None);
+    let error = actions_from_cli(action, local_paths(), None).unwrap_err();
+    assert!(error.contains(&layout.display().to_string()), "{error}");
 }

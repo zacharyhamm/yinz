@@ -88,10 +88,9 @@ pub(crate) fn is_shared_namespace(namespace: &str) -> bool {
 /// Public plugin-data façade. Validation and watches do not depend on the storage backend.
 pub struct PluginDataStore {
     backend: Arc<dyn PluginDataBackend>,
-    /// Serializes registration with writes so a watch cannot miss the update between its initial
-    /// fetch and insertion into the registry. Holds the last external version checked by watches.
-    operation: Mutex<Option<u64>>,
-    watches: WatchRegistry,
+    /// A single lock guards operations and the watch registry. Registering a watch
+    /// keeps it from the initial fetch through insertion, excluding local writes.
+    operation: Mutex<WatchRegistry>,
     activity: Arc<poll::WatchActivity>,
 }
 
@@ -110,13 +109,12 @@ impl PluginDataStore {
     pub fn from_backend(backend: Arc<dyn PluginDataBackend>) -> Self {
         Self {
             backend,
-            operation: Mutex::new(None),
-            watches: WatchRegistry::new(),
+            operation: Mutex::new(WatchRegistry::new()),
             activity: Default::default(),
         }
     }
 
-    fn lock(&self) -> Result<std::sync::MutexGuard<'_, Option<u64>>, DataError> {
+    fn lock(&self) -> Result<std::sync::MutexGuard<'_, WatchRegistry>, DataError> {
         self.operation.lock().map_err(|_| {
             DataError::Storage("the plugin data store operation lock is poisoned".to_owned())
         })
@@ -189,15 +187,13 @@ impl PluginDataStore {
     ) -> Result<DataWatchHandle, DataError> {
         request.validate()?;
         let request = apply_watch_mode(request, mode);
-        let mut version = self.lock()?;
-        if self.watches.count() == 0 {
+        let mut watches = self.lock()?;
+        if watches.count() == 0 {
             // Sample before fetching: a remote commit during registration must be seen next poll.
-            *version = self.backend.external_version()?;
+            watches.external_version = self.backend.external_version()?;
         }
         let rows = self.backend.fetch(namespace, &request)?;
-        let handle = self
-            .watches
-            .register(namespace, plugin_id, client_id, request, rows)?;
+        let handle = watches.register(namespace, plugin_id, client_id, request, rows)?;
         self.activity.set_active(true);
         Ok(handle)
     }
@@ -208,17 +204,17 @@ impl PluginDataStore {
         plugin_id: PluginId,
         watch_id: DataWatchId,
     ) -> Result<(), DataError> {
-        let _guard = self.lock()?;
-        self.watches.unregister(plugin_id, watch_id)?;
-        self.activity.set_active(self.watches.count() != 0);
+        let mut watches = self.lock()?;
+        watches.unregister(plugin_id, watch_id)?;
+        self.activity.set_active(watches.count() != 0);
         Ok(())
     }
 
     /// Drop every watch belonging to a plugin, for when it unloads.
     pub fn drop_watches_for_plugin(&self, plugin_id: PluginId) {
-        let Ok(_guard) = self.lock() else { return };
-        self.watches.drop_for_plugin(plugin_id);
-        self.activity.set_active(self.watches.count() != 0);
+        let Ok(mut watches) = self.lock() else { return };
+        watches.drop_for_plugin(plugin_id);
+        self.activity.set_active(watches.count() != 0);
     }
 
     /// Re-run every watch a write to these entities could have affected, and report the ones whose
@@ -231,38 +227,34 @@ impl PluginDataStore {
         namespace: &str,
         touched_entities: &BTreeSet<String>,
     ) -> Result<Vec<WatchChange>, DataError> {
-        // Nothing to do before taking the connection lock at all in the common case of a write to an
-        // entity nobody watches.
-        if !self.watches.any_watching(namespace, touched_entities)? {
-            return Ok(Vec::new());
-        }
-        let _guard = self.lock()?;
-        self.watches
+        // Only a matching watch needs a database connection.
+        Ok(self
+            .lock()?
             .refresh(Some((namespace, touched_entities)), |namespace, request| {
                 self.backend.fetch(namespace, request)
-            })
+            }))
     }
 
     /// Refresh standing queries after another connection commits. Local and remote refreshes
     /// share digests, so either can observe a change first without delivering it twice.
     pub fn poll_external_watches(&self) -> Result<Vec<WatchChange>, DataError> {
-        let mut version = self.lock()?;
-        if self.watches.count() == 0 {
+        let mut watches = self.lock()?;
+        if watches.count() == 0 {
             return Ok(Vec::new());
         }
         let current = self.backend.external_version()?;
-        if current == *version {
+        if current == watches.external_version {
             return Ok(Vec::new());
         }
         let mut complete = true;
-        let changes = self.watches.refresh(None, |namespace, request| {
+        let changes = watches.refresh(None, |namespace, request| {
             let result = self.backend.fetch(namespace, request);
             complete &= !matches!(&result, Err(DataError::Storage(_)));
             result
-        })?;
+        });
         // Retry storage failures; keep the pre-fetch version for commits made during the fetch.
         if complete {
-            *version = current;
+            watches.external_version = current;
         }
         Ok(changes)
     }
@@ -270,6 +262,6 @@ impl PluginDataStore {
     /// How many watches are registered.
     #[cfg(test)]
     pub(crate) fn watch_count(&self) -> usize {
-        self.watches.count()
+        self.lock().unwrap().count()
     }
 }

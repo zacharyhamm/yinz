@@ -408,19 +408,13 @@ pub fn from_default_assets(
     let config = Config::from_kdl(&raw_layout, Some(config))?; // this merges the two config, with
     Ok((layout, config))
 }
-pub fn default_layout_asset() -> Layout {
+pub fn default_layout_asset() -> Result<Layout, ConfigError> {
     crate::kdl::layout::from_kdl(
-        &crate::layout::stringified_default_from_assets().unwrap(),
+        &stringified_default_from_assets()?,
         None,
-        Some((
-            "",
-            crate::layout::stringified_default_swap_from_assets()
-                .unwrap()
-                .as_str(),
-        )),
+        Some(("", &stringified_default_swap_from_assets()?)),
         None,
     )
-    .unwrap()
 }
 pub fn from_str(
     raw: &str,
@@ -491,21 +485,18 @@ fn reject_remote_layout(layout_path: &Path) -> Result<(), ConfigError> {
 }
 pub fn stringified_from_path(layout_path: &Path) -> Result<StringifiedLayout, ConfigError> {
     reject_remote_layout(layout_path)?;
-    let mut layout_file = File::open(layout_path)
-        .or_else(|_| File::open(layout_path.with_extension("kdl")))
-        .map_err(|e| ConfigError::IoPath(e, layout_path.into()))?;
-
-    let swap_layout_and_path = crate::layout::swap_layout_and_path(layout_path);
-
-    let mut kdl_layout = String::new();
-    layout_file
-        .read_to_string(&mut kdl_layout)
-        .map_err(|e| ConfigError::IoPath(e, layout_path.into()))?;
-    Ok((
-        layout_path.as_os_str().to_string_lossy().into(),
-        kdl_layout,
-        swap_layout_and_path,
-    ))
+    let (path, file) = match File::open(layout_path) {
+        Ok(file) => (layout_path.to_owned(), file),
+        Err(_) => {
+            let fallback = layout_path.with_extension("kdl");
+            let file = File::open(&fallback)
+                .map_err(|error| ConfigError::IoPath(error, fallback.clone()))?;
+            (fallback, file)
+        },
+    };
+    let swap = swap_layout_and_path(&path);
+    let raw = io::read_to_string(file).map_err(|error| ConfigError::IoPath(error, path.clone()))?;
+    Ok((path.display().to_string(), raw, swap))
 }
 
 fn stringified_from_path_with(

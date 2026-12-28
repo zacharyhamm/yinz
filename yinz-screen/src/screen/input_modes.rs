@@ -137,15 +137,16 @@ impl Screen {
         let (Some(plugin_id), Some(key)) = (keybind_intercepts.get(&client_id), key) else {
             return false;
         };
-        let _ = self
-            .core
+        self.core
             .bus
             .senders
             .send_to_plugin(PluginInstruction::Update(vec![(
                 Some(*plugin_id),
                 Some(client_id),
                 Event::InterceptedKeyPress(key.clone()),
-            )]));
+            )]))
+            .context("send intercepted key to plugin")
+            .non_fatal();
         true
     }
 
@@ -595,17 +596,31 @@ impl Screen {
         client_id: ClientId,
         mode_info: &ModeInfo,
     ) -> Result<()> {
-        let mut updates = vec![];
-        for ((plugin_id, owner), events) in &self.core.background_plugin_subscriptions {
-            if events.contains(&EventType::ModeUpdate) && *owner == client_id {
+        let subscribers = self.core.background_plugin_subscriptions.iter().filter_map(
+            |(&(id, owner), events)| {
+                (owner == client_id && events.contains(&EventType::ModeUpdate)).then_some(id)
+            },
+        );
+        self.send_background_modes(client_id, mode_info, subscribers)
+    }
+
+    pub(super) fn send_background_modes(
+        &self,
+        client_id: ClientId,
+        mode_info: &ModeInfo,
+        subscribers: impl IntoIterator<Item = PluginId>,
+    ) -> Result<()> {
+        let updates: Vec<_> = subscribers
+            .into_iter()
+            .map(|plugin_id| {
                 // A background plugin has no row of its own to avoid a cutout in.
-                let mode_info = ModeInfo {
+                let mode = ModeInfo {
                     top_cutout: None,
                     ..mode_info.clone()
                 };
-                updates.push((Some(*plugin_id), Some(*owner), Event::ModeUpdate(mode_info)));
-            }
-        }
+                (Some(plugin_id), Some(client_id), Event::ModeUpdate(mode))
+            })
+            .collect();
         if !updates.is_empty() {
             self.core
                 .bus

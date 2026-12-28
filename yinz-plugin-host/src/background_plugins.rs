@@ -94,9 +94,7 @@ pub(super) struct ConfiguredPlugin {
 
 impl ConfiguredPlugin {
     fn matches(&self, run: &RunPlugin, location: &RunPluginLocation) -> bool {
-        self.location == *location
-            && self.run.configuration.without_caller_context()
-                == run.configuration.without_caller_context()
+        self.location == *location && self.run.configuration.same_settings(&run.configuration)
     }
 }
 
@@ -219,8 +217,7 @@ impl PluginBridge {
     pub(super) fn same_identity(&self, left: &RunPlugin, right: &RunPlugin) -> bool {
         self.normalize_plugin(left.clone()).location
             == self.normalize_plugin(right.clone()).location
-            && left.configuration.without_caller_context()
-                == right.configuration.without_caller_context()
+            && left.configuration.same_settings(&right.configuration)
     }
 
     pub(crate) fn cancel_web_load(&self, id: PluginId) {
@@ -236,8 +233,7 @@ impl PluginBridge {
         selected: Option<&PluginConfig>,
     ) {
         if let Some(target) = self.web.configured()
-            && run.configuration.without_caller_context()
-                == target.configuration.without_caller_context()
+            && run.configuration.same_settings(&target.configuration)
             // A fresh load has no cached metadata until preparation.
             && match selected.and_then(PluginConfig::local_manifest_key) {
                 Some(key) => self.select_plugin(&target).ok().and_then(|config| config.local_manifest_key()) == Some(key),
@@ -291,8 +287,7 @@ impl PluginBridge {
             )
         });
         let existing = self.identities().into_iter().find(|(id, other)| {
-            other.configuration.without_caller_context()
-                == run.configuration.without_caller_context()
+            other.configuration.same_settings(&run.configuration)
                 && match &configured_location {
                     Some((location, key)) => self
                         .matches_manifest(*id, key.as_deref())

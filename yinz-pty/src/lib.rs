@@ -6,6 +6,8 @@
 //! instruction enum (`yinz_bus::pty`); it talks to the other threads only over the bus, and
 //! names no pane, tab, terminal emulator, router or plugin runtime.
 
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
+
 mod pty;
 mod terminal_bytes;
 

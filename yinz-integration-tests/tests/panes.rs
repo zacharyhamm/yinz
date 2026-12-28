@@ -112,7 +112,7 @@ fn new_pane_while_fullscreen_breaks_out_of_fullscreen() {
                 && grid_snapshot.contains("Pane #2")
                 && grid_snapshot.contains("Pane #3")
                 // The layout can render before the new terminal's prompt arrives.
-                && grid_snapshot.cursor_is_at(col(62).row(13))
+                && grid_snapshot.prompt_at(col(62).row(13))
         },
     );
     assert_snapshot!(normalized(&grid_snapshot));
@@ -133,7 +133,7 @@ fn closing_the_fullscreen_pane_restores_the_remaining_layout() {
     let third_terminal = yinz.expect_pty_spawn();
     third_terminal.output(PROMPT);
     yinz.wait_until("third pane split below the right pane", |grid_snapshot| {
-        grid_snapshot.status_bar_appears() && grid_snapshot.cursor_is_at(col(62).row(13))
+        grid_snapshot.status_bar_appears() && grid_snapshot.prompt_at(col(62).row(13))
     });
 
     yinz.send_stdin(&keys::ctrl('p'));
@@ -174,9 +174,7 @@ fn close_pane() {
         yinz.wait_until("right pane closed, focus back on first", |grid_snapshot| {
             grid_snapshot.status_bar_appears()
                 && grid_snapshot.cursor_is_at(col(2).row(2))
-                && grid_snapshot
-                    .tab_bar_line()
-                    .is_some_and(|bar| bar.contains("[0] Tab #1"))
+                && grid_snapshot.tab_bar_contains("[0] Tab #1")
         });
     assert_snapshot!(normalized(&grid_snapshot));
     yinz.quit();
@@ -243,9 +241,7 @@ fn pane_closes_when_its_process_exits() {
         yinz.wait_until("right pane closed, focus back on first", |grid_snapshot| {
             grid_snapshot.status_bar_appears()
                 && grid_snapshot.cursor_is_at(col(2).row(2))
-                && grid_snapshot
-                    .tab_bar_line()
-                    .is_some_and(|bar| bar.contains("[0] Tab #1"))
+                && grid_snapshot.tab_bar_contains("[0] Tab #1")
         });
     assert_snapshot!(normalized(&grid_snapshot));
     yinz.quit();

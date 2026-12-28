@@ -159,7 +159,7 @@ fn prepare_through(
         "box",
         RemoteTarget::Attach(name.into()),
         Some(yinz_client::remote_sessions::QuicTunnel {
-            helper: Path::new(env!("CARGO_BIN_EXE_yinz")),
+            helper: &super::session_binary(),
             keep_alive: Default::default(),
         }),
         &env,

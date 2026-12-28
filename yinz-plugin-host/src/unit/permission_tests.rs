@@ -331,6 +331,51 @@ fn authoring_permission_follows_plugin_directory_aliases_and_ancestors() {
 }
 
 #[test]
+fn plugin_temporary_files_stay_separate_from_the_server_logs() {
+    let mut env = crate::test_env::test_env();
+    fs::create_dir_all(env.paths.plugin_tmp_dir()).unwrap();
+    fs::create_dir_all(env.paths.log_dir()).unwrap();
+    env.plugin_cwd = env.paths.log_dir().to_owned();
+    let resolve = |path: &Path| {
+        resolve_fs_path_with_permission(&env, path, FsIntent::Read, FsPathResolution::FollowSymlink)
+    };
+    let plugin_tmp = resolve(Path::new("/tmp")).unwrap();
+    assert_eq!(
+        plugin_tmp,
+        env.paths.plugin_tmp_dir().canonicalize().unwrap()
+    );
+    let log_dir = env.paths.log_dir().canonicalize().unwrap();
+    assert!(!log_dir.starts_with(plugin_tmp));
+
+    // Reaching the same log through the working directory still requires author access.
+    let error = resolve(Path::new("/host")).unwrap_err();
+    assert!(error.to_string().contains("AuthorPlugins"), "{error:#}");
+    *env.permissions.lock().unwrap() = Some(HashSet::from([PermissionType::AuthorPlugins]));
+    assert_eq!(resolve(Path::new("/host")).unwrap(), log_dir);
+}
+
+#[test]
+fn an_out_of_root_symlink_error_identifies_the_link_the_plugin_can_fix() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut env = crate::test_env::test_env();
+    env.plugin_cwd = dir.path().join("work");
+    fs::create_dir(&env.plugin_cwd).unwrap();
+    std::os::unix::fs::symlink(dir.path(), env.plugin_cwd.join("alias")).unwrap();
+    let error = resolve_fs_path_with_permission(
+        &env,
+        Path::new("/host/alias/entry"),
+        FsIntent::Read,
+        FsPathResolution::FollowSymlink,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        error.contains("symlink") && error.contains("/host/alias/entry"),
+        "{error}"
+    );
+}
+
+#[test]
 fn a_folder_holding_a_root_cannot_be_removed_or_renamed() {
     let temp = tempfile::tempdir().unwrap();
     let data = temp.path().join("share/yinz/data");

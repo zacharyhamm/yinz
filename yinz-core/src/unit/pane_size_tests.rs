@@ -182,3 +182,60 @@ fn apply_floating_pane_position_reads_a_percentage_of_the_viewport() {
     assert_eq!(geom.x, 10);
     assert_eq!(geom.y, 10);
 }
+
+/// A fixed plugin overlay should keep its anchor until less than one usable
+/// pane remains. Test the threshold independently on each axis in a viewport
+/// with an offset (a tab with a sidebar and top bar).
+#[test]
+fn floating_anchors_clip_only_the_edges_that_still_fit_a_pane() {
+    let viewport = Viewport {
+        x: 10,
+        y: 4,
+        cols: 80,
+        rows: 24,
+    };
+    for right in 0..=20 {
+        for bottom in 0..=10 {
+            let mut geom = PaneGeom::default();
+            geom.adjust_coordinates(
+                FloatingPaneCoordinates {
+                    x: Some(PercentOrFixed::Fixed(90 - right)),
+                    y: Some(PercentOrFixed::Fixed(28 - bottom)),
+                    width: Some(PercentOrFixed::Fixed(20)),
+                    height: Some(PercentOrFixed::Fixed(10)),
+                    ..Default::default()
+                },
+                viewport,
+            );
+            let cols = if right < MIN_TERMINAL_WIDTH {
+                20
+            } else {
+                right
+            };
+            let rows = if bottom < MIN_TERMINAL_HEIGHT {
+                10
+            } else {
+                bottom
+            };
+            assert_eq!((geom.x, geom.cols.as_usize()), (90 - cols, cols));
+            assert_eq!((geom.y, geom.rows.as_usize()), (28 - rows, rows));
+        }
+    }
+}
+
+#[test]
+fn hit_testing_handles_offscreen_origins_and_oversized_extents() {
+    let mut pane = PaneGeom {
+        x: 2,
+        y: 1,
+        cols: Dimension::fixed(usize::MAX),
+        rows: Dimension::fixed(usize::MAX),
+        ..Default::default()
+    };
+    assert!(pane.contains(&Position::new(1, 2)));
+    assert!(!pane.contains(&Position::new(-1, 2)));
+    assert!(!pane.contains(&Position::new(1, 1)));
+    pane.x = usize::MAX;
+    pane.y = usize::MAX;
+    assert!(!pane.contains(&Position::new(0, 0)));
+}

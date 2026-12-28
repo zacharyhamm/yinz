@@ -11,7 +11,8 @@ pub fn lint(sh: &Shell, flags: flags::Lint) -> anyhow::Result<()> {
     let cargo = check_clippy()
         .and_then(|_| crate::cargo())
         .context(err_context)?;
-    check_file_level_allows().context(err_context)?;
+    let tests = crate::regressions::test_names(sh).context("load regression tests for lint")?;
+    check_rust_sources(&tests).context(err_context)?;
     check_add_plugin_owners().context(err_context)?;
 
     println!();
@@ -19,29 +20,34 @@ pub fn lint(sh: &Shell, flags: flags::Lint) -> anyhow::Result<()> {
     crate::status(msg);
     println!("{}", msg);
 
-    // Unlike `x test` this asks for `--all-features` when it can: lint wants the widest surface
-    // available, and clippy's artifacts live in their own fingerprint namespace anyway, so the
-    // wider graph costs nothing that could otherwise have been shared.
-    let mut cmd = cmd!(sh, "{cargo} clippy --workspace --all-targets");
-    for excluded in crate::test::EXCLUDED {
-        cmd = cmd.args(["--exclude", excluded]);
-    }
-    cmd = cmd.arg("--all-features");
-    if flags.fix {
-        cmd = cmd.args(["--fix", "--allow-dirty", "--allow-staged"]);
-    }
-    if cmd
-        .arg("--")
-        .arg("-D")
-        .arg("warnings")
-        .args(&flags.args)
-        .run()
-        .is_err()
-    {
-        let msg = ">> Lint failures";
-        crate::status(msg);
-        println!("\n{}", msg);
-        return Err(anyhow!("lints failed")).context(err_context);
+    // Whole-app tests enable the native terminal through a dev-dependency.
+    // Lint the binary by itself too, so optional code can't rely on those features.
+    for mut cmd in [
+        cmd!(
+            sh,
+            "{cargo} clippy --workspace --all-targets --all-features"
+        ),
+        cmd!(
+            sh,
+            "{cargo} clippy --locked -p yinz --bin yinz --no-default-features"
+        ),
+    ] {
+        if flags.fix {
+            cmd = cmd.args(["--fix", "--allow-dirty", "--allow-staged"]);
+        }
+        if cmd
+            .arg("--")
+            .arg("-D")
+            .arg("warnings")
+            .args(&flags.args)
+            .run()
+            .is_err()
+        {
+            let msg = ">> Lint failures";
+            crate::status(msg);
+            println!("\n{}", msg);
+            return Err(anyhow!("lints failed")).context(err_context);
+        }
     }
     Ok(())
 }
@@ -359,15 +365,226 @@ fn raw_string_hashes(before: &str) -> Option<usize> {
         .then(|| before.len() - unhashed.len())
 }
 
-/// Fails when a Rust source file carries a file-level lint suppression that
-/// [`FILE_LEVEL_ALLOWS`] does not name, or when an entry there names a file that no longer
-/// carries it.
-fn check_file_level_allows() -> anyhow::Result<()> {
+#[derive(Default)]
+struct Statements {
+    discarded: Vec<usize>,
+    sleeps: Vec<usize>,
+    fixed_waits: Vec<usize>,
+    short_limits: Vec<usize>,
+}
+
+// Expecting success at an arbitrary wall-clock deadline makes a busy machine
+// fail the test. Leave probes for absence, named budgets and times derived
+// from a measured operation alone.
+fn fixed_wait(call: &syn::ExprMethodCall) -> bool {
+    use syn::Expr;
+    fn called(call: &syn::ExprCall, name: &str) -> bool {
+        matches!(call.func.as_ref(), Expr::Path(f) if f.path.segments.last().is_some_and(|s| s.ident == name))
+    }
+    if call.method != "unwrap" && call.method != "expect" {
+        return false;
+    }
+    let duration = match call.receiver.as_ref() {
+        Expr::MethodCall(recv) if recv.method == "recv_timeout" => recv.args.first(),
+        Expr::Await(wait) => match wait.base.as_ref() {
+            Expr::Call(timeout) if called(timeout, "timeout") => timeout.args.first(),
+            _ => return false,
+        },
+        _ => return false,
+    };
+    let Some(Expr::Call(new)) = duration else {
+        return false;
+    };
+    let Expr::Path(f) = new.func.as_ref() else {
+        return false;
+    };
+    f.path
+        .segments
+        .iter()
+        .rev()
+        .nth(1)
+        .is_some_and(|s| s.ident == "Duration")
+        && matches!(new.args.first(), Some(Expr::Lit(_)))
+}
+
+// A subsecond wall-clock assertion can fail just because the runner
+// descheduled the test. Name a budget when latency itself is the contract.
+fn short_elapsed_limit(mac: &syn::Macro) -> bool {
+    use syn::{punctuated::Punctuated, BinOp, Expr, Lit, Token};
+    let Ok(args) = mac.parse_body_with(Punctuated::<Expr, Token![,]>::parse_terminated) else {
+        return false;
+    };
+    let Some(Expr::Binary(test)) = args.first() else {
+        return false;
+    };
+    let (elapsed, limit) = match test.op {
+        BinOp::Lt(_) | BinOp::Le(_) => (&test.left, &test.right),
+        BinOp::Gt(_) | BinOp::Ge(_) => (&test.right, &test.left),
+        _ => return false,
+    };
+    if !matches!(elapsed.as_ref(), Expr::MethodCall(m) if m.method == "elapsed" && m.args.is_empty())
+    {
+        return false;
+    }
+    let Expr::Call(call) = limit.as_ref() else {
+        return false;
+    };
+    let Expr::Path(path) = call.func.as_ref() else {
+        return false;
+    };
+    let mut path = path.path.segments.iter().rev();
+    let (Some(constructor), Some(ty)) = (path.next(), path.next()) else {
+        return false;
+    };
+    let Some(Expr::Lit(literal)) = call.args.first() else {
+        return false;
+    };
+    let Lit::Int(value) = &literal.lit else {
+        return false;
+    };
+    let units_per_second = match constructor.ident.to_string().as_str() {
+        "from_secs" => 1,
+        "from_millis" => 1_000,
+        "from_micros" => 1_000_000,
+        "from_nanos" => 1_000_000_000,
+        _ => return false,
+    };
+    ty.ident == "Duration"
+        && value
+            .base10_parse::<u64>()
+            .is_ok_and(|n| n <= units_per_second)
+}
+
+fn thread_call(call: &syn::ExprCall, name: &str) -> bool {
+    let syn::Expr::Path(func) = call.func.as_ref() else {
+        return false;
+    };
+    let mut segments = func.path.segments.iter().rev();
+    segments.next().is_some_and(|s| s.ident == name)
+        && segments.next().is_none_or(|s| s.ident == "thread")
+}
+
+fn direct_sleep(stmt: &syn::Stmt) -> Option<usize> {
+    match stmt {
+        syn::Stmt::Expr(syn::Expr::Call(call), _) if thread_call(call, "sleep") => {
+            Some(call.paren_token.span.open().start().line)
+        },
+        _ => None,
+    }
+}
+
+fn check_statements(
+    source: &str,
+    tests: &std::collections::HashSet<String>,
+) -> syn::Result<Statements> {
+    use syn::visit::{self, Visit};
+
+    struct Checks<'a> {
+        tests: &'a std::collections::HashSet<String>,
+        errors: Statements,
+        check_latency: bool,
+        in_test: bool,
+        in_regression: bool,
+    }
+
+    impl<'ast> Visit<'ast> for Checks<'_> {
+        fn visit_expr_method_call(&mut self, call: &'ast syn::ExprMethodCall) {
+            if fixed_wait(call) {
+                self.errors
+                    .fixed_waits
+                    .push(call.method.span().start().line);
+            }
+            visit::visit_expr_method_call(self, call);
+        }
+
+        // A worker that sleeps before its first action is also guessing when the
+        // test is ready. Polling loops and unrelated callbacks remain untouched.
+        fn visit_expr_call(&mut self, call: &'ast syn::ExprCall) {
+            if self.in_regression
+                && thread_call(call, "spawn")
+                && let Some(syn::Expr::Closure(worker)) = call.args.first()
+                && let syn::Expr::Block(body) = worker.body.as_ref()
+                && let Some(line) = body.block.stmts.first().and_then(direct_sleep)
+            {
+                self.errors.sleeps.push(line);
+            }
+            visit::visit_expr_call(self, call);
+        }
+
+        fn visit_item_fn(&mut self, item: &'ast syn::ItemFn) {
+            let outer = (self.in_test, self.in_regression);
+            self.in_test = item
+                .attrs
+                .iter()
+                .any(|a| a.path().segments.last().is_some_and(|p| p.ident == "test"));
+            self.in_regression = self.in_test
+                && self.tests.contains(&item.sig.ident.to_string())
+                && !item.attrs.iter().any(|a| a.path().is_ident("ignore"));
+            if self.in_regression {
+                self.errors
+                    .sleeps
+                    .extend(item.block.stmts.iter().filter_map(direct_sleep));
+            }
+            visit::visit_item_fn(self, item);
+            (self.in_test, self.in_regression) = outer;
+        }
+
+        fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+            if self.check_latency
+                && self.in_test
+                && let Some(name) = mac.path.segments.last()
+                && name.ident == "assert"
+                && short_elapsed_limit(mac)
+            {
+                self.errors
+                    .short_limits
+                    .push(name.ident.span().start().line);
+            }
+            visit::visit_macro(self, mac);
+        }
+
+        // `matches!(reply, Reply::Ok(_));` compiles and leaves a test checking nothing.
+        fn visit_stmt(&mut self, stmt: &'ast syn::Stmt) {
+            let invocation = match stmt {
+                syn::Stmt::Macro(call) if call.semi_token.is_some() => Some(&call.mac),
+                syn::Stmt::Expr(syn::Expr::Macro(call), Some(_)) => Some(&call.mac),
+                _ => None,
+            };
+            if let Some(mac) = invocation
+                && let Some(last) = mac.path.segments.last()
+                && last.ident == "matches"
+            {
+                let start: proc_macro2::LineColumn = last.ident.span().start();
+                self.errors.discarded.push(start.line);
+            }
+            visit::visit_stmt(self, stmt);
+        }
+    }
+
+    let mut checks = Checks {
+        tests,
+        errors: Statements::default(),
+        check_latency: source.contains("elapsed"),
+        in_test: false,
+        in_regression: false,
+    };
+    if checks.check_latency
+        || source.contains("matches")
+        || source.contains("sleep")
+        || source.contains("timeout")
+    {
+        checks.visit_file(&syn::parse_file(source)?);
+    }
+    Ok(checks.errors)
+}
+
+fn check_rust_sources(tests: &std::collections::HashSet<String>) -> anyhow::Result<()> {
     let root = crate::project_root();
     let mut files = Vec::new();
     rust_sources(&root, &root, &mut files)
         .with_context(|| format!("failed to read {}", root.display()))?;
     let mut offenders = Vec::new();
+    let mut statement_errors = Vec::new();
     let mut seen = std::collections::HashSet::new();
     let mut present = std::collections::HashSet::new();
     for path in files {
@@ -377,6 +594,22 @@ fn check_file_level_allows() -> anyhow::Result<()> {
         let path = path.to_string_lossy();
         let path = path.as_ref();
         present.insert(path.to_owned());
+        let statements =
+            check_statements(&source, tests).with_context(|| format!("failed to parse {path}"))?;
+        for line in statements.sleeps {
+            statement_errors.push(format!("{path}:{line}: fixed sleep in regression test, wait for the expected event or render content"));
+        }
+        if Path::new(path).starts_with("yinz-integration-tests") {
+            for line in statements.fixed_waits {
+                statement_errors.push(format!("{path}:{line}: fixed timeout for a required event, use default_timeout() or a named timing budget"));
+            }
+        }
+        for line in statements.short_limits {
+            statement_errors.push(format!("{path}:{line}: short elapsed-time assertion in test, check the outcome or name the latency budget"));
+        }
+        for line in statements.discarded {
+            statement_errors.push(format!("{path}:{line}: discarded matches! result, use assert!(matches!(...)) or use the boolean"));
+        }
         for Suppression { kind, lint } in file_level_suppressions(&source) {
             if FILE_LEVEL_ALLOWS.contains(&(path, lint.as_str())) {
                 seen.insert((path.to_owned(), lint));
@@ -393,10 +626,15 @@ fn check_file_level_allows() -> anyhow::Result<()> {
         .filter(|(path, lint)| !seen.contains(&((*path).to_owned(), (*lint).to_owned())))
         .map(|(path, lint)| format!("{path}: {lint}"))
         .collect();
-    if offenders.is_empty() && stale.is_empty() {
+    if offenders.is_empty() && stale.is_empty() && statement_errors.is_empty() {
         return Ok(());
     }
+    statement_errors.sort();
     let mut msg = String::new();
+    for item in statement_errors {
+        msg.push_str(&item);
+        msg.push('\n');
+    }
     if !offenders.is_empty() {
         msg.push_str(
             "file-level lint suppressions are not allowed: fix the warning, or suppress it on \

@@ -82,3 +82,24 @@ fn prepare_socket_dir_rejects_symlinks_and_leaves_owned_parents_alone() {
         0o777
     );
 }
+
+#[test]
+fn local_session_targets_validate_the_full_encoded_path_before_connecting() {
+    use crate::session_target::SessionTarget;
+    let inputs = yinz_runtime::PathInputs::for_root(std::path::Path::new("/r"));
+    let paths = yinz_runtime::RuntimePaths::resolve(&inputs).unwrap();
+    let fits = "a".repeat(paths.max_session_name_bytes() - 2) + "é";
+    let target = SessionTarget::local(&paths, &fits.clone().into()).unwrap();
+    assert_eq!(target.socket, paths.socket_dir().join(&fits));
+    for name in [
+        &(fits + "x"),
+        "../another",
+        "prefix\0suffix",
+        "pty-broker-v1.sock",
+    ] {
+        assert!(
+            SessionTarget::local(&paths, &name.into()).is_err(),
+            "{name:?}"
+        );
+    }
+}

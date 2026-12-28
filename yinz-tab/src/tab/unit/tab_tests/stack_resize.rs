@@ -5,8 +5,8 @@ use yinz_types::position::Position;
 type Change = fn(&mut Tab);
 
 /// Three panes in one stack: the stack cannot be laid out in fewer than three rows.
-fn tab_with_a_three_pane_stack(size: Size) -> Tab {
-    let stack = TiledPaneLayout {
+fn three_pane_stack() -> TiledPaneLayout {
+    TiledPaneLayout {
         children_are_stacked: true,
         children: vec![
             TiledPaneLayout::default(),
@@ -14,12 +14,50 @@ fn tab_with_a_three_pane_stack(size: Size) -> Tab {
             TiledPaneLayout::default(),
         ],
         ..Default::default()
-    };
+    }
+}
+
+fn tab_with_a_three_pane_stack(size: Size) -> Tab {
     let initial_layout = TiledPaneLayout {
-        children: vec![stack],
+        children: vec![three_pane_stack()],
         ..Default::default()
     };
     create_new_tab_with_layout(size, initial_layout)
+}
+
+#[test]
+fn a_stack_short_on_rows_cannot_take_space_from_the_status_bar() {
+    let size = |rows| Size { cols: 80, rows };
+    let layout = TiledPaneLayout {
+        children: vec![
+            three_pane_stack(),
+            TiledPaneLayout {
+                split_size: Some(SplitSize::Fixed(2)),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    let mut tab = create_new_tab_with_layout(size(20), layout);
+    let before = tiled_pane_geoms(&tab);
+    assert_eq!(before.len(), 4);
+    let &(bar, status) = before.iter().find(|(_, geom)| !geom.is_stacked()).unwrap();
+    assert_eq!((status.y, status.rows.as_usize()), (18, 2));
+    tab.set_pane_selectable(bar, false);
+    // The two titles and the expanded pane need three rows above the bar.
+    tab.tiled_panes.resize(size(4)).unwrap();
+    assert_eq!(tiled_pane_geoms(&tab), before);
+
+    // The next feasible resize has to move the bar with the stack.
+    tab.tiled_panes.resize(size(8)).unwrap();
+    let status = tab.get_pane_with_id(bar).unwrap().current_geom();
+    assert_eq!((status.y, status.rows.as_usize()), (6, 2));
+    for (id, pane) in tiled_pane_geoms(&tab) {
+        if id != bar {
+            assert!(pane.is_stacked());
+            assert!(pane.y + pane.rows.as_usize() <= status.y);
+        }
+    }
 }
 
 #[test]
@@ -73,6 +111,78 @@ fn a_resize_after_a_refused_one_lays_the_stack_out_in_the_new_size() {
         "the viewport must not carry the refused resize's delta into the next one"
     );
     assert_eq!(tab.display_area.get().rows, 10);
+}
+
+#[test]
+fn increasing_a_stack_never_combines_more_members_than_rows() {
+    let display = Size { cols: 80, rows: 24 };
+    let stack = TiledPaneLayout {
+        children_are_stacked: true,
+        children: vec![TiledPaneLayout::default(); 13],
+        ..Default::default()
+    };
+    let layout = TiledPaneLayout {
+        children_split_direction: SplitDirection::Vertical,
+        children: vec![stack.clone(), stack],
+        ..Default::default()
+    };
+    let mut tab = create_new_tab_with_layout(display, layout);
+    let focused = tab.get_active_pane_id(CLIENT).unwrap();
+    // The first increase has room to grow. The second tries to stack
+    // the two columns, which would leave no row for the active pane.
+    for _ in 0..2 {
+        resize_undirected(&mut tab, Resize::Increase);
+        if tab.is_fullscreen_active() {
+            tab.unset_fullscreen();
+        }
+        let panes = tiled_pane_geoms(&tab);
+        assert_eq!(panes.len(), 26);
+        assert!(panes.iter().all(|(_, g)| g.rows.as_usize() > 0));
+        assert_eq!(tab.get_active_pane_id(CLIENT), Some(focused));
+        assert_panes_tile_the_whole_display(&tab, display);
+    }
+}
+
+#[test]
+fn a_split_must_leave_room_for_the_stack_titles_and_the_expanded_pane() {
+    use crate::pty::PtyInstruction;
+    use yinz_types::pane_size::MIN_TERMINAL_HEIGHT;
+
+    // Two title rows stay with the existing stack. An odd extra row goes
+    // to the new pane, so the shorter half must already fit both titles.
+    let minimum = 2 * (MIN_TERMINAL_HEIGHT + 2);
+    for rows in [minimum - 1, minimum, minimum + 1] {
+        for by_id in [false, true] {
+            let size = Size { cols: 80, rows };
+            let mut tab = tab_with_a_three_pane_stack(size);
+            let (tx, pty) = unbounded();
+            tab.senders.to_pty = Some(SenderWithContext::new(tx));
+            let before = state(&tab);
+            let active = tab.get_active_pane_id(CLIENT).unwrap();
+            let new = terminal(4);
+            if by_id {
+                tab.horizontal_split_of_pane_id(new, None, None, active, None, None)
+                    .unwrap();
+            } else {
+                tab.horizontal_split(new, None, None, CLIENT, None, None)
+                    .unwrap();
+            }
+            let closed = pty.try_iter().filter(|(instruction, _)| {
+                matches!(instruction, PtyInstruction::ClosePane(pane, _) if *pane == new)
+            }).count();
+            assert_eq!(closed, usize::from(rows < minimum), "{rows}, {by_id}");
+            if rows < minimum {
+                assert_eq!(state(&tab), before);
+                assert_eq!(tab.get_active_pane_id(CLIENT), Some(active));
+            } else {
+                assert!(tab.has_pane_with_pid(&new));
+                assert!(tiled_pane_geoms(&tab).iter().all(|(_, geom)| {
+                    geom.is_collapsed_in_stack() || geom.rows.as_usize() >= MIN_TERMINAL_HEIGHT
+                }));
+            }
+            assert_panes_tile_the_whole_display(&tab, size);
+        }
+    }
 }
 
 const CLIENT: ClientId = TEST_TAB_CLIENT;
@@ -171,6 +281,39 @@ fn assert_every_pane_is_tiled(tab: &mut Tab, panes: usize) {
     assert_eq!(tiled_pane_geoms(tab).len(), panes);
     assert_panes_tile_the_whole_display(tab, DISPLAY);
     tab.sync_stacked_pane_list_mode();
+}
+
+#[test]
+fn inserting_under_a_focused_pane_keeps_the_classic_stack_and_list_choices() {
+    for list in [false, true] {
+        let mut tab = create_new_tab(DISPLAY, true);
+        tab.stacked_pane_list.set(list);
+        let anchor = tab.get_active_pane_id(CLIENT).unwrap();
+        let new = terminal(2);
+        tab.new_pane(
+            new,
+            None,
+            None,
+            false,
+            false,
+            NewPanePlacement::Stacked {
+                pane_id_to_stack_under: Some(anchor),
+                borderless: None,
+            },
+            Some(CLIENT),
+            None,
+        )
+        .unwrap();
+        // Classic stacks show the arriving pane with the previous title.
+        // A list would suppress the focused pane if the arrival expanded.
+        assert_eq!(
+            tab.tiled_panes.rendered_pane_ids(),
+            [if list { anchor } else { new }]
+        );
+        assert!(tab.has_pane_with_pid(&anchor));
+        assert!(tab.has_pane_with_pid(&new));
+        assert_panes_tile_the_whole_display(&tab, DISPLAY);
+    }
 }
 
 #[test]
@@ -348,4 +491,132 @@ fn a_decrease_keeps_the_member_that_was_opened_since() {
         assert!(geoms[&terminal(2)].is_expanded_in_stack());
         assert!(geoms[&terminal(3)].is_collapsed_in_stack());
     }
+}
+
+/// Interleave resizes with changes to the display and which stack members are visible.
+/// Keep pane identities independently of the grid. A layout can tile perfectly after
+/// silently dropping a pane.
+#[hegel::test(test_cases = 160, seed = Some(1319))]
+fn mixed_pane_operations_keep_focus_ownership_and_tile_the_terminal(tc: hegel::TestCase) {
+    use crate::pty::PtyInstruction;
+    use hegel::generators;
+    #[derive(Clone, Copy, Debug)]
+    enum Step {
+        Split(Direction),
+        Stack,
+        Resize(Resize, Option<Direction>),
+        FocusNext,
+        Close,
+        Swap,
+        Terminal(Size),
+    }
+
+    let steps = tc.draw(
+        generators::vecs(generators::sampled_from(vec![
+            Step::Split(Direction::Down),
+            Step::Split(Direction::Right),
+            Step::Stack,
+            Step::Resize(Resize::Increase, None),
+            Step::Resize(Resize::Decrease, None),
+            Step::Resize(Resize::Increase, Some(Direction::Left)),
+            Step::Resize(Resize::Decrease, Some(Direction::Down)),
+            Step::FocusNext,
+            Step::Close,
+            Step::Swap,
+            Step::Terminal(Size {
+                cols: 151,
+                rows: 53,
+            }),
+            Step::Terminal(DISPLAY),
+        ]))
+        .min_size(1)
+        .max_size(24),
+    );
+    for lists in [false, true] {
+        let mut tab = tab_with_a_stack_beside_a_pane(lists);
+        let (tx, pty) = unbounded();
+        tab.senders.to_pty = Some(SenderWithContext::new(tx));
+        let mut live = (1..=5).map(terminal).collect::<Vec<_>>();
+        let mut display = DISPLAY;
+        focus(&mut tab, 1);
+        for (index, &step) in steps.iter().enumerate() {
+            let active = tab.get_active_pane_id(CLIENT).unwrap();
+            let id = index as u32 + 6;
+            match step {
+                Step::Split(_) | Step::Stack if live.len() < 9 => {
+                    let placement = match step {
+                        Step::Split(direction) => split(direction),
+                        _ => stacked(),
+                    };
+                    open(&mut tab, id, placement);
+                    // A split can run out of room. The pty must then be explicitly closed.
+                    let refused = pty.try_iter().any(|(instruction, _)| {
+                        matches!(instruction, PtyInstruction::ClosePane(pane, _) if pane == terminal(id))
+                    });
+                    if refused {
+                        assert!(!tab.has_pane_with_pid(&terminal(id)));
+                    } else {
+                        live.push(terminal(id));
+                    }
+                },
+                Step::Resize(resize, direction) => {
+                    tab.resize(CLIENT, ResizeStrategy::new(resize, direction))
+                        .unwrap();
+                },
+                Step::FocusNext => tab.focus_next_pane(CLIENT),
+                Step::Close if tiled_pane_geoms(&tab).len() > 1 => {
+                    tab.close_pane(active, false, None);
+                    live.retain(|pane| *pane != active);
+                    assert!(!tab.has_pane_with_pid(&active));
+                },
+                Step::Swap => tab.move_active_pane(CLIENT),
+                Step::Terminal(size) => {
+                    tab.resize_whole_tab(size).unwrap();
+                    display = size;
+                },
+                _ => continue,
+            }
+            tab.sync_stacked_pane_list_mode();
+            tab.assert_invariants();
+            let active = tab.get_active_pane_id(CLIENT).unwrap();
+            assert!(live.contains(&active));
+            assert!(tab.tiled_panes.visible_pane_ids().contains(&active));
+            for pane in &live {
+                assert!(tab.has_pane_with_pid(pane), "lost {pane:?} at {step:?}");
+            }
+            if !tab.is_fullscreen_active() {
+                assert_panes_tile_the_whole_display(&tab, display);
+            }
+        }
+    }
+}
+
+fn shrunk_next_to_a_stack() -> Tab {
+    let mut tab = tab_with_a_stack_beside_a_pane(true);
+    focus(&mut tab, 1);
+    tab.close_pane(terminal(1), false, None);
+    tab.sync_stacked_pane_list_mode();
+    open(&mut tab, 6, split(Direction::Down));
+    focus(&mut tab, 4);
+    resize_undirected(&mut tab, Resize::Decrease);
+    tab
+}
+
+#[test]
+fn splitting_after_shrinking_next_to_a_stack_leaves_no_overlap() {
+    let mut tab = shrunk_next_to_a_stack();
+    open(&mut tab, 7, split(Direction::Down));
+    assert!(tab.has_pane_with_pid(&terminal(7)));
+    assert_panes_tile_the_whole_display(&tab, DISPLAY);
+}
+
+#[test]
+fn terminal_reflow_after_shrinking_next_to_a_stack_leaves_no_gap() {
+    let mut tab = shrunk_next_to_a_stack();
+    let larger = Size {
+        cols: 151,
+        rows: 53,
+    };
+    tab.resize_whole_tab(larger).unwrap();
+    assert_panes_tile_the_whole_display(&tab, larger);
 }

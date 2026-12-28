@@ -808,6 +808,11 @@ pub struct TabLayoutInfo {
     pub swap_tiled_layouts: ::prost::alloc::vec::Vec<SwapTiledLayout>,
     #[prost(message, repeated, tag="6")]
     pub swap_floating_layouts: ::prost::alloc::vec::Vec<SwapFloatingLayout>,
+    /// Repeated fields alone lose the distinction between omitted and explicitly empty.
+    #[prost(bool, tag="7")]
+    pub has_swap_tiled_layouts: bool,
+    #[prost(bool, tag="8")]
+    pub has_swap_floating_layouts: bool,
 }
 #[allow(clippy::derive_partial_eq_without_eq)]
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -1159,6 +1164,11 @@ pub struct NewTabAction {
     pub first_pane_unblock_condition: ::core::option::Option<i32>,
     #[prost(string, optional, tag="10")]
     pub layout_source: ::core::option::Option<::prost::alloc::string::String>,
+    /// An omitted list inherits the session defaults. An empty list suppresses them.
+    #[prost(bool, tag="11")]
+    pub has_swap_tiled_layouts: bool,
+    #[prost(bool, tag="12")]
+    pub has_swap_floating_layouts: bool,
 }
 #[allow(clippy::derive_partial_eq_without_eq)]
 #[derive(Clone, PartialEq, ::prost::Message)]

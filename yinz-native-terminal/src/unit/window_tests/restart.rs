@@ -10,7 +10,7 @@ use yinz_types::update_client::{NativeClaim, ParticipantRequest, Reply};
 const ORIGINAL: ClientId = ClientId::new(7);
 
 struct Fixture {
-    _dir: tempfile::TempDir,
+    _dir: yinz_test_support::SyncedFixture,
     executable: PathBuf,
     operation: String,
     app: App,
@@ -120,7 +120,7 @@ fn target() -> SessionConnection {
 /// In memory where the host allows it: every restart record syncs several files, and one test makes
 /// nine records in turn.
 fn fixture() -> Fixture {
-    let dir = tempfile::tempdir_in(yinz_test_support::synced_fixture_parent()).unwrap();
+    let dir = yinz_test_support::SyncedFixture::new().unwrap();
     let executable = installation(dir.path());
     let mut app = window();
     // A failed restart reconnects to "local", which must not be the session of another test.
@@ -576,7 +576,7 @@ fn native_restart_refuses_invalid_requests_up_front() {
 
 #[test]
 fn native_restart_updates_disabled_windows_refuse_before_dispatch() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = yinz_test_support::SyncedFixture::new().unwrap();
     let executable = installation(dir.path());
     let mut app = window();
     let peer = attach(&mut app, &executable);

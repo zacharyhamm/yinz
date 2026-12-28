@@ -1,8 +1,11 @@
 use super::stacked_panes::StackedPanes;
 use crate::{pane::PaneGeometry, panes::PaneId};
-use kasuari::{Expression, Solver, Strength, Variable, WeightedRelation::EQ};
+use kasuari::{
+    Expression, Solver, Strength, Variable,
+    WeightedRelation::{EQ, GE},
+};
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::rc::Rc;
 use yinz_runtime::errors::prelude::*;
 use yinz_types::{
@@ -23,7 +26,7 @@ pub struct PaneResizer<'a, G: PaneGeometry + ?Sized> {
 /// itself. A stack is a single span, keyed by its main pane and measured over the whole stack. A
 /// pane that crosses several `grid_boundaries` bands appears in each band's row of the `Grid`, so
 /// spans carry the `PaneId` rather than a pane reference: `discretize_spans` rewrites `pos` and
-/// `size` as scratch values, `is_layout_valid` checks them before any pane changes, and
+/// `size` as scratch values, `tiles_every_band` checks them before any pane changes, and
 /// `apply_spans` writes them back by id.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Span {
@@ -33,6 +36,7 @@ pub(super) struct Span {
     pub pos: usize,
     pub size: Dimension,
     size_var: Variable,
+    minimum: usize,
 }
 
 type Grid = Vec<Vec<Span>>;
@@ -75,15 +79,7 @@ impl<'a, G: PaneGeometry + ?Sized> PaneResizer<'a, G> {
         let grid = self
             .solve(direction, space, resize)
             .map_err(|err| anyhow!("{}", err))?;
-        let spans = self
-            .discretize_spans(grid, space)
-            .map_err(|err| anyhow!("{}", err))?;
-
-        if !self.is_layout_valid(&spans) {
-            return Err(YinzError::PaneLayoutRejected)
-                .with_context(|| format!("failed to lay out {direction:?} in {space} cells"));
-        }
-        Ok(spans)
+        self.discretize_spans(grid, space)
     }
 
     fn solve(
@@ -109,7 +105,9 @@ impl<'a, G: PaneGeometry + ?Sized> PaneResizer<'a, G> {
             }
         }
 
-        let mut constraints: HashSet<kasuari::Constraint> = HashSet::new();
+        // The solver can break ties in insertion order. Visit each band
+        // in screen order, including the constraints within each one.
+        let mut constraints = Vec::new();
         for spans in &grid {
             constraints.extend(constrain_spans(space, spans)?);
         }
@@ -121,7 +119,7 @@ impl<'a, G: PaneGeometry + ?Sized> PaneResizer<'a, G> {
         Ok(grid)
     }
 
-    fn discretize_spans(&mut self, mut grid: Grid, space: usize) -> Result<Vec<Span>, String> {
+    fn discretize_spans(&mut self, mut grid: Grid, space: usize) -> Result<Vec<Span>> {
         let mut rounded_sizes: HashMap<_, _> = grid
             .iter()
             .flatten()
@@ -158,9 +156,16 @@ impl<'a, G: PaneGeometry + ?Sized> PaneResizer<'a, G> {
         // Rounding band by band can move an edge in one band and not in the next, or leave a band
         // short because all its panes were settled earlier.
         if !tiles_every_band(&grid, &rounded_sizes, space) {
-            let by_edge = self.sizes_between_rounded_edges(&grid);
-            if by_edge.values().all(|size| *size >= 1) && tiles_every_band(&grid, &by_edge, space) {
-                rounded_sizes = by_edge;
+            rounded_sizes = self.sizes_between_rounded_edges(&grid);
+            if !tiles_every_band(&grid, &rounded_sizes, space) {
+                // Fixed neighbors in different bands can put the same pane
+                // at different offsets even before rounding.
+                self.constrain_geometry(&grid)?;
+                rounded_sizes = self.sizes_between_rounded_edges(&grid);
+                if !tiles_every_band(&grid, &rounded_sizes, space) {
+                    return Err(YinzError::PaneLayoutRejected)
+                        .context("rounded spans do not fit the grid");
+                }
             }
         }
 
@@ -170,15 +175,49 @@ impl<'a, G: PaneGeometry + ?Sized> PaneResizer<'a, G> {
             for span in spans {
                 span.pos = offset;
                 let sz = rounded_sizes[&span.size_var];
-                if sz < isize::from(span.pid.is_some()) {
-                    return Err("Ran out of room for spans".into());
-                }
                 span.size.set_inner(sz as usize);
                 offset += span.size.as_usize();
             }
         }
 
         Ok(grid.into_iter().flatten().collect())
+    }
+
+    /// Fall back to the full geometric constraints. Each pane has one
+    /// starting edge across all its bands, and each member needs a cell.
+    /// A percentage can be worth different numbers of cells in bands with
+    /// different fixed panes. When several solutions are equally close to
+    /// those targets, preserve the ratios of adjacent flexible panes.
+    fn constrain_geometry(&mut self, grid: &Grid) -> Result<()> {
+        let mut starts: HashMap<Variable, Expression> = HashMap::new();
+        let mut constraints = Vec::new();
+        for band in grid {
+            let mut offset = Expression::from_constant(0.0);
+            for span in band {
+                if let Some(start) = starts.get(&span.size_var) {
+                    if *start != offset {
+                        constraints.push(offset.clone() | EQ(Strength::REQUIRED) | start.clone());
+                    }
+                } else {
+                    starts.insert(span.size_var, offset.clone());
+                    constraints.push(span.size_var | GE(Strength::REQUIRED) | span.minimum as f64);
+                }
+                offset += span.size_var;
+            }
+            for pair in band.windows(2) {
+                let (a, b) = (pair[0], pair[1]);
+                if let (Some(x), Some(y)) = (a.size.as_percent(), b.size.as_percent())
+                    && x > 0.0
+                    && y > 0.0
+                {
+                    constraints.push((a.size_var / x) | EQ(Strength::WEAK) | (b.size_var / y));
+                }
+            }
+        }
+        self.solver
+            .add_constraints(constraints)
+            .map_err(|_| YinzError::PaneLayoutRejected)
+            .context("cannot fit all panes at their shared edges and minimum sizes")
     }
 
     /// Sizes as differences of rounded edges, so that an edge several bands share lands on the same
@@ -197,39 +236,6 @@ impl<'a, G: PaneGeometry + ?Sized> PaneResizer<'a, G> {
             }
         }
         sizes
-    }
-
-    // HACK: This whole function is a bit of a hack — it's here to stop us from breaking the layout if we've been given
-    // a bad state to start with. If this function returns false, nothing is resized and `layout`
-    // reports `YinzError::PaneLayoutRejected`, so a caller cannot mistake the untouched panes
-    // for an applied layout.
-    fn is_layout_valid(&self, spans: &[Span]) -> bool {
-        // If pane stacks are too tall to fit on the screen, abandon ship before the status bar gets caught up in
-        // any erroneous resizing...
-        for span in spans {
-            let Some(pid) = span.pid else {
-                continue;
-            };
-            let Some(pane_is_stacked) = self
-                .panes
-                .borrow()
-                .get(&pid)
-                .map(|p| p.current_geom().is_stacked())
-            else {
-                return false;
-            };
-            if pane_is_stacked && span.direction == SplitDirection::Vertical {
-                let Ok(min_stack_height) =
-                    StackedPanes::new(self.panes.clone()).min_stack_height(&pid)
-                else {
-                    return false;
-                };
-                if span.size.as_usize() < min_stack_height {
-                    return false;
-                }
-            }
-        }
-        true
     }
 
     pub(super) fn apply_spans(&mut self, spans: Vec<Span>) -> Result<()> {
@@ -356,20 +362,15 @@ impl<'a, G: PaneGeometry + ?Sized> PaneResizer<'a, G> {
     }
 
     fn get_span(&self, direction: SplitDirection, pane: &G) -> Option<Span> {
-        let position_and_size = {
-            let pas = pane.current_geom();
-            if pas.is_expanded_in_stack() {
-                // this is the main pane of the stack
-                StackedPanes::new(self.panes.clone()).position_and_size_of_stack(&pane.pid())
-            } else if pas.is_stacked() {
-                // this is a one-liner stacked pane and should be handled as the same rect with
-                // the rest of the stack, represented by the main pane in the if branch above
-                None
-            } else {
-                // non-stacked pane, treat normally
-                Some(pas)
-            }
-        }?;
+        let geom = pane.current_geom();
+        let (position_and_size, min_rows) = if geom.is_expanded_in_stack() {
+            StackedPanes::new(self.panes.clone()).stack_geometry(&pane.pid())?
+        } else if geom.is_stacked() {
+            // A title is already part of the expanded pane's rectangle.
+            return None;
+        } else {
+            (geom, 1)
+        };
         let size_var = *self.vars.get(&pane.pid())?;
         match direction {
             SplitDirection::Horizontal => Some(Span {
@@ -377,6 +378,7 @@ impl<'a, G: PaneGeometry + ?Sized> PaneResizer<'a, G> {
                 direction,
                 pos: position_and_size.x,
                 size: position_and_size.cols,
+                minimum: 1,
                 size_var,
             }),
             SplitDirection::Vertical => Some(Span {
@@ -384,6 +386,7 @@ impl<'a, G: PaneGeometry + ?Sized> PaneResizer<'a, G> {
                 direction,
                 pos: position_and_size.y,
                 size: position_and_size.rows,
+                minimum: min_rows,
                 size_var,
             }),
         }
@@ -419,13 +422,14 @@ fn add_gaps(direction: SplitDirection, space: usize, spans: &mut Vec<Span>) {
             pos,
             size: Dimension::percent(share),
             size_var: Variable::new(),
+            minimum: 0,
         };
         spans.insert(index, gap);
     }
 }
 
-fn constrain_spans(space: usize, spans: &[Span]) -> Result<HashSet<kasuari::Constraint>, String> {
-    let mut constraints = HashSet::new();
+fn constrain_spans(space: usize, spans: &[Span]) -> Result<Vec<kasuari::Constraint>, String> {
+    let mut constraints = Vec::new();
 
     // Calculating "flexible" space (space not consumed by fixed-size spans)
     let new_flex_space = spans.iter().fold(space, |a, s| {
@@ -447,17 +451,16 @@ fn constrain_spans(space: usize, spans: &[Span]) -> Result<HashSet<kasuari::Cons
     let full_size = spans
         .iter()
         .fold(Expression::from_constant(0.0), |acc, s| acc + s.size_var);
-    constraints.insert(full_size.clone() | EQ(Strength::REQUIRED) | space as f64);
+    constraints.push(full_size | EQ(Strength::REQUIRED) | space as f64);
 
     // Try to maintain ratios and lock non-flexible sizes
     for span in spans {
         match span.size.constraint {
             Constraint::Fixed(s) => {
-                constraints.insert(span.size_var | EQ(Strength::REQUIRED) | s as f64)
+                constraints.push(span.size_var | EQ(Strength::REQUIRED) | s as f64)
             },
-            Constraint::Percent(p) => constraints.insert(
-                (span.size_var / new_flex_space as f64) | EQ(Strength::STRONG) | (p / 100.0),
-            ),
+            Constraint::Percent(p) => constraints
+                .push((span.size_var / new_flex_space as f64) | EQ(Strength::STRONG) | (p / 100.0)),
         };
     }
 
@@ -478,7 +481,9 @@ fn tiles_every_band(grid: &Grid, sizes: &HashMap<Variable, isize>, space: usize)
                 Constraint::Fixed(fixed) => size == fixed as isize,
                 Constraint::Percent(_) => true,
             };
-            keeps_size && *positions.entry(span.size_var).or_insert(position) == position
+            size >= span.minimum as isize
+                && keeps_size
+                && *positions.entry(span.size_var).or_insert(position) == position
         });
         aligned && offset == space as isize
     })
@@ -493,7 +498,7 @@ pub(super) fn agent_widths(
     panes: &[(PaneId, PaneGeom, usize, usize)],
     ui: &[PaneGeom],
 ) -> Result<HashMap<PaneId, (usize, usize)>> {
-    use kasuari::WeightedRelation::{GE, LE};
+    use kasuari::WeightedRelation::LE;
 
     if !panes.iter().any(|(_, _, limit, _)| *limit > 0) {
         return Ok(HashMap::new());

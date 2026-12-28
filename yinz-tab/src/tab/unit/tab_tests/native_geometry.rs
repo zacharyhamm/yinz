@@ -262,6 +262,26 @@ fn native_geometry_includes_collapsed_stack_title_rows() {
 }
 
 #[test]
+fn native_geometry_clamps_both_frame_insets_to_the_collapsed_pane() {
+    let client = ClientId::new(1);
+    let mut tab = tab_with_a_stack_beside_a_pane();
+    let collapsed = collapsed_in_stack(&tab);
+    assert!(!collapsed.is_empty());
+    for id in collapsed {
+        // During reflow the frame can still reserve a top and bottom
+        // border on a pane that has shrunk to a single title row.
+        let pane = tab.get_pane_with_id_mut(id).unwrap();
+        pane.set_content_offset(yinz_types::pane_size::Offset::frame(1));
+    }
+    let geometry = tab.native_geometry(client);
+    assert!(geometry.panes.iter().any(|rect| rect.rows == 1));
+    for rect in &geometry.panes {
+        assert!(u16::from(rect.top) + u16::from(rect.bottom) <= rect.rows);
+        assert!(u16::from(rect.left) + u16::from(rect.right) <= rect.cols);
+    }
+}
+
+#[test]
 fn native_geometry_shows_one_rect_for_a_stacked_fullscreen_pane() {
     let client = ClientId::new(1);
     let mut tab = tab_with_a_stack_beside_a_pane();

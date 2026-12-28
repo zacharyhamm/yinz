@@ -992,7 +992,8 @@ impl PluginBridge {
             }
             let unloaded_while_loading = self.unloaded_while_loading.clone();
             let web = self.web.clone();
-            self.plugin_executor
+            let accepted = self
+                .plugin_executor
                 .execute_plugin_unload(pid, move |senders, _, _| {
                     unloaded_while_loading.lock().unwrap().remove(&pid);
                     // A load still running at the unload could register a section after it.
@@ -1001,6 +1002,10 @@ impl PluginBridge {
                         reset_manifest_registrations(&senders, pid, None);
                     }
                 });
+            if !accepted {
+                self.pending_pipes
+                    .retire_plugin(pid, "Plugin executor rejected retirement");
+            }
         }
         if let (Some(cancel), false, false) =
             (&cancel, shutting_down, plugins_to_cleanup.is_empty())
@@ -2074,7 +2079,7 @@ impl PluginBridge {
             let plugin_ids: Vec<_> = self.cancel_tokens.keys().copied().collect();
             for plugin_id in plugin_ids {
                 if self.shared_plugin_ids.contains(&plugin_id) {
-                    self.plugin_executor.execute_for_plugin_tagged(
+                    self.plugin_executor.post_if_registered(
                         plugin_id,
                         "retire render",
                         false,
@@ -2095,7 +2100,7 @@ impl PluginBridge {
                     );
                     continue;
                 }
-                self.plugin_executor.execute_for_plugin_tagged(
+                self.plugin_executor.post_if_registered(
                     plugin_id,
                     "remove client",
                     false,

@@ -77,7 +77,7 @@ fn concurrent_creators_attach_without_reinitializing_panes() {
         servers.push(server);
     }
     // The losing server returns before any session is shut down.
-    returns.recv_timeout(Duration::from_secs(10)).unwrap();
+    returns.recv_timeout(crate::default_timeout()).unwrap();
     let terminal_id = os
         .shared_ptys
         .wait_for("first creator's pane", |ptys| ptys.spawn_queue.pop_front());
@@ -146,7 +146,7 @@ fn concurrent_creators_attach_without_reinitializing_panes() {
     let mut reconnect = reconnect;
     reconnect.join();
     for server in servers {
-        join_server_thread_with_timeout(server.lock().unwrap().take().unwrap());
+        join_server_thread_with_timeout(server.lock().unwrap().take().unwrap()).unwrap();
     }
     assert!(!socket.exists());
     assert!(SessionOwnership::acquire(&socket).unwrap().is_some());
@@ -211,5 +211,5 @@ fn ansi_force_template_preserves_saved_holds() {
     assert!(os.shared_ptys.read(|ptys| ptys.spawn_queue.is_empty()));
     client.fake_client_handle.kill_session();
     client.join();
-    join_server_thread_with_timeout(server.lock().unwrap().take().unwrap());
+    join_server_thread_with_timeout(server.lock().unwrap().take().unwrap()).unwrap();
 }

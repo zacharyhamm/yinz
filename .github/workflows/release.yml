@@ -8,6 +8,35 @@ concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
 jobs:
+  regressions:
+    uses: ./.github/workflows/regressions.yml
+  remote-compatibility:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential clang cmake libssl-dev mold openssh-client pkg-config protobuf-compiler zlib1g-dev
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      # Debian 13 in the fixture can run binaries built on Ubuntu 24.04.
+      - name: Start the SSH fixture
+        id: fixture
+        run: cargo x remote-test --build --native
+      - name: Resume a live broker from the previous release over SSH
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: cargo x ci previous-release --remote
+      - name: Remove containers and test keys
+        if: always() && steps.fixture.outcome != 'skipped'
+        run: cargo x remote-test --clean
   build:
     strategy:
       fail-fast: false
@@ -57,6 +86,10 @@ jobs:
         env:
           RELEASE_TARGET: ${{ matrix.target }}
         run: python3 scripts/release/package.py "$RELEASE_TARGET"
+      - name: Check compatibility with the latest stable release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: cargo x ci previous-release --release
       - uses: actions/upload-artifact@v7.0.2
         with:
           name: release-${{ matrix.target }}
@@ -64,7 +97,7 @@ jobs:
           if-no-files-found: error
           retention-days: 7
   publish:
-    needs: build
+    needs: [build, regressions, remote-compatibility]
     runs-on: ubuntu-24.04
     permissions:
       contents: write

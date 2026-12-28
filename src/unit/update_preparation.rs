@@ -399,7 +399,7 @@ fn stalled_update_preparation_reports_pending_work_and_runs_failure_cleanup() {
             "layout application, plugin loading of plugin_7 (git://issues), plugin_9 (yinz:link)",
         ),
     ] {
-        let root = tempfile::tempdir_in(yinz_test_support::synced_fixture_parent()).unwrap();
+        let root = yinz_test_support::SyncedFixture::new().unwrap();
         let socket = root.path().join("session");
         let mut store =
             Store::open(&socket, root.path(), &uuid::Uuid::new_v4().to_string()).unwrap();
@@ -608,7 +608,7 @@ fn update_client(id: ClientId) -> yinz_types::session_update::Client {
 /// client attached and another joining while the first is staged. Returns what the session was
 /// asked, in order.
 fn stage_two_clients(terminals: Terminals) -> Vec<Command> {
-    let root = tempfile::tempdir_in(yinz_test_support::synced_fixture_parent()).unwrap();
+    let root = yinz_test_support::SyncedFixture::new().unwrap();
     let socket = root.path().join("session");
     let operation = uuid::Uuid::new_v4().to_string();
     let installation = StagedInstallation::new(root.path(), &operation);
@@ -731,7 +731,7 @@ fn session_that_must_settle_first_is_reopened_before_staging() {
 
 #[test]
 fn failed_staging_leaves_the_name_of_a_session_renamed_meanwhile() {
-    let root = tempfile::tempdir_in(yinz_test_support::synced_fixture_parent()).unwrap();
+    let root = yinz_test_support::SyncedFixture::new().unwrap();
     let socket = root.path().join("session");
     let mut store = Store::open(&socket, root.path(), &uuid::Uuid::new_v4().to_string()).unwrap();
     let mut inventory = source_inventory(root.path().join("yinz"));
@@ -755,7 +755,7 @@ fn failed_staging_leaves_the_name_of_a_session_renamed_meanwhile() {
 /// must not leave the installation claimed by an update nobody can finish.
 #[test]
 fn quitting_a_session_while_its_update_is_staged_releases_the_installation() {
-    let root = tempfile::tempdir_in(yinz_test_support::synced_fixture_parent()).unwrap();
+    let root = yinz_test_support::SyncedFixture::new().unwrap();
     let socket = root.path().join("session");
     let operation = uuid::Uuid::new_v4().to_string();
     let staged = StagedInstallation::new(root.path(), &operation);
@@ -778,7 +778,7 @@ fn quitting_a_session_while_its_update_is_staged_releases_the_installation() {
         Participant {
             installation: installation.clone(),
             route: Route::Server,
-            state: "prepared".into(),
+            state: ParticipantState::Prepared,
         },
         // Its connection went through the session, so nothing can reach it any more.
         Participant {
@@ -787,7 +787,7 @@ fn quitting_a_session_while_its_update_is_staged_releases_the_installation() {
                 ..installation
             },
             route: Route::Client(ClientId::new(1)),
-            state: "preparing".into(),
+            state: ParticipantState::Preparing,
         },
     ];
     store.phase(Phase::Prepare).unwrap();
@@ -816,7 +816,7 @@ fn quitting_a_session_while_its_update_is_staged_releases_the_installation() {
 /// Quitting is possible from the first check on, before any installation is known.
 #[test]
 fn quitting_a_session_before_any_installation_is_known_ends_its_update() {
-    let root = tempfile::tempdir_in(yinz_test_support::synced_fixture_parent()).unwrap();
+    let root = yinz_test_support::SyncedFixture::new().unwrap();
     let socket = root.path().join("session");
     let mut store = Store::open(&socket, root.path(), &uuid::Uuid::new_v4().to_string()).unwrap();
     let mut source = source_inventory(root.path().join("yinz"));
@@ -835,7 +835,7 @@ fn quitting_a_session_before_any_installation_is_known_ends_its_update() {
 /// during a source build, must not hide the server, and no other server may stand in for it.
 #[test]
 fn renamed_source_is_found_by_its_process_before_the_journal_knows_its_name() {
-    let root = tempfile::tempdir_in(yinz_test_support::synced_fixture_parent()).unwrap();
+    let root = yinz_test_support::SyncedFixture::new().unwrap();
     let mut store = Store::open(
         &root.path().join("started"),
         root.path(),
@@ -924,7 +924,7 @@ fn stage_with(
     prepare: impl Fn(ClientId) -> Result<ClientReply, String> + Send + Sync + 'static,
     earlier: impl FnOnce(&Path),
 ) -> (Journal, Vec<Command>) {
-    let root = tempfile::tempdir_in(yinz_test_support::synced_fixture_parent()).unwrap();
+    let root = yinz_test_support::SyncedFixture::new().unwrap();
     earlier(root.path());
     let socket = root.path().join("session");
     let operation = uuid::Uuid::new_v4().to_string();
@@ -1022,7 +1022,7 @@ fn client_that_detaches_while_it_is_staged_is_left_out_of_the_update() {
     assert_eq!(journal.phase, Phase::Failed);
     assert_eq!(journal.disconnected_clients, [ClientId::new(1)]);
     assert_eq!(journal.left_behind.len(), 1);
-    assert_eq!(journal.left_behind[0].state, "preparing");
+    assert_eq!(journal.left_behind[0].state, ParticipantState::Preparing);
 }
 
 #[test]
@@ -1068,7 +1068,7 @@ fn client_that_detaches_after_it_is_staged_does_not_keep_a_failed_update_open() 
     );
     assert_eq!(journal.phase, Phase::Failed);
     assert_eq!(journal.left_behind.len(), 1);
-    assert_eq!(journal.left_behind[0].state, "prepared");
+    assert_eq!(journal.left_behind[0].state, ParticipantState::Prepared);
 }
 
 /// The server still lists a client whose machine sleeps or whose link is dead. It is found out
@@ -1089,7 +1089,7 @@ fn client_that_falls_silent_after_it_is_staged_is_detached_before_the_session_is
     assert_eq!(journal.phase, Phase::Failed);
     assert_eq!(journal.disconnected_clients, [ClientId::new(1)]);
     assert_eq!(journal.left_behind.len(), 1);
-    assert_eq!(journal.left_behind[0].state, "prepared");
+    assert_eq!(journal.left_behind[0].state, ParticipantState::Prepared);
     let paused = commands
         .iter()
         .position(|command| matches!(command, Command::PrepareUpdate))
@@ -1118,7 +1118,7 @@ fn client_that_falls_silent_while_it_is_staged_is_left_out_of_the_update() {
     assert_eq!(journal.disconnected_clients, [ClientId::new(1)]);
     assert_eq!(journal.left_behind.len(), 1);
     // Its helper can still finish what it was asked, so the next update there has to look.
-    assert_eq!(journal.left_behind[0].state, "preparing");
+    assert_eq!(journal.left_behind[0].state, ParticipantState::Preparing);
 }
 
 #[test]
@@ -1138,7 +1138,7 @@ fn client_that_is_silent_from_the_start_does_not_fail_staging() {
 /// The build waits for nobody who is away or leaves, and has to know the platforms of all others.
 #[test]
 fn client_that_is_lost_before_a_source_build_does_not_fail_it() {
-    let root = tempfile::tempdir_in(yinz_test_support::synced_fixture_parent()).unwrap();
+    let root = yinz_test_support::SyncedFixture::new().unwrap();
     let socket = root.path().join("session");
     let mut store = Store::open(&socket, root.path(), &uuid::Uuid::new_v4().to_string()).unwrap();
     let executable = root.path().join("yinz");
@@ -1193,7 +1193,7 @@ fn client_that_is_lost_before_a_source_build_does_not_fail_it() {
 /// A client that answers with an error is there. Its update has to fail, not go on without it.
 #[test]
 fn client_that_reports_a_failure_is_not_taken_for_a_silent_one() {
-    let root = tempfile::tempdir_in(yinz_test_support::synced_fixture_parent()).unwrap();
+    let root = yinz_test_support::SyncedFixture::new().unwrap();
     let socket = root.path().join("session");
     let mut store = Store::open(&socket, root.path(), &uuid::Uuid::new_v4().to_string()).unwrap();
     let mut inventory = source_inventory(root.path().join("yinz"));
@@ -1201,7 +1201,7 @@ fn client_that_reports_a_failure_is_not_taken_for_a_silent_one() {
     store.journal.participants = vec![Participant {
         installation: Separate::installation(),
         route: Route::Client(ClientId::new(1)),
-        state: "prepared".into(),
+        state: ParticipantState::Prepared,
     }];
     let server = Server::with_clients(
         socket.clone(),
@@ -1220,14 +1220,17 @@ fn client_that_reports_a_failure_is_not_taken_for_a_silent_one() {
         .iter()
         .any(|command| matches!(command, Command::DisconnectUpdateClient { .. })));
     // It may have published before it failed, so only its rollback can settle that.
-    assert_eq!(store.journal.participants[0].state, "publishing");
+    assert_eq!(
+        store.journal.participants[0].state,
+        ParticipantState::Publishing
+    );
 }
 
 /// Everything here runs with the session paused, whichever client owns or shares what is
 /// published.
 #[test]
 fn silent_client_is_not_asked_to_publish() {
-    let root = tempfile::tempdir_in(yinz_test_support::synced_fixture_parent()).unwrap();
+    let root = yinz_test_support::SyncedFixture::new().unwrap();
     let socket = root.path().join("session");
     let mut store = Store::open(&socket, root.path(), &uuid::Uuid::new_v4().to_string()).unwrap();
     let mut inventory = source_inventory(root.path().join("yinz"));
@@ -1241,7 +1244,7 @@ fn silent_client_is_not_asked_to_publish() {
                 ..Separate::installation()
             },
             route: Route::Client(ClientId::new(id)),
-            state: "prepared".into(),
+            state: ParticipantState::Prepared,
         });
     }
     let silent = Silent::default();
@@ -1280,9 +1283,9 @@ fn silent_client_is_not_asked_to_publish() {
         journal
             .participants
             .iter()
-            .map(|participant| participant.state.as_str())
+            .map(|participant| participant.state)
             .collect::<Vec<_>>(),
-        ["published", "published"]
+        [ParticipantState::Published; 2]
     );
     let mut disconnected = journal.disconnected_clients.clone();
     disconnected.sort();
@@ -1290,13 +1293,13 @@ fn silent_client_is_not_asked_to_publish() {
     // The others published what clients 1 and 4 share with them.
     assert_eq!(journal.left_behind.len(), 1);
     assert_eq!(journal.left_behind[0].installation.host, "third");
-    assert_eq!(journal.left_behind[0].state, "prepared");
+    assert_eq!(journal.left_behind[0].state, ParticipantState::Prepared);
 }
 
 /// A failed transfer rolls its installations back before it gives the terminals back.
 #[test]
 fn rollback_does_not_wait_for_a_silent_client() {
-    let root = tempfile::tempdir_in(yinz_test_support::synced_fixture_parent()).unwrap();
+    let root = yinz_test_support::SyncedFixture::new().unwrap();
     let socket = root.path().join("session");
     let mut store = Store::open(&socket, root.path(), &uuid::Uuid::new_v4().to_string()).unwrap();
     let mut inventory = source_inventory(root.path().join("yinz"));
@@ -1307,7 +1310,7 @@ fn rollback_does_not_wait_for_a_silent_client() {
     store.journal.participants = vec![Participant {
         installation: Separate::installation(),
         route: Route::Client(ClientId::new(2)),
-        state: "publishing".into(),
+        state: ParticipantState::Publishing,
     }];
     store.phase(Phase::Transfer).unwrap();
     let silent = Silent::default();
@@ -1396,12 +1399,12 @@ fn next_update_first_rolls_back_what_an_abandoned_one_left_with_a_client() {
                     ..Separate::installation()
                 },
                 route: Route::Server,
-                state: "inventoried".into(),
+                state: ParticipantState::Inventoried,
             },
             Participant {
                 installation: Separate::installation(),
                 route: Route::Client(ClientId::new(7)),
-                state: "prepared".into(),
+                state: ParticipantState::Prepared,
             },
         ];
         store.phase(Phase::Prepare).unwrap();
@@ -1429,7 +1432,7 @@ fn next_update_first_rolls_back_what_an_abandoned_one_left_with_a_client() {
 
 #[test]
 fn restored_update_reports_prepare_phase_write_failure() {
-    let root = tempfile::tempdir_in(yinz_test_support::synced_fixture_parent()).unwrap();
+    let root = yinz_test_support::SyncedFixture::new().unwrap();
     let socket = root.path().join("session");
     let operation = uuid::Uuid::new_v4().to_string();
     let mut store = Store::open(&socket, root.path(), &operation).unwrap();
@@ -1470,7 +1473,7 @@ fn restored_update_reports_prepare_phase_write_failure() {
 /// session's update publishes a client host's installation before that host's own session
 /// starts updating.
 struct ForeignInstallation {
-    _directory: tempfile::TempDir,
+    _directory: yinz_test_support::SyncedFixture,
     executable: PathBuf,
     data_dir: PathBuf,
 }
@@ -1479,7 +1482,7 @@ impl ForeignInstallation {
     const OWNER: &str = "06f0f3ef-e66c-4b97-a1c1-6c00f74edb45";
 
     fn new() -> Self {
-        let directory = tempfile::tempdir_in(yinz_test_support::synced_fixture_parent()).unwrap();
+        let directory = yinz_test_support::SyncedFixture::new().unwrap();
         let release = directory.path().join("release");
         std::fs::create_dir_all(release.join("plugins/builtins")).unwrap();
         std::fs::write(release.join("yinz"), b"foreign binary").unwrap();
@@ -1524,9 +1527,9 @@ impl ForeignInstallation {
 
 /// Recovers a session update whose single installation another update owns, starting from the
 /// journal a failed preparation leaves behind with its participant in `state`.
-fn recover_installation_owned_by_another_update(state: &str) -> (Store, Result<()>) {
+fn recover_installation_owned_by_another_update(state: ParticipantState) -> (Store, Result<()>) {
     let installation = ForeignInstallation::new();
-    let root = tempfile::tempdir_in(yinz_test_support::synced_fixture_parent()).unwrap();
+    let root = yinz_test_support::SyncedFixture::new().unwrap();
     let socket = root.path().join("session");
     let operation = uuid::Uuid::new_v4().to_string();
     // This is how the participant's preparation fails.
@@ -1562,7 +1565,7 @@ fn recover_installation_owned_by_another_update(state: &str) -> (Store, Result<(
             capabilities: crate::live_update::capabilities(),
         },
         route: Route::Server,
-        state: state.into(),
+        state,
     });
     store
         .journal
@@ -1590,17 +1593,20 @@ fn recover_installation_owned_by_another_update(state: &str) -> (Store, Result<(
 
 #[test]
 fn failed_preparation_recovery_leaves_another_updates_installation_and_reopens_the_source() {
-    let (store, result) = recover_installation_owned_by_another_update("preparing");
+    let (store, result) = recover_installation_owned_by_another_update(ParticipantState::Preparing);
     result.unwrap();
     assert_eq!(store.journal.phase, Phase::Failed);
     assert!(store.journal.source_restored);
-    assert_eq!(store.journal.participants[0].state, "rolled_back");
+    assert_eq!(
+        store.journal.participants[0].state,
+        ParticipantState::RolledBack
+    );
 }
 
 #[test]
 fn confirmed_preparation_recovery_still_refuses_another_updates_installation() {
     // Only an unconfirmed preparation may conclude it staged nothing here.
-    let (store, result) = recover_installation_owned_by_another_update("prepared");
+    let (store, result) = recover_installation_owned_by_another_update(ParticipantState::Prepared);
     let error = format!("{:#}", result.unwrap_err());
     assert!(
         error.contains(&format!(
@@ -1611,12 +1617,15 @@ fn confirmed_preparation_recovery_still_refuses_another_updates_installation() {
     );
     assert_eq!(store.journal.phase, Phase::RecoveryRequired);
     assert!(!store.journal.source_restored);
-    assert_eq!(store.journal.participants[0].state, "prepared");
+    assert_eq!(
+        store.journal.participants[0].state,
+        ParticipantState::Prepared
+    );
 }
 
 #[test]
 fn recovery_commit_reports_installation_failure_in_returned_and_latest_error() {
-    let root = tempfile::tempdir_in(yinz_test_support::synced_fixture_parent()).unwrap();
+    let root = yinz_test_support::SyncedFixture::new().unwrap();
     let socket = root.path().join("session");
     let operation = uuid::Uuid::new_v4().to_string();
     let mut store = Store::open(&socket, root.path(), &operation).unwrap();
@@ -1656,7 +1665,7 @@ fn recovery_commit_reports_installation_failure_in_returned_and_latest_error() {
     store.journal.participants.push(Participant {
         installation: installation.clone(),
         route: Route::Client(ClientId::new(1)),
-        state: "published".into(),
+        state: ParticipantState::Published,
     });
     store.phase(Phase::Commit).unwrap();
     let _server = Server::with_clients(
@@ -1784,7 +1793,7 @@ mod session_rollback_feedback {
     }
 
     fn check(state: ClientState) {
-        let root = tempfile::tempdir_in(yinz_test_support::synced_fixture_parent()).unwrap();
+        let root = yinz_test_support::SyncedFixture::new().unwrap();
         let socket = root.path().join("session");
         let op = uuid::Uuid::new_v4().to_string();
         let mut store = Store::open(&socket, root.path(), &op).unwrap();
@@ -1803,7 +1812,7 @@ mod session_rollback_feedback {
             installation: installation.clone(),
             route: Route::Client(ClientId::new(1)),
             // It was asked to publish, so only its own rollback can settle it.
-            state: "publishing".into(),
+            state: ParticipantState::Publishing,
         });
         store.phase(Phase::RecoveryRequired).unwrap();
 
@@ -1984,7 +1993,7 @@ fn parked_update_inventory_confirms_departure_on_same_source() {
             if !preflight && matches!(case, "unsupported" | "missing capability") {
                 continue;
             }
-            let root = tempfile::tempdir_in(yinz_test_support::synced_fixture_parent()).unwrap();
+            let root = yinz_test_support::SyncedFixture::new().unwrap();
             let socket = root.path().join("session");
             let op = uuid::Uuid::new_v4().to_string();
             let mut store = Store::open(&socket, root.path(), &op).unwrap();
@@ -2256,7 +2265,7 @@ fn replacement_server_worker() {
 }
 
 struct Finished {
-    _root: tempfile::TempDir,
+    _root: yinz_test_support::SyncedFixture,
     store: Store,
     result: Result<()>,
     /// What the update asked the session that it started from.
@@ -2266,7 +2275,7 @@ struct Finished {
 
 /// Runs a whole update of a session without clients, up to and including any rollback.
 fn update_with(replacement: Replacement) -> Finished {
-    let root = tempfile::tempdir_in(yinz_test_support::synced_fixture_parent()).unwrap();
+    let root = yinz_test_support::SyncedFixture::new().unwrap();
     let socket = root.path().join("session");
     let operation = uuid::Uuid::new_v4().to_string();
     let mut store = Store::open(&socket, root.path(), &operation).unwrap();
@@ -2458,7 +2467,7 @@ pub(super) fn stub_ssh(root: &Path, script: &str) -> serde_json::Value {
 
 pub(super) const SSH_HOST: &str = "elsewhere";
 
-pub(super) fn ssh_participant(operation: &str, state: &str) -> Participant {
+pub(super) fn ssh_participant(operation: &str, state: ParticipantState) -> Participant {
     let directory = PathBuf::from(format!("/tmp/yinz-update.{operation}.1"));
     Participant {
         installation: Installation {
@@ -2470,7 +2479,7 @@ pub(super) fn ssh_participant(operation: &str, state: &str) -> Participant {
             helper: directory.join("yinz"),
             directory,
         },
-        state: state.into(),
+        state,
     }
 }
 
@@ -2483,7 +2492,7 @@ struct StagedWithSshHost {
 }
 
 impl StagedWithSshHost {
-    fn new(script: &str, state: &str) -> Self {
+    fn new(script: &str, state: ParticipantState) -> Self {
         let root = tempfile::tempdir_in(yinz_test_support::synced_fixture_parent()).unwrap();
         let operation = uuid::Uuid::new_v4().to_string();
         let staged = StagedInstallation::new(root.path(), &operation);
@@ -2512,7 +2521,7 @@ impl StagedWithSshHost {
                     ..Separate::installation()
                 },
                 route: Route::Server,
-                state: "prepared".into(),
+                state: ParticipantState::Prepared,
             },
             remote,
         ];
@@ -2544,11 +2553,19 @@ const HELPER_GONE: &str = "case $command in *rm*) ;; *) echo 'not found' >&2; ex
 #[test]
 fn ssh_host_that_was_only_staged_does_not_keep_the_update_of_a_quit_session_open() {
     for (script, state, phase) in [
-        (HELPER_GONE, "preparing", Phase::Prepare),
-        (HELPER_GONE, "prepared", Phase::Quiesce),
-        (HOST_UNREACHABLE, "preparing", Phase::Prepare),
+        (HELPER_GONE, ParticipantState::Preparing, Phase::Prepare),
+        (HELPER_GONE, ParticipantState::Prepared, Phase::Quiesce),
+        (
+            HOST_UNREACHABLE,
+            ParticipantState::Preparing,
+            Phase::Prepare,
+        ),
         // As an earlier version left it.
-        (HOST_UNREACHABLE, "prepared", Phase::RecoveryRequired),
+        (
+            HOST_UNREACHABLE,
+            ParticipantState::Prepared,
+            Phase::RecoveryRequired,
+        ),
     ] {
         let mut update = StagedWithSshHost::new(script, state);
         update.store.phase(phase).unwrap();
@@ -2595,21 +2612,22 @@ fn ssh_host_that_was_only_staged_does_not_keep_the_update_of_a_quit_session_open
 fn ssh_host_that_still_answers_is_rolled_back_with_the_update_of_a_quit_session() {
     let update = StagedWithSshHost::new(
         "case $command in *rm*) ;; *) echo '{\"Ok\":\"rolled_back\"}';; esac",
-        "prepared",
+        ParticipantState::Prepared,
     );
     let paths = isolated_paths(update.root.path());
     let journal = run_store(&paths, update.store).unwrap();
     assert_eq!(journal.phase, Phase::Failed);
-    assert_eq!(journal.participants[1].state, "rolled_back");
+    assert_eq!(journal.participants[1].state, ParticipantState::RolledBack);
     assert!(journal.left_behind.is_empty());
     assert!(journal.remote_helpers[0].cleaned);
 }
 
 #[test]
 fn update_of_a_quit_session_stays_open_for_what_only_its_rollback_can_settle() {
-    StagedWithSshHost::new(HOST_UNREACHABLE, "published").assert_blocks("unreachable");
+    StagedWithSshHost::new(HOST_UNREACHABLE, ParticipantState::Published)
+        .assert_blocks("unreachable");
 
-    let update = StagedWithSshHost::new(HOST_UNREACHABLE, "published");
+    let update = StagedWithSshHost::new(HOST_UNREACHABLE, ParticipantState::Published);
     std::fs::write(
         update
             .staged
@@ -2620,7 +2638,7 @@ fn update_of_a_quit_session_stays_open_for_what_only_its_rollback_can_settle() {
     .unwrap();
     update.assert_blocks("still require recovery");
 
-    let mut update = StagedWithSshHost::new(HOST_UNREACHABLE, "prepared");
+    let mut update = StagedWithSshHost::new(HOST_UNREACHABLE, ParticipantState::Prepared);
     update.store.journal.source.as_mut().unwrap().server_pid = std::process::id();
     update.store.save().unwrap();
     update.assert_blocks("still present or reused");
@@ -2628,7 +2646,7 @@ fn update_of_a_quit_session_stays_open_for_what_only_its_rollback_can_settle() {
 
 #[test]
 fn restored_session_does_not_wait_for_an_ssh_host_that_was_only_staged() {
-    let mut update = StagedWithSshHost::new(HOST_UNREACHABLE, "prepared");
+    let mut update = StagedWithSshHost::new(HOST_UNREACHABLE, ParticipantState::Prepared);
     let source = update.store.journal.source.clone().unwrap();
     let socket = update.root.path().join("session");
     let _session = Server::new(socket.clone(), source, UNSETTLED);
@@ -2670,7 +2688,10 @@ fn stage_ssh_host_again(
     let log = root.path().join("asked");
     let earlier = uuid::Uuid::new_v4().to_string();
     let mut store = Store::open(&root.path().join("quit"), root.path(), &earlier).unwrap();
-    owes(&mut store.journal, ssh_participant(&earlier, "published"));
+    owes(
+        &mut store.journal,
+        ssh_participant(&earlier, ParticipantState::Published),
+    );
     let phase = store.journal.phase;
     store.phase(phase).unwrap();
     drop(store);
@@ -2687,7 +2708,7 @@ fn stage_ssh_host_again(
         ),
     );
     store.journal.source = Some(source.clone());
-    store.journal.participants = vec![ssh_participant(&operation, "inventoried")];
+    store.journal.participants = vec![ssh_participant(&operation, ParticipantState::Inventoried)];
     let release = update::Release {
         channel: ReleaseChannel::Stable,
         tag_name: "2.0.0".into(),
@@ -2719,11 +2740,11 @@ fn stage_ssh_host_again(
 
 const OK: &str = "echo '{\"Ok\":null}'";
 
-fn left_behind(state: &'static str) -> impl FnOnce(&mut Journal, Participant) {
+fn left_behind(state: ParticipantState) -> impl FnOnce(&mut Journal, Participant) {
     move |journal, participant| {
         journal.phase = Phase::Failed;
         journal.left_behind = vec![Participant {
-            state: state.into(),
+            state,
             ..participant
         }];
     }
@@ -2731,7 +2752,11 @@ fn left_behind(state: &'static str) -> impl FnOnce(&mut Journal, Participant) {
 
 #[test]
 fn next_update_first_rolls_back_what_an_abandoned_one_left_on_an_ssh_host() {
-    for state in ["prepared", "published", "publishing"] {
+    for state in [
+        ParticipantState::Prepared,
+        ParticipantState::Published,
+        ParticipantState::Publishing,
+    ] {
         let (result, asked, earlier, journal) = stage_ssh_host_again(left_behind(state), OK);
         result.unwrap();
         let [(_, ParticipantRequest::Rollback { operation, .. }), (_, ParticipantRequest::Prepare { .. })] =
@@ -2749,13 +2774,15 @@ fn installation_that_can_be_staged_again_owes_nothing_to_an_earlier_update() {
     let refuses_rollback =
         "case $request in *Rollback*) echo '{\"Err\":\"no\"}';; *) echo '{\"Ok\":null}';; esac";
     let (result, asked, _, journal) =
-        stage_ssh_host_again(left_behind("published"), refuses_rollback);
+        stage_ssh_host_again(left_behind(ParticipantState::Published), refuses_rollback);
     result.unwrap();
     assert_eq!(asked.len(), 2);
     assert!(journal.left_behind.is_empty());
 
-    let (result, asked, _, journal) =
-        stage_ssh_host_again(left_behind("published"), "echo '{\"Err\":\"no\"}'");
+    let (result, asked, _, journal) = stage_ssh_host_again(
+        left_behind(ParticipantState::Published),
+        "echo '{\"Err\":\"no\"}'",
+    );
     result.unwrap_err();
     assert_eq!(asked.len(), 2);
     assert_eq!(journal.left_behind.len(), 1);
@@ -2770,7 +2797,7 @@ fn next_update_first_rolls_back_what_a_dead_transfer_published_to_a_client() {
         store.journal.left_behind = vec![Participant {
             installation: Separate::installation(),
             route: Route::Client(ClientId::new(7)),
-            state: "published".into(),
+            state: ParticipantState::Published,
         }];
         store.phase(Phase::Failed).unwrap();
     };
@@ -2851,7 +2878,7 @@ fn next_update_commits_what_a_retired_one_published_to_a_client() {
         let client = Participant {
             installation: Separate::installation(),
             route: Route::Client(ClientId::new(7)),
-            state: "published".into(),
+            state: ParticipantState::Published,
         };
         commit_pending(&mut store.journal, client);
         store.phase(Phase::Complete).unwrap();

@@ -33,11 +33,44 @@ pub enum Route {
     },
 }
 
+/// Recorded before and after each request. Keep the format-1 spellings stable.
+/// An unknown state cannot safely be treated as an unpublished installation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ParticipantState {
+    Inventoried,
+    Preparing,
+    Prepared,
+    Publishing,
+    Published,
+    Committed,
+    RolledBack,
+}
+
+impl ParticipantState {
+    /// The prepare request is recorded before contacting the participant.
+    /// Only an unconfirmed prepare might never have staged anything.
+    pub(super) fn prepare_unconfirmed(self) -> bool {
+        self == Self::Preparing
+    }
+
+    pub(super) fn rollback_complete(self) -> bool {
+        match self {
+            Self::Inventoried | Self::RolledBack => true,
+            Self::Preparing
+            | Self::Prepared
+            | Self::Publishing
+            | Self::Published
+            | Self::Committed => false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Participant {
     pub installation: Installation,
     pub route: Route,
-    pub state: String,
+    pub state: ParticipantState,
 }
 
 impl Participant {
@@ -52,10 +85,11 @@ impl Participant {
     /// Whether this installation was never asked to publish. The request is recorded first, so
     /// nothing in the installation can have changed.
     pub fn unpublished(&self) -> bool {
-        matches!(
-            self.state.as_str(),
-            "inventoried" | "preparing" | "prepared"
-        )
+        use ParticipantState::*;
+        match self.state {
+            Inventoried | Preparing | Prepared => true,
+            Publishing | Published | Committed | RolledBack => false,
+        }
     }
 }
 
@@ -211,7 +245,7 @@ impl Journal {
                 return false;
             }
             let participant = self.participants.remove(index);
-            if !shared && participant.state != "inventoried" {
+            if !shared && participant.state != ParticipantState::Inventoried {
                 self.left_behind.push(participant);
             }
         }
@@ -223,13 +257,13 @@ impl Journal {
 
     /// The state that this update already reached in `installation`, for a client that joins it.
     /// A client that comes back continues where its last connection stopped.
-    pub fn join_state(&mut self, installation: &Installation) -> String {
+    pub fn join_state(&mut self, installation: &Installation) -> ParticipantState {
         if let Some(sharing) = self
             .participants
             .iter()
             .find(|participant| same_installation(&participant.installation, installation))
         {
-            return sharing.state.clone();
+            return sharing.state;
         }
         match self
             .left_behind
@@ -237,7 +271,7 @@ impl Journal {
             .position(|participant| same_installation(&participant.installation, installation))
         {
             Some(index) => self.left_behind.remove(index).state,
-            None => "inventoried".into(),
+            None => ParticipantState::Inventoried,
         }
     }
 }

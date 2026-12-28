@@ -139,7 +139,7 @@ impl App {
         {
             self.awaiting_live_presentation = false;
             if let Some(surfaces) = &self.surfaces {
-                surfaces.window.set_ime_allowed(true);
+                surfaces.window.set_ime_allowed(self.startup_allows_input());
             }
             self.send_modifiers_if_ready()?;
         }

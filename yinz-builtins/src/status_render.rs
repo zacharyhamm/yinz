@@ -562,7 +562,7 @@ impl Bar<'_> {
                 let selected = target == Some(current);
                 let style = if selected {
                     TileStyle::Selected
-                } else if mode == Locked && index > 0 {
+                } else if mode == Locked {
                     TileStyle::Disabled
                 } else if index % 2 == 1 {
                     TileStyle::Alternate

@@ -429,29 +429,31 @@ fn context_menu_request_preserves_configured_copy() {
 
 #[test]
 fn context_menu_selection_rejects_foreign_actor() {
-    use yinz_plugin_sdk::{
-        testing::{parent, Harness},
-        Actor,
+    let context = agent_context();
+    let selected = Event::ContextMenuItemSelected {
+        label: "Duplicate agent".into(),
+        item_context: BTreeMap::from([("action".into(), "duplicate_agent".into())]),
+        context: Box::new(context.clone()),
     };
     let mut menu = Harness::start(ContextMenu::default(), parent()).unwrap();
-    for id in [0, 2] {
-        menu.update(
-            Actor {
-                id,
-                generation: None,
-            },
-            Event::ContextMenuItemSelected {
-                label: "Duplicate agent".into(),
-                item_context: BTreeMap::from([("action".into(), "duplicate_agent".into())]),
-                context: Box::new(ContextMenuContext {
-                    client_id: yinz_plugin_sdk::types::internal_ids::ClientId::new(1),
-                    pane_ref: Some("abcdef012345".into()),
-                    ..Default::default()
-                }),
-            },
-        )
-        .unwrap();
+    let actor = |id| Actor {
+        id,
+        generation: None,
+    };
+    for id in [0, 1] {
+        menu.update(actor(id), selected.clone()).unwrap();
     }
+    menu.verify().unwrap();
+
+    // The same selection must reach the source lookup for its owner.
+    // Otherwise an invalid fixture would also make the rejections pass.
+    menu.expect(
+        PluginCommand::GetPaneInfo(context.pane_id),
+        TypedReply::PaneInfo(None),
+    )
+    .unwrap();
+    menu.update(actor(context.client_id.get()), selected)
+        .unwrap();
     menu.verify().unwrap();
 }
 

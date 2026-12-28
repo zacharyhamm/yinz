@@ -1510,6 +1510,27 @@ fn grid_frame(
 }
 
 #[test]
+fn pane_grid_repaints_keep_both_mouse_targets_live() {
+    let (mut screen, rx) = screen_with_layout(SIZE, side_by_side(), 2);
+    enable_grid(&mut screen, NATIVE);
+    // Read a fresh grid at every row. A reader that forgets to acknowledge
+    // its frames exhausts its window partway through the sweep.
+    for row in 1..SIZE.rows - 1 {
+        let frame = grid_frame(&mut screen, &rx, NATIVE);
+        let target = |column| {
+            frame(MouseEvent::new_left_press_event(Position::new(
+                row as i32, column,
+            )))
+            .token
+        };
+        let (left, right) = (target(5), target(60));
+        assert_ne!(left, 0, "left pane on row {row}");
+        assert_ne!(right, 0, "right pane on row {row}");
+        assert_ne!(left, right, "two distinct panes on row {row}");
+    }
+}
+
+#[test]
 fn pane_grid_resize_owner_and_stale_release() {
     for repaint in [false, true] {
         let (mut screen, rx) = screen_with_layout(SIZE, side_by_side(), 2);

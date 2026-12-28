@@ -4,14 +4,8 @@ use yinz_test_support::Watched;
 
 const WAIT: Duration = Duration::from_secs(30);
 
-fn publish_config(main: &std::path::Path, contents: &str) {
-    // An empty file between truncate and write would be a valid third configuration.
-    let staged = main.with_file_name("replacement");
-    std::fs::write(&staged, contents).unwrap();
-    std::fs::rename(staged, main).unwrap();
-}
-
 struct Watching {
+    main: PathBuf,
     runtime: tokio::runtime::Runtime,
     task: tokio::task::JoinHandle<()>,
     changes: Watched<Vec<Publication>>,
@@ -26,6 +20,14 @@ struct Publication {
 }
 
 impl Watching {
+    // Truncating the live file would briefly publish a valid empty configuration.
+    fn publish(&self, contents: &str) {
+        use std::io::Write;
+        let mut staged = tempfile::NamedTempFile::new_in(self.main.parent().unwrap()).unwrap();
+        staged.write_all(contents.as_bytes()).unwrap();
+        staged.persist(&self.main).unwrap();
+    }
+
     fn start(main: PathBuf, config_dir: PathBuf) -> Self {
         Self::start_with_main_read(main, config_dir, |_| {})
     }
@@ -69,9 +71,10 @@ impl Watching {
         let registered = ready.clone();
         let main_lost = Watched::new(false);
         let lost = main_lost.clone();
+        let watched = main.clone();
         let task = runtime.spawn(async move {
             watch_config_file_changes_inner(
-                main,
+                watched,
                 dirs,
                 seed,
                 move |config| {
@@ -91,6 +94,7 @@ impl Watching {
         });
         // Construct the guard before waiting, so a readiness timeout also cleans up.
         let watching = Self {
+            main,
             runtime,
             task,
             changes,
@@ -375,7 +379,56 @@ impl Drop for Watching {
 }
 
 #[test]
-#[ignore = "Known config.d recreation race (UX-104-2), accepted for the issue 104 merge"]
+fn drop_in_io_errors_reconcile_removed_and_recreated_layers() {
+    // Exercise both event orderings independently of what the host watcher emits.
+    let root = tempfile::tempdir().unwrap();
+    let site = root.path().join("site");
+    let user = root.path().join("user");
+    std::fs::create_dir(&site).unwrap();
+    std::fs::create_dir(&user).unwrap();
+    let both = BTreeSet::from([site.clone(), user.clone()]);
+    let mut watcher = notify::NullWatcher;
+    let mut layers = OverlayWatches::default();
+    assert_eq!(
+        layers.refresh(&mut watcher, both.clone()),
+        Some(both.clone())
+    );
+    assert!(!layers.invalidate(&[root.path().join("user-other")]));
+
+    // The directory is back before the next probe. Only its registration is stale.
+    assert!(layers.invalidate(&[user.join("config.kdl")]));
+    assert_eq!(
+        layers.refresh(&mut watcher, both.clone()),
+        Some(BTreeSet::from([user.clone()]))
+    );
+    assert_eq!(layers.refresh(&mut watcher, both), None);
+
+    // The backend may also report an error without supplying the removed path.
+    std::fs::remove_dir(&user).unwrap();
+    assert!(layers.invalidate(&[]));
+    let remaining = BTreeSet::from([site]);
+    assert_eq!(
+        layers.refresh(&mut watcher, remaining.clone()),
+        Some(BTreeSet::new())
+    );
+    assert_eq!(layers.refresh(&mut watcher, remaining), None);
+}
+
+#[test]
+fn losing_a_drop_in_before_registration_still_reloads_its_removal() {
+    let mut layers = OverlayWatches {
+        observed: BTreeSet::from([PathBuf::from("config.d")]),
+        ..Default::default()
+    };
+    let mut watcher = notify::NullWatcher;
+    assert_eq!(
+        layers.refresh(&mut watcher, BTreeSet::new()),
+        Some(BTreeSet::new())
+    );
+    assert_eq!(layers.refresh(&mut watcher, BTreeSet::new()), None);
+}
+
+#[test]
 fn missing_drop_in_directory_is_discovered_and_reconciled_through_recreation() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
@@ -1217,7 +1270,7 @@ fn opacity_mode_watcher_reloads_saved_edits_and_keeps_settings_after_invalid_edi
     std::fs::create_dir(&drop_ins).unwrap();
     std::fs::write(&main, "terminal { opacity 0.6; }").unwrap();
     let logs = captured_config_logs();
-    let watching = Watching::start(main.clone(), root.clone());
+    let watching = Watching::start(main, root);
     let expect = |opacity: f32, mode: Option<OpacityMode>| {
         watching.changes.wait_until_described(
             &format!("reloaded opacity {opacity} with opacity_mode {mode:?}"),
@@ -1232,10 +1285,7 @@ fn opacity_mode_watcher_reloads_saved_edits_and_keeps_settings_after_invalid_edi
     Config::write_managed_fragment(&drop_ins, "terminal { opacity_mode \"everything\"; }").unwrap();
     expect(0.6, Some(OpacityMode::Everything));
 
-    publish_config(
-        &main,
-        "terminal { opacity 0.4; opacity_mode \"sideways\"; }",
-    );
+    watching.publish("terminal { opacity 0.4; opacity_mode \"sideways\"; }");
     logs.wait_until(
         "watcher diagnostic for invalid opacity_mode",
         WAIT,
@@ -1243,7 +1293,7 @@ fn opacity_mode_watcher_reloads_saved_edits_and_keeps_settings_after_invalid_edi
             logs.iter()
                 .find(|line| {
                     line.contains("Failed to reload config")
-                        && line.contains(main.to_str().unwrap())
+                        && line.contains(watching.main.to_str().unwrap())
                         && line.contains("opacity_mode must be \"background\" or \"everything\"")
                 })
                 .map(|_| ())
@@ -1263,7 +1313,7 @@ fn opacity_mode_watcher_reloads_saved_edits_and_keeps_settings_after_invalid_edi
         "an invalid edit keeps the working settings"
     );
 
-    publish_config(&main, "terminal { opacity 0.4; }");
+    watching.publish("terminal { opacity 0.4; }");
     expect(0.4, Some(OpacityMode::Everything));
     Config::write_managed_fragment(&drop_ins, "terminal { opacity_mode \"BACKGROUND\"; }").unwrap();
     expect(0.4, Some(OpacityMode::Background));
@@ -1477,7 +1527,8 @@ fn plugin_runners_watcher_layers() {
     };
     assert!(dirs.observe(Some(&main)).is_err());
     assert!(dirs.observe(None).is_ok());
-    std::fs::write(&main, "plugin_runners { demo \"A\"; }").unwrap();
+    let initial = "plugin_runners { demo \"A\"; }";
+    std::fs::write(&main, initial).unwrap();
     let seed = dirs.observe(Some(&main)).unwrap();
     let later = overlay.join("b.kdl");
     std::fs::write(&later, "plugin_runners { demo \"B\"; }").unwrap();
@@ -1487,7 +1538,7 @@ fn plugin_runners_watcher_layers() {
         "plugin_runners { demo \"bad\"; exec \"x\"; }",
     )
     .unwrap();
-    let watcher = Watching::start_seeded(main.clone(), dirs.clone(), Some(Some(seed)), |_| {});
+    let watcher = Watching::start_seeded(main, dirs.clone(), Some(Some(seed)), |_| {});
     let expect = |name: &str| {
         watcher.changes.wait_until("runner table", WAIT, |changes| {
             let view = changes.last()?;
@@ -1507,14 +1558,16 @@ fn plugin_runners_watcher_layers() {
 
     let logs = captured_config_logs();
     let log_start = logs.lock().len();
-    publish_config(&main, "plugin_runners {");
+    let previous = std::fs::File::open(&watcher.main).unwrap();
+    watcher.publish("plugin_runners {");
+    assert_eq!(std::io::read_to_string(previous).unwrap(), initial);
     let error = dirs
-        .observe(Some(&main))
+        .observe(Some(&watcher.main))
         .expect_err("incomplete plugin_runners block");
     assert!(matches!(error, ConfigError::KdlError(_)), "{error:?}");
-    let diagnostic = error.diagnostic_message_for_file(&main);
+    let diagnostic = error.diagnostic_message_for_file(&watcher.main);
     assert!(
-        diagnostic.starts_with(&format!("{}:", main.display())),
+        diagnostic.starts_with(&format!("{}:", watcher.main.display())),
         "{diagnostic}"
     );
     let expected = format!("Failed to reload config from {diagnostic}");
@@ -1536,7 +1589,7 @@ fn plugin_runners_watcher_layers() {
         }
         changes.len()
     };
-    publish_config(&main, "plugin_runners {}");
+    watcher.publish("plugin_runners {}");
     watcher.changes.wait_until(
         "live empty runner table after correction",
         WAIT,
@@ -1545,6 +1598,7 @@ fn plugin_runners_watcher_layers() {
             (view.requires_live_reload && view.config.plugin_runners.is_empty()).then_some(())
         },
     );
+    let main = watcher.main.clone();
     drop(watcher);
     let recovered = Watching::start_seeded(main, dirs, Some(None), |_| {});
     recovered

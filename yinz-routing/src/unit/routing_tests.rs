@@ -375,6 +375,39 @@ fn a_keybind_pipe_opened_in_place_carries_the_intent_without_a_pane_id() {
 }
 
 #[test]
+fn a_new_pane_inherits_the_current_layer_unless_a_split_direction_is_given() {
+    let (tx, rx) = yinz_runtime::channels::unbounded();
+    let senders = ThreadSenders {
+        to_pty: Some(SenderWithContext::new(tx)),
+        ..Default::default()
+    };
+    for direction in [None, Some(Direction::Down), Some(Direction::Right)] {
+        let (completion, _result) = oneshot::channel();
+        panes::new_pane(
+            direction,
+            None,
+            false,
+            &senders,
+            &None,
+            ClientId::new(1),
+            completion,
+        )
+        .unwrap();
+        let (PtyInstruction::SpawnTerminal(_, _, placement, ..), _) = rx.try_recv().unwrap() else {
+            panic!("expected terminal spawn");
+        };
+        let expected = match direction {
+            None => NewPanePlacement::NoPreference { borderless: None },
+            Some(_) => NewPanePlacement::Tiled {
+                direction,
+                borderless: None,
+            },
+        };
+        assert_eq!(placement, expected);
+    }
+}
+
+#[test]
 fn a_blocking_pane_with_an_explicit_target_is_routed_to_that_pane() {
     use yinz_bus::pty::ClientTabIndexOrPaneId;
     use yinz_types::internal_ids::TerminalId;
@@ -537,7 +570,7 @@ impl ClientTransport for RecordingClient {
         _: ClientId,
         _: interprocess::local_socket::Stream,
     ) -> Result<yinz_ipc::ipc::IpcReceiverWithContext<yinz_ipc::ipc::ClientToServerMsg>> {
-        unimplemented!("routing tests connect no clients")
+        panic!("routing tests connect no clients")
     }
     fn remove_client(&mut self, _: ClientId) -> Result<()> {
         Ok(())

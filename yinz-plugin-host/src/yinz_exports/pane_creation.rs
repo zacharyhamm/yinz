@@ -616,9 +616,7 @@ pub(super) fn open_file_in_place_of_plugin(
     terminal_reply(pane_id)
 }
 
-pub(super) fn open_terminal(env: &mut PluginEnv, cwd: PathBuf) -> Result<TypedReply> {
-    let error_msg = || format!("failed to open file in plugin {}", env.name());
-    let cwd = translate_plugin_path(env, cwd);
+fn shell_in_directory(env: &PluginEnv, cwd: PathBuf) -> TerminalAction {
     let mut default_shell = env.default_shell.clone().unwrap_or_else(|| {
         TerminalAction::RunCommand(RunCommand {
             command: env.path_to_default_shell.clone(),
@@ -626,14 +624,22 @@ pub(super) fn open_terminal(env: &mut PluginEnv, cwd: PathBuf) -> Result<TypedRe
             ..Default::default()
         })
     });
-    default_shell.change_cwd(cwd);
-    let run_command_action: Option<RunCommandAction> = match default_shell {
-        TerminalAction::RunCommand(run_command) => Some(run_command.into()),
-        _ => None,
-    };
+    default_shell.change_cwd(translate_plugin_path(env, cwd));
+    default_shell
+}
+
+fn shell_command(env: &PluginEnv, cwd: PathBuf) -> Option<RunCommandAction> {
+    match shell_in_directory(env, cwd) {
+        TerminalAction::RunCommand(command) => Some(command.into()),
+        TerminalAction::OpenFile(_) => None,
+    }
+}
+
+pub(super) fn open_terminal(env: &mut PluginEnv, cwd: PathBuf) -> Result<TypedReply> {
+    let error_msg = || format!("failed to open file in plugin {}", env.name());
     let action = Action::NewTiledPane {
         direction: None,
-        command: run_command_action,
+        command: shell_command(env, cwd),
         pane_name: None,
         near_current_pane: false,
         no_focus: false,
@@ -649,16 +655,8 @@ pub(super) fn open_terminal(env: &mut PluginEnv, cwd: PathBuf) -> Result<TypedRe
 }
 
 pub(super) fn open_terminal_near_plugin(env: &mut PluginEnv, cwd: PathBuf) -> Result<TypedReply> {
-    let cwd = translate_plugin_path(env, cwd);
-    let mut default_shell = env.default_shell.clone().unwrap_or_else(|| {
-        TerminalAction::RunCommand(RunCommand {
-            command: env.path_to_default_shell.clone(),
-            use_terminal_title: true,
-            ..Default::default()
-        })
-    });
+    let mut default_shell = shell_in_directory(env, cwd);
     let name: Option<String> = None;
-    default_shell.change_cwd(cwd);
     if let TerminalAction::RunCommand(command) = &mut default_shell {
         // The caller named this directory, so another one is not an acceptable substitute.
         command.require_cwd = true;
@@ -699,21 +697,8 @@ pub(super) fn open_terminal_floating(
     floating_pane_coordinates: Option<FloatingPaneCoordinates>,
 ) -> Result<TypedReply> {
     let error_msg = || format!("failed to open file in plugin {}", env.name());
-    let cwd = translate_plugin_path(env, cwd);
-    let mut default_shell = env.default_shell.clone().unwrap_or_else(|| {
-        TerminalAction::RunCommand(RunCommand {
-            command: env.path_to_default_shell.clone(),
-            use_terminal_title: true,
-            ..Default::default()
-        })
-    });
-    default_shell.change_cwd(cwd);
-    let run_command_action: Option<RunCommandAction> = match default_shell {
-        TerminalAction::RunCommand(run_command) => Some(run_command.into()),
-        _ => None,
-    };
     let action = Action::NewFloatingPane {
-        command: run_command_action,
+        command: shell_command(env, cwd),
         pane_name: None,
         placement: NewPanePlacement::Floating(floating_pane_coordinates),
         near_current_pane: false,
@@ -733,15 +718,7 @@ pub(super) fn open_terminal_floating_near_plugin(
     cwd: PathBuf,
     floating_pane_coordinates: Option<FloatingPaneCoordinates>,
 ) -> Result<TypedReply> {
-    let cwd = translate_plugin_path(env, cwd);
-    let mut default_shell = env.default_shell.clone().unwrap_or_else(|| {
-        TerminalAction::RunCommand(RunCommand {
-            command: env.path_to_default_shell.clone(),
-            use_terminal_title: true,
-            ..Default::default()
-        })
-    });
-    default_shell.change_cwd(cwd);
+    let default_shell = shell_in_directory(env, cwd);
     let name: Option<String> = None;
 
     // Create completion channel
@@ -766,21 +743,8 @@ pub(super) fn open_terminal_floating_near_plugin(
 
 pub(super) fn open_terminal_in_place(env: &mut PluginEnv, cwd: PathBuf) -> Result<TypedReply> {
     let error_msg = || format!("failed to open file in plugin {}", env.name());
-    let cwd = translate_plugin_path(env, cwd);
-    let mut default_shell = env.default_shell.clone().unwrap_or_else(|| {
-        TerminalAction::RunCommand(RunCommand {
-            command: env.path_to_default_shell.clone(),
-            use_terminal_title: true,
-            ..Default::default()
-        })
-    });
-    default_shell.change_cwd(cwd);
-    let run_command_action: Option<RunCommandAction> = match default_shell {
-        TerminalAction::RunCommand(run_command) => Some(run_command.into()),
-        _ => None,
-    };
     let action = Action::NewInPlacePane {
-        command: run_command_action,
+        command: shell_command(env, cwd),
         pane_name: None,
         near_current_pane: false,
         no_focus: false,
@@ -801,15 +765,7 @@ pub(super) fn open_terminal_in_place_of_plugin(
     cwd: PathBuf,
     close_plugin_after_replace: bool,
 ) -> Result<TypedReply> {
-    let cwd = translate_plugin_path(env, cwd);
-    let mut default_shell = env.default_shell.clone().unwrap_or_else(|| {
-        TerminalAction::RunCommand(RunCommand {
-            command: env.path_to_default_shell.clone(),
-            use_terminal_title: true,
-            ..Default::default()
-        })
-    });
-    default_shell.change_cwd(cwd);
+    let default_shell = shell_in_directory(env, cwd);
     let name: Option<String> = None;
 
     // Create completion channel
@@ -870,15 +826,7 @@ pub(super) fn open_terminal_pane_in_place_of_pane_id(
     cwd: FileToOpen,
     close_replaced_pane: bool,
 ) -> Result<TypedReply> {
-    let cwd_path = translate_plugin_path(env, cwd.path);
-    let mut default_shell = env.default_shell.clone().unwrap_or_else(|| {
-        TerminalAction::RunCommand(RunCommand {
-            command: env.path_to_default_shell.clone(),
-            use_terminal_title: true,
-            ..Default::default()
-        })
-    });
-    default_shell.change_cwd(cwd_path);
+    let default_shell = shell_in_directory(env, cwd.path);
     let name: Option<String> = None;
 
     let (completion_tx, completion_rx) = oneshot::channel();

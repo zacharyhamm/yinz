@@ -8,9 +8,10 @@ use std::time::Instant;
 
 /// How a client refuses to attach when a running server misses the product's 500 ms liveness
 /// deadline, as any server can on a stalled host.
-const MISSED_SERVER: [&str; 4] = [
+const MISSED_SERVER: &[&str] = &[
     // A named local session, then one behind `--remote` or a relay.
     "is not responding yet",
+    "its server is not responding",
     "is unresponsive; refusing to replace it",
     // Discovery ranks and chooses among the sessions that responded.
     "No local session at index",

@@ -882,6 +882,14 @@ pub enum Action {
     },
 }
 
+// Recursive plugin commands can keep an Action on the stack at each level.
+// Larger test stacks can hide regressions in debug builds. Keep this budget
+// independent of stack size and box large, infrequent payloads.
+const _: () = assert!(
+    size_of::<Action>() <= 1024,
+    "recursive actions exceed the inline size budget",
+);
+
 /// Both `warp-pane` and `pty-host adopt` spell placement the same way: two
 /// mutually exclusive flags over a new-tab default. clap enforces the exclusion,
 /// so this only has to pick.

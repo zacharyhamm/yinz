@@ -346,12 +346,11 @@ def platform(repo, common, worktree):
                               .stdout.decode().strip()))
     require(not (common / "objects/info/alternates").exists()
             and not (common / "objects/info/http-alternates").exists(), "Bootstrap refuses alternate Git object stores")
+    # One successful syncfs on the repository must cover both checkouts and
+    # Git's metadata. A filesystem name says nothing about that boundary.
     device = repo.stat().st_dev
     for path in paths:
-        mount = supervision.run(["/usr/bin/findmnt", "-n", "-o", "FSTYPE", "-T", str(path.resolve(strict=True))],
-                                repo, trusted_environment(), timeout=READ_SECONDS, validate=git.check_cancelled)
-        require(mount.returncode == 0 and mount.stdout.strip() == b"ext4" and path.stat().st_dev == device,
-                f"Bootstrap requires Git and checkout storage on one ext4 device: {path}")
+        require(path.stat().st_dev == device, f"Git and checkout storage must share one device: {path}")
     require(hasattr(ctypes.CDLL(None), "syncfs"), "Linux syncfs is unavailable")
     return device
 
@@ -393,7 +392,7 @@ def setup_bundle(args):
         require(not args.bundle.is_relative_to(Path(entry["worktree"])), "Bundle must be outside Git worktrees")
     require(all(Path(directory).is_absolute() for directory in os.get_exec_path()),
             "Bootstrap tool search requires absolute PATH entries")
-    tools = {name: tool_identity(name) for name in ("git", "swamp", "agenda", "python3.12", "/bin/sh", "/usr/bin/findmnt")}
+    tools = {name: tool_identity(name) for name in ("git", "swamp", "agenda", "python3.12", "/bin/sh")}
     dependency_inputs = swamp_dependency_inputs()
     require((control / ".swamp.yaml").is_file(), "Bootstrap requires the canonical Swamp checkout")
     args.bundle.mkdir(mode=0o700)
@@ -836,6 +835,8 @@ class Guard:
         shim = self.manifest.parent / "scripts/issue_lifecycle/bootstrap-hooks"
         args = ["git", "-c", f"core.hooksPath={shim}", "update-ref", "--stdin"]
         with (records / "update-ref.log").open("xb") as diagnostics:
+            # As in supervision.run, only this command's lineage belongs to us.
+            peers = supervision.children()
             process = subprocess.Popen(args, cwd=self.repo, env=env, stdin=subprocess.PIPE,
                                        stdout=subprocess.PIPE, stderr=diagnostics, start_new_session=True)
             try:
@@ -861,7 +862,7 @@ class Guard:
                 git.check_cancelled()
                 process.stdin.write(b"commit\n")
                 process.stdin.close()
-                require(supervision.wait(process, self.deadline, git.check_cancelled) == 0
+                require(supervision.wait(process, self.deadline, git.check_cancelled, peers) == 0
                         and process.stdout.read() == b"commit: ok\n"
                         and read(journal / "committed.json") == evidence
                         and not (journal / "aborted.json").exists()
@@ -873,7 +874,7 @@ class Guard:
                         process.stdin.close()
                     except BrokenPipeError:
                         pass
-                supervision.stop(process)
+                supervision.stop(process, peers)
                 raise
             finally:
                 self.deadline = None

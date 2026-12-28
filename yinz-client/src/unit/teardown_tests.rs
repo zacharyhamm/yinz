@@ -133,12 +133,13 @@ mod claiming_the_terminal {
         RawModeOff,
         RawModeOn,
         RawModeOnKeepingSignals,
+        Report,
         Wrote(String),
         Flushed,
     }
 
     #[derive(Clone, Default)]
-    struct RecordingTerminal(Arc<Mutex<Vec<Event>>>);
+    struct RecordingTerminal(Arc<Mutex<Vec<Event>>>, Option<io::ErrorKind>);
 
     impl RecordingTerminal {
         fn events(&self) -> std::sync::MutexGuard<'_, Vec<Event>> {
@@ -174,7 +175,7 @@ mod claiming_the_terminal {
         }
         fn unset_raw_mode(&self) -> Result<(), io::Error> {
             self.0.lock().unwrap().push(Event::RawModeOff);
-            Ok(())
+            self.1.map_or(Ok(()), |kind| Err(kind.into()))
         }
         fn load_palette(&self) -> Palette {
             Palette::default()
@@ -196,6 +197,26 @@ mod claiming_the_terminal {
         }
         fn read_from_stdin(&mut self) -> Result<Vec<u8>, &'static str> {
             Ok(Vec::new())
+        }
+    }
+
+    #[test]
+    fn panic_reporting_waits_for_raw_mode_restoration_and_tolerates_a_lost_terminal() {
+        for failure in [None, Some(io::ErrorKind::BrokenPipe)] {
+            let terminal = RecordingTerminal(Default::default(), failure);
+            crate::terminal_escapes::restore_for_panic(&terminal, || {
+                terminal.events().push(Event::Report);
+            });
+            let events = terminal.events();
+            assert!(matches!(&events[0], Event::Wrote(s) if s.contains(DISABLE_MOUSE_SUPPORT)));
+            if failure.is_some() {
+                assert_eq!(&events[1..], &[Event::Flushed, Event::RawModeOff]);
+            } else {
+                assert_eq!(
+                    &events[1..],
+                    &[Event::Flushed, Event::RawModeOff, Event::Report]
+                );
+            }
         }
     }
 

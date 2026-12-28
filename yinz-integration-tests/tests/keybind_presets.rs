@@ -15,6 +15,9 @@ const UNLOCK_FIRST_SNAPSHOT: &str =
 const DEFAULT_SNAPSHOT: &str =
     "switching_keybind_presets_updates_the_status_bar_without_a_new_tab-2";
 
+#[path = "unit/preset_snapshots.rs"]
+mod preset_snapshots;
+
 fn open_presets_screen(yinz: &TestSession) {
     yinz.wait_until("configuration plugin opened", |grid_snapshot| {
         grid_snapshot.contains("Configuration")

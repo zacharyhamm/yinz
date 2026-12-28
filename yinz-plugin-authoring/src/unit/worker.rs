@@ -33,9 +33,11 @@ fn worker_generation_borrows_only_the_runners_matching_snapshot() {
     for _ in 0..16 {
         let pinned = pin_executable(&generation, Some(&generation)).unwrap();
         assert!(pinned._directory.is_none());
+        let pinned_file = pinned.path.metadata().unwrap();
+        let original = generation.metadata().unwrap();
         assert_eq!(
-            std::fs::metadata(&pinned.path).unwrap().ino(),
-            std::fs::metadata(&generation).unwrap().ino(),
+            (pinned_file.dev(), pinned_file.ino()),
+            (original.dev(), original.ino())
         );
         assert_eq!(
             Command::new(&pinned.path).output().unwrap().stdout,

@@ -701,7 +701,7 @@ fn local_forward_count(env: &TestEnv) -> usize {
 /// The first thing a remote pane does, and the one step with no fallback: ask
 /// the far machine where its broker listens, starting one if there is none.
 #[test]
-#[ignore]
+#[ignore = "requires the remote SSH fixture"]
 fn bootstrap_starts_a_broker_on_the_far_machine_and_says_where_it_listens() {
     test_env();
     proxy_set_enabled(true);
@@ -792,7 +792,7 @@ fn bootstrap_starts_a_broker_on_the_far_machine_and_says_where_it_listens() {
 /// with its parent, every pane on that machine would die with the connection
 /// that happened to start the daemon.
 #[test]
-#[ignore]
+#[ignore = "requires the remote SSH fixture"]
 fn the_broker_outlives_the_ssh_that_started_it() {
     test_env();
     proxy_set_enabled(true);
@@ -945,7 +945,7 @@ impl Drop for FarRelay {
 /// the relay runs on, on the address that this ssh reached. Nobody connects to it here, so it also
 /// has to end by itself.
 #[test]
-#[ignore]
+#[ignore = "requires the remote SSH fixture"]
 fn the_quic_relay_outlives_the_ssh_that_started_it_and_ends_without_a_client() {
     test_env();
     proxy_set_enabled(true);
@@ -987,7 +987,7 @@ fn the_quic_relay_outlives_the_ssh_that_started_it_and_ends_without_a_client() {
 /// One forward per host, shared by every pane on it. ssh opens a channel per
 /// connection, so multiplexing costs nothing and needs no multiplexer.
 #[test]
-#[ignore]
+#[ignore = "requires the remote SSH fixture"]
 fn two_panes_on_one_host_share_one_ssh_forward() {
     let env = test_env();
     let hosts = start();
@@ -1026,7 +1026,7 @@ fn two_panes_on_one_host_share_one_ssh_forward() {
 /// first's socket — after which the first routes its panes through the second's
 /// ssh, and the first to close deletes the other's socket.
 #[test]
-#[ignore]
+#[ignore = "requires the remote SSH fixture"]
 fn two_servers_on_one_host_keep_their_forwards_to_themselves() {
     let env = test_env();
     proxy_set_enabled(true);
@@ -1084,7 +1084,7 @@ fn two_servers_on_one_host_keep_their_forwards_to_themselves() {
 // ---------------------------------------------------------------------------
 
 #[test]
-#[ignore]
+#[ignore = "requires the remote SSH fixture"]
 fn a_pane_runs_on_the_far_machine_and_its_output_comes_back() {
     let hosts = start();
     let marker = marker("runs-there");
@@ -1118,7 +1118,7 @@ fn a_pane_runs_on_the_far_machine_and_its_output_comes_back() {
 }
 
 #[test]
-#[ignore]
+#[ignore = "requires the remote SSH fixture"]
 fn input_written_locally_reaches_the_remote_child() {
     let hosts = start();
     let marker = marker("input");
@@ -1144,7 +1144,7 @@ fn input_written_locally_reaches_the_remote_child() {
 /// A resize has to reach the pty on the other machine, or every full-screen
 /// application in a remote pane draws at the wrong size forever.
 #[test]
-#[ignore]
+#[ignore = "requires the remote SSH fixture"]
 fn a_resize_reaches_the_remote_pty() {
     let hosts = start();
     let marker = marker("resize");
@@ -1180,7 +1180,7 @@ fn a_resize_reaches_the_remote_pty() {
 /// only goes out when it changes — so the far pty would otherwise stay the shape
 /// it was before the outage, and the application keep drawing to it.
 #[test]
-#[ignore]
+#[ignore = "requires the remote SSH fixture"]
 fn a_resize_during_an_outage_reaches_the_pty_after_the_reconnect() {
     let hosts = start();
     let marker = marker("resize-outage");
@@ -1225,7 +1225,7 @@ fn a_resize_during_an_outage_reaches_the_pty_after_the_reconnect() {
 /// A pid means nothing off its own machine, so signals travel symbolically and
 /// the broker resolves them against the child it actually owns.
 #[test]
-#[ignore]
+#[ignore = "requires the remote SSH fixture"]
 fn a_signal_is_delivered_to_the_remote_child() {
     let hosts = start();
     let marker = marker("signal");
@@ -1253,7 +1253,7 @@ fn a_signal_is_delivered_to_the_remote_child() {
 /// Closing a pane has to reach across, or every closed remote pane leaves a
 /// process and a supervisor running on the far machine forever.
 #[test]
-#[ignore]
+#[ignore = "requires the remote SSH fixture"]
 fn terminating_a_pane_kills_the_remote_child() {
     let hosts = start();
     let marker = marker("terminate");
@@ -1271,7 +1271,7 @@ fn terminating_a_pane_kills_the_remote_child() {
 /// `Ok(0)` from the reader means the child exited, and may mean nothing else.
 /// This is the only path allowed to produce it.
 #[test]
-#[ignore]
+#[ignore = "requires the remote SSH fixture"]
 fn a_remote_child_exiting_is_reported_as_a_child_exit() {
     let hosts = start();
     let marker = marker("exit");
@@ -1292,7 +1292,7 @@ fn a_remote_child_exiting_is_reported_as_a_child_exit() {
 }
 
 #[test]
-#[ignore]
+#[ignore = "requires the remote SSH fixture"]
 fn a_planned_codex_launch_works_without_yinz_on_the_remote_path() {
     let hosts = start();
     let bin = tempfile::tempdir_in(remote_test_dir()).unwrap();
@@ -1379,7 +1379,7 @@ exit 23"#,
 /// belongs to. The exit has to be held and replayed rather than dropped on the
 /// floor, or the pane sits on screen looking alive until the orphan timeout.
 #[test]
-#[ignore]
+#[ignore = "requires the remote SSH fixture"]
 fn a_child_that_exits_immediately_is_still_reported() {
     let hosts = start();
     // Nothing to print and nothing to wait for: the fastest possible exit, which
@@ -1399,7 +1399,7 @@ fn a_child_that_exits_immediately_is_still_reported() {
 /// `ChildExited`, so an exit reported before the pty is drained does not
 /// reorder the output — it discards it.
 #[test]
-#[ignore]
+#[ignore = "requires the remote SSH fixture"]
 fn everything_a_child_printed_arrives_even_when_it_exits_at_once() {
     let hosts = start();
     let marker = marker("burst");
@@ -1428,7 +1428,7 @@ fn everything_a_child_printed_arrives_even_when_it_exits_at_once() {
 /// A pane's cwd and running command come from inspecting the process, which is
 /// a thing only the machine running it can do.
 #[test]
-#[ignore]
+#[ignore = "requires the remote SSH fixture"]
 fn the_far_machine_reports_the_panes_command_and_cwd() {
     let hosts = start();
     let marker = marker("status");
@@ -1466,7 +1466,7 @@ fn the_far_machine_reports_the_panes_command_and_cwd() {
 /// this can tell a real lookup from the `/bin/sh` fallback, and the leading `-`
 /// is what makes it a login shell rather than merely an interactive one.
 #[test]
-#[ignore]
+#[ignore = "requires the remote SSH fixture"]
 fn a_pane_with_no_command_runs_the_remote_users_login_shell() {
     let hosts = start();
     let pane = open_default_shell_pane(&hosts, None);
@@ -1500,7 +1500,7 @@ fn a_pane_with_no_command_runs_the_remote_users_login_shell() {
 /// the pane on top of the environment composed for it, which is where a prompt
 /// and any site-specific PATH come from.
 #[test]
-#[ignore]
+#[ignore = "requires the remote SSH fixture"]
 fn a_default_shell_pane_sources_the_remote_profile() {
     let hosts = start();
     let pane = open_default_shell_pane(&hosts, None);
@@ -1516,7 +1516,7 @@ fn a_default_shell_pane_sources_the_remote_profile() {
 /// An explicit cwd names a directory on the far machine and outranks the home
 /// directory the login would otherwise have chosen.
 #[test]
-#[ignore]
+#[ignore = "requires the remote SSH fixture"]
 fn an_explicit_cwd_wins_over_the_remote_home_directory() {
     let hosts = start();
     let marker = marker("shell-cwd");
@@ -1545,7 +1545,7 @@ fn an_explicit_cwd_wins_over_the_remote_home_directory() {
 /// right now has to be told apart from the shell it is running in — on the far
 /// machine, where `tcgetpgrp` and `/proc` can answer.
 #[test]
-#[ignore]
+#[ignore = "requires the remote SSH fixture"]
 fn a_foreground_process_is_reported_separately_from_the_shell() {
     let hosts = start();
     let marker = marker("foreground");
@@ -1591,7 +1591,7 @@ fn a_foreground_process_is_reported_separately_from_the_shell() {
 /// Which checkout a pane is in is decided by running git in its folder — and for
 /// a remote pane that folder is on another machine.
 #[test]
-#[ignore]
+#[ignore = "requires the remote SSH fixture"]
 fn a_git_checkout_on_the_far_machine_is_probed_there() {
     let hosts = start();
     let marker = marker("git");
@@ -1658,7 +1658,7 @@ fn a_git_checkout_on_the_far_machine_is_probed_there() {
 /// `a_pane_nobody_comes_back_for_is_reclaimed` is gated on its short orphan
 /// timeout: at the real default this test would sit for a minute.
 #[test]
-#[ignore]
+#[ignore = "requires the remote SSH fixture"]
 fn a_branch_switched_in_place_on_the_far_machine_is_reported() {
     let hosts = start();
     let marker = marker("branch");
@@ -1721,7 +1721,7 @@ fn a_branch_switched_in_place_on_the_far_machine_is_reported() {
 /// The point of the whole session layer: a connection ending is routine and says
 /// nothing about the process.
 #[test]
-#[ignore]
+#[ignore = "requires the remote SSH fixture"]
 fn a_pane_survives_a_dropped_connection_and_replays_what_it_missed() {
     let hosts = start();
     let marker = marker("survive");
@@ -1840,7 +1840,7 @@ fn adopt_elsewhere(hosts: &Arc<RemoteHosts>, token: &str, received: u64) -> (Pan
 }
 
 #[test]
-#[ignore]
+#[ignore = "requires the remote SSH fixture"]
 fn a_pane_moves_to_another_server_with_its_process_intact() {
     let first_server = start();
     let second_server = Arc::new(RemoteHosts::new(
@@ -1930,7 +1930,7 @@ fn a_pane_moves_to_another_server_with_its_process_intact() {
 /// the answers must not get crossed: each pane has to come back on its own
 /// stream, with its own counter intact.
 #[test]
-#[ignore]
+#[ignore = "requires the remote SSH fixture"]
 fn a_tabs_panes_can_be_released_together_and_are_all_adoptable() {
     let first_server = start();
     let second_server = Arc::new(RemoteHosts::new(
@@ -2029,7 +2029,7 @@ fn a_tabs_panes_can_be_released_together_and_are_all_adoptable() {
 /// The race `Release` closes. A resume with no retry window at all must succeed,
 /// because a warp hands the token over the instant the release returns.
 #[test]
-#[ignore]
+#[ignore = "requires the remote SSH fixture"]
 fn a_released_pane_is_resumable_immediately() {
     let first_server = start();
     let second_server = Arc::new(RemoteHosts::new(
@@ -2068,7 +2068,7 @@ fn a_released_pane_is_resumable_immediately() {
 /// A pane stranded by a failed handoff is running with nothing watching it, and
 /// its token lives only in the broker's registry. Listing is the only way back.
 #[test]
-#[ignore]
+#[ignore = "requires the remote SSH fixture"]
 fn a_stranded_pane_can_be_found_and_adopted_by_listing_the_host() {
     let first_server = start();
     let second_server = Arc::new(RemoteHosts::new(
@@ -2163,7 +2163,7 @@ fn a_stranded_pane_can_be_found_and_adopted_by_listing_the_host() {
 /// bytes belong to neither the replay nor the newly attached wire unless the
 /// two are made to interlock. Several outages, because it is a race.
 #[test]
-#[ignore]
+#[ignore = "requires the remote SSH fixture"]
 fn a_busy_pane_loses_nothing_across_a_reconnect() {
     let hosts = start();
     let marker = marker("busy");
@@ -2205,7 +2205,7 @@ fn a_busy_pane_loses_nothing_across_a_reconnect() {
 /// is that the gap is *admitted* rather than papered over — a pane silently
 /// missing a screenful of output is worse than one that says so.
 #[test]
-#[ignore]
+#[ignore = "requires the remote SSH fixture"]
 fn an_outage_longer_than_the_ring_says_how_much_was_lost() {
     let hosts = start();
     let marker = marker("lossy");
@@ -2261,7 +2261,7 @@ fn an_outage_longer_than_the_ring_says_how_much_was_lost() {
 /// A link that stays down says nothing about the process, so the pane stops trying but does not
 /// end: ending it would offer to run the command again, next to the one that is still running.
 #[test]
-#[ignore]
+#[ignore = "requires the remote SSH fixture"]
 fn a_pane_whose_reconnects_are_exhausted_waits_for_a_key() {
     let hosts = start();
     let marker = marker("give-up");
@@ -2321,7 +2321,7 @@ impl Drop for DeafSshd {
 /// The broker still has the old connection, and as far as it knows somebody is on it. The pane
 /// that lost it has to get past that.
 #[test]
-#[ignore]
+#[ignore = "requires the remote SSH fixture"]
 fn a_pane_comes_back_when_the_far_machine_did_not_hear_the_link_die() {
     let hosts = start();
     let marker = marker("silent");
@@ -2348,7 +2348,7 @@ fn a_pane_comes_back_when_the_far_machine_did_not_hear_the_link_die() {
 
 /// Recovering a pane from a session that is gone, whose connection the far machine still has.
 #[test]
-#[ignore]
+#[ignore = "requires the remote SSH fixture"]
 fn a_pane_of_a_silently_lost_session_can_be_adopted() {
     let hosts = start();
     let marker = marker("silent-adopt");
@@ -2383,7 +2383,7 @@ fn a_pane_of_a_silently_lost_session_can_be_adopted() {
 /// A laptop that was asleep while its pane was adopted wakes up and asks for it every few seconds.
 /// The adopting session loses its link or updates in the meantime, and must find its pane again.
 #[test]
-#[ignore]
+#[ignore = "requires the remote SSH fixture"]
 fn an_adopted_pane_is_not_taken_back_by_the_session_that_lost_it() {
     let laptop = start();
     let marker = marker("contest");
@@ -2431,7 +2431,7 @@ fn an_adopted_pane_is_not_taken_back_by_the_session_that_lost_it() {
 /// Needs `YINZ_REMOTE_ORPHAN_TIMEOUT_SECS`, set for the container in
 /// `docker-compose.remote-panes.yml`; the shipped default is half an hour.
 #[test]
-#[ignore]
+#[ignore = "requires the remote SSH fixture"]
 fn a_pane_nobody_comes_back_for_is_reclaimed() {
     let hosts = start();
     let marker = marker("orphan");
@@ -2473,7 +2473,7 @@ fn a_pane_nobody_comes_back_for_is_reclaimed() {
 /// not holding it, saying no is the only safe answer: starting a fresh process
 /// under a pane the server believes it already has would be worse.
 #[test]
-#[ignore]
+#[ignore = "requires the remote SSH fixture"]
 fn a_resume_for_an_unknown_token_is_refused() {
     let env = test_env();
     proxy_set_enabled(true);
@@ -2628,7 +2628,7 @@ fn last_field(output: &str, name: &str) -> Option<String> {
 /// The reported bug: a remote pane had no `TERM` at all, because sshd sends none
 /// without a pty request and the bootstrap asks for none.
 #[test]
-#[ignore]
+#[ignore = "requires the remote SSH fixture"]
 fn a_remote_pane_uses_the_terminal_type_this_side_is_using() {
     let hosts = start();
     let pane = open_default_shell_pane_with(
@@ -2648,7 +2648,7 @@ fn a_remote_pane_uses_the_terminal_type_this_side_is_using() {
 /// The point of carrying `TERM` rather than merely setting one: terminfo has to
 /// resolve on the far machine, or every curses program in the pane is broken.
 #[test]
-#[ignore]
+#[ignore = "requires the remote SSH fixture"]
 fn a_remote_pane_has_a_working_terminfo() {
     let hosts = start();
     let pane = open_default_shell_pane_with(
@@ -2668,7 +2668,7 @@ fn a_remote_pane_has_a_working_terminfo() {
 /// The locale describes the person typing, so it crosses. A `PATH` or a `HOME`
 /// from the asking machine names directories that are not there, so it does not.
 #[test]
-#[ignore]
+#[ignore = "requires the remote SSH fixture"]
 fn the_locale_crosses_but_the_asking_machines_filesystem_does_not() {
     let hosts = start();
     let env = vec![
@@ -2721,7 +2721,7 @@ fn the_locale_crosses_but_the_asking_machines_filesystem_does_not() {
 /// `SSH_TTY` is the one `SSH_*` a pane can answer honestly, and the supervisor is
 /// the only thing that can: the path exists only after its `openpty`.
 #[test]
-#[ignore]
+#[ignore = "requires the remote SSH fixture"]
 fn a_remote_pane_knows_its_own_tty() {
     let hosts = start();
     let pane = open_default_shell_pane(&hosts, None);
@@ -2750,7 +2750,7 @@ fn a_remote_pane_knows_its_own_tty() {
 /// The frozen-broker regression, stated at the pane level: two panes on one
 /// machine share a broker, so anything inherited from it would be identical.
 #[test]
-#[ignore]
+#[ignore = "requires the remote SSH fixture"]
 fn two_panes_on_one_host_get_two_different_ttys() {
     let hosts = start();
     let read_tty = |pane: &Pane| {
@@ -2777,7 +2777,7 @@ fn two_panes_on_one_host_get_two_different_ttys() {
 /// Two servers reach the *same* broker on this host, and a broker that handed out
 /// its own environment would give both panes whichever `TERM` arrived first.
 #[test]
-#[ignore]
+#[ignore = "requires the remote SSH fixture"]
 fn each_pane_gets_its_own_terminal_type_from_the_same_broker() {
     let hosts = start();
     let first = open_default_shell_pane_with(
@@ -2807,7 +2807,7 @@ fn each_pane_gets_its_own_terminal_type_from_the_same_broker() {
 /// Who the pane is, straight from this machine's passwd entry. Asserted on an
 /// explicit-command pane so no profile can have set any of it.
 #[test]
-#[ignore]
+#[ignore = "requires the remote SSH fixture"]
 fn a_pane_is_told_who_it_is_on_the_far_machine() {
     let hosts = start();
     let pane = open_pane(
@@ -2828,7 +2828,7 @@ fn a_pane_is_told_who_it_is_on_the_far_machine() {
 /// exactly why it needs the sshd default `PATH` rather than the broker's frozen
 /// one. `ssh host 'echo $PATH'` prints the same thing.
 #[test]
-#[ignore]
+#[ignore = "requires the remote SSH fixture"]
 fn an_explicit_command_pane_gets_the_sshd_default_path() {
     let hosts = start();
     let pane = open_pane(&hosts, &format!("echo path=$PATH; {}", idle_marked("path")));
@@ -2842,7 +2842,7 @@ fn an_explicit_command_pane_gets_the_sshd_default_path() {
 /// would have given, and a login shell runs after it and may override anything.
 /// The pair is the whole precedence rule, seen from outside.
 #[test]
-#[ignore]
+#[ignore = "requires the remote SSH fixture"]
 fn the_profile_still_owns_the_path_for_a_login_shell() {
     let hosts = start();
 
@@ -2869,7 +2869,7 @@ fn the_profile_still_owns_the_path_for_a_login_shell() {
 /// connection, reaches a pane. See `remote::env::SCRUBBED_VARS` for why
 /// `SSH_CLIENT`/`SSH_CONNECTION` are absent rather than approximated.
 #[test]
-#[ignore]
+#[ignore = "requires the remote SSH fixture"]
 fn no_pane_inherits_a_stale_ssh_connection_or_the_asking_sessions_identity() {
     let hosts = start();
     let pane = open_pane(
@@ -2888,7 +2888,7 @@ fn no_pane_inherits_a_stale_ssh_connection_or_the_asking_sessions_identity() {
 /// `YINZ_PANE_ID` used to be `0` for every remote pane, because the broker sent
 /// a placeholder id it never replaced.
 #[test]
-#[ignore]
+#[ignore = "requires the remote SSH fixture"]
 fn a_remote_pane_is_told_its_real_pane_id() {
     let hosts = start();
     let pane = open_pane_with(
@@ -2905,7 +2905,7 @@ fn a_remote_pane_is_told_its_real_pane_id() {
 }
 
 #[test]
-#[ignore]
+#[ignore = "requires the remote SSH fixture"]
 fn a_claude_turn_observer_confirms_only_complete_remote_transcript_records() {
     let hosts = start();
     let path = format!("/tmp/yinz-claude-observer-{}.jsonl", uuid::Uuid::new_v4());
@@ -2986,7 +2986,7 @@ fn a_claude_turn_observer_confirms_only_complete_remote_transcript_records() {
 }
 
 #[test]
-#[ignore]
+#[ignore = "requires the remote SSH fixture"]
 fn agy_observer_confirms_api_idle_over_ssh() {
     let hosts = start();
     let path = format!("/tmp/yinz-agy-{}", uuid::Uuid::new_v4());

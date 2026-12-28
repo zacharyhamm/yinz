@@ -408,8 +408,14 @@ fn manifest_runner_fallback_headless_hook_keeps_the_firing_client() {
     test.bridge.plugin_executor.register_plugin(id);
     let release = test.hold_executor(id);
     fire(&mut test.bridge, first, 7);
+    let next = test.bridge.next_plugin_id();
     fire(&mut test.bridge, second, 8);
     release.send(()).unwrap();
+    assert_eq!(
+        test.bridge.next_plugin_id(),
+        next,
+        "the second firing must reuse the instance still loading"
+    );
     test.finish_reload(id);
     fire(&mut test.bridge, second, 9);
     test.settle(id);
@@ -4163,7 +4169,7 @@ permissions "ReadApplicationState"
 "#,
     )
     .unwrap();
-    yinz_test_support::write_warm_script(&root.join("make"), script);
+    yinz_test_support::write_manifest_build(root, script);
 }
 
 const COMPILE: &str = r#"set -eu
@@ -4171,6 +4177,20 @@ echo built >> builds
 printf '#!/bin/sh\nexec ./peer manifest-pane %s\n' "$(cat source)" > next
 chmod +x next
 mv next artifact"#;
+
+#[test]
+fn a_prepared_build_starts_for_both_initial_clients() {
+    let (_dir, root) = fixture("pane", "");
+    compiler(&root, COMPILE);
+    fs::write(root.join("source"), "first").unwrap();
+    let clients = [1, 2].map(ClientId::new);
+    let mut test = TestBridge::new();
+    let id = start_clients(&mut test, run(&root), &clients);
+    let current = status(&mut test, id);
+    assert_running(&current);
+    assert_eq!(current.clients, clients);
+    assert_eq!(fs::read_to_string(root.join("builds")).unwrap(), "built\n");
+}
 
 #[test]
 fn manifest_build_failure_never_starts_stale_output() {
@@ -4306,7 +4326,7 @@ fn manifest_build_live_reload_refusal_failure_retry_and_attachment() {
     let events = FileEvents::new(&root);
     compiler(
         &root,
-        "echo started > entered\nwhile [ ! -f release ]; do :; done\nexit 42",
+        "echo started > entered\nwait_for_file release\nexit 42",
     );
     test.bridge.reload_plugin_with_id(id).unwrap();
     events.wait("compiler entered", || root.join("entered").exists());
@@ -4444,7 +4464,7 @@ fn manifest_build_serializes_through_primary_and_peer_handoff() {
 fn manifest_build_stop_and_shutdown_cancel_and_ignore_completion() {
     for stop in [true, false] {
         let (_dir, root) = fixture("pane", "pane");
-        compiler(&root, "echo $$ > pid\nwhile :; do :; done");
+        compiler(&root, "echo $$ > pid\nwait_for_file release");
         let events = FileEvents::new(&root);
         let mut test = TestBridge::new();
         test.connect(&[ClientId::new(1)]);
@@ -4626,7 +4646,7 @@ fn manifest_build_attach_disconnect_and_rejection_release_queue() {
     let mut test = TestBridge::new();
     let id = start(&mut test, run(&root));
     let original = test.instance_id(id, ClientId::new(1));
-    compiler(&root, "echo entered > started\nwhile :; do :; done");
+    compiler(&root, "echo entered > started\nwait_for_file release");
     let events = FileEvents::new(&root);
     test.bridge.add_client(ClientId::new(2)).unwrap();
     events.wait("attach compiler", || root.join("started").exists());
@@ -4809,7 +4829,7 @@ fn manifest_build_joining_client_replaces_a_departed_creators_instance() {
             fs::write(root.join("source"), "built").unwrap();
             compiler(
                 &root,
-                &format!("touch entered\nwhile [ ! -f release ]; do :; done\n{COMPILE}"),
+                &format!("touch entered\nwait_for_file release\n{COMPILE}"),
             );
             let events = FileEvents::new(&root);
             let id = if let Some(id) = prior {
@@ -5133,10 +5153,10 @@ fn manifest_build_join_during_git_reload_selection() {
         pump_build(&mut test, true);
         let events = FileEvents::new(&root);
         let fail_once = if fail { "exit 42" } else { ":" };
-        yinz_test_support::write_warm_script(
-            &root.join("make"),
+        yinz_test_support::write_manifest_build(
+            &root,
             &format!(
-                "if [ ! -f entered ]; then touch entered; while [ ! -f release ]; do :; done; {fail_once}; fi"
+                "if [ ! -f entered ]; then touch entered; wait_for_file release; {fail_once}; fi"
             ),
         );
         test.bridge.reload_plugin_with_id(id).unwrap();
@@ -5191,10 +5211,13 @@ fn manifest_build_join_during_live_reload() {
         let events = FileEvents::new(&root);
         fs::write(root.join("source"), "fresh").unwrap();
         let fail_once = if fail { "exit 42" } else { ":" };
-        compiler(&root, &format!(
-            "if [ ! -f entered ]; then touch entered; while [ ! -f release ]; do :; done; {fail_once}; fi\n{}",
+        compiler(
+            &root,
+            &format!(
+            "if [ ! -f entered ]; then touch entered; wait_for_file release; {fail_once}; fi\n{}",
             COMPILE.replace("manifest-pane", "manifest-pipe")
-        ));
+        ),
+        );
         test.bridge.reload_plugin_with_id(id).unwrap();
         events.wait("reload compiler", || root.join("entered").exists());
         test.bridge.add_client(ClientId::new(2)).unwrap();
@@ -5246,7 +5269,7 @@ fn manifest_build_attachment_replays_only_joining_client_in_order() {
     compiler(
         &root,
         &format!(
-            "if [ -f entered ]; then while [ ! -f third ]; do :; done; fi\ntouch entered\nwhile [ ! -f release ]; do :; done\n{}",
+            "if [ -f entered ]; then wait_for_file third; fi\ntouch entered\nwait_for_file release\n{}",
             COMPILE.replace("manifest-pane", "manifest-pipe")
         ),
     );

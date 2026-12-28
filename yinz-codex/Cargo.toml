@@ -12,7 +12,6 @@ workspace = true
 yinz-process = { path = "../yinz-process", version = "0.1.7-alpha.0" }
 yinz-runtime = { workspace = true }
 yinz-agent-runtime = { workspace = true }
-yinz-session = { workspace = true }
 yinz-types = { workspace = true }
 anyhow = { workspace = true }
 futures-util = { workspace = true }

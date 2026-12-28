@@ -467,17 +467,12 @@ impl RuntimePaths {
             .join("session-layout.kdl")
     }
 
-    /// The session's socket, refused when it would not fit in `sockaddr_un.sun_path`.
+    /// A single session entry under the resolved socket directory.
     pub fn socket_path(&self, session_name: &SessionName) -> Result<PathBuf> {
+        crate::session_socket::validate_session_name(session_name.as_str())
+            .map_err(anyhow::Error::msg)?;
         let path = self.socket_dir.join(session_name);
-        if path.as_os_str().len() >= YINZ_SOCK_MAX_LENGTH {
-            bail!(
-                "socket path {} is {} bytes, more than the {} a Unix socket allows",
-                path.display(),
-                path.as_os_str().len(),
-                YINZ_SOCK_MAX_LENGTH - 1
-            );
-        }
+        crate::session_socket::validate_socket_path(&path, 0)?;
         Ok(path)
     }
 

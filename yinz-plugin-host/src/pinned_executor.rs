@@ -580,12 +580,31 @@ impl PinnedExecutor {
     where
         F: FnOnce(ThreadSenders, Arc<Mutex<PluginMap>>, Arc<Mutex<Vec<ClientId>>>) + Send + 'static,
     {
-        self.execute_for_plugin_tagged(plugin_id, "job", false, f);
+        assert!(
+            self.execute_for_plugin_tagged(plugin_id, "job", false, f),
+            "executor rejected test job for plugin {plugin_id}"
+        );
+    }
+
+    /// Post an event that can be dropped if the recipient has gone away.
+    /// Callers waiting for a reply must use `execute_for_plugin_tagged`
+    /// and handle rejection. The executor logs every failed enqueue.
+    pub fn post_if_registered<F>(
+        &self,
+        plugin_id: PluginId,
+        label: impl Into<String>,
+        is_input: bool,
+        f: F,
+    ) where
+        F: FnOnce(ThreadSenders, Arc<Mutex<PluginMap>>, Arc<Mutex<Vec<ClientId>>>) + Send + 'static,
+    {
+        let _ = self.execute_for_plugin_tagged(plugin_id, label, is_input, f);
     }
 
     /// `execute_for_plugin` with a label for the worker's stats log, and
     /// whether the job carries user input (whose queue wait is keystroke
     /// latency and is logged on its own past `INPUT_WAIT_WARNING`).
+    #[must_use = "a rejected job cannot run or signal its completion"]
     pub fn execute_for_plugin_tagged<F>(
         &self,
         plugin_id: PluginId,
@@ -677,6 +696,7 @@ impl PinnedExecutor {
     /// Load a plugin: register it and execute the load work on its assigned thread
     /// This combines registration + execution for plugin loading
     #[cfg(test)]
+    #[must_use = "a rejected load cannot signal its completion"]
     pub fn execute_plugin_load<F>(&self, plugin_id: PluginId, f: F) -> bool
     where
         F: FnOnce(ThreadSenders, Arc<Mutex<PluginMap>>, Arc<Mutex<Vec<ClientId>>>) + Send + 'static,
@@ -700,6 +720,7 @@ impl PinnedExecutor {
     /// after every cleanup. The worker's input-priority pick (`pick_next_job`)
     /// keeps that promise — it reorders only *between* plugins, never one plugin's
     /// own jobs — so this contract and that scheduling depend on each other.
+    #[must_use = "a rejected unload cannot clean up or unregister the plugin"]
     pub fn execute_plugin_unload(
         self: &Arc<Self>,
         plugin_id: PluginId,

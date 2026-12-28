@@ -4,6 +4,7 @@ use super::BufferedTabInstruction;
 use super::Tab;
 use super::TerminalEvent;
 use super::MAX_PENDING_VTE_EVENTS;
+use crate::panes::terminal_pane::{BRACKETED_PASTE_BEGIN, BRACKETED_PASTE_END};
 use crate::panes::PaneId;
 use crate::plugins::PluginId;
 use crate::plugins::PluginInstruction;
@@ -515,12 +516,13 @@ impl Tab {
         client_id: Option<ClientId>,
         completion: Option<NotificationEnd>,
     ) -> Result<bool> {
-        let bracketed_paste_begin = vec![27, 91, 50, 48, 48, 126];
-        let bracketed_paste_end = vec![27, 91, 50, 48, 49, 126];
-
         self.write_pane_input(
             &None,
-            [bracketed_paste_begin, bytes, bracketed_paste_end],
+            [
+                BRACKETED_PASTE_BEGIN.to_vec(),
+                bytes,
+                BRACKETED_PASTE_END.to_vec(),
+            ],
             false,
             pane_id,
             client_id,
@@ -543,9 +545,9 @@ impl Tab {
         } else {
             vec![
                 token,
-                b"\x1b[200~".to_vec(),
+                BRACKETED_PASTE_BEGIN.to_vec(),
                 arguments,
-                b"\x1b[201~".to_vec(),
+                BRACKETED_PASTE_END.to_vec(),
             ]
         };
         self.write_pane_input(&None, chunks, false, pane_id, None, completion, true)

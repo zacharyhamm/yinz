@@ -311,6 +311,38 @@ fn connected_cli_fixture_reaches_the_owned_session() {
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
+fn disposable_sessions_accept_declared_workers_without_expanding_permissions() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let path = root.join("plugin.kdl");
+    yinz_test_support::write_warm_script(&root.join("peer"), "exit 0");
+    fs::write(
+        &path,
+        r#"runner "exec"
+command "./peer"
+workers "first" "second"
+permissions "ReadApplicationState"
+"#,
+    )
+    .unwrap();
+    let runners = TestRunners::default();
+    assert!(runners
+        .prepare(read_manifest(path.clone()).unwrap(), Some(&[]))
+        .is_err());
+    let prepared = runners
+        .prepare(
+            read_manifest(path.clone()).unwrap(),
+            Some(&[PermissionType::ReadApplicationState]),
+        )
+        .unwrap();
+    assert_eq!(
+        prepared.url,
+        url::Url::from_file_path(path).unwrap().as_str()
+    );
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
 fn manifest_location_and_server_reread_preserve_the_ceiling() {
     let mut session = OwnedSession::new(crate::testing::fixture_data().path(), Some(&[])).unwrap();
     let root = session.root().canonicalize().unwrap();

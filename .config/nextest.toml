@@ -9,13 +9,6 @@
 slow-timeout = { period = "30s", terminate-after = 2 }
 fail-fast = false
 
-# This latency gate offers 100 hooks/s for 30 seconds; competing tests invalidate the measurement.
-[[profile.default.overrides]]
-filter = 'test(=runner::agents_hook_traffic::agents_panel_keeps_p95_below_100ms_at_100_hooks_per_second)'
-threads-required = "num-test-threads"
-priority = 100
-slow-timeout = { period = "60s", terminate-after = 2 }
-
 # Permission latency uses the actual reporter's one-second deadline and a sub-second
 # registry-to-consumer assertion. Reserve the scheduler only for these cases.
 [[profile.default.overrides]]
@@ -36,12 +29,6 @@ priority = 100
 filter = 'binary(plugin_testing) & test(/^installed_builtin_agent_exit(_stale)?$/)'
 priority = 50
 slow-timeout = { period = "60s", terminate-after = 3 }
-
-# Allow separate 30-second discovery and execution budgets for each of the
-# three runs, plus time to reap the servers after failures and the forced timeout.
-[[profile.default.overrides]]
-filter = 'binary(plugin_testing) & test(=installed_integration_failure_and_timeout_reap_the_owned_session)'
-slow-timeout = { period = "60s", terminate-after = 4 }
 
 # Each Rust selector runs all scenarios for one installed SDK plugin in separate sessions.
 [[profile.default.overrides]]
@@ -71,7 +58,7 @@ slow-timeout = { period = "60s", terminate-after = 36 }
 # them right after the run-alone tests instead of in binary order. Add a test here when it
 # newly crosses that mark.
 [[profile.default.overrides]]
-filter = '(binary(agent_exit) & test(=fetch_that_finishes_after_its_deadline_proves_nothing)) | (binary(app) & test(/^web::web_(startup_|transport_authenticated)/)) | (binary(plugin_testing) & test(=installed_integration_failure_and_timeout_reap_the_owned_session)) | (binary(command_palette) & (test(=command_palette_default_binding_captures_keys_and_paste_without_running_commands) | test(=tab_group_palette_and_resurrection_preserve_names_membership_and_focus))) | (binary(warp) & (test(=held_warp_preserves_state_until_explicit_restart) | test(=codex_control_survives_pane_tab_and_failed_adoption_without_reinitialization) | test(=adopted_local_and_remote_panes_redraw_in_each_destination_layer))) | (binary(agent_pane_placement) & test(=cli_agent_spawn_preserves_keyboard_focus_in_current_existing_and_new_tabs)) | (binary(nested_sessions) & test(=nested_fullscreen_exit_keeps_hidden_host_floating_panes_hidden))'
+filter = '(binary(agent_exit) & test(=fetch_that_finishes_after_its_deadline_proves_nothing)) | (binary(app) & test(/^web::web_(startup_|transport_authenticated)/)) | (binary(command_palette) & (test(=command_palette_default_binding_captures_keys_and_paste_without_running_commands) | test(=tab_group_palette_and_resurrection_preserve_names_membership_and_focus))) | (binary(warp) & (test(=held_warp_preserves_state_until_explicit_restart) | test(=codex_control_survives_pane_tab_and_failed_adoption_without_reinitialization) | test(=adopted_local_and_remote_panes_redraw_in_each_destination_layer))) | (binary(agent_pane_placement) & test(=cli_agent_spawn_preserves_keyboard_focus_in_current_existing_and_new_tabs)) | (binary(nested_sessions) & test(=nested_fullscreen_exit_keeps_hidden_host_floating_panes_hidden))'
 priority = 50
 
 # `cargo x test` - the unit and plugin suites, not the whole-app integration tests.
@@ -122,11 +109,6 @@ priority = 100
 filter = 'package(=yinz-plugin-host) & test(/^plugin_tests::(compact_bar|status_bar|tab_bar)::[a-z_]+_(wasm_deno|rust_plugin)_/)'
 priority = 50
 slow-timeout = { period = "60s", terminate-after = 5 }
-
-# Text/JSON parity checks every target spelling through separate strict compiler workers.
-[[profile.unit.overrides]]
-filter = 'binary(portable_cli) & test(=plugin_check_targets_have_text_json_parity)'
-slow-timeout = { period = "60s", terminate-after = 3 }
 
 # Streams this checkout's symbol-stripped executable to a separate client installation.
 # Archive compression, per-chunk helper processes, and real re-exec dominate this regression.
@@ -272,7 +254,7 @@ slow-timeout = { period = "60s", terminate-after = 8 }
 # Ordering for wall-clock time only, as in the default profile: start the known long unit
 # tests right after the run-alone ones. Add a test here when it newly crosses 15 seconds.
 [[profile.unit.overrides]]
-filter = '(binary(yinz) & (test(=live_update::tests::client_update_real::same_version_source_update_streams_to_client_and_preserves_processes) | test(=live_update::tests::client_update_real::retry::coordinator_keeps_backups_after_client_startup_failure_and_repeated_recovery) | test(=live_update::tests::client_update_real::coordinator_reconciles_client_missing_from_initial_inventory) | test(=live_update::tests::client_update_real::full_update_coordinator_preserves_two_clients_focus_input_and_terminal_processes) | test(=live_update::tests::client_update_real::plugin_recovery::plugin_readiness_failure_reconnects_clients_for_interactive_repair_and_retry) | test(=live_update::tests::client_update_real::cold::cold_update_refuses_unacknowledged_adoption_without_deleting_backups) | test(=live_update::tests::client_update_real::cold::cold_update_recovers_released_source_after_process_death))) | (package(yinz-server) & (test(=native_update_tests::native_update_provisional_destination_ipc))) | (binary(native_terminal) & (test(=negotiation::render_negotiation_headless_distinguishes_missing_unsupported_and_unanswered) | test(=index::ansi_index_create_fallback_preserves_responders_and_creates_one_session) | test(=index::native_headless_index_uses_the_default_list_and_ansi_attachment_order))) | (binary(session_recreation) & (test(=remote_startup::remote_creation_and_resurrection_preserve_or_default_term) | test(=force_delete_waits_for_completion_and_preserves_checkpoint_on_failure))) | (binary(portable_cli) & (test(=remote_git_plugin_cli_install_update_reload_pins_and_offline) | test(=plugin_check_targets_have_text_json_parity))) | (package(yinz-plugin-host) & (test(=plugin_tests::status_bar::status_bar_wasm_deno_classic_one_line_visual_parity) | test(=plugin_tests::status_bar::status_bar_wasm_deno_narrow_width_transitions) | test(=plugin_tests::status_bar::status_bar_wasm_deno_one_line_visual_parity) | test(=plugin_tests::compact_bar::compact_bar_wasm_deno_tooltip_modes_and_dimensions))) | (package(yinz-native-terminal) & (test(=emulation::kitty::tests::osc_limits_reject_overflow_and_recover_at_the_terminator))) | (package(yinz-screen) & (test(=screen::screen_tests::command_palette::agent_prompt_retries_keep_identity_and_unsuccessful_submissions_restart_polling) | test(=screen::screen_tests::command_palette::history_poll_generations_reject_ticks_after_search_refresh_and_event_return))) | (package(yinz-codex) & (test(=tests::reconnects_replace_only_after_handshake_and_cancel_owned_children) | test(=tests::launcher_forwards_its_directory_unless_overridden_or_bypassed)))'
+filter = '(binary(yinz) & (test(=live_update::tests::client_update_real::same_version_source_update_streams_to_client_and_preserves_processes) | test(=live_update::tests::client_update_real::retry::coordinator_keeps_backups_after_client_startup_failure_and_repeated_recovery) | test(=live_update::tests::client_update_real::coordinator_reconciles_client_missing_from_initial_inventory) | test(=live_update::tests::client_update_real::full_update_coordinator_preserves_two_clients_focus_input_and_terminal_processes) | test(=live_update::tests::client_update_real::plugin_recovery::plugin_readiness_failure_reconnects_clients_for_interactive_repair_and_retry) | test(=live_update::tests::client_update_real::cold::cold_update_refuses_unacknowledged_adoption_without_deleting_backups) | test(=live_update::tests::client_update_real::cold::cold_update_recovers_released_source_after_process_death))) | (package(yinz-server) & (test(=native_update_tests::native_update_provisional_destination_ipc))) | (binary(native_terminal) & (test(=negotiation::render_negotiation_headless_distinguishes_missing_unsupported_and_unanswered) | test(=index::ansi_index_create_fallback_preserves_responders_and_creates_one_session) | test(=index::native_headless_index_uses_the_default_list_and_ansi_attachment_order))) | (binary(session_recreation) & (test(=remote_startup::remote_creation_and_resurrection_preserve_or_default_term) | test(=force_delete_waits_for_completion_and_preserves_checkpoint_on_failure))) | (binary(portable_cli) & test(=remote_git_plugin_cli_install_update_reload_pins_and_offline)) | (package(yinz-plugin-host) & (test(=plugin_tests::status_bar::status_bar_wasm_deno_classic_one_line_visual_parity) | test(=plugin_tests::status_bar::status_bar_wasm_deno_narrow_width_transitions) | test(=plugin_tests::status_bar::status_bar_wasm_deno_one_line_visual_parity) | test(=plugin_tests::compact_bar::compact_bar_wasm_deno_tooltip_modes_and_dimensions))) | (package(yinz-native-terminal) & (test(=emulation::kitty::tests::osc_limits_reject_overflow_and_recover_at_the_terminator))) | (package(yinz-screen) & (test(=screen::screen_tests::command_palette::agent_prompt_retries_keep_identity_and_unsuccessful_submissions_restart_polling) | test(=screen::screen_tests::command_palette::history_poll_generations_reject_ticks_after_search_refresh_and_event_return))) | (package(yinz-codex) & (test(=tests::reconnects_replace_only_after_handshake_and_cancel_owned_children) | test(=tests::launcher_forwards_its_directory_unless_overridden_or_bypassed)))'
 priority = 50
 
 [test-groups]

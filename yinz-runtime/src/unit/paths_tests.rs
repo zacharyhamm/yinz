@@ -254,3 +254,25 @@ fn a_platform_directory_that_only_holds_data_does_not_take_the_first_config_file
         Some(root.path().join("config"))
     );
 }
+
+#[test]
+fn session_socket_construction_rejects_names_that_are_not_session_entries() {
+    let paths = RuntimePaths::resolve(&inputs(Path::new("/r"))).unwrap();
+    for name in [
+        "",
+        ".",
+        "..",
+        "/outside",
+        "x/y",
+        "x\0y",
+        ".session-locks",
+        ".session-creation-locks",
+        "pty-broker-v2.sock",
+    ] {
+        assert!(paths.socket_path(&name.into()).is_err(), "{name:?}");
+    }
+    assert_eq!(
+        paths.socket_path(&"my project".into()).unwrap(),
+        paths.socket_dir().join("my project")
+    );
+}

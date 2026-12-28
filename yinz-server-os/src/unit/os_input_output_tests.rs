@@ -241,6 +241,36 @@ fn signal_that_killed(child: &mut std::process::Child, deadline: Duration) -> Op
 }
 
 #[test]
+fn pane_lookups_only_query_the_requested_processes() {
+    let pid = sysinfo::Pid::from_u32(std::process::id());
+    let fields = ProcessRefreshKind::nothing().with_cwd(UpdateKind::Always);
+    let snapshot = pane_processes(&[pid], fields);
+    assert!(snapshot.process(pid).is_some());
+    assert_eq!(snapshot.processes().len(), 1);
+}
+
+#[test]
+fn session_saves_skip_unrelated_processes_and_exited_panes() {
+    let fields = ProcessRefreshKind::nothing()
+        .with_cwd(UpdateKind::Always)
+        .with_cmd(UpdateKind::Always);
+    assert!(pane_processes(&[], fields).processes().is_empty());
+    let missing = sysinfo::Pid::from_u32(i32::MAX as u32);
+    // The fixture itself is alive. A refresh of every process would see it.
+    assert!(pane_processes(&[missing], fields).processes().is_empty());
+
+    let pid = ProcessId::new(std::process::id());
+    let (cwds, commands) = make_server().get_cwds(vec![pid, ProcessId::new(i32::MAX as u32)]);
+    assert_eq!(cwds.len(), 1);
+    assert_eq!(
+        cwds[&pid].canonicalize().unwrap(),
+        std::env::current_dir().unwrap().canonicalize().unwrap()
+    );
+    assert_eq!(commands.len(), 1);
+    assert!(!commands[&pid].is_empty());
+}
+
+#[test]
 fn get_cwd() {
     let server = make_server();
 
@@ -1337,7 +1367,9 @@ mod coalescing_send_queue {
             queue.push(render("sending")),
             SendQueuePush::Queued
         ));
+        let before_pop = Instant::now();
         assert_eq!(queue.pop(), Some(render("sending")));
+        let after_pop = Instant::now();
         for _ in 0..SEND_QUEUE_CONTROL_CAPACITY {
             assert!(matches!(queue.push(render("x")), SendQueuePush::Queued));
         }
@@ -1345,7 +1377,7 @@ mod coalescing_send_queue {
         let active = details.in_flight.unwrap();
         assert_eq!(active.kind, "Render");
         assert_eq!(active.render_bytes, 7);
-        assert!(active.started.elapsed() <= Duration::from_secs(1));
+        assert!((before_pop..=after_pop).contains(&active.started));
         queue.finish_send();
         assert!(overflow(&queue, render("rejected")).in_flight.is_none());
     }
@@ -1403,36 +1435,37 @@ mod coalescing_send_queue {
         assert_eq!(popper.join().unwrap(), expected);
     }
 
-    #[test]
-    fn blocking_pop_wakes_on_push() {
+    fn wake_blocked_pop(wake: impl FnOnce(&CoalescingSendQueue)) -> Option<ServerToClientMsg> {
         let queue = Arc::new(CoalescingSendQueue::new());
+        let (waiting, entered) = std::sync::mpsc::channel();
+        let (sent, result) = std::sync::mpsc::channel();
+        queue.state.lock().unwrap().before_wait = Some(waiting);
         let popper = {
             let queue = queue.clone();
-            std::thread::spawn(move || queue.pop())
+            std::thread::spawn(move || sent.send(queue.pop()).unwrap())
         };
-        // give the popper a moment to block
-        std::thread::sleep(std::time::Duration::from_millis(50));
-        queue.push(render("wake up"));
-        assert_eq!(popper.join().unwrap(), Some(render("wake up")));
+        // The popper signals under the queue lock. Push and close can only
+        // take that lock once the condition variable has begun waiting.
+        entered
+            .recv_timeout(AMPLE_TIMEOUT)
+            .expect("pop never waited");
+        wake(&queue);
+        let message = result.recv_timeout(AMPLE_TIMEOUT).expect("pop never woke");
+        popper.join().unwrap();
+        message
     }
 
-    /// A `pop` already waiting on an empty queue is ended, with `None`, by the close. That
-    /// `pop` blocks at all is `blocking_pop_wakes_on_push`'s to show; the handshake here only
-    /// orders the pop before the close, without a sleep standing in for that order.
+    #[test]
+    fn blocking_pop_wakes_on_push() {
+        let popped = wake_blocked_pop(|queue| {
+            queue.push(render("wake up"));
+        });
+        assert_eq!(popped, Some(render("wake up")));
+    }
+
     #[test]
     fn closing_an_empty_queue_ends_a_pop_that_was_already_waiting() {
-        let queue = Arc::new(CoalescingSendQueue::new());
-        let (popping, is_popping) = std::sync::mpsc::channel();
-        let popper = {
-            let queue = queue.clone();
-            std::thread::spawn(move || {
-                popping.send(()).expect("nobody waiting for the popper");
-                queue.pop()
-            })
-        };
-        is_popping.recv().expect("the popper never started");
-        queue.close();
-        assert_eq!(popper.join().unwrap(), None);
+        assert_eq!(wake_blocked_pop(CoalescingSendQueue::close), None);
     }
 
     #[test]
@@ -2660,9 +2693,15 @@ fn note_file_editor_precedence_and_arguments_use_executable_stubs() {
     let payload =
         yinz_types::input::command::OpenFilePayload::new("/tmp/note.md".into(), None, None);
     let configured = (level == "configured").then(|| PathBuf::from("configured --configured-arg"));
+    let mut saved = yinz_bus::session_layout_metadata::SessionLayoutMetadata::default();
+    saved.update_default_editor(&configured);
+    let (program, args) = editor_program_and_args(saved.default_editor.unwrap());
     let command = build_command(TerminalAction::OpenFile(payload), configured).unwrap();
+    assert_eq!(program, command.command);
+    let (file, editor_args) = command.args.split_last().expect("file argument");
+    assert_eq!(args, editor_args);
     assert_eq!(command.command, PathBuf::from(&level));
-    assert_eq!(command.args.last().unwrap(), "/tmp/note.md");
+    assert_eq!(file, "/tmp/note.md");
     assert_eq!(command.args.len(), if level == "vi" { 1 } else { 2 });
     if level != "vi" {
         assert_eq!(command.args[0], format!("--{level}-arg"));
@@ -3487,4 +3526,34 @@ fn released_supervisor_is_reported_exited_only_once_its_process_is_gone() {
     server
         .released_supervisor_exited(ProcessId::new(0))
         .unwrap_err();
+}
+
+#[test]
+fn writer_teardown_and_pending_resizes_survive_an_interrupted_lock_holder() {
+    fn interrupt<T>(mutex: &Mutex<T>) {
+        assert!(std::panic::catch_unwind(|| {
+            let _state = mutex.lock().unwrap();
+            panic!("interrupt the lock holder");
+        })
+        .is_err());
+        assert!(mutex.is_poisoned());
+    }
+
+    let writers = LiveWriters::default();
+    writers.register();
+    interrupt(&writers.count);
+    writers.deregister();
+    assert!(writers.wait_until_drained(Duration::ZERO));
+
+    let mut server = make_server();
+    let id = server.reserve_terminal_id().unwrap();
+    server.cache_resizes();
+    server
+        .set_terminal_size_using_terminal_id(id, 90, 32, None, None)
+        .unwrap();
+    interrupt(&server.cached_resizes);
+    assert_eq!(server.apply_cached_resizes(), [(id, 90, 32)]);
+    assert!(!server.cached_resizes.is_poisoned());
+    assert!(server.apply_cached_resizes().is_empty());
+    server.clear_terminal_id(id).unwrap();
 }

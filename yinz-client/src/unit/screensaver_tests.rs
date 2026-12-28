@@ -258,6 +258,11 @@ fn mouse_movement_clicks_and_scrolling_postpone_activation_without_waking() {
             InputEvent::Mouse(MouseEvent {
                 x: 5,
                 y: 5,
+                event_type: if mouse_buttons.is_empty() {
+                    yinz_types::mouse::MouseEventType::Motion
+                } else {
+                    yinz_types::mouse::MouseEventType::Press
+                },
                 mouse_buttons,
                 modifiers: Modifiers::NONE,
             }),

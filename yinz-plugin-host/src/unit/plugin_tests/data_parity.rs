@@ -17,14 +17,14 @@ pub(crate) struct DataHost {
     store: PluginDataStore,
     owner: String,
     watches: Mutex<BTreeMap<DataWatchId, (FetchRequest, DataRows)>>,
-    _root: tempfile::TempDir,
+    _root: yinz_test_support::SyncedFixture,
 }
 impl DataHost {
     pub(crate) fn new(owner: &str) -> Arc<Self> {
         Self::with_clock(owner, Arc::new(AtomicU64::new(1_700_000_000_000)))
     }
     pub(crate) fn with_clock(owner: &str, clock: Arc<AtomicU64>) -> Arc<Self> {
-        let root = tempfile::tempdir_in(yinz_test_support::synced_fixture_parent()).unwrap();
+        let root = yinz_test_support::SyncedFixture::new().unwrap();
         let backend = SqlitePluginDataBackend::with_clock(root.path(), move || {
             clock.load(Ordering::SeqCst) as i64
         });

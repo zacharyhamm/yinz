@@ -123,10 +123,7 @@ fn one_shot_external_fixture_image_reaches_host_without_a_recovery_redraw() {
         );
         let instance_id = || {
             let response = yinz_client::store_client::plugin_request(
-                &yinz_client::session_target::SessionTarget::local(
-                    &yinz_integration_tests::test_env::paths(),
-                    &yinz.session_name().into(),
-                ),
+                &yinz.session_target(),
                 yinz_types::cli::PluginRequest {
                     operation: yinz_types::cli::PluginOperation::Inspect,
                     target: Some(plugin.display().to_string()),
@@ -150,7 +147,7 @@ fn one_shot_external_fixture_image_reaches_host_without_a_recovery_redraw() {
             let (entered, release) = yinz.hold_next_metadata_collection();
             let dump = yinz.run_cli_action_async(yinz_cli::args::CliAction::DumpLayout);
             entered
-                .recv_timeout(std::time::Duration::from_secs(5))
+                .recv_timeout(yinz_integration_tests::default_timeout())
                 .unwrap();
             (release, dump)
         });
@@ -184,7 +181,7 @@ fn one_shot_external_fixture_image_reaches_host_without_a_recovery_redraw() {
                     "reopen overtook the queued unload: {premature:?}"
                 );
                 completion
-                    .recv_timeout(std::time::Duration::from_secs(10))
+                    .recv_timeout(yinz_integration_tests::default_timeout())
                     .unwrap()
             })
         } else {

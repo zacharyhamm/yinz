@@ -34,13 +34,34 @@ xflags::xflags! {
             cmd check {
             }
 
+            /// Check each package and the standalone SDK consumer in isolation.
+            cmd packages {
+            }
+
+            /// Verify regression coverage in the compiled unit and integration suites.
+            cmd regressions {
+                /// Also run the tests listed in .config/regressions.toml.
+                optional --run
+            }
+
+            /// Verify compatibility with the latest stable GitHub release.
+            cmd previous-release {
+                /// Use release builds of the local binary and test.
+                optional --release
+                /// Run the broker test after remote-test --build instead.
+                optional --remote
+            }
+
             /// Native release build (no cross-compilation)
             cmd build-release {
             }
         }
 
-        /// Regenerate IPC bindings from protobuf definitions
-        cmd proto {}
+        /// Generate the IPC and nested session protobuf contracts.
+        cmd proto {
+            /// Verify the checked-in files without writing to the checkout.
+            optional --check
+        }
 
         /// Generate the public plugin protocol JSON Schema and reference tables.
         cmd plugin-schema {
@@ -144,7 +165,7 @@ xflags::xflags! {
             optional -r, --release
             /// Cargo profile to build with (e.g. `dev`). Mutually exclusive with `--release`
             optional --profile name: String
-            /// Extra arguments appended to the native `cargo build` invocation
+            /// Cargo arguments after the build flags, with an optional `--` separator
             /// (e.g. `--no-default-features`, `--features ...`, `--offline`, `--locked`, `-j N`).
             repeated args: OsString
         }
@@ -192,6 +213,9 @@ pub enum CiCmd {
     E2e(E2e),
     Cross(Cross),
     Check(Check),
+    Packages(Packages),
+    Regressions(Regressions),
+    PreviousRelease(PreviousRelease),
     BuildRelease(BuildRelease),
 }
 
@@ -212,10 +236,26 @@ pub struct Cross {
 pub struct Check;
 
 #[derive(Debug)]
+pub struct Packages;
+
+#[derive(Debug)]
+pub struct Regressions {
+    pub run: bool,
+}
+
+#[derive(Debug)]
+pub struct PreviousRelease {
+    pub release: bool,
+    pub remote: bool,
+}
+
+#[derive(Debug)]
 pub struct BuildRelease;
 
 #[derive(Debug)]
-pub struct Proto;
+pub struct Proto {
+    pub check: bool,
+}
 
 #[derive(Debug)]
 pub struct PluginSchema {

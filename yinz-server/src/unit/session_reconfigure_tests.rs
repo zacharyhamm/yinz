@@ -434,6 +434,21 @@ fn runtime_repository_aliases_resolve_before_replacing_configuration() {
 /// A fragment's actions name layouts as the session's config does: from the `layouts` folder
 /// of the session's config dir, explicit or discovered.
 #[test]
+fn a_rejected_theme_fragment_names_the_invalid_setting_just_like_runtime_config() {
+    let mut session = SessionConfiguration::default();
+    let search = yinz_runtime::ConfigSearch::empty();
+    let fragment = r#"default_mode "missing-mode""#;
+    let runtime = session
+        .reconfigure_runtime_config(&CLIENT, fragment.into(), None, None, &search)
+        .unwrap_err();
+    let theme = session
+        .application_theme_source_with(fragment, None, &search)
+        .unwrap_err();
+    assert!(theme.to_string().contains("missing-mode"), "{theme:#}");
+    assert_eq!(theme.to_string(), runtime.to_string());
+}
+
+#[test]
 fn runtime_fragment_naming_a_user_layout_resolves_in_the_session_layout_dir() {
     let root = tempfile::tempdir().unwrap();
     let fragment = r#"keybinds { normal { bind "Alt y" { NewTab { layout "dev"; }; }; }; }"#;
@@ -1396,7 +1411,7 @@ mod rebind_saves {
     type WriteFailure = (Option<PathBuf>, Option<String>);
 
     struct Fixture {
-        dir: tempfile::TempDir,
+        dir: yinz_test_support::SyncedFixture,
         session: Arc<RwLock<Option<SessionMetaData>>>,
         state: Arc<RwLock<SessionState>>,
         screen: channels::Receiver<(ScreenInstruction, yinz_types::diagnostics::ErrorContext)>,
@@ -1408,7 +1423,7 @@ mod rebind_saves {
         /// A session over a first-run config directory, with `attached` clients attached.
         fn new(attached: &[ClientId]) -> Self {
             // The saves of one test sync many files.
-            let dir = tempfile::tempdir_in(yinz_test_support::synced_fixture_parent()).unwrap();
+            let dir = yinz_test_support::SyncedFixture::new().unwrap();
             std::fs::write(dir.path().join("config.kdl"), FIRST_RUN_CONFIG).unwrap();
             let (to_screen, screen) = channels::unbounded();
             let (to_plugin, plugin) = channels::unbounded();
@@ -1447,7 +1462,7 @@ mod rebind_saves {
         }
 
         /// What the config watcher loads after a write.
-        fn load(dir: &tempfile::TempDir) -> Config {
+        fn load(dir: &yinz_test_support::SyncedFixture) -> Config {
             Config::load(
                 Some(&dir.path().join("config.kdl")),
                 Some(dir.path()),

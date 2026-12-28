@@ -17,6 +17,7 @@ use yinz_types::data::Event;
 use yinz_types::geometry::Direction;
 use yinz_types::internal_ids::TerminalId;
 use yinz_types::mouse::{MouseEvent, MouseEventType};
+use yinz_types::pane_size::Viewport;
 use yinz_types::position::Position;
 
 impl Tab {
@@ -160,15 +161,14 @@ impl Tab {
     ) -> Result<Option<PaneId>> {
         let err_context = || format!("failed to get id of pane at position {point:?}");
 
-        if self.tiled_panes.fullscreen_is_active()
-            && (self.tiled_panes.fullscreen_covers_ui()
-                || self
-                    .is_position_inside_viewport(point)
-                    .with_context(err_context)?)
-        {
-            return Ok(self.tiled_panes.fullscreen_pane_id());
+        if self.tiled_panes.fullscreen_is_active() {
+            if !Viewport::from(self.get_display_area()).contains(point) {
+                return Ok(None);
+            }
+            if self.tiled_panes.fullscreen_covers_ui() || self.get_viewport().contains(point) {
+                return Ok(self.tiled_panes.fullscreen_pane_id());
+            }
         }
-
         let (stacked_pane_ids_under_flexible_pane, _stacked_pane_ids_over_flexible_pane) = {
             self.tiled_panes
                 .stacked_pane_ids_under_and_over_flexible_panes()

@@ -438,6 +438,12 @@ fn compact_tooltip_sizes_literals_and_tiny_viewports() {
     assert_eq!(rows(&mode), [r"Alt \u{8}/\u{301} Pane"]);
     let layout = TooltipLayout::new(&mode);
     assert_eq!(layout.preferred_size(), (1, 24));
+    let label = yinz_plugin_sdk::ui::Text::new(r"Alt \u{8}/\u{301} ")
+        .opaque()
+        .color_all(3);
+    assert!(layout
+        .render(1, 24)
+        .contains(&yinz_plugin_sdk::ui::serialize_text(&label)));
     for (cols, dots) in [(1, "."), (2, ".."), (3, "...")] {
         assert!(layout.render(1, cols).ends_with(
             &yinz_plugin_sdk::ui::serialize_text_with_coordinates(

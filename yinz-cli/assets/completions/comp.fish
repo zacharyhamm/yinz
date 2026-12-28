@@ -1,13 +1,6 @@
 function __yinz_complete_sessions
     yinz list-sessions --short --no-formatting 2>/dev/null
 end
-complete -c yinz -n "__fish_seen_subcommand_from attach" -f -a "(__yinz_complete_sessions)" -d Session
-complete -c yinz -n "__fish_seen_subcommand_from a" -f -a "(__yinz_complete_sessions)" -d Session
-complete -c yinz -n "__fish_seen_subcommand_from kill-session" -f -a "(__yinz_complete_sessions)" -d Session
-complete -c yinz -n "__fish_seen_subcommand_from k" -f -a "(__yinz_complete_sessions)" -d Session
-complete -c yinz -n "__fish_seen_subcommand_from delete-session" -f -a "(__yinz_complete_sessions)" -d Session
-complete -c yinz -n "__fish_seen_subcommand_from d" -f -a "(__yinz_complete_sessions)" -d Session
-complete -c yinz -n "__fish_seen_subcommand_from setup" -l generate-completion -x -a "bash elvish fish zsh" -d Shell
 function yzr
   command yinz run --name "$argv" -- fish -c "$argv"
 end

@@ -2485,14 +2485,15 @@ Deno.test("subprocess log failure waits for supervisor shutdown before releasing
     await Deno.writeTextFile(
       join(helper, "git_ops.py"),
       `import json, pathlib, signal, sys
-def stop(signum, frame):
-    pathlib.Path("stopped").write_text("reaped")
-    sys.exit(130)
-signal.signal(signal.SIGTERM, stop)
+# Queue a termination that arrives between publishing readiness and waiting.
+# A handler followed by pause() can sleep after the signal already arrived.
+signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
+signal.alarm(30)
 json.load(sys.stdin)
 print("ready", file=sys.stderr, flush=True)
-while True:
-    signal.pause()
+signal.sigwait({signal.SIGTERM})
+pathlib.Path("stopped").write_text("reaped")
+sys.exit(130)
 `,
     );
     const { context } = fakeContext(repo);
@@ -2528,7 +2529,13 @@ Deno.test("synchronous log-writer creation failure also reaps the supervisor", a
     await Deno.mkdir(helper, { recursive: true });
     await Deno.writeTextFile(
       join(helper, "git_ops.py"),
-      "import signal\nwhile True:\n    signal.pause()\n",
+      `import pathlib, signal
+watched = {signal.SIGTERM, signal.SIGALRM}
+signal.pthread_sigmask(signal.SIG_BLOCK, watched)
+signal.alarm(30)
+if signal.sigwait(watched) == signal.SIGALRM:
+    pathlib.Path("timed-out").touch()
+`,
     );
     const { context } = fakeContext(repo);
     context.createFileWriter = () => {
@@ -2539,6 +2546,7 @@ Deno.test("synchronous log-writer creation failure also reaps the supervisor", a
       () => gitOperation(context, { action: "inspect" }, "fixture-log"),
       "Fixture writer creation failed",
     );
+    assert(!await exists(join(repo, "timed-out")));
   } finally {
     await Deno.remove(repo, { recursive: true });
   }

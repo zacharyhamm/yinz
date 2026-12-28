@@ -1,6 +1,37 @@
 use super::*;
 
 #[test]
+fn a_flexible_plugin_and_a_terminal_share_the_available_rows_after_a_resize() {
+    let client = ClientId::new(1);
+    let size = Size {
+        cols: 120,
+        rows: 40,
+    };
+    let terminal = PaneId::Terminal(TerminalId::new(1));
+    let plugin = PaneId::Plugin(crate::PluginId::new(2));
+    let geometry = |tab: &Tab, id| tab.get_pane_with_id(id).unwrap().position_and_size();
+    for stacked in [false, true] {
+        let mut tab = create_new_tab(size, stacked);
+        let mut pane = tab.build_pane(plugin, None, None, None).unwrap();
+        assert!(tab
+            .tiled_panes
+            .split_pane(terminal, SplitDirection::Horizontal, |geom| {
+                pane.set_geom(geom);
+                pane
+            }));
+        tab.tiled_panes.focus_pane(plugin, client);
+        let previous = geometry(&tab, plugin);
+        tab_resize_up(&mut tab, client);
+        let above = geometry(&tab, terminal);
+        let below = geometry(&tab, plugin);
+        assert!(below.rows.as_usize() > previous.rows.as_usize());
+        assert_eq!(above.y, 0);
+        assert_eq!(above.rows.as_usize(), below.y);
+        assert_eq!(below.y + below.rows.as_usize(), size.rows);
+    }
+}
+
+#[test]
 pub fn resize_up_with_pane_above() {
     // ┌───────────┐                ┌───────────┐
     // │           │                │           │

@@ -19,7 +19,22 @@ use yinz_types::structured_render::{ButtonCell, CellDensity};
 use yinz_types::style::Style;
 
 use std::iter::repeat_n;
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use unicode_width::UnicodeWidthStr;
+use yinz_types::graphemes::{prefix_within_by, suffix_within_by};
+use yinz_types::tab_bar::cell_width;
+
+// The grid gives each scalar a TerminalCharacter. A single grapheme can
+// occupy several such cells, so keep it intact but charge every cell.
+fn clipped_title(text: &str, columns: usize) -> std::borrow::Cow<'_, str> {
+    if cell_width(text) <= columns {
+        return text.into();
+    }
+    if columns == 0 {
+        return "".into();
+    }
+    let (head, _) = prefix_within_by(text, columns - 1, cell_width);
+    format!("{head}…").into()
+}
 
 fn styled_characters(
     characters: &str,
@@ -790,16 +805,9 @@ impl PaneFrame {
         let remaining = max_length - length;
         if remaining <= 6 {
             let text = format!(" {} ", self.title);
-            let mut used = 0;
-            let text: String = text
-                .chars()
-                .take_while(|ch| {
-                    used += ch.width().unwrap_or(0);
-                    used <= remaining
-                })
-                .collect();
-            length += text.width();
-            characters.extend(foreground_color(&text, title_color));
+            let (head, used) = prefix_within_by(&text, remaining, cell_width);
+            length += used;
+            characters.extend(foreground_color(head, title_color));
         } else if let Some((text, width)) = self.render_title_text(remaining, title_color) {
             length += width;
             characters.extend(text);
@@ -812,55 +820,25 @@ impl PaneFrame {
         max_length: usize,
         color: Option<PaletteColor>,
     ) -> Option<(Vec<TerminalCharacter>, usize)> {
-        let middle_truncated_sign = "[..]";
-        let middle_truncated_sign_long = "[...]";
-        let full_text = format!(" {} ", self.title);
         if max_length <= 6 || self.title.is_empty() {
-            None
-        } else if full_text.width() <= max_length {
-            Some((foreground_color(&full_text, color), full_text.width()))
-        } else {
-            let length_of_each_half = (max_length - middle_truncated_sign.width()) / 2;
-
-            let mut first_part: String = String::new();
-            for char in full_text.chars() {
-                if first_part.width() + char.width().unwrap_or(0) > length_of_each_half {
-                    break;
-                } else {
-                    first_part.push(char);
-                }
-            }
-
-            let mut second_part: String = String::new();
-            for char in full_text.chars().rev() {
-                if second_part.width() + char.width().unwrap_or(0) > length_of_each_half {
-                    break;
-                } else {
-                    second_part.insert(0, char);
-                }
-            }
-
-            let (title_left_side, title_length) = if first_part.width()
-                + middle_truncated_sign.width()
-                + second_part.width()
-                < max_length
-            {
-                // this means we lost 1 character when dividing the total length into halves
-                (
-                    format!(
-                        "{}{}{}",
-                        first_part, middle_truncated_sign_long, second_part
-                    ),
-                    first_part.width() + middle_truncated_sign_long.width() + second_part.width(),
-                )
-            } else {
-                (
-                    format!("{}{}{}", first_part, middle_truncated_sign, second_part),
-                    first_part.width() + middle_truncated_sign.width() + second_part.width(),
-                )
-            };
-            Some((foreground_color(&title_left_side, color), title_length))
+            return None;
         }
+        let full_text = format!(" {} ", self.title);
+        let width = cell_width(&full_text);
+        if width <= max_length {
+            return Some((foreground_color(&full_text, color), width));
+        }
+        let half = (max_length - "[..]".len()) / 2;
+        let (left, left_width) = prefix_within_by(&full_text, half, cell_width);
+        let (right, right_width) = suffix_within_by(&full_text, half, cell_width);
+        let used = left_width + right_width;
+        let marker = if max_length - used >= "[...]".len() {
+            "[...]"
+        } else {
+            "[..]"
+        };
+        let text = format!("{left}{marker}{right}");
+        Some((foreground_color(&text, color), used + marker.len()))
     }
     fn three_part_title_line(
         &self,
@@ -1117,21 +1095,12 @@ impl PaneFrame {
             || entry.label.clone(),
             |marker| format!("{marker} {}", entry.label),
         );
-        let content = if inner_width == 1 && self.agent_title.marker().is_some() {
-            self.agent_title.marker().unwrap_or_default().to_owned()
-        } else if label.width() <= inner_width {
-            label.clone()
+        let content = if inner_width == 1
+            && let Some(marker) = self.agent_title.marker()
+        {
+            marker.into()
         } else {
-            let truncation_budget = inner_width.saturating_sub(1);
-            let mut truncated = String::new();
-            for character in label.chars() {
-                if truncated.width() + character.width().unwrap_or(0) > truncation_budget {
-                    break;
-                }
-                truncated.push(character);
-            }
-            truncated.push('…');
-            truncated
+            clipped_title(&label, inner_width)
         };
         let full_width_entry_length = marker_width + corner_overhead + inner_width;
         let entry_start = usable_cols.saturating_sub(full_width_entry_length) / 2;
@@ -1186,7 +1155,7 @@ impl PaneFrame {
             }
         }
         line.append(&mut text);
-        let content_padding = inner_width.saturating_sub(content.width());
+        let content_padding = inner_width.saturating_sub(cell_width(&content));
         line.extend(repeat_n(EMPTY_TERMINAL_CHARACTER, content_padding));
         line.extend(repeat_n(EMPTY_TERMINAL_CHARACTER, corner_padding));
         line.append(&mut foreground_color(
@@ -1236,7 +1205,7 @@ impl PaneFrame {
         let text = format!(" [ {} ] ", content);
         (
             foreground_color(&text, self.title_foreground()),
-            text.width(),
+            cell_width(&text),
         )
     }
     fn bracketed_title_part_from_characters(
@@ -1253,7 +1222,7 @@ impl PaneFrame {
         let text = format!(" {} ", content);
         (
             foreground_color(&text, self.title_foreground()),
-            text.width(),
+            cell_width(&text),
         )
     }
     fn bracketed_pane_title(&self, max_length: usize) -> Option<(Vec<TerminalCharacter>, usize)> {
@@ -1279,23 +1248,11 @@ impl PaneFrame {
         let exit_part = self
             .exit_status
             .is_some()
-            .then(|| self.first_exited_held_title_part_full(true));
+            .then(|| self.first_exited_held_title_part_full(true))
+            .filter(|(_, length)| *length + title_padding < max_length);
         let exit_length = exit_part.as_ref().map(|(_, length)| *length).unwrap_or(0);
         let content_max_length = max_length.saturating_sub(title_padding + exit_length);
-        let content = if self.title.width() <= content_max_length {
-            self.title.clone()
-        } else {
-            let truncation_budget = content_max_length.saturating_sub(1);
-            let mut truncated = String::new();
-            for character in self.title.chars() {
-                if truncated.width() + character.width().unwrap_or(0) > truncation_budget {
-                    break;
-                }
-                truncated.push(character);
-            }
-            truncated.push('…');
-            truncated
-        };
+        let content = clipped_title(&self.title, content_max_length);
         let (mut part, mut length) = self.plain_title_part(&content);
         // Status colors must come from the same declaration as the title background.
         let colors = self.title_colors();
@@ -1789,25 +1746,9 @@ impl PaneFrame {
             .saturating_sub(self.content_offset.left + self.content_offset.right)
     }
     fn subtitle_line(&self, subtitle: &str, width: usize) -> Vec<TerminalCharacter> {
-        let mut characters = dimmed_foreground_color(subtitle, self.color);
-        let mut used: usize = characters.iter().map(|c| c.width()).sum();
-        if used > width {
-            used = 0;
-            characters = characters
-                .into_iter()
-                .take_while(|c| {
-                    if used + c.width() > width.saturating_sub(1) {
-                        return false;
-                    }
-                    used += c.width();
-                    true
-                })
-                .collect();
-            if width > 0 {
-                characters.extend(dimmed_foreground_color("…", self.color));
-                used += 1;
-            }
-        }
+        let content = clipped_title(subtitle, width);
+        let mut characters = dimmed_foreground_color(&content, self.color);
+        let used = cell_width(&content);
         characters.extend(std::iter::repeat_n(
             EMPTY_TERMINAL_CHARACTER,
             width.saturating_sub(used),
@@ -2092,7 +2033,7 @@ impl PaneFrame {
                 color
             };
             characters.append(&mut foreground_color(&segment.text, color));
-            length += segment.text.width();
+            length += cell_width(&segment.text);
         }
         (characters, length)
     }

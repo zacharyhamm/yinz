@@ -1139,6 +1139,29 @@ fn spawn_real_host_via(wrapper: &Path, session_name: &str, cmd: RunCommand) -> R
     }
 }
 
+#[test]
+fn a_supervised_shell_leads_its_own_foreground_group_in_the_hosts_session() {
+    // A shell needs an independent foreground group to manage jobs. Keeping
+    // the supervisor as session leader also lets the kernel stop a background job.
+    let dir = tempfile::tempdir().unwrap();
+    let pending = spawn_real_host(dir.path(), sh("read line")).unwrap();
+    let host = crate::pty_host::kernel_pid(pending.host_pid);
+    let child = crate::pty_host::kernel_pid(pending.child_pid);
+    let group = nix::unistd::getpgid(Some(child));
+    let session = nix::unistd::getsid(Some(child));
+    // Linux permits querying the foreground group from the master side.
+    #[cfg(target_os = "linux")]
+    let foreground = nix::unistd::tcgetpgrp(pending.master.as_ref().unwrap());
+
+    let reports: Reports = Arc::default();
+    let mut spawned = pending.finish(recording_quit_cb(&reports), None);
+    spawned.handle.terminate();
+    assert_eq!(session.unwrap(), host);
+    assert_eq!(group.unwrap(), child);
+    #[cfg(target_os = "linux")]
+    assert_eq!(foreground.unwrap(), child);
+}
+
 /// The whole path across a real process boundary: fork, exec, `place_control_fd`,
 /// the supervisor's own `control_stream_from_fd` validation, a cross-process
 /// `SCM_RIGHTS` handoff, the reader thread, and finally `terminate()` and

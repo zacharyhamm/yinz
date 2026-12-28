@@ -16,6 +16,7 @@ mod lint;
 mod metadata;
 mod pipelines;
 mod plugin_schema;
+mod regressions;
 mod remote_test;
 mod source_build;
 mod test;
@@ -40,6 +41,7 @@ use xshell::Shell;
 /// `cargo x test -p yinz-server` dies with ``unexpected flag: `-p` `` long before the forwarding
 /// code in `test::test` sees it. `insert_forwarding_separator` puts the `--` in for the caller.
 const FORWARDING_COMMANDS: &[(&str, &[&str])] = &[
+    ("build", &["-r", "--release", "--profile", "-h", "--help"]),
     ("test", &["-h", "--help"]),
     ("integration-test", &["--serial", "-h", "--help"]),
 ];
@@ -73,15 +75,16 @@ fn insert_forwarding_separator(args: Vec<OsString>) -> Vec<OsString> {
     if rest.iter().any(|arg| arg == "--") {
         return args;
     }
-    let Some(first_unowned) = rest
-        .iter()
-        .position(|arg| !owned.iter().any(|flag| arg == *flag))
-    else {
-        return args;
-    };
-
-    let mut args = args;
-    args.insert(subcommand_at + 1 + first_unowned, OsString::from("--"));
+    let mut forwarded = subcommand_at + 1;
+    while let Some(arg) = args.get(forwarded) {
+        if !owned.iter().any(|flag| arg == *flag) {
+            let mut args = args;
+            args.insert(forwarded, OsString::from("--"));
+            return args;
+        }
+        // Leave a missing profile operand for xflags to diagnose.
+        forwarded += if arg == "--profile" { 2 } else { 1 };
+    }
     args
 }
 
@@ -132,11 +135,13 @@ fn main() -> anyhow::Result<()> {
         flags::XtaskCmd::Build(flags) => build::build(shell, flags),
         flags::XtaskCmd::Format(flags) => format::format(shell, flags),
         flags::XtaskCmd::Lint(flags) => lint::lint(shell, flags),
-        flags::XtaskCmd::Test(flags) => test::test(shell, flags),
-        flags::XtaskCmd::IntegrationTest(flags) => integration_test::integration_test(shell, flags),
+        flags::XtaskCmd::Test(flags) => test::test(shell, flags, test_run::Snapshots::Inherit),
+        flags::XtaskCmd::IntegrationTest(flags) => {
+            integration_test::integration_test(shell, flags, test_run::Snapshots::Inherit)
+        },
         flags::XtaskCmd::RemoteTest(flags) => remote_test::main(shell, flags),
         flags::XtaskCmd::Bench(flags) => bench::bench(shell, flags),
-        flags::XtaskCmd::Proto(_flags) => build::proto(shell),
+        flags::XtaskCmd::Proto(flags) => build::proto(flags),
         flags::XtaskCmd::PluginSchema(flags) => plugin_schema::run(shell, flags),
         // Pipelines
         // These are composite commands, made up of multiple "stages" defined above.

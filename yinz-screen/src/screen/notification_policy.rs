@@ -10,6 +10,7 @@ use crate::{
 };
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use yinz_bus::server_instruction::MAX_PENDING_NOTIFICATIONS;
 use yinz_host_protocol::notifications::{
     namespace_notification_id, parse_osc99_metadata, split_osc99_payload, Osc99PayloadType,
     PendingNotification,
@@ -23,7 +24,6 @@ use yinz_types::internal_ids::{NotificationId, PluginId, TerminalId};
 use yinz_types::notifications::MAX_NOTIFICATION_REPLACEMENT_BYTES;
 use yinz_types::units::UnixMillis;
 
-const MAX_PENDING: usize = 256;
 const MAX_BYTES: usize = 16 * 1024 * 1024;
 const MAX_ASSEMBLY: usize = 64 * 1024;
 /// The policy's time to decide, from when the host hands it the request.
@@ -1067,7 +1067,9 @@ impl NotificationPolicy {
     fn flush_overflow(&mut self, pending: &mut Pending) -> bool {
         let bytes = self.pending.iter().map(Pending::bytes).sum::<usize>()
             + self.assemblies.values().map(|a| a.bytes).sum::<usize>();
-        if self.pending.len() >= MAX_PENDING || bytes.saturating_add(pending.bytes()) > MAX_BYTES {
+        if self.pending.len() >= MAX_PENDING_NOTIFICATIONS
+            || bytes.saturating_add(pending.bytes()) > MAX_BYTES
+        {
             for queued in &mut self.pending {
                 queued.fallback("pending_overflow");
             }

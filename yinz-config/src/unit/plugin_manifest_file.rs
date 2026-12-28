@@ -322,7 +322,9 @@ fn check_refusal(path: &Path, pin: Option<&Path>, program: &str, rule: &str) {
 fn missing_launch_and_non_link_paths() {
     let Some(t) = reader_fixture() else { return };
     let root = t.path();
-    let tools = root.join("tools");
+    // The label deliberately contains the argument that check_refusal
+    // must reject in the diagnostic body.
+    let tools = root.join("command a b");
     fs::create_dir_all(tools.join("nested")).unwrap();
     let path = tools.join("plugin.kdl");
     let pin = Some(root);
@@ -812,7 +814,9 @@ fn byte_limit_and_original_parser_diagnostics_with_context() {
 #[test]
 fn byte_limit_and_original_parser_diagnostics_native_causes() {
     let Some(t) = reader_fixture() else { return };
-    let root = t.path().join("./");
+    // Exercise an abbreviated source label even with a short temporary
+    // directory. Dot components keep each name short and the parent unchanged.
+    let root = t.path().join("./".repeat(128));
     fs::write(root.join("invalid"), [0xff]).unwrap();
     fs::write(root.join("large"), vec![0; 65537]).unwrap();
     fs::create_dir(root.join("dir")).unwrap();

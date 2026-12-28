@@ -52,68 +52,90 @@ fn explicit_cli_booleans_override_config_and_can_be_applied_twice() {
 
 #[test]
 fn attach_boolean_options_survive_setup_and_the_final_command_merge() -> Result<()> {
-    // Clap's full command tree needs the same stack size as the other CLI parser tests.
-    std::thread::Builder::new()
-        .stack_size(32 * 1024 * 1024)
-        .spawn(|| -> Result<()> {
-            let config_dir = tempfile::tempdir().context("create isolated config directory")?;
-            let config_path = config_dir.path().join("config.kdl");
-            for configured in [false, true] {
-                std::fs::write(
-                    &config_path,
-                    format!("pane_frames {configured}\ndisable_splash_screen {configured}\n"),
+    crate::with_cli_stack(|| -> Result<()> {
+        let config_dir = tempfile::tempdir().context("create isolated config directory")?;
+        let config_path = config_dir.path().join("config.kdl");
+        for configured in [false, true] {
+            std::fs::write(
+                &config_path,
+                format!("pane_frames {configured}\ndisable_splash_screen {configured}\n"),
+            )
+            .context("write test configuration")?;
+            for supplied in [None, Some(false), Some(true)] {
+                let mut argv = vec![
+                    "yinz".to_owned(),
+                    "--config-dir".to_owned(),
+                    config_dir.path().display().to_string(),
+                    "attach".to_owned(),
+                    "example".to_owned(),
+                    "options".to_owned(),
+                ];
+                if let Some(value) = supplied {
+                    argv.extend(["--pane-frames".to_owned(), value.to_string()]);
+                    argv.extend(["--disable-splash-screen".to_owned(), value.to_string()]);
+                }
+                let args = CliArgs::try_parse_from(argv).context("parse attach options")?;
+                let (_, _, options, _, options_without_layout) = Setup::from_cli_args(
+                    &args,
+                    &yinz_runtime::RuntimePaths::from_process().unwrap(),
                 )
-                .context("write test configuration")?;
-                for supplied in [None, Some(false), Some(true)] {
-                    let mut argv = vec![
-                        "yinz".to_owned(),
-                        "--config-dir".to_owned(),
-                        config_dir.path().display().to_string(),
-                        "attach".to_owned(),
-                        "example".to_owned(),
-                        "options".to_owned(),
-                    ];
-                    if let Some(value) = supplied {
-                        argv.extend(["--pane-frames".to_owned(), value.to_string()]);
-                        argv.extend(["--disable-splash-screen".to_owned(), value.to_string()]);
-                    }
-                    let args = CliArgs::try_parse_from(argv).context("parse attach options")?;
-                    let (_, _, options, _, options_without_layout) = Setup::from_cli_args(
-                        &args,
-                        &yinz_runtime::RuntimePaths::from_process().unwrap(),
-                    )
-                    .map_err(|error| anyhow!("load attach configuration: {error}"))?;
-                    let Some(Command::Sessions(Sessions::Attach {
-                        options: Some(cli), ..
-                    })) = args.command
-                    else {
-                        return Err(anyhow!("expected attach options"));
-                    };
-                    let SessionCommand::Options(cli) = *cli;
-                    assert_eq!(cli.pane_frames, supplied);
-                    assert_eq!(cli.disable_splash_screen, supplied);
-                    let expected = Some(supplied.unwrap_or(configured));
-                    for base in [options, options_without_layout] {
-                        assert_eq!(base.pane_frames, expected);
-                        assert_eq!(base.disable_splash_screen, expected);
-                        // The attach command reapplies its options after Setup::from_cli_args.
-                        assert_eq!(
-                            merge_from_cli(&base, cli.clone().into()).pane_frames,
-                            expected,
-                            "config={configured}, cli={supplied:?}"
-                        );
-                        assert_eq!(
-                            merge_from_cli(&base, cli.clone().into()).disable_splash_screen,
-                            expected
-                        );
-                    }
+                .map_err(|error| anyhow!("load attach configuration: {error}"))?;
+                let Some(Command::Sessions(Sessions::Attach {
+                    options: Some(cli), ..
+                })) = args.command
+                else {
+                    return Err(anyhow!("expected attach options"));
+                };
+                let SessionCommand::Options(cli) = *cli;
+                assert_eq!(cli.pane_frames, supplied);
+                assert_eq!(cli.disable_splash_screen, supplied);
+                let expected = Some(supplied.unwrap_or(configured));
+                for base in [options, options_without_layout] {
+                    assert_eq!(base.pane_frames, expected);
+                    assert_eq!(base.disable_splash_screen, expected);
+                    // The attach command reapplies its options after Setup::from_cli_args.
+                    assert_eq!(
+                        merge_from_cli(&base, cli.clone().into()).pane_frames,
+                        expected,
+                        "config={configured}, cli={supplied:?}"
+                    );
+                    assert_eq!(
+                        merge_from_cli(&base, cli.clone().into()).disable_splash_screen,
+                        expected
+                    );
                 }
             }
-            Ok(())
-        })
-        .context("spawn attach options test")?
-        .join()
-        .unwrap()
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn save_intervals_from_the_cli_must_fit_the_kdl_and_timer_range() {
+    let parse = |value: &str| {
+        try_parse_cli([
+            "yinz",
+            "terminal",
+            "demo",
+            "options",
+            "--serialization-interval",
+            value,
+        ])
+    };
+    for invalid in ["0", "-1", "9223372036854775808"] {
+        assert!(parse(invalid).is_err(), "accepted {invalid} seconds");
+    }
+    for seconds in [1, 60, i64::MAX] {
+        let value = seconds.to_string();
+        let Some(Command::Terminal(args)) = parse(&value).unwrap().command else {
+            panic!("expected terminal")
+        };
+        let options = Options::from(args.session_options().unwrap().clone());
+        assert_eq!(
+            options.serialization_interval.unwrap().get(),
+            seconds.unsigned_abs()
+        );
+    }
 }
 
 #[test]

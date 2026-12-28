@@ -79,7 +79,7 @@ pub(super) fn matches_focus(
         let RunPluginLocation::File(path) = &request.location else {
             return false;
         };
-        if request.configuration != running.configuration {
+        if !request.configuration.same_settings(&running.configuration) {
             return false;
         }
         // During an installation update only the original directory request

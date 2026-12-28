@@ -52,7 +52,11 @@ async fn diagnostic_bounded_errors_timeout_and_no_raw_output() {
 }
 #[test]
 fn cli_status_stays_local_and_loads_config_without_layout() {
-    let t = tempfile::tempdir().unwrap();
+    // A user-supplied path can contain the same words as private fields.
+    let t = tempfile::Builder::new()
+        .prefix("phc-verifier_id-")
+        .tempdir()
+        .unwrap();
     let stub = t.path().join("tailscale");
     yinz_test_support::write_warm_script(&stub,"if [ \"$1\" = serve ]; then printf '{}'; else printf '%s' '{\"Self\":{\"DNSName\":\"box.ts.net.\"}}'; fi");
     let config = t.path().join("config.kdl");

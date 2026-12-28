@@ -2,6 +2,66 @@
 use super::*;
 use yinz_core::pane_size::{Constraint, Size, MIN_TERMINAL_HEIGHT};
 
+#[test]
+fn running_panes_claim_exact_slots_before_falling_back_to_an_open_directory() {
+    let editor = Some(Run::EditFile("notes".into(), None, None));
+    let directory = Some(Run::Cwd("workspace".into()));
+    let mut layout = TiledPaneLayout {
+        children: [None, directory, editor.clone()]
+            .into_iter()
+            .map(|run| TiledPaneLayout {
+                run,
+                ..Default::default()
+            })
+            .collect(),
+        ..Default::default()
+    };
+    // This command has no exact match. The shell arriving after it
+    // needs the first slot, so the command takes the directory slot.
+    layout.ignore_run_instruction(Some(Run::Command(RunCommand::default())));
+    layout.ignore_run_instruction(None);
+    let mut slots: Vec<_> = layout.children.iter().enumerate().collect();
+    let claimed = layout.take_running_pane_slots(&mut slots, |(_, pane)| &pane.run);
+    assert_eq!(
+        claimed
+            .into_iter()
+            .map(|slot| slot.map(|(index, _)| index))
+            .collect::<Vec<_>>(),
+        [Some(1), Some(0)]
+    );
+    assert_eq!(slots.len(), 1);
+    assert_eq!(slots[0].0, 2);
+    assert_eq!(layout.extract_run_instructions(), [editor]);
+
+    layout.ignore_run_instruction(None);
+    assert_eq!(
+        layout.extract_run_instructions(),
+        [Some(Run::EditFile("notes".into(), None, None))]
+    );
+}
+
+#[test]
+fn truncating_a_nested_layout_keeps_the_first_leaf_in_the_outer_slot() {
+    let mut leaf = TiledPaneLayout {
+        name: Some("editor".into()),
+        borderless: Some(true),
+        focus: Some(true),
+        split_size: Some(SplitSize::Fixed(5)),
+        ..Default::default()
+    };
+    let mut layout = leaf.clone();
+    for percent in [25, 50, 75] {
+        layout = TiledPaneLayout {
+            children: vec![layout, TiledPaneLayout::default()],
+            split_size: Some(SplitSize::Percent(percent)),
+            ..Default::default()
+        };
+    }
+    assert_eq!(layout.truncate(1), 1);
+    leaf.split_size = Some(SplitSize::Percent(75));
+    assert_eq!(layout, leaf);
+}
+
 fn stack_of(members: usize, expanded: Option<usize>) -> TiledPaneLayout {
     let mut children = vec![TiledPaneLayout::default(); members];
     if let Some(expanded) = expanded {
@@ -892,4 +952,140 @@ fn nested_layout_limits_keep_the_first_slots_and_their_attributes() {
             .collect();
         assert_eq!(names, expected[..limit], "limit {limit}");
     }
+}
+
+fn assert_collection_key<T: Eq + Ord + Hash + std::fmt::Debug>(
+    key: &T,
+    equivalent: &T,
+    distinct: &[T],
+) {
+    use std::hash::{BuildHasher, RandomState};
+    let hasher = RandomState::new();
+    assert_eq!(key, equivalent);
+    assert_eq!(key.cmp(equivalent), std::cmp::Ordering::Equal);
+    assert_eq!(hasher.hash_one(key), hasher.hash_one(equivalent));
+    for other in distinct {
+        assert_ne!(key, other);
+        assert_ne!(key.cmp(other), std::cmp::Ordering::Equal);
+    }
+}
+
+#[test]
+fn layout_aliases_reach_nested_tiles_and_floats_in_every_swap_variant() {
+    let alias = || {
+        Run::Plugin(RunPluginOrAlias::Alias(PluginAlias::new(
+            "picker", &None, None,
+        )))
+    };
+    let tile = TiledPaneLayout {
+        children: vec![TiledPaneLayout {
+            run: Some(alias()),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let mut float = FloatingPaneLayout::new();
+    float.run = Some(alias());
+    let variants = [
+        LayoutConstraint::NoConstraint,
+        LayoutConstraint::ExactPanes(2),
+    ];
+    let mut layout = Layout {
+        swap_tiled_layouts: vec![(variants.clone().map(|c| (c, tile.clone())).into(), None)],
+        swap_floating_layouts: vec![(variants.map(|c| (c, vec![float.clone()])).into(), None)],
+        ..Default::default()
+    };
+
+    let plugin = RunPlugin {
+        location: RunPluginLocation::File("/plugins/current".into()),
+        ..Default::default()
+    };
+    layout.populate_plugin_aliases_in_layout(&PluginAliases::from_data(
+        [("picker".into(), plugin.clone())].into(),
+    ));
+    for (constraint, tile) in &layout.swap_tiled_layouts[0].0 {
+        let float = &layout.swap_floating_layouts[0].0[constraint][0];
+        for slot in [&tile.children[0].run, &float.run] {
+            assert_eq!(
+                slot.as_ref().and_then(Run::get_run_plugin).as_ref(),
+                Some(&plugin)
+            );
+        }
+    }
+}
+
+#[test]
+fn resolving_an_alias_preserves_its_collection_key() {
+    let alias = PluginAlias::new("picker", &None, None);
+    let resolved = PluginAlias {
+        run_plugin: Some(RunPlugin::default()),
+        initial_cwd: Some("project".into()),
+        ..alias.clone()
+    };
+    assert_collection_key(
+        &alias,
+        &resolved,
+        &[
+            PluginAlias::new("menu", &None, None),
+            PluginAlias::new(
+                "picker",
+                &Some(BTreeMap::from([("mode".into(), "files".into())])),
+                None,
+            ),
+        ],
+    );
+}
+
+#[test]
+fn reload_keys_distinguish_locations_and_configuration_but_ignore_launch_details() {
+    let plugin = RunPlugin {
+        location: RunPluginLocation::File("/plugins/current".into()),
+        ..RunPlugin::default()
+    };
+    let reloaded = RunPlugin {
+        initial_cwd: Some("project".into()),
+        _allow_exec_host_cmd: true,
+        relative_path: Some("entry".into()),
+        declared_path: Some("/plugins/entry".into()),
+        ..plugin.clone()
+    };
+    assert_collection_key(
+        &plugin,
+        &reloaded,
+        &[
+            RunPlugin::default(),
+            plugin
+                .clone()
+                .with_configuration(BTreeMap::from([("mode".into(), "files".into())])),
+        ],
+    );
+}
+
+#[test]
+fn launch_matching_ignores_only_the_fields_the_caller_supplies() {
+    let empty = PluginUserConfiguration::default();
+    let mut from_pane = empty.clone();
+    for key in [
+        "caller_cwd",
+        "caller_terminal_pane_id",
+        "caller_terminal_pane_ref",
+    ] {
+        from_pane.insert(key, "source");
+        assert!(empty.same_settings(&from_pane));
+        assert!(!from_pane.has_settings());
+        assert!(from_pane.without_caller_context().is_empty());
+        assert_ne!(empty, from_pane);
+    }
+    from_pane.insert("caller_label", "project");
+    assert!(!empty.same_settings(&from_pane));
+    assert!(from_pane.has_settings());
+    assert_eq!(
+        from_pane.without_caller_context(),
+        BTreeMap::from([("caller_label".into(), "project".into())])
+    );
+    let mut same = empty;
+    same.insert("caller_label", "project");
+    assert!(from_pane.same_settings(&same));
+    same.insert("caller_label", "other");
+    assert!(!from_pane.same_settings(&same));
 }

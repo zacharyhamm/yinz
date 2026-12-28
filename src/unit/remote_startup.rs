@@ -1126,7 +1126,7 @@ fn remote_cli<'a>(remote: &Session, local: &'a Session) -> impl Fn(&[&str]) -> C
             .env("YINZ_TEST_PYTHON", yinz_test_support::python_executable())
             .env("YINZ_TEST_RELAY", &stub)
             .env("YINZ_TEST_REMOTE_ENV", serde_json::to_string(&env).unwrap())
-            .env("YINZ_TEST_BINARY", env!("CARGO_BIN_EXE_yinz"))
+            .env("YINZ_TEST_BINARY", super::session_binary())
             .env("YINZ_TEST_FORWARD_LOG", local.0.path().join("forwards"))
             // Invalid inherited local context must have no bearing on remote selection.
             .env("YINZ_PANE_REF", "invalid-local-pane")

@@ -38,15 +38,7 @@ fn last_project_survives_restart_and_yields_to_a_known_folder() {
         }
         .action()
         .unwrap();
-        yinz_client::store_client::request(
-            &yinz_client::session_target::SessionTarget::local(
-                &yinz_integration_tests::test_env::paths(),
-                &yinz_types::internal_ids::SessionName::new(first.session_name()),
-            ),
-            action,
-            None,
-        )
-        .unwrap();
+        yinz_client::store_client::request(&first.session_target(), action, None).unwrap();
     }
     first.send_stdin(DO);
     first.wait_until("alphabetical fallback", |grid| {

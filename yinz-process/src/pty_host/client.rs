@@ -1116,8 +1116,12 @@ pub fn relabel_via_socket(
 pub fn terminate_via_socket(socket: &Path) -> Result<super::protocol::HostStatus> {
     let mut stream = UnixStream::connect(socket)
         .with_context(|| format!("failed to connect to {}", socket.display()))?;
-    stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT)).ok();
-    stream.set_write_timeout(Some(HANDSHAKE_TIMEOUT)).ok();
+    stream
+        .set_read_timeout(Some(HANDSHAKE_TIMEOUT))
+        .context("bound supervisor termination reply")?;
+    stream
+        .set_write_timeout(Some(HANDSHAKE_TIMEOUT))
+        .context("bound supervisor termination request")?;
     write_msg(&mut stream, &ServerToHostMsg::Terminate).context("failed to send Terminate")?;
     match read_msg::<HostToServerMsg, _>(&mut stream).context("failed to read Status")? {
         Some(HostToServerMsg::Status(status)) => Ok(status),

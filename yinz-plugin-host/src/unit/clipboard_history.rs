@@ -58,23 +58,27 @@ fn clipboard_history_preserves_content_and_duplicates_after_reopen() {
     }
 }
 
+fn open_history(dir: &yinz_test_support::SyncedFixture) -> PluginDataStore {
+    PluginDataStore::new(dir.path())
+}
+
 #[test]
 fn clipboard_history_scopes_concurrent_writers_by_host_and_session() {
     // In memory where the host allows it: a writer waits for the others at most five seconds, and
     // on a busy disk the syncs of creating the database can outlast that.
-    let dir = tempfile::tempdir_in(yinz_test_support::synced_fixture_parent()).unwrap();
+    let dir = yinz_test_support::SyncedFixture::new().unwrap();
     std::thread::scope(|scope| {
         for (host, session) in [("a", "one"), ("a", "two"), ("b", "one")] {
-            let path = dir.path();
+            let dir = &dir;
             scope.spawn(move || {
-                let data = PluginDataStore::new(path);
+                let data = open_history(dir);
                 for _ in 0..3 {
                     record(&data, entry("same text", host, session)).unwrap();
                 }
             });
         }
     });
-    let data = PluginDataStore::new(dir.path());
+    let data = open_history(&dir);
     for (host, session) in [("a", "one"), ("a", "two"), ("b", "one")] {
         let request = FetchRequest::entity("clipboard_history")
             .filter(Pred::eq("host_id", host).and(Pred::eq("yinz_session_name", session)));
@@ -93,8 +97,8 @@ fn clipboard_history_reports_storage_errors() {
 
 #[test]
 fn clipboard_worker_drains_in_order_and_continues_after_a_storage_error() {
-    let dir = tempfile::tempdir_in(yinz_test_support::synced_fixture_parent()).unwrap();
-    let data = PluginDataStore::new(dir.path());
+    let dir = yinz_test_support::SyncedFixture::new().unwrap();
+    let data = open_history(&dir);
     let (to_plugin, receiver) = channels::unbounded();
     let senders = ThreadSenders {
         context: Some(crate::test_env::test_context()),
@@ -102,11 +106,7 @@ fn clipboard_worker_drains_in_order_and_continues_after_a_storage_error() {
         ..Default::default()
     };
     let (shutdown, mut finished) = tokio::sync::mpsc::channel(1);
-    let writer = start_worker(
-        Arc::new(PluginDataStore::new(dir.path())),
-        senders,
-        shutdown,
-    );
+    let writer = start_worker(Arc::new(open_history(&dir)), senders, shutdown);
     // Text attributes reject NUL, exercising a failed write before successful writes.
     writer
         .send(Message::Record(entry("rejected", "bad\0host", "session")))
@@ -154,11 +154,11 @@ fn clipboard_worker_drains_in_order_and_continues_after_a_storage_error() {
 
 #[test]
 fn clipboard_update_pause_flushes_preceding_writes_and_holds_following_writes() {
-    let dir = tempfile::tempdir_in(yinz_test_support::synced_fixture_parent()).unwrap();
-    let data = PluginDataStore::new(dir.path());
+    let dir = yinz_test_support::SyncedFixture::new().unwrap();
+    let data = open_history(&dir);
     let (shutdown, mut finished) = tokio::sync::mpsc::channel(1);
     let writer = start_worker(
-        Arc::new(PluginDataStore::new(dir.path())),
+        Arc::new(open_history(&dir)),
         ThreadSenders {
             context: Some(crate::test_env::test_context()),
             ..Default::default()

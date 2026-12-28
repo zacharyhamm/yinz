@@ -28,6 +28,16 @@ done
 exit 93
 "#;
 
+pub(crate) fn signal_matches(errno: Option<i32>, outcome: &SignalOutcome) -> bool {
+    match (errno, outcome) {
+        (None, SignalOutcome::Sent) | (Some(libc::ESRCH), SignalOutcome::Missing) => true,
+        (Some(errno), SignalOutcome::Failed(error)) => {
+            errno != libc::ESRCH && error.raw_os_error() == Some(errno)
+        },
+        _ => false,
+    }
+}
+
 pub(super) fn deadline() -> Instant {
     Instant::now() + Duration::from_secs(45)
 }
@@ -1107,6 +1117,21 @@ fn gate_opens_inherited_pipe_ends() {
         Path::new("/dev/fd").to_path_buf()
     };
     let gates = Gates::arm_with_dev_fd(&mut command, deadline(), &dev_fd);
+    // /dev/fd can still exist on this host. A hard-coded path would make
+    // the child succeed even though the simulated namespace lacks it.
+    if cfg!(target_os = "linux") && !dev_fd.is_dir() {
+        for key in [
+            "YINZ_TEST_RUNNER_CONTROL_PATH",
+            "YINZ_TEST_RUNNER_READY_PATH",
+        ] {
+            let path = command
+                .get_envs()
+                .find(|(name, _)| *name == key)
+                .and_then(|(_, value)| value)
+                .expect("gate descriptor path");
+            assert_eq!(Path::new(path).parent(), Some(Path::new(PROC_SELF_FD)));
+        }
+    }
     let mut fixture = Independent::spawn_armed(command, None, gates).unwrap();
     fixture.ping();
     fixture.request_exit();

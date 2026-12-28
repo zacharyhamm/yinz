@@ -121,12 +121,13 @@ impl TestRunner {
 
     /// As `start_with_plugin_server`, with a shell that the test owns and can break.
     pub fn start_with_plugin_server_and_shell(self, shell: &std::path::Path) -> TestSession {
+        use std::os::unix::process::CommandExt;
         let binary = yinz_server::plugin_testing::binary().unwrap();
         let mut server = std::process::Command::new(binary);
-        // Nextest kills the process group of a test that takes too long. The server has to survive
-        // that: the end of its input tells it to stop its panes, which nothing else would.
-        std::os::unix::process::CommandExt::process_group(&mut server, 0);
+        // Nextest cancels the test's process group. The server must survive
+        // to see EOF on stdin and stop the independently supervised panes.
         server
+            .process_group(0)
             .arg("--plugin-test-server")
             .env_remove("YINZ_TEST_WORKER_BINARY")
             .env_remove("YINZ_TEST_WORKER_GENERATION")
@@ -467,7 +468,7 @@ fn join_client_thread_with_timeout(
     }
 }
 
-fn join_server_thread_with_timeout(join_handle: JoinHandle<()>) {
+fn join_server_thread_with_timeout(join_handle: JoinHandle<()>) -> Result<(), String> {
     let (done_tx, done_rx) = mpsc::channel();
     std::thread::Builder::new()
         .name("nested_server_join_watchdog".to_string())
@@ -475,16 +476,16 @@ fn join_server_thread_with_timeout(join_handle: JoinHandle<()>) {
             let result = join_handle.join();
             let _ = done_tx.send(result);
         })
-        .unwrap();
+        .map_err(|error| format!("start server join watchdog: {error}"))?;
     match done_rx.recv_timeout(crate::default_timeout()) {
-        Ok(Ok(())) => {},
-        Ok(Err(_)) => panic!("server thread panicked"),
-        Err(mpsc::RecvTimeoutError::Timeout) => panic!(
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(_)) => Err("server thread panicked".into()),
+        Err(mpsc::RecvTimeoutError::Timeout) => Err(format!(
             "timed out waiting for server thread\n{}",
             crate::test_env::log_tail(80)
-        ),
+        )),
         Err(mpsc::RecvTimeoutError::Disconnected) => {
-            panic!("server join watchdog disconnected")
+            Err("server join watchdog disconnected".into())
         },
     }
 }
@@ -663,6 +664,14 @@ impl TestSession {
     }
     pub fn session_name(&self) -> &str {
         &self.session_name
+    }
+
+    pub fn session_target(&self) -> yinz_client::session_target::SessionTarget {
+        yinz_client::session_target::SessionTarget::local(
+            &crate::test_env::paths(),
+            &self.session_name().into(),
+        )
+        .expect("resolve the test session's local socket")
     }
 
     /// Check after the caller has received the command result.
@@ -1283,7 +1292,8 @@ impl TestSession {
     pub fn wait_for_exit(&mut self) {
         self.main_client.join();
         if let Some(server_thread) = self.server_thread.lock().unwrap().take() {
-            join_server_thread_with_timeout(server_thread);
+            join_server_thread_with_timeout(server_thread)
+                .unwrap_or_else(|error| panic!("{error}"));
         }
         test_env::assert_no_background_panics();
     }
@@ -1299,13 +1309,58 @@ impl TestSession {
 
 impl Drop for TestSession {
     fn drop(&mut self) {
-        if self.server_owner.take().is_some() {
-            if let Some(thread) = self.server_thread.lock().unwrap().take() {
-                let _ = thread.join();
+        // Closing the owner pipe asks a real plugin server to shut down. Keep reaping its
+        // descendants on a failed assertion, but never raise a second panic during unwind.
+        if std::thread::panicking() {
+            if self.server_owner.take().is_some() {
+                let mut server = self.server_thread.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(thread) = server.take()
+                    && let Err(error) = join_server_thread_with_timeout(thread)
+                {
+                    eprintln!("server cleanup during unwind: {error}");
+                }
+            } else {
+                self.send_quit_without_joining();
             }
-        } else if self.main_client.thread.is_some() {
-            self.send_quit_without_joining();
+            return;
         }
+
+        // A freshly spawned client can still be connecting. An earlier quit
+        // signal can be consumed before the client has a server to send it to.
+        if self
+            .main_client
+            .thread
+            .as_ref()
+            .is_some_and(|t| !t.is_finished())
+        {
+            self.main_client
+                .wait_for_server_messages("client connected before session teardown", |messages| {
+                    !messages.is_empty()
+                });
+        }
+        // The last pane may already have left, or the client may be detached.
+        // A failed send is fine only if the session actually exits. Check both
+        // joins and the panic recorder before releasing the concurrency slot.
+        if self.server_owner.take().is_none()
+            && self
+                .server_thread
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|t| !t.is_finished())
+            && (self.main_client.thread.is_none()
+                || self
+                    .main_client
+                    .fake_client_handle
+                    .try_kill_session()
+                    .is_err())
+        {
+            let _ = yinz_session::sessions::kill_session(
+                &test_env::paths(),
+                &yinz_types::internal_ids::SessionName::new(&self.session_name),
+            );
+        }
+        self.wait_for_exit();
     }
 }
 

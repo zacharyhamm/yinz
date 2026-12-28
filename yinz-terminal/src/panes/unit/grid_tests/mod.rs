@@ -101,6 +101,38 @@ fn create_grid_with_content(content: &str) -> Grid {
 }
 
 #[test]
+fn unknown_terminal_controls_are_quiet_until_debug_is_enabled() {
+    // The log facade is process-wide, including under cargo test.
+    if yinz_test_support::reexec_test() {
+        return;
+    }
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static LOGGED: AtomicBool = AtomicBool::new(false);
+    struct Capture;
+    impl log::Log for Capture {
+        fn enabled(&self, _: &log::Metadata<'_>) -> bool {
+            true
+        }
+        fn log(&self, _: &log::Record<'_>) {
+            LOGGED.store(true, Ordering::Relaxed);
+        }
+        fn flush(&self) {}
+    }
+    log::set_logger(&Capture).unwrap();
+    log::set_max_level(log::LevelFilter::Trace);
+    let mut grid = create_grid_with_content("");
+    for debug in [false, true, false] {
+        grid.debug = debug;
+        let mut parser = vte::Parser::new();
+        LOGGED.store(false, Ordering::Relaxed);
+        // Exercise C0, ESC, CSI and OSC dispatch. A new implementation of any
+        // single control should leave this test useful for the others.
+        parser.advance(&mut grid, b"\x01\x1b~\x1b[9999z\x1b]99999;unknown\x07");
+        assert_eq!(LOGGED.load(Ordering::Relaxed), debug);
+    }
+}
+
+#[test]
 fn palette_register_changes_invalidate_rows_but_queries_and_invalid_input_do_not() {
     let mut grid = create_grid_with_content("\x1b[31mindexed");
     let mut parser = vte::Parser::new();
@@ -211,6 +243,15 @@ fn short_scrolled_rows_release_capacity_without_losing_content_or_metadata() {
         grid.change_size(2, 80);
         assert_eq!(grid.dump_screen_with_ansi(true), dump);
     }
+}
+
+#[test]
+fn wrapping_a_single_cell_does_not_reserve_another_screen_width() {
+    let width = 1024;
+    let grid = create_grid_with_size_and_raw(1, width, &vec![b'x'; width + 1]);
+    let continuation = grid.viewport.back().unwrap();
+    assert_eq!(continuation.columns.len(), 1);
+    assert!(continuation.columns.capacity() < width);
 }
 
 #[test]
@@ -1378,6 +1419,36 @@ fn search_retries_overlapping_prefixes_in_rows_and_wrapped_tails() {
         assert_eq!(selections.len(), count, "{needle:?} in {content:?}");
         assert_eq!(selections[0].start, Position::new(start.0, start.1));
         assert_eq!(selections[0].end, Position::new(end.0, end.1));
+    }
+}
+
+#[test]
+fn soft_wrapping_does_not_create_word_boundaries() {
+    let text = "catdog bobcat cat!\r\ncat";
+    for width in 1..=20 {
+        let mut grid = create_grid_with_size_and_raw(30, width, text.as_bytes());
+        grid.search_results.whole_word_only = true;
+        grid.set_search_string("cat");
+        assert_eq!(grid.search_results.selections.len(), 2, "width {width}");
+        let first = grid.search_results.selections[0].start;
+        assert_eq!(
+            first,
+            Position::new((14 / width) as i32, (14 % width) as u16)
+        );
+    }
+}
+
+#[test]
+fn scrolling_a_soft_wrap_offscreen_keeps_its_word_boundaries() {
+    for text in ["bobcat", "catdog"] {
+        let mut grid = create_grid_with_size_and_raw(1, 3, text.as_bytes());
+        grid.search_results.whole_word_only = true;
+        grid.search_results.needle = "cat".into();
+        grid.search_viewport();
+        assert!(grid.search_results.selections.is_empty(), "{text}");
+        assert!(!grid.scroll_up_one_line(), "{text}");
+        assert!(!grid.scroll_down_one_line(), "{text}");
+        assert!(grid.search_results.selections.is_empty(), "{text}");
     }
 }
 

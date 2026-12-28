@@ -112,7 +112,7 @@ impl Grid {
         restore_tabstops(&mut vt)?;
         let (top, bottom) = self.scroll_region;
         write!(vt, "\x1b[{};{}r", top + 1, bottom + 1).ok()?;
-        let origin = if self.erasure_mode {
+        let origin = if self.origin_mode {
             vt.push_str("\x1b[?6h");
             top
         } else {

@@ -341,6 +341,7 @@ done
     });
     send_hook(&mut processes, &mut provider_output, "submit");
 
+    const PERMISSION_LATENCY: Duration = Duration::from_secs(1);
     for round in 1..=2 {
         send_hook(
             &mut processes,
@@ -359,7 +360,7 @@ done
         registry(&samples, pid, "waiting", "permission prompt", timestamp);
         let waiting_at = lines.wait_until(
             "CLI watch Waiting before independent approval",
-            Duration::from_secs(1),
+            PERMISSION_LATENCY,
             |lines| {
                 lines
                     .iter()
@@ -385,9 +386,9 @@ done
         let waiting = status();
         assert_eq!(waiting["agents"][0]["agent"]["state"], "Waiting");
         assert_eq!(waiting["agents"][0]["agent"]["wait_needs_a_person"], true);
-        assert!(waiting_at.duration_since(began) < Duration::from_secs(1));
+        assert!(waiting_at.duration_since(began) < PERMISSION_LATENCY);
         assert!(
-            began.elapsed() < Duration::from_secs(1),
+            began.elapsed() < PERMISSION_LATENCY,
             "all consumers must observe the warmed prompt within one second"
         );
         assert!(

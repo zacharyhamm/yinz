@@ -167,7 +167,7 @@ fn supervisor_theme_retained_after_readoption() {
         &format!(
             "YINZ_SOCKET_DIR='{}' exec '{}' \"$@\"",
             fixture.socket_dir().display(),
-            env!("CARGO_BIN_EXE_yinz")
+            super::session_binary().display()
         ),
     );
     let mut spawned = spawn(SpawnParams {

@@ -177,9 +177,13 @@ mod panic_context {
 
     fn fmt_report(diag: Report) -> String {
         let mut out = String::new();
-        GraphicalReportHandler::new_themed(GraphicalTheme::unicode())
+        if GraphicalReportHandler::new_themed(GraphicalTheme::unicode())
             .render_report(&mut out, diag.as_ref())
-            .unwrap();
+            .is_err()
+        {
+            // A panic hook must still deliver an error if its renderer fails.
+            return "failed to render the panic report".to_owned();
+        }
         out
     }
 

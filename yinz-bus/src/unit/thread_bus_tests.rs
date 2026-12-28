@@ -190,6 +190,9 @@ fn detached_senders_discard_best_effort_sends_and_refuse_required_ones() {
         .unwrap();
     senders.send_to_screen(ScreenInstruction::Render).unwrap();
     senders
+        .send_to_screen(ScreenInstruction::PtyBytes(TerminalId::new(1), vec![b'x']))
+        .unwrap();
+    senders
         .send_to_background_jobs(crate::background_jobs::BackgroundJob::Exit)
         .unwrap();
     // A required send still reports that nothing received it.

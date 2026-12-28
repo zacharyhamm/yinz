@@ -166,7 +166,14 @@ pub struct OverrideMetadata {
     pub new_pane_bytes: usize,
 }
 
+#[derive(Default)]
+struct RunningPanes {
+    placed: Vec<(PaneId, PaneGeom, Option<bool>)>,
+    unplaced: Vec<PaneId>,
+}
+
 struct PreparedLayout {
+    running: RunningPanes,
     metadata: OverrideMetadata,
     tiled: Vec<(TiledPaneLayout, PaneGeom)>,
     floating: Vec<PaneGeom>,
@@ -356,10 +363,33 @@ impl<'a> LayoutApplier<'a> {
             .get_panes()
             .map(|(_, pane)| LayoutPane::existing(pane.as_ref()))
             .collect();
+        let mut running = RunningPanes::default();
         let mut positions = vec![];
         let mut viewport = self.viewport.get();
         if let Some(layout) = layout {
             positions = self.flatten_layout(layout, None)?;
+            if retaining.is_none() {
+                let reserved =
+                    layout.take_running_pane_slots(&mut positions, |(slot, _)| &slot.run);
+                let mut claimed = HashSet::new();
+                for (run, slot) in layout.run_instructions_to_ignore.iter().zip(reserved) {
+                    // A running pane can arrive before or after its layout.
+                    // Its slot stays reserved in either case. An arrived
+                    // pane can fill only one slot, even for identical shells.
+                    let Some(pane) = tiled.iter_mut().find(|pane| {
+                        pane.tooltip_owner.is_none() && &pane.run == run && claimed.insert(pane.id)
+                    }) else {
+                        continue;
+                    };
+                    if let Some((slot, geom)) = slot {
+                        pane.geom = geom;
+                        pane.borderless = slot.borderless.unwrap_or(pane.borderless);
+                        running.placed.push((pane.id, geom, slot.borderless));
+                    } else {
+                        running.unplaced.push(pane.id);
+                    }
+                }
+            }
             let mut remaining_positions = positions.clone();
             let mut terminals = terminals.iter();
             let mut retained = vec![];
@@ -382,27 +412,6 @@ impl<'a> LayoutApplier<'a> {
                 }
                 remaining_positions = unmatched;
                 retained.extend(existing.into_iter().filter(&mut keep_unmatched));
-            } else {
-                for run in &layout.run_instructions_to_ignore {
-                    let index = remaining_positions
-                        .iter()
-                        .position(|(slot, _)| &slot.run == run)
-                        .or_else(|| {
-                            remaining_positions
-                                .iter()
-                                .position(|(slot, _)| slot.run.is_none())
-                        });
-                    if let Some(index) = index {
-                        let (slot, geom) = remaining_positions.remove(index);
-                        if let Some(pane) = tiled
-                            .iter_mut()
-                            .find(|pane| pane.tooltip_owner.is_none() && &pane.run == run)
-                        {
-                            pane.geom = geom;
-                            pane.borderless = slot.borderless.unwrap_or(pane.borderless);
-                        }
-                    }
-                }
             }
             let has_only_bars = layout.has_only_bars();
             for (layout, geom) in remaining_positions {
@@ -539,6 +548,7 @@ impl<'a> LayoutApplier<'a> {
             }
         }
         Ok(PreparedLayout {
+            running,
             metadata,
             tiled: positions,
             floating: floating_positions,
@@ -671,7 +681,8 @@ impl<'a> LayoutApplier<'a> {
         )?;
         Self::prepare_plugin_stacks(&mut new_plugin_ids);
         self.apply_tiled_panes_layout(
-            layout,
+            layout.has_only_bars(),
+            prepared.running,
             new_terminal_ids,
             &mut new_plugin_ids,
             client_id,
@@ -1141,26 +1152,31 @@ impl<'a> LayoutApplier<'a> {
     }
     fn apply_tiled_panes_layout(
         &mut self,
-        layout: TiledPaneLayout,
+        has_only_bars: bool,
+        running: RunningPanes,
         mut new_terminal_ids: Vec<(TerminalId, HoldForCommand)>,
         new_plugin_ids: &mut HashMap<RunPluginOrAlias, Vec<PluginId>>,
         client_id: ClientId,
         mut positions_in_layout: Vec<(TiledPaneLayout, PaneGeom)>,
     ) {
-        let run_instructions_without_a_location = self.position_run_instructions_to_ignore(
-            &layout.run_instructions_to_ignore,
-            &mut positions_in_layout,
-        );
+        for (id, geom, borderless) in running.placed {
+            self.tiled_panes.apply_layout_slot(id, geom, borderless);
+        }
         let (focus_pane_id, pane_ids_expanded_in_stack) = self.position_new_panes(
             &mut new_terminal_ids,
             new_plugin_ids,
             &mut positions_in_layout,
-            layout.has_only_bars(),
+            has_only_bars,
         );
-        self.handle_run_instructions_without_a_location(
-            run_instructions_without_a_location,
-            &mut new_terminal_ids,
-        );
+        for id in running.unplaced {
+            self.tiled_panes.clear_layout_position(id);
+        }
+        for (unused_pid, _) in new_terminal_ids {
+            let _ = self.senders.send_to_pty(PtyInstruction::ClosePane(
+                PaneId::Terminal(unused_pid),
+                None,
+            ));
+        }
 
         for pane_id in &pane_ids_expanded_in_stack {
             self.tiled_panes.expand_pane_in_stack(*pane_id);
@@ -1168,39 +1184,6 @@ impl<'a> LayoutApplier<'a> {
 
         self.adjust_viewport();
         self.set_focused_tiled_pane(focus_pane_id, client_id);
-    }
-    fn position_run_instructions_to_ignore(
-        &mut self,
-        run_instructions_to_ignore: &[Option<Run>],
-        positions_in_layout: &mut Vec<(TiledPaneLayout, PaneGeom)>,
-    ) -> Vec<Option<Run>> {
-        // here we try to find rooms for the panes that are already running (represented by
-        // run_instructions_to_ignore), we try to either find an explicit position (the new
-        // layout has a pane with the exact run instruction) or an otherwise free position
-        // (the new layout has a pane with None as its run instruction, eg. just `pane` in the
-        // layout)
-        let mut run_instructions_without_a_location = vec![];
-        for run_instruction in run_instructions_to_ignore.iter().cloned() {
-            if !self.tiled_panes.has_pane_with_run(&run_instruction) {
-                // The running pane has not arrived yet (eg. an agent pane queued until its new
-                // tab's layout lands). Its slot stays out of reach of the new terminals, which
-                // the pty already allocated without it, and the tab decides whether to hold it
-                // for the pane (see `Tab::apply_layout`).
-                Self::reserve_location_for_absent_pane(&run_instruction, positions_in_layout);
-            } else if self
-                .place_running_pane_in_exact_match_location(&run_instruction, positions_in_layout)
-            {
-                // found exact match
-            } else if self
-                .place_running_pane_in_empty_location(&run_instruction, positions_in_layout)
-            {
-                // found empty location
-            } else {
-                // no room! we'll add it below after we place everything else
-                run_instructions_without_a_location.push(run_instruction);
-            }
-        }
-        run_instructions_without_a_location
     }
     fn position_new_panes(
         &mut self,
@@ -1251,22 +1234,6 @@ impl<'a> LayoutApplier<'a> {
             }
         }
         (focus_pane_id, pane_ids_expanded_in_stack)
-    }
-    fn handle_run_instructions_without_a_location(
-        &mut self,
-        run_instructions_without_a_location: Vec<Option<Run>>,
-        new_terminal_ids: &mut Vec<(TerminalId, HoldForCommand)>,
-    ) {
-        for run_instruction in run_instructions_without_a_location {
-            self.tiled_panes
-                .assign_geom_for_pane_with_run(run_instruction);
-        }
-        for (unused_pid, _) in new_terminal_ids {
-            let _ = self.senders.send_to_pty(PtyInstruction::ClosePane(
-                PaneId::Terminal(*unused_pid),
-                None,
-            ));
-        }
     }
     fn new_tiled_plugin_pane(
         &mut self,
@@ -1476,65 +1443,6 @@ impl<'a> LayoutApplier<'a> {
         self.tiled_panes
             .add_pane_with_existing_geom(PaneId::Terminal(pid), Box::new(new_pane));
         Ok(())
-    }
-    /// Takes the slot an ignored run would have been placed in, in the same order of preference
-    /// as for a running pane: an exact match, then the first slot without a run instruction.
-    fn reserve_location_for_absent_pane(
-        run_instruction: &Option<Run>,
-        positions_in_layout: &mut Vec<(TiledPaneLayout, PaneGeom)>,
-    ) {
-        let position = positions_in_layout
-            .iter()
-            .position(|(layout, _)| &layout.run == run_instruction)
-            .or_else(|| {
-                positions_in_layout
-                    .iter()
-                    .position(|(layout, _)| layout.run.is_none())
-            });
-        if let Some(position) = position {
-            positions_in_layout.remove(position);
-        }
-    }
-    fn place_running_pane_in_exact_match_location(
-        &mut self,
-        run_instruction: &Option<Run>,
-        positions_in_layout: &mut Vec<(TiledPaneLayout, PaneGeom)>,
-    ) -> bool {
-        let mut found_exact_match = false;
-
-        if let Some(position) = positions_in_layout
-            .iter()
-            .position(|(layout, _position_and_size)| &layout.run == run_instruction)
-        {
-            let (layout, position_and_size) = positions_in_layout.remove(position);
-            self.tiled_panes.set_geom_for_pane_with_run(
-                layout.run,
-                position_and_size,
-                layout.borderless,
-            );
-            found_exact_match = true;
-        }
-        found_exact_match
-    }
-    fn place_running_pane_in_empty_location(
-        &mut self,
-        run_instruction: &Option<Run>,
-        positions_in_layout: &mut Vec<(TiledPaneLayout, PaneGeom)>,
-    ) -> bool {
-        let mut found_empty_location = false;
-        if let Some(position) = positions_in_layout
-            .iter()
-            .position(|(layout, _position_and_size)| layout.run.is_none())
-        {
-            let (layout, position_and_size) = positions_in_layout.remove(position);
-            self.tiled_panes.set_geom_for_pane_with_run(
-                run_instruction.clone(),
-                position_and_size,
-                layout.borderless,
-            );
-            found_empty_location = true;
-        }
-        found_empty_location
     }
     fn apply_floating_panes_layout(
         &mut self,

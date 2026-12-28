@@ -165,6 +165,10 @@ pub struct StyledText {
 #[strum_discriminants(derive(EnumString, EnumIter, Display, Hash, Serialize, Deserialize))]
 #[strum_discriminants(name(EventType))]
 #[cfg_attr(feature = "schema", strum_discriminants(derive(schemars::JsonSchema)))]
+#[deny(
+    clippy::exhaustive_enums,
+    reason = "adding an event must keep downstream plugin matches compatible"
+)]
 #[non_exhaustive]
 pub enum Event {
     NotificationReceived(NotificationData),
@@ -460,6 +464,10 @@ pub use crate::style::HostTerminalThemeMode;
 ))]
 #[strum_discriminants(name(PermissionType))]
 #[cfg_attr(feature = "schema", strum_discriminants(derive(schemars::JsonSchema)))]
+#[deny(
+    clippy::exhaustive_enums,
+    reason = "plugins must tolerate future permissions"
+)]
 #[non_exhaustive]
 pub enum Permission {
     ReadApplicationState,

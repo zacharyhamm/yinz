@@ -235,8 +235,7 @@ fn configuration_matches_for_reload(
     running: &PluginUserConfiguration,
     requested: &PluginUserConfiguration,
 ) -> bool {
-    let requested = requested.without_caller_context();
-    requested.is_empty() || running.without_caller_context() == requested
+    !requested.has_settings() || running.same_settings(requested)
 }
 
 impl PluginMap {

@@ -167,7 +167,7 @@ pub fn run(
                 pane: pane_id.to_string(),
             }
         };
-        let target = crate::remote_commands::target(paths, &session).socket;
+        let target = crate::remote_commands::target(paths, &session)?.socket;
         let deadline = started
             + if remote {
                 REMOTE_REPORT_DEADLINE
@@ -281,9 +281,7 @@ pub fn run(
             return Err(anyhow!("session did not acknowledge this report"));
         }
     })();
-    if let Ok(mut t) = trace.lock()
-        && t.claim_finish()
-    {
+    if let Ok(mut t) = trace.lock() {
         t.finish(result.is_ok());
     }
     // Publish while the hook is still running. The watchdog can interrupt a contended write

@@ -105,7 +105,7 @@ sysinfo = { version = "0.39.5", default-features = false, features = ["system"] 
 yinz-bus = { path = "yinz-bus" }
 base64 = { version = "0.22", default-features = false, features = ["std"] }
 insta = "1.48"
-yinz-test-support = { path = "yinz-test-support", features = ["remote-fixture"] }
+yinz-test-support = { path = "yinz-test-support", features = ["remote-fixture", "synced-fixture"] }
 yinz-plugin-host = { path = "yinz-plugin-host", features = ["runner-tests"] }
 # The update coordinator's notices are checked against the toast that shows them.
 yinz-panes = { path = "yinz-panes" }
@@ -188,7 +188,21 @@ version = "0.1.7-alpha.0"
 # Keep this aligned with the stable compiler used to validate the workspace.
 rust-version = "1.100.1"
 
+[workspace.lints.cargo]
+# Unused dependencies can change feature resolution and mask missing direct dependencies.
+unused_dependencies = "deny"
+
 [workspace.lints.clippy]
+# Discarding an error through .ok() hid supervisor timeout and launch failures.
+# Handle it, log it, or explicitly discard an expected disconnect.
+unused_result_ok = "deny"
+# Require an explanation for any test the default CI run will skip.
+ignore_without_reason = "deny"
+# An unfinished plugin scroll handler used to panic on real mouse input.
+# Unsupported calls in test doubles should identify the unexpected operation.
+todo = "deny"
+unimplemented = "deny"
+
 # The gate is `-D warnings` (see `cargo x lint`), so everything not named here must be fixed
 # rather than tolerated. Each entry below is a standing decision with a reason, and the list is
 # the ratchet: removing an entry is a self-contained piece of work, and adding one should be

@@ -110,7 +110,7 @@ impl Barrier {
             barrier.entered.send(()).unwrap();
             barrier
                 .release
-                .recv_timeout(std::time::Duration::from_secs(10))
+                .recv_timeout(crate::default_timeout())
                 .unwrap();
         }
     }
@@ -198,14 +198,9 @@ impl TerminalIo for FakeServerOsApi {
             .collect()
     }
     fn write_to_tty_stdin(&self, terminal_id: TerminalId, buf: &[u8]) -> Result<usize> {
-        if self.shared_ptys.stdin_would_block(terminal_id) {
-            return Ok(0);
-        }
-        if self.shared_ptys.append_stdin(terminal_id, buf) {
-            Ok(buf.len())
-        } else {
-            Err(anyhow!("no fake pty for terminal id {terminal_id}"))
-        }
+        self.shared_ptys
+            .append_stdin(terminal_id, buf)
+            .with_context(|| format!("no fake pty for terminal id {terminal_id}"))
     }
     fn tcdrain(&self, _terminal_id: TerminalId) -> Result<()> {
         Ok(())

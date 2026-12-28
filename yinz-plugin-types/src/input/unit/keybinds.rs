@@ -150,3 +150,82 @@ fn opening_a_palette_does_not_leave_locked_mode() {
         );
     }
 }
+
+#[test]
+fn unbound_keys_never_type_into_a_pane_while_choosing_a_command() {
+    use strum::IntoEnumIterator;
+
+    for mode in InputMode::iter() {
+        let input = "文".as_bytes().to_vec();
+        let expected = match mode {
+            InputMode::Normal | InputMode::Locked => continue,
+            InputMode::RenameTab => Action::TabNameInput {
+                input: input.clone(),
+            },
+            InputMode::RenamePane => Action::PaneNameInput {
+                input: input.clone(),
+            },
+            InputMode::EnterSearch => Action::SearchInput {
+                input: input.clone(),
+            },
+            _ => Action::NoOp,
+        };
+        let mut bindings = Keybinds::default();
+        for present in [false, true] {
+            if present {
+                bindings
+                    .get_input_mode_mut(&mode)
+                    .insert(key('a'), vec![Action::Quit]);
+            }
+            let actions = bindings.get_actions_for_key_in_mode_or_default_action(
+                &mode,
+                &key('文'),
+                input.clone(),
+                InputMode::Normal,
+                false,
+            );
+            assert_eq!(
+                actions.as_slice(),
+                std::slice::from_ref(&expected),
+                "{mode:?}, present={present}"
+            );
+        }
+    }
+}
+
+#[test]
+fn unbound_input_keeps_its_exact_bytes_in_the_default_and_locked_modes() {
+    let unbound = Keybinds::default();
+    for (mode, default) in [
+        (InputMode::Normal, InputMode::Normal),
+        (InputMode::Locked, InputMode::Normal),
+        (InputMode::Pane, InputMode::Pane),
+    ] {
+        for (key, bytes, kitty) in [
+            (KeyWithModifier::new(BareKey::Enter), vec![13], false),
+            (key('z').with_ctrl_modifier(), vec![26], false),
+            (key('中'), "中".as_bytes().to_vec(), false),
+            (
+                KeyWithModifier::new(BareKey::F(32)),
+                b"\x1b[57395u".to_vec(),
+                true,
+            ),
+        ] {
+            let actions = unbound.get_actions_for_key_in_mode_or_default_action(
+                &mode,
+                &key,
+                bytes.clone(),
+                default,
+                kitty,
+            );
+            assert_eq!(
+                actions,
+                [Action::Write {
+                    key_with_modifier: Some(key),
+                    bytes,
+                    is_kitty_keyboard_protocol: kitty,
+                }]
+            );
+        }
+    }
+}

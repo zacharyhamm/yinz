@@ -704,6 +704,29 @@ fn codex_cleanup_discards_pending_dialog_input() {
 }
 
 #[test]
+fn an_idle_observation_without_a_drain_survives_unrelated_screen_work() {
+    let mut agents = AgentController::default();
+    let host = RecordingHost::new();
+    observe(&mut agents, &host, &hook("SessionStart"));
+    let lifecycle = agents.agent_lifecycle.get_mut(&host.pane).unwrap();
+    let now = lifecycle.claude.observed_at;
+    // An observation can outlive the turn it describes. Expiry runs on
+    // every screen instruction and should only settle a pending drain.
+    let pending = &mut lifecycle.claude.activity.obligations;
+    pending.idle_prompt = Some("earlier".into());
+    assert!(pending.launches.is_empty());
+    let before = pending.clone();
+    agents.expire_claude_observations(now);
+    assert_eq!(
+        agents.agent_lifecycle[&host.pane]
+            .claude
+            .activity
+            .obligations,
+        before
+    );
+}
+
+#[test]
 fn expiry_preserves_wait_ownership_and_run_identity_through_handoff() {
     use std::time::Duration;
     use yinz_types::agent::{

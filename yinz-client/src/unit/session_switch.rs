@@ -176,10 +176,10 @@ fn resurrection_forwards_retained_paths_and_options_as_separate_arguments() {
             default_shell: Some("/local shell".into()),
             ..Default::default()
         }),
-        command_line_options: Some(yinz_types::input::options::Options {
+        command_line_options: Some(Box::new(yinz_types::input::options::Options {
             scroll_buffer_size: Some(42),
             ..Default::default()
-        }),
+        })),
         terminal_window_size: yinz_types::pane_size::Size {
             rows: 60,
             cols: 120,
@@ -217,7 +217,10 @@ fn resurrection_forwards_retained_paths_and_options_as_separate_arguments() {
     );
     for (flag, expected) in [
         ("--configuration-options", assets.configuration_options),
-        ("--command-line-options", assets.command_line_options),
+        (
+            "--command-line-options",
+            assets.command_line_options.map(|options| *options),
+        ),
     ] {
         let options = args.windows(2).find(|pair| pair[0] == flag).unwrap()[1];
         assert_eq!(
@@ -1639,8 +1642,6 @@ fn legacy_remote_bootstrap_signals_restore_the_terminal_and_clean_up_children() 
         let root = std::path::PathBuf::from(std::env::var_os("YINZ_TEST_RECONNECT_ROOT").unwrap());
         let socket = root.join("forward.sock");
         if phase == "forward" {
-            std::fs::write(root.join("forward.pid"), std::process::id().to_string()).unwrap();
-            // Binding makes the forward ready, and cancellation may kill us from then on.
             let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
             // HostForward's readiness connection closes; the next accept waits until cleanup kills us.
             drop(listener.accept().unwrap());
@@ -1679,18 +1680,13 @@ fn legacy_remote_bootstrap_signals_restore_the_terminal_and_clean_up_children() 
         assert_eq!(outcome.exit_status, crate::INTERRUPTED_EXIT_STATUS);
         assert_eq!(tcgetattr(std::io::stdin()).unwrap(), original);
         assert!(!socket.exists(), "source forward socket leaked");
-        for name in ["forward.pid", "bootstrap.pid"] {
-            let pid: i32 = std::fs::read_to_string(root.join(name))
-                .unwrap()
-                .trim()
-                .parse()
-                .unwrap();
-            assert_eq!(
-                waitpid(Pid::from_raw(pid), Some(WaitPidFlag::WNOHANG)),
-                Err(nix::errno::Errno::ECHILD),
-                "SSH child was not reaped"
-            );
-        }
+        // This isolated process starts only the forward and bootstrap. Check
+        // for both live and zombie children without racing a PID-file write.
+        assert_eq!(
+            waitpid(None, Some(WaitPidFlag::WNOHANG)),
+            Err(nix::errno::Errno::ECHILD),
+            "SSH child was not reaped"
+        );
         std::process::exit(outcome.exit_status);
     }
     struct Group(Pid);
@@ -1729,7 +1725,8 @@ esac
 # Ctrl-C also reaches this process. Here the client waits for it off the main thread, where the
 # signal handler runs, so it could see SSH end before the handler reports the interruption.
 trap '' INT
-printf '%s\n' "$$" > "$YINZ_TEST_RECONNECT_ROOT/bootstrap.pid"
+# Exercise delivery to the stub first regardless of foreground group scheduling.
+kill -s INT "$$"
 printf 'ready\n' > "$YINZ_TEST_RECONNECT_ROOT/ready"
 exec sleep 60
 "#
@@ -1767,11 +1764,18 @@ exec sleep 60
             fifo.as_fd(),
             nix::poll::PollFlags::POLLIN,
         )];
-        assert_eq!(
-            nix::poll::poll(&mut fds, 30000u16).unwrap(),
-            1,
-            "SSH bootstrap never started"
-        );
+        // The parent also holds the FIFO open. A bootstrap that dies before
+        // readiness therefore produces no EOF, so check for an early exit too.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while nix::poll::poll(&mut fds, 100u16).unwrap() == 0 {
+            if let Some(status) = child.try_wait().unwrap() {
+                panic!("client exited before SSH bootstrap was ready: {status}");
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "SSH bootstrap never started"
+            );
+        }
         let mut line = String::new();
         std::io::BufReader::new(fifo).read_line(&mut line).unwrap();
         assert_eq!(line, "ready\n");

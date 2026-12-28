@@ -16,14 +16,12 @@ struct ReceivedBytes {
     bytes: Vec<u8>,
     /// Where each write ends in `bytes`, and when it came. The client writes a frame at a time.
     writes: Vec<(usize, Instant)>,
-    generation: u64,
 }
 
 #[derive(Default)]
 struct ReceivedBytesWithChangeSignal {
     received_bytes: Mutex<ReceivedBytes>,
     change_signal: Condvar,
-    grid_changes: std::sync::OnceLock<yinz_test_support::Watched<()>>,
     stdout_tap: Mutex<Option<crossbeam::channel::Sender<Vec<u8>>>>,
 }
 
@@ -101,10 +99,11 @@ impl ClientScreen {
         what: &str,
         observe: impl Fn(&GridSnapshot) -> Option<T>,
     ) -> T {
-        let changes = self.inner.grid_changes.get_or_init(Default::default);
-        changes.wait_until(what, crate::default_timeout(), |_| {
-            observe(&self.snapshot())
+        self.wait_for_output(what, |bytes| {
+            let size = *self.size.lock().unwrap();
+            observe(&render_bytes(bytes, size))
         })
+        .1
     }
 
     pub fn raw_bytes(&self) -> Vec<u8> {
@@ -112,43 +111,8 @@ impl ClientScreen {
     }
 
     pub fn wait_until_raw_output(&self, what: &str, predicate: impl Fn(&[u8]) -> bool) -> Vec<u8> {
-        let deadline = Instant::now() + crate::default_timeout();
-        let mut received_bytes = self.inner.received_bytes.lock().unwrap();
-        loop {
-            if predicate(&received_bytes.bytes) {
-                return received_bytes.bytes.clone();
-            }
-            let now = Instant::now();
-            if now >= deadline {
-                let size = *self.size.lock().unwrap();
-                let grid_snapshot = render_bytes(&received_bytes.bytes, size);
-                let message = format!(
-                    "timed out waiting for: {}\nlast rendered grid:\n{}\n=== (received {} stdout bytes, generation {}) ===\n{}{}\n=== yinz log tail ({}) ===\n{}",
-                    what,
-                    grid_snapshot.text,
-                    received_bytes.bytes.len(),
-                    received_bytes.generation,
-                    self.server_message_tail(),
-                    crate::test_env::panics_so_far(),
-                    crate::test_env::log_file_path().display(),
-                    crate::test_env::log_tail(40),
-                );
-                // Unlock first: panicking with the guard held poisons the mutex, and the client
-                // thread's next write then dies with a second, misleading panic.
-                drop(received_bytes);
-                panic!("{message}");
-            }
-            let last_generation = received_bytes.generation;
-            let (guard, _) = self
-                .inner
-                .change_signal
-                .wait_timeout(received_bytes, deadline - now)
-                .unwrap();
-            received_bytes = guard;
-            if received_bytes.generation == last_generation {
-                continue;
-            }
-        }
+        self.wait_for_output(what, |bytes| predicate(bytes).then_some(()))
+            .0
     }
 
     pub fn wait_until(
@@ -156,48 +120,61 @@ impl ClientScreen {
         what: &str,
         predicate: impl Fn(&GridSnapshot) -> bool,
     ) -> GridSnapshot {
-        let started = Instant::now();
-        let deadline = Instant::now() + crate::default_timeout();
-        let mut received_bytes = self.inner.received_bytes.lock().unwrap();
-        loop {
+        self.wait_for_output(what, |bytes| {
             let size = *self.size.lock().unwrap();
-            let grid_snapshot = render_bytes(&received_bytes.bytes, size);
-            if predicate(&grid_snapshot) {
+            let grid = render_bytes(bytes, size);
+            predicate(&grid).then_some(grid)
+        })
+        .1
+    }
+
+    /// A predicate may query the same session, or wait for a command that needs
+    /// its stdout writer. Run it without the writer's lock. Recheck the write
+    /// count under the lock before sleeping so a write during a check is seen.
+    fn wait_for_output<T>(&self, what: &str, observe: impl Fn(&[u8]) -> Option<T>) -> (Vec<u8>, T) {
+        let started = Instant::now();
+        let deadline = started + crate::default_timeout();
+        let mut bytes = Vec::new();
+        let mut received = self.inner.received_bytes.lock().unwrap();
+        loop {
+            // The log is append-only. Copy only the new bytes at each wake.
+            bytes.extend_from_slice(&received.bytes[bytes.len()..]);
+            let generation = received.writes.len();
+            drop(received);
+            if let Some(value) = observe(&bytes) {
                 log::info!(
-                    "startup: rendered condition {what:?} reached after {:?}",
+                    "startup: output condition {what:?} reached after {:?}",
                     started.elapsed()
                 );
-                return grid_snapshot;
+                return (bytes, value);
             }
+
             let now = Instant::now();
             if now >= deadline {
-                let message = format!(
-                    "timed out waiting for: {}\ncursor: {:?}\nlast rendered grid:\n{}\n=== (received {} stdout bytes, generation {}) ===\n{}{}\n=== yinz log tail ({}) ===\n{}",
-                    what,
-                    grid_snapshot.cursor,
-                    grid_snapshot.text,
-                    received_bytes.bytes.len(),
-                    received_bytes.generation,
+                let size = *self.size.lock().unwrap();
+                let grid = render_bytes(&bytes, size);
+                panic!(
+                    "timed out waiting for: {what}\ncursor: {:?}\nlast rendered grid:\n{}\n=== (received {} stdout bytes, generation {generation}) ===\n{}{}\n=== yinz log tail ({}) ===\n{}",
+                    grid.cursor,
+                    grid.text,
+                    bytes.len(),
                     self.server_message_tail(),
                     crate::test_env::panics_so_far(),
                     crate::test_env::log_file_path().display(),
                     crate::test_env::log_tail(40),
                 );
-                // Unlock first: panicking with the guard held poisons the mutex, and the client
-                // thread's next write then dies with a second, misleading panic.
-                drop(received_bytes);
-                panic!("{message}");
             }
-            let last_generation = received_bytes.generation;
-            let (guard, _) = self
+            let log = self.inner.received_bytes.lock().unwrap();
+            received = self
                 .inner
                 .change_signal
-                .wait_timeout(received_bytes, deadline - now)
-                .unwrap();
-            received_bytes = guard;
-            if received_bytes.generation == last_generation {
-                continue;
-            }
+                .wait_timeout_while(
+                    log,
+                    deadline.saturating_duration_since(Instant::now()),
+                    |output| output.writes.len() == generation,
+                )
+                .unwrap()
+                .0;
         }
     }
 }
@@ -212,16 +189,10 @@ impl std::io::Write for ClientScreenWriter {
         received_bytes.bytes.extend_from_slice(buf);
         let end = received_bytes.bytes.len();
         received_bytes.writes.push((end, Instant::now()));
-        received_bytes.generation += 1;
         if let Some(stdout_tap) = self.inner.stdout_tap.lock().unwrap().as_ref() {
             let _ = stdout_tap.send(buf.to_vec());
         }
         self.inner.change_signal.notify_all();
-        // The observer takes the Watched lock before reading the snapshot.
-        drop(received_bytes);
-        if let Some(changes) = self.inner.grid_changes.get() {
-            drop(changes.lock());
-        }
         Ok(buf.len())
     }
     fn flush(&mut self) -> std::io::Result<()> {
@@ -269,6 +240,33 @@ pub struct GridSnapshot {
     pub text: String,
     pub cursor: Option<CursorPosition>,
     pub styles: Vec<Vec<CellStyle>>,
+}
+
+/// Palette rows may already be visible before the newly typed filter arrives.
+pub fn palette_choice_ready(screen: &str, query: &str, label: &str) -> bool {
+    screen.contains(&format!("> {query}")) && screen.contains(&format!("› {label}"))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HookMenu {
+    Pending,
+    Fallback,
+    Ready,
+}
+
+impl HookMenu {
+    /// With no selection the builtin removes Copy. A configured menu shown
+    /// after the hook deadline can include all the other requested actions.
+    pub fn read(screen: &str, labels: &[&str]) -> Self {
+        if screen.contains("Copy") && !(labels.contains(&"Copy URL") && screen.contains("Copy URL"))
+        {
+            Self::Fallback
+        } else if labels.iter().all(|label| screen.contains(label)) {
+            Self::Ready
+        } else {
+            Self::Pending
+        }
+    }
 }
 
 impl GridSnapshot {
@@ -347,6 +345,28 @@ impl GridSnapshot {
                 y: coord.row,
             })
     }
+    /// Pane creation and the first PTY output can arrive in separate frames.
+    /// Match the text immediately left of the real cursor, even with many prompts.
+    pub fn cursor_follows(&self, text: &str) -> bool {
+        let Some(cursor) = self.cursor else {
+            return false;
+        };
+        let len = text.chars().count();
+        let Some(start) = cursor.x.checked_sub(len) else {
+            return false;
+        };
+        self.text.lines().nth(cursor.y).is_some_and(|line| {
+            line.chars()
+                .skip(start)
+                .take(len + 1)
+                .eq(text.chars().chain(['█']))
+        })
+    }
+
+    pub fn prompt_at(&self, coord: Coord) -> bool {
+        self.cursor_is_at(coord) && self.cursor_follows(crate::harness::PROMPT_TEXT)
+    }
+
     pub fn status_bar_appears(&self) -> bool {
         self.text.contains("Ctrl +") && self.text.contains("LOCK")
     }
@@ -365,6 +385,13 @@ impl GridSnapshot {
                 .unwrap_or(project),
         )
     }
+    /// The tab plugin can lag the pane grid. A title in terminal output does
+    /// not establish that the tab bar has caught up.
+    pub fn tab_bar_contains(&self, title: &str) -> bool {
+        self.tab_bar_line()
+            .is_some_and(|bar| bar.contains('') && bar.contains(title))
+    }
+
     pub fn tab_bar_appears(&self) -> bool {
         self.text
             .lines()

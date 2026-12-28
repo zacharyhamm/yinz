@@ -33,6 +33,7 @@ pub mod os_input_output;
 pub mod plugin_replies;
 pub mod plugins;
 pub mod pty;
+#[cfg_attr(not(test), deny(clippy::unwrap_used))]
 pub mod pty_writer;
 pub mod render_pacing;
 pub mod route;
@@ -42,6 +43,7 @@ pub mod screen_target;
 pub mod scrollback_dump;
 pub mod server_instruction;
 pub mod session_layout_metadata;
+#[cfg_attr(not(test), deny(clippy::unwrap_used))]
 pub mod thread_bus;
 pub mod warp;
 pub mod web;

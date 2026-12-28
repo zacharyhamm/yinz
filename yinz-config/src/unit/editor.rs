@@ -429,6 +429,14 @@ fn theme_discovery_defers_color_fields_until_a_theme_is_opened() {
         );
     }
     let summary = inspection_document(&config, None, false).unwrap();
+    let option = vec!["focus_follows_mouse".to_owned()];
+    assert_eq!(
+        nodes_at(&config, std::slice::from_ref(&option)).unwrap(),
+        summary
+    );
+    // A batch can reach a theme after other settings. Its colors must survive readback.
+    let mixed = nodes_at(&config, &[option, vec!["themes".into(), "second".into()]]).unwrap();
+    assert_eq!(mixed, document(&config).unwrap());
     let names = find_node(&summary, &["themes".into()]).unwrap();
     assert_eq!(names.children.len(), 2);
     assert!(names.children.iter().all(|node| node.children.is_empty()));

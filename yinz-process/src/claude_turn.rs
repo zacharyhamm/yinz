@@ -56,19 +56,23 @@ pub fn observe_restored(
         if !incarnation_alive(&mut system, identity) {
             return;
         }
-        if reader
-            .process_record(identity.0, since)
+        // Derive ownership, permission and status from one revision. The
+        // provider can replace the record between any two reads.
+        let record = reader.process_record(pid, since);
+        if record
+            .as_ref()
             .is_some_and(|record| record["sessionId"].as_str() != Some(conversation))
         {
             return;
         }
-        let permission = reader.permission_since(identity, since, conversation);
-        let state = if permission.is_some_and(|sample| {
-            sample.status == yinz_types::agent::claude_permissions::Status::Active
-        }) {
+        let state = if record
+            .as_ref()
+            .and_then(ClaudeStatusObservation::permission_status)
+            == Some(yinz_types::agent::claude_permissions::Status::Active)
+        {
             Some(yinz_types::agent::AgentState::Waiting)
         } else {
-            restored_state(reader.current(identity.0, since, conversation).as_deref())
+            restored_state(record.as_ref().and_then(|record| record["status"].as_str()))
         };
         if !publish(state) {
             return;
@@ -270,6 +274,8 @@ impl ClaudeStatusObservation {
     }
 
     fn process_record(&self, pid: u32, since_ms: u64) -> Option<Value> {
+        #[cfg(test)]
+        tests::REGISTRY_READS.update(|n| n + 1);
         // Claude 2.1.312+ rewrites the record whenever its status changes, including after an
         // early Esc that writes no transcript boundary. Missing/older registries leave hooks and
         // transcript observation in charge. Bound reads and reject special files; this optional
@@ -317,22 +323,8 @@ impl ClaudeStatusObservation {
         since_ms: u64,
         session: &str,
     ) -> Option<yinz_types::agent::claude_permissions::Sample> {
-        use yinz_types::agent::{
-            claude_notifications::Source,
-            claude_permissions::{Sample, Status},
-        };
+        use yinz_types::agent::{claude_notifications::Source, claude_permissions::Sample};
         let record = self.record(pid, session, since_ms)?;
-        let status = match record["status"].as_str()? {
-            "busy" | "shell" | "idle" => Status::Inactive,
-            "waiting" => match record["waitingFor"].as_str()? {
-                "permission prompt" => Status::Active,
-                "input needed" | "dialog open" | "worker request" | "sandbox request" => {
-                    Status::Inactive
-                },
-                _ => return None,
-            },
-            _ => return None,
-        };
         Some(Sample {
             source: Source { pid, started },
             updated_ms: record["statusUpdatedAt"].as_u64()?,
@@ -342,8 +334,23 @@ impl ClaudeStatusObservation {
                 .as_millis()
                 .try_into()
                 .ok()?,
-            status,
+            status: Self::permission_status(&record)?,
         })
+    }
+
+    fn permission_status(record: &Value) -> Option<yinz_types::agent::claude_permissions::Status> {
+        use yinz_types::agent::claude_permissions::Status;
+        match record["status"].as_str()? {
+            "busy" | "shell" | "idle" => Some(Status::Inactive),
+            "waiting" => match record["waitingFor"].as_str()? {
+                "permission prompt" => Some(Status::Active),
+                "input needed" | "dialog open" | "worker request" | "sandbox request" => {
+                    Some(Status::Inactive)
+                },
+                _ => None,
+            },
+            _ => None,
+        }
     }
 
     /// Whether the registry shows this prompt's turn over: `idle`, or `shell` when only
@@ -358,7 +365,10 @@ impl ClaudeStatusObservation {
     /// agents that outlive a turn keep the `busy` written when it started, before that turn's
     /// prompt. Pollers compute `since_ms` once instead of rereading the boot time each tick.
     fn current(&self, pid: u32, since_ms: u64, session: &str) -> Option<String> {
-        self.status(pid, session, since_ms)
+        let current = self.status(pid, session, since_ms);
+        #[cfg(test)]
+        tests::advance_registry(&self.path, current.as_deref());
+        current
     }
 }
 
@@ -646,6 +656,8 @@ fn incarnation_alive(system: &mut System, (pid, started): (u32, u64)) -> bool {
 /// The earliest registry update this incarnation could have written. The wall-clock start
 /// derives from a boot time that can be off by a second, so allow one second before it.
 fn since_ms(started: u64) -> Option<u64> {
+    #[cfg(test)]
+    tests::CUTOFF_READS.update(|n| n + 1);
     started_unix_ms(started).map(|ms| ms.saturating_sub(1000))
 }
 
@@ -1153,10 +1165,7 @@ fn settle_background(observation: &Observation) -> Option<bool> {
         let settled = Instant::now() >= deadline;
         match status.current(pid, since, observation.hook.session_id()) {
             Some(current) if current != "busy" || settled => return working(&current),
-            Some(_) => {
-                #[cfg(test)]
-                tests::after_busy_sample(&status.path);
-            },
+            Some(_) => {},
             // A missing registry is no signal, but an existing record can be read mid-rewrite;
             // a confirmation without a signal would replace an older turn's background status.
             None if settled || !status.path.exists() => return None,

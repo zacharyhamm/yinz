@@ -1059,7 +1059,7 @@ fn web_agent_launch_offers_the_primary_worktree_with_separate_git_metadata() {
     let (repo, data) = repository();
     let primary = repo.path().canonicalize().unwrap();
     // Git moves the metadata with a rename, so both directories must be on one filesystem.
-    let external = tempfile::tempdir_in(yinz_test_support::synced_fixture_parent()).unwrap();
+    let external = yinz_test_support::SyncedFixture::new().unwrap();
     let parent = external.path().canonicalize().unwrap();
     let metadata = parent.join("metadata");
     let linked = parent.join("linked");

@@ -111,13 +111,17 @@ const REFUSAL: &str = "Failed to parse resurrection layout file";
 #[test]
 fn a_running_session_can_be_attached_to_whatever_is_saved_under_its_name() {
     let session = running_session(UNREADABLE);
-    let terminal = Terminal::start(&session, &["attach", NAME]);
-    assert_eq!(
-        terminal.wait_for_any("the client to attach", &[PANE_READY, REFUSAL]),
-        PANE_READY,
-        "a saved layout that is not needed kept the client out"
-    );
-    drop(terminal);
+    for args in [&["attach", NAME][..], &["attach", "--create", NAME]] {
+        let terminal = Terminal::start(&session, args);
+        assert_eq!(
+            terminal.wait_for_any(
+                "the client to attach",
+                &[PANE_READY, REFUSAL, "already exists"]
+            ),
+            PANE_READY,
+            "{args:?} should use the running session without trying to create or restore it"
+        );
+    }
 
     // Without the running session, the saved layout is all there is.
     session.success(&["kill-session", NAME]);

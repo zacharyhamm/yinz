@@ -5,6 +5,31 @@ use yinz_types::data::LayoutInfo;
 use {crate::args::CliArgs, crate::args::Command};
 use {yinz_config::config::Config, yinz_types::input::options::Options};
 
+#[test]
+fn session_completions_follow_public_commands_and_their_aliases() {
+    use clap::CommandFactory;
+
+    let mut cli = crate::with_cli_stack(CliArgs::command);
+    cli.build();
+    let names = Setup::session_commands(&cli);
+    for name in [
+        "attach",
+        "a",
+        "watch",
+        "w",
+        "delete-session",
+        "d",
+        "kill-session",
+        "k",
+        "terminal",
+    ] {
+        assert!(names.contains(&name), "{name} missing from {names:?}");
+    }
+    for name in ["run", "remote-relay", "setup"] {
+        assert!(!names.contains(&name), "{name} included in {names:?}");
+    }
+}
+
 fn from_cli_args(cli_args: &CliArgs) -> (Config, Option<LayoutInfo>, Options, Config, Options) {
     // Path discovery lives in another crate, so its cfg(test) cannot isolate these tests.
     // Supply a real empty directory instead of reading the developer's config and overlays.
@@ -388,4 +413,74 @@ fn layout_string_cli_argument() {
         );
     };
     assert_eq!(content, layout_kdl);
+}
+
+#[test]
+fn discovered_theme_files_and_builtins_are_available_before_and_after_loading_the_layout() {
+    let dir = tempfile::tempdir().unwrap();
+    let themes = dir.path().join("themes");
+    std::fs::create_dir(&themes).unwrap();
+    std::fs::write(
+        themes.join("local.kdl"),
+        include_str!("../test-fixtures/config-with-themes-config.kdl"),
+    )
+    .unwrap();
+    let args = CliArgs {
+        config_dir: Some(dir.path().to_owned()),
+        ..Default::default()
+    };
+    let (config, _, _, base, _) =
+        Setup::from_cli_args(&args, &yinz_runtime::RuntimePaths::from_process().unwrap()).unwrap();
+    let builtins = yinz_config::assets::get_default_themes();
+    assert!(!builtins.inner().is_empty());
+    for loaded in [&base, &config] {
+        assert!(loaded.themes.get_theme("theme-from-config").is_some());
+        for name in builtins.inner().keys() {
+            assert!(loaded.themes.get_theme(name).is_some(), "{name}");
+        }
+    }
+}
+
+#[test]
+fn setup_uses_the_last_config_unless_clean_is_set() {
+    use clap::Parser;
+    use yinz_runtime::{PathInputs, RuntimePaths};
+
+    let dir = tempfile::tempdir().unwrap();
+    let paths = RuntimePaths::resolve(&PathInputs::for_root(dir.path())).unwrap();
+    let valid = dir.path().join("valid.kdl");
+    let missing = dir.path().join("missing.kdl");
+    std::fs::write(&valid, "pane_frames false").unwrap();
+    for (first, last, clean) in [
+        (&missing, &valid, false),
+        (&valid, &missing, false),
+        (&valid, &missing, true),
+    ] {
+        let mut argv = vec![
+            "yinz".into(),
+            "--config-dir".into(),
+            dir.path().as_os_str().to_owned(),
+            "--config".into(),
+            first.as_os_str().to_owned(),
+            "--config".into(),
+            last.as_os_str().to_owned(),
+            "setup".into(),
+        ];
+        if clean {
+            argv.push("--clean".into());
+        }
+        let args = crate::with_cli_stack(move || CliArgs::try_parse_from(argv)).unwrap();
+        let result = super::load_config(&args, &paths);
+        if clean {
+            assert_eq!(result.unwrap(), Config::from_default_assets().unwrap());
+        } else if *last == valid {
+            assert_eq!(result.unwrap().options.pane_frames, Some(false));
+        } else {
+            let error = result.unwrap_err();
+            assert!(
+                error.to_string().contains(&missing.display().to_string()),
+                "{error}"
+            );
+        }
+    }
 }

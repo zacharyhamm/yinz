@@ -15,11 +15,11 @@ pub trait SessionEndpoint {
 
 impl SessionTarget {
     /// A session on this machine, under `paths`' socket dir.
-    pub fn local(paths: &yinz_runtime::RuntimePaths, name: &SessionName) -> Self {
-        Self {
+    pub fn local(paths: &yinz_runtime::RuntimePaths, name: &SessionName) -> anyhow::Result<Self> {
+        Ok(Self {
             name: name.clone(),
-            socket: paths.socket_dir().join(name),
-        }
+            socket: paths.socket_path(name)?,
+        })
     }
 }
 

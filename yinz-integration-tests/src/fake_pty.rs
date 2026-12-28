@@ -637,34 +637,24 @@ impl SharedPtys {
         });
     }
 
-    pub(crate) fn stdin_would_block(&self, terminal_id: TerminalId) -> bool {
-        self.read(|fake_pty_registry| {
-            fake_pty_registry
-                .fake_pty_states
-                .get(&terminal_id)
-                // Spawn replaces a reservation. Like PaneTransport::Reserved, leave
-                // input in the PTY writer's queue until the process can take it.
-                .is_some_and(|state| state.terminal_action.is_none() || state.stdin_full)
-        })
-    }
-
-    pub(crate) fn append_stdin(&self, terminal_id: TerminalId, bytes: &[u8]) -> bool {
-        self.mutate(|fake_pty_registry| {
-            match fake_pty_registry.fake_pty_states.get_mut(&terminal_id) {
-                Some(fake_pty_state) => {
-                    fake_pty_state.stdin.extend_from_slice(bytes);
-                    if fake_pty_state.echo
-                        && let Some(output_tx) = fake_pty_state.output_tx.as_ref()
-                    {
-                        let _ = output_tx.send(bytes.to_vec());
-                    }
-                    if let Some(stdin_tap) = fake_pty_state.stdin_tap.as_ref() {
-                        let _ = stdin_tap.send(bytes.to_vec());
-                    }
-                    true
-                },
-                None => false,
+    pub(crate) fn append_stdin(&self, terminal_id: TerminalId, bytes: &[u8]) -> Option<usize> {
+        self.mutate(|registry| {
+            let pty = registry.fake_pty_states.get_mut(&terminal_id)?;
+            // As in UnixPtyBackend, a reservation has no writer yet. Registering
+            // the command replaces the reservation, so never accept input into it.
+            if pty.terminal_action.is_none() || pty.stdin_full {
+                return Some(0);
             }
+            pty.stdin.extend_from_slice(bytes);
+            if pty.echo
+                && let Some(output_tx) = pty.output_tx.as_ref()
+            {
+                let _ = output_tx.send(bytes.to_vec());
+            }
+            if let Some(stdin_tap) = pty.stdin_tap.as_ref() {
+                let _ = stdin_tap.send(bytes.to_vec());
+            }
+            Some(bytes.len())
         })
     }
 

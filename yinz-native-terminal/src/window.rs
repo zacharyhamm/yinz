@@ -3294,7 +3294,7 @@ impl App {
         self.warn_if_opaque();
         let window = window.context("windowing system did not create a native window")?;
         set_see_through(&window, self.see_through());
-        window.set_ime_allowed(!self.awaiting_live_presentation);
+        window.set_ime_allowed(self.startup_allows_input());
         self.update_fonts(self.zoom, window.scale_factor());
         let extent = window.inner_size();
         if client_sized(startup) && self.startup_error.is_none() && self.reopen.is_none() {
@@ -5928,7 +5928,7 @@ impl App {
             return Ok(());
         }
         // A held key whose press or repeat was discarded stays local across the swap.
-        if self.recovery_blocks_input() || self.awaiting_live_presentation {
+        if self.recovery_blocks_input() || !self.startup_allows_input() {
             self.overlay_consumed_keys.insert(physical);
         } else if self.overlay_consumed_keys.contains(&physical) {
             return Ok(());
@@ -6120,14 +6120,20 @@ impl App {
         }
         Ok(false)
     }
+    // The first frame can be received while the splash is still on screen.
+    // IME, physical keys and held modifiers all follow its presentation.
+    fn startup_allows_input(&self) -> bool {
+        !self.awaiting_live_presentation
+    }
+
     fn pane_ready(&self) -> bool {
         self.connection_geometry.received_frame
-            && !self.awaiting_live_presentation
+            && self.startup_allows_input()
             && !self.recovery_blocks_input()
     }
 
     fn send_modifiers_if_ready(&self) -> Result<()> {
-        if self.awaiting_live_presentation || self.recovery_blocks_input() {
+        if !self.startup_allows_input() || self.recovery_blocks_input() {
             return Ok(());
         }
         use yinz_types::keys::KeyModifier;

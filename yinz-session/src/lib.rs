@@ -1,4 +1,6 @@
 //! Session discovery, lifecycle, resurrection, and reconstruction.
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
+
 pub mod metadata;
 pub mod session_serialization;
 #[cfg(not(target_family = "wasm"))]

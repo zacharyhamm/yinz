@@ -189,6 +189,49 @@ fn assert_agent_fills_content(tab: &mut Tab, rows: usize, tab_bar_rows: usize) {
 }
 
 #[test]
+fn a_running_command_moved_to_a_new_tab_takes_an_open_slot() {
+    let layout = yinz_config::kdl::layout::from_kdl(
+        r#"layout {
+            pane borderless=true
+            pane command="pwd"
+        }"#,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    let mut tab = pending_tab(&layout);
+    let run = Some(agent_run());
+    let pane = tab.build_pane(AGENT, None, run.clone(), None).unwrap();
+    tab.add_tiled_pane(pane, AGENT, false, NewPaneFocus::Client(ClientId::new(1)))
+        .unwrap();
+
+    // Only the second slot needs a new terminal. The command arriving
+    // with the tab has no exact match, so it takes the first, open slot.
+    let (mut base, floating) = layout.template.unwrap();
+    base.ignore_run_instruction(run.clone());
+    let second = TerminalId::new(8);
+    tab.apply_layout(
+        base,
+        floating,
+        vec![(second, None)],
+        vec![],
+        HashMap::new(),
+        ClientId::new(1),
+        None,
+    )
+    .unwrap();
+    assert_eq!(geom(&tab, AGENT), (0, 0, COLS, ROWS / 2));
+    assert_eq!(
+        geom(&tab, PaneId::Terminal(second)),
+        (0, ROWS / 2, COLS, ROWS / 2)
+    );
+    let pane = tab.get_pane_with_id(AGENT).unwrap();
+    assert_eq!(pane.invoked_with(), &run);
+    assert!(pane.borderless());
+}
+
+#[test]
 fn agent_arriving_while_ui_plugins_are_selectable_fills_the_content_slot() {
     for ignored in ignored_run_shapes() {
         let mut tab = agent_tab(&ignored);

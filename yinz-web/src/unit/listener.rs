@@ -548,9 +548,11 @@ async fn port_takeover_and_idle_early_reset() {
         .await
         .unwrap()
         .unwrap();
+    // Stop requests cancellation synchronously. Draining belongs to the background task.
+    const STOP_REQUEST_LIMIT: Duration = Duration::from_millis(100);
     let started = std::time::Instant::now();
     holder.stop();
-    assert!(started.elapsed() < Duration::from_millis(100));
+    assert!(started.elapsed() < STOP_REQUEST_LIMIT);
     assert_eq!(serving(&waiter).await, addr);
     state(&holder, |s| *s == WebStatus::Stopped).await;
     assert!(get(addr, "/healthz").await.starts_with("HTTP/1.1 200"));

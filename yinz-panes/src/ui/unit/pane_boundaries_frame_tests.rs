@@ -1,4 +1,5 @@
 use super::*;
+use unicode_width::UnicodeWidthChar;
 use yinz_types::pane_size::{Offset, Viewport};
 use yinz_types::structured_render::ButtonCell;
 use yinz_types::style::Style;
@@ -377,6 +378,53 @@ fn opening_ripple_halves_sample_the_same_travelling_wave() {
         OpeningRipple::sample(start, start, 0, 0).unwrap().stroke(0),
         "─"
     );
+}
+
+#[test]
+fn narrow_titles_keep_whole_clusters_and_only_show_exit_status_when_it_fits() {
+    let mut frame = pane_frame_with(false, false, 80);
+    frame.title = "x👩‍💻end".into();
+    assert_eq!(clipped_title(&frame.title, 0), "");
+    assert_eq!(clipped_title(&frame.title, 5), "x…");
+    assert_eq!(clipped_title(&frame.title, 6), "x👩‍💻…");
+    for status in [None, Some(123)] {
+        frame.add_exit_status(status);
+        for budget in 3..=40 {
+            let (chars, width) = frame.bracketed_pane_title(budget).unwrap();
+            assert_eq!(width, chars.iter().map(|c| c.width()).sum::<usize>());
+            assert!(
+                width <= budget,
+                "{:?} exceeds {budget}",
+                characters_to_string(&chars)
+            );
+        }
+    }
+}
+
+#[test]
+fn truncated_titles_reserve_exactly_the_cells_the_grid_will_paint() {
+    let mut frame = pane_frame_with(false, false, 80);
+    frame.title.clear();
+    assert!(frame.render_title_text(80, None).is_none());
+
+    for text in [
+        "editor",
+        "工作中のファイル",
+        "café e\u{301}ditor",
+        "👩\u{200d}💻 build 👩\u{200d}💻",
+        "東京-🛠️-logs",
+    ] {
+        frame.title = text.into();
+        for budget in 0..=40 {
+            let Some((characters, reserved)) = frame.render_title_text(budget, None) else {
+                assert!(budget <= 6, "{text:?}, {budget}");
+                continue;
+            };
+            let drawn = characters.iter().map(|c| c.width()).sum::<usize>();
+            assert_eq!(reserved, drawn, "{text:?}, budget={budget}");
+            assert!(drawn <= budget, "{text:?}, {drawn} exceeds {budget}");
+        }
+    }
 }
 
 #[test]
@@ -854,6 +902,21 @@ fn assert_ribbon_contrast(character: &TerminalCharacter) {
     let bg = luminance(character.styles.background);
     let ratio = (fg.max(bg) + 0.05) / (fg.min(bg) + 0.05);
     assert!(ratio >= 4.5, "{character:?}: contrast {ratio:.2}:1 < 4.5:1");
+}
+
+#[test]
+fn a_ribbon_effect_stays_on_its_side_when_both_extremes_are_readable() {
+    let gray = |v| PaletteColor::Rgb((v, v, v));
+    let background = gray(118);
+    for value in [108, 128] {
+        let color = gray(value);
+        let adjusted = readable_ribbon_effect(color, background);
+        assert!(contrast_ratio(adjusted, background) >= 4.5);
+        assert_eq!(
+            palette_luminance(adjusted) > palette_luminance(background),
+            value > 118,
+        );
+    }
 }
 
 #[test]

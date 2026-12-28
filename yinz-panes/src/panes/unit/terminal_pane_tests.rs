@@ -815,6 +815,35 @@ fn migration_preserves_parser_continuations_at_every_byte_boundary() {
 /// size before restoring the pane's state. Restoring the source's rectangle over that placement
 /// left the tab's panes not tiling the display, and the solver then refused every resize.
 #[test]
+fn migration_redraws_a_first_run_banner_at_the_destination_size() {
+    let command = RunCommand {
+        command: "/usr/bin/true".into(),
+        ..Default::default()
+    };
+    let mut source = make_terminal_pane_for_bell();
+    source.hold(None, true, command.clone());
+    let mut placed = source.position_and_size();
+    placed.cols.set_inner(80);
+    placed.rows.set_inner(32);
+
+    let mut fresh = make_terminal_pane_for_bell();
+    fresh.set_geom(placed);
+    fresh.hold(None, true, command);
+    let mut restored = make_terminal_pane_for_bell();
+    restored.set_geom(placed);
+    restored
+        .restore_migration_state(source.migration_state().unwrap())
+        .unwrap();
+
+    // A centered banner has different padding after a resize. Wrapping its old
+    // text keeps the old padding even if the grid itself has the right size.
+    let expected = fresh.dump_screen(true, None);
+    assert!(!expected.trim().is_empty());
+    assert_ne!(source.dump_screen(true, None), expected);
+    assert_eq!(restored.dump_screen(true, None), expected);
+}
+
+#[test]
 fn migration_keeps_destination_geometry_and_reflows_into_it() {
     let mut source = make_terminal_pane_for_bell();
     source.set_content_offset(Offset::frame(1));
@@ -897,7 +926,8 @@ fn migration_retains_held_terminal_exit_status_and_command() {
         )),
         ..Default::default()
     };
-    source.invoked_with = Some(super::Run::Command(command.clone()));
+    // Holding the process must record its command even if the pane opened as a shell.
+    assert!(source.invoked_with().is_none());
     source.hold(Some(23), false, command.clone());
     let mut target = make_terminal_pane_for_bell();
     target
@@ -1673,6 +1703,12 @@ fn kitty_keyboard_input_keeps_native_bytes_unchanged() {
     let mut pane = create_guest_modal_pane();
     pane.handle_pty_bytes(b"\x1b[>1u".to_vec());
     assert!(pane.grid.supports_kitty_keyboard_protocol());
+    // Keyless reports such as a mouse click are already encoded for the pane.
+    let click = b"\x1b[<0;42;7M";
+    assert!(matches!(
+        pane.adjust_input_to_terminal(&None, click.to_vec(), false, Some(ClientId::new(1))),
+        Some(AdjustedInput::WriteBytesToTerminal(bytes)) if bytes == click
+    ));
     for key in [
         KeyWithModifier::new(BareKey::Char('a')).with_shift_modifier(),
         KeyWithModifier::new(BareKey::Char('É')),
@@ -1890,6 +1926,58 @@ fn make_pane_for_ingest() -> TerminalPane {
         width: 8,
         height: 21,
     }))))
+}
+
+#[test]
+fn clearing_or_switching_screens_never_paints_over_the_pane_frame() {
+    let mut pane = make_pane_for_ingest();
+    pane.set_content_offset(Offset::frame(1));
+    let x = pane.get_content_x();
+    let y = pane.get_content_y();
+    let rows = pane.get_content_rows();
+    let cols = pane.get_content_columns();
+    assert!(x > 0 && y > 0 && rows > 0 && cols > 0);
+    for operation in ["text", "\x1b[2J", "\x1b[?1049h", "\x1b[?1049l"] {
+        pane.handle_pty_bytes(operation.as_bytes().to_vec());
+        let (chunks, ..) = pane.render(None).unwrap().unwrap();
+        assert_eq!(chunks.len(), rows, "{operation:?}");
+        for (row, chunk) in chunks.iter().enumerate() {
+            assert_eq!((chunk.x, chunk.y), (x, y + row), "{operation:?}");
+            assert_eq!(chunk.terminal_characters.len(), cols, "{operation:?}");
+        }
+    }
+}
+
+#[test]
+fn terminal_repaints_only_the_rows_written_since_the_last_render() {
+    let mut pane = make_pane_for_ingest();
+    pane.handle_pty_bytes(b"one\r\ntwo\r\nthree".to_vec());
+    let (first, ..) = pane.render(None).unwrap().unwrap();
+    assert_eq!(first.len(), pane.get_content_rows());
+    assert!(pane.render(None).unwrap().is_none());
+
+    // A pane may not be drawn for many writes. Replacing the same cells
+    // must cost one row in the next frame, including a double-width glyph.
+    for _ in 0..128 {
+        pane.handle_pty_bytes(b"\x1b[2;1Hprogress".to_vec());
+    }
+    pane.handle_pty_bytes("\x1b[2;1H界!".as_bytes().to_vec());
+    assert!(pane.should_render());
+    let (changed, ..) = pane.render(None).unwrap().unwrap();
+    assert_eq!(changed.len(), 1);
+    assert_eq!(changed[0].y, pane.get_content_y() + 1);
+    assert_eq!(changed[0].terminal_characters[0].character, '界');
+    assert_eq!(changed[0].terminal_characters[1].character, '!');
+    assert!(!pane.should_render());
+    assert!(pane.render(None).unwrap().is_none());
+
+    pane.render_full_viewport();
+    let (repaint, ..) = pane.render(None).unwrap().unwrap();
+    assert_eq!(repaint.len(), first.len());
+    assert_eq!(
+        repaint[1].terminal_characters,
+        changed[0].terminal_characters
+    );
 }
 
 #[test]
@@ -4582,7 +4670,6 @@ fn make_web_terminal_pane(cols: usize, rows: usize) -> TerminalPane {
 }
 
 #[test]
-#[ignore = "runs the vendored browser terminal with Node.js"]
 fn web_terminal_snapshot_replays_cells_and_cursor_in_xterm() {
     let replay = |cols, prefix: &str, delta: &str| {
         let mut pane = make_web_terminal_pane(cols, 4);
@@ -4614,7 +4701,6 @@ fn web_terminal_snapshot_replays_cells_and_cursor_in_xterm() {
 }
 
 #[test]
-#[ignore = "runs the vendored browser terminal with Node.js"]
 fn web_terminal_modes_and_live_alternate_replays_cells_and_cursor_in_xterm() {
     use serde_json::json;
 
@@ -4660,7 +4746,6 @@ fn web_terminal_modes_and_live_alternate_replays_cells_and_cursor_in_xterm() {
 }
 
 #[test]
-#[ignore = "runs the vendored browser terminal with Node.js"]
 fn web_terminal_repeat_replays_cells_and_cursor_in_xterm() {
     use base64::{engine::general_purpose::STANDARD, Engine};
     use serde_json::json;
@@ -4746,7 +4831,6 @@ fn run_xterm_replay(cases: serde_json::Value) {
 }
 
 #[test]
-#[ignore = "runs the vendored browser terminal with Node.js"]
 fn web_terminal_multipart_snapshot_replays_cells_and_cursor_in_xterm() {
     use base64::{engine::general_purpose::STANDARD, Engine};
     use serde_json::json;
@@ -5707,4 +5791,48 @@ fn held_escape_discards_incomplete_escape_sequences_before_shell_output() {
     assert!(pane.parser_boundary.is_ground());
     pane.handle_pty_bytes(b"GREET".to_vec());
     assert_eq!(pane.dump_screen(true, None).trim_end(), "GREET");
+}
+
+#[test]
+fn application_cursor_mode_changes_only_the_prefix_of_unmodified_cursor_keys() {
+    use crate::pane::AdjustedInput;
+    use yinz_types::keys::{BareKey, KeyWithModifier};
+
+    let mut pane = agent_pane();
+    let client = ClientId::new(1);
+    for (mode, prefix) in [(b"\x1b[?1h", b'O'), (b"\x1b[?1l", b'[')] {
+        pane.handle_pty_bytes(mode.to_vec());
+        for (key, suffix) in [
+            (BareKey::Up, b'A'),
+            (BareKey::Down, b'B'),
+            (BareKey::Right, b'C'),
+            (BareKey::Left, b'D'),
+            (BareKey::Home, b'H'),
+            (BareKey::End, b'F'),
+        ] {
+            let expected = [0x1b, prefix, suffix];
+            let input =
+                pane.adjust_input_to_terminal(&None, vec![0x1b, b'[', suffix], false, Some(client));
+            assert!(
+                matches!(input, Some(AdjustedInput::WriteBytesToTerminal(bytes)) if bytes == expected),
+                "{key:?}"
+            );
+            if prefix == b'O' {
+                let input = press_key(&mut pane, key, client);
+                assert!(
+                    matches!(input, Some(AdjustedInput::WriteBytesToTerminal(bytes)) if bytes == expected),
+                    "{key:?}"
+                );
+            }
+            let shifted = KeyWithModifier::new(key).with_shift_modifier();
+            let mut raw = b"\x1b[1;2".to_vec();
+            raw.push(suffix);
+            let input =
+                pane.adjust_input_to_terminal(&Some(shifted), raw.clone(), false, Some(client));
+            assert!(
+                matches!(input, Some(AdjustedInput::WriteBytesToTerminal(bytes)) if bytes == raw),
+                "{key:?}"
+            );
+        }
+    }
 }

@@ -14,10 +14,7 @@ fn lifecycle(
     configuration: Option<std::collections::BTreeMap<String, String>>,
 ) -> yinz_types::cli::PluginResponse {
     yinz_client::store_client::plugin_request(
-        &yinz_client::session_target::SessionTarget::local(
-            &yinz_integration_tests::test_env::paths(),
-            &session.session_name().into(),
-        ),
+        &session.session_target(),
         yinz_types::cli::PluginRequest {
             operation,
             target: Some(plugin.display().to_string()),

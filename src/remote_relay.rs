@@ -112,7 +112,7 @@ pub(crate) fn launch(paths: &RuntimePaths, request: &Request) -> Result<()> {
 pub(crate) fn serve(paths: &RuntimePaths, request: &Request) -> Result<()> {
     // The launcher has checked all of this, but nothing stops anyone from starting a relay directly.
     let (socket, client) = resolve(paths, request)?;
-    yinz_runtime::logging::configure_logger(paths);
+    yinz_runtime::logging::configure_logger(paths).context("start remote logging")?;
     std::env::set_current_dir("/").context("leave the working directory")?;
     let address = std::env::var("SSH_CONNECTION")
         .ok()

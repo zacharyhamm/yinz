@@ -2,6 +2,48 @@ use super::*;
 use yinz_types::input::layout::Run;
 
 #[test]
+fn a_refused_modal_expansion_invalidates_the_previous_overlay_area() {
+    let mut tab = create_new_tab(
+        Size {
+            cols: 121,
+            rows: 20,
+        },
+        ModeInfo::default(),
+    );
+    let popup = PaneId::Terminal(crate::TerminalId::new(2));
+    let modal = PaneId::Terminal(crate::TerminalId::new(3));
+    for (id, placement) in [
+        (popup, OverlayPlacement::dismissible(None)),
+        (modal, OverlayPlacement::modal(None)),
+    ] {
+        tab.new_pane(
+            id,
+            None,
+            None,
+            false,
+            true,
+            NewPanePlacement::Overlay(placement),
+            Some(ClientId::new(1)),
+            None,
+        )
+        .unwrap();
+    }
+
+    for toggle in [
+        Tab::toggle_pane_fullscreen as fn(&mut Tab, PaneId),
+        Tab::toggle_pane_no_ui_fullscreen,
+    ] {
+        toggle(&mut tab, popup);
+        tab.render(&mut Output::default(), None).unwrap();
+        assert!(tab.overlay_panes.pane_is_fullscreen(&popup));
+        assert!(tab.pending_render_damage.is_empty());
+        toggle(&mut tab, modal);
+        assert!(!tab.overlay_panes.fullscreen_is_active());
+        assert_full_repaint_pending(&tab);
+    }
+}
+
+#[test]
 fn new_floating_pane() {
     let size = Size {
         cols: 121,
@@ -434,7 +476,8 @@ fn a_suppressed_modal_coming_back_out_leaves_no_phantom_in_the_floating_collecti
         channels::unbounded();
     tab.senders
         .replace_to_plugin(SenderWithContext::new(plugin_sender));
-    let modal_pane_id = PaneId::Plugin(crate::PluginId::new(2));
+    let plugin_id = crate::PluginId::new(2);
+    let modal_pane_id = PaneId::Plugin(plugin_id);
 
     let mut modal = yinz_runtime::plugin_location::run_plugin_from_url("yinz:quit-confirmation")
         .expect("test plugin");
@@ -453,6 +496,7 @@ fn a_suppressed_modal_coming_back_out_leaves_no_phantom_in_the_floating_collecti
     )
     .unwrap();
     assert!(tab.overlay_panes.panes_contain(&modal_pane_id));
+    assert!(tab.has_plugin(plugin_id));
 
     // the modal hides itself, as a plugin does with `hide_self()`
     tab.suppress_pane(modal_pane_id, Some(client_id));
@@ -461,6 +505,7 @@ fn a_suppressed_modal_coming_back_out_leaves_no_phantom_in_the_floating_collecti
         "the modal is suppressed"
     );
     assert!(!tab.overlay_panes.panes_contain(&modal_pane_id));
+    assert!(tab.has_plugin(plugin_id));
 
     tab.focus_suppressed_pane_for_all_clients(modal_pane_id);
 
@@ -482,6 +527,11 @@ fn a_suppressed_modal_coming_back_out_leaves_no_phantom_in_the_floating_collecti
         "the modal is not a floating pane"
     );
 
+    // A stale request to the old layer cannot reintroduce the phantom.
+    tab.floating_panes.focus_pane_for_all_clients(modal_pane_id);
+    assert!(!tab.floating_panes.has_active_panes());
+    assert_eq!(tab.get_active_pane_id(client_id), Some(modal_pane_id));
+
     // An overlay is placed on the session surface, so it needs no room on the floating layer.
     tab.resize_whole_tab(Size { cols: 121, rows: 9 }).unwrap();
     for reveal in [
@@ -491,6 +541,8 @@ fn a_suppressed_modal_coming_back_out_leaves_no_phantom_in_the_floating_collecti
         tab.suppress_pane(modal_pane_id, Some(client_id));
         assert!(tab.suppressed_panes.contains_key(&modal_pane_id));
         reveal(&mut tab, modal_pane_id);
+        assert!(tab.has_plugin(plugin_id));
+        assert!(!tab.floating_panes.has_active_panes());
         assert!(tab.overlay_panes.panes_contain(&modal_pane_id));
     }
 }
@@ -2781,4 +2833,55 @@ fn an_expanded_overlay_is_not_the_tiled_or_floating_fullscreen() {
         Some((tiled_pane_id, true)),
         "and the tiled pane is still the one whose own fullscreen covers the chrome"
     );
+}
+
+#[test]
+fn closing_or_extracting_the_last_float_resets_manual_layout_damage() {
+    let size = Size {
+        cols: 120,
+        rows: 24,
+    };
+    for extract in [false, true] {
+        let mut tab = create_new_tab(size, ModeInfo::default());
+        let ids = [2, 3].map(|n| PaneId::Terminal(crate::TerminalId::new(n)));
+        for pane in ids {
+            tab.new_floating_pane(pane, None, None, false, true, None, None)
+                .unwrap();
+        }
+        tab.swap_layouts.set_is_floating_damaged();
+        for (index, pane) in ids.into_iter().enumerate() {
+            if extract {
+                assert!(tab.extract_pane_leaving_tab(pane).is_some());
+            } else {
+                tab.close_pane(pane, false, None);
+            }
+            assert_eq!(tab.swap_layouts.is_floating_damaged(), index == 0);
+        }
+    }
+}
+
+#[test]
+fn a_pane_leaving_its_tab_releases_its_old_layout_position() {
+    let size = Size {
+        cols: 120,
+        rows: 24,
+    };
+    for floating in [false, true] {
+        let mut tab = create_new_tab(size, ModeInfo::default());
+        let id = if floating {
+            let floating = PaneId::Terminal(crate::TerminalId::new(2));
+            tab.new_floating_pane(floating, None, None, false, true, None, None)
+                .unwrap();
+            floating
+        } else {
+            PaneId::Terminal(crate::TerminalId::new(1))
+        };
+        let pane = tab.get_pane_with_id_mut(id).unwrap();
+        let mut geom = pane.position_and_size();
+        geom.logical_position = Some(9);
+        pane.set_geom(geom);
+        assert_eq!(pane.position_and_size().logical_position, Some(9));
+        let pane = tab.extract_pane_leaving_tab(id).unwrap();
+        assert_eq!(pane.position_and_size().logical_position, None);
+    }
 }

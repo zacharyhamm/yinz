@@ -353,7 +353,10 @@ fn a_full_tty_is_waited_on_and_a_closed_one_fails_the_write() {
     let (mut slave, master) = nonblocking_pty();
     // A tty with room is ready at once.
     let started = time::Instant::now();
-    assert!(wait_until_writable(&slave, NEVER).unwrap());
+    assert_eq!(
+        wait_until_writable(&slave, NEVER).unwrap(),
+        WriteReadiness::Writable
+    );
     assert!(started.elapsed() < PROMPTLY);
 
     let deadline = time::Instant::now() + PROMPTLY;
@@ -362,7 +365,9 @@ fn a_full_tty_is_waited_on_and_a_closed_one_fails_the_write() {
             Ok(_) => {},
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {},
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                if !wait_until_writable(&slave, time::Duration::from_millis(200)).unwrap() {
+                if wait_until_writable(&slave, time::Duration::from_millis(200)).unwrap()
+                    == WriteReadiness::TimedOut
+                {
                     break;
                 }
                 // The kernel can move bytes between the tty's internal queues
@@ -396,10 +401,13 @@ fn a_full_tty_is_waited_on_and_a_closed_one_fails_the_write() {
             while master.read(&mut drained).is_ok_and(|read| read > 0) {}
         })
     };
-    assert!(woken
-        .recv_timeout(PROMPTLY)
-        .expect("the wait outlasted the drain")
-        .unwrap());
+    assert_eq!(
+        woken
+            .recv_timeout(PROMPTLY)
+            .expect("the wait outlasted the drain")
+            .unwrap(),
+        WriteReadiness::Writable
+    );
     waiter.join().unwrap();
     drop(slave);
     drop(master);
@@ -505,6 +513,12 @@ fn original_termios_survives_startup_raw_mode_and_cloning() {
     const CHILD: &str = "YINZ_TEST_CLIENT_TERMIOS";
     if std::env::var_os(CHILD).is_some() {
         let original = termios::tcgetattr(io::stdin()).unwrap();
+        // A one-shot command can have a terminal on stdin too. It must not
+        // capture that terminal's modes for a server it contacts.
+        assert!(get_cli_client_os_input()
+            .unwrap()
+            .original_termios()
+            .is_none());
         let mut client = get_client_os_input().unwrap();
         client.set_raw_mode_keeping_signals();
         let raw = termios::tcgetattr(io::stdin()).unwrap();
@@ -551,7 +565,7 @@ fn original_termios_survives_startup_raw_mode_and_cloning() {
     let output = std::process::Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
-            "os_input_output::tests::original_termios_survives_startup_raw_mode_and_cloning",
+            std::thread::current().name().unwrap(),
             "--nocapture",
         ])
         .env(CHILD, "1")
@@ -559,10 +573,29 @@ fn original_termios_survives_startup_raw_mode_and_cloning() {
         .output()
         .unwrap();
     assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stdout)
+        output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
     );
+}
+
+#[test]
+fn server_launcher_forwards_debug_only_when_requested() {
+    for debug in [false, true] {
+        let command = crate::server_command(
+            Path::new("test.sock"),
+            debug,
+            &"selected".into(),
+            &Default::default(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            command.get_args().filter(|arg| *arg == "--debug").count(),
+            usize::from(debug)
+        );
+    }
 }
 
 #[test]
@@ -684,13 +717,15 @@ fn get_terminal_size_returns_nonzero_or_fallback() {
 
 #[test]
 fn get_terminal_size_fallback_values() {
-    // Verify the fallback constants are what we expect
-    let fallback = Size { rows: 24, cols: 80 };
-    // When crossterm::terminal::size() fails (no terminal), we should get 80x24
-    // This is implicitly tested by get_terminal_size_returns_nonzero_or_fallback
-    // but we verify the constants here
-    assert_eq!(fallback.rows, 24);
-    assert_eq!(fallback.cols, 80);
+    for (reported, cols, rows) in [
+        (Err(io::Error::other("no terminal")), 80, 24),
+        (Ok((0, 0)), 80, 24),
+        (Ok((0, 37)), 80, 37),
+        (Ok((110, 0)), 110, 24),
+        (Ok((110, 37)), 110, 37),
+    ] {
+        assert_eq!(terminal_size_or_default(reported), Size { cols, rows });
+    }
 }
 
 #[test]
@@ -807,6 +842,35 @@ fn signal_listener_reports_a_worker_panic_after_stopping() {
         .unwrap_err()
         .to_string()
         .contains("signal listener panicked"));
+}
+
+#[test]
+fn a_terminal_hangup_and_quit_signals_reach_the_real_quit_handler() {
+    // Real signals change process-wide state. Only the isolated child handles them.
+    if yinz_test_support::reexec_test() {
+        return;
+    }
+    use signal_hook::consts::signal::{SIGHUP, SIGINT, SIGQUIT, SIGTERM};
+
+    let os = get_client_os_input().unwrap();
+    for signal in [SIGHUP, SIGTERM, SIGINT, SIGQUIT] {
+        let (quit, calls) = std::sync::mpsc::channel();
+        let listener = os
+            .start_signal_listener(
+                Box::new(|| panic!("quit signal delivered as a resize")),
+                Box::new(move || quit.send(()).unwrap()),
+            )
+            .unwrap();
+        signal_hook::low_level::raise(signal).unwrap();
+        calls
+            .recv_timeout(yinz_test_support::default_timeout())
+            .unwrap();
+        listener.stop().unwrap();
+        assert_eq!(
+            calls.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Disconnected)
+        );
+    }
 }
 
 #[test]
@@ -1421,4 +1485,16 @@ fn named_native_launcher_reaps_only_its_timed_out_child() {
         &mut guard,
     )
     .unwrap();
+}
+
+#[test]
+fn resize_bursts_wait_only_for_the_remaining_interval() {
+    let now = time::Instant::now();
+    let interval = SIGWINCH_CB_THROTTLE_DURATION;
+    assert!(!interval.is_zero());
+    assert!(resize_delay(None, now).is_zero());
+    for elapsed in [time::Duration::ZERO, interval / 2, interval, interval * 2] {
+        let wait = resize_delay(Some(now), now + elapsed);
+        assert_eq!(elapsed + wait, interval.max(elapsed));
+    }
 }

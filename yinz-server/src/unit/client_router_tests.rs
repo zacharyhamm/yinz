@@ -367,6 +367,13 @@ fn closed_router_queues_are_logged_without_skipping_client_cleanup() {
             .is_err());
             drop(sender);
         } else {
+            if !shutting_down {
+                // A routed action can fail after the screen exits. The next
+                // messages and the final disconnect must still be processed.
+                sender
+                    .send_client_msg(cli_action(Action::WriteChars { chars: "x".into() }))
+                    .unwrap();
+            }
             for message in [
                 ClientToServerMsg::HostTerminalFocusChanged { focused: true },
                 ClientToServerMsg::ModifiersHeld {
@@ -871,7 +878,6 @@ fn startup_retries_without_client_traffic_and_preserves_fifo_after_timeout() {
 
     for timeout_first in [false, true] {
         let (session, threads) = paused_session();
-        let session_data = Arc::new(RwLock::new(None));
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("startup.sock");
         let listener = ListenerOptions::new()
@@ -885,11 +891,12 @@ fn startup_retries_without_client_traffic_and_preserves_fifo_after_timeout() {
         let mut sender = IpcSenderWithContext::<ClientToServerMsg>::new(client);
         let os = CapturingOs::default();
         let router_os = os.clone();
-        let router_session = session_data.clone();
         let to_server = threads.to_server.clone();
         let router = thread::spawn(move || {
+            let router_session =
+                publish_on_session_wait(session, if timeout_first { 2 } else { 1 });
             route_thread_main(
-                router_session,
+                router_session.clone(),
                 Arc::new(RwLock::new(SessionState::new())),
                 Box::new(router_os),
                 to_server,
@@ -897,10 +904,21 @@ fn startup_retries_without_client_traffic_and_preserves_fifo_after_timeout() {
                 CLIENT_1,
                 Duration::from_secs(5),
             )
+            .unwrap();
+            router_session
         });
         sender
-            .send_client_msg(ClientToServerMsg::SixelSupport { supported: true })
+            .send_client_msg(ClientToServerMsg::BackgroundColor {
+                color: "rgb:aa/bb/cc".into(),
+            })
             .unwrap();
+        let mut send_support = || {
+            for supported in [true, false] {
+                sender
+                    .send_client_msg(ClientToServerMsg::SixelSupport { supported })
+                    .unwrap();
+            }
+        };
         if timeout_first {
             os.server_to_client_messages.wait_until(
                 "the readiness timeout to unblock the client",
@@ -915,17 +933,18 @@ fn startup_retries_without_client_traffic_and_preserves_fifo_after_timeout() {
                 },
             );
             assert!(threads.screen_receiver.is_empty());
+            // After a timeout, more traffic restarts the wait. The queued
+            // background must still reach the screen first.
+            send_support();
         }
-        sender
-            .send_client_msg(ClientToServerMsg::SixelSupport { supported: false })
-            .unwrap();
-        // No startup instruction may reach Screen while session metadata is absent.
-        assert!(threads
-            .screen_receiver
-            .recv_timeout(Duration::from_millis(100))
-            .is_err());
-        *session_data.write().unwrap() = Some(session);
-        // Publishing metadata is the only wakeup: send no further client traffic.
+        // Without a timeout, publishing the session alone must wake the router.
+        assert!(matches!(
+            threads.screen_receiver.recv_timeout(Duration::from_secs(5)).unwrap().0,
+            ScreenInstruction::TerminalBackgroundColor(CLIENT_1, color) if color == "rgb:aa/bb/cc"
+        ));
+        if !timeout_first {
+            send_support();
+        }
         for expected in [true, false] {
             assert!(
                 matches!(threads.screen_receiver.recv_timeout(Duration::from_secs(5)).unwrap().0,
@@ -935,7 +954,9 @@ fn startup_retries_without_client_traffic_and_preserves_fifo_after_timeout() {
         sender
             .send_client_msg(ClientToServerMsg::ClientExited)
             .unwrap();
-        router.join().unwrap().unwrap();
+        // Keep the session alive while checking the final queue. Dropping
+        // session metadata also sends a shutdown instruction to the screen.
+        let _session = router.join().unwrap();
         assert!(threads.screen_receiver.is_empty());
         assert_eq!(
             threads
@@ -996,6 +1017,22 @@ fn a_resize_during_session_startup_follows_the_first_clients_size() {
 
 #[test]
 fn watcher_signal_quit_exits_normally_without_terminating_the_session() {
+    assert_watcher_exit(ClientToServerMsg::SignalQuit);
+}
+
+#[test]
+fn watcher_quit_and_detach_actions_leave_the_session_running() {
+    for action in [Action::Quit, Action::Detach] {
+        assert_watcher_exit(ClientToServerMsg::Action {
+            action,
+            terminal_id: None,
+            client_id: None,
+            is_cli_client: false,
+        });
+    }
+}
+
+fn assert_watcher_exit(message: ClientToServerMsg) {
     use interprocess::local_socket::traits::Listener;
     use yinz_ipc::ipc::IpcSenderWithContext;
 
@@ -1009,10 +1046,8 @@ fn watcher_signal_quit_exits_normally_without_terminating_the_session() {
     sender
         .send_client_msg(ClientToServerMsg::SixelSupport { supported: true })
         .unwrap();
-    sender
-        .send_client_msg(ClientToServerMsg::SignalQuit)
-        .unwrap();
-    // Bound a broken implementation: ignoring SignalQuit must not hang this test.
+    sender.send_client_msg(message).unwrap();
+    // An ignored exit request must fail the assertions without hanging the test.
     sender
         .send_client_msg(ClientToServerMsg::ClientExited)
         .unwrap();
@@ -2878,16 +2913,26 @@ fn handled_input_parked_behind_a_retry_is_counted_once() {
     assert_eq!(seen[0].0, "SetSixelSupport");
 }
 
-/// Leaves `session` for the router to publish, on its own thread, once it waits for startup.
-/// Returns where it is published.
-fn publish_when_waited_for(session: SessionMetaData) -> Arc<RwLock<Option<SessionMetaData>>> {
-    let published = Arc::new(RwLock::new(None));
+fn on_session_wait(nth: usize, action: impl FnOnce() + 'static) {
     ON_SESSION_WAIT.with(|hook| {
-        let published = published.clone();
         *hook.borrow_mut() = Some(Box::new(move || {
-            *published.write().unwrap() = Some(session);
+            if nth > 1 {
+                on_session_wait(nth - 1, action);
+            } else {
+                action();
+            }
         }));
     });
+}
+
+/// Publish on the router thread once it has actually queued the startup message.
+fn publish_on_session_wait(
+    session: SessionMetaData,
+    nth: usize,
+) -> Arc<RwLock<Option<SessionMetaData>>> {
+    let published = Arc::new(RwLock::new(None));
+    let target = published.clone();
+    on_session_wait(nth, move || *target.write().unwrap() = Some(session));
     published
 }
 
@@ -2899,7 +2944,7 @@ fn input_typed_during_session_startup_reaches_the_screen_once_and_in_order() {
     default_keys(&mut session, InputMode::Normal);
     let to_screen = session.senders.clone();
     let log = ScreenLog::start(threads.screen_receiver);
-    let published = publish_when_waited_for(session);
+    let published = publish_on_session_wait(session, 1);
     route_messages(
         &published,
         &Arc::new(RwLock::new(SessionState::new())),
@@ -2943,14 +2988,8 @@ fn session_laying_out_tabs() -> (
 
 /// Lays the initial tabs out when the router starts to wait for them for the `nth` time.
 fn lay_out_tabs_at_wait(nth: usize, pending: Arc<std::sync::atomic::AtomicBool>) {
-    ON_SESSION_WAIT.with(|hook| {
-        *hook.borrow_mut() = Some(Box::new(move || {
-            if nth > 1 {
-                lay_out_tabs_at_wait(nth - 1, pending);
-            } else {
-                pending.store(false, std::sync::atomic::Ordering::Release);
-            }
-        }));
+    on_session_wait(nth, move || {
+        pending.store(false, std::sync::atomic::Ordering::Release)
     });
 }
 
@@ -3155,6 +3194,79 @@ fn cli_action(action: Action) -> ClientToServerMsg {
         client_id: None,
         is_cli_client: true,
     }
+}
+
+#[test]
+fn cli_writes_edits_and_closes_run_once_for_the_last_active_window() {
+    use yinz_bus::screen_target::{PaneTarget, TabTarget};
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum Effect {
+        Write(ClientId, Vec<u8>),
+        Edit(PaneTarget),
+        ClosePane(PaneTarget),
+        CloseTab(TabTarget),
+    }
+    let mut state = SessionState::new();
+    let first = state.new_client().unwrap();
+    let active = state.new_client().unwrap();
+    let cli = state.new_client().unwrap();
+    state.interactive_clients.extend([first, active]);
+    state.set_last_active_client(active);
+
+    let (session, threads) = paused_session();
+    let receiver = threads.screen_receiver.clone();
+    let screen = thread::spawn(move || {
+        let mut seen = vec![];
+        loop {
+            match receiver.recv_timeout(SESSION_READY_WAIT * 3).unwrap().0 {
+                ScreenInstruction::WriteCharacter(_, bytes, _, window, _) => {
+                    seen.push(Effect::Write(window, bytes));
+                },
+                ScreenInstruction::EditScrollback { target, .. } => seen.push(Effect::Edit(target)),
+                ScreenInstruction::CloseFocus { target, .. } => {
+                    seen.push(Effect::ClosePane(target))
+                },
+                ScreenInstruction::CloseTab { tab, .. } => seen.push(Effect::CloseTab(tab)),
+                ScreenInstruction::Exit => return seen,
+                _ => {},
+            }
+        }
+    });
+    let published = Arc::new(RwLock::new(Some(session)));
+    route_messages(
+        &published,
+        &Arc::new(RwLock::new(state)),
+        &CapturingOs::default(),
+        &threads.to_server,
+        cli,
+        vec![
+            cli_action(Action::Write {
+                key_with_modifier: None,
+                bytes: vec![0, 255],
+                is_kitty_keyboard_protocol: false,
+            }),
+            cli_action(Action::WriteChars {
+                chars: "書".into()
+            }),
+            cli_action(Action::EditScrollback { ansi: false }),
+            cli_action(Action::CloseFocus),
+            cli_action(Action::CloseTab),
+        ],
+    );
+    // The router finished sending. Exit follows all its writes on the same queue.
+    drop(published);
+    let target = PaneTarget::Focused(active);
+    assert_eq!(
+        screen.join().unwrap(),
+        [
+            Effect::Write(active, vec![0, 255]),
+            Effect::Write(active, "書".as_bytes().to_vec()),
+            Effect::Edit(target),
+            Effect::ClosePane(target),
+            Effect::CloseTab(TabTarget::Focused(active)),
+        ]
+    );
 }
 
 /// What a remote bootstrap asks a session to learn whether it is ready.

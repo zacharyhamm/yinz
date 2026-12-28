@@ -22,6 +22,29 @@ fn grid(content: &[u8]) -> Grid {
 }
 
 #[test]
+fn origin_relative_addressing_survives_snapshot_and_web_replay() {
+    let original = grid(b"\x1b[2;4r\x1b[?6h\x1b[2;7H");
+    let snapshot = original.migration_state().unwrap();
+    // The field's historical spelling is part of the live migration protocol.
+    assert_eq!(snapshot["erasure_mode"], true);
+    let mut restored = grid(b"");
+    restored.restore_migration_state(snapshot).unwrap();
+    let web = grid(original.web_terminal_snapshot().unwrap().as_bytes());
+    for mut candidate in [restored, web] {
+        assert_eq!(
+            candidate.cursor_coordinates(),
+            original.cursor_coordinates()
+        );
+        vte::Parser::new().advance(&mut candidate, b"\x1b[99d\x1b[6n");
+        assert_eq!(candidate.cursor.y, 3);
+        assert_eq!(
+            candidate.pending_messages_to_pty.last().unwrap(),
+            b"\x1b[3;7R"
+        );
+    }
+}
+
+#[test]
 fn semantic_snapshot_retains_alternate_screen_cursor_modes_and_scrollback() {
     let mut original = grid(b"one\r\ntwo\r\nthree\r\nfour\r\nfive\r\nsix\x1b[?1049h\x1b[31mALTERNATE\x1b[?1h\x1b[?2004h\x1b[?1003h\x1b[3;7H\x1b7");
     let mut replacement = grid(b"unrelated destination");

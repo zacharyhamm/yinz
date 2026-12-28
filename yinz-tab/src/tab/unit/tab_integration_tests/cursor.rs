@@ -69,6 +69,45 @@ const HIDE_CURSOR: &str = "\u{1b}[?25l";
 const SHAPE_SUFFIX: &str = " q";
 
 #[test]
+fn a_synchronized_draw_hides_the_cursor_until_its_final_position_is_known() {
+    for draw in [frame, atomic_frame] {
+        let client = ClientId::new(1);
+        let terminal = crate::TerminalId::new(1);
+        let mut tab = create_new_tab(Size { cols: 80, rows: 24 }, ModeInfo::default());
+        assert!(draw(&mut tab, client).contains(SHOW_CURSOR));
+        tab.handle_pty_bytes(terminal, b"\x1b[?2026h\x1b[5;5H".to_vec())
+            .unwrap();
+        let pending = draw(&mut tab, client);
+        assert!(!pending.contains(SHOW_CURSOR), "{pending:?}");
+        assert!(!pending.contains("\x1b[6;6H"), "{pending:?}");
+
+        tab.handle_pty_bytes(terminal, b"\x1b[9;7H\x1b[?2026l".to_vec())
+            .unwrap();
+        let complete = draw(&mut tab, client);
+        assert!(complete.contains(SHOW_CURSOR), "{complete:?}");
+        assert!(complete.contains("\x1b[10;8H"), "{complete:?}");
+    }
+}
+
+#[test]
+fn idle_frames_do_not_hide_or_reposition_a_stationary_cursor() {
+    for draw in [frame, atomic_frame] {
+        let client = ClientId::new(1);
+        let mut tab = create_new_tab(Size { cols: 80, rows: 24 }, ModeInfo::default());
+        tab.handle_pty_bytes(crate::TerminalId::new(1), b"\x1b[5;5H".to_vec())
+            .unwrap();
+        let position = "\x1b[6;6H";
+        assert!(draw(&mut tab, client).contains(position));
+        let idle = draw(&mut tab, client);
+        for instruction in [position, HIDE_CURSOR, SHOW_CURSOR, SHAPE_SUFFIX] {
+            assert!(!idle.contains(instruction), "idle frame sent {idle:?}");
+        }
+        repaint(&mut tab);
+        assert!(draw(&mut tab, client).contains(position));
+    }
+}
+
+#[test]
 fn a_repeated_frame_does_not_re_send_the_cursor_shape() {
     let size = Size { cols: 80, rows: 24 };
     let client_id = ClientId::new(1);
@@ -491,8 +530,8 @@ fn recovering_a_client_keeps_every_other_cursor_memo() {
     }
 }
 
-/// The memo of the last title is shared by a pane's viewers. A recovery repeats the title to its
-/// client, and a title the others are still owed reaches them afterwards.
+/// A recovery repeats the title for its client. Any change the other viewers
+/// have yet to see reaches them on their next ordinary frame.
 #[test]
 fn recovering_a_client_leaves_an_unsent_title_owed_to_the_others() {
     let (client_id, other) = (ClientId::new(1), ClientId::new(2));
@@ -506,8 +545,7 @@ fn recovering_a_client_leaves_an_unsent_title_owed_to_the_others() {
     let ordinary = |tab: &mut Tab| {
         let mut output = Output::default();
         tab.render(&mut output, None).unwrap();
-        let sent = output.serialize().unwrap();
-        sent.into_values().collect::<String>()
+        output.serialize().unwrap()
     };
     // The pane's frame shows the name too, so look for the title sequence.
     let has_title = |bytes: &str, name: &str| {
@@ -517,16 +555,25 @@ fn recovering_a_client_leaves_an_unsent_title_owed_to_the_others() {
             .any(|rest| rest.split('\x07').next().unwrap().contains(name))
     };
     title(&mut tab, "old-title");
-    assert!(has_title(&ordinary(&mut tab), "old-title"));
+    let initial = ordinary(&mut tab);
+    for client in [client_id, other] {
+        assert!(has_title(&initial[&client], "old-title"));
+    }
     // Nothing is owed after a recovery that repeats a known title.
     let recovered = recovery(&mut tab, client_id);
     assert!(has_title(&recovered[&client_id], "old-title"));
     repaint(&mut tab);
-    assert!(!has_title(&ordinary(&mut tab), "old-title"));
+    assert!(ordinary(&mut tab)
+        .values()
+        .all(|frame| !has_title(frame, "old-title")));
 
     title(&mut tab, "new-title");
     let recovered = recovery(&mut tab, client_id);
     assert!(has_title(&recovered[&client_id], "new-title"));
     assert!(recovered.get(&other).is_none_or(String::is_empty));
-    assert!(has_title(&ordinary(&mut tab), "new-title"));
+    let sent = ordinary(&mut tab);
+    assert!(has_title(&sent[&other], "new-title"));
+    assert!(sent
+        .get(&client_id)
+        .is_none_or(|frame| !has_title(frame, "new-title")));
 }

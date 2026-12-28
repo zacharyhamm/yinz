@@ -329,6 +329,7 @@ fn live_destination_refuses_a_session_that_is_gone() {
 fn live_destination_checks_this_session_with_its_own_screen() {
     for (incarnation, found) in [("chosen", true), ("replacement", false)] {
         let mut env = crate::test_env::test_env();
+        env.server_session = crate::ServerSession::Fixed("here".into());
         let (to_screen, screen) = channels::unbounded();
         env.senders.to_screen = Some(SenderWithContext::new(to_screen));
         let answering = std::thread::spawn(move || {
@@ -340,15 +341,21 @@ fn live_destination_checks_this_session_with_its_own_screen() {
                 _,
             )) = screen.recv_timeout(ANSWER)
             else {
-                panic!("expected a request for this session's panes");
+                return false;
             };
             response_channel
                 .send(vec![listed(PANE, 6, Some(incarnation))])
                 .unwrap();
+            true
         });
         let session = env.server_session.current().to_string();
         let result = dispatch(&mut env, session, None);
-        answering.join().unwrap();
+        // An early rejection must also let the screen thread finish.
+        env.senders.to_screen = None;
+        assert!(
+            answering.join().unwrap(),
+            "expected a request for this session's panes, got {result:?}"
+        );
         match result {
             Ok(connection) => {
                 assert!(found);

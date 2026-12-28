@@ -1,7 +1,6 @@
 //! Standing fetches, and telling a real change from the same rows written again.
 
 use std::collections::BTreeSet;
-use std::sync::{Mutex, MutexGuard};
 use yinz_types::internal_ids::DataWatchId;
 
 use yinz_types::internal_ids::{ClientId, PluginId};
@@ -25,45 +24,38 @@ struct Watch {
 
 /// Every watch registered in this process, and the id to hand the next one.
 ///
-/// Not persisted: a watch belongs to a running plugin instance, and a plugin that has been
-/// reloaded has to register again anyway.
-///
-/// The façade takes its operation lock before this lock, so registration is atomic with its
-/// initial fetch and writes cannot slip through that gap.
-#[derive(Debug, Default)]
+/// The store holds this registry under its operation lock. A reloaded plugin
+/// registers again, so watches need no persistence.
+#[derive(Debug)]
 pub(super) struct WatchRegistry {
-    watches: Mutex<(Vec<Watch>, DataWatchId)>,
+    watches: Vec<Watch>,
+    next_id: DataWatchId,
+    pub(super) external_version: Option<u64>,
 }
 
 impl WatchRegistry {
     pub(super) fn new() -> Self {
         WatchRegistry {
-            watches: Mutex::new((Vec::new(), DataWatchId::new(1))),
+            watches: Vec::new(),
+            next_id: DataWatchId::new(1),
+            external_version: None,
         }
-    }
-
-    fn lock(&self) -> Result<MutexGuard<'_, (Vec<Watch>, DataWatchId)>, DataError> {
-        self.watches.lock().map_err(|_| {
-            DataError::Storage("the plugin data store watch lock is poisoned".to_owned())
-        })
     }
 
     /// Register a standing fetch and return its current results.
     pub(super) fn register(
-        &self,
+        &mut self,
         namespace: &str,
         plugin_id: PluginId,
         client_id: ClientId,
         request: FetchRequest,
         rows: DataRows,
     ) -> Result<DataWatchHandle, DataError> {
-        let mut guard = self.lock()?;
-        let (watches, next_id) = &mut *guard;
-        let watch_id = *next_id;
-        *next_id = DataWatchId::new(next_id.get().checked_add(1).ok_or_else(|| {
+        let watch_id = self.next_id;
+        self.next_id = DataWatchId::new(watch_id.get().checked_add(1).ok_or_else(|| {
             DataError::Storage("plugin data watch identities exhausted".to_owned())
         })?);
-        watches.push(Watch {
+        self.watches.push(Watch {
             watch_id,
             plugin_id,
             client_id,
@@ -77,15 +69,14 @@ impl WatchRegistry {
 
     /// Cancel a watch. A plugin may only cancel its own.
     pub(super) fn unregister(
-        &self,
+        &mut self,
         plugin_id: PluginId,
         watch_id: DataWatchId,
     ) -> Result<(), DataError> {
-        let mut guard = self.lock()?;
-        let (watches, _) = &mut *guard;
-        let before = watches.len();
-        watches.retain(|w| !(w.watch_id == watch_id && w.plugin_id == plugin_id));
-        if watches.len() == before {
+        let before = self.watches.len();
+        self.watches
+            .retain(|w| !(w.watch_id == watch_id && w.plugin_id == plugin_id));
+        if self.watches.len() == before {
             return Err(DataError::InvalidQuery(format!(
                 "watch {} is not registered by this plugin",
                 watch_id
@@ -95,26 +86,8 @@ impl WatchRegistry {
     }
 
     /// Drop every watch belonging to a plugin, for when it unloads.
-    pub(super) fn drop_for_plugin(&self, plugin_id: PluginId) {
-        if let Ok(mut guard) = self.watches.lock() {
-            guard.0.retain(|w| w.plugin_id != plugin_id);
-        }
-    }
-
-    /// Whether any watch could care about a write to these entities.
-    ///
-    /// Lets the store skip taking the connection lock at all in the common case of a write nobody
-    /// is watching.
-    pub(super) fn any_watching(
-        &self,
-        namespace: &str,
-        touched_entities: &BTreeSet<String>,
-    ) -> Result<bool, DataError> {
-        Ok(self
-            .lock()?
-            .0
-            .iter()
-            .any(|w| w.namespace == namespace && touched_entities.contains(&w.entity)))
+    pub(super) fn drop_for_plugin(&mut self, plugin_id: PluginId) {
+        self.watches.retain(|w| w.plugin_id != plugin_id);
     }
 
     /// Re-run every watch a write to these entities could have affected, and report the ones whose
@@ -123,14 +96,12 @@ impl WatchRegistry {
     /// Comparing a digest rather than reporting unconditionally is what makes an idempotent write
     /// silent — a plugin that re-puts the same row does not wake every watcher.
     pub(super) fn refresh(
-        &self,
+        &mut self,
         affected: Option<(&str, &BTreeSet<String>)>,
         mut fetch: impl FnMut(&str, &FetchRequest) -> Result<DataRows, DataError>,
-    ) -> Result<Vec<WatchChange>, DataError> {
-        let mut guard = self.lock()?;
-        let (watches, _) = &mut *guard;
+    ) -> Vec<WatchChange> {
         let mut changes = Vec::new();
-        for watch in watches.iter_mut() {
+        for watch in &mut self.watches {
             if affected.is_some_and(|(namespace, entities)| {
                 watch.namespace != namespace || !entities.contains(&watch.entity)
             }) {
@@ -153,12 +124,12 @@ impl WatchRegistry {
                 rows,
             });
         }
-        Ok(changes)
+        changes
     }
 
     /// How many watches are registered.
     pub(super) fn count(&self) -> usize {
-        self.watches.lock().map(|guard| guard.0.len()).unwrap_or(0)
+        self.watches.len()
     }
 }
 

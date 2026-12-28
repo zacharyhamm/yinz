@@ -1,5 +1,23 @@
 use super::*;
 
+#[test]
+fn palette_indices_and_rgb_channels_reject_values_outside_a_byte() {
+    for raw in [
+        "-1", "256", "256 0 0", "0 -1 0", "0 0 256", "1 2 true", "1 2", "1 2 3 4",
+    ] {
+        let doc: KdlDocument = format!("fg {raw}").parse().unwrap();
+        assert!(palette_color_from_kdl("fg", &doc).is_err(), "{raw}");
+    }
+    for (raw, expected) in [
+        ("0", PaletteColor::EightBit(0)),
+        ("255", PaletteColor::EightBit(255)),
+        ("255 0 255", PaletteColor::Rgb((255, 0, 255))),
+    ] {
+        let doc: KdlDocument = format!("fg {raw}").parse().unwrap();
+        assert_eq!(palette_color_from_kdl("fg", &doc).unwrap(), expected);
+    }
+}
+
 /// A `#…` color whose body is not clean ASCII hex — a multi-byte char, or the
 /// wrong number of digits — must reach the `ConfigError` the parser already
 /// models, never a panic. The length gate used to be on bytes while the parse
@@ -16,6 +34,23 @@ fn a_malformed_hex_color_is_a_config_error_not_a_panic() {
             "expected {bad:?} to be rejected as a config error, got {result:?}"
         );
     }
+}
+
+#[test]
+fn a_theme_parse_error_names_the_file_and_retains_its_source() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("broken theme.kdl");
+    let text = "themes {\n  ocean {\n    fg \"#ggg\"\n  }\n}\n";
+    std::fs::write(&path, text).unwrap();
+    let Err(ConfigError::KdlError(error)) = Themes::from_path(path.clone()) else {
+        panic!("expected a theme diagnostic");
+    };
+    let source = error
+        .src
+        .expect("the renderer needs the source for the span");
+    assert_eq!(source.name(), path.to_string_lossy());
+    assert_eq!(source.inner(), text);
+    assert!(error.offset.is_some());
 }
 
 #[test]

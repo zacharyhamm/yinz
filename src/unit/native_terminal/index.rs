@@ -36,13 +36,19 @@ pub(super) fn inventory(fixture: &NativeFixture) -> Vec<String> {
 
 /// The default list's order, with every listed server responding.
 fn index_order(fixture: &NativeFixture) -> Vec<String> {
-    with_every_server_responding(wait_deadline(), || {
+    complete_index_order(|| {
         let output = fixture
             .command()
             .args(["list-sessions", "--no-formatting"])
             .output()
             .unwrap();
-        let listing = String::from_utf8(output.stdout).unwrap();
+        String::from_utf8(output.stdout).unwrap()
+    })
+}
+
+fn complete_index_order(mut list: impl FnMut() -> String) -> Vec<String> {
+    with_every_server_responding(wait_deadline(), || {
+        let listing = list();
         if listing.contains("(UNRESPONSIVE") {
             return Err(listing);
         }
@@ -51,6 +57,20 @@ fn index_order(fixture: &NativeFixture) -> Vec<String> {
             .map(|line| line.split(" [Created ").next().unwrap().to_owned())
             .collect())
     })
+}
+
+#[test]
+fn a_partial_listing_cannot_move_a_session_to_a_different_index() {
+    use yinz_cli::sessions::{format_session_line, SessionListing};
+
+    let row = |name, status| format_session_line(name, Duration::ZERO, status, false, false);
+    let a = row("alpha", SessionListing::Running);
+    let b = row("beta", SessionListing::Running);
+    let missing = row("alpha", SessionListing::Unresponsive);
+    // A missed server appears at the end of the listing with no index.
+    let mut scans = [format!("{b}\n{missing}"), format!("{a}\n{b}")].into_iter();
+    let names = complete_index_order(|| scans.next().expect("retried a complete listing"));
+    assert_eq!(names, ["alpha", "beta"]);
 }
 
 fn wait_for_clock(time: SystemTime) {

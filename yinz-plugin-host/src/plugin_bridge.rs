@@ -957,7 +957,7 @@ impl PluginBridge {
         if let Some(cached) = self.cached_events_for_pending_plugins.get_mut(&plugin_id) {
             cached.extend(messages);
         } else {
-            self.plugin_executor.execute_for_plugin_tagged(
+            self.plugin_executor.post_if_registered(
                 plugin_id,
                 batch_label,
                 batch_has_input,
@@ -1063,7 +1063,7 @@ impl PluginBridge {
     /// A pane-tab key may hand focus to the host. Finish that plugin event before the
     /// client's router sends its next key, so native input cannot overtake queued input.
     pub fn input_barrier(&self, plugin_id: PluginId, completion: yinz_bus::route::NotificationEnd) {
-        self.plugin_executor.execute_for_plugin_tagged(
+        self.plugin_executor.post_if_registered(
             plugin_id,
             "input_completion",
             true,
@@ -1198,7 +1198,7 @@ impl PluginBridge {
             let (batch_label, batch_has_input) =
                 summarize_batch_for_stats(events.iter().map(|(_, event, _)| event));
             // Execute directly on pinned thread (no async I/O needed for event processing)
-            plugin_executor.execute_for_plugin_tagged(*plugin_id, batch_label, batch_has_input, {
+            plugin_executor.post_if_registered(*plugin_id, batch_label, batch_has_input, {
                 let plugin_id = *plugin_id;
                 let running_plugin = running_plugin.clone();
                 let _s = shutdown_sender.clone();
@@ -1296,7 +1296,7 @@ impl PluginBridge {
         generation: Option<u64>,
     ) -> Result<()> {
         let structured_pick = self.picks.contains_key(&plugin_id);
-        self.plugin_executor.execute_for_plugin_tagged(
+        self.plugin_executor.post_if_registered(
             plugin_id,
             "change_host_dir",
             false,
@@ -1405,7 +1405,7 @@ impl PluginBridge {
         else {
             return;
         };
-        self.plugin_executor.execute_for_plugin_tagged(
+        self.plugin_executor.post_if_registered(
             id,
             "compact_attachment",
             false,
@@ -1568,8 +1568,7 @@ impl PluginBridge {
         let existing = self.tooltips.iter().find_map(|(id, (owner, other))| {
             (*owner == actor
                 && !self.closing_tooltips.contains(id)
-                && other.configuration.without_caller_context()
-                    == run.configuration.without_caller_context())
+                && other.configuration.same_settings(&run.configuration))
             .then_some(*id)
         });
         let toggle = message.message_name == "toggle_persisted_tooltip";
@@ -2161,7 +2160,7 @@ impl PluginBridge {
     ) {
         let (keybinds, default_mode) = self.keybinds_and_mode_of(new_owner);
         let keybinds = keybinds.clone();
-        self.plugin_executor.execute_for_plugin_tagged(
+        self.plugin_executor.post_if_registered(
             plugin_id,
             "client_rekey",
             false,
@@ -2208,7 +2207,7 @@ impl PluginBridge {
         );
     }
     pub fn plugin_dispose(&self, plugin_id: PluginId, generation: u64) {
-        self.plugin_executor.execute_for_plugin_tagged(
+        self.plugin_executor.post_if_registered(
             plugin_id,
             "plugin_dispose",
             false,
@@ -2381,7 +2380,7 @@ impl PluginBridge {
         shutdown: Sender<()>,
     ) {
         let plugin_id = delivery.owner.plugin_id;
-        self.plugin_executor.execute_for_plugin_tagged(
+        self.plugin_executor.post_if_registered(
             plugin_id,
             "plugin_palette",
             false,
@@ -2466,7 +2465,7 @@ impl PluginBridge {
     }
 
     pub fn plugin_tick(&self, plugin_id: PluginId, generation: u64, shutdown: Sender<()>) {
-        self.plugin_executor.execute_for_plugin_tagged(
+        self.plugin_executor.post_if_registered(
             plugin_id,
             "plugin_tick",
             false,
@@ -2831,7 +2830,7 @@ impl PluginBridge {
         };
         for (plugin_id, owner, running_plugin, _) in plugins_to_reconfigure {
             self.plugin_executor
-                .execute_for_plugin_tagged(plugin_id, "reconfigure", false, {
+                .post_if_registered(plugin_id, "reconfigure", false, {
                     let configuration = self.plugin_configuration(owner);
                     move |senders, _plugin_map, _connected_clients| {
                         if client_id != ClientId::NONE
@@ -3018,7 +3017,7 @@ impl PluginBridge {
                 vec![owner]
             };
             let guard = shutdown.clone();
-            self.plugin_executor.execute_for_plugin_tagged(
+            self.plugin_executor.post_if_registered(
                 plugin_id,
                 "cached_events",
                 false,
@@ -3146,13 +3145,12 @@ impl PluginBridge {
     }
     pub(crate) fn plugin_id_of_loading_plugin(&self, run: &RunPlugin) -> Option<PluginId> {
         let location = self.normalize_plugin(run.clone()).location;
-        let wanted = run.configuration.without_caller_context();
         self.loading_plugins
             .iter()
             .find_map(|(plugin_id, run_plugin)| {
                 if !self.tooltips.contains_key(plugin_id)
                     && self.normalize_plugin(run_plugin.clone()).location == location
-                    && run_plugin.configuration.without_caller_context() == wanted
+                    && run_plugin.configuration.same_settings(&run.configuration)
                 {
                     Some(*plugin_id)
                 } else {
@@ -4407,10 +4405,9 @@ fn instances_of<'a>(
     at_this_location: &'a HashMap<PluginUserConfiguration, Vec<(PluginId, ClientId)>>,
     plugin_configuration: &PluginUserConfiguration,
 ) -> &'a [(PluginId, ClientId)] {
-    let wanted = plugin_configuration.without_caller_context();
     at_this_location
         .iter()
-        .find(|(configuration, _)| configuration.without_caller_context() == wanted)
+        .find(|(configuration, _)| configuration.same_settings(plugin_configuration))
         .map(|(_, instances)| instances.as_slice())
         .unwrap_or_default()
 }

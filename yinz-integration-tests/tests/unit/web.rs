@@ -6,7 +6,7 @@ use std::{
     time::Duration,
 };
 use yinz_integration_tests::{claim_first_terminal_and_wait_for_prompt, TestRunner, TERMINAL_SIZE};
-use yinz_test_support::{default_timeout, Watched};
+use yinz_test_support::{deadlines, default_timeout, Watched};
 use yinz_types::{input::actions::Action, internal_ids::TerminalId};
 use yinz_web::{auth::password, listener_file::ListenerRecord};
 use zeroize::Zeroizing;
@@ -342,10 +342,7 @@ fn web_plugin_operation(
     operation: yinz_types::cli::PluginOperation,
 ) {
     let response = yinz_client::store_client::plugin_request(
-        &yinz_client::session_target::SessionTarget::local(
-            &yinz_integration_tests::test_env::paths(),
-            &session.session_name().into(),
-        ),
+        &session.session_target(),
         yinz_types::cli::PluginRequest {
             operation,
             target: Some(source.display().to_string()),
@@ -2622,11 +2619,11 @@ fn run_browser_checks(
     // SIGTERM lets it close Firefox before exiting. The nextest override for this test in
     // .config/nextest.toml must stay above this deadline plus the SIGTERM grace.
     let output = finished
-        .recv_timeout(Duration::from_secs(2100))
+        .recv_timeout(deadlines::BROWSER)
         .unwrap_or_else(|_| {
             let _ = nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGTERM);
             finished
-                .recv_timeout(Duration::from_secs(30))
+                .recv_timeout(deadlines::BROWSER_SHUTDOWN)
                 .expect("browser checks ignored SIGTERM")
         })
         .expect("browser checks output");
@@ -3024,10 +3021,7 @@ fn start_section_plugin(session: &yinz_integration_tests::TestSession, url: &str
         run.configuration.insert(key.clone(), value.clone());
     }
     yinz_client::store_client::plugin_request(
-        &yinz_client::session_target::SessionTarget::local(
-            &yinz_integration_tests::test_env::paths(),
-            &session.session_name().into(),
-        ),
+        &session.session_target(),
         yinz_types::cli::PluginRequest {
             operation: yinz_types::cli::PluginOperation::Start,
             target: Some(url.into()),
@@ -3453,10 +3447,7 @@ fn web_startup_recovery_preserves_existing_bearer_and_push_subscription() {
     let healthy = break_site(&entry, "unpublishable");
     // Explicit reload induces the failure, after creating the sign-in. It does not repair it.
     yinz_client::store_client::plugin_request(
-        &yinz_client::session_target::SessionTarget::local(
-            &yinz_integration_tests::test_env::paths(),
-            &session.session_name().into(),
-        ),
+        &session.session_target(),
         PluginRequest {
             operation: PluginOperation::Reload,
             target: Some(format!("plugin_{}", ready.target.unwrap())),
@@ -3501,10 +3492,7 @@ fn configured_operation(
     target: &str,
 ) {
     yinz_client::store_client::plugin_request(
-        &yinz_client::session_target::SessionTarget::local(
-            &yinz_integration_tests::test_env::paths(),
-            &session.session_name().into(),
-        ),
+        &session.session_target(),
         yinz_types::cli::PluginRequest {
             operation,
             target: Some(target.into()),
@@ -3898,10 +3886,7 @@ fn legacy_scheme_web_url_refusal() {
     }
     assert!(!log.contains("unexpected web execution"));
     let running = yinz_client::store_client::plugin_request(
-        &yinz_client::session_target::SessionTarget::local(
-            &yinz_integration_tests::test_env::paths(),
-            &session.session_name().into(),
-        ),
+        &session.session_target(),
         yinz_types::cli::PluginRequest {
             operation: yinz_types::cli::PluginOperation::List,
             target: None,

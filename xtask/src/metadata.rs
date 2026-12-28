@@ -14,6 +14,48 @@ pub fn get_cargo_metadata(sh: &Shell) -> anyhow::Result<Value> {
     serde_json::from_str(&metadata_json).context("Failed to parse cargo metadata JSON")
 }
 
+/// A workspace build unifies dependencies and can supply features that a
+/// library forgot to request. Check its normal build before its tests, examples
+/// and benches: dev-dependencies can hide the same mistake within one package.
+pub fn check_packages(sh: &Shell) -> anyhow::Result<()> {
+    let _pd = sh.push_dir(crate::project_root());
+    let cargo = crate::cargo()?;
+    // The standalone plugin has its own lockfile. Keep the normal build
+    // independent of test-support and exercise each optional API on its own.
+    let manifest = "yinz-plugin-sdk/src/unit/consumer/Cargo.toml";
+    cmd!(
+        sh,
+        "{cargo} check --locked --manifest-path {manifest} --bins"
+    )
+    .run()
+    .context("check the standalone SDK consumer without dev-dependencies")?;
+    cmd!(
+        sh,
+        "{cargo} check --locked --manifest-path {manifest} --all-targets"
+    )
+    .run()
+    .context("check the SDK consumer's default examples and tests")?;
+    for feature in ["ui", "markdown"] {
+        cmd!(sh, "{cargo} check --locked --manifest-path {manifest} --no-default-features --features {feature} --example {feature}")
+            .run()
+            .with_context(|| format!("check the standalone {feature} example"))?;
+    }
+
+    let metadata = get_cargo_metadata(sh)?;
+    let packages = workspace_packages(&metadata)?;
+    anyhow::ensure!(!packages.is_empty(), "Cargo listed no workspace packages");
+    for package in packages {
+        let name = package["name"].as_str().context("Missing package name")?;
+        cmd!(sh, "{cargo} check --locked -p {name}")
+            .run()
+            .with_context(|| format!("check {name} with only its own default features"))?;
+        cmd!(sh, "{cargo} check --locked -p {name} --all-targets")
+            .run()
+            .with_context(|| format!("check {name}'s development targets in isolation"))?;
+    }
+    Ok(())
+}
+
 /// Check declared workspace dependencies and the resolved graphs for plugin consumers.
 pub fn check_dependency_boundaries(sh: &Shell, workspace: &Path) -> anyhow::Result<()> {
     let _pd = sh.push_dir(workspace);
@@ -256,6 +298,7 @@ const LIBRARY_DEPENDENCIES: &[(&str, &[&str])] = &[
             "yinz-host-protocol",
             "yinz-runtime",
             "yinz-terminal-graphics",
+            "yinz-test-support",
         ],
     ),
     ("yinz-process-api", &["yinz-types"]),
@@ -276,7 +319,6 @@ const LIBRARY_DEPENDENCIES: &[(&str, &[&str])] = &[
             "yinz-types",
             "yinz-runtime",
             "yinz-agent-runtime",
-            "yinz-session",
             "yinz-process",
             "yinz-test-support",
         ],
@@ -472,6 +514,7 @@ const LIBRARY_DEPENDENCIES: &[(&str, &[&str])] = &[
 /// Plugin host tests wrap failure toasts with the screen’s notification renderer.
 const DEV_ONLY_DEPENDENCIES: &[(&str, &[&str])] = &[
     ("yinz-runtime", &["yinz-test-support"]),
+    ("yinz-terminal", &["yinz-test-support"]),
     ("yinz-builtins", &["yinz-test-support"]),
     (
         "yinz-plugin-host",
@@ -533,7 +576,9 @@ const ROOT_ONLY_DEV_EXCEPTIONS: &[(&str, &str)] = &[
 /// Features that exist only for other crates' tests. Enabled from a normal or build dependency,
 /// one is compiled into everything that links the crate, the release binary included, and every
 /// build has it on, so a `cfg(any(test, feature = "test-support"))` gate excludes nothing.
-const TEST_ONLY_FEATURES: &[&str] = &["test-support", "runner-tests"];
+pub(super) fn is_test_feature(feature: &str) -> bool {
+    matches!(feature, "test-support" | "runner-tests") || feature.ends_with("-test-support")
+}
 
 /// Crates that must build no guest-language engine and nothing that links one.
 /// `yinz-config` provides the manifest validator to consumers without pulling in an engine.
@@ -561,14 +606,14 @@ const ENGINES: &[&str] = &[
     "yinz-terminal",
 ];
 
-fn validate_dependency_boundaries(metadata: &Value) -> anyhow::Result<()> {
+fn workspace_packages(metadata: &Value) -> anyhow::Result<Vec<&Value>> {
     let packages = metadata["packages"]
         .as_array()
         .context("Missing packages in Cargo metadata")?;
     let members = metadata["workspace_members"]
         .as_array()
         .context("Missing workspace members in Cargo metadata")?;
-    let workspace: Vec<_> = packages
+    Ok(packages
         .iter()
         .filter(|p| members.contains(&p["id"]))
         // Cargo can include vendored path dependencies as implicit members.
@@ -584,7 +629,11 @@ fn validate_dependency_boundaries(metadata: &Value) -> anyhow::Result<()> {
                 });
             !vendored
         })
-        .collect();
+        .collect())
+}
+
+fn validate_dependency_boundaries(metadata: &Value) -> anyhow::Result<()> {
+    let workspace = workspace_packages(metadata)?;
     for package in workspace.iter().filter(|p| p["name"] != COMPOSITION_ROOT) {
         for dependency in package["dependencies"]
             .as_array()
@@ -594,6 +643,13 @@ fn validate_dependency_boundaries(metadata: &Value) -> anyhow::Result<()> {
                 .as_str()
                 .context("Missing dependency name")?;
             let name = package["name"].as_str().context("Missing package name")?;
+            // Keep the scalar reference encoder out of multi-megabyte image transfers.
+            if name == "yinz-terminal-graphics" && target == "base64" && dependency["kind"] != "dev"
+            {
+                anyhow::bail!(
+                    "use base64-simd for graphics payloads and keep base64 in dev-dependencies"
+                );
+            }
             let excepted =
                 dependency["kind"] == "dev" && ROOT_ONLY_DEV_EXCEPTIONS.contains(&(name, target));
             if ROOT_ONLY_DEPENDENCIES.contains(&target) && !excepted {
@@ -610,13 +666,22 @@ fn validate_dependency_boundaries(metadata: &Value) -> anyhow::Result<()> {
             .as_array()
             .context("Missing dependencies in Cargo metadata")?
         {
+            let features = dependency["features"].as_array().into_iter().flatten();
+            // The binary's vendored_curl feature can mask a system OpenSSL
+            // dependency when this package is built by itself.
+            if dependency["name"] == "isahc" {
+                anyhow::ensure!(
+                    features.clone().any(|f| f == "static-ssl"),
+                    "{} needs isahc's static-ssl feature for standalone builds",
+                    package["name"].as_str().context("Missing package name")?
+                );
+            }
             if dependency["kind"] == "dev" {
                 continue;
             }
-            let features = dependency["features"].as_array().into_iter().flatten();
             if let Some(feature) = features
                 .filter_map(Value::as_str)
-                .find(|feature| TEST_ONLY_FEATURES.contains(feature))
+                .find(|feature| is_test_feature(feature))
             {
                 anyhow::bail!(
                     "{} may enable {}'s {feature} feature only from a dev-dependency (kind: {}, target: {})",

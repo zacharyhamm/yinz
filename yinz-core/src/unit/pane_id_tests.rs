@@ -40,3 +40,13 @@ fn pane_ids_preserve_json_display_and_parsing() {
         assert!(serde_json::from_str::<PaneId>(invalid).is_err());
     }
 }
+
+#[test]
+fn plugin_and_terminal_ids_are_distinct_in_ordered_and_hashed_collections() {
+    use std::collections::{BTreeSet, HashSet};
+    let terminal = PaneId::Terminal(TerminalId::new(7));
+    let plugin = PaneId::Plugin(PluginId::new(7));
+    let panes = [terminal, plugin, terminal];
+    assert_eq!(BTreeSet::from(panes).len(), 2);
+    assert_eq!(HashSet::from(panes).len(), 2);
+}

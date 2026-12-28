@@ -1,25 +1,24 @@
+use crate::args::{CliArgs, Command};
 use clap::{Args, CommandFactory};
 use clap_complete::Shell;
 use log::info;
 use serde::{Deserialize, Serialize};
 use std::{
-    fmt::Write as FmtWrite,
     fs,
     io::Write,
     path::{Path, PathBuf},
     process,
 };
 use yinz_config::assets::*;
+use yinz_config::config::{Config, ConfigError};
+use yinz_config::consts::FEATURES;
+use yinz_runtime::consts::VERSION;
+use yinz_runtime::errors::prelude::*;
+use yinz_runtime::home::*;
 use yinz_runtime::logging::startup_stage;
-#[allow(unused_imports)]
-use {
-    crate::args::CliArgs, crate::args::Command, yinz_config::config::Config,
-    yinz_config::config::ConfigError, yinz_config::consts::FEATURES,
-    yinz_config::consts::YINZ_DEFAULT_THEMES, yinz_runtime::consts::VERSION,
-    yinz_runtime::errors::prelude::*, yinz_runtime::home::*, yinz_runtime::ConfigSearch,
-    yinz_runtime::RuntimePaths, yinz_types::data::LayoutInfo, yinz_types::input::layout::Layout,
-    yinz_types::input::options::Options,
-};
+use yinz_runtime::{ConfigSearch, RuntimePaths};
+use yinz_types::data::LayoutInfo;
+use yinz_types::input::options::Options;
 
 const CONFIG_NAME: &str = "config.kdl";
 static ARROW_SEPARATOR: &str = "";
@@ -110,6 +109,17 @@ pub fn dump_specified_swap_layout(swap_layout: &str) -> std::io::Result<()> {
     }
 }
 
+/// Shells for which Yinz ships completions. Clap uses the same list for
+/// validation, help and completion of the shell argument itself.
+#[derive(Debug, Clone, Copy, clap::ValueEnum, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CompletionShell {
+    Bash,
+    Elvish,
+    Fish,
+    Zsh,
+}
+
 #[derive(Debug, Default, Clone, Args, Serialize, Deserialize)]
 pub struct Setup {
     /// Dump the default configuration file to stdout
@@ -135,8 +145,8 @@ pub struct Setup {
     pub dump_swap_layout: Option<String>,
 
     /// Generates completion for the specified shell
-    #[clap(long, value_name = "SHELL", value_parser)]
-    pub generate_completion: Option<String>,
+    #[clap(long, value_name = "SHELL", value_enum, ignore_case = true)]
+    pub generate_completion: Option<CompletionShell>,
 
     /// Generates auto-start script for the specified shell
     #[clap(long, value_name = "SHELL", value_parser)]
@@ -153,11 +163,10 @@ fn load_config_with(
     load: impl FnOnce(Option<&Path>, Option<&Path>, bool, &ConfigSearch) -> Result<Config, ConfigError>,
     search: &ConfigSearch,
 ) -> Result<Config, ConfigError> {
-    let clean = matches!(&args.command, Some(Command::Setup(setup)) if setup.clean);
     load(
         args.config.as_deref(),
         args.config_dir.as_deref(),
-        clean,
+        args.is_setup_clean(),
         search,
     )
 }
@@ -354,8 +363,8 @@ impl Setup {
             std::process::exit(0);
         }
 
-        if let Some(shell) = &self.generate_completion {
-            Self::generate_completion(shell);
+        if let Some(shell) = self.generate_completion {
+            Self::generate_completion(shell).context("generate shell completions")?;
             std::process::exit(0);
         }
 
@@ -422,45 +431,44 @@ impl Setup {
         let config_file =
             Config::config_file_path(opts.config.as_deref(), opts.config_dir.as_deref(), search);
 
-        let mut message = String::new();
+        let mut message = Vec::new();
 
-        writeln!(&mut message, "[Version]: {:?}", VERSION).unwrap();
+        writeln!(message, "[Version]: {:?}", VERSION)?;
         if let Some(config_dir) = config_dir {
-            writeln!(&mut message, "[CONFIG DIR]: \"{}\"", config_dir.display()).unwrap();
+            writeln!(message, "[CONFIG DIR]: \"{}\"", config_dir.display())?;
         } else {
-            message.push_str("[CONFIG DIR]: Not Found\n");
+            writeln!(message, "[CONFIG DIR]: Not Found")?;
             let mut default_config_dirs = search
                 .default_config_dirs()
                 .iter()
                 .filter_map(|p| p.clone())
                 .collect::<Vec<PathBuf>>();
             default_config_dirs.dedup();
-            message.push_str(
-                " On your system yinz looks in the following config directories by default:\n",
-            );
+            writeln!(
+                message,
+                " On your system yinz looks in the following config directories by default:"
+            )?;
             for dir in default_config_dirs {
-                writeln!(&mut message, " \"{}\"", dir.display()).unwrap();
+                writeln!(message, " \"{}\"", dir.display())?;
             }
         }
         if let Some(config_file) = config_file {
             writeln!(
-                &mut message,
+                message,
                 "[LOOKING FOR CONFIG FILE FROM]: \"{}\"",
                 config_file.display()
-            )
-            .unwrap();
+            )?;
             // Check the file as the session loads it: layouts its actions name resolve
             // against the session's layout dir.
             let session_layout_dir =
                 yinz_config::config::session_layout_dir(opts.config_dir.as_deref(), search);
             match Config::from_path_in(&config_file, None, session_layout_dir.as_deref()) {
-                Ok(_) => message.push_str("[CONFIG FILE]: Well defined.\n"),
+                Ok(_) => writeln!(message, "[CONFIG FILE]: Well defined.")?,
                 Err(e) => writeln!(
-                    &mut message,
+                    message,
                     "[CONFIG ERROR]: {}. \n By default, yinz loads default configuration",
                     e
-                )
-                .unwrap(),
+                )?,
             }
             // Earlier versions created the home directory by themselves, which hid this one.
             if opts.config.is_none()
@@ -471,101 +479,108 @@ impl Setup {
                     .filter(|ignored| ignored.exists() && !same_file(ignored, &config_file))
             {
                 writeln!(
-                    &mut message,
+                    message,
                     "[IGNORED CONFIG FILE]: \"{}\"\n The directory of the file above comes first. Keep your configuration in one of the two, or pass --config-dir.",
                     ignored.display()
-                )
-                .unwrap();
+                )?;
             }
         } else {
-            message.push_str("[CONFIG FILE]: Not Found\n");
+            writeln!(message, "[CONFIG FILE]: Not Found")?;
             writeln!(
-                &mut message,
+                message,
                 " By default yinz looks for [{}], in the configuration directory",
                 CONFIG_NAME,
-            )
-            .unwrap();
+            )?;
         }
         for file in &config.skipped_themes {
-            writeln!(&mut message, "[THEME ERROR]: {}", file.message).unwrap();
+            writeln!(message, "[THEME ERROR]: {}", file.message)?;
         }
         let session_layout_dir =
             yinz_config::config::session_layout_dir(opts.config_dir.as_deref(), search);
         for problem in config.layout_problems(session_layout_dir.as_deref()) {
-            writeln!(&mut message, "[LAYOUT ERROR]: {problem}").unwrap();
+            writeln!(message, "[LAYOUT ERROR]: {problem}")?;
         }
-        writeln!(&mut message, "[CACHE DIR]: {}", paths.cache_dir().display()).unwrap();
-        writeln!(&mut message, "[DATA DIR]: \"{}\"", data_dir.display()).unwrap();
-        message.push_str("[BUILTIN PLUGINS]: Rust SDK builtins\n");
+        writeln!(message, "[CACHE DIR]: {}", paths.cache_dir().display())?;
+        writeln!(message, "[DATA DIR]: \"{}\"", data_dir.display())?;
+        writeln!(message, "[BUILTIN PLUGINS]: Rust SDK builtins")?;
         if let Some(layout_dir) = layout_dir {
-            writeln!(&mut message, "[LAYOUT DIR]: \"{}\"", layout_dir.display()).unwrap();
+            writeln!(message, "[LAYOUT DIR]: \"{}\"", layout_dir.display())?;
         } else {
-            message.push_str("[LAYOUT DIR]: Not Found\n");
+            writeln!(message, "[LAYOUT DIR]: Not Found")?;
         }
         // Reported whether or not it exists, as the layout dir is: the path is the useful
         // answer, and nothing creates this folder until something writes a plugin into it.
         if let Some(user_plugin_dir) = user_plugin_dir {
             writeln!(
-                &mut message,
+                message,
                 "[USER PLUGIN DIR]: \"{}\"",
                 user_plugin_dir.display()
-            )
-            .unwrap();
+            )?;
         } else {
-            message.push_str("[USER PLUGIN DIR]: Not Found\n");
+            writeln!(message, "[USER PLUGIN DIR]: Not Found")?;
         }
         writeln!(
-            &mut message,
+            message,
             "[SYSTEM DATA DIR]: \"{}\"",
             system_data_dir.display()
-        )
-        .unwrap();
+        )?;
 
-        writeln!(&mut message, "[ARROW SEPARATOR]: {}", ARROW_SEPARATOR).unwrap();
-        message.push_str(" Is the [ARROW_SEPARATOR] displayed correctly?\n");
-        message.push_str(" If not you may want to either start yinz with a compatible mode: 'yinz options --simplified-ui true'\n");
-        message.push_str(" Or use a font that includes this glyph, such as a Nerd Font.\n");
-        message.push_str("[MOUSE INTERACTION]: \n");
-        message.push_str(" Can be temporarily disabled through pressing the [SHIFT] key.\n");
-        message.push_str(" If that doesn't fix any issues consider to disable the mouse handling of yinz: 'yinz options --disable-mouse-mode'\n");
+        writeln!(message, "[ARROW SEPARATOR]: {}", ARROW_SEPARATOR)?;
+        writeln!(message, " Is the [ARROW_SEPARATOR] displayed correctly?")?;
+        writeln!(message, " If not you may want to either start yinz with a compatible mode: 'yinz options --simplified-ui true'")?;
+        writeln!(
+            message,
+            " Or use a font that includes this glyph, such as a Nerd Font."
+        )?;
+        writeln!(message, "[MOUSE INTERACTION]: ")?;
+        writeln!(
+            message,
+            " Can be temporarily disabled through pressing the [SHIFT] key."
+        )?;
+        writeln!(message, " If that doesn't fix any issues consider to disable the mouse handling of yinz: 'yinz options --disable-mouse-mode'")?;
 
         let default_editor = std::env::var("EDITOR")
             .or_else(|_| std::env::var("VISUAL"))
             .unwrap_or_else(|_| String::from("Not set, checked $EDITOR and $VISUAL"));
-        writeln!(&mut message, "[DEFAULT EDITOR]: {}", default_editor).unwrap();
-        writeln!(&mut message, "[FEATURES]: {:?}", FEATURES).unwrap();
+        writeln!(message, "[DEFAULT EDITOR]: {}", default_editor)?;
+        writeln!(message, "[FEATURES]: {:?}", FEATURES)?;
 
-        std::io::stdout().write_all(message.as_bytes())?;
+        std::io::stdout().write_all(&message)?;
 
         Ok(())
     }
-    fn generate_completion(shell: &str) {
-        let shell = match shell.to_lowercase().as_str() {
-            "bash" => Shell::Bash,
-            "elvish" => Shell::Elvish,
-            "fish" => Shell::Fish,
-            "zsh" => Shell::Zsh,
-            _ => {
-                eprintln!("Unsupported shell: {}", shell);
-                std::process::exit(1);
-            },
+    fn generate_completion(shell: CompletionShell) -> std::io::Result<()> {
+        let (generator, extra) = match shell {
+            CompletionShell::Bash => (Shell::Bash, BASH_EXTRA_COMPLETION),
+            CompletionShell::Elvish => (Shell::Elvish, &[][..]),
+            CompletionShell::Fish => (Shell::Fish, FISH_EXTRA_COMPLETION),
+            CompletionShell::Zsh => (Shell::Zsh, ZSH_EXTRA_COMPLETION),
         };
         let mut out = std::io::stdout();
-        clap_complete::generate(shell, &mut CliArgs::command(), "yinz", &mut out);
-        // add shell dependent extra completion
-        match shell {
-            Shell::Bash => {
-                let _ = out.write_all(BASH_EXTRA_COMPLETION);
-            },
-            Shell::Elvish => {},
-            Shell::Fish => {
-                let _ = out.write_all(FISH_EXTRA_COMPLETION);
-            },
-            Shell::Zsh => {
-                let _ = out.write_all(ZSH_EXTRA_COMPLETION);
-            },
-            _ => {},
-        };
+        let mut command = CliArgs::command();
+        clap_complete::generate(generator, &mut command, "yinz", &mut out);
+        out.write_all(extra)?;
+        if matches!(shell, CompletionShell::Fish) {
+            let commands = Self::session_commands(&command).join(" ");
+            writeln!(
+                out,
+                r#"complete -c yinz -n "__fish_seen_subcommand_from {commands}" -f -a "(__yinz_complete_sessions)" -d Session"#
+            )?;
+        }
+        Ok(())
+    }
+
+    fn session_commands(command: &clap::Command) -> Vec<&str> {
+        command
+            .get_subcommands()
+            .filter(|cmd| !cmd.is_hide_set())
+            .filter(|cmd| {
+                cmd.get_positionals().next().is_some_and(|arg| {
+                    matches!(arg.get_id().as_str(), "session_name" | "target_session")
+                })
+            })
+            .flat_map(clap::Command::get_name_and_visible_aliases)
+            .collect()
     }
 
     fn generate_auto_start(shell: &str) {

@@ -16,10 +16,10 @@ use yinz_plugin_protocol::{
 };
 
 fn command(mode: &str) -> Command {
-    let mut cmd = Command::new(
-        std::env::var_os("YINZ_TEST_SDK_RUNNER")
-            .expect("set YINZ_TEST_BUILD_SDK_RUNNER=1 in cargo x test"),
-    );
+    let mut cmd =
+        Command::new(std::env::var_os("YINZ_TEST_SDK_RUNNER").expect(
+            "run `cargo x test -p yinz-plugin-protocol` to build and retain the SDK runner",
+        ));
     cmd.arg(mode);
     cmd
 }
@@ -66,7 +66,6 @@ fn status() -> Value {
 }
 
 #[test]
-#[ignore = "requires retained SDK runner"]
 fn sdk_v1_lifecycle_one_host_call() -> Result<()> {
     let mut p = start("normal")?;
     assert_eq!(p.call(load())?, success(3, Value::Unit, true));
@@ -114,7 +113,6 @@ fn sdk_v1_lifecycle_one_host_call() -> Result<()> {
     Ok(())
 }
 #[test]
-#[ignore = "requires retained SDK runner"]
 fn sdk_attachment_cleanup() -> Result<()> {
     let mut p = start("normal")?;
     let turn = |p: &mut Peer, op, a| p.turn(op, a, Entry::Enter, Group::Start);
@@ -182,7 +180,6 @@ fn output(p: &mut Peer) -> Result<Finished> {
     Ok(f)
 }
 #[test]
-#[ignore = "requires retained SDK runner"]
 fn sdk_stdout_stray_output() -> Result<()> {
     let mut p = start("stdout")?;
     let f = output(&mut p)?;
@@ -193,7 +190,6 @@ fn sdk_stdout_stray_output() -> Result<()> {
     Ok(())
 }
 #[test]
-#[ignore = "requires retained SDK runner"]
 fn sdk_panic_after_reply() -> Result<()> {
     let mut p = start("panic")?;
     let f = output(&mut p)?;
@@ -297,12 +293,10 @@ fn kill_waiting(interrupt: bool) -> Result<()> {
     Ok(())
 }
 #[test]
-#[ignore = "requires retained SDK runner"]
 fn sdk_deadline_kills_waiting_hook() -> Result<()> {
     kill_waiting(false)
 }
 #[test]
-#[ignore = "requires retained SDK runner"]
 fn sdk_interrupt_reaps_runner() -> Result<()> {
     kill_waiting(true)
 }
@@ -389,7 +383,6 @@ fn terminal(reader: &mut impl Read, s: &mut Session) -> Result<Finished> {
     Ok(f)
 }
 #[test]
-#[ignore = "requires retained SDK runner"]
 fn sdk_inherited_stdio_cleanup() -> Result<()> {
     let temp = tempfile::Builder::new().prefix("sdk").tempdir_in("/tmp")?;
     let path = temp.path().join("ready");
@@ -482,7 +475,6 @@ fn sdk_inherited_stdio_cleanup() -> Result<()> {
     exited(child.supervisor, end, true)
 }
 #[test]
-#[ignore = "requires retained SDK runner"]
 fn sdk_setup_and_bad_input() -> Result<()> {
     for mode in ["setup", "malformed", "surplus"] {
         let mut cmd = command(mode);
@@ -754,7 +746,6 @@ mod script {
 }
 
 #[test]
-#[ignore = "requires retained SDK runner"]
 fn sdk_deferred_delivery() -> Result<()> {
     use script::*;
     use yinz_types::data::EventType::RunCommandResult;
@@ -929,7 +920,6 @@ fn sdk_deferred_delivery() -> Result<()> {
 }
 
 #[test]
-#[ignore = "requires retained SDK runner"]
 fn sdk_retirement_releases_permission_wait() -> Result<()> {
     use script::*;
     use yinz_types::data::PluginCommand;
@@ -981,7 +971,6 @@ fn sdk_retirement_releases_permission_wait() -> Result<()> {
 }
 
 #[test]
-#[ignore = "requires retained SDK runner"]
 fn sdk_deferred_cleanup() -> Result<()> {
     use script::*;
     use yinz_types::data::EventType::{PickResult, RunCommandResult, Timer};

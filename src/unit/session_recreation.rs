@@ -15,6 +15,14 @@ use yinz_runtime::session_checkpoint::{write_checkpoint, SessionCheckpoint};
 const NAME: &str = "recreation";
 const MARKER: &str = "floating-plugin-marker";
 
+// A session can span several process launches. Cargo can replace the build
+// artifact between them, even during test discovery with different features.
+fn session_binary() -> PathBuf {
+    std::env::var_os("YINZ_TEST_WORKER_GENERATION")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_yinz")))
+}
+
 #[path = "agent_launch_transaction.rs"]
 mod agent_launch_transaction;
 
@@ -50,6 +58,76 @@ mod stalled_checkpoint;
 #[path = "settled_session.rs"]
 mod settled_session;
 
+fn has_terminal(panes: &[serde_json::Value]) -> bool {
+    panes.iter().any(|pane| pane["is_plugin"] == false)
+}
+
+/// The CLI has no notification for a change to this listing. Poll the server
+/// until one reply satisfies the entire predicate, keeping that exact reply.
+fn wait_for_listing(
+    what: &str,
+    mut list: impl FnMut() -> Option<serde_json::Value>,
+    ready: impl Fn(&[serde_json::Value]) -> bool,
+) -> Vec<serde_json::Value> {
+    let timeout = yinz_test_support::default_timeout();
+    let deadline = std::time::Instant::now() + timeout;
+    let mut last = None;
+    loop {
+        if let Some(reply) = list() {
+            match reply {
+                serde_json::Value::Array(panes) if ready(&panes) => return panes,
+                other => last = Some(other),
+            }
+        }
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        assert!(
+            !left.is_zero(),
+            "timed out after {timeout:?} waiting for {what}. Last reply: {last:#?}"
+        );
+        std::thread::park_timeout(left.min(Duration::from_millis(50)));
+    }
+}
+
+#[test]
+fn a_session_can_answer_before_it_has_a_terminal() {
+    use serde_json::json;
+    let mut replies = [
+        None,
+        Some(json!([])),
+        Some(json!([{"is_plugin": true}])),
+        Some(json!([{"is_plugin": false}])),
+    ]
+    .into_iter();
+    let panes = wait_for_listing("a terminal", || replies.next().unwrap(), has_terminal);
+    assert_eq!(panes, [json!({"is_plugin": false})]);
+}
+
+/// Shell markers and process logs have no in-process notification. The file can
+/// exist before its writer has finished the first line.
+fn wait_for_file_text(path: &std::path::Path, what: &str, ready: impl Fn(&str) -> bool) -> String {
+    let timeout = yinz_test_support::default_timeout();
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match fs::read_to_string(path) {
+            Ok(value) if ready(&value) => return value,
+            Ok(_) => {},
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidData
+                ) => {},
+            Err(error) => panic!("read {} while waiting for {what}: {error}", path.display()),
+        }
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        assert!(
+            !left.is_zero(),
+            "timed out after {timeout:?} waiting for {what} in {}",
+            path.display()
+        );
+        std::thread::park_timeout(left.min(Duration::from_millis(10)));
+    }
+}
+
 struct Session(real_fixture::RealFixture);
 impl Session {
     fn new() -> Self {
@@ -73,7 +151,12 @@ impl Session {
         session
     }
     fn command(&self) -> Command {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_yinz"));
+        self.command_for(&session_binary())
+    }
+    fn command_for(&self, binary: &std::path::Path) -> Command {
+        self.configure(Command::new(binary))
+    }
+    fn configure(&self, mut cmd: Command) -> Command {
         self.0.inherit(&mut cmd);
         cmd.env_clear()
             .env("PATH", std::env::var_os("PATH").unwrap_or_default());
@@ -125,7 +208,7 @@ impl Session {
                     && pane["is_floating"] == true
                     && pane.to_string().contains(MARKER)
             });
-            panes.iter().any(|pane| pane["is_plugin"] == false)
+            has_terminal(panes)
                 && if floating_plugin {
                     floating.is_some_and(|pane| self.plugin_running(&pane["id"]))
                 } else {
@@ -139,64 +222,26 @@ impl Session {
     fn wait_for_pane_list(
         &self,
         what: &str,
-        ready: impl Fn(&[serde_json::Value]) -> bool + Sync,
-    ) -> serde_json::Value {
+        ready: impl Fn(&[serde_json::Value]) -> bool,
+    ) -> Vec<serde_json::Value> {
         self.wait_for_pane_list_in(NAME, what, ready)
     }
     fn wait_for_pane_list_in(
         &self,
         name: &str,
         what: &str,
-        ready: impl Fn(&[serde_json::Value]) -> bool + Sync,
-    ) -> serde_json::Value {
-        let state = yinz_test_support::Watched::new((serde_json::Value::Null, false));
-        let timeout = Duration::from_secs(30);
-        std::thread::scope(|scope| {
-            let state = &state;
-            let ready = &ready;
-            scope.spawn(move || {
-                let deadline = std::time::Instant::now() + timeout;
-                while std::time::Instant::now() < deadline {
-                    if let Some(panes) = self.list_panes_in(name) {
-                        let complete = panes.as_array().is_some_and(|panes| ready(panes));
-                        *state.lock() = (panes, complete);
-                        if complete {
-                            return;
-                        }
-                    }
-                }
-            });
-            state.wait_until_described(
-                what,
-                timeout,
-                |(panes, complete)| complete.then(|| panes.clone()),
-                |(panes, _)| format!("last panes: {panes:#}"),
-            )
-        })
+        ready: impl Fn(&[serde_json::Value]) -> bool,
+    ) -> Vec<serde_json::Value> {
+        wait_for_listing(what, || self.list_panes_in(name), ready)
     }
     /// Poll the server's log until `ready` accepts it. For events that nothing outside the server
     /// can observe otherwise.
-    fn wait_for_log(&self, what: &str, ready: impl Fn(&str) -> bool + Sync) {
+    fn wait_for_log(&self, what: &str, ready: impl Fn(&str) -> bool) {
         let path = self.0.path().join(format!(
             "tmp/yinz-{}/yinz-log/yinz.log",
             nix::unistd::Uid::current()
         ));
-        let timeout = yinz_test_support::default_timeout();
-        let found = yinz_test_support::Watched::new(false);
-        std::thread::scope(|scope| {
-            let (found, ready) = (&found, &ready);
-            scope.spawn(move || {
-                let deadline = std::time::Instant::now() + timeout;
-                while std::time::Instant::now() < deadline {
-                    if ready(&fs::read_to_string(&path).unwrap()) {
-                        *found.lock() = true;
-                        return;
-                    }
-                    std::thread::park_timeout(Duration::from_millis(10));
-                }
-            });
-            found.wait_until(what, timeout, |found| found.then_some(()));
-        });
+        wait_for_file_text(&path, what, ready);
     }
     fn plugin_running(&self, id: &serde_json::Value) -> bool {
         let out = self
@@ -255,6 +300,48 @@ impl Session {
         );
         layout
     }
+}
+
+#[test]
+fn empty_session_lists_keep_diagnostics_out_of_the_pipeline() {
+    let session = Session::new();
+    for args in [&["list-sessions"][..], &["list-sessions", "--short"]] {
+        let output = session.run(args);
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+        assert_eq!(output.stderr, b"No active yinz sessions found.\n");
+    }
+}
+
+#[test]
+fn pane_shell_inherits_the_launching_clients_umask_through_daemonization() {
+    let session = Session::new();
+    // Set the mask in the child only. The pane reports its actual mask so
+    // default ACLs on the test directory cannot influence the observation.
+    let mut shell = Command::new("/bin/sh");
+    shell
+        .args(["-c", r#"umask 027; exec "$@""#, "launch"])
+        .arg(session_binary());
+    let launch_dir = session.0.path().join("project");
+    fs::create_dir(&launch_dir).unwrap();
+    let output = session.configure(shell).current_dir(&launch_dir).args([
+        "--layout-string",
+        r#"layout { pane command="/bin/sh" { args "-c" "pwd -P > \"$HOME/cwd\"; umask > \"$HOME/mask\"; exec /bin/sh"; }; }"#,
+        "attach", "--create-background", NAME,
+    ]).output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let path = session.0.path().join("home/mask");
+    session.wait_for_pane_list("pane shell to report its umask", |_| {
+        fs::read_to_string(&path).is_ok_and(|s| s.ends_with('\n'))
+    });
+    let mask = fs::read_to_string(path).unwrap();
+    assert_eq!(u32::from_str_radix(mask.trim(), 8), Ok(0o027));
+
+    let pane_cwd = fs::read_to_string(session.0.path().join("home/cwd")).unwrap();
+    assert_eq!(
+        PathBuf::from(pane_cwd.trim_end_matches('\n')),
+        launch_dir.canonicalize().unwrap()
+    );
 }
 
 #[test]
@@ -903,6 +990,8 @@ impl Session {
 
 #[test]
 fn remote_bootstrap_missing_existing_create_and_resurrection() {
+    use std::os::unix::fs::PermissionsExt;
+
     let session = Session::new();
     session.remote_layout();
     let missing = session.remote_bootstrap(false).output().unwrap();
@@ -922,6 +1011,9 @@ fn remote_bootstrap_missing_existing_create_and_resurrection() {
         .unwrap();
     assert_eq!(pane["pane_rows"], 24);
     assert_eq!(pane["pane_columns"], 80);
+    // The live socket is private and marked sticky for runtime-directory cleanup.
+    let permissions = fs::metadata(session.socket()).unwrap().permissions();
+    assert_eq!(permissions.mode() & 0o7777, 0o1700);
     let pid = server_pid(&session);
     if let Some(pid) = pid {
         let args = fs::read(format!("/proc/{pid}/cmdline")).unwrap();
@@ -1384,8 +1476,6 @@ fn create_beside_wedged_sessions(wedged: &[&str], create: &str, attaches: bool) 
             .map(|entry| entry.file_name().into_string().unwrap())
             .find(|name| !wedged.contains(&name.as_str()))
     };
-    let has_terminal =
-        |panes: &[serde_json::Value]| panes.iter().any(|pane| pane["is_plugin"] == false);
 
     let mut command = session.command();
     command.args(["attach", create]);
@@ -1732,8 +1822,17 @@ fn watcher_signal_quit_preserves_the_live_session_and_recovery_state() {
     session.remote_layout();
     session.remote_endpoint(true);
     session.wait_for_panes(false);
-    // The frame of terminal pane 0. The id stays; the title after it is "Pane #1" only until the
-    // server's poll finds the shell and then "sh", which a client that attaches late sees first.
+    // A late attachment can already see a title in place of "Pane #1".
+    // Force that case even when the shell discovery poll has not run yet.
+    session.success(&[
+        "--session",
+        NAME,
+        "action",
+        "rename-pane",
+        "--pane-id",
+        "terminal_0",
+        "watcher-ready",
+    ]);
     const PANE_FRAME: &str = "[0] ";
     // Watchers mirror an attached client's screen; keep one attached throughout.
     let active_stream = yinz_ipc::consts::ipc_connect(&session.socket()).unwrap();

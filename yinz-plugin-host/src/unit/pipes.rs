@@ -57,6 +57,31 @@ fn stale_results_cannot_complete_another_input_on_the_same_stream() {
 }
 
 #[test]
+fn a_failed_callback_releases_even_a_blocked_cli_pipe_before_retirement() {
+    for change in [PipeStateChange::NoChange, PipeStateChange::Block] {
+        let mut pending = PendingPipes::default();
+        let plugin = PluginId::new(1);
+        let instance = PluginInstanceId::default();
+        let request = pending.begin("stream");
+        pending.processing(request, plugin, instance);
+        pending.complete(complete(
+            plugin,
+            instance,
+            request,
+            change,
+            Err("callback failed".into()),
+        ));
+
+        assert_eq!(
+            pending.take_ready(),
+            [("stream".into(), Err("callback failed".into()))]
+        );
+        pending.retire(plugin, instance, "retired");
+        assert!(pending.take_ready().is_empty());
+    }
+}
+
+#[test]
 fn failed_fanout_waits_for_callbacks_and_has_no_later_success() {
     let mut pending = PendingPipes::default();
     let plugin = PluginId::new(1);

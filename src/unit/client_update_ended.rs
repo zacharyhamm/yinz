@@ -315,7 +315,7 @@ fn dead_transfer_is_ended_without_a_client_of_another_host() {
                 ..server.installation
             },
             route: Route::Client(ClientId::new(7)),
-            state: "published".into(),
+            state: ParticipantState::Published,
         });
     });
     // The adoption that the replacement did not acknowledge protects nothing any more.
@@ -334,7 +334,7 @@ fn dead_transfer_is_ended_without_a_client_of_another_host() {
     transfer.recover();
     let journal = transfer.journal();
     assert_eq!(journal.left_behind.len(), 1);
-    assert_eq!(journal.left_behind[0].state, "published");
+    assert_eq!(journal.left_behind[0].state, ParticipantState::Published);
     assert!(
         journal
             .errors
@@ -660,7 +660,7 @@ fn restored_session_goes_on_after_every_program_of_the_transfer_has_ended() {
         journal.participants.push(Participant {
             installation,
             route: Route::Client(ClientId::new(7)),
-            state: "published".into(),
+            state: ParticipantState::Published,
         });
     });
     kill_server(transfer.source);
@@ -671,7 +671,7 @@ fn restored_session_goes_on_after_every_program_of_the_transfer_has_ended() {
         let journal = transfer.journal();
         assert!(journal.source_restored);
         assert_eq!(journal.phase, Phase::RecoveryRequired);
-        assert_eq!(journal.participants[1].state, "published");
+        assert_eq!(journal.participants[1].state, ParticipantState::Published);
         assert!(journal.left_behind.is_empty());
         inventory(&transfer.fixture, SESSION)
     };

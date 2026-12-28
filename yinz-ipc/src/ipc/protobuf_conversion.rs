@@ -1484,7 +1484,7 @@ impl From<yinz_types::input::cli_assets::CliAssets>
                 .map(|p| p.to_string_lossy().to_string()),
             should_ignore_config: cli_assets.should_ignore_config,
             configuration_options: cli_assets.configuration_options.map(|o| o.into()),
-            command_line_options: cli_assets.command_line_options.map(|o| o.into()),
+            command_line_options: cli_assets.command_line_options.map(|o| (*o).into()),
             layout: cli_assets.layout.map(|l| l.into()),
             terminal_window_size: Some(cli_assets.terminal_window_size.into()),
             data_dir: cli_assets.data_dir.map(|p| p.to_string_lossy().to_string()),
@@ -1550,7 +1550,8 @@ impl TryFrom<crate::client_server_contract::client_server_contract::CliAssets>
             command_line_options: cli_assets
                 .command_line_options
                 .map(|o| o.try_into())
-                .transpose()?,
+                .transpose()?
+                .map(Box::new),
             layout: cli_assets.layout.map(|l| l.try_into()).transpose()?,
             terminal_window_size: cli_assets
                 .terminal_window_size
@@ -1666,7 +1667,7 @@ impl From<yinz_types::input::options::Options>
             serialize_pane_viewport: options.serialize_pane_viewport,
             scrollback_lines_to_serialize: options.scrollback_lines_to_serialize.map(|s| s as u32),
             styled_underlines: options.styled_underlines,
-            serialization_interval: options.serialization_interval.map(yinz_types::units::ElapsedSeconds::get),
+            serialization_interval: options.serialization_interval.map(|interval| interval.get()),
             locked_escape_timeout_ms: options.locked_escape_timeout_ms.map(yinz_types::units::ElapsedMillis::get),
             disable_session_metadata: options.disable_session_metadata,
             support_kitty_keyboard_protocol: options.support_kitty_keyboard_protocol,
@@ -1819,7 +1820,10 @@ impl TryFrom<crate::client_server_contract::client_server_contract::Options>
                 .scrollback_lines_to_serialize
                 .map(|s| s as usize),
             styled_underlines: options.styled_underlines,
-            serialization_interval: options.serialization_interval.map(yinz_types::units::ElapsedSeconds::new),
+            serialization_interval: options.serialization_interval
+                .map(yinz_types::input::options::SerializationInterval::try_from)
+                .transpose()
+                .map_err(|reason| anyhow!(reason))?,
             locked_escape_timeout_ms: options.locked_escape_timeout_ms.map(yinz_types::units::ElapsedMillis::new),
             disable_session_metadata: options.disable_session_metadata,
             support_kitty_keyboard_protocol: options.support_kitty_keyboard_protocol,
@@ -2929,6 +2933,8 @@ impl TryFrom<yinz_types::input::actions::Action>
                 layout_source: layout_source.map(|p| p.to_string_lossy().into_owned()),
                 tiled_layout: tiled_layout.map(|l| l.into()),
                 floating_layouts: floating_layouts.into_iter().map(|l| l.into()).collect(),
+                has_swap_tiled_layouts: swap_tiled_layouts.is_some(),
+                has_swap_floating_layouts: swap_floating_layouts.is_some(),
                 swap_tiled_layouts: swap_tiled_layouts
                     .map(|layouts| layouts.into_iter().map(|l| l.into()).collect())
                     .unwrap_or_default(),
@@ -4059,28 +4065,14 @@ impl TryFrom<crate::client_server_contract::client_server_contract::Action>
                     .into_iter()
                     .map(|l| l.try_into())
                     .collect::<Result<Vec<_>>>()?,
-                swap_tiled_layouts: if new_tab_action.swap_tiled_layouts.is_empty() {
-                    None
-                } else {
-                    Some(
-                        new_tab_action
-                            .swap_tiled_layouts
-                            .into_iter()
-                            .map(|l| l.try_into())
-                            .collect::<Result<Vec<_>>>()?,
-                    )
-                },
-                swap_floating_layouts: if new_tab_action.swap_floating_layouts.is_empty() {
-                    None
-                } else {
-                    Some(
-                        new_tab_action
-                            .swap_floating_layouts
-                            .into_iter()
-                            .map(|l| l.try_into())
-                            .collect::<Result<Vec<_>>>()?,
-                    )
-                },
+                swap_tiled_layouts: decode_swap_layouts(
+                    new_tab_action.swap_tiled_layouts,
+                    new_tab_action.has_swap_tiled_layouts,
+                )?,
+                swap_floating_layouts: decode_swap_layouts(
+                    new_tab_action.swap_floating_layouts,
+                    new_tab_action.has_swap_floating_layouts,
+                )?,
                 tab_name: new_tab_action.tab_name,
                 should_change_focus_to_new_tab: new_tab_action.should_change_focus_to_new_tab,
                 cwd: new_tab_action.cwd.map(PathBuf::from),
@@ -6062,6 +6054,16 @@ impl From<yinz_types::input::layout::Run>
     }
 }
 
+// Older senders have no presence flags. Keep any nonempty list they send.
+fn decode_swap_layouts<W, L>(layouts: Vec<W>, present: bool) -> Result<Option<Vec<L>>>
+where
+    W: TryInto<L, Error = anyhow::Error>,
+{
+    (present || !layouts.is_empty())
+        .then(|| layouts.into_iter().map(TryInto::try_into).collect())
+        .transpose()
+}
+
 // TabLayoutInfo conversion
 impl TryFrom<yinz_types::input::layout::TabLayoutInfo>
     for crate::client_server_contract::client_server_contract::TabLayoutInfo
@@ -6078,6 +6080,8 @@ impl TryFrom<yinz_types::input::layout::TabLayoutInfo>
                 .into_iter()
                 .map(|l| l.into())
                 .collect(),
+            has_swap_tiled_layouts: tab_info.swap_tiled_layouts.is_some(),
+            has_swap_floating_layouts: tab_info.swap_floating_layouts.is_some(),
             swap_tiled_layouts: tab_info
                 .swap_tiled_layouts
                 .unwrap_or_default()
@@ -6115,28 +6119,14 @@ impl TryFrom<crate::client_server_contract::client_server_contract::TabLayoutInf
                 .into_iter()
                 .map(|l| l.try_into())
                 .collect::<Result<Vec<_>>>()?,
-            swap_tiled_layouts: if protobuf_tab.swap_tiled_layouts.is_empty() {
-                None
-            } else {
-                Some(
-                    protobuf_tab
-                        .swap_tiled_layouts
-                        .into_iter()
-                        .map(|l| l.try_into())
-                        .collect::<Result<Vec<_>>>()?,
-                )
-            },
-            swap_floating_layouts: if protobuf_tab.swap_floating_layouts.is_empty() {
-                None
-            } else {
-                Some(
-                    protobuf_tab
-                        .swap_floating_layouts
-                        .into_iter()
-                        .map(|l| l.try_into())
-                        .collect::<Result<Vec<_>>>()?,
-                )
-            },
+            swap_tiled_layouts: decode_swap_layouts(
+                protobuf_tab.swap_tiled_layouts,
+                protobuf_tab.has_swap_tiled_layouts,
+            )?,
+            swap_floating_layouts: decode_swap_layouts(
+                protobuf_tab.swap_floating_layouts,
+                protobuf_tab.has_swap_floating_layouts,
+            )?,
         })
     }
 }

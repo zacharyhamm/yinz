@@ -191,10 +191,10 @@ pub enum YinzError {
     },
     #[error("Pane size remains unchanged")]
     PaneSizeUnchanged,
-    /// The solved layout was refused before anything moved: a pane stack came out shorter than
-    /// the number of panes in it. Distinct from `PaneSizeUnchanged`, which is a valid layout
+    /// The solver could not tile the display while keeping all panes and stack members visible.
+    /// Distinct from `PaneSizeUnchanged`, which is a valid layout
     /// that happened to round to the same geometry.
-    #[error("Pane layout rejected: a pane stack does not fit its minimum height")]
+    #[error("Pane layout rejected: the panes do not fit")]
     PaneLayoutRejected,
 
     #[error("an error occurred")]

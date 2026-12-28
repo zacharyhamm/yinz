@@ -4,7 +4,7 @@ use super::agent_reports::{apply_pane_foreground_command, apply_queued_agent_rep
 use super::{Screen, ScreenInstruction};
 use crate::panes::PaneId;
 use crate::ClientId;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use yinz_bus::screen::NewPaneRequest;
 use yinz_runtime::errors::prelude::*;
 use yinz_types::internal_ids::TabId;
@@ -27,6 +27,13 @@ fn replay_event(
     pending: &mut PendingEvents,
 ) -> Result<()> {
     match event {
+        ScreenInstruction::MoveTab {
+            tab,
+            direction,
+            completion,
+        } => {
+            screen.handle_move_tab(tab, direction, completion, pending)?;
+        },
         ScreenInstruction::NewPane(request) => {
             let NewPaneRequest {
                 pane_id: pid,
@@ -70,6 +77,12 @@ fn replay_event(
                 }
             });
         },
+        ScreenInstruction::RestoreHeldPane(id, held) => {
+            screen.handle_restore_held_pane(id, held, None)?;
+        },
+        ScreenInstruction::HoldPane(id, exit_status, run_command) => {
+            screen.handle_hold_pane(id, exit_status, run_command, None)?;
+        },
         ScreenInstruction::PtyBytes(pid, bytes) => {
             screen
                 .handle_pty_bytes(pid, bytes, pending)
@@ -81,6 +94,34 @@ fn replay_event(
     Ok(())
 }
 
+/// Preserve the order of focus requests across clients (including mirrored
+/// ones). Repeating a target makes it the most recent choice. Keeping the
+/// earlier distinct choices gives us a fallback if a target disappears and
+/// bounds the queue by the number of tab and client pairs.
+#[derive(Default)]
+pub(super) struct DeferredTabSwitches(Vec<(TabId, ClientId)>);
+
+impl DeferredTabSwitches {
+    pub(super) fn request(&mut self, tab: TabId, client: ClientId) {
+        let target = (tab, client);
+        self.0.retain(|entry| *entry != target);
+        self.0.push(target);
+    }
+
+    pub(super) fn retain_tabs(&mut self, keep: impl Fn(TabId) -> bool) {
+        self.0.retain(|&(tab, _)| keep(tab));
+    }
+
+    pub(super) fn drain(&mut self) -> impl Iterator<Item = (TabId, ClientId)> + '_ {
+        self.0.drain(..)
+    }
+
+    #[cfg(test)]
+    pub(super) fn queued(&self) -> &[(TabId, ClientId)] {
+        &self.0
+    }
+}
+
 /// Work the screen thread has accepted but cannot act on yet.
 ///
 /// An instruction that names a tab, client or pane which does not exist yet is parked here and
@@ -89,7 +130,7 @@ fn replay_event(
 /// the `Screen` methods that queue or drain it.
 #[derive(Default)]
 pub(super) struct PendingEvents {
-    pub(super) tab_switches: HashSet<(TabId, ClientId)>,
+    pub(super) tab_switches: DeferredTabSwitches,
     pub(super) waiting_for_tab: Vec<ScreenInstruction>,
     pub(super) waiting_for_client: Vec<ScreenInstruction>,
     pub(super) waiting_for_pane: HashMap<PaneId, Vec<ScreenInstruction>>,

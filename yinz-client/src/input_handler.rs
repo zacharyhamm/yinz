@@ -16,7 +16,7 @@ use yinz_runtime::errors::prelude::*;
 use yinz_types::diagnostics::ContextType;
 use yinz_types::diagnostics::ErrorContext;
 use yinz_types::keys::KeyWithModifier;
-use yinz_types::mouse::{MouseEvent, MouseEventType};
+use yinz_types::mouse::MouseEvent;
 use yinz_types::position::Position;
 use {
     yinz_ipc::ipc::ClientToServerMsg, yinz_ipc::ipc::ExitReason, yinz_ipc::nested_session,
@@ -117,97 +117,30 @@ struct InputHandler {
     receive_input_instructions: Receiver<(InputInstruction, ErrorContext)>,
     /// Instructions from the client loop; see [`InputControlSender`].
     receive_input_control: Option<Receiver<(InputInstruction, ErrorContext)>>,
-    mouse_old_event: MouseEvent,
     mouse_mode_active: bool,
     nested_reannounce: NestedReannounce,
 }
 
-fn termwiz_mouse_convert(original_event: &mut MouseEvent, event: &TermwizMouseEvent) {
-    let button_bits = &event.mouse_buttons;
-    original_event.left = button_bits.contains(MouseButtons::LEFT);
-    original_event.right = button_bits.contains(MouseButtons::RIGHT);
-    original_event.middle = button_bits.contains(MouseButtons::MIDDLE);
-    original_event.wheel_up = button_bits.contains(MouseButtons::VERT_WHEEL)
-        && button_bits.contains(MouseButtons::WHEEL_POSITIVE);
-    original_event.wheel_down = button_bits.contains(MouseButtons::VERT_WHEEL)
-        && !button_bits.contains(MouseButtons::WHEEL_POSITIVE);
-    original_event.wheel_right = button_bits.contains(MouseButtons::HORZ_WHEEL)
-        && button_bits.contains(MouseButtons::WHEEL_POSITIVE);
-    original_event.wheel_left = button_bits.contains(MouseButtons::HORZ_WHEEL)
-        && !button_bits.contains(MouseButtons::WHEEL_POSITIVE);
-
-    let mods = &event.modifiers;
-    original_event.shift = mods.contains(Modifiers::SHIFT);
-    original_event.alt = mods.contains(Modifiers::ALT);
-    original_event.ctrl = mods.contains(Modifiers::CTRL);
-}
-
-pub fn from_termwiz(old_event: &mut MouseEvent, event: TermwizMouseEvent) -> MouseEvent {
-    // We use the state of old_event vs new_event to determine if this
-    // event is a Press, Release, or Motion.  This is an unfortunate
-    // side effect of the pre-SGR-encoded X10 mouse protocol design in
-    // which release events don't carry information about WHICH
-    // button(s) were released, so we have to maintain a wee bit of
-    // state in between events.
-    //
-    // Note that only Left, Right, and Middle are saved in between
-    // calls.  WheelUp/WheelDown typically do not generate Release
-    // events.
-    let mut new_event = MouseEvent::new();
-    termwiz_mouse_convert(&mut new_event, &event);
-    new_event.position = Position::new(event.y.saturating_sub(1) as i32, event.x.saturating_sub(1));
-
-    if (new_event.left && !old_event.left)
-        || (new_event.right && !old_event.right)
-        || (new_event.middle && !old_event.middle)
-        || new_event.wheel_up
-        || new_event.wheel_down
-        || new_event.wheel_left
-        || new_event.wheel_right
-    {
-        // This is a mouse Press event.
-        new_event.event_type = MouseEventType::Press;
-
-        // Hang onto the button state.
-        *old_event = new_event;
-    } else if event.mouse_buttons.is_empty()
-        && !old_event.left
-        && !old_event.right
-        && !old_event.middle
-    {
-        // This is a mouse Motion event (no buttons are down).
-        new_event.event_type = MouseEventType::Motion;
-
-        // Hang onto the button state.
-        *old_event = new_event;
-    } else if event.mouse_buttons.is_empty()
-        && (old_event.left || old_event.right || old_event.middle)
-    {
-        // This is a mouse Release event.  Note that we set
-        // old_event.{button} to false (to release), but set ONLY the
-        // new_event that were released to true before sending the
-        // event up.
-        if old_event.left {
-            old_event.left = false;
-            new_event.left = true;
-        }
-        if old_event.right {
-            old_event.right = false;
-            new_event.right = true;
-        }
-        if old_event.middle {
-            old_event.middle = false;
-            new_event.middle = true;
-        }
-        new_event.event_type = MouseEventType::Release;
-    } else {
-        // Dragging with some button down.  Return it as a Motion
-        // event, and hang on to the button state.
-        new_event.event_type = MouseEventType::Motion;
-        *old_event = new_event;
+pub(crate) fn from_termwiz(event: TermwizMouseEvent) -> MouseEvent {
+    let buttons = event.mouse_buttons;
+    let positive = buttons.contains(MouseButtons::WHEEL_POSITIVE);
+    MouseEvent {
+        event_type: event.event_type,
+        position: Position::new(
+            i32::from(event.y.saturating_sub(1)),
+            event.x.saturating_sub(1),
+        ),
+        left: buttons.contains(MouseButtons::LEFT),
+        right: buttons.contains(MouseButtons::RIGHT),
+        middle: buttons.contains(MouseButtons::MIDDLE),
+        wheel_up: buttons.contains(MouseButtons::VERT_WHEEL) && positive,
+        wheel_down: buttons.contains(MouseButtons::VERT_WHEEL) && !positive,
+        wheel_right: buttons.contains(MouseButtons::HORZ_WHEEL) && positive,
+        wheel_left: buttons.contains(MouseButtons::HORZ_WHEEL) && !positive,
+        shift: event.modifiers.contains(Modifiers::SHIFT),
+        alt: event.modifiers.contains(Modifiers::ALT),
+        ctrl: event.modifiers.contains(Modifiers::CTRL),
     }
-
-    new_event
 }
 
 impl InputHandler {
@@ -230,7 +163,6 @@ impl InputHandler {
             should_exit: false,
             receive_input_instructions,
             receive_input_control: Some(receive_input_control),
-            mouse_old_event: MouseEvent::new(),
             mouse_mode_active: false,
             nested_reannounce,
         }
@@ -244,7 +176,6 @@ impl InputHandler {
             self.os_input.enable_mouse().non_fatal();
             self.mouse_mode_active = true;
         }
-        let mut generation = None;
         loop {
             if self.should_exit {
                 break;
@@ -277,10 +208,6 @@ impl InputHandler {
                                 )
                         );
                         let current = control.stamp();
-                        if generation != Some(current.0) {
-                            self.mouse_old_event = MouseEvent::new();
-                            generation = Some(current.0);
-                        }
                         self.os_input.pin_input_generation(current.0);
                         let offline = !current.1 || stamp.is_some_and(|stamp| !stamp.1);
                         if offline && is_cancel_key(&instruction) {
@@ -310,7 +237,6 @@ impl InputHandler {
                             .send(ClientInstruction::UserActivity)
                             .context("wake screensaver")
                             .non_fatal();
-                        self.mouse_old_event = MouseEvent::new();
                         continue;
                     },
                     Ok(false) => {},
@@ -332,7 +258,7 @@ impl InputHandler {
                             }
                         },
                         InputEvent::Mouse(mouse_event) => {
-                            let mouse_event = from_termwiz(&mut self.mouse_old_event, mouse_event);
+                            let mouse_event = from_termwiz(mouse_event);
                             self.handle_mouse_event(&mouse_event);
                         },
                         InputEvent::FocusGained => {

@@ -89,13 +89,18 @@ const REPORTER_ATTEMPTS: usize = 5;
 /// `attempt` returns what was missing and runs again. A reporter that stopped earlier failed for
 /// another reason, which fails the test at once.
 fn within_deadline(mut attempt: impl FnMut(usize) -> Result<(), String>) {
+    retry_late_reporters(|number| {
+        let started = Instant::now();
+        attempt(number).map_err(|missing| (missing, started.elapsed()))
+    })
+}
+
+fn retry_late_reporters(mut attempt: impl FnMut(usize) -> Result<(), (String, Duration)>) {
     let mut missed = Vec::new();
     for number in 0..REPORTER_ATTEMPTS {
-        let started = Instant::now();
-        let Err(missing) = attempt(number) else {
+        let Err((missing, elapsed)) = attempt(number) else {
             return;
         };
-        let elapsed = started.elapsed();
         assert!(
             elapsed >= yinz_agent_runtime::report::REPORT_DEADLINE,
             "reporter stopped after {elapsed:?}, before its deadline: {missing}"
@@ -527,6 +532,14 @@ fn bypassed_codex_launches_preserve_arguments_and_socket_config_is_not_pane_iden
     }
 }
 
+fn check_standalone_hook(case: &str, output: std::process::Output) -> Result<(), String> {
+    if !output.status.success() {
+        return Err(format!("{case}: {output:?}"));
+    }
+    assert!(output.stdout.is_empty());
+    Ok(())
+}
+
 #[test]
 fn standalone_codex_hooks_reject_reference_less_panes() {
     use std::io::{BufRead, BufReader, Read};
@@ -610,12 +623,7 @@ fn standalone_codex_hooks_reject_reference_less_panes() {
                     })
                     .to_string(),
                 );
-                let output = child.wait_with_output().unwrap();
-                if !output.status.success() {
-                    return Err(format!("{case}: {output:?}"));
-                }
-                assert!(output.stdout.is_empty());
-                Ok(())
+                check_standalone_hook(case, child.wait_with_output().unwrap())
             });
             writeln!(peer, "{pane} {case}").unwrap();
             let mut ack = String::new();
@@ -1260,9 +1268,9 @@ fn commands_in_an_adopted_pane_reach_the_adopting_session() {
 fn agent_validation_errors_answer_in_json_when_asked() {
     warm_binary();
     let dir = tempfile::tempdir().unwrap();
-    let run = |args: &[&str]| {
+    let run = |session: &str, args: &[&str]| {
         Command::new(env!("CARGO_BIN_EXE_yinz"))
-            .args(["--session", "json-errors"])
+            .args(["--session", session])
             .args(args)
             .env("YINZ_SOCKET_DIR", dir.path())
             .env("TMPDIR", dir.path())
@@ -1273,17 +1281,20 @@ fn agent_validation_errors_answer_in_json_when_asked() {
             .output()
             .unwrap()
     };
-    for (args, message) in [
+    for (session, args, message) in [
+        ("../bad", &["agent", "list", "--json"][..], "cannot contain"),
         (
+            "json-errors",
             &["agent", "prompt", "terminal_7", " ", "--json"][..],
             "prompt must not be empty",
         ),
         (
+            "json-errors",
             &["agent", "prompt", "7", "text", "--file", "-", "--json"][..],
             "not both",
         ),
     ] {
-        let output = run(args);
+        let output = run(session, args);
         assert_eq!(output.status.code(), Some(1), "{args:?}");
         let response: serde_json::Value =
             serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
@@ -1299,7 +1310,14 @@ fn agent_validation_errors_answer_in_json_when_asked() {
         );
     }
     // Without --json the error stays on stderr.
-    let output = run(&["agent", "prompt", "terminal_7", " "]);
+    let watch = run("../bad", &["agent", "watch", "--json"]);
+    assert_eq!(watch.status.code(), Some(2), "{watch:?}");
+    assert!(watch.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&watch.stderr).contains("cannot contain"),
+        "{watch:?}"
+    );
+    let output = run("json-errors", &["agent", "prompt", "terminal_7", " "]);
     assert_eq!(output.status.code(), Some(1));
     assert!(output.stdout.is_empty());
     assert!(String::from_utf8_lossy(&output.stderr).contains("prompt must not be empty"));
@@ -1552,6 +1570,9 @@ fn check_agy_observer(status_line: bool) {
     assert!(child.wait().unwrap().success());
     peer.join().unwrap();
 }
+
+#[path = "../unit/report_peer.rs"]
+mod report_peer;
 
 #[path = "../unit/pane_routing.rs"]
 mod pane_routing;

@@ -1,7 +1,12 @@
 import { extension, pruneMerged, Result } from "./branch_cleanup.ts";
 import { render } from "../reports/branch_cleanup.ts";
-import { checked, Context } from "./_lib/workflow.ts";
-import { z } from "npm:zod@4.3.6";
+import {
+    Context,
+    git as runGit,
+    LockTimeout,
+    withCheckoutLock,
+} from "./_lib/checkout.ts";
+import { z } from "npm:zod@4.6.7";
 
 function assert(value: unknown, message = "assertion failed"): asserts value {
     if (!value) throw new Error(message);
@@ -29,7 +34,30 @@ function context(repoDir: string) {
     return { c, saved };
 }
 const git = (c: Context, cwd: string, ...args: string[]) =>
-    checked(c, cwd, ["git", ...args]);
+    runGit(c, cwd, args);
+
+Deno.test("checkout locks reject concurrent removal and release on failure", async () => {
+    const dir = await Deno.makeTempDir();
+    const { c } = context(dir);
+    try {
+        await git(c, dir, "init", "-q");
+        const failure = new Error("inspection failed");
+        const result = await withCheckoutLock(c, dir, async () => {
+            const busy = await withCheckoutLock(
+                c,
+                dir,
+                () => Promise.resolve("unexpected"),
+                0,
+            ).catch((error) => error);
+            assert(busy instanceof LockTimeout);
+            throw failure;
+        }).catch((error) => error);
+        assert(result === failure);
+        assert(await withCheckoutLock(c, dir, () => Promise.resolve(true), 0));
+    } finally {
+        await Deno.remove(dir, { recursive: true });
+    }
+});
 async function commit(c: Context, cwd: string, file: string, text: string) {
     await Deno.writeTextFile(`${cwd}/${file}`, text);
     await git(c, cwd, "add", file);

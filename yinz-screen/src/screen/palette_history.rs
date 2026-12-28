@@ -736,7 +736,7 @@ impl Screen {
             };
             let mut metadata = BTreeMap::from([
                 ("title".into(), pane.title.clone()),
-                ("provider".into(), a.kind.clone()),
+                ("provider".into(), a.provider_name()),
                 (
                     "state".into(),
                     pane.process
@@ -1299,7 +1299,7 @@ impl Screen {
         let Some(agent) = &live.pane.process.agent else {
             return;
         };
-        let provider = agent.kind.replace('◆', "");
+        let provider = agent.provider_name();
         let reason = live.usage_unavailable();
         if let Some(reason) = reason {
             let usage = yinz_types::agent::control::ProviderUsage {

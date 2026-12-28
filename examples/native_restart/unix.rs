@@ -227,7 +227,7 @@ fn forward(args: &[OsString]) -> i32 {
 
 fn process_paths() -> anyhow::Result<RuntimePaths> {
     let paths = RuntimePaths::from_process()?;
-    yinz_runtime::logging::configure_logger(&paths);
+    yinz_runtime::logging::configure_logger(&paths)?;
     Ok(paths)
 }
 

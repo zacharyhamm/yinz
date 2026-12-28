@@ -37,11 +37,12 @@ impl Screen {
             .map(|pid| (Some(pid), Some(client_id), Event::InputReceived))
             .collect();
         if !plugin_updates.is_empty() {
-            let _ = self
-                .core
+            self.core
                 .bus
                 .senders
-                .send_to_plugin(PluginInstruction::Update(plugin_updates));
+                .send_to_plugin(PluginInstruction::Update(plugin_updates))
+                .context("notify plugins of client input")
+                .non_fatal();
         }
     }
     pub(super) fn grid_surfaces(&self, client: ClientId, now: std::time::Instant) -> GridSurfaces {
@@ -337,7 +338,9 @@ impl Screen {
                 }
                 if mouse_effect.state_changed {
                     if !is_bare_motion {
-                        let _ = self.log_and_report_session_state();
+                        self.log_and_report_session_state()
+                            .context("report session state after mouse input")
+                            .non_fatal();
                     }
                     if active_pane_id_before.is_some()
                         && active_pane_id_before != self.active_pane_id(client_id)

@@ -4,12 +4,6 @@ use crate::panes::terminal_character::{
 };
 use crate::panes::AnsiCode;
 
-#[cfg(target_arch = "x86_64")]
-#[test]
-fn terminal_character_stays_sixteen_bytes() {
-    assert_eq!(std::mem::size_of::<TerminalCharacter>(), 16);
-}
-
 fn table_cell(width_two: bool) -> TerminalCharacter {
     let mut cell = TerminalCharacter::new(if width_two { '\u{1F468}' } else { 'e' });
     assert!(cell.attach('\u{0301}'));

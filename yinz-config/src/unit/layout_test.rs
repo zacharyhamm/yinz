@@ -12,6 +12,39 @@ fn normalize_layout_debug(s: String) -> String {
 }
 
 #[test]
+fn the_default_layout_never_comes_from_the_process_working_directory() {
+    if yinz_test_support::reexec_test() {
+        return;
+    }
+    let cwd = tempfile::tempdir().unwrap();
+    let saved = tempfile::tempdir().unwrap();
+    let original = std::env::current_dir().unwrap();
+    std::env::set_current_dir(cwd.path()).unwrap();
+    for name in ["default", "default.kdl"] {
+        std::fs::write(name, "not a valid layout {").unwrap();
+    }
+
+    for layout in [None, Some(PathBuf::from("default"))] {
+        for directory in [None, Some(saved.path().to_path_buf())] {
+            let (_, text, _) =
+                stringified_from_path_or_default(layout.as_ref(), directory.clone()).unwrap();
+            assert_eq!(text, stringified_default_from_assets().unwrap());
+            assert!(matches!(
+                layout_info_from_config(&directory, &layout),
+                Some(LayoutInfo::BuiltIn(name)) if name == "default"
+            ));
+        }
+    }
+    // A named default inside the configured layout directory still wins.
+    let user = "layout { pane name=\"configured\"; }";
+    std::fs::write(saved.path().join("default.kdl"), user).unwrap();
+    let (_, text, _) =
+        stringified_from_path_or_default(None, Some(saved.path().to_path_buf())).unwrap();
+    assert_eq!(text, user);
+    std::env::set_current_dir(original).unwrap();
+}
+
+#[test]
 fn negative_pane_sizes_and_swap_constraints_are_rejected() {
     for kind in ["max_panes", "min_panes", "exact_panes"] {
         let raw = format!("layout {{ swap_tiled_layout {{ tab {kind}=2 {{ pane; }}; }}; }}");
@@ -2929,6 +2962,25 @@ fn swap_layout_children_in_a_stacked_pane_template_consumer_fit_any_pane_count()
 }
 
 #[test]
+fn tab_and_pane_template_names_are_unique_in_either_order() {
+    for first in ["tab_template", "pane_template"] {
+        for second in ["tab_template", "pane_template"] {
+            let layout = |name| {
+                format!(
+                    r#"layout {{ {first} name="tools" {{ pane; }}; {second} name="{name}" {{ pane; }}; }}"#
+                )
+            };
+            crate::kdl::layout::from_kdl(&layout("other"), None, None, None)
+                .expect("distinct template names");
+            let duplicate = layout("tools");
+            let error =
+                crate::kdl::layout::from_kdl(&duplicate, None, None, None).expect_err(&duplicate);
+            assert!(matches!(error, ConfigError::KdlError(_)), "{error:?}");
+        }
+    }
+}
+
+#[test]
 fn a_second_children_node_in_one_block_is_a_layout_error() {
     for layout in [
         "default_tab_template { children; children; }",
@@ -4681,4 +4733,34 @@ fn floating_sync_exclusions_can_be_inherited_and_overridden() {
             .collect::<Vec<_>>(),
         [Some(true), Some(false), Some(true), Some(false), None]
     );
+}
+
+#[test]
+fn layout_read_errors_name_the_file_opened_with_or_without_an_extension() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("project.kdl");
+    std::fs::write(&file, [0xff]).unwrap();
+    for path in [file.clone(), file.with_extension("")] {
+        for mode in [ConfigRead::Ordinary, ConfigRead::Checked, ConfigRead::Saved] {
+            let error = stringified_from_path_with(&path, mode).unwrap_err();
+            let ConfigError::IoPath(cause, source) = error else {
+                panic!("missing source path in {error}");
+            };
+            assert_eq!(cause.kind(), io::ErrorKind::InvalidData);
+            assert_eq!(source, file, "lookup of {}", path.display());
+        }
+    }
+}
+
+#[test]
+fn tiled_pane_percentages_must_be_positive_and_at_most_one_hundred() {
+    for size in [0, 1, 99, 100, 101] {
+        let layout = format!(r#"layout {{ pane size="{size}%"; }}"#);
+        let parsed = from_str(&layout, "test.kdl".into(), None, None);
+        assert_eq!(
+            parsed.is_ok(),
+            (1..=100).contains(&size),
+            "{layout}: {parsed:?}"
+        );
+    }
 }

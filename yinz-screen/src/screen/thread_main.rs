@@ -1,6 +1,7 @@
 mod agents;
 mod clients;
 mod dispatch;
+#[deny(clippy::let_underscore_must_use)]
 mod input;
 mod layout;
 mod nested;
@@ -31,7 +32,6 @@ use crate::{ClientId, ServerInstruction};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Instant;
-use yinz_bus::screen::TabTarget;
 use yinz_config::config::Config;
 use yinz_config::screen_config::ScreenConfig;
 use yinz_ipc::get_mode_info;
@@ -381,7 +381,7 @@ pub(super) fn process_instruction(
     state
         .pending
         .tab_switches
-        .retain(|(id, _)| screen.core.tabs.contains_key(id));
+        .retain_tabs(|id| screen.core.tabs.contains_key(&id));
     Ok(std::ops::ControlFlow::Continue(()))
 }
 

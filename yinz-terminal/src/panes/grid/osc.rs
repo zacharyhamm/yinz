@@ -64,10 +64,8 @@ impl Grid {
                     let index = chunk.first().and_then(|index| parse_number(index));
                     let color = chunk.get(1).and_then(|color| xparse_color(color));
                     if let (Some(i), Some(c)) = (index, color) {
-                        if self.changed_colors.is_none() {
-                            self.changed_colors = Some([None; 256]);
-                        }
-                        self.changed_colors.as_mut().unwrap()[i as usize] = Some(c);
+                        let colors = self.changed_colors.get_or_insert([None; 256]);
+                        colors[usize::from(i)] = Some(c);
                         self.output_buffer.update_all_lines();
                     } else if chunk.get(1).as_ref().and_then(|c| c.first()) == Some(&b'?')
                         && let Some(index) = index
@@ -333,35 +331,25 @@ impl Grid {
 
     /// OSC 104: reset palette colors set with OSC 4.
     fn osc_reset_color_indexes(&mut self, params: &[&[u8]]) {
-        // Reset all color indexes when no parameters are given.
-        if params.len() == 1 {
-            self.changed_colors = None;
-            self.output_buffer.update_all_lines();
+        let Some(colors) = &mut self.changed_colors else {
             return;
-        }
-
-        // Reset color indexes given as parameters.
-        for param in &params[1..] {
-            if let Some(index) = parse_number(param) {
-                if let Some(changed_colors) = &mut self.changed_colors {
-                    changed_colors[index as usize] = None;
+        };
+        if params.len() > 1 {
+            let mut changed = false;
+            for param in &params[1..] {
+                if let Some(index) = parse_number(param) {
+                    changed |= colors[usize::from(index)].take().is_some();
                 }
-                self.output_buffer.update_all_lines();
+            }
+            if !changed {
+                return;
             }
         }
-
-        // Reset all color indexes when no parameters are given.
-        if params.len() == 1 {
-            // TBD - reset all color changes - currently unsupported
-            return;
+        // Keep the common no-override case cheap on every subsequent render.
+        if params.len() == 1 || colors.iter().all(Option::is_none) {
+            self.changed_colors = None;
         }
-
-        // Reset color indexes given as parameters.
-        for param in &params[1..] {
-            if let Some(_index) = parse_number(param) {
-                // TBD - reset color index - currently unimplemented
-            }
-        }
+        self.output_buffer.update_all_lines();
     }
 
     /// OSC 99: kitty desktop notifications, assembled across chunks.

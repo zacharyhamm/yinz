@@ -117,6 +117,21 @@ fn closing_an_unplaced_terminal_frees_it_when_it_is_placed() {
 }
 
 #[test]
+fn closing_the_last_terminal_keeps_a_selectable_plugin_alive() {
+    let mut harness = Harness::new();
+    assert!(harness.add_plugin(PLUGIN).0);
+    freed(&harness);
+
+    let rx = close(&mut harness, TERMINAL);
+    assert_eq!(answer(rx).error_message, None);
+    harness.screen.settle_tabs().unwrap();
+
+    assert_eq!(freed(&harness), [TERMINAL]);
+    assert!(harness.has_pane(PLUGIN));
+    assert!(harness.screen.tab_containing_pane(TERMINAL).is_none());
+}
+
+#[test]
 fn closing_a_placed_plugin_pane_unloads_it() {
     let mut harness = Harness::new();
     assert!(harness.add_plugin(PLUGIN).0);

@@ -5,7 +5,7 @@ use yinz_ipc::ipc::MAX_IPC_FRAME_LEN;
 use yinz_runtime::errors::prelude::*;
 use yinz_types::diagnostics::ContextType;
 use yinz_types::input::layout::RunPlugin;
-use yinz_types::input::options::DEFAULT_SERIALIZATION_INTERVAL;
+use yinz_types::input::options::{SerializationInterval, DEFAULT_SERIALIZATION_INTERVAL};
 use {
     yinz_types::data::Event, yinz_types::data::HttpVerb, yinz_types::data::LayoutInfo,
     yinz_types::data::SessionInfo,
@@ -212,7 +212,7 @@ pub fn session_scan_state() -> Option<&'static SessionScanState> {
 
 pub fn background_jobs_main(
     bus: Bus<BackgroundJob>,
-    serialization_interval: Option<ElapsedSeconds>,
+    serialization_interval: Option<SerializationInterval>,
     disable_session_metadata: bool,
 ) -> Result<()> {
     background_jobs_with_runtime(
@@ -225,7 +225,7 @@ pub fn background_jobs_main(
 
 fn background_jobs_with_runtime(
     bus: Bus<BackgroundJob>,
-    serialization_interval: Option<ElapsedSeconds>,
+    serialization_interval: Option<SerializationInterval>,
     disable_session_metadata: bool,
     runtime: &tokio::runtime::Runtime,
 ) -> Result<()> {
@@ -1779,22 +1779,7 @@ fn find_resurrectable_sessions(
                         // this is not a dead session...
                         return None;
                     }
-                    // No layout file: the session cannot be resurrected, so it is not listed.
-                    let layout = yinz_runtime::session_checkpoint::saved_layout(&folder_name)
-                        .to_log()
-                        .ok()??;
-                    let ctime = layout
-                        .created()
-                        .context("read created stamp of resurrection file")
-                        .to_log()
-                        .ok();
-                    // A layout whose creation stamp cannot be read (a filesystem without
-                    // birth times, or a clock that has gone backwards) is listed as dead "0s
-                    // ago" rather than dropped. Neither failure can be produced portably in a
-                    // test, so this fallback is documented here and not pinned by one.
-                    let elapsed_duration = ctime
-                        .and_then(|ctime| ctime.elapsed().ok())
-                        .unwrap_or_default();
+                    let elapsed_duration = yinz_session::sessions::saved_session_age(&folder_name)?;
                     Some((session_name, elapsed_duration))
                 })
                 .collect()

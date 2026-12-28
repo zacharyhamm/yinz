@@ -318,12 +318,14 @@ class AttentionTests(unittest.TestCase):
             process.start()
             try:
                 yield pipe
-            finally:
                 process.join(10)
+                self.assertEqual(process.exitcode, 0)
+            finally:
+                # A failed assertion may leave the writer waiting for a
+                # message that can no longer arrive. Preserve that failure.
                 if process.is_alive():
                     process.kill()
                     process.join()
-                self.assertEqual(process.exitcode, 0)
 
     def test_decision_or_ownership_change_winning_lock_suppresses_replay(self):
         def read(cmd, *, timeout=5):
@@ -428,6 +430,7 @@ class AttentionTests(unittest.TestCase):
                     with patch.object(attention.time, "sleep", side_effect=wait), self.assertRaises(
                             (ValueError, attention.LifecycleError)):
                         self.observe(self.event("turn_completed"))
+                    self.assertEqual(clock.return_value, 5_000_000_000, "released before expiry")
                 self.assertEqual(receive(pipe), "committed")
                 self.assertEqual(len(json.loads(self.receipt.read_text())["keys"]), 1)
 

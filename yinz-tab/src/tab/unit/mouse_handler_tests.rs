@@ -454,6 +454,33 @@ fn content_click_on(pane_id: PaneId) -> ClickedPaneDetails {
     }
 }
 
+#[test]
+fn a_left_drag_or_release_over_an_inactive_terminal_is_not_forwarded() {
+    let clicked = PaneId::Terminal(TerminalId::new(2));
+    let mut context = mouse_event_context(false);
+    context.pane_id_at_position = Some(clicked);
+    context.clicked_pane = Some(ClickedPaneDetails {
+        terminal_wants_mouse: true,
+        terminal_emulator_wants_mouse: true,
+        ..content_click_on(clicked)
+    });
+    let position = Position::new(4, 7);
+    for event in [
+        MouseEvent::new_left_motion_event(position),
+        MouseEvent::new_left_release_event(position),
+    ] {
+        context.active_pane_id = Some(PaneId::Terminal(TerminalId::new(1)));
+        assert!(matches!(
+            MouseHandler::determine_mouse_action(&event, &context).unwrap(),
+            MouseAction::NoAction
+        ));
+        context.active_pane_id = Some(clicked);
+        assert!(
+            matches!(MouseHandler::determine_mouse_action(&event, &context).unwrap(), MouseAction::SendToTerminal { pane_id, .. } if pane_id == clicked)
+        );
+    }
+}
+
 fn right_press_context(pane_id: PaneId, enabled: bool) -> MouseEventContext {
     let mut context = mouse_event_context(false);
     context.context_menu_enabled = enabled;

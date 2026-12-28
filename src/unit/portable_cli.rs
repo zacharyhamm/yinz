@@ -558,6 +558,8 @@ fn a_check_and_a_start_keep_a_platform_configuration_in_use() {
     for _ in 0..2 {
         let check = yinz(&["setup", "--check"]);
         assert!(check.contains(&platform_file), "{check}");
+        let layouts = format!("[LAYOUT DIR]: \"{}\"", platform.join("layouts").display());
+        assert!(check.contains(&layouts), "{check}");
         assert!(check.contains("[CONFIG FILE]: Well defined."), "{check}");
         assert!(!check.contains("[IGNORED CONFIG FILE]"), "{check}");
         assert!(!home.join(".config").exists());
@@ -689,7 +691,11 @@ fn underline_metrics_setup_validation_points_to_a_copyable_example() {
         }
     }
 
+    // The suggested recovery command has to work with the broken config
+    // still in place and with no controlling terminal on stdin.
     let output = command(dir.path())
+        .arg("-c")
+        .arg(&path)
         .args(["setup", "--dump-config"])
         .output()
         .unwrap();
@@ -777,7 +783,7 @@ struct Session(
     real_fixture::RealFixture,
     String,
     Option<AttachedClient>,
-    tempfile::TempDir,
+    yinz_test_support::SyncedFixture,
 );
 const ATTACH_OUTPUT_LIMIT: usize = 32 * 1024;
 
@@ -896,7 +902,7 @@ impl Session {
     fn start_with_command(setup: impl FnOnce(&Path, &mut Command), attach: bool) -> Self {
         // The server saves its session in the cache about once a second, with several syncs each
         // time, and once more before it exits. On a busy disk those took most of a test's time.
-        let cache = tempfile::tempdir_in(yinz_test_support::synced_fixture_parent()).unwrap();
+        let cache = yinz_test_support::SyncedFixture::new().unwrap();
         let fixture = real_fixture::RealFixture::new("ypc-");
         let mut session = Self(fixture, String::new(), None, cache);
         let dir = session.0.path();
@@ -5360,4 +5366,22 @@ fn a_check_names_each_binding_whose_layout_does_not_load() {
         );
         assert!(stdout.contains(&line), "{line}\n{stdout}");
     }
+}
+
+#[test]
+fn an_unusable_log_directory_reports_the_path_without_panicking() {
+    let dir = tempfile::tempdir().unwrap();
+    let blocked = dir.path().join("blocked-dir");
+    std::fs::write(&blocked, "keep").unwrap();
+    let output = command(dir.path())
+        .env("TMPDIR", &blocked)
+        .args(["setup", "--dump-config"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(output.stdout.is_empty());
+    assert!(stderr.contains("blocked-dir"), "{stderr}");
+    assert!(!stderr.contains("panicked"), "{stderr}");
+    assert_eq!(std::fs::read(&blocked).unwrap(), b"keep");
 }

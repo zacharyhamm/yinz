@@ -962,7 +962,7 @@ fn native_session_inventory_shutdown_signal_grace_observes_reap_before_process_e
         Box::new(|| {}),
     )
     .unwrap();
-    yinz_runtime::logging::configure_logger(&peer.window.app.paths);
+    yinz_runtime::logging::configure_logger(&peer.window.app.paths).expect("configure test logger");
     let (started, _release, _) = held_scan(&mut peer, "retired", false);
     let pidfile = peer.root.path().join("pid");
     yinz_test_support::write_warm_script(

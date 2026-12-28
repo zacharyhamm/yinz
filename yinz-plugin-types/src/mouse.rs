@@ -1,13 +1,14 @@
 use serde::{Deserialize, Serialize};
 
 use crate::position::Position;
+pub use yinz_core::mouse::MouseEventType;
 
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash, Deserialize, Serialize)]
 /// A mouse event can have any number of buttons (including no
 /// buttons) pressed or released.
 pub struct MouseEvent {
-    /// A mouse event can current be a Press, Release, or Motion.
+    /// A mouse event can be a Press, Release, or Motion.
     /// Future events could consider double-click and triple-click.
     pub event_type: MouseEventType,
 
@@ -34,18 +35,6 @@ pub struct MouseEvent {
 
     /// The coordinates are zero-based.
     pub position: Position,
-}
-
-/// A mouse related event
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq, Deserialize, Serialize)]
-pub enum MouseEventType {
-    /// A mouse button was pressed.
-    Press,
-    /// A mouse button was released.
-    Release,
-    /// A mouse button is held over the given coordinates.
-    Motion,
 }
 
 impl MouseEvent {

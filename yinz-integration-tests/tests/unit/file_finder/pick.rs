@@ -28,10 +28,7 @@ fn picker_session(root: &Path, mode: &str, shell: &str, ready: &str) -> TestSess
         .start_with_plugin_server(shell);
     yinz.wait_until("shell ready", |grid| grid.contains(ready));
     yinz_client::store_client::plugin_request(
-        &yinz_client::session_target::SessionTarget::local(
-            &yinz_integration_tests::test_env::paths(),
-            &yinz.session_name().into(),
-        ),
+        &yinz.session_target(),
         yinz_types::cli::PluginRequest {
             operation: yinz_types::cli::PluginOperation::Start,
             target: Some(path.display().to_string()),
@@ -205,10 +202,7 @@ fn assert_no_plugin_panes(yinz: &TestSession, when: &str) {
 /// The running instance whose location ends with `location`.
 fn running_plugin(yinz: &TestSession, location: &str) -> yinz_types::cli::PluginStatus {
     let plugins = yinz_client::store_client::plugin_request(
-        &yinz_client::session_target::SessionTarget::local(
-            &yinz_integration_tests::test_env::paths(),
-            &yinz.session_name().into(),
-        ),
+        &yinz.session_target(),
         yinz_types::cli::PluginRequest {
             operation: yinz_types::cli::PluginOperation::List,
             target: None,
@@ -236,10 +230,16 @@ fn running_plugin(yinz: &TestSession, location: &str) -> yinz_types::cli::Plugin
 /// Wait for the server to lay the wizard out for `size`. The client can replay the previous frame
 /// at the new grid size, so its grid does not show that the server has resized the pane.
 fn assert_centered_wizard(yinz: &TestSession, size: yinz_types::pane_size::Size) {
+    wait_for_centered_wizard(size, || wizard_pane(yinz).geometry.outer);
+}
+
+fn wait_for_centered_wizard(
+    size: yinz_types::pane_size::Size,
+    mut geometry: impl FnMut() -> yinz_types::data::PaneInfoRect,
+) {
     let deadline = std::time::Instant::now() + yinz_integration_tests::default_timeout();
     loop {
-        let pane = wizard_pane(yinz);
-        let outer = &pane.geometry.outer;
+        let outer = geometry();
         let (x, y) = (outer.x.get(), outer.y.get());
         let (cols, rows) = (outer.columns.get(), outer.rows.get());
         if cols == 96.min(size.cols - 2)
@@ -251,10 +251,39 @@ fn assert_centered_wizard(yinz: &TestSession, size: yinz_types::pane_size::Size)
         }
         assert!(
             std::time::Instant::now() < deadline,
-            "the wizard was never centered in {size:?}: {pane:#?}"
+            "the wizard was never centered in {size:?}: {outer:#?}"
         );
         std::thread::park_timeout(std::time::Duration::from_millis(50));
     }
+}
+
+#[test]
+fn wizard_resize_waits_for_the_server_to_recenter_the_pane() {
+    use yinz_types::{
+        data::PaneInfoRect,
+        pane_size::Size,
+        position::{Column, ColumnCount, Row, RowCount},
+    };
+    // The client can already display 120x40 while the server still reports the 80x24 layout.
+    let mut observations = [(1, 1, 78, 22), (12, 4, 96, 32)].into_iter();
+    wait_for_centered_wizard(
+        Size {
+            cols: 120,
+            rows: 40,
+        },
+        || {
+            let (x, y, cols, rows) = observations
+                .next()
+                .expect("centered in the second response");
+            PaneInfoRect {
+                x: Column::new(x),
+                y: Row::new(y),
+                columns: ColumnCount::new(cols),
+                rows: RowCount::new(rows),
+            }
+        },
+    );
+    assert!(observations.next().is_none());
 }
 
 fn wizard_pane(yinz: &TestSession) -> yinz_types::data::PaneInfo {

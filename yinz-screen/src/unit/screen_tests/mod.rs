@@ -27,7 +27,6 @@ use yinz_types::internal_ids::TabId;
 use yinz_types::internal_ids::TabPosition;
 use yinz_types::internal_ids::TerminalId;
 
-use insta::assert_snapshot;
 use std::path::{Path, PathBuf};
 use yinz_cli::args::CliAction;
 use yinz_config::config::Config;
@@ -321,7 +320,7 @@ impl TerminalIo for FakeInputOutput {
         Ok(buf.len())
     }
     fn tcdrain(&self, _id: TerminalId) -> Result<()> {
-        unimplemented!()
+        panic!("unexpected call to tcdrain in test")
     }
 }
 
@@ -335,10 +334,10 @@ impl TerminalProcesses for FakeInputOutput {
         Ok((crate::TerminalId::new(42), Box::new(NullAsyncReader), None))
     }
     fn kill(&self, _pid: ProcessId) -> Result<()> {
-        unimplemented!()
+        panic!("unexpected call to kill in test")
     }
     fn force_kill(&self, _pid: ProcessId) -> Result<()> {
-        unimplemented!()
+        panic!("unexpected call to force_kill in test")
     }
     fn re_run_command_in_terminal(
         &self,
@@ -346,16 +345,16 @@ impl TerminalProcesses for FakeInputOutput {
         _run_command: RunCommand,
         _quit_cb: Box<dyn Fn(PaneId, Option<i32>, RunCommand) + Send>,
     ) -> Result<(Box<dyn AsyncReader>, Option<ProcessId>)> {
-        unimplemented!()
+        panic!("unexpected call to re_run_command_in_terminal in test")
     }
     fn clear_terminal_id(&self, _terminal_id: TerminalId) -> Result<()> {
-        unimplemented!()
+        panic!("unexpected call to clear_terminal_id in test")
     }
     fn send_sigint(&self, _pid: ProcessId) -> Result<()> {
-        unimplemented!()
+        panic!("unexpected call to send_sigint in test")
     }
     fn send_sigcont(&self, _pid: ProcessId) -> Result<()> {
-        unimplemented!()
+        panic!("unexpected call to send_sigcont in test")
     }
 }
 
@@ -426,10 +425,10 @@ impl ClientTransport for FakeInputOutput {
         _client_id: ClientId,
         _stream: LocalSocketStream,
     ) -> Result<IpcReceiverWithContext<ClientToServerMsg>> {
-        unimplemented!()
+        panic!("unexpected call to new_client in test")
     }
     fn remove_client(&mut self, _client_id: ClientId) -> Result<()> {
-        unimplemented!()
+        panic!("unexpected call to remove_client in test")
     }
     fn client_render_backlog_and_notify(
         &self,
@@ -456,10 +455,10 @@ impl ClientTransport for FakeInputOutput {
 
 impl ServerEnvironment for FakeInputOutput {
     fn load_palette(&self) -> Palette {
-        unimplemented!()
+        panic!("unexpected call to load_palette in test")
     }
     fn get_cwd(&self, _pid: ProcessId) -> Option<PathBuf> {
-        unimplemented!()
+        panic!("unexpected call to get_cwd in test")
     }
     fn write_to_file(&mut self, contents: String, filename: Option<String>) -> Result<()> {
         if self.fail_file_writes {
@@ -1231,6 +1230,18 @@ impl Logged for PtyInstruction {
         self.release_completion();
         self
     }
+}
+
+// Rust reaches these tests via screen/../unit. Insta rejects parent components
+// when isolating pending snapshots, so start at the crate's own directory.
+macro_rules! assert_snapshot {
+    ($($args:tt)*) => {
+        insta::with_settings!({
+            snapshot_path => concat!(env!("CARGO_MANIFEST_DIR"), "/src/unit/screen_tests/snapshots"),
+        }, {
+            insta::assert_snapshot!($($args)*)
+        })
+    };
 }
 
 macro_rules! log_actions_in_thread {

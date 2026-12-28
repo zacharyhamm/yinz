@@ -2,6 +2,54 @@ use super::*;
 use std::os::unix::net::UnixListener;
 
 #[test]
+fn session_age_falls_back_to_mtime_without_a_birth_time() {
+    let now = SystemTime::UNIX_EPOCH + Duration::from_secs(500);
+    let old = now - Duration::from_secs(100);
+    let recent = now - Duration::from_secs(5);
+    assert_eq!(
+        session_age(Some(old), Some(recent), now),
+        Duration::from_secs(100)
+    );
+    assert_eq!(session_age(None, Some(recent), now), Duration::from_secs(5));
+    assert_eq!(session_age(None, None, now), Duration::ZERO);
+    assert_eq!(
+        session_age(None, Some(now + Duration::from_secs(5)), now),
+        Duration::ZERO
+    );
+}
+
+#[test]
+fn saved_session_discovery_defers_parsing_until_restore() {
+    let root = tempfile::tempdir().unwrap();
+    let paths = RuntimePaths::resolve(&yinz_runtime::PathInputs::for_root(root.path())).unwrap();
+    let name = SessionName::new("unreadable-layout");
+    let folder = paths.session_info_folder(&name);
+    fs::create_dir_all(&folder).unwrap();
+    let file = folder.join("session-layout.kdl");
+    for contents in [b"layout {".as_slice(), &[0xff]] {
+        fs::write(&file, contents).unwrap();
+        assert_eq!(
+            get_resurrectable_session_names(&paths),
+            std::slice::from_ref(&name)
+        );
+        assert!(is_resurrectable(&paths, &name));
+        assert!(resurrection_layout(&paths, &name).is_err());
+    }
+}
+
+#[test]
+fn a_directory_in_place_of_a_saved_layout_is_not_a_session() {
+    let root = tempfile::tempdir().unwrap();
+    let paths = RuntimePaths::resolve(&yinz_runtime::PathInputs::for_root(root.path())).unwrap();
+    let name = SessionName::new("wrong-file-kind");
+    let folder = paths.session_info_folder(&name);
+    fs::create_dir_all(folder.join("session-layout.kdl")).unwrap();
+    assert!(!is_resurrectable(&paths, &name));
+    assert!(get_resurrectable_session_names(&paths).is_empty());
+    assert!(resurrection_layout(&paths, &name).is_err());
+}
+
+#[test]
 fn quality_pass_session_candidates_ignore_non_utf8_names() {
     use std::os::unix::ffi::OsStringExt;
 
@@ -116,6 +164,44 @@ fn session_index_order_uses_precise_mtime_then_name_and_only_ranks_responders() 
 }
 
 #[test]
+fn generated_names_skip_occupied_paths_and_saved_sessions() {
+    let root = tempfile::tempdir_in("/tmp").unwrap();
+    let paths = RuntimePaths::resolve(&yinz_runtime::PathInputs::for_root(root.path())).unwrap();
+    fs::create_dir_all(paths.socket_dir()).unwrap();
+    let _busy = UnixListener::bind(paths.socket_dir().join("busy")).unwrap();
+    std::os::unix::fs::symlink("missing", paths.socket_dir().join("reserved")).unwrap();
+    yinz_runtime::session_checkpoint::write_checkpoint(
+        &paths.session_info_folder(&SessionName::new("saved")),
+        "metadata",
+        &("layout {}".into(), Default::default()),
+    )
+    .unwrap();
+
+    let long = "x".repeat(paths.max_session_name_bytes() + 1);
+    let names = ["busy", "reserved", "saved", long.as_str(), "free"];
+    assert_eq!(
+        first_unused_name(&paths, names.into_iter().map(String::from)).unwrap(),
+        Some(SessionName::new("free"))
+    );
+    // A generator can repeat a name while every session is taken.
+    let exhausted = std::iter::repeat_n("busy", 1000).chain(["free"]);
+    assert_eq!(
+        first_unused_name(&paths, exhausted.map(String::from)).unwrap(),
+        None
+    );
+}
+
+#[test]
+fn session_names_must_identify_a_single_socket() {
+    for name in ["", "  ", "\u{3000}", ".", "..", "../project", "a/b", "x\0y"] {
+        assert!(validate_session_name(name).is_err(), "{name:?}");
+    }
+    for name in ["東京", "draft two", "project.2"] {
+        assert!(validate_session_name(name).is_ok(), "{name:?}");
+    }
+}
+
+#[test]
 fn the_pty_broker_socket_name_is_reserved() {
     let error = validate_session_name("pty-broker-v8.sock").unwrap_err();
     assert!(error.contains("pty broker"), "{error}");
@@ -153,14 +239,14 @@ fn metadata_is_discovered_only_for_sessions_with_live_local_sockets() {
     assert!(socket_path.exists());
 }
 
-#[test]
-fn stale_socket_probes_do_not_delay_each_other() {
+fn checkpointed_sockets(
+    sockets: &Path,
+    live_name: &SessionName,
+) -> (yinz_test_support::SyncedFixture, UnixListener) {
     use yinz_runtime::session_checkpoint::write_checkpoint;
 
-    let sockets = tempfile::tempdir().unwrap();
     // Each checkpoint syncs several files, which can outlast the test limit on a busy disk.
-    let cache = tempfile::tempdir_in(yinz_test_support::synced_fixture_parent()).unwrap();
-    let live_name = SessionName::new("live-session");
+    let cache = yinz_test_support::SyncedFixture::new().unwrap();
     let mut live_listener = None;
     for name in (0..10)
         .map(|index| SessionName::new(format!("stale-{index}")))
@@ -176,11 +262,19 @@ fn stale_socket_probes_do_not_delay_each_other() {
             &("layout { pane; }".into(), Default::default()),
         )
         .unwrap();
-        let listener = UnixListener::bind(sockets.path().join(&name)).unwrap();
-        if name == live_name {
+        let listener = UnixListener::bind(sockets.join(&name)).unwrap();
+        if &name == live_name {
             live_listener = Some(listener);
         }
     }
+    (cache, live_listener.unwrap())
+}
+
+#[test]
+fn stale_socket_probes_do_not_delay_each_other() {
+    let sockets = tempfile::tempdir().unwrap();
+    let live_name = SessionName::new("live-session");
+    let (cache, live_listener) = checkpointed_sockets(sockets.path(), &live_name);
 
     let started = Instant::now();
     let sessions = read_live_session_states(&"current".into(), sockets.path(), cache.path());

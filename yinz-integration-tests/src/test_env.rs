@@ -23,7 +23,8 @@ pub fn init() -> &'static Path {
             yinz_runtime::builtin_generation::install(&test_root.join("data")).unwrap();
             isolate_process_environment(&test_root);
             record_background_thread_panics();
-            yinz_runtime::logging::configure_logger(&paths_from_environment());
+            yinz_runtime::logging::configure_logger(&paths_from_environment())
+                .expect("configure test logger");
             test_root
         })
         .as_path()

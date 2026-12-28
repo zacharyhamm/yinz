@@ -267,6 +267,42 @@ fn attach(command: &mut Command, capture: &Path) -> GuardedChild {
     attach_by(wait_deadline(), command, capture)
 }
 
+#[test]
+fn attaching_again_after_a_missed_probe_waits_for_the_new_clients_frame() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = dir.path().join("client");
+    yinz_test_support::write_warm_script(
+        &stub,
+        r#"
+        if [ ! -e tried ]; then
+            : > tried
+            echo "$1" >&2
+            exit 1
+        fi
+        echo ready > capture
+        read -r answer && [ "$answer" = received ]
+    "#,
+    );
+    for refusal in [
+        "Session is not responding yet".to_owned(),
+        yinz_cli::sessions::unresponsive_session_message("named"),
+        "No local session at index 1".to_owned(),
+    ] {
+        let attempt = tempfile::tempdir_in(dir.path()).unwrap();
+        let capture = attempt.path().join("capture");
+        let mut command = Command::new(&stub);
+        command
+            .arg(refusal)
+            .current_dir(attempt.path())
+            .stdin(Stdio::piped());
+        let mut child = attach(&mut command, &capture);
+        assert!(capture.is_file());
+        std::io::Write::write_all(&mut child.child().stdin.take().unwrap(), b"received\n").unwrap();
+        assert_success(child.wait_with_output().unwrap());
+        assert_eq!(fs::read(&capture).unwrap(), b"ready\n");
+    }
+}
+
 fn stderr_beside(capture: &Path) -> PathBuf {
     capture.with_extension("stderr")
 }

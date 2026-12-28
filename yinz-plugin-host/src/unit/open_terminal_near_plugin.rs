@@ -18,6 +18,8 @@ fn launch(
 ) -> (Result<TypedReply>, RunCommand) {
     let mut env = crate::test_env::test_env();
     env.default_shell = default_shell;
+    env.path_to_default_shell = "/bin/login-shell".into();
+    env.plugin_cwd = "/workspace".into();
     let (to_pty, pty) = channels::unbounded();
     env.senders.to_pty = Some(SenderWithContext::new(to_pty));
     let target =
@@ -40,7 +42,7 @@ fn launch(
         complete(completion);
         command
     });
-    let reply = open_terminal_near_plugin(&mut env, "/project".into());
+    let reply = open_terminal_near_plugin(&mut env, "/host/project".into());
     (reply, host.join().unwrap())
 }
 
@@ -91,12 +93,21 @@ fn open_terminal_near_plugin_replies_null_when_the_launch_is_unconfirmed() {
 fn open_terminal_near_plugin_requires_the_requested_directory() {
     let configured = TerminalAction::RunCommand(RunCommand {
         command: "/bin/custom".into(),
+        args: vec!["-l".into()],
         cwd: Some("/elsewhere".into()),
         ..Default::default()
     });
-    for shell in [None, Some(configured)] {
+    for (shell, expected, args) in [
+        (None, "/bin/login-shell", vec![]),
+        (Some(configured), "/bin/custom", vec!["-l"]),
+    ] {
         let (_, command) = launch(shell, drop);
-        assert_eq!(command.cwd.as_deref(), Some("/project".as_ref()));
+        assert_eq!(command.command, std::path::Path::new(expected));
+        assert_eq!(command.args, args);
+        assert_eq!(command.cwd.as_deref(), Some("/workspace/project".as_ref()));
+        if expected == "/bin/login-shell" {
+            assert!(command.use_terminal_title);
+        }
         assert!(command.require_cwd);
     }
 }

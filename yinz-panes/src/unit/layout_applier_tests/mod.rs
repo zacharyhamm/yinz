@@ -43,10 +43,10 @@ impl TerminalIo for FakeInputOutput {
         Ok(())
     }
     fn write_to_tty_stdin(&self, _id: TerminalId, _buf: &[u8]) -> Result<usize> {
-        unimplemented!()
+        panic!("unexpected call to write_to_tty_stdin in test")
     }
     fn tcdrain(&self, _id: TerminalId) -> Result<()> {
-        unimplemented!()
+        panic!("unexpected call to tcdrain in test")
     }
 }
 

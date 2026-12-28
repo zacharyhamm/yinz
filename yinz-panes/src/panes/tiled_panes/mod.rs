@@ -118,28 +118,6 @@ pub fn pane_content_offset(position_and_size: &PaneGeom, viewport: &Viewport) ->
     (columns_offset, rows_offset)
 }
 
-/// Carry one axis of the viewport across a screen resize.
-///
-/// The viewport is the screen minus what the ui panes reserve at each end of the axis, so what
-/// survives a resize is those two insets - `start`, and whatever lies past `start + extent` - not
-/// the extent between them. On a screen no smaller than the chrome this is exactly the signed
-/// delta it replaced: `new_total - start - trailing == new_total - old_total + extent`. On one
-/// smaller than the chrome it clamps instead of subtracting past zero, so the result always
-/// satisfies `start + extent <= new_total` - the invariant `is_inside_viewport` and
-/// `pane_content_offset` read the viewport under, and the one the delta broke by wrapping around
-/// `usize`. `FloatingPaneGrid::resize` carries its own viewport the same way.
-fn resized_viewport_axis(
-    start: usize,
-    extent: usize,
-    old_total: usize,
-    new_total: usize,
-) -> (usize, usize) {
-    let trailing = old_total.saturating_sub(start.saturating_add(extent));
-    let start = start.min(new_total);
-    let extent = (new_total - start).saturating_sub(trailing);
-    (start, extent)
-}
-
 /// The tab's display area as a viewport. A tab is laid out from the screen's origin, so its origin
 /// is always `(0, 0)`.
 fn display_area_viewport(display_area: &Rc<Cell<Size>>) -> Viewport {
@@ -241,7 +219,6 @@ pub struct TiledPanes {
     /// Written here, read by the tab's `FloatingPanes` to keep floating panes off a
     /// fullscreen pane that covers the ui.
     fullscreen_covers_ui: Rc<Cell<bool>>,
-    window_title: Option<String>,
     client_id_to_boundaries: HashMap<ClientId, Boundaries>,
     tombstones_before_increase: Option<StackedResizeSteps>,
     tombstones_before_decrease: Option<StackedResizeSteps>,
@@ -283,7 +260,6 @@ impl TiledPanes {
             panes_to_hide: HashSet::new(),
             fullscreen_is_active: None,
             fullscreen_covers_ui,
-            window_title: None,
             client_id_to_boundaries: HashMap::new(),
             tombstones_before_increase: None,
             tombstones_before_decrease: None,
@@ -658,28 +634,15 @@ impl TiledPanes {
         pane_grid.room_left_in_stack_of_pane_id(pane_id)
     }
 
-    pub fn assign_geom_for_pane_with_run(&mut self, run: Option<Run>) {
-        // here we're removing the first pane we find with this run instruction and re-adding it so
-        // that it gets a new geom similar to how it would when being added to the tab originally
-        if let Some(pane_id) = self
-            .panes
-            .iter()
-            .find_map(|(pid, p)| {
-                if p.tooltip_owner().is_none() && p.invoked_with() == &run {
-                    Some(pid)
-                } else {
-                    None
-                }
-            })
-            .copied()
-            && let Some(mut pane) = self.panes.remove(&pane_id)
-        {
-            // we must strip the logical position here because it's likely a straggler from
-            // this pane's previous tab and would cause chaos if considered in the new one
-            let mut pane_geom = pane.position_and_size();
-            pane_geom.logical_position = None;
-            pane.set_geom(pane_geom);
-            self.add_pane_with_existing_geom(pane.pid(), pane);
+    /// A moved pane without a slot must not keep its position in its old tab.
+    pub(crate) fn clear_layout_position(&mut self, id: PaneId) {
+        if let Some(pane) = self.panes.get_mut(&id) {
+            let mut geom = pane.position_and_size();
+            geom.logical_position = None;
+            pane.set_geom(geom);
+            if self.pane_frame_style.draws_full_frames() {
+                pane.set_content_offset(Offset::frame(1));
+            }
         }
     }
     /// As [`insert_pane`](Self::insert_pane), including handing the pane back.
@@ -780,7 +743,7 @@ impl TiledPanes {
                 pane.set_geom(second_geom);
                 self.panes.insert(pane_id, pane);
                 if should_relayout {
-                    self.relayout(!direction);
+                    self.relayout_after_split(!direction);
                 }
                 None
             },
@@ -1007,24 +970,18 @@ impl TiledPanes {
         }
         Ok(())
     }
-    pub fn relayout(&mut self, direction: SplitDirection) {
+    fn relayout_after_split(&mut self, direction: SplitDirection) {
         let mut pane_grid = TiledPaneGrid::new(
             &mut self.panes,
             &self.panes_to_hide,
             display_area_viewport(&self.context.display_area),
             self.context.viewport.get(),
         );
-        match direction {
-            SplitDirection::Horizontal => {
-                pane_grid.layout(direction, self.context.display_area.get().cols)
-            },
-            SplitDirection::Vertical => {
-                pane_grid.layout(direction, self.context.display_area.get().rows)
-            },
-        }
-        .map_err(anyError::msg)
-        .with_context(|| format!("{:?} relayout of tab failed", direction))
-        .non_fatal();
+        pane_grid
+            .layout_after_split(direction)
+            .map_err(anyError::msg)
+            .with_context(|| format!("{:?} relayout of tab failed", direction))
+            .non_fatal();
 
         self.set_pane_frames(self.pane_frame_style);
     }
@@ -1143,7 +1100,7 @@ impl TiledPanes {
         };
         pane.set_geom(new);
         self.panes.insert(pane.pid(), pane);
-        self.relayout(!direction);
+        self.relayout_after_split(!direction);
         self.reapply_pane_frames();
         Ok(())
     }
@@ -1157,23 +1114,23 @@ impl TiledPanes {
             .worker_region_geometry(anchor)
             .context("worker split anchor disappeared")?;
         let (old, new) = split(direction, &geom).context("admitted worker split no longer fits")?;
-        if self
+        self.resize_split_anchor(anchor, old)?;
+        Ok(new)
+    }
+
+    fn resize_split_anchor(&mut self, anchor: PaneId, old: PaneGeom) -> Result<()> {
+        let pane = self
             .panes
-            .get(&anchor)
-            .context("missing worker split anchor")?
-            .position_and_size()
-            .is_stacked()
-        {
+            .get_mut(&anchor)
+            .context("missing split anchor")?;
+        if pane.position_and_size().is_stacked() {
             StackedPanes::new_from_btreemap(&mut self.panes, &self.panes_to_hide)
                 .resize_panes_in_stack(&anchor, old)
-                .context("resize admitted worker anchor stack")?;
+                .context("resize split anchor stack")?;
         } else {
-            self.panes
-                .get_mut(&anchor)
-                .context("missing worker split anchor")?
-                .set_geom(old);
+            pane.set_geom(old);
         }
-        Ok(new)
+        Ok(())
     }
 
     /// Strict managed insertion never parks a pane when its admitted stack cannot accept it.
@@ -1206,154 +1163,60 @@ impl TiledPanes {
         Ok(())
     }
 
-    pub fn can_split_pane_horizontally(&mut self, client_id: ClientId) -> bool {
-        match self.active_panes.get(&client_id).copied() {
-            Some(active_pane_id) => self.can_split_pane_id_horizontally(active_pane_id),
-            None => false,
+    /// Check the actual two rectangles. The first half keeps every title
+    /// of the original stack, even when the last odd row goes to the second.
+    fn split_geometry(
+        &mut self,
+        anchor: PaneId,
+        direction: SplitDirection,
+    ) -> Option<(PaneGeom, PaneGeom)> {
+        let mut region = self.panes.get(&anchor)?.position_and_size();
+        let mut titles = 0;
+        if region.is_stacked() {
+            let mut stack = StackedPanes::new_from_btreemap(&mut self.panes, &self.panes_to_hide);
+            region = stack.position_and_size_of_stack(&anchor)?;
+            // A fixed-height stack stays pinned to the rows it spans.
+            if region.rows.is_fixed() {
+                return None;
+            }
+            titles = stack.min_stack_height(&anchor).ok()?.checked_sub(1)?;
         }
+        let (old, new) = split(direction, &region)?;
+        let fits = match direction {
+            SplitDirection::Horizontal => {
+                old.rows.as_usize() >= MIN_TERMINAL_HEIGHT + titles
+                    && new.rows.as_usize() >= MIN_TERMINAL_HEIGHT
+            },
+            SplitDirection::Vertical => {
+                old.cols.as_usize() >= MIN_TERMINAL_WIDTH
+                    && new.cols.as_usize() >= MIN_TERMINAL_WIDTH
+            },
+        };
+        fits.then_some((old, new))
     }
-    pub fn can_split_pane_id_horizontally(&mut self, active_pane_id: PaneId) -> bool {
-        if let Some(active_pane) = self.panes.get_mut(&active_pane_id) {
-            let mut full_pane_size = active_pane.position_and_size();
 
-            if full_pane_size.is_stacked() {
-                let stack = StackedPanes::new_from_btreemap(&mut self.panes, &self.panes_to_hide);
-                if stack.flexible_pane_id_in_stack(&active_pane_id).is_none() {
-                    return false;
-                }
-                let Some(position_and_size_of_stack) =
-                    stack.position_and_size_of_stack(&active_pane_id)
-                else {
-                    log::error!("Failed to find position and size of stack");
-                    return false;
-                };
-                // A fixed-height stack keeps its rows as one unit; splitting it is not supported.
-                if position_and_size_of_stack.rows.is_fixed() {
-                    return false;
-                }
-                full_pane_size = position_and_size_of_stack;
-            }
+    /// Only construct the new terminal (and take its completion) after a
+    /// successful split. A stale target leaves the caller free to close the pty.
+    #[must_use]
+    pub fn split_pane(
+        &mut self,
+        anchor: PaneId,
+        direction: SplitDirection,
+        make_pane: impl FnOnce(PaneGeom) -> Box<dyn Pane>,
+    ) -> bool {
+        let Some((old, new)) = self.split_geometry(anchor, direction) else {
+            return false;
+        };
+        if let Err(error) = self.resize_split_anchor(anchor, old) {
+            log::error!("Failed to split pane {anchor:?}: {error:#}");
+            return false;
+        }
+        let pane = make_pane(new);
+        self.panes.insert(pane.pid(), pane);
+        self.relayout_after_split(!direction);
+        true
+    }
 
-            if full_pane_size.rows.as_usize() < MIN_TERMINAL_HEIGHT * 2 {
-                return false;
-            } else {
-                return split(SplitDirection::Horizontal, &full_pane_size).is_some();
-            }
-        }
-        false
-    }
-    pub fn can_split_pane_vertically(&mut self, client_id: ClientId) -> bool {
-        match self.active_panes.get(&client_id).copied() {
-            Some(active_pane_id) => self.can_split_pane_id_vertically(active_pane_id),
-            None => false,
-        }
-    }
-    pub fn can_split_pane_id_vertically(&mut self, active_pane_id: PaneId) -> bool {
-        if let Some(active_pane) = self.panes.get_mut(&active_pane_id) {
-            let mut full_pane_size = active_pane.position_and_size();
-
-            if full_pane_size.is_stacked() {
-                let stack = StackedPanes::new_from_btreemap(&mut self.panes, &self.panes_to_hide);
-                if stack.flexible_pane_id_in_stack(&active_pane_id).is_none() {
-                    return false;
-                }
-                let Some(position_and_size_of_stack) =
-                    stack.position_and_size_of_stack(&active_pane_id)
-                else {
-                    log::error!("Failed to find position and size of stack");
-                    return false;
-                };
-                // A fixed-height stack keeps its rows as one unit; splitting it is not supported.
-                if position_and_size_of_stack.rows.is_fixed() {
-                    return false;
-                }
-                full_pane_size = position_and_size_of_stack;
-            }
-
-            if full_pane_size.cols.as_usize() < MIN_TERMINAL_WIDTH * 2 {
-                return false;
-            }
-            return split(SplitDirection::Vertical, &full_pane_size).is_some();
-        }
-        false
-    }
-    pub fn split_pane_horizontally(
-        &mut self,
-        pid: PaneId,
-        new_pane: Box<dyn Pane>,
-        client_id: ClientId,
-    ) {
-        let active_pane_id = *self.active_panes.get(&client_id).unwrap();
-        self.split_pane_id_horizontally(pid, new_pane, active_pane_id);
-    }
-    pub fn split_pane_id_horizontally(
-        &mut self,
-        pid: PaneId,
-        new_pane: Box<dyn Pane>,
-        active_pane_id: PaneId,
-    ) {
-        self.split_pane_id(pid, new_pane, active_pane_id, SplitDirection::Horizontal);
-    }
-    pub fn split_pane_vertically(
-        &mut self,
-        pid: PaneId,
-        new_pane: Box<dyn Pane>,
-        client_id: ClientId,
-    ) {
-        let active_pane_id = *self.active_panes.get(&client_id).unwrap();
-        self.split_pane_id_vertically(pid, new_pane, active_pane_id);
-    }
-    pub fn split_pane_id_vertically(
-        &mut self,
-        pid: PaneId,
-        new_pane: Box<dyn Pane>,
-        active_pane_id: PaneId,
-    ) {
-        self.split_pane_id(pid, new_pane, active_pane_id, SplitDirection::Vertical);
-    }
-    fn split_pane_id(
-        &mut self,
-        pid: PaneId,
-        mut new_pane: Box<dyn Pane>,
-        active_pane_id: PaneId,
-        split_direction: SplitDirection,
-    ) {
-        let mut full_pane_size = self
-            .panes
-            .get(&active_pane_id)
-            .map(|p| p.position_and_size())
-            .unwrap();
-        if full_pane_size.is_stacked() {
-            match StackedPanes::new_from_btreemap(&mut self.panes, &self.panes_to_hide)
-                .position_and_size_of_stack(&active_pane_id)
-            {
-                Some(position_and_size_of_stack) => {
-                    full_pane_size = position_and_size_of_stack;
-                },
-                None => {
-                    log::error!("Failed to find position and size of stack");
-                },
-            }
-        }
-        let active_pane = self.panes.get_mut(&active_pane_id).unwrap();
-        if let Some((existing_geom, new_geom)) = split(split_direction, &full_pane_size) {
-            if active_pane.position_and_size().is_stacked() {
-                match StackedPanes::new_from_btreemap(&mut self.panes, &self.panes_to_hide)
-                    .resize_panes_in_stack(&active_pane_id, existing_geom)
-                {
-                    Ok(_) => {},
-                    Err(e) => {
-                        log::error!("Failed to resize stack: {}", e);
-                    },
-                }
-            } else {
-                active_pane.set_geom(existing_geom);
-            }
-            new_pane.set_geom(new_geom);
-            self.panes.insert(pid, new_pane);
-            self.relayout(!split_direction);
-        }
-    }
     pub fn focus_pane_for_all_clients(&mut self, pane_id: PaneId) {
         let connected_clients: Vec<ClientId> = self.context.connected_clients.to_vec();
         for client_id in connected_clients {
@@ -1611,7 +1474,6 @@ impl TiledPanes {
     }
     pub fn set_force_render(&mut self) {
         for pane in self.panes.values_mut() {
-            pane.set_should_render(true);
             pane.render_full_viewport();
         }
         self.reset_boundaries();
@@ -1629,7 +1491,6 @@ impl TiledPanes {
                 continue;
             }
             hit = true;
-            pane.set_should_render(true);
             pane.render_full_viewport();
         }
         if hit {
@@ -1841,12 +1702,6 @@ impl TiledPanes {
                             self.context.session_is_mirrored,
                         );
                     }
-                    pane_contents_and_ui.render_terminal_title_if_needed(
-                        *client_id,
-                        client_mode,
-                        client_mode_info.session_name.as_ref(),
-                        &mut self.window_title,
-                    );
                     // this is done for panes that don't have their own cursor (eg. panes of
                     // another user)
                     if let PaneId::Plugin(..) = kind {
@@ -1903,10 +1758,6 @@ impl TiledPanes {
                 .add_character_chunks_to_client(client_id, boundaries_to_render, None)
                 .with_context(err_context)?;
         }
-        if floating_panes_are_visible {
-            // we do this here so that when they are toggled off, we will make sure to re-render the title
-            self.window_title = None;
-        }
         Ok(())
     }
     pub fn get_panes(&self) -> impl Iterator<Item = (&PaneId, &Box<dyn Pane>)> {
@@ -1925,34 +1776,26 @@ impl TiledPanes {
             .values()
             .any(|pane| pane.tooltip_owner().is_none() && pane.invoked_with() == run)
     }
-    pub fn set_geom_for_pane_with_run(
+    pub(crate) fn apply_layout_slot(
         &mut self,
-        run: Option<Run>,
+        id: PaneId,
         geom: PaneGeom,
-        should_be_borderless: Option<bool>,
+        borderless: Option<bool>,
     ) {
-        match self
-            .panes
-            .iter_mut()
-            .find(|(_, p)| p.tooltip_owner().is_none() && p.invoked_with() == &run)
-        {
-            Some((_, pane)) => {
-                pane.set_geom(geom);
-
-                if let Some(should_be_borderless) = should_be_borderless {
-                    pane.set_borderless(should_be_borderless);
-                    if should_be_borderless {
-                        pane.set_content_offset(Offset::default());
-                    } else {
-                        pane.set_content_offset(Offset::frame(1));
-                    }
-                } else if self.pane_frame_style.draws_full_frames() {
-                    pane.set_content_offset(Offset::frame(1));
-                }
-            },
-            None => {
-                log::error!("Failed to find pane with run: {:?}", run);
-            },
+        let Some(pane) = self.panes.get_mut(&id) else {
+            log::error!("Failed to find pane {id:?} for its layout slot");
+            return;
+        };
+        pane.set_geom(geom);
+        if let Some(borderless) = borderless {
+            pane.set_borderless(borderless);
+            pane.set_content_offset(if borderless {
+                Offset::default()
+            } else {
+                Offset::frame(1)
+            });
+        } else if self.pane_frame_style.draws_full_frames() {
+            pane.set_content_offset(Offset::frame(1));
         }
     }
     pub fn set_geom_for_pane_with_id(&mut self, pane_id: &PaneId, geom: PaneGeom) {
@@ -2108,36 +1951,18 @@ impl TiledPanes {
             if self.display_area_changed(new_screen_size) {
                 self.clear_tombstones();
             }
-            // Copied in and set back at the end: nothing below reads the shared values, and they
-            // change together.
-            let mut display_area = self.context.display_area.get();
-            let mut viewport = self.context.viewport.get();
-            let Size { rows, cols } = new_screen_size;
+            let display_area = self.context.display_area.get();
+            let viewport = self.context.viewport.get();
             if let Err(error) = self.solve_axes(new_screen_size) {
                 log::error!("Panes keep their geometry in an axis: {error:#}");
             }
 
-            // The screen is the new size whether or not the panes could follow it: the viewport
-            // and display area describe the screen, not the solver's outcome. Updating them only
-            // on success used to leave the viewport one resize behind the display area after a
-            // refused layout, so the next successful resize moved it by the wrong delta.
-            //
-            // The viewport is the screen minus what the ui panes reserve on each edge, so carry
-            // those insets across rather than the raw delta - the same arithmetic, in the form
-            // where clamping into the new screen is expressible. A screen too small for the
-            // chrome leaves an empty viewport instead of one that wrapped around `usize`, which
-            // `set_pane_frames` below reads as "every pane is short of the bottom edge" and,
-            // wherever the chrome puts `viewport.y` past zero, overflows on. A bottom-only
-            // chrome leaves `viewport.y` at zero, where `0 + usize::MAX` does not overflow, so
-            // the wrap corrupted silently rather than panicking there.
-            (viewport.x, viewport.cols) =
-                resized_viewport_axis(viewport.x, viewport.cols, display_area.cols, cols);
-            (viewport.y, viewport.rows) =
-                resized_viewport_axis(viewport.y, viewport.rows, display_area.rows, rows);
-            display_area.rows = rows;
-            display_area.cols = cols;
-            self.context.viewport.set(viewport);
-            self.context.display_area.set(display_area);
+            // The screen changes even when the solver cannot fit the panes.
+            // Keep both values current so the next resize carries the right insets.
+            self.context
+                .viewport
+                .set(viewport.resized(display_area, new_screen_size));
+            self.context.display_area.set(new_screen_size);
         }
         self.apply_pane_frames(self.pane_frame_style)
     }
@@ -2614,14 +2439,12 @@ impl TiledPanes {
         }
 
         if let Some(previously_active_pane) = self.panes.get_mut(&previously_active_pane_id) {
-            previously_active_pane.set_should_render(true);
             previously_active_pane.render_full_viewport();
         }
         let Some(next_active_pane) = self.panes.get_mut(&last_pane_id) else {
             return;
         };
         let stacked = next_active_pane.current_geom().stacked;
-        next_active_pane.set_should_render(true);
         // we render the full viewport to remove any ui elements that might have been
         // there before (eg. another user's cursor)
         next_active_pane.render_full_viewport();
@@ -2666,7 +2489,6 @@ impl TiledPanes {
             return;
         };
 
-        previously_active_pane.set_should_render(true);
         // we render the full viewport to remove any ui elements that might have been
         // there before (eg. another user's cursor)
         previously_active_pane.render_full_viewport();
@@ -2674,7 +2496,6 @@ impl TiledPanes {
         let Some(next_active_pane) = self.panes.get_mut(&next_index) else {
             return;
         };
-        next_active_pane.set_should_render(true);
         // we render the full viewport to remove any ui elements that might have been
         // there before (eg. another user's cursor)
         next_active_pane.render_full_viewport();
@@ -2709,11 +2530,9 @@ impl TiledPanes {
             .copied()
             .and_then(|active_pane_id| self.panes.get_mut(&active_pane_id))
         {
-            previously_active_pane.set_should_render(true);
             previously_active_pane.render_full_viewport();
         }
         if let Some(next_active_pane) = self.panes.get_mut(&next_index) {
-            next_active_pane.set_should_render(true);
             next_active_pane.render_full_viewport();
         }
         self.focus_pane(next_index, client_id);
@@ -2733,12 +2552,10 @@ impl TiledPanes {
                 match next_index {
                     Some(p) => {
                         if let Some(previously_active_pane) = self.panes.get_mut(&active_pane_id) {
-                            previously_active_pane.set_should_render(true);
                             previously_active_pane.render_full_viewport();
                         }
 
                         if let Some(next_active_pane) = self.panes.get_mut(&p) {
-                            next_active_pane.set_should_render(true);
                             next_active_pane.render_full_viewport();
                         }
 
@@ -2768,14 +2585,12 @@ impl TiledPanes {
                 match next_index {
                     Some(p) => {
                         if let Some(previously_active_pane) = self.panes.get_mut(&active_pane_id) {
-                            previously_active_pane.set_should_render(true);
                             previously_active_pane.render_full_viewport();
                         }
 
                         let mut next_active_pane_stack_id = None;
                         if let Some(next_active_pane) = self.panes.get_mut(&p) {
                             next_active_pane_stack_id = next_active_pane.current_geom().stacked;
-                            next_active_pane.set_should_render(true);
                             next_active_pane.render_full_viewport();
                         }
 
@@ -2812,14 +2627,12 @@ impl TiledPanes {
                 match next_index {
                     Some(p) => {
                         if let Some(previously_active_pane) = self.panes.get_mut(&active_pane_id) {
-                            previously_active_pane.set_should_render(true);
                             previously_active_pane.render_full_viewport();
                         }
 
                         let mut next_active_pane_stack_id = None;
                         if let Some(next_active_pane) = self.panes.get_mut(&p) {
                             next_active_pane_stack_id = next_active_pane.current_geom().stacked;
-                            next_active_pane.set_should_render(true);
                             next_active_pane.render_full_viewport();
                         }
 
@@ -2854,12 +2667,10 @@ impl TiledPanes {
                 match next_index {
                     Some(p) => {
                         if let Some(previously_active_pane) = self.panes.get_mut(&active_pane_id) {
-                            previously_active_pane.set_should_render(true);
                             previously_active_pane.render_full_viewport();
                         }
 
                         if let Some(next_active_pane) = self.panes.get_mut(&p) {
-                            next_active_pane.set_should_render(true);
                             next_active_pane.render_full_viewport();
                         }
 
@@ -3127,26 +2938,19 @@ impl TiledPanes {
         self.fullscreen_covers_ui.get()
     }
     pub fn unset_fullscreen(&mut self) {
-        if let Some(fullscreen_pane_id) = self.fullscreen_is_active {
-            let panes_to_hide: Vec<_> = self.panes_to_hide.iter().copied().collect();
-            for pane_id in panes_to_hide {
-                if let Some(pane) = self.get_pane_mut(pane_id) {
+        if self.fullscreen_is_active.take().is_some() {
+            for (id, pane) in &mut self.panes {
+                if self.panes_to_hide.contains(id) {
                     pane.set_should_render(true);
-                }
-            }
-            let viewport = self.context.viewport.get();
-            for pane in self.panes.values_mut() {
-                if !is_inside_viewport(&viewport, pane.as_ref()) {
+                } else {
+                    // Undo exactly the overrides we installed. The solver can have
+                    // moved a pinned bar into the viewport since then.
                     pane.reset_size_and_position_override();
                 }
             }
             self.panes_to_hide.clear();
-            if let Some(fullscreen_pane) = self.get_pane_mut(fullscreen_pane_id) {
-                fullscreen_pane.reset_size_and_position_override();
-            }
             self.fullscreen_covers_ui.set(false);
             self.rerun_layout_solver_and_rerender();
-            self.fullscreen_is_active = None;
         }
     }
     pub fn toggle_active_pane_fullscreen(&mut self, client_id: ClientId) {
@@ -3202,7 +3006,11 @@ impl TiledPanes {
         if covers_ui {
             self.expand_pane_over_whole_display(pane_id);
         } else {
-            self.pin_panes_outside_viewport_in_place();
+            for (id, pane) in &mut self.panes {
+                if *id != pane_id && !self.panes_to_hide.contains(id) {
+                    pane.set_geom_override(pane.position_and_size());
+                }
+            }
             self.expand_pane_over_whole_viewport(pane_id);
         }
         self.focus_pane_for_all_clients(pane_id);
@@ -3220,20 +3028,16 @@ impl TiledPanes {
         self.panes
             .iter()
             .filter(|(id, pane)| {
+                // A small terminal can clip part of a stack. Its offscreen
+                // members still belong to the same content rectangle.
                 **id != fullscreen_pane_id
-                    && (covers_ui || is_inside_viewport(&viewport, pane.as_ref()))
+                    && (covers_ui
+                        || pane.current_geom().is_stacked()
+                        || !is_ui_pane(pane.as_ref())
+                        || is_inside_viewport(&viewport, pane.as_ref()))
             })
             .map(|(id, _)| *id)
             .collect()
-    }
-
-    fn pin_panes_outside_viewport_in_place(&mut self) {
-        let viewport = self.context.viewport.get();
-        for pane in self.panes.values_mut() {
-            if !is_inside_viewport(&viewport, pane.as_ref()) {
-                pane.set_geom_override(pane.position_and_size());
-            }
-        }
     }
 
     fn expand_pane_over_whole_display(&mut self, pane_id: PaneId) {
@@ -3371,11 +3175,6 @@ impl TiledPanes {
     }
     pub fn set_active_panes(&mut self, active_panes: ActivePanes) {
         self.active_panes = active_panes;
-    }
-    /// Exchange the window title this layer last sent, which it remembers for all clients
-    /// together. A recovery of one client puts it back.
-    pub fn replace_window_title(&mut self, title: Option<String>) -> Option<String> {
-        std::mem::replace(&mut self.window_title, title)
     }
     pub fn forget_client(&mut self, client_id: ClientId) {
         self.active_panes.forget_client(&client_id);
@@ -3653,7 +3452,3 @@ pub fn pane_geom_is_inside_viewport(viewport: &Viewport, geom: &PaneGeom) -> boo
 #[cfg(test)]
 #[path = "unit/content_offset_tests.rs"]
 mod content_offset_tests;
-
-#[cfg(test)]
-#[path = "unit/viewport_resize_tests.rs"]
-mod viewport_resize_tests;

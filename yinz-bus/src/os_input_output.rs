@@ -628,6 +628,7 @@ thread_local! {
 }
 
 /// Batches resizes from the screen and all its tabs through placement confirmation.
+#[must_use = "hold the resize cache until the screen turn finishes"]
 pub struct ResizeCache {
     senders: ThreadSenders,
     previous: Option<ResizeTransaction>,

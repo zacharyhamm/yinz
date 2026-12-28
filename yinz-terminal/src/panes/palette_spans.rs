@@ -98,9 +98,13 @@ impl PaletteSpans {
     }
 
     pub fn slice(&self, range: Range<usize>) -> Self {
+        // Spans are sorted and disjoint. Reflow asks for one slice per
+        // display row, so skip spans that end before this row starts.
+        let first = self.0.partition_point(|span| span.range.end <= range.start);
         Self(
-            self.0
+            self.0[first..]
                 .iter()
+                .take_while(|span| span.range.start < range.end)
                 .filter_map(|s| {
                     let start = s.range.start.max(range.start);
                     let end = s.range.end.min(range.end);

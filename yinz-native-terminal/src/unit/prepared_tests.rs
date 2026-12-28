@@ -192,7 +192,7 @@ struct Control {
 
 /// A prepared attachment over a stub forward in `mode`, with its control channel and pid.
 pub(crate) struct Fixture {
-    _dir: tempfile::TempDir,
+    _dir: yinz_test_support::SyncedFixture,
     socket: PathBuf,
     control: Watched<Control>,
     pid: libc::pid_t,
@@ -209,7 +209,7 @@ impl Fixture {
         };
         // In memory where the host allows it: the owner unlinks the socket within the signal grace,
         // and a busy disk can hold up an unlink for hundreds of milliseconds.
-        let dir = tempfile::tempdir_in(yinz_test_support::synced_fixture_parent()).unwrap();
+        let dir = yinz_test_support::SyncedFixture::new().unwrap();
         let root = dir.path().canonicalize().unwrap();
         write_warm_script(
             &root.join("ssh"),

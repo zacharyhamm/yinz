@@ -2,6 +2,8 @@ use super::*;
 
 #[test]
 fn splits_with_unknown_clients_or_targets_preserve_existing_panes() {
+    use crate::pty::PtyInstruction;
+
     for direction in [SplitDirection::Horizontal, SplitDirection::Vertical] {
         let mut tab = create_new_tab(
             Size {
@@ -11,23 +13,34 @@ fn splits_with_unknown_clients_or_targets_preserve_existing_panes() {
             true,
         );
         let before = tiled_pane_geoms(&tab);
+        let (tx, pty) = unbounded();
+        tab.senders.to_pty = Some(SenderWithContext::new(tx));
         let new_pane = PaneId::Terminal(TerminalId::new(2));
+        let other_pane = PaneId::Terminal(TerminalId::new(3));
         let missing_client = ClientId::new(99);
         let missing_pane = PaneId::Terminal(TerminalId::new(99));
         match direction {
             SplitDirection::Horizontal => {
                 tab.horizontal_split(new_pane, None, None, missing_client, None, None)
                     .unwrap();
-                tab.horizontal_split_of_pane_id(new_pane, None, None, missing_pane, None, None)
+                tab.horizontal_split_of_pane_id(other_pane, None, None, missing_pane, None, None)
                     .unwrap();
             },
             SplitDirection::Vertical => {
                 tab.vertical_split(new_pane, None, None, missing_client, None, None)
                     .unwrap();
-                tab.vertical_split_of_pane_id(new_pane, None, None, missing_pane, None, None)
+                tab.vertical_split_of_pane_id(other_pane, None, None, missing_pane, None, None)
                     .unwrap();
             },
         }
+        let closed: Vec<_> = pty
+            .try_iter()
+            .filter_map(|(instruction, _)| match instruction {
+                PtyInstruction::ClosePane(id, _) => Some(id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(closed, [new_pane, other_pane]);
         assert_eq!(tiled_pane_geoms(&tab), before);
         assert_eq!(
             tab.tiled_panes.get_active_pane_id(ClientId::new(1)),
@@ -454,45 +467,42 @@ fn split_largest_pane() {
     );
 }
 
+fn a_failed_split_closes_the_new_pty_and_marks_the_original_pane(
+    size: Size,
+    direction: SplitDirection,
+) {
+    let mut tab = create_new_tab(size, true);
+    let (tx, jobs) = unbounded();
+    tab.senders.to_background_jobs = Some(SenderWithContext::new(tx));
+    let (tx, pty) = unbounded();
+    tab.senders.to_pty = Some(SenderWithContext::new(tx));
+    let original = PaneId::Terminal(TerminalId::new(1));
+    let new = PaneId::Terminal(TerminalId::new(2));
+    let client = ClientId::new(1);
+    match direction {
+        SplitDirection::Horizontal => tab.horizontal_split(new, None, None, client, None, None),
+        SplitDirection::Vertical => tab.vertical_split(new, None, None, client, None, None),
+    }
+    .unwrap();
+    assert_eq!(tab.tiled_panes.get_panes().count(), 1);
+    assert_eq!(tab.get_active_pane_id(client), Some(original));
+    assert!(pty.try_iter().any(|(instruction, _)| matches!(instruction, crate::pty::PtyInstruction::ClosePane(id, _) if id == new)));
+    assert!(jobs.try_iter().any(|(job, _)| matches!(job, crate::background_jobs::BackgroundJob::DisplayPaneError(_, ids, msg) if ids == [original] && !msg.is_empty())));
+}
+
 #[test]
 pub fn cannot_split_panes_vertically_when_active_pane_is_too_small() {
-    let size = Size { cols: 8, rows: 20 };
-    let stacked_resize = true;
-    let mut tab = create_new_tab(size, stacked_resize);
-    tab.vertical_split(
-        PaneId::Terminal(crate::TerminalId::new(2)),
-        None,
-        None,
-        crate::ClientId::new(1),
-        None,
-        None,
-    )
-    .unwrap();
-    assert_eq!(
-        tab.tiled_panes.get_panes().count(),
-        1,
-        "Tab still has only one pane"
+    a_failed_split_closes_the_new_pty_and_marks_the_original_pane(
+        Size { cols: 8, rows: 20 },
+        SplitDirection::Vertical,
     );
 }
 
 #[test]
 pub fn cannot_split_panes_horizontally_when_active_pane_is_too_small() {
-    let size = Size { cols: 121, rows: 5 };
-    let stacked_resize = true;
-    let mut tab = create_new_tab(size, stacked_resize);
-    tab.horizontal_split(
-        PaneId::Terminal(crate::TerminalId::new(2)),
-        None,
-        None,
-        crate::ClientId::new(1),
-        None,
-        None,
-    )
-    .unwrap();
-    assert_eq!(
-        tab.tiled_panes.get_panes().count(),
-        1,
-        "Tab still has only one pane"
+    a_failed_split_closes_the_new_pty_and_marks_the_original_pane(
+        Size { cols: 121, rows: 5 },
+        SplitDirection::Horizontal,
     );
 }
 
@@ -575,6 +585,45 @@ pub fn cannot_split_panes_horizontally_when_active_pane_has_fixed_rows() {
         2,
         "Tab still has two panes"
     );
+}
+
+#[test]
+fn cli_pane_placement_ignores_the_last_focus_of_a_detached_client() {
+    let client = ClientId::new(1);
+    let id = |n| PaneId::Terminal(TerminalId::new(n));
+    let open = |requester| {
+        let mut tab = create_new_tab(
+            Size {
+                cols: 160,
+                rows: 40,
+            },
+            true,
+        );
+        tab.vertical_split(id(2), None, None, client, None, None)
+            .unwrap();
+        tab.horizontal_split(id(3), None, None, client, None, None)
+            .unwrap();
+        // The last focus is on a small pane. The largest one is across the split.
+        assert_eq!(tab.tiled_panes.get_active_pane_id(client), Some(id(3)));
+        tab.remove_client(client);
+        tab.new_pane(
+            id(4),
+            None,
+            None,
+            false,
+            true,
+            NewPanePlacement::default(),
+            requester,
+            None,
+        )
+        .unwrap();
+        let geoms = tiled_pane_geoms(&tab);
+        assert_eq!(geoms.len(), 4);
+        geoms
+    };
+    let without_client = open(None);
+    assert_eq!(open(Some(client)), without_client);
+    assert_eq!(open(Some(ClientId::new(99))), without_client);
 }
 
 #[test]

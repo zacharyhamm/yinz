@@ -13,84 +13,56 @@ use yinz_types::internal_ids::TabNumber;
 //    "route_action" functions and mocking everything around them
 // 2. These inadvertently also test many parts of Screen that are not tested elsewhere
 
-#[test]
-pub fn send_cli_write_chars_action_to_screen() {
-    let size = Size {
+fn cli_writes(action: CliAction) -> Vec<PtyWriteInstruction> {
+    let mut screen = MockScreen::new(Size {
         cols: 121,
         rows: 20,
+    });
+    let writer = screen.pty_writer_receiver.take().unwrap();
+    let session = screen.clone_session_metadata();
+    let worker = screen.run(None, vec![]);
+    let log = Watched::new(vec![]);
+    let recorder = log_actions_in_thread!(log, PtyWriteInstruction::Exit, writer);
+    send_cli_action_to_server(&session, action, ClientId::new(10));
+    // The writer acknowledges each write. Joining after the screen's FIFO
+    // Exit makes the entire sequence observable, including duplicate input.
+    screen.teardown(vec![recorder, worker]);
+    log.lock()
+        .iter()
+        .filter(|instruction| matches!(instruction, PtyWriteInstruction::Write(..)))
+        .cloned()
+        .collect()
+}
+
+fn assert_one_cli_write(action: CliAction, expected: &[u8]) {
+    let writes = cli_writes(action);
+    let [PtyWriteInstruction::Write(bytes, terminal, _)] = writes.as_slice() else {
+        panic!("expected a single write, got {writes:?}");
     };
-    let client_id = ClientId::new(10); // fake client id should not appear in the screen's state
-    let mut mock_screen = MockScreen::new(size);
-    let pty_writer_receiver = mock_screen.pty_writer_receiver.take().unwrap();
-    let session_metadata = mock_screen.clone_session_metadata();
-    let screen_thread = mock_screen.run(None, vec![]);
-    let received_pty_instructions = Watched::new(vec![]);
-    let pty_writer_thread = log_actions_in_thread!(
-        received_pty_instructions,
-        PtyWriteInstruction::Exit,
-        pty_writer_receiver
-    );
-    let cli_action = CliAction::WriteChars {
-        chars: "input from the cli".into(),
-        pane_id: None,
-    };
-    send_cli_action_to_server(&session_metadata, cli_action, client_id);
-    let write = received_pty_instructions.wait_until(
-        "the CLI characters to reach the pty writer",
-        yinz_test_support::default_timeout(),
-        |instructions| {
-            instructions
-                .iter()
-                .find_map(|instruction| match instruction {
-                    PtyWriteInstruction::Write(bytes, pane_id, _) => {
-                        Some((bytes.clone(), *pane_id))
-                    },
-                    _ => None,
-                })
+    assert_eq!(bytes, expected);
+    assert_eq!(*terminal, TerminalId::new(0));
+}
+
+#[test]
+pub fn send_cli_write_chars_action_to_screen() {
+    assert_one_cli_write(
+        CliAction::WriteChars {
+            chars: "input from the cli".into(),
+            pane_id: None,
         },
+        b"input from the cli",
     );
-    mock_screen.teardown(vec![pty_writer_thread, screen_thread]);
-    assert_eq!(write, (b"input from the cli".to_vec(), TerminalId::new(0)));
 }
 
 #[test]
 pub fn send_cli_write_action_to_screen() {
-    let size = Size {
-        cols: 121,
-        rows: 20,
-    };
-    let client_id = ClientId::new(10); // fake client id should not appear in the screen's state
-    let mut mock_screen = MockScreen::new(size);
-    let pty_writer_receiver = mock_screen.pty_writer_receiver.take().unwrap();
-    let session_metadata = mock_screen.clone_session_metadata();
-    let screen_thread = mock_screen.run(None, vec![]);
-    let received_pty_instructions = Watched::new(vec![]);
-    let pty_writer_thread = log_actions_in_thread!(
-        received_pty_instructions,
-        PtyWriteInstruction::Exit,
-        pty_writer_receiver
-    );
-    let cli_action = CliAction::Write {
-        bytes: vec![102, 111, 111],
-        pane_id: None,
-    };
-    send_cli_action_to_server(&session_metadata, cli_action, client_id);
-    let write = received_pty_instructions.wait_until(
-        "the CLI bytes to reach the pty writer",
-        yinz_test_support::default_timeout(),
-        |instructions| {
-            instructions
-                .iter()
-                .find_map(|instruction| match instruction {
-                    PtyWriteInstruction::Write(bytes, pane_id, _) => {
-                        Some((bytes.clone(), *pane_id))
-                    },
-                    _ => None,
-                })
+    assert_one_cli_write(
+        CliAction::Write {
+            bytes: vec![102, 111, 111],
+            pane_id: None,
         },
+        b"foo",
     );
-    mock_screen.teardown(vec![pty_writer_thread, screen_thread]);
-    assert_eq!(write, (b"foo".to_vec(), TerminalId::new(0)));
 }
 
 #[test]
@@ -198,102 +170,28 @@ pub fn write_only_requests_a_clear_scroll_render_when_scrolled() {
 
 #[test]
 pub fn send_cli_send_keys_action_to_screen() {
-    let size = Size {
-        cols: 121,
-        rows: 20,
-    };
-    let client_id = ClientId::new(10);
-    let mut mock_screen = MockScreen::new(size);
-    let pty_writer_receiver = mock_screen.pty_writer_receiver.take().unwrap();
-    let session_metadata = mock_screen.clone_session_metadata();
-    let screen_thread = mock_screen.run(None, vec![]);
-    let received_pty_instructions = Watched::new(vec![]);
-    let pty_writer_thread = log_actions_in_thread!(
-        received_pty_instructions,
-        PtyWriteInstruction::Exit,
-        pty_writer_receiver
-    );
-    let cli_action = CliAction::SendKeys {
+    let received_write_instructions = cli_writes(CliAction::SendKeys {
         keys: vec!["Ctrl a".to_string(), "x".to_string()],
         pane_id: None,
-    };
-    send_cli_action_to_server(&session_metadata, cli_action, client_id);
-    std::thread::sleep(std::time::Duration::from_millis(100));
-    mock_screen.teardown(vec![pty_writer_thread, screen_thread]);
-    let received_write_instructions: Vec<_> = received_pty_instructions
-        .lock()
-        .clone()
-        .into_iter()
-        .filter(|i| matches!(i, PtyWriteInstruction::Write(..)))
-        .collect();
-    // here we assert only the write instructions to make sure they arrived properly and in
-    // sequence to the pane
+    });
     assert_snapshot!(format!("{:#?}", received_write_instructions));
 }
 
 #[test]
 pub fn send_cli_ctrl_c_reaches_pty_writer() {
-    let size = Size {
-        cols: 121,
-        rows: 20,
-    };
-    let client_id = ClientId::new(10);
-    let mut mock_screen = MockScreen::new(size);
-    let pty_writer_receiver = mock_screen.pty_writer_receiver.take().unwrap();
-    let session_metadata = mock_screen.clone_session_metadata();
-    let screen_thread = mock_screen.run(None, vec![]);
-    let received_pty_instructions = Watched::new(vec![]);
-    let pty_writer_thread = log_actions_in_thread!(
-        received_pty_instructions,
-        PtyWriteInstruction::Exit,
-        pty_writer_receiver
-    );
-    let cli_action = CliAction::SendKeys {
+    let received_write_instructions = cli_writes(CliAction::SendKeys {
         keys: vec!["Ctrl c".to_string()],
         pane_id: None,
-    };
-    send_cli_action_to_server(&session_metadata, cli_action, client_id);
-    std::thread::sleep(std::time::Duration::from_millis(100));
-    mock_screen.teardown(vec![pty_writer_thread, screen_thread]);
-    let received_write_instructions: Vec<_> = received_pty_instructions
-        .lock()
-        .clone()
-        .into_iter()
-        .filter(|i| matches!(i, PtyWriteInstruction::Write(..)))
-        .collect();
+    });
     assert_snapshot!(format!("{:#?}", received_write_instructions));
 }
 
 #[test]
 pub fn send_cli_ctrl_w_reaches_pty_writer() {
-    let size = Size {
-        cols: 121,
-        rows: 20,
-    };
-    let client_id = ClientId::new(10);
-    let mut mock_screen = MockScreen::new(size);
-    let pty_writer_receiver = mock_screen.pty_writer_receiver.take().unwrap();
-    let session_metadata = mock_screen.clone_session_metadata();
-    let screen_thread = mock_screen.run(None, vec![]);
-    let received_pty_instructions = Watched::new(vec![]);
-    let pty_writer_thread = log_actions_in_thread!(
-        received_pty_instructions,
-        PtyWriteInstruction::Exit,
-        pty_writer_receiver
-    );
-    let cli_action = CliAction::SendKeys {
+    let received_write_instructions = cli_writes(CliAction::SendKeys {
         keys: vec!["Ctrl w".to_string()],
         pane_id: None,
-    };
-    send_cli_action_to_server(&session_metadata, cli_action, client_id);
-    std::thread::sleep(std::time::Duration::from_millis(100));
-    mock_screen.teardown(vec![pty_writer_thread, screen_thread]);
-    let received_write_instructions: Vec<_> = received_pty_instructions
-        .lock()
-        .clone()
-        .into_iter()
-        .filter(|i| matches!(i, PtyWriteInstruction::Write(..)))
-        .collect();
+    });
     assert_snapshot!(format!("{:#?}", received_write_instructions));
 }
 
@@ -698,13 +596,9 @@ pub fn send_cli_edit_scrollback_action() {
     let mut mock_screen = MockScreen::new(size);
     let session_metadata = mock_screen.clone_session_metadata();
     let screen_thread = mock_screen.run(Some(initial_layout), vec![]);
-    let received_pty_instructions = Watched::new(vec![]);
     let pty_receiver = mock_screen.pty_receiver.take().unwrap();
-    let pty_thread = log_actions_in_thread!(
-        received_pty_instructions,
-        PtyInstruction::Exit,
-        pty_receiver
-    );
+    let log = Watched::new(vec![]);
+    let recorder = log_actions_in_thread!(log, PtyInstruction::Exit, pty_receiver);
     let cli_action = CliAction::EditScrollback {
         pane_id: None,
         ansi: false,
@@ -714,8 +608,7 @@ pub fn send_cli_edit_scrollback_action() {
         "fill pane up with something".as_bytes().to_vec(),
     ));
     send_cli_action_to_server(&session_metadata, cli_action, client_id);
-    std::thread::sleep(std::time::Duration::from_millis(100));
-    mock_screen.teardown(vec![pty_thread, screen_thread]);
+    mock_screen.teardown(vec![recorder, screen_thread]);
     let dumped_file_name = mock_screen
         .os_input
         .fake_filesystem
@@ -725,8 +618,8 @@ pub fn send_cli_edit_scrollback_action() {
         .next()
         .unwrap()
         .clone();
-    let mut found_instruction = false;
-    for instruction in received_pty_instructions.lock().iter() {
+    let mut launches = 0;
+    for instruction in log.lock().iter() {
         if let PtyInstruction::OpenInPlaceEditor(
             scrollback_contents_file,
             terminal_id,
@@ -748,10 +641,10 @@ pub fn send_cli_edit_scrollback_action() {
                 client_id,
                 &ClientTabIndexOrPaneId::ClientId(crate::ClientId::new(1))
             );
-            found_instruction = true;
+            launches += 1;
         }
     }
-    assert!(found_instruction);
+    assert_eq!(launches, 1);
 }
 
 #[test]
@@ -1972,22 +1865,26 @@ pub fn send_cli_close_pane_action() {
         ServerInstruction::KillSession,
         server_receiver
     );
+    let initial = wait_for_settled_render(
+        &received_server_instructions,
+        size,
+        "both panes before the close",
+        |frame| frame.contains("Pane #1") && frame.contains("Pane #2"),
+    );
     let close_pane_action = CliAction::ClosePane {
         pane_ref: None,
         pane_id: None,
     };
     send_cli_action_to_server(&session_metadata, close_pane_action, client_id);
-    std::thread::sleep(std::time::Duration::from_millis(100));
-    mock_screen.teardown(vec![server_instruction, screen_thread]);
-    let snapshots = take_snapshots_and_cursor_coordinates_from_render_events(
-        received_server_instructions.lock().iter(),
+    let closed = wait_for_settled_render(
+        &received_server_instructions,
         size,
+        "only the second pane survives",
+        |frame| !frame.contains("Pane #1") && frame.contains("Pane #2"),
     );
-    let snapshot_count = snapshots.len();
-    for (_cursor_coordinates, snapshot) in snapshots {
-        assert_snapshot!(snapshot.to_string());
-    }
-    assert_snapshot!(format!("{}", snapshot_count));
+    mock_screen.teardown(vec![server_instruction, screen_thread]);
+    assert_snapshot!(initial);
+    assert_snapshot!(closed);
 }
 
 #[test]
@@ -2072,15 +1969,18 @@ pub fn send_cli_new_tab_action_with_name_and_layout() {
         no_focus: false,
     };
     send_cli_action_to_server(&session_metadata, new_tab_action, client_id);
-    std::thread::sleep(std::time::Duration::from_millis(100));
+    let new_tab_instruction =
+        received_plugin_instructions.wait_until(
+            "the requested new tab with its layout",
+            yinz_test_support::default_timeout(),
+            |instructions| {
+                instructions.iter().find(|i| {
+            // The mock also creates the initial tab for its own client.
+            matches!(i, PluginInstruction::NewTab(.., target, _) if *target == client_id)
+        }).cloned()
+            },
+        );
     mock_screen.teardown(vec![plugin_thread, screen_thread]);
-    let new_tab_instruction = received_plugin_instructions
-        .lock()
-        .iter()
-        .rev()
-        .find(|i| matches!(i, PluginInstruction::NewTab(..)))
-        .unwrap()
-        .clone();
     let output = format!("{:#?}", new_tab_instruction);
     assert_snapshot!(output);
 }

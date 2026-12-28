@@ -30,10 +30,10 @@ impl TerminalIo for FakeInputOutput {
         Ok(())
     }
     fn write_to_tty_stdin(&self, _id: TerminalId, _buf: &[u8]) -> Result<usize> {
-        unimplemented!()
+        panic!("unexpected call to write_to_tty_stdin in test")
     }
     fn tcdrain(&self, _id: TerminalId) -> Result<()> {
-        unimplemented!()
+        panic!("unexpected call to tcdrain in test")
     }
 }
 
@@ -3219,6 +3219,58 @@ fn multipane_owns_both_slots_and_structural_commands_resolve_either_member() {
 }
 
 #[test]
+fn resizing_either_half_resizes_the_whole_panel_and_both_ptys() {
+    let ids = [1, 2].map(TerminalId::new);
+    let children = ids.map(PaneId::Terminal);
+    // A frame takes two cells on each axis, the divider one on the split axis.
+    for (direction, edge, expected) in [
+        (MultipaneDirection::LeftRight, Direction::Right, (45, 21)),
+        (MultipaneDirection::TopBottom, Direction::Down, (81, 12)),
+    ] {
+        for child in children {
+            let (mut panes, writes) = overlay_panes_with_pty_capture(120, 40);
+            for id in [1, 2] {
+                add(
+                    &mut panes,
+                    id,
+                    OverlayKind::Dismissible,
+                    coordinates("50", "20"),
+                );
+            }
+            panes
+                .create_multipane(
+                    children,
+                    MultipaneSplit {
+                        direction,
+                        ratio: 5000,
+                    },
+                    0,
+                    OverlayPlacement::dismissible(Some(placed_coordinates("10", "5", "83", "23"))),
+                )
+                .unwrap();
+            resized_ptys(&writes);
+            assert!(panes
+                .resize_pane_with_strategies(child, &[grow(edge)], (10, 4))
+                .unwrap());
+            assert_eq!(panes.multipane_info(&child).unwrap().split.ratio, 5000);
+            let sizes = resized_ptys(&writes);
+            for id in ids {
+                let geom = panes.get(&PaneId::Terminal(id)).unwrap().current_geom();
+                assert_eq!((geom.cols.as_usize(), geom.rows.as_usize()), expected);
+                assert_eq!(
+                    sizes
+                        .iter()
+                        .rev()
+                        .find(|(pane, ..)| *pane == id)
+                        .map(|(_, cols, rows)| (usize::from(*cols), usize::from(*rows))),
+                    Some(expected)
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn multipane_divider_and_fullscreen_preserve_requested_ratio_through_tiny_surfaces() {
     for direction in [MultipaneDirection::LeftRight, MultipaneDirection::TopBottom] {
         let (mut panes, children, _) = composed(direction);
@@ -3798,7 +3850,10 @@ fn a_click_on_a_squeezed_divider_keeps_the_ratio() {
 
     panes.start_seam_drag(children[0], children[1], seam);
     assert!(!panes.drag_seam_to(&seam), "nothing moved");
-    panes.stop_seam_drag(seam);
+    // Moving farther into the minimum width also leaves the visible divider in place.
+    let below_minimum = Position::new(divider.y as i32, divider.x as u16 - 1);
+    assert!(!panes.drag_seam_to(&below_minimum));
+    panes.stop_seam_drag(below_minimum);
     assert_eq!(
         panes.multipane_info(&children[0]).unwrap().split.ratio,
         1500

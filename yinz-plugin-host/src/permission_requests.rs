@@ -114,8 +114,10 @@ impl PluginBridge {
         if let Some(pending) = self.permission_requests.values_mut().find(|pending| {
             pending.cache_key == cache_key
                 && pending.identity.location == run.location
-                && pending.identity.configuration.without_caller_context()
-                    == run.configuration.without_caller_context()
+                && pending
+                    .identity
+                    .configuration
+                    .same_settings(&run.configuration)
                 && pending.permissions.iter().copied().collect::<HashSet<_>>()
                     == permissions.iter().copied().collect()
         }) {
@@ -314,7 +316,7 @@ impl PluginBridge {
             }
             let shared = host.shared;
             let shutdown = shutdown.clone();
-            self.plugin_executor.execute_for_plugin_tagged(
+            self.plugin_executor.post_if_registered(
                 plugin_id,
                 "permissions",
                 false,

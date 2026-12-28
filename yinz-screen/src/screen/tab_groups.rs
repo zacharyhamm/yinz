@@ -1,3 +1,4 @@
+use super::pending_events::DeferredTabSwitches;
 use super::Screen;
 use crate::{plugins::PluginInstruction, route::NotificationEnd, ClientId};
 use std::collections::{BTreeSet, HashSet};
@@ -314,7 +315,7 @@ impl Screen {
         action: Action,
         client: ClientId,
         mut completion: Option<NotificationEnd>,
-        tab_switches: &mut HashSet<(TabId, ClientId)>,
+        tab_switches: &mut DeferredTabSwitches,
     ) -> Result<()> {
         let result = self.tab_group_action_inner(action, client, &mut completion, tab_switches);
         if let Err(error) = &result
@@ -330,7 +331,7 @@ impl Screen {
         action: Action,
         client: ClientId,
         completion: &mut Option<NotificationEnd>,
-        tab_switches: &mut HashSet<(TabId, ClientId)>,
+        tab_switches: &mut DeferredTabSwitches,
     ) -> Result<()> {
         if !self.tab_groups_enabled()
             && !matches!(
@@ -606,7 +607,7 @@ impl Screen {
                     .and_then(|id| self.core.tabs.get(id))
                 {
                     if self.has_pending_tabs() {
-                        tab_switches.insert((tab.id(), client));
+                        tab_switches.request(tab.id(), client);
                     } else {
                         self.navigate_to_tab(tab.position(), None, true, client)
                             .context("switch group tab")?;

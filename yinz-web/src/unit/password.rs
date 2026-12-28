@@ -43,6 +43,33 @@ pub(crate) fn retry_while_locked<T>(mut operation: impl FnMut() -> Result<T>) ->
 }
 
 #[test]
+fn lock_retries_stop_at_success_or_the_first_unrelated_error() {
+    use std::io::ErrorKind::{PermissionDenied, WouldBlock};
+
+    let mut attempts = [Err(WouldBlock), Err(WouldBlock), Ok(7)].into_iter();
+    let result = retry_while_locked(|| {
+        attempts
+            .next()
+            .unwrap()
+            .map_err(std::io::Error::from)
+            .context("take web lock")
+    });
+    assert_eq!(result.unwrap(), 7);
+
+    let mut calls = 0;
+    let error = retry_while_locked(|| {
+        calls += 1;
+        Err::<(), _>(std::io::Error::from(PermissionDenied).into())
+    })
+    .unwrap_err();
+    assert_eq!(calls, 1);
+    assert_eq!(
+        error.downcast_ref::<std::io::Error>().unwrap().kind(),
+        PermissionDenied
+    );
+}
+
+#[test]
 fn roundtrip_production_rotation_and_clear() {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();
@@ -129,26 +156,27 @@ fn nonregular_does_not_block_and_failed_publish_keeps_old_verifier() {
 #[test]
 fn concurrent_updates_share_one_persistent_lock() {
     let temp = tempfile::tempdir().unwrap();
-    ready(temp.path());
-    // Held open until the end: the filesystem can give a freed inode number to a
-    // later replacement, which would then look like the original file.
-    let original = std::fs::File::open(temp.path().join("web/password")).unwrap();
+    let before = ready(temp.path());
+    // A reader that already opened the verifier must retain the original
+    // contents through every replacement, even when file IDs are reused.
+    let mut original = File::open(temp.path().join("web/password")).unwrap();
     std::thread::scope(|scope| {
         for _ in 0..4 {
             scope.spawn(|| {
                 for _ in 0..4 {
-                    let _ = revoke_sessions(temp.path());
+                    retry_while_locked(|| revoke_sessions(temp.path())).unwrap();
                 }
             });
         }
     });
-    assert!(matches!(read_state(temp.path()), PasswordState::Ready(_)));
-    assert_ne!(
-        std::fs::metadata(temp.path().join("web/password"))
-            .unwrap()
-            .ino(),
-        original.metadata().unwrap().ino()
-    );
+    let mut bytes = Vec::new();
+    original.read_to_end(&mut bytes).unwrap();
+    assert_eq!(parse(&bytes).unwrap(), before);
+    let PasswordState::Ready(after) = read_state(temp.path()) else {
+        panic!("no usable verifier after rotation")
+    };
+    assert!(after.phc == before.phc);
+    assert_ne!(after.verifier_id, before.verifier_id);
 }
 
 #[test]
@@ -179,16 +207,15 @@ fn lock_symlinks_private_directory_and_session_symlink_cleanup() {
 fn concurrent_password_write_clear_and_reader_never_sees_partial_json() {
     let temp = tempfile::tempdir().unwrap();
     ready(temp.path());
-    let finished = std::sync::atomic::AtomicBool::new(false);
     std::thread::scope(|scope| {
-        scope.spawn(|| {
+        let writer = scope.spawn(|| {
             for _ in 0..2 {
                 write(temp.path(), &Zeroizing::new("concurrent password".into())).unwrap();
                 clear(temp.path()).unwrap();
             }
-            finished.store(true, std::sync::atomic::Ordering::Release);
         });
-        while !finished.load(std::sync::atomic::Ordering::Acquire) {
+        // Let the scope report a writer panic instead of spinning forever.
+        while !writer.is_finished() {
             assert!(!matches!(
                 read_state(temp.path()),
                 PasswordState::Invalid(_)

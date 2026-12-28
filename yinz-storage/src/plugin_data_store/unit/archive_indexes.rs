@@ -45,16 +45,16 @@ fn archive_def(version: u32) -> EntityDef {
         .attr(AttrDef::text("worker_id").indexed())
 }
 
-fn db_path(dir: &tempfile::TempDir) -> PathBuf {
+fn db_path(dir: &Guard) -> PathBuf {
     dir.path().join("plugin-data.db")
 }
 
-fn connect(dir: &tempfile::TempDir) -> Connection {
+fn connect(dir: &Guard) -> Connection {
     Connection::open(db_path(dir)).unwrap()
 }
 
 /// Declare the archive, and wait for the indexes that the declaration leaves to another thread.
-fn declare_and_index(store: &PluginDataStore, dir: &tempfile::TempDir, def: &EntityDef) {
+fn declare_and_index(store: &PluginDataStore, dir: &Guard, def: &EntityDef) {
     store.define_entity(ARCHIVE, OWNER, def, false).unwrap();
     wait_for_indexes(&connect(dir), def);
 }
@@ -380,7 +380,7 @@ fn put_entries(store: &PluginDataStore, count: i64) {
 }
 
 /// A version 7 archive of `count` entries, as an older server leaves it.
-fn version_7_archive(count: i64) -> (PluginDataStore, tempfile::TempDir) {
+fn version_7_archive(count: i64) -> (PluginDataStore, Guard) {
     let (store, dir) = store();
     let def = archive_def(7);
     store.define_entity(ARCHIVE, OWNER, &def, false).unwrap();

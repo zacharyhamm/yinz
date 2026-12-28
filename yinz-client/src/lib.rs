@@ -238,25 +238,6 @@ fn install_early_terminal_panic_guard(teardown: ClientTeardown) {
     }));
 }
 
-fn check_ipc_pipe_length(ipc_pipe: &Path, teardown: Option<ClientTeardown>) {
-    use yinz_runtime::consts::YINZ_SOCK_MAX_LENGTH;
-    let path_len = ipc_pipe.as_os_str().len();
-    if path_len >= YINZ_SOCK_MAX_LENGTH {
-        ClientTeardown::exit_after_startup_error(
-            teardown,
-            format!(
-                "Error: the IPC socket path is too long ({} bytes, max {}):\n  {}\n\n\
-                 The socket directory or session name is too long.\n\
-                 To fix this, set a shorter socket directory, eg.:\n  \
-                 YINZ_SOCKET_DIR=/tmp/yinz yinz",
-                path_len,
-                YINZ_SOCK_MAX_LENGTH - 1,
-                ipc_pipe.display()
-            ),
-        );
-    }
-}
-
 /// Why the server could not be started and how to fix it, without an `Error:` prefix: callers that
 /// print a prefix of their own add it.
 pub fn spawn_server_failure_message(e: &io::Error) -> String {
@@ -303,9 +284,12 @@ pub(crate) fn ipc_pipe_for_session(
     if let Err(message) = prepare_socket_dir(paths.socket_dir()) {
         ClientTeardown::exit_after_startup_error(teardown, message);
     }
-    let ipc_pipe = paths.socket_dir().join(session_name);
-    check_ipc_pipe_length(&ipc_pipe, teardown);
-    ipc_pipe
+    paths.socket_path(session_name).unwrap_or_else(|error| {
+        ClientTeardown::exit_after_startup_error(
+            teardown,
+            format!("Error: invalid IPC socket path: {error:#}\nCheck the session name and YINZ_SOCKET_DIR."),
+        )
+    })
 }
 
 /// Turns output post-processing on for as long as it is held, and puts back what was there before.
@@ -944,10 +928,9 @@ fn run_client(
             Box::new(move |info| {
                 // A paused host terminal must not keep a panicking client from tearing down.
                 crate::terminal_escapes::abandon_stalled_output();
-                os_input.disable_mouse().non_fatal();
-                if let Ok(()) = os_input.unset_raw_mode() {
+                crate::terminal_escapes::restore_for_panic(os_input.as_ref(), || {
                     handle_panic(info, Some(&send_client_instructions), &log_file);
-                }
+                });
             })
         });
     }

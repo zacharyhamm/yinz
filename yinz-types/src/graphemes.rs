@@ -32,9 +32,19 @@ fn ellipsis_fits(max_cols: usize, ellipsis: &str) -> Option<usize> {
 }
 
 pub fn prefix_within(s: &str, max_cols: usize) -> (&str, usize) {
+    prefix_within_by(s, max_cols, cluster_width)
+}
+
+/// Fit whole graphemes using the column count of the target renderer.
+pub fn prefix_within_by(
+    s: &str,
+    max_cols: usize,
+    measure: impl Fn(&str) -> usize,
+) -> (&str, usize) {
     let mut used = 0;
     let mut end = 0;
-    for (cluster, width) in clusters(s) {
+    for cluster in s.graphemes(true) {
+        let width = measure(cluster);
         if used + width > max_cols {
             break;
         }
@@ -45,10 +55,19 @@ pub fn prefix_within(s: &str, max_cols: usize) -> (&str, usize) {
 }
 
 pub fn suffix_within(s: &str, max_cols: usize) -> (&str, usize) {
+    suffix_within_by(s, max_cols, cluster_width)
+}
+
+/// Fit whole graphemes using the column count of the target renderer.
+pub fn suffix_within_by(
+    s: &str,
+    max_cols: usize,
+    measure: impl Fn(&str) -> usize,
+) -> (&str, usize) {
     let mut used = 0;
     let mut start = s.len();
     for cluster in s.graphemes(true).rev() {
-        let width = cluster_width(cluster);
+        let width = measure(cluster);
         if used + width > max_cols {
             break;
         }
@@ -57,7 +76,7 @@ pub fn suffix_within(s: &str, max_cols: usize) -> (&str, usize) {
     }
     let mut tail = &s[start..];
     while let Some(first) = tail.graphemes(true).next() {
-        if cluster_width(first) == 0 {
+        if measure(first) == 0 {
             tail = &tail[first.len()..];
         } else {
             break;

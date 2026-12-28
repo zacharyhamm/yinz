@@ -193,17 +193,14 @@ impl Grid {
             's' => {
                 self.save_cursor_position();
             },
-            'u' if intermediates == b">" => {
-                self.csi_kitty_keyboard_push(params);
+            'u' if intermediates == b">" || intermediates == b"=" => {
+                self.csi_kitty_keyboard_set(params);
             },
             'u' if intermediates == b"<" => {
                 self.csi_kitty_keyboard_pop();
             },
             'u' if intermediates == b"?" => {
                 self.csi_kitty_keyboard_query();
-            },
-            'u' if intermediates == b"=" => {
-                self.csi_kitty_keyboard_set(params);
             },
             'u' => {
                 self.restore_cursor_position();
@@ -421,9 +418,7 @@ impl Grid {
                         self.cursor.x = 0;
                         self.cursor.y = 0;
                     },
-                    6 => {
-                        self.erasure_mode = false;
-                    },
+                    6 => self.set_origin_mode(false),
                     7 => {
                         self.disable_linewrap = true;
                     },
@@ -533,9 +528,7 @@ impl Grid {
                         self.cursor.x = 0;
                         self.cursor.y = 0;
                     },
-                    6 => {
-                        self.erasure_mode = true;
-                    },
+                    6 => self.set_origin_mode(true),
                     7 => {
                         self.disable_linewrap = false;
                     },
@@ -658,15 +651,11 @@ impl Grid {
         }
     }
 
-    /// `CSI > flags u`: push kitty keyboard flags.
-    fn csi_kitty_keyboard_push(&mut self, params: &Params) {
-        let mut params_iter = params.iter();
-        // Yinz only supports the first "progressive enhancement" layer of the kitty keyboard
-        // protocol
-        // 0 disables, everything else enables.
-        let count = next_param_or(&mut params_iter, 0);
+    /// Both push and set select the single supported layer. Omitted flags
+    /// behave like zero, even if a previous negotiation enabled the protocol.
+    fn csi_kitty_keyboard_set(&mut self, params: &Params) {
         if !self.explicitly_disable_kitty_keyboard_protocol {
-            self.supports_kitty_keyboard_protocol = count > 0;
+            self.supports_kitty_keyboard_protocol = next_param_or(&mut params.iter(), 0) > 0;
         }
     }
 
@@ -689,17 +678,6 @@ impl Grid {
             "\u{1b}[?0u"
         };
         self.pending_messages_to_pty.push(reply.as_bytes().to_vec());
-    }
-
-    /// `CSI = flags u`: set kitty keyboard flags.
-    fn csi_kitty_keyboard_set(&mut self, params: &Params) {
-        let mut params_iter = params.iter();
-        // kitty keyboard protocol without the stack, just setting.
-        // 0 disables, everything else enables.
-        let count = next_param_or(&mut params_iter, 0);
-        if !self.explicitly_disable_kitty_keyboard_protocol {
-            self.supports_kitty_keyboard_protocol = count > 0;
-        }
     }
 
     /// DECSCUSR (`CSI Ps SP q`) sets the cursor style; XTVERSION (`CSI > q`) reports Yinz's version.
@@ -790,7 +768,7 @@ impl Grid {
                 6 => {
                     // CPR - cursor position report
 
-                    let offset = if self.erasure_mode {
+                    let offset = if self.origin_mode {
                         self.scroll_region.0
                     } else {
                         0

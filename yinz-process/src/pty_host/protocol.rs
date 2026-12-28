@@ -406,26 +406,11 @@ pub fn metadata_path(sockets: &Path, host_id: &SupervisorId) -> PathBuf {
 /// binds through (i.e. a `ControlPath`), 0 for a path yinz binds directly.
 pub const SSH_CONTROL_PATH_RENAME_MARGIN: usize = 20;
 
-/// A `sockaddr_un.sun_path` is 104 bytes on macOS and 108 elsewhere. The default
-/// socket dir normally leaves room, but a long home or explicitly configured
-/// directory can overflow it, so check before binding rather than failing inside `bind`.
-///
-/// `margin` reserves extra bytes beyond `path` itself — for a `ControlPath`, ssh binds
-/// a longer temp name first (see [`SSH_CONTROL_PATH_RENAME_MARGIN`]), so `path` alone
-/// fitting is not enough.
+/// Reserve room for the temporary suffix ssh adds when binding a control
+/// path (see [`SSH_CONTROL_PATH_RENAME_MARGIN`]).
 pub fn check_socket_path_length(path: &std::path::Path, margin: usize) -> Result<()> {
-    use yinz_runtime::consts::YINZ_SOCK_MAX_LENGTH;
-    let len = path.as_os_str().len() + margin;
-    if len >= YINZ_SOCK_MAX_LENGTH {
-        return Err(anyhow!(
-            "pty-host socket path is {} bytes ({} margin reserved), over the {} byte limit: {}",
-            len,
-            margin,
-            YINZ_SOCK_MAX_LENGTH,
-            path.display()
-        ));
-    }
-    Ok(())
+    yinz_runtime::session_socket::validate_socket_path(path, margin)
+        .context("validate pty-host socket path")
 }
 
 /// Identifies one supervisor. 12 hex chars, short enough to keep the socket path

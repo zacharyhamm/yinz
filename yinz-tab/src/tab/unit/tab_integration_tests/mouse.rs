@@ -2246,30 +2246,32 @@ fn test_right_click_forwards_to_active_pane() {
 
 #[test]
 fn test_middle_click_forwards_to_active_pane() {
-    let size = Size {
-        cols: 121,
-        rows: 20,
-    };
-    let client_id = ClientId::new(1);
-    let mut tab = create_new_tab(size, ModeInfo::default());
-    let _output = Output::default();
-
+    let client = ClientId::new(1);
+    let mut bus = MockPtyInstructionBus::new();
+    let mut tab = create_new_tab_with_mock_pty_writer(
+        Size {
+            cols: 121,
+            rows: 20,
+        },
+        ModeInfo::default(),
+        bus.pty_write_sender(),
+    );
+    bus.start();
     tab.handle_pty_bytes(
         crate::TerminalId::new(1),
-        Vec::from("Active pane".as_bytes()),
+        b"\x1b[?1002h\x1b[?1006h".to_vec(),
     )
     .unwrap();
-
-    // Middle click on the active pane
-    let effect = tab
-        .handle_mouse_event(
-            &MouseEvent::new_middle_press_event(Position::new(10, 60)),
-            client_id,
-        )
-        .unwrap();
-
-    // Event should be forwarded (verified via MouseEffect or no error)
-    assert!(effect.group_toggle.is_none());
+    let point = Position::new(10, 60);
+    for event in [
+        MouseEvent::new_middle_press_event(point),
+        MouseEvent::new_middle_release_event(point),
+    ] {
+        let effect = tab.handle_mouse_event(&event, client).unwrap();
+        assert!(effect.group_toggle.is_none());
+    }
+    bus.exit();
+    assert_eq!(bus.clone_output(), ["\x1b[<1;60;10M", "\x1b[<1;60;10m"]);
 }
 
 #[test]
@@ -4992,5 +4994,41 @@ fn a_context_menu_names_the_url_under_the_pointer() {
         let effect = tab.handle_mouse_event(&press, client_id).unwrap();
         let menu = effect.open_context_menu.unwrap();
         assert_eq!(menu.url, expected, "{line}:{column}");
+    }
+}
+
+#[test]
+fn only_a_left_release_can_finish_a_left_drag() {
+    let client = ClientId::new(1);
+    let terminal = TerminalId::new(1);
+    let id = PaneId::Terminal(terminal);
+    for release in [
+        MouseEvent::new_middle_release_event,
+        MouseEvent::new_right_release_event,
+    ] {
+        let mut tab = create_new_tab(Size { cols: 80, rows: 20 }, ModeInfo::default());
+        tab.handle_pty_bytes(terminal, b"abcdefgh".to_vec())
+            .unwrap();
+        let pane = tab.get_pane_with_id(id).unwrap();
+        let (x, y) = (pane.get_content_x() as u16, pane.get_content_y() as i32);
+        let at = |offset: u16| Position::new(y, x + offset);
+        for event in [
+            MouseEvent::new_left_press_event(at(0)),
+            MouseEvent::new_left_motion_event(at(3)),
+            release(at(7)),
+        ] {
+            tab.handle_mouse_event(&event, client).unwrap();
+        }
+        assert_eq!(tab.selecting_with_mouse_in_pane.get(&client), Some(&id));
+        assert_eq!(
+            tab.get_pane_with_id(id)
+                .unwrap()
+                .get_selected_text(client)
+                .as_deref(),
+            Some("abc")
+        );
+        tab.handle_mouse_event(&MouseEvent::new_left_release_event(at(4)), client)
+            .unwrap();
+        assert!(!tab.selecting_with_mouse_in_pane.contains_key(&client));
     }
 }

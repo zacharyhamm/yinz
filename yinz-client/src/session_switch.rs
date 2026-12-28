@@ -617,7 +617,9 @@ fn prepare(
     let socket = if let Some(forward) = &forward {
         forward.socket().to_owned()
     } else {
-        let socket = paths.socket_dir().join(&name);
+        let socket = paths
+            .socket_path(&name.as_str().into())
+            .context("resolve local session socket")?;
         if saved {
             let output = yinz_process::ssh::bootstrap_output(
                 resurrection_command(&name, &assets, config, &termios)?.envs(env.inner()),

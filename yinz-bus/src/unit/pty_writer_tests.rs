@@ -181,7 +181,7 @@ impl TerminalProcesses for MockServerOsApi {
         _quit_cb: Box<dyn Fn(PaneId, Option<i32>, RunCommand) + Send>,
         _default_editor: Option<PathBuf>,
     ) -> Result<(TerminalId, Box<dyn AsyncReader>, Option<ProcessId>)> {
-        unimplemented!()
+        panic!("unexpected call to spawn_terminal in test")
     }
     fn kill(&self, _pid: ProcessId) -> Result<()> {
         Ok(())
@@ -201,7 +201,7 @@ impl TerminalProcesses for MockServerOsApi {
         _run_command: RunCommand,
         _quit_cb: Box<dyn Fn(PaneId, Option<i32>, RunCommand) + Send>,
     ) -> Result<(Box<dyn AsyncReader>, Option<ProcessId>)> {
-        unimplemented!()
+        panic!("unexpected call to re_run_command_in_terminal in test")
     }
     fn clear_terminal_id(&self, terminal_id: TerminalId) -> Result<()> {
         self.set_behavior(terminal_id, WriteBehavior::Error);
@@ -222,7 +222,7 @@ impl ClientTransport for MockServerOsApi {
         _client_id: ClientId,
         _stream: LocalSocketStream,
     ) -> Result<IpcReceiverWithContext<ClientToServerMsg>> {
-        unimplemented!()
+        panic!("unexpected call to new_client in test")
     }
     fn remove_client(&mut self, _client_id: ClientId) -> Result<()> {
         Ok(())

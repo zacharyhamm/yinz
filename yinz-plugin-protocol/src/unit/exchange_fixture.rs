@@ -713,16 +713,6 @@ fn confirmation(pid: libc::pid_t, direct: &SignalOutcome) -> Operation {
     )
 }
 
-fn signal_matches(errno: Option<i32>, outcome: &SignalOutcome) -> bool {
-    match (errno, outcome) {
-        (None, SignalOutcome::Sent) | (Some(libc::ESRCH), SignalOutcome::Missing) => true,
-        (Some(errno), SignalOutcome::Failed(error)) => {
-            errno != libc::ESRCH && error.raw_os_error() == Some(errno)
-        },
-        _ => false,
-    }
-}
-
 pub fn check_report(w: &Worker, r: &Retirement, exit: NativeExit) {
     let killed = exit == NativeExit::Signaled(libc::SIGKILL);
     let phase = if killed {

@@ -4,6 +4,29 @@ use yinz_types::internal_ids::TabNumber;
 use yinz_types::internal_ids::TabPosition;
 
 #[test]
+fn a_failed_tab_action_leaves_the_screen_ready_for_the_next_request() {
+    fn dispatch(screen: &mut Screen, client_id: ClientId) -> Result<ClientId> {
+        let mut handled = None;
+        crate::screen::active_tab_and_connected_client_id!(
+            screen, client_id, |_tab: &mut crate::tab::Tab, client| {
+                handled = Some(client);
+                Err::<(), _>(anyhow!("rejected pane action"))
+            }, ?
+        );
+        handled.context("action never reached a tab")
+    }
+
+    let mut screen = create_non_mirrored_screen(Size { cols: 80, rows: 24 });
+    new_tab(&mut screen, 1, TabId::new(0));
+    let client = ClientId::new(1);
+    assert_eq!(dispatch(&mut screen, client).unwrap(), client);
+    // A disconnected caller uses the first connected client as fallback.
+    assert_eq!(dispatch(&mut screen, ClientId::new(9)).unwrap(), client);
+    new_tab(&mut screen, 2, TabId::new(1));
+    assert_eq!(screen.core.tabs.len(), 2);
+}
+
+#[test]
 fn open_new_tab() {
     let size = Size {
         cols: 121,
@@ -78,33 +101,144 @@ pub fn switch_to_next_tab() {
 
 #[test]
 pub fn switch_to_tab_name() {
-    let size = Size {
-        cols: 121,
-        rows: 20,
-    };
-    let mut screen = create_new_screen(size, true, true);
-
+    let mut screen = create_new_screen(
+        Size {
+            cols: 121,
+            rows: 20,
+        },
+        true,
+        true,
+    );
+    let client = crate::ClientId::new(1);
     new_tab(&mut screen, 1, TabId::new(1));
     new_tab(&mut screen, 2, TabId::new(2));
+    for (name, found, expected) in [
+        ("Tab #1", false, 2),
+        ("Tab #2", true, 1),
+        ("Tab #3", true, 2),
+    ] {
+        assert_eq!(
+            screen.switch_active_tab_name(name.into(), client).unwrap(),
+            found
+        );
+        assert_eq!(
+            screen.get_active_tab(client).unwrap().id(),
+            TabId::new(expected),
+            "{name}"
+        );
+    }
+}
 
-    assert!(
-        !screen
-            .switch_active_tab_name("Tab #1".to_string(), crate::ClientId::new(1))
-            .expect("TEST"),
-        "Active tab switched to tab by name"
+#[test]
+fn focusing_a_pane_after_an_earlier_tab_closes_uses_the_surviving_tab() {
+    let mut screen = create_new_screen(
+        Size {
+            cols: 121,
+            rows: 20,
+        },
+        true,
+        true,
     );
-    assert!(
+    let client = ClientId::new(1);
+    let target = PaneId::Terminal(TerminalId::new(2));
+    let other = PaneId::Terminal(TerminalId::new(4));
+    for id in 1..=3 {
+        new_tab(&mut screen, id, TabId::new(id as usize));
+    }
+    screen.close_tab_by_id(TabId::new(1)).unwrap();
+    let tab = screen.core.tabs.get_mut(&TabId::new(2)).unwrap();
+    tab.new_pane(
+        other,
+        None,
+        None,
+        false,
+        true,
+        NewPanePlacement::default(),
+        Some(client),
+        None,
+    )
+    .unwrap();
+    screen
+        .focus_pane_with_id(other, false, false, client)
+        .unwrap();
+    assert_eq!(
         screen
-            .switch_active_tab_name("Tab #2".to_string(), crate::ClientId::new(1))
-            .expect("TEST"),
-        "Active tab switched to tab by name"
+            .get_active_tab(client)
+            .unwrap()
+            .get_active_pane_id(client),
+        Some(other)
     );
-    assert!(
+    screen
+        .focus_pane_with_id(target, false, false, client)
+        .unwrap();
+    let active = screen.get_active_tab(client).unwrap();
+    assert_eq!(active.id(), TabId::new(2));
+    assert_eq!(active.get_active_pane_id(client), Some(target));
+}
+
+#[test]
+fn hidden_tabs_receive_pane_updates_while_another_tab_has_focus() {
+    let size = Size { cols: 90, rows: 20 };
+    let mut screen = create_new_screen(size, true, true);
+    let receiver = screen_wired_to_server(&mut screen);
+    let mut grid = grid_for_render_snapshot(size);
+    let client = ClientId::new(1);
+    let id = TerminalId::new(11);
+    let hidden = PaneId::Terminal(id);
+    let active = PaneId::Terminal(TerminalId::new(22));
+    new_tab(&mut screen, id.get(), TabId::new(3));
+    new_tab(&mut screen, 22, TabId::new(7));
+
+    assert!(screen.pane_is_selectable(hidden));
+    assert!(screen.set_pane_selectable(hidden, false));
+    assert!(!screen.pane_is_selectable(hidden));
+    assert!(screen.pane_is_selectable(active));
+    assert!(screen.set_pane_selectable(hidden, true));
+    let mut pending = crate::screen::thread_main::PendingEvents::default();
+    screen
+        .handle_pty_bytes(id, b"background output".to_vec(), &mut pending)
+        .unwrap();
+    assert_eq!(screen.get_active_tab(client).unwrap().id(), TabId::new(7));
+    let visible = render_frame_into(&mut screen, &receiver, client, &mut grid);
+    assert!(!visible.contains("background output"), "{visible}");
+
+    screen.close_tab(client, &mut None).unwrap();
+    let restored = render_frame_into(&mut screen, &receiver, client, &mut grid);
+    assert!(restored.contains("background output"), "{restored}");
+}
+
+#[test]
+fn closing_the_active_tab_repaints_the_idle_tab_that_takes_its_place() {
+    let size = Size { cols: 90, rows: 20 };
+    let (mut screen, jobs) = screen_with_background_jobs(size);
+    let receiver = screen_wired_to_server(&mut screen);
+    let mut grid = grid_for_render_snapshot(size);
+    let client = ClientId::new(1);
+
+    // The tab identifiers deliberately differ from their positions.
+    for (id, text) in [(7, "original content"), (12, "temporary content")] {
+        new_tab(&mut screen, id, TabId::new(id as usize));
         screen
-            .switch_active_tab_name("Tab #3".to_string(), crate::ClientId::new(1))
-            .expect("TEST"),
-        "Active tab switched to tab by name"
+            .get_active_tab_mut(client)
+            .unwrap()
+            .handle_pty_bytes(TerminalId::new(id), text.as_bytes().to_vec())
+            .unwrap();
+        let visible = render_frame_into(&mut screen, &receiver, client, &mut grid);
+        assert!(visible.contains(text), "{visible}");
+    }
+    // This fixture drives the renderer directly. An idle tab would never
+    // repaint in a running session unless closing the other tab requested it.
+    drain_background_jobs(&jobs);
+    screen.close_tab(client, &mut None).unwrap();
+    assert!(
+        drain_background_jobs(&jobs)
+            .iter()
+            .any(|job| matches!(job, BackgroundJob::RenderToClients)),
+        "closing the tab did not schedule a frame"
     );
+    let restored = render_frame_into(&mut screen, &receiver, client, &mut grid);
+    assert!(restored.contains("original content"), "{restored}");
+    assert!(!restored.contains("temporary content"), "{restored}");
 }
 
 #[test]
@@ -176,34 +310,7 @@ pub fn closing_a_tab_closes_the_pane_behind_its_scrollback_editor_and_moves_park
             "precondition"
         );
     }
-    let (to_pty, pty_receiver) = yinz_runtime::channels::unbounded();
-    screen
-        .core
-        .bus
-        .senders
-        .replace_to_pty(yinz_runtime::channels::SenderWithContext::new(to_pty));
-
-    screen.close_tab(client_id, &mut None).unwrap();
-
-    assert_eq!(screen.core.tabs.len(), 1);
-    let remaining = screen.core.tabs.values().next().unwrap();
-    let remaining_ids = remaining.get_all_pane_ids();
-    assert!(remaining_ids.contains(&parked), "{remaining_ids:?}");
-    assert!(!remaining_ids.contains(&original), "{remaining_ids:?}");
-    assert!(!remaining_ids.contains(&editor), "{remaining_ids:?}");
-    assert!(remaining.stands_in_for_a_pane(editor).is_none());
-    let closed: Vec<PaneId> = pty_receiver
-        .try_iter()
-        .flat_map(|(instruction, _)| match instruction {
-            PtyInstruction::CloseTab(ids) => ids,
-            _ => vec![],
-        })
-        .collect();
-    assert!(
-        closed.contains(&original) && closed.contains(&editor),
-        "{closed:?}"
-    );
-    assert!(!closed.contains(&parked), "{closed:?}");
+    close_tab_and_check_teardown(&mut screen, client_id, original, editor, parked);
 }
 
 #[test]
@@ -257,12 +364,28 @@ pub fn closing_a_tab_closes_the_pane_behind_an_in_place_replacement() {
             "precondition"
         );
     }
-    let (to_pty, pty_receiver) = yinz_runtime::channels::unbounded();
+    close_tab_and_check_teardown(&mut screen, client_id, original, stand_in, parked);
+}
+
+fn close_tab_and_check_teardown(
+    screen: &mut Screen,
+    client_id: ClientId,
+    original: PaneId,
+    stand_in: PaneId,
+    parked: PaneId,
+) {
+    let (to_plugin, plugin_receiver) = channels::unbounded();
     screen
         .core
         .bus
         .senders
-        .replace_to_pty(yinz_runtime::channels::SenderWithContext::new(to_pty));
+        .replace_to_plugin(SenderWithContext::new(to_plugin));
+    let (to_pty, pty_receiver) = channels::unbounded();
+    screen
+        .core
+        .bus
+        .senders
+        .replace_to_pty(SenderWithContext::new(to_pty));
 
     screen.close_tab(client_id, &mut None).unwrap();
 
@@ -273,18 +396,29 @@ pub fn closing_a_tab_closes_the_pane_behind_an_in_place_replacement() {
     assert!(!remaining_ids.contains(&original), "{remaining_ids:?}");
     assert!(!remaining_ids.contains(&stand_in), "{remaining_ids:?}");
     assert!(remaining.stands_in_for_a_pane(stand_in).is_none());
-    let closed: Vec<PaneId> = pty_receiver
+    let mut closed: Vec<PaneId> = pty_receiver
         .try_iter()
         .flat_map(|(instruction, _)| match instruction {
             PtyInstruction::CloseTab(ids) => ids,
             _ => vec![],
         })
         .collect();
-    assert!(
-        closed.contains(&original) && closed.contains(&stand_in),
-        "{closed:?}"
-    );
-    assert!(!closed.contains(&parked), "{closed:?}");
+    closed.sort_unstable();
+    assert_eq!(closed, [original, stand_in]);
+
+    let mut announced: Vec<_> = plugin_receiver
+        .try_iter()
+        .flat_map(|(instruction, _)| match instruction {
+            PluginInstruction::Update(events) => events,
+            _ => vec![],
+        })
+        .filter_map(|(_, _, event)| match event {
+            Event::PaneClosed(id) => Some(id),
+            _ => None,
+        })
+        .collect();
+    announced.sort_unstable();
+    assert_eq!(announced, closed);
 }
 
 #[test]
@@ -1726,4 +1860,48 @@ fn tab_info_incarnation_changes_when_a_tab_id_is_reused() {
     new_tab(&mut screen, 3, reused);
     assert_ne!(seen(&screen, reused), closed);
     assert_eq!(seen(&screen, TabId::new(0)), kept);
+}
+
+#[test]
+fn moving_past_a_fullscreen_edge_enters_the_nearest_pane_of_the_adjacent_tab() {
+    let mut screen = create_new_screen(
+        Size {
+            cols: 120,
+            rows: 24,
+        },
+        true,
+        true,
+    );
+    let client = ClientId::new(1);
+    let terminal = |n| PaneId::Terminal(TerminalId::new(n));
+    for (tab, left) in [(1, 1), (2, 3)] {
+        new_tab(&mut screen, left, TabId::new(tab));
+        let active = screen.get_active_tab_mut(client).unwrap();
+        active
+            .new_pane(
+                terminal(left + 1),
+                None,
+                None,
+                false,
+                true,
+                NewPanePlacement::default(),
+                Some(client),
+                None,
+            )
+            .unwrap();
+        assert!(active.move_focus_left(client).unwrap());
+        assert_eq!(active.get_active_pane_id(client), Some(terminal(left)));
+    }
+    let active = screen.get_active_tab_mut(client).unwrap();
+    active.toggle_active_pane_fullscreen(client);
+    assert_eq!(active.fullscreen_pane_id(), Some(terminal(3)));
+
+    screen.move_focus_left_or_previous_tab(client).unwrap();
+    assert_eq!(screen.get_active_pane_id(&client), Some(terminal(2)));
+    screen.move_focus_right_or_next_tab(client).unwrap();
+    assert_eq!(screen.get_active_pane_id(&client), Some(terminal(3)));
+    assert_eq!(
+        screen.get_active_tab(client).unwrap().fullscreen_pane_id(),
+        Some(terminal(3))
+    );
 }

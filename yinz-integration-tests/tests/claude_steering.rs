@@ -275,16 +275,17 @@ fn claude_steering_delivers_without_interrupting_and_publishes_background_activi
         "_yinz_claude_background": false,
         "last_assistant_message": "finished notification",
     }));
-    confirmation.claude_mut().notifications =
-        (Some(yinz_types::agent::claude_notifications::Evidence {
+    confirmation.claude_mut().notifications = Some(
+        yinz_types::agent::claude_notifications::Evidence {
             source: Some(yinz_types::agent::claude_notifications::Source {
                 pid: 123,
                 started: 456,
             }),
             ..Default::default()
-        }))
-        .map(Into::into)
-        .into();
+        }
+        .into(),
+    )
+    .into();
     send_report(confirmation);
     let idle = reply(&mut receiver);
     assert_eq!(idle.outcome, AgentOutcome::Ok);

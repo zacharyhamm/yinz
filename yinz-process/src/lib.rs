@@ -1,3 +1,4 @@
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
 //! Terminal process supervision, local and SSH transport.
 pub use yinz_types::internal_ids::{ClientId, PluginId, TerminalId};
 

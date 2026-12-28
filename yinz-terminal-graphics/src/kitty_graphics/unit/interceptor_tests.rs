@@ -167,6 +167,18 @@ fn split_invariance_across_arbitrary_chunk_sizes() {
 const MIXED_CORPUS: &[u8] = b"hello \x1b[31mred\x1b[0m \x1b_Ga=T,f=24,s=1,v=1;AAAA\x1b\\ mid \x1bPq#0;2;0;0;0-\x1b\\ \x1b]0;title\x07 \x1b_Xnot-kitty\x1b\\ \x1b\x1b[1mbold\x1b[0m tail\x1b";
 
 #[test]
+fn ordinary_pty_input_passes_through_as_one_borrowed_run() {
+    let input = b"\x1b[31mtext\x1b[0m\r\n\x1b]0;title\x07".repeat(1024);
+    let mut interceptor = KittyApcInterceptor::new();
+    let mut pieces = interceptor.split(&input);
+    let Some(Piece::Run(bytes)) = pieces.next() else {
+        panic!("ordinary PTY bytes must bypass per-byte interception");
+    };
+    assert!(std::ptr::eq(bytes, input.as_slice()));
+    assert!(pieces.next().is_none());
+}
+
+#[test]
 fn batched_ground_state_forwarding_matches_byte_at_a_time() {
     let inputs: Vec<&[u8]> = vec![
         MIXED_CORPUS,

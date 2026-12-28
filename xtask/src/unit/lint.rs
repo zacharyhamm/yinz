@@ -1,5 +1,96 @@
 use super::*;
 
+#[test]
+fn a_bare_match_check_is_not_an_assertion() {
+    let file = r#"fn check(reply: Option<i32>) -> bool {
+    // matches!(reply, Some(3));
+    let _ = "matches!(reply, None);";
+    matches!(reply, Some(1));
+    std::matches!(
+        reply,
+        Some(2)
+    );
+    assert!(matches!(reply, Some(_)));
+    let found = matches!(reply, None);
+    found || matches!(reply, Some(0))
+}"#;
+    assert_eq!(
+        check_statements(file, &Default::default())
+            .unwrap()
+            .discarded,
+        [4, 5]
+    );
+}
+
+#[test]
+fn regression_tests_wait_on_conditions_instead_of_fixed_delays() {
+    let file = r#"mod moved {
+    #[test] fn selected() {
+        std::thread::sleep(delay);
+        thread::sleep(delay);
+        sleep(delay);
+        while !ready() { thread::sleep(backoff); }
+        let _ = "thread::sleep(delay);";
+        worker(|| thread::sleep(delay));
+        clock::sleep(delay);
+        let writer = { thread::spawn(move || { thread::sleep(delay); write(); }) };
+        thread::spawn(|| { while !ready() { thread::sleep(backoff); } });
+        tokio::spawn(async { sleep(delay).await; });
+        worker(|| { thread::sleep(delay); send(); });
+    }
+    #[test] fn unrelated() { thread::sleep(delay); }
+    #[test] #[ignore = "other fixture"] fn separate() { thread::sleep(delay); }
+    fn helper() { thread::sleep(delay); }
+}"#;
+    let tests = ["selected", "separate", "helper"].map(str::to_owned).into();
+    assert_eq!(
+        check_statements(file, &tests).unwrap().sleeps,
+        [3, 4, 5, 10]
+    );
+}
+
+#[test]
+fn short_elapsed_assertions_require_an_explicit_latency_budget() {
+    let source = r#"#[test] fn exercise() {
+    assert!(started.elapsed() < Duration::from_secs(1));
+    std::assert!(time::Duration::from_millis(999) >= tick.elapsed(), "late");
+    assert!(tick.elapsed() >= Duration::from_millis(200));
+    assert!(tick.elapsed() < LIMIT);
+    assert!(tick.elapsed() < Duration::from_secs(10));
+    assert!(tick.elapsed() < Duration::from_millis(timeout));
+    assert!(length < Duration::from_secs(1));
+}
+fn worker() { assert!(started.elapsed() < Duration::from_secs(1)); }
+#[tokio::test] async fn replies() {
+    assert!(sent.elapsed() <= std::time::Duration::from_micros(1_000_000));
+}"#;
+    assert_eq!(
+        check_statements(source, &Default::default())
+            .unwrap()
+            .short_limits,
+        [2, 3, 12]
+    );
+}
+
+#[test]
+fn integration_deadlines_distinguish_required_events_from_probes() {
+    let file = r#"async fn check() {
+    done.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+    tokio::time::timeout(Duration::from_millis(100), reply).await.expect("missing reply");
+    let premature = done.recv_timeout(Duration::from_millis(50));
+    done.recv_timeout(default_timeout()).unwrap();
+    done.recv_timeout(Duration::from_millis(operation_ms)).unwrap();
+    timeout(SHUTDOWN_LIMIT, shutdown).await.unwrap();
+    assert!(timeout(Duration::from_millis(50), held).await.is_err());
+}"#;
+    assert_eq!(
+        check_statements(file, &Default::default())
+            .unwrap()
+            .fixed_waits,
+        [2, 3]
+    );
+}
+
 fn found(source: &str) -> Vec<(&'static str, String)> {
     file_level_suppressions(source)
         .into_iter()

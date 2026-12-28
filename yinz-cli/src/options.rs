@@ -208,8 +208,8 @@ pub struct CliOptions {
 
     /// The interval at which to serialize sessions for resurrection (in seconds). A session is
     /// also serialized as it ends.
-    #[clap(long, value_parser)]
-    pub serialization_interval: Option<u64>,
+    #[clap(long, value_parser = clap::value_parser!(u64).try_map(SerializationInterval::try_from))]
+    pub serialization_interval: Option<SerializationInterval>,
 
     /// If true, will disable writing session metadata to disk
     #[clap(long, value_parser)]
@@ -456,9 +456,7 @@ impl From<CliOptions> for Options {
             serialize_pane_viewport: value.serialize_pane_viewport,
             scrollback_lines_to_serialize: value.scrollback_lines_to_serialize,
             styled_underlines: value.styled_underlines,
-            serialization_interval: value
-                .serialization_interval
-                .map(yinz_types::units::ElapsedSeconds::new),
+            serialization_interval: value.serialization_interval,
             disable_session_metadata: value.disable_session_metadata,
             support_kitty_keyboard_protocol: value.support_kitty_keyboard_protocol,
             report_modifier_keys: value.report_modifier_keys,
@@ -537,9 +535,7 @@ impl From<Options> for CliOptions {
             serialize_pane_viewport: value.serialize_pane_viewport,
             scrollback_lines_to_serialize: value.scrollback_lines_to_serialize,
             styled_underlines: value.styled_underlines,
-            serialization_interval: value
-                .serialization_interval
-                .map(yinz_types::units::ElapsedSeconds::get),
+            serialization_interval: value.serialization_interval,
             disable_session_metadata: value.disable_session_metadata,
             support_kitty_keyboard_protocol: value.support_kitty_keyboard_protocol,
             report_modifier_keys: value.report_modifier_keys,

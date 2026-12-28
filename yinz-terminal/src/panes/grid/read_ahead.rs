@@ -177,7 +177,7 @@ impl Grid {
         ahead.scroll_region = self.scroll_region;
         ahead.active_charset = self.active_charset;
         ahead.preceding_char = self.preceding_char.clone();
-        ahead.erasure_mode = self.erasure_mode;
+        ahead.origin_mode = self.origin_mode;
         ahead.sixel_scrolling = self.sixel_scrolling;
         ahead.insert_mode = self.insert_mode;
         ahead.disable_linewrap = self.disable_linewrap;

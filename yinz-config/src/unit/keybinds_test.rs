@@ -7,6 +7,46 @@ use yinz_types::input::actions::*;
 use yinz_types::keys::{BareKey, KeyWithModifier};
 
 #[test]
+fn shipped_shortcuts_leave_text_input_intact_and_respect_mode_boundaries() {
+    let config = Config::from_default_assets().unwrap();
+    let saved = Config::from_kdl(&config.to_string(false).unwrap(), None).unwrap();
+    for config in [config, saved] {
+        let bindings = |mode, chord: &str| {
+            config
+                .keybinds
+                .get_actions_for_key_in_mode(&mode, &chord.parse().unwrap())
+                .cloned()
+        };
+        let switch = |input_mode| Action::SwitchToMode { input_mode };
+        for mode in [InputMode::Scroll, InputMode::Tab, InputMode::Normal] {
+            assert_eq!(
+                bindings(mode, "Ctrl n"),
+                Some(vec![switch(InputMode::Resize)]),
+                "{mode:?}"
+            );
+        }
+        for chord in ["Ctrl o", "Ctrl n", "Ctrl t"] {
+            assert_eq!(bindings(InputMode::Locked, chord), None, "{chord}");
+        }
+        for mode in [
+            InputMode::RenameTab,
+            InputMode::RenamePane,
+            InputMode::EnterSearch,
+        ] {
+            assert_eq!(bindings(mode, "Space"), None, "{mode:?}");
+        }
+        assert_eq!(bindings(InputMode::Normal, "Esc"), None);
+        assert!(
+            bindings(InputMode::Tab, "q").is_none_or(|actions| !actions.contains(&Action::Quit))
+        );
+        assert_eq!(
+            bindings(InputMode::Tab, "s"),
+            Some(vec![Action::ToggleActiveSyncTab, switch(InputMode::Normal),])
+        );
+    }
+}
+
+#[test]
 fn latest_notification_binding_excludes_locked_and_select_and_roundtrips() {
     let config = Config::from_default_assets().unwrap();
     let saved = Config::from_kdl(&config.to_string(false).unwrap(), None).unwrap();
@@ -794,4 +834,23 @@ fn every_duplicate_agent_press_starts_its_own_instance() {
             "{name}: {actions:?}"
         );
     }
+}
+
+#[test]
+fn equivalent_shifted_bindings_across_modes_are_written_once() {
+    use crate::kdl::keybinds::{from_string, to_kdl};
+    let parse = |source| from_string(source, Default::default(), &Default::default()).unwrap();
+    let keys = parse(
+        r#"
+        keybinds {
+            normal { bind "A" { Quit; }; }
+            locked { bind "Shift a" { Quit; }; }
+            pane { bind "a" { Detach; }; }
+        }
+    "#
+        .into(),
+    );
+    let saved = to_kdl(&keys, true).unwrap().to_string();
+    assert_eq!(saved.matches("Quit").count(), 1, "{saved}");
+    assert_eq!(parse(saved), keys);
 }

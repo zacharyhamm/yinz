@@ -3,7 +3,7 @@ use super::pane_resizer::{self, PaneResizer, Span};
 use super::stacked_panes::{PaneUnit, StackedPanes};
 use crate::pane::{MIN_TERMINAL_HEIGHT, MIN_TERMINAL_WIDTH};
 use crate::{pane::TiledGridPane, panes::PaneId};
-use std::cmp::{Ordering, Reverse};
+use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use yinz_runtime::errors::prelude::*;
 use yinz_types::geometry::{Direction, Resize, ResizeStrategy};
@@ -101,6 +101,12 @@ impl<'a, G: TiledGridPane + ?Sized> TiledPaneGrid<'a, G> {
             display_area,
             viewport,
         }
+    }
+
+    /// A split divides a rectangle in the current grid. A terminal too
+    /// small for the grid may be showing only part of that rectangle.
+    pub(super) fn layout_after_split(&mut self, direction: SplitDirection) -> Result<()> {
+        self.layout(direction, space_along(self.occupied_area(), direction))
     }
 
     pub fn layout(&mut self, direction: SplitDirection, space: usize) -> Result<()> {
@@ -377,63 +383,23 @@ impl<'a, G: TiledGridPane + ?Sized> TiledPaneGrid<'a, G> {
                 }
             });
 
-            // Perform the resize
-            let change_by = match direction {
-                Dir::Left | Dir::Right => change_by.0,
-                Dir::Down | Dir::Up => change_by.1,
-            };
-
+            let resizing: Vec<_> = [*pane_id]
+                .into_iter()
+                .chain(some_terminals)
+                .chain(other_terminals)
+                .collect();
             if direction.is_horizontal() {
-                let resizing: Vec<_> = [*pane_id]
-                    .into_iter()
-                    .chain(some_terminals)
-                    .chain(other_terminals)
-                    .collect();
-                return self
-                    .resize_horizontal(
-                        pane_id,
-                        &strategy,
-                        change_by,
-                        &resizing,
-                        &neighbor_terminals,
-                    )
-                    .with_context(err_context);
-            } else if strategy.resize_increase() && direction.is_vertical() {
-                [*pane_id]
-                    .iter()
-                    .chain(&some_terminals)
-                    .chain(&other_terminals)
-                    .for_each(|pane| self.increase_pane_height(pane, change_by));
-                neighbor_terminals
-                    .iter()
-                    .for_each(|pane| self.reduce_pane_height(pane, change_by));
-            } else if strategy.resize_decrease() && direction.is_vertical() {
-                [*pane_id]
-                    .iter()
-                    .chain(&some_terminals)
-                    .chain(&other_terminals)
-                    .for_each(|pane| self.reduce_pane_height(pane, change_by));
-                neighbor_terminals
-                    .iter()
-                    .for_each(|pane| self.increase_pane_height(pane, change_by));
+                self.resize_horizontal(
+                    pane_id,
+                    &strategy,
+                    change_by.0,
+                    &resizing,
+                    &neighbor_terminals,
+                )
             } else {
-                return Err(anyhow!(
-                    "Don't know how to perform resize operation: '{strategy}'"
-                ))
-                .with_context(err_context);
+                self.resize_vertical(&strategy, change_by.1, &resizing, &neighbor_terminals)
             }
-
-            // Update grid
-            let mut pane_resizer = PaneResizer::new(self.panes.clone());
-            if direction.is_horizontal() {
-                pane_resizer
-                    .layout(SplitDirection::Horizontal, self.display_area.cols)
-                    .with_context(err_context)?;
-            } else {
-                pane_resizer
-                    .layout(SplitDirection::Vertical, self.display_area.rows)
-                    .with_context(err_context)?;
-            }
+            .with_context(err_context)
         } else {
             // Get panes aligned at corners, so we can change their sizes manually afterwards
             let mut aligned_panes = [
@@ -581,9 +547,56 @@ impl<'a, G: TiledGridPane + ?Sized> TiledPaneGrid<'a, G> {
                 })
                 .with_context(err_context);
             }
-            return Ok(false);
+            Ok(false)
         }
+    }
 
+    /// Move the entire shared border or leave it in place. An aligned pane may be
+    /// shorter than the focused pane. Changing just the other percentages leaves
+    /// contradictory requests that can break the next split or terminal resize.
+    fn resize_vertical(
+        &mut self,
+        strategy: &ResizeStrategy,
+        change_by: f64,
+        resizing: &[PaneId],
+        neighbors: &[PaneId],
+    ) -> Result<bool> {
+        let (growing, shrinking) = match strategy.resize {
+            Resize::Increase => (resizing, neighbors),
+            Resize::Decrease => (neighbors, resizing),
+        };
+        let stacks = StackedPanes::new(self.panes.clone());
+        let mut sizes = RequestedSizes::new();
+        for (ids, delta) in [(shrinking, -change_by), (growing, change_by)] {
+            for id in ids {
+                if delta < 0.0 && !self.can_reduce_pane_height(id, change_by)? {
+                    return Ok(false);
+                }
+                let geom = self.get_pane_geom(id).with_context(|| no_pane_id(id))?;
+                let Some(percent) = geom.rows.as_percent() else {
+                    return Ok(false);
+                };
+                let member = if geom.is_stacked() {
+                    stacks
+                        .flexible_pane_id_in_stack(id)
+                        .with_context(|| no_pane_id(id))?
+                } else {
+                    *id
+                };
+                sizes.insert(member, Dimension::percent(percent + delta));
+            }
+        }
+        let mut resizer = PaneResizer::new(self.panes.clone());
+        let spans = resizer.preview(
+            SplitDirection::Vertical,
+            self.display_area.rows,
+            |id, size| {
+                if let Some(requested) = sizes.get(&id) {
+                    *size = *requested;
+                }
+            },
+        )?;
+        resizer.apply_spans(spans)?;
         Ok(true)
     }
 
@@ -829,44 +842,6 @@ impl<'a, G: TiledGridPane + ?Sized> TiledPaneGrid<'a, G> {
         }
     }
 
-    fn reduce_pane_height(&mut self, id: &PaneId, percent: f64) {
-        if self.can_reduce_pane_height(id, percent).unwrap_or(false) {
-            let Some(current_pane_is_stacked) = self
-                .panes
-                .borrow()
-                .get(id)
-                .map(|p| p.current_geom().is_stacked())
-            else {
-                return;
-            };
-            if current_pane_is_stacked {
-                let _ = StackedPanes::new(self.panes.clone()).reduce_stack_height(id, percent);
-            } else {
-                let mut panes = self.panes.borrow_mut();
-                if let Some(terminal) = panes.get_mut(id) {
-                    terminal.reduce_height(percent);
-                }
-            }
-        }
-    }
-    fn increase_pane_height(&mut self, id: &PaneId, percent: f64) {
-        let Some(current_pane_is_stacked) = self
-            .panes
-            .borrow()
-            .get(id)
-            .map(|p| p.current_geom().is_stacked())
-        else {
-            return;
-        };
-        if current_pane_is_stacked {
-            let _ = StackedPanes::new(self.panes.clone()).increase_stack_height(id, percent);
-        } else {
-            let mut panes = self.panes.borrow_mut();
-            if let Some(terminal) = panes.get_mut(id) {
-                terminal.increase_height(percent);
-            }
-        }
-    }
     /// Return a vector of [`PaneId`]s directly adjacent to the given [`PaneId`], if any.
     ///
     /// The vector is empty for example if the given pane (`id`) is at the boundary of the viewport
@@ -1308,50 +1283,30 @@ impl<'a, G: TiledGridPane + ?Sized> TiledPaneGrid<'a, G> {
             .map(|(_, (pid, _))| pid)
             .copied()
     }
+    /// Coming from a neighboring tab, prefer the most recently active pane
+    /// touching the entry edge. Panes of different widths can share a right
+    /// edge, just as panes of different heights can share a bottom edge.
     pub fn pane_id_on_edge(&self, direction: Direction) -> Option<PaneId> {
-        let panes = self.panes.borrow();
-        let panes: Vec<(PaneId, &&mut G)> = panes
+        self.panes
+            .borrow()
             .iter()
-            .filter(|(_, p)| p.selectable())
-            .map(|(p_id, p)| (*p_id, p))
-            .collect();
-
-        panes
-            .iter()
-            .enumerate()
-            .max_by(|(_, (_, a)), (_, (_, b))| match direction {
-                Direction::Left => {
-                    let x_comparison = a.x().cmp(&b.x());
-                    match x_comparison {
-                        Ordering::Equal => a.active_at().cmp(&b.active_at()),
-                        _ => x_comparison,
-                    }
-                },
-                Direction::Right => {
-                    let x_comparison = b.x().cmp(&a.x());
-                    match x_comparison {
-                        Ordering::Equal => a.active_at().cmp(&b.active_at()),
-                        _ => x_comparison,
-                    }
-                },
-                Direction::Up => {
-                    let y_comparison = a.y().cmp(&b.y());
-                    match y_comparison {
-                        Ordering::Equal => a.active_at().cmp(&b.active_at()),
-                        _ => y_comparison,
-                    }
-                },
-                Direction::Down => {
-                    let y_comparison = b.y().cmp(&a.y());
-                    match y_comparison {
-                        Ordering::Equal => a.active_at().cmp(&b.active_at()),
-                        _ => y_comparison,
-                    }
-                },
+            .filter(|(_, pane)| pane.selectable())
+            .max_by(|(_, a), (_, b)| {
+                let edge = match direction {
+                    Direction::Left => a
+                        .right_boundary_x_coords()
+                        .cmp(&b.right_boundary_x_coords()),
+                    Direction::Right => b.x().cmp(&a.x()),
+                    Direction::Up => a
+                        .bottom_boundary_y_coords()
+                        .cmp(&b.bottom_boundary_y_coords()),
+                    Direction::Down => b.y().cmp(&a.y()),
+                };
+                edge.then_with(|| a.active_at().cmp(&b.active_at()))
             })
-            .map(|(_, (pid, _))| pid)
-            .copied()
+            .map(|(id, _)| *id)
     }
+
     pub fn next_selectable_pane_id_above(
         &self,
         current_pane_id: &PaneId,
@@ -2351,42 +2306,39 @@ impl<'a, G: TiledGridPane + ?Sized> TiledPaneGrid<'a, G> {
     }
 }
 
+/// A later relayout may reject the constraints, or the caller may defer it. The two
+/// regions must already partition the original rectangle, including an odd last cell.
 pub fn split(direction: SplitDirection, rect: &PaneGeom) -> Option<(PaneGeom, PaneGeom)> {
     let space = match direction {
         SplitDirection::Vertical => rect.cols,
         SplitDirection::Horizontal => rect.rows,
     };
-    if let Some(p) = space.as_percent() {
-        let mut halved = Dimension::percent(p / 2.0);
-        halved.set_inner((space.as_usize() / 2).max(1));
-        let first_rect = match direction {
-            SplitDirection::Vertical => PaneGeom {
-                cols: halved,
-                ..*rect
-            },
-            SplitDirection::Horizontal => PaneGeom {
-                rows: halved,
-                ..*rect
-            },
-        };
-        let second_rect = match direction {
-            SplitDirection::Vertical => PaneGeom {
-                x: first_rect.x + 1,
-                cols: first_rect.cols,
-                logical_position: None,
-                ..*rect
-            },
-            SplitDirection::Horizontal => PaneGeom {
-                y: first_rect.y + 1,
-                rows: first_rect.rows,
-                logical_position: None,
-                ..*rect
-            },
-        };
-        Some((first_rect, second_rect))
-    } else {
-        None
+    let mut first = Dimension::percent(space.as_percent()? / 2.0);
+    let mut second = first;
+    let cells = space.as_usize();
+    if cells < 2 {
+        return None;
     }
+    first.set_inner(cells / 2);
+    second.set_inner(cells - first.as_usize());
+    let mut existing = *rect;
+    let mut new = PaneGeom {
+        logical_position: None,
+        ..*rect
+    };
+    match direction {
+        SplitDirection::Vertical => {
+            existing.cols = first;
+            new.x = rect.x.checked_add(first.as_usize())?;
+            new.cols = second;
+        },
+        SplitDirection::Horizontal => {
+            existing.rows = first;
+            new.y = rect.y.checked_add(first.as_usize())?;
+            new.rows = second;
+        },
+    }
+    Some((existing, new))
 }
 
 /// The direction to divide a pane in, if it can be. A dimension can be divided if it is flexible

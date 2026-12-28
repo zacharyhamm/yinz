@@ -3,6 +3,8 @@
 //! fills those managers from a layout. Talks to the other server threads only through
 //! [`yinz_bus`]; `Tab`, which composes these managers, sits above this crate in `yinz-tab`.
 
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
+
 pub mod layout_applier;
 pub mod pane;
 pub mod pane_tabs;

@@ -21,6 +21,13 @@ use {
 
 const SIGWINCH_CB_THROTTLE_DURATION: time::Duration = time::Duration::from_millis(50);
 
+fn resize_delay(last: Option<time::Instant>, now: time::Instant) -> time::Duration {
+    last.map(|sent| {
+        SIGWINCH_CB_THROTTLE_DURATION.saturating_sub(now.saturating_duration_since(sent))
+    })
+    .unwrap_or_default()
+}
+
 pub(crate) const ENABLE_MOUSE_SUPPORT: &str =
     "\u{1b}[?1000h\u{1b}[?1002h\u{1b}[?1003h\u{1b}[?1015h\u{1b}[?1006h";
 pub(crate) const DISABLE_MOUSE_SUPPORT: &str =
@@ -73,14 +80,15 @@ pub trait AsyncSignals: Send {
 }
 
 pub(crate) fn get_terminal_size() -> Size {
-    match crossterm::terminal::size() {
-        Ok((cols, rows)) => {
-            // fallback to default values when rows/cols == 0: https://github.com/zellij-org/zellij/issues/1551
-            let rows = if rows != 0 { rows as usize } else { 24 };
-            let cols = if cols != 0 { cols as usize } else { 80 };
-            Size { rows, cols }
-        },
-        Err(_) => Size { rows: 24, cols: 80 },
+    terminal_size_or_default(crossterm::terminal::size())
+}
+
+fn terminal_size_or_default(reported: io::Result<(u16, u16)>) -> Size {
+    // A terminal can report a zero size on either axis during startup.
+    let (cols, rows) = reported.unwrap_or_default();
+    Size {
+        rows: if rows == 0 { 24 } else { usize::from(rows) },
+        cols: if cols == 0 { 80 } else { usize::from(cols) },
     }
 }
 
@@ -879,22 +887,28 @@ impl SignalSource for ClientOsInputOutput {
     ) -> Result<SignalListener> {
         let signals = BlockingSignalIterator::new().context("failed to register client signals")?;
         let handle = signals.handle();
+        let stopped = signals.handle();
         let connection = self.clone();
         SignalListener::spawn(
             move || handle.close(),
             move || {
-                let mut sigwinch_cb_timestamp = time::Instant::now();
+                let mut last_resize = None;
                 for event in signals {
                     if !connection.is_current_connection() {
                         break;
                     }
                     match event {
                         SignalEvent::Resize => {
-                            // throttle sigwinch_cb calls, reduce excessive renders while resizing
-                            if sigwinch_cb_timestamp.elapsed() < SIGWINCH_CB_THROTTLE_DURATION {
-                                thread::sleep(SIGWINCH_CB_THROTTLE_DURATION);
+                            // Signal delivery coalesces bursts while the listener
+                            // waits. Report the first resize immediately.
+                            let delay = resize_delay(last_resize, time::Instant::now());
+                            if !delay.is_zero() {
+                                thread::sleep(delay);
+                                if stopped.is_closed() || !connection.is_current_connection() {
+                                    break;
+                                }
                             }
-                            sigwinch_cb_timestamp = time::Instant::now();
+                            last_resize = Some(time::Instant::now());
                             sigwinch_cb();
                         },
                         SignalEvent::Quit => {
@@ -928,6 +942,18 @@ impl Clone for Box<dyn ClientOsApi> {
 }
 
 pub fn get_client_os_input() -> Result<ClientOsInputOutput, std::io::Error> {
+    Ok(ClientOsInputOutput {
+        orig_termios: nix::sys::termios::tcgetattr(io::stdin())
+            .ok()
+            .as_ref()
+            .map(yinz_runtime::termios::WireTermios::from_termios),
+        ..get_cli_client_os_input()?
+    })
+}
+
+/// A one-shot command only needs the IPC connection. Its stdin may be a
+/// terminal, a redirected file or a pipe carrying the command payload.
+pub fn get_cli_client_os_input() -> Result<ClientOsInputOutput, std::io::Error> {
     let reading_from_stdin = Arc::new(Mutex::new(None));
     Ok(ClientOsInputOutput {
         send_instructions_to_server: Arc::new(Mutex::new(None)),
@@ -939,15 +965,8 @@ pub fn get_client_os_input() -> Result<ClientOsInputOutput, std::io::Error> {
         connection_generation: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         generation: 0,
         input_generation: None,
-        orig_termios: nix::sys::termios::tcgetattr(io::stdin())
-            .ok()
-            .as_ref()
-            .map(yinz_runtime::termios::WireTermios::from_termios),
+        orig_termios: None,
     })
-}
-
-pub fn get_cli_client_os_input() -> Result<ClientOsInputOutput, std::io::Error> {
-    get_client_os_input()
 }
 
 pub const DEFAULT_STDIN_POLL_TIMEOUT_MS: u64 = 10;
@@ -1144,12 +1163,22 @@ fn wait_until_stdout_is_writable(stdout: &impl std::os::fd::AsFd) -> io::Result<
     wait_until_writable(stdout, time::Duration::from_millis(100)).map(|_| ())
 }
 
-/// Wait until `fd` can take output, returning false if `timeout` passes.
+#[must_use = "a completed wait may have timed out without making the terminal writable"]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WriteReadiness {
+    Writable,
+    TimedOut,
+}
+
+/// Wait until `fd` can take output or the timeout expires.
 ///
 /// `select`, not `poll`: macOS `poll` does not support ttys and answers `POLLNVAL`, which
 /// would turn ordinary backpressure into a failed write. tmux waits on ttys the same way.
 /// A closed terminal still reports ready, and the retried write then returns its error.
-fn wait_until_writable(fd: &impl std::os::fd::AsFd, timeout: time::Duration) -> io::Result<bool> {
+fn wait_until_writable(
+    fd: &impl std::os::fd::AsFd,
+    timeout: time::Duration,
+) -> io::Result<WriteReadiness> {
     use nix::sys::select::{select, FdSet};
     use nix::sys::time::{TimeVal, TimeValLike};
     use std::os::fd::AsRawFd;
@@ -1164,7 +1193,13 @@ fn wait_until_writable(fd: &impl std::os::fd::AsFd, timeout: time::Duration) -> 
     let micros = i64::try_from(timeout.as_micros()).unwrap_or(i64::MAX);
     let mut timeout = TimeVal::microseconds(micros);
     select(None, None, Some(&mut writable), None, Some(&mut timeout))
-        .map(|ready| ready > 0)
+        .map(|ready| {
+            if ready > 0 {
+                WriteReadiness::Writable
+            } else {
+                WriteReadiness::TimedOut
+            }
+        })
         .map_err(io::Error::from)
 }
 

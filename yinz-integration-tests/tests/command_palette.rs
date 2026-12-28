@@ -554,7 +554,7 @@ fn client_palette_query(yinz: &yinz_integration_tests::TestClient, query: &str) 
     });
     yinz.send_stdin(query.as_bytes());
     yinz.wait_until("palette query rendered", |snapshot| {
-        snapshot.contains(&format!("> {query}")) && snapshot.contains(&format!("› {query}"))
+        yinz_integration_tests::client_screen::palette_choice_ready(&snapshot.text, query, query)
     });
     yinz.send_stdin(&keys::ENTER);
 }
@@ -566,6 +566,21 @@ fn palette_closed(snapshot: &yinz_integration_tests::GridSnapshot) -> bool {
     !["Do · Project:", "Esc Close", "Esc Back", "Working…"]
         .iter()
         .any(|text| snapshot.contains(text))
+}
+
+#[test]
+fn palette_actions_must_finish_before_another_toggle() {
+    let mut snapshot = yinz_integration_tests::GridSnapshot {
+        text: String::new(),
+        cursor: None,
+        styles: Vec::new(),
+    };
+    for frame in ["Do · Project: demo", "Esc Close", "Esc Back", "Working…"] {
+        snapshot.text = frame.into();
+        assert!(!palette_closed(&snapshot), "{frame}");
+    }
+    snapshot.text = "demo $ ".into();
+    assert!(palette_closed(&snapshot));
 }
 
 fn replace_name(yinz: &yinz_integration_tests::TestSession, name: &str) {
@@ -995,19 +1010,10 @@ fn command_palette_detaches_only_its_client() {
 #[test]
 fn command_palette_offers_saved_sessions_and_keeps_source_when_resurrection_fails() {
     use yinz_runtime::session_checkpoint::write_checkpoint;
-    std::fs::create_dir_all(
-        &yinz_integration_tests::test_env::paths()
-            .session_info_dir()
-            .to_path_buf(),
-    )
-    .unwrap();
+    std::fs::create_dir_all(yinz_integration_tests::test_env::paths().session_info_dir()).unwrap();
     let saved = tempfile::Builder::new()
         .prefix("exited-")
-        .tempdir_in(
-            &yinz_integration_tests::test_env::paths()
-                .session_info_dir()
-                .to_path_buf(),
-        )
+        .tempdir_in(yinz_integration_tests::test_env::paths().session_info_dir())
         .unwrap();
     let name = saved.path().file_name().unwrap().to_str().unwrap();
     write_checkpoint(
@@ -2466,6 +2472,23 @@ fn session_palette_notifications_and_cancel_first_disconnect_confirmation() {
     yinz.quit();
 }
 
+fn picker_returned(screen: &str, chosen: &str) -> bool {
+    screen.contains(chosen)
+        && screen.contains("kept-name")
+        && !screen.contains("Working")
+        && !screen.contains("Retained picker history")
+}
+
+#[test]
+fn session_picker_waits_for_the_selected_child_even_when_the_parent_is_visible() {
+    let selected = |text| picker_returned(text, "Directory: parent/chosen-project");
+    assert!(!selected("Directory: parent\nkept-name"));
+    assert!(!selected(
+        "Directory: parent/chosen-project\nkept-name\nWorking"
+    ));
+    assert!(selected("Directory: parent/chosen-project\nkept-name"));
+}
+
 #[test]
 fn session_palette_directory_picker_keeps_notifications_suspended_until_close() {
     let root = tempfile::tempdir().unwrap();
@@ -2516,9 +2539,7 @@ fn session_palette_directory_picker_keeps_notifications_suspended_until_close() 
     });
     yinz.send_stdin(b"\x1b[13;5u"); // Ctrl+Enter selects the current directory.
     yinz.wait_until("chosen directory and name preserved", |s| {
-        s.contains(&chosen_directory)
-            && s.contains("kept-name")
-            && !s.contains("Retained picker history")
+        picker_returned(&s.text, &chosen_directory)
     });
     yinz.send_stdin(&keys::ENTER);
     yinz.wait_until("picker reopens at chosen directory", |s| {
@@ -2529,10 +2550,7 @@ fn session_palette_directory_picker_keeps_notifications_suspended_until_close() 
     });
     yinz.send_stdin(&keys::ESC);
     yinz.wait_until("cancel preserves directory and name", |s| {
-        s.contains(&chosen_directory)
-            && s.contains("kept-name")
-            && !s.contains("Working")
-            && !s.contains("Retained picker history")
+        picker_returned(&s.text, &chosen_directory)
     });
     yinz.send_stdin(&keys::ESC);
     yinz.wait_until("back preserves initial name", |s| {

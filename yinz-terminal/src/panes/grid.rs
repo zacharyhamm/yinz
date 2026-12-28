@@ -710,7 +710,8 @@ impl<'a> StyledText<'a> {
             for character in self.held_blanks.drain(..).chain([character]) {
                 // Only output style codes if style changed
                 if self.last_styles != Some(&character.styles) {
-                    write!(self.text, "{}", character.styles).unwrap();
+                    write!(self.text, "{}", character.styles)
+                        .expect("writing styles to a String is infallible");
                     self.last_styles = Some(&character.styles);
                 }
                 character.push_text_to(&mut self.text);
@@ -921,7 +922,7 @@ pub struct Grid {
     repaint_completed_text: bool,
     cursor_key_mode: bool, // DECCKM - when set, cursor keys should send ANSI direction codes (eg. "OD") instead of the arrow keys (eg. "[D")
     bracketed_paste_mode: bool, // when set, paste instructions to the terminal should be escaped with a special sequence
-    erasure_mode: bool,         // ERM
+    origin_mode: bool,          // DECOM
     sixel_scrolling: bool,      // DECSDM
     insert_mode: bool,
     disable_linewrap: bool,
@@ -1227,50 +1228,23 @@ impl Debug for Grid {
             buffer.push(Row::new().canonical());
         }
 
-        // display sixel placeholder
-        let sixel_indication_character = |x| {
-            let sixel_indication_word = "Sixel";
-            sixel_indication_word
-                .chars()
-                .nth(x % sixel_indication_word.len())
-                .unwrap()
-        };
-        for image_coordinates in self
+        // Show a picture's protocol in its cells, clipping any rows outside this viewport.
+        let sixels = self
             .sixel_grid
-            .image_cell_coordinates_in_viewport(self.height, self.lines_above.len())
-        {
-            let (image_top_edge, image_bottom_edge, image_left_edge, image_right_edge) =
-                image_coordinates;
-            for y in image_top_edge..image_bottom_edge {
-                let row = buffer.get_mut(y).unwrap();
-                for x in image_left_edge..image_right_edge {
-                    let fake_sixel_terminal_character =
-                        TerminalCharacter::new_singlewidth(sixel_indication_character(x));
-                    row.add_character_at(fake_sixel_terminal_character, x);
-                }
-            }
-        }
-
-        let kitty_indication_character = |x| {
-            let kitty_indication_word = "KittyImage";
-            kitty_indication_word
-                .chars()
-                .nth(x % kitty_indication_word.len())
-                .unwrap()
-        };
-        for image_coordinates in self
+            .image_cell_coordinates_in_viewport(self.height, self.lines_above.len());
+        let kitty = self
             .kitty
             .grid
-            .image_cell_coordinates_in_viewport(self.height, self.lines_above.len())
-        {
-            let (image_top_edge, image_bottom_edge, image_left_edge, image_right_edge) =
-                image_coordinates;
-            for y in image_top_edge..image_bottom_edge {
-                if let Some(row) = buffer.get_mut(y) {
-                    for x in image_left_edge..image_right_edge {
-                        let fake_kitty_terminal_character =
-                            TerminalCharacter::new_singlewidth(kitty_indication_character(x));
-                        row.add_character_at(fake_kitty_terminal_character, x);
+            .image_cell_coordinates_in_viewport(self.height, self.lines_above.len());
+        for (label, pictures) in [
+            (b"Sixel".as_slice(), sixels),
+            (b"KittyImage".as_slice(), kitty),
+        ] {
+            for (top, bottom, left, right) in pictures {
+                for row in buffer.iter_mut().take(bottom).skip(top) {
+                    for x in left..right {
+                        let c = char::from(label[x % label.len()]);
+                        row.add_character_at(TerminalCharacter::new_singlewidth(c), x);
                     }
                 }
             }
@@ -1336,7 +1310,7 @@ impl Grid {
             should_render: true,
             cursor_key_mode: false,
             bracketed_paste_mode: false,
-            erasure_mode: false,
+            origin_mode: false,
             sixel_scrolling: false,
             insert_mode: false,
             disable_linewrap: false,
@@ -2457,9 +2431,7 @@ impl Grid {
         for chunk in &mut changed_character_chunks {
             chunk.links = Some(self.link_handler.clone());
         }
-        let changed_rects = self
-            .output_buffer
-            .changed_rects_in_viewport(self.viewport.len());
+        let changed_rects = self.output_buffer.changed_rects_in_viewport(self.height);
         if let Some(image_ids_to_reap) = self.sixel_grid.drain_image_ids_to_reap() {
             self.sixel_grid.reap_images(image_ids_to_reap);
         }
@@ -4022,24 +3994,30 @@ impl Grid {
             self.output_buffer.update_line(self.viewport.len() - 1);
         }
     }
+    // DECOM makes row addresses relative to the scrolling region. Clamp
+    // after translating so that even a very short region stays in bounds.
+    fn addressed_row(&self, row: usize) -> usize {
+        if self.origin_mode {
+            let (top, bottom) = self.scroll_region;
+            top.saturating_add(row).min(bottom)
+        } else {
+            row.min(self.height.saturating_sub(1))
+        }
+    }
+
+    fn set_origin_mode(&mut self, enabled: bool) {
+        self.origin_mode = enabled;
+        self.move_cursor_home();
+    }
+
     pub fn move_cursor_to(&mut self, x: usize, y: usize, pad_character: TerminalCharacter) {
-        let (scroll_region_top, scroll_region_bottom) = self.scroll_region;
         let from = (self.cursor.x, self.cursor.y);
         let from_edge = self.is_at_printed_edge();
         if from_edge {
             self.edge_left_without_line_feed();
         }
         self.cursor.x = std::cmp::min(self.width.saturating_sub(1), x);
-        let y_offset = if self.erasure_mode {
-            scroll_region_top
-        } else {
-            0
-        };
-        if y >= scroll_region_top && y <= scroll_region_bottom {
-            self.cursor.y = std::cmp::min(scroll_region_bottom, y + y_offset);
-        } else {
-            self.cursor.y = std::cmp::min(self.height.saturating_sub(1), y + y_offset);
-        }
+        self.cursor.y = self.addressed_row(y);
         let prompt_row = self.prompt_row;
         self.enter_row(match (self.cursor.x, self.cursor.y) {
             (0, y) if from_edge && y == from.1 + 1 => RowEntry::FromEdge {
@@ -4223,7 +4201,7 @@ impl Grid {
     }
     pub fn move_cursor_to_line(&mut self, line: usize, pad_character: TerminalCharacter) {
         self.cursor.x = self.cursor_column();
-        self.cursor.y = std::cmp::min(self.height.saturating_sub(1), line);
+        self.cursor.y = self.addressed_row(line);
         self.enter_row(RowEntry::Positioned { home: false });
         self.pad_lines_until(self.cursor.y, pad_character);
         let pad_character = EMPTY_TERMINAL_CHARACTER;
@@ -4497,7 +4475,7 @@ impl Grid {
         self.bracketed_paste_mode = false;
         self.insert_mode = false;
         self.color_palette_notification_enabled = false;
-        self.erasure_mode = false;
+        self.origin_mode = false;
         self.disable_linewrap = false;
         self.new_line_mode = false;
         self.cursor.change_shape(CursorShape::Initial);
@@ -4619,39 +4597,26 @@ impl Grid {
             }
         }
     }
+    fn pixel_coordinates(&self, x: usize, y: usize) -> Option<(usize, usize)> {
+        let cell = (*self.character_cell_size.borrow())?;
+        Some((x * cell.width, (self.lines_above.len() + y) * cell.height))
+    }
     fn current_cursor_pixel_coordinates(&self) -> Option<(usize, usize)> {
-        // (x, y)
-        match *self.character_cell_size.borrow() {
-            Some(character_cell_size) => {
-                let line_count_in_scrollback = self.lines_above.len();
-                let y_coordinates =
-                    (line_count_in_scrollback + self.cursor.y) * character_cell_size.height;
-                let x_coordinates = self.cursor.x * character_cell_size.width;
-                Some((x_coordinates, y_coordinates))
-            },
-            _ => None,
-        }
+        self.pixel_coordinates(self.cursor.x, self.cursor.y)
     }
     fn create_sixel_image(&mut self) {
-        if let Some((x_pixel_coordinates, y_pixel_coordinates)) =
+        let origin = if self.sixel_scrolling {
+            self.pixel_coordinates(0, 0)
+        } else {
             self.current_cursor_pixel_coordinates()
+        };
+        if let Some((x, y)) = origin
+            && let Some((height, _)) = self.sixel_grid.end_image(x, y)
         {
-            let (x_pixel_coordinates, y_pixel_coordinates) = if self.sixel_scrolling {
-                let scrollback_pixel_height =
-                    self.lines_above.len() * self.character_cell_size.borrow().unwrap().height;
-                (0, scrollback_pixel_height)
-            } else {
-                (x_pixel_coordinates, y_pixel_coordinates)
-            };
-            if let Some((image_pixel_height, _image_pixel_width)) = self
-                .sixel_grid
-                .end_image(x_pixel_coordinates, y_pixel_coordinates)
-            {
-                if !self.sixel_scrolling {
-                    self.move_cursor_down_by_pixels(image_pixel_height);
-                }
-                self.render_full_viewport();
+            if !self.sixel_scrolling {
+                self.move_cursor_down_by_pixels(height);
             }
+            self.render_full_viewport();
         }
     }
 

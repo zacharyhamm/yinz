@@ -44,6 +44,12 @@ Deno.test("review fixture: cancellation acknowledgement precedes draining comple
     String(job.state) === "cancelled",
     "Cancellation eventually completes",
   );
+  cancelExport(job);
+  job.tick();
+  assert(
+    String(job.state) === "cancelled" && Number(job.pendingRows) === 0,
+    "Repeated cancellation must leave the drained job complete",
+  );
   assert(!help.includes("status"), "Fixture has no status guidance");
 });
 Deno.test("review fixture: private extraction preserves public output including whitespace", () => {

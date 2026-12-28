@@ -96,15 +96,7 @@ impl<'a> FloatingPaneGrid<'a> {
         let mut panes = self.panes.borrow_mut();
         let desired_pane_positions = self.desired_pane_positions.borrow();
 
-        // account for the difference between the viewport (including non-ui pane items which we
-        // do not want to override) and the display_area, which is the area we can go over
-        let display_size_row_difference = self.display_area.rows.saturating_sub(self.viewport.rows);
-        let display_size_column_difference =
-            self.display_area.cols.saturating_sub(self.viewport.cols);
-
-        let mut new_viewport = self.viewport;
-        new_viewport.cols = space.cols.saturating_sub(display_size_column_difference);
-        new_viewport.rows = space.rows.saturating_sub(display_size_row_difference);
+        let new_viewport = self.viewport.resized(self.display_area, space);
 
         for (pane_id, pane) in panes.iter_mut() {
             if pane.is_setup_wizard() {

@@ -3,7 +3,7 @@
 //! cargo x remote-test --test -- --exact live_update::tests::client_update_real::sequential_ssh::local_then_remote
 //! (or remote_then_local). No GitHub discovery, user installation, or live session is used.
 use super::*;
-use crate::live_update::journal::{Journal, Phase, Store};
+use crate::live_update::journal::{Journal, ParticipantState, Phase, Store};
 use sha2::{Digest, Sha256};
 use yinz_types::session_update::ReleaseChannel;
 
@@ -767,7 +767,10 @@ fn sequence(remote_first: bool) {
         );
         assert!(journal.restart_required.is_empty());
         assert_eq!(journal.participants.len(), 2);
-        assert!(journal.participants.iter().all(|p| p.state == "committed"));
+        assert!(journal
+            .participants
+            .iter()
+            .all(|p| p.state == ParticipantState::Committed));
         assert_eq!(installed_version(&fixture.local.binary), fixture.version);
         assert_ne!(
             fs::metadata(&fixture.local.binary).unwrap().ino(),

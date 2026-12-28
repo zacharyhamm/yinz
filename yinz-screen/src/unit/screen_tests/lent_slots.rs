@@ -555,6 +555,26 @@ fn a_stand_in_that_leaves_its_tab_gives_the_slot_back() {
 }
 
 #[test]
+fn moving_a_stand_in_within_its_tab_keeps_the_pane_it_will_restore() {
+    for suppress in [false, true] {
+        let (mut screen, _captured) = screen();
+        cover(&mut screen, AGENT, HOOK, ReplacedPane::Lend);
+        open_floating(&mut screen, TAB, GATE);
+        screen
+            .replace_pane_with_existing_pane(GATE, HOOK, suppress, None)
+            .unwrap();
+        assert_eq!(suppressed(&screen, AGENT), Some(true));
+        assert_eq!(suppressed(&screen, GATE), suppress.then_some(true));
+
+        let tab = screen.core.tabs.get_mut(&TAB).unwrap();
+        assert_eq!(tab.stands_in_for_a_pane(HOOK), Some(AGENT));
+        tab.close_pane(HOOK, false, Some(0));
+        assert!(tab.has_non_suppressed_pane_with_pid(&AGENT));
+        tab.assert_invariants();
+    }
+}
+
+#[test]
 fn a_hidden_stand_in_that_leaves_its_tab_leaves_the_chain_together() {
     for suppress in [false, true] {
         let (mut screen, _captured) = two_tabs();

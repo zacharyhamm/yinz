@@ -13,6 +13,10 @@ use yinz_config::{
 use yinz_server::plugin_authoring::{git, manifest, resolve_explicit_plugin_path};
 use yinz_types::{authoring::PluginCheckReport, input::layout::RunPluginLocation};
 
+#[cfg(test)]
+#[path = "unit/manifest_check.rs"]
+mod tests;
+
 pub(super) struct Targets<'a> {
     pub config: Option<&'a Config>,
     pub dir: Option<PathBuf>,

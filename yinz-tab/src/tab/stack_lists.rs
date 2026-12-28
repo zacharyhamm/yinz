@@ -1,6 +1,6 @@
 //! Stack-list membership, hidden panes, serialization geometry, and headers.
 use crate::plugins::PluginInstruction;
-use unicode_width::UnicodeWidthStr;
+use yinz_types::tab_bar::cell_width;
 
 use super::{StackList, StackListId, StackListRemoval, SuppressedPane, Tab};
 use crate::output::CharacterChunk;
@@ -681,11 +681,13 @@ impl Tab {
                 Some(r) => r,
                 None => continue,
             };
-            let visible = members
+            let Some(&(_, visible, _)) = members
                 .iter()
                 .find(|(_, _, expanded)| *expanded)
-                .map(|(_, id, _)| *id)
-                .unwrap_or_else(|| members.last().map(|(_, id, _)| *id).unwrap());
+                .or_else(|| members.last())
+            else {
+                continue;
+            };
             let ordered_ids: Vec<PaneId> = members.iter().map(|(_, id, _)| *id).collect();
             let logical_position = self
                 .tiled_panes
@@ -923,17 +925,17 @@ impl Tab {
                             }
                         })
                         .map(|pane| {
-                            pane.stack_list_entry_label(
-                                same_worktree_panes
-                                    .get(client)
-                                    .is_some_and(|panes| panes.contains(&pane.pid())),
-                            )
-                            .width()
-                                + if pane.agent_title().marker().is_some() {
-                                    2
-                                } else {
-                                    0
-                                }
+                            cell_width(
+                                &pane.stack_list_entry_label(
+                                    same_worktree_panes
+                                        .get(client)
+                                        .is_some_and(|panes| panes.contains(&pane.pid())),
+                                ),
+                            ) + if pane.agent_title().marker().is_some() {
+                                2
+                            } else {
+                                0
+                            }
                         })
                         .max()
                         .unwrap_or(0);

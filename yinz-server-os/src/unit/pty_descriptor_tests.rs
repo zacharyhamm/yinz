@@ -7,7 +7,7 @@ fn reserved_transport_backpressures_input_until_registration_and_fails_after_clo
     let backend = UnixPtyBackend::with_termios(None).unwrap();
     let terminal = TerminalId::new(0);
     let input = b"startup input";
-    backend.reserve_terminal_id(terminal);
+    backend.reserve_terminal_id(terminal).unwrap();
     assert_eq!(backend.write_to_tty_stdin(terminal, input).unwrap(), 0);
 
     let (socket, mut peer) = UnixStream::pair().unwrap();
@@ -21,6 +21,7 @@ fn reserved_transport_backpressures_input_until_registration_and_fails_after_clo
             ),
         )
         .unwrap();
+    assert!(backend.reserve_terminal_id(terminal).is_err());
     assert_eq!(
         backend.write_to_tty_stdin(terminal, input).unwrap(),
         input.len()
@@ -62,10 +63,43 @@ fn local_transport_and_inflight_writes_survive_reader_teardown() {
         .local_fd()
         .unwrap();
     backend.clear_terminal_id(terminal).unwrap();
-    assert_eq!(try_write_to_fd(writing.as_raw_fd(), b"final").unwrap(), 5);
+    assert_eq!(try_write_to_fd(writing.as_ref(), b"final").unwrap(), 5);
     peer.read_exact(&mut bytes).unwrap();
     assert_eq!(&bytes, b"final");
 
     drop(writing);
     assert_eq!(peer.read(&mut bytes).unwrap(), 0);
+}
+
+#[tokio::test]
+async fn the_reader_keeps_its_descriptor_across_reactor_registration() {
+    use std::io::Write;
+
+    let (socket, mut peer) = UnixStream::pair().unwrap();
+    let master = Arc::new(OwnedFd::from(socket));
+    let mut reader = RawFdAsyncReader::new(master.clone()).unwrap();
+
+    // epoll rejects a second registration of the same descriptor. Once the
+    // first registration is gone the reader can try again with that descriptor.
+    #[cfg(target_os = "linux")]
+    {
+        let first = AsyncFd::new(master).unwrap();
+        assert_eq!(
+            reader.get_async_fd().unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        drop(first);
+        reader.get_async_fd().unwrap();
+    }
+
+    peer.write_all(b"xy").unwrap();
+    for expected in b"xy" {
+        let mut byte = [0u8];
+        let n = tokio::time::timeout(Duration::from_secs(5), reader.read(&mut byte))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(n, 1);
+        assert_eq!(byte[0], *expected);
+    }
 }

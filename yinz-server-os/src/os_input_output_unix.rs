@@ -20,11 +20,8 @@ use tokio::io::unix::AsyncFd;
 use std::{
     collections::BTreeMap,
     io,
-    os::fd::{BorrowedFd, OwnedFd},
-    os::unix::{
-        io::{AsRawFd, RawFd},
-        process::CommandExt,
-    },
+    os::fd::{AsFd, AsRawFd, OwnedFd},
+    os::unix::process::CommandExt,
     path::PathBuf,
     sync::{
         atomic::{AtomicBool, AtomicU32, Ordering},
@@ -70,11 +67,9 @@ const REMOTE_RELEASE_TIMEOUT: std::time::Duration = std::time::Duration::from_se
 /// Construction sets O_NONBLOCK but defers `AsyncFd` registration to the first
 /// `read()` call, because `AsyncFd::new()` requires a live Tokio reactor and
 /// `spawn_terminal` runs on the plain PTY thread (outside the runtime).
-struct RawFdAsyncReader {
-    /// Holds the descriptor before reactor registration; `None` after promotion.
-    pending: Option<Arc<OwnedFd>>,
-    /// Populated on first `read()` inside the Tokio runtime.
-    async_fd: Option<AsyncFd<Arc<OwnedFd>>>,
+enum RawFdAsyncReader {
+    Pending(Arc<OwnedFd>),
+    Registered(AsyncFd<Arc<OwnedFd>>),
 }
 
 impl RawFdAsyncReader {
@@ -87,22 +82,18 @@ impl RawFdAsyncReader {
         fcntl(&fd, FcntlArg::F_SETFL(oflags))
             .map_err(|e| io::Error::from_raw_os_error(e as i32))?;
 
-        Ok(Self {
-            pending: Some(fd),
-            async_fd: None,
-        })
+        Ok(Self::Pending(fd))
     }
 
-    /// Lazily register with the Tokio reactor on first use.
-    fn get_async_fd(&mut self) -> io::Result<&mut AsyncFd<Arc<OwnedFd>>> {
-        if self.async_fd.is_none() {
-            let file = self
-                .pending
-                .take()
-                .expect("RawFdAsyncReader used after init");
-            self.async_fd = Some(AsyncFd::new(file)?);
+    fn get_async_fd(&mut self) -> io::Result<&AsyncFd<Arc<OwnedFd>>> {
+        loop {
+            match self {
+                // Keep the pending descriptor until the reactor accepts it. A
+                // failed registration leaves the reader usable for a retry.
+                Self::Pending(fd) => *self = Self::Registered(AsyncFd::new(fd.clone())?),
+                Self::Registered(fd) => return Ok(fd),
+            }
         }
-        Ok(self.async_fd.as_mut().unwrap())
     }
 }
 
@@ -373,10 +364,17 @@ pub(crate) struct UnixPtyBackend {
 /// will accept. On EAGAIN (fd buffer full), stops and returns how many bytes
 /// were written so far (which may be 0). The caller is expected to re-queue
 /// any unwritten remainder.
-fn try_write_to_fd(fd: RawFd, buf: &[u8]) -> Result<usize> {
+fn try_write_to_fd(fd: &impl AsFd, buf: &[u8]) -> Result<usize> {
+    write_available(buf, |remaining| unistd::write(fd, remaining))
+}
+
+fn write_available(
+    buf: &[u8],
+    mut write: impl FnMut(&[u8]) -> nix::Result<usize>,
+) -> Result<usize> {
     let mut written = 0;
     while written < buf.len() {
-        match unistd::write(unsafe { BorrowedFd::borrow_raw(fd) }, &buf[written..]) {
+        match write(&buf[written..]) {
             Ok(0) => break, // fd returned 0 on non-empty buf; treat like EAGAIN
             Ok(n) => written += n,
             Err(nix::errno::Errno::EINTR) => continue,
@@ -926,7 +924,7 @@ impl UnixPtyBackend {
         };
 
         match target {
-            Target::Local(fd) => try_write_to_fd(fd.as_raw_fd(), buf).with_context(err_context),
+            Target::Local(fd) => try_write_to_fd(fd.as_ref(), buf).with_context(err_context),
             Target::Remote(conn) => conn.write_input(buf).with_context(err_context),
         }
     }
@@ -1111,11 +1109,21 @@ impl UnixPtyBackend {
         conn.signal_child(signal)
     }
 
-    pub fn reserve_terminal_id(&self, terminal_id: TerminalId) {
-        self.terminal_id_to_transport
+    pub fn reserve_terminal_id(&self, terminal_id: TerminalId) -> Result<()> {
+        let mut transports = self
+            .terminal_id_to_transport
             .lock()
-            .unwrap()
-            .insert(terminal_id, PaneTransport::Reserved);
+            .to_anyhow()
+            .context("reserve terminal identity")?;
+        anyhow::ensure!(
+            matches!(
+                transports.get(&terminal_id),
+                None | Some(PaneTransport::Reserved)
+            ),
+            "terminal_{terminal_id} already owns a transport"
+        );
+        transports.insert(terminal_id, PaneTransport::Reserved);
+        Ok(())
     }
 
     /// Only the quiescent migration PTY thread may request an existing identity.
@@ -1474,7 +1482,7 @@ impl UnixPtyBackend {
         let terminal_id = self
             .next_terminal_id()
             .ok_or_else(|| anyhow!("failed to allocate a terminal id"))?;
-        self.reserve_terminal_id(terminal_id);
+        self.reserve_terminal_id(terminal_id)?;
         match self.adopt_into_terminal_id(control_socket, terminal_id, quit_cb) {
             Ok(adopted) => Ok(adopted),
             Err(e) => {

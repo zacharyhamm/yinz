@@ -1,6 +1,6 @@
 ---
 source: yinz-screen/src/screen/../unit/screen_tests/break_and_move_panes.rs
-expression: "format!(\"{}\", snapshot)"
+expression: moved
 ---
 00 (C): ┌ [0] floating_pane_to_eject ──────────────────────────────────────────────────┐
 01 (C): │                                                                              │

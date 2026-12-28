@@ -451,6 +451,9 @@ fn keys_visit_folders_and_open_the_current_one() {
     assert_eq!(browser.path(), "/work/docs");
     assert_eq!(browser.selected(), None);
     assert!(browser.names().is_empty());
+    browser.enter("/work/docs", listing(&["guide.md"]));
+    assert_eq!(browser.selected(), None);
+    browser.key("Enter", [open_terminal("/work/docs")]);
     browser.key("Backspace", [change("/work")]);
     browser.type_text(".");
     browser.key(".", [change("/")]);
@@ -502,12 +505,16 @@ fn an_empty_folder_opens_itself() {
 #[test]
 fn searches_by_name_and_edits_unicode() {
     let mut browser = Browser::listed();
-    browser.type_text("日本");
-    browser.key("Backspace", []);
-    browser.shows("FIND: 日_");
-    assert_eq!(browser.names(), ["日本語.txt"]);
-    browser.key("Ctrl c", []);
-    browser.shows("FIND: _");
+    let all_entries = browser.names();
+    for chord in ["Esc", "Ctrl c"] {
+        browser.type_text("日本");
+        browser.key("Backspace", []);
+        browser.shows("FIND: 日_");
+        assert_eq!(browser.names(), ["日本語.txt"]);
+        browser.key(chord, []);
+        browser.shows("FIND: _");
+        assert_eq!(browser.names(), all_entries);
+    }
     assert!(!browser.deliver(Event::Key("Ctrl c".parse().unwrap()), [change("/")]));
 
     let mut browser = Browser::listed();

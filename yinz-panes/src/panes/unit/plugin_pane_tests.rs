@@ -52,6 +52,24 @@ fn rendered_text(chunks: &[CharacterChunk]) -> String {
 }
 
 #[test]
+fn a_full_plugin_repaint_dirties_every_client_and_retains_their_own_text() {
+    let mut pane = test_plugin_pane(5, 40, Offset::frame(1));
+    let views = [(ClientId::new(1), "first"), (ClientId::new(2), "second")];
+    for (client, text) in views {
+        pane.add_client(client);
+        pane.handle_plugin_bytes(client, text.as_bytes().to_vec());
+        pane.render(Some(client)).unwrap().unwrap();
+    }
+    assert!(!pane.should_render());
+    pane.render_full_viewport();
+    for (client, text) in views {
+        let (chunks, ..) = pane.render(Some(client)).unwrap().unwrap();
+        assert_eq!(rendered_text(&chunks).trim(), text);
+        assert!(pane.render(Some(client)).unwrap().is_none());
+    }
+}
+
+#[test]
 fn plugin_frames_discard_osc52_clipboard_payloads_for_each_client() {
     let mut pane = test_plugin_pane(5, 40, Offset::frame(1));
     let clients = [ClientId::new(1), ClientId::new(2)];
@@ -315,6 +333,48 @@ fn restarted_or_invalid_plugin_pastes_leave_other_clients_untouched() {
 }
 
 #[test]
+fn a_floating_plugin_toggles_its_pin_on_press_and_preserves_it_on_release() {
+    let client = ClientId::new(1);
+    let mut pane = test_plugin_pane(8, 60, Offset::frame(1));
+    for (checked, expected) in [(" PIN [ ]", true), (" PIN [+]", false)] {
+        let params = FrameParams {
+            pane_is_floating: true,
+            show_pinned_indication: true,
+            ..frame_params()
+        };
+        let (frame, _) = pane
+            .render_frame(client, params, InputMode::Normal)
+            .unwrap()
+            .expect("the change repaints the checkbox");
+        let position = frame
+            .iter()
+            .find_map(|chunk| {
+                let text = rendered_text(std::slice::from_ref(chunk));
+                let start = text.find(checked)?;
+                let prefix = text[..start].chars().count() + " PIN [".len();
+                let column = chunk.x
+                    + chunk
+                        .terminal_characters
+                        .iter()
+                        .take(prefix)
+                        .map(|c| c.width())
+                        .sum::<usize>();
+                Some(Position::new(
+                    chunk.y.try_into().unwrap(),
+                    column.try_into().unwrap(),
+                ))
+            })
+            .expect("visible pin control");
+        assert!(pane
+            .intercept_mouse_event_on_frame(&MouseEvent::new_left_press_event(position), client));
+        assert_eq!(pane.current_geom().is_pinned, expected);
+        assert!(!pane
+            .intercept_mouse_event_on_frame(&MouseEvent::new_left_release_event(position), client));
+        assert_eq!(pane.current_geom().is_pinned, expected);
+    }
+}
+
+#[test]
 fn a_plugin_pane_frame_never_shows_a_scroll_indicator() {
     // The host grid keeps a scrollback for a plugin that renders more rows than fit,
     // but the host cannot scroll a plugin pane - `scroll_up` only forwards a mouse
@@ -334,6 +394,9 @@ fn a_plugin_pane_frame_never_shows_a_scroll_indicator() {
         .unwrap()
         .expect("a framed pane renders a frame");
 
+    // A title can omit or abbreviate the indicator even with a nonzero
+    // scrollback. Check the input to the frame renderer as well as its text.
+    assert_eq!(pane.frame[&client_id].scroll_position, (0, 0));
     assert!(
         !rendered_text(&frame).contains("SCROLL"),
         "{}",
@@ -1009,6 +1072,15 @@ fn a_plugin_wide_error_or_reload_replaces_a_clients_own_loading_indication() {
     pane.progress_animation_offset();
     for client in [attached, attaching] {
         assert!(screen_of(&pane, client).contains("boom"), "{client:?}");
+    }
+
+    let mut retry = visible_loading("retry");
+    retry.override_previous_error();
+    pane.start_loading_indication(retry);
+    for client in [attached, attaching] {
+        let view = screen_of(&pane, client);
+        assert!(view.starts_with("Loading retry"), "{client:?}: {view}");
+        assert!(!view.contains("boom"), "{client:?}: {view}");
     }
 
     let mut pane = test_plugin_pane(5, 60, Offset::default());

@@ -4,6 +4,7 @@
 use crate::flags;
 use crate::{build, format, test};
 use anyhow::Context;
+use std::path::Path;
 use std::process::{Command, Stdio};
 use xshell::{cmd, Shell};
 
@@ -34,7 +35,13 @@ pub fn make(sh: &Shell, flags: flags::Make) -> anyhow::Result<()> {
                 },
             )
         })
-        .and_then(|_| test::test(sh, flags::Test { args: vec![] }))
+        .and_then(|_| {
+            test::test(
+                sh,
+                flags::Test { args: vec![] },
+                crate::test_run::Snapshots::Inherit,
+            )
+        })
         .with_context(err_context)
 }
 
@@ -65,15 +72,24 @@ pub fn install(sh: &Shell, flags: flags::Install) -> anyhow::Result<()> {
         Some(data_dir) => data_dir,
         None => default_data_dir()?,
     };
-    yinz_runtime::builtin_generation::install(&data_dir)?;
     let binary = crate::target_dir()
         .join(build::profile_dir(&profile))
         .join("yinz");
-    // Rename a fresh inode so macOS does not reuse an outdated cached code signature.
-    let staged = destination.with_extension("xtask-install-tmp");
-    sh.copy_file(&binary, &staged)
-        .context("stage installed binary")?;
-    std::fs::rename(staged, destination).context("install native binary")
+    install_files(&binary, &destination, &data_dir)
+}
+
+fn install_files(binary: &Path, destination: &Path, data_dir: &Path) -> anyhow::Result<()> {
+    // Stage beside the destination for an atomic rename. A fresh file also
+    // prevents macOS from reusing an outdated cached code signature.
+    let parent = destination
+        .parent()
+        .context("determine install directory")?;
+    let staged = tempfile::NamedTempFile::new_in(parent)
+        .context("create temporary binary in install directory")?
+        .into_temp_path();
+    std::fs::copy(binary, &staged).context("stage installed binary")?;
+    yinz_runtime::builtin_generation::install(data_dir)?;
+    staged.persist(destination).context("install native binary")
 }
 
 /// The data dir a Yinz started from this environment without `--data-dir` would use.
@@ -120,7 +136,7 @@ pub fn run(sh: &Shell, flags: flags::Run) -> anyhow::Result<()> {
         None => default_data_dir()?,
     };
     yinz_runtime::builtin_generation::install(&data_dir)?;
-    build::run_proto_codegen(sh, false);
+    build::check_protos()?;
 
     let cargo = crate::cargo().with_context(|| err_context(&flags))?;
     let mut cmd = cmd!(sh, "{cargo} run").args(["--package", "yinz", "--"]);

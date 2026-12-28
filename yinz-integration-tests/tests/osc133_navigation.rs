@@ -62,12 +62,26 @@ fn marked_commands(count: usize) -> Vec<u8> {
     content.into_bytes()
 }
 
-fn top_content_line(grid_snapshot: &GridSnapshot) -> String {
+fn is_history_line(line: &str) -> bool {
+    line.starts_with("$ cmd") || line.starts_with("out")
+}
+
+fn top_content_line(grid_snapshot: &GridSnapshot) -> &str {
+    // The headers can change height. Include output rows so a prompt one
+    // line below the top cannot make a misaligned jump look successful.
     grid_snapshot
+        .text
         .lines()
-        .get(2) // The tab bar and pane title precede terminal content.
-        .map(|line| line.trim_end().to_owned())
+        .find(|line| is_history_line(line))
+        .map(str::trim_end)
         .unwrap_or_default()
+}
+
+fn before_prompt_jump(yinz: &TestSession) -> String {
+    let grid = yinz.snapshot();
+    let line = top_content_line(&grid);
+    assert!(is_history_line(line), "expected marked history in\n{grid}");
+    line.to_owned()
 }
 
 fn enter_scroll_mode(yinz: &TestSession) {
@@ -101,7 +115,7 @@ fn bracket_keys_jump_between_prompts_in_scroll_mode() {
     claim_terminal_with(&yinz, &marked_commands(12), "out11");
     enter_scroll_mode(&yinz);
 
-    let before_jump = top_content_line(&yinz.snapshot());
+    let before_jump = before_prompt_jump(&yinz);
 
     yinz.send_stdin(&keys::key('['));
     let after_first_jump = yinz.wait_until("jumped to the previous prompt", |grid_snapshot| {
@@ -129,7 +143,7 @@ fn a_prompt_jump_from_normal_mode_does_not_enter_scroll_mode() {
     let mut yinz = start_with_config(NAVIGATION_CONFIG);
     claim_terminal_with(&yinz, &marked_commands(12), "out11");
 
-    let before_jump = top_content_line(&yinz.snapshot());
+    let before_jump = before_prompt_jump(&yinz);
 
     yinz.send_stdin(&keys::ctrl('y'));
     let after_jump = yinz.wait_until(
@@ -251,7 +265,7 @@ fn alt_wheel_jumps_between_prompts() {
     let mut yinz = start_with_config(MOUSE_CONFIG);
     claim_terminal_with(&yinz, &marked_commands(12), "out11");
 
-    let before_jump = top_content_line(&yinz.snapshot());
+    let before_jump = before_prompt_jump(&yinz);
 
     yinz.send_stdin(&sgr_mouse_report(20, 5, ALT_WHEEL_UP));
     yinz.wait_until(

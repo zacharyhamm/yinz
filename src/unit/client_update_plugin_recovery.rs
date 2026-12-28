@@ -80,7 +80,7 @@ fn plugin_recovery_worker() {
 /// every step and its own 60-second readiness deadlines report what did not finish. A healthy first
 /// run takes 11 seconds and took 55 beside a synthetic CPU and disk load. Nextest allows this
 /// test 300, which leaves the rest for starting the session and cleaning up.
-const WORKERS_LIMIT: Duration = Duration::from_secs(180);
+const WORKERS_LIMIT: Duration = deadlines::UPDATE;
 
 fn run_worker(
     fixture: &Fixture,
@@ -142,39 +142,11 @@ fn run_worker(
         .stdin(Stdio::null())
         .stdout(log.try_clone().unwrap())
         .stderr(log);
-    let mut worker = command.spawn().unwrap();
-    let completed = Watched::new(None);
-    std::thread::scope(|scope| {
-        let completed = &completed;
-        scope.spawn(move || {
-            while Instant::now() < deadline {
-                if let Some(status) = worker.try_wait().unwrap() {
-                    *completed.lock() = Some(status);
-                    return;
-                }
-                std::thread::park_timeout(Duration::from_millis(10));
-            }
-            worker.kill().unwrap();
-            *completed.lock() = Some(worker.wait().unwrap());
-        });
-        completed.wait_until(
-            "plugin update recovery coordinator",
-            deadline.saturating_duration_since(Instant::now()) + Duration::from_secs(5),
-            |status| status.map(|_| ()),
-        );
-    });
-    assert!(
-        completed.lock().unwrap().success(),
-        "coordinator: {}\njournal: {}",
-        fs::read_to_string(log_path).unwrap(),
-        fs::read_to_string(
-            fixture
-                .data
-                .join("updates")
-                .join(operation)
-                .join("journal.json")
-        )
-        .unwrap_or_default()
+    wait_for_update_worker(
+        command.spawn().unwrap(),
+        "plugin update recovery coordinator",
+        deadline,
+        || coordinator_diagnostics(fixture, operation, &log_path),
     );
 }
 

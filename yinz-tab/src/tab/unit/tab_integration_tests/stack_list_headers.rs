@@ -679,6 +679,72 @@ fn floating_stack_headers_are_not_part_of_a_tiled_title() {
 }
 
 #[test]
+fn a_mirrored_session_marks_its_focused_tiled_frame() {
+    let size = Size {
+        cols: 100,
+        rows: 25,
+    };
+    let mut tab = create_new_tab(size, ModeInfo::default());
+    tab.update_session_is_mirrored(true);
+    let selected = AnsiCode::RgbCode((37, 79, 165));
+    let mut theme = tab.style.colors;
+    theme.frame_selected.base = yinz_types::data::PaletteColor::Rgb((37, 79, 165));
+    tab.update_theme(theme);
+    let first = PaneId::Terminal(TerminalId::new(1));
+    let second = PaneId::Terminal(TerminalId::new(2));
+    tab.vertical_split(second, None, None, CLIENT, None, None)
+        .unwrap();
+    let mut grid = host_grid(size);
+    for active in [second, first] {
+        tab.focus_pane_with_id(active, false, false, CLIENT)
+            .unwrap();
+        render_into(&mut tab, &mut grid);
+        for id in [first, second] {
+            let rect = tab.get_pane_with_id(id).unwrap().render_geom();
+            let border = grid.get_character_at(rect.x, rect.y + 2).unwrap();
+            assert_eq!(
+                border.styles.foreground == Some(selected),
+                active == id,
+                "{active:?} {id:?} {border:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn only_the_focused_layer_draws_a_selected_frame() {
+    let size = Size {
+        cols: 100,
+        rows: 30,
+    };
+    let mut tab = setup_tab_with_focused_floating_pane(size, CLIENT, PaneFrameStyle::Full);
+    let mut theme = tab.style.colors;
+    let selected = (37, 79, 165);
+    theme.frame_selected.base = yinz_types::data::PaletteColor::Rgb(selected);
+    tab.update_theme(theme);
+    let mut grid = host_grid(size);
+    for floating in [true, false, true] {
+        if tab.are_floating_panes_visible() != floating {
+            tab.toggle_floating_panes(Some(CLIENT), None, None).unwrap();
+        }
+        render_into(&mut tab, &mut grid);
+        for layer in [1, 2] {
+            if layer == 2 && !floating {
+                continue;
+            }
+            let id = PaneId::Terminal(TerminalId::new(layer));
+            let rect = tab.get_pane_with_id(id).unwrap().render_geom();
+            let border = grid.get_character_at(rect.x, rect.y + 2).unwrap();
+            assert_eq!(
+                border.styles.foreground == Some(AnsiCode::RgbCode(selected)),
+                (layer == 2) == floating,
+                "{id:?} floating visible={floating} {border:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn floating_titles_keep_frame_colors_until_fullscreen() {
     let themes = yinz_config::theme::Themes::from_string(
         include_str!("../../../../../yinz-config/assets/themes/catppuccin-macchiato.kdl"),

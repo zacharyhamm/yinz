@@ -32,7 +32,7 @@ const CLI_STYLES: Styles = Styles::styled()
     .valid(ansi(AnsiColor::Green))
     .invalid(ansi(AnsiColor::Yellow));
 
-/// Refuse a session name whose socket would not fit in `sockaddr_un.sun_path` under `paths`'
+/// Reject invalid session names and sockets that would exceed `sockaddr_un.sun_path` under `paths`'
 /// socket dir. Checked once the process has resolved its paths, since argument parsing runs
 /// before any path is known.
 pub fn validate_session_socket(
@@ -41,11 +41,9 @@ pub fn validate_session_socket(
 ) -> Result<(), String> {
     #[cfg(unix)]
     {
-        use yinz_runtime::consts::YINZ_SOCK_MAX_LENGTH;
-
-        let socket_path = paths.socket_dir().join(name);
-        if socket_path.as_os_str().len() >= YINZ_SOCK_MAX_LENGTH {
-            let limit = paths.max_session_name_bytes();
+        yinz_runtime::session_socket::validate_session_name(name)?;
+        let limit = paths.max_session_name_bytes();
+        if name.len() > limit {
             let dir = paths.socket_dir().display();
             return Err(if limit == 0 {
                 format!("Socket directory {dir} leaves no room for a session name. Use a shorter YINZ_SOCKET_DIR.")
@@ -147,12 +145,7 @@ pub struct CliArgs {
 
 impl CliArgs {
     pub fn is_setup_clean(&self) -> bool {
-        if let Some(Command::Setup(setup)) = &self.command
-            && setup.clean
-        {
-            return true;
-        }
-        false
+        matches!(&self.command, Some(Command::Setup(setup)) if setup.clean)
     }
     pub fn options(&self) -> Option<Options> {
         let raw = match self.command.as_ref()? {

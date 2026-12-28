@@ -127,6 +127,35 @@ fn pane_tabs_metadata_roundtrip_omits_terminal_backed_wrappers() {
 }
 
 #[test]
+fn saved_tab_templates_keep_the_location_and_settings_behind_a_plugin_alias() {
+    use yinz_types::input::layout::{PluginAlias, RunPluginLocation, TiledPaneLayout};
+
+    let tile = TiledPaneLayout {
+        run: Some(Run::Plugin(RunPluginOrAlias::Alias(PluginAlias::new(
+            "picker", &None, None,
+        )))),
+        ..Default::default()
+    };
+    let mut metadata = SessionLayoutMetadata::new(Box::new(Layout {
+        template: Some((tile, vec![])),
+        ..Default::default()
+    }));
+    let mut plugin = RunPlugin {
+        location: RunPluginLocation::File("/plugins/files".into()),
+        ..Default::default()
+    };
+    plugin.configuration.insert("mode", "tree");
+    metadata.update_plugin_aliases_in_default_layout(&PluginAliases::from_data(
+        [("picker".into(), plugin)].into(),
+    ));
+
+    let (layout, _) =
+        yinz_session::session_serialization::serialize_session_layout(metadata.into()).unwrap();
+    assert!(layout.contains("/plugins/files"), "{layout}");
+    assert!(layout.contains(r#"mode "tree""#), "{layout}");
+}
+
+#[test]
 fn require_cwd_is_absent_from_saved_session_layouts() {
     let command = RunCommand {
         command: "/bin/zsh".into(),

@@ -197,6 +197,12 @@ pub struct AgentInfo {
     pub run_id: Option<String>,
 }
 
+/// Stable on either side of a pane transfer, even when the provider
+/// pads the session id. Different providers have separate namespaces.
+pub fn session_run_id(kind: &str, session_id: &str) -> String {
+    format!("{kind}:{}", session_id.trim())
+}
+
 impl AgentInfo {
     /// Muse and AGY can report settings before their first turn names the conversation.
     pub fn binds_session(previous: Option<&Self>, agent: Option<&Self>) -> bool {
@@ -206,6 +212,12 @@ impl AgentInfo {
                 && agent
                     .is_some_and(|agent| agent.kind == previous.kind && agent.session_id.is_some())
         })
+    }
+
+    /// Hook reports may decorate the kind with a diamond. Use the same
+    /// provider for display and quota requests on every client.
+    pub fn provider_name(&self) -> String {
+        self.kind.replace('◆', "")
     }
 
     pub fn history_run(&self) -> Option<String> {
@@ -219,7 +231,7 @@ impl AgentInfo {
                     .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .map(|s| format!("{}:{s}", self.kind))
+                    .map(|s| session_run_id(&self.kind, s))
             })
     }
 

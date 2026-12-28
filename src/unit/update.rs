@@ -403,14 +403,14 @@ fn preparation_rejects_prerelease_before_download() {
 }
 
 struct StandaloneInstallation {
-    _directory: tempfile::TempDir,
+    _directory: yinz_test_support::SyncedFixture,
     source: PathBuf,
     binary: PathBuf,
     data: PathBuf,
 }
 impl StandaloneInstallation {
     fn new() -> Self {
-        let directory = tempfile::tempdir_in(yinz_test_support::synced_fixture_parent()).unwrap();
+        let directory = yinz_test_support::SyncedFixture::new().unwrap();
         let source = directory.path().join("source");
         fs::create_dir_all(source.join("plugins/builtins")).unwrap();
         fs::write(source.join("plugins/builtins/test.scm"), b"new plugin").unwrap();
@@ -453,7 +453,9 @@ fn standalone_update_recovers_before_the_up_to_date_return() {
         .unwrap();
         transaction.publish().unwrap();
         if committed {
-            transaction.mark_committed_for_test().unwrap();
+            transaction
+                .set_status_for_test(transaction::Status::Committed)
+                .unwrap();
         }
         let (binary_root, data_root) = transaction.backup_roots_for_test();
         drop(transaction);

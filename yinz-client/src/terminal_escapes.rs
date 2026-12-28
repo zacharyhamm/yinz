@@ -150,6 +150,15 @@ pub fn claim_terminal<O>(
     }
 }
 
+/// A lost controlling terminal can make restoration fail in the panic hook.
+/// Report only after leaving raw mode. Panicking here would abort the client.
+pub(crate) fn restore_for_panic(tty: &(impl TtyControl + ?Sized), report: impl FnOnce()) {
+    tty.disable_mouse().non_fatal();
+    if tty.unset_raw_mode().is_ok() {
+        report();
+    }
+}
+
 /// Write terminal output, wrapped in the host's synchronised-output markers
 /// when it supports them, so a frame is presented atomically.
 pub fn write_synchronised(

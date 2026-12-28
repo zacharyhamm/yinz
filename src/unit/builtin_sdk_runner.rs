@@ -68,10 +68,23 @@ fn builtin_sdk_runner_default_cli() -> Result<()> {
         })));
         // The check fails when this executable has no factory for a registered SDK builtin.
         let check = command(root)
-            .args(["plugins", "check", &format!("yinz:{}", builtin.tag)])
+            .args([
+                "plugins",
+                "check",
+                &format!("yinz:{}", builtin.tag),
+                "--json",
+            ])
             .output()
             .with_context(|| format!("check {}", builtin.tag))?;
         assert!(check.status.success(), "{}: {check:?}", builtin.tag);
+        let report: serde_json::Value = serde_json::from_slice(&check.stdout)
+            .with_context(|| format!("decode manifest report for {}", builtin.tag))?;
+        let pane = match builtin.pane {
+            yinz_builtins::PanePolicy::None => "no (headless)",
+            yinz_builtins::PanePolicy::Always => "yes",
+            yinz_builtins::PanePolicy::Unless { .. } => "conditional",
+        };
+        assert_eq!(report["pane"], pane, "{}", builtin.tag);
     }
     let invalid_utf8 = OsStr::from_bytes(b"\xff");
     for identity in [

@@ -1894,18 +1894,15 @@ pub(crate) fn route_thread_main(
                                 && let Some(scan_state) =
                                     crate::background_jobs::session_scan_state()
                                 {
-                                    let (session_name, available_layouts, plugin_list) = {
-                                        let name =
-                                            scan_state.current_session_name.lock().unwrap().clone();
-                                        let info =
-                                            scan_state.current_session_info.lock().unwrap().clone();
-                                        let plugins = scan_state
-                                            .current_session_plugin_list
-                                            .lock()
-                                            .unwrap()
-                                            .clone();
-                                        (name, info.available_layouts, plugins)
-                                    };
+                                    let session_name = scan_state.current_session_name.lock()
+                                        .map_err(|_| anyhow!("session name lock poisoned"))?
+                                        .clone();
+                                    let available_layouts = scan_state.current_session_info.lock()
+                                        .map_err(|_| anyhow!("session info lock poisoned"))?
+                                        .available_layouts.clone();
+                                    let plugin_list = scan_state.current_session_plugin_list.lock()
+                                        .map_err(|_| anyhow!("session plugin list lock poisoned"))?
+                                        .clone();
                                     let (live_sessions_map, resurrectable_sessions_map) =
                                         crate::background_jobs::scan_session_list_default_dirs(
                                             &senders.context()?.paths,

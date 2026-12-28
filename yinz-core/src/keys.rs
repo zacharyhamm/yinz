@@ -2,6 +2,8 @@
 
 use serde::{Deserialize, Serialize};
 use std::{
+    borrow::Cow,
+    cmp::Ordering,
     collections::BTreeSet,
     fmt,
     hash::{Hash, Hasher},
@@ -26,51 +28,51 @@ impl FromStr for KeyWithModifier {
 }
 
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[derive(Debug, Clone, Eq, Serialize, Deserialize, PartialOrd, Ord)]
+#[derive(Debug, Clone, Eq, Serialize, Deserialize)]
 pub struct KeyWithModifier {
     pub bare_key: BareKey,
     pub key_modifiers: BTreeSet<KeyModifier>,
 }
 
+impl KeyWithModifier {
+    // Preserve the input spelling for display and IPC. Binding lookup and ordered
+    // configuration output must both treat ASCII uppercase as implicit Shift.
+    fn collection_key(&self) -> (BareKey, Cow<'_, BTreeSet<KeyModifier>>) {
+        let mut modifiers = Cow::Borrowed(&self.key_modifiers);
+        let mut key = self.bare_key;
+        if let BareKey::Char(c) = key
+            && c.is_ascii_uppercase()
+        {
+            key = BareKey::Char(c.to_ascii_lowercase());
+            if !modifiers.contains(&KeyModifier::Shift) {
+                modifiers.to_mut().insert(KeyModifier::Shift);
+            }
+        }
+        (key, modifiers)
+    }
+}
+
 impl PartialEq for KeyWithModifier {
     fn eq(&self, other: &Self) -> bool {
-        match (self.bare_key, other.bare_key) {
-            (BareKey::Char(self_char), BareKey::Char(other_char))
-                if self_char.eq_ignore_ascii_case(&other_char) =>
-            {
-                let mut self_cloned = self.clone();
-                let mut other_cloned = other.clone();
-                if self_char.is_ascii_uppercase() {
-                    self_cloned.bare_key = BareKey::Char(self_char.to_ascii_lowercase());
-                    self_cloned.key_modifiers.insert(KeyModifier::Shift);
-                }
-                if other_char.is_ascii_uppercase() {
-                    other_cloned.bare_key = BareKey::Char(self_char.to_ascii_lowercase());
-                    other_cloned.key_modifiers.insert(KeyModifier::Shift);
-                }
-                self_cloned.bare_key == other_cloned.bare_key
-                    && self_cloned.key_modifiers == other_cloned.key_modifiers
-            },
-            _ => self.bare_key == other.bare_key && self.key_modifiers == other.key_modifiers,
-        }
+        self.collection_key() == other.collection_key()
+    }
+}
+
+impl Ord for KeyWithModifier {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.collection_key().cmp(&other.collection_key())
+    }
+}
+
+impl PartialOrd for KeyWithModifier {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
     }
 }
 
 impl Hash for KeyWithModifier {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        match self.bare_key {
-            BareKey::Char(character) if character.is_ascii_uppercase() => {
-                let mut to_hash = self.clone();
-                to_hash.bare_key = BareKey::Char(character.to_ascii_lowercase());
-                to_hash.key_modifiers.insert(KeyModifier::Shift);
-                to_hash.bare_key.hash(state);
-                to_hash.key_modifiers.hash(state);
-            },
-            _ => {
-                self.bare_key.hash(state);
-                self.key_modifiers.hash(state);
-            },
-        }
+        self.collection_key().hash(state);
     }
 }
 

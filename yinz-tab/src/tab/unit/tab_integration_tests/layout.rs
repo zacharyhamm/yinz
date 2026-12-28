@@ -1,6 +1,133 @@
 use super::*;
 
 #[test]
+fn regular_fullscreen_needs_another_content_pane_and_leaves_the_bars_intact() {
+    use super::agent_layout_admission::{default_tab, SHELL, STATUS_BAR, TAB_BAR};
+
+    let client = ClientId::new(1);
+    let second = PaneId::Terminal(TerminalId::new(2));
+    let area = |tab: &Tab, id| {
+        let geom = tab.get_pane_with_id(id).unwrap().current_geom();
+        (geom.x, geom.y, geom.cols.as_usize(), geom.rows.as_usize())
+    };
+    let bars = |tab: &Tab| [TAB_BAR, STATUS_BAR].map(|id| area(tab, id));
+    for (closed, survivor) in [(SHELL, second), (second, SHELL)] {
+        let mut tab = default_tab();
+        let original_bars = bars(&tab);
+        let content = area(&tab, SHELL);
+        tab.toggle_active_pane_fullscreen(client);
+        assert_eq!(tab.fullscreen_pane_id(), None);
+
+        tab.horizontal_split(second, None, None, client, None, None)
+            .unwrap();
+        tab.toggle_active_pane_fullscreen(client);
+        assert_eq!(tab.fullscreen_pane_id(), Some(second));
+        assert_eq!(area(&tab, second), content);
+        assert_eq!(bars(&tab), original_bars);
+
+        tab.toggle_active_pane_fullscreen(client);
+        tab.close_pane(closed, false, None);
+        assert_eq!(area(&tab, survivor), content);
+        assert_eq!(bars(&tab), original_bars);
+    }
+}
+
+#[test]
+fn resizing_an_unframed_shell_never_reintroduces_frame_insets() {
+    let (tx, rx) = channels::unbounded();
+    let mut tab = create_new_tab_with_mock_pty_writer(
+        Size { cols: 85, rows: 31 },
+        ModeInfo::default(),
+        SenderWithContext::new(tx),
+    );
+    tab.set_pane_frames(PaneFrameStyle::None);
+    let id = crate::TerminalId::new(1);
+    let _ = rx.try_iter().count();
+    for size in [
+        Size { cols: 67, rows: 14 },
+        Size {
+            cols: 125,
+            rows: 38,
+        },
+    ] {
+        tab.resize_whole_tab(size).unwrap();
+        let pane = tab.get_pane_with_id(PaneId::Terminal(id)).unwrap();
+        let sent = rx
+            .try_iter()
+            .filter_map(|(msg, _)| match msg {
+                PtyWriteInstruction::ResizePty(target, cols, rows, ..) if target == id => {
+                    Some((usize::from(cols), usize::from(rows)))
+                },
+                _ => None,
+            })
+            .last();
+        assert_eq!(
+            (pane.get_content_columns(), pane.get_content_rows()),
+            (size.cols, size.rows)
+        );
+        assert_eq!(sent, Some((size.cols, size.rows)));
+    }
+}
+
+#[test]
+fn a_split_sends_both_ptys_their_final_content_sizes() {
+    let client = TEST_TAB_CLIENT;
+    let first = crate::TerminalId::new(1);
+    let second = crate::TerminalId::new(2);
+    let size = Size { cols: 97, rows: 35 };
+    for style in [
+        PaneFrameStyle::None,
+        PaneFrameStyle::Titles,
+        PaneFrameStyle::Full,
+    ] {
+        for split in [Tab::vertical_split, Tab::horizontal_split] {
+            let (tx, rx) = channels::unbounded();
+            let mut tab = create_new_tab_with_mock_pty_writer(
+                size,
+                ModeInfo::default(),
+                SenderWithContext::new(tx),
+            );
+            tab.set_pane_frames(style);
+            let original = tab
+                .get_pane_with_id(PaneId::Terminal(first))
+                .unwrap()
+                .logical_size();
+            let _ = rx.try_iter().count();
+            split(
+                &mut tab,
+                PaneId::Terminal(second),
+                None,
+                None,
+                client,
+                None,
+                None,
+            )
+            .unwrap();
+
+            // The split queues resizes synchronously. Intermediate sizes are
+            // allowed, but both shells must finish at their new grid size.
+            let sent: HashMap<_, _> = rx
+                .try_iter()
+                .filter_map(|(msg, _)| match msg {
+                    PtyWriteInstruction::ResizePty(id, cols, rows, ..) => Some((id, (cols, rows))),
+                    _ => None,
+                })
+                .collect();
+            for id in [first, second] {
+                let pane = tab.get_pane_with_id(PaneId::Terminal(id)).unwrap();
+                assert_ne!(pane.logical_size(), original);
+                let expected = pane.pty_size(None);
+                assert_eq!(
+                    sent.get(&id),
+                    Some(&(expected.cols, expected.rows)),
+                    "{style:?}, {id:?}: {sent:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn initial_contents_reach_tiled_and_floating_terminal_and_plugin_panes() {
     use yinz_types::input::layout::Run;
     use yinz_types::internal_ids::PluginId;
@@ -323,6 +450,93 @@ fn tab_with_nested_uneven_layout() {
         Palette::default(),
     );
     assert_snapshot!(snapshot);
+}
+
+fn tab_with_shared_plugin(
+    plugin: crate::PluginId,
+    first: ClientId,
+    second: ClientId,
+) -> (Tab, Receiver<(PluginInstruction, ErrorContext)>) {
+    let (mut tab, receiver) =
+        create_new_tab_with_plugin_receiver(Size { cols: 80, rows: 24 }, ModeInfo::default());
+    tab.add_client(second, None).unwrap();
+    let pane = PaneId::Plugin(plugin);
+    tab.new_pane(
+        pane,
+        None,
+        None,
+        false,
+        true,
+        NewPanePlacement::Floating(None),
+        Some(first),
+        None,
+    )
+    .unwrap();
+    (tab, receiver)
+}
+
+#[test]
+fn plugin_enter_goes_only_to_the_client_that_pressed_it() {
+    use yinz_types::data::Event;
+    use yinz_types::keys::{BareKey, KeyWithModifier};
+
+    let first = ClientId::new(1);
+    let second = ClientId::new(2);
+    let plugin = crate::PluginId::new(100);
+    let (mut tab, receiver) = tab_with_shared_plugin(plugin, first, second);
+    let enter = KeyWithModifier::new(BareKey::Enter);
+    for (client, key) in [(first, Some(enter.clone())), (second, None)] {
+        tab.focus_pane_with_id(PaneId::Plugin(plugin), true, false, client)
+            .unwrap();
+        tab.write_to_active_terminal(&key, vec![b'\r'], false, client, None)
+            .unwrap();
+        let received: Vec<_> = receiver
+            .try_iter()
+            .flat_map(|(instruction, _)| match instruction {
+                PluginInstruction::Update(events) => events,
+                _ => vec![],
+            })
+            .filter(|(_, _, event)| matches!(event, Event::Key(_)))
+            .collect();
+        assert_eq!(
+            received,
+            [(Some(plugin), Some(client), Event::Key(enter.clone()))]
+        );
+    }
+}
+
+#[test]
+fn pasting_into_the_active_plugin_only_addresses_the_initiating_client() {
+    use yinz_types::data::Event;
+
+    let first = ClientId::new(1);
+    let second = ClientId::new(2);
+    let plugin = crate::PluginId::new(100);
+    let (mut tab, receiver) = tab_with_shared_plugin(plugin, first, second);
+    let pane = PaneId::Plugin(plugin);
+    for (client, text) in [(second, "two"), (first, "one")] {
+        tab.focus_pane_with_id(pane, true, false, client).unwrap();
+        tab.paste_to_active_terminal(text.as_bytes().to_vec(), client, None)
+            .unwrap();
+    }
+    let pastes: Vec<_> = receiver
+        .try_iter()
+        .flat_map(|(instruction, _)| match instruction {
+            PluginInstruction::Update(events) => events,
+            _ => vec![],
+        })
+        .filter_map(|(id, client, event)| match event {
+            Event::PastedText(text) => Some((id, client, text)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        pastes,
+        [
+            (Some(plugin), Some(second), "two".to_owned()),
+            (Some(plugin), Some(first), "one".to_owned()),
+        ]
+    );
 }
 
 #[test]

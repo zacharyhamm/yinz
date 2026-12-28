@@ -2040,7 +2040,14 @@ fn manifest_bridge_startup_instance_is_cancelled_and_recreated_on_reattach() {
         .unwrap()
         .get_running_plugin(id, Some(client))
         .unwrap();
-    let generation = original.lock().unwrap().generation().unwrap();
+    let generation = {
+        let running = original.lock().unwrap();
+        // The first command can access both roots before the plugin has
+        // written any data. A reload could mask a missing initial directory.
+        assert!(running.env().plugin_own_data_dir.is_dir());
+        assert!(running.env().plugin_own_cache_dir.is_dir());
+        running.generation().unwrap()
+    };
     test.bridge.add_client(client).unwrap();
     test.bridge.base_modes.insert(client, InputMode::Locked);
     test.bridge.keybinds.insert(client, Default::default());
@@ -2759,6 +2766,23 @@ fn manifest_bridge_disconnected_failure_does_not_paint_an_error() {
 }
 
 #[test]
+fn a_rejected_unload_with_no_live_instance_releases_pending_cli_pipes() {
+    let mut test = TestBridge::new();
+    let plugin = PluginId::new(7);
+    test.bridge.loading_plugins.insert((plugin, run_plugin()));
+    // The last recipient is gone and the executor has no thread to run
+    // cleanup. A late loader must still see the cancellation mark.
+    let request = test.bridge.pending_pipes.begin("waiting");
+    test.bridge
+        .pending_pipes
+        .processing(request, plugin, PluginInstanceId::default());
+    test.bridge.unload_plugin(plugin).unwrap();
+    assert_eq!(test.pipe_failures(), ["waiting"]);
+    assert!(!test.bridge.pending_pipes.has_recipient(plugin));
+    assert_eq!(cancellation_marks(&test.bridge), [plugin]);
+}
+
+#[test]
 fn shutting_down_cancels_a_plugin_that_is_still_loading() {
     let mut test = TestBridge::new();
     test.bridge
@@ -2937,7 +2961,7 @@ impl TestBridge {
     fn load(&self, context: LoadingContext) -> Result<()> {
         let done = yinz_test_support::Watched::new(None);
         let observed = done.clone();
-        self.bridge.plugin_executor.execute_for_plugin_tagged(
+        assert!(self.bridge.plugin_executor.execute_for_plugin_tagged(
             context.plugin_id,
             "fixture load",
             false,
@@ -2947,7 +2971,7 @@ impl TestBridge {
                     .start_plugin();
                 *observed.lock() = Some(result);
             },
-        );
+        ));
         done.wait_until(
             "fixture load",
             rv::remaining(Duration::from_secs(30)),
@@ -3023,6 +3047,21 @@ impl TestBridge {
             .cached_events_for_pending_plugins
             .contains_key(&plugin));
     }
+}
+
+#[test]
+fn plugin_load_creates_missing_data_and_cache_directories() {
+    let mut test = TestBridge::new();
+    let context = test.peer_context(1, 1, "idle");
+    let data = context.plugin_own_data_dir.clone();
+    let cache = context.plugin_own_cache_dir.clone();
+    // The loading context initially reserves a temporary data directory.
+    // Exercise startup when the empty directory disappeared before load.
+    std::fs::remove_dir(&data).unwrap();
+    assert!(!cache.exists());
+    test.load(context).unwrap();
+    assert!(data.is_dir());
+    assert!(cache.is_dir());
 }
 
 #[test]
@@ -3604,6 +3643,77 @@ fn attachment_reports_headless_recovery_only_with_an_available_instance() {
 }
 
 #[test]
+fn shutdown_reaches_a_client_attached_while_the_plugin_was_being_removed() {
+    let mut test = TestBridge::new();
+    let second = ClientId::new(2);
+    test.connect(&[ClientId::new(1)]);
+    let context = test.peer_context(1, 1, "events");
+    let plugin = context.plugin_id;
+    test.load(context).unwrap();
+    // Unload takes the token before the last instance disappears from the map.
+    test.bridge.cancel_tokens.remove(&plugin).unwrap();
+    test.bridge.add_client(second).unwrap();
+    test.wait_for_executor(plugin);
+    let instance = test
+        .bridge
+        .plugin_map
+        .lock()
+        .unwrap()
+        .get_running_plugin(plugin, Some(second))
+        .unwrap();
+    let cancel = instance.lock().unwrap().env().cancel.clone();
+    assert!(!cancel.load(Ordering::Acquire));
+    test.bridge.cancel_all_plugins();
+    assert!(cancel.load(Ordering::Acquire));
+}
+
+#[test]
+fn attaching_a_second_client_preserves_events_queued_for_permission() {
+    let mut test = TestBridge::new();
+    let first = ClientId::new(1);
+    let second = ClientId::new(2);
+    test.connect(&[first]);
+    let context = test.peer_context(1, 1, "events");
+    let plugin = context.plugin_id;
+    test.load(context).unwrap();
+    test.bridge.cache_plugin_events(plugin);
+    let (shutdown, _) = tokio::sync::mpsc::channel(1);
+    let queue = |test: &mut TestBridge, name: &str| {
+        test.bridge
+            .update_plugins(
+                vec![(
+                    Some(plugin),
+                    Some(first),
+                    Event::CustomMessage(name.into(), String::new()),
+                )],
+                shutdown.clone(),
+            )
+            .unwrap();
+    };
+    queue(&mut test, "before");
+    test.bridge.add_client(second).unwrap();
+    test.wait_for_executor(plugin);
+    assert!(test
+        .bridge
+        .plugin_map
+        .lock()
+        .unwrap()
+        .contains(plugin, second));
+    queue(&mut test, "after");
+    let pending: Vec<_> = test.bridge.cached_events_for_pending_plugins[&plugin]
+        .iter()
+        .filter_map(|message| match message {
+            EventOrPipeMessage::Event(client, Event::CustomMessage(name, _), _) => {
+                Some((*client, name.as_str()))
+            },
+            _ => None,
+        })
+        .collect();
+    assert_eq!(pending, [(Some(first), "before"), (Some(first), "after")]);
+    test.bridge.unload_plugin(plugin).unwrap();
+}
+
+#[test]
 fn attach_whose_plugin_data_cannot_be_prepared_still_attaches() {
     let mut test = TestBridge::new();
     test.connect(&[ClientId::new(1)]);
@@ -3781,7 +3891,7 @@ fn outstanding_work_keeps_data_alive_after_host_drop() {
             }
         }
         let _guard = Release(release.clone());
-        test.bridge.plugin_executor.execute_for_plugin_tagged(
+        assert!(test.bridge.plugin_executor.execute_for_plugin_tagged(
             PluginId::new(1),
             "outstanding work",
             false,
@@ -3794,7 +3904,7 @@ fn outstanding_work_keeps_data_alive_after_host_drop() {
                     |done| done.then_some(()),
                 );
             },
-        );
+        ));
         started.wait_until(
             "work to start",
             rv::remaining(Duration::from_secs(30)),
@@ -3844,7 +3954,7 @@ fn assert_unload_cancels_queued_reload(failed: bool) {
     let release = yinz_test_support::Watched::new(false);
     let observed = started.clone();
     let finish = release.clone();
-    test.bridge.plugin_executor.execute_for_plugin_tagged(
+    assert!(test.bridge.plugin_executor.execute_for_plugin_tagged(
         PluginId::new(1),
         "hold executor",
         false,
@@ -3854,7 +3964,7 @@ fn assert_unload_cancels_queued_reload(failed: bool) {
                 done.then_some(())
             });
         },
-    );
+    ));
     started.wait_until(
         "executor to start",
         rv::remaining(Duration::from_secs(30)),
@@ -3870,12 +3980,12 @@ fn assert_unload_cancels_queued_reload(failed: bool) {
     let done = yinz_test_support::Watched::new(false);
     let observed = done.clone();
     // Queue before releasing the executor, while the live unload has not unregistered it.
-    test.bridge.plugin_executor.execute_for_plugin_tagged(
+    assert!(test.bridge.plugin_executor.execute_for_plugin_tagged(
         PluginId::new(1),
         "observe unloaded reload",
         false,
         move |_, _, _| *observed.lock() = true,
-    );
+    ));
     *release.lock() = true;
     done.wait_until(
         "queued reload completion",
@@ -3936,7 +4046,7 @@ fn reconnecting_before_client_cleanup_replaces_only_the_cancelled_instance() {
     let release = yinz_test_support::Watched::new(false);
     let observed = started.clone();
     let finish = release.clone();
-    test.bridge.plugin_executor.execute_for_plugin_tagged(
+    assert!(test.bridge.plugin_executor.execute_for_plugin_tagged(
         PluginId::new(1),
         "hold executor",
         false,
@@ -3946,7 +4056,7 @@ fn reconnecting_before_client_cleanup_replaces_only_the_cancelled_instance() {
                 done.then_some(())
             });
         },
-    );
+    ));
     started.wait_until(
         "executor to start",
         rv::remaining(Duration::from_secs(30)),
@@ -3956,12 +4066,12 @@ fn reconnecting_before_client_cleanup_replaces_only_the_cancelled_instance() {
     test.bridge.add_client(ClientId::new(1)).unwrap();
     let done = yinz_test_support::Watched::new(false);
     let observed = done.clone();
-    test.bridge.plugin_executor.execute_for_plugin_tagged(
+    assert!(test.bridge.plugin_executor.execute_for_plugin_tagged(
         PluginId::new(1),
         "observe cleanup",
         false,
         move |_, _, _| *observed.lock() = true,
-    );
+    ));
     *release.lock() = true;
     done.wait_until(
         "client cleanup",
@@ -5332,20 +5442,45 @@ fn background_permission_answers_cannot_grant_replacements_or_stopped_instances(
 
 #[test]
 fn background_identity_does_not_read_source_pipes() {
+    use std::io::{Read, Write};
+    use std::os::unix::fs::OpenOptionsExt;
+
     let test = TestBridge::new();
     for name in ["source.scm", "source.ss", "source.sld"] {
         let path = test._dirs[0].path().join(name);
-        // Opening a FIFO without a writer would block identity lookup indefinitely.
-        nix::unistd::mkfifo(&path, nix::sys::stat::Mode::S_IRUSR).unwrap();
+        // Keep a byte available so even a partial read leaves evidence. Close the writer
+        // on timeout to unblock a regressed lookup that tries to read through EOF.
+        nix::unistd::mkfifo(
+            &path,
+            nix::sys::stat::Mode::S_IRUSR | nix::sys::stat::Mode::S_IWUSR,
+        )
+        .unwrap();
+        let mut reader = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&path)
+            .unwrap();
+        let mut writer = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        writer.write_all(b"x").unwrap();
         let expected = path.canonicalize().unwrap();
         let run = RunPlugin {
             location: RunPluginLocation::File(path),
             ..Default::default()
         };
-        assert_eq!(
-            test.bridge.normalize_plugin(run).location,
-            RunPluginLocation::File(expected)
-        );
+        let (done, lookup) = std::sync::mpsc::channel();
+        let location = std::thread::scope(|scope| {
+            scope.spawn(move || {
+                let _ = lookup.recv_timeout(rv::default_timeout());
+                drop(writer);
+            });
+            let normalized = test.bridge.normalize_plugin(run);
+            done.send(()).expect("identity lookup waited for FIFO EOF");
+            normalized.location
+        });
+        assert_eq!(location, RunPluginLocation::File(expected));
+        let mut unread = Vec::new();
+        reader.read_to_end(&mut unread).unwrap();
+        assert_eq!(unread, b"x", "identity lookup consumed bytes from {name}");
     }
 }
 
@@ -7270,7 +7405,7 @@ fn a_client_attaching_before_the_declaration_is_read_gets_the_declared_surface()
     );
     let done = yinz_test_support::Watched::new(None);
     let observed = done.clone();
-    test.bridge.plugin_executor.execute_for_plugin_tagged(
+    assert!(test.bridge.plugin_executor.execute_for_plugin_tagged(
         plugin_id,
         "first load",
         false,
@@ -7279,7 +7414,7 @@ fn a_client_attaching_before_the_declaration_is_read_gets_the_declared_surface()
                 PluginLoader::new(context, senders, plugin_map, connected_clients).start_plugin();
             *observed.lock() = Some(result.is_ok());
         },
-    );
+    ));
     let loaded = done.wait_until(
         "the first load",
         rv::remaining(Duration::from_secs(30)),
@@ -8307,6 +8442,41 @@ fn web_agents_generation_replacement_fences_a_real_outstanding_native_reply() {
     let body: serde_json::Value = serde_json::from_str(&response.body).unwrap();
     assert_eq!(body["ok"]["agents"][0]["id"], tagged.id);
     assert!(body["ok"]["agents"][0].get("pane_annotations").is_none());
+}
+
+#[test]
+fn web_timer_failure_only_ends_its_own_request() {
+    use yinz_types::web::WebReply;
+    let (mut test, plugin, generation) = external_web("transport", r#"permissions "RunCommands""#);
+    let (_, mut pending) = web_transport_request(&test, plugin, generation, 1, "/api/pending");
+    let (_, mut failed) = web_transport_request(&test, plugin, generation, 2, "/api/timer-failure");
+    let (_, mut healthy) = web_transport_request(&test, plugin, generation, 3, "/api/timer");
+    test.wait_for_executor(plugin);
+    // Both callbacks are due on the same timer delivery. The first one
+    // answers a failed request while the other requests are still open.
+    let (shutdown, _) = tokio::sync::mpsc::channel(1);
+    test.bridge
+        .update_plugins(
+            vec![(
+                Some(plugin),
+                None,
+                Event::Timer(yinz_types::units::FractionalSeconds::new(1.0)),
+            )],
+            shutdown,
+        )
+        .unwrap();
+    test.wait_for_executor(plugin);
+    let WebReply::Response(failure) = failed.try_recv().unwrap() else {
+        panic!("missing response to failed timer")
+    };
+    assert_eq!(failure.status, 500);
+    assert!(!failure.body.contains("private"));
+    assert!(matches!(healthy.try_recv(), Ok(WebReply::Response(r)) if r.body == "deferred"));
+    assert_eq!(test.bridge.web.selected(plugin), Some(generation));
+    let (_, mut flush) = web_transport_request(&test, plugin, generation, 4, "/api/flush");
+    test.wait_for_executor(plugin);
+    assert!(matches!(pending.try_recv(), Ok(WebReply::Response(r)) if r.body == "1"));
+    assert!(matches!(flush.try_recv(), Ok(WebReply::Response(r)) if r.status == 200));
 }
 
 #[test]

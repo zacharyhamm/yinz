@@ -708,7 +708,7 @@ fn a_connection_that_ends_after_the_answer_fails_only_a_blocking_action() {
         (Action::NoOp, 0),
         (new_tab(None), 0),
         (new_tab(Some(UnblockCondition::OnAnyExit)), 2),
-        (blocking_pane(), 2),
+        (blocking_pane(None), 2),
     ] {
         let name = action.to_string();
         let os = FakeClientOsApi::default().capturing_stdout();
@@ -750,15 +750,41 @@ fn a_warp_reads_past_an_early_unblock_to_the_end_of_its_answer() {
     );
 }
 
-fn blocking_pane() -> Action {
+fn blocking_pane(unblock_condition: Option<yinz_types::data::UnblockCondition>) -> Action {
     Action::NewBlockingPane {
         placement: Default::default(),
         pane_name: None,
         command: None,
-        unblock_condition: None,
+        unblock_condition,
         near_current_pane: false,
         no_focus: false,
         tab_id: None,
+    }
+}
+
+#[test]
+fn a_conditional_blocking_pane_ignores_an_unrelated_panes_unblock() {
+    use yinz_types::data::UnblockCondition;
+    let Some(_socket_dir) = isolated_socket_dir() else {
+        return;
+    };
+    for (condition, status) in [
+        (UnblockCondition::OnExitSuccess, 0),
+        (UnblockCondition::OnExitFailure, 7),
+        (UnblockCondition::OnAnyExit, 3),
+    ] {
+        let action = blocking_pane(Some(condition));
+        assert_eq!(
+            run_actions(
+                vec![action],
+                vec![
+                    ServerToClientMsg::UnblockInputThread,
+                    log("terminal_1"),
+                    exited(status),
+                ],
+            ),
+            (status, "terminal_1\n".to_owned()),
+        );
     }
 }
 
@@ -780,7 +806,7 @@ fn a_blocking_pane_without_an_exit_ends_at_the_unblock_that_follows_its_id() {
         Box::new(os.clone()),
         &crate::test_support::test_paths(),
         &"test".into(),
-        vec![blocking_pane()],
+        vec![blocking_pane(None)],
         None,
     );
     assert_eq!(os.stdout_bytes(), b"terminal_1\n");
@@ -799,7 +825,7 @@ fn only_a_blocking_pane_fails_when_the_session_ends_before_its_answer() {
     let Some(_socket_dir) = isolated_socket_dir() else {
         return;
     };
-    for (action, expected) in [(blocking_pane(), 2), (Action::Quit, 0)] {
+    for (action, expected) in [(blocking_pane(None), 2), (Action::Quit, 0)] {
         for exit_reason in [ExitReason::Normal, ExitReason::KickedByHost] {
             let what = format!("{action}: {exit_reason:?}");
             let os = FakeClientOsApi::default();

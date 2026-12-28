@@ -469,15 +469,10 @@ mod setup {
             let forwarded = guard.forwarded.last().unwrap().error;
             // Darwin can return EPERM when the group holds only the terminal child.
             for final_group in [&error.cleanup.final_group, &report.final_group] {
-                match (forwarded, final_group) {
-                    (None, SignalOutcome::Sent) | (Some(libc::ESRCH), SignalOutcome::Missing) => {},
-                    (Some(errno), SignalOutcome::Failed(error)) if errno != libc::ESRCH => {
-                        assert_eq!(error.raw_os_error(), Some(errno));
-                    },
-                    _ => panic!(
-                        "final group outcome {final_group:?} did not match native errno {forwarded:?}"
-                    ),
-                }
+                assert!(
+                    signal_matches(forwarded, final_group),
+                    "final group outcome {final_group:?} did not match native errno {forwarded:?}"
+                );
             }
         });
         assert_reaped(pid);

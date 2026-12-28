@@ -1,7 +1,8 @@
-/// Persistent claims are kept separate from discoverable session sockets.
-pub const SESSION_OWNERSHIP_DIR: &str = ".session-locks";
-/// Remote bootstraps that may create a session serialize on a per-name file here.
-pub const SESSION_CREATION_LOCK_DIR: &str = ".session-creation-locks";
+use yinz_runtime::session_socket::validate_socket_path;
+pub use yinz_runtime::session_socket::{
+    is_session_socket_name, pty_broker_socket_name, validate_session_name,
+    PTY_BROKER_SOCKET_PREFIX, SESSION_CREATION_LOCK_DIR, SESSION_OWNERSHIP_DIR,
+};
 
 #[cfg(unix)]
 pub fn is_ipc_socket(file_type: &std::fs::FileType) -> bool {
@@ -12,49 +13,6 @@ pub fn is_ipc_socket(file_type: &std::fs::FileType) -> bool {
 #[cfg(not(unix))]
 pub fn is_ipc_socket(file_type: &std::fs::FileType) -> bool {
     file_type.is_file()
-}
-
-/// The name prefix of the pty broker's socket, `pty-broker-v<N>.sock`.
-///
-/// The broker listens in the session socket directory but is not a session. It
-/// carries panes across server restarts, so a sweep that probed it as a session
-/// would list it as unresponsive and invite `kill-session` on it.
-pub const PTY_BROKER_SOCKET_PREFIX: &str = "pty-broker-v";
-
-/// The pty broker's socket name for a protocol version.
-pub fn pty_broker_socket_name(protocol_version: impl std::fmt::Display) -> String {
-    format!("{PTY_BROKER_SOCKET_PREFIX}{protocol_version}.sock")
-}
-
-/// Whether a file name in the session socket directory belongs to a session.
-pub fn is_session_socket_name(name: &str) -> bool {
-    !(name.starts_with(PTY_BROKER_SOCKET_PREFIX) && name.ends_with(".sock"))
-}
-
-/// Refuse a session name that no session can start with.
-pub fn validate_session_name(name: &str) -> Result<(), String> {
-    if name.trim().is_empty() {
-        return Err(
-            "Session name cannot be empty. Please provide a specific session name.".to_string(),
-        );
-    }
-    if name == "."
-        || name == ".."
-        || name == SESSION_OWNERSHIP_DIR
-        || name == SESSION_CREATION_LOCK_DIR
-    {
-        return Err(format!("Invalid session name: \"{}\".", name));
-    }
-    if name.contains('/') {
-        return Err("Session name cannot contain '/'.".to_string());
-    }
-    if !is_session_socket_name(name) {
-        return Err(format!(
-            "\"{name}\" is the pty broker's socket, not a session. It keeps panes alive \
-             across server restarts; do not kill or delete it."
-        ));
-    }
-    Ok(())
 }
 
 /// How long to keep trying to connect to a session socket.
@@ -104,16 +62,7 @@ pub(crate) fn unix_socket_address(
     // Safety: `sockaddr_un` is a plain C struct, valid all-zero.
     let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
     addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
-    // One byte reserved for the terminating nul the zeroing already provides.
-    if bytes.len() >= addr.sun_path.len() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            format!(
-                "socket path is too long for a unix socket: {}",
-                path.display()
-            ),
-        ));
-    }
+    validate_socket_path(path, 0)?;
     for (slot, byte) in addr.sun_path.iter_mut().zip(bytes) {
         *slot = *byte as libc::c_char;
     }
@@ -294,6 +243,36 @@ pub fn ipc_connect(path: &std::path::Path) -> std::io::Result<interprocess::loca
     ipc_connect_unix(path).map(|s| interprocess::os::unix::uds_local_socket::Stream::from(s).into())
 }
 
+/// A full backlog on BSD looks like a stale socket until the deadline passes.
+/// Preserve a final refusal so a session with a stale socket can be recreated.
+/// A full backlog reported as WouldBlock always belongs to a live server, so a
+/// timeout must leave the socket alone.
+#[cfg(unix)]
+fn backlog_retry_delay(
+    path: &std::path::Path,
+    error: std::io::Error,
+    refused_on_full: bool,
+    remaining: std::time::Duration,
+) -> std::io::Result<std::time::Duration> {
+    use std::io::ErrorKind;
+    match error.kind() {
+        ErrorKind::ConnectionRefused if refused_on_full && !remaining.is_zero() => {},
+        ErrorKind::WouldBlock if remaining.is_zero() => {
+            return Err(std::io::Error::new(
+                ErrorKind::TimedOut,
+                format!(
+                    "the server at {} did not accept the connection within \
+                     {IPC_CONNECT_TIMEOUT:?}; its backlog is full",
+                    path.display()
+                ),
+            ));
+        },
+        ErrorKind::WouldBlock => {},
+        _ => return Err(error),
+    }
+    Ok(IPC_CONNECT_RETRY_INTERVAL.min(remaining))
+}
+
 /// Connect with the IPC backlog deadline and return a stream supporting half-close.
 #[cfg(unix)]
 pub fn ipc_connect_unix(path: &std::path::Path) -> std::io::Result<std::os::unix::net::UnixStream> {
@@ -304,44 +283,16 @@ pub fn ipc_connect_unix(path: &std::path::Path) -> std::io::Result<std::os::unix
 
     let deadline = std::time::Instant::now() + IPC_CONNECT_TIMEOUT;
     while let Err(err) = connect_unix_stream(&fd, &addr, addr_len) {
-        match err.kind() {
-            std::io::ErrorKind::Interrupted => continue,
-            // A full backlog, reported the way the BSDs report it. Indistinguishable
-            // at the errno level from a socket whose server is gone, so it is
-            // retried rather than trusted: a server merely behind on `accept`
-            // takes the connection within the deadline, and one that is really
-            // gone goes on refusing and is reported as refused below — which is
-            // what lets the next owner reclaim its stale socket. Deliberately *not*
-            // rewritten as `TimedOut` on the way out: that would make a stale
-            // socket read as an unresponsive server, and `yinz -s <name>`
-            // refuses to build over one of those, so a crashed session's name
-            // would be unusable until someone deleted the file by hand.
-            std::io::ErrorKind::ConnectionRefused
-                if A_FULL_BACKLOG_IS_REFUSED && std::time::Instant::now() < deadline =>
-            {
-                std::thread::sleep(IPC_CONNECT_RETRY_INTERVAL);
-            },
-            std::io::ErrorKind::WouldBlock => {
-                if std::time::Instant::now() >= deadline {
-                    // Deliberately surfaced as `TimedOut` rather than
-                    // `WouldBlock`: to a caller this is a server that did not
-                    // answer in time, and `sessions::classify_probe_connect_error`
-                    // must read it as unresponsive — never as absent, which is
-                    // the answer that would let a new server unlink a live
-                    // server's socket.
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::TimedOut,
-                        format!(
-                            "the server at {} did not accept the connection within \
-                             {IPC_CONNECT_TIMEOUT:?}; its backlog is full",
-                            path.display()
-                        ),
-                    ));
-                }
-                std::thread::sleep(IPC_CONNECT_RETRY_INTERVAL);
-            },
-            _ => return Err(err),
+        if err.kind() == std::io::ErrorKind::Interrupted {
+            continue;
         }
+        let delay = backlog_retry_delay(
+            path,
+            err,
+            A_FULL_BACKLOG_IS_REFUSED,
+            deadline.saturating_duration_since(std::time::Instant::now()),
+        )?;
+        std::thread::sleep(delay);
     }
 
     // Every caller expects blocking reads and writes; the socket was only made
@@ -362,6 +313,7 @@ pub fn ipc_connect_unix(path: &std::path::Path) -> std::io::Result<std::os::unix
 #[cfg(unix)]
 pub fn ipc_bind(path: &std::path::Path) -> std::io::Result<interprocess::local_socket::Listener> {
     use interprocess::local_socket::{prelude::*, GenericFilePath, ListenerOptions};
+    validate_socket_path(path, 0)?;
     let fs_name = path.to_fs_name::<GenericFilePath>()?;
     ListenerOptions::new().name(fs_name).create_sync()
 }
@@ -371,6 +323,11 @@ pub fn ipc_bind_async(
     path: &std::path::Path,
 ) -> std::io::Result<interprocess::local_socket::tokio::Listener> {
     use interprocess::local_socket::{prelude::*, GenericFilePath, ListenerOptions};
+    validate_socket_path(path, 0)?;
     let fs_name = path.to_fs_name::<GenericFilePath>()?;
     ListenerOptions::new().name(fs_name).create_tokio()
 }
+
+#[cfg(all(test, unix))]
+#[path = "unit/socket_address.rs"]
+mod socket_address;

@@ -56,6 +56,11 @@ impl<T> SenderWithContext<T> {
         Shutdown::default().sender(sender)
     }
 
+    /// Whether a producer has to wait when the receiver falls behind.
+    pub fn is_bounded(&self) -> bool {
+        self.sender.capacity().is_some()
+    }
+
     pub fn same_channel(&self, other: &Self) -> bool {
         self.sender.same_channel(&other.sender)
     }

@@ -1,6 +1,9 @@
 //! Terminal emulation and output serialization. The graphics protocol engine lives in
 //! `yinz-terminal-graphics` and the host query types in `yinz-host-protocol`; both are
 //! re-exported here.
+
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
+
 pub use yinz_host_protocol::host_query;
 pub mod agent_theme;
 pub mod output;

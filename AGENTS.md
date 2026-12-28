@@ -6,8 +6,8 @@ IPC, KDL configuration and protocol v1 plugins.
 ## Build and test
 
 Run `cargo x` from the root. Install the [build tools](README.md#from-source)
-and `cargo-nextest`. Git plugin tests need `git daemon`. Linux update tests
-need `strip`.
+and `cargo-nextest`. Web and xterm tests need Node.js 20 or newer. Git plugin
+tests need `git daemon`. Linux update tests need `strip`.
 
 - **Isolate builds.** Build each worktree's binary in its own real `target/`
   before testing. Never share or symlink `target/`, hardlink mutable artifacts
@@ -25,6 +25,10 @@ need `strip`.
 cargo x build
 cargo x format --check
 cargo x lint
+cargo x proto --check
+cargo x ci regressions
+cargo x ci regressions --run
+cargo x ci packages
 cargo x test -p yinz-screen -E 'test(/^screen::screen_tests::tabs::/)'
 cargo x integration-test -E 'test(resize)' -j 16
 ```
@@ -54,7 +58,8 @@ cargo x integration-test -E 'test(resize)' -j 16
 ### Special suites
 
 `cargo x ci check` runs [every phase](xtask/src/ci.rs) despite failures.
-Run [Docker SSH and QUIC recovery](docs/REMOTE_SESSIONS.md#verification),
+See [regression checks](docs/CI_REGRESSIONS.md) for the inventory and
+`cargo x ci previous-release`. Run [Docker SSH and QUIC recovery](docs/REMOTE_SESSIONS.md#verification),
 [Linux desktop](docs/native-terminal.md#real-process-acceptance),
 [browser](docs/PLUGIN_TESTING.md#builtin-web-app) and Docker terminal tests separately.
 Use the [bench skill](.agents/skills/bench/SKILL.md) for render benchmarks.
@@ -89,7 +94,7 @@ cargo x ci e2e --test tests::e2e::
 - Put tests in adjacent `unit/` directories. Review and commit intentional
   snapshots. Run `cargo x proto` after IPC protobuf edits.
 - `${TMPDIR:-/tmp}/yinz-<UID>/yinz-log/yinz.log` rotates at 16 MiB.
-  `--debug` also captures sensitive raw pane output.
+  The previous log is `yinz.log.old.0`. `--debug` also captures sensitive raw pane output.
 
 ## Shared plugin data
 

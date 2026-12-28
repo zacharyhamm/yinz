@@ -19,6 +19,7 @@ use yinz_bus::screen::{HoldForCommand, InitialTitle};
 use yinz_types::agent::launch::LaunchReason;
 use yinz_types::data::{Event, NewPanePlacement};
 use yinz_types::geometry::Direction;
+use yinz_types::input::command::RunCommand;
 use yinz_types::input::layout::Run;
 
 impl Screen {
@@ -847,6 +848,64 @@ impl Screen {
                 replay_pending_pane_event(self, event, pending).non_fatal();
             }
         }
+        Ok(())
+    }
+
+    /// Only a newly received exit can wait for placement. During replay, apply
+    /// it before the next query, close, or restart already on the screen queue.
+    pub(super) fn handle_hold_pane(
+        &mut self,
+        id: PaneId,
+        exit_status: Option<i32>,
+        run_command: RunCommand,
+        pending: Option<&mut PendingEvents>,
+    ) -> Result<()> {
+        self.invalidate_agent_lifecycle(id, "held");
+        if let Some(tab) = self.tab_containing_pane_mut(id) {
+            let queued_respawn = tab.hold_pane(id, exit_status, false, run_command.clone());
+            let pane_is_agent = tab.pane_is_agent(id);
+            self.refresh_agent_worktrees();
+            // The observer first, then the pane-replacing hook, so the plugin thread
+            // hears of the exit before it covers the pane.
+            self.fire_pane_exit_hook(id, exit_status, &run_command, true);
+            self.fire_agent_exit_hook(id, exit_status, &run_command, pane_is_agent);
+            // Only after the exit hooks have seen this exit does a queued replacement
+            // start, and it starts through Screen so agent_start fires for it too.
+            if let Some((terminal_pane_id, run_command, keep_scrollback)) = queued_respawn {
+                self.run_command_in_pane_with_id(terminal_pane_id, run_command, keep_scrollback);
+            }
+        } else if let Some(pending) = pending {
+            pending
+                .waiting_for_pane
+                .entry(id)
+                .or_default()
+                .push(ScreenInstruction::HoldPane(id, exit_status, run_command));
+        } else {
+            log::error!("Could not replay pending hold for missing pane {id:?}");
+        }
+        self.log_and_report_session_state()?;
+        self.render()?;
+        Ok(())
+    }
+
+    pub(super) fn handle_restore_held_pane(
+        &mut self,
+        id: PaneId,
+        held: yinz_types::data::HeldTerminal,
+        pending: Option<&mut PendingEvents>,
+    ) -> Result<()> {
+        if !self.restore_held_pane(id, &held) {
+            if let Some(pending) = pending {
+                pending
+                    .waiting_for_pane
+                    .entry(id)
+                    .or_default()
+                    .push(ScreenInstruction::RestoreHeldPane(id, held));
+            } else {
+                log::error!("Could not restore held state for missing pane {id:?}");
+            }
+        }
+        self.log_and_report_session_state()?;
         Ok(())
     }
 

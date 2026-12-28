@@ -732,6 +732,7 @@ fn crossing_and_reused_paste_ids_pair_with_their_first_closer() {
 /// Openers with no closer used to cost a scan of the rest of the text each.
 #[test]
 fn unmatched_paste_openers_unwrap_in_linear_time() {
+    const SCAN_BUDGET: std::time::Duration = std::time::Duration::from_secs(1);
     let count = super::super::HOOK_BROADCAST_MAX_BYTES / 25;
     let same = "<pasted_content id=\"x\">\n".repeat(count);
     let distinct: String = (0..count)
@@ -741,7 +742,7 @@ fn unmatched_paste_openers_unwrap_in_linear_time() {
     for text in [&same, &distinct] {
         assert!(matches!(unwrap_pasted_content(text), Cow::Borrowed(t) if t == text));
     }
-    assert!(started.elapsed() < std::time::Duration::from_secs(1));
+    assert!(started.elapsed() < SCAN_BUDGET);
 }
 
 #[test]

@@ -1,4 +1,5 @@
 use super::*;
+use yinz_types::pane_size::Dimension;
 
 /// A tab shaped like the shipped `classic.kdl`: one reserved row on top, two on the bottom, and
 /// one selectable pane between them. Marking the edge panes non-selectable is what makes them ui
@@ -155,4 +156,34 @@ fn chrome_overlapping_the_viewport_does_not_take_the_full_viewport_shortcut() {
         "the pane must not be laid over the chrome"
     );
     assert!(tab.tiled_panes.get_pane(content).is_none());
+}
+
+#[test]
+fn floats_and_tiles_keep_the_same_origin_when_the_screen_shrinks_past_both_insets() {
+    let size = Size { cols: 80, rows: 20 };
+    let mut tab = create_new_tab_with_layout(size, TiledPaneLayout::default());
+    let id = PaneId::Terminal(crate::TerminalId::new(0));
+    let mut pane = tab.extract_pane(id, true).unwrap();
+    let viewport = Viewport {
+        x: 9,
+        y: 4,
+        cols: 70,
+        rows: 14,
+    };
+    tab.viewport.set(viewport);
+    pane.set_geom(PaneGeom {
+        x: viewport.x,
+        y: viewport.y,
+        cols: Dimension::fixed(20),
+        rows: Dimension::fixed(8),
+        ..Default::default()
+    });
+    tab.floating_panes.add_pane(id, pane);
+    let tiny = Size { cols: 3, rows: 2 };
+    tab.floating_panes.resize(tiny);
+    tab.tiled_panes.resize(tiny).unwrap();
+    let actual = tab.floating_panes.get_pane(id).unwrap().current_geom();
+    let tiled = tab.viewport.get();
+    assert_eq!((tiled.x, tiled.y, tiled.cols, tiled.rows), (3, 2, 0, 0));
+    assert_eq!((actual.x, actual.y), (tiled.x, tiled.y));
 }

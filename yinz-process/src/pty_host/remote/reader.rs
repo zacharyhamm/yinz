@@ -192,23 +192,18 @@ impl RemoteReader {
         }
     }
 
-    fn get_async_fd(&mut self) -> io::Result<&mut AsyncFd<UnixStream>> {
-        if self.async_fd.is_none() {
-            let socket = self
-                .pending
-                .take()
-                .ok_or_else(|| io::Error::other("a remote pane has no connection to read"))?;
-            self.async_fd = Some(AsyncFd::new(socket)?);
+    fn get_async_fd(&mut self) -> io::Result<&AsyncFd<UnixStream>> {
+        if let Some(ref registered) = self.async_fd {
+            return Ok(registered);
         }
-        Ok(self.async_fd.as_mut().unwrap())
+        let socket = self
+            .pending
+            .take()
+            .ok_or_else(|| io::Error::other("a remote pane has no connection to read"))?;
+        // Registration failure follows the same reconnect path as a failed read.
+        Ok(self.async_fd.insert(AsyncFd::new(socket)?))
     }
 
-    /// Move as much as will fit from the decoded backlog into `buf`.
-    ///
-    /// This is also where delivery is counted. It has to be here rather than at
-    /// the socket: the broker replays from what we *took*, and anything sitting
-    /// in `decoded` or `inbuf` when the transport dies was never handed to the
-    /// grid, so it still has to come again.
     fn drain_into(&mut self, buf: &mut [u8]) -> usize {
         let n = self.decoded.len().min(buf.len());
         for (slot, byte) in buf.iter_mut().zip(self.decoded.drain(..n)) {

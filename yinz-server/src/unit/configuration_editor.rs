@@ -3779,7 +3779,7 @@ fn entry_named(name: &str, mut alias: Node, location: &str) -> Node {
 fn terminal_decimals_are_saved_removed_and_reset_as_submitted() {
     const FIELD: [&str; 2] = ["terminal", "font_size"];
     // The saves of this test sync many files.
-    let dir = tempfile::tempdir_in(yinz_test_support::synced_fixture_parent()).unwrap();
+    let dir = yinz_test_support::SyncedFixture::new().unwrap();
     std::fs::write(
         dir.path().join("config.kdl"),
         "terminal { font_size 12; opacity 0.9; }\n",

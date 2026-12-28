@@ -1847,7 +1847,7 @@ fn execute(
                 .process
                 .agent
                 .as_ref()
-                .map(|a| a.kind.replace('◆', ""))
+                .map(yinz_types::agent::AgentInfo::provider_name)
                 .unwrap_or_default();
             let usage = if let Some(reason) = live.usage_unavailable {
                 ProviderUsage {

@@ -1,0 +1,165 @@
+name: Regression tests
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_call:
+permissions:
+  contents: read
+concurrency:
+  group: regressions-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+jobs:
+  tools:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+          # The compatibility test runs the last pre-bootstrap Git helper.
+          fetch-depth: 0
+      - name: Select Ubuntu's Git for the legacy reference-transaction hooks
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --allow-downgrades 'git=1:2.43.0-*' 'git-man=1:2.43.0-*' python3.12
+          git --version
+      - name: Test the runner, installer, updates, graphics demos, shortcuts and issue management
+        run: |
+          python3.12 -B -m scripts.check_tool_tests python \
+            src/unit/native_terminal/test_forward.py scripts/unit/test_*.py \
+            scripts/{release,siri,kitty-graphics-demos,issue_lifecycle}/unit/test_*.py
+      - name: Check and test the lifecycle extensions
+        working-directory: extensions
+        run: |
+          npm install --prefix "$RUNNER_TEMP/tools" --no-audit --no-fund deno@2.9.10
+          export PATH="$RUNNER_TEMP/tools/node_modules/.bin:$PATH"
+          deno task check
+          deno task lint
+          deno task fmt
+          deno task test --junit-path="$RUNNER_TEMP/deno.xml"
+      - name: Verify required extension tests ran
+        run: python3.12 -B -m scripts.check_tool_tests deno "$RUNNER_TEMP/deno.xml"
+  packages:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential clang cmake libssl-dev mold pkg-config protobuf-compiler zlib1g-dev
+      - name: Install macOS dependencies
+        if: runner.os == 'macOS'
+        run: brew install protobuf cmake
+      - name: Check each package without features from other workspace members
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          # Check before even compiling xtask can refresh the lockfile.
+          cargo check --locked -p xtask
+          cargo x ci packages
+      - name: Check the native reader against a private macOS pasteboard
+        if: runner.os == 'macOS'
+        run: |
+          cargo install --locked --debug --version 0.9.148 cargo-nextest
+          tests=(
+            macos::tests::native_resume_capture_macos_bounds_utf8_without_truncating_text
+            macos::tests::native_capture_macos_reads_an_isolated_pasteboard
+            tests::native_capture_macos_reader_runs_under_enforced_bounds
+            tests::native_capture_pasteboard_reader_respects_the_callers_deadline
+          )
+          for test in "${tests[@]}"; do
+            cargo nextest run --locked -p yinz-native-terminal --lib --profile unit \
+              -E "test(=input::clipboard_helper::$test)" --no-tests fail
+          done
+      - name: Check terminal storage on 32-bit Linux
+        if: runner.os == 'Linux'
+        run: |
+          rustup target add --toolchain stable i686-unknown-linux-gnu
+          cargo check --locked --target i686-unknown-linux-gnu -p yinz-terminal --all-targets
+  checks:
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [rust, sdk, firefox]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      PLAYWRIGHT_BROWSERS_PATH: ${{ github.workspace }}/target/web-browser
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential clang cmake libssl-dev mold pkg-config protobuf-compiler zlib1g-dev
+          rustup toolchain install stable --profile minimal --component clippy,rustfmt
+          rustup default stable
+          cargo install --locked --debug --version 0.9.148 cargo-nextest
+      - name: Check the workspace and run the regression cases
+        if: matrix.suite == 'rust'
+        env:
+          # The integration binaries each link most of the host. Keep the
+          # test profile's overflow checks and assertions on a hosted disk.
+          CARGO_PROFILE_DEV_OPT_LEVEL: s
+          CARGO_PROFILE_DEV_STRIP: symbols
+        run: |
+          sudo apt-get install -y fish zsh git libegl1 libgl1-mesa-dri libgles2 libxkbcommon0
+          cargo x format --check
+          cargo x proto --check
+          cargo x lint
+          cargo x ci regressions --run
+          bash --noprofile --norc scripts/unit/completions.sh target/debug/yinz
+          zsh -f scripts/unit/completions.sh target/debug/yinz
+          fish --no-config scripts/unit/completions.fish target/debug/yinz
+      # Enabling the SDK fixture in the workspace build would disable the
+      # default executable's checks for accidentally shipped test plugins.
+      - name: Exercise the SDK fixture and replace it with a production build
+        if: matrix.suite == 'sdk'
+        run: |
+          sdk=(-p yinz --features builtin-sdk-fixture --test builtin_sdk_runner --test portable_cli -E 'test(/^builtin_sdk_/)')
+          cargo x test -- "${sdk[@]}" --no-tests fail
+          cargo nextest list --profile unit "${sdk[@]}" --message-format json > "$RUNNER_TEMP/sdk.json"
+          python3 - "$RUNNER_TEMP/sdk.json" <<'PY'
+          import json, sys, tomllib
+          with open("docs/ci-history.toml", "rb") as f:
+              required = {k.removeprefix("sdk.") for k in tomllib.load(f)["checks"] if k.startswith("sdk.")}
+          with open(sys.argv[1]) as f:
+              suites = json.load(f)["rust-suites"]
+          for suite in suites.values():
+              for name, test in suite["testcases"].items():
+                  if not test["ignored"] and test["filter-match"]["status"] == "matches":
+                      required.discard(name)
+          if required:
+              sys.exit(f"Missing SDK regression tests {sorted(required)}")
+          PY
+          YINZ_TEST_BUILD_BUILTIN_SDK_FIXTURE=1 cargo x test -- -p yinz --bin yinz --run-ignored only -E 'test(/::builtin_sdk_generation_commit_live$/)' --no-tests fail
+      - name: Drive the builtin app and the plugin sections through the real listener
+        if: matrix.suite == 'firefox'
+        run: |
+          npm ci --prefix yinz-builtins/src/unit/web/browser --ignore-scripts --no-audit --no-fund
+          node yinz-builtins/src/unit/web/browser/node_modules/playwright/cli.js install --with-deps firefox
+          YINZ_WEB_BROWSER_REQUIRED=$(python3 - <<'PY'
+          import json, tomllib
+          with open("docs/ci-history.toml", "rb") as f:
+              print(json.dumps([k.removeprefix("browser.") for k in tomllib.load(f)["checks"] if k.startswith("browser.")]))
+          PY
+          )
+          export YINZ_WEB_BROWSER_REQUIRED
+          for test in web_builtin_browser_phone_flows web_builtin_browser_phone_flows_plugin_sections; do
+            cargo x integration-test --test app --run-ignored only -E "test(=web::$test)" -j 16 --no-tests fail
+          done

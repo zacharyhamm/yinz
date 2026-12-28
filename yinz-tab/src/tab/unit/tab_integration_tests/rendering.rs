@@ -1,6 +1,75 @@
 use super::*;
 
 #[test]
+fn the_pty_thread_learns_each_clients_focus_before_inheriting_a_directory() {
+    use crate::pty::PtyInstruction;
+    let mut tab = create_new_tab(
+        Size {
+            cols: 120,
+            rows: 30,
+        },
+        ModeInfo::default(),
+    );
+    let first = ClientId::new(1);
+    let second = ClientId::new(2);
+    tab.update_session_is_mirrored(false);
+    let left = PaneId::Terminal(TerminalId::new(1));
+    let right = PaneId::Terminal(TerminalId::new(2));
+    tab.vertical_split(right, None, None, first, None, None)
+        .unwrap();
+    tab.add_client(second, None).unwrap();
+    let (sender, receiver) = channels::unbounded();
+    tab.senders.replace_to_pty(SenderWithContext::new(sender));
+    for (one, two) in [(left, right), (right, left)] {
+        tab.focus_pane_with_id(one, false, false, first).unwrap();
+        tab.focus_pane_with_id(two, false, false, second).unwrap();
+        tab.render(&mut Output::default(), None).unwrap();
+        // The pty thread uses the last report for that client when launching a shell.
+        let reports: std::collections::HashMap<_, _> = receiver
+            .try_iter()
+            .filter_map(|(msg, _)| match msg {
+                PtyInstruction::UpdateActivePane(id, client) => Some((client, id)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(reports.get(&first), Some(&Some(one)));
+        assert_eq!(reports.get(&second), Some(&Some(two)));
+    }
+}
+
+#[test]
+fn each_focused_client_receives_title_changes_even_without_pane_frames() {
+    let mut tab =
+        create_new_tab_without_pane_frames(Size { rows: 12, cols: 72 }, ModeInfo::default());
+    let clients = [ClientId::new(1), ClientId::new(2)];
+    tab.add_client(clients[1], None).unwrap();
+    let terminal = crate::TerminalId::new(1);
+    let paint = |tab: &mut Tab| {
+        let mut output = Output::default();
+        tab.render(&mut output, None).unwrap();
+        output.serialize().unwrap()
+    };
+    // Consume the initial clear that can force a title even if the cache is stale.
+    paint(&mut tab);
+    for name in ["first command", "second command"] {
+        tab.handle_pty_bytes(terminal, format!("\x1b]2;{name}\x07").into_bytes())
+            .unwrap();
+        let frame = paint(&mut tab);
+        for client in clients {
+            let bytes = frame.get(&client).map(String::as_str).unwrap_or_default();
+            assert!(
+                bytes.contains(&format!("{name}\x07")),
+                "{client:?} missed {name:?}: {bytes:?}"
+            );
+        }
+        let unchanged = paint(&mut tab);
+        for bytes in unchanged.values() {
+            assert!(!bytes.contains("\x1b]0;"), "{bytes:?}");
+        }
+    }
+}
+
+#[test]
 fn titles_frame_style_keeps_the_only_pane_title() {
     let size = Size { rows: 12, cols: 72 };
     let client = ClientId::new(1);

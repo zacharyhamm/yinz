@@ -169,6 +169,11 @@ fn a_failed_probe_keeps_the_known_repository_and_backs_off_thirty_seconds() {
         assert!(probes.tick(&state, &mut no_host(), now, FIVE).is_empty());
     }
     let contexts = git(&probes.tick(&state, &mut no_host(), now, FIVE));
+    assert_eq!(
+        contexts.len(),
+        2,
+        "retry both Git queries as soon as backoff expires"
+    );
     finish(
         &mut probes,
         &state,
@@ -577,11 +582,15 @@ fn an_explicit_refresh_leaves_the_periodic_schedule_and_backoff_alone() {
         assert!(probes.tick(&state, &mut no_host(), now, FIVE).is_empty());
     }
     let periodic = git(&probes.tick(&state, &mut no_host(), now, FIVE));
+    assert_eq!(
+        periodic.len(),
+        2,
+        "refresh a known checkout after one minute"
+    );
     assert_eq!(periodic[0]["cwd"], "/work");
-    assert_eq!(periodic.len(), 2);
     let retried = git(&probes.tick(&state, &mut no_host(), now, FIVE));
-    assert_eq!(retried[0]["cwd"], "/broken");
     assert_eq!(retried.len(), 2);
+    assert_eq!(retried[0]["cwd"], "/broken");
 }
 
 #[test]

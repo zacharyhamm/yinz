@@ -258,6 +258,45 @@ fn engine_free_crates_reject_engines_directly_and_through_workspace_crates() {
     }
 }
 
+// A new member can silently opt out of every lint simply by omitting this table.
+// The Cargo lint for missing inheritance cannot itself be inherited in that case.
+#[test]
+fn every_workspace_package_inherits_the_workspace_lints() {
+    let sh = Shell::new().unwrap();
+    let _dir = sh.push_dir(crate::project_root());
+    let metadata = get_cargo_metadata(&sh).unwrap();
+    for package in workspace_packages(&metadata).unwrap() {
+        let path = package["manifest_path"].as_str().unwrap();
+        let manifest: toml::Table = toml::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+        assert_eq!(
+            manifest
+                .get("lints")
+                .and_then(|v| v.get("workspace"))
+                .and_then(toml::Value::as_bool),
+            Some(true),
+            "{path} must inherit workspace lints with [lints] workspace = true",
+        );
+    }
+}
+
+#[test]
+fn http_clients_do_not_inherit_openssl_from_the_binary() {
+    let mut workspace = allowed_workspace();
+    let dependency = json!({"name": "isahc", "features": ["http2"]});
+    workspace["packages"][0]["dependencies"]
+        .as_array_mut()
+        .unwrap()
+        .push(dependency);
+    let error = validate_dependency_boundaries(&workspace).unwrap_err();
+    assert!(error.to_string().contains("static-ssl"), "{error}");
+    workspace["packages"][0]["dependencies"]
+        .as_array_mut()
+        .unwrap()
+        .last_mut()
+        .unwrap()["features"] = json!(["http2", "static-ssl"]);
+    validate_dependency_boundaries(&workspace).unwrap();
+}
+
 #[test]
 fn current_workspace_respects_dependency_boundaries() {
     check_dependency_boundaries(&Shell::new().unwrap(), &crate::project_root()).unwrap();
