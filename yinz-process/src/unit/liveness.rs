@@ -39,6 +39,10 @@ fn process_exit_observation_recognizes_unreaped_children() {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_process_whose_main_thread_has_exited_is_not_observed_exited() {
+    use nix::sys::signal::{kill, Signal};
+    use nix::sys::wait::{waitid, waitpid, Id, WaitPidFlag};
+    use nix::unistd::Pid;
+
     extern "C" fn run(_: *mut libc::c_void) -> *mut libc::c_void {
         loop {
             // SAFETY: pause only suspends this thread.
@@ -72,13 +76,23 @@ fn a_process_whose_main_thread_has_exited_is_not_observed_exited() {
         std::thread::park_timeout(std::time::Duration::from_millis(5));
     };
     let exited = has_exited(pid as u32);
-    // SAFETY: the PID belongs to our unreaped child.
-    unsafe {
-        libc::kill(pid, libc::SIGKILL);
-        libc::waitpid(pid, std::ptr::null_mut(), 0);
+    let before = pidfd_exited(pid);
+    let fallback = terminated(pid);
+    let child = Pid::from_raw(pid);
+    kill(child, Signal::SIGKILL).unwrap();
+    // Keep the multithreaded process unreaped, as it can be after server replacement.
+    waitid(Id::Pid(child), WaitPidFlag::WEXITED | WaitPidFlag::WNOWAIT).unwrap();
+    let after = pidfd_exited(pid);
+    let observed = has_exited(pid as u32);
+    waitpid(child, None).unwrap();
+    assert!(observed.unwrap());
+    if let Some(before) = before {
+        assert!(!before, "another thread was still running");
+        assert_eq!(after, Some(true), "the whole process exited");
     }
     assert!(leader_exited, "the main thread did not exit");
     assert!(!exited.unwrap());
+    assert_ne!(fallback, Some(true));
 }
 
 #[test]

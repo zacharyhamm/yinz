@@ -32,7 +32,36 @@ fn probe_pid(raw: i32) -> Result<bool> {
         Err(error) => Err(error).context("inspect process liveness"),
         Ok(()) => Ok(true),
     };
-    observe_exit(signal_probe, || terminated(raw))
+    observe_exit(signal_probe, || {
+        #[cfg(target_os = "linux")]
+        if let Some(exited) = pidfd_exited(raw) {
+            return Some(exited);
+        }
+        terminated(raw)
+    })
+}
+
+/// An adopted PTY host can remain unreaped after exit. A process pidfd reports
+/// exit of the last thread even when we cannot read the zombie's status or task list.
+/// Fall back to the existing probes on older kernels or under syscall filters.
+#[cfg(target_os = "linux")]
+fn pidfd_exited(pid: i32) -> Option<bool> {
+    use nix::poll::{poll, PollFd, PollFlags, PollTimeout};
+    use std::os::fd::{AsFd, FromRawFd, OwnedFd};
+
+    // SAFETY: pidfd_open takes only scalar arguments. Zero flags select the whole process.
+    let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0u32) };
+    if raw < 0 {
+        return None;
+    }
+    // SAFETY: a successful pidfd_open returns a new descriptor owned by this caller.
+    let fd = unsafe { OwnedFd::from_raw_fd(raw as i32) };
+    let mut fds = [PollFd::new(fd.as_fd(), PollFlags::POLLIN)];
+    match poll(&mut fds, PollTimeout::ZERO).ok()? {
+        0 => Some(false),
+        _ if fds[0].revents()?.contains(PollFlags::POLLIN) => Some(true),
+        _ => None,
+    }
 }
 
 /// What tells the process that has `pid` now from every other one that gets it. An error if it
