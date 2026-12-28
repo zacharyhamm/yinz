@@ -39,7 +39,7 @@ pub fn make(sh: &Shell, flags: flags::Make) -> anyhow::Result<()> {
             test::test(
                 sh,
                 flags::Test { args: vec![] },
-                crate::test_run::Snapshots::Inherit,
+                crate::test_run::TestPolicy::Inherit,
             )
         })
         .with_context(err_context)

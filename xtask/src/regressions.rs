@@ -48,7 +48,7 @@ fn discover(
     profile: &str,
 ) -> anyhow::Result<Inventory> {
     let cargo = crate::cargo()?;
-    let schedule = Schedule::read(config, profile)?;
+    let schedules = Schedule::read(config, profile)?;
     // Ignored suites have timeout overrides too. Registry::select still
     // rejects ignored tests, independently of nextest's filter.
     let list = |filter: &str| -> anyhow::Result<Inventory> {
@@ -69,7 +69,7 @@ fn discover(
     // Keep exact-name checks separate. A timeout mismatch must not make a
     // valid test name look stale. A name shared by two binaries may also be
     // scheduled only in one of them.
-    if !schedule.filter.is_empty() {
+    for schedule in schedules {
         schedule.verify(&list(&schedule.filter)?, profile)?;
     }
     let resources = if cfg!(target_os = "linux") {
@@ -203,55 +203,70 @@ pub(crate) fn test_names(sh: &Shell) -> anyhow::Result<std::collections::HashSet
 }
 
 #[derive(Default)]
-struct Schedule {
-    names: Vec<String>,
+struct Schedule<'a> {
+    rules: BTreeMap<&'a str, &'a str>,
     filter: String,
 }
 
-impl Schedule {
-    fn read(config: &toml::Table, profile: &str) -> anyhow::Result<Self> {
+impl<'a> Schedule<'a> {
+    fn read(config: &'a toml::Table, profile: &str) -> anyhow::Result<Vec<Self>> {
         let Some(overrides) = config
             .get("profile")
             .and_then(|v| v.get(profile))
             .and_then(|v| v.get("overrides"))
             .and_then(|v| v.as_array())
         else {
-            return Ok(Self::default());
+            return Ok(Vec::new());
         };
-        let mut names = Vec::new();
-        let mut constraints = Vec::new();
+        let mut batches: Vec<Self> = Vec::new();
         for rule in overrides {
             let Some(filter) = rule.get("filter").and_then(|v| v.as_str()) else {
                 continue;
             };
-            let mut selectors = Vec::new();
+            let mut names = Vec::new();
             for clause in filter.split("test(=").skip(1) {
                 let (name, _) = clause
                     .split_once(')')
                     .context("unterminated nextest filter")?;
-                names.push(name.to_owned());
-                selectors.push(format!("test(={name})"));
+                names.push(name);
             }
-            if !selectors.is_empty() {
-                // Let nextest evaluate the complete rule, including package
-                // and binary constraints. Leave unrelated tests untouched.
-                constraints.push(format!("(!({}) | ({filter}))", selectors.join(" | ")));
+            if names.is_empty() {
+                continue;
+            }
+            // Constraints sharing a test name may require different binaries.
+            // Only intersect rules that address disjoint sets of names.
+            let batch = match batches
+                .iter_mut()
+                .find(|batch| names.iter().all(|name| !batch.rules.contains_key(*name)))
+            {
+                Some(batch) => batch,
+                None => batches.push_mut(Self::default()),
+            };
+            let selectors = names
+                .iter()
+                .map(|name| format!("test(={name})"))
+                .collect::<Vec<_>>();
+            if !batch.filter.is_empty() {
+                batch.filter.push_str(" & ");
+            }
+            batch
+                .filter
+                .push_str(&format!("(!({}) | ({filter}))", selectors.join(" | ")));
+            for name in names {
+                batch.rules.insert(name, filter);
             }
         }
-        Ok(Self {
-            names,
-            filter: constraints.join(" & "),
-        })
+        Ok(batches)
     }
 
     fn verify(&self, inventory: &Inventory, profile: &str) -> anyhow::Result<()> {
-        for name in &self.names {
+        for (&name, rule) in &self.rules {
             ensure!(
                 inventory.binaries.values().any(|b| b
                     .testcases
                     .get(name)
                     .is_some_and(|test| test.filter.status == "matches")),
-                "stale exact filter for {name} in .config/nextest.toml profile {profile}"
+                "stale exact filter for {name} in .config/nextest.toml profile {profile}: {rule}"
             );
         }
         Ok(())
@@ -320,7 +335,7 @@ pub fn verify(sh: &Shell, run: bool) -> anyhow::Result<()> {
         test::test(
             sh,
             flags::Test { args: args(filter) },
-            crate::test_run::Snapshots::Check,
+            crate::test_run::TestPolicy::Check,
         )?;
     }
     for filter in filters(&tests.integration)? {
@@ -331,7 +346,7 @@ pub fn verify(sh: &Shell, run: bool) -> anyhow::Result<()> {
                 serial: false,
                 args: args(filter),
             },
-            crate::test_run::Snapshots::Check,
+            crate::test_run::TestPolicy::Check,
         )?;
     }
     Ok(())

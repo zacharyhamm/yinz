@@ -25,6 +25,9 @@ for prerequisites and test selection during development.
   cleanup to the private test directory and leave Cargo Insta's reference and
   warning files alone. Use a selected `cargo x test`
   or `cargo x integration-test` run to update a snapshot and review its diff.
+- The merge gate, regression runner and regression workflow honor nextest
+  retry counts but fail any test that passes only on retry. Local development
+  runs retain your configured flaky-result policy.
 - The gate lists compiled tests with the same features, packages and nextest
   profiles used to run them. A missing, ambiguous, ignored or filtered test
   fails the inventory check. On Linux, a literal test name in a nextest

@@ -171,11 +171,7 @@ impl Screen {
 
         self.refresh_agent_worktrees();
         self.sync_nested_guest_fullscreen_state();
-        self.replay_events_waiting_for_layout(pending);
-
-        if !self.has_pending_tabs() {
-            self.apply_deferred_tab_switches(&mut pending.tab_switches)?;
-        }
+        self.resume_after_layout(pending)?;
 
         if result.is_ok() {
             for (tab, layout) in group_layouts {
@@ -224,11 +220,19 @@ impl Screen {
     /// A failed or cancelled layout will never send ApplyLayout. Release its
     /// waiters here, including moves whose completion the caller still owns.
     pub(super) fn resume_after_cancelled_layout(&mut self, pending: &mut PendingEvents) {
-        self.replay_events_waiting_for_layout(pending);
-        if !self.has_pending_tabs() {
+        self.resume_after_layout(pending).non_fatal();
+    }
+
+    fn resume_after_layout(&mut self, pending: &mut PendingEvents) -> Result<()> {
+        // Focused moves resolve synchronously during replay. Release the waiters
+        // even if switching fails, since no later layout may arrive.
+        let switched = if self.has_pending_tabs() {
+            Ok(())
+        } else {
             self.apply_deferred_tab_switches(&mut pending.tab_switches)
-                .non_fatal();
-        }
+        };
+        self.replay_events_waiting_for_layout(pending);
+        switched
     }
 
     pub(super) fn replay_events_waiting_for_layout(&mut self, pending: &mut PendingEvents) {

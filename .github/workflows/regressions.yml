@@ -4,6 +4,8 @@ on:
   push:
     branches: [main]
   workflow_call:
+env:
+  NEXTEST_FLAKY_RESULT: fail
 permissions:
   contents: read
 concurrency:

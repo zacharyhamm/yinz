@@ -1738,3 +1738,83 @@ fn rejected_override_preserves_another_opening_tabs_reservation() {
         reserved_bytes
     );
 }
+
+#[test]
+fn deferred_focus_precedes_tab_moves_when_the_last_layout_settles() {
+    use super::paneless_plugins::{completion, Harness, CLIENT};
+    use crate::screen::thread_main::{process_instruction, EventLoopState};
+    use yinz_bus::screen::OverrideLayoutCompleteRequest;
+
+    let first = TabId::new(0);
+    let second = TabId::new(1);
+    let third = TabId::new(2);
+    for target in [TabTarget::Focused(CLIENT), TabTarget::Id(first)] {
+        for outcome in ["cancel", "fail", "complete"] {
+            let mut harness = Harness::new();
+            let screen = &mut harness.screen;
+            let mut state = EventLoopState::default();
+            new_tab(screen, 2, second);
+            new_tab(screen, 3, third);
+            let (layouts, cleanup, _plugins) =
+                dispatch_override(screen, (0..4).map(|i| layout_at(i, 1)).collect(), false);
+            let loading = layouts[3].0;
+            let (done, mut answer) = completion();
+            for instruction in [
+                ScreenInstruction::GoToTab {
+                    tab: TabTarget::Number(TabNumber::new(2)),
+                    client: Some(CLIENT),
+                    completion: None,
+                },
+                ScreenInstruction::MoveTab {
+                    tab: target,
+                    direction: Direction::Right,
+                    completion: Some(done),
+                },
+            ] {
+                assert!(process_instruction(screen, &mut state, instruction)
+                    .unwrap()
+                    .is_continue());
+            }
+            assert_eq!(screen.core.active_tab_ids[&CLIENT], third);
+            assert!(matches!(
+                answer.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+            ));
+            let settle = match outcome {
+                "cancel" => ScreenInstruction::CloseTab {
+                    tab: TabTarget::Id(loading),
+                    completion: None,
+                },
+                "fail" => ScreenInstruction::LayoutSpawnFailed(loading, None),
+                _ => ScreenInstruction::OverrideLayoutComplete(Box::new(
+                    OverrideLayoutCompleteRequest {
+                        tab_results: override_results(screen, layouts),
+                        failed_tabs: vec![],
+                        tab_cleanup: cleanup,
+                        retain_existing_terminal_panes: true,
+                        retain_existing_plugin_panes: true,
+                        client_id: CLIENT,
+                        completion_tx: None,
+                    },
+                )),
+            };
+            assert!(process_instruction(screen, &mut state, settle)
+                .unwrap()
+                .is_continue());
+            assert_eq!(answer.try_recv().unwrap().error_message, None);
+            assert_eq!(screen.core.active_tab_ids[&CLIENT], second);
+            let expected = if matches!(target, TabTarget::Focused(_)) {
+                [first, third, second]
+            } else {
+                [second, first, third]
+            };
+            for (position, id) in expected.into_iter().enumerate() {
+                assert_eq!(
+                    screen.get_tab_id_at_position(TabPosition::new(position)),
+                    Some(id),
+                    "{outcome} {target:?}"
+                );
+            }
+        }
+    }
+}

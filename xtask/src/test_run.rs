@@ -8,18 +8,19 @@ use std::{
 pub struct TestRun(Arc<OwnedDir>);
 
 #[derive(Clone, Copy)]
-pub enum Snapshots {
+pub enum TestPolicy {
     Inherit,
     Check,
 }
 
-impl Snapshots {
-    /// Snapshot updates belong to an explicit development run. CI must report
-    /// a mismatch even when invoked from a shell set up for updating fixtures.
+impl TestPolicy {
+    /// CI must report snapshot mismatches and flaky tests even when the
+    /// invoking shell accepts updates or successful retries.
     pub fn apply<'a>(self, run: &TestRun, command: xshell::Cmd<'a>) -> xshell::Cmd<'a> {
         match self {
             Self::Inherit => command,
             Self::Check => command
+                .env("NEXTEST_FLAKY_RESULT", "fail")
                 // Even a passing assertion removes its pending file. Redirect
                 // those cleanups, and keep Cargo Insta's side files untouched.
                 .env("INSTA_PENDING_DIR", run.temp_dir().join("insta-pending"))

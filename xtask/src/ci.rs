@@ -367,7 +367,7 @@ fn check(sh: &Shell) -> anyhow::Result<()> {
     let test = crate::test::test(
         sh,
         flags::Test { args: vec![] },
-        crate::test_run::Snapshots::Check,
+        crate::test_run::TestPolicy::Check,
     );
     record_phase(&mut failed, "test", test.is_ok());
 
@@ -379,7 +379,7 @@ fn check(sh: &Shell) -> anyhow::Result<()> {
                 serial: false,
                 args: vec![],
             },
-            crate::test_run::Snapshots::Check,
+            crate::test_run::TestPolicy::Check,
         );
         record_phase(&mut failed, "integration-test", integration.is_ok());
     }

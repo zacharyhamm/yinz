@@ -13,7 +13,7 @@ pub const EXCLUDED: &[&str] = &["yinz-integration-tests"];
 pub fn test(
     sh: &Shell,
     flags: flags::Test,
-    snapshots: crate::test_run::Snapshots,
+    policy: crate::test_run::TestPolicy,
 ) -> anyhow::Result<()> {
     crate::test_run::private_creation_mask();
     let run = crate::test_run::TestRun::new()?;
@@ -100,7 +100,7 @@ pub fn test(
     if !use_nextest {
         cmd = cmd.arg("--");
     }
-    if let Err(error) = snapshots.apply(&run, cmd).args(&flags.args).run() {
+    if let Err(error) = policy.apply(&run, cmd).args(&flags.args).run() {
         eprintln!("{error:#}");
         failed.push("tests");
     }
@@ -114,7 +114,7 @@ pub fn test(
                 println!();
                 println!(">> skipping doctests: run narrowed by a test filter");
             },
-            Selection::Packages(selectors) if !has_lib_target(sh, selectors) => {
+            Selection::Packages(_) if !has_lib_target(sh, &selection) => {
                 println!();
                 println!(">> skipping doctests: no library targets in the selected packages");
             },
@@ -138,7 +138,7 @@ pub fn test(
                         doc = doc.args(extra_excludes);
                     },
                 }
-                if snapshots.apply(&run, doc).run().is_err() {
+                if policy.apply(&run, doc).run().is_err() {
                     failed.push("doctests");
                 }
             },
@@ -158,14 +158,9 @@ pub fn test(
 /// Whether any package the caller selected has a library target.
 ///
 /// `cargo test --doc -p <bin-only crate>` is a hard error ("no library targets found in package"),
-/// which would turn a perfectly good narrowed run red. A glob selector (`-p 'yinz-*'`) is not
-/// resolved here - cargo is left to decide - and a metadata failure is not worth failing over
-/// either, so both answer "yes" and let the real command speak.
-fn has_lib_target(sh: &Shell, selectors: &[OsString]) -> bool {
-    let names = selected_package_names(selectors);
-    if names.is_empty() || names.iter().any(|name| name.contains(['*', '?', '['])) {
-        return true;
-    }
+/// which would turn a perfectly good narrowed run red.
+/// Leave Cargo to diagnose metadata failures.
+fn has_lib_target(sh: &Shell, selection: &Selection) -> bool {
     let Ok(metadata) = crate::metadata::get_cargo_metadata(sh) else {
         return true;
     };
@@ -175,7 +170,7 @@ fn has_lib_target(sh: &Shell, selectors: &[OsString]) -> bool {
     packages.iter().any(|package| {
         package["name"]
             .as_str()
-            .is_some_and(|name| names.iter().any(|selected| selected == name))
+            .is_some_and(|name| selects(selection, name))
             && package["targets"].as_array().is_some_and(|targets| {
                 targets.iter().any(|target| {
                     target["kind"].as_array().is_some_and(|kinds| {
@@ -356,14 +351,19 @@ fn selection(args: &[OsString]) -> (Selection, bool) {
     (scope, filtered)
 }
 
+fn package_matches(selector: &str, name: &str) -> bool {
+    let pattern = selector.split_once('@').map_or(selector, |(name, _)| name);
+    glob::Pattern::new(pattern).is_ok_and(|pattern| pattern.matches(name))
+}
+
 fn selects(selection: &Selection, name: &str) -> bool {
     match selection {
         Selection::Packages(packages) => selected_package_names(packages)
             .iter()
-            .any(|selected| selected.split('@').next() == Some(name)),
+            .any(|selected| package_matches(selected, name)),
         Selection::Workspace(exclusions) => !exclusions.iter().any(|arg| {
             let arg = arg.to_string_lossy();
-            arg.strip_prefix("--exclude=").unwrap_or(&arg) == name
+            package_matches(arg.strip_prefix("--exclude=").unwrap_or(&arg), name)
         }),
     }
 }

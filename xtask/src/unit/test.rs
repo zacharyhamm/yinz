@@ -172,3 +172,33 @@ fn discovery_and_package_runs_include_exactly_the_required_peer_features() {
         assert!(!super::cargo_args(&selection(&["--exclude", package])).contains(&feature));
     }
 }
+
+#[test]
+fn package_patterns_select_fixtures_and_features_together() {
+    for args in [
+        &["-p", "yinz-plugin-proto*"][..],
+        &["-pxtask", "--package=yinz-plugin-protoco[l]"],
+        &["-pyinz-plugin-protoco?"],
+        &["--package", "yinz-plugin-protocol@0.1.4"],
+    ] {
+        let scope = selection(args);
+        assert!(super::needs_sdk_runner(&scope));
+        assert!(super::cargo_args(&scope)
+            .iter()
+            .any(|arg| arg.contains("test-support")));
+        assert!(!super::selects(&scope, "yinz-plugin-host"));
+    }
+    let excluded = selection(&["--exclude=yinz", "--exclude", "yinz-plugin-*"]);
+    assert!(!super::needs_sdk_runner(&excluded));
+    assert!(!super::selects(&excluded, "yinz-plugin-host"));
+    assert!(super::selects(
+        &selection(&["-p", "yinz-plugin-h*"]),
+        "yinz-plugin-host"
+    ));
+    let sh = xshell::Shell::new().unwrap();
+    assert!(!super::has_lib_target(&sh, &selection(&["-p", "xtas?"])));
+    assert!(super::has_lib_target(
+        &sh,
+        &selection(&["-p", "yinz-plugin-proto*"])
+    ));
+}

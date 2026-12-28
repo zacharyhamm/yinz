@@ -8,7 +8,7 @@ pub const GATE_ARGS: &[&str] = &["-p", "yinz-integration-tests"];
 pub fn integration_test(
     sh: &Shell,
     flags: flags::IntegrationTest,
-    snapshots: crate::test_run::Snapshots,
+    policy: crate::test_run::TestPolicy,
 ) -> anyhow::Result<()> {
     crate::test_run::private_creation_mask();
     let run = crate::test_run::TestRun::new()?;
@@ -46,7 +46,7 @@ pub fn integration_test(
         } else {
             &[]
         };
-        snapshots
+        policy
             .apply(&run, cmd!(sh, "{cargo} nextest run"))
             .args(GATE_ARGS)
             .args(serial_args)
@@ -60,7 +60,7 @@ pub fn integration_test(
         // when their test is the first in its binary to start one. Those failures are the
         // runner's, not the code's, and are confusing enough to be worth this line.
         println!(">> expect false failures in snapshot tests that record session names; install cargo-nextest for a run that means something");
-        snapshots
+        policy
             .apply(
                 &run,
                 cmd!(

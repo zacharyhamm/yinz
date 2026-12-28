@@ -157,3 +157,20 @@ fn memory_directory_is_optional() {
         assert!(memory.path().starts_with("/dev/shm"));
     }
 }
+
+#[test]
+fn ci_rejects_flaky_results_while_development_inherits_the_policy() {
+    let sh = xshell::Shell::new().unwrap();
+    let _flaky = sh.push_env("NEXTEST_FLAKY_RESULT", "pass");
+    let _retries = sh.push_env("NEXTEST_RETRIES", "1");
+    let run = TestRun::new().unwrap();
+    for (policy, expected) in [
+        (TestPolicy::Inherit, "pass 1"),
+        (TestPolicy::Check, "fail 1"),
+    ] {
+        let command = sh
+            .cmd("sh")
+            .args(["-c", r#"echo "$NEXTEST_FLAKY_RESULT $NEXTEST_RETRIES""#]);
+        assert_eq!(policy.apply(&run, command).read().unwrap(), expected);
+    }
+}

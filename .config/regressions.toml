@@ -806,7 +806,10 @@ gate-cli-pipe-release = [
     "cli_pipe_is_released_when_plugin_panics_while_handling_it",
     "failed_fanout_waits_for_callbacks_and_has_no_later_success",
 ]
-gate-overrides = ["exact_schedules_match_the_correct_profile_even_for_separate_ignored_runs"]
+gate-overrides = ["exact_schedules_match_the_correct_profile_even_for_separate_ignored_runs", "exact_schedules_in_different_binaries_are_checked_independently"]
+gate-package-patterns = ["package_patterns_select_fixtures_and_features_together"]
+gate-flaky-results = ["ci_rejects_flaky_results_while_development_inherits_the_policy"]
+deferred-tab-move = ["deferred_focus_precedes_tab_moves_when_the_last_layout_settles"]
 gate-controller-routing = [
     "controller_ref_placement_rechecks_identity_at_admission_and_claim",
     "controller_ref_placement_resolves_on_the_launch_server",

@@ -135,9 +135,9 @@ fn main() -> anyhow::Result<()> {
         flags::XtaskCmd::Build(flags) => build::build(shell, flags),
         flags::XtaskCmd::Format(flags) => format::format(shell, flags),
         flags::XtaskCmd::Lint(flags) => lint::lint(shell, flags),
-        flags::XtaskCmd::Test(flags) => test::test(shell, flags, test_run::Snapshots::Inherit),
+        flags::XtaskCmd::Test(flags) => test::test(shell, flags, test_run::TestPolicy::Inherit),
         flags::XtaskCmd::IntegrationTest(flags) => {
-            integration_test::integration_test(shell, flags, test_run::Snapshots::Inherit)
+            integration_test::integration_test(shell, flags, test_run::TestPolicy::Inherit)
         },
         flags::XtaskCmd::RemoteTest(flags) => remote_test::main(shell, flags),
         flags::XtaskCmd::Bench(flags) => bench::bench(shell, flags),

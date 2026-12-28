@@ -222,8 +222,10 @@ fn exact_schedules_match_the_correct_profile_even_for_separate_ignored_runs() {
         "#,
     )
     .unwrap();
-    let schedule = Schedule::read(&config, "unit").unwrap();
-    assert_eq!(schedule.names, ["slow"]);
+    let schedules = Schedule::read(&config, "unit").unwrap();
+    assert_eq!(schedules.len(), 1);
+    let schedule = &schedules[0];
+    assert!(schedule.rules.keys().copied().eq(["slow"]));
     assert_eq!(
         schedule.filter,
         "(!(test(=slow)) | (binary(fixture) & (test(=slow) | test(some_prefix))))"
@@ -233,8 +235,48 @@ fn exact_schedules_match_the_correct_profile_even_for_separate_ignored_runs() {
     assert!(schedule
         .verify(&inventory("slow", true, "mismatch"), "unit")
         .is_err());
-    assert!(Schedule::read(&config, "default")
-        .unwrap()
+    assert!(Schedule::read(&config, "default").unwrap()[0]
         .verify(&unit, "default")
         .is_err());
+}
+
+#[test]
+fn exact_schedules_in_different_binaries_are_checked_independently() {
+    let config = toml::from_str(
+        r#"
+        [[profile.unit.overrides]]
+        filter = 'package(=xtask) & test(=shared)'
+        [[profile.unit.overrides]]
+        filter = 'package(=yinz-runtime) & test(=shared)'
+        [[profile.unit.overrides]]
+        filter = 'test(=unique)'
+    "#,
+    )
+    .unwrap();
+    let batches = Schedule::read(&config, "unit").unwrap();
+    assert_eq!(batches.len(), 2);
+    assert!(batches[0].rules.contains_key("unique"));
+    for (batch, package) in batches.iter().zip(["xtask", "yinz-runtime"]) {
+        assert_eq!(batch.filter.matches("package(").count(), 1);
+        let rule = format!("package(={package}) & test(=shared)");
+        assert!(batch.filter.contains(&rule));
+        for status in ["matches", "mismatch"] {
+            let tests: Inventory = serde_json::from_value(serde_json::json!({
+                "rust-suites": {
+                    package: {"testcases": {
+                        "shared": {"ignored": false, "filter-match": {"status": status}},
+                        "unique": {"ignored": false, "filter-match": {"status": "matches"}}
+                    }}
+                }
+            }))
+            .unwrap();
+            let result = batch.verify(&tests, "unit");
+            if status == "matches" {
+                result.unwrap();
+            } else {
+                let error = result.unwrap_err().to_string();
+                assert!(error.contains(&rule), "{error}");
+            }
+        }
+    }
 }
