@@ -58,6 +58,10 @@ only once.
 | **Split** | Show the timeline and terminal together in windows at least 1100 CSS pixels wide. The Inspector stays open or closed as you left it. Below 800 pixels of center space, the timeline stacks above the terminal. |
 | **Details** or **Inspector → Info** | Check usage or follow **Previous run**, **Original run** and **Latest**. Earlier runs are read-only. |
 
+When you switch agents and come back, Yinz remembers your choice of
+**Timeline**, **Term** or **Split** for each live agent until you reload
+the page.
+
 ### Answer a question or approval request
 
 Use **Timeline** for Claude Code and Codex question forms, Claude

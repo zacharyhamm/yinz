@@ -372,7 +372,7 @@ function AgentPages({ route, env }) {
 
   if (wide && !explicit && selected && !route.resume) {
     const previous = preview.current?.group === selected.key ? preview.current.route : null;
-    const candidates = selected.rows.map((row) => ({ row, route: cardDetail(row, session) })).filter((item) => item.route);
+    const candidates = selected.rows.map((row) => ({ row, route: cardDetail(row, session, env.agentTabs) })).filter((item) => item.route);
     const kept = previous && candidates.find(({ route }) => route.id === previous.id && route.bind === previous.bind
       && (route.bind || route.run === previous.run));
     const card = kept ?? candidates[0];
@@ -495,7 +495,7 @@ function AgentPages({ route, env }) {
     count: others.length,
     find: () => setTriage((value) => value?.entry === entry ? value : { entry, after: agentsRequestId() }),
     open: () => {
-      const target = cardDetail(waitingAfter(order, others, currentRow).row, session);
+      const target = cardDetail(waitingAfter(order, others, currentRow).row, session, env.agentTabs);
       focusDetail.current = true;
       // The next agent asks again once it is dealt with.
       setTriage(null);
@@ -606,6 +606,7 @@ function App({ initialNotice }) {
   const push = useNotifications(api, visibility, desktopLayout);
   const siri = useSiriOperation(api);
   const [route, setRoute] = useState(initialRoute);
+  const [agentTabs, setAgentTabs] = useState(() => new Map());
   useLayoutEffect(() => {
     if (route.resume) return undefined;
     const remember = () => {
@@ -671,6 +672,10 @@ function App({ initialNotice }) {
     return () => window.clearTimeout(t);
   }, [toast, logoutProgress]);
   const env = {
+    agentTabs,
+    rememberTab(id, tab) {
+      setAgentTabs((tabs) => tabs.get(id) === tab ? tabs : new Map(tabs).set(id, tab));
+    },
     push,
     siri,
     api,

@@ -66,16 +66,18 @@ export function controlTarget(row, servingSession) {
   return targetOf(row.ref);
 }
 
-export function cardDetail(row, servingSession) {
+export function cardDetail(row, servingSession, agentTabs) {
   const peer = peerRow(row, servingSession);
   const scoped = peer && isScopedPeer(row.detail_id);
   if (peer && !scoped && !row.run) return null;
   const bind = scoped || !peer;
+  const id = scoped ? row.detail_id : row.id;
+  const saved = bind ? agentTabs?.get(id) : undefined;
   return {
-    id: scoped ? row.detail_id : row.id,
+    id,
     run: row.run,
     // A waiting agent's own page picks its view: Timeline can answer some prompts.
-    tab: bind && !row.run ? 'term' : bind && row.state === 'waiting' ? undefined : 'timeline',
+    tab: saved ?? (bind && !row.run ? 'term' : bind && row.state === 'waiting' ? undefined : 'timeline'),
     bind,
   };
 }

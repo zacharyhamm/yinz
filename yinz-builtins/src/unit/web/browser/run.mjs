@@ -2761,6 +2761,31 @@ async function workbenchResizeGroupUpdates(open) {
     'the Agents group updates changed the explicit detail entry');
 }
 
+async function desktopAgentTabs(open) {
+  const { page, fx } = await open({ viewport: { width: 1440, height: 780 } });
+  const first = row(fx, AGENT_ID, 'waiting');
+  const second = row(fx, 'live:dev:8', 'busy');
+  fx.rows = [first, second];
+  await openList(page);
+  const select = (agent) => page.click(`${cardSelector(agent.id)} .agent-open-area`);
+  await expectSelection(page, first, 'term');
+  await page.click('#tab-split');
+  await expectSelection(page, first, 'split');
+  await select(second);
+  await expectSelection(page, second, 'timeline');
+  await page.click('#tab-term');
+  await expectSelection(page, second, 'term');
+  await select(first);
+  await expectSelection(page, first, 'split');
+  await page.click('#tab-timeline');
+  await expectSelection(page, first, 'timeline');
+  await select(second);
+  await expectSelection(page, second, 'term');
+  await select(first);
+  await expectSelection(page, first, 'timeline');
+  check(hashOf(page) === detailHash(first.run, 'timeline'), 'waiting card lost the explicit Timeline choice');
+}
+
 async function desktopSplitNavigation(open) {
   const { page, fx } = await open({ viewport: { width: 719, height: 720 } });
   const local = row(fx, AGENT_ID, 'waiting');
@@ -2793,10 +2818,10 @@ async function desktopSplitNavigation(open) {
   await until('tab selection opens an explicit detail URL', () => hashOf(page) === detailHash('run-7', 'timeline'));
   await expectSelection(page, local, 'timeline');
   await page.goBack();
-  await expectSelection(page, local, 'term');
+  await expectSelection(page, local, 'timeline');
   fx.rows = [other, local, unavailable, peer];
   await fixturePoll(page, fx, '/api/agents');
-  await expectSelection(page, local, 'term');
+  await expectSelection(page, local, 'timeline');
   await page.setViewportSize({ width: 719, height: 720 });
   await until('group URL returns to mobile list', async () => !await exists(page, '.detail-page'));
   const link = page.locator(`${cardSelector(other.id)} .agent-open-area`);
@@ -15803,6 +15828,7 @@ async function main() {
   for (const width of [320, 390]) {
     for (const scheme of ['light', 'dark']) await scenario(`compact agent list ${width}px ${scheme}`, (open) => compactAgentList(open, width, scheme));
   }
+  await scenario('desktop split navigation remembers each agent tab', desktopAgentTabs);
   await scenario('desktop split navigation across 719px, 720px and 1440px', desktopSplitNavigation);
   await scenario('preview follows run changes from history and Agents', desktopPreviewRunChange);
   await scenario('list scroll survives both split breakpoint transitions', desktopSplitListPosition);

@@ -1742,6 +1742,8 @@ export function DetailView({ env, route, implicit, listed, showBack, wide = fals
   }
 
   function setTab(next) {
+    // Keep the requested mode even when the current layout falls back from Split.
+    if (route.bind && next !== 'details') env.rememberTab(route.id, next);
     const navigate = implicit ? env.pushHash : env.replaceHash;
     const push = implicit ? { from: actionScope.current.entry, to: undefined } : null;
     tabPush.current = push;

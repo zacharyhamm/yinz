@@ -86,6 +86,18 @@ test('a card names the tab only when the page has nothing to decide', () => {
   assert.equal(parseHash(detailHash(cardDetail(agent('waiting', 'run-7'), 'local'))).tab, null);
 });
 
+test('card tabs follow the bound agent and leave stored runs on Timeline', () => {
+  const id = 'live:dev:7';
+  const detail_id = `peer-detail:v1:${'a'.repeat(64)}`;
+  const tabs = new Map([[id, 'timeline'], [detail_id, 'split']]);
+  const row = { id, run: 'run-7', state: 'waiting' };
+  assert.equal(cardDetail(row, 'local', tabs).tab, 'timeline');
+  const peer = { ...row, current_session: false, detail_id };
+  assert.equal(cardDetail(peer, 'local', tabs).tab, 'split');
+  tabs.set(id, 'term');
+  assert.equal(cardDetail({ ...peer, detail_id: null }, 'local', tabs).tab, 'timeline');
+});
+
 test('peer cards use a scoped selection and a stripped selector allows only stored history', () => {
   const detailId = `peer-detail:v1:${'a'.repeat(64)}`;
   const otherId = `peer-detail:v1:${'b'.repeat(64)}`;

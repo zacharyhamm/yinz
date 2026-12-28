@@ -514,7 +514,7 @@ export function ListView({ env, state, refresh, agentsRequestId, setWaitingForLa
   const visiblePeers = new Set();
   for (const row of agents) {
     publicIds.set(row.id, (publicIds.get(row.id) || 0) + 1);
-    const route = cardDetail(row, data.session);
+    const route = cardDetail(row, data.session, env.agentTabs);
     const href = route && detailHash(route);
     const target = controlTarget(row, data.session);
     const binding = target ? JSON.stringify(target) : null;
