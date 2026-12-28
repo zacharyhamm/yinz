@@ -859,7 +859,10 @@ impl PendingSwitch {
                 let mut state = TerminalState::new(size.rows, size.cols);
                 state.set_cell_size(cell.width, cell.height);
                 self.handshake.begin_frames(&mut state)?;
-                let frame = self.handshake.render_frame(frame)?;
+                let frame = self
+                    .handshake
+                    .render_frame(frame)
+                    .context(MalformedAttachment)?;
                 let decoded = yinz_types::structured_render::decode(&frame)
                     .map_err(FrameError::Undecodable)
                     .context("decode the destination's first frame")?;
@@ -4545,7 +4548,10 @@ impl App {
                 }
             },
             ServerToClientMsg::RenderFrame { frame } => {
-                let frame = self.handshake.render_frame(frame)?;
+                let frame = self
+                    .handshake
+                    .render_frame(frame)
+                    .context(MalformedAttachment)?;
                 self.handle_frame(&frame, Instant::now)?;
             },
             ServerToClientMsg::Exit { exit_reason } => {

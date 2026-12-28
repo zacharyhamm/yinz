@@ -1922,6 +1922,11 @@ fn render_compression_validates_before_applying() {
         invalid.extend_from_slice(extra);
         assert!(selected.render_frame(invalid).is_err());
     }
-    frame[2..6].copy_from_slice(&u32::MAX.to_le_bytes());
-    assert!(selected.render_frame(frame).is_err());
+    let oversized = (yinz_ipc::MAX_IPC_FRAME_LEN + 1) as u32;
+    frame[2..6].copy_from_slice(&oversized.to_le_bytes());
+    let error = selected.render_frame(frame).unwrap_err();
+    assert_eq!(
+        error.root_cause().to_string(),
+        format!("invalid decoded render length {oversized}")
+    );
 }

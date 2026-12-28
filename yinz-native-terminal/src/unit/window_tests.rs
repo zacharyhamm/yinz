@@ -12857,6 +12857,10 @@ fn remote_recovery_displays_definitive_active_protocol_faults() {
         for (message, cause) in [
             (
                 ServerToClientMsg::RenderFrame { frame: vec![0] },
+                "unnegotiated compressed render frame",
+            ),
+            (
+                ServerToClientMsg::RenderFrame { frame: vec![1] },
                 "apply native render frame",
             ),
             (advertisement(None), "duplicate Connected"),
@@ -12884,6 +12888,50 @@ fn remote_recovery_displays_definitive_active_protocol_faults() {
             ));
             deliver_wake(&mut app, id);
             assert_stopped(&app, show_errors, cause);
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn remote_recovery_stops_on_a_malformed_compressed_frame() {
+    use yinz_types::render_negotiation as caps;
+    for staged in [false, true] {
+        let (mut app, _peer, active) = connection_lost_app(true);
+        app.recovery = Some(Recovery::new(
+            "host".into(),
+            Replacements::default().reattach(),
+        ));
+        let mut agreement = caps::Agreement::default();
+        agreement.features |= caps::QUIC_ZSTD;
+        let handshake = session::Handshake::Selected(agreement, None);
+        let _replacement_peer;
+        let (id, queued) = if staged {
+            let now = Instant::now();
+            app.lose_connection("lost".into(), now);
+            app.recovery_tick(now, SystemTime::now());
+            let pending = app.pending_switch.as_mut().unwrap();
+            let (sender, peer) = switch_peer();
+            _replacement_peer = peer;
+            pending.opening = None;
+            pending.sender = Some(sender);
+            pending.handshake = handshake;
+            let (queued, messages) = reader_queue();
+            pending.messages = messages;
+            (pending.id, queued)
+        } else {
+            app.handshake = handshake;
+            (app.connection_id, active)
+        };
+        queued
+            .send(Ok(ServerToClientMsg::RenderFrame { frame: vec![0] }))
+            .unwrap();
+        deliver_wake(&mut app, id);
+        assert_stopped(&app, true, "invalid compressed render header");
+        if staged {
+            assert_eq!(app.error_title, "Yinz: stopped reconnecting");
+        } else {
+            assert_live_attachment_ended_notice(&app);
         }
     }
 }
