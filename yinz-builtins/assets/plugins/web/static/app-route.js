@@ -66,13 +66,19 @@ export function controlTarget(row, servingSession) {
   return targetOf(row.ref);
 }
 
+// Local route IDs identify panes, which can host successive conversations.
+export function agentTabKey(id, ref) {
+  if (isScopedPeer(id) || !validTarget(ref) || ref.id !== id) return id;
+  return JSON.stringify([id, ref.kind, ref.session_id]);
+}
+
 export function cardDetail(row, servingSession, agentTabs) {
   const peer = peerRow(row, servingSession);
   const scoped = peer && isScopedPeer(row.detail_id);
   if (peer && !scoped && !row.run) return null;
   const bind = scoped || !peer;
   const id = scoped ? row.detail_id : row.id;
-  const saved = bind ? agentTabs?.get(id) : undefined;
+  const saved = bind ? agentTabs?.get(agentTabKey(id, row.ref)) : undefined;
   return {
     id,
     run: row.run,

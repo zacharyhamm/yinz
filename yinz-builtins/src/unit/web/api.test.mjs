@@ -7,7 +7,7 @@ import { FakeClock, FakeFetch, LogStorage, STATIC_DIR, flush, response, staticUr
 
 const api = await import(staticUrl('api.js'));
 const {
-  cardDetail, controlTarget, detailCardRow, detailHash, detailListRow, groupHash, parseHash, resumeHash, sectionHash, validSectionPath, viewHash,
+  agentTabKey, cardDetail, controlTarget, detailCardRow, detailHash, detailListRow, groupHash, parseHash, resumeHash, sectionHash, validSectionPath, viewHash,
 } = await import(staticUrl('app-route.js'));
 const {
   KEYS, createApi, createPoller, createTokenStore, safeStorage, requestUrl, parseRetryAfter,
@@ -96,6 +96,24 @@ test('card tabs follow the bound agent and leave stored runs on Timeline', () =>
   assert.equal(cardDetail(peer, 'local', tabs).tab, 'split');
   tabs.set(id, 'term');
   assert.equal(cardDetail({ ...peer, detail_id: null }, 'local', tabs).tab, 'timeline');
+});
+
+test('card tabs survive run changes but reset for a replacement in the same pane', async () => {
+  const { centerView } = await import(staticUrl('app-route.js'));
+  const id = 'live-agent:0::dev:7';
+  const ref = { id, kind: 'codex', session_id: 'conv-1' };
+  const key = agentTabKey(id, ref);
+  const tabs = new Map([[key, 'term']]);
+  const row = { id, ref, run: 'run-7b', state: 'busy' };
+  const open = (agent) => parseHash(detailHash(cardDetail(agent, 'dev', tabs)));
+  assert.equal(open(row).tab, 'term');
+  assert.equal(open({ ...row, ref: { ...ref, session_id: 'conv-2' } }).tab, 'timeline');
+  assert.equal(open({ ...row, ref: { ...ref, kind: 'claude' } }).tab, 'timeline');
+
+  tabs.set(key, 'timeline');
+  const replacement = { id, kind: 'claude', session_id: 'conv-2' };
+  const route = open({ ...row, ref: replacement, run: null });
+  assert.equal(centerView(route.tab, { tier: 'phone', actions: true }), 'term');
 });
 
 test('peer cards use a scoped selection and a stripped selector allows only stored history', () => {

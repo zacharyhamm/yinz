@@ -2784,6 +2784,19 @@ async function desktopAgentTabs(open) {
   await select(first);
   await expectSelection(page, first, 'timeline');
   check(hashOf(page) === detailHash(first.run, 'timeline'), 'waiting card lost the explicit Timeline choice');
+
+  const replacement = row(fx, second.id, 'busy', {
+    ref: { ...second.ref, session_id: 'conv-2' }, run: 'run-8b',
+  });
+  fx.rows = [first, replacement];
+  await fixturePoll(page, fx, '/api/agents');
+  await until('replacement card links to its new run', () =>
+    page.locator(`${cardSelector(second.id)} .agent-open-area`).evaluate((el) => el.hash.includes('run-8b')));
+  fx.live = replacement;
+  await select(replacement);
+  await expectSelection(page, replacement, 'timeline');
+  check(hashOf(page) === detailHash(replacement.run, 'timeline', replacement.id),
+    'replacement inherited the previous conversation’s Term choice');
 }
 
 async function desktopSplitNavigation(open) {

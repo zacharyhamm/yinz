@@ -673,8 +673,8 @@ function App({ initialNotice }) {
   }, [toast, logoutProgress]);
   const env = {
     agentTabs,
-    rememberTab(id, tab) {
-      setAgentTabs((tabs) => tabs.get(id) === tab ? tabs : new Map(tabs).set(id, tab));
+    rememberTab(key, tab) {
+      setAgentTabs((tabs) => tabs.get(key) === tab ? tabs : new Map(tabs).set(key, tab));
     },
     push,
     siri,

@@ -14,7 +14,7 @@ import { ToolsReader, dayStart, timelineContext, timelineRows, toolRecords } fro
 import { Component, h } from '../vendor/preact.module.js';
 import { awaitingPrompt, sameTarget, STEERED_TEXT, targetOf, validTarget } from '../submission.js';
 import {
-  CONNECTING_REASON, centerView, controlTarget, detailHash, detailListRow, isPeerDetail, isScopedPeer, sectionHash,
+  CONNECTING_REASON, agentTabKey, centerView, controlTarget, detailHash, detailListRow, isPeerDetail, isScopedPeer, sectionHash,
   splitBlocked, validGroupId,
 } from '../app-route.js';
 import {
@@ -1743,7 +1743,7 @@ export function DetailView({ env, route, implicit, listed, showBack, wide = fals
 
   function setTab(next) {
     // Keep the requested mode even when the current layout falls back from Split.
-    if (route.bind && next !== 'details') env.rememberTab(route.id, next);
+    if (route.bind && next !== 'details') env.rememberTab(agentTabKey(route.id, shown?.ref), next);
     const navigate = implicit ? env.pushHash : env.replaceHash;
     const push = implicit ? { from: actionScope.current.entry, to: undefined } : null;
     tabPush.current = push;
