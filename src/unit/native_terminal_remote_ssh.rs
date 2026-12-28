@@ -2015,8 +2015,11 @@ exec sleep 100000
         let far = Far::new();
         let script = far.upload("echo.sh", ECHO_THEN_SECRET);
         for switched in [false, true] {
-            let screens =
-                [true, false].map(|setting| continuous_run(&far, &script, switched, setting));
+            let screens = [true, false].map(|setting| {
+                (0..3)
+                    .find_map(|_| continuous_run(&far, &script, switched, setting))
+                    .expect("could not establish eight quick Clean samples")
+            });
             assert!(
                 screens[0] == screens[1],
                 "prediction changed the final screen"
@@ -2024,12 +2027,17 @@ exec sleep 100000
         }
     }
 
-    fn continuous_run(far: &Far, script: &str, switched: bool, setting: bool) -> Vec<String> {
+    fn continuous_run(
+        far: &Far,
+        script: &str,
+        switched: bool,
+        setting: bool,
+    ) -> Option<Vec<String>> {
         const WARM: &str = "abcdefgh";
         const LINE: &str = "ijklmnopqrstuvwxyzabcdefghijklmnopqr";
         const CADENCE: Duration = Duration::from_millis(50);
         let name = unique("ynt-continuous");
-        let record = format!("{}/record-{switched}-{setting}", far.root);
+        let record = format!("{}/record-{name}", far.root);
         far.create(&name, "bash", &[script, &record]);
         let _relay = EndRelays(&name);
         let local = Local::new();
@@ -2054,12 +2062,11 @@ exec sleep 100000
                     .pump_until("warm echo", TIMEOUT, |w| w.shows(&prompt))
                     .unwrap();
             }
-            if setting {
-                assert_eq!(
-                    window.prediction_status().0,
-                    WARM.len(),
-                    "need eight quick Clean samples"
-                );
+            // A slow Clean sample invalidates the setup. Start a fresh window so
+            // both settings still have exactly eight warm keys on the measured line.
+            if setting && window.prediction_status().0 != WARM.len() {
+                println!("retrying Clean warm-up after a slow or missing sample");
+                return None;
             }
             link.set(Profile::Rtt150).unwrap();
         }
@@ -2123,7 +2130,7 @@ exec sleep 100000
             "remote input differed"
         );
         trace.report(switched, setting);
-        screen
+        Some(screen)
     }
 
     /// Type the same keys on a slow link with `predictive_echo` on and off. With it, each key after

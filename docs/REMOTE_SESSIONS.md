@@ -308,6 +308,57 @@ If `tc` fails, check the container engine's kernel for `netem`, `tbf`,
 `prio`, `ingress`, `matchall` and `mirred`. Only the remote container
 uses `NET_ADMIN` for its own network namespace.
 
+### Continuous typing over QUIC
+
+From a clean commit with Docker available, run these commands in order.
+
+```sh
+cargo x remote-test --build
+cargo x test -- -p yinz --bin yinz --no-tests fail -E 'test(continuous_typing_metrics)'
+cargo x test -- -p yinz --bin yinz --no-tests fail --run-ignored only --no-capture -E 'test(/^tests::native_terminal_remote_ssh::sequential_ssh::quic_continuous_typing/)'
+```
+
+Each window sends 36 letters at 50 ms intervals to an echoing prompt on
+Rtt150. Keys 1–12 measure startup on a new slow connection or transition
+after a link change. Keys 13–36 measure steady typing. Before the switch,
+both settings send eight extra letters on Clean, waiting for each echo.
+With prediction enabled the predictor must have eight quick samples
+(≤40 ms) before switching that same window. A busy host can invalidate
+this setup, so the probe allows up to three fresh windows to establish it.
+
+The probe records the first matching prefix in the next draw and the
+applied frame after each key and each window turn. A preview must precede
+confirmation, even when a batch accounts for several letters. Misses are
+grouped by the predictor state at keypress. The probe checks QUIC, exact
+remote input and matching final screens. Latency and preview rates are
+observations only.
+
+One Linux Docker run at `cc0482ae8cade61485501f20d4b645194c09a09d`
+gave the following median / nearest-rank p95 delays in milliseconds.
+Loss is random and each row covers a small sample.
+
+| Start | Prediction | Phase | First draw | Confirmed | Previewed | Longest miss | Miss reason |
+|---|---|---|---:|---:|---:|---:|---|
+| Rtt150 | on | startup | 162.15 / 437.69 | 306.66 / 437.69 | 11/12 | 1 | unproven |
+| Rtt150 | on | steady | 0.16 / 0.41 | 156.03 / 158.96 | 24/24 | 0 | — |
+| Rtt150 | off | startup | 322.95 / 453.66 | 322.95 / 453.66 | 0/12 | 12 | inactive |
+| Rtt150 | off | steady | 155.78 / 291.74 | 155.78 / 291.74 | 0/24 | 24 | inactive |
+| Clean | on | transition | 235.57 / 328.34 | 235.57 / 328.34 | 3/12 | 9 | fast-link |
+| Clean | on | steady | 0.17 / 73.38 | 156.49 / 237.44 | 24/24 | 0 | — |
+| Clean | off | transition | 155.78 / 157.09 | 155.78 / 157.09 | 0/12 | 12 | inactive |
+| Clean | off | steady | 155.76 / 253.77 | 155.76 / 253.77 | 0/24 | 24 | inactive |
+
+On startup the predictor waits for proof of echo. Several queued keys can
+then appear together before their own confirmations. After the switch,
+the speed estimator still classified the link as fast for nine consecutive
+misses. Its rolling window retains quick samples until enough slow echoes
+arrive. This explains a transient delay. The simple prompt did not reproduce
+persistent lag with prediction enabled. For sustained lag in #1413, try a
+Codex or Claude composer over a link with realistic jitter and stalls.
+This display-free probe measures what the window would draw. Confirmation
+remained slow here. If both measures are prompt during reported lag,
+measure presentation in a real window.
+
 ### Sleep and wake
 
 Check sleep and network changes on a real client. Compare SSH recovery
