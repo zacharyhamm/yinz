@@ -2788,6 +2788,29 @@ function driverEvidence(task: TaskView): unknown {
   }
 }
 
+Deno.test("the lifecycle skill covers every phase and handoff decision", async () => {
+  const skill = await Deno.readTextFile(
+    new URL(
+      "../../../.agents/skills/issue-lifecycle/SKILL.md",
+      import.meta.url,
+    ),
+  );
+  function entries(header: string) {
+    const table = skill.split(`| ${header} |`)[1]?.split("\n\n")[0];
+    assert(table, `Missing ${header} table`);
+    return table.split("\n").slice(2).flatMap((row) => {
+      const [, keys, action] = row.split("|");
+      assert(action?.trim(), `Missing action for ${keys}`);
+      return Array.from(keys.matchAll(/`([a-z_]+)`/g), (match) => match[1]);
+    }).sort();
+  }
+  equal(entries("Phase"), [...StateSchema.shape.phase.options].sort());
+  equal(
+    entries("Handoff decision"),
+    [...HandoffSchema.shape.decision.options].sort(),
+  );
+});
+
 Deno.test("the Yinz review dimensions guide is available from the repository", async () => {
   const guide = await Deno.readTextFile(
     new URL(

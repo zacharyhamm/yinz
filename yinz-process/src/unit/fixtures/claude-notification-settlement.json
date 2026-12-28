@@ -1,5 +1,5 @@
 {
-  "source": "issue-69-s1-adapter-mapping.md: A1-A13, accepted root row C27, answer ancestry C29/C33/C35; sanitized shape, synthetic IDs",
+  "source": "3eba7daf07c72f90adb2d9da08c20e964d80c856:docs/agent-cli-findings/issue-69-s1-adapter-mapping.md, A1-A13, accepted root row C27, answer ancestry C29/C33/C35; sanitized shape, synthetic IDs",
   "accepted": {
     "type": "user", "isSidechain": false, "sessionId": "conversation", "promptId": "prompt", "uuid": "row",
     "origin": {"kind": "task-notification", "producer": "session-task", "runId": "run"},

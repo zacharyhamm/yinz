@@ -55,9 +55,7 @@ pub const CLAUDE_HOOK_EVENTS: &[&str] = &[
     "ElicitationResult",
     // Explicit input, elicitation, and permission prompt notifications.
     "Notification",
-    // Stop hooks run before the turn ends; transcript confirmation restores idle. It carries
-    // `last_assistant_message`, which nothing buys a summary from any more - a summary is
-    // bought once, on `SessionEnd`. See `docs/AGENT_HOOKS.md`.
+    // Stop fires before the turn ends. Transcript confirmation restores idle.
     "Stop",
     // The turn ended in an API error. Carries the same message field, and is the only
     // thing that says so: without it a failed turn leaves the record on `busy` until the

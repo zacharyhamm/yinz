@@ -21,5 +21,5 @@
     "issue-yinz-85"
   ],
   "source": "Read-only Swamp data query of issue-yinz state, agent-task and recovery historical versions in the canonical control checkout. All queries reported limited:false. Fields projected before export to avoid oversized full-snapshot output. Source references identify exact versions and projection digests; no missing findings or causes inferred.",
-  "pilot": "First 20 distinct issues completed after frozenAt with at least one contractVersion:2 assignment. Not yet observed."
+  "pilot": "First 20 distinct issues completed after frozenAt with at least one contract 2 or 3 assignment."
 }

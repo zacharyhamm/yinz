@@ -1,19 +1,14 @@
-# Plugin SDKs
+# Rust plugin development
 
 ## Rust SDK
 
-For a working pane, open `yinz plugins docs guide` at [Rust clock](PLUGINS.md#rust-clock).
-The installed guide ends with its manifest, Cargo package, main and unit test.
-The clock is a workspace member. Its build writes to the workspace target,
-so stage the executable beside the manifest after every build. The manifest
-uses `exec` and grants `RunCommands` for the probe. For your own binary,
-see [standalone exec](PLUGIN_RUNNERS.md#exec-with-build-example) in
-`yinz plugins docs runners`. External programs run as the server user.
+Build the standalone pane below or try the [workspace clock](PLUGINS.md#rust-clock).
+The CLI bundles the clock files in `yinz plugins docs guide`.
+To read this chapter offline, run `yinz plugins docs sdk | jq -r .content`.
 
 ### Start outside the workspace
 
-Use stable Rust. In a new package with `src/main.rs`, pin the whole Yinz
-checkout so the SDK and its path dependencies agree.
+Use stable Rust. In an empty directory, save this as `Cargo.toml`.
 
 ```toml
 [package]
@@ -25,16 +20,14 @@ edition = "2024"
 yinz-plugin-sdk = { git = "https://github.com/zacharyhamm/yinz", rev = "7aa908c1fa5fc98b49c4f8ace2b27bfba0640511" }
 ```
 
-This revision reports SDK version `0.1.3`. It identifies local source. Confirm your chosen revision is
-published before distributing a Git dependency. Commit the consumer's
-`Cargo.lock` and build with `cargo build --locked` after initial resolution.
-For offline use with a sibling checkout at the same revision replace the
-dependency with `yinz-plugin-sdk = { path = "../yinz/yinz-plugin-sdk" }`.
-Resolve the path lockfile separately with cached dependencies. The matching
-[standalone consumer](../yinz-plugin-sdk/src/unit/consumer) already has one.
-From the Yinz root run
-`cargo build --locked --offline --manifest-path yinz-plugin-sdk/src/unit/consumer/Cargo.toml`.
-See [offline checks](../yinz-plugin-sdk/DEPENDENCIES.md) for optional features.
+This revision reports SDK version `0.1.3`. Verify that your Git server
+publishes the revision before distributing the package. To use a sibling
+checkout instead, replace the dependency with
+`yinz-plugin-sdk = { path = "../yinz/yinz-plugin-sdk" }`.
+Use the matching checkout for APIs newer than the pin.
+
+Save this as `src/main.rs`. The SDK owns stdin and stdout. Use `host.log`
+for diagnostics. Return a complete frame from `render` (empty clears it).
 
 ```rust
 use yinz_plugin_sdk::{Capabilities, Host, Plugin, run};
@@ -51,10 +44,26 @@ impl Plugin for Hello {
 fn main() -> Result<(), yinz_plugin_sdk::Error> { run(Hello) }
 ```
 
-Pair this with the standalone manifest, changing the binary name in both
-command and build to `hello-yinz`, removing the mode arguments and omitting
-permissions. Keep `pane`. The SDK owns stdin and stdout. Use `host.log` for
-diagnostics and return a complete frame from `render` (empty clears it).
+Save `plugin.kdl` beside `Cargo.toml`.
+
+```kdl
+runner "exec"
+command "./target/release/hello-yinz"
+pane
+```
+
+From that directory in Yinz, build, check and open the pane.
+
+```sh
+cargo build --release &&
+    yinz plugins check ./plugin.kdl &&
+    yinz action launch-or-focus-plugin "file:$PWD/plugin.kdl"
+```
+
+Expect `Hello, client` and the client ID. This runner omits discovery,
+so skip `--handshake`. Commit `Cargo.lock` and rebuild with `--locked`.
+After a successful build, run `yinz plugins reload ./plugin.kdl`.
+See [offline builds](../yinz-plugin-sdk/DEPENDENCIES.md) in the repository.
 
 ### Hooks and calls
 
@@ -102,27 +111,21 @@ with a submit closure, or a `Page::Text` inside `Outcome::View`. Form actions
 and submissions receive `request.values`. Return `Outcome::Complete` for a
 notification with an optional page.
 
-The pinned SDK (0.1.3) has no `Outcome::Return`, `Reply::Return` or
-`Column::explains`. With that pin, use `Outcome::Complete` after a form
-and specify only `header`, `width` and `max_lines` for each column.
+The pinned SDK (0.1.3) supports `Outcome::Complete` and columns with
+`header`, `width` and `max_lines`. This checkout also supports the following.
 
-With the SDK and host in this checkout, return `Outcome::Return` to go back to an open
-page after a form. Set `to` to the `view` of that page's `request.scope()`. The pages above
-it close, and it refreshes with its search and selection kept. Add a `notification`, or
-a `view` to open on top of it. A source can answer a new query from rows that it read
-earlier, but must read again when it gets the same query again. After `Outcome::Return`
-the palette asks twice for a new query and shows only the second answer.
+- `Outcome::Return` closes pages above `to` (an open page's
+  `request.scope().view`) and refreshes it with search and selection intact.
+  Optionally set `notification` or open a `view` on top. For a new query
+  after Return, the palette asks twice and displays the second answer.
+  Refresh cached rows when the same query repeats.
+- Set `explains` on the last `Column` to move the highlighted row's description
+  below a narrow table. Tables with rows omit empty columns.
 
-With this checkout, set `explains` on the last `Column` of a table if it describes the rows. A narrow palette then
-leaves that column out and shows the highlighted row's text below the rows. Every table with rows
-leaves out the columns that have no text in any of them.
-
-A callback that returns `Err` shows the error in the palette and keeps the
-view open. If the error of a form starts with the label of a field, typing goes on in that
-field. Return `Error::Message(text)` for wording meant for the user. The
-other variants add a prefix such as `SDK:` or `host:`. Use
-`map_err(Error::into_user)` to show refusals and host errors as written. The SDK
-removes terminal controls and limits every error to 2,048 characters.
+`Err` keeps the view open. Start a form error with a field label to focus
+that field. Use `Error::Message(text)` for user-facing text or
+`map_err(Error::into_user)` to strip SDK and host prefixes. The SDK removes
+terminal controls and caps errors at 2,048 characters.
 
 Move the request into a command, sleep or other deferred callback and
 return `Outcome::Pending(task_id)` with its fresh ID. In the callback call
@@ -143,38 +146,32 @@ revokes all work for that attachment. Keep the registration token to call
 local providers and work. A skipped lifecycle delivery discards matching
 state without running guest cleanup hooks.
 
-Managed forms add **Browse…** for file and directory fields. In a form with other fields to type
-in, the button names its field, as in **Browse… (Folder)**. Grant
-`MessageAndLaunchOtherPlugins` for the picker. The SDK preserves drafts,
-including on cancellation, and shows picker errors as the host wrote them.
-See the managed example in the crate docs.
+Grant `MessageAndLaunchOtherPlugins` for **Browse…** on managed file and
+directory fields. The SDK preserves drafts on cancellation and passes
+through picker errors. See the managed example in the crate docs.
+
 In tests, script the host commands with `testing::Harness::expect` and use
 `register_provider`, `discover`, `execute`, `choose` and `submit`. The last
 two take the index of a recorded reply in `commands()`.
 
 #### Raw providers
 
-Call `host.palette_register(id, title, registration, static_actions)` with
-your own registration token. Use `host.palette_unregister(registration)`
-to withdraw the provider while the plugin is live. By `unload`, the host
-rejects palette commands and handles provider removal itself.
-Raw providers manage their own callback handles and process release messages.
-The raw `Plugin::palette` hook still receives bare JSON. Call
-`palette::decode(message, host)` once per delivery. On malformed input it
-logs one diagnostic and returns `None`. Return from the hook in that case.
+Register with `host.palette_register(id, title, registration, static_actions)`.
+Manage handles and release messages yourself. Call
+`host.palette_unregister(registration)` to withdraw before unload. During
+unload the host rejects palette commands and removes providers itself.
 
-Answer `Discover` and `Execute` with `host.palette_reply(scope, Ok(reply))` or
-`host.palette_reply(scope, Err(reason))` using the delivered scope.
-Only a pending `Execute` supports `host.palette_suspend(scope, suspended)`
-and `host.palette_close(scope)`. During discovery these calls can succeed
-without affecting the palette. In this checkout, `Reply::Return { to, notification, view }` closes the
-pages above the open view `to` and refreshes it. To close early, call `host.palette_close(scope.clone())`.
-When work finishes, send the final reply with the original scope. The host
-uses it for completion or failure feedback and ignores any returned view.
+In `Plugin::palette` decode each JSON delivery once with
+`palette::decode(message, host)`. Return on `None` (already logged).
+Answer `Discover` and `Execute` with `host.palette_reply(scope, Ok(reply))`
+or `host.palette_reply(scope, Err(reason))`. In this checkout,
+`Reply::Return { to, notification, view }` works like `Outcome::Return`.
 
-All five calls return `Result<(), Error>`. Success acknowledges receipt.
-The host validates replies and can release invalid views' handles. Report
-failures once without resending.
+Only pending `Execute` supports `host.palette_suspend(scope, suspended)`
+or `host.palette_close(scope.clone())`. After closing early, reply on the
+original scope for completion feedback. The host ignores any returned view.
+All five calls acknowledge receipt with `Result<(), Error>`. The host may
+still release invalid handles. Report failures once without resending.
 
 Pass an ID, label and `palette::Input` settings to `text`, `directory`,
 `multiline`, `number`, `file` or `key`. Even an empty help or error string
@@ -219,32 +216,21 @@ delay cleanup. Interruption can cut cleanup short.
 
 #### When cleanup runs
 
-`Event::BeforeClose` (if subscribed) and then `unload` run once when the plugin is
-unloaded or reloaded, and when the client of an instance detaches. Save state
-there. The hooks act for the client that owned the instance. After a detach that
-client gets no events or frames. A plugin with `shared true` has one instance for
-the session, which a detach does not end.
-
-A call that is running when the cleanup is due may take three more seconds. After
-a detach `BeforeClose` has three seconds as well. `unload`, with everything it
-awaits, has two. A call that takes longer is interrupted, and the remaining hooks
-are skipped. Workers stop after the hooks, so the parent can still save through
-them. A worker's running call is then interrupted at once.
-
-Neither hook runs after a crash or a failed load, and neither is guaranteed once
-the session's shutdown deadline has passed. Plugins share threads. One that loops
-when its client detaches delays the loads and events of the other plugins on its
-thread until it is interrupted, also for a client that attaches meanwhile. The
-session itself does not wait.
+On reload, unload or detach, save state in `Event::BeforeClose` (if
+subscribed) or `unload`. They run once in that order. Shared instances
+survive detach. An active call gets three more seconds, as does
+`BeforeClose` on detach. `unload` gets two seconds including awaited
+work. Workers stay available through cleanup. Crashes, failed loads,
+timeouts or shutdown can skip hooks.
 
 #### Newer hosts
 
-A host can be newer than the SDK in the plugin. An SDK that has this section reads
-an action it does not know as `Action::NoOp` and keeps the rest of the event. An
-event that it cannot read is skipped without a call to `update`, and logged once
-for each event name. A malformed call still ends the plugin. For an older SDK the
-host itself sends `NoOp` for the actions that the SDK does not know. See
-`"NoOp"` in `yinz plugins docs protocol`.
+The current SDK substitutes `Action::NoOp` for unknown actions, preserving
+the rest of the event. It skips unreadable events and logs once per event
+name. Malformed calls still terminate the plugin. For older SDK versions,
+the host substitutes `NoOp` itself.
+
+#### Timers
 
 Use `host.sleep_with_result` when an accepted wait needs a terminal outcome
 for a later host timer refusal. A `WaitSetupError` returns immediately without
@@ -255,34 +241,79 @@ at or before the deadline keeps the wait pending after a recoverable refusal.
 Canceling the handle revokes either queued outcome.
 Transport failure still ends the exchange.
 
-Register inert factories in `Plugin::register_workers` before Ready, e.g.
-`workers.register("echo", || Echo)` for an `Echo` implementing `Worker`.
-Match the manifest roster exactly. A nonempty roster enables `workers`, `describe` and `describe-names`.
-Without workers the SDK omits discovery, so use static checks and a live
-launch for the clock. An optional `--handshake` probe requires `describe`. Override `Plugin::pane` for conditional panes. Each child owns
-persistent state in a separate process without load or unload. In
-`Worker::message` return `Job::Complete` or `Job::Pending(id)` with a fresh
-task. Only that task holds the serial queue until completion or cancellation.
-A rejected job logs on this turn and later jobs can run. Subscribe in the
-parent to `CustomMessage` to receive posts back.
+#### Named workers
+
+Register factories in `Plugin::register_workers` before Ready, for example
+`workers.register("echo", || Echo)`. Match the manifest names. A nonempty
+roster enables `workers`, `describe` and `describe-names` in each process.
+`Plugin::pane` defaults to the render capability. Override it for a
+conditional pane. Without workers the SDK omits discovery, so skip
+`--handshake` and use a static check and live launch.
+
+Subscribe to `CustomMessage` before calling `Host::post_worker`. Reply with
+`Host::post_plugin` under the job's actor. Return `Job::Complete` or bind
+one fresh task with `Job::Pending(id)`. The next job waits for that task
+to finish or be revoked. Independent waits can outlive the job.
+`Worker::event` runs before matched callbacks, which retain their original
+actors. Hook and callback errors are logged in the same turn. See the
+[compiled example](../yinz-plugin-sdk/src/lib.rs) and
+[worker lifecycle](PLUGIN_RUNNERS.md#worker-role-operations).
 
 ### Frames and helper equivalents
 
-Add `features = ["ui"]` to the dependency for `yinz_plugin_sdk::ui`
-(`Text` and `serialize_text_with_coordinates` in the clock). Use
-`features = ["markdown"]` for `ui::markdown` and UI together. Both default
-off. For deferred output override `render_frame`, return `Frame::Ready`
-for a fallback or bind a fresh task with `Frame::Pending` and call
-`finish_frame` in its callback. Until completion the host sees a published
-fallback for that attachment and size or `Unchanged`. Resize supersedes
-pending work except an open picker. Save its selection for a fresh render.
+Enable the [`ui` feature](../yinz-plugin-sdk/DEPENDENCIES.md) for
+[widgets](../yinz-plugin-sdk/src/ui.rs) or `markdown` for widgets and
+CommonMark. Both default off. `render` receives rows then columns.
+A viewport takes columns then rows. Shared viewers can have different
+[pane sizes](PLUGINS.md#default-text-size). Cache layouts and hit regions
+by full actor and clear them in `retire_client`. `GetCellPixelSize` reports
+the client's frame cell even in a scaled pane.
 
-`render` receives the size of the pane for `host.actor()`. Viewers of a shared plugin
-can have different sizes, because a window can show the pane with
-[smaller or larger text](PLUGINS.md#default-text-size). Key layout caches by actor, as the
-tab bar does with its hit regions, and drop them in `retire_client`.
-`GetCellPixelSize` reports the cell of the client's frame, not the pane's scaled
-cell.
+- Use `serialize_text`, `serialize_table`, `serialize_ribbon`,
+  `serialize_nested_list` or their `_with_coordinates` variants. Buttons
+  and labels have `serialize` methods.
+- Draw forms with `Form::render_buffer_in_viewport` and dialogs with
+  `Dialog::render_buffer`. Call `ui::finish_frame(host, buffer)` once on the
+  final buffer. It keeps the cursor for `None` or sends `ShowCursor` with
+  `null` for `Some(None)` and `[x, y]` for `Some(Some((x, y)))`. Handle
+  errors without retrying.
+- Use `ui::markdown::render` or cache `parse` results and `wrap` on resize.
+  Apply `style_text` to visible lines before serialization. For plain text
+  use `ui::text::sanitize` and `wrap`. Width and truncation respect graphemes.
+- For each image send `png_transmit_sequence` then `place_image_sequence`
+  once per client, including after reconnect. Include `image_row` on every
+  render for each row, with a cursor move for explicit placement.
+
+#### Widget input
+
+Keep the form or dialog in plugin state. Subscribe to `EventType::Key`
+and `EventType::Mouse` in `load`. Forward the full gesture, including
+holds, release, hover and wheel events, to `form_event` or `dialog_event`.
+Use `FormEvent::should_render()` to redraw. Rendering records hit regions.
+Give `Select` and `Combo` at least two rows for a visible choice.
+
+Redraw when `set_options` or `set_suggestions` changes a list. Until then,
+clicks on old choices are ignored and Enter requests redraw with
+`FocusMoved`. Press Enter again to confirm or Esc to dismiss.
+
+For an editor, pass `input_event` the prompt and one-row `Rect` used to
+draw its `viewport`. A missed click returns `InputAction::NoAction`.
+Moving the caret by click starts a new undo group.
+
+#### Deferred frames
+
+Override `Plugin::render_frame`. Return `Frame::Ready` for a fallback or
+bind a fresh task with `Frame::Pending` and call `Host::finish_frame` in
+its callback. The SDK returns a same-call completion immediately. Later
+completion requests redraw. Independent callbacks can request another
+redraw in the same call. Until completion the host sees the published
+fallback for that attachment and size or `Unchanged`.
+
+Resize cancels size-bound work but keeps fallbacks. An open picker
+retains its original actor and callback. After a resize the SDK runs
+that callback once, discards its frame text and requests a new render.
+Save the selection in plugin state. To draw status while browsing,
+start the picker on user input independently of the frame.
 
 ### Guard a pane against closing
 
@@ -296,70 +327,38 @@ h.command(C::SetPaneCloseGuard {
 })?;
 ```
 
-A later call replaces the reason. `None` or a blank reason withdraws the
-guard. Control characters and line breaks are removed. A pane that is not in
-the session is ignored, so set the guard after `PaneUpdate` shows the pane.
+Update the reason or pass `None` or blank text to withdraw. Yinz strips
+line breaks and controls. Set the guard after `PaneUpdate` shows the pane.
+The host ignores missing panes. A stale guard can block a close and a
+late guard can miss one.
 
-A refused request closes nothing. The pane's frame shows the reason and the
-plugin, such as `Agent is still working (plugin_7)`, and a CLI request fails
-with the same text. When no title is visible for the pane, such as in no-UI
-fullscreen, with `pane_frame_style "none"` or in a tab that no client is viewing,
-a corner notification shows the text instead. Closing a tab group also shows the
-notification when the client that asked is viewing another tab, even if a
-different client sees the title. If several plugins guard a pane, each must
-withdraw. The message names the one with the lowest ID.
+A refusal shows the lowest guarding plugin ID and its reason. Every guard
+must clear before close. A CLI close fails. Plugin close commands can
+reply `null` even on refusal. Subscribe to `PaneClosed` for confirmation.
+In-place replacement and layout overrides can also trigger it. Hidden or
+retained panes stay open, except hidden tabs of a discarded pane unless
+the layout retains their kind.
 
-A guard covers these requests, including one from the guarding plugin itself:
+Guards block key, CLI, web, agent and plugin closes, including indirect
+closes through a sibling or editor. A hidden guarded terminal blocks
+closing its tab or group. Exceptions include loading tabs, held panes,
+process exit, signals, session shutdown, layout overrides, replacement,
+transfer and `--max-panes` eviction.
 
-- the close-pane key and CLI closes by pane ID or pane ref
-- closing an agent from the web app or through agent control
-- `CloseTerminalPane`, `ClosePluginPane` and `CloseMultiplePanes`
-- closing pane tabs
-- closing another pane that would take the guarded one with it, such as a
-  multipane sibling or the scrollback editor over it
-- closing the pane's tab or tab group. Any guarded terminal in the tab counts,
-  including a hidden one. A refused group keeps every tab
+A plugin's `CloseSelf` still unloads it. In a multipane its guarded neighbor
+stays open. A plugin standing in for a guarded pane restores that pane.
 
-`CloseTerminalPane` and the other close commands reply `null` even when
-refused. Subscribe to `PaneClosed` to learn that a pane has closed. The event arrives
-once per pane. It also covers a pane that an in-place replacement closes and a pane
-that a layout override leaves out. Panes that the override retains, and hidden
-panes, stay open and send no event. The exception is the hidden pane tabs of a pane
-that the override closes: they close too, unless the override retains their kind.
-
-A guard does not cover:
-
-- closing a tab that is still loading
-- quitting or killing the session
-- a layout override, replacing the pane in place, or moving it to another session
-- the `--max-panes` limit, which closes older panes to make room
-- signals, the process exiting, and a held pane, which runs no process
-
-`CloseSelf` from a plugin beside a guarded pane in a multipane shows the
-refusal, but the plugin is still unloaded and leaves. The guarded pane stays.
-`CloseSelf` from a plugin that stands in for a guarded pane restores that pane
-and is not refused.
-
-The guard follows the last state your plugin sent. A close that the host
-handles before the guard arrives succeeds, and an outdated guard refuses until
-you withdraw it. Update it from the events that change your answer.
-
-Guards end with the plugin instance: on reload, crash or unload. An instance
-that belongs to one client ends when that client disconnects. Use one shared
-background plugin so guards do not depend on who is attached.
+Reload, crash or unload removes guards. Use a shared background plugin
+to keep them across client disconnects.
 
 ### Key layers
 
-`SetInputLayer` gives your plugin its own key bindings for one client, without
-touching the user's configuration. It needs both `InterceptInput` and
-`RunActionsAsUser`. It acts for the client in `host.actor()`, so call it once for
-each client that should have the layer.
+`SetInputLayer` needs `InterceptInput` and `RunActionsAsUser`. It binds
+keys for `host.actor()` without changing user settings. Each binding maps
+a key sequence to actions. An empty action list consumes the sequence.
 
-An `InputLayer` holds `bindings` and `swallow_unmatched`, which is false when
-omitted. Each binding has `keys` and `actions`. `keys` holds one or more keys,
-pressed in order. Empty `actions` make the binding do nothing. This plugin switches
-between two layers when it receives a pipe message named `command` or `insert`. In
-the `command` layer, Ctrl+x and then b returns to the last focused pane:
+This plugin switches layers on a `command` or `insert` pipe. In command
+mode, press Ctrl+x then b to return to the last focused pane.
 
 ```rust
 use yinz_plugin_sdk::{json, Capabilities, Error, Host, Json, PipeMessage, Plugin};
@@ -403,83 +402,42 @@ impl Plugin for Modal {
 }
 ```
 
-Get the plugin's own ID from `get_plugin_ids`. A `KeybindPipe` with that
-`plugin_id` reaches this instance, whatever its URL or configuration.
+Use `get_plugin_ids` to address `KeybindPipe` to this instance. The server
+waits up to one second for the handler before reading the next key.
 
-A key resolves in this order:
+**Resolution.** Layers apply in Normal mode only. Nested sessions, pasted
+text and input method commits bypass them. Configured bindings, including
+empty ones, win on the first key. Menus, the palette, interceptors and a
+focused overlay, floating plugin or in-place replacement take precedence
+over layers. A normal tiled plugin receives only keys that pass through.
+With `default_mode "locked"`, layers apply after unlock and plugins cannot
+intercept unbound keys there.
 
-1. An open menu or the command palette takes it.
-2. The user's Normal-mode bindings apply, including ones the user left empty. In the
-   middle of a key sequence this step is skipped.
-3. A plugin that called `InterceptKeyPresses` for this client gets the key as
-   `InterceptedKeyPress`, and no layer sees it. `yinz:multiple-select` does this
-   while it is open. For these keys it also comes before an open menu, as it does
-   without layers. With `default_mode "locked"` this step does not apply after the
-   user unlocks into Normal mode: plugins cannot intercept unbound keys there, and
-   layers get them.
-4. A focused overlay pane or floating plugin pane gets the key as it does without
-   layers, and no layer sees it. So does a focused plugin pane that hides the pane it
-   was opened in place of, tiled or not. Dialogs and pickers such as the quit
-   confirmation, the file finder and the configuration open in such panes, and so does
-   the `yinz:agent-exit` prompt over an exited agent, so the keys they show keep
-   working. Any other focused tiled plugin pane does not come first: it receives no
-   key that a layer binds or swallows.
-5. Layers are searched from newest to oldest. The first match runs. Below a layer
-   with `swallow_unmatched`, no older layer is searched and an unmatched key is
-   dropped. In the middle of a sequence, an unmatched key is always dropped.
-6. The key does what it does without layers, usually reaching the terminal.
+Search layers newest first. The first match wins. A layer with
+`swallow_unmatched` also blocks older layers and drops unmatched keys.
+Otherwise unhandled keys follow normal routing. On legacy keyboards
+Ctrl+J may arrive as Enter unless the user bound Ctrl+J.
 
-A binding with several keys is a sequence:
+**Sequences.** A prefix consumes the key and waits indefinitely. An
+unmatched continuation is dropped and cancels the sequence. Continuations
+bypass user bindings. Menus, the palette and interceptors leave pending
+sequences intact. A focused dialog, nested session, mode change or removal
+of the last layer cancels them. Each step uses the current layers. Several
+plugins can share a prefix unless a newer layer binds it outright or
+swallows unmatched keys.
 
-- The keys before the last are consumed. They never reach the terminal, even if the
-  sequence is not finished.
-- A key that does not continue any sequence is dropped and cancels the sequence. It
-  is not looked up on its own, and the key after it is handled normally.
-- There is no timeout. Yinz waits for the next key as long as it takes.
-- A user binding wins only for the first key. After a prefix, the next key belongs to
-  the sequence even if the user has bound it, so Ctrl+x and then Ctrl+s works
-  although the user has bound Ctrl+s.
-- Bindings and plugins can share a prefix. If one plugin binds Ctrl+x a and another
-  binds Ctrl+x b, both work. For the same sequence the newest layer wins. A newer
-  layer that binds Ctrl+x alone, or a newer one with `swallow_unmatched`, hides the
-  older layer's Ctrl+x sequences.
-- A key that a menu, the palette or an intercepting plugin takes does not affect the
-  sequence. Interception does not get keys the user has bound, so in the middle of a
-  sequence such a key still goes to the sequence.
-- A key handled by a focused dialog, a nested session or a mode other than Normal
-  cancels the sequence. So does removing the client's last layer. If a layer changes
-  during a sequence, the next key is compared with the layers there are then.
+Provide an exit from a swallowing layer. With default bindings Ctrl+g
+switches to Locked mode. During a sequence it may take a second press.
 
-Each plugin instance has one layer per client. Setting it again replaces it and
-keeps its position. `None` (`null`) removes it, and removing a missing layer
-succeeds.
+**Lifetime.** Each instance and its workers share one layer per client.
+Replacing it preserves its priority. Setting `null` removes it, even if
+already absent. The layer ends on disconnect, reload, unload or crash.
+After a restart, install it again.
 
-Layers apply only in Normal mode. With `default_mode "locked"` they work only
-after the user unlocks into Normal mode. In the default configuration Ctrl+g is
-bound in Normal mode, so it wins over any layer and switches to Locked mode, where
-keys reach the terminal again. In the middle of a sequence Ctrl+g only cancels the
-sequence, so it takes a second press to leave a swallowing layer. That way out
-depends on the user's binding. If the user removed it, bind a key that removes a
-swallowing layer.
-
-Keys sent to a nested session, pasted text and text committed by an input method
-bypass layers. On a legacy keyboard Ctrl+J and Enter can be the same byte. A layer
-sees that byte as Enter, unless the user bound Ctrl+J in Normal mode, even to
-nothing.
-
-The whole command is refused, and nothing changes, if a binding has no key, if two
-bindings have the same keys (`A` and `Shift a` are the same key), if all the keys of
-one binding start another, such as `g` and `g g`, if a permission is missing, or if
-the client is no longer attached. A timeout error leaves the outcome unknown.
-
-The reply is `null` and arrives once the change applies. The server waits up to one
-second for a `KeybindPipe` handler before it reads the next key. A layer set inside
-the handler therefore applies to the next key, unless the handler takes longer.
-
-A layer ends when its plugin instance reloads, crashes or unloads, and when its
-client disconnects. If the plugin's process dies while idle, the host notices and
-removes the layer, usually within about 250 ms. Layers are not saved, so set them
-again after a restart. A worker shares its parent's layer.
+Yinz refuses the whole change for missing permissions, a detached client,
+an empty key sequence, duplicate bindings (including `A` and `Shift a`),
+or a sequence that is another's prefix in the same layer. A null reply
+confirms application. A timeout leaves the outcome unknown.
 
 ### Porting Scheme plugins
 
@@ -504,27 +462,17 @@ before launching it. See the [clock staging steps](PLUGINS.md#rust-clock).
 
 ### Test without a session
 
-Use `cargo test` in a standalone package. This test needs no installed
-runner, terminal or Yinz server.
-
-The pinned SDK and this checkout both require `test-support` to import
-`testing::Harness` in a consumer test. Add the same SDK source to
-`[dev-dependencies]` and enable that feature.
+In a standalone package, enable `test-support` on the same SDK dependency
+for `testing::Harness`. Use the following in `Cargo.toml` for the Git pin.
 
 ```toml
 [dev-dependencies]
 yinz-plugin-sdk = { git = "https://github.com/zacharyhamm/yinz", rev = "7aa908c1fa5fc98b49c4f8ace2b27bfba0640511", features = ["test-support"] }
 ```
 
-For a local dependency, replace `git` and `rev` with the same `path` as
-your normal dependency and keep `features = ["test-support"]`.
-
-For the form example in the `yinz_plugin_sdk::ui` rustdoc, enable `ui` on
-the normal SDK dependency and `test-support` on the SDK dev-dependency.
-Copy the rendered example into a `#[test]` function that returns
-`Result<(), yinz_plugin_sdk::Error>` and ends with `Ok(())`. The SDK's
-doctest hides its own feature guard so the copied assertions run with
-the dependency features alone.
+For a checkout, replace `git` and `rev` with the same `path` as the normal
+dependency. Keep `test-support`. Add the test below to `src/main.rs` and
+run `cargo test`. No runner or Yinz session is needed.
 
 ```rust
 #[test]
@@ -558,9 +506,9 @@ See [plugin tests](PLUGIN_TESTING.md) for session coverage.
 
 ## Adding a section
 
-A loaded plugin can add a page at `#/s/lab` to the builtin web app, with its
-own files and authenticated requests. Agents stays first. The app must be the
-default `yinz:web`. Declare a v1 manifest with `RunCommands`:
+Use the SDK from this checkout. The introductory Git pin lacks
+`yinz_plugin_sdk::web`. This example adds `#/s/lab` to the builtin
+`yinz:web` app. Put the built `lab` executable alongside this `plugin.kdl`.
 
 ```kdl
 name "lab"
@@ -570,8 +518,7 @@ command "./lab"
 permissions "RunCommands"
 ```
 
-Load it once for the session. A section needs `shared true`, so that it stays
-when a terminal detaches:
+Load one shared instance in `config.kdl` so the section survives detach.
 
 ```kdl
 load_plugins {
@@ -579,7 +526,7 @@ load_plugins {
 }
 ```
 
-Register the section in `load` and answer its requests in `web`:
+In `src/main.rs`, register in `load` and answer requests in `web`.
 
 ```rust
 use std::collections::BTreeMap;
@@ -615,10 +562,11 @@ impl Plugin for Lab {
         }
     }
 }
+fn main() -> Result<(), yinz_plugin_sdk::Error> { yinz_plugin_sdk::run(Lab) }
 ```
 
-Create `web/main.js` in the plugin's directory. The app calls its `mount`
-export when the user opens the section:
+Create `web/main.js` beside the manifest. The app calls `mount` when
+the user opens the section.
 
 ```js
 export function mount(element, ctx) {
@@ -628,43 +576,27 @@ export function mount(element, ctx) {
 }
 ```
 
-The ID decides both addresses:
+- **`/static/plugins/lab/` is public.** Keep secrets out of `directory`.
+  Yinz reads files at registration under the [asset limits](PLUGIN_PROTOCOL.md#authenticated-http-transport).
+  Register again or reload to publish changes.
+- `/api/plugins/lab` and its subpaths require sign-in. `request.section()`
+  returns the ID and decoded segments. To reply later, keep `request.id`
+  and call `respond_web` before `deadline_ms`.
 
-- `/static/plugins/lab/` serves the files in `directory`. **They are public**,
-  even to a browser that is not signed in. Never put secrets in them. The host
-  reads them when you register, with the limits of
-  [`HttpAssets`](PLUGIN_PROTOCOL.md#authenticated-http-transport). Register
-  again, or reload the plugin, to publish changed files.
-- `/api/plugins/lab` and every path below it reach your `web` callback.
-  The host checks the browser's sign-in first. `request.section()` returns the
-  ID and the decoded segments after it. You can answer later: keep `request.id`
-  and call `respond_web` from another callback before `deadline_ms`.
+The app allows eight sections total. IDs start with a letter and use
+1–32 lowercase letters, digits or hyphens. Labels allow 1–32 characters,
+no controls and no blank labels. The module must be a `.js` file inside
+`directory` with a URL of at most 256 characters. Refresh open browsers
+to see changes.
 
-Registering the same ID again replaces your section. A failed registration
-returns an error and changes nothing. The rules are:
+The first plugin to claim an ID can replace its section. A failed
+registration changes nothing. Reload withdraws files and answers pending
+requests with `503`. The ID stays reserved with `503` and `Retry-After: 5`
+until re-registered in `load`. Completing load frees unused IDs. Crashes
+and failed reloads keep them until reload or stop.
 
-- The ID is 1 to 32 lowercase letters, digits and hyphens, and starts with a
-  letter. The label is 1 to 32 characters, not blank and without control
-  characters. The module is a `.js` file inside `directory`, and its whole URL
-  has at most 256 characters.
-- The first plugin to register an ID keeps it. Another plugin gets an error for
-  that ID, and its other sections still work.
-- The app has room for eight sections from all plugins together.
-
-Pages list a change within about a second. A browser that is already open shows
-it after a page reload.
-
-A reload withdraws the section's files and answers its open requests with `503`.
-The ID stays yours: requests get `503` with `Retry-After: 5` until the new
-instance registers it in `load`. A crash or a failed reload also keeps the ID,
-until you reload or stop the plugin. Meanwhile the app still lists the section
-with its last label, and its page says that it cannot be shown. IDs that the
-new instance does not register are free when its load finishes. Stopping the
-plugin frees all its IDs.
-
-If the session has no web app, or uses a custom one, a valid registration
-succeeds and has no effect. An older Yinz refuses the command, so log the error
-and continue.
+Without the builtin app, valid registrations succeed silently. Older
+hosts can refuse the command. Log the error and continue.
 
 ### Sections in a custom app
 

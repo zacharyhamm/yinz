@@ -1,57 +1,23 @@
 ---
-name: "\U0001F41B Bug Report"
-about: If something isn't working as expected.
-title: ''
+name: Bug report
+about: Report a crash, rendering problem or unexpected behavior
 labels: ["suspected bug"]
-assignees: ''
-
 ---
 
-<!-- Please choose the relevant section, follow the instructions and delete the other sections:
+## What happened?
 
-1. Graphical issue inside a terminal pane (eg. something does not look as it should or as it looks outside of Yinz)
-2. Issues with the Yinz UI / behavior / crash
+<!-- Include the expected result, actual result and any error or stack trace. -->
 
-** Please note: comparisons of desired behavior to tmux are usually not relevant. tmux and Yinz are two extremely different programs that do things very differently. Yinz is not, nor does it try to be, a tmux clone. Please try to refrain from such comparisons. **
--->
+## Steps to reproduce
 
-# 1. Graphical issue inside a terminal pane (eg. something does not look as it should)
+<!-- Include the smallest relevant config or layout and the command you ran. -->
 
-1. Delete the contents of `/tmp/yinz-1000/yinz-log`, ie with `cd /tmp/yinz-1000/` and `rm -fr yinz-log/` (`/tmp/` is `$TMPDIR/` on OSX)
-2. Run `yinz --debug`
-3. Run `stty size`, copy the result and attach it in the bug report
-4. Recreate your issue.
-5. Quit Yinz immediately with ctrl-q (your bug should ideally still be visible on screen)
+## Environment
 
-Please attach the files that were created in `/tmp/yinz-1000/yinz-log/` to the extent you are comfortable with.
+- Yinz version (`yinz --version`)
+- OS and terminal (or native window)
+- For display issues, pane size (`stty size`) and a screenshot if useful
 
-**Basic information**
-
-`yinz --version`:
-
-`stty size`:
-
-`uname -av`:
-
-## Further information
-Reproduction steps, noticeable behavior, related issues, etc
-
-# 2. Issues with the Yinz UI / behavior / crash
-<!-- Please find a minimal reproduction. 
-
-If you have a complex setup that causes an issue, try to troubleshoot and narrow the problem down to as minimal a reproduction as possible. Remove as many parts of the equation as you can. 
-
-If you are unsure what to do, you are welcome to ask for help in the issue itself. We will be happy to try and assist or suggest directions, but please note that the responsibility to troubleshoot the issue and find the problem is ultimately on your shoulders. For the removal of doubt: a Yinz stack-trace is enough of a reproduction (although further details will always be appreciated).
-
-You're the expert on your system and we believe you are in the best position to troubleshoot it. Thank you for understanding.
-
-Example of a good issue report: "The `default_tab_template` layout node does not work when resurrecting sessions".
-
-Example of an issue report that needs work before being submitted: "Yinz randomly crashes without an error when I use it with the attached script".
--->
-
-## Issue description
-
-## Minimal reproduction
-
-## Other relevant information
+<!-- Optional logs live under ${TMPDIR:-/tmp}/yinz-<UID>/yinz-log/.
+     --debug captures raw pane output. Check for secrets and private content
+     before sharing a short excerpt. -->

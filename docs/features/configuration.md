@@ -4,31 +4,21 @@
 
 ## Find an action
 
-Press `Ctrl+Alt+p` or press `Ctrl+o`, then `l`. Type a few words, choose
-a result with the arrows and press `Enter`. Press `Esc` to go back.
+Open the palette with `Ctrl+Alt+p` or `Ctrl+o`, `l`. Type a few words,
+move with the arrows and press `Enter` to choose or `Esc` to go back.
+Most lists also accept `Ctrl+n` and `Ctrl+p`. Use `Alt+PageUp` and
+`Alt+PageDown` to scroll long descriptions.
 
-| Search for | What you can do |
-| --- | --- |
-| `split right`, `new pane` | Split immediately or open **New pane…** to choose options. |
-| `find pane`, `find tab`, `switch session` | [Jump to work by name](sessions.md#switch-sessions-or-find-a-pane). |
-| `warp tab`, `warp pane` | [Bring running work into this session](sessions.md#move-running-work). |
-| `project`, `spawn`, `archived agents` | Create a project, launch an agent or revisit a run. |
-| `layouts`, `plugins` | Browse layouts and manage plugins. |
-| `theme`, `configuration` | Preview colors, change a setting or edit a shortcut. |
-| `notifications`, `update` | Read past notifications or check an update. |
-
-In most lists, `Ctrl+n` and `Ctrl+p` also move down and up.
-`Alt+PageUp` and `Alt+PageDown` scroll long descriptions.
-
-Actions depend on what's available. For example, tab group actions
-appear when groups are enabled. The configuration, layout, plugin and
-session pages come from [background plugins](plugins.md#explore-the-builtins).
+Try `find pane` to [jump to work](sessions.md#switch-sessions-or-find-a-pane),
+`warp tab` to [move it here](sessions.md#move-running-work) or `theme` to
+preview colors. Some actions depend on enabled features or
+[background plugins](plugins.md#explore-the-builtins).
 
 ## Keyboard modes and shortcuts
 
-A **mode** changes what the next keys do. For example, `Ctrl+p` enters
-Pane mode and `r` splits right. The status bar shows the current mode's
-shortcuts. Press `Esc` to return to Normal mode in most cases.
+The status bar shows the current mode's shortcuts. Press the prefix,
+release it and press the next key. For example, `Ctrl+p`, `r` splits right.
+In most modes `Esc` returns to Normal.
 
 | Prefix | Mode | Common uses |
 | --- | --- | --- |
@@ -81,11 +71,9 @@ a way to unlock and detach.
 
 ## Change settings while you work
 
-Open **Configuration…** and search for a setting like **Agent width
-(columns)**, **Context menu** or **Environment variables**. Each row
-shows where its value comes from. **Default** means the shipped value,
-**Saved** means a file and **Session** means a temporary override,
-including one passed at startup.
+Open **Configuration…** and search for a setting. Each row shows the
+source of its value. **Default** means the shipped value, **Saved** a file
+and **Session** a temporary override, including startup options.
 
 | Choice | Effect |
 | --- | --- |
@@ -104,23 +92,17 @@ configuration plugin or ending the session discards them.
 
 ### Try a setting from the shell
 
-To try full pane borders, run this inside Yinz.
+Inside Yinz, try full pane borders for this session.
 
 ```sh
 yinz action reconfigure --kdl 'pane_frame_style "full"'
 ```
 
-The change lasts until the session ends or any saved setting changes,
-even an unrelated one. **Apply to this session** in the palette survives
-those edits. To keep the change, repeat the command with `--write`.
-
-```sh
-yinz action reconfigure --write --kdl 'pane_frame_style "full"'
-```
-
-You can also supply KDL via `--file` or standard input. Some
-[native window settings](terminal.md#adjust-the-native-window) require
-`--write`. Omitting it for one of those changes rejects the whole request.
+Any saved settings change clears this temporary override. The palette's
+**Apply to this session** survives those edits. Add `--write` to save
+permanently. Some [native window settings](terminal.md#adjust-the-native-window)
+require it or the whole request fails. You can also pass KDL via `--file`
+or standard input.
 
 ## Set up configuration files
 
@@ -130,15 +112,13 @@ You can also supply KDL via `--file` or standard input. Some
 | `yinz setup --dump-config` | Shipped defaults |
 | `yinz setup --dump-layout compact` | The compact layout as KDL |
 
-Keep just your changes in `config.kdl`. Yinz loads the defaults, then
-`config.kdl`, then `config.d/*.kdl` in filename order. Later settings
-can override earlier ones.
+Yinz loads shipped defaults, then `config.kdl`, then `config.d/*.kdl` in
+filename order. Keep only overrides in your files. If an edit has no
+effect, check `config.d/yinz-managed.kdl`. A saved wizard preset, for
+instance, replaces earlier key bindings.
 
-If an edit has no effect, check `config.d/yinz-managed.kdl`. For example,
-saving a preset in the first-run wizard replaces the keymap from
-`config.kdl`. Use `--config-dir` to select a different configuration
-directory. `--config` changes the main file alone, so the same `config.d`
-overrides still apply.
+`--config-dir` changes the directory. `--config` changes only the main
+file, so the same `config.d` overrides still apply.
 
 For a compact layout with shorter agent lines and longer scrollback, try
 this in `config.kdl`.
@@ -184,15 +164,9 @@ Set `agent_theme_mapping "off"` to keep [agents' own colors](../agent-theme-mapp
 
 ## Act on notifications and return to work
 
-In a Yinz shell, send a notification from the current pane.
-
-```sh
-yinz action notify -- "Review the build output"
-```
-
-Switch panes, then click the notification or press `Alt+a` to activate
-the latest pending one. If that moves focus, `Alt+u` returns you to the
-previous pane, even across tabs.
+Click a notification or press `Alt+a` to activate the latest pending one.
+If focus moves, press `Alt+u` to return, even across tabs.
+[Try it in the tour](README.md#try-yinz-in-five-steps).
 
 Press `Ctrl+o`, then `n` for notification history. Move with arrows or
 `j` and `k`. Press `Space` for details, `Enter` to activate or `Esc` to leave.

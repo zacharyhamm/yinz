@@ -218,7 +218,7 @@ fn plugins_docs_navigation_and_skill_commands() {
         let content = value["content"].as_str().unwrap();
         let (source, count) = match section {
             "runners" => (include_str!("../../docs/PLUGIN_RUNNERS.md"), 4),
-            "sdk" => (include_str!("../../docs/PLUGIN_SDK.md"), 1),
+            "sdk" => (include_str!("../../docs/PLUGIN_SDK.md"), 2),
             "protocol" => (include_str!("../../docs/PLUGIN_PROTOCOL.md"), 0),
             "testing" => (include_str!("../../docs/PLUGIN_TESTING.md"), 0),
             "repositories" => (include_str!("../../docs/GIT_PLUGINS.md"), 0),
@@ -267,7 +267,7 @@ fn plugins_docs_navigation_and_skill_commands() {
             format!("start {panel}"),
             "list --running --json".to_owned(),
             format!("stop {panel}"),
-            "call pr.open '{}'".to_owned(),
+            "call pr.open '42'".to_owned(),
             "keys".to_owned(),
             "start host-command".to_owned(),
             r#"call yinz.host '{"GetPaneInfo":{"Terminal":1}}'"#.to_owned(),

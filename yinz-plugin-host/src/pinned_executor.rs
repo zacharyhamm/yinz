@@ -232,9 +232,7 @@ fn plugin_name(plugin_map: &Arc<Mutex<PluginMap>>, plugin_id: PluginId) -> Strin
     }
 }
 
-/// One line per window per worker, heaviest plugin first, then reset. This is
-/// the measurement `docs/PLUGIN_RENDER_PIPELINE.md` points at: what each plugin
-/// cost this thread, and how long jobs sat in its queue.
+/// Log execution and queue times for each worker, heaviest plugin first, then reset.
 fn log_job_stats(
     thread_idx: usize,
     window: Duration,
@@ -506,7 +504,7 @@ impl PinnedExecutor {
         // queue strictly behind its thread-mates', so co-tenancy is what a busy
         // plugin's latency is made of. The old policy preferred any *currently
         // idle* thread, which at load time — when every thread is idle — piled
-        // the whole session onto thread 0. See `docs/PLUGIN_RENDER_PIPELINE.md`.
+        // the whole session onto thread 0.
         let empty_thread = state
             .threads
             .iter()

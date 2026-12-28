@@ -4,13 +4,12 @@
 #   scripts/hook-storm.sh <pane_id> [rate_per_second] [seconds]
 #
 # Run it from inside the session under test (it uses `yinz action`, which
-# resolves the session from $YINZ_SESSION_NAME), pointing at any *terminal*
+# resolves the session from $YINZ_PANE_REF), pointing at any *terminal*
 # pane id — a shell sitting at a prompt is fine. It alternates PreToolUse /
 # PostToolUse with a changing tool name, so every event flips the pane's agent
 # record exactly like a real working agent and the whole report → fan-out path
 # runs each time. Pair it with scripts/plugin-thread-cpu.sh and the
-# `plugin-exec-N job stats` lines in the yinz log; the methodology lives in
-# docs/PLUGIN_RENDER_PIPELINE.md.
+# `plugin-exec-N job stats` lines in the Yinz log.
 set -euo pipefail
 
 # Which yinz to drive — a lab run points this at a checkout build.

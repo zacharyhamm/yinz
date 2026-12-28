@@ -6,8 +6,7 @@
 # Prints one line per second with the CPU-ms each plugin-exec-*/screen/wasm
 # thread burned, a total per thread at the end — and, when hook_count is given
 # (the number of events scripts/hook-storm.sh sent during the window), CPU-ms
-# per hook per thread, which is the before/after number
-# docs/PLUGIN_RENDER_PIPELINE.md tracks. Per-plugin attribution comes from the
+# per hook per thread. For individual plugins, use the
 # `plugin-exec-N job stats` lines the server logs every 10s.
 set -euo pipefail
 

@@ -182,30 +182,7 @@ pub fn status(msg: &str) {
 
 fn deprecation_notice() -> anyhow::Result<()> {
     Err(anyhow::anyhow!(
-        " !!! cargo make has been deprecated by yinz !!!
-
-Our build system is now `cargo xtask`. Don't worry, you won't have to install
-anything!
-
-- To get an overview of the new build tasks, run `cargo xtask --help`
-- Quick compatibility table:
-
-| cargo make task                 | cargo xtask equivalent        |
-| ------------------------------- | ----------------------------- |
-| make                            | xtask                         |
-| make format                     | xtask format                  |
-| make build                      | xtask build                   |
-| make test                       | xtask test                    |
-| make run                        | xtask run                     |
-| make run -l strider             | xtask run -- -l strider       |
-| make install /path/to/binary    | xtask install /path/to/binary |
-
-
-In order to disable xtask during the transitioning period: Delete/comment the
-`[alias]` section in `.cargo/config.toml` and use `cargo make` as before.
-If you're unhappy with `xtask` and decide to disable it, please tell us why so
-we can discuss this before making it final for the next release. Thank you!
-"
+        "`cargo make` is retired. Use `cargo x build`, `cargo x test` or `cargo x --help`."
     ))
 }
 

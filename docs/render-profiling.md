@@ -1,105 +1,67 @@
-# Render benchmarks and notcurses profiling
+# Render benchmarks and live profiles
 
-## Graphics microbenchmark
+## Measure Kitty graphics
 
-Run from the worktree root:
+Run the [graphics benchmark](../yinz-server/benches/multi_pane_render.rs)
+from the worktree root. Use `--test` for a quick check.
 
 ```sh
 cargo x bench -- kitty_graphics --save-baseline before
-# After changing the render path:
+# After changing the render path
 cargo x bench -- kitty_graphics --baseline before
 ```
 
-The `kitty_graphics` group uses one 200-column, 50-row pane with 8×16-pixel cells
-and Kitty graphics support. Each iteration replaces an 800×480 RGB image.
-Two deterministic images alternate. Each transmission uses 4096-byte base64
-chunks. The old image is deleted, including in the ingest-only measurement.
+One 200×50 pane with 8×16-pixel cells alternates between two 800×480
+RGB images. Each iteration deletes the old image and transmits the next
+in 4096-byte base64 chunks. Startup checks both images reach the output.
 
-| Measurement | Timed work | Throughput denominator |
+| Measurement | Timed work | Throughput counts |
 | --- | --- | --- |
-| `ingest` | Parse graphics input and update the grid | Input bytes |
-| `frame` | Ingest, render, and serialize | Input bytes |
-| `render_only` | Render and serialize, with ingest outside the timer | Serialized bytes |
+| `ingest` | Parse input and update the grid | Input bytes |
+| `frame` | Ingest, render and serialize | Input bytes |
+| `render_only` | Render and serialize | Serialized bytes |
 
-The benchmark prints input and serialized byte counts. Its startup assertions
-require a complete image transmission for both image variants. For a quick check:
+## Profile a live session
 
-```sh
-cargo x bench -- kitty_graphics --test
-```
-
-This is a synthetic direct-transmission workload, not a recording of notcurses.
-It does not measure IPC, queue growth, or terminal consumption. Use live profiles
-to investigate those stages. Existing text benchmarks remain available through
-`cargo x bench`.
-
-## Build for live profiles
-
-Keep the worktree's own `target/` directory. Build optimized code with line tables
-and symbols retained:
+For IPC, queue growth and terminal writes, build an optimized binary
+with symbols in this worktree.
 
 ```sh
 CARGO_PROFILE_RELEASE_DEBUG=line-tables-only \
 CARGO_PROFILE_RELEASE_STRIP=none cargo x build --release
 ```
 
-Use `target/release/yinz` for the test session. Keep Ghostty settings, Yinz
-configuration, terminal dimensions, and notcurses version fixed between runs.
-Use one pane and one demo process. Record `git rev-parse HEAD`, `git status --short`,
-`stty size`, `ghostty --version`, and `notcurses-demo --version` with the results.
-
-Run the demo inside that pane, using a different file for each run:
+Use `target/release/yinz` with one pane and one demo. Keep terminal size,
+configuration and software versions fixed. Collect three **unprofiled**
+runs before and after the change. Choose a fresh filename for each.
 
 ```sh
-mkdir -p /tmp/yinz-notcurses-results
-/usr/bin/time -p notcurses-demo -c -J /tmp/yinz-notcurses-results/before-1.json
+results=$(mktemp -d)
+/usr/bin/time -p notcurses-demo -c -J "$results/before-1.json"
 ```
 
-Collect three unprofiled runs before and after a change. Record completion or
-disconnect and elapsed time. If the client disconnects while the demo continues
-in the server, record time to disconnect separately from the demo's duration.
+Record Git revision, working tree changes, terminal size and versions,
+completion and elapsed time. If a client disconnects while the demo keeps
+running, record time to disconnect separately.
 
-## Profile the server and client
-
-Find the two processes for the dedicated test session from another terminal:
+For a separate profiling run, find the session's server (`--server`) and
+client PIDs with `ps -eo pid,ppid,args | rg yinz`. Substitute them below.
+Start just before the graphics-heavy interval.
 
 ```sh
-ps -eo pid,ppid,args | rg 'yinz'
+profiles=$(mktemp -d)
+bash scripts/profile-render.sh 12345 12346 "$profiles/before" 30
+samply load "$profiles/before/server.json.gz"
+samply load "$profiles/before/client.json.gz"
 ```
 
-Select the server with `--server` and the attached client for that session.
-Start the capture just before the graphics-heavy interval:
+The [script](../scripts/profile-render.sh) captures both processes at
+once. Open each profile separately. Compare parsing, rendering, serialization
+and socket delivery with client writes. Context-switch markers distinguish
+CPU work from blocked I/O. `resources.txt` samples CPU and RSS each second.
+Use fresh processes for Linux lifetime peak RSS (`VmHWM`).
 
-```sh
-# Replace these example PIDs with the test session's server and client PIDs.
-bash scripts/profile-render.sh 12345 12346 /tmp/yinz-notcurses-profile-before 30
-```
-
-The script creates a new directory and records both processes concurrently.
-Each profile includes all threads and context-switch markers. It also saves
-revision metadata, profiler logs, and one resource sample per second.
-`resources.txt` contains PID, cumulative CPU time, lifetime-average CPU percentage,
-and RSS in KiB. Linux samples also include the process's lifetime peak RSS
-(`VmHWM`). Use fresh processes when comparing peak RSS between runs.
-
-Open each capture separately:
-
-```sh
-samply load /tmp/yinz-notcurses-profile-before/server.json.gz
-samply load /tmp/yinz-notcurses-profile-before/client.json.gz
-```
-
-Compare server parsing, grid rendering, output serialization, and socket delivery
-with client terminal writes. Context-switch markers help separate CPU work from
-time blocked on I/O. Profiled runs are separate from timing comparisons.
-
-If `samply` cannot attach, inspect `server.log` and `client.log`. On Linux,
-profiling permissions depend on `kernel.perf_event_paranoid` and system policy.
-The script does not change those settings.
-
-Existing `output pressure:` logs identify slow socket delivery, client enqueue,
-terminal write/flush, and queue overflow. Capture them promptly from
-`${TMPDIR:-/tmp}/yinz-$(id -u)/yinz-log/yinz.log`, which is truncated at 100 KB.
-These logs report slow events, not continuous backlog measurements.
-
-No render pacing or IPC behavior changes are included in this benchmark setup.
+For attachment failures, check `server.log`, `client.log` and Linux
+`kernel.perf_event_paranoid`. Look for `output pressure:` events in
+`${TMPDIR:-/tmp}/yinz-$(id -u)/yinz-log/yinz.log`. At 16 MiB the log
+rotates into `yinz.log.old.0`.

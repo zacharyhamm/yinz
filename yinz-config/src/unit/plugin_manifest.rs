@@ -1004,7 +1004,8 @@ fn complete_manifest_inventory() {
     let provider = "runner \"exec\"\ncommand \"./runner\"\nagent-provider \"./provider.json\"";
     // docs/PLUGIN_SDK.md, "Adding a section".
     let section = "name \"lab\"\nversion \"0.1.0\"\nrunner \"exec\"\ncommand \"./lab\"\npermissions \"RunCommands\"";
-    let mut required = vec![provider, section];
+    let hello = "runner \"exec\"\ncommand \"./target/release/hello-yinz\"\npane";
+    let mut required = vec![provider, section, hello];
     for heading in [
         "Walkthrough manifest",
         "Configured runner example",
@@ -1031,6 +1032,13 @@ fn complete_manifest_inventory() {
         .0;
     for (text, launch, pane, permissions, workers) in [
         (provider, exec("./runner", &[]), Headless, vec![], vec![]),
+        (
+            hello,
+            exec("./target/release/hello-yinz", &[]),
+            Always,
+            vec![],
+            vec![],
+        ),
         (
             section,
             exec("./lab", &[]),

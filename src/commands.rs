@@ -1871,7 +1871,15 @@ fn run_plugins(
                     .context("failed to flush the plugin protocol schema");
             }
             let content = match section.as_str() {
-                "index" => "guide: manifests, permissions and complete Rust clock files\nrunners: plugin_runners registration and no-SDK walkthrough\nsdk: Rust SDK, session-free Harness\nprotocol: v1 frames, commands and events\nschema: raw v1 JSON Schema file, without the JSON wrapper\ntesting: unit and session tests\nrepositories: Git repository plugins",
+                "index" => concat!(
+                    "guide: PLUGINS.md — manifests, permissions and Rust clock files\n",
+                    "runners: PLUGIN_RUNNERS.md — write a runner without the SDK\n",
+                    "sdk: PLUGIN_SDK.md — write and test a Rust plugin\n",
+                    "protocol: PLUGIN_PROTOCOL.md — v1 frames, commands and events\n",
+                    "schema: raw v1 JSON Schema\n",
+                    "testing: PLUGIN_TESTING.md — unit and session tests\n",
+                    "repositories: GIT_PLUGINS.md — install and update Git plugins",
+                ),
                 "guide" => concat!(
                     include_str!("../docs/PLUGINS.md"),
                     "\n\n## Rust clock files\n",

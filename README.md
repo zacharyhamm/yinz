@@ -1,322 +1,94 @@
-yinz is not zellij
+# Yinz
 
-A terminal multiplexer for managing agents. Started as a zellij plugin, but
-zellij plugins couldn't do what I wanted, so I forked zellij. Many agent turns
-later, we have yinz.
+Yinz is a terminal multiplexer for coding agents, forked from Zellij.
+Detach without stopping your agents, editors or shells. Reconnect from
+a terminal or native window. [Manage agents in a browser](docs/features/web.md).
 
 ## Quick start
 
-[Install Yinz](#install), then run `yinz` to start a session or follow the
-[feature guide](docs/features/README.md) for a five-step tour.
+[Install Yinz](#install). In a project directory, run `yinz attach --create work`.
 
-Open the command palette with `Ctrl+Alt+p` or press `Ctrl+o`, then `l`.
-
-| Search | What to try |
+| Task | Default shortcut |
 | --- | --- |
-| `project` | [Create a Git repository or adopt an existing folder](docs/features/agents.md#set-up-a-project), then open an agent or terminal there. |
-| `theme` | Preview colors and [match Claude and Codex to your theme](docs/agent-theme-mapping.md). |
-| `config` | [Change settings](docs/features/configuration.md#change-settings-while-you-work). On wide screens, set **Agent width (columns)** (`max_agent_width`) to 100. |
+| Open the command palette | `Ctrl+Alt+p` or `Ctrl+o`, `l` |
+| Split right | `Ctrl+p`, `r` |
+| [Start an agent](docs/features/agents.md#start-a-conversation) | `Ctrl+e`, `n` |
+| Find an agent waiting for input | `Ctrl+e`, `a`, `Tab` |
+| Read its conversation or focus its pane | `Enter` or `Ctrl+Enter` in the list |
+| Detach | `Ctrl+o`, `d` |
 
-### Coding agents
+Reconnect with `yinz attach work` or `yinz terminal work`.
+For Codex activity reports, run `yinz hooks install --agent codex` on the
+agent host. To teach Codex to use Yinz, run `yinz skills install --agent codex`.
 
-[Set up your provider](docs/features/agents.md#start-a-conversation) on
-the machine where the agent runs. Use `yinz hooks install` for activity
-reports and `yinz skills install` to teach agents how to use Yinz.
-Add `--agent codex` to either command to set up just Codex.
-
-Press `Ctrl+e`, then `n` to start an agent. Press `Ctrl+e`, then `a` to
-[browse running agents](docs/features/agents.md#find-the-agent-that-needs-you).
-In the list, `Tab` selects the next agent waiting for input. Press `Enter`
-to read the conversation or `Ctrl+Enter` to focus its pane.
-
-### Remote sessions
-
-[Install matching versions](#install) on both machines and
-[set up SSH](docs/features/remote.md#prepare-the-connection). Replace
-`build-box` with your SSH host or alias.
-
-```sh
-yinz attach --remote build-box
-```
-
-Yinz reconnects automatically after interruptions such as laptop sleep.
-
-### Web app
-
-Use the [web app](docs/features/web.md) to read replies, answer questions
-and review approval requests from a browser. It's off by default.
-
-1. Run `yinz set-password` on the machine running your sessions.
-2. Enable the app in [`config.kdl`](docs/features/configuration.md#set-up-configuration-files).
-
-   ```kdl
-   web {
-       enabled true
-   }
-   ```
-
-3. Start a new session, then open `http://127.0.0.1:7419/` on that machine
-   and sign in.
-
-For [phone access](docs/features/web.md#connect-a-phone), keep the listener
-on loopback and use Tailscale Serve on your private tailnet. Never expose
-it with Funnel. See the [web reference](docs/WEB.md) for access controls
-and troubleshooting.
-
-## About Yinz
-
-Yinz works best with a modern terminal emulator. I use kitty and ghostty. Yinz
-makes use of the kitty graphics protocol. Applications in shared panes see one
-session color baseline, whichever client is attached:
-[Terminal colors in shared panes](docs/TERMINAL_COLORS.md).
-
-Yinz is pretty fast! It runs `notcurses-demo` pretty well, which causes upstream
-zellij to panic.
-
-Build plugins with the [Rust SDK](docs/PLUGIN_SDK.md) or a protocol v1 runner.
-To [load a plugin from a local or remote Git repository](docs/GIT_PLUGINS.md),
-set its entrypoint to the relative path of its `plugin.kdl` manifest.
-
-Yinz is mostly developed on Linux, although the client is tested on macOS a bit.
-
-This is a personal project: it does what I want it to for my work. But it has
-extensive plugin hooks, and can be heavily customized.
-
-It surely has bugs. When I run into an issue, I tend to fix it on the spot. It
-is pretty stable though, I haven't run into a panic in a long time.
-
-## Unreleased changes
-
-Yinz now runs all 22 builtins through Rust SDK factories compiled into the
-binary. Use `yinz plugins list` to see their `yinz:` locations.
-
-| Pane policy | Builtin tags |
-| --- | --- |
-| Always | `agent-exit`, `configuration`, `multiple-select`, `quit-confirmation`, `shared-test`, `strider`, `compact-bar`, `tab-bar`, `status-bar` |
-| Unless `duplicate_focused="true"` | `new-agent` |
-| Headless | `context-menu`, `agent-policy`, `layout-palette`, `plugin-palette`, `link`, `file-finder`, `agent-service`, `project-store`, `session-palette`, `configuration-palette`, `web`, `host-command` |
-
-Rebuild Yinz to change builtin code. The web frontend still needs the
-[separately installed static files](#install). External plugins run as
-protocol v1 processes selected by a manifest.
-
-## Migrating from Steel
-
-Yinz no longer includes the Steel engine, `yinz:repl`, or the local or remote
-`yinz repl` command. For `yinz:agent-opencode` and old provider hooks, follow
-[OpenCode cleanup](docs/AGENT_CLI.md#cleaning-up-an-older-opencode-installation).
-
-External Scheme plugins and the Steel SDK have been retired. Yinz leaves
-`.scm`, `.ss` and `.sld` files in place and ignores them during discovery.
-An explicit script reference fails even if a manifest has the same name.
-Back up your plugins and configuration on each host before editing.
-Remove or rename the reserved `steel` key in `plugin_runners` first.
-Then update affected manifests to use `runner "exec"` with a v1 executable
-or a [trusted configured runner](docs/PLUGIN_RUNNERS.md#configured-runner-example).
-Renaming a runner alone cannot convert Scheme code. See the
-[SDK migration table](docs/PLUGIN_SDK.md#porting-scheme-plugins) and
-[Rust clock](docs/PLUGINS.md#rust-clock) for a working example.
-
-Port the plugin to the Rust SDK or a public v1 runner. Declare its command,
-pane, workers, permissions and any agent provider JSON in `plugin.kdl`.
-Use native tools to edit, format and test the code. Run
-`yinz plugins check ./panel/plugin.kdl` before loading it.
-Update aliases, background loads, hooks, keybindings, layouts, saved session
-inputs and remote launch commands on each host. Git aliases need an explicit
-`entrypoint="plugin.kdl"` or a relative path such as `src/plugin.kdl`.
-For web customization, set the builtin web alias title or configure
-`web { plugin "…" }` with a manifest that publishes the site.
+[Take the tour](docs/features/README.md) · [Configure Yinz](docs/features/configuration.md) · [Use SSH](docs/features/remote.md) · [Connect a phone](docs/features/web.md#connect-a-phone) · [Automate tasks](docs/features/automation.md)
 
 ## Install
 
-Download the archive for your platform and `SHA256SUMS` from
-[GitHub Releases](https://github.com/zacharyhamm/yinz/releases). Linux builds
-target x86_64 or ARM64 on Ubuntu 24.04 and compatible newer glibc systems; macOS
-builds target Apple Silicon on macOS 15 or newer. Linux runtime libraries
-include glibc, libgcc, libstdc++, and zlib; each archive includes
-`DEPENDENCIES.txt` with its exact linked libraries. macOS releases are not
-signed or notarized.
+Download your archive and `SHA256SUMS` from
+[GitHub Releases](https://github.com/zacharyhamm/yinz/releases).
+Each archive lists runtime libraries in `DEPENDENCIES.txt`.
 
-For example, on Linux x86_64, from the directory containing both downloads:
+| Platform | Archive |
+| --- | --- |
+| Ubuntu 24.04 or compatible glibc, x86_64 | `yinz-x86_64-unknown-linux-gnu.tar.gz` |
+| Ubuntu 24.04 or compatible glibc, ARM64 | `yinz-aarch64-unknown-linux-gnu.tar.gz` |
+| macOS 15+, Apple Silicon (unsigned) | `yinz-aarch64-apple-darwin.tar.gz` |
+
+Verify the download. On macOS replace `sha256sum` with `shasum -a 256`.
 
 ```sh
 sha256sum --ignore-missing -c SHA256SUMS
+```
+
+Once **your archive** reports `OK`, extract it and run the installer.
+For Linux x86_64, use
+
+```sh
 tar -xzf yinz-x86_64-unknown-linux-gnu.tar.gz
 ./install.sh
 ```
 
-On macOS use `shasum -a 256 --ignore-missing -c SHA256SUMS` and the
-`yinz-aarch64-apple-darwin.tar.gz` archive. Confirm the downloaded archive
-reports `OK` before extracting it. The installer defaults to
-`$HOME/.local/bin/yinz`; ensure `$HOME/.local/bin` is on your `PATH`. Builtins
-go to `${XDG_DATA_HOME:-$HOME/.local/share}/yinz` on Linux (XDG_DATA_HOME must
-be absolute) or `$HOME/Library/Application Support/org.Yinz-Contributors.Yinz`
-on macOS.
+Add `$HOME/.local/bin` to `PATH`. The installer puts `yinz` there and the
+web frontend in the Yinz data directory. For custom paths, run
+`./install.sh --bin-dir BIN --data-dir DATA`. Pass `--data-dir DATA`
+to Yinz thereafter, including during updates.
 
-Override destinations with
-`./install.sh --bin-dir /path/to/bin --data-dir /path/to/data`. When using a
-custom data directory, launch with `yinz --data-dir /path/to/data`. Install the
-entire archive: copying only the binary, including via cargo-binstall, does not
-install the web frontend.
+### From source
 
-For a source build, install stable Rust and `protoc`. For development tests,
-install `cargo-nextest` and see the [plugin test guide](docs/PLUGIN_TESTING.md).
-Build and install from this checkout with the following command.
+Install stable Rust, `protoc`, a C/C++ toolchain, Make, CMake and Perl.
+Linux builds also use `pkg-config`, zlib development files and the
+`mold` linker. Leave `OPENSSL_NO_VENDOR` unset for bundled OpenSSL.
 
 ```sh
+mkdir -p "$HOME/.local/bin"
 cargo x install "$HOME/.local/bin/yinz"
 ```
 
-This builds a release binary with 22 Rust SDK builtins and installs web assets into the default
-Yinz data directory, under `plugins/builtins/web/static/`. Choose another binary
-destination by changing the path. To select a data directory, use:
+Use `--low-memory` on smaller machines or `--data-dir PATH` for custom data.
+Reinstalling replaces shipped web files, including local edits. For development,
+`cargo x run --quick-run` installs assets under `target/dev-data`.
 
-```sh
-cargo x install "$HOME/.local/bin/yinz" --data-dir /path/to/data
-yinz --data-dir /path/to/data
-```
+## Updates
 
-Release builds use ThinLTO with 8 codegen units. On machines with less memory,
-use `--low-memory` to increase the count to 16:
+`yinz update` updates the installation. Existing sessions keep their version.
+To [update a running session](docs/features/sessions.md#update-while-programs-run),
+choose **Update Yinz…** in the Sessions palette. If interrupted,
+[recover the update](docs/SOURCE_UPDATES.md#recover-an-interrupted-update)
+before killing a session.
 
-```sh
-cargo x install "$HOME/.local/bin/yinz" --low-memory
-```
+## Plugins and development
 
-Reinstalling replaces shipped web assets, including local edits. It preserves
-unrelated files and user plugins. The web assets are installed before the binary.
-Copying only the binary does not produce a complete installation. There is no
-embedded fallback or automatic runtime installation.
+List builtins with `yinz plugins list`. Run `yinz plugins docs` for offline help.
 
-For development, `cargo x run` installs web assets into its selected data
-directory. Use `cargo x run --quick-run` for `target/dev-data`. `cargo x build`
-does not install web assets.
-
-The shared HTTP dependency bundles OpenSSL, including in individual-crate builds,
-so host OpenSSL upgrades do not break compilation. Building bundled OpenSSL needs
-a C compiler, Perl and Make. Leave `OPENSSL_NO_VENDOR` and its target-prefixed
-equivalents unset unless deliberately using a compatible system OpenSSL.
-
-The [local issue lifecycle](docs/ISSUE_LIFECYCLE.md) uses Agenda descriptions,
-Swamp workflows and visible Yinz agent panes to develop, verify and merge locally.
-It also documents the reusable `@yinz/agent` Swamp extension.
+- [Rust clock example](docs/PLUGINS.md#rust-clock) · [Runners](docs/PLUGIN_RUNNERS.md#configured-runner-example) · [Git plugins](docs/GIT_PLUGINS.md) · [Testing](docs/PLUGIN_TESTING.md)
+- [Port Scheme plugins](docs/PLUGIN_SDK.md#porting-scheme-plugins) · [Remove old OpenCode hooks](docs/AGENT_CLI.md#cleaning-up-an-older-opencode-installation)
+- For development, install `cargo-nextest`. See `cargo x --help` and the [issue lifecycle](docs/ISSUE_LIFECYCLE.md).
 
 ## Publishing a release
 
-After merging the release workflow, update the workspace version in `Cargo.toml`
-and the corresponding lockfile entries, then commit those changes. Tag that
-commit with the matching version and push the tag:
-
-```sh
-git tag -a v0.1.0 -m "Yinz v0.1.0"
-git push origin v0.1.0
-```
-
-The release workflow builds all three native archives, checks installation and
-executable versions, and publishes them with SHA-256 checksums and generated
-notes. Tags such as `v0.2.0-rc.1` publish prereleases and must also match the
-workspace version. No personal token is required; GitHub Actions must be enabled
-for the repository. Only the publishing job receives repository write
-permission.
-
-A failed upload leaves a draft; rerun the workflow to replace its assets and
-finish publishing. Already published releases are never overwritten. Release
-builds do not run the full workspace or integration test suites.
-
-Update an existing installation to the latest stable release with `yinz update`.
-This verifies the release checksum, updates bundled web assets, and replaces
-the executable you invoked (resolving symlinks). Equal or newer versions are left
-unchanged. For a custom data directory, use `yinz --data-dir /path/to/data update`.
-The installation directories must be writable by your account. Existing sessions
-keep running; restart them to use the new binary.
-
-Updates recover an interrupted installation before trying again. To recover from
-an installation journal without fetching another release, run `yinz update --recover`,
-using the original `--data-dir` if customized. When it finds a journal, the command
-names the installation update. If it was already committed or rolled back, the
-command reports whether it removed staging directories or released the installation claim.
-
-A new server refuses to start while an active claim describes a split or
-unverifiable executable and builtin installation. If startup identifies a
-missing journal for an active claim, ask the installation owner to inspect the
-reported claim and journal paths before retrying. Recovery exits unsuccessfully
-in this case. For an interrupted exchange with its journal in place, use the
-executable that owns the claim and the original data directory:
-
-```sh
-'/path/to/installed/yinz' --data-dir '/path/to/original/data' update --recover
-```
-
-If the claim or journal is unreadable or malformed, ask the installation owner to
-check the records and permissions before retrying. Existing servers keep using
-their pinned executable and builtin generation during recovery.
-
-A pending session update can have a different operation ID or have no installation
-journal yet. If a participant reports that it is busy, wait for preparation to
-finish. From a shell on the server host, run `yinz update --recover --session SESSION`
-with the original session name. For a custom data directory, run
-`yinz --data-dir /path/to/data update --recover --session SESSION`. If the server
-was started with `YINZ_SOCKET_DIR`, set it to the same value in the recovery shell.
-The command uses the session’s recorded operation and release channel, even while
-input is paused.
-
-A session stays usable while its update checks, downloads and stages every
-installation. Input pauses only while terminals move to the new server; anything typed
-then is discarded, and the session says so. If the update process dies before that move,
-the session takes input again and names the recovery command.
-
-You can rename or quit the session and detach clients in the meantime. Recovery keeps
-using the name that the session had when the update started. Once the terminals have
-moved, the new name works too. If you quit the session,
-the update ends and nothing is installed. A client with its own installation that
-detaches before the transfer keeps its old release, and the update continues without it.
-A client that no longer answers, for example because its machine is asleep, is detached
-after a short wait, and the update continues without it in the same way. Attach it again
-when it is back. The files staged for a client that was left out are discarded by the
-next update on its host, or by `yinz update --recover` there. If that client is Yinz
-0.1.2 or older, it cannot discard them itself: attach it to a session on the same server
-host and update that session.
-
-Failures before session handoff restore the previous installation, even if the new
-server crashed. A local pane whose supervisor process died during the transfer returns as
-an exited pane with its last screen and its command, and the other panes keep running. If a
-supervisor or a remote host is only unreachable, the session stays paused; run the recovery
-command above once it is back, within 30 minutes for a remote host. Recovery is refused
-after that. It is also refused while a program still runs if the new server crashed while it was
-taking over a pane, or the old one stopped at the very start of the move. Those programs can be
-taken over from another session with `yinz pty-host list` and `yinz pty-host adopt ID`. Do that
-first, because `yinz kill-session` ends them.
-
-If the session's server has died and none of its programs runs any more, recovery restores the
-previous installation and ends the update as failed. `yinz attach SESSION` then resurrects the
-session from its saved layout, and a new update can start. Finished panes are not restored if
-another session has taken the name. If programs still run and another session has the name, rename
-that session with `yinz --session NAME action rename-session NEW_NAME` and recover at once. Until
-recovery has succeeded, do not run `yinz kill-session` on it under either name: it would end the
-interrupted programs too.
-
-After handoff, recovery finishes the committed update to preserve work entered in the new session,
-even if the new session has ended since. The saved terminal contents are deleted once the update
-completes or is rolled back.
-
-An installation on another host that cannot be reached does not keep an update open. If it was only
-staged, its next update or `yinz update --recover` there discards that. If it already has the
-release, its next update in the session accepts or undoes it. To do that sooner, run
-`yinz update --recover --session SESSION` on the server host. It prints the command for each such
-installation, with `--committed OPERATION` or `--rolled-back OPERATION`. Run it on that host as
-printed, and do not guess which of the two is right. See
-[the update guide](docs/SOURCE_UPDATES.md#recover-an-interrupted-update).
-
-Use `yinz update --prerelease` to select the highest published semantic version,
-including prereleases and stable releases. The Sessions palette offers
-**Update Yinz including prereleases…** for a coordinated update of the running
-session. The existing **Update Yinz…** action remains stable-only. Opt-in applies
-to that request; it does not change a persistent installation channel. Interrupted
-session updates keep their original channel and pinned release when retried.
-
-Install a build containing this option before using it. Older live-session
-participants that cannot prepare prereleases must be updated manually first.
-Native terminal windows of the session restart in place under both actions; see
-[Release updates](docs/native-terminal.md#release-updates) for which windows take part.
-Checksums, executable-version checks, compatibility checks, rollback, and downgrade
-protection apply to prereleases too. Local-source updates are unchanged.
+Commit matching versions in `Cargo.toml` and `Cargo.lock`. Push an annotated
+`v<version>` tag. GitHub Actions checks the tag, tests installation and
+publishes archives, checksums and release notes. Prerelease tags publish
+prereleases. Reruns finish drafts and leave published releases intact.
+Run the merge gate separately.

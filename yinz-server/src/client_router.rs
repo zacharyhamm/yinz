@@ -328,12 +328,8 @@ fn accept_agent_report(
 
 /// How long the same chord-inferred modifier set is allowed to stand before it is restated.
 ///
-/// A chord says only "these were down when this was struck", so a consumer has to time the hold
-/// out itself and needs the fact restated to keep it alive - but restating it once per keystroke
-/// puts a plugin `Update` on the bus for every `Ctrl` chord in a burst of editing, which is
-/// exactly the queue pressure `docs/PLUGIN_RENDER_PIPELINE.md` blames for plugin input lag. This
-/// has to stay comfortably under the shortest consumer window, which is the status bar's
-/// `ALT_HINT_WINDOW_MS` (3s).
+/// Refresh inferred holds often enough to beat the status bar's shortest timeout
+/// (`ALT_HINT_WINDOW_MS`, 3s) without queuing a plugin update on every keystroke.
 const INFERRED_MODIFIERS_REPEAT_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Whether this chord's modifiers are worth telling the plugins about, recording the report in

@@ -1,20 +1,13 @@
 ---
 name: Feature request
-about: Suggest an idea for this project
-title: ''
+about: Suggest a change to Yinz
 labels: ["enhancement"]
-assignees: ''
-
 ---
 
-<!--
+## What are you trying to do?
 
-Note on new features: while Yinz tries to be as user friendly as possible, it must also be friendly to its maintainers. We take great care in considering which features should be included in the core Yinz functionality - because each such feature means more maintenance overhead for the project.
+<!-- Describe the task and where the current workflow falls short. -->
 
-On the other hand, we know our users care about the program a great deal and would like to see it improve. For this reason, we try to make an effort to allow users to develop their desired new features as Yinz plugins. Please consider whether your feature can be a plugin itself, and if not - try to think which APIs you need in order to make it possible. A feature request for a plugin API will likely be given higher priority than one for a Yinz core feature.
+## Proposed behavior
 
-** Note on comparisons to tmux: Yinz is not, nor does it try to be, a tmux clone. While we appreciate that many people use it as a tmux alternative and are missing their favorite features - this is not what we do here. There are often native alternatives to tmux features that Yinz does differently. We would encourage you to look into those alternatives rather than try to make it work exactly like tmux.
-
-We believe each program has its strengths and weaknesses, and hope that users would want to use Yinz for what it can do, rather than trying to make it behave like something it does not want to be. Thank you for understanding! **
-
--->
+<!-- Give a concrete example. Include any workaround or plugin you've tried. -->

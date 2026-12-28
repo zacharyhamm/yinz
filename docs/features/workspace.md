@@ -2,22 +2,10 @@
 
 [All features](README.md) · [Sessions](sessions.md) · [Native windows](terminal.md)
 
-A **pane** holds a shell, a command or a plugin. A **tab** arranges panes
-you want to see together. A **tab group** collects related tabs and
-remembers which one you last used.
-
-Try a split with the [default shortcuts](../../yinz-config/assets/config/default.kdl).
-Press `Ctrl+p` to enter Pane mode, release both keys, then press `r`.
-A new shell opens on the right. Press `Alt+Left` to return to the first shell.
-
-The tables below write that split as `Ctrl+p`, `r`. Most actions return
-to Normal mode automatically. When cycling focus, moving or resizing,
-repeat the second key as needed, then press `Esc` to return to your shell.
-
-The status bar shows shortcuts for the current mode. Hover for more hints
-or click **New Pane** or **Floating**. If a program needs a Yinz shortcut,
-press `Ctrl+g` to lock the keyboard to the program. Press it again to unlock.
-See [keyboard modes and shortcuts](configuration.md#keyboard-modes-and-shortcuts).
+Use the [default shortcuts](../../yinz-config/assets/config/default.kdl)
+from Normal mode. In `Ctrl+p`, `r`, release the first two keys before pressing
+`r`. Repeat the second key to cycle focus, move or resize, then press `Esc`.
+The status bar shows [shortcuts for the current mode](configuration.md#keyboard-modes-and-shortcuts).
 
 ## Arrange panes
 
@@ -37,21 +25,17 @@ See [keyboard modes and shortcuts](configuration.md#keyboard-modes-and-shortcuts
 | Toggle pane frames | `Ctrl+p`, `z` |
 | Close the pane and its program | `Ctrl+p`, `x` |
 
-**Tiled panes** divide the available space. A **stack** lets several panes
-share a tile. Focus an entry to expand it below the list. The other programs
-keep running. Yinz can also [stack panes when there's too little room to split](../CLI_CAPABILITIES.md#where-a-new-tiled-pane-opens).
+**Tiled panes** divide the tab. A **stack** shares one tile. Focus an entry
+to expand it while the others keep running. Yinz can also [stack panes
+when there's too little room to split](../CLI_CAPABILITIES.md#where-a-new-tiled-pane-opens).
 
-**Floating panes** sit above the tiles and work well for a scratch shell.
-
-- `Alt+f` shows or hides the tab's floating panes. It opens one if there are none.
-- `Ctrl+p`, `e` switches the focused pane between floating and tiled.
-- `Ctrl+p`, `i` pins a floating pane so it stays visible when you hide the
-  others. Repeat to unpin it.
+**Floating panes** sit above the tiles. `Alt+f` toggles their visibility,
+creating one if needed. Use `Ctrl+p`, `e` to switch between tiled and floating,
+or `Ctrl+p`, `i` to pin or unpin a floating pane. Pinned panes stay visible.
 
 ### Run a temporary command
 
-From a shell inside Yinz, try either command. The first opens a floating
-shell. The second runs `top` in place of your current shell.
+Inside Yinz, open a floating shell or temporarily replace your pane with `top`.
 
 ```sh
 yinz run --floating --width 70% --height 60% --close-on-exit -- sh
@@ -92,9 +76,8 @@ can exempt a pane with `exclude_from_sync=true`.
 
 ## Organize tabs and groups
 
-Try one group per project, with a tab for editing and another for services.
-Click a tab or group in the tab bar, or scroll over the bar to switch tabs.
-In Tab mode, repeat `Left`, `Right` or `Tab` as needed, then press `Esc`.
+Each tab group remembers its last active tab. Click a tab or group in the
+tab bar, or scroll over the bar to switch tabs.
 
 | Task | Keys from Normal mode |
 | --- | --- |
@@ -240,15 +223,13 @@ layout {
 }
 ```
 
-The shell on the left gets focus. Press `Alt+Right` to focus **Changes**,
-then `Enter` to run `git status --short`. Press `Enter` again to refresh it.
+Focus **Changes** with `Alt+Right`. Press `Enter` to run or refresh `git status --short`.
 
-The template puts each tab's contents at `children`. Integer sizes reserve
-cells. Percentages divide the space. Vertical splits make columns and
-horizontal splits make rows. You can nest splits, use `stacked=true` for a
-stack, add a `floating_panes` block or set `cwd` on a layout, tab or pane.
-A sibling `review.swap.kdl` can define alternate arrangements.
-Review commands and plugins before loading a shared layout.
+The template inserts each tab at `children`. Integers reserve cells and
+percentages divide the space. Vertical splits make columns, horizontal
+splits make rows. Nest splits, set `stacked=true`, add a `floating_panes`
+block or set `cwd` on a layout, tab or pane. Put alternate arrangements
+in `review.swap.kdl`. Review commands and plugins before loading shared layouts.
 
 ### Put several plugins in one pane
 

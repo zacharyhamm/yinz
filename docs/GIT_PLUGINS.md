@@ -1,16 +1,8 @@
 # Plugins from Git repositories
 
-See [manifest registration](PLUGIN_RUNNERS.md#runner-walkthrough) in
-`yinz plugins docs runners` and the [Rust clock](PLUGINS.md#rust-clock)
-in `yinz plugins docs guide`. For session-free tests use the [Rust SDK
-Harness](PLUGIN_SDK.md#rust-sdk) in `yinz plugins docs sdk`. Run [manifest integration tests](PLUGIN_TESTING.md#external-plugin-coverage)
-with a local fixture as described in `yinz plugins docs testing`.
-
-When migrating a Git alias, commit the port and its manifest to the selected
-revision and change the entrypoint from the old script to the repository-relative
-manifest path. Review the executable and build command before loading it.
-
-Declare repository plugins in the `plugins` block of your configuration:
+Declare each repository alias under `plugins` in `config.kdl`. Review
+the source, executable and any build command before loading it. External
+programs run with the server user's access.
 
 ```kdl
 plugins {
@@ -22,24 +14,24 @@ plugins {
 }
 ```
 
-Specify a relative path ending in `plugin.kdl` at the root
-or in a subdirectory. The `panel` alias above selects the same manifest as
-`git://plugin?repo=%2Fhome%2Falex%2Fsrc%2Fyinz-panel&entrypoint=tools%2Fplugin.kdl`. The manifest's own
-`entrypoint` names the launch file relative to its directory. Both must stay
-inside the selected repository. The final manifest file cannot be a symlink.
+Choose `repo` or `location` for each alias. A repository's `entrypoint`
+must name a relative path ending in `plugin.kdl`. The `panel` alias above
+selects the same file as
+`git://plugin?repo=%2Fhome%2Falex%2Fsrc%2Fyinz-panel&entrypoint=tools%2Fplugin.kdl`.
+The [manifest's own entrypoint](PLUGIN_RUNNERS.md#manifest) selects the
+launch file. Both paths must stay inside the repository. The final
+manifest cannot be a symlink.
 
-Use one revision property: `branch`, `tag`, or `commit`. Without a revision property, the plugin follows the remote default branch.
-Tags and commits stay pinned. Repository properties are separate from the configuration sent to the plugin.
-Use either `repo` or `location` for each alias.
-
-Remote repositories support HTTPS, SSH URLs, SSH paths such as `git@github.com:owner/repo.git`, and the Git protocol.
-Yinz uses native Git and your existing authentication. Git runs without interactive prompts or checkout hooks.
-Installations and lock waits have a 120-second limit per operation. Ctrl-C cancels CLI installations and updates.
-
-Local paths and `file:` URLs load directly. Relative paths in aliases use the active configuration directory, including declarations from `config.d`.
-Use an absolute path in a literal Git descriptor to select the same checkout from any working directory.
-Local repositories remain under your control. Yinz does not fetch, checkout, reset, or write them.
-Revision properties are invalid for local repositories.
+- **Remote** repositories accept HTTPS, SSH URLs, SSH paths such as
+  `git@github.com:owner/repo.git` and the Git protocol. Set at most one
+  of `branch`, `tag` or `commit`. The default follows the remote default
+  branch. Tags and commits stay pinned. Yinz uses native Git and existing
+  credentials with prompts and checkout hooks disabled. Operations and
+  lock waits have a 120-second limit. Ctrl+C cancels installs and updates.
+- **Local** paths and `file:` URLs use the checkout directly. Omit revision
+  properties. Relative paths start in the active configuration directory,
+  including aliases in `config.d`. Use an absolute path in literal Git
+  descriptors. Yinz never fetches or resets a local checkout.
 
 ## Install, update, and reload
 
@@ -51,48 +43,27 @@ yinz plugins start my-panel
 yinz plugins reload my-panel
 ```
 
-Omit aliases from `install`, `update`, or `status` to select all configured repository plugins.
-Remote plugins also install on first use. Installed plugins load without network access.
-`status` shows the source, selector, entrypoint, and selected commit without fetching.
-Explicit `status` operands can mix repository aliases with builtin targets and
-session instance IDs. A configured repository alias takes precedence when its
-name also spells a builtin tag or an instance ID. Use `plugins log plugin_N` with
-the same session selection to inspect an instance whose ID shares a repository
-alias. Keep any `--session NAME` before `plugins`.
-For an explicit `plugin.kdl` entrypoint, `yinz plugins check panel` validates the
-local or installed pinned selection without fetching. The manifest directory is
-the launch directory and the repository bounds declared files. Use `--handshake`
-to execute the selected runner through `Describe` after building any missing output.
-Install and load validate all configured entrypoints
-sharing the repository and revision, including on local and offline reuse.
-Status validates the requested entrypoint without changing the selection.
+Omit names from `install`, `update` or `status` for all repository aliases.
+Remote plugins also install on first use. Installed revisions work offline.
 
-Updates select a detached commit under `<data-dir>/plugin-repositories`. Aliases with the same repository and selector share an installation.
-Yinz validates their configured entrypoints before selecting the new commit. A failed installation or update preserves the previous selection.
-Previous revisions remain on disk.
-
-A launch does not wait for the clone: it succeeds with the plugin's ID at once. Until the
-repository resolves the plugin has no pane, `LaunchOrFocusPlugin` finds it rather than
-starting a second clone, and closing it by ID unloads it and cancels the clone.
-
-Running plugins retain their loaded revision. This includes workers, delayed imports, and instances for newly attached clients.
-Reload the plugin explicitly to use the selected update. Configuration reload refreshes alias declarations for future launches.
-`plugins reload` resolves configured aliases first, then falls back to files in the authored plugin directory.
-Reload requires an existing identity. Use `plugins start` for an initial background launch.
-See [plugin lifecycle and permissions](PLUGINS.md) for identity selection, runtime status, and permission modals.
+- `status` reports the selector, commit and entrypoint without fetching.
+  A repository alias takes precedence over a builtin or instance ID with
+  the same spelling. Use `plugins log plugin_N` to inspect that instance.
+- `yinz plugins check panel` checks the local checkout. For remote aliases it
+  checks the installed pinned selection offline.
+  [Handshake checks](PLUGINS.md#check-a-manifest) execute the runner.
+- Aliases sharing a repository and selector share a detached checkout under
+  `<data-dir>/plugin-repositories`. Install, update and load validate all
+  their entrypoints. A failed update preserves the previous selection.
+- Launch returns an ID before cloning finishes. `LaunchOrFocusPlugin`
+  reuses the pending instance. Closing it by ID cancels the clone.
+- Existing plugins, workers and later client attachments keep the loaded
+  revision. Use `plugins reload` to adopt an update or `plugins start` for
+  an initial background launch. Put `--session NAME` before `plugins`.
 
 ## Identity
 
-The declared source identifies permissions and private data. Selecting another installed commit does not change that identity.
-Saved layouts preserve repository declarations with an encoded `git://plugin?repo=…&entrypoint=…` descriptor.
-
-Yinz keeps the selected revision pinned. Edit a local repository to develop a plugin, or use the existing commands for authored plugin files.
-Yinz reads explicitly selected manifests and validates their declarations on Linux and macOS.
-The host checks runner names against the session configuration and launches
-the selected [runner](PLUGIN_RUNNERS.md#runners) in the
-manifest directory. Relative launch paths may reach siblings inside the pinned
-repository. Trusted build commands run in the selected manifest directory
-inside the installed revision, including a nested plugin directory. They
-can write artifacts there. Building does not update the selected commit or
-repoint `current`.
-There is no automatic reload, revision cleanup, or rollback command.
+The declared source identifies private data across revision changes.
+Saved layouts retain the Git descriptor. A build can write artifacts in
+the selected revision without changing the selected commit. Old revisions
+remain on disk. Yinz has no automatic cleanup or rollback command.

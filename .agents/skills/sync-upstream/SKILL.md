@@ -14,10 +14,9 @@ worktree where the user invoked this skill. Never merge upstream wholesale into 
 
 Upstream code keeps the Zellij names. The fork uses yinz names:
 
-- The upstream crate `zellij-<name>` corresponds to the fork crate `yinz-<name>`.
-  For example, upstream `zellij-server/src/route.rs` corresponds to
-  `yinz-server/src/route.rs`. Some upstream crates, such as `zellij-utils`, are split
-  across several fork crates. Find their fork location by symbol, not by path.
+- Start with `yinz-<name>` for `zellij-<name>`. Search by symbol across
+  crates. For example, action dispatch lives in `yinz-routing/src/lib.rs`,
+  and several crates share the responsibilities of `zellij-utils`.
 - The upstream identifiers `zellij_*`, `Zellij*`, and `ZELLIJ_*` correspond to `yinz_*`,
   `Yinz*`, and `YINZ_*` in the fork. The `zellij` command and directory names such
   as `.zellij/` and `~/.config/zellij/` correspond to `yinz`, `.yinz/`, and
@@ -26,9 +25,8 @@ Upstream code keeps the Zellij names. The fork uses yinz names:
   upstream grid parser matches `'z'`. The fork uses `ESC P y`. Use
   `yinz_types::ui_components::UI_COMPONENT_DCS_PREFIX` (or `UI_COMPONENT_DCS_FINAL` for the
   parser's final byte) instead of a literal. Only this marker changed: the opaque style flag
-  `z` inside the payload keeps its letter. Raw fixtures such as
-  `yinz-terminal/fixtures/*-ui-component*` and the JavaScript checks in
-  `yinz-plugin-host/src/deno/unit/ui_sdk.rs` spell `y` directly.
+  `z` inside the payload keeps its letter. Raw fixtures in
+  `yinz-terminal/fixtures/*-ui-component*` spell `y` directly.
 - The shell helpers in `yinz-cli/assets/completions/` are `yz`-prefixed: upstream `zr`,
   `zrf`, `zri`, `ze`, `zef`, `zei`, and `zpipe` correspond to `yzr`, `yzrf`, `yzri`, `yze`,
   `yzef`, `yzei`, and `yzpipe`. The fish functions `__fish_complete_sessions` and

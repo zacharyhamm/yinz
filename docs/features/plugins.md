@@ -2,21 +2,11 @@
 
 [All features](README.md) · [Configuration](configuration.md) · [Automation](automation.md)
 
-Plugins provide the tab bar, file browser, agent launcher and other parts
-of Yinz. They can draw in a pane, add actions to the palette or run in
-the background.
-
 ## Explore the builtins
 
-Open the file browser in a floating pane from a shell inside Yinz.
-
-```sh
-yinz plugin --floating -- yinz:strider
-```
-
-In the command palette, choose **Plugins…** to inspect, focus, reload or
-close a running plugin. **Load plugin…** accepts an alias, URL or file.
-You can edit the configuration before loading it.
+Inside Yinz, run `yinz plugin --floating -- yinz:strider` to browse files.
+Use **Plugins…** to manage instances and **Load plugin…** to open an alias,
+URL or file with custom settings.
 
 | Feature | Builtins |
 | --- | --- |
@@ -29,11 +19,9 @@ You can edit the configuration before loading it.
 | [Browser and phone access](web.md) | `web` |
 | [Host commands](../PLUGINS.md#run-a-host-command-from-the-cli) and development tests | `host-command`, `shared-test` |
 
-Prefix a name with `yinz:` to use a builtin directly. An **alias** gives
-a plugin a name and optional settings. For example, `duplicate-agent`
-and `fork-agent` both use `yinz:new-agent` with different settings.
-The [default configuration](../../yinz-config/assets/config/default.kdl)
-lists aliases and services that start automatically.
+Use `yinz:` for a builtin directly. An alias adds settings. For example,
+`duplicate-agent` and `fork-agent` both use `yinz:new-agent`. See the
+[default aliases and startup services](../../yinz-config/assets/config/default.kdl).
 
 ### Customize a file picker
 
@@ -48,13 +36,10 @@ plugins {
 }
 ```
 
-Press `Alt+e` and choose a Markdown file. It opens in `glow`. Other
-extensions still use your editor.
-
-Yinz splits the command on whitespace and appends the path unless you
-include a `{}` placeholder. Quotes have no special meaning. For arguments
-containing spaces, plugin readers or custom search roots, see
-`openers_json` and `listing_json` in the default configuration.
+Press `Alt+e` and select a Markdown file. It opens in `glow`. Other files
+still use your editor. Yinz splits the command on whitespace and appends
+the path unless you include `{}`. For spaces in arguments or custom search
+roots, see `openers_json` and `listing_json` in the default configuration.
 
 ### Set plugin text sizes
 
@@ -74,17 +59,15 @@ or [put several plugins in one pane](workspace.md#put-several-plugins-in-one-pan
 
 ## Respond to events
 
-A **session hook** assigns one plugin to an event. To get a notification
-when an agent needs an answer, run this inside Yinz.
+Each session hook calls one plugin. To get a notification when an agent
+needs an answer, run this inside Yinz.
 
 ```sh
 yinz action set-hook agent_waiting agent-policy
 ```
 
-To remove the binding, run `yinz action set-hook agent_waiting`.
-Without `--write`, either change is lost when the session ends or any
-saved setting changes, even an unrelated one. Add `--write` to keep it.
-You can also edit **Configuration → Hooks**.
+Omit `agent-policy` to unbind the hook. Use `--write` to keep the change
+across configuration writes and restarts, or edit **Configuration → Hooks**.
 
 | Hook | When it runs |
 | --- | --- |
@@ -97,21 +80,17 @@ You can also edit **Configuration → Hooks**.
 | `context_menu` | A right-click requests a menu. |
 | `notification` | A [notification policy](../NOTIFICATIONS.md) can change or suppress delivery. |
 
-**Provider hooks** send information in the other direction. Use
-[`yinz hooks install`](agents.md#set-up-activity-reports) to let a coding
-agent report its activity to Yinz.
+To let a coding agent report activity to Yinz, install its
+[provider hooks](agents.md#set-up-activity-reports).
 
 ## Load an external plugin
 
-**Review the source, runner and build command before loading.** External
-plugins run as the session server's user. Yinz grants declared permissions
-without a prompt. They govern calls into Yinz and don't restrict the
-program's access to the machine.
+**Review the code, runner and build command first.** They run as the
+server user. Declared permissions govern only calls into Yinz and are
+granted without prompting.
 
-For a complete example with source and build instructions, try the
-[Rust clock](../PLUGINS.md#rust-clock). If you already have a protocol v1
-executable at `panel/panel` that supports `render`, save this manifest
-as `panel/plugin.kdl`.
+For a v1 executable at `panel/panel` that supports `render`, save
+`panel/plugin.kdl` alongside it.
 
 ```kdl
 runner "exec"
@@ -120,32 +99,27 @@ pane
 permissions "ReadApplicationState"
 ```
 
-The command path is relative to the manifest. Omit `pane` for a plugin
-that runs without drawing. Manifests can also declare a build command,
-named workers and agent providers. A [configured runner](../PLUGIN_RUNNERS.md#configured-runner-example)
-lets several plugins use the same interpreter.
+Omit `pane` for a headless plugin. To share an interpreter, use a
+[configured runner](../PLUGIN_RUNNERS.md#configured-runner-example).
 
 ### Check and launch the plugin
 
-In a Yinz shell, start in the directory containing `panel/`.
+From the directory containing `panel/` inside Yinz, run the static
+[manifest check](../PLUGINS.md#check-a-manifest) and launch the pane.
 
-1. Run `yinz plugins check ./panel/plugin.kdl --json`. This checks the
-   manifest and paths without building or running the program. In this
-   example, the executable must already exist.
-2. For a floating pane, run `yinz plugin --floating -- "file:$PWD/panel/plugin.kdl"`.
-   To start it hidden, use `yinz plugins start ./panel/plugin.kdl` instead.
-3. Run `yinz plugins list --running --json`. Find the plugin by ID and
-   check that `state` is `running`. If it failed, inspect `latest_error`.
+```sh
+yinz plugins check ./panel/plugin.kdl --json
+yinz plugin --floating -- "file:$PWD/panel/plugin.kdl"
+yinz plugins list --running --json
+```
 
-For an optional runtime check before launch, add `--handshake` to step 1.
-**This runs code** and requires a runner that supports `describe`.
-Skip it for Rust SDK plugins without workers, including the clock.
+Look for `state` set to `running` or inspect `latest_error`. To start
+hidden, use `yinz plugins start ./panel/plugin.kdl` in place of `yinz plugin`.
 
 ### Name a plugin and start it automatically
 
-Add a name under `plugins` in `config.kdl`, replacing the path with your
-manifest's location. Include `load_plugins` to start the plugin in the
-background in new sessions.
+Name the manifest in `config.kdl`. Include `load_plugins` for background
+startup in new sessions.
 
 ```kdl
 plugins {
@@ -156,71 +130,40 @@ load_plugins {
 }
 ```
 
-`load_plugins` adds to the defaults. Setting `clear-defaults=true` replaces
-them and can remove palette pages and agent services. Add `shared true`
-inside an alias to share one instance across clients using the same settings.
+`load_plugins` [adds to the defaults](../PLUGINS.md#apply-background-configuration).
+Inside the alias, set `shared true` for one instance across clients with
+matching settings.
 
 ### Install from Git
 
-Use `repo` in place of `location`. Set `entrypoint` to the manifest path
-relative to the repository root. Substitute your repository and branch.
-
-```kdl
-plugins {
-    review-panel repo="https://github.com/example/review-panel.git" branch="main" entrypoint="plugin.kdl"
-}
-```
-
-Remote plugins install on first use or with `yinz plugins install review-panel`.
-
-- `yinz plugins status review-panel` shows the selected commit.
-- `yinz plugins update review-panel` updates a tracked branch. Tags and
-  commits stay pinned.
-- `yinz plugins reload review-panel` makes a running instance use the update.
-
-For a local checkout, set `repo` to its path and omit `branch`, `tag`
-and `commit`. Yinz loads the checkout directly.
-See [Git plugin selection](../GIT_PLUGINS.md).
+[Git aliases](../GIT_PLUGINS.md) use `repo` and a repository-relative
+`entrypoint` ending in `plugin.kdl`. Remote plugins install on first use.
 
 ## Manage running plugins
 
-Use `yinz plugins list --running --json` to find instance IDs. Replace
-`plugin_10` below with yours.
-
-| Command | Purpose |
-| --- | --- |
-| `yinz plugins log plugin_10` | Read runtime status and logs. |
-| `yinz plugins reload plugin_10` | Reread the source while keeping the ID, settings and placement. |
-| `yinz plugins stop plugin_10` | Stop all client copies and remove their registrations. |
-| `yinz plugins keys` | See which keys the configuration or a plugin bound for the last active client. |
-| `yinz plugins list` | Find registered builtins and managed manifests. |
-| `yinz plugins dir` | Locate plugin files. |
-| `yinz plugins check strider` | Check a builtin's registration and pane declaration offline. |
-
-Use `yinz pipe` to send data to a plugin, even if it needs to start first.
-For a reply, find a [registered command](../PLUGINS.md#named-commands)
-in the running list and call it with `yinz plugins call NAME PAYLOAD`.
-After a timeout, check whether it took effect before repeating the call.
+Use the ID from `yinz plugins list --running --json`, for example
+`yinz plugins log plugin_10`. The [lifecycle guide](../PLUGINS.md#manage-a-plugin)
+covers start, reload, stop and [key bindings](../PLUGINS.md#show-what-a-key-does).
+Use `yinz pipe` to send data or `yinz plugins call NAME PAYLOAD` to get
+a reply from a [registered command](../PLUGINS.md#named-commands).
 
 ## Build a plugin and share data across sessions
 
-Plugins can subscribe to changes, add shortcuts and palette commands,
-launch terminals or agents and add web sections. Use workers or deferred
-operations to keep a plugin responsive during slow tasks.
+For a first plugin, follow the [standalone Rust example](../PLUGIN_SDK.md#start-outside-the-workspace)
+or [runner walkthrough](../PLUGIN_RUNNERS.md#runner-walkthrough).
+The [bundled guides](../PLUGINS.md#read-offline) work without a checkout.
+With `jq` installed, read the Rust chapter offline.
 
-Local sessions using the same data directory share `plugin-data.db`, a
-SQLite database. Plugins can define private or shared records and watch
-query results across sessions. Several changes can arrive as one update.
+```sh
+yinz plugins docs sdk | jq -r .content
+```
 
-Use `yinz data catalog` to discover schemas, `fetch` and `count` for queries
-and `apply` for atomic batches. When replacing a record, pass the revision
-you read as `expect_rev`. A conflict rolls back the batch. Use the dedicated
-[project and agent commands](agents.md) for records they manage.
+Local sessions using one data directory share `plugin-data.db`. Plugins
+can define private or shared records and [watch queries](../PLUGIN_PROTOCOL.md#data-watch-delivery)
+across sessions. Several changes can arrive as one update.
 
-| Goal | Guide |
-| --- | --- |
-| Run a complete example | [Rust clock](../PLUGINS.md#rust-clock) and [sample tools](../../example-plugins/rust-plugin-examples/) |
-| Implement a plugin and test it in memory | [Rust SDK](../PLUGIN_SDK.md) |
-| Write a runner in another language | [Runner walkthrough](../PLUGIN_RUNNERS.md#runner-walkthrough) and [v1 protocol](../PLUGIN_PROTOCOL.md) |
-| Test in a session | [Plugin testing](../PLUGIN_TESTING.md) |
-| Read offline | `yinz plugins docs` lists bundled guides. Try `yinz plugins docs sdk`. |
+Use `yinz data catalog` for schemas, `fetch` and `count` for queries, and
+`apply` for atomic batches. Pass the revision you read as `expect_rev` on
+replacement. Conflicts roll back the batch. For examples, run
+`yinz skills show yinz-plugin-data`. Use [project and agent commands](agents.md)
+for records they manage.

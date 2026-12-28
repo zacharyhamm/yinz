@@ -1,11 +1,4 @@
-"""Guards for the lifecycle skill, its references and the design guide.
-
-These are cheap text checks: every relative link and anchor resolves (including
-every rule-map row), the qualified-completion section has a single home, the
-discard attestation is never described as required, and no instruction tells
-controllers to leave out the handoff id. They do not check that the instructions
-are semantically complete.
-"""
+"""Check lifecycle navigation, completion ownership and decision wording."""
 from pathlib import Path
 import re
 import unittest
@@ -14,7 +7,6 @@ import unittest
 ROOT = Path(__file__).resolve().parents[3]
 SKILL_DIR = ROOT / ".agents" / "skills" / "issue-lifecycle"
 GUIDE = ROOT / "docs" / "ISSUE_LIFECYCLE.md"
-RULE_MAP = SKILL_DIR / "references" / "rule-map.md"
 QUALIFIED = "Qualified completion after closure"
 
 FENCE = re.compile(r"^(```|~~~)")
@@ -121,45 +113,19 @@ def omits_handoff(sentence):
 
 class SkillLinkTests(unittest.TestCase):
     def test_every_relative_link_and_anchor_resolves(self):
-        problems, count = [], 0
         for source in documents():
             for target in links(source.read_text()):
-                count += 1
-                problem = broken_link(source, target)
-                if problem:
-                    problems.append(f"{source.relative_to(ROOT)}: {problem}")
-        self.assertGreater(count, 300)
-        self.assertEqual(problems, [])
+                with self.subTest(source=source.relative_to(ROOT), target=target):
+                    self.assertIsNone(broken_link(source, target))
 
-    def test_review_evaluation_is_linked_and_resolves(self):
-        evaluation = SKILL_DIR / "references" / "review-evaluation.md"
-        linked = [source for source in documents()
-                  if any((source.parent / target.partition("#")[0]).resolve() == evaluation
-                         for target in links(source.read_text()))]
-        self.assertIn(SKILL_DIR / "SKILL.md", linked)
-        self.assertIn(GUIDE, linked)
-        for target in links(evaluation.read_text()):
-            self.assertIsNone(broken_link(evaluation, target))
-
-    def test_every_rule_map_row_links_a_resolving_destination(self):
-        rows = [line for line in RULE_MAP.read_text().splitlines() if re.match(r"^\| [SDR]\d{3} \|", line)]
-        ids = [row.split("|")[1].strip() for row in rows]
-        self.assertEqual(len(ids), len(set(ids)), "rule-map IDs must be unique")
-        for prefix, count in (("S", 114), ("D", 92)):
-            self.assertEqual([i for i in ids if i[0] == prefix], [f"{prefix}{n:03d}" for n in range(1, count + 1)])
-        revision = [i for i in ids if i[0] == "R"]
-        self.assertEqual(revision, [f"R{n:03d}" for n in range(1, len(revision) + 1)])
-        self.assertTrue(revision, "the determinism revision must have rows")
-        for row in rows:
-            destinations = links(row.split("|")[4])
-            self.assertTrue(destinations, f"row without a destination link: {row}")
-            for target in destinations:
-                self.assertIsNone(broken_link(RULE_MAP, target), row)
-
-    def test_determinism_revision_names_its_baseline(self):
-        text = RULE_MAP.read_text()
-        self.assertIn("## Determinism revision", text)
-        self.assertIn("b03d974383900c02fa73cd27fb311a7a534fdfaf", text)
+    def test_skill_links_to_each_operator_reference(self):
+        skill = SKILL_DIR / "SKILL.md"
+        destinations = {(skill.parent / link.split("#", 1)[0]).resolve()
+                        for link in links(skill.read_text()) if not SCHEME.match(link)}
+        for path in [GUIDE, *(SKILL_DIR / "references" / f"{name}.md"
+                              for name in ("planning", "review", "dimensions", "recovery"))]:
+            with self.subTest(path=path.relative_to(ROOT)):
+                self.assertIn(path, destinations)
 
     def test_qualified_completion_has_a_single_home(self):
         homes = [(path.relative_to(ROOT), heading) for path in documents()

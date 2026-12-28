@@ -5,16 +5,16 @@ use std::path::PathBuf;
 xflags::xflags! {
     src "./src/flags.rs"
 
-    /// Custom build commands for yinz
+    /// Build, test and install Yinz
     cmd xtask {
-        /// Deprecation warning. Compatibility to transition from `cargo make`.
+        /// Show the migration notice for `cargo make`
         cmd deprecated {
             repeated _args: OsString
         }
 
-        /// Tasks for the CI
+        /// Run the local merge gate or build and test release artifacts
         cmd ci {
-            /// end-to-end tests
+            /// Run Docker terminal tests
             cmd e2e {
                 /// Build the E2E GNU binary in Debian slim (requires Docker)
                 optional --build
@@ -30,7 +30,7 @@ xflags::xflags! {
                 required triple: OsString
             }
 
-            /// The pre-handoff gate: format --check, lint, test, integration-test (16 workers)
+            /// Run the local merge gate on the rebased commit
             cmd check {
             }
 
@@ -39,6 +39,7 @@ xflags::xflags! {
             }
         }
 
+        /// Regenerate IPC bindings from protobuf definitions
         cmd proto {}
 
         /// Generate the public plugin protocol JSON Schema and reference tables.
@@ -52,7 +53,7 @@ xflags::xflags! {
             required target: String
         }
 
-        /// Sequentially call: format, build, test
+        /// Format the workspace, build and run all unit tests and doctests
         cmd make {
             /// Build in release mode without debug symbols
             optional -r, --release
@@ -76,23 +77,23 @@ xflags::xflags! {
             repeated args: OsString
         }
 
-        /// Run debug version of yinz
+        /// Install builtin assets and run a debug build of Yinz
         cmd run {
             /// Run with a scratch data directory (target/dev-data).
             optional --quick-run
-            /// Use this application data directory. Passed to yinz verbatim
+            /// Use this data directory for installation and execution
             optional --data-dir path: PathBuf
-            /// Arguments to pass after `cargo run --`
+            /// Arguments to pass to Yinz
             repeated args: OsString
         }
 
-        /// Format Rust crates and Scheme examples
+        /// Format the Rust workspace
         cmd format {
             /// Run `cargo fmt` in check mode
             optional --check
         }
 
-        /// Check Rust crates and Scheme examples, denying warnings
+        /// Check lint policy and run Clippy with warnings denied
         cmd lint {
             /// Apply clippy's automatic suggestions instead of only reporting them
             optional --fix
@@ -100,21 +101,21 @@ xflags::xflags! {
             repeated args: OsString
         }
 
-        /// Run application tests
+        /// Run unit tests and, when selection permits, doctests
         cmd test {
-            /// Arguments to pass after `cargo test --`
+            /// Arguments for `cargo nextest run` (e.g. `-p yinz-screen -E 'test(resize)'`)
             repeated args: OsString
         }
 
-        /// Run the in-process whole-app integration tests
+        /// Run whole-app integration tests
         cmd integration-test {
             /// Run the tests one at a time instead of in parallel
             optional --serial
-            /// Arguments to pass to the test runner
+            /// Arguments for `cargo nextest run`
             repeated args: OsString
         }
 
-        /// Run the remote-pane tests, against a real sshd in a container
+        /// Test SSH sessions and remote panes against a containerized SSH server
         cmd remote-test {
             /// Build the GNU binary in Debian slim (requires Docker) and bring the containers up
             optional --build
@@ -132,7 +133,7 @@ xflags::xflags! {
 
         /// Run the render throughput benchmarks
         cmd bench {
-            /// Arguments to pass to criterion (e.g. `--save-baseline main`, `--sample-size 20`,
+            /// Arguments to pass to Criterion (e.g. `--save-baseline main`, `--sample-size 20`,
             /// or a bare filter like `frame/plain_text`)
             repeated args: OsString
         }

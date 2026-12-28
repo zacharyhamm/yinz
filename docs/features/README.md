@@ -1,48 +1,27 @@
 # Yinz feature guide
 
-A **session** keeps your shells, editors and coding agents running, even
-when you disconnect. Each program runs in a **pane**. A **tab** groups
-panes you want to see together.
+A **session** keeps programs running while you're disconnected. Each program
+runs in a **pane**. A **tab** groups panes you want to see together.
 
 ## Try Yinz in five steps
 
 [Install Yinz](../../README.md#install) and open a terminal outside Yinz.
-You don't need a coding agent.
+With the [default shortcuts](../../yinz-config/assets/config/default.kdl),
+press keys joined by `+` together and release them at each comma.
 
-This tour uses the [default shortcuts](../../yinz-config/assets/config/default.kdl).
-Press keys joined by `+` together. At a comma, release them before
-pressing the next key.
-
-1. **Start a session.** Run this in a project directory. If `work` is
-   taken, use another name throughout.
-
-   ```sh
-   yinz attach --create work
-   ```
-
-   If the first-run wizard opens, press `Esc` on the first screen to
-   keep the defaults.
-
-2. **Split the pane.** Press `Ctrl+p`, `r`. Run `ls` in the new shell on
-   the right. Press `Ctrl+p`, `f` to make that pane fill the tab. Repeat
-   to restore the split.
-
-3. **Open the command palette.** Press `Ctrl+Alt+p` or use `Ctrl+o`, `l`.
-   Search for `change theme`, press `Enter` and browse the previews.
-   Press `Esc` until you're back in the shell.
-
-4. **Follow a notification.** In the right pane, run this command.
-
-   ```sh
-   yinz action notify -- "Review this directory"
-   ```
-
-   Press `Alt+Left` to move to the left pane. Press `Alt+a` to jump to
-   the pane that sent the notification, then `Alt+u` to return to the left.
-
-5. **Detach and reconnect.** Press `Ctrl+o`, `d`. Both shells keep
-   running. Run `yinz attach work` to see them again in this terminal
-   or `yinz terminal work` to open them in a native window.
+1. **Start a session.** Run `yinz attach --create work` in a project
+   directory. Choose an unused name. If the first-run wizard opens,
+   press `Esc` on the first screen to keep the defaults.
+2. **Split right.** Press `Ctrl+p`, `r`. Run `ls` in the new shell.
+   Press `Ctrl+p`, `f` to fill the tab. Repeat to restore the split.
+3. **Open the palette.** Press `Ctrl+Alt+p` or `Ctrl+o`, `l`. Search
+   for `change theme`, press `Enter` and browse the previews. Press
+   `Esc` until you're back in the shell.
+4. **Follow a notification.** Run `yinz action notify -- "Review this directory"`
+   in the right pane. Move left with `Alt+Left`. Press `Alt+a` to jump
+   to the sender, then `Alt+u` to return.
+5. **Detach and reconnect.** Press `Ctrl+o`, `d`. Both shells keep running.
+   Reconnect with `yinz attach work` or open a window with `yinz terminal work`.
 
 To try a coding agent, [set up your provider](agents.md#start-a-conversation)
 and press `Ctrl+e`, `n` in the session.
@@ -63,14 +42,6 @@ and press `Ctrl+e`, `n` in the session.
 
 ## Pick up where you left off
 
-| What you want to recover | Where to start |
-| --- | --- |
-| A pane you left running | [Find a pane or switch sessions](sessions.md#switch-sessions-or-find-a-pane) |
-| A prompt, reply or tool result from a finished task | [Browse archived agents](agents.md#return-to-past-work) |
-| A window arrangement for a new project | [Save and reuse layouts](workspace.md#save-and-reuse-layouts) |
-| A workspace after a restart | [Restore a saved layout](sessions.md#restore-a-saved-layout) |
-| A running program after a server crash | [Reclaim a surviving process](sessions.md#reclaim-a-surviving-process) |
-
-For help in a terminal, run `yinz --help` to browse commands,
-`yinz setup --check` to locate your configuration or `yinz plugins docs`
-to list the offline plugin guides.
+- [Find a running pane](sessions.md#switch-sessions-or-find-a-pane) or [browse archived conversations](agents.md#return-to-past-work).
+- [Reuse a layout](workspace.md#save-and-reuse-layouts) or [restore a saved session](sessions.md#restore-a-saved-layout).
+- After a crash, [check for surviving processes](sessions.md#reclaim-a-surviving-process) before restarting work.

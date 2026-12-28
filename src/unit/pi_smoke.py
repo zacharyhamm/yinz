@@ -24,7 +24,7 @@ def main():
         reporter.write_text("#!/usr/bin/env python3\nimport sys\nwith open(" + repr(str(log))
                             + ", 'a') as out: out.write(sys.stdin.read() + '\\n')\n")
         reporter.chmod(0o700)
-        template = Path(__file__).resolve().parents[2] / "yinz-runtime/src/agent/pi-extension.ts"
+        template = Path(__file__).resolve().parents[2] / "yinz-agent-runtime/src/pi-extension.ts"
         extension = root / "reporter.ts"
         extension.write_text(template.read_text().replace("__VERSION__", "smoke")
                              .replace("__YINZ_BIN__", json.dumps(str(reporter)))

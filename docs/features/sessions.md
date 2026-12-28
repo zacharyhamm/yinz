@@ -2,22 +2,14 @@
 
 [All features](README.md) · [Remote work](remote.md) · [Native windows](terminal.md)
 
-A session owns your tabs and running programs. Each attached terminal or
-native window is a **client**. Detach to leave a build running, then
-reconnect from the same machine or [another one](remote.md).
-
 ## Start and return
 
-Run `yinz` from a shell outside Yinz to start a new session. To use a
-specific name, try the command below. It joins or restores `work` if it
-exists and creates it otherwise.
+Outside Yinz, run `yinz` for a new session or `yinz attach --create work`
+to join, restore or create one named `work`. Each attached terminal or
+native window is a **client**.
 
-```sh
-yinz attach --create work
-```
-
-**Press `Ctrl+o`, then `d` to detach.** Your programs keep running.
-Quitting with `Ctrl+q` ends the session if you're the last interactive client.
+**Detach with `Ctrl+o`, `d` to keep programs running.** Quitting with
+`Ctrl+q` ends the session if you're the last interactive client.
 
 | Command | What it does |
 | --- | --- |
@@ -26,7 +18,6 @@ Quitting with `Ctrl+q` ends the session if you're the last interactive client.
 | `yinz attach` | Join the only running local session. With several sessions or remembered SSH hosts, choose from a list. |
 | `yinz attach --index 0` | Join the first responding local session in the default listing. Indices can change. |
 | `yinz terminal work` | Open `work` in a native window. Closing the window detaches it. |
-| `yinz watch work` | Follow a client's view without sending input. |
 
 For [unattended jobs](automation.md), `yinz attach --create-background builds`
 starts a session without opening a client. Address it by name with commands
@@ -34,28 +25,21 @@ like `yinz --session builds action list-tabs --json`.
 
 ## Switch sessions or find a pane
 
-Click the host name in the tab bar to open **Switch session…** directly.
-For more ways to find work, open the palette with `Ctrl+Alt+p`.
-
-- **Switch session…** lists running and saved local sessions and live
-  sessions on [remembered SSH hosts](remote.md#find-create-and-switch-sessions).
-- **Find pane…** and **Find tab…** search running sessions on the current
-  host by pane title or tab name.
+Click the host name in the tab bar or choose **Switch session…** in the
+palette (`Ctrl+Alt+p`). Pick a running or saved local session or a live
+session on a [remembered SSH host](remote.md#find-create-and-switch-sessions).
+**Find pane…** and **Find tab…** search running sessions on this host by name.
 
 ### Bookmark a session in a native window
 
-Press `Ctrl+Shift+B` to bookmark the current session or remove its bookmark.
-Use `Ctrl+Shift+1` through `Ctrl+Shift+9` to jump to a running session.
-To restore a saved session, use **Switch session…**.
+Toggle a bookmark with `Ctrl+Shift+B`. Jump to a running session with
+`Ctrl+Shift+1` through `Ctrl+Shift+9`. Use **Switch session…** for saved
+sessions and **Manage session bookmarks…** to assign, renumber or clear shortcuts.
 
-Windows using the same data directory share bookmarks across restarts.
-Use **Manage session bookmarks…** to assign, replace, renumber or clear them.
-
-Once you visit a bookmark, the window stays connected when you switch
-away. Only the visible session gets input. If it ends or disconnects,
-the window switches to another connected bookmark if available. Closing
-the window releases all its connections.
-See [bookmark status and cleanup](../native-terminal.md#session-bookmarks-and-switching).
+Windows sharing a data directory share bookmarks. Visited sessions stay
+connected until you close the window or remove the bookmark. If the visible
+session disconnects, the window switches to another connected bookmark
+when available. See [bookmark storage and cleanup](../native-terminal.md#session-bookmarks-and-switching).
 
 ## Work with other clients
 
@@ -82,38 +66,30 @@ you switch manually.
 
 ## Move running work
 
-You can move panes and tabs between running sessions on the same host.
-Terminal programs keep running. Plugins restart. **Moving the last pane
-or tab can end the source session and remove its saved layout.**
+Move panes or tabs between running sessions on one host. Terminal programs
+keep running. Plugins restart. **Moving the last pane or tab can end the
+source session and remove its saved layout.**
 
-- **From the destination**, choose **Warp pane…** or **Warp tab…** in
-  the palette and select the source session.
-- **From the source**, run one of these commands to move work to a
-  session named `research`.
+At the destination, choose **Warp pane…** or **Warp tab…** in the palette.
+From the source, use one of these commands.
 
-| What to move | Command |
-| --- | --- |
-| Focused pane and its hidden companions | `yinz action warp-pane --to-session research` |
-| Entire focused tab | `yinz action warp-tab --to-session research` |
+```sh
+yinz action warp-pane --to-session research
+yinz action warp-tab --to-session research
+```
 
-A pane normally lands in a new tab. Add `--focused-tab` or `--floating`
-to `warp-pane` to use the destination's active tab. Moving one member of
-a stack list moves the whole list. Look up the new IDs at the destination.
+A pane moves with its hidden companions and any stack list it belongs to.
+It lands in a new tab unless you add `--focused-tab` or `--floating`.
+Look up the new IDs at the destination.
 
-Compatible sessions preserve scrollback, the alternate screen, cursor,
-links and input modes. Graphics, large snapshots or older versions can
-trigger a text-only transfer. Yinz warns you when this happens.
-See [transfer limits and exceptions](../CLI_CAPABILITIES.md#pane-and-tab-transfers).
+Yinz warns if graphics, large snapshots or older versions force a
+[text-only transfer](../CLI_CAPABILITIES.md#pane-and-tab-transfers).
 
 ## Know what survives
 
-| What happened | What to do |
-| --- | --- |
-| You detached or closed a native window | Reattach to the live session. |
-| You quit or the machine restarted | [Restore the saved layout](#restore-a-saved-layout) and restart commands. |
-| The server crashed | [Check for surviving processes](#reclaim-a-surviving-process) before restarting anything. |
-
-If your terminal closes unexpectedly, `on_force_close` defaults to `"detach"`.
+Reattach after detaching or closing a native window. Unexpected terminal
+closure also detaches by default (`on_force_close`). After a server crash,
+[check for survivors](#reclaim-a-surviving-process) before restoring a layout.
 
 ### Restore a saved layout
 
@@ -151,10 +127,10 @@ yinz pty-host list
 yinz pty-host adopt --session work ID
 ```
 
-Replace `ID` with the listed supervisor ID and `work` with a running
-session. Adoption opens a new tab unless you request `--focused-tab` or
-`--floating`. [Remote panes](remote.md#keep-working-through-an-outage)
-use a token from the remote host.
+Use a running session and the listed supervisor ID or a unique prefix.
+Adoption opens a new tab unless you add `--focused-tab` or `--floating`.
+For [remote panes](../REMOTE_SESSIONS.md#remote-panes-after-a-lost-connection),
+use `--host HOST` on both commands and supply the full remote token.
 
 **Kill session…** (`yinz kill-session NAME`) can terminate surviving
 processes too. **Delete saved session…** (`yinz delete-session NAME`)

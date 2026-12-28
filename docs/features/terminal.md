@@ -2,9 +2,9 @@
 
 [All features](README.md) · [Workspace](workspace.md) · [Configuration](configuration.md)
 
-Your usual terminal and a native Yinz window can both attach to the same
-[session](sessions.md). They share running programs. The native window
-has its own fonts, zoom and clipboard controls.
+Use your usual terminal and a native window in the same
+[session](sessions.md). They share programs. The window has its own
+fonts, zoom and clipboard controls.
 
 ## Choose a client
 
@@ -24,29 +24,26 @@ Type to filter, press `Tab` to complete a name and `Enter` to attach.
 Use [numbered bookmarks](sessions.md#bookmark-a-session-in-a-native-window)
 to switch sessions in the same window.
 
-To start a maximized window with the compact layout, choose an unused
-session name like `review`. Put the layout before `terminal` and window
-options after it.
+For a maximized window with the compact layout, choose an unused
+session name and put the layout before `terminal`.
 
 ```sh
 yinz --layout compact terminal --create review \
   --working-directory "$PWD" --startup-mode maximized
 ```
 
-Default Linux and macOS builds include the native client. Linux needs
-X11 or Wayland, libxkbcommon and an EGL driver with OpenGL ES 3.
-For a machine without a display, use your usual terminal or attach
-from a desktop. See [native startup and troubleshooting](../native-terminal.md).
+On a machine without a desktop, use your usual terminal or
+[connect remotely](remote.md). See [native requirements and startup errors](../native-terminal.md).
 
 ## Resize text
 
-Use `+` to enlarge, `-` to shrink and `0` to reset. For example, shrink
-just the log pane to fit more lines beside your editor.
+Hold the modifier keys below and press `+` to enlarge, `-` to shrink
+or `0` to reset.
 
 | Scope | Linux | macOS |
 | --- | --- | --- |
-| Whole window | `Ctrl+Shift` with `+`, `-` or `0` | `Command` with `+`, `-` or `0` |
-| Focused pane | `Ctrl+Alt+Shift` with `+`, `-` or `0` | `Command+Option` with `+`, `-` or `0` |
+| Whole window | `Ctrl+Shift` | `Command` |
+| Focused pane | `Ctrl+Alt+Shift` | `Command+Option` |
 
 Each tiled or floating pane can use 50% to 300% of the window's font size.
 Your choice lasts until you reset it, close the pane or detach. A pane
@@ -56,11 +53,9 @@ the pane shortcuts zoom the whole window. Use `plugin_text_sizes` to set
 
 ### Pan a shared shell
 
-Plugins can draw a different view for each client. **A shell has one set
-of rows and columns for everyone.** The first window to resize a shell's
-text controls its rows and columns until it resets the size, returns to
-100%, switches tabs or detaches. Other clients may see blank space or
-only part of the shell.
+A shell shares one grid across clients. The first window that resizes
+its text controls its rows and columns. Other clients may see blank
+space or only part of the shell.
 
 If only part fits, your view follows the cursor. Press `Ctrl+s` for
 Scroll mode. The same keys work in Search mode.
@@ -76,31 +71,19 @@ Panning changes only your view. See
 
 ## Adjust the native window
 
-In the palette, open **Configuration…** and look under **Window text**,
-**Window look** and **Window behavior**. In a remote session, the palette
-edits the server's files. Set window preferences in `config.kdl` on the
-machine displaying the window.
-
-For larger text with more space between rows, try these settings. If you
-already have a `terminal` block, edit it in place.
+Choose **Configuration…** in the palette. For a remote session,
+edit `config.kdl` on the machine displaying the window. To enlarge
+text and add space between rows, edit or add this block.
 
 ```kdl
 terminal {
     font_size 14.0
     line_height 1.1
-    padding 6.0
-    minimum_contrast 4.5
-    cursor_blink false
-    smooth_scrolling true
 }
 ```
 
-You can also choose fonts, weights and ligatures, adjust padding and
-cursor behavior, or start windows maximized or fullscreen. On supported
-desktops, use blur and `opacity` for the background or the whole window.
-The session's `background_opacity` controls the palette and translucent
-overlays separately. See the [window settings reference](../native-terminal.md#configuration-and-input)
-for more options, reload behavior and platform limits.
+See [window settings](../native-terminal.md#configuration-and-input) for
+fonts, padding, contrast, opacity, startup size and reload behavior.
 
 ## Text, links and the clipboard
 
@@ -108,12 +91,8 @@ Hold `Shift` and drag to select text locally, even when a program handles
 the mouse. Copy with `Ctrl+Shift+C` and paste with `Ctrl+Shift+V`. On macOS
 use `Command+C` and `Command+V`.
 
-On Linux, `Ctrl+Shift+V` always uses the regular clipboard. To copy inside
-Yinz and paste from PRIMARY with the middle button, set
-`copy_clipboard "primary"` on both the session host and the machine
-displaying the window. To turn off middle-click paste, set
-`middle_click_paste false` inside the `terminal` block. Yinz ignores it
-anywhere else without a warning.
+On Linux, keyboard paste always reads the regular clipboard. For
+middle-click paste from PRIMARY, see [clipboard settings](../native-terminal.md#links-and-clipboard).
 
 Yinz saves [copies made inside the session](workspace.md#select-text)
 in clipboard history. On Linux, the optional
@@ -139,10 +118,8 @@ URLs in visible text. Check the address if a program split it across lines.
   [OSC 7501](../PROGRAM_STATUS.md). To check whether an agent finished a
   particular request, [track its submission ID](agents.md#coordinate-workers-from-a-shell).
 
-When a native window creates a local session, it looks for `xterm-kitty`
-or `xterm-ghostty` in terminfo, falling back to `xterm-256color`.
-If an SSH host reports an unknown terminal, see
-[pane TERM](../native-terminal.md#pane-term).
+For an unknown terminal error on an SSH host, check
+[pane `TERM` and terminfo](../native-terminal.md#pane-term).
 
 ## Capture a rendering problem
 

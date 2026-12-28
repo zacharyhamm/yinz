@@ -5,7 +5,7 @@ description: Discover Yinz plugin schemas, query and paginate shared or private 
 
 Use `yinz --session NAME data ...`. Access is served by that session's configured
 PluginDataStore backed by local SQLite. It does not open an offline
-database. Prefer project, note, todo, and agent domain commands for their records.
+database. Prefer project and agent commands for their records.
 Use generic data operations when those commands do not cover the requested task.
 
 `yinz data index-archive` is the exception. It needs no session, and indexes an
@@ -55,5 +55,6 @@ assertion and deletion run in one atomic batch; a mismatch rolls everything back
 One JSON result is returned on success, including the apply report. Failures are
 nonzero with diagnostics on stderr. After conflict, reconcile with a fresh read.
 After timeout or disconnection, read before repeating a mutation: it may have
-committed. Verify by fetching the affected rows. Writes notify watches in the
-selected server; another server's database writes do not wake local watches.
+committed. Verify by fetching the affected rows.
+Watches see changes from other servers sharing this database too. Allow
+250 ms for polling plus query and event delivery time. Updates can coalesce.

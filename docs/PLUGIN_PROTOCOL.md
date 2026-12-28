@@ -1,22 +1,16 @@
 # Plugin command and event shapes
 
-Use this JSON reference with the [SDKs](PLUGIN_SDK.md) or follow the
+Use this JSON reference with the [Rust SDK](PLUGIN_SDK.md) or follow the
 [no-SDK walkthrough](PLUGIN_RUNNERS.md#runner-walkthrough) in
 `yinz plugins docs runners`.
 
 ## Public v1 exchanges
 
-Send one externally tagged UTF-8 JSON value after an unsigned four-byte
-big-endian byte count. Read stdin exactly and flush each stdout frame.
-The host sends Hello with versions and limits. Reply Ready on grant 1 with
-a mutually supported version (1), runner identity and capabilities.
-Initialize assigns paths, plugin generation, role and server metadata.
-Return Finished without host calls. Each subsequent Call targets that
-generation. Initialize and Call grant the exact next unsigned 64-bit ID.
-Never wrap. Within an acting call issue zero or more HostCalls in series.
-Each consumes the current grant. Wait for HostReply with that ID and use
-its successor `next_id` even on Err. End with one Finished on the current
-grant. There are no unsolicited messages.
+Frame one UTF-8 JSON value with its unsigned four-byte big-endian length.
+Follow the [handshake](PLUGIN_RUNNERS.md#handshake) and
+[call model](PLUGIN_RUNNERS.md#call-model). A HostCall consumes its
+grant. Wait for the matching HostReply and use `next_id` even on error.
+End each Initialize or Call with one Finished on the current grant.
 
 | Operation | Finished.value.Ok |
 |---|---|
@@ -27,30 +21,15 @@ grant. There are no unsolicited messages.
 | UnloadStatus | `{"Status":{"finished":true}}` with a boolean completion flag |
 | Describe, DescribeNames | `{"Pane":true}` or `{"Pane":false}`, `{"Names":[]}` with actual names |
 
-Workers share Tick and PermissionResult with parents and require `workers`.
-Parents advertise `render` for panes and optional `describe` and
-`describe-names` for declaration checks. Describe, DescribeNames,
-RetireClient and UnloadStatus are actorless. Other Calls carry a client and
-optional attachment generation. Retain both across deferred work and
-supply the initiating actor in HostCall. Omitting the actor selects bare
-scope and requires a null permission ID. Explicit null means detached.
-Keep diagnostic text separate
-from display `output`. Workers include `busy`, parents omit it.
-
-On Initialize (including private Bind), Describe and DescribeNames,
-`loaded` and `render_requested` must both be false. The same holds for
-every guest `value.Err`, which also forbids `busy: true`. Other successes
-report actual load completion and redraw state independently of success.
-A successful delivery can precede load completion. A guest error consumes
-a full response. Framing or protocol failure retires the process.
-The blocking frame reader consumes the complete frame before a JSON decode
-error. Header, length, reservation and body failures can leave the stream
-off a boundary. Never resume a failed live exchange.
+See [wire values and routing](PLUGIN_RUNNERS.md#wire-values-and-routing)
+for actor scope, `busy`, `loaded` and `render_requested`. A guest error
+consumes a response. Framing or protocol failure retires the process.
+The blocking reader consumes a full frame before a JSON decode error.
+Other failures can leave the stream between boundaries.
 
 ## Public v1 JSON Schema
 
-Print the raw schema for the installed Yinz version, ready for a validator or
-code generator:
+Export the installed schema for validation or code generation.
 
 ```sh
 yinz plugins docs schema > plugin-protocol-v1.schema.json
@@ -69,12 +48,13 @@ and validate the bare value there. The envelope has no command name and accepts
 overlapping successes. For example, a string map can look like a byte marker.
 Listing a command here grants no permission to call it.
 
-The Rust types and codec projections are the source. After changing them in a Yinz source
-checkout, run `cargo x plugin-schema` and commit both the JSON schema and the generated
-tables in this document. Run
-`cargo x plugin-schema --check` to compare bytes without writing.
-`cargo x test -p yinz-plugin-protocol` checks freshness and validates the
-wire fixtures.
+To inspect a payload such as `Action`, look up `definitions.Action` in
+the exported file. For example, with `jq` installed, run
+`yinz plugins docs schema | jq '.definitions.Action'`.
+
+After changing the Rust models or codecs, run `cargo x plugin-schema` and
+commit the JSON and tables below. `cargo x plugin-schema --check` compares
+bytes. `cargo x test -p yinz-plugin-protocol` also validates wire fixtures.
 
 The schema describes what writers emit. Readers also accept some older or
 explicit forms. For example, `Call` omits `entry` for `"enter"` and `group`
@@ -89,17 +69,12 @@ plugin-data definitions, attributes, fetch requests and rows in events and
 replies, positional key metadata and legacy numeric byte arrays in direct
 events and replies. Decoded aggregate limits still apply. Use canonical
 named objects and the schema's byte representation when writing new data.
-Older GetSessionInventory replies without `current_server_only` decode as
-false. When an older client lacks inventory support the host returns true
-for its current-server fallback. Rust authors can use
-`PluginCommand::SwitchSession` for sessions on that server.
 
 At compact command, event and reply byte positions the writer uses `{"$yinz-bytes":"…"}`.
-Readers also accept legacy byte arrays and positional plugin-data rows. Actions inside
-events, `RebindKeys`, `RebindKeysGuarded`, `SetInputLayer` and `SetContextMenu` retain integer
+Actions inside events, `RebindKeys`, `RebindKeysGuarded`, `SetInputLayer` and `SetContextMenu` retain integer
 arrays. `RunAction` uses compact bytes. In `DataApply`, direct binary comparisons in `Update.filter`
-use numeric arrays. See the [wire format](PLUGIN_RUNNERS.md#wire-format) for
-the full list of byte positions. Pane render reports use keys such as
+use numeric arrays. See the [byte positions](../yinz-plugin-protocol/src/positions.rs)
+for the exact fields. Pane render reports use keys such as
 `terminal_7` and `plugin_7`. Nonfinite event timers and host data-cell `Real`
 values serialize as JSON null and cannot round-trip through the reader.
 Command writers reject nonfinite values.
@@ -134,11 +109,9 @@ Read the generated tables using these conventions.
 - `EventPayloads` maps event names to payloads. Unit events are strings. Other
   events are single-key objects, such as `{"Timer":0.0}`.
 
-These definitions retain the host field names and tuple positions. The Rust wire
-models in `yinz-plugin-types` define commands and events. The exhaustive
-`yinz_plugin_protocol::reply_model` table selects the Rust success model for
-each `CommandType`. Production handlers use that model for granted results,
-including unit acknowledgments.
+The Rust models live in `yinz-plugin-types`. The
+`yinz_plugin_protocol::reply_model` table selects the success model for
+each `CommandType`.
 
 For `SetTimeout` supply finite nonnegative seconds representable by
 `Duration::try_from_secs_f64`. Zero is valid. A conversion failure at
@@ -288,11 +261,8 @@ interface PipeMessage {
 
 type Integer = integer;
 
-type Bytes = integer[];
-
+type CompactBytes = { "$yinz-bytes": string };
 type StringMap = Record<string, string>;
-
-type Tagged<M> = { [K in keyof M]: { [P in K]: M[K] } }[keyof M];
 
 // BEGIN generated CommandArgs
 interface CommandArgs {
@@ -902,75 +872,12 @@ interface CommandReplies {
 }
 // END generated CommandReplies
 
-type Direction = 'Left' | 'Right' | 'Up' | 'Down';
-
-type Resize = 'Increase' | 'Decrease';
-
-type PaneFrameStyle = 'full' | 'titles' | 'none';
-
-type InputMode = 'Normal' | 'Locked' | 'Resize' | 'Pane' | 'Tab' | 'Scroll' | 'EnterSearch' | 'Search' | 'RenameTab' | 'RenamePane' | 'Session' | 'Move' | 'Prompt' | 'Tmux' | 'Agent' | 'Select' | 'Notifications';
-
-type KeyModifier = 'Ctrl' | 'Alt' | 'Shift' | 'Super';
-
-type BareKey = 'PageDown' | 'PageUp' | 'Left' | 'Down' | 'Up' | 'Right' | 'Home' | 'End' | 'Backspace' | 'Delete' | 'Insert' | 'Tab' | 'Esc' | 'Enter' | 'CapsLock' | 'ScrollLock' | 'NumLock' | 'PrintScreen' | 'Pause' | 'Menu' | {F: number} | {Char: string};
-
-interface KeyWithModifier {bare_key: BareKey; key_modifiers: KeyModifier[];}
-
-type Mouse = Tagged<{ScrollUp: Integer; ScrollDown: Integer; ScrollLeft: Integer; ScrollRight: Integer; LeftClick: [Integer, Integer]; RightClick: [Integer, Integer]; Hold: [Integer, Integer]; Release: [Integer, Integer]; Hover: [Integer, Integer]}>;
-
-type HttpVerb = 'Get' | 'Post' | 'Put' | 'Delete' | 'Patch';
-
-type PercentOrFixed = {Percent: Integer} | {Fixed: Integer};
-
-interface FloatingPaneCoordinates {x: PercentOrFixed | null; y: PercentOrFixed | null; width: PercentOrFixed | null; height: PercentOrFixed | null; pinned: boolean | null; borderless: boolean | null;}
-
-interface OverlayPlacement {kind: 'Dismissible' | 'Modal'; coordinates?: FloatingPaneCoordinates | null; /** Below 100 opts into global background_opacity; the percentage does not override it. 100 or omitted means opaque. */ background_opacity?: number | null;}
-
-interface ResizeStrategy {resize: Resize; direction: Direction | null; invert_on_boundaries: boolean;}
-
+// Use the schema for full unions. Actions in events use integer arrays,
+// while the RunAction command uses compact bytes.
+type Action = Wire<"RunAction">;
+type ContextMenuItem = Wire<"CommandMenuItem">;
+type EntityDef = Wire<"CommandEntityDef">;
 type PaneTarget = 'Local' | {Ssh: {host: string}} | {Bubblewrap: {root: string}};
-
-interface CommandToRun {path?: string; args?: string[]; cwd?: string | null; target?: PaneTarget | null; remote_host?: string | null; remote_default_shell?: boolean;}
-
-interface FileToOpen {path?: string; line_number?: Integer | null; cwd?: string | null;}
-
-interface PluginMessage {name?: string; payload?: string; worker_name?: string | null;}
-
-interface NotifyClick {message: string; payload: string;}
-
-interface NewPluginArgs {should_float: boolean | null; pane_id_to_replace: PaneId | null; pane_title: string | null; cwd: string | null; skip_cache: boolean; should_focus: boolean | null;}
-
-interface MessageToPlugin {plugin_url: string | null; destination_plugin_id: number | null; plugin_config: StringMap; message_name: string; message_payload: string | null; message_args: StringMap; new_plugin_args: NewPluginArgs | null; floating_pane_coordinates: FloatingPaneCoordinates | null;}
-
-interface ConnectToSession {
-  name: string | null; tab_position: number | null; pane_id?: [number, boolean] | null; layout: LayoutInfo | null; cwd: string | null;
-  // TabInfo.incarnation of the tab the choice was listed under. See "Confirmed session switches".
-  tab_incarnation?: string | null;
-}
-
-type GitCheckout = 'Current' | {NewBranch: {branch: string; base: string}} | {NewWorktree: {branch: string; base: string; path: string}};
-
-interface ResolvedProject {identity: string; name: string; root: string;}
-interface ProjectProvider {id: string; priority: number; plugin_id: number; generation: Integer;}
-interface ValidatedProjectMatch {root: string; provider_identity: string; display_name: string; branch?: string;}
-
-type LayoutInfo = {BuiltIn: string} | {File: [string, LayoutMetadata]} | {Stringified: string};
-
-interface LayoutMetadata {tabs: TabMetadata[]; creation_time: string; update_time: string;}
-
-interface TabMetadata {panes: PaneMetadata[]; name: string | null;}
-
-interface PaneMetadata {name: string | null; is_plugin: boolean; is_builtin_plugin: boolean;}
-
-interface LayoutDiagnostic {error_message: string; offset: Integer | null; len: Integer | null; help_message: string | null;}
-
-type LayoutParsingError = 'SyntaxError' | {KdlError: {kdl_error: LayoutDiagnostic; file_name: string; source_code: string}};
-
-interface LayoutWithError {layout_name: string; error: LayoutParsingError;}
-
-interface FileMetadata {is_dir: boolean; is_file: boolean; is_symlink: boolean; len: Integer;}
-
-interface FsEntry {path: string; metadata: FileMetadata | null;}
 
 interface Position {line: Integer; column: Integer;}
 
@@ -980,45 +887,34 @@ interface PaneContents {lines_above_viewport: string[]; lines_below_viewport: st
 
 type PaneTabsId = number;
 
-interface PaneTabDescriptor { metadata?: Record<string, JsonValue>; label: string; location: string; configuration: StringMap; initial_cwd?: string | null; }
+interface PaneTabDescriptor { metadata?: Record<string, JsonValue>; label: string; location: string; configuration: StringMap; initial_cwd?: string; }
 
 type PaneTabLoadState = "Unloaded" | "Loading" | "PermissionPending" | "Ready" | { Failed: string };
 
-interface PaneTabInfo { descriptor: PaneTabDescriptor; plugin_id: number | null; terminal_id?: number | null; state: PaneTabLoadState; }
+interface PaneTabInfo { descriptor: PaneTabDescriptor; plugin_id: number | null; terminal_id?: number; state: PaneTabLoadState; }
 
-interface PaneTabsInfo { overlay_group?: boolean; id: PaneTabsId; pane_id: PaneId; tabs: PaneTabInfo[]; active: number; bar_focused: number[]; }
-
-interface PaneTabsLayout { tabs: PaneTabDescriptor[]; active?: number; }
-
-type PaneTabsCommand = { Mount: { pane_id: PaneId; layout: PaneTabsLayout; existing: number } }
-  | { Select: { id: PaneTabsId; index: number } } | { Focus: { id: PaneTabsId; bar: boolean } }
-  | { Retry: { id: PaneTabsId; index: number } } | { CloseChild: { id: PaneTabsId; index: number } }
-  | { Close: { id: PaneTabsId } };
+interface PaneTabsInfo { overlay_group?: true; id: PaneTabsId; pane_id: PaneId; tabs: PaneTabInfo[]; active: number; bar_focused: number[]; }
 
 type MultipaneId = number;
 
 interface MultipaneSplit { direction: "LeftRight" | "TopBottom"; ratio: number; /* 1–9999 basis points */ }
 
-type MultipaneChild = { Existing: PaneId } | { Terminal: CommandToRun } | { Plugin: { url: string; configuration: StringMap } };
-
 interface MultipaneInfo { id: MultipaneId; children: [PaneId, PaneId]; x: number; y: number; rows: number; columns: number; split: MultipaneSplit; }
 
-interface CreateMultipane { children: [MultipaneChild, MultipaneChild]; placement: OverlayPlacement; split: MultipaneSplit; focus?: 0 | 1 | null; /** Fewest cells either half keeps along the split; the halves share evenly when two do not fit. Default 0. */ min_cells?: number; }
-
-interface UpdateMultipane { id: MultipaneId; coordinates?: FloatingPaneCoordinates | null; split?: MultipaneSplit | null; override_user_placement: boolean; /** Below 100 opts into global background_opacity; the percentage does not override it. 100 means opaque; omitted preserves eligibility. */ background_opacity?: number | null; }
-
-interface ReplaceMultipaneChild { id: MultipaneId; slot: 0 | 1; child: MultipaneChild; }
+// CreateMultipane.min_cells defaults to 0. The halves share equally if two
+// minima do not fit. UpdateMultipane.background_opacity below 100 uses the
+// global setting. 100 means opaque. Omit the field to preserve eligibility.
 
 interface PaneInfo {
   metadata: Record<string, JsonValue>;
-  pane_tabs?: PaneTabsInfo | null;
-  multipane?: MultipaneInfo | null;
+  pane_tabs?: PaneTabsInfo;
+  multipane?: MultipaneInfo;
   id: number; is_plugin: boolean; is_focused: boolean; is_fullscreen: boolean; is_floating: boolean; is_suppressed: boolean; is_stack_list_member: boolean;
-  display_title?: string | null;
+  display_title?: string;
   title: string; exited: boolean; exit_status: number | null; is_held: boolean; restart_error: string | null;
-  process_serial?: Integer | null;
-  last_agent_session_id?: string | null;
-  program_status?: ProgramStatusView; last_hook_at_ms?: Integer | null;
+  process_serial?: Integer;
+  last_agent_session_id?: string;
+  program_status?: ProgramStatusView; last_hook_at_ms?: Integer;
   pane_x: Integer; pane_content_x: Integer; pane_y: Integer; pane_content_y: Integer;
   pane_rows: Integer; pane_content_rows: Integer; pane_columns: Integer; pane_content_columns: Integer;
   // Column and row, zero based. A shell with smaller text can have a grid larger than its pane.
@@ -1039,14 +935,14 @@ interface ProgramStatusRecord {
 
 interface TabGroupInfo {id: number; name: string;}
 interface TabInfo {
-  group?: TabGroupInfo | null;
+  group?: TabGroupInfo;
   // Zero-based focus order for this client in TabUpdate, oldest first. Absent for the
   // active tab, tabs outside the history, session metadata and older hosts.
-  focus_history_rank?: Integer | null;
+  focus_history_rank?: Integer;
   position: number; name: string; active: boolean; panes_to_hide: Integer; is_fullscreen_active: boolean; is_sync_panes_active: boolean;
   are_floating_panes_visible: boolean; other_focused_clients: number[];
   // Each other focused client's multiplayer color slot (`player_<slot>`), 1 to 10, or null past
-  // the tenth. Client ids are never reused and grow without bound, so color by slot, not by id.
+  // the tenth. IDs grow without reuse within a server run. Use the slot for color.
   // Absent from an older host, whose ids are the slots.
   other_focused_client_slots?: (number | null)[];
   active_swap_layout_name: string | null; is_swap_layout_dirty: boolean;
@@ -1054,20 +950,18 @@ interface TabInfo {
   selectable_tiled_panes_count: Integer; selectable_floating_panes_count: Integer; tab_id: number;
   // Equal only while the same tab is open. A later tab can reuse tab_id but not this value.
   // It is not a durable ID. Absent from an older host and from metadata it saved.
-  incarnation?: string | null;
+  incarnation?: string;
   has_bell_notification: boolean; is_flashing_bell: boolean;
 }
 
-interface PaneManifest {panes: Record<string, PaneInfo[]>;}
-
-interface Duration {secs: Integer; nanos: number;}
-
-type Keybinds = [InputMode, [KeyWithModifier, Action[]][]][];
+type InputMode = Wire<"InputMode">;
+type KeyWithModifier = Wire<"KeyWithModifier">;
+type Keybinds = [InputMode, [KeyWithModifier, Wire<"Action">[]][]][];
 
 interface ModeInfo {
-  mode: InputMode; base_mode: InputMode | null; keybinds: Keybinds; style: Style; capabilities: {arrow_fonts: boolean; kitty_graphics: boolean; kitty_keyboard?: boolean | null};
+  mode: InputMode; base_mode: InputMode | null; keybinds: Keybinds; style: Wire<"Style">; capabilities: {arrow_fonts: boolean; kitty_graphics: boolean; kitty_keyboard?: boolean | null};
   session_name: string | null; editor: string | null; shell: string | null; currently_marking_pane_group: boolean | null;
-  pane_frame_style: PaneFrameStyle | null; session_dimmed: boolean | null; session_ancestry: string[]; host_fullscreen: boolean | null;
+  pane_frame_style: Wire<"PaneFrameStyle"> | null; session_dimmed: boolean | null; session_ancestry: string[]; host_fullscreen: boolean | null;
   nested_ascend_keys: KeyWithModifier[]; session_ascended: boolean | null; nested_descend_keys: KeyWithModifier[];
   // Columns of this pane's top `rows` rows behind the rendering client's display cutout (a camera
   // notch), in the cells the pane has for that client: compact ones where its text is compact.
@@ -1084,76 +978,20 @@ interface ModeInfo {
   predictive_echo?: boolean;
 }
 
-interface SessionInfo {
-  name: string; tabs: TabInfo[]; panes: PaneManifest; connected_clients: Integer; is_current_session: boolean;
-  available_layouts: LayoutInfo[]; plugins: Record<string, {location: string; configuration: StringMap}>;
-  tab_history: Record<string, number[]>; pane_history: Record<string, PaneId[]>; creation_time: Duration;
-}
-
-interface SessionListSnapshot {live_sessions: SessionInfo[]; resurrectable_sessions: [string, Duration][];}
-
-interface PaneGitProbe {host: string; cwd: string; exit_code: number | null; metadata: Bytes; config: Bytes;}
-
-interface OrphanedPane {host_id: string; session_name: string | null; command: string; cwd: string | null; child_pid: number | null; started_at_unix: Integer; exit_status: number | null; buffered_bytes: Integer;}
-
-interface ClientInfo {client_id: number; pane_id: PaneId; running_command: string; is_current_client: boolean; timezone: string | null;}
-
-type NotificationSource = "Toast" | "Osc9" | "Osc99" | "Osc777";
-
-type NotificationDelivery = "Toast" | "Desktop" | "Both";
-
-interface NotificationData {id: Integer; received_at_unix_ms: Integer; source: NotificationSource; pane_id: PaneId | null; plugin_id: Integer | null; title: string; body: string; delivery: NotificationDelivery;}
-
-type NotificationDecision = "Pass" | "Suppress" | {Replace: {title?: string | null; body?: string | null; delivery?: NotificationDelivery | null}};
-
-interface NotificationResolution {original: NotificationData; title: string; body: string; delivery: NotificationDelivery; suppressed: boolean; fallback_reason: string | null;}
-
-interface NotificationInfo {id: Integer; message: string; received_at_unix_ms: Integer; outcome: NotificationResolution | null;}
-
 interface PaneInNewTab {tab_id: number | null; pane_id: PaneId | null;}
 
-type PaletteColor = {Rgb: [number, number, number]} | {EightBit: number};
-
-interface StyleDeclaration {base: PaletteColor; background: PaletteColor; emphasis_0: PaletteColor; emphasis_1: PaletteColor; emphasis_2: PaletteColor; emphasis_3: PaletteColor;}
-
-interface Style {colors: Styling; rounded_corners: boolean; hide_session_name: boolean;}
-
-interface Styling {
-  pane_surround: PaletteColor | null;
-  text_unselected: StyleDeclaration; text_selected: StyleDeclaration; ribbon_unselected: StyleDeclaration; ribbon_selected: StyleDeclaration;
-  table_title: StyleDeclaration; table_cell_unselected: StyleDeclaration; table_cell_selected: StyleDeclaration; list_unselected: StyleDeclaration; list_selected: StyleDeclaration;
-  frame_unselected: StyleDeclaration | null; frame_selected: StyleDeclaration; frame_highlight: StyleDeclaration; exit_code_success: StyleDeclaration; exit_code_error: StyleDeclaration;
-  multiplayer_user_colors: Record<`player_${1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10}`, PaletteColor>;
+type AgentInfo = Wire<"AgentInfo">;
+type AgentState = Wire<"AgentState">;
+interface AgentProvider {
+  kind: string; executable: string; aliases: string[]; launch: Wire<"AgentLaunch">;
+  restart: Wire<"AgentRestart"> | null; input: Wire<"AgentInput"> | null;
+  hooks: Wire<"AgentHookArtifact">[];
 }
-
-type HighlightStyle = 'None' | 'Emphasis0' | 'Emphasis1' | 'Emphasis2' | 'Emphasis3' | 'BackgroundEmphasis0' | 'BackgroundEmphasis1' | 'BackgroundEmphasis2' | 'BackgroundEmphasis3'
-  | {CustomRgb: {fg: [number, number, number] | null; bg: [number, number, number] | null}} | {CustomIndex: {fg: number | null; bg: number | null}};
-
-interface RegexHighlight {pattern: string; style: HighlightStyle; layer: 'Hint' | 'Tool' | 'ActionFeedback'; context: StringMap; on_hover: boolean; bold: boolean; italic: boolean; underline: boolean; tooltip_text: string | null;}
-
-interface ContextMenuItem {id?: Integer | null; label?: string; shortcut?: string | null; actions?: Action[]; context?: StringMap; disabled?: boolean; separator?: boolean;}
-
-interface ContextMenuContext {
-  request_id: Integer; client_id: number; pane_id: PaneId; tab_position: number; click: [Integer, Integer]; click_in_pane: [Integer, Integer];
-  on_frame: boolean; pane_title: string; pane_command: string | null; pane_exited: boolean; pane_exit_status: number | null; pane_is_held: boolean; pane_is_floating: boolean;
-  selected_text: string | null; word_under_cursor: string | null; line_under_cursor: string | null;
-  link: {plugin_id: number; pattern: string; matched: string; context: StringMap} | null; url: string | null; items: ContextMenuItem[];
+interface ResolvedProject {identity: string; name: string; root: string | null;}
+interface SessionListSnapshot {
+  live_sessions: Wire<"SessionInfo">[];
+  resurrectable_sessions: [string, Wire<"Duration">][];
 }
-
-type AgentState = 'Busy' | 'Waiting' | 'Idle' | 'Exited';
-
-interface AgentInfo {kind: string; state: AgentState; source?: 'Spawned' | 'Registered' | 'Reported' | 'Detected'; detail?: string | null; waiting_on?: string | null; wait_reason?: 'question' | 'permission' | 'other' | null; wait_needs_a_person?: boolean; cwd?: string | null; session_id?: string | null; run_id?: string | null;}
-
-interface AgentSpawnSpec {
-  bubblewrap?: boolean;
-  kind?: string | null; command?: string | null; args?: string[]; model?: string | null; effort?: string | null; prompt?: string | null;
-  branch?: string | null; base?: string | null; worktree?: boolean | null; worktree_dir?: string | null; env?: StringMap; permission_mode?: string | null;
-  resume?: string | null; hooks?: boolean | null; reuse?: boolean | null; reuse_prompt?: string | null; allow_outside_worktree?: boolean | null;
-}
-
-interface SpawnedAgent {pane_id: TerminalPaneId; branch: string | null; cwd: string | null;}
-
-interface AgentEvent {pane_id: number; kind: string; hook: string; session_id: string | null; state: AgentState | null; detail: string | null; prompt: string | null; last_message: string | null; tool_name: string | null; cwd: string | null; raw: string;}
 
 type HookPoint = 'agent_exit' | 'agent_start' | 'agent_waiting' | 'agent_idle' | 'pane_exit' | 'session_start' | 'context_menu' | 'notification';
 
@@ -1169,14 +1007,9 @@ interface AgentExitHookPayload {
   agent_session_id?: string;
 }
 
-type WarpPlacement = 'NewTab' | 'FocusedTab' | 'Floating';
-
-
-
-
 interface ProjectConfigSnapshot {root: string; source: string | null; config: ProjectConfig; error: string | null;}
 
-// Plugin-owned nodes exclude agent_exit. See PLUGIN_SDK.md, "Per-project configuration".
+// Plugin-owned nodes exclude agent_exit.
 // Duplicate top-level names are errors. A sections-only file retains default_branch = "main".
 // Reads and writes return the same shape; source preserves the original KDL text.
 // Rust readers decode sections omitted by older replies as empty and serialize it as {}.
@@ -1196,222 +1029,18 @@ type SessionSwitchRequest = {Prepare: {id: string; target: SessionSwitchTarget}}
   | {MoveBookmark: {bookmark: SessionBookmark; slot: number; expected: SessionBookmark | null}};
 type SessionSwitchReply = "Pending" | "Ready" | "Complete" | {Inventory: SessionInventory};
 
-type DataValue = 'Null' | {Int: Integer} | {Real: number} | {Text: string} | {Bool: boolean} | {Blob: Bytes};
-
-type AttrKind = 'Text' | 'Int' | 'Real' | 'Bool' | 'Blob' | 'Json';
-
-interface AttrDef {name: string; kind: AttrKind; indexed: boolean; full_text: boolean; unique: boolean; required: boolean; default: DataValue | null;}
-
-interface EntityDef {name: string; version: number; attrs: AttrDef[];}
-
-type Pred = Tagged<{Eq: [string, DataValue]; Ne: [string, DataValue]; Gt: [string, DataValue]; Gte: [string, DataValue]; Lt: [string, DataValue]; Lte: [string, DataValue]; In: [string, DataValue[]]; IsNull: string; NotNull: string; Prefix: [string, string]; Contains: [string, string]; And: Pred[]; Or: Pred[]; Not: Pred}>;
-
-interface FetchRequest {namespace: string | null; entity: string; filter: Pred | null; search: string | null; sort: [string, 'Asc' | 'Desc'][]; select: string[]; limit: number; offset: number; after_id: Integer | null;}
-
-type Mutation = {Put: {entity: string; uid: string | null; values: [string, DataValue][]; expect_rev?: Integer | null}}
-  | {Update: {entity: string; filter: Pred; values: [string, DataValue][]; expect_rev?: Integer | null}} | {Delete: {entity: string; filter: Pred}}
-  | {AssertRows: {entity: string; filter: Pred; rows: [Integer, Integer][]}};
-
-interface DataRows {columns: string[]; rows: DataValue[][]; truncated: boolean; next_cursor: Integer | null;}
-
-interface DataSchemaInfo {namespace: string; entity: string; version: number; created: boolean; attrs_added: string[]; indexes_created: string[]; full_text_rebuilt: boolean;}
-
-interface ApplyReport {rows_written: Integer; rows_deleted: Integer; ids: Integer[]; per_mutation: Integer[];}
-
-type WatchMode = 'Rows' | 'Ids';
-
-interface DataWatchHandle {watch_id: Integer; rows: DataRows;}
-
-interface DataEntityInfo {namespace: string; owner_plugin: string; def: EntityDef;}
-
-interface OriginatingPlugin {plugin_id: number; client_id: number; context: StringMap;}
-
-interface RunCommandAction {
-  cmd: string; args?: string[]; cwd?: string | null; direction?: Direction | null; hold_on_close?: boolean; hold_on_start?: boolean;
-  originating_plugin?: OriginatingPlugin | null; use_terminal_title?: boolean; target?: PaneTarget; remote_default_shell?: boolean;
-}
-
-interface RunCommand extends Omit<RunCommandAction, 'cmd' | 'direction'> {command: string; require_cwd?: boolean;}
-
-type GitRevision = {Branch: string} | {Tag: string} | {Commit: string};
-
-interface GitPlugin {repo: string; entrypoint: string; revision: GitRevision | null;}
-
-type RunPluginLocation = {File: string} | {Yinz: string} | {Git: GitPlugin};
-
-interface RunPlugin { _allow_exec_host_cmd?: boolean; location: RunPluginLocation; configuration: StringMap; initial_cwd: string | null; relative_path?: string | null; declared_path?: string | null;}
-
-type RunPluginOrAlias = {RunPlugin: RunPlugin} | {Alias: {name: string; configuration: StringMap | null; initial_cwd: string | null; run_plugin: RunPlugin | null}};
-
-type Run = {plugin: RunPluginOrAlias} | {command: RunCommand} | {EditFile: [string, Integer | null, string | null]} | {Cwd: string};
-
-interface TiledPaneLayout {
-  tab_group?: TabGroupInfo | null; group_focused?: boolean;
-  user_named?: boolean;
-  children_split_direction: 'Horizontal' | 'Vertical'; name: string | null; children: TiledPaneLayout[]; split_size: PercentOrFixed | null;
-  run: Run | null; borderless: boolean | null; focus: boolean | null; external_children_index: Integer | null;
-  children_are_stacked: boolean; is_expanded_in_stack: boolean; exclude_from_sync: boolean | null; run_instructions_to_ignore: (Run | null)[];
-  hide_floating_panes: boolean; pane_initial_contents: string | null; default_fg: string | null; default_bg: string | null;
-}
-
-interface FloatingPaneLayout extends FloatingPaneCoordinates {
-  exclude_from_sync?: boolean;
-  name: string | null; run: Run | null; focus: boolean | null; already_running: boolean; pane_initial_contents: string | null;
-  logical_position: Integer | null; default_fg: string | null; default_bg: string | null;
-}
-
-type SwapTiledLayout = [Partial<Record<'NoConstraint', TiledPaneLayout>>, string | null];
-
-type SwapFloatingLayout = [Partial<Record<'NoConstraint', FloatingPaneLayout[]>>, string | null];
-
-interface TabLayoutInfo {tab_index: number; tab_name: string | null; tiled_layout: TiledPaneLayout; floating_layouts: FloatingPaneLayout[]; swap_tiled_layouts: SwapTiledLayout[] | null; swap_floating_layouts: SwapFloatingLayout[] | null;}
-
-type CommandOrPlugin = {Command: RunCommandAction} | {Plugin: RunPluginOrAlias} | {File: FileToOpen};
-
-type UnblockCondition = 'OnExitSuccess' | 'OnExitFailure' | 'OnAnyExit';
-
-type NewPanePlacement = {NoPreference: {borderless: boolean | null}} | {Tiled: {direction: Direction | null; borderless: boolean | null}}
-  | {Floating: FloatingPaneCoordinates | null} | {InPlace: {pane_id_to_replace: PaneId | null; close_replaced_pane: boolean; borderless: boolean | null}}
-  | {Stacked: {pane_id_to_stack_under: PaneId | null; borderless: boolean | null}} | {Overlay: OverlayPlacement};
-
-interface OpenFilePayload {path: string; line_number: Integer | null; cwd: string | null; originating_plugin: OriginatingPlugin | null;}
-
-interface MouseEvent {event_type: 'Press' | 'Release' | 'Motion'; left: boolean; right: boolean; middle: boolean; wheel_up: boolean; wheel_down: boolean; wheel_left?: boolean; wheel_right?: boolean; shift: boolean; alt: boolean; ctrl: boolean; position: Position;}
-
-interface HeldTerminal {command: RunCommand; first_run: boolean; exit_status: number | null;}
-
-interface WarpedPane {held?: HeldTerminal | null;host_id: string; control_socket: string; title: string | null; contents: string | null; borderless: boolean; remote: {host: string; pane_token: string; received: Integer; cmd: RunCommand} | null; agent?: AgentInfo | null;}
-
-interface WarpedTab {name: string | null; tiled_layout: TiledPaneLayout; floating_layout: FloatingPaneLayout[]; tiled_panes: WarpedPane[]; floating_panes: WarpedPane[]; hide_floating_panes: boolean;}
-
-interface ActionPane {pane_id: PaneId;}
-
-interface ActionTab {id: number;}
-
-interface PaneLaunch {pane_name: string | null; near_current_pane: boolean; no_focus: boolean; tab_id: number | null;}
-
-interface CommandPaneLaunch extends PaneLaunch {command: RunCommandAction | null;}
-
-interface PluginPaneLaunch {plugin: RunPluginOrAlias; pane_name: string | null; skip_cache: boolean; no_focus: boolean; tab_id: number | null;}
-
-interface ActionPipe {name: string | null; payload: string | null; args: StringMap | null; plugin: string | null; configuration: StringMap | null; launch_new: boolean; skip_cache: boolean; floating: boolean | null; in_place: boolean | null; cwd: string | null; pane_title: string | null;}
-
-interface ActionPayloads {
-  GoToTabInGroup: {index: number}; SwitchTabGroup: {id: number};
-  RenameTabGroup: {id: number; name: string}; CloseTabGroup: {id: number};
-  Write: {key_with_modifier: KeyWithModifier | null; bytes: Bytes; is_kitty_keyboard_protocol: boolean}; WriteChars: {chars: string};
-  WriteToPaneId: ActionPane & {bytes: Bytes}; WriteCharsToPaneId: ActionPane & {chars: string}; Paste: {chars: string; pane_id: PaneId | null};
-  SwitchToMode: {input_mode: InputMode}; SwitchModeForAllClients: {input_mode: InputMode}; Resize: {resize: Resize; direction: Direction | null};
-  MoveFocus: {direction: Direction}; MoveFocusOrTab: {direction: Direction}; MovePane: {direction: Direction | null};
-  DumpScreen: {file_path: string | null; include_scrollback: boolean; pane_id: PaneId | null; ansi: boolean}; EditScrollback: {ansi: boolean};
-  ScrollUpAt: {position: Position}; ScrollDownAt: {position: Position}; MoveTextSelection: {direction: Direction}; PanPane: {direction: Direction}; MoveNotificationSelection: {direction: Direction}; SetPaneFrameStyle: PaneFrameStyle;
-  NewPane: {direction: Direction | null; pane_name: string | null; start_suppressed: boolean};
-  NewBlockingPane: CommandPaneLaunch & {placement: NewPanePlacement; unblock_condition: UnblockCondition | null};
-  EditFile: {payload: OpenFilePayload; direction: Direction | null; floating: boolean; in_place: boolean; close_replaced_pane: boolean; start_suppressed: boolean; placement: NewPanePlacement; near_current_pane: boolean; no_focus: boolean; tab_id: number | null};
-  NewFloatingPane: CommandPaneLaunch & {placement: NewPanePlacement}; NewTiledPane: CommandPaneLaunch & {direction: Direction | null; borderless: boolean | null};
-  NewInPlacePane: CommandPaneLaunch & {pane_id_to_replace: PaneId | null; close_replaced_pane: boolean}; NewStackedPane: CommandPaneLaunch;
-  ShowFloatingPanes: {tab_id: number | null}; HideFloatingPanes: {tab_id: number | null}; AreFloatingPanesVisible: {tab_id: number | null};
-  PaneNameInput: {input: Bytes}; NewTab: {layout_source?: string | null; tiled_layout: TiledPaneLayout | null; floating_layouts: FloatingPaneLayout[]; swap_tiled_layouts: SwapTiledLayout[] | null; swap_floating_layouts: SwapFloatingLayout[] | null; tab_name: string | null; should_change_focus_to_new_tab: boolean; cwd: string | null; initial_panes: CommandOrPlugin[] | null; first_pane_unblock_condition: UnblockCondition | null};
-  GoToTab: {index: number}; GoToTabName: {name: string; create: boolean}; TabNameInput: {input: Bytes}; MoveTab: {direction: Direction};
-  Run: {command: RunCommandAction; near_current_pane: boolean; no_focus: boolean}; SetPaneColor: ActionPane & {fg: string | null; bg: string | null};
-  SetPaneAgent: ActionPane & {agent: AgentInfo | null}; AgentEvent: AgentEvent;
-  SwitchSession: {name: string; tab_position: number | null; pane_id?: [number, boolean] | null; layout: LayoutInfo | null; cwd: string | null};
-  WarpPane: {pane_id: PaneId | null; to_session: string; placement: WarpPlacement}; AdoptPane: {payload: WarpedPane; placement: WarpPlacement};
-  WarpTab: {tab_id: number | null; to_session: string}; AdoptTab: {payload: WarpedTab}; WarpTabFrom: {from_session: string; tab_id: number};
-  LaunchOrFocusPlugin: {plugin: RunPluginOrAlias; should_float: boolean; move_to_focused_tab: boolean; should_open_in_place: boolean; close_replaced_pane: boolean; skip_cache: boolean; tab_id: number | null};
-  LaunchPlugin: {plugin: RunPluginOrAlias; should_float: boolean; should_open_in_place: boolean; close_replaced_pane: boolean; skip_cache: boolean; cwd: string | null; no_focus: boolean; tab_id: number | null};
-  MouseEvent: {event: MouseEvent}; SkipConfirm: {action: Action}; SearchInput: {input: Bytes}; Search: {direction: 'Down' | 'Up'};
-  SearchToggleOption: {option: 'CaseSensitivity' | 'WholeWord' | 'Wrap'};
-  OverrideLayout: {tabs: TabLayoutInfo[]; retain_existing_terminal_panes: boolean; retain_existing_plugin_panes: boolean; apply_only_to_active_tab: boolean; unresolved_layout?: {layout: string; name?: string | null; cwd?: string | null} | null};
-  NewTiledPluginPane: PluginPaneLaunch & {cwd: string | null}; NewFloatingPluginPane: PluginPaneLaunch & {cwd: string | null; placement: NewPanePlacement};
-  NewInPlacePluginPane: PluginPaneLaunch & {close_replaced_pane: boolean}; StartOrReloadPlugin: {plugin: RunPluginOrAlias};
-  CloseTerminalPane: {pane_id: number}; ClosePluginPane: {pane_id: number};
-  FocusTerminalPaneWithId: {pane_id: number; should_float_if_hidden: boolean; should_be_in_place_if_hidden: boolean};
-  FocusPluginPaneWithId: {pane_id: number; should_float_if_hidden: boolean; should_be_in_place_if_hidden: boolean};
-  RenameTerminalPane: {pane_id: number; name: Bytes}; RenamePluginPane: {pane_id: number; name: Bytes}; RenameTab: {tab_index: number; name: Bytes};
-  GoToTabById: ActionTab; CloseTabById: ActionTab; RenameTabById: ActionTab & {name: string}; RenameSession: {name: string};
-  Reconfigure: {config: string; write_to_disk: boolean}; Notify: string; CliPipe: ActionPipe & {pipe_id: string; focus_plugin?: boolean}; KeybindPipe: ActionPipe & {plugin_id: number | null};
-  ListPanes: {show_tab: boolean; show_command: boolean; show_state: boolean; show_geometry: boolean; show_all: boolean; output_json: boolean;
-    omit_commands?: boolean}; // Skips the pane command and directory lookup. Omitted when false.
-  ListTabs: {show_state: boolean; show_dimensions: boolean; show_panes: boolean; show_layout: boolean; show_all: boolean; output_json: boolean};
-  CurrentTabInfo: {output_json: boolean}; StackPanes: {pane_ids: PaneId[]}; ChangeFloatingPaneCoordinates: ActionPane & {coordinates: FloatingPaneCoordinates};
-  TogglePaneBorderless: ActionPane; SetPaneBorderless: ActionPane & {borderless: boolean};
-  ScrollUpByPaneId: ActionPane; ScrollDownByPaneId: ActionPane; ScrollToTopByPaneId: ActionPane; ScrollToBottomByPaneId: ActionPane;
-  PageScrollUpByPaneId: ActionPane; PageScrollDownByPaneId: ActionPane; HalfPageScrollUpByPaneId: ActionPane; HalfPageScrollDownByPaneId: ActionPane;
-  ResizeByPaneId: ActionPane & {resize: Resize; direction: Direction | null}; MovePaneByPaneId: ActionPane & {direction: Direction | null};
-  MovePaneBackwardsByPaneId: ActionPane; ClearScreenByPaneId: ActionPane; EditScrollbackByPaneId: ActionPane & {ansi: boolean};
-  ToggleFocusFullscreenByPaneId: ActionPane; ToggleFocusNoUiFullscreenByPaneId: ActionPane; TogglePaneEmbedOrFloatingByPaneId: ActionPane;
-  ClosePaneByRef: {pane_ref: string};
-  CloseFocusByPaneId: ActionPane; RenamePaneByPaneId: {pane_id: PaneId | null; name: Bytes}; UndoRenamePaneByPaneId: ActionPane;
-  TogglePanePinnedByPaneId: ActionPane; FocusPaneByPaneId: ActionPane; UndoRenameTabByTabId: ActionTab; ToggleActiveSyncTabByTabId: ActionTab;
-  ToggleFloatingPanesByTabId: ActionTab; PreviousSwapLayoutByTabId: ActionTab; NextSwapLayoutByTabId: ActionTab; MoveTabByTabId: ActionTab & {direction: Direction};
-}
-
-type UnitAction = 'NewTabGroup' | 'GoToNextTabGroup' | 'GoToPreviousTabGroup' | 'MovePaneToPreviousTabGroup' | 'MovePaneToNextTabGroup' | 'FocusPaneTabs' | 'PreviousPaneTab' | 'NextPaneTab' | 'Quit' | 'FocusNextPane' | 'FocusPreviousPane' | 'FocusLastPane' | 'SwitchFocus' | 'MovePaneBackwards' | 'ClearScreen'
-  | 'DumpLayout' | 'SaveSession' | 'ScrollUp' | 'ScrollDown' | 'ScrollToBottom' | 'ScrollToTop' | 'ScrollToPreviousPrompt' | 'ScrollToNextPrompt'
-  | 'SelectCommandAtScrollPosition' | 'CopyLastCommandOutput' | 'SwapTextSelectionEnds' | 'FollowPaneCursor' | 'ActivateNotification' | 'ActivateLastNotification' | 'ReturnFromNotification' | 'ToggleNotificationDetail' | 'PageScrollUp' | 'PageScrollDown' | 'HalfPageScrollUp' | 'HalfPageScrollDown'
-  | 'ToggleFocusFullscreen' | 'ToggleFocusNoUiFullscreen' | 'TogglePaneFrames' | 'ToggleCommandPalette' | 'OpenAgents' | 'OpenSessions' | 'ToggleActiveSyncTab' | 'TogglePaneEmbedOrFloating' | 'ToggleFloatingPanes'
-  | 'CloseFocus' | 'UndoRenamePane' | 'NoOp' | 'GoToNextTab' | 'GoToPreviousTab' | 'CloseTab' | 'ToggleTab' | 'UndoRenameTab' | 'Detach'
-  | 'SetDarkTheme' | 'SetLightTheme' | 'ToggleTheme' | 'Copy' | 'Confirm' | 'Deny' | 'ToggleMouseMode' | 'PreviousSwapLayout' | 'NextSwapLayout' | 'QueryTabNames'
-  | 'BreakPane' | 'BreakPaneRight' | 'BreakPaneLeft' | 'FocusHostSession' | 'FocusGuestSession' | 'ToggleHostFullscreen'
-  | 'ListClients' | 'TogglePanePinned' | 'TogglePaneInGroup' | 'ToggleGroupMarking';
-
-type Action = UnitAction | Tagged<ActionPayloads>;
-
-type PluginCheckMode = 'Syntax' | 'Semantic' | 'Format' | 'Prepare';
-
-interface OutlineEntry {line: Integer; kind: 'Require' | 'Permission' | 'Function' | 'Handler' | 'Define'; text: string}
-
-/** pane: "always", "unless KEY=VALUE", or "none"; omitted when the check fails. */
-interface PluginCheckReport {diagnostics: string[]; outline: OutlineEntry[]; permissions: Permission[]; warnings: string[]; formatted_source?: string; pane?: string}
-
-interface PluginTestOptions {kind?: "unit" | "integration" | "all"; filter?: string; timeout_ms?: number}
-
-interface AgentProvider {
-  kind: string; executable: string; aliases?: string[]; launch?: AgentLaunch; restart?: AgentRestart | null;
-  input?: AgentInput | null; hooks?: AgentHookArtifact[];
-}
-
-interface AgentLaunch {
-  args?: string[]; model_args?: string[]; prompt_args?: string[]; resume_args?: string[];
-  resume_last_args?: string[]; resume_before_args?: boolean; permissions?: Record<string,string[]>; permission_descriptions?: Record<string,string>; efforts?: Record<string,string[]>;
-}
-
-interface AgentRestart {
-  values?: string[]; switches?: string[]; inline_values?: string[]; forbidden_commands?: string[];
-  remove_values?: string[]; remove_switches?: string[]; remove_optional_values?: string[]; keep_positionals?: boolean; max_positionals?: number;
-}
-
-interface AgentInput {
-  /** Whole-composer clear key used before explicit prompts. Defaults to "Ctrl c". */
-  clear_key?: string;
-  submit_key?: string; submit_delay_ms?: number; paste_prefix?: string; command_prefixes?: string[]; newline?: "\n" | "\r" | "\r\n";
-}
-
-interface AgentHookArtifact {base?: "config" | "home"; path: string; content: string; marker: string; executable?: boolean;}
-
 /** pane: null while the declaration is unknown, such as during a clone. */
 interface PluginInfo { pluginId: number; background: boolean; pane: boolean | null; }
 
 interface PickOptions {
   kind: "directory" | "file";
-  roots?: string[] | null;
-  extensions?: string[] | null;
-  hidden?: boolean | null;
-  timeoutMs?: number | null;
+  roots: string[] | null;
+  extensions: string[] | null;
+  hidden: boolean | null;
+  timeoutMs: number | null;
 }
 
-type PickCommand = { Start: { request_id: string; options: PickOptions } } | { Cancel: { request_id: string; timeout: boolean } } | "Request" | { Attach: { pane_id: PaneId } } | { Complete: { result: { Ok: string | null } | { Err: string } } };
-
 interface ConfigurationNode {name: string; arguments: JsonValue[]; properties: Record<string, JsonValue>; children: ConfigurationNode[];}
-
-interface ConfigurationPatch {reset?: boolean; path: string[]; node: ConfigurationNode | null;}
-
-interface ConfigurationEdit {revision: string; destination: "session" | "permanent"; patches: ConfigurationPatch[]; reset: string[][]; preview?: boolean;}
-
-interface ConfigurationSetting {name: string; label: string; kind: string; choices: string[]; minimum: number | null; maximum: number | null; help: string; timing: string; path?: string[]; default?: string; category?: string; range?: [number, number];}
-
-interface ConfigurationSnapshot {action_children: Record<string, ConfigurationNode[]>; action_properties: Record<string, Record<string, string | number | boolean>>; section_timing: Record<string, string>; sections: string[]; templates: Record<string, ConfigurationNode[]>; actions: ConfigurationNode[]; revision: string; catalog: ConfigurationSetting[]; saved: ConfigurationNode[]; clients: Record<string, ConfigurationNode[]>; overrides: ConfigurationPatch[]; notice: string; managed?: string[][];}
 ```
 
 The shared Rust types for these bare success values are available from both
@@ -1423,6 +1052,8 @@ The shared Rust types for these bare success values are available from both
 | `ProjectConfigRead`, `ProjectConfigWrite` | `project_config::Snapshot` |
 | `GetSessionInventory` | `session_destination::Inventory` |
 | `SwitchSessionDestination` | `session_destination::ClientReply` |
+
+### Key bindings and actions
 
 `RebindKeysGuarded` answers with `data::RebindOutcome`. Its `expected` value is
 the part of the client's `ModeInfo` that the edits were planned from: session
@@ -1494,6 +1125,8 @@ An event that still cannot be sent to a plugin, such as one larger than a frame,
 is skipped for that plugin or worker. Yinz logs the first skip of each event type
 for a plugin instance. The plugin keeps running and gets the next event.
 
+### Layout and configuration edits
+
 The `split_size` of a `TiledPaneLayout` is measured along its parent's
 `children_split_direction`. A percentage is a share of the parent, less the
 parent's fixed-size children, and not of the tab. Children without a size share
@@ -1531,6 +1164,8 @@ still applies if nothing else changed. Omitting the field means false.
 
 A project config read can return the original source and default configuration
 with a parse error in `error`. A rejected write raises a command error.
+
+### Session inventory
 
 `GetSessionInventory` returns the bare inventory object. The stock client sends
 `current_server_only: false`, and the host preserves a successful client's flag
@@ -1570,7 +1205,7 @@ null for an empty slot. The window checks both sides of a move under the file
 lock and returns `"Complete"` after saving. An intervening edit to either slot
 fails the operation. External plugins have no access to these requests.
 
-#### Confirmed session switches
+### Confirmed session switches
 
 `SwitchSession` with `tab_incarnation` confirms the choice in the destination
 session before it switches. Copy the value from the `TabInfo.incarnation` the
@@ -1584,6 +1219,8 @@ the destination does not answer within 3 seconds, or if its server is too old
 to report incarnations. The destination can still close the tab between the
 confirmation and the client's attachment. Omit `tab_incarnation` to switch
 without this check.
+
+### Render reports and plugin context
 
 `PaneRenderReport` is built only while a plugin subscribes to it. A plugin's first event after it subscribes
 covers every pane, as of the latest report. Later events carry only the panes whose viewport, selection or
@@ -1603,18 +1240,10 @@ keep the session's default directory unless the alias specifies one.
 
 ## Typed synchronous replies
 
-The production host (#516) constructs a `TypedReply` for each granted
-command. It checks the selected model and preserves the producer's existing
-range, path and null projections. Direct Rust callers of `run_plugin_command`
-still receive `DecodedResponse::Json` or, for `FsRead`, `DecodedResponse::Bytes`.
-Permission refusals and operation errors keep their separate
-delivery paths and diagnostics.
-
-Pass the command and the bare success value to `decode_typed_reply`. Pass a
-matching `TypedReply` to `encode_typed_reply` to produce the bare value.
-`reply_model` exposes the selected schema, including nullability and launch
-tag restrictions. The command selects the model separately from the bare
-success value.
+Use `decode_typed_reply` with the command and bare success value. Use
+`encode_typed_reply` with a matching `TypedReply` to reverse the conversion.
+`reply_model` describes the selected schema, nullability and launch tags.
+Handle permission and operation errors separately.
 
 ```rust
 use yinz_plugin_protocol::{FocusedPaneInfo, TypedReply, decode_typed_reply, encode_typed_reply};
@@ -1635,8 +1264,8 @@ selected model. A required key with a nullable value still appears in the
 object. Open JSON leaves, such as Node arguments and properties or pane
 metadata map values, keep their supplied JSON values. The older
 `encode_reply` and `decode_reply` API still provides opaque JSON for ordinary
-replies. `has_typed_reply` continues to report only the five compact-byte
-commands listed in the [runner protocol](PLUGIN_RUNNERS.md#wire-format).
+replies. `has_typed_reply` reports only the five commands with [compact byte
+replies](#picker-and-binary-replies).
 
 ### Selected reply shapes and ranges
 
@@ -1813,7 +1442,8 @@ The current writer omits that field, and `Pick(Start)` retains its strict
 input rules. `decode_pick_request_reply` and `encode_pick_request_reply` use
 the same rules as the common SDK Pick model.
 
-The five compact byte replies keep the [runner byte positions and budgets](PLUGIN_RUNNERS.md#wire-format).
+`FsRead`, `DataFetch`, `DataWatch`, `DataCatalog` and `GetPaneGitProbe`
+can return compact bytes.
 The Rust reader accepts compact markers and numeric arrays in the typed
 slots. It also accepts the documented positional envelope variants,
 including a positional Git response. Ordinary named fields remain required,
@@ -2474,96 +2104,57 @@ requests do not require a palette or terminal client. Focus succeeds as
 
 See [the builtin mobile app](WEB.md#builtin-mobile-app) for examples of these operations.
 
-### Directory project resolution
+## Directory project resolution
 
-`ResolveProject {directory}` requires `ReadApplicationState`. It resolves a local
-host directory (relative to the plugin working directory when not absolute) with
-the shared project registry and published repository locations. The reply is
-`{identity, name, root}`, or `null` for a folder with no project. Invalid or missing
-directories and failed probes return errors. The host reads the shared registry;
-the plugin does not need `PluginData`, `ReadFiles`, or `RunCommands`.
+`ResolveProject {directory}` requires `ReadApplicationState`. Pass a local
+directory, absolute or relative to the plugin's working directory. The
+host checks the shared registry and published repository locations.
+No extra file, command or plugin-data permission is needed. It returns
+`{identity, name, root}`, `null` for no project, or an error for invalid
+or missing directories and failed probes.
 
-Remembered roots can contain several repositories. Registered discovered projects,
-subdirectories and linked Git worktrees use the project membership rules. For an
-unregistered checkout, the resolver supplies its
-repository identity without registering a project. Published custom-provider
-matches take precedence over Git; this command does not invoke provider plugins
-for directories outside their published snapshot.
+- Store `identity` as an opaque key. Registered projects use
+  `project:<registered-root>` across renames, branch changes, member
+  repositories and linked worktrees. Moving or merging roots can change it.
+- Unregistered checkouts use provider identity, normalized Git remote or
+  host-qualified Git common directory, in order. Resolution does not register
+  a project. Registration can change the key. Published provider matches
+  take precedence over Git. The resolver never invokes provider plugins.
+- `name` is for display. `root` locates local configuration, using the
+  primary checkout for Git.
 
-`identity` is an opaque persistence key, distinct from the display `name`. For a
-registered project it is `project:<registered-root>`: renaming the display name,
-changing branches, and entering linked worktrees or member repositories do not
-change it. Moving or merging project roots can change it; it is not a permanent
-UUID. Unregistered checkouts use the arrangement key based on provider identity,
-normalized Git remote, or host-qualified Git common directory, in that order.
-Registering such a checkout can change its key. `root` is the local configuration
-root (the primary checkout for Git), not the identity of a multi-repository project.
-Store the returned identity rather than deriving a key from `name` or `root`.
+## Client time zones
 
-`GetClientTimezone {client_id?}` defaults to the acting client. Its nullable string
-is the validated report: an IANA name, POSIX rules, a fixed UTC offset, or `tzif:`
-followed by base64 TZif data. It returns null for an attached client that has
-not reported a zone or whose report is missing or invalid, and when the selector
-is omitted and the acting client has since detached. An explicit `client_id`
-that no current attachment holds, such as an ID retained after its client
-disconnected, raises the error `timezone client has disconnected` instead.
-Explicit rules are parsed as rules, never as filesystem paths.
+Time zone queries and subscriptions require no permission.
 
-`GetLocalUtcOffset {epoch_ms, client_id?, timezone?}` returns seconds east of UTC
-at the requested instant, including DST and historical transitions. Select either
-a client or an explicit rule string; supplying both is an error. Missing/invalid
-selected rules or an out-of-range selected timestamp return null, with no
-server-zone fallback. A `client_id` with no current attachment raises the same
-disconnect error as `GetClientTimezone`. Omitted selectors preserve the
-server-local behavior and its fallback to the current server offset for
-out-of-range timestamps.
-`GetLocalTime` also remains server-local. These queries require no permission;
-`ListClients` still requires `ReadApplicationState`.
+| Query | Result |
+|---|---|
+| `GetClientTimezone {client_id?}` | The selected or acting client's IANA name, POSIX rules, fixed UTC offset or `tzif:` with base64 TZif data. Missing or invalid reports and a detached implicit actor return `null`. |
+| `GetLocalUtcOffset {epoch_ms, client_id?, timezone?}` | Seconds east of UTC, including historical and DST changes. Select either a client or an explicit rule string. Missing or invalid rules and out-of-range timestamps return `null`. Zero is valid. |
+| `GetLocalUtcOffset` without selectors | Server-local offset, falling back to the current server offset for out-of-range timestamps. |
+| `GetLocalTime` | Server-local time. |
 
-`ClientTimezoneChanged` requires no permission and broadcasts every subject
-client to all subscribed instances (pane, background/headless and shared).
-Successful attachments publish their current value, including null. Validated
-report changes publish updates; identical reports within an attachment are
-suppressed. Disconnect clears the state and publishes null. Every new attachment
-publishes again, including reused IDs. Subscription requests a snapshot of all
-attached interactive clients, including unknown zones, ordered with live updates;
-snapshot duplicates are allowed. Snapshots are scoped to the subscribing instance
-and its runtime generation. The payload's `client_id` is the subject, while the
-callback retains the recipient's normal actor. Select the subject explicitly
-when resolving its offset.
+Explicit rules are parsed without filesystem lookup. Both client queries
+raise `timezone client has disconnected` for a stale explicit `client_id`.
 
-Events that arrive while an instance loads, including a snapshot requested by a
-subscription in `load`, are delivered before palette messages that arrive during
-the same load. A provider registered in `load` after its subscription therefore
-answers discovery with the snapshot applied. An instance still waiting for a
-permission answer receives those events only after the answer, but serves the
-palette without waiting for it.
+Subscribe to `ClientTimezoneChanged` for a snapshot of all interactive
+clients, ordered with live updates. Each subscribing instance gets its own
+snapshot scoped to its generation. Duplicates are possible. Attachments
+publish their initial value, including `null`, then changes only. Disconnect
+publishes `null`. A new attachment publishes its own initial value.
 
-A null payload does not distinguish a disconnect from an attached client without
-a report. Treat it as invalidating that subject's cached zone and offset, and
-present the zone as unknown without querying the subject in response: after a
-disconnect, the explicit query raises. A later attachment publishes the subject's
-value again. Handle the disconnect error wherever a retained ID is queried
-outside an event, such as on a timer or in a deferred continuation.
+The callback keeps the recipient's actor. Select the event's `client_id`
+explicitly when resolving its offset. On `null` invalidate the cached zone
+and offset without querying. The subject may have disconnected. Handle
+disconnect errors on deferred queries too.
 
-`ListClients` captures each client's `timezone` with the listing snapshot, before
-asynchronous process enrichment. Palette discovery, source refresh and execution
-contexts carry `timezone: string | null` for the requesting client at the time of
-each request. Older omitted fields decode as null.
+Events queued during load, including a requested snapshot, precede palette
+messages queued during that load. An instance awaiting permission can still
+serve the palette before receiving those events.
 
-An offset of zero is valid at UTC. Callers can distinguish the integer
-`0` from `null`, which indicates an unavailable offset.
-
-### Migrating Rust plugin reply decoders
-
-The WASM-era `yinz-plugin-api` crate and its protobuf reply format have been
-retired. Code that decoded those messages must migrate its plugin calls to the
-Rust SDK and consume the values documented above. For example,
-`GetClientTimezone` returns a string or null directly. Null means the selected
-attached client has no usable report. A retained explicit `client_id` whose client
-has disconnected raises an error rather than returning null; handle it wherever
-migrated code maps a missing zone to unknown. The client/server IPC
-schema continues to serve Yinz clients and servers.
+`ListClients` requires `ReadApplicationState` and captures `timezone` before
+process enrichment. Palette discovery, refresh and execution include the
+requesting client's `timezone` at request time. Omitted fields decode as `null`.
 
 ## Authenticated HTTP transport
 

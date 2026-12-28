@@ -1,43 +1,27 @@
-# kitty graphics protocol demos
+# Kitty graphics demos
 
-Small standalone Python scripts (stdlib only — no Pillow) that emit real kitty graphics
-protocol escape sequences, for manually exercising `yinz-terminal-graphics/src/kitty_graphics`
-in a running terminal. These complement the automated conformance suite
-(`yinz-terminal-graphics/src/kitty_graphics`, `yinz-terminal/src/panes/unit/grid_tests/kitty_*`,
-`yinz-integration-tests/tests/kitty_graphics*`);
-they're for looking at the result with your own eyes, e.g. inside a yinz pane, or for
-comparing yinz's rendering against a real kitty/wezterm/ghostty.
-
-## Run
+Run these Python 3 scripts in a Yinz pane or another Kitty graphics terminal.
+They write raw escape sequences. Keep stdin and stdout on the terminal.
 
 ```sh
-cargo x build && cargo x run   # or run these against any other kitty-protocol terminal
+scripts/kitty-graphics-demos/run_all.sh       # demos 01–08, Enter to advance
 python3 scripts/kitty-graphics-demos/01_basic_png.py
-# ...or step through all of them:
-scripts/kitty-graphics-demos/run_all.sh
+python3 scripts/kitty-graphics-demos/09_query.py
 ```
 
-Each script writes raw APC sequences to stdout — run it directly in a terminal, don't pipe
-its output anywhere except a real terminal device (`09_query.py` also reads the reply back
-from stdin, so it needs a tty on both ends).
+The display demos suppress replies with `q=2`. Run the query separately.
+It switches stdin to raw mode and waits for a reply.
 
-The display demos use `q=2` because they do not read protocol replies. Without it, a terminal's
-`OK` response can be echoed by the cooked tty as visible `^[_G...` text. The query demo instead
-puts stdin in raw mode before sending its request, reads the reply, and restores the tty.
-
-## What each one exercises
-
-| script | protocol surface |
+| Demo | Exercises |
 |---|---|
-| `01_basic_png.py` | `a=T,f=100` — transmit + display a PNG in one command |
-| `02_raw_rgb_rgba.py` | `f=24`/`f=32` raw pixel data, transmit (`a=t`) and display (`a=p`) as separate steps |
-| `03_chunked_transfer.py` | multi-chunk transmission via `m=1`/`m=0` |
-| `04_placement_scaling.py` | multiple placements of one image: natural size, `c=`/`r=` cell scaling, `X`/`Y` sub-cell offset, `z` stacking |
-| `05_unicode_placeholders.py` | virtual placement (`U=1`) + `U+10EEEE` placeholder grid with row/column diacritics and id-bearing foreground colour — see `kitty_graphics/placeholders.rs` |
-| `06_animation.py` | base frame + `a=f` additional frames + `a=a,c=<n>` frame selection (no autoplay clock — see the module doc on `KittyAnimation`) |
-| `07_relative_placement.py` | a placement anchored to another image's placement via `P=`/`Q=` with `H=`/`V=` offset |
-| `08_deletion.py` | delete variants: `d=i` (placement only) vs `d=I` (placement + free image data) vs `d=A` (delete all visible) |
-| `09_query.py` | `a=q` capability query and reading the terminal's reply |
+| 01 | Display a PNG in one command |
+| 02 | Send raw RGB and RGBA, then display them |
+| 03 | Split an image across commands |
+| 04 | Scale, offset and stack placements |
+| 05 | Draw a virtual placement with Unicode placeholders |
+| 06 | Add and select animation frames |
+| 07 | Anchor one placement to another |
+| 08 | Delete placements and free image data |
+| 09 | Query PNG support |
 
-`kittygfx.py` is the shared helper module (APC framing, chunking, a from-scratch PNG encoder
-built on stdlib `zlib`/`struct`). Import it, don't copy it, if you add another demo.
+Reuse [kittygfx.py](kittygfx.py) for framing, chunking and PNG encoding.

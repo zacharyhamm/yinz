@@ -1,9 +1,7 @@
 //! Moving a running pane between sessions.
 //!
-//! The pane's process belongs to a pty-host supervisor rather than to the
-//! server (see `docs/ARCHITECTURE.md`), so handing it over is a matter of
-//! releasing the supervisor here and attaching to it there — the child never
-//! learns anything happened.
+//! A pty-host supervisor owns the process. The source session releases the
+//! supervisor and the destination attaches to it without restarting the child.
 //!
 //! Releasing a supervisor is not reversible: it aborts the pane's reader task,
 //! which drops this server's dup of the pty master, and there is no second copy

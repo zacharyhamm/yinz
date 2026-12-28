@@ -232,15 +232,7 @@ fn cross() -> anyhow::Result<PathBuf> {
     }
 }
 
-/// The pre-handoff gate.
-///
-/// This fork has no CI - `.github/workflows` was deleted deliberately - so nothing runs these
-/// checks unless a person does. This is the one command to run before handing off a branch, and
-/// the reason it exists as a command rather than as a list in a document is that a list in a
-/// document is not runnable.
-///
-/// The phases are ordered cheapest-first, and each is allowed to fail so that one failure does
-/// not hide the others.
+/// Run every phase of the local merge gate so one failure cannot hide another.
 fn check(sh: &Shell) -> anyhow::Result<()> {
     let mut failed: Vec<&str> = Vec::new();
 
