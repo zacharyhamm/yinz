@@ -986,6 +986,8 @@ fn cursor_beside_duplicate_and_held_rerun_without_reports() {
     events.wait_for_event_matching("PaneUpdate", |json| {
         reported_terminals(json).any(|pane| pane.process.is_held)
     });
+    // The held pane is published before the exit plugin takes focus and accepts Enter.
+    yinz.wait_until("Cursor restart controls", |s| s.contains("restart agent"));
     yinz.send_stdin(&keys::ENTER);
     yinz.wait_until("Cursor reruns", |s| s.contains("cursor-agent 4 READY"));
     assert_eq!(terminal_count(&yinz), 4);
