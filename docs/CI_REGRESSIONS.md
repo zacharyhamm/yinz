@@ -25,7 +25,7 @@ for prerequisites and test selection during development.
   cleanup to the private test directory and leave Cargo Insta's reference and
   warning files alone. Use a selected `cargo x test`
   or `cargo x integration-test` run to update a snapshot and review its diff.
-- The merge gate, regression runner and regression workflow honor nextest
+- The merge gate and regression runner honor nextest
   retry counts but fail any test that passes only on retry. Local development
   runs retain your configured flaky-result policy.
 - The gate lists compiled tests with the same features, packages and nextest
@@ -82,34 +82,29 @@ for prerequisites and test selection during development.
   with its separate lockfile and builds the UI and Markdown examples
   with their features enabled one at a time.
 
-The [Actions workflow](../.github/workflows/regressions.yml) runs on pull
-requests and pushes to main. It checks package builds on Linux and macOS.
-The macOS job also exercises UTF-8 clipboard limits and an isolated
-pasteboard. The Linux package job compiles the terminal crate and its tests for
-32-bit Linux. The cell size checks use the target's pointer width.
-On Linux it runs the selected Rust cases, Python and Deno tool tests, the
-SDK fixture and the Firefox phone and plugin-section flows. It loads the
-generated Bash, Zsh and Fish completions in fresh shells and checks the
-arguments that their helpers pass to Yinz.
-The fixture and browser run separately so the production binary stays free
-of test plugins. CI checks that the SDK tests and exact browser scenarios
-listed under `[checks]` in the historical index still run. For Python and
-Deno, each entry identifies the test by file and method or displayed name.
+## Local checks
+
+Run CI locally. GitHub Actions only [builds and publishes releases](../.github/workflows/release.yml)
+on version tags. Run platform-specific checks on the relevant host, including
+the isolated pasteboard tests on macOS and
+`cargo check --locked --target i686-unknown-linux-gnu -p yinz-terminal --all-targets`
+for 32-bit Linux. Run the SDK fixture separately from the
+[Firefox tests](PLUGIN_TESTING.md#builtin-web-app) to keep test plugins out
+of the production binary.
+
 The [tool test runner](../scripts/check_tool_tests.py) requires exactly one
-passing result per entry. A skipped or filtered test does not count.
+passing result per Python or Deno entry in [the index](ci-history.toml). A skipped or filtered test does not count.
 Update the index if a test changes its name or moves to another file.
 The legacy Git bootstrap tests check the device covered by the durability
 barrier. They require no particular filesystem type.
 
-[Publishing a release](../.github/workflows/release.yml) also requires
-interoperation with the previous stable release on each release platform and
-resuming a live broker over SSH. `cargo x ci previous-release --release`
+For local compatibility tests, `cargo x ci previous-release --release`
 copies the production executable built by `cargo x build --release -- --locked`
 before Cargo builds the tests. Run that build first, including before a rerun,
 since Cargo can replace the release executable with a test build. For the SSH case use
 `cargo x ci previous-release --remote` after preparing the remote fixture.
 These checks use authenticated `gh` to fetch the release. They verify the
-download and clear the workflow tokens before invoking the fixture.
+download and clear GitHub tokens before invoking the fixture.
 
 ## Adding or moving a check
 
@@ -124,7 +119,7 @@ download and clear the workflow tokens before invoking the fixture.
    merge gate. Use a short descriptive key and the unique test name. Add
    enclosing module names, then the nextest binary ID, only as needed.
    Tests compiled exclusively on Linux go in `[linux]`. Put a check that
-   needs a separate fixture in the matching workflow job instead.
+   needs a separate fixture in the corresponding local test suite instead.
 4. Run `cargo x ci regressions`. Moving a uniquely named test between modules
    or packages preserves its entry. When replacing one, verify the new check
    against the original failure before updating the name. Multiple entries
@@ -132,7 +127,7 @@ download and clear the workflow tokens before invoking the fixture.
 
 The merge gate runs the inventory check before its ordinary suites. It
 reports failures from each phase even if an earlier phase failed. The
-filtered run is for reproducing the selected coverage and for hosted CI.
+filtered run is for reproducing the selected coverage.
 It does not replace the full merge check.
 
 ## Historical audit

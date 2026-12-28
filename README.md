@@ -87,8 +87,7 @@ List builtins with `yinz plugins list`. Run `yinz plugins docs` for offline help
 
 ## Publishing a release
 
-Commit matching versions in `Cargo.toml` and `Cargo.lock`. Push an annotated
-`v<version>` tag. GitHub Actions checks the tag, tests installation and
-publishes archives, checksums and release notes. Prerelease tags publish
-prereleases. Reruns finish drafts and leave published releases intact.
-Run the merge gate separately.
+Run CI locally. Commit matching versions in `Cargo.toml` and `Cargo.lock`,
+then push an annotated `v<version>` tag. GitHub Actions builds and publishes
+archives, checksums and release notes. Prerelease tags publish prereleases.
+Reruns finish drafts and leave published releases intact.

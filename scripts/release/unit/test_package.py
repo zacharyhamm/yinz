@@ -69,6 +69,21 @@ class CrossPackageTests(unittest.TestCase):
                 "plugins/builtins/web/static/vendor/LICENSE-htm.txt",
             ])
 
+    def test_archive_only_records_dependencies_without_installing_or_running_yinz(self):
+        binary = self.root / "target/release/yinz"
+        binary.parent.mkdir()
+        binary.write_bytes(b"release binary")
+        with patch.object(package.platform, "system", return_value="Linux"), \
+                patch.object(package, "run", return_value="dependencies") as run, \
+                patch.object(package.subprocess, "run") as install:
+            package.package(self.target, verify=False)
+        run.assert_called_once_with("ldd", str(binary.resolve()))
+        install.assert_not_called()
+        with tarfile.open(f"dist/yinz-{self.target}.tar.gz") as archive:
+            self.assertEqual(archive.extractfile("yinz").read(), b"release binary")
+            self.assertEqual(archive.extractfile("DEPENDENCIES.txt").read(), b"dependencies\n")
+            self.assertIn("install.sh", archive.getnames())
+
     def test_rejects_wrong_architecture_before_packaging(self):
         with patch.object(package, "run", return_value="ELF 64-bit x86-64"):
             with self.assertRaisesRegex(RuntimeError, "Incorrect executable architecture"):

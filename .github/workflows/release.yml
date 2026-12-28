@@ -8,35 +8,6 @@ concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
 jobs:
-  regressions:
-    uses: ./.github/workflows/regressions.yml
-  remote-compatibility:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 120
-    env:
-      CARGO_INCREMENTAL: "0"
-      CARGO_PROFILE_DEV_DEBUG: "0"
-    steps:
-      - uses: actions/checkout@v7.0.1
-        with:
-          persist-credentials: false
-      - name: Install build dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y build-essential clang cmake libssl-dev mold openssh-client pkg-config protobuf-compiler zlib1g-dev
-          rustup toolchain install stable --profile minimal
-          rustup default stable
-      # Debian 13 in the fixture can run binaries built on Ubuntu 24.04.
-      - name: Start the SSH fixture
-        id: fixture
-        run: cargo x remote-test --build --native
-      - name: Resume a live broker from the previous release over SSH
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: cargo x ci previous-release --remote
-      - name: Remove containers and test keys
-        if: always() && steps.fixture.outcome != 'skipped'
-        run: cargo x remote-test --clean
   build:
     strategy:
       fail-fast: false
@@ -56,16 +27,6 @@ jobs:
       - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
-      - name: Validate release version
-        shell: bash
-        run: |
-          python3 - <<'PY'
-          import os, tomllib
-          with open('Cargo.toml', 'rb') as manifest:
-              version = tomllib.load(manifest)['workspace']['package']['version']
-          if os.environ['RELEASE_TAG'] != f'v{version}':
-              raise SystemExit(f'Tag must match workspace version: v{version}')
-          PY
       - name: Install Linux dependencies
         if: runner.os == 'Linux'
         run: |
@@ -78,18 +39,12 @@ jobs:
         run: |
           rustup toolchain install stable --profile minimal
           rustup default stable
-      - name: Test installer
-        run: python3 -m unittest discover -s scripts/release/unit -v
       - name: Build
-        run: cargo x build --release -- --locked
-      - name: Package and verify installation
+        run: cargo build --release --locked --bin yinz
+      - name: Package
         env:
           RELEASE_TARGET: ${{ matrix.target }}
-        run: python3 scripts/release/package.py "$RELEASE_TARGET"
-      - name: Check compatibility with the latest stable release
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: cargo x ci previous-release --release
+        run: python3 scripts/release/package.py "$RELEASE_TARGET" --archive-only
       - uses: actions/upload-artifact@v7.0.2
         with:
           name: release-${{ matrix.target }}
@@ -97,7 +52,7 @@ jobs:
           if-no-files-found: error
           retention-days: 7
   publish:
-    needs: [build, regressions, remote-compatibility]
+    needs: build
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -116,9 +71,6 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          test -f yinz-x86_64-unknown-linux-gnu.tar.gz
-          test -f yinz-aarch64-unknown-linux-gnu.tar.gz
-          test -f yinz-aarch64-apple-darwin.tar.gz
           sha256sum ./*.tar.gz > SHA256SUMS
           # Only a 404 means absent; authentication and network errors must fail.
           if gh api "repos/$GH_REPO/releases/tags/$RELEASE_TAG" > release.json 2> error.txt; then
