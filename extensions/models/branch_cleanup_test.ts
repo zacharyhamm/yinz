@@ -305,3 +305,173 @@ Deno.test("prune_merged keeps worktrees when it cannot see running processes", a
         await Deno.remove(dir, { recursive: true });
     }
 });
+
+async function fixture(c: Context, repo: string) {
+    await Deno.mkdir(repo);
+    await git(c, repo, "init", "-q", "-b", "main");
+    await git(c, repo, "config", "user.name", "Test");
+    await git(c, repo, "config", "user.email", "test@example.invalid");
+    await commit(c, repo, "base", "1");
+}
+
+Deno.test("cleanup ignores inherited Git repository settings", async () => {
+    const dir = await Deno.realPath(await Deno.makeTempDir());
+    const repo = `${dir}/repo`, other = `${dir}/other`;
+    const { c } = context(repo);
+    const old = Deno.env.get("GIT_DIR");
+    try {
+        await fixture(c, repo);
+        await fixture(c, other);
+        await git(c, repo, "branch", "mine");
+        await git(c, other, "branch", "theirs");
+        Deno.env.set("GIT_DIR", `${other}/.git`);
+        for (const dryRun of [true, false]) {
+            const result = await pruneMerged({ dryRun }, c);
+            equal(result.repo, repo);
+            equal(
+                find(result, "mine").action,
+                dryRun ? "would-remove" : "removed",
+            );
+            assert(!result.entries.some((e) => e.branch === "theirs"));
+        }
+        assert(await git(c, other, "branch", "--list", "theirs"));
+    } finally {
+        if (old === undefined) Deno.env.delete("GIT_DIR");
+        else Deno.env.set("GIT_DIR", old);
+        await Deno.remove(dir, { recursive: true });
+    }
+});
+
+Deno.test("cleanup honors lifecycle claims and rechecks them before deletion", async () => {
+    const dir = await Deno.realPath(await Deno.makeTempDir());
+    const repo = `${dir}/repo`, lifecycle = `${repo}/.git/yinz-lifecycle`;
+    const { c } = context(repo);
+    try {
+        await fixture(c, repo);
+        for (const branch of ["pending", "confirmed", "late", "missing"]) {
+            await git(
+                c,
+                repo,
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                branch,
+                `${dir}/${branch}`,
+            );
+        }
+        await Deno.remove(`${dir}/missing`, { recursive: true });
+        await git(c, repo, "branch", "prepared");
+        await git(c, repo, "branch", "reserved");
+        await Deno.mkdir(lifecycle);
+        const registry = `${lifecycle}/worktree-owners.json`;
+        await Deno.writeTextFile(registry, '{"owners":[{}]}');
+        const error = await pruneMerged({}, c).catch((e) => e);
+        assert(error instanceof z.ZodError);
+        const owners = [
+            { issueKey: "1", worktree: `${dir}/pending`, pending: true },
+            { issueKey: "2", worktree: `${dir}/confirmed` },
+            { issueKey: "3", worktree: `${dir}/elsewhere`, branch: "prepared" },
+            {
+                issueKey: "4",
+                worktree: `${dir}/gone`,
+                branch: "reserved",
+                cleanupId: "cleanup",
+            },
+            { issueKey: "5", worktree: `${dir}/missing` },
+        ];
+        await Deno.writeTextFile(registry, JSON.stringify({ owners }));
+        c.globalArgs.repoPath = `${dir}/confirmed`;
+        const plan = await pruneMerged({ dryRun: true }, c);
+        equal(find(plan, "late").action, "would-remove");
+        c.logger.info = (message) => {
+            if (message !== "Inspecting branches") return;
+            const lock = Deno.openSync(`${lifecycle}/worktree-ownership.lock`, {
+                write: true,
+            });
+            try {
+                assert(lock.tryLockSync(true));
+                owners.push({ issueKey: "6", worktree: `${dir}/late` });
+                Deno.writeTextFileSync(registry, JSON.stringify({ owners }));
+            } finally {
+                lock.close();
+            }
+        };
+        const result = await pruneMerged({}, c);
+        for (
+            const branch of [
+                "pending",
+                "confirmed",
+                "missing",
+                "reserved",
+                "prepared",
+            ]
+        ) {
+            equal(find(plan, branch).reasons, ["lifecycle-owned"]);
+            equal(find(result, branch).reasons, ["lifecycle-owned"]);
+            assert(await git(c, repo, "branch", "--list", branch));
+        }
+        equal(find(result, "late").reasons, ["lifecycle-owned"]);
+        assert(await exists(`${dir}/late`));
+    } finally {
+        await Deno.remove(dir, { recursive: true });
+    }
+});
+
+Deno.test("worktree and branch removal hold the Python lifecycle flock", async () => {
+    const dir = await Deno.realPath(await Deno.makeTempDir());
+    const repo = `${dir}/repo`;
+    const { c } = context(repo);
+    const original = Deno.Command;
+    try {
+        await fixture(c, repo);
+        await git(
+            c,
+            repo,
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "linked",
+            `${dir}/linked`,
+        );
+        await git(c, repo, "branch", "standalone");
+        const checked: string[] = [];
+        Deno.Command = class extends original {
+            constructor(command: string | URL, opts?: Deno.CommandOptions) {
+                const args = opts?.args ?? [];
+                if (
+                    command === "git" && (args[0] === "update-ref" ||
+                        (args[0] === "worktree" && args[1] === "remove"))
+                ) {
+                    const probe = new original("python3", {
+                        args: [
+                            "-c",
+                            `import fcntl, sys
+with open(sys.argv[1], "a+") as lock:
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        sys.exit(0)
+    sys.exit(1)`,
+                            `${repo}/.git/yinz-lifecycle/worktree-ownership.lock`,
+                        ],
+                    }).outputSync();
+                    assert(
+                        probe.success,
+                        "lifecycle guard was free during removal",
+                    );
+                    checked.push(args[0]);
+                }
+                super(command, opts);
+            }
+        };
+        const result = await pruneMerged({}, c);
+        equal(find(result, "linked").action, "removed");
+        equal(find(result, "standalone").action, "removed");
+        equal(checked.sort(), ["update-ref", "update-ref", "worktree"]);
+    } finally {
+        Deno.Command = original;
+        await Deno.remove(dir, { recursive: true });
+    }
+});

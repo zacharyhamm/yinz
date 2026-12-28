@@ -230,7 +230,7 @@ impl Screen {
         let switched = if self.has_pending_tabs() {
             Ok(())
         } else {
-            self.apply_deferred_tab_switches(&mut pending.tab_switches)
+            self.apply_deferred_navigation(pending)
         };
         self.replay_events_waiting_for_layout(pending);
         switched
@@ -526,7 +526,7 @@ impl Screen {
             self.go_on_after_landing(reported.map(|_| ()));
         }
         if !self.has_pending_tabs() {
-            let switched = self.apply_deferred_tab_switches(&mut pending.tab_switches);
+            let switched = self.apply_deferred_navigation(pending);
             self.go_on_after_landing(switched);
             if should_change_focus_to_new_tab
                 && !layout_failed

@@ -20,13 +20,24 @@ export async function exec(
   [program, ...args]: string[],
 ) {
   signal.throwIfAborted();
+  // Git hooks export repository-local overrides that take precedence over cwd.
+  const env = program === "git"
+    ? {
+      PATH: Deno.env.get("PATH") ?? "/usr/bin:/bin",
+      HOME: Deno.env.get("HOME") ?? "/",
+      GIT_TERMINAL_PROMPT: "0",
+      GIT_EDITOR: "true",
+      GIT_PAGER: "cat",
+    }
+    : undefined;
   const result = await new Deno.Command(program, {
     args,
     cwd,
     stdin: "null",
     stdout: "piped",
     stderr: "piped",
-    env: { GIT_TERMINAL_PROMPT: "0", GIT_EDITOR: "true", GIT_PAGER: "cat" },
+    clearEnv: program === "git",
+    env,
     signal,
   }).output();
   signal.throwIfAborted();
@@ -59,7 +70,16 @@ export async function withCheckoutLock<T>(
   timeoutMs = 5_000,
 ): Promise<T> {
   const dir = await git(c, path, ["rev-parse", "--absolute-git-dir"]);
-  using file = await Deno.open(`${dir}/yinz-workflow.lock`, {
+  return withFileLock(c, `${dir}/yinz-workflow.lock`, action, timeoutMs);
+}
+
+export async function withFileLock<T>(
+  c: Context,
+  path: string,
+  action: () => Promise<T>,
+  timeoutMs = 5_000,
+): Promise<T> {
+  using file = await Deno.open(path, {
     create: true,
     write: true,
   });

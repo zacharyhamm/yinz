@@ -6,6 +6,7 @@ import {
     git,
     LockTimeout,
     withCheckoutLock,
+    withFileLock,
 } from "./_lib/checkout.ts";
 
 const Args = z.object({
@@ -22,6 +23,7 @@ const Reason = z.enum([
     "in-use-unknown",
     "locked",
     "busy",
+    "lifecycle-owned",
     "checked-out",
 ]);
 const Commit = z.object({ sha: z.string(), subject: z.string() });
@@ -357,6 +359,43 @@ async function removeWorktree(
     }
 }
 
+// Match read_owners in scripts/issue_lifecycle/git_ops.py. Start claims
+// reserve only the canonical path. Prepared claims also reserve a branch.
+const Owner = z.object({
+    issueKey: z.string().min(1),
+    worktree: z.string().startsWith("/"),
+    branch: z.string().min(1).optional(),
+    pending: z.literal(true).optional(),
+    cleanupId: z.string().optional(),
+    bootstrapAttemptId: z.string().regex(
+        /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/,
+    ).optional(),
+}).refine((o) =>
+    (!o.pending || !o.branch) &&
+    (o.cleanupId === undefined || !!o.branch) &&
+    (!o.bootstrapAttemptId || (!!o.branch && o.cleanupId === undefined))
+);
+
+async function readOwners(directory: string) {
+    let contents;
+    try {
+        contents = await Deno.readTextFile(`${directory}/worktree-owners.json`);
+    } catch (error) {
+        if (error instanceof Deno.errors.NotFound) return [];
+        throw error;
+    }
+    return z.object({ owners: z.array(Owner) }).parse(JSON.parse(contents))
+        .owners;
+}
+
+function claimed(
+    owners: z.infer<typeof Owner>[],
+    path: string | null,
+    branch: string | null,
+) {
+    return owners.some((o) => o.worktree === path || o.branch === branch);
+}
+
 export async function pruneMerged(
     input: z.input<typeof Args>,
     c: Context,
@@ -375,37 +414,53 @@ export async function pruneMerged(
         "--verify",
         `refs/heads/${args.targetBranch}^{commit}`,
     ]);
-    let listed = await worktrees(c, start);
+    const common = await git(c, start, [
+        "rev-parse",
+        "--path-format=absolute",
+        "--git-common-dir",
+    ]);
+    const directory = `${common}/yinz-lifecycle`;
+    await Deno.mkdir(directory, { recursive: true });
+    const lock = `${directory}/worktree-ownership.lock`;
+    const { listed, stale, owners } = await withFileLock(c, lock, async () => {
+        const owners = await readOwners(directory);
+        let listed = await worktrees(c, start);
+        const missing = listed.filter((w) => w.prunable && !w.locked);
+        // Git prunes all stale records together. Keep the entire batch if
+        // even one record belongs to an issue.
+        const stale = missing.some((w) => claimed(owners, w.path, w.branch))
+            ? []
+            : missing.map((w) => w.path);
+        if (stale.length && !args.dryRun) {
+            c.logger.info("Pruning stale worktree records");
+            await git(c, start, ["worktree", "prune"]);
+            listed = await worktrees(c, start);
+        }
+        return { listed, stale, owners };
+    });
     const repo = listed[0].path;
-    const stale = listed.filter((w) => w.prunable && !w.locked).map((w) =>
-        w.path
-    );
-    if (stale.length && !args.dryRun) {
-        c.logger.info("Pruning stale worktree records");
-        await git(c, repo, ["worktree", "prune"]);
-        listed = await worktrees(c, repo);
-    }
     const live = listed.slice(1).filter((w) => !stale.includes(w.path));
     const scan = await cwdUsers(c);
     const users = scan.check === "unavailable" ? null : scan.users;
-    const checkedOut = new Map<string, number>();
-    for (const w of [listed[0], ...live]) {
-        if (w.branch) {
-            checkedOut.set(w.branch, (checkedOut.get(w.branch) ?? 0) + 1);
-        }
-    }
+    const checkedOut = new Set([listed[0], ...live].map((w) => w.branch));
 
     c.logger.info("Inspecting worktrees");
     const entries: Entry[] = [];
     const removable = new Map<Entry, Listed>();
     for (const w of live) {
         if (w.prunable) {
-            // Locked records whose directory is missing (e.g. unmounted).
+            // Locked or protected records whose directory is missing.
             entries.push(entry({
                 worktree: w.path,
                 branch: w.branch,
                 head: w.head,
-                reasons: ["locked"],
+                reasons: [
+                    claimed(owners, w.path, w.branch)
+                        ? "lifecycle-owned"
+                        : w.locked
+                        ? "locked"
+                        : "busy",
+                ],
             }));
             continue;
         }
@@ -454,25 +509,51 @@ export async function pruneMerged(
 
     for (const e of entries) {
         if (e.action === "failed" || e.reasons.length) continue;
-        if (args.dryRun) {
-            e.action = "would-remove";
-            continue;
-        }
         try {
-            const w = removable.get(e);
-            if (w) {
-                await removeWorktree(
-                    c,
-                    repo,
-                    target,
-                    e,
-                    w,
-                    checkedOut.get(e.branch ?? "") === 1,
-                );
-            } else {
-                await deleteBranch(c, repo, e);
-                e.action = "removed";
+            const path = e.worktree && await Deno.realPath(e.worktree);
+            if (claimed(owners, path, e.branch)) {
+                e.reasons.push("lifecycle-owned");
+                continue;
             }
+            if (args.dryRun) {
+                e.action = "would-remove";
+                continue;
+            }
+            // Inspection can take a while. Recheck claims and checkout
+            // identity under the guard, keeping it through ref deletion.
+            await withFileLock(c, lock, async () => {
+                if (claimed(await readOwners(directory), path, e.branch)) {
+                    e.reasons.push("lifecycle-owned");
+                    return;
+                }
+                const current = await worktrees(c, repo);
+                const w = removable.get(e);
+                if (w) {
+                    const now = current.find((item) => item.path === w.path);
+                    if (
+                        !now || now.branch !== w.branch || now.prunable ||
+                        await Deno.realPath(now.path) !== path
+                    ) {
+                        e.reasons.push("busy");
+                        return;
+                    }
+                    await removeWorktree(
+                        c,
+                        repo,
+                        target,
+                        e,
+                        now,
+                        !current.some((item) =>
+                            item !== now && item.branch === e.branch
+                        ),
+                    );
+                } else if (current.some((item) => item.branch === e.branch)) {
+                    e.reasons.push("checked-out");
+                } else {
+                    await deleteBranch(c, repo, e);
+                    e.action = "removed";
+                }
+            });
         } catch (err) {
             if (err instanceof LockTimeout) e.reasons.push("busy");
             else {

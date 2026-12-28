@@ -378,6 +378,9 @@ fn check(sh: &Shell) -> anyhow::Result<()> {
             args: vec![],
         },
     );
+    if let Err(error) = &lint {
+        eprintln!("Lint: {error:#}");
+    }
     record_phase(&mut failed, "lint", lint.is_ok());
     let inventory = crate::regressions::verify(sh, false);
     if let Err(error) = &inventory {

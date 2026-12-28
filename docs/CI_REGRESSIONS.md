@@ -31,8 +31,10 @@ for prerequisites and test selection during development.
 - The gate lists compiled tests with the same features, packages and nextest
   profiles used to run them. A missing, ambiguous, ignored or filtered test
   fails the inventory check. On Linux, a literal test name in a nextest
-  scheduling rule must still match that rule, including its package and
-  binary, in the corresponding suite. Use separate overrides when scheduling
+  scheduling rule must match the package and binary constraints of its own
+  alternative in the corresponding suite. Combine `test`, `package`, `binary`
+  and `binary_id` predicates with `&`, `|`, `+` and parentheses in overrides
+  containing exact names. Use separate overrides when scheduling
   the same exact test name in different binaries. Repeating an exact name
   within one override fails the check. On Linux the inventory also checks
   the first matching timeout, thread reservation or test group for

@@ -606,7 +606,7 @@ fn a_batched_drag_always_releases_the_reported_button_at_every_read_boundary() {
                     else {
                         panic!("unexpected input at split {split}");
                     };
-                    let event = from_termwiz(report, &mut held);
+                    let event = from_termwiz(report, &mut held).unwrap();
                     (event.event_type, event.left, event.middle, event.wheel_up)
                 })
                 .collect();
@@ -635,7 +635,7 @@ fn generic_mouse_releases_end_the_drag_but_wheel_releases_do_not() {
                         else {
                             panic!("unexpected input at split {split}");
                         };
-                        let event = from_termwiz(report, &mut held);
+                        let event = from_termwiz(report, &mut held)?;
                         if event.event_type != Release {
                             return None;
                         }
@@ -651,7 +651,6 @@ fn generic_mouse_releases_end_the_drag_but_wheel_releases_do_not() {
                 assert_eq!(
                     releases,
                     [
-                        (false, false, false),
                         (false, true, false),
                         (true, false, false),
                         (false, false, false),
@@ -659,6 +658,43 @@ fn generic_mouse_releases_end_the_drag_but_wheel_releases_do_not() {
                     "{bytes:?}, split {split}"
                 );
             }
+        }
+    }
+}
+
+#[test]
+fn wheel_release_during_resize_only_dispatches_the_final_left_release() {
+    use crate::input_handler::from_termwiz;
+    use yinz_types::mouse::MouseEventType::{Motion, Press, Release};
+    for wheel in 64..=67 {
+        let bytes = format!(
+            "\x1b[<0;4;3M\x1b[<32;7;3M\x1b[<{wheel};7;3M\x1b[<{wheel};7;3m\x1b[<32;8;3M\x1b[<0;8;3m"
+        );
+        for split in 0..=bytes.len() {
+            let (a, b) = bytes.as_bytes().split_at(split);
+            let mut held = Vec::new();
+            let events: Vec<_> = parse_stdin_chunks(&[a, b])
+                .into_iter()
+                .filter_map(|instruction| {
+                    let InputInstruction::KeyEvent(InputEvent::Mouse(report), _) = instruction
+                    else {
+                        panic!("unexpected input at split {split}");
+                    };
+                    let event = from_termwiz(report, &mut held)?;
+                    Some((event.event_type, event.left))
+                })
+                .collect();
+            assert_eq!(
+                events,
+                [
+                    (Press, true),
+                    (Motion, true),
+                    (Press, false),
+                    (Motion, true),
+                    (Release, true)
+                ]
+            );
+            assert!(held.is_empty());
         }
     }
 }

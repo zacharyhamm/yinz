@@ -1,4 +1,4 @@
-use super::pending_events::{DeferredTabSwitches, PendingEvents};
+use super::pending_events::{replay_pending_pane_event, DeferredNavigation, PendingEvents};
 use yinz_bus::screen::{ScreenInstruction, TabTarget};
 use yinz_runtime::errors::prelude::*;
 use yinz_types::internal_ids::TabId;
@@ -1556,7 +1556,7 @@ impl Screen {
                 return Ok(());
             },
             _ if self.has_pending_tabs() => {
-                pending.waiting_for_tab.push(ScreenInstruction::MoveTab {
+                pending.tab_switches.defer(ScreenInstruction::MoveTab {
                     tab,
                     direction,
                     completion,
@@ -1575,18 +1575,24 @@ impl Screen {
         Ok(())
     }
 
-    pub(super) fn apply_deferred_tab_switches(
-        &mut self,
-        switches: &mut DeferredTabSwitches,
-    ) -> Result<()> {
-        for (tab_id, client_id) in switches.drain() {
-            if self.core.bus.senders.session.owns_attachment(client_id)
-                && let Some(position) = self.get_tab_position_by_id(tab_id)
-            {
-                self.navigate_to_tab(position, None, true, client_id)?;
+    pub(super) fn apply_deferred_navigation(&mut self, pending: &mut PendingEvents) -> Result<()> {
+        let mut result = Ok(());
+        for event in pending.tab_switches.take() {
+            match event {
+                DeferredNavigation::Switch(tab_id, client_id) => {
+                    if self.core.bus.senders.session.owns_attachment(client_id)
+                        && let Some(position) = self.get_tab_position_by_id(tab_id)
+                    {
+                        // Continue replay so each waiter receives its completion.
+                        result = result.and(self.navigate_to_tab(position, None, true, client_id));
+                    }
+                },
+                DeferredNavigation::Instruction(event) => {
+                    replay_pending_pane_event(self, *event, pending).non_fatal();
+                },
             }
         }
-        Ok(())
+        result
     }
 
     pub(super) fn replacement_exit_command(&self, pane_id: PaneId) -> Option<RunCommand> {

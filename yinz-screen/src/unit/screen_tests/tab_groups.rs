@@ -1,5 +1,5 @@
 use super::*;
-use crate::screen::pending_events::DeferredTabSwitches;
+use crate::screen::pending_events::PendingEvents;
 use crate::PluginId;
 use yinz_types::internal_ids::TabNumber;
 use yinz_types::{input::actions::Action, tab_bar::TabGroupInfo};
@@ -1490,7 +1490,7 @@ fn group_navigation_defers_stable_targets_until_tabs_load() {
         screen
             .new_tab(target, (vec![], vec![]), None, Some(CLIENT))
             .unwrap();
-        let mut switches = DeferredTabSwitches::default();
+        let mut pending = PendingEvents::default();
         screen
             .tab_group_action(
                 Action::GoToTabInGroup {
@@ -1498,11 +1498,11 @@ fn group_navigation_defers_stable_targets_until_tabs_load() {
                 },
                 CLIENT,
                 None,
-                &mut switches,
+                &mut pending.tab_switches,
             )
             .unwrap();
         assert_eq!(screen.core.active_tab_ids[&CLIENT], TabId::new(3));
-        assert_eq!(switches.queued(), [(target, CLIENT)]);
+        assert_eq!(pending.tab_switches.queued(), [(target, CLIENT)]);
         if let Some(closed) = closed {
             screen.close_tab_by_id(closed).unwrap();
         }
@@ -1526,8 +1526,8 @@ fn group_navigation_defers_stable_targets_until_tabs_load() {
             }
         }
         assert!(!screen.has_pending_tabs());
-        screen.apply_deferred_tab_switches(&mut switches).unwrap();
-        assert!(switches.queued().is_empty());
+        screen.apply_deferred_navigation(&mut pending).unwrap();
+        assert!(pending.tab_switches.queued().is_empty());
         assert_eq!(
             screen.core.active_tab_ids[&CLIENT],
             if closed == Some(target) {
@@ -1547,7 +1547,7 @@ fn the_last_group_navigation_request_wins_even_when_its_target_repeats() {
         screen
             .new_tab(loading, (vec![], vec![]), None, Some(CLIENT))
             .unwrap();
-        let mut switches = DeferredTabSwitches::default();
+        let mut pending = PendingEvents::default();
         for index in [1, 2, last] {
             screen
                 .tab_group_action(
@@ -1556,18 +1556,18 @@ fn the_last_group_navigation_request_wins_even_when_its_target_repeats() {
                     },
                     CLIENT,
                     None,
-                    &mut switches,
+                    &mut pending.tab_switches,
                 )
                 .unwrap();
             assert_eq!(screen.core.active_tab_ids[&CLIENT], TabId::new(3));
         }
-        assert_eq!(switches.queued().len(), 2);
+        assert_eq!(pending.tab_switches.queued().len(), 2);
         assert_eq!(
-            switches.queued().last(),
+            pending.tab_switches.queued().last(),
             Some(&(TabId::new(expected), CLIENT))
         );
         screen.close_tab_by_id(loading).unwrap();
-        screen.apply_deferred_tab_switches(&mut switches).unwrap();
+        screen.apply_deferred_navigation(&mut pending).unwrap();
         assert_eq!(screen.core.active_tab_ids[&CLIENT], TabId::new(expected));
     }
 }
@@ -1578,7 +1578,7 @@ fn group_navigation_to_loaded_tab_waits_for_other_pending_tabs() {
     screen
         .new_tab(TabId::new(4), (vec![], vec![]), None, Some(CLIENT))
         .unwrap();
-    let mut switches = DeferredTabSwitches::default();
+    let mut pending = PendingEvents::default();
     screen
         .tab_group_action(
             Action::GoToTabInGroup {
@@ -1586,11 +1586,11 @@ fn group_navigation_to_loaded_tab_waits_for_other_pending_tabs() {
             },
             CLIENT,
             None,
-            &mut switches,
+            &mut pending.tab_switches,
         )
         .unwrap();
     assert_eq!(screen.core.active_tab_ids[&CLIENT], TabId::new(3));
-    assert_eq!(switches.queued(), [(TabId::new(1), CLIENT)]);
+    assert_eq!(pending.tab_switches.queued(), [(TabId::new(1), CLIENT)]);
 }
 
 #[test]

@@ -1778,7 +1778,23 @@ fn deferred_focus_precedes_tab_moves_when_the_last_layout_settles() {
                     completion: None,
                 }
             };
+            let earlier = if focus_pane {
+                ScreenInstruction::GoToTab {
+                    tab: TabTarget::Number(TabNumber::new(1)),
+                    client: Some(CLIENT),
+                    completion: None,
+                }
+            } else {
+                ScreenInstruction::FocusPaneWithId(
+                    PaneId::Terminal(TerminalId::new(1)),
+                    false,
+                    false,
+                    CLIENT,
+                    None,
+                )
+            };
             for instruction in [
+                earlier,
                 focus,
                 ScreenInstruction::MoveTab {
                     tab: target,

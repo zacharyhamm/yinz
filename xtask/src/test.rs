@@ -309,7 +309,7 @@ fn selection(args: &[OsString]) -> (Selection, bool) {
             named_a_package = true;
             selectors.push(OsString::from("-p"));
             selectors.push(OsString::from(package.trim_start_matches('=')));
-            previous = Some(arg);
+            previous = None;
             continue;
         }
         if FILTER_FLAGS.contains(&name.as_str()) {
@@ -352,7 +352,9 @@ fn selection(args: &[OsString]) -> (Selection, bool) {
 }
 
 fn package_matches(selector: &str, name: &str) -> bool {
-    let pattern = selector.split_once('@').map_or(selector, |(name, _)| name);
+    let pattern = selector
+        .split_once(['@', ':'])
+        .map_or(selector, |(name, _)| name);
     glob::Pattern::new(pattern).is_ok_and(|pattern| pattern.matches(name))
 }
 

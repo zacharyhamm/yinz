@@ -228,7 +228,7 @@ fn exact_schedules_match_the_correct_profile_even_for_separate_ignored_runs() {
     assert!(schedule.rules.keys().copied().eq(["slow"]));
     assert_eq!(
         schedule.filter,
-        "(!(test(=slow)) | (binary(fixture) & (test(=slow) | test(some_prefix))))"
+        "(!(test(=slow)) | (binary(fixture) & test(=slow)))"
     );
     let unit = inventory("slow", true, "matches");
     schedule.verify(&unit, "unit").unwrap();
@@ -295,4 +295,18 @@ fn exact_schedules_require_separate_overrides_for_the_same_name() {
         error.contains("shared") && error.contains("separate overrides"),
         "{error}"
     );
+}
+
+#[test]
+fn exact_schedules_exclude_overlapping_alternatives() {
+    let config = toml::from_str(
+        r#"
+        [[profile.unit.overrides]]
+        filter = 'package(=p) & ((binary(=a) & test(=shared)) | (binary(=b) & test(/^(sha|foo)/)) + test(=other))'
+        "#,
+    ).unwrap();
+    let batches = Schedule::read(&config, "unit").unwrap();
+    assert_eq!(batches[0].filter,
+        "(!(test(=shared)) | (package(=p) & binary(=a) & test(=shared))) & (!(test(=other)) | (package(=p) & test(=other)))");
+    assert!(exact_branches("!test(=shared)").is_err());
 }

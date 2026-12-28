@@ -68,6 +68,8 @@ fn test_filters_preserve_package_scope_in_either_order() {
 
 #[test]
 fn a_bare_filter_skips_the_doctest_pass() {
+    assert!(filtered(&["-pyinz-screen", "some_test"]));
+    assert!(!filtered(&["-pyinz-screen"]));
     assert!(filtered(&["some_test_name"]));
     assert!(filtered(&["--no-capture", "some_test_name"]));
     assert!(filtered(&["-j", "1", "some_test_name"]));
@@ -180,6 +182,8 @@ fn package_patterns_select_fixtures_and_features_together() {
         &["-pxtask", "--package=yinz-plugin-protoco[l]"],
         &["-pyinz-plugin-protoco?"],
         &["--package", "yinz-plugin-protocol@0.1.4"],
+        &["-pyinz-plugin-protocol:0.1.6"],
+        &["--package", "yinz-plugin-protocol:0.1.6"],
     ] {
         let scope = selection(args);
         assert!(super::needs_sdk_runner(&scope));

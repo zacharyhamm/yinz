@@ -208,6 +208,72 @@ struct Schedule<'a> {
     filter: String,
 }
 
+/// Keep the conjunctions on the path to each literal. A sibling union
+/// alternative (even a regex matching the same name) cannot witness it.
+/// Leave predicate matching to nextest and reject unsupported operators.
+fn exact_branches(filter: &str) -> anyhow::Result<Vec<(&str, String)>> {
+    let filter = filter.trim();
+    let mut depth = 0usize;
+    let mut intersection = None;
+    let mut chars = filter.char_indices();
+    while let Some((i, ch)) = chars.next() {
+        match ch {
+            '/' if filter[..i].ends_with('(') => loop {
+                match chars.next().context("unterminated filter regex")?.1 {
+                    '/' => break,
+                    '\\' => {
+                        chars.next().context("unterminated escape")?;
+                    },
+                    _ => {},
+                }
+            },
+            '(' => depth += 1,
+            ')' => depth = depth.checked_sub(1).context("unbalanced filter")?,
+            '|' | '+' if depth == 0 => {
+                let mut branches = exact_branches(&filter[..i])?;
+                branches.extend(exact_branches(&filter[i + 1..])?);
+                return Ok(branches);
+            },
+            '&' if depth == 0 => intersection = Some(i),
+            _ => {},
+        }
+    }
+    ensure!(depth == 0, "unbalanced filter");
+    if let Some(i) = intersection {
+        let (left, right) = (filter[..i].trim(), filter[i + 1..].trim());
+        let mut branches = exact_branches(left)?;
+        for (_, branch) in &mut branches {
+            *branch = format!("{branch} & ({right})");
+        }
+        branches.extend(
+            exact_branches(right)?
+                .into_iter()
+                .map(|(name, branch)| (name, format!("{left} & {branch}"))),
+        );
+        return Ok(branches);
+    }
+    if let Some(group) = filter.strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
+        return exact_branches(group);
+    }
+    let (predicate, value) = filter
+        .strip_suffix(')')
+        .and_then(|s| s.split_once('('))
+        .context("expected nextest predicate")?;
+    ensure!(
+        matches!(predicate, "test" | "binary" | "package" | "binary_id")
+            && (value.starts_with('/') && value.ends_with('/')
+                || !value.contains(['(', ')', '\\'])),
+        "unsupported scheduling predicate {filter}"
+    );
+    if predicate == "test"
+        && let Some(name) = value.strip_prefix('=')
+    {
+        Ok(vec![(name, filter.to_owned())])
+    } else {
+        Ok(Vec::new())
+    }
+}
+
 impl<'a> Schedule<'a> {
     fn read(config: &'a toml::Table, profile: &str) -> anyhow::Result<Vec<Self>> {
         let Some(overrides) = config
@@ -223,11 +289,14 @@ impl<'a> Schedule<'a> {
             let Some(filter) = rule.get("filter").and_then(|v| v.as_str()) else {
                 continue;
             };
+            if !filter.contains("test(=") {
+                continue;
+            }
+            let branches = exact_branches(filter).with_context(|| format!(
+                "cannot verify exact selectors in profile {profile}, use separate overrides: {filter}"
+            ))?;
             let mut names = std::collections::BTreeSet::new();
-            for clause in filter.split("test(=").skip(1) {
-                let (name, _) = clause
-                    .split_once(')')
-                    .context("unterminated nextest filter")?;
+            for &(name, _) in &branches {
                 ensure!(
                     names.insert(name),
                     "duplicate exact test {name} in .config/nextest.toml profile {profile}, use separate overrides for each binary: {filter}"
@@ -245,17 +314,13 @@ impl<'a> Schedule<'a> {
                 Some(batch) => batch,
                 None => batches.push_mut(Self::default()),
             };
-            let selectors = names
-                .iter()
-                .map(|name| format!("test(={name})"))
-                .collect::<Vec<_>>();
-            if !batch.filter.is_empty() {
-                batch.filter.push_str(" & ");
-            }
-            batch
-                .filter
-                .push_str(&format!("(!({}) | ({filter}))", selectors.join(" | ")));
-            for name in names {
+            for (name, branch) in branches {
+                if !batch.filter.is_empty() {
+                    batch.filter.push_str(" & ");
+                }
+                batch
+                    .filter
+                    .push_str(&format!("(!(test(={name})) | ({branch}))"));
                 batch.rules.insert(name, filter);
             }
         }

@@ -122,9 +122,17 @@ struct InputHandler {
     nested_reannounce: NestedReannounce,
 }
 
-pub(crate) fn from_termwiz(event: TermwizMouseEvent, held: &mut Vec<MouseButtons>) -> MouseEvent {
+pub(crate) fn from_termwiz(
+    event: TermwizMouseEvent,
+    held: &mut Vec<MouseButtons>,
+) -> Option<MouseEvent> {
     use yinz_types::mouse::MouseEventType;
     let mut buttons = event.mouse_buttons;
+    // The decoder consumes SGR wheel releases as buttonless reports. A
+    // generic release has its own flag and must still end a drag.
+    if event.event_type == MouseEventType::Release && buttons.is_empty() {
+        return None;
+    }
     // SGR names one button per report. Remember the most recently pressed or
     // dragged button, so a chord can end without losing the original drag.
     if buttons == MouseButtons::GENERIC_RELEASE {
@@ -136,7 +144,7 @@ pub(crate) fn from_termwiz(event: TermwizMouseEvent, held: &mut Vec<MouseButtons
         }
     }
     let positive = buttons.contains(MouseButtons::WHEEL_POSITIVE);
-    MouseEvent {
+    Some(MouseEvent {
         event_type: event.event_type,
         position: Position::new(
             i32::from(event.y.saturating_sub(1)),
@@ -152,7 +160,7 @@ pub(crate) fn from_termwiz(event: TermwizMouseEvent, held: &mut Vec<MouseButtons
         shift: event.modifiers.contains(Modifiers::SHIFT),
         alt: event.modifiers.contains(Modifiers::ALT),
         ctrl: event.modifiers.contains(Modifiers::CTRL),
-    }
+    })
 }
 
 impl InputHandler {
@@ -271,8 +279,9 @@ impl InputHandler {
                             }
                         },
                         InputEvent::Mouse(mouse_event) => {
-                            let mouse_event = from_termwiz(mouse_event, &mut self.held_buttons);
-                            self.handle_mouse_event(&mouse_event);
+                            if let Some(event) = from_termwiz(mouse_event, &mut self.held_buttons) {
+                                self.handle_mouse_event(&event);
+                            }
                         },
                         InputEvent::FocusGained => {
                             self.os_input.send_to_server(

@@ -98,31 +98,57 @@ fn replay_event(
     Ok(())
 }
 
-/// Preserve the order of focus requests across clients (including mirrored
-/// ones). Repeating a target makes it the most recent choice. Keeping the
-/// earlier distinct choices gives us a fallback if a target disappears and
-/// bounds the queue by the number of tab and client pairs.
+pub(super) enum DeferredNavigation {
+    Switch(TabId, ClientId),
+    Instruction(Box<ScreenInstruction>),
+}
+
+/// Pane focus and moves observe the intervening switches, so coalesce
+/// repeated targets only within a consecutive run of switches.
 #[derive(Default)]
-pub(super) struct DeferredTabSwitches(Vec<(TabId, ClientId)>);
+pub(super) struct DeferredTabSwitches(Vec<DeferredNavigation>);
 
 impl DeferredTabSwitches {
     pub(super) fn request(&mut self, tab: TabId, client: ClientId) {
-        let target = (tab, client);
-        self.0.retain(|entry| *entry != target);
-        self.0.push(target);
+        let mut i = self.0.len();
+        while i > 0 {
+            let DeferredNavigation::Switch(id, requester) = self.0[i - 1] else {
+                break;
+            };
+            if (id, requester) == (tab, client) {
+                self.0.remove(i - 1);
+                break;
+            }
+            i -= 1;
+        }
+        self.0.push(DeferredNavigation::Switch(tab, client));
+    }
+
+    pub(super) fn defer(&mut self, event: ScreenInstruction) {
+        self.0
+            .push(DeferredNavigation::Instruction(Box::new(event)));
     }
 
     pub(super) fn retain_tabs(&mut self, keep: impl Fn(TabId) -> bool) {
-        self.0.retain(|&(tab, _)| keep(tab));
+        self.0.retain(|event| match event {
+            DeferredNavigation::Switch(tab, _) => keep(*tab),
+            DeferredNavigation::Instruction(_) => true,
+        });
     }
 
-    pub(super) fn drain(&mut self) -> impl Iterator<Item = (TabId, ClientId)> + '_ {
-        self.0.drain(..)
+    pub(super) fn take(&mut self) -> Vec<DeferredNavigation> {
+        std::mem::take(&mut self.0)
     }
 
     #[cfg(test)]
-    pub(super) fn queued(&self) -> &[(TabId, ClientId)] {
-        &self.0
+    pub(super) fn queued(&self) -> Vec<(TabId, ClientId)> {
+        self.0
+            .iter()
+            .filter_map(|event| match event {
+                DeferredNavigation::Switch(tab, client) => Some((*tab, *client)),
+                DeferredNavigation::Instruction(_) => None,
+            })
+            .collect()
     }
 }
 

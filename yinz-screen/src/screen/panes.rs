@@ -57,8 +57,8 @@ impl Screen {
             // pane in the same breath, and that focus should land after the layout,
             // on the tab as it really is.
             pending
-                .waiting_for_tab
-                .push(ScreenInstruction::FocusPaneWithId(
+                .tab_switches
+                .defer(ScreenInstruction::FocusPaneWithId(
                     pane_id,
                     should_float_if_hidden,
                     should_be_in_place_if_hidden,
