@@ -32,3 +32,9 @@ yinz-test-support = { path = "../yinz-test-support" }
 tempfile = { workspace = true }
 hegeltest = "0.29.3"
 insta = "1.48"
+nix = { workspace = true, features = ["time"] }
+zstd = { version = "0.13", default-features = false }
+
+[[bench]]
+name = "native_compression"
+harness = false

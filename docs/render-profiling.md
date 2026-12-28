@@ -21,6 +21,65 @@ in 4096-byte base64 chunks. Startup checks both images reach the output.
 | `frame` | Ingest, render and serialize | Input bytes |
 | `render_only` | Render and serialize | Serialized bytes |
 
+## Independent native frame compression
+
+Run from the worktree root to print CSV for Zstandard levels -1, 1 and 3.
+
+```sh
+cargo bench -p yinz-terminal --bench native_compression
+```
+
+The [fixtures](../yinz-terminal/benches/native_compression/frames.rs) build
+synthetic changes for a 100×30 terminal. Each sequence keeps its native client
+state across calls to `Output::serialize_native` and acknowledges each frame.
+Setup frames are excluded. The Codex and Claude examples model status updates
+with occasional tool output and colored diffs. Scrolling sends a row shift
+and a new log line. Repaints clear and redraw the whole log. Inline images
+carry 128×128 RGBA tiles or fixed-seed noise. No session capture is needed.
+
+Each CSV row groups one workload by raw frame size in bytes. Byte counts
+are totals, savings are signed and `expanded` counts frames that grew.
+Every frame must round-trip byte for byte at each level. The benchmark
+reuses buffers and codec contexts without sharing history between frames.
+It times encode and decode separately over repeated passes of at least
+50 ms per direction, excluding fixture creation, serialization and verification.
+Wall and process CPU times are means in microseconds per frame.
+
+Only the `est_` columns model transmission. They use mean signed bytes
+saved × 8 / bits per second at 128,000 and 512,000 bit/s. The last two
+columns subtract measured encode plus decode CPU time from those estimates.
+The model excludes transport framing, queuing, packet loss and round trips.
+
+### Example and recommendation
+
+Level 1 on Linux x86-64, Ryzen AI Max+ 395, rustc 1.100.1, Zstandard 1.6.0.
+Times below are per frame. CPU includes both directions.
+
+| Workload | Raw bytes per frame | Saved | CPU (µs) | Estimated ms saved at 128 kbit/s | At 512 kbit/s |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Typing | 108 | 40.46% | 2.42 | 2.73 | 0.68 |
+| Codex status | 256–1023 | 70.56% | 2.99 | 16.77 | 4.19 |
+| Codex with tool output | 1024–16383 | 82.75% | 4.42 | 57.20 | 14.30 |
+| Claude status | 256–1023 | 77.04% | 3.93 | 32.41 | 8.10 |
+| Claude with diff | 1024–16383 | 93.63% | 11.94 | 398.48 | 99.62 |
+| Scroll | 2116 | 90.92% | 5.09 | 120.24 | 30.06 |
+| Repaint | 60320 | 98.55% | 24.84 | 3715.15 | 928.79 |
+| Tiles | ≥16384 | 98.50% | 42.38 | 4047.08 | 1011.77 |
+| Noise | ≥16384 | −0.02% | 18.23 | −0.63 | −0.16 |
+
+**Ship optional level 1 compression for slow links.** Level -1 used less
+CPU but saved only 15% on typing. Level 3 saved 24% there and gained at
+most 1.46 percentage points over level 1 on the other workloads. Start
+at 108 raw bytes, the smallest tested typing frame. Keep the raw frame
+unless compression saves at least 16 bytes after any additional framing.
+That margin buys 250 µs even at 512 kbit/s, above the largest mean codec
+cost here. All eight noise frames grew by 10 bytes each at every level.
+A raw fallback still pays the encode cost.
+
+These are starting thresholds for the fixture rates. Validate them against
+real traffic and slower CPUs before extending the policy to faster links.
+The benchmark leaves production negotiation unchanged.
+
 ## Profile a live session
 
 For IPC, queue growth and terminal writes, build an optimized binary
