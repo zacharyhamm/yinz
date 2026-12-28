@@ -338,7 +338,7 @@ button:disabled, .button:disabled { opacity: 0.5; cursor: not-allowed; }
 .detail-header {
   /* Two touch rows, header and tab padding, and the bottom border, plus the
      action toolbar's measured height at 720 px and wider (detail.js). */
-  --header-min: calc(2 * var(--tap) + var(--context-height, 0px) + 7px + var(--top-chrome) + var(--action-bar-height, 0px));
+  --header-min: calc(2 * var(--tap) + 7px + var(--top-chrome) + var(--action-bar-height, 0px));
   flex: 0 1 auto; min-height: var(--header-min);
   display: flex; flex-direction: column;
 }
@@ -355,16 +355,15 @@ button:disabled, .button:disabled { opacity: 0.5; cursor: not-allowed; }
 .run-model, .agent-header-model dd { color: var(--lavender); }
 .run-effort, .agent-header-effort dd { color: var(--peach); }
 .detail-summary .header-title { font-size: 18px; line-height: 20px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.detail-summary .state-badge { max-width: 55%; padding: 2px 5px; overflow-wrap: anywhere; }
+.detail-summary .state-badge { flex: none; max-width: 55%; padding: 2px 5px; overflow-wrap: anywhere; }
 #detail-information-toggle, #inspector-toggle { flex: none; }
-/* On phones the state sits under the title, so the agent's name gets the whole width. */
+/* Keep both lines between the phone's buttons, within one touch row. */
 @media (max-width: 719.98px) {
-  .detail-header:has(.run-context) { --context-height: 20px; }
-  .detail-summary { flex-wrap: wrap; row-gap: 0; }
-  .run-context { order: 1; flex-basis: 100%; max-width: 100%; }
-  .detail-summary .header-main { flex-direction: column; align-items: flex-start; justify-content: center; gap: 0; }
-  .detail-summary .header-title { flex: none; max-width: 100%; font-size: 16px; }
-  .detail-summary .state-badge { max-width: 100%; padding: 0; border: 0; background: none; }
+  .detail-summary .header-main { flex-wrap: wrap; row-gap: 0; }
+  .run-context { flex-basis: 100%; max-width: 100%; }
+  .run-context > span + span::before { content: none; }
+  .detail-summary .header-title { font-size: 16px; }
+  .detail-summary .state-badge { padding: 0; border: 0; background: none; }
   .detail-summary .state-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 }
 #inspector-toggle { display: grid; place-items: center; }
@@ -492,7 +491,8 @@ button:disabled, .button:disabled { opacity: 0.5; cursor: not-allowed; }
 .event {
   max-width: 92%; padding: 8px 12px;
   background: var(--surface); border: 1px solid var(--border); overflow-wrap: anywhere;
-  border-inline-start: 3px solid var(--event-color, var(--border));
+  border-inline-start-color: var(--event-color, var(--border));
+  box-shadow: inset 2px 0 var(--event-color, var(--border));
 }
 .event.kind-prompt { --event-color: var(--accent); align-self: flex-end; background: var(--prompt-bg); }
 .event.kind-question { --event-color: var(--waiting); border-color: var(--waiting); }

@@ -6417,12 +6417,17 @@ async function workbenchCommands(open, coarse) {
   await page.keyboard.press('Enter');
   const nextCard = page.locator(`${cardSelector(second.id)} .agent-open-area`);
   await until('Next exposes the focused waiting card beneath the status disclosure', () => focusedListCardVisible(nextCard, true));
+  // Next mounts a fresh detail. Let its effects read history and choose the
+  // default tab while the clock is paused for the Retry-After check.
+  await context.clock.runFor(100);
+  await idle(page);
+  await context.clock.runFor(100);
   await expectSelection(page, second, 'term');
   check(!await exists(page, '#workbench-metadata') && await page.getAttribute('.list-page', 'data-list-group') === JSON.stringify(['reviews', 4]),
     'same-group Next left the status disclosure open or changed the group');
   await domClick(page, '#logout-all');
   await workbenchGeometry(page, 1100, false, { confirm: true });
-  await context.clock.runFor(5000);
+  await context.clock.runFor(4800);
   // The display ticks every second on its own phase. The request deadline below is exact.
   await textUntil(page, '#workbench-connection', /Retrying in 1[56]s/, 'command countdown updates');
   check(fx.count('/api/agents') === before + 1, 'status or resize issued a second Agents read');

@@ -2191,12 +2191,12 @@ export function DetailView({ env, route, implicit, listed, showBack, wide = fals
         <div class="header-main">
           <h1 class="header-title" title=${fullTitle} aria-describedby=${context.length ? 'run-context' : null}>${title}</h1>
           ${shown ? html`<${StateBadge} row=${shown} />` : null}
+          ${context.length ? html`<div class="run-context" id="run-context">
+            ${context.map(([label, value]) => html`<span key=${label} class=${`run-${label.toLowerCase()}`} title=${`${label}: ${value}`}>
+              <span class="visually-hidden">${label}: </span>${value}
+            </span>`)}
+          </div>` : null}
         </div>
-        ${context.length ? html`<div class="run-context" id="run-context">
-          ${context.map(([label, value]) => html`<span key=${label} class=${`run-${label.toLowerCase()}`} title=${`${label}: ${value}`}>
-            <span class="visually-hidden">${label}: </span>${value}
-          </span>`)}
-        </div>` : null}
         ${inspector ? html`<${InspectorToggle} open=${inspector.open} disabled=${tasksBusy} onToggle=${toggleInspector} />
           ${columnOpen ? html`<${InspectorSkip} />` : null}`
         : html`<button type="button" class="icon-button" id="detail-information-toggle"
