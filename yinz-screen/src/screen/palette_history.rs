@@ -11,7 +11,8 @@ use yinz_bus::command_palette::{
 };
 use yinz_runtime::errors::prelude::*;
 use yinz_types::{
-    data::{PaneInfo, SessionInfo},
+    agent::AgentState,
+    data::{PaneId, PaneInfo, PaneManifest, SessionInfo},
     input::actions::Action,
     internal_ids::{ClientId, HostId, SessionName, TabId, TabPosition},
 };
@@ -36,7 +37,253 @@ pub(in crate::screen) struct LiveAgent {
     pub(in crate::screen) pane: PaneInfo,
     pub(in crate::screen) metadata: BTreeMap<String, String>,
 }
+
+/// A peer can rename its socket and a pane can restart a different conversation.
+#[derive(PartialEq, Eq, Hash)]
+struct AgentPane {
+    peer: Option<String>,
+    pane: PaneId,
+    provider: String,
+}
+
+#[derive(PartialEq, Eq)]
+enum Conversation {
+    Unbound,
+    Run(String),
+    Session(String),
+}
+
+impl Conversation {
+    fn follows(&self, previous: &Self) -> bool {
+        self == previous || matches!((previous, self), (Self::Unbound, Self::Run(_)))
+    }
+}
+
+pub(super) struct AgentKey {
+    agent: AgentPane,
+    conversation: Conversation,
+}
+
+impl AgentKey {
+    fn from_pane(peer: Option<&str>, pane: &PaneInfo) -> Option<(Self, AgentState)> {
+        let agent = pane.process.agent.as_ref()?;
+        let state = pane.process.program_status.agent_state(agent.state);
+        if pane.process.exited || state == AgentState::Exited {
+            return None;
+        }
+        let key = Self {
+            agent: AgentPane {
+                peer: peer.map(str::to_owned),
+                pane: pane.id,
+                provider: agent.kind.clone(),
+            },
+            conversation: match (&agent.session_id, &agent.run_id) {
+                (Some(id), _) => Conversation::Session(id.clone()),
+                (None, Some(id)) => Conversation::Run(id.clone()),
+                _ => Conversation::Unbound,
+            },
+        };
+        Some((key, state))
+    }
+}
+
+fn now_us() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_micros() as i64
+}
+
+pub(in crate::screen) struct PendingAgents {
+    attached_at: i64,
+    // Keep the latest checkpoint finish even across a missed scan or socket rename.
+    observed: HashMap<String, i64>,
+    agents: HashMap<AgentPane, (Conversation, AgentState)>,
+}
+
+impl Default for PendingAgents {
+    fn default() -> Self {
+        Self {
+            attached_at: now_us(),
+            observed: HashMap::new(),
+            agents: HashMap::new(),
+        }
+    }
+}
+
+impl PendingAgents {
+    fn previous(&self, key: &AgentKey) -> Option<AgentState> {
+        let (old, state) = self.agents.get(&key.agent)?;
+        key.conversation.follows(old).then_some(*state)
+    }
+
+    pub(super) fn contains(&self, key: &AgentKey) -> bool {
+        self.previous(key).is_some()
+    }
+
+    // One checkpoint contains every pane. Compare all its stamps to the same previous
+    // cutoff, including when the instance is ambiguous and none may earn a badge.
+    fn observe_checkpoint(&mut self, instance: &str, session: &SessionInfo) -> i64 {
+        let since = self
+            .observed
+            .get(instance)
+            .copied()
+            .unwrap_or(self.attached_at);
+        if let Some(&latest) = session.agent_finished_at_us.values().max()
+            && latest > since
+        {
+            self.observed.insert(instance.to_owned(), latest);
+        }
+        since
+    }
+}
+
+fn instance_counts(sessions: &BTreeMap<SessionName, SessionInfo>) -> HashMap<&str, usize> {
+    let mut counts = HashMap::new();
+    for instance in sessions
+        .values()
+        .filter_map(|s| s.web_peer_instance.as_deref())
+    {
+        *counts.entry(instance).or_default() += 1;
+    }
+    counts
+}
+
+fn verified_instance<'a>(
+    session: &'a SessionInfo,
+    counts: &HashMap<&str, usize>,
+) -> Option<&'a str> {
+    session
+        .web_peer_instance
+        .as_deref()
+        .filter(|id| counts.get(id) == Some(&1))
+}
+
+impl Screen {
+    /// Publish the transition even if the entire turn fits between two disk writes.
+    pub(in crate::screen) fn agent_finish_times(
+        &self,
+        panes: &PaneManifest,
+    ) -> BTreeMap<PaneId, i64> {
+        let Some(previous) = self.core.peer_sessions_cache.get(&self.core.session_name) else {
+            return BTreeMap::new();
+        };
+        let before: HashMap<_, _> = previous
+            .panes
+            .panes
+            .values()
+            .flatten()
+            .filter_map(|pane| AgentKey::from_pane(None, pane))
+            .map(|(key, state)| (key.agent, (key.conversation, state)))
+            .collect();
+        panes
+            .panes
+            .values()
+            .flatten()
+            .filter_map(|pane| {
+                let (key, AgentState::Idle) = AgentKey::from_pane(None, pane)? else {
+                    return None;
+                };
+                let (old, state) = before.get(&key.agent)?;
+                if !key.conversation.follows(old) {
+                    return None;
+                }
+                let at = match state {
+                    AgentState::Busy => now_us(),
+                    AgentState::Idle => *previous.agent_finished_at_us.get(&pane.id)?,
+                    _ => return None,
+                };
+                Some((pane.id, at))
+            })
+            .collect()
+    }
+
+    /// Observe published panes even while the palette is closed. Each client keeps
+    /// busy agents until they leave, wait, or finish and are seen by that client.
+    pub(in crate::screen) fn track_finished_agents(&mut self, peer_scan: bool) {
+        let counts = instance_counts(&self.core.peer_sessions_cache);
+        for &client in self.core.connected_clients.borrow().iter() {
+            let focused = self.get_active_pane_id(&client);
+            let palette = self.palette.command_palettes.get_mut(&client);
+            let inspecting = palette
+                .as_ref()
+                .and_then(|state| state.agents.browsers.get(&state.widget.view()))
+                .and_then(|browser| browser.live.as_ref())
+                .and_then(LiveAgent::identity_and_state)
+                .map(|(key, _)| key);
+            let pending = self.palette.pending_agents.entry(client).or_default();
+            let mut next = HashMap::with_capacity(pending.agents.len());
+            let mut peer_finished = false;
+            for (name, session) in &self.core.peer_sessions_cache {
+                let (peer, since) = if name == &self.core.session_name {
+                    (None, i64::MAX)
+                } else {
+                    let Some(instance) = session.web_peer_instance.as_deref() else {
+                        continue;
+                    };
+                    let since = pending.observe_checkpoint(instance, session);
+                    let Some(instance) = verified_instance(session, &counts) else {
+                        continue;
+                    };
+                    (Some(instance), since)
+                };
+                for pane in session.panes.panes.values().flatten() {
+                    let Some((key, state)) = AgentKey::from_pane(peer, pane) else {
+                        continue;
+                    };
+                    if state == AgentState::Idle {
+                        let viewed = (peer.is_none() && focused == Some(pane.id))
+                            || inspecting.as_ref().is_some_and(|old| {
+                                old.agent == key.agent
+                                    && key.conversation.follows(&old.conversation)
+                            });
+                        if viewed {
+                            continue;
+                        }
+                        let previous = pending.previous(&key);
+                        // A cached busy snapshot can predate attachment. Prefer the owner's
+                        // timestamp when available, falling back to observed transitions.
+                        let fresh =
+                            match peer.and_then(|_| session.agent_finished_at_us.get(&pane.id)) {
+                                Some(at) => *at > since,
+                                None => previous == Some(AgentState::Busy),
+                            };
+                        if !fresh && previous != Some(AgentState::Idle) {
+                            continue;
+                        }
+                        peer_finished |= peer.is_some() && fresh;
+                    } else if state != AgentState::Busy {
+                        continue;
+                    }
+                    next.insert(key.agent, (key.conversation, state));
+                }
+            }
+            pending.agents = next;
+            if peer_scan
+                && let Some(state) = palette
+                && std::mem::take(&mut state.agents.awaiting_peer_scan)
+                && peer_finished
+            {
+                // The opening labels can arrive before the opening session scan.
+                state.agents.list_positions = None;
+            }
+        }
+    }
+}
+
 impl LiveAgent {
+    fn identity_and_state(&self) -> Option<(AgentKey, AgentState)> {
+        if self.unverified_scan.is_some() {
+            return None;
+        }
+        AgentKey::from_pane(self.peer_instance.as_deref(), &self.pane)
+    }
+
+    pub(super) fn idle_key(&self) -> Option<AgentKey> {
+        let (key, state) = self.identity_and_state()?;
+        (state == AgentState::Idle).then_some(key)
+    }
+
     /// Keep exact filters and Details consistent with the labels shown on live cards.
     pub(super) fn apply_labels(&mut self, labels: &yinz_bus::command_palette::AgentLabels) {
         if !labels.project.is_empty() {
@@ -89,25 +336,34 @@ impl LiveAgent {
     pub(super) fn order<'a>(
         &'a self,
         labels: &'a BTreeMap<String, yinz_bus::command_palette::AgentLabels>,
+        finished: bool,
     ) -> (
+        u8,
         std::cmp::Reverse<Option<i64>>,
         yinz_types::agent::LiveAgentOrder<'a>,
     ) {
         let labels = labels.get(&self.palette_id());
-        let replied = labels.and_then(|label| label.last_reply_at_ms());
-        let fallback = yinz_types::agent::LiveAgentOrder::new(
-            self.pane
-                .process
-                .agent
-                .as_ref()
-                .map(|agent| self.pane.process.program_status.agent_state(agent.state)),
-            self.pane.process.last_hook_at_ms,
+        let priority = if finished {
+            0
+        } else if yinz_bus::command_palette::waiting_for_answer(&self.pane) {
+            1
+        } else {
+            2
+        };
+        // Keep the panel's location and identity tie breakers, without its activity ranking.
+        let location = yinz_types::agent::LiveAgentOrder::new(
+            None,
+            None,
             labels.map(|labels| labels.project.as_str()),
             labels.map(|labels| labels.branch.as_str()),
             self.pane.id,
             self.session.as_str(),
         );
-        (std::cmp::Reverse(replied), fallback)
+        (
+            priority,
+            std::cmp::Reverse(labels.and_then(|l| l.last_prompt_at_ms)),
+            location,
+        )
     }
     pub(in crate::screen) fn label_source(
         &self,
@@ -455,12 +711,7 @@ impl Screen {
                 return agents;
             },
         };
-        let mut instances = HashMap::new();
-        for peer in self.core.peer_sessions_cache.values() {
-            if let Some(instance) = &peer.web_peer_instance {
-                *instances.entry(instance).or_insert(0) += 1;
-            }
-        }
+        let instances = instance_counts(&self.core.peer_sessions_cache);
         let mut add = |session: &SessionName, pane: PaneInfo, tab: LiveAgentTab<'a>| {
             let Some(a) = &pane.process.agent else {
                 return;
@@ -475,11 +726,7 @@ impl Screen {
                     socket_name,
                     ..
                 } => {
-                    let instance = session
-                        .web_peer_instance
-                        .as_ref()
-                        .filter(|id| instances.get(*id) == Some(&1))
-                        .cloned();
+                    let instance = verified_instance(session, &instances).map(str::to_owned);
                     (
                         session.host_id.as_ref(),
                         Some((*socket_name).clone()),
@@ -584,6 +831,12 @@ impl Screen {
         let Some(state) = self.palette.command_palettes.get_mut(&client) else {
             return;
         };
+        if let Some(key) = live.as_ref().and_then(LiveAgent::idle_key)
+            && let Some(pending) = self.palette.pending_agents.get_mut(&client)
+            && pending.contains(&key)
+        {
+            pending.agents.remove(&key.agent);
+        }
         state.agents.cancel();
         state.agents.step += 1;
         let view = (1 << 63) + state.agents.step;

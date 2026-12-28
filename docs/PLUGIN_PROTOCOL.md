@@ -1972,12 +1972,16 @@ an older peer that cannot verify Focus, or a timeout returns recoverable
 Rows contain `id`, `ref`, `session`, `current_session`, `pane_id` (canonical),
 `pane` (display number), `provider`, `model`, `effort`, `state`, `glyph`, `status`, `host`, `title`,
 `activity`, `project`, `branch`, `last_reply` (`{revision,text,truncated}` or null),
-`last_hook_at_ms`, `focused`, `selectable`, `suppressed`, `directory`, `run`,
+`last_prompt_at_ms`, `waiting_for_answer`, `last_hook_at_ms`, `focused`,
+`selectable`, `suppressed`, `directory`, `run`,
 `wait_needs_a_person`, `source`, `can_prompt`, `prompt_unavailable` and
 `usage_unavailable`. Each row and history header carries `model` and `effort` as
 strings, with null for each unknown value. Population, labels, presentation,
 live headers and quota reasons reuse the terminal palette. The list orders rows
-by owning session and pane ID so reports leave agents in place.
+by owning session and pane ID. Within a tab group the app puts unseen
+finishes first, then rows with `waiting_for_answer` (a classified question).
+Within each tier it sorts by `last_prompt_at_ms`, the latest recorded prompt
+time in that run across all sources, newest first and nulls last.
 A web row previews the last reply in the
 main conversation. Its revision identifies the archive entry even when the preview
 is truncated. Web List associates labels with individual

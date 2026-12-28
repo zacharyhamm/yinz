@@ -144,6 +144,16 @@ impl Screen {
             // update state
             self.core.bus.senders.session.set(name.clone());
             self.revoke_provisional_epoch();
+            // Preserve the previous local observation for completion tracking on the first report.
+            if let Some(mut local) = self
+                .core
+                .peer_sessions_cache
+                .get(&old_session_name)
+                .cloned()
+            {
+                local.name = name.clone();
+                self.core.peer_sessions_cache.insert(name.clone(), local);
+            }
             self.core.session_name = name.clone();
             self.core.default_mode_info.session_name = Some(name.clone());
             for mode_info in self.core.mode_info.values_mut() {
@@ -238,6 +248,7 @@ impl Screen {
         let session_info = SessionInfo {
             name: self.core.session_name.clone(),
             web_peer_instance: Some(self.core.instance_id.to_string()),
+            agent_finished_at_us: self.agent_finish_times(&pane_manifest),
             host_id: Some(context.host_id.clone()),
             tabs: tab_infos,
             panes: pane_manifest,

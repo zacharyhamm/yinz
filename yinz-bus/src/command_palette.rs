@@ -103,17 +103,31 @@ pub enum Instruction {
     },
 }
 
+/// Match the state displayed by both live lists, including OSC 7501 overrides.
+pub fn waiting_for_answer(pane: &yinz_types::data::PaneInfo) -> bool {
+    use yinz_types::agent::{AgentState, AgentWaitReason};
+    use yinz_types::program_status::BlockedKind;
+
+    let Some(agent) = &pane.process.agent else {
+        return false;
+    };
+    let status = &pane.process.program_status;
+    status.agent_state(agent.state) == AgentState::Waiting
+        && match status.current.as_ref().and_then(|record| record.kind) {
+            Some(kind) => kind == BlockedKind::Question,
+            None => {
+                agent.state == AgentState::Waiting
+                    && agent.wait_reason == Some(AgentWaitReason::Question)
+            },
+        }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AgentLabels {
     pub project: String,
     pub branch: String,
     pub last_reply: Option<AgentReplyPreview>,
-}
-
-impl AgentLabels {
-    pub fn last_reply_at_ms(&self) -> Option<i64> {
-        self.last_reply.as_ref()?.created_at_ms
-    }
+    pub last_prompt_at_ms: Option<i64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

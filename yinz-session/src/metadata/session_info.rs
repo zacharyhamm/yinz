@@ -158,6 +158,16 @@ pub fn from_string(
             .and_then(|entry| entry.value().as_string())
             .filter(|value| !value.is_empty())
             .map(Into::into),
+        agent_finished_at_us: kdl_document
+            .nodes()
+            .iter()
+            .filter(|node| node.name().value() == "agent_finished_at_us")
+            .filter_map(|node| {
+                let pane = node.entries().first()?.value().as_string()?.parse().ok()?;
+                let at = node.entries().get(1)?.value().as_i64()?;
+                Some((pane, at))
+            })
+            .collect(),
         web_peer_instance: kdl_document
             .get("web_peer_instance")
             .and_then(|node| node.entries().first())
@@ -269,6 +279,12 @@ pub fn to_string(value: &SessionInfo) -> anyhow::Result<String> {
     if let Some(instance) = &value.web_peer_instance {
         let mut node = KdlNode::new("web_peer_instance");
         node.push(instance.as_str());
+        kdl_document.nodes_mut().push(node);
+    }
+    for (pane, at) in &value.agent_finished_at_us {
+        let mut node = KdlNode::new("agent_finished_at_us");
+        node.push(pane.to_string());
+        node.push(*at);
         kdl_document.nodes_mut().push(node);
     }
     kdl_document.nodes_mut().push(tabs);

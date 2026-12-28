@@ -254,19 +254,40 @@ fn unavailable_history() -> AgentReply {
     })
 }
 
-/// Read only assistant prose from the current recorded run. A run id alone is
-/// insufficient on the shared archive: its header must belong to this host/session.
-pub(super) fn last_reply(
+/// Both lists use all recorded prompts, including automated ones. Only the
+/// reply preview may be restricted to the main conversation.
+pub(super) fn list_history(
     data: &DataAccess,
     source: &yinz_bus::command_palette::AgentRunSource,
     main_only: bool,
-) -> Result<Option<yinz_bus::command_palette::AgentReplyPreview>, String> {
+    labels: &mut yinz_bus::command_palette::AgentLabels,
+) -> Result<(), String> {
+    let Some(entries) = owned_entries(data, source)? else {
+        return Ok(());
+    };
+    let prompts = store::Backend::fetch(
+        &Reader(data),
+        &entries
+            .clone()
+            .filter(Pred::eq("kind", "prompt"))
+            .select(["created_at_ms"])
+            .sort_by("created_at_ms", SortDir::Desc)
+            .limit(1),
+    )?;
+    labels.last_prompt_at_ms = match prompts
+        .rows
+        .first()
+        .and_then(|row| prompts.get(row, "created_at_ms"))
+    {
+        Some(DataValue::Int(at)) => Some(*at),
+        _ => None,
+    };
     let filter = ReplyFilter {
         main_only,
         ..Default::default()
     };
-    let reply = assistant_reply(data, source, &filter)?;
-    Ok(reply.map(|reply| {
+    let reply = read_assistant_reply(data, entries, &filter)?;
+    labels.last_reply = reply.map(|reply| {
         let plain: String = reply
             .text
             .chars()
@@ -280,7 +301,8 @@ pub(super) fn last_reply(
             text: chars.by_ref().take(512).collect(),
             truncated: chars.next().is_some(),
         }
-    }))
+    });
+    Ok(())
 }
 
 #[derive(Default, Debug, serde::Deserialize)]
@@ -307,6 +329,17 @@ pub(crate) fn assistant_reply(
     source: &yinz_bus::command_palette::AgentRunSource,
     filter: &ReplyFilter,
 ) -> Result<Option<AssistantReply>, String> {
+    let Some(entries) = owned_entries(data, source)? else {
+        return Ok(None);
+    };
+    read_assistant_reply(data, entries, filter)
+}
+
+/// The run header must belong to this host and session in the shared archive.
+fn owned_entries(
+    data: &DataAccess,
+    source: &yinz_bus::command_palette::AgentRunSource,
+) -> Result<Option<FetchRequest>, String> {
     use agent_proto::agents::rows;
     let backend = Reader(data);
     let host = if source.include_legacy {
@@ -323,9 +356,21 @@ pub(crate) fn assistant_reply(
     if store::Backend::fetch(&backend, &owned)?.is_empty() {
         return Ok(None);
     }
-    let mut request = FetchRequest::entity(rows::ENTRY_ENTITY)
-        .filter(Pred::eq("run_id", source.id.clone()))
-        .filter(host)
+    Ok(Some(
+        FetchRequest::entity(rows::ENTRY_ENTITY)
+            .filter(Pred::eq("run_id", source.id.clone()))
+            .filter(host),
+    ))
+}
+
+fn read_assistant_reply(
+    data: &DataAccess,
+    entries: FetchRequest,
+    filter: &ReplyFilter,
+) -> Result<Option<AssistantReply>, String> {
+    use agent_proto::agents::rows;
+    let backend = Reader(data);
+    let mut request = entries
         .filter(Pred::is_in("kind", ["message", "result"]))
         .select(["run_id", "kind", "revision", "text", "created_at_ms"])
         .sort_by("revision", SortDir::Desc)

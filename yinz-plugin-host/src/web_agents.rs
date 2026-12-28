@@ -607,6 +607,8 @@ fn row(live: &WebLiveAgent, label: Option<&palette::AgentLabels>) -> Value {
         "title":live.pane.title,"activity":live.activity,"project":label.map(|l| l.project.as_str()).unwrap_or_default(),
         "branch":label.map(|l| l.branch.as_str()).unwrap_or_default(),"last_reply":label.and_then(|l| l.last_reply.as_ref())
             .map(|r| json!({"revision":r.revision,"text":r.text,"truncated":r.truncated})),
+        "last_prompt_at_ms":label.and_then(|l| l.last_prompt_at_ms),
+        "waiting_for_answer":palette::waiting_for_answer(&live.pane),
         "last_hook_at_ms":live.pane.process.last_hook_at_ms,"focused":live.focused,"selectable":live.selectable,
         "suppressed":live.suppressed,"directory":live.metadata.get("directory"),"run":live.run,
         "wait_needs_a_person":agent.is_some_and(|a| a.wait_needs_a_person),"source":live.metadata.get("source"),

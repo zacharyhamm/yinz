@@ -1221,6 +1221,13 @@ impl Screen {
                             (!agent.current_session).then(|| agent.session.to_string());
                         presentation.focused = agent.session == self.core.session_name
                             && Some(agent.pane.id) == focused_pane;
+                        presentation.finished =
+                            !presentation.focused
+                                && self.palette.pending_agents.get(&client).is_some_and(
+                                    |pending| {
+                                        agent.idle_key().is_some_and(|key| pending.contains(&key))
+                                    },
+                                );
                         presentation.hook_flash = agent.session == self.core.session_name
                             && self
                                 .agents
@@ -1235,7 +1242,9 @@ impl Screen {
                 })
                 .collect(),
         );
-        state.agents.order_live(&mut live);
+        state
+            .agents
+            .order_live(&mut live, state.widget.agent_presentations());
         entries.extend(live.into_iter().map(|agent| {
             let id = agent.entry_id();
             let presentation = state.widget.agent_presentations().get(&id);
@@ -2306,6 +2315,7 @@ impl super::CommandPaletteController {
             .disconnect(&core.bus.senders, client_id);
         self.command_palette_mouse_captures.remove(&client_id);
         self.client_projects.remove(&client_id);
+        self.pending_agents.remove(&client_id);
     }
 }
 

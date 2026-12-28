@@ -646,6 +646,7 @@ struct NotificationController {
 
 struct CommandPaletteController {
     peer_scan: u64,
+    pending_agents: HashMap<ClientId, command_palette::history::PendingAgents>,
     command_palettes: HashMap<ClientId, command_palette::CommandPaletteState>,
     command_palette_mouse_captures: HashSet<ClientId>,
     palette_providers: command_palette::plugins::Registry,
@@ -1573,6 +1574,7 @@ impl Screen {
             },
             palette: CommandPaletteController {
                 peer_scan: 0,
+                pending_agents: HashMap::new(),
                 command_palettes: HashMap::new(),
                 command_palette_mouse_captures: HashSet::new(),
                 palette_providers: command_palette::plugins::Registry::default(),
@@ -2363,6 +2365,7 @@ impl Screen {
 
             if !layout_without_client && !self.core.active_tab_ids.contains_key(&client_id) {
                 self.core.connected_clients.borrow_mut().insert(client_id);
+                self.palette.pending_agents.entry(client_id).or_default();
                 self.show_toasts_held_for_the_first_client(client_id)
                     .with_context(err_context)?;
             }

@@ -1848,6 +1848,16 @@ fn recorded_run(root: &Path) -> agent_proto::agents::AgentRun {
     }
 }
 
+fn last_reply(
+    data: &DataAccess,
+    source: &yinz_bus::command_palette::AgentRunSource,
+    main_only: bool,
+) -> Result<Option<yinz_bus::command_palette::AgentReplyPreview>, String> {
+    let mut labels = Default::default();
+    history::list_history(data, source, main_only, &mut labels)?;
+    Ok(labels.last_reply)
+}
+
 #[test]
 fn live_agent_last_reply_selects_assistant_prose_and_bounds_literal_previews() {
     use agent_proto::agents::{rows, RunEntry, RunEntryKind};
@@ -1862,7 +1872,7 @@ fn live_agent_last_reply_selects_assistant_prose_and_bounds_literal_previews() {
         session: recorded.yinz_session_name.clone(),
         include_legacy: true,
     };
-    let preview = |main_only| history::last_reply(&data, &source, main_only).unwrap();
+    let preview = |main_only| last_reply(&data, &source, main_only).unwrap();
     assert_eq!(preview(false), None);
     data.plugin_data()
         .apply(
@@ -1891,7 +1901,12 @@ fn live_agent_last_reply_selects_assistant_prose_and_bounds_literal_previews() {
             )
             .unwrap();
     };
-    append(1, RunEntryKind::Prompt, "user prompt");
+    append(0, RunEntryKind::Prompt, "user prompt");
+    append(
+        1,
+        RunEntryKind::Prompt,
+        "<task-notification>automated</task-notification>",
+    );
     assert_eq!(preview(false), None);
     append(2, RunEntryKind::Result, "final answer");
     append(3, RunEntryKind::Summary, "generated summary");
@@ -1965,13 +1980,9 @@ fn live_agent_last_reply_selects_assistant_prose_and_bounds_literal_previews() {
     else {
         panic!("expected enriched labels")
     };
-    assert!(
-        labels.unwrap()["live"]
-            .last_reply
-            .as_ref()
-            .unwrap()
-            .truncated
-    );
+    let labels = labels.unwrap();
+    assert_eq!(labels["live"].last_prompt_at_ms, Some(1));
+    assert!(labels["live"].last_reply.as_ref().unwrap().truncated);
 }
 
 #[test]
@@ -1990,10 +2001,7 @@ fn live_agent_last_reply_isolates_hosts_sessions_and_runs_and_accepts_legacy_his
         session: recorded.yinz_session_name.clone(),
         include_legacy: true,
     };
-    assert_eq!(
-        history::last_reply(&undefined, &source, false).unwrap(),
-        None
-    );
+    assert_eq!(last_reply(&undefined, &source, false).unwrap(), None);
     data.plugin_data()
         .apply(
             project_data::store::SHARED,
@@ -2014,7 +2022,7 @@ fn live_agent_last_reply_isolates_hosts_sessions_and_runs_and_accepts_legacy_his
             ..source.clone()
         },
     ] {
-        assert_eq!(history::last_reply(&data, &foreign, false).unwrap(), None);
+        assert_eq!(last_reply(&data, &foreign, false).unwrap(), None);
     }
     let mut entry = recorded.entries[0].clone();
     entry.revision = 2;
@@ -2030,10 +2038,7 @@ fn live_agent_last_reply_isolates_hosts_sessions_and_runs_and_accepts_legacy_his
         )
         .unwrap();
     assert_eq!(
-        history::last_reply(&data, &source, false)
-            .unwrap()
-            .unwrap()
-            .text,
+        last_reply(&data, &source, false).unwrap().unwrap().text,
         "owned reply"
     );
     recorded.id = "next-run".into();
@@ -2045,7 +2050,7 @@ fn live_agent_last_reply_isolates_hosts_sessions_and_runs_and_accepts_legacy_his
         )
         .unwrap();
     assert_eq!(
-        history::last_reply(
+        last_reply(
             &data,
             &AgentRunSource {
                 id: recorded.id.clone(),
@@ -2070,14 +2075,11 @@ fn live_agent_last_reply_isolates_hosts_sessions_and_runs_and_accepts_legacy_his
         ..source
     };
     assert_eq!(
-        history::last_reply(&data, &legacy, false)
-            .unwrap()
-            .unwrap()
-            .text,
+        last_reply(&data, &legacy, false).unwrap().unwrap().text,
         "owned reply"
     );
     legacy.include_legacy = false;
-    assert_eq!(history::last_reply(&data, &legacy, false).unwrap(), None);
+    assert_eq!(last_reply(&data, &legacy, false).unwrap(), None);
 }
 
 #[test]

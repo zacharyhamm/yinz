@@ -9318,6 +9318,19 @@ async function workbenchReaderColumn(open) {
   // A file link inside the Reader opens the preview with the Reader item's run.
   await page.locator('#inspector-panel-reader').getByRole('link', { name: 'Reader guide' }).click();
   await textUntil(page, '#sheet-file pre', 'File from run-7', 'preview from the Reader');
+  check(await page.evaluate(() => {
+    const backdrop = document.querySelector('#sheet-file').closest('.sheet-layer').querySelector('.sheet-backdrop');
+    // Some engines make an inline-size container the containing block for fixed sheets.
+    for (let el = backdrop.parentElement; el; el = el.parentElement) {
+      if (getComputedStyle(el).containerType !== 'normal') return false;
+    }
+    const box = backdrop.getBoundingClientRect();
+    return box.left === 0 && box.top === 0 && box.right === innerWidth && box.bottom === innerHeight
+      && ['.list-page', '#detail-inspector'].every((selector) => {
+        const { left, top, width, height } = document.querySelector(selector).getBoundingClientRect();
+        return document.elementFromPoint(left + width / 2, top + height / 2) === backdrop;
+      });
+  }), 'the file preview must cover the viewport and block clicks on the list and Inspector');
   await page.keyboard.press('Escape');
   await until('preview closes back to the Reader link', async () => !(await exists(page, '#sheet-file'))
     && await page.evaluate(() => document.activeElement?.dataset?.filePath === 'docs/guide.md'));
@@ -11295,7 +11308,6 @@ async function rejectedToolbarLaunchOnAnotherAgent(open) {
 // Desktop workbench: Split, the Term and Split fallbacks and the composer chord
 
 const SPLIT_UNAVAILABLE = 'Actions are disabled while the agent is unavailable.';
-const SPLIT_BUSY = 'Split is available when the current task finishes.';
 const DESKTOP_TABS = 'tab-timeline,tab-term,tab-split';
 
 /** The center's tabs, selection, panel and Split availability. */
@@ -11348,44 +11360,6 @@ const paneWidths = (page) => page.evaluate(() => {
   return { panel: width('.detail-body > [role="tabpanel"]'), timeline: width('.detail-body .timeline-wrap'), term: width('.detail-body .screen-panel') };
 });
 
-/**
- * In-page recorder for the Inspector open and close transitions. It samples the
- * workbench after every DOM mutation and on every animation frame, so a state with
- * the Split panes beside an open Inspector would be recorded even if it never painted.
- */
-async function recordFrames(page) {
-  await page.evaluate(() => {
-    const samples = [];
-    const sample = () => {
-      const split = document.getElementById('panel-split');
-      samples.push({
-        inspectorOpen: !!document.querySelector('.desktop-workbench')?.classList.contains('inspector-open'),
-        split: !!split,
-        paneWidths: split ? [...split.children].map((pane) => Math.round(pane.getBoundingClientRect().width)) : [],
-      });
-    };
-    const observer = new MutationObserver(sample);
-    observer.observe(document.body, { subtree: true, childList: true, attributes: true });
-    let frame = requestAnimationFrame(function tick() {
-      sample();
-      frame = requestAnimationFrame(tick);
-    });
-    sample();
-    window.__yinzFrames = () => {
-      observer.disconnect();
-      cancelAnimationFrame(frame);
-      return samples;
-    };
-  });
-}
-
-async function noSplitBesideInspector(page, what) {
-  const samples = await page.evaluate(() => window.__yinzFrames());
-  const bad = samples.filter((sample) => sample.inspectorOpen && sample.split);
-  check(samples.length > 1 && !bad.length,
-    `${what}: ${bad.length} of ${samples.length} recorded states laid Split out beside the open Inspector: ${JSON.stringify(bad.slice(0, 3))}`);
-}
-
 /** The Term row at the top of its scrollport, in rows: unchanged by rescaling. */
 const termReadingRow = (page) => page.evaluate(() => {
   const scroll = document.querySelector('.screen-scroll');
@@ -11419,8 +11393,9 @@ async function desktopCheck(page, where) {
 }
 
 async function selectSplit(page, what) {
+  const { inspectorOpen } = await centerState(page);
   await page.click('#tab-split');
-  await expectCenter(page, { tabs: DESKTOP_TABS, selected: 'tab-split', panel: 'panel-split', inspectorOpen: false, term: true, timeline: true }, what);
+  await expectCenter(page, { tabs: DESKTOP_TABS, selected: 'tab-split', panel: 'panel-split', inspectorOpen, term: true, timeline: true }, what);
   check(await activeId(page) === 'tab-split', `${what}: focus left the Split tab`);
 }
 
@@ -11438,12 +11413,17 @@ async function desktopSplit(open) {
   await markPanes(page);
   await desktopCheck(page, 'desktop Timeline');
 
-  // Timeline -> Split hides the inspector and keeps the Timeline.
+  // The inspector leaves less than 800px, so Split stacks the two panes.
   await selectSplit(page, 'Split from Timeline');
   check(hashOf(page) === detailHash('run-7', 'split'), `Split did not record tab=split: ${hashOf(page)}`);
   check(await sameTimeline(page), 'Timeline -> Split remounted the Timeline');
   await terminalFits(page);
   await until('Split pinned the Timeline', async () => (await scrollState(page)).atBottom);
+  const stacked = await paneWidths(page);
+  check(stacked.timeline === stacked.panel && stacked.term === stacked.panel, JSON.stringify(stacked));
+  await desktopCheck(page, 'stacked Split with inspector');
+  await setInspector(page, false);
+  await terminalFits(page);
   const halves = await paneWidths(page);
   check(halves.panel >= 840 && Math.abs(halves.timeline * 1.5 - halves.term) <= 2 && halves.timeline >= 360
     && halves.timeline + halves.term <= halves.panel + 1, `Split does not give Term three fifths of the center: ${JSON.stringify(halves)}`);
@@ -11492,9 +11472,7 @@ async function desktopSplit(open) {
     'Term output moved a reading pane');
   await desktopCheck(page, 'desktop Split while reading');
 
-  // Each Inspector opener shows Term in place of Split, with the same terminal and
-  // reading row, and closing the Inspector restores Split. No recorded state lays
-  // Split out beside the open Inspector.
+  // Inspector tools keep both panes mounted and preserve their scroll positions.
   const openers = [
     ['All keys', '#term-all-keys'],
     ['Send keys', '#toolbar-keys'],
@@ -11507,21 +11485,18 @@ async function desktopSplit(open) {
     await nextFrame(page);
     const before = await timelineTop(page);
     const row = await termReadingRow(page);
-    await recordFrames(page);
     await page.click(opener);
-    await expectCenter(page, { selected: 'tab-term', panel: 'panel-term', inspectorOpen: true, timeline: false }, `${name} shows Term`);
-    await noSplitBesideInspector(page, `${name} opening the inspector`);
+    await expectCenter(page, { selected: 'tab-split', panel: 'panel-split', inspectorOpen: true, timeline: true }, `${name} keeps Split`);
+    check(await sameTimeline(page), `${name} remounted the timeline`);
     check(hashOf(page) === detailHash('run-7', 'split'), `${name} rewrote tab=split: ${hashOf(page)}`);
     check(await sameTerm(page) && fx.sockets.length === 1, `${name} remounted the terminal`);
     await terminalFits(page);
     const full = await paneWidths(page);
-    check(full.term >= full.panel - 1 && full.term > halves.term + 60, `${name}: Term did not take the center: ${JSON.stringify(full)}`);
+    check(full.term >= full.panel - 1 && full.timeline >= full.panel - 1, `${name}: Split did not stack: ${JSON.stringify(full)}`);
     await until(`${name} keeps the Term reading row`, async () => Math.abs(await termReadingRow(page) - row) < 0.5);
-    await desktopCheck(page, `${name} Term beside the inspector`);
-    await recordFrames(page);
+    await desktopCheck(page, `${name} Split beside the inspector`);
     await page.click('#inspector-toggle');
-    await expectCenter(page, { selected: 'tab-split', panel: 'panel-split', inspectorOpen: false, timeline: true }, `closing the inspector after ${name} restores Split`);
-    await noSplitBesideInspector(page, `${name} closing the inspector`);
+    await expectCenter(page, { selected: 'tab-split', panel: 'panel-split', inspectorOpen: false, timeline: true }, `closing the inspector after ${name} keeps Split`);
     check(await sameTerm(page) && fx.sockets.length === 1, `closing the inspector after ${name} remounted the terminal`);
     await terminalFits(page);
     await until(`${name}: the Timeline anchor returns`, async () => sameTop(await timelineTop(page), before));
@@ -11542,40 +11517,44 @@ async function desktopSplitTiers(open) {
   const split = detailHash('run-7', 'split');
   await openApp(page, split);
   await expectInspector(page, true, 'a tab=split link at 1440px opens with the inspector');
-  await expectCenter(page, { tabs: DESKTOP_TABS, selected: 'tab-term', panel: 'panel-term', splitDisabled: false, term: true },
-    'a tab=split link beside the open inspector shows Term');
+  await expectCenter(page, { tabs: DESKTOP_TABS, selected: 'tab-split', panel: 'panel-split', splitDisabled: false, term: true },
+    'a tab=split link shows both panes beside the open inspector');
   await terminalFits(page);
   await markPanes(page);
+  await page.setViewportSize({ width: 1600, height: 900 });
+  const sideBySide = await paneWidths(page);
+  check(sideBySide.timeline >= 360 && sideBySide.term > sideBySide.timeline
+    && sideBySide.timeline + sideBySide.term <= sideBySide.panel + 1,
+    `Split beside the inspector at 1600px: ${JSON.stringify(sideBySide)}`);
+  await page.press('#inspector-resizer', 'End');
+  const narrow = await paneWidths(page);
+  check(narrow.panel < 500 && narrow.timeline === narrow.panel && narrow.term === narrow.panel,
+    `Split with the widest inspector: ${JSON.stringify(narrow)}`);
+  await desktopCheck(page, 'Split with the widest inspector');
+  check(await sameTimeline(page) && await sameTerm(page), 'resizing the inspector remounted a pane');
+  await page.press('#inspector-resizer', 'Enter');
+  await page.setViewportSize({ width: 1440, height: 900 });
   await setInspector(page, false);
-  await expectCenter(page, { selected: 'tab-split', panel: 'panel-split', term: true, timeline: true }, 'hiding the inspector restores Split');
-  check(await sameTerm(page) && fx.sockets.length === 1, 'restoring Split remounted the terminal');
+  await expectCenter(page, { selected: 'tab-split', panel: 'panel-split', term: true, timeline: true }, 'hiding the inspector keeps Split');
+  check(await sameTerm(page) && fx.sockets.length === 1, 'widening Split remounted the terminal');
   check((await paneWidths(page)).panel >= 1000, 'Split at 1440px does not have the full center');
   await desktopCheck(page, 'Split at 1440px');
 
-  // Selecting Split ends an idle Move task and hides the inspector.
+  // Split leaves the inspector task in place, even during submission.
+  await page.click('#tab-term');
   await page.click('#toolbar-move');
-  await taskReady(page, 'task-move', 'Move agent', 'Move task beside Split');
-  await expectCenter(page, { selected: 'tab-term', panel: 'panel-term' }, 'the Move task shows Term');
-  await selectSplit(page, 'Split ends an idle Move');
-  check(!await exists(page, '#task-move') && await sameTerm(page), 'Split kept the idle Move task or remounted Term');
-
-  // A busy task keeps the inspector open: Split stays focusable and says why.
-  await page.click('#toolbar-move');
-  await taskReady(page, 'task-move', 'Move agent', 'second Move task');
+  await taskReady(page, 'task-move', 'Move agent', 'Move task beside Term');
+  await selectSplit(page, 'Split keeps an idle Move');
+  check(await exists(page, '#task-move') && await sameTerm(page), 'Split lost the Move task or remounted Term');
+  await page.click('#tab-term');
   const move = page.locator('#task-move');
   await move.getByLabel('Group', { exact: true }).selectOption('4');
   await move.getByLabel('Tab', { exact: true }).selectOption('other');
   fx.fail.set('/api/agent/move', { mode: 'hold', times: 1 });
   await move.getByRole('button', { name: 'Move agent', exact: true }).click();
   await until('Move in flight', () => fx.held.length === 1);
-  await expectCenter(page, { selected: 'tab-term', panel: 'panel-term', splitDisabled: true, splitReason: SPLIT_BUSY, splitTitle: SPLIT_BUSY },
-    'a busy Move makes Split unavailable');
-  await page.focus('#tab-split');
-  check(await activeId(page) === 'tab-split', 'the unavailable Split is not focusable');
-  await page.click('#tab-split', { force: true });
-  await textUntil(page, '#toast', SPLIT_BUSY, 'the unavailable Split explains itself');
-  await expectCenter(page, { selected: 'tab-term', panel: 'panel-term', inspectorOpen: true }, 'a blocked Split changed nothing');
-  check(hashOf(page) === split && await exists(page, '#task-move'), 'a blocked Split changed the tab or the task');
+  await selectSplit(page, 'Split keeps a busy Move');
+  check(hashOf(page) === split && await exists(page, '#task-move'), 'Split lost the pending Move');
   await fx.held.shift().fulfill({ status: 200, json: { ok: true } });
   await textUntil(page, '#toast', 'Agent moved.', 'the held Move settles');
   await expectCenter(page, { splitDisabled: false }, 'Split is available once the Move settles');
@@ -11590,11 +11569,11 @@ async function desktopSplitTiers(open) {
   await expectCenter(page, { tabs: DESKTOP_TABS, selected: 'tab-split', panel: 'panel-split', splitDisabled: false }, 'Split fits at 1150px');
   await desktopCheck(page, 'Split at 1150px');
   await setInspector(page, true);
-  await expectCenter(page, { tabs: DESKTOP_TABS, selected: 'tab-term', panel: 'panel-term', splitDisabled: false },
-    'the inspector takes the room Split needs at 1150px');
+  await expectCenter(page, { tabs: DESKTOP_TABS, selected: 'tab-split', panel: 'panel-split', inspectorOpen: true },
+    'Split stays open with the inspector at 1150px');
   check(await sameTerm(page) && hashOf(page) === split, '1150px remounted the terminal or changed the hash');
   await page.setViewportSize({ width: 1100, height: 900 });
-  await selectSplit(page, 'Split closes the inspector and fits at 1100px');
+  await selectSplit(page, 'Split fits alongside the inspector at 1100px');
   await desktopCheck(page, 'Split at 1100px');
   await page.setViewportSize({ width: 1099, height: 900 });
   await expectCenter(page, { tabs: 'tab-timeline,tab-term', selected: 'tab-term', panel: 'panel-term' }, 'the drawer tier shows Term for tab=split');
@@ -11621,15 +11600,13 @@ async function desktopSplitTiers(open) {
     check(phone.fx.sockets.length === 0 && phone.fx.count('/api/agent/term') === 0, 'the cold phone tab=split load opened a terminal');
   }
 
-  // Back at 1440px the roomy band opens the inspector: Term shows with a new
-  // terminal, and only hiding the inspector restores Split.
   await page.setViewportSize({ width: 1440, height: 900 });
   await expectInspector(page, true, 'widening to 1440px opens the inspector');
-  await expectCenter(page, { tabs: DESKTOP_TABS, selected: 'tab-term', panel: 'panel-term', splitDisabled: false, term: true },
-    'widening alone shows Term, not Split, at 1440px');
+  await expectCenter(page, { tabs: DESKTOP_TABS, selected: 'tab-split', panel: 'panel-split', splitDisabled: false, term: true },
+    'widening restores Split at 1440px');
   check(fx.sockets.length === 2, `widening past 720px did not reconnect the terminal (${fx.sockets.length} sockets)`);
   await setInspector(page, false);
-  await expectCenter(page, { selected: 'tab-split', panel: 'panel-split' }, 'hiding the inspector restores Split at 1440px');
+  await expectCenter(page, { selected: 'tab-split', panel: 'panel-split' }, 'hiding the inspector keeps Split at 1440px');
   check(hashOf(page) === split, 'the round trip lost tab=split');
 }
 
@@ -11654,7 +11631,7 @@ async function desktopSplitFallbacks(open) {
   {
     const { page, fx } = await open({ viewport: { width: 1280, height: 800 } });
     await openApp(page, detailHash('run-7', 'split'));
-    await expectCenter(page, { selected: 'tab-term', panel: 'panel-term' }, 'tab=split beside the inspector shows Term');
+    await expectCenter(page, { selected: 'tab-split', panel: 'panel-split', inspectorOpen: true }, 'tab=split beside the inspector shows Split');
     await setInspector(page, false);
     await expectCenter(page, { selected: 'tab-split', panel: 'panel-split' }, 'Split once the inspector is hidden');
     fx.gone = true;
@@ -11838,8 +11815,8 @@ async function desktopWorkbenchSmoke(open) {
     await selectSplit(page, where('Split'));
     await terminalFits(page);
     await desktopCheck(page, where('Split'));
-    await setInspector(page, true);
-    await expectCenter(page, { selected: 'tab-term', panel: 'panel-term' }, where('Term beside the inspector'));
+    await page.click('#tab-term');
+    await expectCenter(page, { selected: 'tab-term', panel: 'panel-term', inspectorOpen: true }, where('Term beside the inspector'));
     await desktopCheck(page, where('Term beside the inspector'));
   }
 }
@@ -13477,6 +13454,7 @@ async function desktopPolishFinished(open) {
   const group = async (id) => (await textOf(page, `#tab-groups-panel a[href="${groupRoute('browser-check', id)}"]`)).replace(/\s+/g, ' ');
   const finished = (id) => cardMarked(page, id, 'Finished');
   check(!(await group(0)).includes('finished') && !(await group(1)).includes('finished'), 'the first list marked an agent');
+  await page.mouse.move(700, 400);
   const title = await page.title();
   const links = () => page.locator('#tab-groups-panel .group-link').evaluateAll((all) => all.map((el) => el.getBoundingClientRect().height).join());
   const heights = await links();
@@ -13484,6 +13462,7 @@ async function desktopPolishFinished(open) {
   fx.rows = [idleNow(open7), idleNow(near), interrupted, resting, idleNow(far)];
   await refreshFixture(page, fx, '/api/agents');
   await until('an agent beside the open one finished', () => finished(near.id));
+  await until('the finished agent comes first', async () => (await shownCards(page))[0] === near.id);
   check(!await finished(open7.id) && await cardMarked(page, open7.id, 'Idle'), 'the open agent was marked as finished elsewhere');
   check(!await cardMarked(page, near.id, 'Idle'), 'a finished agent also says Idle');
   check((await group(0)).includes('✓ 1, 1 finished') && (await group(1)).includes('✓ 1, 1 finished'), `group links: ${await group(0)} | ${await group(1)}`);
@@ -13503,7 +13482,8 @@ async function desktopPolishFinished(open) {
   check(await finished(near.id), 'the next list cleared the mark');
   await openFromCard(page, near);
   await until('opening the agent clears its mark', async () => !await finished(near.id) && !(await group(0)).includes('finished'));
-  fx.rows = [idleNow(open7), idleNow(near), interrupted, resting, far];
+  const recent = { ...busy(22, other), last_prompt_at_ms: 1000 };
+  fx.rows = [idleNow(open7), idleNow(near), interrupted, resting, far, recent];
   await refreshFixture(page, fx, '/api/agents');
   await until('an agent that works again is not finished', async () => !(await group(1)).includes('finished'));
 
@@ -13513,13 +13493,16 @@ async function desktopPolishFinished(open) {
   await page.click('#toolbar-interrupt-confirm');
   await until('Esc was sent', () => fx.count('/api/agent/keys') === 1);
   await openFromCard(page, near);
-  fx.rows = [idleNow(open7), idleNow(near), idleNow(interrupted), resting, idleNow(far)];
+  fx.rows = [idleNow(open7), idleNow(near), idleNow(interrupted), resting, idleNow(far), idleNow(recent)];
   await refreshFixture(page, fx, '/api/agents');
-  await until('the other agent finished', async () => (await group(1)).includes('✓ 1, 1 finished'));
+  await until('both other agents finished', async () => (await group(1)).includes('✓ 2, 2 finished'));
   check(!await finished(interrupted.id) && !(await group(0)).includes('finished'), 'an interrupted agent was marked as finished');
 
   // Below 1100 px the cards stay as they were, and a reload marks nothing.
   await switchGroup(page, 'browser-check', 1);
+  // The first card is previewed automatically, clearing just the newer finish.
+  await until('the newer finished agent opens first', async () =>
+    await cardLink(page, recent.id).getAttribute('aria-current') === 'page' && !await finished(recent.id));
   await openFromCard(page, resting);
   check(await finished(far.id), 'the mark did not survive a group change');
   await page.setViewportSize({ width: 1024, height: 800 });

@@ -2,8 +2,7 @@
 // At 720 px and wider, Details and the agent information live in the Right
 // Inspector's Info tab instead, and a tab=details route shows Timeline.
 // At 1100 px and wider the center offers Timeline | Term | Split. Split shows
-// Timeline beside the live Term while the Inspector is hidden and the center
-// has room (centerView); otherwise it shows Term with the same TermPanel.
+// Timeline and the live Term together, independent of the Inspector.
 // The readers, Send keys and Past prompts use its Reader, Keys and Prompts
 // tabs there; their sheets remain below 720 px and share the same bodies.
 // At 1100 px and wider, Move, Close and Check launch are inspector tasks
@@ -15,7 +14,7 @@ import { ToolsReader, dayStart, timelineRows, toolRecords } from '../timeline.js
 import { Component, h } from '../vendor/preact.module.js';
 import { awaitingPrompt, sameTarget, STEERED_TEXT, targetOf, validTarget } from '../submission.js';
 import {
-  CONNECTING_REASON, SPLIT_MIN_WIDTH, centerView, controlTarget, detailHash, detailListRow, isPeerDetail, isScopedPeer, sectionHash,
+  CONNECTING_REASON, centerView, controlTarget, detailHash, detailListRow, isPeerDetail, isScopedPeer, sectionHash,
   splitBlocked, validGroupId,
 } from '../app-route.js';
 import {
@@ -1466,26 +1465,6 @@ export function DetailView({ env, route, implicit, listed, showBack, wide = fals
   const tabsBlocked = column && tasksBusy;
   const tier = !inspector ? 'phone' : column ? 'desktop' : 'split';
   const columnOpen = column && inspector.open;
-  // The width the center would have with the Inspector hidden: the grid's right
-  // edge less this page's left edge. The list column follows only the grid
-  // width, so this neither depends on the Inspector nor on Split's own layout.
-  const [splitWidth, setSplitWidth] = useState(0);
-  useLayoutEffect(() => {
-    const main = pane.current;
-    const grid = main?.parentElement;
-    if (tier !== 'desktop' || !grid) return undefined;
-    const measure = () => setSplitWidth(Math.floor(grid.getBoundingClientRect().right - main.getBoundingClientRect().left));
-    const observer = new ResizeObserver(measure);
-    observer.observe(grid);
-    observer.observe(main);
-    measure();
-    return () => {
-      observer.disconnect();
-      // A later return to the desktop tier measures again before it offers Split.
-      if (mounted.current) setSplitWidth(0);
-    };
-  }, [tier]);
-  const splitRoom = tier === 'desktop' && splitWidth >= SPLIT_MIN_WIDTH;
   const inspectorRef = useRef(inspector);
   inspectorRef.current = inspector;
   // The busy report reaches AgentPages at every tier: a DetailView stays mounted
@@ -1721,9 +1700,9 @@ export function DetailView({ env, route, implicit, listed, showBack, wide = fals
   const undecided = !tab && !known && !stale && !unavailable;
   // The wide center has no Details tab, and Term and Split need a live agent. The
   // URL keeps the requested tab, so the view returns when the conditions do.
-  const centerTab = centerView(activeTab, { tier, actions, pending, inspectorOpen: columnOpen, splitRoom });
+  const centerTab = centerView(activeTab, { tier, actions, pending });
   const splitReason = tier === 'desktop'
-    ? splitBlocked({ actions, connecting, splitRoom, inspectorOpen: !!inspector?.open, tasksBusy }) : null;
+    ? splitBlocked({ actions, connecting }) : null;
   // A fallback that removes the focused pane (Split to Term, Term to Timeline)
   // moves focus to the selected view's tab rather than to <body>.
   const centerPanel = useRef(null);
@@ -2114,8 +2093,6 @@ export function DetailView({ env, route, implicit, listed, showBack, wide = fals
     if (inspector.open && columnTask) setSheet(null);
     inspector.setOpen(!inspector.open, { focus: true });
   }
-  // Selecting Split hides the Inspector, ending an idle task or Start there, and
-  // keeps focus on the Split tab. An unavailable Split only says why.
   function selectSplit() {
     if (splitReason) {
       env.toast(splitReason);
@@ -2123,10 +2100,6 @@ export function DetailView({ env, route, implicit, listed, showBack, wide = fals
     }
     // The Timeline narrows to its pane: capture its position before the reflow.
     if (beforeResize.current) beforeResize.current();
-    if (inspector.open) {
-      if (columnTask) setSheet(null);
-      inspector.setOpen(false);
-    }
     setTab('split');
   }
   function respondInTerminal() {
@@ -2270,21 +2243,23 @@ export function DetailView({ env, route, implicit, listed, showBack, wide = fals
       <span class="answer-bar-text" role="status">${answerText}</span>
       <button type="button" class="button" id="answer-in-timeline" onClick=${answerInTimeline}>Answer in Timeline</button>
     </div>` : null}
-    <div class=${cx('detail-body', stale && 'is-stale')}>
-      <div id=${`panel-${centerTab}`} role="tabpanel" aria-labelledby=${`tab-${centerTab}`}
-        class=${cx('panel', centerTab === 'split' && 'panel-split')} ref=${centerPanel}>
-        ${centerTab === 'timeline' || centerTab === 'split' ? html`<${Timeline} items=${undecided ? NO_ITEMS : items} stale=${stale} live=${timelineLive} draft=${questionDraft?.key === questionKey ? questionDraft : null} changeDraft=${setQuestionDraft} submit=${submitQuestion} memory=${memory} loaded=${!undecided && (store ? store.loaded || store.confirmed : !pending)} failed=${stale} waitingForAgent=${waitingForAgent} layoutKey=${`${informationOpen}:${columnOpen}:${centerTab === 'split'}`} beforeResize=${beforeResize}
-          cardRevision=${cardRevision} earlier=${!undecided && store && !!store.earlierRequest()} loadingEarlier=${loadingEarlier} onEarlier=${loadEarlier}
-          onRespondInTerminal=${needsTerminal ? respondInTerminal : null}
-          onTools=${(item) => openReader('tools', item)} onEvent=${(item) => openReader('event', item)} full=${tier === 'desktop' ? fullMessages : null}
-          activeReader=${inspector ? inspectorReader : null} readerBlocked=${tabsBlocked}
-          answerFocus=${answerFocus} outgoing=${outgoing} />` : null}
-        ${termShown ? (actions ? html`<${TermPanel} key=${JSON.stringify(currentRef)} env=${env}
-          target=${currentRef} resumed=${!!document.activeElement?.matches('.xterm-helper-textarea')} onTargetGone=${onTargetGone} desktop=${tier === 'desktop'} wide=${tier !== 'phone'} onAllKeys=${inspector ? () => openInspectorTab('keys') : null}
-          allKeysShown=${keysShown} allKeysBlocked=${tabsBlocked} />`
-          : stale ? html`<p class="empty" id="term-pending">Could not load this agent.</p>`
-            : html`<${Loading} class="loading-area" id="term-pending" label="Looking for the live agent…" />`) : null}
-        ${centerTab === 'details' ? html`<div class="details-panel">${runDetails()}</div>` : null}
+    <div class="detail-body-wrap">
+      <div class=${cx('detail-body', stale && 'is-stale')}>
+        <div id=${`panel-${centerTab}`} role="tabpanel" aria-labelledby=${`tab-${centerTab}`}
+          class=${cx('panel', centerTab === 'split' && 'panel-split')} ref=${centerPanel}>
+          ${centerTab === 'timeline' || centerTab === 'split' ? html`<${Timeline} items=${undecided ? NO_ITEMS : items} stale=${stale} live=${timelineLive} draft=${questionDraft?.key === questionKey ? questionDraft : null} changeDraft=${setQuestionDraft} submit=${submitQuestion} memory=${memory} loaded=${!undecided && (store ? store.loaded || store.confirmed : !pending)} failed=${stale} waitingForAgent=${waitingForAgent} layoutKey=${`${informationOpen}:${columnOpen}:${centerTab === 'split'}`} beforeResize=${beforeResize}
+            cardRevision=${cardRevision} earlier=${!undecided && store && !!store.earlierRequest()} loadingEarlier=${loadingEarlier} onEarlier=${loadEarlier}
+            onRespondInTerminal=${needsTerminal ? respondInTerminal : null}
+            onTools=${(item) => openReader('tools', item)} onEvent=${(item) => openReader('event', item)} full=${tier === 'desktop' ? fullMessages : null}
+            activeReader=${inspector ? inspectorReader : null} readerBlocked=${tabsBlocked}
+            answerFocus=${answerFocus} outgoing=${outgoing} />` : null}
+          ${termShown ? (actions ? html`<${TermPanel} key=${JSON.stringify(currentRef)} env=${env}
+            target=${currentRef} resumed=${!!document.activeElement?.matches('.xterm-helper-textarea')} onTargetGone=${onTargetGone} desktop=${tier === 'desktop'} wide=${tier !== 'phone'} onAllKeys=${inspector ? () => openInspectorTab('keys') : null}
+            allKeysShown=${keysShown} allKeysBlocked=${tabsBlocked} />`
+            : stale ? html`<p class="empty" id="term-pending">Could not load this agent.</p>`
+              : html`<${Loading} class="loading-area" id="term-pending" label="Looking for the live agent…" />`) : null}
+          ${centerTab === 'details' ? html`<div class="details-panel">${runDetails()}</div>` : null}
+        </div>
       </div>
     </div>
     ${showNext ? html`<div class="answer-bar next-bar" id="next-bar">

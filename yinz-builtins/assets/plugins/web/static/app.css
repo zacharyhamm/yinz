@@ -545,13 +545,32 @@ button:disabled, .button:disabled { opacity: 0.5; cursor: not-allowed; }
   min-height: calc(var(--screen-output-min) + var(--screen-feedback-min) + var(--screen-keys-min));
 }
 .screen-panel { flex: 1; min-height: 0; display: flex; flex-direction: column; }
-/* Desktop Split: Timeline and Term side by side, each with its own scrollport. */
+/* Keep fixed sheets outside the query container so they cover the workbench. */
+.detail-body-wrap { display: contents; }
+.desktop-workbench .detail-body-wrap:has(#panel-split) {
+  container: center / inline-size;
+  flex: 1; display: flex; flex-direction: column;
+}
+/* Only the body's minimum height should contribute to the wrapper's minimum. */
+.desktop-workbench .detail-body:has(#panel-split) { contain: size; }
 .panel-split { flex-direction: row; }
 .panel-split > :is(.timeline-wrap, .screen-panel) { flex: 1 1 0; min-width: 0; }
 .panel-split > .screen-panel { border-inline-start: 1px solid var(--border); }
 /* Prose wraps but a terminal's columns only shrink, so Term gets more of the room. */
 .desktop-workbench .panel-split > .screen-panel { flex-grow: 1.5; }
 .desktop-workbench .panel-split > .timeline-wrap { min-width: 360px; }
+@container center (width < 800px) {
+  .detail-term .detail-body:has(#panel-split), .detail-term #panel-split {
+    min-height: calc(120px + var(--screen-output-min) + var(--screen-feedback-min) + var(--screen-keys-min));
+  }
+  .panel-split { flex-direction: column; }
+  .panel-split > .timeline-wrap { min-height: 120px; }
+  .panel-split > .screen-panel {
+    min-height: calc(var(--screen-output-min) + var(--screen-feedback-min) + var(--screen-keys-min));
+    border-inline-start: none;
+    border-top: 1px solid var(--border);
+  }
+}
 .screen-feedback {
   flex: 0 1 auto; min-height: var(--screen-feedback-min); overflow-y: auto; overscroll-behavior: contain;
 }
@@ -1430,7 +1449,7 @@ button:disabled, .button:disabled { opacity: 0.5; cursor: not-allowed; }
     position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap;
   }
   .detail-term:not(:has(.screen-feedback .banner)) #answer-bar .button { flex: none; margin-top: 4px; background: var(--waiting-bg); border-color: var(--waiting); }
-  .detail-term:not(:has(.screen-feedback .banner)) #answer-bar ~ .detail-body .screen-status { padding-inline-end: calc(164px + var(--safe-right)); }
+  .detail-term:not(:has(.screen-feedback .banner)) #answer-bar ~ .detail-body-wrap .screen-status { padding-inline-end: calc(164px + var(--safe-right)); }
 }
 /* Who else needs you, above the composer once a phone's agent is dealt with. */
 .next-bar { border-top: 1px solid var(--waiting); border-bottom: 0; }

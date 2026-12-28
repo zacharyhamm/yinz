@@ -802,6 +802,32 @@ fn web_agents_list_isolates_peer_labels_for_aliased_rows() {
     original.tab_group_session = "renamed".into();
     replacement.tab_group_session = "stored".into();
     assert_eq!(original.label_source.id, replacement.label_source.id);
+    replacement.pane.process.agent.as_mut().unwrap().wait_reason =
+        Some(yinz_types::agent::AgentWaitReason::Question);
+    for (revision, host, at) in [
+        (7, "test-host", Some(900)),
+        (8, "test-host", Some(500)),
+        (9, "test-host", None),
+        (10, "different-host", Some(1000)),
+        (11, "", Some(1100)),
+    ] {
+        let prompt = RunEntry {
+            revision,
+            kind: RunEntryKind::Prompt,
+            text: "automated prompt".into(),
+            created_at_ms: at,
+            worker_id: Some("worker".into()),
+            conversation_turn_id: None,
+            event_id: None,
+            tool: None,
+        };
+        data.plugin_data()
+            .apply(
+                project_data::store::SHARED,
+                &[rows::entry_mutation("replacement", &host.into(), &prompt)],
+            )
+            .unwrap();
+    }
     let checkout = directory.path().join("alpha");
     let checkout = checkout.to_str().unwrap();
     let serving = Arc::new(yinz_runtime::RuntimeContext::new(
@@ -907,6 +933,12 @@ fn web_agents_list_isolates_peer_labels_for_aliased_rows() {
             assert_eq!(rows[0]["last_reply"]["revision"], 180);
             assert_eq!(rows[1]["project"], "beta");
             assert_eq!(rows[1]["branch"], "develop");
+            assert_eq!(rows[1]["waiting_for_answer"], true);
+            assert!(rows[0]["last_prompt_at_ms"].is_null());
+            assert_eq!(
+                rows[1]["last_prompt_at_ms"],
+                json!((owner == Some("stored")).then_some(900))
+            );
             if owner == Some("stored") {
                 assert_eq!(
                     rows[1]["last_reply"]["text"],

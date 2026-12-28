@@ -883,17 +883,13 @@ test('tab=split round-trips, with and without bind=0', async () => {
   assert.equal(detailHash({ id: 'x', run: 'r', tab: 'splits' }), '#/a/x?run=r');
 });
 
-test('centerView: Split shows only on the desktop tier with room and the Inspector hidden', async () => {
+test('centerView: Split shows on desktop for live agents', async () => {
   const { centerView } = await import(staticUrl('app-route.js'));
   const live = { actions: true, pending: false };
   const pending = { actions: false, pending: true };
   const gone = { actions: false, pending: false };
-  const fits = { inspectorOpen: false, splitRoom: true };
-  // Phones: Split degrades to Timeline whatever the agent, Inspector and room say.
   for (const agent of [live, pending, gone]) {
-    for (const layout of [fits, { inspectorOpen: true, splitRoom: false }]) {
-      assert.equal(centerView('split', { tier: 'phone', ...agent, ...layout }), 'timeline');
-    }
+    assert.equal(centerView('split', { tier: 'phone', ...agent }), 'timeline');
   }
   assert.equal(centerView('term', { tier: 'phone', ...live }), 'term');
   assert.equal(centerView('term', { tier: 'phone', ...pending }), 'term');
@@ -901,44 +897,29 @@ test('centerView: Split shows only on the desktop tier with room and the Inspect
   assert.equal(centerView('details', { tier: 'phone', ...live }), 'details');
   assert.equal(centerView('timeline', { tier: 'phone', ...live }), 'timeline');
   // Drawer tier (720-1099 px): Split shows Term with a live or pending agent.
-  assert.equal(centerView('split', { tier: 'split', ...live, ...fits }), 'term');
-  assert.equal(centerView('split', { tier: 'split', ...pending, ...fits }), 'term');
-  assert.equal(centerView('split', { tier: 'split', ...gone, ...fits }), 'timeline');
+  assert.equal(centerView('split', { tier: 'split', ...live }), 'term');
+  assert.equal(centerView('split', { tier: 'split', ...pending }), 'term');
+  assert.equal(centerView('split', { tier: 'split', ...gone }), 'timeline');
   assert.equal(centerView('details', { tier: 'split', ...live }), 'timeline');
-  // Desktop: Split needs a live agent, room and a hidden Inspector; otherwise Term.
-  assert.equal(centerView('split', { tier: 'desktop', ...live, ...fits }), 'split');
-  assert.equal(centerView('split', { tier: 'desktop', ...live, inspectorOpen: true, splitRoom: true }), 'term');
-  assert.equal(centerView('split', { tier: 'desktop', ...live, inspectorOpen: false, splitRoom: false }), 'term');
-  assert.equal(centerView('split', { tier: 'desktop', ...live, inspectorOpen: true, splitRoom: false }), 'term');
-  assert.equal(centerView('split', { tier: 'desktop', ...pending, ...fits }), 'term');
+  assert.equal(centerView('split', { tier: 'desktop', ...live }), 'split');
+  assert.equal(centerView('split', { tier: 'desktop', ...pending }), 'term');
   assert.equal(centerView('details', { tier: 'desktop', ...live }), 'timeline');
   // Stored runs (bind=0), gone, rejected and unavailable agents fall back to Timeline.
   for (const tier of ['phone', 'split', 'desktop']) {
-    assert.equal(centerView('split', { tier, ...gone, ...fits }), 'timeline');
-    assert.equal(centerView('term', { tier, ...gone, ...fits }), 'timeline');
+    assert.equal(centerView('split', { tier, ...gone }), 'timeline');
+    assert.equal(centerView('term', { tier, ...gone }), 'timeline');
     assert.equal(centerView('term', { tier, ...pending }), 'term');
-    assert.equal(centerView('timeline', { tier, ...live, ...fits }), 'timeline');
-    assert.equal(centerView(null, { tier, ...live, ...fits }), 'timeline');
+    assert.equal(centerView('timeline', { tier, ...live }), 'timeline');
+    assert.equal(centerView(null, { tier, ...live }), 'timeline');
   }
 });
 
 test('splitBlocked names the first reason Split is unavailable', async () => {
   const { splitBlocked } = await import(staticUrl('app-route.js'));
   const unavailable = 'Actions are disabled while the agent is unavailable.';
-  const narrow = 'Split needs a wider window.';
-  const busy = 'Split is available when the current task finishes.';
-  assert.equal(splitBlocked({ actions: true, splitRoom: true, inspectorOpen: false, tasksBusy: false }), null);
-  assert.equal(splitBlocked({ actions: true, splitRoom: true, inspectorOpen: true, tasksBusy: false }), null);
-  // An idle task stays out of the way; a busy one only matters while the Inspector is open.
-  assert.equal(splitBlocked({ actions: true, splitRoom: true, inspectorOpen: false, tasksBusy: true }), null);
-  assert.equal(splitBlocked({ actions: true, splitRoom: true, inspectorOpen: true, tasksBusy: true }), busy);
-  assert.equal(splitBlocked({ actions: true, splitRoom: false, inspectorOpen: true, tasksBusy: true }), narrow);
-  assert.equal(splitBlocked({ actions: false, splitRoom: false, inspectorOpen: true, tasksBusy: true }), unavailable);
-  assert.equal(splitBlocked({ actions: false, splitRoom: true, inspectorOpen: false, tasksBusy: false }), unavailable);
-  // Before the first read answers, nothing says that the agent is unavailable.
-  const connecting = 'Still connecting to this agent.';
-  assert.equal(splitBlocked({ actions: false, connecting: true, splitRoom: true, inspectorOpen: false, tasksBusy: false }), connecting);
-  assert.equal(splitBlocked({ actions: false, connecting: true, splitRoom: false, inspectorOpen: true, tasksBusy: true }), connecting);
+  assert.equal(splitBlocked({ actions: true }), null);
+  assert.equal(splitBlocked({ actions: false }), unavailable);
+  assert.equal(splitBlocked({ actions: false, connecting: true }), 'Still connecting to this agent.');
 });
 
 test('freshnessText says that nothing has loaded yet instead of giving an age', () => {
@@ -985,6 +966,30 @@ test('waiting age uses the server clock and only adds time since the response', 
   for (const at of [null, undefined, '5', NaN]) assert.equal(waitingAge({ last_hook_at_ms: at }, server, device, device), null);
   assert.equal(waitingAge({ last_hook_at_ms: server }, undefined, device, device), null);
   assert.equal(waitingAge(null, server, device, device), null);
+});
+
+test('agent cards rank unseen finishes, questions, then latest prompts within each group', async () => {
+  const { groupAgents, trackFinished } = await import(staticUrl('views/list.js'));
+  const rows = [
+    { id: 'unknown', state: 'busy', last_hook_at_ms: 999 },
+    { id: 'other', session: 'peer', state: 'busy', last_prompt_at_ms: 999 },
+    { id: 'permission', state: 'waiting', waiting_for_answer: false, last_prompt_at_ms: 40 },
+    { id: 'question', state: 'waiting', waiting_for_answer: true, last_prompt_at_ms: 20 },
+    { id: 'idle', state: 'idle', last_prompt_at_ms: 50 },
+    { id: 'finished', state: 'idle', last_prompt_at_ms: 10 },
+    { id: 'working', state: 'busy', last_prompt_at_ms: 40, last_reply: { revision: 100 } },
+    { id: 'newer question', state: 'waiting', waiting_for_answer: true, last_prompt_at_ms: 30 },
+    { id: 'undated', state: 'waiting', last_prompt_at_ms: null },
+  ];
+  const before = trackFinished(null, [{ ...rows[5], state: 'busy' }]);
+  const seen = trackFinished(before, rows);
+  const order = (history) => groupAgents(rows, history).map((group) => group.rows.map((row) => row.id));
+  assert.deepEqual(order(seen), [
+    ['finished', 'newer question', 'question', 'idle', 'permission', 'working', 'unknown', 'undated'],
+    ['other'],
+  ]);
+  assert.deepEqual(order(trackFinished(seen, rows, { open: rows[5] }))[0],
+    ['newer question', 'question', 'idle', 'permission', 'working', 'finished', 'unknown', 'undated']);
 });
 
 test('an agent is marked as finished until it is opened, works again or leaves', async () => {

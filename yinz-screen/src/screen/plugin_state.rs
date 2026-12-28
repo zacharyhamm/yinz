@@ -507,6 +507,7 @@ impl Screen {
         let session_info = SessionInfo {
             name: self.core.session_name.clone(),
             web_peer_instance: None,
+            agent_finished_at_us: Default::default(),
             host_id: None,
             tabs: tab_infos,
             panes: pane_manifest,
@@ -535,6 +536,7 @@ impl Screen {
         if self.migration_reports_suspended() {
             return Ok(());
         }
+        session_info.agent_finished_at_us = self.agent_finish_times(&session_info.panes);
         session_info.web_peer_instance = Some(self.core.instance_id.to_string());
         session_info.host_id = Some(self.core.bus.senders.context()?.host_id.clone());
         let err_context = || "Failed to report session info".to_string();
@@ -551,6 +553,7 @@ impl Screen {
         self.core
             .peer_sessions_cache
             .insert(self.core.session_name.clone(), session_info);
+        self.track_finished_agents(false);
         let mut live_sessions: Vec<SessionInfo> =
             self.core.peer_sessions_cache.values().cloned().collect();
         for info in live_sessions.iter_mut() {
@@ -601,6 +604,7 @@ impl Screen {
         }
         self.core.peer_sessions_cache = new_session_infos;
         self.palette.peer_scan += 1;
+        self.track_finished_agents(true);
         self.core.resurrectable_sessions_cache = resurrectable_sessions;
         self.core
             .bus

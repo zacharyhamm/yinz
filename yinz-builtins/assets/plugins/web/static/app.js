@@ -285,7 +285,8 @@ function AgentPages({ route, env }) {
   const listState = waitingForHomeRead && state ? { ...state, data: undefined } : state;
   const data = listState?.data;
   const agents = useMemo(() => data ? data.agents.filter((a) => a && typeof a.id === 'string') : [], [data]);
-  const groups = useMemo(() => groupAgents(agents), [agents]);
+  const [seen, setSeen] = useState(seenAgents);
+  const groups = useMemo(() => groupAgents(agents, seen), [agents, seen]);
   const session = data?.session;
   const waiting = Number.isInteger(data?.counts?.waiting) ? data.counts.waiting : agents.filter((a) => a.state === 'waiting').length;
   // The detail URL Next is opening beside the list ({ hash }), then the entry it opened
@@ -407,7 +408,6 @@ function AgentPages({ route, env }) {
   }, [agents]);
   const [hidden, setHidden] = useState(env.visibility.isHidden);
   useLayoutEffect(() => env.visibility.subscribe(() => setHidden(env.visibility.isHidden())), []);
-  const [seen, setSeen] = useState(seenAgents);
   // Before paint, so an agent that finished never shows Idle first.
   useLayoutEffect(() => {
     if (!data) return;

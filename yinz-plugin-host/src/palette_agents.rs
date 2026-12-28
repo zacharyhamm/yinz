@@ -57,11 +57,15 @@ pub(crate) fn compute_labels(
             &crate::project_provider::presentation_snapshot(),
         );
         for source in &sources {
-            if let Some(run) = &source.run {
-                match history::last_reply(data, run, main_only) {
-                    Ok(reply) => labels.entry(source.id.clone()).or_default().last_reply = reply,
-                    Err(error) => log::error!("Could not read palette agent reply: {error}"),
-                }
+            if let Some(run) = &source.run
+                && let Err(error) = history::list_history(
+                    data,
+                    run,
+                    main_only,
+                    labels.entry(source.id.clone()).or_default(),
+                )
+            {
+                log::error!("Could not read agent list history: {error}");
             }
         }
         labels

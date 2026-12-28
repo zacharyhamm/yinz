@@ -26,6 +26,9 @@ Web access is off by default. On the machine running Yinz,
 
 **Agents** groups conversations by session and tab group. Badges mark
 peer sessions, SSH hosts, Bubblewrap checkouts and desktop focus.
+Within a group, agents that **Finished** come first, followed by agents
+waiting for an answer to a question, then everyone else. Each set is
+ordered by the newest recorded prompt from any source, including automation.
 Select the waiting count to find the next question or **Needs you in
 other groups** to look outside the current group.
 
@@ -42,7 +45,7 @@ Open an agent's card and choose a view.
 | --- | --- |
 | **Timeline** | Read prompts, replies and tool activity. Open long messages in the reader or preview local files. |
 | **Term** | Type in the live pane, send keys, paste or copy text. Press `F6` to move keyboard focus out of the terminal. |
-| **Split** | Read the timeline beside the terminal. Requires a window at least 1100 CSS pixels wide and 800 pixels for the center panel. Opening the Inspector returns to Term. |
+| **Split** | Show the timeline and terminal together in windows at least 1100 CSS pixels wide. The Inspector stays open or closed as you left it. Below 800 pixels of center space, the timeline stacks above the terminal. |
 | **Details** or **Inspector → Info** | Check usage or follow **Previous run**, **Original run** and **Latest**. Earlier runs are read-only. |
 
 ### Answer a question or approval request

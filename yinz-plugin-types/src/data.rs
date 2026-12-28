@@ -1012,6 +1012,9 @@ pub struct SessionInfo {
     /// Live Screen incarnation from the local session checkpoint.
     #[serde(skip)]
     pub web_peer_instance: Option<String>,
+    /// Last busy-to-idle transition of each still-idle agent, private to local checkpoints.
+    #[serde(skip)]
+    pub agent_finished_at_us: BTreeMap<PaneId, i64>,
     /// Installation that published this checkpoint and owns its archive rows.
     #[serde(skip)]
     pub host_id: Option<HostId>,

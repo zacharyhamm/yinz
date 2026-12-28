@@ -4599,7 +4599,7 @@ fn live_agent_last_replies_refresh_coalesce_and_reject_old_openings_and_runs() {
             .unwrap()
             .set_pane_agent(pane, Some(agent.clone()));
         warp_peer(&mut screen, "peer-agents");
-        // A more recent local hook must not outrank the peer's newer reply.
+        // A more recent local hook must not outrank the peer's newer prompt.
         screen.with_pane(pane, |pane| {
             pane.terminal_mut().unwrap().set_last_hook_at_ms(500)
         });
@@ -4636,9 +4636,10 @@ fn live_agent_last_replies_refresh_coalesce_and_reject_old_openings_and_runs() {
                         AgentLabels {
                             project: "project".into(),
                             branch: "branch".into(),
+                            last_prompt_at_ms: Some(if peer { 200 } else { at }),
                             last_reply: Some(AgentReplyPreview {
                                 revision: 1,
-                                created_at_ms: Some(if peer { 200 } else { at }),
+                                created_at_ms: Some(if peer { 10 } else { 500 }),
                                 text: if peer { "peer reply" } else { text }.into(),
                                 truncated: false,
                             }),
@@ -4723,7 +4724,7 @@ fn live_agent_last_replies_refresh_coalesce_and_reject_old_openings_and_runs() {
             "{frame}"
         );
 
-        // Opening Agents again picks up the most recent reply, even within the same palette.
+        // Reopening Agents applies the latest prompt times, even within the same palette.
         screen.open_agents(CLIENT);
         let frame = render_frame_into(&mut screen, &renders, CLIENT, &mut grid);
         assert!(
@@ -9850,6 +9851,8 @@ fn live_agent_palette_resolves_osc_status_for_presentation_filtering_and_order()
             pane.process.last_hook_at_ms = Some(stamp);
             let agent = pane.process.agent.as_mut().unwrap();
             agent.state = state;
+            agent.wait_reason = (state == AgentState::Waiting)
+                .then_some(yinz_types::agent::AgentWaitReason::Permission);
             agent.detail = Some(format!("{name} task"));
             agent.waiting_on = agent.detail.clone();
         }
@@ -9859,14 +9862,14 @@ fn live_agent_palette_resolves_osc_status_for_presentation_filtering_and_order()
     for (report, state, names) in [
         (
             // OSC text fields are base64; this message is "local task".
-            "blocked:app=codex:msg=bG9jYWwgdGFzaw==",
+            "blocked:kind=question:app=codex:msg=bG9jYWwgdGFzaw==",
             AgentState::Waiting,
-            ["local task", "waiting task", "busy task"],
+            ["local task", "busy task", "waiting task"],
         ),
         (
             "clear",
             AgentState::Busy,
-            ["waiting task", "busy task", "local task"],
+            ["busy task", "waiting task", "local task"],
         ),
     ] {
         screen
@@ -9965,11 +9968,12 @@ fn take_agent_labels(
         .unwrap()
 }
 
-fn live_reply(text: &str, at: i64) -> yinz_bus::command_palette::AgentLabels {
+fn live_prompt(text: &str, at: i64) -> yinz_bus::command_palette::AgentLabels {
     yinz_bus::command_palette::AgentLabels {
+        last_prompt_at_ms: Some(at),
         last_reply: Some(yinz_bus::command_palette::AgentReplyPreview {
             revision: 1,
-            created_at_ms: Some(at),
+            created_at_ms: Some(1000 - at),
             text: format!("{text} reply"),
             truncated: false,
         }),
@@ -9978,7 +9982,323 @@ fn live_reply(text: &str, at: i64) -> yinz_bus::command_palette::AgentLabels {
 }
 
 #[test]
-fn live_agent_order_uses_initial_project_and_branch_without_reply_times() {
+fn live_agent_finished_is_specific_to_the_viewer_and_conversation() {
+    use yinz_types::agent::AgentState;
+
+    let mut screen = screen_with_peer_agents();
+    let pane = PaneId::Terminal(TerminalId::new(1));
+    let other = ClientId::new(2);
+    screen.add_client(other).unwrap();
+    new_tab(&mut screen, 2, TabId::new(1));
+    screen
+        .focus_pane_with_id(pane, false, false, other)
+        .unwrap();
+    let agent = screen.get_pane_info(pane).unwrap().process.agent.unwrap();
+    let publish = |screen: &mut Screen, state, conversation: &str| {
+        let mut next = agent.clone();
+        next.state = state;
+        next.session_id = Some(conversation.into());
+        screen
+            .core
+            .tabs
+            .get_mut(&TabId::new(0))
+            .unwrap()
+            .set_pane_agent(pane, Some(next));
+        screen.log_and_report_session_state().unwrap();
+    };
+    let finished = |screen: &mut Screen, client| {
+        screen.open_agents(client);
+        screen.palette.command_palettes[&client]
+            .widget()
+            .agent_presentations()
+            .values()
+            .any(|p| p.finished)
+    };
+
+    publish(&mut screen, AgentState::Busy, "one");
+    publish(&mut screen, AgentState::Idle, "one");
+    assert!(finished(&mut screen, CLIENT));
+    assert!(!finished(&mut screen, other));
+    publish(&mut screen, AgentState::Idle, "two");
+    assert!(!finished(&mut screen, CLIENT));
+}
+
+fn finished_peers(screen: &mut Screen, client: ClientId) -> Vec<String> {
+    screen.prepare_command_palette_render();
+    let widget = screen.palette.command_palettes[&client].widget();
+    widget
+        .agent_presentations()
+        .values()
+        .filter(|row| row.finished)
+        .filter_map(|row| row.peer_session.clone())
+        .collect()
+}
+
+#[test]
+fn live_agent_first_run_binding_preserves_finish_and_checkpoint() {
+    use yinz_types::agent::AgentState;
+    let mut screen = screen_with_peer_agents();
+    let pane = PaneId::Terminal(TerminalId::new(1));
+    new_tab(&mut screen, 2, TabId::new(1));
+    let mut agent = screen.get_pane_info(pane).unwrap().process.agent.unwrap();
+    let mut publish = |screen: &mut Screen, state, run: Option<&str>| {
+        agent.state = state;
+        agent.run_id = run.map(str::to_owned);
+        screen
+            .core
+            .tabs
+            .get_mut(&TabId::new(0))
+            .unwrap()
+            .set_pane_agent(pane, Some(agent.clone()));
+        screen.report_pane_state().unwrap();
+        screen.open_agents(CLIENT);
+        let finished = screen.palette.command_palettes[&CLIENT]
+            .widget()
+            .agent_presentations()
+            .values()
+            .any(|row| row.finished);
+        let stamp = screen.core.peer_sessions_cache[&screen.core.session_name]
+            .agent_finished_at_us
+            .get(&pane)
+            .copied();
+        (finished, stamp)
+    };
+
+    let (finished, stamp) = publish(&mut screen, AgentState::Idle, None);
+    assert!(finished && stamp.is_some());
+    assert_eq!(
+        publish(&mut screen, AgentState::Idle, Some("first")),
+        (true, stamp)
+    );
+    assert_eq!(
+        publish(&mut screen, AgentState::Idle, Some("second")),
+        (false, None)
+    );
+    assert_eq!(
+        publish(&mut screen, AgentState::Busy, Some("second")),
+        (false, None)
+    );
+    assert_eq!(
+        publish(&mut screen, AgentState::Waiting, Some("second")),
+        (false, None)
+    );
+    assert_eq!(
+        publish(&mut screen, AgentState::Idle, Some("second")),
+        (false, None)
+    );
+}
+
+#[test]
+fn live_agent_first_scan_ranks_unobserved_peer_finish_before_or_after_labels() {
+    use yinz_bus::command_palette::Instruction;
+    use yinz_types::agent::AgentState;
+
+    for labels_first in [true, false] {
+        let mut screen = screen_with_peer_agents();
+        let pane = PaneId::Terminal(TerminalId::new(1));
+        // Even with a stale busy snapshot, a finish before attachment is already seen.
+        let mut peers = screen.core.peer_sessions_cache.clone();
+        let peer = peers.get_mut("older").unwrap();
+        let row = peer.panes.panes.values_mut().flatten().next().unwrap();
+        row.process.agent.as_mut().unwrap().state = AgentState::Idle;
+        peer.agent_finished_at_us.insert(pane, 1);
+        screen
+            .update_session_infos(peers.clone(), Default::default())
+            .unwrap();
+        screen.open_agents(CLIENT);
+        assert!(finished_peers(&mut screen, CLIENT).is_empty());
+        screen.close_command_palette(CLIENT);
+
+        let other = ClientId::new(2);
+        screen.add_client(other).unwrap();
+        let (tx, rx) = channels::unbounded();
+        screen.core.bus.senders.to_plugin = Some(SenderWithContext::new(tx));
+        screen.open_agents(CLIENT);
+        let request = take_agent_labels(&rx);
+        let widget = screen.palette.command_palettes[&CLIENT].widget();
+        let older = widget
+            .agent_metadata()
+            .iter()
+            .find(|(_, row)| row["session"] == "older")
+            .unwrap()
+            .0
+            .clone();
+        let labels = widget
+            .agent_metadata()
+            .keys()
+            .map(|id| {
+                (
+                    id.clone(),
+                    live_prompt("test", if id == &older { 1 } else { 2 }),
+                )
+            })
+            .collect();
+        let apply = |screen: &mut Screen| {
+            screen.plugin_palette_instruction(Instruction::AgentLabels {
+                client: CLIENT,
+                opening: request.opening,
+                revision: request.revision,
+                labels: Ok(labels),
+            });
+        };
+        // Synthetic stamps after both attachments, independent of wall clock precision.
+        peers
+            .get_mut("older")
+            .unwrap()
+            .agent_finished_at_us
+            .insert(pane, i64::MAX - 1);
+        if labels_first {
+            apply(&mut screen);
+            assert_ne!(visible_agents(&mut screen)[0], older);
+            screen
+                .update_session_infos(peers.clone(), Default::default())
+                .unwrap();
+        } else {
+            screen
+                .update_session_infos(peers.clone(), Default::default())
+                .unwrap();
+            apply(&mut screen);
+        }
+        assert_eq!(visible_agents(&mut screen)[0], older);
+        assert_eq!(finished_peers(&mut screen, CLIENT), ["older"]);
+
+        select_older_peer(&mut screen);
+        palette_key(&mut screen, BareKey::Enter);
+        screen.open_agents(CLIENT);
+        screen.open_agents(other);
+        screen
+            .update_session_infos(peers.clone(), Default::default())
+            .unwrap();
+        assert!(finished_peers(&mut screen, CLIENT).is_empty());
+        assert_eq!(finished_peers(&mut screen, other), ["older"]);
+        let before = visible_agents(&mut screen);
+        peers
+            .get_mut("older")
+            .unwrap()
+            .agent_finished_at_us
+            .insert(pane, i64::MAX);
+        screen
+            .update_session_infos(peers, Default::default())
+            .unwrap();
+        assert_eq!(finished_peers(&mut screen, CLIENT), ["older"]);
+        assert_eq!(visible_agents(&mut screen), before);
+    }
+}
+
+#[test]
+fn live_agent_ambiguous_peer_cannot_transfer_busy_or_checkpoint_finish() {
+    use yinz_types::agent::AgentState;
+    for stamped in [false, true] {
+        let mut screen = screen_with_peer_agents();
+        let mut peers = screen.core.peer_sessions_cache.clone();
+        let instance = peers["newer"].web_peer_instance.clone();
+        let peer = peers.get_mut("older").unwrap();
+        peer.web_peer_instance = instance;
+        let pane = peer.panes.panes.values_mut().flatten().next().unwrap();
+        pane.process.agent.as_mut().unwrap().state = AgentState::Idle;
+        if stamped {
+            peer.agent_finished_at_us.insert(pane.id, i64::MAX);
+        }
+        screen
+            .update_session_infos(peers.clone(), Default::default())
+            .unwrap();
+        peers.remove("newer");
+        screen
+            .update_session_infos(peers, Default::default())
+            .unwrap();
+        screen.open_agents(CLIENT);
+        assert!(finished_peers(&mut screen, CLIENT).is_empty());
+    }
+}
+
+#[test]
+fn live_agent_order_puts_unseen_finishes_before_questions_and_recent_prompts() {
+    use yinz_bus::command_palette::Instruction;
+    use yinz_types::agent::{AgentState, AgentWaitReason};
+
+    for picker in [false, true] {
+        let mut screen = screen_with_peer_agents();
+        // Observe both peers working before the palette opens.
+        screen.log_and_report_session_state().unwrap();
+        let mut peers = screen.core.peer_sessions_cache.clone();
+        for (name, state) in [("older", AgentState::Idle), ("newer", AgentState::Waiting)] {
+            let peer = peers.get_mut(name).unwrap();
+            let pane = peer.panes.panes.values_mut().flatten().next().unwrap();
+            let agent = pane.process.agent.as_mut().unwrap();
+            agent.state = state;
+            if state == AgentState::Waiting {
+                agent.wait_reason = Some(AgentWaitReason::Question);
+                agent.wait_needs_a_person = true;
+            }
+        }
+        screen
+            .update_session_infos(peers, Default::default())
+            .unwrap();
+        let (tx, rx) = channels::unbounded();
+        screen.core.bus.senders.to_plugin = Some(SenderWithContext::new(tx));
+        if picker {
+            screen.open_agents(CLIENT);
+        } else {
+            palette_search(&mut screen, "provider:codex");
+        }
+        let request = take_agent_labels(&rx);
+        let widget = screen.palette.command_palettes[&CLIENT].widget();
+        let labels = widget
+            .agent_metadata()
+            .iter()
+            .map(|(id, metadata)| {
+                let at = match metadata["session"].as_str() {
+                    "older" => 10,
+                    "newer" => 20,
+                    _ => 30,
+                };
+                (id.clone(), live_prompt("test", at))
+            })
+            .collect();
+        screen.plugin_palette_instruction(Instruction::AgentLabels {
+            client: CLIENT,
+            opening: request.opening,
+            revision: request.revision,
+            labels: Ok(labels),
+        });
+        let order = |screen: &mut Screen| {
+            screen.prepare_command_palette_render();
+            let widget = screen.palette.command_palettes[&CLIENT].widget();
+            widget
+                .visible_entry_ids()
+                .into_iter()
+                .filter_map(|id| {
+                    widget
+                        .agent_presentations()
+                        .get(id)
+                        .map(|p| (p.peer_session.clone(), p.finished))
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            order(&mut screen),
+            [
+                (Some("older".into()), true),
+                (Some("newer".into()), false),
+                (None, false)
+            ]
+        );
+        select_older_peer(&mut screen);
+        palette_key(&mut screen, BareKey::Enter);
+        screen.open_agents(CLIENT);
+        assert_eq!(
+            order(&mut screen),
+            [
+                (Some("newer".into()), false),
+                (None, false),
+                (Some("older".into()), false)
+            ]
+        );
+    }
+}
+
+#[test]
+fn live_agent_order_uses_initial_project_and_branch_without_prompt_times() {
     use yinz_bus::command_palette::{AgentLabels, Instruction};
 
     let mut screen = screen_with_peer_agents();
@@ -10002,7 +10322,7 @@ fn live_agent_order_uses_initial_project_and_branch_without_reply_times() {
                         AgentLabels {
                             project: project.into(),
                             branch: branch.into(),
-                            last_reply: None,
+                            ..Default::default()
                         },
                     )
                 })
@@ -10070,7 +10390,7 @@ fn live_agent_order_appends_arrivals_before_the_first_labels() {
         labels: Ok(appended
             .iter()
             .zip([100, 200, 300])
-            .map(|(id, at)| (id.clone(), live_reply("agent", at)))
+            .map(|(id, at)| (id.clone(), live_prompt("agent", at)))
             .collect()),
     });
     let [a, b, late] = [0, 1, 2].map(|i| appended[i].as_str());
@@ -10418,7 +10738,7 @@ fn live_agent_order_and_inspect_use_distinct_replies_for_aliased_peer_panes() {
                 },
                 None => ("local", 200),
             };
-            (source.id.clone(), live_reply(text, stamp))
+            (source.id.clone(), live_prompt(text, stamp))
         })
         .collect();
     screen.plugin_palette_instruction(Instruction::AgentLabels {
@@ -10503,12 +10823,12 @@ fn live_agent_order_survives_hook_and_state_updates_in_root_and_picker() {
             );
         };
         let frame = render_frame_into(&mut screen, &receiver, CLIENT, &mut grid);
-        assert_order(&frame, ["newer task", "local task", "older task"]);
+        assert_order(&frame, ["newer task", "older task", "local task"]);
         screen.with_pane(pane_id, |pane| {
             pane.terminal_mut().unwrap().set_last_hook_at_ms(300)
         });
         let frame = render_frame_into(&mut screen, &receiver, CLIENT, &mut grid);
-        assert_order(&frame, ["newer task", "local task", "older task"]);
+        assert_order(&frame, ["newer task", "older task", "local task"]);
         for name in ["older", "newer"] {
             for pane in screen
                 .core
@@ -10523,17 +10843,19 @@ fn live_agent_order_survives_hook_and_state_updates_in_root_and_picker() {
                 pane.process.last_hook_at_ms = None;
                 let agent = pane.process.agent.as_mut().unwrap();
                 agent.state = AgentState::Waiting;
+                agent.wait_reason =
+                    (name == "older").then_some(yinz_types::agent::AgentWaitReason::Question);
                 agent.waiting_on = agent.detail.clone();
             }
         }
         let frame = render_frame_into(&mut screen, &receiver, CLIENT, &mut grid);
-        assert_order(&frame, ["newer task", "local task", "older task"]);
+        assert_order(&frame, ["newer task", "older task", "local task"]);
         assert!(frame.contains("needs input"), "{frame}");
 
-        // Without recorded replies, a fresh list falls back to the usual activity groups.
+        // On reopening only the classified question jumps ahead.
         screen.open_agents(CLIENT);
         let frame = render_frame_into(&mut screen, &receiver, CLIENT, &mut grid);
-        assert_order(&frame, ["newer task", "older task", "local task"]);
+        assert_order(&frame, ["older task", "newer task", "local task"]);
     }
 }
 

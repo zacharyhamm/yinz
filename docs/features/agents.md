@@ -100,6 +100,16 @@ access and can control Yinz on the host.
 ## Find the agent that needs you
 
 Press `Ctrl+e`, then `a` for **Agents** across sessions on this host.
+Agents that **finished** while you were looking elsewhere come first,
+followed by agents waiting for an answer to a question. Within each group,
+including all remaining agents, the newest recorded prompt comes first.
+Prompts from people and automation both count. Open Agent info or focus
+the pane to clear **finished**. Reopen the list to refresh its order.
+
+Other sessions save finish times in their checkpoints, so you can close
+the palette while agents work. For older sessions that omit finish times,
+the palette can mark a finish only if it saw the agent working first.
+
 Search by project, branch, activity or reply. Try `provider:codex state:waiting`
 or `project:storefront branch:review-cart`. **Agent filters…** lists fields.
 

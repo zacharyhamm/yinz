@@ -146,6 +146,7 @@ pub(super) struct State {
     pub(super) values: HashMap<String, Vec<String>>,
     pub(super) labels: BTreeMap<String, AgentLabels>,
     pub(super) list_positions: Option<HashMap<String, usize>>,
+    pub(super) awaiting_peer_scan: bool,
     labels_loaded: bool,
     pending_opening_rows: usize,
     prompt_picker: Option<PromptPicker>,
@@ -169,6 +170,7 @@ impl State {
             values: HashMap::new(),
             labels: BTreeMap::new(),
             list_positions: None,
+            awaiting_peer_scan: true,
             labels_loaded: false,
             pending_opening_rows: 0,
             prompt_picker: None,
@@ -179,9 +181,20 @@ impl State {
         }
     }
 
-    pub(super) fn order_live(&mut self, live: &mut [LiveAgent]) {
-        let by_reply =
-            |a: &LiveAgent, b: &LiveAgent| a.order(&self.labels).cmp(&b.order(&self.labels));
+    pub(super) fn order_live(
+        &mut self,
+        live: &mut [LiveAgent],
+        presentations: &BTreeMap<String, crate::ui::command_palette::AgentPresentation>,
+    ) {
+        let finished = |agent: &LiveAgent| {
+            presentations
+                .get(&agent.entry_id())
+                .is_some_and(|p| p.finished)
+        };
+        let by_priority = |a: &LiveAgent, b: &LiveAgent| {
+            a.order(&self.labels, finished(a))
+                .cmp(&b.order(&self.labels, finished(b)))
+        };
         if let Some(positions) = &self.list_positions {
             let position = |agent: &LiveAgent| {
                 positions
@@ -195,12 +208,12 @@ impl State {
                 self.pending_opening_rows =
                     live.partition_point(|a| position(a) < self.pending_opening_rows);
                 if self.labels_loaded {
-                    live[..self.pending_opening_rows].sort_by(by_reply);
+                    live[..self.pending_opening_rows].sort_by(by_priority);
                     self.pending_opening_rows = 0;
                 }
             }
         } else {
-            live.sort_by(by_reply);
+            live.sort_by(by_priority);
             self.pending_opening_rows = if self.labels_loaded { 0 } else { live.len() };
         }
         self.list_positions = Some(

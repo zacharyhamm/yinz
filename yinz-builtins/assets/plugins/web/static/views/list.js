@@ -16,7 +16,12 @@ function normalizeLabel(name) {
   return name.trim().replace(/\s+/g, ' ');
 }
 
-export function groupAgents(agents) {
+export function groupAgents(agents, seen) {
+  const priority = (row) => {
+    if (isFinished(seen, row)) return 0;
+    return row.state === 'waiting' && row.waiting_for_answer ? 1 : 2;
+  };
+  const promptTime = (row) => row.last_prompt_at_ms ?? -Infinity;
   const groups = new Map();
   for (const row of agents) {
     const session = nonblank(row.tab_group_session) ? row.tab_group_session
@@ -34,6 +39,9 @@ export function groupAgents(agents) {
   }
   const labels = new Map();
   for (const group of groups.values()) {
+    // Rank within each group. Equal or missing prompt times keep server order.
+    group.rows.sort((a, b) => priority(a) - priority(b)
+      || (promptTime(a) === promptTime(b) ? 0 : promptTime(b) - promptTime(a)));
     const label = JSON.stringify([group.session, normalizeLabel(group.name)]);
     const sameLabel = labels.get(label);
     if (sameLabel) {
@@ -389,7 +397,7 @@ function useSteadyOrder({ enabled, pageKey, rows, idOf, visiblePeers }) {
   if (enabled && pointing && unique && held.current?.pageKey === pageKey) {
     const places = new Map(held.current.ids.map((id, index) => [id, index]));
     const place = (row) => places.get(idOf(row)) ?? Infinity;
-    // The sort is stable, so new agents keep the server's order among themselves.
+    // The sort is stable, so new agents keep the group's order among themselves.
     shown = rows.map((row) => [place(row), row]).sort(([a], [b]) => (a === b ? 0 : a - b)).map(([, row]) => row);
   }
   useLayoutEffect(() => {

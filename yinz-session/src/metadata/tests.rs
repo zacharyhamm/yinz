@@ -226,6 +226,7 @@ fn serialize_and_deserialize_session_info_with_data() {
         tab_history: Default::default(),
         pane_history: Default::default(),
         web_peer_instance: None,
+        agent_finished_at_us: Default::default(),
         host_id: None,
         creation_time: Duration::from_secs(300),
     };
@@ -237,6 +238,32 @@ fn serialize_and_deserialize_session_info_with_data() {
     .unwrap();
     assert_eq!(session_info, deserealized);
     insta::assert_snapshot!(serialized);
+}
+
+#[test]
+fn agent_finishes_are_private_to_checkpoints() {
+    let mut session = SessionInfo::new("peer".into());
+    let serving = "serving".into();
+    let legacy = super::session_info::to_string(&session).unwrap();
+    assert!(!legacy.contains("agent_finished_at_us"));
+    assert_eq!(
+        super::session_info::from_string(&legacy, &serving).unwrap(),
+        session
+    );
+
+    session.agent_finished_at_us = BTreeMap::from([
+        (PaneId::from_legacy(1, false), 1_800_000_000_000_001),
+        (PaneId::from_legacy(1, true), 1_800_000_000_000_002),
+    ]);
+    let checkpoint = super::session_info::to_string(&session).unwrap();
+    assert_eq!(
+        super::session_info::from_string(&checkpoint, &serving).unwrap(),
+        session
+    );
+    assert!(serde_json::to_value(&session)
+        .unwrap()
+        .get("agent_finished_at_us")
+        .is_none());
 }
 
 #[test]

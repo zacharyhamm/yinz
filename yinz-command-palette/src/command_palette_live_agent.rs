@@ -15,6 +15,7 @@ pub struct AgentPresentation {
     pub pane_id: String,
     pub activity: String,
     pub last_reply: Option<yinz_bus::command_palette::AgentReplyPreview>,
+    pub finished: bool,
     pub hook_flash: bool,
     pub focused: bool,
 }
@@ -58,6 +59,7 @@ impl AgentPresentation {
             pane_id: pane.id.legacy_parts().0.to_string(),
             activity,
             last_reply: None,
+            finished: false,
             hook_flash: false,
             focused: false,
         })
@@ -105,6 +107,7 @@ impl AgentPresentation {
 
     pub(super) fn lines(&self, width: usize, max_lines: usize) -> Vec<MdLine> {
         let (glyph, status, color) = yinz_terminal::ui::agent_title::status(self.state);
+        let status = if self.finished { "finished" } else { status };
         let mut main = styled(
             glyph,
             MdStyle {
