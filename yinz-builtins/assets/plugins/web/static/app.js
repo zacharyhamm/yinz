@@ -4,7 +4,7 @@ import {
   saveReturn, setNotice, takeNotice, logoutNotice, createPoller,
 } from './api.js';
 import { createSubmissions, outcomeNotice } from './submission.js';
-import { cardDetail, controlTarget, detailCardRow, detailHash, peerRow, parseHash, entryState, groupHash, validSectionPath } from './app-route.js';
+import { cardDetail, controlTarget, detailCardRow, detailHash, peerRow, parseHash, entryState, groupHash, resumeHash, validSectionPath, viewHash } from './app-route.js';
 import { html, render, useState, useEffect, useLayoutEffect, useMemo, useRef, useCallback, useNow, usePoller, usePressed, Loading, paneTitle, cx, FAILED } from './views/ui.js';
 import { finishKey, groupAgents, isFinished, trackFinished, visibleListCardControl, visibleListPosition, waitingAfter, ListView } from './views/list.js';
 import { DetailView } from './views/detail.js';
@@ -360,11 +360,17 @@ function AgentPages({ route, env }) {
   useLayoutEffect(() => {
     if (explicit || route.groupKey !== undefined || waitingForHomeRead) return;
     if (window.history.state?.yinzIndex !== entry || window.location.hash !== route.hash) return;
+    if (route.resume) {
+      if (!data) return;
+      const hash = resumeHash(route.resume, agents, session, groups);
+      env.replaceHash(hash || (selected ? groupHash(selected.key) : '#/'));
+      return;
+    }
     if (selected) env.replaceHash(groupHash(selected.key));
     else if (route.homeAfter !== undefined) env.replaceHash('#/');
-  }, [route, waitingForHomeRead, selected]);
+  }, [route, waitingForHomeRead, selected, data]);
 
-  if (wide && !explicit && selected) {
+  if (wide && !explicit && selected && !route.resume) {
     const previous = preview.current?.group === selected.key ? preview.current.route : null;
     const candidates = selected.rows.map((row) => ({ row, route: cardDetail(row, session) })).filter((item) => item.route);
     const kept = previous && candidates.find(({ route }) => route.id === previous.id && route.bind === previous.bind
@@ -454,6 +460,8 @@ function AgentPages({ route, env }) {
       focusStartTask();
       return;
     }
+    // Keep a delayed first Agents read from navigating away from this form.
+    if (route.resume) env.replaceHash('#/');
     setLauncher({ id: ++startSeq.current, entry, activeGroup: false, groupKey: livePageKey, ...takeLeftStart(env) });
     if (desktop) {
       setInspectorOpen(true);
@@ -575,10 +583,40 @@ function currentRoute() {
   };
 }
 
+// Match the lifetime of the sign-in, including a tab-only token taking
+// precedence over a remembered token in another tab.
+function viewStorage() {
+  return session.get(KEYS.token).value ? session : local;
+}
+
+function initialRoute() {
+  const route = currentRoute();
+  if (route.hash) return route;
+  const saved = parseHash(viewStorage().get(KEYS.lastView).value, config.sections);
+  if (saved.view === 'section') {
+    // Registration was checked by parseHash. Sections need no agents read.
+    window.history.replaceState(window.history.state, '', viewHash(saved));
+    lastHash = window.location.hash;
+    return currentRoute();
+  }
+  return saved.view === 'detail' || saved.groupKey ? { ...route, resume: saved } : route;
+}
+
 function App({ initialNotice }) {
   const push = useNotifications(api, visibility, desktopLayout);
   const siri = useSiriOperation(api);
-  const [route, setRoute] = useState(currentRoute);
+  const [route, setRoute] = useState(initialRoute);
+  useLayoutEffect(() => {
+    if (route.resume) return undefined;
+    const remember = () => {
+      if (leaving || loggingOut || document.hidden || window.location.hash !== route.hash) return;
+      const hash = viewHash(route);
+      if (hash) viewStorage().set(KEYS.lastView, hash);
+      else viewStorage().remove(KEYS.lastView);
+    };
+    remember();
+    return visibility.subscribe(remember);
+  }, [route]);
   const [toast, setToast] = useState(null);
   const [notice, setNoticeText] = useState(initialNotice);
   const [logoutProgress, setLogoutProgress] = useState('');
@@ -693,7 +731,10 @@ function App({ initialNotice }) {
       loggingOut = true;
       setLogoutProgress(all ? 'Signing out on all devices…' : 'Signing out…');
       const r = await api.logout({ all });
-      for (const storage of [local, session]) storage.remove(KEYS.lastStart);
+      for (const storage of [local, session]) {
+        storage.remove(KEYS.lastStart);
+        storage.remove(KEYS.lastView);
+      }
       toLogin(logoutNotice({ ...r, all }));
     },
   };

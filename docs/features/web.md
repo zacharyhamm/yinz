@@ -22,6 +22,13 @@ Web access is off by default. On the machine running Yinz,
 5. Open `http://127.0.0.1:7419/` on that machine and sign in. From a
    phone use the [private HTTPS address](#connect-a-phone).
 
+Opening the app without a specific link returns you to your last agent
+and tab, tab group or registered section. The app opens Agents if the
+local agent has no recorded run, the agent and run no longer match, or
+the group is gone. Choose **Remember this device** to keep your place
+after closing the browser. Otherwise the app remembers it only in the
+current browser tab.
+
 ## Find work that needs you
 
 **Agents** groups conversations by session and tab group. Badges mark

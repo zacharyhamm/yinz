@@ -8,6 +8,7 @@ self.addEventListener('fetch', (event) => {
     { status: 503, headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' } },
   )));
 });
+const agentsHome = '/#/';
 self.addEventListener('push', (event) => {
   let data = {};
   try { data = event.data?.json() ?? {}; } catch { /* Still display every push. */ }
@@ -17,7 +18,7 @@ self.addEventListener('push', (event) => {
       body: typeof data.body === 'string' ? data.body : 'A session has a new notification.',
       icon: '/static/icon-192.png',
       tag: typeof data.tag === 'string' ? data.tag : undefined,
-      data: { url: '/' },
+      data: { url: agentsHome },
     },
   ));
 });
@@ -29,10 +30,10 @@ self.addEventListener('notificationclick', (event) => {
     if (existing) {
       try {
         // A full navigation replaces the original client.
-        const home = await existing.navigate('/');
+        const home = await existing.navigate(agentsHome);
         if (home) return await home.focus();
       } catch { /* The app window may have closed since matchAll. */ }
     }
-    await self.clients.openWindow('/');
+    await self.clients.openWindow(agentsHome);
   })());
 });

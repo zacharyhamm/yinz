@@ -13,6 +13,7 @@ export const KEYS = Object.freeze({
   inspectorWidth: 'yinz.web.v1.inspector-width',
   sendKey: 'yinz.web.v1.send-key',
   lastStart: 'yinz.web.v1.last-start',
+  lastView: 'yinz.web.v1.last-view',
 });
 
 export const QUICK_KEYS = Object.freeze([

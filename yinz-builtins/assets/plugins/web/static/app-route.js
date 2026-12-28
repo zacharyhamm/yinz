@@ -192,6 +192,26 @@ export function detailHash({ id, run, tab, bind = true }) {
   return `#/a/${encodeURIComponent(id)}${query ? `?${query}` : ''}`;
 }
 
+// Persist only the navigation fields, never arbitrary query parameters or
+// per-entry history state. An explicit home link (#/) always starts fresh.
+export function viewHash(route) {
+  if (route.view === 'section') return sectionHash(route.id, route.path);
+  if (route.view === 'detail') return detailHash(route);
+  return route.groupKey ? groupHash(route.groupKey) : '';
+}
+
+// Resolve against a successful list read. A reused pane ID must not open a
+// different recorded run, and an archive must never acquire a live binding.
+export function resumeHash(saved, agents, session, groups) {
+  if (saved.view === 'detail') {
+    // Local pane IDs can be reused after a session is recreated.
+    if (!saved.run && !isScopedPeer(saved.id)) return '';
+    const row = detailCardRow(agents, saved, session);
+    return row && (row.run || '') === saved.run ? detailHash(saved) : '';
+  }
+  return groups.some((group) => group.key === saved.groupKey) ? groupHash(saved.groupKey) : '';
+}
+
 /**
  * History-entry marker. The app records on each entry whether the entry behind it is
  * also this app's, so the in-app back button can pop instead of pushing the list.

@@ -152,6 +152,7 @@ test('service worker displays every push and focuses an existing app on notifica
   await waiting;
   assert.equal(displayed[0].title, 'session · title');
   assert.equal(displayed[0].options.body, 'body');
+  assert.equal(displayed[0].options.data.url, '/#/');
   handlers.push({ data: { json() { throw new Error('invalid'); } }, waitUntil: (promise) => { waiting = promise; } });
   await waiting;
   assert.equal(displayed[1].title, 'Yinz');
@@ -160,9 +161,9 @@ test('service worker displays every push and focuses an existing app on notifica
   assert.equal(displayed[2].title, 'Yinz');
   handlers.notificationclick({ notification: { close() { opened.push('close'); } }, waitUntil: (promise) => { waiting = promise; } });
   await waiting;
-  assert.deepEqual(opened, ['close', '/', 'focus']);
+  assert.deepEqual(opened, ['close', '/#/', 'focus']);
   client.navigate = async () => { throw new Error('window closed'); };
   handlers.notificationclick({ notification: { close() {} }, waitUntil: (promise) => { waiting = promise; } });
   await waiting;
-  assert.deepEqual(opened, ['close', '/', 'focus', '/']);
+  assert.deepEqual(opened, ['close', '/#/', 'focus', '/#/']);
 });

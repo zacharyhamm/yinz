@@ -7,7 +7,7 @@ import { FakeClock, FakeFetch, LogStorage, STATIC_DIR, flush, response, staticUr
 
 const api = await import(staticUrl('api.js'));
 const {
-  cardDetail, controlTarget, detailCardRow, detailHash, detailListRow, groupHash, parseHash, sectionHash, validSectionPath,
+  cardDetail, controlTarget, detailCardRow, detailHash, detailListRow, groupHash, parseHash, resumeHash, sectionHash, validSectionPath, viewHash,
 } = await import(staticUrl('app-route.js'));
 const {
   KEYS, createApi, createPoller, createTokenStore, safeStorage, requestUrl, parseRetryAfter,
@@ -23,6 +23,38 @@ test('Siri pairing link resolves the installed shortcut and preserves its text i
   const query = new URL(link).searchParams;
   assert.equal(query.get('input'), 'text');
   assert.deepEqual(JSON.parse(query.get('text')), { origin, code });
+});
+
+test('last view stores canonical routes and resumes only a unique matching agent and run', () => {
+  const agent = { id: 'live:dev:7', run: 'run-7', session: 'dev' };
+  const hash = detailHash({ ...agent, tab: 'split' });
+  const saved = parseHash(hash + '&unknown=discard');
+  assert.equal(viewHash(saved), hash);
+  assert.equal(resumeHash(saved, [agent], 'dev'), hash);
+  for (const rows of [[], [agent, agent], [{ ...agent, run: 'other' }], [{ ...agent, session: 'peer' }]]) {
+    assert.equal(resumeHash(saved, rows, 'dev'), '');
+  }
+  const archived = hash + '&bind=0';
+  assert.equal(resumeHash(parseHash(archived), [agent], 'dev'), archived);
+  const peer = { ...agent, session: 'peer', detail_id: 'peer-detail:v1:' + 'a'.repeat(64) };
+  const peerHash = detailHash({ id: peer.detail_id, run: peer.run, tab: 'term' });
+  assert.equal(resumeHash(parseHash(peerHash), [peer], 'dev'), peerHash);
+  const term = detailHash({ id: agent.id, tab: 'term' });
+  for (const provider of ['codex', 'claude']) {
+    assert.equal(resumeHash(parseHash(term), [{ ...agent, provider, run: '' }], 'dev'), '');
+  }
+  const peerTerm = detailHash({ id: peer.detail_id, tab: 'term' });
+  assert.equal(resumeHash(parseHash(peerTerm), [{ ...peer, run: '' }], 'dev'), peerTerm);
+});
+
+test('last view drops missing groups, unknown sections and invalid routes', () => {
+  const key = JSON.stringify(['dev', 2]);
+  const saved = parseHash(groupHash(key));
+  assert.equal(resumeHash(saved, [], 'dev', [{ key }]), groupHash(key));
+  assert.equal(resumeHash(saved, [], 'dev', []), '');
+  const section = '#/s/lab/items/42';
+  assert.equal(viewHash(parseHash(section, [{ id: 'lab' }])), section);
+  for (const hash of [section, '#/', null, '#/a/%', 'https://bad.example/']) assert.equal(viewHash(parseHash(hash)), '');
 });
 
 test('group routes round trip session-scoped IDs and fallback buckets', () => {

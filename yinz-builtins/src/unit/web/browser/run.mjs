@@ -1258,6 +1258,44 @@ async function rememberedLogin(open) {
   }
 }
 
+async function resumeLastView(open) {
+  const { page, fx } = await open({ viewport: { width: 390, height: 844 } });
+  await openApp(page, detailHash(), { remember: true });
+  await page.click('#tab-details');
+  const details = detailHash('run-7', 'details');
+  await until('Details recorded in the URL', () => hashOf(page) === details);
+  await page.goto(`${ORIGIN}/`);
+  await until('bare launch restores Details', () => hashOf(page) === details && exists(page, '#tab-details[aria-selected="true"]'));
+  await page.goto(`${ORIGIN}/#/`);
+  await until('explicit home opens Agents', () => hashOf(page) === groupRoute('browser-check', 0) && exists(page, cardSelector(AGENT_ID)));
+  await page.goto(`${ORIGIN}/${groupRoute('peer', 0)}`);
+  await until('explicit group wins', () => exists(page, cardSelector('live:peer:9')));
+  await page.goto(`${ORIGIN}/`);
+  await until('bare launch restores the group', () => hashOf(page) === groupRoute('peer', 0) && exists(page, cardSelector('live:peer:9')));
+  await openDetail(page);
+  fx.rows = [row(fx, 'live:dev:8', 'busy')];
+  await page.goto(`${ORIGIN}/`);
+  await until('gone agent falls back to Agents', () => hashOf(page) === groupRoute('browser-check', 0) && exists(page, cardSelector('live:dev:8')));
+}
+
+async function startDuringResume(open) {
+  const { page, fx } = await open({ viewport: { width: 390, height: 844 } });
+  await openApp(page, detailHash(), { remember: true });
+  await page.locator('#timeline .event').first().waitFor();
+  fx.fail.set('/api/agents', { mode: 'hold', times: 1 });
+  await page.goto(`${ORIGIN}/`);
+  await until('initial Agents read held', () => fx.held.length === 1);
+  await page.click('#start-agent');
+  const sheet = page.locator('#sheet-start');
+  await sheet.getByLabel('Provider').selectOption('codex');
+  await sheet.getByLabel('Project').selectOption('Review');
+  const filter = sheet.getByRole('searchbox');
+  await filter.fill('topic-draft');
+  await fx.held.shift().fulfill({ status: 200, json: agents(fx) });
+  await until('Agents selects the default group behind Start', () => hashOf(page) === groupRoute('browser-check', 0));
+  check(await sheet.isVisible() && await filter.inputValue() === 'topic-draft', 'delayed resume interrupted Start');
+}
+
 async function phoneLayout(open, width) {
   const { page, fx } = await open({ viewport: { width, height: width === 320 ? 640 : 844 } });
   await page.goto(`${ORIGIN}/`);
@@ -7253,6 +7291,7 @@ async function logoutFlows(open) {
   const cleared = await tokenStores(page);
   check(!cleared.local && !cleared.session, 'logout kept a token');
   check(await page.evaluate(() => localStorage.getItem('yinz.web.v1.last-start')) === null, 'logout kept the choices of the last start');
+  check(await page.evaluate(() => localStorage.getItem('yinz.web.v1.last-view')) === null, 'logout kept the last view');
   await signIn(page, { remember: true });
   await until('sign-in returns to the group page', async () =>
     hashOf(page) === groupRoute('peer', 0) && await exists(page, cardSelector('live:peer:9')));
@@ -15747,6 +15786,8 @@ async function main() {
   await scenario('Menu sheet state survives a group change and closes on desktop', menuSheetAcrossGroupsAndTiers);
   await scenario('keyboard-only login, session-only token, repeated entry', keyboardLogin);
   await scenario('remembered login across tabs and contexts', rememberedLogin);
+  await scenario('return to the last agent tab or group unless gone', resumeLastView);
+  await scenario('Start cancels a delayed return to the last agent', startDuringResume);
   await scenario('grouped chat question at phone width', answerQuestion);
   await scenario('Claude permission and plan at phone width', answerPermission);
   await scenario('phone layout 320px: overflow, touch targets, text-only server strings', (open) => phoneLayout(open, 320));
