@@ -159,16 +159,39 @@ impl ForwardedWindow {
         &mut self,
         what: &str,
         timeout: Duration,
-        mut done: impl FnMut(&Self) -> bool,
+        done: impl FnMut(&Self) -> bool,
     ) -> Result<()> {
-        let limit = Instant::now() + timeout;
+        anyhow::ensure!(
+            self.pump(what, Instant::now() + timeout, done)?,
+            "timed out waiting for {what}"
+        );
+        Ok(())
+    }
+
+    /// Observe every turn until the next scheduled input, even when no frame arrives.
+    pub fn pump_to(&mut self, deadline: Instant, mut observe: impl FnMut(&Self)) -> Result<()> {
+        self.pump("scheduled input", deadline, |window| {
+            observe(window);
+            false
+        })?;
+        Ok(())
+    }
+
+    fn pump(
+        &mut self,
+        what: &str,
+        limit: Instant,
+        mut done: impl FnMut(&Self) -> bool,
+    ) -> Result<bool> {
         loop {
             if done(self) {
-                return Ok(());
+                return Ok(true);
             }
             anyhow::ensure!(!self.exited, "the attachment exited before {what}");
             let now = Instant::now();
-            anyhow::ensure!(now < limit, "timed out waiting for {what}");
+            if now >= limit {
+                return Ok(false);
+            }
             // Short slices let `done` observe state outside the App, such as a relay log,
             // while the App keeps answering host queries promptly.
             match self
@@ -357,6 +380,11 @@ impl ForwardedWindow {
         (0..self.app.state.size().cols)
             .map(|col| self.app.state.screen().cell(row, col).character())
             .collect()
+    }
+
+    /// Quick echo samples and the first gate blocking a preview of a plain letter.
+    pub fn prediction_status(&self) -> (usize, Option<&'static str>) {
+        self.app.prediction_status()
     }
 
     /// The text of the grid's rows as the window draws them, with the text it draws before the

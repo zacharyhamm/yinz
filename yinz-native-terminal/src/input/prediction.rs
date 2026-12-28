@@ -642,6 +642,33 @@ impl Predictor {
             .or_else(|| self.kept.as_ref()?.run.run_prediction())
     }
 
+    /// Content-free diagnostics for the forwarded window's continuous typing probe.
+    #[cfg(any(test, feature = "attachment-test-support"))]
+    pub(crate) fn typing_status(&self) -> (usize, Option<&'static str>) {
+        let quick = self
+            .speed
+            .recent
+            .iter()
+            .filter(|&&sample| sample <= HIDE_AT)
+            .count();
+        let blocked = if !self.proven {
+            Some("unproven")
+        } else if !self.matched {
+            Some("unmatched")
+        } else if self.middle {
+            Some("middle")
+        } else if self.complete_at_edge {
+            Some("edge")
+        } else if !self.speed.show {
+            Some("fast-link")
+        } else if self.prediction().is_none() {
+            Some("no-overlay")
+        } else {
+            None
+        };
+        (quick, blocked)
+    }
+
     /// When the prediction becomes underlined because nothing answered it, unless it already is.
     pub fn overdue_at(&self) -> Option<Instant> {
         let drawn = if self.run_prediction().is_some() {

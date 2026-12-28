@@ -230,6 +230,12 @@ impl App {
         })
     }
 
+    #[cfg(any(test, feature = "attachment-test-support"))]
+    pub(super) fn prediction_status(&self) -> (usize, Option<&'static str>) {
+        self.with_predictor(|predictor| Some(predictor.typing_status()))
+            .unwrap_or((0, Some("inactive")))
+    }
+
     /// The grid's text as the next draw shows it. A pane with its own text size is not in it.
     #[cfg(any(test, feature = "attachment-test-support"))]
     pub(super) fn drawn_rows(&self) -> Vec<String> {

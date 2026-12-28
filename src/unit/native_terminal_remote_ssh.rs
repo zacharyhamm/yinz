@@ -11,7 +11,11 @@
 //!
 //! The `sequential_ssh` module name routes the tests to the root binary's remote suite.
 
+#[path = "continuous_typing_metrics.rs"]
+mod continuous_typing_metrics;
+
 pub(crate) mod sequential_ssh {
+    use super::continuous_typing_metrics::Trace;
     use nix::sys::signal::{kill, Signal};
     use nix::unistd::Pid;
     use std::os::unix::process::CommandExt;
@@ -20,6 +24,7 @@ pub(crate) mod sequential_ssh {
     use std::sync::atomic::AtomicBool;
     use std::time::{Duration, Instant};
     use yinz_native_terminal::emulation::terminal::TerminalState;
+    use yinz_native_terminal::ForwardedWindow;
     use yinz_test_support::{
         remote_fixture::{Identity, Lease},
         remote_link::{relay_forwarders, LinkProfile, Profile, UdpSwitch},
@@ -1988,6 +1993,139 @@ printf '\nDONE\n'
 exec sleep 100000
 "#;
 
+    fn verify_transport(local: &Local, transport: &str) -> usize {
+        let (tunnels, forwards) = match transport {
+            "quic" => (1, 0),
+            _ => (0, 1),
+        };
+        assert_eq!(helpers(local).len(), tunnels, "tunnels over {transport}");
+        assert_eq!(
+            local.forwards().len(),
+            forwards,
+            "forwards over {transport}"
+        );
+
+        forwards
+    }
+
+    #[test]
+    #[ignore = "requires the Docker SSH fixture"]
+    fn quic_continuous_typing() {
+        let _lease = fixture();
+        let far = Far::new();
+        let script = far.upload("echo.sh", ECHO_THEN_SECRET);
+        for switched in [false, true] {
+            let screens =
+                [true, false].map(|setting| continuous_run(&far, &script, switched, setting));
+            assert!(
+                screens[0] == screens[1],
+                "prediction changed the final screen"
+            );
+        }
+    }
+
+    fn continuous_run(far: &Far, script: &str, switched: bool, setting: bool) -> Vec<String> {
+        const WARM: &str = "abcdefgh";
+        const LINE: &str = "ijklmnopqrstuvwxyzabcdefghijklmnopqr";
+        const CADENCE: Duration = Duration::from_millis(50);
+        let name = unique("ynt-continuous");
+        let record = format!("{}/record-{switched}-{setting}", far.root);
+        far.create(&name, "bash", &[script, &record]);
+        let _relay = EndRelays(&name);
+        let local = Local::new();
+        let initial = if switched {
+            Profile::Clean
+        } else {
+            Profile::Rtt150
+        };
+        let mut link = LinkProfile::apply(&repo(), initial).unwrap();
+        let settings = format!("remote_transport \"quic\"\n    predictive_echo {setting}");
+        let mut window = configured_window(&local, &name, &settings, Instant::now() + TIMEOUT);
+        window
+            .pump_until("prompt", TIMEOUT, |w| w.shows("> "))
+            .unwrap();
+        verify_transport(&local, "quic");
+        let mut prompt = String::from("> ");
+        if switched {
+            for key in WARM.chars() {
+                prompt.push(key);
+                window.key(&key.to_string()).unwrap();
+                window
+                    .pump_until("warm echo", TIMEOUT, |w| w.shows(&prompt))
+                    .unwrap();
+            }
+            if setting {
+                assert_eq!(
+                    window.prediction_status().0,
+                    WARM.len(),
+                    "need eight quick Clean samples"
+                );
+            }
+            link.set(Profile::Rtt150).unwrap();
+        }
+
+        let prefix = |rows: Vec<String>| {
+            rows.iter()
+                .filter_map(|row| row.split_once(&prompt))
+                .map(|(_, tail)| {
+                    tail.bytes()
+                        .zip(LINE.bytes())
+                        .take_while(|(a, b)| a == b)
+                        .count()
+                })
+                .max()
+                .unwrap_or_default()
+        };
+        let observe = |trace: &mut Trace, w: &ForwardedWindow| {
+            trace.observe(
+                Instant::now(),
+                prefix(w.drawn_rows()),
+                prefix(w.applied_rows()),
+            )
+        };
+        let mut trace = Trace::default();
+        let start = Instant::now();
+        for index in 0..LINE.len() {
+            if index > 0 {
+                window
+                    .pump_to(start + CADENCE * index as u32, |w| {
+                        observe(&mut trace, w);
+                    })
+                    .unwrap();
+            }
+            let pressed = Instant::now();
+            window.key(&LINE[index..index + 1]).unwrap();
+            trace.press(pressed, window.prediction_status().1);
+            observe(&mut trace, &window);
+        }
+        window
+            .pump_until("full echoed line", TIMEOUT, |w| observe(&mut trace, w))
+            .unwrap();
+        assert!(window.drawn_rows() == window.applied_rows());
+        verify_transport(&local, "quic");
+        window.enter().unwrap();
+        window
+            .pump_until("password prompt", TIMEOUT, |w| w.shows("Password: "))
+            .unwrap();
+        window.enter().unwrap();
+        window
+            .pump_until("completion", TIMEOUT, |w| w.shows("DONE"))
+            .unwrap();
+        let screen = window.applied_rows();
+        assert!(window.drawn_rows() == screen);
+        assert_eq!(window.recovery_attempts(), 0);
+        link.set(Profile::Clean).unwrap();
+        drop(window);
+        tunnel_released(&local, &name);
+        let warm = if switched { WARM } else { "" };
+        assert!(
+            far_direct(&format!("cat {record}")) == format!("{warm}{LINE}\n\n"),
+            "remote input differed"
+        );
+        trace.report(switched, setting);
+        screen
+    }
+
     /// Type the same keys on a slow link with `predictive_echo` on and off. With it, each key after
     /// the first echoed one is drawn before any answer. Nothing is ever drawn of a password.
     ///
@@ -2020,12 +2158,7 @@ exec sleep 100000
                 format!("remote_transport {transport:?}\n    predictive_echo {setting}");
             let mut window = configured_window(local, name, &settings, deadline);
             pump(&mut window, "the prompt", left(), |w| w.shows("> "));
-            let (tunnels, forwards) = match transport {
-                "quic" => (1, 0),
-                _ => (0, 1),
-            };
-            assert_eq!(helpers(local).len(), tunnels, "tunnels over {transport}");
-            assert_eq!(local.forwards().len(), forwards, "forwards over {transport}");
+            let forwards = verify_transport(local, transport);
 
             let mut times = Vec::new();
             for end in 1..=LINE.len() {
