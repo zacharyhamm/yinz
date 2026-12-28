@@ -2302,20 +2302,30 @@ fn attaching_after_the_child_exited_reports_the_exit() {
     host.join();
 }
 
-/// The releasing server and the attaching one are different processes with
-/// nothing ordering them. What makes the hand-off deterministic is that
-/// `event_loop` polls the control channel before the listener, so a `Release`
-/// already on the wire is always processed before a pending accept.
-///
-/// This drives that directly: both are queued before the supervisor gets a chance
-/// to run, and the attach must still win.
+#[test]
+fn a_release_between_poll_samples_precedes_the_pending_accept() {
+    let (mut owner, control) = UnixStream::pair().unwrap();
+    let mut ready = vec![PollSource::Wake, PollSource::Listener];
+    recheck_control_before_accept(&mut ready, &control).unwrap();
+    assert_eq!(ready, [PollSource::Wake, PollSource::Listener]);
+
+    // Reproduce a listener-only readiness report with Release already on the wire.
+    write_msg(&mut owner, &ServerToHostMsg::Release).unwrap();
+    recheck_control_before_accept(&mut ready, &control).unwrap();
+    assert_eq!(
+        ready,
+        [PollSource::Control, PollSource::Wake, PollSource::Listener]
+    );
+}
+
+/// A release sent before the next server connects must win regardless of
+/// when the supervisor wakes up.
 #[test]
 fn a_release_racing_an_attach_is_ordered_by_the_poll_loop() {
     let (mut host, _host_id, control_socket) = TestHost::start();
     let control_socket = control_socket.expect("the supervisor should have bound a socket");
     let (child_pid, master) = host.spawn(sh("sleep 60"));
 
-    // Both land in kernel buffers with the supervisor still blocked in `poll`.
     host.send(&ServerToHostMsg::Release);
     let (reply, attached_master) = attach_over_socket(
         &control_socket,

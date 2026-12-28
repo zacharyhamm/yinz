@@ -715,7 +715,7 @@ fn event_loop(
             Err(e) => return Err(e).context("pty-host poll failed"),
         }
 
-        let ready: Vec<PollSource> = sources
+        let mut ready: Vec<PollSource> = sources
             .iter()
             .zip(poll_fds.iter())
             .filter(|(_, pfd)| {
@@ -727,6 +727,9 @@ fn event_loop(
             })
             .map(|(source, _)| *source)
             .collect();
+        if let Some(control) = &attached_control {
+            recheck_control_before_accept(&mut ready, control)?;
+        }
 
         // Whoever is connecting gets served first and may be about to attach. Anything else that
         // is ready does not count: a pane that never stops printing must expire as well.
@@ -863,6 +866,28 @@ enum PollSource {
     Wake,
     Listener,
     Master,
+}
+
+/// Poll can sample the control socket before a Release and the listener after
+/// the subsequent connect. Check again once the connection is known to be queued.
+fn recheck_control_before_accept(ready: &mut Vec<PollSource>, control: &UnixStream) -> Result<()> {
+    if !ready.contains(&PollSource::Listener) || ready.contains(&PollSource::Control) {
+        return Ok(());
+    }
+    let mut fds = [PollFd::new(control.as_fd(), PollFlags::POLLIN)];
+    loop {
+        match poll(&mut fds, PollTimeout::ZERO) {
+            Err(Errno::EINTR) => continue,
+            Err(e) => return Err(e).context("rechecking pty-host control before accept"),
+            Ok(0) => return Ok(()),
+            Ok(_) => {
+                let index =
+                    ready.partition_point(|source| matches!(source, PollSource::Question(_)));
+                ready.insert(index, PollSource::Control);
+                return Ok(());
+            },
+        }
+    }
 }
 
 /// What a message on the control channel asked us to do.
