@@ -11,9 +11,22 @@ import { staticUrl } from './fakes.mjs';
 
 const {
   compareCursor, rangeOverlaps, rangeContains, mergeEvents, displayItems, sortEvents,
-  TimelineCache, TimelineStore, ToolsReader, toolRecords, clockText, dayStart, dayLabel, timelineRows,
+  TimelineCache, TimelineStore, ToolsReader, toolRecords, clockText, dayStart, dayLabel, timelineContext, timelineRows,
 } = await import(staticUrl('timeline.js'));
 const { requestUrl } = await import(staticUrl('api.js'));
+
+test('timeline title uses the live checkout and settings or the recorded run alone', () => {
+  const header = { location: 'dev · /src/.worktrees/review/', branch: 'topic', model: 'old', effort: 'low' };
+  assert.deepEqual(timelineContext(null, header), [
+    ['Worktree', 'review'], ['Branch', 'topic'], ['Model', 'old'], ['Effort', 'low'],
+  ]);
+  const live = { directory: '/repo/current', branch: 'current', model: ' new ', effort: 'high' };
+  assert.deepEqual(timelineContext(live, header), [
+    ['Worktree', 'current'], ['Model', 'new'], ['Effort', 'high'],
+  ]);
+  assert.deepEqual(timelineContext({ project: 'yinz', model: ' ' }, null), [['Project', 'yinz']]);
+  assert.deepEqual(timelineContext(null, { location: 'dev · Directory unavailable', branch: 'no branch' }), []);
+});
 
 const c = (revision, created_at_ms = null) => ({ created_at_ms, revision });
 const prose = (revision, created_at_ms = null, kind = 'message') => ({

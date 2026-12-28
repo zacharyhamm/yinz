@@ -24,6 +24,26 @@
 
 import { sameTarget } from './submission.js';
 
+// Archived headers carry the directory in "session · cwd". A live row also
+// supplies it separately, including before the first run has been recorded.
+export function timelineContext(live, header) {
+  const clean = (value) => typeof value === 'string' ? value.trim() : '';
+  const location = clean(header?.location);
+  const directory = clean(live?.directory) || location.replace(/^.*? · /, '');
+  const leaf = directory.split('/').filter(Boolean).at(-1);
+  const project = clean(live?.project) || clean(header?.project);
+  const branch = clean(live?.branch) || clean(header?.branch);
+  const worktree = directory.includes('/') ? leaf || '/' : '';
+  const settings = live ?? header;
+  return [
+    ['Worktree', worktree],
+    ['Project', !worktree && project !== 'no project' && project],
+    ['Branch', branch !== 'no branch' && branch !== worktree && branch],
+    ['Model', clean(settings?.model)],
+    ['Effort', clean(settings?.effort)],
+  ].filter(([, value]) => value);
+}
+
 export const TOOL_KINDS = new Set(['tool_call', 'tool_result']);
 export const TOOLS_PAGE_REVISIONS = 30;
 const NO_RECORDED_HISTORY = 'No recorded history';

@@ -39,7 +39,10 @@ other groups** to look outside the current group.
 
 ## Read a run and respond
 
-Open an agent's card and choose a view.
+Open an agent's card and choose a view. The title shows the worktree,
+branch, model and effort when available. The worktree label uses the last
+part of the working directory. If the branch has the same name, it appears
+only once.
 
 | View | What you can do |
 | --- | --- |

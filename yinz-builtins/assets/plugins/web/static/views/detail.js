@@ -10,7 +10,7 @@
 import {
   clientTimezone, describeError, freshnessText,
 } from '../api.js';
-import { ToolsReader, dayStart, timelineRows, toolRecords } from '../timeline.js';
+import { ToolsReader, dayStart, timelineContext, timelineRows, toolRecords } from '../timeline.js';
 import { Component, h } from '../vendor/preact.module.js';
 import { awaitingPrompt, sameTarget, STEERED_TEXT, targetOf, validTarget } from '../submission.js';
 import {
@@ -1949,11 +1949,13 @@ export function DetailView({ env, route, implicit, listed, showBack, wide = fals
   const name = shown && shown.title ? String(shown.title) : store && store.meta.header && store.meta.header.name ? String(store.meta.header.name)
     : scoped ? 'Peer agent' : route.id;
   const title = paneTitle(shown, name);
+  const context = timelineContext(shown, meta.header);
+  const fullTitle = [title, ...context.map(([, value]) => value)].join(' · ');
   useEffect(() => {
     // The desktop window keeps its attention count while an agent is open.
     const count = tier === 'desktop' && waiting > 0 ? `(${waiting}) ` : '';
-    if (!implicit) document.title = `${count}${title} · ${env.config.title}`;
-  }, [title, implicit, tier, waiting]);
+    if (!implicit) document.title = `${count}${fullTitle} · ${env.config.title}`;
+  }, [fullTitle, implicit, tier, waiting]);
 
   // Return through history when the entry behind this one is the app's; otherwise
   // replace this entry with the list rather than adding one.
@@ -2187,9 +2189,14 @@ export function DetailView({ env, route, implicit, listed, showBack, wide = fals
         ${(showBack || sectionReturn) && html`<button type="button" class="icon-button" id="detail-back"
           aria-label=${sectionReturn ? `Back to ${sectionReturn.label}` : 'Back'} title=${sectionReturn ? `Back to ${sectionReturn.label}` : null} onClick=${back}>‹</button>`}
         <div class="header-main">
-          <h1 class="header-title" title=${title}>${title}</h1>
+          <h1 class="header-title" title=${fullTitle} aria-describedby=${context.length ? 'run-context' : null}>${title}</h1>
           ${shown ? html`<${StateBadge} row=${shown} />` : null}
         </div>
+        ${context.length ? html`<div class="run-context" id="run-context">
+          ${context.map(([label, value]) => html`<span key=${label} class=${`run-${label.toLowerCase()}`} title=${`${label}: ${value}`}>
+            <span class="visually-hidden">${label}: </span>${value}
+          </span>`)}
+        </div>` : null}
         ${inspector ? html`<${InspectorToggle} open=${inspector.open} disabled=${tasksBusy} onToggle=${toggleInspector} />
           ${columnOpen ? html`<${InspectorSkip} />` : null}`
         : html`<button type="button" class="icon-button" id="detail-information-toggle"

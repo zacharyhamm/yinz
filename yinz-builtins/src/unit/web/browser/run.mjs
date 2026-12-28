@@ -2315,10 +2315,17 @@ async function detailFallbacks(open) {
     await detailContrast(page, `state ${state}`);
   }
   fx.header = 'short';
-  fx.live = { title: '', model: 'gpt-5', effort: 'high', state: 'paused', host: 'remote host', current_session: false, session: 'peer', focused: true };
+  const checkout = 'review-'.repeat(20);
+  fx.live = { title: '', directory: '/src/' + checkout, model: 'gpt-5', effort: 'high', state: 'paused', host: 'remote host', current_session: false, session: 'peer', focused: true };
   await fixturePoll(page, fx);
   check((await textOf(page, '.detail-summary .state-text')) === 'paused', 'unknown state lost label');
   check((await textOf(page, '.detail-summary .header-title')) === `[7] ${headerFields(fx, 'run-7').name}`, 'header name fallback lost');
+  await textUntil(page, '#run-context .run-worktree', 'Worktree: ' + checkout, 'live checkout in title');
+  await textUntil(page, '#run-context .run-model', 'gpt-5', 'live model in title');
+  await textUntil(page, '#run-context .run-effort', 'high', 'live effort in title');
+  check(await page.locator('#run-context .run-model, #run-context .run-effort').evaluateAll(
+    (fields) => fields.every((field) => field.scrollWidth <= field.clientWidth)), 'long checkout clipped the settings');
+  check((await page.title()).includes(checkout + ' · main · gpt-5 · high'), 'browser title omits run context');
   check((await page.title()).startsWith(`[7] ${headerFields(fx, 'run-7').name} · `), 'browser title omits the pane number');
   // The palette's identity line: provider, state, host and pane ID.
   await textUntil(page, '#detail-header-html .agent-header-identity', '@remote host', 'identity host');

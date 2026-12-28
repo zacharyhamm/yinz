@@ -34,6 +34,9 @@
   --danger-bg: #321c1c;
   --ok: var(--accent);
   --focus: #00ffff;
+  --mint: #70e3bf;
+  --lavender: #c4b5fd;
+  --peach: #ffb58a;
   --prompt-bg: #182117;
   --tap: 44px;
   --font: "Terminess Nerd Font Mono", monospace;
@@ -257,6 +260,7 @@ button:disabled, .button:disabled { opacity: 0.5; cursor: not-allowed; }
   color: var(--text); font-size: 14px; line-height: 1.4; overflow-wrap: anywhere;
   display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; line-clamp: 3; overflow: hidden;
 }
+.list-main .agent-meta { color: var(--lavender); }
 .list-main .agent-meta:empty, .list-main .agent-reply:empty, .list-main .badges:empty { display: none; }
 /* The default hook marks labels that repeat the card's state badge. */
 .card-waiting .agent-status[data-redundant-state="waiting"],
@@ -334,16 +338,30 @@ button:disabled, .button:disabled { opacity: 0.5; cursor: not-allowed; }
 .detail-header {
   /* Two touch rows, header and tab padding, and the bottom border, plus the
      action toolbar's measured height at 720 px and wider (detail.js). */
-  --header-min: calc(2 * var(--tap) + 7px + var(--top-chrome) + var(--action-bar-height, 0px));
+  --header-min: calc(2 * var(--tap) + var(--context-height, 0px) + 7px + var(--top-chrome) + var(--action-bar-height, 0px));
   flex: 0 1 auto; min-height: var(--header-min);
   display: flex; flex-direction: column;
 }
 .detail-summary { flex: none; position: relative; }
+.run-context {
+  min-width: 0; max-width: 58%; display: grid; gap: 1ch;
+  grid-auto-flow: column; grid-auto-columns: minmax(0, auto); justify-content: start;
+  font-size: 14px; line-height: 20px;
+}
+.run-context > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.run-context > span + span::before { content: "· "; color: var(--muted); }
+.run-context :is(.run-worktree, .run-project), .agent-header-project dd { color: var(--mint); }
+.run-branch { color: var(--busy); }
+.run-model, .agent-header-model dd { color: var(--lavender); }
+.run-effort, .agent-header-effort dd { color: var(--peach); }
 .detail-summary .header-title { font-size: 18px; line-height: 20px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .detail-summary .state-badge { max-width: 55%; padding: 2px 5px; overflow-wrap: anywhere; }
 #detail-information-toggle, #inspector-toggle { flex: none; }
 /* On phones the state sits under the title, so the agent's name gets the whole width. */
 @media (max-width: 719.98px) {
+  .detail-header:has(.run-context) { --context-height: 20px; }
+  .detail-summary { flex-wrap: wrap; row-gap: 0; }
+  .run-context { order: 1; flex-basis: 100%; max-width: 100%; }
   .detail-summary .header-main { flex-direction: column; align-items: flex-start; justify-content: center; gap: 0; }
   .detail-summary .header-title { flex: none; max-width: 100%; font-size: 16px; }
   .detail-summary .state-badge { max-width: 100%; padding: 0; border: 0; background: none; }
@@ -474,14 +492,19 @@ button:disabled, .button:disabled { opacity: 0.5; cursor: not-allowed; }
 .event {
   max-width: 92%; padding: 8px 12px;
   background: var(--surface); border: 1px solid var(--border); overflow-wrap: anywhere;
+  border-inline-start: 3px solid var(--event-color, var(--border));
 }
-.event.kind-prompt { align-self: flex-end; background: var(--prompt-bg); }
-.event.kind-question { border-color: var(--waiting); }
+.event.kind-prompt { --event-color: var(--accent); align-self: flex-end; background: var(--prompt-bg); }
+.event.kind-question { --event-color: var(--waiting); border-color: var(--waiting); }
+.event.kind-message { --event-color: var(--busy); }
+.event:is(.kind-plan, .kind-step) { --event-color: var(--lavender); }
+.event:is(.kind-result, .kind-summary) { --event-color: var(--mint); }
+.event:is(.kind-tool_call, .kind-tool_result) { --event-color: var(--peach); }
 /* Not in the agent's record yet. */
 .event.outgoing { border-style: dashed; }
 .outgoing-text { white-space: pre-wrap; }
 .event-meta { font-size: 12px; color: var(--muted); margin-bottom: 2px; }
-.event-kind { font-weight: 600; }
+.event-kind { color: var(--event-color, var(--muted)); font-weight: 600; }
 .event-body { min-width: 0; }
 .event-body > :first-child { margin-top: 0; }
 .event-body > :last-child { margin-bottom: 0; }
@@ -510,7 +533,7 @@ button:disabled, .button:disabled { opacity: 0.5; cursor: not-allowed; }
 .tools-item { align-self: flex-start; }
 .tools-group {
   display: inline-flex; align-items: center; gap: 8px; min-height: var(--tap); padding: 4px 14px;
-  border: 1px dashed var(--border); background: transparent; color: var(--muted); font: inherit;
+  border: 1px dashed var(--border); background: transparent; color: var(--peach); font: inherit;
 }
 .event-time { font-size: 12px; color: var(--muted); }
 .new-messages {
