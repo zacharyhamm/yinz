@@ -4818,10 +4818,17 @@ impl App {
         )
         .with_contrast(self.retained.contrast())
         .with_selection(selection.as_ref());
-        let (snapshot, draw_cursor) = context.cursor_trail_state();
+        let (mut snapshot, draw_cursor) = context.cursor_trail_state();
         let grid = cursor.grid;
+        // Use the effective cursor (including preedit) and the pane's paint clip.
+        if snapshot.visible
+            && let Some(area) = &cursor.pane_area
+            && !area.covers.is_empty()
+        {
+            snapshot.visible = snapshot.visible_in_pane(grid, area, self.cache.metrics());
+        }
         self.cursor_trail.observe_in_grid(snapshot, grid, true, now);
-        draw_cursor
+        draw_cursor && snapshot.visible
     }
 
     fn sample_cursor_trail(&mut self, now: Instant, preedit: Option<&Preedit>) -> bool {

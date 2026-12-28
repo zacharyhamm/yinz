@@ -172,6 +172,18 @@ impl Fixture {
         self.geometry.panes[PANE].cols -= cols;
     }
 
+    fn cover_first_row(&mut self) {
+        self.geometry.panes.push(PaneRect {
+            x: 11,
+            y: 1,
+            cols: 8,
+            rows: 1,
+            flags: PANE_POPUP,
+            ..Default::default()
+        });
+        self.grids.panes.push(PaneGrid::default());
+    }
+
     /// Start a sweep to the left edge and return its start time.
     fn start_cursor_trail(&mut self) -> Instant {
         self.app.connection_geometry.received_frame = true;
@@ -383,6 +395,69 @@ fn cursor_trail_keeps_the_frame_anchor_when_a_popup_has_no_token() {
     fixture.frame_with_cursor(CursorState { x: 5, ..cursor });
     assert!(fixture.app.cursor_grid().unwrap().grid.pane.is_none());
     assert!(fixture.app.sample_cursor_trail(now, None));
+}
+
+#[test]
+fn cursor_trail_ignores_jumps_under_a_popup_and_resumes_after_uncover() {
+    let mut fixture = Fixture::new();
+    fixture.app.connection_geometry.received_frame = true;
+    fixture.app.focused = true;
+    fixture.app.prepare_pane_glyphs();
+    let now = Instant::now();
+    fixture.cover_first_row();
+    fixture.frame();
+    assert!(!fixture.app.sample_cursor_trail(now, None));
+    fixture.grids.panes[PANE].cursor.as_mut().unwrap().x = 0;
+    fixture.frame();
+    assert!(!fixture.app.sample_cursor_trail(now, None));
+    assert!(fixture.app.trail_mesh.is_empty());
+
+    fixture.geometry.panes.pop();
+    fixture.grids.panes.pop();
+    fixture.frame();
+    assert!(!fixture.app.sample_cursor_trail(now, None));
+
+    // Brief coverage hides an existing sweep without discarding its anchor.
+    fixture.fill(0);
+    fixture.frame();
+    assert!(fixture.app.sample_cursor_trail(now, None));
+    fixture.cover_first_row();
+    fixture.frame();
+    assert!(!fixture.app.sample_cursor_trail(now, None));
+    assert!(fixture.app.trail_mesh.is_empty());
+    fixture.geometry.panes.pop();
+    fixture.grids.panes.pop();
+    fixture.frame();
+    assert!(fixture
+        .app
+        .sample_cursor_trail(now + TRAIL_DURATION / 2, None));
+}
+
+#[test]
+fn cursor_trail_tracks_a_partially_covered_enlarged_cursor() {
+    let mut fixture = Fixture::scaled(150);
+    fixture.cover_first_row();
+    fixture.frame();
+    fixture.start_cursor_trail();
+}
+
+#[test]
+fn cursor_trail_bridges_a_hidden_scaled_cursor_with_only_the_frame_grid() {
+    let mut fixture = Fixture::new();
+    let now = fixture.start_cursor_trail();
+    fixture.grids.panes[PANE].cursor = None;
+    // The hidden frame position can still fall inside the scaled pane.
+    fixture.frame_with_cursor(CursorState {
+        x: 12,
+        y: 2,
+        ..Default::default()
+    });
+    assert!(!fixture.app.sample_cursor_trail(now, None));
+    fixture.fill(0);
+    fixture.frame();
+    assert!(fixture
+        .app
+        .sample_cursor_trail(now + TRAIL_DURATION / 2, None));
 }
 
 #[test]
@@ -788,15 +863,7 @@ fn compact_pane_layer_covers_the_content_below_its_header() {
         fixture.geometry.panes.truncate(2);
         fixture.grids.panes.truncate(2);
         if popup {
-            fixture.geometry.panes.push(PaneRect {
-                x: 11,
-                y: 1,
-                cols: 8,
-                rows: 1,
-                flags: PANE_POPUP,
-                ..Default::default()
-            });
-            fixture.grids.panes.push(PaneGrid::default());
+            fixture.cover_first_row();
         }
         fixture.frame();
         let areas =

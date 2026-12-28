@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use crate::emulation::color::Srgb;
 use crate::emulation::screen_buffer::{CursorShape, TermSize};
-use crate::render::scene::CellRect;
+use crate::render::scene::{CellRect, HeldOut};
 use crate::text::font::CellMetrics;
 
 /// Minimum Chebyshev cell distance required to trigger a cursor trail.
@@ -60,6 +60,23 @@ pub struct CursorSnapshot {
     pub visible: bool,
     pub shape: CursorShape,
     pub color: Srgb,
+}
+
+impl CursorSnapshot {
+    pub(crate) fn visible_in_pane(
+        self,
+        grid: TrailGrid,
+        pane: &HeldOut,
+        normal: CellMetrics,
+    ) -> bool {
+        let rect = PixelBox::from_cursor(self.row, self.col, self.shape, grid);
+        pane.regions(normal).iter().any(|region| {
+            rect.left < region.right as f32
+                && rect.right > region.left as f32
+                && rect.top < region.bottom as f32
+                && rect.bottom > region.top as f32
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -269,6 +286,13 @@ impl CursorTrail {
             return;
         }
 
+        // A resize invalidates the anchor. Switching panes keeps it in frame pixels.
+        if let Some(prev) = self.anchor
+            && grid.invalidates(prev.grid)
+        {
+            self.reset();
+        }
+
         if !snapshot.visible || snapshot.row >= grid.size.rows || snapshot.col >= grid.size.cols {
             let since = *self.hidden_since.get_or_insert(now);
             if now.saturating_duration_since(since) >= HIDE_GRACE {
@@ -283,12 +307,6 @@ impl CursorTrail {
             self.reset();
         }
 
-        // A resize invalidates the anchor. Switching panes keeps it in frame pixels.
-        if let Some(prev) = self.anchor
-            && grid.invalidates(prev.grid)
-        {
-            self.reset();
-        }
         let rect = PixelBox::from_cursor(snapshot.row, snapshot.col, snapshot.shape, grid);
         if let Some(prev) = self.anchor {
             let jump = if prev.grid.surface == grid.surface {

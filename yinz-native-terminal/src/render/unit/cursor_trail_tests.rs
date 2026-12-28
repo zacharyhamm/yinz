@@ -291,6 +291,41 @@ fn mid_flight_redirect_and_single_cell_tracking_update_smoothly() {
 }
 
 #[test]
+fn hidden_resize_clears_the_anchor_and_any_active_sweep_before_restore() {
+    let start = Instant::now();
+    let grid = TermSize { cols: 80, ..GRID };
+    let resized = TermSize { cols: 90, ..grid };
+    let cursor = snapshot(0, 1, CursorShape::Block);
+    for active in [false, true] {
+        let mut trail = CursorTrail::default();
+        if active {
+            trail.observe(snapshot(0, 8, cursor.shape), grid, metrics(), true, start);
+        }
+        trail.observe(cursor, grid, metrics(), true, start);
+        assert_eq!(trail.is_active(), active);
+        trail.observe(
+            CursorSnapshot {
+                visible: false,
+                ..cursor
+            },
+            resized,
+            metrics(),
+            true,
+            start + Duration::from_millis(20),
+        );
+        assert!(!trail.is_active());
+        trail.observe(
+            snapshot(0, 20, cursor.shape),
+            grid,
+            metrics(),
+            true,
+            start + Duration::from_millis(50),
+        );
+        assert!(!trail.is_active());
+    }
+}
+
+#[test]
 fn brief_hide_bridges_redraw_but_long_hide_resize_metrics_and_disable_reset() {
     let start = Instant::now();
     let mut trail = CursorTrail::default();

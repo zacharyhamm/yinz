@@ -15,6 +15,7 @@ pub(super) struct CursorGrid<'a> {
     pub cache: &'a GlyphCache,
     pub selection: Option<&'a LocalSelection>,
     pub grid: TrailGrid,
+    pub pane_area: Option<HeldOut>,
 }
 
 #[derive(Default)]
@@ -734,6 +735,10 @@ impl App {
             .iter()
             .zip(&grids.panes)
             .rfind(|(pane, _)| CellRect::outer_of(pane).contains(row, col))?;
+        // A hidden frame cursor over a scaled pane does not mean it returned to normal.
+        if !self.state.cursor_is_visible() && grid.has_grid() {
+            return None;
+        }
         // The topmost pane may be a popup, which has no stable token.
         (grid.token != 0).then(|| TrailPane {
             token: grid.token,
@@ -747,6 +752,7 @@ impl App {
                 state: &self.state,
                 cache: &self.cache,
                 selection: Some(&self.selection),
+                pane_area: None,
                 grid: TrailGrid {
                     pane: self.frame_cursor_pane(),
                     surface: None,
@@ -778,6 +784,7 @@ impl App {
                 size: surface.state().size(),
                 metrics: cache.metrics(),
             },
+            pane_area: Some(held),
         })
     }
 
