@@ -981,6 +981,7 @@ pub(super) fn dispatch(
             client_id,
         } => {
             let opened = tabs::open_initial_tabs(
+                state,
                 screen,
                 origin,
                 cwd,
@@ -1024,6 +1025,7 @@ pub(super) fn dispatch(
                 should_change_focus_to_new_tab,
                 client_id,
                 completion_tx,
+                &mut state.pending.tab_switches,
             )?;
         },
         ScreenInstruction::ApplyLayout(request) => {
@@ -1072,6 +1074,7 @@ pub(super) fn dispatch(
             client_id,
             completion_tx,
         ) => tabs::go_to_tab_name(
+            state,
             screen,
             tab_name,
             default_shell,

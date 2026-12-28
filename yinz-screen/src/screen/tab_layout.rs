@@ -235,14 +235,24 @@ impl Screen {
     fn finish_layout_navigation(
         &mut self,
         pending: &mut PendingEvents,
-        focus: Option<(TabId, ClientId)>,
+        mut focus: Option<(TabId, ClientId)>,
     ) -> Result<()> {
-        if self.has_pending_tabs() {
+        let delayed = self.has_pending_tabs();
+        // A tab opened during a wait belongs between the requests accepted before
+        // and after it, regardless of which layout finishes first.
+        if let Some((tab, client)) = focus
+            && pending
+                .tab_switches
+                .confirm_layout_focus(tab, client, delayed)
+        {
+            focus = None;
+        }
+        if delayed {
             pending.layout_focus.extend(focus);
             return Ok(());
         }
 
-        // Finish automatic focus in landing order before replaying explicit focus and moves.
+        // Finish earlier layout focus before replaying the ordered requests.
         // A requester can depart while other tabs load, so recheck its attachment on replay.
         let mut result = Ok(());
         for (tab, client) in pending.layout_focus.drain(..) {

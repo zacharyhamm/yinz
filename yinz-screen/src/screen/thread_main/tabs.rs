@@ -29,6 +29,7 @@ pub(super) fn close_tab(
 }
 
 pub(super) fn open_initial_tabs(
+    state: &mut EventLoopState,
     screen: &mut Screen,
     origin: InitialTabOrigin,
     cwd: Option<PathBuf>,
@@ -107,6 +108,7 @@ pub(super) fn open_initial_tabs(
             yinz_types::internal_ids::TabPosition::new(index) == focused,
             client_id,
             tab.completion,
+            &mut state.pending.tab_switches,
         )?;
     }
     Ok(())
@@ -165,6 +167,7 @@ pub(super) fn go_to_tab(
 }
 
 pub(super) fn go_to_tab_name(
+    state: &mut EventLoopState,
     screen: &mut Screen,
     tab_name: String,
     default_shell: Option<TerminalAction>,
@@ -178,6 +181,7 @@ pub(super) fn go_to_tab_name(
         create,
         client_id,
         completion_tx,
+        &mut state.pending.tab_switches,
     )?;
     Ok(())
 }

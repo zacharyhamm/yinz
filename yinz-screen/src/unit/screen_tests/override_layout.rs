@@ -1698,6 +1698,7 @@ fn rejected_override_preserves_another_opening_tabs_reservation() {
             false,
             ClientId::new(1),
             None,
+            &mut Default::default(),
         )
         .unwrap();
     let reserved_bytes = screen.core.tabs[&pending].pending_metadata_bytes();

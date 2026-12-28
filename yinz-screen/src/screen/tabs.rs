@@ -1,4 +1,6 @@
-use super::pending_events::{replay_pending_pane_event, DeferredNavigation, PendingEvents};
+use super::pending_events::{
+    replay_pending_pane_event, DeferredNavigation, DeferredTabSwitches, PendingEvents,
+};
 use yinz_bus::screen::{ScreenInstruction, TabTarget};
 use yinz_runtime::errors::prelude::*;
 use yinz_types::internal_ids::TabId;
@@ -122,6 +124,7 @@ impl Screen {
         create: bool,
         client_id: Option<ClientId>,
         mut completion_tx: Option<NotificationEnd>,
+        tab_switches: &mut DeferredTabSwitches,
     ) -> Result<()> {
         let existing = self
             .core
@@ -174,6 +177,7 @@ impl Screen {
             client_id.is_some(),
             client,
             completion_tx,
+            tab_switches,
         )
     }
 
@@ -193,6 +197,7 @@ impl Screen {
         should_change_focus_to_new_tab: bool,
         client_id: ClientId,
         mut completion_tx: Option<NotificationEnd>,
+        tab_switches: &mut DeferredTabSwitches,
     ) -> Result<()> {
         let aliases = &self.core.plugin_aliases;
         let default = &self.core.default_layout;
@@ -271,6 +276,9 @@ impl Screen {
                 client_id,
                 completion_tx,
             ))?;
+        if should_change_focus_to_new_tab {
+            tab_switches.reserve_layout_focus(tab_index);
+        }
         Ok(())
     }
 
@@ -1579,12 +1587,18 @@ impl Screen {
         let mut result = Ok(());
         for event in pending.tab_switches.take() {
             match event {
-                DeferredNavigation::Switch(tab_id, client_id) => {
+                DeferredNavigation::LayoutFocus(_, None) => {},
+                DeferredNavigation::LayoutFocus(tab_id, Some(client_id))
+                | DeferredNavigation::Switch(tab_id, client_id) => {
                     if self.core.bus.senders.session.owns_attachment(client_id)
                         && let Some(position) = self.get_tab_position_by_id(tab_id)
                     {
                         // Continue replay so each waiter receives its completion.
-                        result = result.and(self.navigate_to_tab(position, None, true, client_id));
+                        result = result.and(if matches!(event, DeferredNavigation::Switch(..)) {
+                            self.navigate_to_tab(position, None, true, client_id)
+                        } else {
+                            self.switch_active_tab(position, None, true, client_id)
+                        });
                     }
                 },
                 DeferredNavigation::Instruction(event) => {

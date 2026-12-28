@@ -1449,6 +1449,122 @@ fn layout_metadata_lists_tabs_in_position_order() {
 }
 
 #[test]
+fn deferred_numbered_switch_and_new_tab_follow_request_order() {
+    use super::paneless_plugins::{Harness, CLIENT};
+    use crate::screen::thread_main::{process_instruction, EventLoopState};
+
+    let open = |focus| {
+        ScreenInstruction::NewTab(Box::new(NewTabRequest {
+            cwd: None,
+            default_shell: None,
+            layout: Some(TiledPaneLayout::default()),
+            floating_panes_layout: vec![],
+            tab_name: None,
+            swap_layouts: (None, None),
+            initial_panes: None,
+            block_on_first_terminal: false,
+            should_change_focus_to_new_tab: focus,
+            client_id: CLIENT,
+            completion_tx: None,
+        }))
+    };
+    let land = |index: usize, focus| {
+        ScreenInstruction::ApplyLayout(Box::new(ApplyLayoutRequest {
+            layout: TiledPaneLayout::default(),
+            floating_panes_layout: vec![],
+            new_pane_pids: vec![(TerminalId::new(index as u32 + 1), None)],
+            new_floating_pane_pids: vec![],
+            adopted_terminals: vec![],
+            new_plugin_ids: HashMap::new(),
+            tab_id: TabId::new(index),
+            should_change_focus_to_new_tab: focus,
+            client_id: CLIENT,
+            completion_tx: None,
+            blocking_terminal: None,
+        }))
+    };
+    let switch = || ScreenInstruction::GoToTab {
+        tab: TabTarget::Number(TabNumber::new(1)),
+        client: Some(CLIENT),
+        completion: None,
+    };
+    let failed = ScreenInstruction::LayoutSpawnFailed(TabId::new(3), None);
+    let focus_second = ScreenInstruction::FocusPaneWithId(
+        PaneId::Terminal(TerminalId::new(2)),
+        false,
+        false,
+        CLIENT,
+        None,
+    );
+    let background = || land(2, false);
+    let foreground = || land(3, true);
+    for (case, requests, layouts, expected) in [
+        (
+            "foreground",
+            vec![switch(), open(true)],
+            [background(), foreground()],
+            3,
+        ),
+        (
+            "lands early",
+            vec![switch(), open(true)],
+            [foreground(), background()],
+            3,
+        ),
+        (
+            "switch last",
+            vec![open(true), switch()],
+            [background(), foreground()],
+            0,
+        ),
+        (
+            "focus last",
+            vec![switch(), open(true), focus_second],
+            [background(), foreground()],
+            1,
+        ),
+        (
+            "background",
+            vec![switch(), open(false)],
+            [background(), land(3, false)],
+            0,
+        ),
+        (
+            "failed",
+            vec![switch(), open(true)],
+            [background(), failed],
+            0,
+        ),
+    ] {
+        let mut harness = Harness::new();
+        let screen = &mut harness.screen;
+        new_tab(screen, 2, TabId::new(1));
+        let mut state = EventLoopState::default();
+        for instruction in [open(false)].into_iter().chain(requests) {
+            assert!(process_instruction(screen, &mut state, instruction)
+                .unwrap()
+                .is_continue());
+        }
+        assert_eq!(screen.core.active_tab_ids[&CLIENT], TabId::new(1), "{case}");
+        for instruction in layouts {
+            assert!(process_instruction(screen, &mut state, instruction)
+                .unwrap()
+                .is_continue());
+        }
+        assert_eq!(
+            screen.core.active_tab_ids[&CLIENT],
+            TabId::new(expected),
+            "{case}"
+        );
+        assert_eq!(
+            screen.get_active_pane_id(&CLIENT),
+            Some(PaneId::Terminal(TerminalId::new(expected as u32 + 1))),
+            "{case}"
+        );
+    }
+}
+
+#[test]
 fn deferred_pane_focus_survives_automatic_tab_focus() {
     use super::paneless_plugins::{answer, completion, Harness, CLIENT};
 

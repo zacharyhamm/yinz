@@ -100,6 +100,8 @@ fn replay_event(
 
 pub(super) enum DeferredNavigation {
     Switch(TabId, ClientId),
+    /// Reserve the request's place until a successful layout supplies the client.
+    LayoutFocus(TabId, Option<ClientId>),
     Instruction(Box<ScreenInstruction>),
 }
 
@@ -109,6 +111,36 @@ pub(super) enum DeferredNavigation {
 pub(super) struct DeferredTabSwitches(Vec<DeferredNavigation>);
 
 impl DeferredTabSwitches {
+    pub(super) fn reserve_layout_focus(&mut self, tab: TabId) {
+        // With no earlier navigation, the normal layout focus already runs first.
+        if !self.0.is_empty() {
+            self.0.push(DeferredNavigation::LayoutFocus(tab, None));
+        }
+    }
+
+    pub(super) fn confirm_layout_focus(
+        &mut self,
+        tab: TabId,
+        client: ClientId,
+        delayed: bool,
+    ) -> bool {
+        for event in &mut self.0 {
+            if let DeferredNavigation::LayoutFocus(id, None) = event
+                && *id == tab
+            {
+                // As for layouts without a reservation, delayed switches use normal
+                // navigation. The last layout only needs its automatic focus restored.
+                *event = if delayed {
+                    DeferredNavigation::Switch(tab, client)
+                } else {
+                    DeferredNavigation::LayoutFocus(tab, Some(client))
+                };
+                return true;
+            }
+        }
+        false
+    }
+
     pub(super) fn request(&mut self, tab: TabId, client: ClientId) {
         let mut i = self.0.len();
         while i > 0 {
@@ -131,7 +163,9 @@ impl DeferredTabSwitches {
 
     pub(super) fn retain_tabs(&mut self, keep: impl Fn(TabId) -> bool) {
         self.0.retain(|event| match event {
-            DeferredNavigation::Switch(tab, _) => keep(*tab),
+            DeferredNavigation::Switch(tab, _) | DeferredNavigation::LayoutFocus(tab, _) => {
+                keep(*tab)
+            },
             DeferredNavigation::Instruction(_) => true,
         });
     }
@@ -146,7 +180,7 @@ impl DeferredTabSwitches {
             .iter()
             .filter_map(|event| match event {
                 DeferredNavigation::Switch(tab, client) => Some((*tab, *client)),
-                DeferredNavigation::Instruction(_) => None,
+                DeferredNavigation::LayoutFocus(..) | DeferredNavigation::Instruction(_) => None,
             })
             .collect()
     }
