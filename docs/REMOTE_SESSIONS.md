@@ -324,7 +324,9 @@ after a link change. Keys 13–36 measure steady typing. Before the switch,
 both settings send eight extra letters on Clean, waiting for each echo.
 With prediction enabled the predictor must have eight quick samples
 (≤40 ms) before switching that same window. A busy host can invalidate
-this setup, so the probe allows up to three fresh windows to establish it.
+this setup. Each setting gets up to three fresh windows to verify QUIC
+and complete any warm-up. A missing tunnel or SSH fallback at the prompt
+discards that setup. Once measurement starts, transport failures fail the run.
 
 The probe records the first matching prefix in the next draw and the
 applied frame after each key and each window turn. A preview must precede

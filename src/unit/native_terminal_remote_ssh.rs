@@ -1993,19 +1993,23 @@ printf '\nDONE\n'
 exec sleep 100000
 "#;
 
-    fn verify_transport(local: &Local, transport: &str) -> usize {
+    fn verify_transport(local: &Local, transport: &str) -> Result<usize, &'static str> {
         let (tunnels, forwards) = match transport {
             "quic" => (1, 0),
             _ => (0, 1),
         };
-        assert_eq!(helpers(local).len(), tunnels, "tunnels over {transport}");
-        assert_eq!(
-            local.forwards().len(),
-            forwards,
-            "forwards over {transport}"
-        );
-
-        forwards
+        let actual_tunnels = helpers(local).len();
+        let actual_forwards = local.forwards().len();
+        if transport == "quic" && actual_tunnels == 0 {
+            return Err(if actual_forwards == 0 {
+                "no QUIC helper visible and no SSH forward recorded"
+            } else {
+                "SSH forwarding replaced QUIC"
+            });
+        }
+        assert_eq!(actual_tunnels, tunnels, "tunnels over {transport}");
+        assert_eq!(actual_forwards, forwards, "forwards over {transport}");
+        Ok(forwards)
     }
 
     #[test]
@@ -2016,9 +2020,20 @@ exec sleep 100000
         let script = far.upload("echo.sh", ECHO_THEN_SECRET);
         for switched in [false, true] {
             let screens = [true, false].map(|setting| {
-                (0..3)
-                    .find_map(|_| continuous_run(&far, &script, switched, setting))
-                    .expect("could not establish eight quick Clean samples")
+                let mut attempt = 1;
+                loop {
+                    match continuous_run(&far, &script, switched, setting) {
+                        Ok(screen) => break screen,
+                        Err(reason) if attempt < 3 => {
+                            println!("QUIC setup attempt {attempt} failed ({reason}), retrying");
+                            attempt += 1;
+                        },
+                        Err(reason) => panic!(
+                            "QUIC setup failed after {attempt} attempts \
+                             (switched={switched}, predictive_echo={setting}): {reason}"
+                        ),
+                    }
+                }
             });
             assert!(
                 screens[0] == screens[1],
@@ -2032,7 +2047,7 @@ exec sleep 100000
         script: &str,
         switched: bool,
         setting: bool,
-    ) -> Option<Vec<String>> {
+    ) -> Result<Vec<String>, &'static str> {
         const WARM: &str = "abcdefgh";
         const LINE: &str = "ijklmnopqrstuvwxyzabcdefghijklmnopqr";
         const CADENCE: Duration = Duration::from_millis(50);
@@ -2052,7 +2067,10 @@ exec sleep 100000
         window
             .pump_until("prompt", TIMEOUT, |w| w.shows("> "))
             .unwrap();
-        verify_transport(&local, "quic");
+        // A prompt can also arrive over SSH after a failed QUIC bootstrap.
+        // Discard only invalid setups, never retry a measured run.
+        assert_eq!(window.recovery_attempts(), 0);
+        verify_transport(&local, "quic")?;
         let mut prompt = String::from("> ");
         if switched {
             for key in WARM.chars() {
@@ -2065,8 +2083,7 @@ exec sleep 100000
             // A slow Clean sample invalidates the setup. Start a fresh window so
             // both settings still have exactly eight warm keys on the measured line.
             if setting && window.prediction_status().0 != WARM.len() {
-                println!("retrying Clean warm-up after a slow or missing sample");
-                return None;
+                return Err("slow or missing Clean echo sample");
             }
             link.set(Profile::Rtt150).unwrap();
         }
@@ -2109,7 +2126,7 @@ exec sleep 100000
             .pump_until("full echoed line", TIMEOUT, |w| observe(&mut trace, w))
             .unwrap();
         assert!(window.drawn_rows() == window.applied_rows());
-        verify_transport(&local, "quic");
+        verify_transport(&local, "quic").unwrap();
         window.enter().unwrap();
         window
             .pump_until("password prompt", TIMEOUT, |w| w.shows("Password: "))
@@ -2130,7 +2147,7 @@ exec sleep 100000
             "remote input differed"
         );
         trace.report(switched, setting);
-        Some(screen)
+        Ok(screen)
     }
 
     /// Type the same keys on a slow link with `predictive_echo` on and off. With it, each key after
@@ -2165,7 +2182,7 @@ exec sleep 100000
                 format!("remote_transport {transport:?}\n    predictive_echo {setting}");
             let mut window = configured_window(local, name, &settings, deadline);
             pump(&mut window, "the prompt", left(), |w| w.shows("> "));
-            let forwards = verify_transport(local, transport);
+            let forwards = verify_transport(local, transport).unwrap();
 
             let mut times = Vec::new();
             for end in 1..=LINE.len() {
