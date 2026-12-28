@@ -2761,6 +2761,28 @@ async function workbenchResizeGroupUpdates(open) {
     'the Agents group updates changed the explicit detail entry');
 }
 
+async function pendingPhoneTab(open, run, retarget = false) {
+  const { page, fx } = await open({ viewport: { width: 375, height: 720 } });
+  fx.retarget = retarget;
+  fx.rows = [row(fx, AGENT_ID, 'waiting', retarget ? {} : { run })];
+  await page.addInitScript((path) => { window.__yinzHoldResponse = path; }, run ? '/api/history' : '/api/agents');
+  await openApp(page, detailHash(run, 'term'));
+  await waitForHeldResponse(page);
+  await page.click('#tab-timeline');
+  await until('Timeline chosen while connecting', () => hashOf(page) === detailHash(run, 'timeline'));
+  await releaseResponse(page);
+  await until('agent confirmed', () => exists(page, '#composer-input'));
+  await page.click('#detail-back');
+  await page.click(`${cardSelector(AGENT_ID)} .agent-open-area`);
+  await until('reopened agent confirmed', () => exists(page, '#composer-input'));
+  if (retarget) {
+    await until('replacement uses its own waiting default', () => exists(page, '#tab-term[aria-selected="true"]'));
+    return;
+  }
+  check(hashOf(page) === detailHash(run, 'timeline') && await exists(page, '#tab-timeline[aria-selected="true"]'),
+    'returning to the agent lost the Timeline choice made while connecting');
+}
+
 async function desktopAgentTabs(open) {
   const { page, fx } = await open({ viewport: { width: 1440, height: 780 } });
   const first = row(fx, AGENT_ID, 'waiting');
@@ -15841,6 +15863,9 @@ async function main() {
   for (const width of [320, 390]) {
     for (const scheme of ['light', 'dark']) await scenario(`compact agent list ${width}px ${scheme}`, (open) => compactAgentList(open, width, scheme));
   }
+  await scenario('pending phone tab with history', (open) => pendingPhoneTab(open, 'run-7'));
+  await scenario('pending phone tab without a run', (open) => pendingPhoneTab(open, ''));
+  await scenario('pending phone tab discarded on replacement', (open) => pendingPhoneTab(open, 'run-7', true));
   await scenario('desktop split navigation remembers each agent tab', desktopAgentTabs);
   await scenario('desktop split navigation across 719px, 720px and 1440px', desktopSplitNavigation);
   await scenario('preview follows run changes from history and Agents', desktopPreviewRunChange);

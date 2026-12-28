@@ -1741,9 +1741,29 @@ export function DetailView({ env, route, implicit, listed, showBack, wide = fals
     setSheet({ type: 'file', run, path, line: citedLine(opener), entry, returnTo, opener, fromReader });
   }
 
+  // A fresh local link can accept a click before we know which conversation owns it.
+  // Keep that choice on this visit only, and discard it on a missing or changed run.
+  const pendingTab = useRef(null);
+  useLayoutEffect(() => {
+    const choice = pendingTab.current;
+    if (!choice || pending) return;
+    pendingTab.current = null;
+    if (actions && (!choice.run || choice.run === live.run)) {
+      env.rememberTab(agentTabKey(route.id, currentRef), choice.tab);
+    }
+  }, [pending]);
+
   function setTab(next) {
     // Keep the requested mode even when the current layout falls back from Split.
-    if (route.bind && next !== 'details') env.rememberTab(agentTabKey(route.id, shown?.ref), next);
+    if (route.bind && next !== 'details') {
+      const key = agentTabKey(route.id, shown?.ref);
+      if (pending && !scoped && key === route.id) {
+        pendingTab.current = { run: store?.run, tab: next };
+      } else {
+        pendingTab.current = null;
+        env.rememberTab(key, next);
+      }
+    }
     const navigate = implicit ? env.pushHash : env.replaceHash;
     const push = implicit ? { from: actionScope.current.entry, to: undefined } : null;
     tabPush.current = push;
