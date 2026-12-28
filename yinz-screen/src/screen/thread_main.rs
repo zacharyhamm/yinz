@@ -380,6 +380,10 @@ pub(super) fn process_instruction(
     // IDs can be reused after removal; discard stale focus before another tab is created.
     state
         .pending
+        .layout_focus
+        .retain(|(id, _)| screen.core.tabs.contains_key(id));
+    state
+        .pending
         .tab_switches
         .retain_tabs(|id| screen.core.tabs.contains_key(&id));
     Ok(std::ops::ControlFlow::Continue(()))

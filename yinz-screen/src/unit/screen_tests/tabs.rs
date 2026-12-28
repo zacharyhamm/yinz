@@ -1449,6 +1449,59 @@ fn layout_metadata_lists_tabs_in_position_order() {
 }
 
 #[test]
+fn deferred_pane_focus_survives_automatic_tab_focus() {
+    use super::paneless_plugins::{answer, completion, Harness, CLIENT};
+
+    let original = TabId::new(0);
+    let target = PaneId::Terminal(TerminalId::new(1));
+    for count in [1, 2] {
+        let mut harness = Harness::new();
+        let screen = &mut harness.screen;
+        let pending = &mut harness.pending;
+        for index in 1..=count {
+            screen
+                .new_tab(TabId::new(index), (vec![], vec![]), None, Some(CLIENT))
+                .unwrap();
+        }
+        let (done, mut reply) = completion();
+        screen
+            .focus_pane_by_request(target, false, false, CLIENT, Some(done), pending)
+            .unwrap();
+        for index in 1..=count {
+            assert!(matches!(
+                reply.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+            ));
+            screen
+                .land_layout(
+                    TiledPaneLayout::default(),
+                    vec![],
+                    vec![(TerminalId::new(index as u32 + 1), None)],
+                    vec![],
+                    vec![],
+                    HashMap::new(),
+                    TabId::new(index),
+                    index == 1,
+                    CLIENT,
+                    None,
+                    None,
+                    pending,
+                )
+                .unwrap();
+            if index < count {
+                assert_eq!(screen.core.active_tab_ids[&CLIENT], TabId::new(1));
+            }
+        }
+        assert_eq!(answer(reply).error_message, None);
+        assert_eq!(
+            screen.core.active_tab_ids[&CLIENT], original,
+            "{count} layouts"
+        );
+        assert_eq!(screen.get_active_pane_id(&CLIENT), Some(target));
+    }
+}
+
+#[test]
 fn a_tab_number_queued_while_a_tab_loads_keeps_its_position() {
     let mut mock_screen = MockScreen::new(Size { cols: 80, rows: 24 });
     let screen_thread = mock_screen.run(None, vec![]);

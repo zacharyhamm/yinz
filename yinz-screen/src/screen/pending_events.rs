@@ -160,6 +160,8 @@ impl DeferredTabSwitches {
 /// the `Screen` methods that queue or drain it.
 #[derive(Default)]
 pub(super) struct PendingEvents {
+    /// Automatic focus from layouts that landed while another tab was still loading.
+    pub(super) layout_focus: Vec<(TabId, ClientId)>,
     pub(super) tab_switches: DeferredTabSwitches,
     pub(super) waiting_for_tab: Vec<ScreenInstruction>,
     pub(super) waiting_for_client: Vec<ScreenInstruction>,

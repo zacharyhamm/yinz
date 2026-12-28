@@ -616,6 +616,44 @@ fn a_batched_drag_always_releases_the_reported_button_at_every_read_boundary() {
 }
 
 #[test]
+fn buttonless_motion_recovers_a_missed_drag_release() {
+    use crate::input_handler::from_termwiz;
+    use yinz_key_codec::vendored::termwiz::input::MouseButtons;
+    use yinz_types::mouse::MouseEvent;
+    use yinz_types::position::Position;
+
+    let bytes = b"\x1b[<16;61;6M\x1b[<48;62;6M\x1b[<35;62;6M\x1b[<35;68;6M";
+    let dragged = Position::new(5, 61);
+    let expected = [
+        MouseEvent::new_left_press_with_ctrl_event(Position::new(5, 60)),
+        MouseEvent::new_left_motion_with_ctrl_event(dragged),
+        MouseEvent::new_left_release_event(dragged),
+        MouseEvent::new_buttonless_motion(Position::new(5, 67)),
+    ];
+    for split in 0..=bytes.len() {
+        let (a, b) = bytes.split_at(split);
+        let mut held = Vec::new();
+        let instructions = parse_stdin_chunks(&[a, b]);
+        assert_eq!(instructions.len(), expected.len());
+        for (index, (instruction, expected)) in instructions.into_iter().zip(expected).enumerate() {
+            let InputInstruction::KeyEvent(InputEvent::Mouse(report), _) = instruction else {
+                panic!("unexpected input at split {split}");
+            };
+            assert_eq!(
+                from_termwiz(report, &mut held),
+                Some(expected),
+                "split {split}"
+            );
+            if index < 2 {
+                assert_eq!(held, [MouseButtons::LEFT]);
+            } else {
+                assert!(held.is_empty());
+            }
+        }
+    }
+}
+
+#[test]
 fn generic_mouse_releases_end_the_drag_but_wheel_releases_do_not() {
     use crate::input_handler::from_termwiz;
     use yinz_types::mouse::MouseEventType::Release;

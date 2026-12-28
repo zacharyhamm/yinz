@@ -123,7 +123,7 @@ struct InputHandler {
 }
 
 pub(crate) fn from_termwiz(
-    event: TermwizMouseEvent,
+    mut event: TermwizMouseEvent,
     held: &mut Vec<MouseButtons>,
 ) -> Option<MouseEvent> {
     use yinz_types::mouse::MouseEventType;
@@ -133,11 +133,15 @@ pub(crate) fn from_termwiz(
     if event.event_type == MouseEventType::Release && buttons.is_empty() {
         return None;
     }
-    // SGR names one button per report. Remember the most recently pressed or
-    // dragged button, so a chord can end without losing the original drag.
-    if buttons == MouseButtons::GENERIC_RELEASE {
+    if event.event_type == MouseEventType::Motion && buttons.is_empty() && !held.is_empty() {
+        // A hover means no buttons remain down, even if we missed a release.
+        event.event_type = MouseEventType::Release;
+        buttons.extend(held.drain(..));
+    } else if buttons == MouseButtons::GENERIC_RELEASE {
         buttons = held.pop().unwrap_or_default();
     } else if buttons.intersects(MouseButtons::LEFT | MouseButtons::MIDDLE | MouseButtons::RIGHT) {
+        // SGR names one button per report. Remember the most recently pressed or
+        // dragged button, so a chord can end without losing the original drag.
         held.retain(|button| *button != buttons);
         if event.event_type != MouseEventType::Release {
             held.push(buttons.clone());

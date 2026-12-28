@@ -227,13 +227,37 @@ impl Screen {
     fn resume_after_layout(&mut self, pending: &mut PendingEvents) -> Result<()> {
         // Focused moves resolve synchronously during replay. Release the waiters
         // even if switching fails, since no later layout may arrive.
-        let switched = if self.has_pending_tabs() {
-            Ok(())
-        } else {
-            self.apply_deferred_navigation(pending)
-        };
+        let switched = self.finish_layout_navigation(pending, None);
         self.replay_events_waiting_for_layout(pending);
         switched
+    }
+
+    fn finish_layout_navigation(
+        &mut self,
+        pending: &mut PendingEvents,
+        focus: Option<(TabId, ClientId)>,
+    ) -> Result<()> {
+        if self.has_pending_tabs() {
+            pending.layout_focus.extend(focus);
+            return Ok(());
+        }
+
+        // Finish automatic focus in landing order before replaying explicit focus and moves.
+        // A requester can depart while other tabs load, so recheck its attachment on replay.
+        let mut result = Ok(());
+        for (tab, client) in pending.layout_focus.drain(..) {
+            if self.core.bus.senders.session.owns_attachment(client)
+                && let Some(position) = self.get_tab_position_by_id(tab)
+            {
+                result = result.and(self.navigate_to_tab(position, None, true, client));
+            }
+        }
+        if let Some((tab, client)) = focus
+            && let Some(position) = self.get_tab_position_by_id(tab)
+        {
+            result = result.and(self.switch_active_tab(position, None, true, client));
+        }
+        result.and(self.apply_deferred_navigation(pending))
     }
 
     pub(super) fn replay_events_waiting_for_layout(&mut self, pending: &mut PendingEvents) {
@@ -525,21 +549,10 @@ impl Screen {
             }
             self.go_on_after_landing(reported.map(|_| ()));
         }
-        if !self.has_pending_tabs() {
-            let switched = self.apply_deferred_navigation(pending);
-            self.go_on_after_landing(switched);
-            if should_change_focus_to_new_tab
-                && !layout_failed
-                && let Some(tab_position) = self.get_tab_position_by_id(tab_id)
-            {
-                let switched = self.switch_active_tab(tab_position, None, true, client_id);
-                self.go_on_after_landing(switched);
-            }
-        } else if should_change_focus_to_new_tab && !layout_failed {
-            // The requester can depart before the final tab lands. Keep its original
-            // identity until replay, where navigation performs its usual live-client routing.
-            pending.tab_switches.request(tab_id, client_id);
-        }
+        let focus =
+            (should_change_focus_to_new_tab && !layout_failed).then_some((tab_id, client_id));
+        let switched = self.finish_layout_navigation(pending, focus);
+        self.go_on_after_landing(switched);
 
         for pane_id in new_terminal_pane_ids {
             if let Some(pending_events) = pending.waiting_for_pane.remove(&pane_id) {

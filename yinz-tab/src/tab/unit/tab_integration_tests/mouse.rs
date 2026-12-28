@@ -795,6 +795,41 @@ fn test_ctrl_drag_resizes_tiled_pane_horizontally() {
 }
 
 #[test]
+fn hover_after_recovered_release_leaves_the_divider_in_place() {
+    let size = Size {
+        cols: 120,
+        rows: 20,
+    };
+    let client = ClientId::new(1);
+    let mut tab = create_new_tab(size, ModeInfo::default());
+    let right = PaneId::Terminal(TerminalId::new(2));
+    tab.vertical_split(right, None, None, client, None, None)
+        .unwrap();
+    let before = tab.get_pane_with_id(right).unwrap().current_geom();
+
+    // Match the events emitted by buttonless_motion_recovers_a_missed_drag_release.
+    let dragged = Position::new(5, 61);
+    for event in [
+        MouseEvent::new_left_press_with_ctrl_event(Position::new(5, 60)),
+        MouseEvent::new_left_motion_with_ctrl_event(dragged),
+    ] {
+        tab.handle_mouse_event(&event, client).unwrap();
+    }
+    let resized = tab.get_pane_with_id(right).unwrap().current_geom();
+    assert_ne!(resized.x, before.x);
+    assert!(tab.owns_layout_drag(client));
+    tab.handle_mouse_event(&MouseEvent::new_left_release_event(dragged), client)
+        .unwrap();
+    assert!(!tab.owns_layout_drag(client));
+    tab.handle_mouse_event(
+        &MouseEvent::new_buttonless_motion(Position::new(5, 67)),
+        client,
+    )
+    .unwrap();
+    assert_eq!(tab.get_pane_with_id(right).unwrap().current_geom(), resized);
+}
+
+#[test]
 fn test_ctrl_drag_resizes_tiled_pane_vertically() {
     let size = Size {
         cols: 121,
