@@ -130,8 +130,12 @@ fn configured_mouse_mode_preserves_manual_toggles_until_configuration_changes() 
         );
         let enabled = configured.unwrap_or(true);
         handler.mouse_mode_active = enabled;
+        if enabled {
+            handler.held_buttons.push(MouseButtons::LEFT);
+        }
         handler.dispatch_action(Action::ToggleMouseMode, None);
         assert_eq!(handler.mouse_mode_active, !enabled);
+        assert!(handler.held_buttons.is_empty());
         for _ in 0..2 {
             handler.set_configured_mouse_mode(enabled);
             assert_eq!(handler.mouse_mode_active, !enabled);
@@ -142,8 +146,12 @@ fn configured_mouse_mode_preserves_manual_toggles_until_configuration_changes() 
         handler.set_configured_mouse_mode(!enabled);
         assert_eq!(handler.mouse_mode_active, enabled);
         handler.set_configured_mouse_mode(enabled);
+        if enabled {
+            handler.held_buttons.push(MouseButtons::RIGHT);
+        }
         handler.set_configured_mouse_mode(!enabled);
         assert_eq!(handler.mouse_mode_active, !enabled);
+        assert!(handler.held_buttons.is_empty());
     }
 }
 

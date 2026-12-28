@@ -48,6 +48,23 @@ pub fn main(sh: &Shell, flags: flags::Ci) -> anyhow::Result<()> {
     .context(err_context)
 }
 
+// Cargo test can replace target/release/yinz with a build that enables test
+// features. Run every current-version peer from the packaged generation.
+fn retain_release<'a>(
+    sh: &'a Shell,
+    run: &crate::test_run::TestRun,
+    target: &Path,
+) -> anyhow::Result<xshell::PushEnv<'a>> {
+    let binary = target.join("release/yinz");
+    let worker = run.retain_worker(&binary).with_context(|| {
+        format!(
+            "retain {} for compatibility tests (run cargo x build --release first)",
+            binary.display()
+        )
+    })?;
+    Ok(sh.push_env("YINZ_TEST_WORKER_GENERATION", worker))
+}
+
 fn previous_release(sh: &Shell, flags: flags::PreviousRelease) -> anyhow::Result<()> {
     anyhow::ensure!(
         !(flags.remote && flags.release),
@@ -91,6 +108,10 @@ fn previous_release(sh: &Shell, flags: flags::PreviousRelease) -> anyhow::Result
     let _cache_root = sh.push_env(crate::owned_dir::TEST_CACHE_ROOT_ENV, run.path());
     crate::test_run::private_creation_mask();
     let cargo = crate::cargo()?;
+    let _generation = flags
+        .release
+        .then(|| retain_release(sh, &run, &crate::target_dir()))
+        .transpose()?;
     let profile = if flags.release { "release" } else { "dev" };
     const SUITE: &str = "session_update_real::previous_release::";
     run_ignored_suite(

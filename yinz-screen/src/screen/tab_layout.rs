@@ -171,14 +171,15 @@ impl Screen {
 
         self.refresh_agent_worktrees();
         self.sync_nested_guest_fullscreen_state();
-        self.resume_after_layout(pending)?;
 
+        // Deferred moves use the final group order, including newly reserved tabs.
         if result.is_ok() {
             for (tab, layout) in group_layouts {
                 self.restore_tab_group(tab, &layout);
             }
             self.finish_group_restore();
         }
+        self.resume_after_layout(pending)?;
 
         result
     }

@@ -32,7 +32,9 @@ for prerequisites and test selection during development.
   profiles used to run them. A missing, ambiguous, ignored or filtered test
   fails the inventory check. On Linux, a literal test name in a nextest
   scheduling rule must still match that rule, including its package and
-  binary, in the corresponding suite. On Linux the inventory also checks
+  binary, in the corresponding suite. Use separate overrides when scheduling
+  the same exact test name in different binaries. Repeating an exact name
+  within one override fails the check. On Linux the inventory also checks
   the first matching timeout, thread reservation or test group for
   deadline-sensitive fixtures. Keep the timeout above the worker deadline
   plus its cleanup period. See [the scheduling checks](../xtask/src/regressions/budgets.rs).
@@ -100,7 +102,9 @@ barrier. They require no particular filesystem type.
 [Publishing a release](../.github/workflows/release.yml) also requires
 interoperation with the previous stable release on each release platform and
 resuming a live broker over SSH. `cargo x ci previous-release --release`
-selects the local release build. For the SSH case use
+copies the production executable built by `cargo x build --release -- --locked`
+before Cargo builds the tests. Run that build first, including before a rerun,
+since Cargo can replace the release executable with a test build. For the SSH case use
 `cargo x ci previous-release --remote` after preparing the remote fixture.
 These checks use authenticated `gh` to fetch the release. They verify the
 download and clear the workflow tokens before invoking the fixture.

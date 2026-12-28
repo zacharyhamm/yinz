@@ -27,6 +27,10 @@ fn replay_event(
     pending: &mut PendingEvents,
 ) -> Result<()> {
     match event {
+        ScreenInstruction::FocusPaneWithId(pane, float, in_place, client, completion) => {
+            // A later focused MoveTab must see the result of this request.
+            screen.focus_pane_by_request(pane, float, in_place, client, completion, pending)?;
+        },
         ScreenInstruction::MoveTab {
             tab,
             direction,

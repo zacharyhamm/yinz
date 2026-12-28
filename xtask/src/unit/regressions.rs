@@ -280,3 +280,19 @@ fn exact_schedules_in_different_binaries_are_checked_independently() {
         }
     }
 }
+
+#[test]
+fn exact_schedules_require_separate_overrides_for_the_same_name() {
+    let config = toml::from_str(
+        r#"
+        [[profile.unit.overrides]]
+        filter = '(binary(=a) & test(=shared)) | (binary(=b) & test(=shared))'
+    "#,
+    )
+    .unwrap();
+    let error = Schedule::read(&config, "unit").err().unwrap().to_string();
+    assert!(
+        error.contains("shared") && error.contains("separate overrides"),
+        "{error}"
+    );
+}

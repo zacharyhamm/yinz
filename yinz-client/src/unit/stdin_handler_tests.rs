@@ -598,6 +598,7 @@ fn a_batched_drag_always_releases_the_reported_button_at_every_read_boundary() {
         expected.extend([(Release, true, false, false), (Motion, false, false, false)]);
         for split in 0..=bytes.len() {
             let (a, b) = bytes.as_bytes().split_at(split);
+            let mut held = Vec::new();
             let actual: Vec<_> = parse_stdin_chunks(&[a, b])
                 .into_iter()
                 .map(|instruction| {
@@ -605,11 +606,59 @@ fn a_batched_drag_always_releases_the_reported_button_at_every_read_boundary() {
                     else {
                         panic!("unexpected input at split {split}");
                     };
-                    let event = from_termwiz(report);
+                    let event = from_termwiz(report, &mut held);
                     (event.event_type, event.left, event.middle, event.wheel_up)
                 })
                 .collect();
             assert_eq!(actual, expected, "{bytes:?}, split {split}");
+        }
+    }
+}
+
+#[test]
+fn generic_mouse_releases_end_the_drag_but_wheel_releases_do_not() {
+    use crate::input_handler::from_termwiz;
+    use yinz_types::mouse::MouseEventType::Release;
+    for generic in [3, 35] {
+        for wheel in 64..=67 {
+            let bytes = format!(
+                "\x1b[<0;4;3M\x1b[<32;7;3M\x1b[<{wheel};7;3M\x1b[<{wheel};7;3m\
+                 \x1b[<1;7;3M\x1b[<1;7;3m\x1b[<{generic};8;3m\x1b[<{generic};9;3m"
+            );
+            for split in 0..=bytes.len() {
+                let (a, b) = bytes.as_bytes().split_at(split);
+                let mut held = Vec::new();
+                let releases: Vec<_> = parse_stdin_chunks(&[a, b])
+                    .into_iter()
+                    .filter_map(|instruction| {
+                        let InputInstruction::KeyEvent(InputEvent::Mouse(report), _) = instruction
+                        else {
+                            panic!("unexpected input at split {split}");
+                        };
+                        let event = from_termwiz(report, &mut held);
+                        if event.event_type != Release {
+                            return None;
+                        }
+                        assert!(
+                            !event.wheel_up
+                                && !event.wheel_down
+                                && !event.wheel_left
+                                && !event.wheel_right
+                        );
+                        Some((event.left, event.middle, event.right))
+                    })
+                    .collect();
+                assert_eq!(
+                    releases,
+                    [
+                        (false, false, false),
+                        (false, true, false),
+                        (true, false, false),
+                        (false, false, false),
+                    ],
+                    "{bytes:?}, split {split}"
+                );
+            }
         }
     }
 }

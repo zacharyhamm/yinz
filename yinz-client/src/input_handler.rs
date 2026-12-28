@@ -118,11 +118,23 @@ struct InputHandler {
     /// Instructions from the client loop; see [`InputControlSender`].
     receive_input_control: Option<Receiver<(InputInstruction, ErrorContext)>>,
     mouse_mode_active: bool,
+    held_buttons: Vec<MouseButtons>,
     nested_reannounce: NestedReannounce,
 }
 
-pub(crate) fn from_termwiz(event: TermwizMouseEvent) -> MouseEvent {
-    let buttons = event.mouse_buttons;
+pub(crate) fn from_termwiz(event: TermwizMouseEvent, held: &mut Vec<MouseButtons>) -> MouseEvent {
+    use yinz_types::mouse::MouseEventType;
+    let mut buttons = event.mouse_buttons;
+    // SGR names one button per report. Remember the most recently pressed or
+    // dragged button, so a chord can end without losing the original drag.
+    if buttons == MouseButtons::GENERIC_RELEASE {
+        buttons = held.pop().unwrap_or_default();
+    } else if buttons.intersects(MouseButtons::LEFT | MouseButtons::MIDDLE | MouseButtons::RIGHT) {
+        held.retain(|button| *button != buttons);
+        if event.event_type != MouseEventType::Release {
+            held.push(buttons.clone());
+        }
+    }
     let positive = buttons.contains(MouseButtons::WHEEL_POSITIVE);
     MouseEvent {
         event_type: event.event_type,
@@ -164,6 +176,7 @@ impl InputHandler {
             receive_input_instructions,
             receive_input_control: Some(receive_input_control),
             mouse_mode_active: false,
+            held_buttons: Vec::new(),
             nested_reannounce,
         }
     }
@@ -258,7 +271,7 @@ impl InputHandler {
                             }
                         },
                         InputEvent::Mouse(mouse_event) => {
-                            let mouse_event = from_termwiz(mouse_event);
+                            let mouse_event = from_termwiz(mouse_event, &mut self.held_buttons);
                             self.handle_mouse_event(&mouse_event);
                         },
                         InputEvent::FocusGained => {
@@ -344,6 +357,9 @@ impl InputHandler {
             };
             if result.is_ok() {
                 self.mouse_mode_active = enabled;
+                if !enabled {
+                    self.held_buttons.clear();
+                }
             }
             result.context("updating configured mouse mode").non_fatal();
         }
@@ -540,6 +556,7 @@ impl InputHandler {
                 if self.mouse_mode_active {
                     self.os_input.disable_mouse().non_fatal();
                     self.mouse_mode_active = false;
+                    self.held_buttons.clear();
                 } else {
                     self.os_input.enable_mouse().non_fatal();
                     self.mouse_mode_active = true;

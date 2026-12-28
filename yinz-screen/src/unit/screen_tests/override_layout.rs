@@ -1748,7 +1748,11 @@ fn deferred_focus_precedes_tab_moves_when_the_last_layout_settles() {
     let first = TabId::new(0);
     let second = TabId::new(1);
     let third = TabId::new(2);
-    for target in [TabTarget::Focused(CLIENT), TabTarget::Id(first)] {
+    for (target, focus_pane) in [
+        (TabTarget::Focused(CLIENT), false),
+        (TabTarget::Focused(CLIENT), true),
+        (TabTarget::Id(first), false),
+    ] {
         for outcome in ["cancel", "fail", "complete"] {
             let mut harness = Harness::new();
             let screen = &mut harness.screen;
@@ -1759,12 +1763,23 @@ fn deferred_focus_precedes_tab_moves_when_the_last_layout_settles() {
                 dispatch_override(screen, (0..4).map(|i| layout_at(i, 1)).collect(), false);
             let loading = layouts[3].0;
             let (done, mut answer) = completion();
-            for instruction in [
+            let focus = if focus_pane {
+                ScreenInstruction::FocusPaneWithId(
+                    PaneId::Terminal(TerminalId::new(2)),
+                    false,
+                    false,
+                    CLIENT,
+                    None,
+                )
+            } else {
                 ScreenInstruction::GoToTab {
                     tab: TabTarget::Number(TabNumber::new(2)),
                     client: Some(CLIENT),
                     completion: None,
-                },
+                }
+            };
+            for instruction in [
+                focus,
                 ScreenInstruction::MoveTab {
                     tab: target,
                     direction: Direction::Right,
@@ -1817,4 +1832,51 @@ fn deferred_focus_precedes_tab_moves_when_the_last_layout_settles() {
             }
         }
     }
+}
+
+#[test]
+fn deferred_move_uses_restored_group_membership_of_reserved_tabs() {
+    use super::paneless_plugins::{answer, completion, Harness, CLIENT};
+    let mut harness = Harness::new();
+    let screen = &mut harness.screen;
+    let (layouts, cleanup, _plugins) = dispatch_override(
+        screen,
+        vec![
+            grouped_layout_at(0, 7, true),
+            grouped_layout_at(1, 8, true),
+            grouped_layout_at(2, 7, false),
+        ],
+        false,
+    );
+    let (first, middle, last) = (layouts[0].0, layouts[1].0, layouts[2].0);
+    let (done, mut reply) = completion();
+    screen
+        .handle_move_tab(
+            TabTarget::Id(first),
+            Direction::Right,
+            Some(done),
+            &mut harness.pending,
+        )
+        .unwrap();
+    assert!(matches!(
+        reply.try_recv(),
+        Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+    ));
+    screen
+        .complete_override_layout(
+            override_results(screen, layouts),
+            vec![],
+            cleanup,
+            true,
+            true,
+            CLIENT,
+            &mut harness.pending,
+        )
+        .unwrap();
+    assert_eq!(answer(reply).error_message, None);
+    assert_eq!(screen.group_tabs(7), [last, first]);
+    assert_eq!(
+        screen.get_tab_id_at_position(TabPosition::new(1)),
+        Some(middle)
+    );
 }

@@ -86,8 +86,11 @@ impl Drop for Client {
 #[ignore = "requires checksum-verified published YINZ_PREVIOUS_RELEASE binary"]
 fn previous_release_interactive_clients_and_servers_interoperate_both_directions() {
     let older = previous();
-    let current = Path::new(env!("CARGO_BIN_EXE_yinz"));
-    for (server, client) in [(older.as_path(), current), (current, older.as_path())] {
+    let current = session_binary();
+    for (server, client) in [
+        (older.as_path(), current.as_path()),
+        (current.as_path(), older.as_path()),
+    ] {
         let session = Session::new();
         let layout = r#"layout { pane command="/bin/sh" { args "-c" "printf 'PREVIOUS-RELEASE-READY\\n'; while IFS= read -r line; do printf 'PANE-RESPONSE:%s\\n' \"$line\"; done"; }; }"#;
         let output = session
@@ -121,9 +124,9 @@ fn previous_release_interactive_clients_and_servers_interoperate_both_directions
 #[ignore = "requires checksum-verified published YINZ_PREVIOUS_RELEASE binary"]
 fn previous_release_bootstraps_enforce_contracts_and_new_bootstrap_accepts_legacy_clients() {
     let older = previous();
-    let current = Path::new(env!("CARGO_BIN_EXE_yinz"));
+    let current = session_binary();
     let session = Session::new();
-    for binary in [older.as_path(), current] {
+    for binary in [older.as_path(), current.as_path()] {
         let output = session
             .command_for(binary)
             .args([

@@ -35,3 +35,22 @@ fn docker_suites_require_a_nonempty_selection_with_the_right_fixture() {
     assert!(check_listing("tests::e2e::x: test\n\n1 test, 0 benchmarks", e2e, &["x"]).is_ok());
     assert!(check_listing("tests::e2e::x: test", e2e, &["x", "y"]).is_err());
 }
+
+#[test]
+fn previous_release_uses_the_production_executable_after_cargo_rebuilds_it() {
+    let sh = Shell::new().unwrap();
+    let run = crate::test_run::TestRun::new().unwrap();
+    let target = tempfile::tempdir().unwrap();
+    let production = target.path().join("release/yinz");
+    std::fs::create_dir(target.path().join("release")).unwrap();
+    std::fs::copy("/usr/bin/true", &production).unwrap();
+    // The outer test runner may already have an executable in this variable.
+    let _outer = sh.push_env("YINZ_TEST_WORKER_GENERATION", &production);
+    let _generation = retain_release(&sh, &run, target.path()).unwrap();
+    std::fs::write(production, b"cargo test replacement").unwrap();
+    let retained = sh.var_os("YINZ_TEST_WORKER_GENERATION").unwrap();
+    assert!(std::process::Command::new(retained)
+        .status()
+        .unwrap()
+        .success());
+}

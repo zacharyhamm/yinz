@@ -223,12 +223,15 @@ impl<'a> Schedule<'a> {
             let Some(filter) = rule.get("filter").and_then(|v| v.as_str()) else {
                 continue;
             };
-            let mut names = Vec::new();
+            let mut names = std::collections::BTreeSet::new();
             for clause in filter.split("test(=").skip(1) {
                 let (name, _) = clause
                     .split_once(')')
                     .context("unterminated nextest filter")?;
-                names.push(name);
+                ensure!(
+                    names.insert(name),
+                    "duplicate exact test {name} in .config/nextest.toml profile {profile}, use separate overrides for each binary: {filter}"
+                );
             }
             if names.is_empty() {
                 continue;

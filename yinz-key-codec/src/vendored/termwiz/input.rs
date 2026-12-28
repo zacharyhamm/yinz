@@ -112,6 +112,8 @@ bitflags! {
     #[derive(Debug, Default, Clone, PartialEq, Eq)]
     pub struct MouseButtons: u8 {
         const NONE = 0;
+        /// SGR release without a named button (3 or 35). Wheel releases remain empty.
+        const GENERIC_RELEASE = 1;
         const LEFT = 1<<1;
         const RIGHT = 1<<2;
         const MIDDLE = 1<<3;
@@ -745,6 +747,7 @@ fn decode_mouse_button(control: u8, p0: u8) -> Option<(MouseEventType, MouseButt
         0 | 32 => MouseButtons::LEFT,
         1 | 33 => MouseButtons::MIDDLE,
         2 | 34 => MouseButtons::RIGHT,
+        3 | 35 if event_type == Release => MouseButtons::GENERIC_RELEASE,
         64 if event_type == Press => MouseButtons::VERT_WHEEL | MouseButtons::WHEEL_POSITIVE,
         65 if event_type == Press => MouseButtons::VERT_WHEEL,
         66 if event_type == Press => MouseButtons::HORZ_WHEEL | MouseButtons::WHEEL_POSITIVE,
@@ -2836,12 +2839,12 @@ mod test {
                 (2, b'M', Press, MouseButtons::RIGHT),
                 (2, b'm', Release, MouseButtons::RIGHT),
                 (3, b'M', Motion, MouseButtons::NONE),
-                (3, b'm', Release, MouseButtons::NONE),
+                (3, b'm', Release, MouseButtons::GENERIC_RELEASE),
                 (32, b'M', Motion, MouseButtons::LEFT),
                 (33, b'M', Motion, MouseButtons::MIDDLE),
                 (34, b'M', Motion, MouseButtons::RIGHT),
                 (35, b'M', Motion, MouseButtons::NONE),
-                (35, b'm', Release, MouseButtons::NONE),
+                (35, b'm', Release, MouseButtons::GENERIC_RELEASE),
                 (
                     64,
                     b'M',
