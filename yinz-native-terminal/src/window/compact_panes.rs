@@ -3,10 +3,19 @@
 use super::*;
 use crate::emulation::pane_surface::PaneSurface;
 use crate::render::bar_rows::{BarPlace, BarRows};
+use crate::render::cursor_trail::{TrailGrid, TrailPane};
 use crate::render::renderer::{PaneLayer, PanePass};
-use crate::render::scene::{margin_places, HeldOut};
+use crate::render::scene::{margin_places, CellRect, HeldOut};
 use crate::text::font::{CellAdjust, CellMetrics};
 use yinz_types::structured_render::{PaneMetrics, PaneMouse, PaneTextSize, ScaledCells, TextScale};
+
+/// The grid containing the cursor, positioned relative to the frame.
+pub(super) struct CursorGrid<'a> {
+    pub state: &'a TerminalState,
+    pub cache: &'a GlyphCache,
+    pub selection: Option<&'a LocalSelection>,
+    pub grid: TrailGrid,
+}
 
 #[derive(Default)]
 pub(super) struct ScaledPanes {
@@ -715,17 +724,73 @@ impl App {
         (line as f64 - row as f64) * f64::from(metrics.height)
     }
 
+    fn frame_cursor_pane(&self) -> Option<TrailPane> {
+        let grids = self.state.pane_grids.as_ref()?;
+        let (row, col) = self.state.cursor_position();
+        let (pane, grid) = self
+            .state
+            .geometry()
+            .panes
+            .iter()
+            .zip(&grids.panes)
+            .rfind(|(pane, _)| CellRect::outer_of(pane).contains(row, col))?;
+        // The topmost pane may be a popup, which has no stable token.
+        (grid.token != 0).then(|| TrailPane {
+            token: grid.token,
+            content: CellRect::content_of(pane),
+        })
+    }
+
+    pub(super) fn cursor_grid(&self) -> Option<CursorGrid<'_>> {
+        let Some(surface) = self.cursor_surface() else {
+            return Some(CursorGrid {
+                state: &self.state,
+                cache: &self.cache,
+                selection: Some(&self.selection),
+                grid: TrailGrid {
+                    pane: self.frame_cursor_pane(),
+                    surface: None,
+                    origin: (0, 0),
+                    size: self.state.size(),
+                    metrics: self.cache.metrics(),
+                },
+            });
+        };
+        let (_, held) = self.surface_area(surface)?;
+        let area = held.content.pixels(self.cache.metrics());
+        let cache = &self.pane_glyphs(surface.scale())?.cache;
+        Some(CursorGrid {
+            state: surface.state(),
+            cache,
+            selection: self
+                .scaled
+                .selection
+                .as_ref()
+                .filter(|(id, _)| *id == surface.id())
+                .map(|(_, selection)| selection),
+            grid: TrailGrid {
+                pane: Some(TrailPane {
+                    token: surface.token(),
+                    content: held.content,
+                }),
+                surface: Some(surface.id()),
+                origin: (area.left, area.top),
+                size: surface.state().size(),
+                metrics: cache.metrics(),
+            },
+        })
+    }
+
     /// The input method area of a cursor in a pane surface.
     pub(super) fn pane_cursor_area(&self) -> Option<CursorArea> {
-        let surface = self.cursor_surface()?;
-        let (_, held) = self.surface_area(surface)?;
+        let cursor = self.cursor_grid()?;
+        cursor.grid.surface?;
         let normal = self.cache.metrics();
-        let area = held.content.pixels(normal);
-        let cell = self.pane_glyphs(surface.scale())?.cache.metrics();
-        let (row, col) = surface.state().cursor_position();
+        let cell = cursor.grid.metrics;
+        let (row, col) = cursor.state.cursor_position();
         let place = (
-            area.left + (col as u32 * cell.width) as i32,
-            area.top + (row as u32 * cell.height) as i32,
+            cursor.grid.origin.0 + (col as u32 * cell.width) as i32,
+            cursor.grid.origin.1 + (row as u32 * cell.height) as i32,
         );
         Some(CursorArea {
             place,

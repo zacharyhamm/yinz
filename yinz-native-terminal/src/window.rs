@@ -4796,28 +4796,31 @@ impl App {
     }
 
     fn observe_cursor_trail(&mut self, now: Instant, preedit: Option<&Preedit>) -> bool {
-        // A cursor in a pane's own cells has no trail: the frame's cells do not show it.
-        if !self.cursor_trail_enabled() || self.cursor_surface().is_some() {
+        if !self.cursor_trail_enabled() {
             self.cursor_trail.reset();
             return false;
         }
-        let selection = self.selection.range();
+        let Some(cursor) = self.cursor_grid() else {
+            self.cursor_trail.reset();
+            return false;
+        };
+        let selection = cursor.selection.and_then(LocalSelection::range);
         let context = RowContext::new(
             SceneInputs {
-                state: &self.state,
+                state: cursor.state,
                 phase: self.blink,
                 paints: &self.paints,
                 cursor: self.cursor_options(),
                 hovered_link: None,
                 preedit,
             },
-            &self.cache,
+            cursor.cache,
         )
         .with_contrast(self.retained.contrast())
         .with_selection(selection.as_ref());
         let (snapshot, draw_cursor) = context.cursor_trail_state();
-        self.cursor_trail
-            .observe(snapshot, context.size, context.metrics, true, now);
+        let grid = cursor.grid;
+        self.cursor_trail.observe_in_grid(snapshot, grid, true, now);
         draw_cursor
     }
 

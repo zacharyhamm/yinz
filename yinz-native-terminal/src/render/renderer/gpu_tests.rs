@@ -2706,6 +2706,51 @@ fn cursor_trail_blends_gradient_in_cursor_color_and_clears_when_settled() {
             "pixels outside trail stay untouched"
         );
 
+        // A pane's opaque background covers the right half of the sweep.
+        // Both halves should have exactly the same gradient as the base grid.
+        let left = (10 * metrics.width) as i32;
+        let panes = PanePass {
+            atlases: vec![cache.atlases()],
+            layers: vec![PaneLayer {
+                atlas: 0,
+                rows: &[],
+                fill: vec![crate::render::scene::Rect {
+                    x: 0,
+                    y: 0,
+                    width: 10 * metrics.width,
+                    height: 384,
+                    color: [0, 0, 0],
+                }],
+                lines: vec![],
+                origin: (left, 0),
+                regions: vec![PixelRect {
+                    left,
+                    top: 0,
+                    right: 2 * left,
+                    bottom: 384,
+                }],
+                bar: None,
+            }],
+        };
+        renderer.draw_retained(
+            &retained,
+            cache.atlases(),
+            (768, 384),
+            Frame {
+                trail: Some(&mesh),
+                panes: Some(&panes),
+                ..Default::default()
+            },
+        );
+        let mixed = read_framebuffer(renderer);
+        for column in [4, 18, 20] {
+            let x = column * metrics.width + metrics.width / 2;
+            assert_eq!(
+                baseline_offset_atlas_retry_pixel(&mixed, x, mid_y),
+                baseline_offset_atlas_retry_pixel(&with_trail, x, mid_y)
+            );
+        }
+
         // Once settled, drawing without a trail restores the clean background.
         assert!(!trail.sample(start + TRAIL_DURATION, &mut mesh));
         renderer.draw_retained(&retained, cache.atlases(), (768, 384), Frame::default());

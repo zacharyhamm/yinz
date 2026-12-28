@@ -82,6 +82,13 @@ pub struct Frame<'a> {
     pub notice: Option<&'a crate::render::scene::RowScene>,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum PanePaint {
+    Background,
+    Glyphs,
+    Both,
+}
+
 /// Panes drawn from their own cells over the base grid, with their own glyph cache.
 pub struct PanePass<'a> {
     /// The glyphs of each text size the layers use.
@@ -291,7 +298,10 @@ impl Renderer {
             self.sync_images(scene.all_images(), scene.resident_images());
             self.sync_image_vertices(scene.images());
         }
-        let layer = frame.layer.filter(|layer| !layer.is_empty());
+        let frame = Frame {
+            layer: frame.layer.filter(|layer| !layer.is_empty()),
+            ..frame
+        };
         let (rows, rebuilt) = (scene.rows(), scene.rebuilt_rows());
         let mask = (atlases.mask.width(), atlases.mask.height());
         let color = (atlases.color.width(), atlases.color.height());
@@ -378,13 +388,12 @@ impl Renderer {
                         // A centred title reaches into the next row, which draws that part itself.
                         self.draw_grid(
                             row as usize..(row + rows) as usize + next,
-                            layer,
-                            frame.trail,
+                            frame,
+                            (top, bottom),
                             &atlases,
                             viewport,
-                            (x as f32, y as f32),
+                            (x, y),
                         );
-                        self.draw_panes(frame.panes, viewport, (x, y), (top, bottom));
                         self.gl.enable(glow::SCISSOR_TEST);
                         // A title that moves out of whole cells shows in the pixels left over
                         // beside them.
@@ -405,30 +414,23 @@ impl Renderer {
                     // out of the last one would show at the top of the grid.
                     self.draw_grid(
                         (band.rows as usize).saturating_sub(next)..usize::MAX,
-                        layer,
-                        frame.trail,
+                        frame,
+                        (band_bottom, target_height),
                         &atlases,
                         viewport,
-                        origin,
+                        frame.origin,
                     );
                     self.gl.disable(glow::SCISSOR_TEST);
-                    self.draw_panes(
-                        frame.panes,
-                        viewport,
-                        frame.origin,
-                        (band_bottom, target_height),
-                    );
                 },
                 None => {
                     self.draw_grid(
                         0..usize::MAX,
-                        layer,
-                        frame.trail,
+                        frame,
+                        (0, target.1 as i32),
                         &atlases,
                         viewport,
-                        origin,
+                        frame.origin,
                     );
-                    self.draw_panes(frame.panes, viewport, frame.origin, (0, target.1 as i32));
                 },
             }
             self.draw_bars(frame.panes, viewport);
@@ -486,12 +488,15 @@ impl Renderer {
     unsafe fn draw_grid(
         &mut self,
         rows: Range<usize>,
-        layer: Option<&crate::render::scroll_animation::ScrollLayer>,
-        trail: Option<&crate::render::cursor_trail::TrailMesh>,
+        frame: Frame<'_>,
+        clip: (i32, i32),
         atlases: &Atlases<'_>,
         viewport: (f32, f32),
-        origin: (f32, f32),
+        at: (i32, i32),
     ) {
+        let layer = frame.layer;
+        let origin = (at.0 as f32, at.1 as f32);
+        let mut paint = PanePaint::Both;
         unsafe {
             self.gl.active_texture(glow::TEXTURE0);
             self.draw_images(viewport, origin, ImageDepth::BelowBackground);
@@ -528,7 +533,19 @@ impl Renderer {
             if let Some(layer) = layer {
                 self.draw_layer_images(&layer.images, viewport, origin, ImageDepth::BelowText);
             }
-            if let Some(trail) = trail.filter(|trail| !trail.is_empty()) {
+            if let Some(trail) = frame.trail.filter(|trail| !trail.is_empty()) {
+                // Paint the sweep once, above every background and below every glyph.
+                if let Some(panes) = frame.panes {
+                    self.draw_panes(panes, PanePaint::Background, viewport, at, clip);
+                    paint = PanePaint::Glyphs;
+                    self.gl.enable(glow::SCISSOR_TEST);
+                    self.gl.scissor(
+                        0,
+                        viewport.1 as i32 - clip.1,
+                        viewport.0 as i32,
+                        clip.1 - clip.0,
+                    );
+                }
                 self.layer_vertices.clear();
                 push_trail_vertices(&mut self.layer_vertices, trail);
                 draw_pass(
@@ -588,6 +605,9 @@ impl Renderer {
             if let Some(layer) = layer {
                 self.draw_layer_images(&layer.images, viewport, origin, ImageDepth::AboveText);
             }
+            if let Some(panes) = frame.panes {
+                self.draw_panes(panes, paint, viewport, at, clip);
+            }
         }
     }
 
@@ -633,12 +653,12 @@ impl Renderer {
     /// between the target rows `clip`. Leaves the scissor test disabled.
     unsafe fn draw_panes(
         &mut self,
-        panes: Option<&PanePass<'_>>,
+        panes: &PanePass<'_>,
+        paint: PanePaint,
         viewport: (f32, f32),
         origin: (i32, i32),
         clip: (i32, i32),
     ) {
-        let Some(panes) = panes else { return };
         let target = PixelRect {
             left: 0,
             top: clip.0,
@@ -663,14 +683,18 @@ impl Renderer {
                     };
                     self.gl.enable(glow::SCISSOR_TEST);
                     self.scissor(region, viewport);
-                    self.draw_pane_cells(
-                        pane.atlas,
-                        &pane.fill,
-                        pane.rows,
-                        panes.atlases.get(pane.atlas),
-                        viewport,
-                        at,
-                    );
+                    if paint != PanePaint::Glyphs {
+                        self.draw_pane_background(&pane.fill, pane.rows, viewport, at);
+                    }
+                    if paint != PanePaint::Background {
+                        self.draw_pane_glyphs(
+                            pane.atlas,
+                            pane.rows,
+                            panes.atlases.get(pane.atlas),
+                            viewport,
+                            at,
+                        );
+                    }
                 }
             }
             self.gl.disable(glow::SCISSOR_TEST);
@@ -784,10 +808,19 @@ impl Renderer {
         viewport: (f32, f32),
         origin: (f32, f32),
     ) {
-        let textures = self
-            .pane_atlases
-            .get(atlas)
-            .map(|(mask, color)| (mask.texture, color.texture));
+        unsafe {
+            self.draw_pane_background(fill, rows, viewport, origin);
+            self.draw_pane_glyphs(atlas, rows, atlases, viewport, origin);
+        }
+    }
+
+    unsafe fn draw_pane_background(
+        &mut self,
+        fill: &[crate::render::scene::Rect],
+        rows: &[crate::render::scene::RowScene],
+        viewport: (f32, f32),
+        origin: (f32, f32),
+    ) {
         unsafe {
             self.gl.active_texture(glow::TEXTURE0);
             self.layer_vertices.clear();
@@ -803,6 +836,23 @@ impl Renderer {
                 viewport,
                 origin,
             );
+        }
+    }
+
+    unsafe fn draw_pane_glyphs(
+        &mut self,
+        atlas: usize,
+        rows: &[crate::render::scene::RowScene],
+        atlases: Option<&Atlases<'_>>,
+        viewport: (f32, f32),
+        origin: (f32, f32),
+    ) {
+        let textures = self
+            .pane_atlases
+            .get(atlas)
+            .map(|(mask, color)| (mask.texture, color.texture));
+        unsafe {
+            self.gl.active_texture(glow::TEXTURE0);
             let Some((atlases, (mask, color))) = atlases.zip(textures) else {
                 return;
             };

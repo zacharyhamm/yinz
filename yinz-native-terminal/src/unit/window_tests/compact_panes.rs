@@ -1,5 +1,6 @@
 //! A window whose right pane is drawn from its own compact cells.
 use super::*;
+use crate::render::cursor_trail::TRAIL_DURATION;
 use crate::render::scene::{centred, row_places};
 use crate::window::compact_panes::PointerTarget;
 use yinz_types::input::native_terminal::ButtonDepth;
@@ -135,10 +136,15 @@ impl Fixture {
 
     /// Apply the next frame. Its own cells are `b`, and it shows no cursor.
     fn frame(&mut self) {
+        self.frame_with_cursor(CursorState::default());
+    }
+
+    fn frame_with_cursor(&mut self, cursor: CursorState) {
         self.seq += 1;
         // Any change to the entries comes under a new epoch.
         self.grids.metrics.epoch = self.seq;
         let mut builder = FrameBuilder::new(20, 6, self.seq);
+        builder.set_cursor(cursor);
         builder.set_full_repaint(self.seq == 1);
         if self.seq == 1 {
             let row = [WireCell {
@@ -158,6 +164,25 @@ impl Fixture {
         }
         self.apply(&frame);
         self.app.sync_pane_surfaces();
+    }
+
+    fn move_split_right(&mut self, cols: u16) {
+        self.geometry.panes[0].cols += cols;
+        self.geometry.panes[PANE].x += cols;
+        self.geometry.panes[PANE].cols -= cols;
+    }
+
+    /// Start a sweep to the left edge and return its start time.
+    fn start_cursor_trail(&mut self) -> Instant {
+        self.app.connection_geometry.received_frame = true;
+        self.app.focused = true;
+        self.app.prepare_pane_glyphs();
+        let now = Instant::now();
+        assert!(!self.app.sample_cursor_trail(now, None));
+        self.grids.panes[PANE].cursor.as_mut().unwrap().x = 0;
+        self.frame();
+        assert!(self.app.sample_cursor_trail(now, None));
+        now
     }
 
     /// Apply a frame through the window's selection, as the window does.
@@ -269,6 +294,122 @@ fn sent(fixture: &mut Fixture) -> Vec<ClientToServerMsg> {
 
 fn press(key: &str, modifiers: ModifiersState) -> keyboard::Press {
     keyboard::Press::new(Key::Character(key.into()), modifiers)
+}
+
+#[test]
+fn cursor_trail_resets_when_a_split_resize_replaces_the_surface() {
+    let mut fixture = Fixture::new();
+    let old = fixture.surface();
+    let at = fixture.start_cursor_trail() + TRAIL_DURATION / 2;
+    fixture.move_split_right(3);
+    fixture.fill(0);
+    fixture.frame();
+    assert_ne!(fixture.surface(), old);
+    assert!(!fixture.app.sample_cursor_trail(at, None));
+}
+
+#[test]
+fn cursor_trail_resets_when_the_pane_changes_text_scale() {
+    let mut fixture = Fixture::scaled(150);
+    let at = fixture.start_cursor_trail() + TRAIL_DURATION / 2;
+    fixture.scale = TextScale::from_percent(50).unwrap();
+    fixture.fill(0);
+    fixture.frame();
+    fixture.app.prepare_pane_glyphs();
+    assert!(fixture.app.pane_cursor_area().is_some());
+    assert!(!fixture.app.sample_cursor_trail(at, None));
+}
+
+#[test]
+fn cursor_trail_resets_when_the_pane_returns_to_normal_text() {
+    let mut fixture = Fixture::scaled(150);
+    let at = fixture.start_cursor_trail() + TRAIL_DURATION / 2;
+    fixture.grids.panes[PANE] = fixture.grids.panes[PANE].token_only();
+    fixture.frame_with_cursor(CursorState {
+        x: 17,
+        y: 2,
+        visible: true,
+        ..Default::default()
+    });
+    assert!(!fixture.app.sample_cursor_trail(at, None));
+}
+
+#[test]
+fn cursor_trail_resets_when_a_normal_pane_resizes_inside_the_frame() {
+    let mut fixture = Fixture::new();
+    fixture.app.connection_geometry.received_frame = true;
+    fixture.app.focused = true;
+    fixture.grids.panes[PANE] = fixture.grids.panes[PANE].token_only();
+    let cursor = CursorState {
+        x: 12,
+        y: 2,
+        visible: true,
+        ..Default::default()
+    };
+    fixture.frame_with_cursor(cursor);
+    let now = Instant::now();
+    assert!(!fixture.app.sample_cursor_trail(now, None));
+    fixture.move_split_right(3);
+    fixture.frame_with_cursor(CursorState { x: 15, ..cursor });
+    assert!(!fixture.app.sample_cursor_trail(now, None));
+
+    // A jump to the other pane on the same frame grid still animates.
+    fixture.frame_with_cursor(CursorState { x: 2, ..cursor });
+    assert!(fixture.app.sample_cursor_trail(now, None));
+}
+
+#[test]
+fn cursor_trail_keeps_the_frame_anchor_when_a_popup_has_no_token() {
+    let mut fixture = Fixture::new();
+    fixture.app.connection_geometry.received_frame = true;
+    fixture.app.focused = true;
+    fixture.grids.panes[PANE].cursor = None;
+    let cursor = CursorState {
+        visible: true,
+        ..Default::default()
+    };
+    fixture.frame_with_cursor(cursor);
+    let now = Instant::now();
+    assert!(!fixture.app.sample_cursor_trail(now, None));
+
+    fixture.geometry.panes.push(PaneRect {
+        x: 4,
+        cols: 6,
+        rows: 2,
+        flags: PANE_POPUP,
+        ..Default::default()
+    });
+    fixture.grids.panes.push(PaneGrid::default());
+    fixture.frame_with_cursor(CursorState { x: 5, ..cursor });
+    assert!(fixture.app.cursor_grid().unwrap().grid.pane.is_none());
+    assert!(fixture.app.sample_cursor_trail(now, None));
+}
+
+#[test]
+fn cursor_trail_tracks_scaled_cells_and_crosses_to_the_frame_grid() {
+    for mut fixture in [Fixture::new(), Fixture::scaled(150)] {
+        let at = fixture.start_cursor_trail() + TRAIL_DURATION;
+        let area = fixture.app.pane_cursor_area().unwrap();
+        let vertices = &fixture.app.trail_mesh.vertices;
+        assert!(vertices
+            .iter()
+            .any(|v| v.x == area.place.0 as f32 && v.y == area.place.1 as f32));
+        assert!(vertices
+            .iter()
+            .any(|v| v.x == area.place.0 as f32 + area.cell.0 as f32
+                && v.y == area.place.1 as f32 + area.cell.1 as f32));
+
+        // Both cursors are at local (0, 0), separated by the pane's frame offset.
+        fixture.grids.panes[PANE].cursor = None;
+        fixture.frame_with_cursor(CursorState {
+            visible: true,
+            ..Default::default()
+        });
+        assert!(fixture.app.sample_cursor_trail(at, None));
+        let vertices = &fixture.app.trail_mesh.vertices;
+        assert!(vertices.iter().any(|v| v.x == 0.0 && v.y == 0.0));
+        assert!(vertices.iter().any(|v| v.x > area.place.0 as f32));
+    }
 }
 
 #[test]
@@ -1333,6 +1474,22 @@ fn panes_at_two_text_sizes_draw_from_their_own_glyphs() {
     // Each layer has as many rows as its own cells give it.
     let rows: Vec<_> = pass.layers.iter().map(|layer| layer.rows.len()).collect();
     assert_eq!(rows, [usize::from(size.1), fixture.size().1]);
+
+    // A jump from the 200% pane to the 50% pane spans both grid origins.
+    fixture.app.connection_geometry.received_frame = true;
+    let now = Instant::now();
+    assert!(!fixture.app.sample_cursor_trail(now, None));
+    fixture.grids.panes[PANE].cursor = None;
+    fixture.grids.panes[0].cursor = Some(CursorState {
+        visible: true,
+        ..Default::default()
+    });
+    fixture.frame();
+    assert!(fixture.app.sample_cursor_trail(now, None));
+    let split = (10 * fixture.app.cache.metrics().width) as f32;
+    let vertices = &fixture.app.trail_mesh.vertices;
+    assert!(vertices.iter().any(|v| v.x == 0.0));
+    assert!(vertices.iter().any(|v| v.x > split));
 
     // The glyphs of a size nobody shows any more go away.
     fixture.grids.panes[0] = PaneGrid {

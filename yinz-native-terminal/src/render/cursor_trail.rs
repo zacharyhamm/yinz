@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 
 use crate::emulation::color::Srgb;
 use crate::emulation::screen_buffer::{CursorShape, TermSize};
+use crate::render::scene::CellRect;
 use crate::text::font::CellMetrics;
 
 /// Minimum Chebyshev cell distance required to trigger a cursor trail.
@@ -70,9 +71,10 @@ struct PixelBox {
 }
 
 impl PixelBox {
-    fn from_cursor(row: usize, col: usize, shape: CursorShape, metrics: CellMetrics) -> Self {
-        let x = (col as f32) * (metrics.width as f32);
-        let y = (row as f32) * (metrics.height as f32);
+    fn from_cursor(row: usize, col: usize, shape: CursorShape, grid: TrailGrid) -> Self {
+        let metrics = grid.metrics;
+        let x = grid.origin.0 as f32 + (col as f32) * (metrics.width as f32);
+        let y = grid.origin.1 as f32 + (row as f32) * (metrics.height as f32);
         let width = metrics.width.max(1) as f32;
         let height = metrics.height.max(1) as f32;
         let stroke = metrics
@@ -138,13 +140,43 @@ impl PixelBox {
     }
 }
 
+/// Normal panes share the frame grid, so a split can move or resize one without
+/// changing the grid's own dimensions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TrailPane {
+    pub token: u64,
+    pub content: CellRect,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct TrailGrid {
+    pub pane: Option<TrailPane>,
+    pub surface: Option<u64>,
+    pub origin: (i32, i32),
+    pub size: TermSize,
+    pub metrics: CellMetrics,
+}
+
+impl TrailGrid {
+    fn invalidates(self, previous: Self) -> bool {
+        if let (Some(before), Some(after)) = (previous.pane, self.pane) {
+            // A replacement surface can still belong to the same pane.
+            return before.token == after.token && previous != self;
+        }
+        // Without both tokens, only changes within one surface are known resizes.
+        previous.surface == self.surface
+            && (previous.origin != self.origin
+                || previous.size != self.size
+                || previous.metrics != self.metrics)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Anchor {
     row: usize,
     col: usize,
     rect: PixelBox,
-    grid: TermSize,
-    metrics: CellMetrics,
+    grid: TrailGrid,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -211,18 +243,33 @@ impl CursorTrail {
         enabled: bool,
         now: Instant,
     ) {
+        self.observe_in_grid(
+            snapshot,
+            TrailGrid {
+                pane: None,
+                surface: None,
+                origin: (0, 0),
+                size: grid,
+                metrics,
+            },
+            enabled,
+            now,
+        );
+    }
+
+    pub(crate) fn observe_in_grid(
+        &mut self,
+        snapshot: CursorSnapshot,
+        grid: TrailGrid,
+        enabled: bool,
+        now: Instant,
+    ) {
         if !enabled {
             self.reset();
             return;
         }
 
-        if let Some(prev) = self.anchor
-            && (prev.grid != grid || prev.metrics != metrics)
-        {
-            self.reset();
-        }
-
-        if !snapshot.visible || snapshot.row >= grid.rows || snapshot.col >= grid.cols {
+        if !snapshot.visible || snapshot.row >= grid.size.rows || snapshot.col >= grid.size.cols {
             let since = *self.hidden_since.get_or_insert(now);
             if now.saturating_duration_since(since) >= HIDE_GRACE {
                 self.reset();
@@ -236,12 +283,27 @@ impl CursorTrail {
             self.reset();
         }
 
-        let rect = PixelBox::from_cursor(snapshot.row, snapshot.col, snapshot.shape, metrics);
+        // A resize invalidates the anchor. Switching panes keeps it in frame pixels.
+        if let Some(prev) = self.anchor
+            && grid.invalidates(prev.grid)
+        {
+            self.reset();
+        }
+        let rect = PixelBox::from_cursor(snapshot.row, snapshot.col, snapshot.shape, grid);
         if let Some(prev) = self.anchor {
-            let jump = prev
-                .row
-                .abs_diff(snapshot.row)
-                .max(prev.col.abs_diff(snapshot.col));
+            let jump = if prev.grid.surface == grid.surface {
+                prev.row
+                    .abs_diff(snapshot.row)
+                    .max(prev.col.abs_diff(snapshot.col))
+            } else {
+                let [x, y] = prev.rect.center();
+                let [next_x, next_y] = rect.center();
+                let width = grid.metrics.width.min(prev.grid.metrics.width).max(1);
+                let height = grid.metrics.height.min(prev.grid.metrics.height).max(1);
+                ((next_x - x).abs() / width as f32)
+                    .max((next_y - y).abs() / height as f32)
+                    .round() as usize
+            };
             // A draw can reobserve the cell already recorded by a frame or input event.
             let rapid_repeat = jump != 0
                 && self.last_move.replace(now).is_some_and(|previous| {
@@ -273,7 +335,6 @@ impl CursorTrail {
             col: snapshot.col,
             rect,
             grid,
-            metrics,
         });
     }
 
