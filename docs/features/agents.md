@@ -183,8 +183,11 @@ to resume that conversation in a new focused pane.
   on an SSH host is a separate choice.
 
 The palette shows up to 50 results, newest stored first. Global search
-uses indexed words from up to 4,000 matching entries. Picking a directory
-searches for text fragments within up to 50 eligible runs there, even if
+uses indexed words from up to 4,000 matching entries. It also checks the
+newest 4,000 entries for tool output missing from the index. **Archived
+agents…** checks that same window for text fragments when the index
+finds no matches. Picking a directory searches for text fragments and
+retained tool output within up to 50 eligible runs there, even if
 newer matches elsewhere filled the global search. Both searches check up
 to 20,000 candidate run records. **Partial results** means a limit was
 reached. Add filters or more specific words to narrow the search.

@@ -1773,7 +1773,10 @@ fn command_palette_creates_a_project_and_launches_a_chosen_agent_in_it() {
     yinz.quit();
 }
 
-fn seed_palette_history() -> String {
+fn palette_history_fixture() -> (
+    yinz_storage::data_access::DataAccess,
+    agent_proto::agents::AgentRun,
+) {
     use agent_proto::{
         agents::{AgentRun, RunEntry, RunEntryKind, RunOutcome},
         store,
@@ -1817,6 +1820,12 @@ fn seed_palette_history() -> String {
             tool: None,
         }],
     };
+    (data, run)
+}
+
+fn seed_palette_history() -> String {
+    use agent_proto::store;
+    let (data, run) = palette_history_fixture();
     data.plugin_data()
         .apply(
             store::SHARED,
@@ -1824,6 +1833,68 @@ fn seed_palette_history() -> String {
         )
         .unwrap();
     run.id
+}
+
+#[test]
+fn command_palette_resume_distinguishes_matching_destinations_before_enter() {
+    use agent_proto::{
+        agents::{rows, Summary},
+        store,
+    };
+    let (data, mut run) = palette_history_fixture();
+    run.summary = Some(Summary {
+        title: "Review the deployment plan".into(),
+        text: String::new(),
+        awaiting: false,
+        hash: 0,
+        created_at_ms: None,
+    });
+    let root = yinz_integration_tests::test_env::init();
+    for (session, project) in [("older", "shop"), ("newer", "shop"), ("news", "news")] {
+        let path = root.join(project).join("main");
+        std::fs::create_dir_all(&path).unwrap();
+        run.id = format!("codex:{session}");
+        run.session_id = session.into();
+        run.cwd = Some(path.to_string_lossy().into_owned());
+        run.entries[0].text =
+            format!("Check all release tasks before proceeding with the rollback for {project}");
+        data.plugin_data()
+            .apply(store::SHARED, &rows::run_mutations(&run, REV_ABSENT))
+            .unwrap();
+    }
+    let mut yinz = TestRunner::new(yinz_integration_tests::Size {
+        cols: 140,
+        rows: 30,
+    })
+    .with_config("load_plugins clear-defaults=true {}\npane_animations false")
+    .with_layout(LayoutInfo::Stringified("layout { pane; }".into()))
+    .start();
+    let shell = yinz.expect_pty_spawn();
+    shell.output(PROMPT);
+    yinz.wait_until("shell ready", |s| s.contains("$"));
+    palette_query(&yinz, "Resume past agent");
+    yinz.wait_until("resume picker opened", |s| s.contains("Search history"));
+    yinz.send_stdin(b"rollback");
+    yinz.wait_until(
+        "matching previews identify both checkouts and both shop runs",
+        |s| {
+            s.contains("> rollback")
+                && s.contains("Check all")
+                && s.contains("news/main")
+                && s.contains("codex:newer · shop/main")
+                && s.contains("codex:older · shop/main")
+        },
+    );
+    yinz.send_stdin(b"\x1b[B");
+    yinz.wait_until("selected shop conversation", |s| {
+        s.contains("› codex:newer · shop/main")
+    });
+    yinz.send_stdin(&keys::ENTER);
+    let resumed = yinz.expect_pty_spawn();
+    let command = resumed.run_command();
+    assert!(command.args.iter().any(|arg| arg == "newer"));
+    assert_eq!(command.cwd.unwrap(), root.join("shop/main"));
+    yinz.quit();
 }
 
 #[test]

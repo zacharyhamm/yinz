@@ -4569,3 +4569,238 @@ fn resume_picker_finds_older_runs_beyond_the_first_page_and_limits_matches() {
     assert_eq!(rows[0].id, "codex:0");
     assert!(!status.contains("Partial"));
 }
+
+fn search_palette_history(
+    root: &Path,
+    data: &DataAccess,
+    scope: Option<yinz_bus::command_palette::ResumeScope>,
+    text: &str,
+) -> Vec<yinz_bus::command_palette::HistoryRow> {
+    use yinz_bus::command_palette::{
+        query::{AgentQuery, ARCHIVE_FIELDS},
+        HistoryAction, HistoryReply,
+    };
+    let query = AgentQuery::parse(text, ARCHIVE_FIELDS).unwrap();
+    let action = match scope {
+        Some(scope) => HistoryAction::ResumeSearch { scope, query },
+        None => HistoryAction::Search(query),
+    };
+    let (reply, commands) = run(&request(root, AgentAction::History(action)), data);
+    assert!(commands.is_empty());
+    let AgentReply::History(HistoryReply::Rows { rows, .. }) = reply.unwrap() else {
+        panic!("expected search results")
+    };
+    rows
+}
+
+#[test]
+fn resume_picker_recovers_headerless_runs_in_order_with_stored_owners() {
+    use agent_proto::agents::rows;
+    use yinz_bus::command_palette::{HistoryAction, ResumeScope};
+    use yinz_types::plugin_data::{DataValue, Mutation, Pred};
+    let (temp, data) = repository();
+    for name in ["local", "modern", "foreign"] {
+        let mut record = recorded_run(temp.path());
+        record.id = format!("codex:{name}");
+        record.session_id = name.into();
+        record.entries[0].text = "oldword".into();
+        if name == "foreign" {
+            record.host_id = HostId::new("elsewhere");
+        }
+        let mut writes = rows::run_mutations(&record, REV_ABSENT);
+        if name != "modern" {
+            let mut payload = serde_json::to_value(&record).unwrap();
+            for field in ["host_id", "yinz_session_name", "outcome"] {
+                payload.as_object_mut().unwrap().remove(field);
+            }
+            writes.push(
+                Mutation::update(rows::RUN_ENTITY, Pred::eq("uid", record.id))
+                    .set("header", DataValue::Null)
+                    .set("payload", payload.to_string())
+                    .expect_rev(DataRevision::new(1))
+                    .build(),
+            );
+        }
+        data.plugin_data()
+            .apply(project_data::store::SHARED, &writes)
+            .unwrap();
+    }
+    let search = |scope, text: &str| search_palette_history(temp.path(), &data, scope, text);
+    let ids = |scope| {
+        search(scope, "oldword session:old-session")
+            .into_iter()
+            .map(|row| row.id)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(ids(None), ["codex:foreign", "codex:modern", "codex:local"]);
+    assert_eq!(ids(Some(ResumeScope::All)), ["codex:modern", "codex:local"]);
+    let trees = search(Some(ResumeScope::Worktrees), "run:codex:local");
+    let HistoryAction::ResumeSearch { scope, .. } = &trees[0].action else {
+        panic!()
+    };
+    assert_eq!(ids(Some(scope.clone())), ["codex:modern", "codex:local"]);
+    assert_eq!(
+        search(Some(ResumeScope::All), "agent-session:local")[0].id,
+        "codex:local"
+    );
+}
+
+#[test]
+fn palette_history_matches_decoded_tool_output_and_empty_index_fragments() {
+    use agent_proto::agents::rows;
+    use yinz_bus::command_palette::{HistoryAction, ResumeScope};
+    use yinz_types::agent::tool_capture;
+    let (temp, data) = repository();
+    let mut record = recorded_run(temp.path());
+    record.entries[0].text = "Tool finished".into();
+    record.entries[0].tool = Some(
+        tool_capture::prepare(
+            "codex",
+            &serde_json::from_value(serde_json::json!({
+                "hook_event_name": "PostToolUse",
+                "tool_name": "exec",
+                "tool_response": r#"result "payloadword" at C:\Work"#,
+            }))
+            .unwrap(),
+        )
+        .unwrap(),
+    );
+    let mut message = record.entries[0].clone();
+    message.tool = None;
+    message.text = "needlesuffix ---".into();
+    message.revision = 2;
+    record.entries.push(message);
+    record.revision = 2;
+    data.plugin_data()
+        .apply(
+            project_data::store::SHARED,
+            &rows::run_mutations(&record, REV_ABSENT),
+        )
+        .unwrap();
+    let search = |scope, text: &str| search_palette_history(temp.path(), &data, scope, text);
+    for scope in [
+        None,
+        Some(ResumeScope::All),
+        Some(ResumeScope::Directory(temp.path().to_str().unwrap().into())),
+    ] {
+        assert!(search(scope.clone(), "original_bytes").is_empty());
+        for text in ["payloadword", r#""\"payloadword\" at C:\\Work""#] {
+            let rows = search(scope.clone(), text);
+            assert_eq!(rows.len(), 1, "{scope:?} {text}");
+            assert!(rows[0]
+                .description
+                .contains(r#"result "payloadword" at C:\Work"#));
+            if scope.is_none() {
+                assert!(matches!(
+                    rows[0].action,
+                    HistoryAction::Hit { revision: 1, .. }
+                ));
+            }
+        }
+    }
+    for text in ["suffix", "---"] {
+        let rows = search(None, text);
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].description.contains("needlesuffix"));
+        assert!(matches!(
+            rows[0].action,
+            HistoryAction::Hit { revision: 2, .. }
+        ));
+    }
+    let mut exact = recorded_run(temp.path());
+    exact.id = "codex:exact".into();
+    exact.entries[0].text = "needle payloadword".into();
+    data.plugin_data()
+        .apply(
+            project_data::store::SHARED,
+            &rows::run_mutations(&exact, REV_ABSENT),
+        )
+        .unwrap();
+    let rows = search(None, "needle");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].id, exact.id);
+    assert_eq!(search(Some(ResumeScope::All), "payloadword").len(), 2);
+}
+
+#[test]
+fn palette_history_project_follows_last_cwd_but_resume_keeps_original_project() {
+    use agent_proto::agents::rows;
+    use yinz_bus::command_palette::ResumeScope;
+    let (temp, data) = repository();
+    let shop = temp.path().join("shop");
+    let news = temp.path().join("news");
+    for (name, root) in [("shop", &shop), ("news", &news)] {
+        fs::create_dir(root).unwrap();
+        register_project(&data, name, root);
+    }
+    let mut record = recorded_run(&news);
+    record.start_cwd = Some(shop.to_str().unwrap().into());
+    record.entries[0].text = "controlword".into();
+    data.plugin_data()
+        .apply(
+            project_data::store::SHARED,
+            &rows::run_mutations(&record, REV_ABSENT),
+        )
+        .unwrap();
+    let search = |scope, text: &str| search_palette_history(temp.path(), &data, scope, text);
+    for text in ["", "controlword"] {
+        assert_eq!(
+            search(None, &format!("project:news {text}"))[0].id,
+            record.id
+        );
+        assert!(search(None, &format!("project:shop {text}")).is_empty());
+    }
+    let trees = search(Some(ResumeScope::Worktrees), "project:shop");
+    assert_eq!(trees[0].id, shop.to_str().unwrap());
+    let results = search(Some(ResumeScope::All), "project:shop controlword");
+    let (reply, commands) = run(
+        &request(temp.path(), AgentAction::History(results[0].action.clone())),
+        &data,
+    );
+    assert!(matches!(reply.unwrap(), AgentReply::Launched(_)));
+    assert_eq!(commands[0].cwd.as_deref(), Some(shop.as_path()));
+}
+
+#[test]
+fn palette_history_limits_fragment_fallback_without_limiting_indexed_history() {
+    use agent_proto::agents::rows;
+    use yinz_bus::command_palette::{
+        query::{AgentQuery, ARCHIVE_FIELDS},
+        HistoryAction, HistoryReply, ResumeScope,
+    };
+    let (temp, data) = repository();
+    let mut record = recorded_run(temp.path());
+    record.entries[0].text = "oldindexed oldfragment".into();
+    record.revision = 4001;
+    let mut writes = rows::run_mutations(&record, REV_ABSENT);
+    let entry = &mut record.entries[0];
+    entry.text = "newfragment".into();
+    for revision in 2..=4001 {
+        entry.revision = revision;
+        writes.push(rows::entry_mutation(&record.id, &record.host_id, entry));
+    }
+    data.plugin_data()
+        .apply(project_data::store::SHARED, &writes)
+        .unwrap();
+    for (text, expected) in [
+        ("oldindexed", Some(1)),
+        ("ldfragment", None),
+        ("ewfragment", Some(4001)),
+    ] {
+        let query = AgentQuery::parse(text, ARCHIVE_FIELDS).unwrap();
+        let action = AgentAction::History(HistoryAction::Search(query));
+        let AgentReply::History(HistoryReply::Rows { rows, status }) =
+            run(&request(temp.path(), action), &data).0.unwrap()
+        else {
+            panic!()
+        };
+        assert!(status.contains("Partial"));
+        assert_eq!(rows.len(), usize::from(expected.is_some()));
+        if let Some(rev) = expected {
+            assert!(matches!(rows[0].action, HistoryAction::Hit {revision, ..} if revision == rev));
+        }
+    }
+    let directory = ResumeScope::Directory(temp.path().to_str().unwrap().into());
+    let scoped = search_palette_history(temp.path(), &data, Some(directory), "ldfragment");
+    assert_eq!(scoped[0].id, record.id);
+}

@@ -456,8 +456,8 @@ pub fn predecessors(
     (runs, String::new())
 }
 
-/// The headers of these runs, for annotating search hits.
-fn headers_by_id(
+/// Recover headers from run payloads, including rows without a separate header.
+pub fn headers_by_id(
     backend: &impl Backend,
     ids: &BTreeSet<String>,
 ) -> Result<BTreeMap<String, AgentRunHeader>, String> {

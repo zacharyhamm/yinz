@@ -17,18 +17,22 @@ use yinz_tile::prelude::*;
 const MAX_HEADERS: usize = 20_000;
 const MAX_HITS: usize = 4_000;
 
-#[derive(Clone, Copy)]
 struct Hit {
-    id: i64,
+    preview: Preview,
     revision: u64,
 }
 
+enum Preview {
+    Entry(i64),
+    Tool(String),
+}
+
 /// Search the indexed text, including the tool text written by agent-service.
-/// Only read row identities here. A single tool result can fill a fetch by itself.
 fn entry_hits(
     request: &AgentRequest,
     backend: &Reader<'_>,
     text: &str,
+    archive: bool,
 ) -> Result<(BTreeMap<String, Hit>, bool), String> {
     let mut hits = BTreeMap::new();
     // Literal words, including pasted paths and punctuation, never FTS operators.
@@ -38,11 +42,46 @@ fn entry_hits(
         .map(|word| format!("\"{}\"", word.replace('"', "\"\"")))
         .collect::<Vec<_>>()
         .join(" ");
-    if words.is_empty() {
-        return Ok((hits, false));
+    let entries = FetchRequest::entity(rows::ENTRY_ENTITY);
+    if !words.is_empty() && text_hits(request, backend, entries.clone().search(words), &mut hits)? {
+        return Ok((hits, true));
     }
-    let query = FetchRequest::entity(rows::ENTRY_ENTITY)
-        .search(words)
+
+    // Bound the *input* to unindexed compatibility searches. LIMIT alone
+    // would still walk the entire archive on every unsuccessful keystroke.
+    let boundary = backend.fetch(
+        &entries
+            .clone()
+            .select(["id"])
+            .sort_by("id", SortDir::Desc)
+            .offset(MAX_HITS as u32)
+            .limit(1),
+    )?;
+    let recent = match boundary.rows.first().and_then(|row| row.first()) {
+        Some(DataValue::Int(id)) => entries.filter(Pred::gt("id", *id)),
+        _ => entries,
+    };
+    // Only Archived agents used substring search when the first FTS page was empty.
+    if archive && hits.is_empty() {
+        text_hits(
+            request,
+            backend,
+            recent.clone().filter(Pred::contains("text", text)),
+            &mut hits,
+        )?;
+    }
+    let partial = tool_hits(request, backend, recent, text, &mut hits)?;
+    Ok((hits, partial || !boundary.is_empty()))
+}
+
+/// Only read row identities here. A single tool result can fill a fetch by itself.
+fn text_hits(
+    request: &AgentRequest,
+    backend: &Reader<'_>,
+    query: FetchRequest,
+    hits: &mut BTreeMap<String, Hit>,
+) -> Result<bool, String> {
+    let query = query
         .select(["id", "run_id", "revision"])
         .sort_by("id", SortDir::Desc)
         .limit(MAX_FETCH_ROWS);
@@ -54,15 +93,59 @@ fn entry_hits(
             if let [DataValue::Int(id), DataValue::Text(run), DataValue::Int(rev)] = row.as_slice()
             {
                 hits.entry(run.clone()).or_insert(Hit {
-                    id: *id,
+                    preview: Preview::Entry(*id),
                     revision: *rev as u64,
                 });
             }
         }
         offset += page.len();
         if !page.truncated || page.is_empty() || offset >= MAX_HITS {
-            return Ok((hits, page.truncated));
+            return Ok(page.truncated);
         }
+    }
+}
+
+/// Current captures already copy tool.text() into indexed text. Only decode
+/// candidates for missing text, and match the rendered capture, never JSON keys.
+fn tool_hits(
+    request: &AgentRequest,
+    backend: &Reader<'_>,
+    entries: FetchRequest,
+    text: &str,
+    hits: &mut BTreeMap<String, Hit>,
+) -> Result<bool, String> {
+    let mut query = entries
+        .filter(Pred::not_null("tool"))
+        .sort_by("id", SortDir::Desc)
+        .select(["id", "run_id", "revision", "kind", "tool"]);
+    // ASCII words survive JSON escaping. Check the whole decoded phrase below.
+    if let Some(word) = text
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .max_by_key(|s| s.len())
+    {
+        query = query.filter(Pred::contains("tool", word));
+    }
+    let query = query.filter(!Pred::contains("text", text));
+    let mut next = query.clone();
+    let mut remaining = MAX_HITS;
+    loop {
+        still_wanted(request)?;
+        let page = backend.fetch(&next.limit(remaining as u32))?;
+        for hit in history::hits_from_rows(&page, text, true) {
+            hits.entry(hit.run_id).or_insert(Hit {
+                preview: Preview::Tool(hit.snippet),
+                revision: hit.revision,
+            });
+        }
+        remaining -= page.len();
+        if !page.truncated || remaining == 0 {
+            return Ok(page.truncated);
+        }
+        let Some(DataValue::Int(last)) = page.rows.last().and_then(|row| row.first()) else {
+            return Err("Missing tool search cursor".into());
+        };
+        next = query.clone().filter(Pred::lt("id", *last));
     }
 }
 
@@ -76,8 +159,7 @@ fn header_candidates(
     hits: &BTreeMap<String, Hit>,
 ) -> FetchRequest {
     let mut headers = FetchRequest::entity(rows::RUN_ENTITY)
-        .filter(Pred::not_null("header"))
-        .select(["id", "header", "host_id", "yinz_session_name"])
+        .select(["id", "uid", "header", "host_id", "yinz_session_name"])
         .sort_by("id", SortDir::Desc);
     if let Some(ResumeScope::Directory(key)) = scope {
         let path = Location::parse(key).path;
@@ -121,15 +203,52 @@ fn header_candidates(
         }
         headers = headers.filter(pred);
     }
+    // A missing header cannot rule out a match. Apply the same typed checks
+    // to its payload, without fetching the timelines of ordinary candidates.
+    if let Some(pred) = headers.filter.take() {
+        headers = headers.filter(pred.or(Pred::is_null("header")));
+    }
     headers
+}
+
+fn page_headers(backend: &Reader<'_>, page: &DataRows) -> Result<Vec<AgentRunHeader>, String> {
+    let missing = page
+        .rows
+        .iter()
+        .filter_map(|row| match row.as_slice() {
+            [_, DataValue::Text(uid), DataValue::Null, ..] => Some(uid.clone()),
+            _ => None,
+        })
+        .collect::<BTreeSet<_>>();
+    let headers = rows::run_headers_from_rows(page);
+    if missing.is_empty() {
+        return Ok(headers);
+    }
+    let mut by_id = history::headers_by_id(backend, &missing)?;
+    by_id.extend(headers.into_iter().map(|h| (h.id.clone(), h)));
+    // Preserve newest-first order across both formats, before the result limit.
+    Ok(page
+        .rows
+        .iter()
+        .filter_map(|row| match row.get(1) {
+            Some(DataValue::Text(uid)) => by_id.remove(uid),
+            _ => None,
+        })
+        .collect())
 }
 
 /// An older checkout can be absent from even thousands of global matches.
 /// Within one selected directory we can search each run's revision index
 /// directly, including literal fragments inside words.
-fn run_hit(backend: &Reader<'_>, id: &str, text: &str) -> Result<Option<Hit>, String> {
-    let mut query = FetchRequest::entity(rows::ENTRY_ENTITY)
-        .filter(Pred::eq("run_id", id))
+fn run_hit(
+    request: &AgentRequest,
+    backend: &Reader<'_>,
+    id: &str,
+    text: &str,
+) -> Result<(Option<Hit>, bool), String> {
+    let entries = FetchRequest::entity(rows::ENTRY_ENTITY).filter(Pred::eq("run_id", id));
+    let mut query = entries
+        .clone()
         .sort_by("revision", SortDir::Desc)
         .select(["id", "revision"])
         .limit(1);
@@ -137,13 +256,20 @@ fn run_hit(backend: &Reader<'_>, id: &str, text: &str) -> Result<Option<Hit>, St
         query = query.filter(Pred::contains("text", word));
     }
     let page = backend.fetch(&query)?;
-    Ok(match page.rows.first().map(Vec::as_slice) {
-        Some([DataValue::Int(id), DataValue::Int(revision)]) => Some(Hit {
-            id: *id,
-            revision: *revision as u64,
-        }),
-        _ => None,
-    })
+    if let Some([DataValue::Int(id), DataValue::Int(revision)]) =
+        page.rows.first().map(Vec::as_slice)
+    {
+        return Ok((
+            Some(Hit {
+                preview: Preview::Entry(*id),
+                revision: *revision as u64,
+            }),
+            false,
+        ));
+    }
+    let mut tools = BTreeMap::new();
+    let partial = tool_hits(request, backend, entries, text, &mut tools)?;
+    Ok((tools.remove(id), partial))
 }
 
 fn filters_match(
@@ -226,13 +352,14 @@ pub(super) fn search(
     let worktrees = matches!(scope, Some(ResumeScope::Worktrees));
     let needle = query.text.trim().to_lowercase();
     let scoped = matches!(scope, Some(ResumeScope::Directory(_)));
-    let (hits, mut partial) = if worktrees || scoped || needle.is_empty() {
+    let (mut hits, mut partial) = if worktrees || scoped || needle.is_empty() {
         (BTreeMap::new(), false)
     } else {
-        entry_hits(request, backend, &query.text)?
+        entry_hits(request, backend, query.text.trim(), scope.is_none())?
     };
     let mut rows = Vec::new();
     let mut previews = BTreeMap::new();
+    let mut destinations = Vec::new();
     let mut seen = BTreeSet::new();
     let now = agent_proto::agents::now_ms();
     // Walk the primary key newest first. Avoid sorting and re-reading the entire
@@ -245,7 +372,7 @@ pub(super) fn search(
         still_wanted(request)?;
         let page = backend.fetch(&next)?;
         scanned += page.len();
-        for h in rows::run_headers_from_rows(&page) {
+        for h in page_headers(backend, &page)? {
             let location = recorded_directory(&h).map(|cwd| Location::new(h.host.as_deref(), cwd));
             let directory = location.as_ref().map(Location::key).unwrap_or_default();
             if matches!(scope, Some(ResumeScope::Directory(key)) if *key != directory) {
@@ -258,10 +385,16 @@ pub(super) fn search(
             let project = if query.filters.contains_key("project")
                 || (!needle.is_empty() && !directory_match && !hits.contains_key(&h.id))
             {
-                location
-                    .as_ref()
-                    .and_then(|loc| projects::for_cwd(projects, loc))
-                    .map_or("", |p| p.name.as_str())
+                // Archive details describe the last cwd. Resume targets the start cwd.
+                let project = if scope.is_none() {
+                    agent_proto::agents::checkout_location(h.host.as_deref(), h.cwd.as_deref())
+                        .and_then(|loc| projects::for_cwd(projects, &loc))
+                } else {
+                    location
+                        .as_ref()
+                        .and_then(|loc| projects::for_cwd(projects, loc))
+                };
+                project.map_or("", |p| p.name.as_str())
             } else {
                 ""
             };
@@ -272,7 +405,7 @@ pub(super) fn search(
             if !filters_match(query, &h, project, &directory, &outcome) {
                 continue;
             }
-            let mut hit = hits.get(&h.id).copied();
+            let mut hit = hits.remove(&h.id);
             let needs_entry = !worktrees
                 && !needle.is_empty()
                 && hit.is_none()
@@ -295,10 +428,12 @@ pub(super) fn search(
                 }
                 still_wanted(request)?;
                 searched_runs += 1;
-                let Some(found) = run_hit(backend, &h.id, &query.text)? else {
+                let (found, truncated) = run_hit(request, backend, &h.id, query.text.trim())?;
+                partial |= truncated;
+                hit = found;
+                if hit.is_none() {
                     continue;
-                };
-                hit = Some(found);
+                }
             }
             if rows.len() == MAX_RUNS {
                 partial = true;
@@ -317,18 +452,27 @@ pub(super) fn search(
                 ));
                 continue;
             }
-            if let Some(hit) = hit {
-                previews.insert(hit.id, rows.len());
+            if let Some(Hit {
+                preview: Preview::Entry(id),
+                ..
+            }) = &hit
+            {
+                previews.insert(*id, rows.len());
             }
             rows.push(run_row(
                 h,
                 scope.is_some(),
-                hit,
+                hit.as_ref(),
                 &directory,
                 &outcome,
                 now,
                 &query.text,
             ));
+            if scope.is_some()
+                && let Some(location) = location
+            {
+                destinations.push(location);
+            }
         }
         if !page.truncated {
             break;
@@ -345,6 +489,7 @@ pub(super) fn search(
             .filter(Pred::lt("id", *last))
             .limit(MAX_FETCH_ROWS.min((MAX_HEADERS - scanned) as u32));
     }
+    label_destinations(&mut rows, &destinations);
     add_previews(request, backend, &mut rows, previews, &query.text)?;
     let status = match scope {
         Some(_) if rows.is_empty() => "No matching resumable agents",
@@ -366,7 +511,7 @@ pub(super) fn search(
 fn run_row(
     h: AgentRunHeader,
     resume: bool,
-    hit: Option<Hit>,
+    hit: Option<&Hit>,
     directory: &str,
     outcome: &str,
     now: i64,
@@ -385,13 +530,8 @@ fn run_row(
         } else {
             &h.title
         };
-        let folder = directory.rsplit('/').next().unwrap_or(directory);
-        let target = h
-            .host
-            .as_ref()
-            .map_or_else(|| folder.to_owned(), |host| format!("@{host}:{folder}"));
         (
-            format!("{name} · {target} · {age}"),
+            format!("{name} · {age}"),
             HistoryAction::Resume { id: h.id.clone() },
         )
     } else {
@@ -413,7 +553,61 @@ fn run_row(
     {
         description.push_str(&format!(" · {}", history::snippet(&summary.text, text)));
     }
-    row(h.id, label, description, action)
+    let mut row = row(h.id, label, description, action);
+    if let Some(Hit {
+        preview: Preview::Tool(snippet),
+        ..
+    }) = hit
+    {
+        add_snippet(&mut row, snippet);
+    }
+    row
+}
+
+/// Descriptions can be clipped after the preview. Keep enough of the path
+/// in the wrapping label to distinguish the visible choices on each host.
+fn label_destinations(rows: &mut [HistoryRow], destinations: &[Location]) {
+    for (row, location) in rows.iter_mut().zip(destinations) {
+        let mut suffix = location.path.as_str();
+        for (slash, _) in location.path.rmatch_indices('/') {
+            let candidate = &location.path[slash..];
+            if candidate == "/" {
+                break;
+            }
+            if destinations.iter().any(|other| {
+                other.host == location.host && other != location && other.path.ends_with(candidate)
+            }) {
+                continue;
+            }
+            suffix = &candidate[1..];
+            break;
+        }
+        let target = location
+            .host
+            .as_ref()
+            .map_or_else(|| suffix.to_owned(), |host| format!("@{host}:{suffix}"));
+        let same_folder = destinations
+            .iter()
+            .filter(|other| *other == location)
+            .count();
+        if same_folder > 1 {
+            let id = agent_proto::agents::short_run_id(&row.id);
+            row.label = format!("{id} · {target} · {}", row.label);
+        } else if suffix.contains('/') {
+            // Keep the distinguishing component ahead of even a long title.
+            row.label = format!("{target} · {}", row.label);
+        } else {
+            row.label.push_str(&format!(" · {target}"));
+        }
+    }
+}
+
+fn add_snippet(row: &mut HistoryRow, snippet: &str) {
+    if matches!(row.action, HistoryAction::Resume { .. }) {
+        row.description = format!("{snippet} · {}", row.description);
+    } else {
+        row.description.push_str(&format!(" · {snippet}"));
+    }
 }
 
 fn add_previews(
@@ -437,13 +631,7 @@ fn add_previews(
             if let [DataValue::Int(id), DataValue::Text(value)] = row.as_slice()
                 && let Some(index) = previews.get(id)
             {
-                let row = &mut rows[*index];
-                let snippet = history::snippet(value, text);
-                if matches!(row.action, HistoryAction::Resume { .. }) {
-                    row.description = format!("{snippet} · {}", row.description);
-                } else {
-                    row.description.push_str(&format!(" · {snippet}"));
-                }
+                add_snippet(&mut rows[*index], &history::snippet(value, text));
             }
         }
         let Some(cursor) = page.next_cursor else {
