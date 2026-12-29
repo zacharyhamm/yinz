@@ -740,11 +740,12 @@ fn other_words_belong_to_something_that_exists() {
 
 /// What a user types, and a page that must be among the first four results.
 #[rustfmt::skip]
-const WORDS: [(&str, &str); 105] = [
+const WORDS: [(&str, &str); 106] = [
     ("theme", "theme"), ("theme", "themes"), ("dark mode", "theme_dark"), ("light", "theme_light"),
     ("color scheme", "theme"), ("colour", "themes"), ("colors", "category:Appearance"),
     ("transparency", "terminal.opacity"), ("transparency", "background_opacity"),
     ("opacity", "terminal.opacity"), ("glass", "terminal.blur"), ("borders", "pane_frames"),
+    ("wallpaper", "terminal.background_image"),
     ("rounded", "ui.rounded_corners"), ("screen saver", "screensaver"),
     ("logo", "disable_splash_screen"), ("welcome", "disable_splash_screen"),
     ("turn off animations", "pane_animations"),

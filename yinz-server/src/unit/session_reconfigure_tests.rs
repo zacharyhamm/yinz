@@ -11007,6 +11007,16 @@ mod padding_reconfigure {
                 ("", "blur true;", vec!["blur"]),
                 ("blur true;", "blur false;", vec!["blur"]),
                 ("", "opacity 0.5; blur true;", vec!["opacity", "blur"]),
+                (
+                    "",
+                    "opacity 0.5; background_image \"/a.png\";",
+                    vec!["opacity", "background_image"],
+                ),
+                (
+                    "background_image \"/a.png\";",
+                    "background_image \"\";",
+                    vec!["background_image"],
+                ),
                 ("", "notch_mode true;", vec!["notch_mode"]),
                 ("notch_mode true;", "notch_mode false;", vec!["notch_mode"]),
                 ("", "tall_tabs true;", vec!["tall_tabs"]),
@@ -11082,6 +11092,12 @@ mod padding_reconfigure {
                 ("", "blur false;"),
                 ("blur true;", "blur true;"),
                 ("blur true;", "padding 0;"),
+                ("", "background_image \"\";"),
+                (
+                    "background_image \"/a.png\";",
+                    "background_image \"/a.png\";",
+                ),
+                ("background_image \"/a.png\";", "padding 0;"),
             ] {
                 for all in [true, false] {
                     let fixture = with_current(&clients, current);

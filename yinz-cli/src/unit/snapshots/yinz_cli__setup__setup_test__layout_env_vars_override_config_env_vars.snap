@@ -9387,6 +9387,7 @@ Config {
         title_font_weight: None,
         title_font_italic: None,
         title_font_size: None,
+        background_image: None,
     },
     skipped_themes: [],
 }

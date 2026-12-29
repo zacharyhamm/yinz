@@ -319,6 +319,11 @@ pub struct TerminalConfig {
     pub title_font_italic: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title_font_size: Option<f32>,
+    /// A PNG or JPEG file on the window's machine that a fullscreen window shows behind its content
+    /// while `opacity` is below 1. Unset or blank means none, see
+    /// [`TerminalConfig::background_image`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background_image: Option<String>,
 }
 
 /// The font size in points when `font_size` is unset.
@@ -530,15 +535,20 @@ impl TerminalConfig {
         self.opacity.unwrap_or(1.0)
     }
 
+    /// The configured background image, whether or not `opacity` lets it show.
+    pub fn background_image(&self) -> Option<&str> {
+        named(self.background_image.as_deref())
+    }
+
     /// The effective opacity mode; unset means [`OpacityMode::Background`].
     pub fn opacity_mode_or_default(&self) -> OpacityMode {
         self.opacity_mode.unwrap_or_default()
     }
 }
 
-/// A family that is not blank.
-fn named(family: Option<&str>) -> Option<&str> {
-    family.filter(|family| !family.trim().is_empty())
+/// A name that is not blank.
+fn named(name: Option<&str>) -> Option<&str> {
+    name.filter(|name| !name.trim().is_empty())
 }
 
 /// Parses one `font_features` entry: an optional single leading `+` (on, the

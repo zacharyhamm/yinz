@@ -1,7 +1,10 @@
 #[cfg(any(test, target_os = "macos"))]
 use std::io::BufWriter;
 
-use anyhow::{Context, Result};
+use anyhow::{anyhow, Context, Result};
+use std::io::{BufRead, Seek};
+
+mod jpeg;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Image {
@@ -46,6 +49,59 @@ pub fn decode(encoded: &[u8]) -> Result<Image> {
     }
 
     pixels.truncate(info.buffer_size());
+    Ok(Image {
+        width: info.width,
+        height: info.height,
+        pixels,
+    })
+}
+
+/// Decode a PNG or JPEG file, which its first bytes tell apart, unless a side is longer than
+/// `most` pixels.
+pub fn decode_picture(mut encoded: impl BufRead + Seek, most: u32) -> Result<Image> {
+    let start = encoded.fill_buf().context("failed to read the file")?;
+    if start.starts_with(b"\x89PNG") {
+        decode_png(encoded, most)
+    } else if start.starts_with(b"\xff\xd8") {
+        jpeg::decode(encoded, most)
+    } else {
+        Err(anyhow!("it is neither a PNG nor a JPEG image"))
+    }
+}
+
+/// Before the pixels are allocated.
+fn check_size(width: u32, height: u32, most: u32) -> Result<()> {
+    if width > most || height > most {
+        return Err(anyhow!(
+            "{width}x{height} pixels are too many, at most {most}x{most} are supported"
+        ));
+    }
+    Ok(())
+}
+
+/// Decode a PNG of any color type and depth.
+fn decode_png(encoded: impl BufRead, most: u32) -> Result<Image> {
+    let mut decoder = png::Decoder::new(encoded);
+    decoder.set_transformations(png::Transformations::ALPHA | png::Transformations::STRIP_16);
+    let mut reader = decoder.read_info().context("failed to read PNG header")?;
+    check_size(reader.info().width, reader.info().height, most)?;
+    let mut decoded = vec![0u8; reader.output_buffer_size()];
+    let info = reader
+        .next_frame(&mut decoded)
+        .context("failed to read PNG pixels")?;
+    decoded.truncate(info.buffer_size());
+    let rgba = |channels: usize, of: fn(&[u8]) -> [u8; 4]| {
+        decoded.chunks_exact(channels).flat_map(of).collect()
+    };
+    let pixels = match info.color_type {
+        png::ColorType::Rgba => decoded,
+        png::ColorType::Rgb => rgba(3, |rgb| [rgb[0], rgb[1], rgb[2], 255]),
+        png::ColorType::GrayscaleAlpha => rgba(2, |gray| [gray[0], gray[0], gray[0], gray[1]]),
+        png::ColorType::Grayscale => rgba(1, |gray| [gray[0], gray[0], gray[0], 255]),
+        png::ColorType::Indexed => {
+            return Err(anyhow!("the PNG palette was not expanded"));
+        },
+    };
     Ok(Image {
         width: info.width,
         height: info.height,

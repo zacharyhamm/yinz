@@ -190,3 +190,16 @@ fn trail_vertices_pack_position_normalized_rgb_and_alpha() {
     assert_eq!(&vertices[..6], &[10.0, 20.0, 1.0, 0.0, 128.0 / 255.0, 0.5]);
     assert_eq!(&vertices[6..12], &[30.0, 40.0, 0.0, 1.0, 0.0, 0.0]);
 }
+
+#[test]
+fn a_background_covers_the_window_and_is_cut_evenly() {
+    use super::background::cover;
+    assert_eq!(cover((400, 200), (800.0, 400.0)), [0.0, 0.0, 1.0, 1.0]);
+    // Too high, too wide, and both smaller and larger than the window.
+    assert_eq!(cover((100, 100), (800.0, 400.0)), [0.0, 0.25, 1.0, 0.75]);
+    assert_eq!(cover((1600, 400), (800.0, 400.0)), [0.25, 0.0, 0.75, 1.0]);
+    assert_eq!(
+        cover((4000, 1000), (100.0, 100.0)),
+        [0.375, 0.0, 0.625, 1.0]
+    );
+}

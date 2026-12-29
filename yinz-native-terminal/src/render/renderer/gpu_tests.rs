@@ -5041,3 +5041,106 @@ pub(crate) fn check_status_pixels(size: (u32, u32), indicator: &[crate::render::
         assert!(pixels.iter().all(|pixel| *pixel == [255, 0, 255, 255]));
     });
 }
+
+#[test]
+fn background_image_fills_in_for_the_desktop_in_both_opacity_modes() {
+    use crate::emulation::color::Paints;
+    use crate::render::image_io::Image;
+    use crate::render::scene::{BlinkPhase, CursorOptions, SceneInputs, Transparency};
+    use crate::testing::painter::Painter;
+    use yinz_types::input::native_terminal::{OpacityMode, TerminalConfig};
+    use yinz_types::structured_render::WireColor;
+
+    with_renderer(|renderer| {
+        let options = crate::window::effective_font_options(
+            &TerminalConfig {
+                system_fonts: Some(false),
+                ..TerminalConfig::default()
+            },
+            1.0,
+            1.0,
+        );
+        let mut cache = fixture_cache(&options);
+        let metrics = cache.metrics();
+        let state = Painter::state(2, 8, |p| {
+            p.styled(0, 0, " ", |cell| {
+                cell.bg = WireColor::Rgb(200, 0, 0).pack();
+            });
+        });
+        let paints = Paints {
+            background: [40, 40, 40],
+            ..Paints::default()
+        };
+        let target = (768, 384);
+        let mut retained = RetainedScene::new();
+        let mut draw = |renderer: &mut Renderer, opacity, mode, background| {
+            retained.set_transparency(Transparency { opacity, mode });
+            retained.refresh(
+                SceneInputs {
+                    state: &state,
+                    phase: BlinkPhase::Off,
+                    paints: &paints,
+                    cursor: CursorOptions::default(),
+                    hovered_link: None,
+                    preedit: None,
+                },
+                &mut cache,
+            );
+            renderer.draw_retained(
+                &retained,
+                cache.atlases(),
+                target,
+                Frame {
+                    background,
+                    ..Frame::default()
+                },
+            );
+            read_framebuffer(renderer)
+        };
+        let px = |pixels: &[u8], x, y| baseline_offset_atlas_retry_pixel(pixels, x, y);
+        let near = |actual: [u8; 4], expected: [u8; 3], what: &str| {
+            for channel in 0..3 {
+                assert!(
+                    actual[channel].abs_diff(expected[channel]) <= 1,
+                    "{what}: {actual:?} instead of {expected:?}"
+                );
+            }
+            // Nothing is left for a desktop to show through.
+            assert!(actual[3] >= 254, "{what}: {actual:?}");
+        };
+        // The target is twice as wide as high, so it shows the middle half of a square image:
+        // green over blue, without the red rows at its top and bottom.
+        let (red, green, blue) = ([200, 0, 0, 255], [0, 200, 0, 255], [0, 0, 200, 255]);
+        let rows = [red, green, blue, red].into_iter();
+        let image = Image {
+            width: 64,
+            height: 64,
+            pixels: rows.flat_map(|color| [color; 16 * 64].concat()).collect(),
+        };
+        let (background, everything) = (OpacityMode::Background, OpacityMode::Everything);
+        let (upper, lower) = ((700, 60), (700, 330));
+        let cell = (metrics.width / 2, metrics.height / 2);
+
+        let plain = draw(renderer, 0.25, background, false);
+        // Without an image yet, a frame that asks for one is an ordinary frame.
+        assert_eq!(draw(renderer, 0.25, background, true), plain);
+
+        renderer.set_background(Some(&image)).unwrap();
+        assert_eq!(draw(renderer, 0.25, background, false), plain);
+        for (mode, over_red) in [(background, [200, 0, 0]), (everything, [50, 150, 0])] {
+            let drawn = draw(renderer, 0.25, mode, true);
+            near(px(&drawn, upper.0, upper.1), [10, 160, 10], "upper half");
+            near(px(&drawn, lower.0, lower.1), [10, 10, 160], "lower half");
+            near(px(&drawn, cell.0, cell.1), over_red, "colored cell");
+        }
+
+        // An opaque window hides it.
+        for mode in [background, everything] {
+            let opaque = draw(renderer, 1.0, mode, true);
+            near(px(&opaque, upper.0, upper.1), [40, 40, 40], "opaque");
+        }
+
+        renderer.set_background(None).unwrap();
+        assert_eq!(draw(renderer, 0.25, background, true), plain);
+    });
+}

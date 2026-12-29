@@ -87,7 +87,8 @@ terminal {
 ```
 
 See [window settings](../native-terminal.md#configuration-and-input) for
-fonts, padding, contrast, opacity, startup size and reload behavior.
+fonts, padding, contrast, opacity, a fullscreen background image, startup
+size and reload behavior.
 
 ## Text, links and the clipboard
 

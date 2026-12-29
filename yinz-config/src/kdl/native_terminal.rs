@@ -290,6 +290,16 @@ pub(crate) fn from_kdl(block: &KdlNode) -> Result<TerminalConfig, ConfigError> {
                 node
             ));
         }
+        if name == "background_image"
+            && (value.as_string().is_none()
+                || node.ty().is_some()
+                || node.entries()[0].ty().is_some())
+        {
+            return Err(kdl_parsing_error!(
+                "terminal background_image must be the plain path of a PNG or JPEG file".to_owned(),
+                node
+            ));
+        }
         if let Some(expected) = button_setting_error(name, node) {
             return Err(kdl_parsing_error!(
                 format!("terminal {name} must be {expected}"),

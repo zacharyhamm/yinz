@@ -97,6 +97,7 @@ terminal {
     minimum_contrast 1.0
     opacity 1.0
     opacity_mode "background"
+    background_image "~/Pictures/terminal.png"
     blur false
     cursor_style "block"
     cursor_blink true
@@ -210,6 +211,7 @@ fit 120×40 unless you override it with `--cols` and `--rows`.
 | `minimum_contrast` | Adjust displayed text toward black or white for a target ratio of 1–21 (1 disables adjustment). Stored colors stay unchanged. |
 | `opacity` | Window opacity from 0 to 1 (default 1). Session `background_opacity` controls overlays separately. |
 | `opacity_mode` | `"background"` (default) fades the default background. `"everything"` fades the whole scene including text and images. |
+| `background_image` | PNG or JPEG file to show behind a fullscreen window while `opacity` is below 1. See [background image](#background-image). |
 | `blur true` | Request compositor blur on macOS or Wayland with KDE blur support. X11 and Xwayland lack support. Blur is visible only through transparent areas. |
 
 `notch_mode true` places fullscreen tabs around a known camera notch.
@@ -219,6 +221,30 @@ other fullscreen displays a similar full-width bar.
 On Asahi Linux, `appledrm.show_notch=1` exposes the notch area.
 Set `notch_width` on unrecognized models. Both `notch_width` and
 `notch_height` accept 0–1024 logical pixels.
+
+#### Background image
+
+Desktops rarely show anything behind a fullscreen window. Set
+`background_image` to put a picture there. It needs `opacity` below 1
+and works with either `opacity_mode`, even without a compositor. A lower
+opacity makes the picture stronger.
+
+```kdl
+terminal {
+    opacity 0.8
+    background_image "~/Pictures/terminal.png"
+}
+```
+
+Give a full path or one that starts with `~/`, on the window's machine.
+The picture fills the window, keeping its proportions and cutting off
+what doesn't fit. Photos follow the orientation their camera recorded.
+Each side can have up to 8192 pixels. A replaced file appears when the
+window next reloads its configuration or reopens. An empty path turns
+off a picture set in an earlier file.
+
+If the picture doesn't appear, check the [log](#diagnostics). Windows
+that aren't fullscreen still show the desktop.
 
 ### Cursor, keyboard and scrolling
 

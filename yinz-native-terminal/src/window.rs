@@ -74,6 +74,7 @@ use yinz_types::position::Position;
 use yinz_types::structured_render::{PaneTextSize, TextScale};
 use yinz_types::update_client;
 
+mod background;
 mod blur;
 use blur::BlurState;
 
@@ -327,6 +328,8 @@ struct App {
     /// The window's blur support, applied value and last diagnostic, see
     /// `sync_blur`.
     blur: BlurState,
+    /// The image behind a see-through fullscreen window.
+    background: background::Background,
     picker: Option<picker::Picker>,
     /// How this window reaches SSH hosts, as its launcher handed it over. `None` for an
     /// embedder's window and for one that only shows an error.
@@ -409,7 +412,13 @@ const REMOTE_WAKE: u64 = u64::MAX;
 /// Wakes reserved above every connection id. `dispatch_user_event` routes each to its own
 /// handler before treating an id as a connection, so two equal entries would leave one
 /// handler unreachable.
-const RESERVED_WAKES: [u64; 4] = [REMOTE_WAKE, INVENTORY_WAKE, PASTE_WAKE, reopen::REOPEN_WAKE];
+const RESERVED_WAKES: [u64; 5] = [
+    REMOTE_WAKE,
+    INVENTORY_WAKE,
+    PASTE_WAKE,
+    reopen::REOPEN_WAKE,
+    background::BACKGROUND_WAKE,
+];
 const _: () = {
     let mut i = 0;
     while i < RESERVED_WAKES.len() {
@@ -1694,6 +1703,8 @@ pub(crate) fn apply_settings(
     comparison.opacity = next_settings.opacity;
     comparison.opacity_mode = next_settings.opacity_mode;
     comparison.blur = next_settings.blur;
+    // Drawn apart from the rows, which only change if it changes the effective transparency.
+    comparison.background_image = next_settings.background_image.clone();
     if comparison != next_settings || *paints != next_paints {
         retained.mark_everything();
     }
@@ -2694,6 +2705,7 @@ impl App {
             compositing: None,
             warned_opaque: false,
             blur: BlurState::default(),
+            background: Default::default(),
             picker: None,
             hooks: None,
             picker_worker: None,
@@ -3759,11 +3771,17 @@ impl App {
         requested
     }
 
-    /// Before every layout, which depends on the state only if there can be a band.
+    /// Whether anything in the window depends on whether it is fullscreen.
+    #[cfg(target_os = "linux")]
+    fn depends_on_fullscreen(&self) -> bool {
+        self.has_fullscreen_band() || self.has_background_image()
+    }
+
+    /// Before every layout, and while anything else depends on the state.
     fn read_x11_fullscreen(&mut self) {
         #[cfg(target_os = "linux")]
         if self.x11
-            && self.has_fullscreen_band()
+            && self.depends_on_fullscreen()
             && let Some(window) = self.surfaces.as_ref().and_then(|it| x11_window(&it.window))
         {
             self.x11_fullscreen
@@ -3783,10 +3801,10 @@ impl App {
         self.resize()
     }
 
-    /// Follows the band at the end of a turn of the event loop.
+    /// Follows the band and the background image at the end of a turn of the event loop.
     fn follow_window(&mut self, now: Instant) -> Result<()> {
         #[cfg(target_os = "linux")]
-        if !self.x11 || !self.has_fullscreen_band() {
+        if !self.x11 || !self.depends_on_fullscreen() {
             self.x11_fullscreen.pause();
         } else if self.x11_fullscreen.is_due(now) {
             if self.x11_fullscreen.take_resized() {
@@ -3798,6 +3816,7 @@ impl App {
             return Ok(());
         }
         let _ = now;
+        self.follow_background();
         self.follow_notch_band()
     }
 
@@ -4119,16 +4138,18 @@ impl App {
     }
     /// The transparency the grid is drawn with: the configured value, or
     /// opaque when the display offers no transparent surface (pinned source
-    /// `effective_transparency`). Padding uses the same value so the two agree.
+    /// `effective_transparency`) and no background image shows instead.
+    /// Padding uses the same value so the two agree.
     fn effective_transparency(&self) -> crate::render::scene::Transparency {
-        if self.transparency_available {
+        if self.transparency_available || self.background.shown() {
             self.configured_transparency()
         } else {
             crate::render::scene::Transparency::OPAQUE
         }
     }
+    /// Whether the desktop can show through the window.
     fn see_through(&self) -> bool {
-        self.effective_transparency().opacity < 1.0
+        self.transparency_available && self.configured_transparency().opacity < 1.0
     }
     /// Recomputes [`transparency_available`] from the chosen config and, on
     /// X11 while the configured opacity is below 1, a fresh compositing
@@ -4535,6 +4556,7 @@ impl App {
         self.refresh_transparency_available(x11_compositing_manager);
         self.warn_if_opaque();
         self.sync_blur();
+        self.reload_background();
         if let Ok(mut clipboard) = self.clipboard.lock() {
             clipboard.set_publisher(self.settings.clipboard_publisher_enabled());
         }
@@ -5518,6 +5540,7 @@ impl App {
     /// Draw the session into the window's back buffer, or into one side of a swipe. `None` if there
     /// is nothing to draw on.
     fn paint(&mut self, side: Option<SwipeSide>) -> Result<Option<Painted>> {
+        self.place_background();
         let geometry = self.live_geometry()?;
         let size = self.surfaces.as_ref().map(Surfaces::size);
         let Some(RefreshedRows {
@@ -5588,6 +5611,7 @@ impl App {
                 size,
                 Frame {
                     origin,
+                    background: self.background.shown(),
                     band,
                     margins: &margins,
                     trail: trail_active.then_some(&self.trail_mesh),
@@ -6700,6 +6724,10 @@ impl App {
             if self.exit_requested {
                 exit();
             }
+            return;
+        }
+        if id == background::BACKGROUND_WAKE {
+            self.finish_background();
             return;
         }
         if id == REMOTE_WAKE {

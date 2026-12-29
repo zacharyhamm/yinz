@@ -1959,3 +1959,55 @@ fn quic_keep_alive_requires_one_plain_integer_in_range() {
     )
     .is_err());
 }
+
+#[test]
+fn background_image_validates_roundtrips_and_overlays() {
+    let unset = Config::from_kdl("terminal { opacity 0.5; }", None).unwrap();
+    assert_eq!(unset.terminal.background_image(), None);
+    assert!(!unset.to_string(false).unwrap().contains("background_image"));
+
+    let path = "~/Pictures/night sky.png";
+    let config = Config::from_kdl(
+        &format!("terminal {{ background_image {path:?}; }}"),
+        Some(unset),
+    )
+    .unwrap();
+    assert_eq!(config.terminal.background_image(), Some(path));
+    assert_eq!(config.terminal.opacity, Some(0.5));
+    let text = config.to_string(false).unwrap();
+    assert_eq!(
+        Config::from_kdl(&text, None).unwrap().terminal,
+        config.terminal
+    );
+
+    // A later layer turns it off with a blank path.
+    let off = Config::from_kdl("terminal { background_image \"\"; }", Some(config)).unwrap();
+    assert_eq!(off.terminal.background_image(), None);
+
+    let message = "terminal background_image must be the plain path of a PNG or JPEG file";
+    for (bad, message) in [
+        ("background_image true", message),
+        ("background_image 1", message),
+        ("background_image null", message),
+        ("background_image (p)\"/a.png\"", message),
+        ("(p)background_image \"/a.png\"", message),
+        (
+            "background_image",
+            "terminal background_image takes one plain value",
+        ),
+        (
+            "background_image \"/a.png\" \"/b.png\"",
+            "terminal background_image takes one plain value",
+        ),
+        (
+            "background_image \"/a.png\"; background_image \"/b.png\"",
+            "duplicate terminal setting background_image",
+        ),
+    ] {
+        let input = format!("terminal {{ padding 4; {bad}; }}");
+        let Err(ConfigError::KdlError(error)) = Config::from_kdl(&input, None) else {
+            panic!("{bad} was accepted");
+        };
+        assert_eq!(error.error_message, message, "{bad}");
+    }
+}

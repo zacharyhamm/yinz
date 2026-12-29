@@ -523,6 +523,8 @@ const CATALOG: &[(&str, &[Entry])] = &[
                 "Fade only the background, or everything including text."),
             off("terminal.blur", "Background blur",
                 "Blur what shows through a clear window. Works on KDE Plasma and macOS."),
+            entry("terminal.background_image", "Background image", File, "None",
+                "PNG or JPEG shown behind a fullscreen window's text while the window opacity is below 1."),
             entry("terminal.padding", "Padding", PIXELS, "0",
                 "Space around the text, in pixels. The settings for single sides override it."),
             entry("terminal.padding_top", "Top padding", PIXELS, "Follows padding",

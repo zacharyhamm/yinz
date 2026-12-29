@@ -76,6 +76,10 @@ fn validate_unsaved_native_settings(
     if current.terminal.blur_enabled() != requested.terminal.blur_enabled() {
         changed.push("blur");
     }
+    // Effective values, so omission equals a blank path.
+    if current.terminal.background_image() != requested.terminal.background_image() {
+        changed.push("background_image");
+    }
     if !changed.is_empty() {
         return Err(anyhow!(
             "changing terminal {} requires a saved configuration: \
@@ -2197,7 +2201,7 @@ fn reconcile_shadowed_settings(live: &mut Config, replayed: &Config, disk: &Conf
         middle_click_paste,
         clipboard_publisher, remote_transport, quic_keep_alive_ms, predictive_echo, button_pressed_depth, button_edge,
         button_font, button_font_weight, button_font_italic, button_font_size, title_font,
-        title_font_weight, title_font_italic, title_font_size,
+        title_font_weight, title_font_italic, title_font_size, background_image,
     });
     fields!(web: WebConfig {
         enabled, address, port, allow_non_loopback, plugin, allowed_hosts, allowed_origins,

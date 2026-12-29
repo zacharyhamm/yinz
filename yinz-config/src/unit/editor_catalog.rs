@@ -135,6 +135,7 @@ fn editor_catalog_offers_every_native_terminal_field() {
         title_font_weight,
         title_font_italic,
         title_font_size,
+        background_image,
     });
     let stored = fields
         .into_iter()

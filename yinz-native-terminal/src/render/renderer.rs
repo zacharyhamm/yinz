@@ -11,6 +11,7 @@ use crate::render::retained::RetainedScene;
 use crate::render::scene::{ImageKey, ImageQuad, PixelRect};
 
 mod atlas_upload;
+mod background;
 mod images;
 pub(crate) mod programs;
 mod rows;
@@ -73,6 +74,8 @@ impl Band {
 #[derive(Clone, Copy, Default)]
 pub struct Frame<'a> {
     pub origin: (i32, i32),
+    /// Whether the image of [`Renderer::set_background`] shows through the scene.
+    pub background: bool,
     pub band: Option<Band>,
     pub margins: &'a [crate::render::scene::Rect],
     pub panes: Option<&'a PanePass<'a>>,
@@ -135,6 +138,7 @@ pub struct Renderer {
     layer_image: Pass,
     trail: Pass,
     copy: Pass,
+    background: Option<background::Background>,
     swipe: Option<swipe::SwipeTargets>,
     tabs: HashMap<String, swipe::Target>,
     layer_vertices: Vec<f32>,
@@ -260,6 +264,7 @@ impl Renderer {
                 layer_image,
                 trail,
                 copy,
+                background: None,
                 swipe: None,
                 tabs: HashMap::new(),
                 layer_vertices: Vec::new(),
@@ -350,6 +355,9 @@ impl Renderer {
         let viewport = (target.0 as f32, target.1 as f32);
         let origin = (frame.origin.0 as f32, frame.origin.1 as f32);
         unsafe {
+            if frame.background && transparency.see_through_background() {
+                self.draw_background(transparency.opacity, viewport);
+            }
             if !frame.margins.is_empty() {
                 let mut margins = Vec::with_capacity(
                     frame.margins.len() * VERTICES_PER_QUAD * SOLID_STRIDE as usize / 4,
@@ -445,6 +453,9 @@ impl Renderer {
             }
             if let Some(opacity) = transparency.fade() {
                 self.fade_everything(opacity, viewport);
+                if frame.background {
+                    self.draw_background(opacity, viewport);
+                }
             }
             if let Some(notice) = frame.notice {
                 let (x, y) = frame.band.map_or(frame.origin, Band::notice_origin);

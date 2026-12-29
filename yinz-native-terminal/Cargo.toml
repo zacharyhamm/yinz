@@ -37,6 +37,9 @@ swash = { version = "0.2", default-features = false, features = ["scale", "rende
 libloading = { version = "0.8", default-features = false }
 memmap2 = { version = "0.9", default-features = false }
 png = { version = "0.17", default-features = false }
+# Background images only. The full minimum version matters, because the resolver honours the
+# vendored vte's old `rust-version` and picks older releases.
+zune-jpeg = { version = "0.5.19", default-features = false, features = ["std", "x86", "neon"] }
 sixel-tokenizer = { version = "0.1.0", default-features = false }
 arboard = { version = "3.6", default-features = false, features = ["wayland-data-control"] }
 
